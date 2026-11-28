@@ -1,0 +1,472 @@
+package assistant
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
+)
+
+// HostExecRequest describes one Seatbelt-sandboxed command execution on the macOS host.
+type HostExecRequest struct {
+	WorkDir       string   `json:"work_dir"`
+	Command       string   `json:"command,omitempty"`
+	Argv          []string `json:"argv,omitempty"`
+	WritablePaths []string `json:"writable_paths,omitempty"`
+	DeniedPaths   []string `json:"denied_paths,omitempty"`
+	AllowNetwork  bool     `json:"allow_network,omitempty"`
+	TimeoutSec    int      `json:"timeout_sec,omitempty"`
+}
+
+// HostExecResult holds stdout/stderr, exit code, and sandboxing metadata from host_exec.
+type HostExecResult struct {
+	ExitCode  int    `json:"exit_code"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Sandboxed bool   `json:"sandboxed"`
+	ViaSocket bool   `json:"via_socket,omitempty"`
+}
+
+// HostExecRunner abstracts macOS Seatbelt host execution for socket bridging and unit tests.
+type HostExecRunner interface {
+	Available(ctx context.Context) error
+	ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error)
+}
+
+func hostExecToolSpec() ToolSpec {
+	return makeToolSpec("host_exec", "Run a quick command on the lighthouse host inside a macOS Seatbelt sandbox (direct user chat only; secret paths are kernel-denied, writes require writable=true + HITL approval, network requires network=true + HITL approval). Prefer argv for read-only inspection.", schemaObj(map[string]any{
+		"argv": map[string]any{
+			"type":        "array",
+			"items":       map[string]any{"type": "string"},
+			"description": "Direct command + args without shell (e.g. [\"git\",\"status\"]); eligible for auto-allow when auto_allow_read_exec is enabled",
+		},
+		"command":     strProp("Shell command via /bin/sh -c (alternative to argv; always requires HITL approval)"),
+		"mount":       strProp("Optional host_access mount name for working directory"),
+		"subpath":     strProp("Optional relative subdirectory inside mount"),
+		"writable":    boolProp("Allow writes to configured read_write host_access mounts (always requires HITL approval)"),
+		"network":     boolProp("Allow outbound network access (always requires HITL approval)"),
+		"timeout_sec": intProp("Execution timeout in seconds (default 30, max 120)"),
+		"reason":      strProp("Short reason shown in the approval card"),
+	}))
+}
+
+func sbplQuote(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
+}
+
+func validateSBPLPath(p string) error {
+	if strings.ContainsAny(p, "\x00\r\n") {
+		return newErr("invalid control character in sandbox path", http.StatusBadRequest)
+	}
+	return nil
+}
+
+func appendCanonicalPathForms(dst []string, seen map[string]struct{}, p string) []string {
+	clean, resolved := canonicalizeHostPath(p)
+	for _, cand := range []string{clean, resolved} {
+		if cand == "" {
+			continue
+		}
+		if _, ok := seen[cand]; ok {
+			continue
+		}
+		seen[cand] = struct{}{}
+		dst = append(dst, cand)
+	}
+	return dst
+}
+
+// BuildSeatbeltProfile generates a macOS Seatbelt (.sb) profile that denies writes by default,
+// allows writes only to /dev/null+/tmp+explicit WritablePaths, denies network unless AllowNetwork,
+// and places DeniedPaths last so macOS Seatbelt last-match-wins protects secrets even inside writable roots.
+func BuildSeatbeltProfile(req HostExecRequest) (string, error) {
+	for _, p := range req.WritablePaths {
+		if err := validateSBPLPath(p); err != nil {
+			return "", err
+		}
+	}
+	for _, p := range req.DeniedPaths {
+		if err := validateSBPLPath(p); err != nil {
+			return "", err
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("(version 1)\n")
+	b.WriteString("(allow default)\n")
+	b.WriteString("(deny file-write*)\n")
+	b.WriteString("(allow file-write*\n")
+	for _, dev := range []string{"/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"} {
+		fmt.Fprintf(&b, "  (literal %s)\n", sbplQuote(dev))
+	}
+	b.WriteString("  (subpath \"/tmp\")\n")
+	b.WriteString("  (subpath \"/private/tmp\")\n")
+
+	writeSeen := make(map[string]struct{}, len(req.WritablePaths)*2)
+	var writeForms []string
+	for _, wp := range req.WritablePaths {
+		writeForms = appendCanonicalPathForms(writeForms, writeSeen, wp)
+	}
+	for _, wf := range writeForms {
+		q := sbplQuote(wf)
+		fmt.Fprintf(&b, "  (literal %s)\n  (subpath %s)\n", q, q)
+	}
+	b.WriteString(")\n")
+
+	denySeen := make(map[string]struct{}, len(req.DeniedPaths)*2)
+	var denyForms []string
+	for _, dp := range req.DeniedPaths {
+		denyForms = appendCanonicalPathForms(denyForms, denySeen, dp)
+	}
+	if len(denyForms) > 0 {
+		b.WriteString("(deny file-read*\n")
+		for _, df := range denyForms {
+			q := sbplQuote(df)
+			fmt.Fprintf(&b, "  (literal %s)\n  (subpath %s)\n", q, q)
+		}
+		b.WriteString(")\n")
+		b.WriteString("(deny file-write*\n")
+		for _, df := range denyForms {
+			q := sbplQuote(df)
+			fmt.Fprintf(&b, "  (literal %s)\n  (subpath %s)\n", q, q)
+		}
+		b.WriteString(")\n")
+	}
+	if !req.AllowNetwork {
+		b.WriteString("(deny network*)\n")
+	}
+	return b.String(), nil
+}
+
+// LocalHostExecRunner executes host_exec commands locally inside macOS sandbox-exec.
+type LocalHostExecRunner struct{}
+
+// NewLocalHostExecRunner returns a LocalHostExecRunner backed by /usr/bin/sandbox-exec.
+func NewLocalHostExecRunner() *LocalHostExecRunner { return &LocalHostExecRunner{} }
+
+func findSeatbeltBinary() string {
+	if fi, err := os.Stat("/usr/bin/sandbox-exec"); err == nil && !fi.IsDir() {
+		return "/usr/bin/sandbox-exec"
+	}
+	if p, err := exec.LookPath("sandbox-exec"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// Available verifies that macOS sandbox-exec is present (never falling back to unsandboxed execution).
+func (r *LocalHostExecRunner) Available(_ context.Context) error {
+	if runtime.GOOS != "darwin" {
+		return newErr("host_exec Seatbelt sandboxing is only supported on macOS", http.StatusServiceUnavailable)
+	}
+	if findSeatbeltBinary() == "" {
+		return newErr("macOS sandbox-exec binary not found; refusing unsandboxed host_exec", http.StatusServiceUnavailable)
+	}
+	return nil
+}
+
+func buildSanitizedHostEnv() []string {
+	home, _ := os.UserHomeDir()
+	username := ""
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		username = u.Username
+	} else {
+		username = strings.TrimSpace(os.Getenv("USER"))
+	}
+	pathList := []string{}
+	if home != "" {
+		pathList = append(pathList, filepath.Join(home, ".local", "bin"))
+	}
+	pathList = append(pathList, paths.StandardPathEnv)
+
+	env := []string{
+		"PATH=" + paths.MergePathEnv(pathList...),
+		"TMPDIR=/tmp",
+		"LANG=en_US.UTF-8",
+		"LC_ALL=en_US.UTF-8",
+		"TERM=dumb",
+		"NO_COLOR=1",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	if home != "" {
+		env = append(env, "HOME="+home)
+	}
+	if username != "" {
+		env = append(env, "USER="+username, "LOGNAME="+username)
+	}
+	return env
+}
+
+// ExecHost runs req inside macOS Seatbelt with sanitized environment, timeout kill, and capped output.
+func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
+	if err := r.Available(ctx); err != nil {
+		return HostExecResult{}, err
+	}
+	sbBin := findSeatbeltBinary()
+	if (req.Command == "" && len(req.Argv) == 0) || (req.Command != "" && len(req.Argv) > 0) {
+		return HostExecResult{}, newErr("exactly one of command or argv is required", http.StatusBadRequest)
+	}
+	profile, err := BuildSeatbeltProfile(req)
+	if err != nil {
+		return HostExecResult{}, err
+	}
+	workDir := strings.TrimSpace(req.WorkDir)
+	if workDir == "" {
+		workDir, _ = os.UserHomeDir()
+	}
+	if fi, sErr := os.Stat(workDir); sErr != nil || !fi.IsDir() {
+		return HostExecResult{}, newErr(fmt.Sprintf("host_exec working directory %q does not exist", workDir), http.StatusBadRequest)
+	}
+
+	timeoutSec := min(max(cmp.Or(req.TimeoutSec, DefaultHostExecTimeoutSec), 1), MaxHostExecTimeoutSec)
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	args := []string{"-p", profile}
+	if len(req.Argv) > 0 {
+		args = append(args, req.Argv...)
+	} else {
+		args = append(args, "/bin/sh", "-c", req.Command)
+	}
+
+	cmd := exec.CommandContext(runCtx, sbBin, args...)
+	cmd.Dir = workDir
+	cmd.Stdin = nil
+	cmd.Env = buildSanitizedHostEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	stdout := &cappedBuffer{limit: HostExecOutputCapBytes}
+	stderr := &cappedBuffer{limit: HostExecOutputCapBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			return HostExecResult{}, runErr
+		}
+	}
+	return HostExecResult{
+		ExitCode:  exitCode,
+		Stdout:    stdout.buf.String(),
+		Stderr:    stderr.buf.String(),
+		Truncated: stdout.truncated || stderr.truncated,
+		Sandboxed: true,
+	}, nil
+}
+
+// SocketHostExecRunner routes host_exec through the gui/<uid> sandbox-agent Unix socket when present,
+// refusing to fall back to unsandboxed or root execution when running as root.
+type SocketHostExecRunner struct {
+	sockPath string
+	direct   HostExecRunner
+	bridge   *SocketSandboxRunner
+	euidFn   func() int
+}
+
+// NewSocketHostExecRunner constructs a HostExecRunner bridged over sockPath when available.
+func NewSocketHostExecRunner(sockPath string, direct HostExecRunner) *SocketHostExecRunner {
+	if direct == nil {
+		direct = NewLocalHostExecRunner()
+	}
+	return &SocketHostExecRunner{
+		sockPath: sockPath,
+		direct:   direct,
+		bridge:   NewSocketSandboxRunner(sockPath, nil),
+		euidFn:   os.Geteuid,
+	}
+}
+
+func (r *SocketHostExecRunner) euid() int {
+	if r.euidFn != nil {
+		return r.euidFn()
+	}
+	return os.Geteuid()
+}
+
+func (r *SocketHostExecRunner) hasSocket() bool {
+	return r.bridge != nil && r.bridge.hasSocket()
+}
+
+// Available checks host_exec readiness via the gui/<uid> socket or local Seatbelt binary.
+func (r *SocketHostExecRunner) Available(ctx context.Context) error {
+	if r.hasSocket() {
+		return r.bridge.call(ctx, "/host-exec-status", struct{}{}, nil)
+	}
+	if r.euid() == 0 {
+		return newErr("host_exec refuses to run as root without gui/<uid> sandbox-agent socket; run `fleet assistant sandbox-install` on the lighthouse", http.StatusServiceUnavailable)
+	}
+	return r.direct.Available(ctx)
+}
+
+// ExecHost delegates execution over sandbox.sock when available, or directly when non-root.
+func (r *SocketHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
+	if r.hasSocket() {
+		var res HostExecResult
+		if err := r.bridge.call(ctx, "/host-exec", req, &res); err != nil {
+			return HostExecResult{}, err
+		}
+		res.ViaSocket = true
+		return res, nil
+	}
+	if r.euid() == 0 {
+		return HostExecResult{}, newErr("host_exec refuses to run as root without gui/<uid> sandbox-agent socket; run `fleet assistant sandbox-install` on the lighthouse", http.StatusServiceUnavailable)
+	}
+	return r.direct.ExecHost(ctx, req)
+}
+
+func (e *Engine) resolveHostExecWorkDir(cfg HostAccessConfig, mountName, subpath string) (string, error) {
+	denied := hostDeniedPaths(e.stateRoot)
+	var workDir string
+	if mountName != "" {
+		_, _, full, err := resolveHostMountPath(cfg, e.stateRoot, mountName, cmp.Or(subpath, "."), false, true)
+		if err != nil {
+			return "", err
+		}
+		workDir = full
+	} else {
+		if subpath != "" {
+			return "", newErr("mount is required when subpath is specified", http.StatusBadRequest)
+		}
+		if len(cfg.Paths) > 0 {
+			workDir = ResolveVaultRoot(cfg.Paths[0].Path, "")
+		} else {
+			workDir, _ = os.UserHomeDir()
+		}
+	}
+	if isDeniedHostPath(workDir, denied) {
+		return "", newErr("host_exec working directory is blocked by secret policy", http.StatusForbidden)
+	}
+	return workDir, nil
+}
+
+func collectHostWritablePaths(cfg HostAccessConfig, stateRoot string) ([]string, error) {
+	denied := hostDeniedPaths(stateRoot)
+	var writable []string
+	for _, m := range cfg.Paths {
+		if m.Mode != HostPathModeReadWrite {
+			continue
+		}
+		root := ResolveVaultRoot(m.Path, "")
+		if isDeniedHostPath(root, denied) {
+			continue
+		}
+		writable = append(writable, root)
+	}
+	if len(writable) == 0 {
+		return nil, newErr("writable=true requested, but no read_write host_access mounts are configured", http.StatusBadRequest)
+	}
+	return writable, nil
+}
+
+func formatHostExecSummary(argv []string, command, workDir string, writable, network bool, reason string) string {
+	cmdText := command
+	if len(argv) > 0 {
+		cmdText = strings.Join(argv, " ")
+	}
+	flags := []string{"ro", "offline"}
+	if writable {
+		flags[0] = "rw"
+	}
+	if network {
+		flags[1] = "net"
+	}
+	summary := fmt.Sprintf("Run host_exec [%s] in %s: %s", strings.Join(flags, ","), workDir, truncateText(cmdText, 80))
+	if reason != "" {
+		summary += " — " + truncateText(reason, 60)
+	}
+	return summary
+}
+
+func (e *Engine) getHostExecRunner() HostExecRunner {
+	e.cfgMu.RLock()
+	r := e.hostExec
+	e.cfgMu.RUnlock()
+	if r != nil {
+		return r
+	}
+	return NewLocalHostExecRunner()
+}
+
+func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+	if !tctx.Config.HostAccess.AllowExec {
+		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings", http.StatusForbidden)
+	}
+	if tctx.Source != "chat" && tctx.Source != "approval" {
+		return nil, newErr("host_exec is only allowed during direct user chat", http.StatusForbidden)
+	}
+	argv := strSliceArg(args, "argv")
+	command := strArg(args, "command")
+	if (command == "" && len(argv) == 0) || (command != "" && len(argv) > 0) {
+		return nil, newErr("provide either argv or command (not both)", http.StatusBadRequest)
+	}
+	workDir, err := e.resolveHostExecWorkDir(tctx.Config.HostAccess, strArg(args, "mount"), strArg(args, "subpath"))
+	if err != nil {
+		return nil, err
+	}
+	writable := boolArg(args, "writable")
+	network := boolArg(args, "network")
+	var writablePaths []string
+	if writable {
+		writablePaths, err = collectHostWritablePaths(tctx.Config.HostAccess, e.stateRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tier0 := tctx.Config.HostAccess.AutoAllowReadExec &&
+		len(argv) > 0 && command == "" && !writable && !network &&
+		isSafeReadOnlyArgv(argv, tctx.Config.HostAccess.AllowedReadCommands)
+
+	// Tier 1 commands always require explicit HITL approval (never bypassed by auto_approve).
+	if !tier0 && tctx.Source != "approval" {
+		return nil, &approvalRequiredError{
+			ToolName:  "host_exec",
+			Summary:   formatHostExecSummary(argv, command, workDir, writable, network, strArg(args, "reason")),
+			RiskLevel: "host_exec",
+			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+		}
+	}
+
+	timeoutSec := intArg(args, "timeout_sec", tctx.Config.HostAccess.ExecTimeoutSec)
+	timeoutSec = min(max(cmp.Or(timeoutSec, DefaultHostExecTimeoutSec), 1), MaxHostExecTimeoutSec)
+	res, err := e.getHostExecRunner().ExecHost(ctx, HostExecRequest{
+		WorkDir:       workDir,
+		Command:       command,
+		Argv:          argv,
+		WritablePaths: writablePaths,
+		DeniedPaths:   hostDeniedPaths(e.stateRoot),
+		AllowNetwork:  network,
+		TimeoutSec:    timeoutSec,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res.Stdout = e.scrubKnownSecrets(res.Stdout)
+	res.Stderr = e.scrubKnownSecrets(res.Stderr)
+	return res, nil
+}

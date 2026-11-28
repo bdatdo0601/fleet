@@ -56,6 +56,11 @@ func isZeroSandboxConfig(s SandboxConfig) bool {
 		len(s.ExtraAptPackages) == 0 && len(s.ExtraPipPackages) == 0
 }
 
+func isZeroHostAccessConfig(h HostAccessConfig) bool {
+	return !h.Enabled && !h.AllowExec && !h.AutoAllowReadExec &&
+		h.ExecTimeoutSec == 0 && len(h.AllowedReadCommands) == 0 && len(h.Paths) == 0
+}
+
 func isZeroLocalLLMConfig(l LocalLLMConfig) bool {
 	return !l.Enabled && l.BaseURL == "" && l.Model == "" && l.KeepAlive == "" && l.NumCtx == 0
 }
@@ -126,6 +131,9 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	if isZeroSandboxConfig(next.Sandbox) {
 		next.Sandbox = cur.Sandbox
 	}
+	if isZeroHostAccessConfig(next.HostAccess) {
+		next.HostAccess = cur.HostAccess
+	}
 	if isZeroDiscordConfig(next.Discord) {
 		next.Discord = cur.Discord
 	}
@@ -181,6 +189,9 @@ func (e *Engine) UpdateConfig(next Config, clearAPIKey bool) (ConfigView, error)
 func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, error) {
 	next = mergePreservedConfig(e.Config(), next, clearAPIKey)
 	if err := validateSandboxPackages(next.Sandbox); err != nil {
+		return ConfigView{}, err
+	}
+	if err := ValidateHostAccessConfig(next.HostAccess, e.stateRoot); err != nil {
 		return ConfigView{}, err
 	}
 	if err := ValidateLocalLLMConfig(next.LocalLLM); err != nil {
@@ -501,6 +512,13 @@ func (e *Engine) SetSandboxRunner(r SandboxRunner) {
 	if e.sandbox != nil {
 		e.sandbox.setRunner(r)
 	}
+}
+
+// SetHostExecRunner overrides the Seatbelt host_exec backend (used in tests).
+func (e *Engine) SetHostExecRunner(r HostExecRunner) {
+	e.cfgMu.Lock()
+	e.hostExec = r
+	e.cfgMu.Unlock()
 }
 
 // SetSkillRegistry overrides the remote skill registry client (used in tests).

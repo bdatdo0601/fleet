@@ -145,17 +145,19 @@ func buildAssistantSummary(fleet *core.Fleet) map[string]any {
 		}
 	}
 	return map[string]any{
-		"enabled":           view.Enabled,
-		"configured":        view.Configured,
-		"default_model":     view.Models.DefaultChat,
-		"routing_mode":      view.Routing.Mode,
-		"zdr":               view.ZDR,
-		"auto_approve":      view.AutoApprove,
-		"channels":          sc.Channels,
-		"pending_approvals": sc.PendingApprovals,
-		"enabled_timers":    sc.EnabledTimers,
-		"skills":            skillsCount,
-		"sandbox_enabled":   view.Sandbox.Enabled,
+		"enabled":             view.Enabled,
+		"configured":          view.Configured,
+		"default_model":       view.Models.DefaultChat,
+		"routing_mode":        view.Routing.Mode,
+		"zdr":                 view.ZDR,
+		"auto_approve":        view.AutoApprove,
+		"channels":            sc.Channels,
+		"pending_approvals":   sc.PendingApprovals,
+		"enabled_timers":      sc.EnabledTimers,
+		"skills":              skillsCount,
+		"sandbox_enabled":     view.Sandbox.Enabled,
+		"host_access_enabled": view.HostAccess.Enabled,
+		"host_exec_enabled":   view.HostAccess.Enabled && view.HostAccess.AllowExec,
 	}
 }
 

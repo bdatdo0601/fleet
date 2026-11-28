@@ -267,6 +267,9 @@ func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Mes
 	if sbSection := buildSandboxPromptSection(e.Config()); sbSection != "" {
 		sysStatic.WriteString(sbSection)
 	}
+	if hostSection := buildHostAccessPromptSection(e.Config()); hostSection != "" {
+		sysStatic.WriteString(hostSection)
+	}
 	if e.Config().Transcribe.Enabled {
 		sysStatic.WriteString("\n## Local Audio Transcription\n- Uploaded voice notes/audio files are transcribed locally on the lighthouse; use `transcribe_audio` to transcribe audio files in sandbox `/work` or mounted vaults.\n")
 	}
@@ -367,6 +370,35 @@ func (e *Engine) buildVaultsPromptSection() string {
 		fmt.Fprintf(&b, "- %s (%s): %s\n", m.Name, m.Path, policy)
 	}
 	b.WriteString("Use `vault_search` (with optional `vault`: \"all\", \"agent\", or a mounted vault name) and pass optional `vault` to `vault_read`, `vault_write`, and `vault_append`.\n")
+	return b.String()
+}
+
+func buildHostAccessPromptSection(cfg Config) string {
+	ha := normalizeHostAccessConfig(cfg.HostAccess)
+	if !ha.Enabled || (len(ha.Paths) == 0 && !ha.AllowExec) {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n## Scoped Host File & Seatbelt Shell Access\n")
+	if len(ha.Paths) > 0 {
+		b.WriteString("- Configured `host_access.paths` mounts:\n")
+		for _, m := range ha.Paths {
+			inc := ""
+			if len(m.Include) > 0 {
+				inc = fmt.Sprintf(", include=[%s]", strings.Join(m.Include, ", "))
+			}
+			fmt.Fprintf(&b, "  - `%s` (%s, mode=%s%s)\n", m.Name, m.Path, m.Mode, inc)
+		}
+		b.WriteString("- Use `host_list_dir` and `host_read_file` for quick host file/config inspection; use `host_edit_file` / `host_write_file` for small config edits inside `read_write` mounts (direct user chat only; always pauses for HITL approval).\n")
+	}
+	if ha.AllowExec {
+		b.WriteString("- `host_exec` runs quick commands inside a macOS Seatbelt sandbox (direct user chat only; offline and read-only by default; writes require `writable=true`, network requires `network=true`, and Tier-1 commands always pause for HITL approval).\n")
+		if ha.AutoAllowReadExec {
+			b.WriteString("- Prefer `argv` (without shell) for read-only checks (`ls`, `rg`, `git status/diff/log`, `brew list`, `launchctl list`) so safe inspection runs without extra approval prompts.\n")
+		}
+	}
+	b.WriteString("- Secret stores (`~/.fleet/op-service-account.token`, `assistant.db*`, `assistant.json`, `~/.ssh`, `~/.aws`, Keychains) are hard-denied by policy and Seatbelt.\n")
+	b.WriteString("- Keep using `vault_*` for Obsidian notes, `sandbox_*` for document/data processing, `mcp_configure` for MCP configs, and `fleet_spawn_agent` for multi-step coding or host package installs.\n")
 	return b.String()
 }
 

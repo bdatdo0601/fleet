@@ -208,6 +208,18 @@ For document reading, conversion, data analysis, and file generation ("computer 
   - `fleet serve` runs as a `system` LaunchDaemon, whereas Apple's `container` (`brew install container`, formula — not `--cask`) registers `com.apple.container.apiserver` inside the user's `gui/<uid>` LaunchAgent domain. `fleet assistant sandbox-install` installs `io.github.bdatdo0601.fleet.sandbox-agent` in `gui/<uid>` exposing a `0600` Unix-socket bridge (`~/.fleet/sandbox.sock`), and `fleet sync` automatically restarts it when the `fleet` binary updates. On headless Mac mini hosts, enable macOS **Automatic Login** so `container` and `sandbox-agent` start automatically after reboots.
   - Image builds pass `--dns 1.1.1.1 --dns 8.8.8.8` to both `container builder start` and `container build`: `fleet edge` binds mesh DNS explicitly to `127.0.0.1:53` and `10.213.0.1:53` (never `0.0.0.0:53`), and `apple/container` 1.7.1 resets `buildkit` DNS to `[]` if `--dns` is omitted on `container build` itself. Build failures preserve the log tail for clear diagnostics.
 
+### Scoped Host File & Seatbelt Shell Access (`host_access`)
+
+For quick host config reads/edits and lightweight inspections without spinning up a full `fleet_spawn_agent` coding session, the assistant supports an opt-in two-layer host interface configured under `host_access` in `assistant.json` (or `#chat` → **Settings** / `fleet assistant setup --host-access --host-exec --host-path ...`):
+
+- **Layer A — Scoped Host File Tools (`host_list_dir`, `host_read_file`, `host_edit_file`, `host_write_file`):**
+  - Strictly jailed inside explicitly named mounts (`host_access.paths` with `mode: "read_only" | "read_write"` and optional `include` globs) via `resolveJailedPath` and a hardcoded non-overridable secret denylist (`~/.fleet/op-service-account.token`, `assistant.db*`, `assistant.json`, `edge.token`, `slacker.json`, `tls/`, `pki/`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.netrc`, Keychains, 1Password stores, Nebula PKI).
+  - Reads scrub known secrets and run immediately in direct chat; `host_edit_file` and `host_write_file` are restricted to direct user chat, pre-validate before prompting, always pause for HITL approval (never bypassed by `auto_approve`), and write atomically via `paths.WriteFileAtomic`.
+- **Layer B — Seatbelt-Sandboxed `host_exec` over `gui/<uid>` `sandbox-agent`:**
+  - Runs quick commands inside macOS Seatbelt (`/usr/bin/sandbox-exec`) with default-deny writes (writes allowed only to `/dev/null`, `/tmp`, and `read_write` mounts when `writable=true`), default-deny network (unless `network=true`), last-match-wins `(deny file-read* ...)` / `(deny file-write* ...)` on all secret paths, sanitized env vars, bounded timeout/output, and secret scrubbing.
+  - Delegates over `~/.fleet/sandbox.sock` (`POST /host-exec`) so `fleet serve` (running as `root`) never executes commands directly and refuses to run if the `gui/<uid>` socket is absent.
+  - Direct user chat only. Tier 0 (`auto_allow_read_exec=true` + `argv` without shell + `writable=false` + `network=false` + strict read-only verb/flag validation) can auto-run safe inspections (`ls`, `rg`, `git status/diff/log`, `brew list`, `launchctl list`); all Tier 1 commands always require explicit HITL approval.
+
 ---
 
 ## 7. Unified Event Bus, Virtual `assistant` Peer & Personal Trust Profiles (v2 Architecture)

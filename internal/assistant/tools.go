@@ -145,13 +145,22 @@ func makeToolSpec(name, desc string, params map[string]any) ToolSpec {
 }
 
 func (e *Engine) buildToolSpecs(ctx context.Context) []ToolSpec {
+	cfg := e.Config()
 	specs := fleetToolSpecs()
 	specs = append(specs, skillToolSpecs()...)
 	specs = append(specs, credentialAndMCPToolSpecs()...)
-	if e.Config().Sandbox.Enabled {
+	if cfg.Sandbox.Enabled {
 		specs = append(specs, sandboxToolSpecs()...)
 	}
-	if e.Config().Transcribe.Enabled {
+	if cfg.HostAccess.Enabled {
+		if len(cfg.HostAccess.Paths) > 0 {
+			specs = append(specs, hostFileToolSpecs()...)
+		}
+		if cfg.HostAccess.AllowExec {
+			specs = append(specs, hostExecToolSpec())
+		}
+	}
+	if cfg.Transcribe.Enabled {
 		specs = append(specs, transcribeToolSpec())
 	}
 	if e.mcp != nil {
@@ -431,6 +440,19 @@ func (e *Engine) executeTool(ctx context.Context, tc ToolCall, tctx *toolExecCon
 	return string(b), nil
 }
 
+func isCredentialTool(name string) bool {
+	return name == "credential_list_aliases" || name == "http_request_with_credential" || strings.HasPrefix(name, "onepassword_")
+}
+
+func isMCPManageTool(name string) bool {
+	switch name {
+	case "mcp_list", "mcp_test", "mcp_configure", "mcp_remove", "mcp_oauth_connect":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if name == "escalate_to_general" {
 		return e.execEscalateToGeneralTool(ctx, args)
@@ -453,14 +475,17 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if name == "tool_output_read" {
 		return e.execToolOutputRead(tctx.ChannelID, args)
 	}
-	if name == "credential_list_aliases" || name == "http_request_with_credential" || strings.HasPrefix(name, "onepassword_") {
+	if isCredentialTool(name) {
 		return e.dispatchCredentialTool(ctx, name, args, rawArgs, tctx)
 	}
-	if name == "mcp_list" || name == "mcp_test" || name == "mcp_configure" || name == "mcp_remove" || name == "mcp_oauth_connect" {
+	if isMCPManageTool(name) {
 		return e.dispatchMCPManageTool(ctx, name, args, rawArgs, tctx)
 	}
 	if strings.HasPrefix(name, "sandbox_") {
 		return e.dispatchSandboxTool(ctx, name, args, rawArgs, tctx)
+	}
+	if strings.HasPrefix(name, "host_") {
+		return e.dispatchHostTool(ctx, name, args, rawArgs, tctx)
 	}
 	if name == "transcribe_audio" {
 		return e.execTranscribeAudioTool(ctx, args, tctx)

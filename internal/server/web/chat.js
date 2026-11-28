@@ -281,13 +281,37 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID) {
 
 function formatApprovalArgs(toolName, argsJSON) {
   const raw = String(argsJSON || "{}").trim() || "{}";
-  let formatted = raw;
+  let parsed = null;
   try {
-    formatted = JSON.stringify(JSON.parse(raw), null, 2);
+    parsed = JSON.parse(raw);
   } catch {
-    formatted = raw;
+    return `${toolName}(${raw})`;
   }
-  return `${toolName}(${formatted})`;
+  if (parsed && typeof parsed === "object") {
+    if (toolName === "host_edit_file") {
+      const target = `${parsed.mount || ""}:${parsed.path || ""}`;
+      const header = parsed.reason ? `${target} — ${parsed.reason}` : target;
+      const oldLines = String(parsed.old_text || "").split("\n").map((l) => `- ${l}`).join("\n");
+      const newLines = String(parsed.new_text || "").split("\n").map((l) => `+ ${l}`).join("\n");
+      return `${header}\n${oldLines}\n${newLines}`;
+    }
+    if (toolName === "host_write_file") {
+      const target = `${parsed.mount || ""}:${parsed.path || ""}`;
+      const content = String(parsed.content || "");
+      const lines = content.split("\n").length;
+      const header = parsed.reason ? `${target} (${lines} lines) — ${parsed.reason}` : `${target} (${lines} lines)`;
+      const preview = content.length > 800 ? `${content.slice(0, 800)}\n... [truncated]` : content;
+      return `${header}\n\n${preview}`;
+    }
+    if (toolName === "host_exec") {
+      const cmd = Array.isArray(parsed.argv) && parsed.argv.length > 0 ? parsed.argv.join(" ") : String(parsed.command || "");
+      const loc = parsed.mount ? `${parsed.mount}${parsed.subpath ? `:${parsed.subpath}` : ""}` : "(default workdir)";
+      const flags = [parsed.writable ? "writable" : "read-only", parsed.network ? "network" : "offline"].join(", ");
+      const header = parsed.reason ? `[${flags}] ${loc} — ${parsed.reason}` : `[${flags}] ${loc}`;
+      return `${header}\n$ ${cmd}`;
+    }
+  }
+  return `${toolName}(${JSON.stringify(parsed, null, 2)})`;
 }
 
 function renderApprovalCard(apr, onDecided) {

@@ -72,6 +72,7 @@ type StreamEvent struct {
 type Engine struct {
 	store       *Store
 	configPath  string
+	stateRoot   string
 	opTokenPath string
 	vaultDir    string
 	filesDir    string
@@ -80,6 +81,7 @@ type Engine struct {
 	mcp         *MCPManager
 	skills      *SkillRegistry
 	sandbox     *SandboxManager
+	hostExec    HostExecRunner
 	transcriber AudioTranscriber
 	Probes      DoctorProbes
 
@@ -160,6 +162,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	e := &Engine{
 		store:           store,
 		configPath:      configPath,
+		stateRoot:       stateRoot,
 		opTokenPath:     opTokenPath,
 		vaultDir:        defaultVaultDir,
 		filesDir:        filepath.Join(stateRoot, "assistant-files"),
@@ -168,6 +171,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		mcp:             mcpMgr,
 		skills:          NewSkillRegistry(),
 		sandbox:         NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
+		hostExec:        NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
 		transcriber:     NewLocalWhisperTranscriber(),
 		opReader:        opReader,
 		cfg:             cfg,

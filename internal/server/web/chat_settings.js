@@ -229,6 +229,17 @@ export async function openAssistantSettingsModal(onSaved, onNavigate) {
   const transAutoChk = el("input", { type: "checkbox", checked: transCfg.auto_transcribe !== false });
   const transModelIn = el("input", { type: "text", value: transCfg.model_path || "", placeholder: "~/.fleet/models/ggml-small.en.bin" });
   const transLangIn = el("input", { type: "text", value: transCfg.language || "", placeholder: "auto" });
+  const haCfg = cfg.host_access || {};
+  const haEnabledChk = el("input", { type: "checkbox", checked: Boolean(haCfg.enabled) });
+  const haAllowExecChk = el("input", { type: "checkbox", checked: Boolean(haCfg.allow_exec) });
+  const haAutoReadChk = el("input", { type: "checkbox", checked: Boolean(haCfg.auto_allow_read_exec) });
+  const haTimeoutIn = el("input", { type: "number", min: "1", max: "120", value: String(haCfg.exec_timeout_sec ?? 30) });
+  const haPathsIn = el("textarea", {
+    rows: "4",
+    className: "mono",
+    value: JSON.stringify(haCfg.paths || [], null, 2),
+    placeholder: `[{"name":"dotfiles","path":"~/.config","mode":"read_write"},{"name":"logs","path":"~/.fleet","mode":"read_only","include":["*.log"]}]`,
+  });
   const extraPkgsSummary = [
     ...(sbCfg.extra_apt_packages || []).map((p) => `apt:${p}`),
     ...(sbCfg.extra_pip_packages || []).map((p) => `pip:${p}`),
@@ -410,6 +421,13 @@ export async function openAssistantSettingsModal(onSaved, onNavigate) {
       field("Whisper Model Path (optional auto-detect)", transModelIn),
       field("Language (auto or ISO code)", transLangIn),
     ),
+    el("h4", { className: "mt-2", text: "Host File & Seatbelt Shell Access" }),
+    el("div", { className: "small muted", text: "Scoped host file reads/writes (Layer A) and macOS Seatbelt host_exec over gui/<uid> sandbox-agent (Layer B). Secret stores remain hard-denied; writes and Tier-1 commands always require HITL approval." }),
+    el("label", { className: "check-row" }, haEnabledChk, el("span", { text: "Enable scoped host_access tools" })),
+    el("label", { className: "check-row" }, haAllowExecChk, el("span", { text: "Enable Seatbelt-sandboxed host_exec (direct chat only)" })),
+    el("label", { className: "check-row" }, haAutoReadChk, el("span", { text: "Auto-allow safe read-only argv commands in host_exec (ls, rg, git status/diff/log, brew list, launchctl list)" })),
+    field("host_exec Timeout (seconds, 1-120)", haTimeoutIn),
+    field("Allowed Host Paths (JSON array)", haPathsIn),
     extraPkgsSummary.length > 0
       ? el("div", { className: "small muted mono", text: `Custom packages: ${extraPkgsSummary.join(", ")}` })
       : el("div", { className: "small muted", text: "Pre-baked offline PDF/Office/CSV/chart toolkit; extra packages are approval-gated." }),
@@ -472,6 +490,16 @@ export async function openAssistantSettingsModal(onSaved, onNavigate) {
             }
           } catch {
             toast("Invalid extra vaults JSON", "error");
+            return;
+          }
+          let hostPaths = haCfg.paths || [];
+          try {
+            hostPaths = JSON.parse(haPathsIn.value || "[]");
+            if (!Array.isArray(hostPaths)) {
+              throw new Error("host_access.paths must be a JSON array");
+            }
+          } catch {
+            toast("Invalid host_access paths JSON", "error");
             return;
           }
           let discordChannelOPRefs = {};
@@ -590,6 +618,14 @@ export async function openAssistantSettingsModal(onSaved, onNavigate) {
               auto_transcribe: transAutoChk.checked,
               model_path: transModelIn.value.trim(),
               language: transLangIn.value.trim(),
+            },
+            host_access: {
+              ...haCfg,
+              enabled: haEnabledChk.checked,
+              allow_exec: haAllowExecChk.checked,
+              auto_allow_read_exec: haAutoReadChk.checked,
+              exec_timeout_sec: Math.min(120, Math.max(1, Number.parseInt(haTimeoutIn.value || "30", 10) || 30)),
+              paths: hostPaths,
             },
             test: Boolean(apiKeyIn.value.trim()),
           };

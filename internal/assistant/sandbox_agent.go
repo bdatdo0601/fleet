@@ -36,10 +36,41 @@ func writeAgentErr(w http.ResponseWriter, status int, err error) {
 }
 
 func buildSandboxAgentHandler(runner SandboxRunner) http.Handler {
+	return buildSandboxAgentHandlerWithHost(runner, NewLocalHostExecRunner())
+}
+
+func registerSandboxAgentHostRoutes(mux *http.ServeMux, hostRunner HostExecRunner) {
+	if hostRunner == nil {
+		hostRunner = NewLocalHostExecRunner()
+	}
+	mux.HandleFunc("POST /host-exec-status", func(w http.ResponseWriter, r *http.Request) {
+		if err := hostRunner.Available(r.Context()); err != nil {
+			writeAgentErr(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		writeAgentJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /host-exec", func(w http.ResponseWriter, r *http.Request) {
+		var req HostExecRequest
+		if err := decodeAgentJSON(r, &req); err != nil {
+			writeAgentErr(w, http.StatusBadRequest, err)
+			return
+		}
+		res, err := hostRunner.ExecHost(r.Context(), req)
+		if err != nil {
+			writeAgentErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeAgentJSON(w, http.StatusOK, res)
+	})
+}
+
+func buildSandboxAgentHandlerWithHost(runner SandboxRunner, hostRunner HostExecRunner) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true, "bin": runner.FindBinary()})
 	})
+	registerSandboxAgentHostRoutes(mux, hostRunner)
 	mux.HandleFunc("POST /system-status", func(w http.ResponseWriter, r *http.Request) {
 		if err := runner.SystemStatus(r.Context()); err != nil {
 			writeAgentErr(w, http.StatusServiceUnavailable, err)

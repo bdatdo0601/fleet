@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"flag"
 	"fmt"
 	"net"
 	"strings"
 	"testing"
+
+	"github.com/bdatdo0601/fleet/internal/assistant"
 )
 
 func TestResolveLoopbackBindAndFinalizeRedirectURI(t *testing.T) {
@@ -82,5 +85,34 @@ func TestValidateBrowserURL(t *testing.T) {
 		if _, err := validateBrowserURL(bad); err == nil || !strings.Contains(err.Error(), "http or https") {
 			t.Fatalf("expected http/https scheme error for %q, got %v", bad, err)
 		}
+	}
+}
+
+func TestAssistantSetupHostAccessFlags(t *testing.T) {
+	fs := flag.NewFlagSet("assistant setup", flag.ContinueOnError)
+	var opts assistantSetupFlags
+	registerAssistantSetupFlags(fs, &opts)
+	_, err := parseFlagsInterspersed(fs, []string{
+		"--host-access",
+		"--host-exec",
+		"--host-auto-read-exec",
+		"--host-exec-timeout", "45",
+		"--host-path", "dots=~/.config:rw",
+		"--host-path", "logs=~/.fleet:ro",
+	})
+	if err != nil {
+		t.Fatalf("parseFlagsInterspersed failed: %v", err)
+	}
+	cfg := assistant.DefaultConfig()
+	if err := applyAssistantSetupFlags(&cfg, opts, &IO{}); err != nil {
+		t.Fatalf("applyAssistantSetupFlags failed: %v", err)
+	}
+	if !cfg.HostAccess.Enabled || !cfg.HostAccess.AllowExec || !cfg.HostAccess.AutoAllowReadExec || cfg.HostAccess.ExecTimeoutSec != 45 {
+		t.Fatalf("unexpected HostAccess flags applied: %+v", cfg.HostAccess)
+	}
+	if len(cfg.HostAccess.Paths) != 2 ||
+		cfg.HostAccess.Paths[0].Name != "dots" || cfg.HostAccess.Paths[0].Mode != assistant.HostPathModeReadWrite ||
+		cfg.HostAccess.Paths[1].Name != "logs" || cfg.HostAccess.Paths[1].Mode != assistant.HostPathModeReadOnly {
+		t.Fatalf("unexpected HostAccess.Paths: %+v", cfg.HostAccess.Paths)
 	}
 }

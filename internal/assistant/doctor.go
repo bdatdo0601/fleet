@@ -41,6 +41,7 @@ type DoctorProbes struct {
 	CheckOP               func(context.Context, string) (string, bool, string, error)
 	ListVaults            func(context.Context, string) ([]OPVaultMeta, error)
 	SandboxProbe          func(context.Context, SandboxConfig) DoctorCheck
+	HostAccessProbe       func(context.Context, HostAccessConfig) DoctorCheck
 	LocalLLMProbe         func(context.Context, LocalLLMConfig) DoctorCheck
 	EmbeddingsProbe       func(context.Context, memory.EmbedConfig) DoctorCheck
 	TranscribeProbe       func(TranscribeConfig) DoctorCheck
@@ -132,6 +133,7 @@ func (e *Engine) Doctor(ctx context.Context) DoctorReport {
 	checks = append(checks, e.checkNotificationsDoctor(ctx, cfg))
 	checks = append(checks, e.checkDiscordBotDoctor(ctx, cfg))
 	checks = append(checks, e.checkSandboxDoctor(ctx, cfg))
+	checks = append(checks, e.checkHostAccessDoctor(ctx, cfg))
 	checks = append(checks, e.checkTranscribeDoctor(cfg))
 	checks = append(checks, e.checkLighthouseWorkerDoctor(ctx))
 
@@ -619,6 +621,46 @@ func (e *Engine) checkSandboxDoctor(ctx context.Context, cfg Config) DoctorCheck
 		Name:   "sandbox",
 		Status: "ok",
 		Detail: detail,
+	}
+}
+
+func (e *Engine) checkHostAccessDoctor(ctx context.Context, cfg Config) DoctorCheck {
+	ha := normalizeHostAccessConfig(cfg.HostAccess)
+	if !ha.Enabled {
+		return DoctorCheck{Name: "host_access", Status: "skip", Detail: "Scoped host file/exec access disabled"}
+	}
+	if e.Probes.HostAccessProbe != nil {
+		return e.Probes.HostAccessProbe(ctx, ha)
+	}
+	var missing []string
+	for _, m := range ha.Paths {
+		resolved := ResolveVaultRoot(m.Path, "")
+		if fi, err := os.Stat(resolved); err != nil || !fi.IsDir() {
+			missing = append(missing, fmt.Sprintf("%s (%s)", m.Name, resolved))
+		}
+	}
+	if ha.AllowExec {
+		if err := e.getHostExecRunner().Available(ctx); err != nil {
+			return DoctorCheck{
+				Name:   "host_access",
+				Status: "fail",
+				Detail: err.Error(),
+				Hint:   "Run `fleet assistant sandbox-install` on the lighthouse so host_exec bridges via your gui/<uid> session",
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return DoctorCheck{
+			Name:   "host_access",
+			Status: "warn",
+			Detail: fmt.Sprintf("%d mount(s), missing directory: %s (allow_exec=%v)", len(ha.Paths), strings.Join(missing, ", "), ha.AllowExec),
+			Hint:   "Create the missing host directory or update host_access.paths",
+		}
+	}
+	return DoctorCheck{
+		Name:   "host_access",
+		Status: "ok",
+		Detail: fmt.Sprintf("%d mount(s), allow_exec=%v, auto_allow_read_exec=%v, timeout=%ds", len(ha.Paths), ha.AllowExec, ha.AutoAllowReadExec, ha.ExecTimeoutSec),
 	}
 }
 

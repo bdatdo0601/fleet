@@ -42,7 +42,7 @@ Subcommands:
   timers          list scheduled timers
   notify-test     send a test Discord webhook notification via 1Password ref
   discord-sync    auto-create/adopt Discord channels under Fleet Assistant and save mappings
-  sandbox-install (lighthouse) install & start gui/<uid> sandbox LaunchAgent bridge for Apple container
+  sandbox-install (lighthouse) install & start gui/<uid> sandbox LaunchAgent bridge (Apple container + host_exec)
   sandbox-uninstall (lighthouse) stop & remove sandbox LaunchAgent bridge
   sandbox-build   build the sandbox OCI image and offline network on lighthouse
   sandbox-reset   stop/remove a channel's sandbox micro-VM (optionally clearing /work/out)
@@ -138,6 +138,14 @@ type assistantSetupFlags struct {
 	transcribeDisable     bool
 	transcribeModel       string
 	transcribeLang        string
+	hostAccessEnable      bool
+	hostAccessDisable     bool
+	hostExecEnable        bool
+	hostExecDisable       bool
+	hostAutoReadExec      bool
+	hostNoAutoReadExec    bool
+	hostExecTimeout       int
+	hostPathPairs         []string
 }
 
 func applyAutoApproveSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) error {
@@ -242,6 +250,9 @@ func applyAssistantSetupFlags(cfg *assistant.Config, opts assistantSetupFlags, c
 	if err := applySandboxSetupFlags(cfg, opts); err != nil {
 		return err
 	}
+	if err := applyHostAccessSetupFlags(cfg, opts); err != nil {
+		return err
+	}
 	return applyLocalFeatureSetupFlags(cfg, opts)
 }
 
@@ -292,6 +303,84 @@ func applySandboxSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) err
 			return err
 		}
 		cfg.Sandbox.Profiles = profiles
+	}
+	return nil
+}
+
+func applyHostAccessSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) error {
+	if opts.hostAccessEnable && opts.hostAccessDisable {
+		return errors.New("--host-access and --host-access-disable cannot be combined")
+	}
+	if opts.hostExecEnable && opts.hostExecDisable {
+		return errors.New("--host-exec and --host-exec-disable cannot be combined")
+	}
+	if opts.hostAutoReadExec && opts.hostNoAutoReadExec {
+		return errors.New("--host-auto-read-exec and --no-host-auto-read-exec cannot be combined")
+	}
+	if opts.hostAccessEnable {
+		cfg.HostAccess.Enabled = true
+	} else if opts.hostAccessDisable {
+		cfg.HostAccess.Enabled = false
+	}
+	if opts.hostExecEnable {
+		cfg.HostAccess.AllowExec = true
+		if !opts.hostAccessDisable {
+			cfg.HostAccess.Enabled = true
+		}
+	} else if opts.hostExecDisable {
+		cfg.HostAccess.AllowExec = false
+	}
+	if opts.hostAutoReadExec {
+		cfg.HostAccess.AutoAllowReadExec = true
+	} else if opts.hostNoAutoReadExec {
+		cfg.HostAccess.AutoAllowReadExec = false
+	}
+	if opts.hostExecTimeout > 0 {
+		cfg.HostAccess.ExecTimeoutSec = opts.hostExecTimeout
+	}
+	return applyHostPathPairs(cfg, opts.hostPathPairs)
+}
+
+func applyHostPathPairs(cfg *assistant.Config, pairs []string) error {
+	for _, raw := range pairs {
+		name, rest, ok := strings.Cut(raw, "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		rest = strings.TrimSpace(rest)
+		if !ok || name == "" || rest == "" {
+			return fmt.Errorf("invalid --host-path %q (expected name=path or name=path:ro|rw)", raw)
+		}
+		pathVal := rest
+		mode := assistant.HostPathModeReadOnly
+		if idx := strings.LastIndex(rest, ":"); idx > 0 {
+			suf := strings.ToLower(strings.TrimSpace(rest[idx+1:]))
+			switch suf {
+			case "ro", "read_only":
+				pathVal = strings.TrimSpace(rest[:idx])
+				mode = assistant.HostPathModeReadOnly
+			case "rw", "read_write":
+				pathVal = strings.TrimSpace(rest[:idx])
+				mode = assistant.HostPathModeReadWrite
+			}
+		}
+		if pathVal == "" {
+			return fmt.Errorf("invalid --host-path %q (empty path)", raw)
+		}
+		entry := assistant.HostPathMount{Name: name, Path: pathVal, Mode: mode}
+		replaced := false
+		for i := range cfg.HostAccess.Paths {
+			if cfg.HostAccess.Paths[i].Name == name {
+				entry.Include = cfg.HostAccess.Paths[i].Include
+				cfg.HostAccess.Paths[i] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			cfg.HostAccess.Paths = append(cfg.HostAccess.Paths, entry)
+		}
+		if !cfg.HostAccess.Enabled {
+			cfg.HostAccess.Enabled = true
+		}
 	}
 	return nil
 }
@@ -422,6 +511,17 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.BoolVar(&opts.transcribeDisable, "transcribe-disable", false, "disable local voice transcription")
 	fs.StringVar(&opts.transcribeModel, "transcribe-model", "", "path to ggml Whisper model file")
 	fs.StringVar(&opts.transcribeLang, "transcribe-lang", "", "whisper language code or 'auto'")
+	fs.BoolVar(&opts.hostAccessEnable, "host-access", false, "enable scoped host file tools")
+	fs.BoolVar(&opts.hostAccessDisable, "host-access-disable", false, "disable scoped host file/exec access")
+	fs.BoolVar(&opts.hostExecEnable, "host-exec", false, "enable Seatbelt-sandboxed host_exec (implies --host-access)")
+	fs.BoolVar(&opts.hostExecDisable, "host-exec-disable", false, "disable host_exec")
+	fs.BoolVar(&opts.hostAutoReadExec, "host-auto-read-exec", false, "auto-allow safe read-only argv commands in host_exec")
+	fs.BoolVar(&opts.hostNoAutoReadExec, "no-host-auto-read-exec", false, "require HITL approval for all host_exec commands")
+	fs.IntVar(&opts.hostExecTimeout, "host-exec-timeout", 0, "host_exec timeout in seconds (1-120)")
+	fs.Func("host-path", "add/update scoped host mount (name=path or name=path:ro|rw, repeatable)", func(v string) error {
+		opts.hostPathPairs = append(opts.hostPathPairs, v)
+		return nil
+	})
 }
 
 func cmdAssistantSetup(args []string, cio *IO) error {
@@ -494,6 +594,7 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 		"notifications":              cfg.Notifications,
 		"discord":                    cfg.Discord,
 		"sandbox":                    cfg.Sandbox,
+		"host_access":                cfg.HostAccess,
 		"test":                       !*noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
 	}
 	var out struct {
