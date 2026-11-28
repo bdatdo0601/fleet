@@ -14,6 +14,15 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
+)
+
+const (
+	defaultRexStartTimeout = 20 * time.Second
+	rexStartPollInterval   = 50 * time.Millisecond
+	rexCaptureMaxLines     = 6
+	rexCaptureMaxRunes     = 400
 )
 
 type rexSession struct {
@@ -53,6 +62,207 @@ func rexSessionID(spec Spec, label string) string {
 		}
 	}
 	return ""
+}
+
+func rexSessionExistsByID(sessionID string) (exists, known bool) {
+	if sessionID == "" {
+		return false, true
+	}
+	out, err := runCmdCapture("rex", "ls", "--json")
+	if err != nil {
+		return false, false
+	}
+	var resp struct {
+		Sessions []rexSession `json:"sessions"`
+	}
+	if json.Unmarshal([]byte(out), &resp) != nil {
+		return false, false
+	}
+	for _, s := range resp.Sessions {
+		if s.SessionID == sessionID {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func rexSessionReady(spec Spec, name string) bool {
+	if _, ok := rexChildPID(spec, name); !ok {
+		return false
+	}
+	stateFile := filepath.Join(rexStateDir(spec.Name), name+".json")
+	st, ok := readTrackedStateFile(stateFile)
+	return ok && st.ID != ""
+}
+
+func killRexSessionsByLabel(spec Spec, label string) {
+	for _, s := range rexSessionsFor(spec) {
+		if s.Label == label && s.SessionID != "" {
+			_, _ = runCmdCapture("rex", "kill", s.SessionID)
+		}
+	}
+}
+
+func rexExitFilePath(spec Spec, name string) string {
+	return filepath.Join(rexStateDir(spec.Name), name+".exit")
+}
+
+func writeRexExitFile(path, msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	_, _ = paths.WriteFileAtomic(path, []byte(msg+"\n"), 0o600, nil, nil)
+}
+
+func readRexExitFile(path string) (string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	msg := strings.TrimSpace(string(raw))
+	if msg == "" {
+		return "", false
+	}
+	return msg, true
+}
+
+func removeRexStartupFiles(spec Spec, name string) {
+	rDir := rexStateDir(spec.Name)
+	for _, p := range []string{
+		filepath.Join(rDir, name+".pid"),
+		filepath.Join(rDir, name+".json"),
+		filepath.Join(rDir, name+".json.tmp"),
+		filepath.Join(rDir, name+".restart"),
+		filepath.Join(rDir, name+".exit"),
+	} {
+		_ = os.Remove(p)
+	}
+}
+
+func rexStartTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("FLEET_SESSION_REX_START_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return defaultRexStartTimeout
+}
+
+func summarizeRexCapture(raw string) string {
+	var lines []string
+	for ln := range strings.SplitSeq(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > rexCaptureMaxLines {
+		lines = lines[len(lines)-rexCaptureMaxLines:]
+	}
+	joined := strings.Join(lines, " | ")
+	r := []rune(joined)
+	if len(r) > rexCaptureMaxRunes {
+		joined = string(r[:rexCaptureMaxRunes]) + "..."
+	}
+	return joined
+}
+
+func rexCaptureSnippet(sessionID, blockID string) string {
+	args := []string{"capture", "--trim"}
+	if sessionID != "" {
+		args = append(args, "-s", sessionID)
+	}
+	if blockID != "" {
+		args = append(args, "-b", blockID)
+	}
+	out, err := runCmdCapture("rex", args...)
+	if err != nil {
+		return ""
+	}
+	return summarizeRexCapture(out)
+}
+
+func cleanupFailedRexStart(spec Spec, name, sessionID string) {
+	if sessionID != "" {
+		_, _ = runCmdCapture("rex", "kill", sessionID)
+	}
+	removeRexStartupFiles(spec, name)
+}
+
+func pollRexSessionStartOnce(spec Spec, name, sessionID, stateFile, exitFile string) (done bool, err error) {
+	if msg, ok := readRexExitFile(exitFile); ok {
+		cleanupFailedRexStart(spec, name, sessionID)
+		return true, fmt.Errorf("%s session %q exited before SessionStart: %s", spec.DisplayName, name, msg)
+	}
+	exists, known := rexSessionExistsByID(sessionID)
+	if st, ok := readTrackedStateFile(stateFile); ok && st.ID != "" && (!known || exists) {
+		if msg, eok := readRexExitFile(exitFile); eok {
+			cleanupFailedRexStart(spec, name, sessionID)
+			return true, fmt.Errorf("%s session %q exited before SessionStart: %s", spec.DisplayName, name, msg)
+		}
+		return true, nil
+	}
+	if known && !exists {
+		msg, ok := readRexExitFile(exitFile)
+		if !ok {
+			time.Sleep(rexStartPollInterval)
+			msg, ok = readRexExitFile(exitFile)
+		}
+		removeRexStartupFiles(spec, name)
+		if ok {
+			return true, fmt.Errorf("%s session %q exited before SessionStart: %s", spec.DisplayName, name, msg)
+		}
+		return true, fmt.Errorf("%s session %q exited immediately before SessionStart", spec.DisplayName, name)
+	}
+	return false, nil
+}
+
+func waitForRexSessionStart(spec Spec, name, sessionID, blockID string, timeout time.Duration) error {
+	stateFile := filepath.Join(rexStateDir(spec.Name), name+".json")
+	exitFile := rexExitFilePath(spec, name)
+	deadline := time.Now().Add(timeout)
+	for {
+		if done, err := pollRexSessionStartOnce(spec, name, sessionID, stateFile, exitFile); done {
+			return err
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(rexStartPollInterval)
+	}
+	if done, err := pollRexSessionStartOnce(spec, name, sessionID, stateFile, exitFile); done {
+		return err
+	}
+	snippet := rexCaptureSnippet(sessionID, blockID)
+	cleanupFailedRexStart(spec, name, sessionID)
+	if snippet != "" {
+		return fmt.Errorf("%s session %q timed out after %s waiting for SessionStart (stuck on startup prompt or blocked before hook): %s", spec.DisplayName, name, timeout.Round(time.Millisecond), snippet)
+	}
+	return fmt.Errorf("%s session %q timed out after %s waiting for SessionStart (stuck on startup prompt or blocked before hook)", spec.DisplayName, name, timeout.Round(time.Millisecond))
+}
+
+func recordRexEarlyExit(stateFile, exitFile string, interrupted bool, retErr error) {
+	if interrupted {
+		return
+	}
+	if st, ok := readTrackedStateFile(stateFile); ok && st.ID != "" {
+		return
+	}
+	msg := "exited with status 0 before SessionStart"
+	if retErr != nil {
+		msg = retErr.Error()
+	}
+	if snippet := rexCaptureSnippet(os.Getenv("REX_SESSION"), os.Getenv("REX_BLOCK")); snippet != "" {
+		msg += ": " + snippet
+	}
+	writeRexExitFile(exitFile, msg)
 }
 
 func rexWrapperPID(spec Spec, name string) (int, string, bool) {
@@ -218,7 +428,7 @@ func runRexChild(bin, pathEnv string, args []string, name string, pol Policy, st
 }
 
 // RunRexWrapper executes the internal `__rex-run` supervision loop inside a Rex block.
-func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, selfBin string, stdout, stderr io.Writer) error {
+func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, selfBin string, stdout, stderr io.Writer) (retErr error) {
 	stdout = cmp.Or(stdout, io.Discard)
 	stderr = cmp.Or(stderr, io.Discard)
 	spec, err := GetSpec(harness)
@@ -235,10 +445,14 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 	pidFile := filepath.Join(rDir, name+".pid")
 	stateFile := filepath.Join(rDir, name+".json")
 	marker := filepath.Join(rDir, name+".restart")
+	exitFile := rexExitFilePath(spec, name)
+	_ = os.Remove(exitFile)
 	if err := os.WriteFile(pidFile, fmt.Appendf(nil, "%d %s\n", os.Getpid(), os.Getenv("REX_BLOCK")), 0o644); err != nil {
 		return err
 	}
+	interrupted := false
 	defer func() {
+		recordRexEarlyExit(stateFile, exitFile, interrupted, retErr)
 		for _, p := range []string{pidFile, stateFile, stateFile + ".tmp", marker} {
 			_ = os.Remove(p)
 		}
@@ -278,7 +492,8 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		}
 		prompt = ""
 
-		interrupted, runErr := runRexChild(bin, pathEnv, args, name, pol, stateFile, sigCh, stdout, stderr)
+		var runErr error
+		interrupted, runErr = runRexChild(bin, pathEnv, args, name, pol, stateFile, sigCh, stdout, stderr)
 		if interrupted {
 			return runErr
 		}
@@ -287,6 +502,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		}
 		_ = os.Remove(marker)
 		if ok, sig := waitForLockRelease(lockDir, sigCh, stdout, spec.Name); !ok {
+			interrupted = true
 			return signalErr(sig)
 		}
 

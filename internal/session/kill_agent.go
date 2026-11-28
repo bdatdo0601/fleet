@@ -107,7 +107,7 @@ func KillAgent(t KillTarget, stdout, _ io.Writer) error {
 		return err
 	}
 	if t.Name != "" && ValidateName(t.Name) == nil {
-		if exists, _ := SessionExists(spec.Name, t.Name); exists {
+		if exists, _ := SessionExists(spec.Name, t.Name); exists || rexSessionID(spec, spec.Prefix+t.Name) != "" {
 			return Kill(spec.Name, t.Name, stdout)
 		}
 	}

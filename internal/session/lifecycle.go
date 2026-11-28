@@ -217,6 +217,11 @@ func Start(opts StartOpts) (string, error) {
 
 func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string, pol Policy) error {
 	session := spec.Prefix + opts.Name
+	// validateStartOpts already confirmed no ready session exists with this name;
+	// clear any leftover dead or stuck pre-SessionStart Rex session so reuse succeeds cleanly.
+	killRexSessionsByLabel(spec, session)
+	removeRexStartupFiles(spec, opts.Name)
+
 	var promptFile string
 	if opts.Prompt != "" {
 		var err error
@@ -257,11 +262,22 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 		} `json:"initial_windows"`
 	}
 	if err := json.Unmarshal([]byte(out), &created); err != nil || created.SessionID == "" {
+		if promptFile != "" {
+			_ = os.Remove(promptFile)
+		}
 		return fmt.Errorf("unexpected rex new --json output: %s", strings.TrimSpace(out))
 	}
 	var blockID string
 	if len(created.InitialWindows) > 0 && len(created.InitialWindows[0].BlockIDs) > 0 {
 		blockID = created.InitialWindows[0].BlockIDs[0]
+	}
+	if !opts.Attach {
+		if err := waitForRexSessionStart(spec, opts.Name, created.SessionID, blockID, rexStartTimeout()); err != nil {
+			if promptFile != "" {
+				_ = os.Remove(promptFile)
+			}
+			return err
+		}
 	}
 	if blockID != "" {
 		if _, err := lookPathWithEnv("lazygit", pathEnv); err == nil && isGitRepo(directory) {
@@ -448,6 +464,7 @@ func Kill(harness, name string, stdout io.Writer) error {
 		if _, err := runCmdCapture("rex", "kill", rexID); err != nil {
 			return err
 		}
+		removeRexStartupFiles(spec, name)
 		_, _ = fmt.Fprintf(stdout, "Killed %s\n", name)
 		return nil
 	}

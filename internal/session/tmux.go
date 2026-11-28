@@ -227,7 +227,7 @@ func SessionExists(harness, name string) (bool, string) {
 	if tmuxHasSession("=" + session) {
 		return true, "tmux"
 	}
-	if id := rexSessionID(spec, session); id != "" {
+	if rexSessionID(spec, session) != "" && rexSessionReady(spec, name) {
 		return true, "rex"
 	}
 	if spec.Name == HarnessAgy {

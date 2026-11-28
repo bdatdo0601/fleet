@@ -320,6 +320,13 @@ if args and args[0] == "split":
     acts.append({"split": args})
     actions_file.write_text(json.dumps(acts))
     sys.exit(0)
+if args and args[0] == "capture":
+    sid = args[args.index("-s") + 1] if "-s" in args else ""
+    if sid:
+        p = rex_dir / (sid + ".log")
+        if p.exists():
+            sys.stdout.write(p.read_text())
+    sys.exit(0)
 if args and args[0] == "kill":
     sid = args[1]
     kept = []
@@ -1236,5 +1243,123 @@ exec sleep 10
 	}
 	if _, err := os.Stat(lockDir); !os.IsNotExist(err) {
 		t.Fatalf("expected upgrade.lock cleaned up after signal, stat err=%v", err)
+	}
+}
+
+func TestStartRexSessionFailsOnImmediateExitAndAllowsNameReuse(t *testing.T) {
+	se := newSessionEnv(t)
+	_ = se.installFakeRex()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "2000")
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Immediate non-zero exit before SessionStart must fail with captured output and leave no Rex session.
+	se.writeExec("claude", `#!/bin/sh
+echo "Remote Control is disabled by your organization's policy." >&2
+exit 1
+`)
+	var out, errBuf bytes.Buffer
+	backend, err := Start(StartOpts{
+		Harness: "claude", Name: "weekly-brag-laptop-scan", Directory: repo,
+		Policy: PolicyAuto, Prompt: "scan repos", Stdout: &out, Stderr: &errBuf,
+	})
+	if err == nil || backend != "" {
+		t.Fatalf("expected immediate-exit Start to fail, got backend=%q err=%v", backend, err)
+	}
+	if !strings.Contains(err.Error(), "exited before SessionStart") || !strings.Contains(err.Error(), "Remote Control is disabled") {
+		t.Fatalf("expected clear exit error with captured stderr, got: %v", err)
+	}
+	spec, _ := GetSpec(HarnessClaude)
+	if id := rexSessionID(spec, spec.Prefix+"weekly-brag-laptop-scan"); id != "" {
+		t.Fatalf("expected no lingering Rex session after immediate exit, got %s", id)
+	}
+	if exists, _ := SessionExists("claude", "weekly-brag-laptop-scan"); exists {
+		t.Fatal("expected SessionExists=false after immediate exit")
+	}
+
+	// 2. Clean exit 0 without firing SessionStart must also fail rather than silently reporting launched.
+	se.writeExec("claude", `#!/bin/sh
+echo "exiting early without hook"
+exit 0
+`)
+	if _, err := Start(StartOpts{
+		Harness: "claude", Name: "weekly-brag-laptop-scan", Directory: repo,
+		Policy: PolicyAuto, Prompt: "scan repos", Stdout: &out, Stderr: &errBuf,
+	}); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("expected exit-0-before-SessionStart Start to fail, got: %v", err)
+	}
+
+	// 3. Reusing the exact same session name succeeds once claude starts normally and fires SessionStart.
+	se.installFakeClaude()
+	out.Reset()
+	backend, err = Start(StartOpts{
+		Harness: "claude", Name: "weekly-brag-laptop-scan", Directory: repo,
+		Policy: PolicyAuto, Prompt: "scan repos", Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("expected retry with same session name to succeed, got backend=%q err=%v", backend, err)
+	}
+	if exists, gotBackend := SessionExists("claude", "weekly-brag-laptop-scan"); !exists || gotBackend != "rex" {
+		t.Fatalf("expected healthy Rex session to report SessionExists=(true, rex), got (%v, %q)", exists, gotBackend)
+	}
+}
+
+func TestStartRexSessionFailsOnPreHookHangAndReplacesStuckSession(t *testing.T) {
+	se := newSessionEnv(t)
+	_ = se.installFakeRex()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "350")
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-hook startup prompt/hang: claude stays alive but never fires SessionStart.
+	se.writeExec("claude", `#!/bin/sh
+echo "Do you trust the files in this folder?"
+exec sleep 30
+`)
+	var out, errBuf bytes.Buffer
+	backend, err := Start(StartOpts{
+		Harness: "claude", Name: "stuck-scan", Directory: repo,
+		Policy: PolicyAuto, Prompt: "scan repos", Stdout: &out, Stderr: &errBuf,
+	})
+	if err == nil || backend != "" {
+		t.Fatalf("expected pre-hook hang Start to fail, got backend=%q err=%v", backend, err)
+	}
+	if !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "Do you trust the files") {
+		t.Fatalf("expected timeout error with captured prompt snippet, got: %v", err)
+	}
+	spec, _ := GetSpec(HarnessClaude)
+	if id := rexSessionID(spec, spec.Prefix+"stuck-scan"); id != "" {
+		t.Fatalf("expected stuck Rex session to be killed on timeout, still found %s", id)
+	}
+
+	// 2. Pre-existing stuck Rex session (e.g. leftover without SessionStart state) must NOT report SessionExists=true
+	// and must be cleaned up when a later spawn reuses the same session name.
+	if _, err := runCmdCapture("rex", "new", spec.Prefix+"stuck-scan", "-c", repo, "--window", "stuck-scan", "--json", "--", "sleep", "30"); err != nil {
+		t.Fatalf("seed stuck rex session: %v", err)
+	}
+	if id := rexSessionID(spec, spec.Prefix+"stuck-scan"); id == "" {
+		t.Fatal("expected seeded stuck Rex session to exist in rex ls")
+	}
+	if exists, gotBackend := SessionExists("claude", "stuck-scan"); exists {
+		t.Fatalf("expected stuck pre-SessionStart Rex session to report SessionExists=false, got (%v, %q)", exists, gotBackend)
+	}
+
+	se.installFakeClaude()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "5000")
+	backend, err = Start(StartOpts{
+		Harness: "claude", Name: "stuck-scan", Directory: repo,
+		Policy: PolicyAuto, Prompt: "scan repos", Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("expected new spawn to replace stuck Rex session, got backend=%q err=%v", backend, err)
+	}
+	if exists, gotBackend := SessionExists("claude", "stuck-scan"); !exists || gotBackend != "rex" {
+		t.Fatalf("expected replaced Rex session to be active, got (%v, %q)", exists, gotBackend)
 	}
 }
