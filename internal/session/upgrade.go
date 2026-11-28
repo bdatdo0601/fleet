@@ -454,7 +454,7 @@ func restoreOneTmuxTarget(spec Spec, self, pathEnv string, t *tmuxUpgradeTarget,
 			_, _ = fmt.Fprintf(stderr, "fleet session %s: could not resume %s; fix the installation and rerun upgrade.\n", spec.Name, t.name)
 			return bErr
 		}
-		args, aErr := BuildHarnessArgs(spec, t.name, self, t.id, "", t.policy)
+		args, aErr := BuildHarnessArgsForDir(spec, t.name, t.directory, self, t.id, "", t.policy)
 		if aErr != nil {
 			return aErr
 		}

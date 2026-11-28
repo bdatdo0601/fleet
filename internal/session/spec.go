@@ -280,7 +280,7 @@ func resumeGraceTenths() int {
 	return n
 }
 
-func buildClaudeSettingsJSON(selfBin string) (string, error) {
+func buildClaudeSettingsJSON(selfBin string, disabledMCPServers []string) (string, error) {
 	hookCmd := shellQuote(selfBin) + " session claude __hook"
 	payload := map[string]any{
 		"hooks": map[string]any{
@@ -296,6 +296,9 @@ func buildClaudeSettingsJSON(selfBin string) (string, error) {
 			},
 		},
 	}
+	if len(disabledMCPServers) > 0 {
+		payload["disabledMcpjsonServers"] = disabledMCPServers
+	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -303,8 +306,12 @@ func buildClaudeSettingsJSON(selfBin string) (string, error) {
 	return string(b), nil
 }
 
-func buildClaudeArgs(name, selfBin, resumeID, prompt string, pol Policy) ([]string, error) {
-	settingsJSON, err := buildClaudeSettingsJSON(selfBin)
+func buildClaudeArgs(name, directory, selfBin, resumeID, prompt string, pol Policy) ([]string, error) {
+	var disabledMCP []string
+	if strings.TrimSpace(directory) != "" {
+		disabledMCP = DiscoverUnapprovedClaudeMCPServers(directory)
+	}
+	settingsJSON, err := buildClaudeSettingsJSON(selfBin, disabledMCP)
 	if err != nil {
 		return nil, err
 	}
@@ -375,10 +382,15 @@ func buildCodexArgs(resumeID, prompt string, pol Policy) []string {
 
 // BuildHarnessArgs constructs exact CLI arguments for launching or resuming a harness process.
 func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
+	return BuildHarnessArgsForDir(spec, name, "", selfBin, resumeID, prompt, policy)
+}
+
+// BuildHarnessArgsForDir constructs exact CLI arguments for launching or resuming a harness process in directory.
+func BuildHarnessArgsForDir(spec Spec, name, directory, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
 	pol := cmp.Or(policy, PolicyAuto)
 	switch spec.Name {
 	case HarnessClaude:
-		return buildClaudeArgs(name, selfBin, resumeID, prompt, pol)
+		return buildClaudeArgs(name, directory, selfBin, resumeID, prompt, pol)
 	case HarnessAgy:
 		return buildAgyArgs(resumeID, prompt, pol), nil
 	case HarnessCodex:

@@ -28,6 +28,7 @@ const (
 	DDNSLabel          = LabelPrefix + ".ddns"
 	SlackerLabel       = LabelPrefix + ".slacker"
 	SlackerWorkerLabel = LabelPrefix + ".slacker-worker"
+	AgentWorkerLabel   = LabelPrefix + ".agent-worker"
 	AgentRelayLabel    = LabelPrefix + ".agent-relay"
 	ObsidianSyncLabel  = LabelPrefix + ".obsidian-sync"
 	SandboxAgentLabel  = LabelPrefix + ".sandbox-agent"
@@ -238,9 +239,14 @@ func SessionStateDir(harness string) string {
 	return filepath.Join(LocalStateRoot(), "fleet-session", harness)
 }
 
-// SlackerLocalStateDir returns the local worker state directory under LocalStateRoot.
+// SlackerLocalStateDir returns the legacy local worker state directory under LocalStateRoot.
 func SlackerLocalStateDir() string {
 	return filepath.Join(LocalStateRoot(), "fleet-slacker")
+}
+
+// AgentWorkerLocalStateDir returns the local agent worker state directory under LocalStateRoot.
+func AgentWorkerLocalStateDir() string {
+	return filepath.Join(LocalStateRoot(), "fleet-worker")
 }
 
 // AgentRelayStateDir returns the local agent relay state directory under LocalStateRoot.

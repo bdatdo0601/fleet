@@ -37,6 +37,7 @@ func hostDeniedPaths(stateRoot string) []string {
 			"assistant.db-journal",
 			"assistant.json",
 			"edge.token",
+			"agents.json",
 			"slacker.json",
 			"tls",
 			"pki",

@@ -11,13 +11,12 @@ import (
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 )
 
 func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-	_ = f.Slacker.UpsertWorkerRuntime("office", 101, true, "")
+	_ = f.Agents.UpsertWorker("office", 101, true, "")
 
 	// 1. Heartbeat records cwd & repo.
 	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{
@@ -31,13 +30,17 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Slacker config records workspace_dir and channel-mapped repo paths.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+	// 2. Agent routing config records workspace_dir and slacker config records channel-mapped repo paths.
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"mini":   map[string]any{"workspace_dir": "~/workspace"},
 			"office": map[string]any{"workspace_dir": "/Users/dat/src"},
 		},
 		"default_devices": []string{"mini", "office"},
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("POST /v1/agents/config failed: %v", err)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
 		"channels": map[string]any{
 			"C1": map[string]any{"channel_id": "C1", "device": "office", "repo_path": "alpha"},
 		},
@@ -47,7 +50,7 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 
 	// 3. Agent spawn records resolved target path.
 	var spawnRes struct {
-		Job slacker.Job `json:"job"`
+		Job agents.Job `json:"job"`
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
 		"harness":   "claude",
@@ -57,23 +60,24 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 		t.Fatalf("POST /v1/agents/spawn failed: %v", err)
 	}
 	// Cancel spawn job so worker poll claims the Slack-reaction job below.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/jobs/"+spawnRes.Job.ID+"/cancel", map[string]any{}, 5*time.Second, nil, nil); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/"+spawnRes.Job.ID+"/cancel", map[string]any{}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// 4. Slacker worker poll/receipt records Slack-reaction-originated jobs too.
-	_, job, err := f.Slacker.EnqueueJob(slacker.Job{
-		EventID: "EvTrack1", ChannelID: "C1", MessageTS: "10.1", Reaction: "claude", UserID: "U1",
+	// 4. Agent worker poll/receipt records Slack-reaction-originated jobs too.
+	_, job, err := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
+		Source: "slack", DedupeKey: "EvTrack1",
 		TargetDevice: "office", RepoPath: "/Users/dat/src/gamma", Harness: "claude", SessionName: "slack-c1-10-1", Prompt: "hi",
+		Meta: map[string]string{"channel_id": "C1", "message_ts": "10.1", "reaction": "claude", "user_id": "U1"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/poll", map[string]any{"timeout": 0.2}, 5*time.Second, nil, nil); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/poll", map[string]any{"timeout": 0.2}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/receipt", slacker.Receipt{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
 		JobID: job.ID, ReceiptID: "rcpt-track", SessionName: job.SessionName, Backend: "tmux", Status: "launched",
 	}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)

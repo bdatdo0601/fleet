@@ -218,6 +218,7 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 		payload["tls"] = tlsSummary
 	}
 	payload["slacker"] = slkSummary
+	payload["agent_jobs"] = buildAgentJobsSummary(fleet)
 	payload["assistant"] = buildAssistantSummary(fleet)
 	return payload, nil
 }

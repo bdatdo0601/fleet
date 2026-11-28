@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/session"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -1172,16 +1172,15 @@ func waitForWorkerOnline(api, lhName string) (connected, inDefault bool) {
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		var stRes struct {
-			Config   slacker.ConfigView      `json:"config"`
-			Runtimes []slacker.RuntimeStatus `json:"runtimes"`
+			Config  agents.RoutingConfig  `json:"config"`
+			Workers []agents.WorkerStatus `json:"workers"`
 		}
-		if callErr := client.Call(api, http.MethodGet, "/v1/slacker/status", nil, 3*time.Second, nil, &stRes); callErr == nil {
+		if callErr := client.Call(api, http.MethodGet, "/v1/agents/workers", nil, 3*time.Second, nil, &stRes); callErr == nil {
 			if lhName != "" {
 				inDefault = slices.Contains(stRes.Config.DefaultDevices, lhName)
 			}
-			for _, rt := range stRes.Runtimes {
-				if (lhName != "" && rt.Role == "worker:"+lhName && rt.Connected) ||
-					(lhName == "" && strings.HasPrefix(rt.Role, "worker:") && rt.Connected) {
+			for _, w := range stRes.Workers {
+				if ((lhName != "" && w.Device == lhName) || (lhName == "" && w.Device != "")) && (w.Online || w.Connected) {
 					return true, inDefault
 				}
 			}
@@ -1206,7 +1205,7 @@ func reportWorkerReadiness(cio *IO, backend, pathEnv string) {
 }
 
 func buildWorkerInstallArgs(instBin, pathEnv string, useRex, useTmux bool, pol session.Policy) ([]string, string) {
-	workerArgs := []string{instBin, "slacker", "worker"}
+	workerArgs := []string{instBin, "agents", "worker"}
 	if useTmux {
 		workerArgs = append(workerArgs, "--use-tmux")
 	} else if useRex {
@@ -1260,19 +1259,22 @@ func cmdAssistantWorkerInstall(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
+	// Uninstall legacy slacker-worker LaunchAgent if present so only one worker polls on this Mac.
+	_ = system.UninstallUserAgent(paths.SlackerWorkerLabel)
+
 	home, _ := os.UserHomeDir()
 	pathEnv := session.AugmentedPath(os.Getenv("PATH"), home)
 	workerArgs, backend := buildWorkerInstallArgs(instBin, pathEnv, *useRex, *useTmux, pol)
 	if err := system.InstallUserAgent(system.AgentOpts{
-		Label:     paths.SlackerWorkerLabel,
+		Label:     paths.AgentWorkerLabel,
 		Args:      workerArgs,
-		LogPath:   slackerWorkerLogPath(),
+		LogPath:   agentWorkerLogPath(),
 		WorkDir:   home,
 		KeepAlive: true,
 	}); err != nil {
 		return err
 	}
-	cio.info(fmt.Sprintf("installed and started %s (logged-in user agent)", paths.SlackerWorkerLabel))
+	cio.info(fmt.Sprintf("installed and started %s (logged-in user agent)", paths.AgentWorkerLabel))
 
 	if api, aErr := client.ResolveAPI(""); aErr == nil {
 		lhName := detectLighthouseDeviceName(api)
@@ -1280,12 +1282,12 @@ func cmdAssistantWorkerInstall(args []string, cio *IO) error {
 		if connected {
 			cio.info(fmt.Sprintf("lighthouse worker online (%s)", cmp.Or(lhName, "lighthouse")))
 		} else {
-			cio.info(fmt.Sprintf("worker LaunchAgent loaded; not polling yet (check %s)", slackerWorkerLogPath()))
+			cio.info(fmt.Sprintf("worker LaunchAgent loaded; not polling yet (check %s)", agentWorkerLogPath()))
 		}
 		if inDefault {
-			cio.info(fmt.Sprintf("note: %s is in slacker default_devices; remove it if normal coding spawns should stay on laptops", lhName))
+			cio.info(fmt.Sprintf("note: %s is in agent default_devices; remove it if normal coding spawns should stay on laptops", lhName))
 		} else {
-			cio.info("isolated from slacker default_devices (only explicit lighthouse spawns run here)")
+			cio.info("isolated from agent default_devices (only explicit lighthouse spawns run here)")
 		}
 	}
 	reportWorkerReadiness(cio, backend, pathEnv)
@@ -1304,9 +1306,10 @@ func cmdAssistantWorkerUninstall(args []string, cio *IO) error {
 	if err := requireNotRoot("assistant worker-uninstall"); err != nil {
 		return err
 	}
-	if err := system.UninstallUserAgent(paths.SlackerWorkerLabel); err != nil {
+	if err := system.UninstallUserAgent(paths.AgentWorkerLabel); err != nil {
 		return err
 	}
-	cio.info("uninstalled " + paths.SlackerWorkerLabel)
+	_ = system.UninstallUserAgent(paths.SlackerWorkerLabel)
+	cio.info("uninstalled " + paths.AgentWorkerLabel)
 	return nil
 }

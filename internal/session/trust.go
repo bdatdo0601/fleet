@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -113,6 +114,135 @@ func ensureClaudeTrusted(dir string) error {
 	}
 	_, err = paths.WriteFileAtomic(cfgPath, out, 0o600, nil, nil)
 	return err
+}
+
+func readJSONObject(path string) map[string]any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func collectClaudeMCPDecisions(obj map[string]any, decided map[string]bool) bool {
+	if obj == nil {
+		return false
+	}
+	if allowAll, _ := obj["enableAllProjectMcpServers"].(bool); allowAll {
+		return true
+	}
+	for _, field := range []string{"enabledMcpjsonServers", "disabledMcpjsonServers"} {
+		if arr, ok := obj[field].([]any); ok {
+			for _, item := range arr {
+				if name, ok := item.(string); ok && strings.TrimSpace(name) != "" {
+					decided[strings.TrimSpace(name)] = true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func canonicalWalkDir(dir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(dir))
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return resolved
+	}
+	return cleaned
+}
+
+func collectClaudeSettingsDecisions(dir, walkDir, home string, decided map[string]bool) bool {
+	settingsPaths := []string{
+		filepath.Join(walkDir, ".claude", "settings.local.json"),
+		filepath.Join(walkDir, ".claude", "settings.json"),
+	}
+	if dir != "" && filepath.Clean(dir) != walkDir {
+		settingsPaths = append(settingsPaths,
+			filepath.Join(dir, ".claude", "settings.local.json"),
+			filepath.Join(dir, ".claude", "settings.json"),
+		)
+	}
+	if cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); cfgDir != "" {
+		settingsPaths = append(settingsPaths,
+			filepath.Join(cfgDir, "settings.local.json"),
+			filepath.Join(cfgDir, "settings.json"),
+		)
+	} else if home != "" {
+		settingsPaths = append(settingsPaths,
+			filepath.Join(home, ".claude", "settings.local.json"),
+			filepath.Join(home, ".claude", "settings.json"),
+		)
+	}
+	for _, p := range settingsPaths {
+		if collectClaudeMCPDecisions(readJSONObject(p), decided) {
+			return true
+		}
+	}
+	if claudeCfg := readJSONObject(claudeConfigFilePath()); claudeCfg != nil {
+		if projects, ok := claudeCfg["projects"].(map[string]any); ok {
+			for _, key := range []string{walkDir, filepath.Clean(dir)} {
+				if proj, ok := projects[key].(map[string]any); ok {
+					if collectClaudeMCPDecisions(proj, decided) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// DiscoverUnapprovedClaudeMCPServers finds server names from .mcp.json files in dir and its
+// ancestors (up to $HOME when inside $HOME) that are not yet approved or disabled in Claude settings.
+func DiscoverUnapprovedClaudeMCPServers(dir string) []string {
+	walkDir := canonicalWalkDir(dir)
+	if walkDir == "" {
+		return nil
+	}
+	home := canonicalWalkDir(resolveSessionHome())
+	decided := map[string]bool{}
+	if collectClaudeSettingsDecisions(dir, walkDir, home, decided) {
+		return nil
+	}
+
+	discovered := map[string]bool{}
+	cur := walkDir
+	underHome := home != "" && (cur == home || strings.HasPrefix(cur, home+string(filepath.Separator)))
+	for {
+		if mcpObj := readJSONObject(filepath.Join(cur, ".mcp.json")); mcpObj != nil {
+			if servers, ok := mcpObj["mcpServers"].(map[string]any); ok {
+				for name := range servers {
+					if clean := strings.TrimSpace(name); clean != "" && !decided[clean] {
+						discovered[clean] = true
+					}
+				}
+			}
+		}
+		if underHome && cur == home {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if len(discovered) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(discovered))
+	for name := range discovered {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func codexConfigFilePath() string {

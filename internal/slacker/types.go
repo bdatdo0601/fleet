@@ -1,8 +1,7 @@
-// Package slacker implements the lighthouse-hosted Slack Socket Mode dispatcher and pull-based Mac workers.
+// Package slacker implements the lighthouse-hosted Slack Socket Mode listener and Slack read/send integration.
 package slacker
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 
@@ -11,12 +10,6 @@ import (
 
 // DefaultAccountID is the implicit Slack account identifier used when none is specified.
 const DefaultAccountID = "default"
-
-// Routing strategy constants for multi-device Slacker channels.
-const (
-	StrategyLeastAgents = "least_agents"
-	StrategyRoundRobin  = "round_robin"
-)
 
 // SlackerError represents a caller-level error carrying an HTTP status code.
 type SlackerError struct {
@@ -90,11 +83,6 @@ type AccountUpdate struct {
 	AllowUnmappedSend *bool   `json:"allow_unmapped_send"`
 }
 
-// DeviceConfig stores per-machine Slacker defaults such as its workspace root directory.
-type DeviceConfig struct {
-	WorkspaceDir string `json:"workspace_dir,omitempty"`
-}
-
 // ChannelMapping maps a Slack (account, channel_id) pair to Fleet device(s), strategy, policy, and local repo path.
 type ChannelMapping struct {
 	Account     string   `json:"account,omitempty"`
@@ -112,10 +100,6 @@ type ChannelMapping struct {
 // Top-level token fields are kept only for backward-compatible unmarshaling of single-account configs.
 type Config struct {
 	Accounts         map[string]AccountConfig  `json:"accounts,omitempty"`
-	Devices          map[string]DeviceConfig   `json:"devices,omitempty"`
-	DefaultDevices   []string                  `json:"default_devices,omitempty"`
-	DefaultStrategy  string                    `json:"default_strategy,omitempty"`
-	DefaultPolicy    string                    `json:"default_policy,omitempty"`
 	Channels         map[string]ChannelMapping `json:"channels"`
 	Emojis           map[string]string         `json:"emojis"`
 	UpdatedAt        string                    `json:"updated_at,omitempty"`
@@ -135,10 +119,6 @@ type Config struct {
 // ConfigView is the redacted view of Config returned over HTTP APIs.
 type ConfigView struct {
 	Accounts          map[string]AccountView    `json:"accounts"`
-	Devices           map[string]DeviceConfig   `json:"devices"`
-	DefaultDevices    []string                  `json:"default_devices"`
-	DefaultStrategy   string                    `json:"default_strategy"`
-	DefaultPolicy     string                    `json:"default_policy"`
 	Enabled           bool                      `json:"enabled"`
 	Configured        bool                      `json:"configured"`
 	HasAppToken       bool                      `json:"has_app_token"`
@@ -165,10 +145,6 @@ type ConfigUpdate struct {
 	Account           string                    `json:"account"`
 	DeleteAccount     string                    `json:"delete_account"`
 	Accounts          map[string]AccountUpdate  `json:"accounts"`
-	Devices           map[string]DeviceConfig   `json:"devices"`
-	DefaultDevices    *[]string                 `json:"default_devices"`
-	DefaultStrategy   *string                   `json:"default_strategy"`
-	DefaultPolicy     *string                   `json:"default_policy"`
 	Enabled           *bool                     `json:"enabled"`
 	AppToken          *string                   `json:"app_token"`
 	UserToken         *string                   `json:"user_token"`
@@ -186,55 +162,11 @@ type ConfigUpdate struct {
 	Verify            bool                      `json:"verify"`
 }
 
-// Job represents a persisted Slack-reaction launch job in slacker.db.
-type Job struct {
-	ID             string `json:"id"`
-	Account        string `json:"account"`
-	EventID        string `json:"event_id"`
-	ChannelID      string `json:"channel_id"`
-	ChannelName    string `json:"channel_name,omitempty"`
-	MessageTS      string `json:"message_ts"`
-	ThreadTS       string `json:"thread_ts,omitempty"`
-	Reaction       string `json:"reaction"`
-	UserID         string `json:"user_id"`
-	TargetDevice   string `json:"target_device"`
-	RepoPath       string `json:"repo_path"`
-	UseTmux        bool   `json:"use_tmux"`
-	Policy         string `json:"policy,omitempty"`
-	Model          string `json:"model,omitempty"`
-	Harness        string `json:"harness"`
-	SessionName    string `json:"session_name"`
-	Prompt         string `json:"prompt"`
-	Permalink      string `json:"permalink,omitempty"`
-	Status         string `json:"status"`
-	AttemptCount   int    `json:"attempt_count"`
-	ClaimedBy      string `json:"claimed_by,omitempty"`
-	ClaimedAt      string `json:"claimed_at,omitempty"`
-	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
-	ReceiptID      string `json:"receipt_id,omitempty"`
-	Backend        string `json:"backend,omitempty"`
-	Error          string `json:"error,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
-}
-
-// Receipt is reported by a target Mac worker back to the lighthouse after launching or reconciling a job.
-type Receipt struct {
-	JobID        string `json:"job_id"`
-	ReceiptID    string `json:"receipt_id"`
-	SessionName  string `json:"session_name"`
-	RawSessionID string `json:"raw_session_id,omitempty"`
-	Backend      string `json:"backend"`
-	Status       string `json:"status"`
-	Error        string `json:"error,omitempty"`
-}
-
-// RuntimeStatus tracks listener and per-device worker liveness in slacker.db.
+// RuntimeStatus tracks Socket Mode listener liveness in slacker.db.
 type RuntimeStatus struct {
 	Role        string `json:"role"`
 	PID         int    `json:"pid"`
 	Connected   bool   `json:"connected"`
-	LastPollAt  string `json:"last_poll_at,omitempty"`
 	LastEventAt string `json:"last_event_at,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
 	UpdatedAt   string `json:"updated_at"`
@@ -261,72 +193,6 @@ func MaskSecret(s string) string {
 func NormalizeEmoji(raw string) string {
 	s := strings.TrimSpace(strings.ToLower(raw))
 	return strings.Trim(s, ":")
-}
-
-// NormalizeStrategy validates and normalizes a multi-device routing strategy.
-func NormalizeStrategy(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "":
-		return "", nil
-	case "least_agents", "least-agents", "least":
-		return StrategyLeastAgents, nil
-	case "round_robin", "round-robin", "rr":
-		return StrategyRoundRobin, nil
-	default:
-		return "", newSlackerErr(fmt.Sprintf("invalid routing strategy %q (expected least_agents or round_robin)", raw), 400)
-	}
-}
-
-// NormalizePolicy validates and normalizes a Slacker session permission policy.
-func NormalizePolicy(raw string) (string, error) {
-	p := strings.ToLower(strings.TrimSpace(raw))
-	if p == "" {
-		return "", nil
-	}
-	pol, err := session.ParsePolicy(p, "")
-	if err != nil {
-		return "", newSlackerErr(err.Error(), 400)
-	}
-	return string(pol), nil
-}
-
-func normalizeDeviceList(raw []string) []string {
-	if len(raw) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		d := strings.TrimSpace(item)
-		if d == "" || seen[d] {
-			continue
-		}
-		seen[d] = true
-		out = append(out, d)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func normalizeWorkspaceDir(raw string) (string, error) {
-	ws := strings.TrimSpace(raw)
-	if ws == "" {
-		return "", nil
-	}
-	if !strings.HasPrefix(ws, "/") && ws != "~" && !strings.HasPrefix(ws, "~/") {
-		return "", newSlackerErr(fmt.Sprintf("workspace_dir %q must be an absolute or ~/ path", ws), 400)
-	}
-	if len(ws) > 1 {
-		trimmed := strings.TrimRight(ws, "/")
-		if trimmed == "" {
-			ws = "/"
-		} else {
-			ws = trimmed
-		}
-	}
-	return ws, nil
 }
 
 // NormalizeAccountID validates and normalizes a Slack account identifier, defaulting empty to "default".

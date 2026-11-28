@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/session"
 )
@@ -15,12 +16,6 @@ func cloneConfig(c Config) Config {
 	out := c
 	if c.Accounts != nil {
 		out.Accounts = maps.Clone(c.Accounts)
-	}
-	if c.Devices != nil {
-		out.Devices = maps.Clone(c.Devices)
-	}
-	if c.DefaultDevices != nil {
-		out.DefaultDevices = slices.Clone(c.DefaultDevices)
 	}
 	if c.Channels != nil {
 		out.Channels = make(map[string]ChannelMapping, len(c.Channels))
@@ -110,43 +105,6 @@ func hasInlineAccountFields(upd ConfigUpdate) bool {
 		upd.AllowUnmappedSend != nil
 }
 
-func applyDeviceUpdates(rawDevices map[string]DeviceConfig, activeDevices map[string]bool) (map[string]DeviceConfig, error) {
-	normalized := make(map[string]DeviceConfig, len(rawDevices))
-	for rawDev, dc := range rawDevices {
-		dev := strings.TrimSpace(rawDev)
-		if dev == "" {
-			return nil, newSlackerErr("device name cannot be empty in devices map", 400)
-		}
-		if len(activeDevices) > 0 && !activeDevices[dev] {
-			return nil, newSlackerErr(fmt.Sprintf("unknown or revoked device %q in devices", dev), 400)
-		}
-		ws, err := normalizeWorkspaceDir(dc.WorkspaceDir)
-		if err != nil {
-			return nil, err
-		}
-		if ws == "" {
-			continue
-		}
-		normalized[dev] = DeviceConfig{WorkspaceDir: ws}
-	}
-	return normalized, nil
-}
-
-func validateDeviceList(raw []string, activeDevices map[string]bool, ctxLabel string) ([]string, error) {
-	devs := normalizeDeviceList(raw)
-	if len(activeDevices) > 0 {
-		for _, dev := range devs {
-			if !activeDevices[dev] {
-				return nil, newSlackerErr(fmt.Sprintf("unknown or revoked device %q in %s", dev, ctxLabel), 400)
-			}
-		}
-	}
-	if devs == nil {
-		return []string{}, nil
-	}
-	return devs, nil
-}
-
 func applyChannelUpdates(rawChannels map[string]ChannelMapping, activeDevices map[string]bool) (map[string]ChannelMapping, error) {
 	normalized := make(map[string]ChannelMapping, len(rawChannels))
 	for rawKey, ch := range rawChannels {
@@ -165,7 +123,7 @@ func applyChannelUpdates(rawChannels map[string]ChannelMapping, activeDevices ma
 		if cid == "" {
 			return nil, newSlackerErr("each channel mapping requires channel_id", 400)
 		}
-		devs := normalizeDeviceList(ch.Devices)
+		devs := agents.NormalizeDeviceList(ch.Devices)
 		if len(devs) == 0 && strings.TrimSpace(ch.Device) != "" {
 			devs = []string{strings.TrimSpace(ch.Device)}
 		}
@@ -176,11 +134,11 @@ func applyChannelUpdates(rawChannels map[string]ChannelMapping, activeDevices ma
 				}
 			}
 		}
-		strat, err := NormalizeStrategy(ch.Strategy)
+		strat, err := agents.NormalizeStrategy(ch.Strategy)
 		if err != nil {
 			return nil, err
 		}
-		pol, err := NormalizePolicy(ch.Policy)
+		pol, err := agents.NormalizePolicy(ch.Policy)
 		if err != nil {
 			return nil, err
 		}
@@ -270,56 +228,14 @@ func applyAccountsUpdate(next *Config, upd ConfigUpdate) error {
 	return nil
 }
 
-func applyRoutingUpdates(next *Config, upd ConfigUpdate, activeDevices map[string]bool) error {
-	if upd.Devices != nil {
-		devs, err := applyDeviceUpdates(upd.Devices, activeDevices)
-		if err != nil {
-			return err
-		}
-		next.Devices = devs
-	}
-	if upd.DefaultDevices != nil {
-		defDevs, err := validateDeviceList(*upd.DefaultDevices, activeDevices, "default_devices")
-		if err != nil {
-			return err
-		}
-		next.DefaultDevices = defDevs
-	}
-	if upd.DefaultStrategy != nil {
-		strat, err := NormalizeStrategy(*upd.DefaultStrategy)
-		if err != nil {
-			return err
-		}
-		next.DefaultStrategy = strat
-	}
-	if upd.DefaultPolicy != nil {
-		pol, err := NormalizePolicy(*upd.DefaultPolicy)
-		if err != nil {
-			return err
-		}
-		next.DefaultPolicy = pol
-	}
-	if upd.Channels != nil {
-		ch, err := applyChannelUpdates(upd.Channels, activeDevices)
-		if err != nil {
-			return err
-		}
-		next.Channels = ch
-	}
-	if upd.Devices != nil || upd.DefaultDevices != nil || upd.Channels != nil {
-		return validateChannelRoutes(*next)
-	}
-	return nil
-}
-
-func validateChannelRoutes(cfg Config) error {
+func validateChannelRoutes(cfg Config, routing agents.RoutingConfig) error {
 	for _, ch := range cfg.Channels {
-		targets := cfg.EffectiveChannelDevices(ch)
+		targets := routing.EffectiveDevices(EffectiveChannelDevices(ch))
 		if len(targets) == 0 {
-			return newSlackerErr(fmt.Sprintf("channel %s requires at least one device or default_devices", ch.ChannelID), 400)
+			return newSlackerErr(fmt.Sprintf("channel %s requires at least one device or agent default_devices", ch.ChannelID), 400)
 		}
 		for _, dev := range targets {
-			if _, err := cfg.ResolveRepoPath(dev, ch.RepoPath); err != nil {
+			if _, err := routing.ResolveRepoPath(dev, ch.RepoPath); err != nil {
 				return newSlackerErr(fmt.Sprintf("channel %s: %s", ch.ChannelID, err.Error()), 400)
 			}
 		}
@@ -327,16 +243,23 @@ func validateChannelRoutes(cfg Config) error {
 	return nil
 }
 
-// ApplyUpdate merges upd onto prev, validating accounts, token prefixes, devices, workspace dirs, routing defaults, repo paths, and harness mappings.
-func ApplyUpdate(prev Config, upd ConfigUpdate, activeDevices map[string]bool) (Config, error) {
+// ApplyUpdate merges upd onto prev, validating accounts, token prefixes, channel routes against routing, and emoji mappings.
+func ApplyUpdate(prev Config, upd ConfigUpdate, activeDevices map[string]bool, routing agents.RoutingConfig) (Config, error) {
 	next := cloneConfig(prev)
 	normalizeLoadedConfig(&next)
 
 	if err := applyAccountsUpdate(&next, upd); err != nil {
 		return prev, err
 	}
-	if err := applyRoutingUpdates(&next, upd, activeDevices); err != nil {
-		return prev, err
+	if upd.Channels != nil {
+		ch, err := applyChannelUpdates(upd.Channels, activeDevices)
+		if err != nil {
+			return prev, err
+		}
+		next.Channels = ch
+		if err := validateChannelRoutes(next, routing); err != nil {
+			return prev, err
+		}
 	}
 	if upd.Emojis != nil {
 		em, err := applyEmojiUpdates(upd.Emojis)

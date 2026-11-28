@@ -8,7 +8,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/events"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 )
 
 func (f *Fleet) wireEvents() {
@@ -218,8 +217,8 @@ func (f *Fleet) publishCuratorEvent(kind, scope, key, detail string) {
 	})
 }
 
-// PublishSlackerReceiptEvent records a Slacker job receipt onto the authoritative event bus.
-func (f *Fleet) PublishSlackerReceiptEvent(job slacker.Job, rec slacker.Receipt) {
+// PublishAgentJobEvent records an agent worker job receipt onto the authoritative event bus.
+func (f *Fleet) PublishAgentJobEvent(job agents.Job, rec agents.JobReceipt) {
 	if f == nil || f.Events == nil {
 		return
 	}
@@ -227,28 +226,42 @@ func (f *Fleet) PublishSlackerReceiptEvent(job slacker.Job, rec slacker.Receipt)
 	if rec.Status == "failed" {
 		sev = "error"
 	}
-	summary := fmt.Sprintf("Slacker job %s (%s on %s) %s", job.ID, job.SessionName, job.TargetDevice, rec.Status)
+	src := "agents"
+	if job.Source == "slack" {
+		src = "slack"
+	}
+	action := cmp.Or(job.Action, "spawn")
+	summary := fmt.Sprintf("Agent %s job %s (%s on %s) %s", action, job.ID, job.SessionName, job.TargetDevice, rec.Status)
 	if rec.Error != "" {
 		summary += ": " + rec.Error
 	}
+	payload := map[string]any{
+		"job_id":       job.ID,
+		"source":       job.Source,
+		"action":       action,
+		"device":       job.TargetDevice,
+		"harness":      job.Harness,
+		"session_name": job.SessionName,
+		"status":       rec.Status,
+		"error":        rec.Error,
+	}
+	if job.Meta != nil {
+		if ch := job.Meta["channel_name"]; ch != "" {
+			payload["channel_name"] = ch
+		}
+		if pl := job.Meta["permalink"]; pl != "" {
+			payload["permalink"] = pl
+		}
+	}
 	_, _, _ = f.Events.Publish(events.Event{
-		Type:      "slacker.job",
+		Type:      "agent.job",
 		Severity:  sev,
-		Source:    "slacker",
+		Source:    src,
 		Actor:     job.TargetDevice,
 		Subject:   job.ID,
-		DedupeKey: fmt.Sprintf("slacker:%s:%s", job.ID, rec.Status),
-		Title:     fmt.Sprintf("Slacker %s: %s (%s)", rec.Status, job.SessionName, job.TargetDevice),
+		DedupeKey: fmt.Sprintf("agentjob:%s:%s", job.ID, rec.Status),
+		Title:     fmt.Sprintf("Agent %s %s: %s (%s)", action, rec.Status, job.SessionName, job.TargetDevice),
 		Summary:   summary,
-		Payload: map[string]any{
-			"job_id":       job.ID,
-			"device":       job.TargetDevice,
-			"harness":      job.Harness,
-			"session_name": job.SessionName,
-			"status":       rec.Status,
-			"error":        rec.Error,
-			"channel_name": job.ChannelName,
-			"permalink":    job.Permalink,
-		},
+		Payload:   payload,
 	})
 }

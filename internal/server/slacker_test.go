@@ -74,9 +74,10 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 	}
 
 	// Enqueue job for office, verify overview summary & slacker logs endpoint.
-	_, job, err := f.Slacker.EnqueueJob(slacker.Job{
-		EventID: "EvSrv1", ChannelID: "C1", MessageTS: "55.1", Reaction: "claude", UserID: "U999",
+	_, job, err := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
+		Source: "slack", DedupeKey: "EvSrv1",
 		TargetDevice: "office", RepoPath: "/tmp/repo", Harness: "claude", SessionName: "slack-c1-55-1", Prompt: "hello",
+		Meta: map[string]string{"channel_id": "C1", "message_ts": "55.1", "reaction": "claude", "user_id": "U999"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -96,13 +97,13 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, nil, &ov); err != nil {
 		t.Fatal(err)
 	}
-	if ov["slacker"] == nil {
-		t.Fatalf("expected slacker summary in admin overview")
+	if ov["slacker"] == nil || ov["agent_jobs"] == nil {
+		t.Fatalf("expected slacker & agent_jobs summaries in admin overview")
 	}
 
-	// Managed device (office) blocked from admin slacker routes, but allowed to poll and submit its own receipt.
+	// Managed device (office) blocked from admin routes, but allowed to poll and submit its own receipt.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	for _, ep := range []string{"/v1/slacker/status", "/v1/slacker/config", "/v1/slacker/jobs"} {
+	for _, ep := range []string{"/v1/slacker/status", "/v1/slacker/config", "/v1/agents/config", "/v1/agents/workers", "/v1/agents/jobs"} {
 		err := client.Call(srv.URL, http.MethodGet, ep, nil, 5*time.Second, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 			t.Fatalf("managed GET %s expected 403, got %v", ep, err)
@@ -110,45 +111,49 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 	}
 
 	var pollRes struct {
-		Job    *slacker.Job `json:"job"`
-		Device string       `json:"device"`
+		Job    *agents.Job `json:"job"`
+		Device string      `json:"device"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/poll", map[string]any{"timeout": 0.2}, 5*time.Second, nil, &pollRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/poll", map[string]any{"timeout": 0.2}, 5*time.Second, nil, &pollRes); err != nil {
 		t.Fatal(err)
 	}
 	if pollRes.Job == nil || pollRes.Job.ID != job.ID {
 		t.Fatalf("expected office to claim %s, got %+v", job.ID, pollRes)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/receipt", slacker.Receipt{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
 		JobID: job.ID, ReceiptID: "rcpt-1", SessionName: job.SessionName, Backend: "tmux", Status: "launched",
 	}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Cross-device receipt must be rejected with 403.
+	// Cross-device receipt must be rejected with 403, and legacy /v1/slacker/worker/* routes remain backwards-compatible.
 	f.IdentifyOverride = nil
-	_, miniJob, _ := f.Slacker.EnqueueJob(slacker.Job{
-		EventID: "EvMini", ChannelID: "C1", MessageTS: "55.2", Reaction: "claude", UserID: "U999",
+	_, miniJob, _ := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
+		Source: "slack", DedupeKey: "EvMini",
 		TargetDevice: "mini", RepoPath: "/tmp/repo", Harness: "claude", SessionName: "slack-c1-55-2", Prompt: "mini only",
+		Meta: map[string]string{"channel_id": "C1", "message_ts": "55.2", "reaction": "claude", "user_id": "U999"},
 	})
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	err = client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/receipt", slacker.Receipt{
+	err = client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
 		JobID: miniJob.ID, ReceiptID: "rcpt-hijack", SessionName: miniJob.SessionName, Backend: "tmux", Status: "launched",
 	}, 5*time.Second, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 on cross-device receipt, got %v", err)
 	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/poll", map[string]any{"timeout": 0.05}, 5*time.Second, nil, &pollRes); err != nil {
+		t.Fatalf("legacy /v1/slacker/worker/poll failed: %v", err)
+	}
 
 	// Admin retry/cancel/cleanup endpoints.
 	f.IdentifyOverride = nil
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/jobs/"+miniJob.ID+"/cancel", map[string]any{}, 5*time.Second, nil, nil); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/"+miniJob.ID+"/cancel", map[string]any{}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/jobs/"+miniJob.ID+"/retry", map[string]any{}, 5*time.Second, nil, nil); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/"+miniJob.ID+"/retry", map[string]any{}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var cleanRes map[string]int64
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/cleanup", map[string]any{"all_terminal": true}, 5*time.Second, nil, &cleanRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/cleanup", map[string]any{"all_terminal": true}, 5*time.Second, nil, &cleanRes); err != nil {
 		t.Fatal(err)
 	}
 	if cleanRes["pruned_jobs"] != 1 {
@@ -320,14 +325,18 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 	}
 }
 
-func TestSlackerWorkspacesDefaultsAndStatusCounts(t *testing.T) {
+func TestAgentWorkspacesDefaultsAndWorkerStatusCounts(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
-	// Reject relative repo_path when target devices lack workspace_dir.
-	err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+	// Set default_devices in agents config without workspaces -> reject relative repo_path in slacker channel mapping.
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"default_devices": []string{"laptop", "office"},
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
 		"channels": map[string]any{
 			"C1": map[string]any{"channel_id": "C1", "repo_path": "fleet"},
 		},
@@ -337,8 +346,12 @@ func TestSlackerWorkspacesDefaultsAndStatusCounts(t *testing.T) {
 	}
 
 	// Reject channel with neither explicit devices nor default_devices.
-	err = client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"default_devices": []string{},
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	err = client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
 		"channels": map[string]any{
 			"C1": map[string]any{"channel_id": "C1", "repo_path": "/tmp/r"},
 		},
@@ -347,46 +360,51 @@ func TestSlackerWorkspacesDefaultsAndStatusCounts(t *testing.T) {
 		t.Fatalf("expected 400 when channel has no target devices, got %v", err)
 	}
 
-	// Save per-machine workspaces, default pool/strategy, and multi-device relative channel.
+	// Save per-machine workspaces and default pool/strategy via /v1/agents/config, then save multi-device relative channel.
 	var cfgRes struct {
-		Config slacker.ConfigView `json:"config"`
+		Config agents.RoutingConfig `json:"config"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"laptop": map[string]any{"workspace_dir": "~/workspace"},
 			"office": map[string]any{"workspace_dir": "/Users/dat/src"},
 		},
 		"default_devices":  []string{"laptop", "office"},
 		"default_strategy": "round_robin",
-		"channels": map[string]any{
-			"C1": map[string]any{"channel_id": "C1", "repo_path": "fleet"},
-		},
 	}, 5*time.Second, nil, &cfgRes); err != nil {
 		t.Fatalf("save workspaces & defaults failed: %v", err)
 	}
-	if cfgRes.Config.DefaultStrategy != slacker.StrategyRoundRobin || len(cfgRes.Config.DefaultDevices) != 2 ||
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+		"channels": map[string]any{
+			"C1": map[string]any{"channel_id": "C1", "repo_path": "fleet"},
+		},
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("save channel failed: %v", err)
+	}
+	if cfgRes.Config.DefaultStrategy != agents.StrategyRoundRobin || len(cfgRes.Config.DefaultDevices) != 2 ||
 		cfgRes.Config.Devices["laptop"].WorkspaceDir != "~/workspace" || cfgRes.Config.Devices["office"].WorkspaceDir != "/Users/dat/src" {
-		t.Fatalf("unexpected config view: %+v", cfgRes.Config)
+		t.Fatalf("unexpected routing config: %+v", cfgRes.Config)
 	}
 
-	// Populate live agent + pending job and verify GET /v1/slacker/status includes counts.
+	// Populate live agent + pending job and verify GET /v1/agents/workers includes counts.
 	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{Device: "laptop", Harness: "claude", RawID: "lap1", State: "working"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.Slacker.EnqueueJob(slacker.Job{
-		EventID: "EvSt1", ChannelID: "C1", MessageTS: "1.1", Reaction: "claude", UserID: "U1",
+	if _, _, err := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
+		Source: "slack", DedupeKey: "EvSt1",
 		TargetDevice: "office", RepoPath: "/Users/dat/src/fleet", Harness: "claude", SessionName: "s1", Prompt: "hi",
+		Meta: map[string]string{"channel_id": "C1", "message_ts": "1.1"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	var stRes struct {
-		Config        slacker.ConfigView `json:"config"`
-		AgentCounts   map[string]int     `json:"agent_counts"`
-		PendingCounts map[string]int     `json:"pending_counts"`
+		Config        agents.RoutingConfig `json:"config"`
+		AgentCounts   map[string]int       `json:"agent_counts"`
+		PendingCounts map[string]int       `json:"pending_counts"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/status", nil, 5*time.Second, nil, &stRes); err != nil {
-		t.Fatalf("GET /v1/slacker/status failed: %v", err)
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/workers", nil, 5*time.Second, nil, &stRes); err != nil {
+		t.Fatalf("GET /v1/agents/workers failed: %v", err)
 	}
 	if stRes.AgentCounts["laptop"] != 1 || stRes.PendingCounts["office"] != 1 {
 		t.Fatalf("unexpected status counts: agents=%+v pending=%+v", stRes.AgentCounts, stRes.PendingCounts)
@@ -400,7 +418,7 @@ func TestAgentSpawnEndpoint(t *testing.T) {
 	approveTestDevice(t, f, tmp, "bare", "mac", "managed")
 
 	// Configure workspaces, default pool, and default_policy=auto.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"laptop": map[string]any{"workspace_dir": "~/workspace"},
 			"office": map[string]any{"workspace_dir": "/Users/dat/src"},
@@ -413,10 +431,10 @@ func TestAgentSpawnEndpoint(t *testing.T) {
 	}
 
 	// Mark both laptop and office workers online, and give laptop 1 live agent so least_agents picks office.
-	if err := f.Slacker.UpsertWorkerRuntime("laptop", 10, true, ""); err != nil {
+	if err := f.Agents.UpsertWorker("laptop", 10, true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Slacker.UpsertWorkerRuntime("office", 20, true, ""); err != nil {
+	if err := f.Agents.UpsertWorker("office", 20, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{Device: "laptop", Harness: "claude", RawID: "lap1", State: "working"}); err != nil {
@@ -424,8 +442,8 @@ func TestAgentSpawnEndpoint(t *testing.T) {
 	}
 
 	var spawnRes struct {
-		Job          slacker.Job `json:"job"`
-		WorkerOnline bool        `json:"worker_online"`
+		Job          agents.Job `json:"job"`
+		WorkerOnline bool       `json:"worker_online"`
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
 		"harness":   "claude",

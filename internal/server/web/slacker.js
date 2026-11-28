@@ -1,4 +1,4 @@
-import { openSpawnSessionModal } from "./agents.js";
+import { bucketAgentJobs, renderAgentJobsPanel } from "./agents.js";
 import {
   api,
   badge,
@@ -10,37 +10,18 @@ import {
   el,
   fetchPathsCatalog,
   field,
-  isWorkerOnline,
   makeCopyBtn,
   populateDatalist,
-  relTime,
-  renderKanbanBoard,
-  renderViewToggle,
   section,
   state,
   toast,
 } from "./lib.js";
 
+export { bucketAgentJobs as bucketSlackerJobs };
+
 const slackerState = {
   tab: "jobs", // jobs | routing | accounts
-  jobsViewMode: (typeof localStorage !== "undefined" && localStorage.getItem("fleet_slacker_jobs_view")) || "board",
 };
-
-export function bucketSlackerJobs(jobs) {
-  const active = [];
-  const launched = [];
-  const failed = [];
-  for (const j of jobs || []) {
-    if (j.status === "queued" || j.status === "claimed") {
-      active.push(j);
-    } else if (j.status === "launched") {
-      launched.push(j);
-    } else {
-      failed.push(j);
-    }
-  }
-  return { active, launched, failed };
-}
 
 function renderStatusStrip(statusRes) {
   const cfg = statusRes.config || {};
@@ -48,19 +29,10 @@ function renderStatusStrip(statusRes) {
   const runtimes = statusRes.runtimes || [];
   const listener = runtimes.find((r) => r.role === "listener");
   const acctListeners = runtimes.filter((r) => r.role.startsWith("listener:"));
-  const workers = runtimes.filter((r) => r.role.startsWith("worker:"));
 
   const acctChips = acctListeners.length > 0
     ? acctListeners.map((r) => badge(`${r.role.slice(9)}: ${r.connected ? "online" : "offline"}`, r.connected ? "ok" : "warn"))
     : [badge(`${Object.keys(cfg.accounts || {}).length} accounts`, "neutral")];
-
-  const workerChips = workers.length > 0
-    ? workers.map((w) => {
-        const dev = w.role.slice(7);
-        const online = isWorkerOnline(runtimes, dev);
-        return badge(`${dev} (${relTime(w.last_poll_at || w.updated_at)})`, online ? "ok" : "neutral");
-      })
-    : [el("span", { className: "small muted", text: "no workers seen" })];
 
   const card = el(
     "div",
@@ -81,14 +53,8 @@ function renderStatusStrip(statusRes) {
       el(
         "div",
         { className: "small muted" },
-        `${counts.queued || 0} queued · ${counts.claimed || 0} claimed · ${counts.launched || 0} launched · ${counts.failed || 0} failed`,
+        `${counts.queued || 0} queued · ${counts.claimed || 0} claimed · ${counts.launched || 0} launched · ${counts.failed || 0} failed (slack)`,
       ),
-    ),
-    el(
-      "div",
-      { className: "actions-row mt-2" },
-      el("span", { className: "small muted", text: "Workers:" }),
-      ...workerChips,
     ),
   );
   if (listener && listener.last_error) {
@@ -263,140 +229,16 @@ function renderAccountsCard(cfg, runtimes, ctx) {
   return card;
 }
 
-function renderMachinesCard(cfg, statusRes, knownDevices, pathsCatalog, ctx) {
-  const runtimes = statusRes.runtimes || [];
-  const agentCounts = statusRes.agent_counts || {};
-  const pendingCounts = statusRes.pending_counts || {};
-  const deviceCfg = cfg.devices || {};
-  const defaultDevices = Array.isArray(cfg.default_devices) ? cfg.default_devices : [];
-  const allDevs = Array.from(new Set([...knownDevices, ...Object.keys(deviceCfg), ...defaultDevices])).sort();
-  const wsCatalog = (pathsCatalog && pathsCatalog.workspaces) || {};
-
-  const rowState = allDevs.map((name) => ({
-    name,
-    inDefault: defaultDevices.includes(name),
-    workspaceDir: (deviceCfg[name] && deviceCfg[name].workspace_dir) || "",
-  }));
-
-  let defaultStrategy = cfg.default_strategy || "least_agents";
-  const stratSel = el(
-    "select",
-    { onchange: (e) => { defaultStrategy = e.target.value; } },
-    el("option", { value: "least_agents", text: "Least agents (round-robin tie-break)", selected: defaultStrategy === "least_agents" }),
-    el("option", { value: "round_robin", text: "Round-robin", selected: defaultStrategy === "round_robin" }),
-  );
-  let defaultPolicy = cfg.default_policy || "auto";
-  const policySel = el(
-    "select",
-    { onchange: (e) => { defaultPolicy = e.target.value; } },
-    el("option", { value: "auto", text: "Auto", selected: defaultPolicy === "auto" }),
-    el("option", { value: "bypass", text: "Bypass (skip permissions)", selected: defaultPolicy === "bypass" }),
-    el("option", { value: "safe", text: "Safe (manual / plan)", selected: defaultPolicy === "safe" }),
-  );
-
-  const tbody = el("tbody");
-  for (const row of rowState) {
-    const online = isWorkerOnline(runtimes, row.name);
-    const liveN = agentCounts[row.name] || 0;
-    const pendN = pendingCounts[row.name] || 0;
-    const defChk = el("input", {
-      type: "checkbox",
-      checked: row.inDefault,
-      onchange: (e) => { row.inDefault = e.target.checked; },
-    });
-    const wsListID = `slacker-ws-${row.name}`;
-    const wsChoices = Array.from(new Set([...(wsCatalog[row.name] || []), row.workspaceDir].filter(Boolean)));
-    const wsDatalist = el("datalist", { id: wsListID }, ...wsChoices.map((w) => el("option", { value: w })));
-    const wsIn = el("input", {
-      type: "text",
-      className: "w-full",
-      list: wsListID,
-      "aria-label": `Default workspace for ${row.name}`,
-      value: row.workspaceDir,
-      placeholder: "~/workspace",
-      oninput: (e) => { row.workspaceDir = e.target.value; },
-    });
-    tbody.appendChild(
-      el(
-        "tr",
-        null,
-        cell("Default Pool / Machine", { className: "cell-primary" }, el("label", { className: "checkbox-row" }, defChk, el("span", { className: "mono", text: row.name }))),
-        cell(
-          "Worker & Load",
-          null,
-          el(
-            "div",
-            { className: "actions-row" },
-            badge(online ? "worker online" : "worker offline", online ? "ok" : "neutral"),
-            badge(`${liveN} agent${liveN === 1 ? "" : "s"}${pendN > 0 ? ` + ${pendN} queued` : ""}`, liveN + pendN > 0 ? "info" : "neutral"),
-          ),
-        ),
-        cell("Workspace Dir", null, wsIn, wsDatalist),
-      ),
-    );
-  }
-
-  const saveBtn = el("button", { type: "submit", className: "btn btn-primary", text: "Save Machines & Defaults" });
-  return el(
-    "form",
-    {
-      className: "card form-grid",
-      onsubmit: async (ev) => {
-        ev.preventDefault();
-        saveBtn.disabled = true;
-        try {
-          const devicesPayload = {};
-          const defaultList = [];
-          for (const row of rowState) {
-            const ws = row.workspaceDir.trim();
-            if (ws) {
-              devicesPayload[row.name] = { workspace_dir: ws };
-            }
-            if (row.inDefault) {
-              defaultList.push(row.name);
-            }
-          }
-          await api("POST", "/v1/slacker/config", {
-            devices: devicesPayload,
-            default_devices: defaultList,
-            default_strategy: defaultStrategy,
-            default_policy: defaultPolicy,
-          });
-          toast("Saved machine workspaces & defaults", "ok");
-          ctx.refresh();
-        } catch (err) {
-          toast(err.message, "error");
-        } finally {
-          saveBtn.disabled = false;
-        }
-      },
-    },
-    el("div", { className: "card-header" }, el("h3", { className: "card-title", text: "Machine Workspaces & Default Pool" }), badge(`${rowState.filter((r) => r.inDefault).length} in default pool`, "info")),
-    allDevs.length === 0
-      ? el("div", { className: "muted small", text: "No active Mac/desktop devices registered yet." })
-      : el(
-          "div",
-          { className: "table-wrap" },
-          el("table", { className: "responsive-table" }, el("thead", null, el("tr", null, el("th", { text: "Default Pool / Machine" }), el("th", { text: "Worker & Load" }), el("th", { text: "Default Workspace Dir" }))), tbody),
-        ),
-    el(
-      "div",
-      { className: "form-row-2" },
-      field("Default Routing Strategy", stratSel),
-      field("Default Permission Policy", policySel),
-    ),
-    el("div", { className: "actions-row flex-end" }, saveBtn),
-  );
-}
-
-function renderMappingsCard(cfg, devices, pathsCatalog, ctx) {
+function renderMappingsCard(cfg, agentCfg, devices, pathsCatalog, ctx) {
   const accountIDs = Object.keys(cfg.accounts || {}).sort();
   if (accountIDs.length === 0) {
     accountIDs.push("default");
   }
-  const defaultDevices = Array.isArray(cfg.default_devices) ? cfg.default_devices : [];
-  const globalStrategyLabel = (cfg.default_strategy || "least_agents") === "round_robin" ? "round-robin" : "least agents";
-  const globalPolicyLabel = cfg.default_policy || "auto";
+  const routing = agentCfg || {};
+  const defaultDevices = Array.isArray(routing.default_devices) ? routing.default_devices : [];
+  const globalStrategyLabel = (routing.default_strategy || "least_agents") === "round_robin" ? "round-robin" : "least agents";
+  const globalPolicyLabel = routing.default_policy || "auto";
+  const workspaceMap = routing.devices || {};
 
   const channels = Object.values(cfg.channels || {}).map((c) => {
     const chDevs = Array.isArray(c.devices) && c.devices.length > 0 ? [...c.devices] : c.device ? [c.device] : [];
@@ -443,7 +285,7 @@ function renderMappingsCard(cfg, devices, pathsCatalog, ctx) {
       });
       const syncRowRepoChoices = () => {
         const effDevs = (ch.devices || []).length > 0 ? ch.devices : defaultDevices;
-        const suggestions = buildRepoSuggestions(pathsCatalog, effDevs, cfg.devices || {});
+        const suggestions = buildRepoSuggestions(pathsCatalog, effDevs, workspaceMap);
         populateDatalist(repoDatalist, suggestions);
         clear(repoPickSel);
         repoPickSel.appendChild(el("option", { value: "", text: suggestions.length > 0 ? "Pick tracked dir/repo…" : "No tracked dirs" }));
@@ -607,179 +449,6 @@ function renderMappingsCard(cfg, devices, pathsCatalog, ctx) {
   );
 }
 
-function buildJobActionButtons(j, ctx) {
-  const acts = el("div", { className: "actions-row" });
-  if (j.status === "failed" || j.status === "cancelled" || j.status === "claimed") {
-    acts.appendChild(
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Retry",
-        onclick: async () => {
-          try {
-            await api("POST", `/v1/slacker/jobs/${encodeURIComponent(j.id)}/retry`, {});
-            ctx.refresh();
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        },
-      }),
-    );
-  }
-  if (j.status === "queued" || j.status === "claimed") {
-    acts.appendChild(
-      el("button", {
-        type: "button",
-        className: "btn btn-sm btn-danger",
-        text: "Cancel",
-        onclick: async () => {
-          try {
-            await api("POST", `/v1/slacker/jobs/${encodeURIComponent(j.id)}/cancel`, {});
-            ctx.refresh();
-          } catch (err) {
-            toast(err.message, "error");
-          }
-        },
-      }),
-    );
-  }
-  return acts;
-}
-
-function renderJobKanbanCard(j, ctx) {
-  const variant = j.status === "launched" ? "ok" : j.status === "failed" ? "danger" : j.status === "queued" || j.status === "claimed" ? "warn" : "neutral";
-  const triggerText = j.account === "ui" ? "web-ui" : `:${j.reaction}: #${j.channel_name || j.channel_id}`;
-  return el(
-    "article",
-    { className: "kanban-card" },
-    el(
-      "div",
-      { className: "kanban-card-head" },
-      el("strong", { className: "mono small kanban-card-title", text: j.session_name }),
-      badge(j.status, variant),
-    ),
-    el("div", { className: "kanban-card-meta mono", text: `${j.target_device}/${j.harness} · ${j.account || "default"}` }),
-    el("div", { className: "small muted mono", text: `${triggerText}${j.backend ? ` · ${j.backend}` : ""}` }),
-    j.error ? el("div", { className: "kanban-callout mono", text: j.error }) : null,
-    el(
-      "div",
-      { className: "kanban-card-foot" },
-      el("span", { className: "small muted", text: relTime(j.updated_at) }),
-      buildJobActionButtons(j, ctx),
-    ),
-  );
-}
-
-function renderJobsSection(jobs, ctx) {
-  const host = el("div");
-
-  const draw = () => {
-    clear(host);
-    if (jobs.length === 0) {
-      host.appendChild(el("div", { className: "empty-state", text: "No Slack dispatch jobs recorded yet." }));
-      return;
-    }
-
-    if (slackerState.jobsViewMode !== "list") {
-      const { active, launched, failed } = bucketSlackerJobs(jobs);
-      host.appendChild(
-        renderKanbanBoard([
-          {
-            id: "active",
-            title: "Queued / Claimed",
-            variant: "warn",
-            items: active,
-            emptyText: "Queue empty",
-            renderCard: (j) => renderJobKanbanCard(j, ctx),
-          },
-          {
-            id: "launched",
-            title: "Launched",
-            variant: "ok",
-            items: launched,
-            emptyText: "None launched",
-            renderCard: (j) => renderJobKanbanCard(j, ctx),
-          },
-          {
-            id: "failed",
-            title: "Failed / Cancelled",
-            variant: "danger",
-            items: failed,
-            emptyText: "No failures",
-            renderCard: (j) => renderJobKanbanCard(j, ctx),
-          },
-        ]),
-      );
-      return;
-    }
-
-    const tbody = el("tbody");
-    for (const j of jobs) {
-      const acts = buildJobActionButtons(j, ctx);
-      const variant = j.status === "launched" ? "ok" : j.status === "failed" ? "danger" : j.status === "queued" || j.status === "claimed" ? "warn" : "neutral";
-      const triggerText = j.account === "ui" ? "web-ui" : `:${j.reaction}: #${j.channel_name || j.channel_id}`;
-      tbody.appendChild(
-        el(
-          "tr",
-          null,
-          cell("Session", { className: "mono small cell-primary", text: j.session_name }),
-          cell("Account / Target", { className: "mono small", text: `${j.account || "default"} · ${j.target_device}/${j.harness}` }),
-          cell("Trigger", { className: "mono small", text: triggerText }),
-          cell("Status", null, badge(j.status, variant)),
-          cell("Detail", { className: "small", text: `${j.backend || "-"} · ${relTime(j.updated_at)}${j.error ? ` (${j.error})` : ""}` }),
-          cell("Actions", { className: acts.childElementCount > 0 ? "cell-actions" : "cell-actions cell-empty" }, acts),
-        ),
-      );
-    }
-
-    host.appendChild(
-      el(
-        "div",
-        { className: "table-wrap" },
-        el(
-          "table",
-          { className: "responsive-table" },
-          el("thead", null, el("tr", null, el("th", { text: "Session" }), el("th", { text: "Account / Target" }), el("th", { text: "Trigger" }), el("th", { text: "Status" }), el("th", { text: "Detail" }), el("th", { text: "Actions" }))),
-          tbody,
-        ),
-      ),
-    );
-  };
-
-  draw();
-
-  const headerActions = el(
-    "div",
-    { className: "actions-row" },
-    renderViewToggle(slackerState.jobsViewMode, (next) => {
-      slackerState.jobsViewMode = next;
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem("fleet_slacker_jobs_view", next);
-      }
-      ctx.refresh();
-    }),
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Prune Completed",
-      onclick: async () => {
-        if (!(await confirmDialog("Prune terminal jobs", "Delete launched, failed, and cancelled job records? Active sessions and repos are untouched.", "Prune"))) {
-          return;
-        }
-        try {
-          const res = await api("POST", "/v1/slacker/cleanup", { all_terminal: true });
-          toast(`Pruned ${res.pruned_jobs || 0} job(s)`, "ok");
-          ctx.refresh();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      },
-    }),
-  );
-
-  return section("Recent Dispatch Jobs", { className: "ui-section", actions: headerActions }, host);
-}
-
 export async function renderSlacker(root, ctx, subRoute = "") {
   const signal = ctx && ctx.signal;
   if (!state.isAdmin) {
@@ -793,14 +462,16 @@ export async function renderSlacker(root, ctx, subRoute = "") {
 
   let statusRes;
   let cfgRes;
+  let agentCfgRes;
   let jobsRes;
   let devicesRes;
   let pathsCatalog;
   try {
-    [statusRes, cfgRes, jobsRes, devicesRes, pathsCatalog] = await Promise.all([
+    [statusRes, cfgRes, agentCfgRes, jobsRes, devicesRes, pathsCatalog] = await Promise.all([
       api("GET", "/v1/slacker/status", undefined, { signal }),
       api("GET", "/v1/slacker/config", undefined, { signal }),
-      api("GET", "/v1/slacker/jobs?limit=50", undefined, { signal }),
+      api("GET", "/v1/agents/config", undefined, { signal }),
+      api("GET", "/v1/agents/jobs?source=slack&limit=25", undefined, { signal }),
       api("GET", "/v1/devices", undefined, { signal }),
       fetchPathsCatalog("", { signal }),
     ]);
@@ -817,6 +488,7 @@ export async function renderSlacker(root, ctx, subRoute = "") {
   }
 
   const cfg = cfgRes.config || {};
+  const agentCfg = agentCfgRes.config || {};
   const runtimes = statusRes.runtimes || [];
   const devices = (devicesRes.devices || []).filter((d) => !d.revoked_at && d.kind !== "mobile").map((d) => d.name);
   const jobs = jobsRes.jobs || [];
@@ -829,21 +501,15 @@ export async function renderSlacker(root, ctx, subRoute = "") {
       el(
         "div",
         null,
-        el("h1", { className: "page-title", text: "Slack Reaction Dispatcher" }),
-        el("p", { className: "page-subtitle", text: "Multi-account Slack Socket Mode routing and agent read/send access over Nebula" }),
+        el("h1", { className: "page-title", text: "Slack Integration" }),
+        el("p", { className: "page-subtitle", text: "Multi-account Slack Socket Mode reaction listener, channel/emoji mappings, and agent read/send access" }),
       ),
-      el("button", {
-        type: "button",
-        className: "btn btn-primary",
-        text: "+ Spawn Session",
-        onclick: () => openSpawnSessionModal(() => ctx.refresh()),
-      }),
     ),
   );
 
   const tabs = [
-    ["jobs", `Runtime & Jobs (${jobs.length})`, "#slacker"],
-    ["routing", "Routing & Mappings", "#slacker/routing"],
+    ["jobs", `Listener & Slack Jobs (${jobs.length})`, "#slacker"],
+    ["routing", "Channel & Emoji Mappings", "#slacker/routing"],
     ["accounts", "Accounts & Manifest", "#slacker/accounts"],
   ].map(([id, label, hash]) =>
     el("button", {
@@ -865,12 +531,12 @@ export async function renderSlacker(root, ctx, subRoute = "") {
       el(
         "div",
         { className: "alert-banner alert-info mb-3" },
-        el("span", { text: "Manage tracked directories & repos used by channel presets." }),
+        el("span", { text: "Machine workspaces, default pool, and worker status live under Agents → Routing & Workspaces." }),
+        el("a", { href: "#agents/routing", className: "btn btn-sm", text: "Agents → Routing" }),
         el("a", { href: "#agents/paths", className: "btn btn-sm", text: "Agents → Directories" }),
       ),
     );
-    root.appendChild(section("Machines & Defaults", { className: "ui-section" }, renderMachinesCard(cfg, statusRes, devices, pathsCatalog, ctx)));
-    root.appendChild(section("Channel & Emoji Mappings", { className: "ui-section" }, renderMappingsCard(cfg, devices, pathsCatalog, ctx)));
+    root.appendChild(section("Channel & Emoji Mappings", { className: "ui-section" }, renderMappingsCard(cfg, agentCfg, devices, pathsCatalog, ctx)));
   } else if (slackerState.tab === "accounts") {
     root.appendChild(section("Slack Accounts", { className: "ui-section" }, renderAccountsCard(cfg, runtimes, ctx)));
     root.appendChild(
@@ -887,7 +553,14 @@ export async function renderSlacker(root, ctx, subRoute = "") {
       ),
     );
   } else {
-    root.appendChild(section("Slacker Runtime", { className: "ui-section" }, renderStatusStrip(statusRes)));
-    root.appendChild(renderJobsSection(jobs, ctx));
+    root.appendChild(section("Socket Mode Listener", { className: "ui-section" }, renderStatusStrip(statusRes)));
+    root.appendChild(
+      renderAgentJobsPanel(jobs, null, ctx, {
+        title: "Recent Slack Dispatch Jobs",
+        emptyText: "No Slack dispatch jobs recorded yet.",
+        pruneSource: "slack",
+        viewKey: "fleet_slacker_jobs_view",
+      }),
+    );
   }
 }

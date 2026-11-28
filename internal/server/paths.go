@@ -11,7 +11,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 )
 
 func isSkippableWorkspaceParent(dir string) bool {
@@ -33,7 +32,7 @@ func appendUniqueStr(dst []string, val string) []string {
 	return append(dst, val)
 }
 
-func buildWorkspaceSuggestions(cfg slacker.Config, list []agents.TrackedPath, deviceFilter string) map[string][]string {
+func buildWorkspaceSuggestions(cfg agents.RoutingConfig, list []agents.TrackedPath, deviceFilter string) map[string][]string {
 	out := map[string][]string{}
 	for dev, dc := range cfg.Devices {
 		if deviceFilter != "" && dev != deviceFilter {
@@ -81,7 +80,7 @@ func handleAgentPathsGet(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 		if err != nil {
 			return err
 		}
-		cfg, _ := slacker.LoadConfig(fleet.SlackerConfigPath)
+		cfg, _ := agents.LoadRoutingConfig(fleet.AgentConfigPath)
 		for i := range list {
 			list[i].TildePath = agents.ToTildePath(list[i].Path)
 			list[i].Subpath = agents.WorkspaceSubpath(cfg.Devices[list[i].Device].WorkspaceDir, list[i].Path)
@@ -121,11 +120,11 @@ func handleAgentPathsPost(fleet *core.Fleet) func(http.ResponseWriter, *http.Req
 		if rawPath == "" {
 			return &core.FleetError{Msg: "path is required", Status: http.StatusBadRequest}
 		}
-		cfg, _ := slacker.LoadConfig(fleet.SlackerConfigPath)
+		cfg, _ := agents.LoadRoutingConfig(fleet.AgentConfigPath)
 		if !strings.HasPrefix(rawPath, "/") && rawPath != "~" && !strings.HasPrefix(rawPath, "~/") {
 			resolved, rErr := cfg.ResolveRepoPath(dev, rawPath)
 			if rErr != nil {
-				return rErr
+				return &core.FleetError{Msg: rErr.Error(), Status: http.StatusBadRequest}
 			}
 			rawPath = resolved
 		}

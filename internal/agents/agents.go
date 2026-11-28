@@ -100,6 +100,56 @@ CREATE TABLE IF NOT EXISTS agent_watches (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_watches_target
   ON agent_watches(target_session, target_name);
+
+CREATE TABLE IF NOT EXISTS agent_jobs (
+  id               TEXT PRIMARY KEY,
+  source           TEXT NOT NULL DEFAULT 'api',
+  action           TEXT NOT NULL DEFAULT 'spawn',
+  dedupe_key       TEXT NOT NULL DEFAULT '',
+  message_key      TEXT NOT NULL DEFAULT '',
+  requested_by     TEXT NOT NULL DEFAULT '',
+  target_device    TEXT NOT NULL,
+  repo_path        TEXT NOT NULL DEFAULT '',
+  use_tmux         INTEGER NOT NULL DEFAULT 0,
+  policy           TEXT NOT NULL DEFAULT '',
+  model            TEXT NOT NULL DEFAULT '',
+  harness          TEXT NOT NULL,
+  session_name     TEXT NOT NULL,
+  prompt           TEXT NOT NULL DEFAULT '',
+  meta_json        TEXT NOT NULL DEFAULT '{}',
+  status           TEXT NOT NULL DEFAULT 'queued',
+  attempt_count    INTEGER NOT NULL DEFAULT 0,
+  claimed_by       TEXT NOT NULL DEFAULT '',
+  claimed_at       TEXT NOT NULL DEFAULT '',
+  lease_expires_at TEXT NOT NULL DEFAULT '',
+  receipt_id       TEXT NOT NULL DEFAULT '',
+  backend          TEXT NOT NULL DEFAULT '',
+  raw_session_id   TEXT NOT NULL DEFAULT '',
+  error            TEXT NOT NULL DEFAULT '',
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_device_status
+  ON agent_jobs(target_device, status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_jobs_dedupe
+  ON agent_jobs(dedupe_key) WHERE dedupe_key != '';
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_message_key
+  ON agent_jobs(message_key, status) WHERE message_key != '';
+
+CREATE TABLE IF NOT EXISTS agent_workers (
+  device       TEXT PRIMARY KEY,
+  pid          INTEGER NOT NULL DEFAULT 0,
+  connected    INTEGER NOT NULL DEFAULT 0,
+  last_poll_at TEXT NOT NULL DEFAULT '',
+  last_error   TEXT NOT NULL DEFAULT '',
+  updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_dispatch_state (
+  scope       TEXT PRIMARY KEY,
+  last_device TEXT NOT NULL DEFAULT '',
+  updated_at  TEXT NOT NULL
+);
 `
 
 var sessionMigrations = []registry.ColumnMigration{
@@ -373,6 +423,8 @@ type Hub struct {
 	onWatchTriggered   func(Watch, StateTransition)
 	onAssistantMessage func(Message)
 	onUsage            func(*HarnessUsage, HarnessUsage)
+	workerWaitMu       sync.Mutex
+	workerWaiters      map[string][]chan struct{}
 	closed             bool
 	doneCh             chan struct{}
 }
@@ -400,6 +452,7 @@ func Open(path string) (*Hub, error) {
 		harnessSubs:        subMap{},
 		threadSubs:         subMap{},
 		watchSubs:          map[chan StateTransition]struct{}{},
+		workerWaiters:      map[string][]chan struct{}{},
 		doneCh:             make(chan struct{}),
 	}, nil
 }
@@ -407,17 +460,19 @@ func Open(path string) (*Hub, error) {
 // Close shuts down waiters and closes agents.db.
 func (h *Hub) Close() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return nil
 	}
 	h.closed = true
 	close(h.doneCh)
-	if h.db == nil {
-		return nil
+	var err error
+	if h.db != nil {
+		err = h.db.Close()
+		h.db = nil
 	}
-	err := h.db.Close()
-	h.db = nil
+	h.mu.Unlock()
+	h.NotifyAllWorkers()
 	return err
 }
 

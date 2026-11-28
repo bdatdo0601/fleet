@@ -138,8 +138,8 @@ func TestCLIAgentsSpawnKillAndLocalFallback(t *testing.T) {
 	if !spResp.ExecutedLocally {
 		t.Fatalf("expected executed_locally=true, got %s", out)
 	}
-	if job, err := f.Slacker.GetJob(spResp.Job.ID); err != nil || job == nil || job.Status != "launched" || job.Backend != "tmux" {
-		t.Fatalf("expected launched receipt recorded in slacker.db, got %+v err=%v", job, err)
+	if job, err := f.Agents.GetJob(spResp.Job.ID); err != nil || job == nil || job.Status != "launched" || job.Backend != "tmux" {
+		t.Fatalf("expected launched receipt recorded in agents.db, got %+v err=%v", job, err)
 	}
 
 	// 2. Spawn targeting online remote device -> queues without local execution.
@@ -147,7 +147,7 @@ func TestCLIAgentsSpawnKillAndLocalFallback(t *testing.T) {
 	_ = pki.Keygen(filepath.Join(tmp, "lap.key"), lapPubFile)
 	lapPub, _ := os.ReadFile(lapPubFile)
 	_, _ = f.Approve(core.ApproveOpts{Name: "laptop", Pubkey: string(lapPub), Kind: "mac", Group: "managed", Passphrase: testPass})
-	_ = f.Slacker.UpsertWorkerRuntime("laptop", 123, true, "")
+	_ = f.Agents.UpsertWorker("laptop", 123, true, "")
 
 	rc, out, errStr = runAgentCLI("agents", "spawn", "--harness", "agy", "--device", "laptop", "--model", "pro", "--repo", "/Users/dat/ws", "--json")
 	if rc != 0 || !strings.Contains(out, `"worker_online": true`) || len(started) != 1 {

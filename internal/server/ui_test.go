@@ -667,7 +667,7 @@ func TestUsageEndpointsAndOverviewIntegration(t *testing.T) {
 func TestAgentKillAndKillAllEndpoints(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-	_ = f.Slacker.UpsertWorkerRuntime("office", 200, true, "")
+	_ = f.Agents.UpsertWorker("office", 200, true, "")
 
 	for _, hb := range []agents.HeartbeatParams{
 		agentsHeartbeat("office", "claude", "c1", "working"),
@@ -700,7 +700,7 @@ func TestAgentKillAndKillAllEndpoints(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/kill", map[string]string{"session_id": "office:claude:c1"}, 5*time.Second, nil, &killRes); err != nil {
 		t.Fatal(err)
 	}
-	if !killRes.OK || killRes.Device != "office" || !killRes.WorkerOnline || killRes.Job["reaction"] != "kill" {
+	if !killRes.OK || killRes.Device != "office" || !killRes.WorkerOnline || killRes.Job["action"] != "kill" {
 		t.Fatalf("unexpected kill response: %+v", killRes)
 	}
 	if det, err := f.Agents.GetSession("office:claude:c1"); err != nil || det.State != "exited" {

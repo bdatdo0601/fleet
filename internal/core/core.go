@@ -164,6 +164,7 @@ type Fleet struct {
 	Root              string
 	CAKey             string
 	CACrt             string
+	AgentConfigPath   string
 	SlackerConfigPath string
 	Registry          *registry.Registry
 	Agents            *agents.Hub
@@ -195,6 +196,7 @@ func OpenRegistryOnly(root string) (*Fleet, error) {
 		Root:              root,
 		CAKey:             filepath.Join(root, "ca.key"),
 		CACrt:             filepath.Join(root, "ca.crt"),
+		AgentConfigPath:   filepath.Join(root, "agents.json"),
 		SlackerConfigPath: filepath.Join(root, "slacker.json"),
 		Registry:          reg,
 	}, nil
@@ -242,6 +244,7 @@ func Open(root string) (*Fleet, error) {
 		Root:              root,
 		CAKey:             filepath.Join(root, "ca.key"),
 		CACrt:             filepath.Join(root, "ca.crt"),
+		AgentConfigPath:   filepath.Join(root, "agents.json"),
 		SlackerConfigPath: filepath.Join(root, "slacker.json"),
 		Registry:          reg,
 		Agents:            hub,
@@ -251,6 +254,7 @@ func Open(root string) (*Fleet, error) {
 		Slacker:           slk,
 		Events:            evBus,
 	}
+	f.migrateSlackerRoutingAndJobsOnce()
 	f.wireEvents()
 	astEngine, err := assistant.Open(
 		filepath.Join(root, "assistant.db"),
@@ -278,28 +282,30 @@ func (f *Fleet) backfillPathsOnce() {
 	if v, ok, err := f.Registry.Setting("paths_backfilled"); err != nil || (ok && v == "1") {
 		return
 	}
-	if cfg, err := slacker.LoadConfig(f.SlackerConfigPath); err == nil {
+	if cfg, err := agents.LoadRoutingConfig(f.AgentConfigPath); err == nil {
 		for dev, dc := range cfg.Devices {
 			if dc.WorkspaceDir != "" {
-				_ = f.Agents.RecordPath(dev, dc.WorkspaceDir, "", "slacker_config", false)
+				_ = f.Agents.RecordPath(dev, dc.WorkspaceDir, "", "agent_config", false)
 			}
 		}
-		for _, ch := range cfg.Channels {
-			for _, dev := range cfg.EffectiveChannelDevices(ch) {
-				if resolved, rErr := cfg.ResolveRepoPath(dev, ch.RepoPath); rErr == nil && resolved != "" {
-					_ = f.Agents.RecordPath(dev, resolved, agents.RepoNameFromPath(resolved), "slacker_config", false)
+	}
+	if cfg, err := slacker.LoadConfig(f.SlackerConfigPath); err == nil {
+		if rCfg, rErr := agents.LoadRoutingConfig(f.AgentConfigPath); rErr == nil {
+			for _, ch := range cfg.Channels {
+				for _, dev := range rCfg.EffectiveDevices(slacker.EffectiveChannelDevices(ch)) {
+					if resolved, pErr := rCfg.ResolveRepoPath(dev, ch.RepoPath); pErr == nil && resolved != "" {
+						_ = f.Agents.RecordPath(dev, resolved, agents.RepoNameFromPath(resolved), "slacker_config", false)
+					}
 				}
 			}
 		}
 	}
-	if f.Slacker != nil {
-		if jobs, err := f.Slacker.ListJobs("", "", 500); err == nil {
-			for _, j := range jobs {
-				if j.RepoPath == "" || j.Reaction == "kill" || j.Reaction == "kill-all" {
-					continue
-				}
-				_ = f.Agents.RecordPath(j.TargetDevice, j.RepoPath, agents.RepoNameFromPath(j.RepoPath), "slacker_job", true)
+	if jobs, err := f.Agents.ListJobs("", "", "", 500); err == nil {
+		for _, j := range jobs {
+			if j.RepoPath == "" || j.Action == "kill" || j.Action == "kill-all" {
+				continue
 			}
+			_ = f.Agents.RecordPath(j.TargetDevice, j.RepoPath, agents.RepoNameFromPath(j.RepoPath), "spawn", true)
 		}
 	}
 	_ = f.Registry.SetSetting("paths_backfilled", "1")

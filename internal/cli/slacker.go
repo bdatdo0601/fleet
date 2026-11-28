@@ -18,11 +18,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/system"
+	"github.com/bdatdo0601/fleet/internal/worker"
 )
 
 func slackerUsageText() string {
@@ -34,8 +36,7 @@ Setup & Config:
   config                                show redacted Slacker configuration
   accounts                              list configured Slack accounts
   account   rm NAME                     delete a non-default Slack account and its mappings
-  map       workspace|default|channel|emoji|ls ...
-                                        manage machine workspaces, routing defaults, channel, and emoji mappings
+  map       channel|emoji|ls ...        manage Slack channel and emoji mappings
 
 Agent Read & Send:
   channels  [--account ID] [--all] [--limit N] [--json]
@@ -45,21 +46,17 @@ Agent Read & Send:
   send      --channel ID [--account ID] [--thread TS] (--text TEXT | -) [--json]
                                         send a Slack message or thread reply
 
-Runtime:
+Runtime & Service (lighthouse Socket Mode listener):
   listen                                run the lighthouse Slack Socket Mode listener(s)
-  worker    [--once] [--poll-timeout S] [--use-rex | --use-tmux] [--policy auto|bypass|safe]
-                                        pull and run jobs for this Mac as logged-in user
+  install                               set up and start the lighthouse Socket Mode listener
+  start                                 enable and run the lighthouse Socket Mode listener
+  stop                                  halt the lighthouse Socket Mode listener
+  status                                show listener status and configured accounts
+  logs      [--lines N]                 tail lighthouse listener logs
+  cleanup   [--uninstall] [--dry-run] [--yes]
+                                        clean local listener lock (and optionally uninstall service)
 
-Jobs & Services:
-  jobs      [--device D] [--status S] [--limit N]
-  retry     JOB_ID
-  cancel    JOB_ID
-  install   [--role auto|listener|worker|both]
-  start     [--role auto|listener|worker|both]
-  stop      [--role auto|listener|worker|both]
-  status
-  logs      [--role auto|listener|worker] [--lines N]
-  cleanup   [--uninstall] [--prune-jobs] [--older-than 7d] [--dry-run] [--yes]
+Note: Agent workers, job queues, and machine routing now live under 'fleet agents <worker|jobs|routing>'.
 `
 }
 
@@ -390,18 +387,6 @@ func printSlackerConfig(cio *IO, cfg slacker.ConfigView) {
 			id, a.Enabled, a.Configured, cmp.Or(a.AuthorizedUserID, "-"), cmp.Or(a.AuthorizedUser, a.TeamName, "-"),
 			cmp.Or(a.AppTokenHint, "-"), cmp.Or(a.UserTokenHint, "-"), cmp.Or(a.BotTokenHint, "-"), a.AllowUnmappedSend)
 	}
-	defDevs := "-"
-	if len(cfg.DefaultDevices) > 0 {
-		defDevs = strings.Join(cfg.DefaultDevices, ",")
-	}
-	cio.printf("default_routing: strategy=%s policy=%s devices=%s\n",
-		cmp.Or(cfg.DefaultStrategy, slacker.StrategyLeastAgents),
-		cmp.Or(cfg.DefaultPolicy, string(session.PolicyAuto)),
-		defDevs)
-	cio.printf("workspaces:      %d\n", len(cfg.Devices))
-	for _, dev := range slices.Sorted(maps.Keys(cfg.Devices)) {
-		cio.printf("  %s -> %s\n", dev, cfg.Devices[dev].WorkspaceDir)
-	}
 	cio.printf("channels:        %d\n", len(cfg.Channels))
 	for _, k := range slices.Sorted(maps.Keys(cfg.Channels)) {
 		ch := cfg.Channels[k]
@@ -430,67 +415,10 @@ func printSlackerConfig(cio *IO, cfg slacker.ConfigView) {
 	}
 }
 
-func applySlackerMapWorkspace(args []string, cfg *slacker.ConfigView, payload map[string]any) error {
-	switch {
-	case len(args) == 3 && args[1] == "rm":
-		delete(cfg.Devices, strings.TrimSpace(args[2]))
-	case len(args) == 3:
-		dev := strings.TrimSpace(args[1])
-		dir := strings.TrimSpace(args[2])
-		if dev == "" || dir == "" {
-			return fmt.Errorf("usage: fleet slacker map workspace DEVICE DIR | rm DEVICE")
-		}
-		cfg.Devices[dev] = slacker.DeviceConfig{WorkspaceDir: dir}
-	default:
-		return fmt.Errorf("usage: fleet slacker map workspace DEVICE DIR | rm DEVICE")
-	}
-	payload["devices"] = cfg.Devices
-	return nil
-}
-
-func applySlackerMapDefault(args []string, payload map[string]any) error {
-	fs := flag.NewFlagSet("slacker map default", flag.ContinueOnError)
-	devicesFlag := fs.String("devices", "", "comma-separated default devices")
-	clearDevices := fs.Bool("clear-devices", false, "clear default devices")
-	strategyFlag := fs.String("strategy", "", "default routing strategy (least_agents|round_robin)")
-	policyFlag := fs.String("policy", "", "default permission policy (auto|bypass|safe)")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 || (*devicesFlag == "" && !*clearDevices && *strategyFlag == "" && *policyFlag == "") {
-		return fmt.Errorf("usage: fleet slacker map default [--devices D1,D2] [--clear-devices] [--strategy least_agents|round_robin] [--policy auto|bypass|safe]")
-	}
-	if *clearDevices {
-		payload["default_devices"] = []string{}
-	} else if *devicesFlag != "" {
-		devs := parseCommaList(*devicesFlag)
-		if len(devs) == 0 {
-			return fmt.Errorf("--devices must include at least one device name (use --clear-devices to clear)")
-		}
-		payload["default_devices"] = devs
-	}
-	if *strategyFlag != "" {
-		strat, sErr := slacker.NormalizeStrategy(*strategyFlag)
-		if sErr != nil {
-			return sErr
-		}
-		payload["default_strategy"] = strat
-	}
-	if *policyFlag != "" {
-		pol, polErr := slacker.NormalizePolicy(*policyFlag)
-		if polErr != nil {
-			return polErr
-		}
-		payload["default_policy"] = pol
-	}
-	return nil
-}
-
 func applySlackerMapChannel(args []string, cfg *slacker.ConfigView, payload map[string]any) error {
 	fs := flag.NewFlagSet("slacker map channel", flag.ContinueOnError)
 	accountFlag := fs.String("account", slacker.DefaultAccountID, "Slack account ID")
-	devicesFlag := fs.String("devices", "", "comma-separated target devices (defaults to global default_devices when omitted)")
+	devicesFlag := fs.String("devices", "", "comma-separated target devices (defaults to global agent default_devices when omitted)")
 	strategyFlag := fs.String("strategy", "", "routing strategy override (least_agents|round_robin)")
 	policyFlag := fs.String("policy", "", "permission policy override (auto|bypass|safe)")
 	repoFlag := fs.String("repo", "", "repo path or subpath relative to machine workspace_dir")
@@ -522,11 +450,11 @@ func applySlackerMapChannel(args []string, cfg *slacker.ConfigView, payload map[
 		if len(pos) == 3 {
 			repo = strings.TrimSpace(pos[2])
 		}
-		strat, sErr := slacker.NormalizeStrategy(*strategyFlag)
+		strat, sErr := agents.NormalizeStrategy(*strategyFlag)
 		if sErr != nil {
 			return sErr
 		}
-		pol, polErr := slacker.NormalizePolicy(*policyFlag)
+		pol, polErr := agents.NormalizePolicy(*policyFlag)
 		if polErr != nil {
 			return polErr
 		}
@@ -572,7 +500,7 @@ func applySlackerMapEmoji(args []string, cfg *slacker.ConfigView, payload map[st
 
 func cmdSlackerMap(args []string, cio *IO) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fleet slacker map <ls|workspace|default|channel|emoji>")
+		return fmt.Errorf("usage: fleet slacker map <ls|channel|emoji>")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
@@ -585,9 +513,6 @@ func cmdSlackerMap(args []string, cio *IO) error {
 		return err
 	}
 	cfg := cur.Config
-	if cfg.Devices == nil {
-		cfg.Devices = map[string]slacker.DeviceConfig{}
-	}
 	if cfg.Channels == nil {
 		cfg.Channels = map[string]slacker.ChannelMapping{}
 	}
@@ -603,16 +528,12 @@ func cmdSlackerMap(args []string, cio *IO) error {
 		}
 		printSlackerConfig(cio, cfg)
 		return nil
-	case "workspace":
-		err = applySlackerMapWorkspace(args, &cfg, payload)
-	case "default":
-		err = applySlackerMapDefault(args[1:], payload)
 	case "channel":
 		err = applySlackerMapChannel(args[1:], &cfg, payload)
 	case "emoji":
 		err = applySlackerMapEmoji(args, &cfg, payload)
 	default:
-		return fmt.Errorf("usage: fleet slacker map <ls|workspace|default|channel|emoji>")
+		return fmt.Errorf("usage: fleet slacker map <ls|channel|emoji>")
 	}
 	if err != nil {
 		return err
@@ -628,69 +549,6 @@ func cmdSlackerMap(args []string, cio *IO) error {
 	return nil
 }
 
-func cmdSlackerJobs(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("slacker jobs", flag.ContinueOnError)
-	device := fs.String("device", "", "filter by target device")
-	status := fs.String("status", "", "filter by status")
-	limit := fs.Int("limit", 50, "max rows")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet slacker jobs [--device D] [--status S] [--limit N]")
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	var resp struct {
-		Jobs []slacker.Job `json:"jobs"`
-	}
-	q := url.Values{}
-	q.Set("limit", strconv.Itoa(*limit))
-	if *device != "" {
-		q.Set("device", *device)
-	}
-	if *status != "" {
-		q.Set("status", *status)
-	}
-	if err := client.Call(api, http.MethodGet, "/v1/slacker/jobs?"+q.Encode(), nil, 15*time.Second, nil, &resp); err != nil {
-		return err
-	}
-	if len(resp.Jobs) == 0 {
-		cio.printf("no slacker jobs\n")
-		return nil
-	}
-	rows := [][]string{{"ID", "ACCOUNT", "SESSION", "TARGET", "HARNESS", "REACTION", "STATUS", "BACKEND", "UPDATED"}}
-	for _, j := range resp.Jobs {
-		up := j.UpdatedAt
-		rows = append(rows, []string{
-			j.ID, cmp.Or(j.Account, slacker.DefaultAccountID), j.SessionName, j.TargetDevice, j.Harness, ":" + j.Reaction + ":", j.Status, cmp.Or(j.Backend, "-"), ago(&up),
-		})
-	}
-	printTable(cio.Stdout, rows)
-	return nil
-}
-
-func cmdSlackerJobAction(args []string, action string, cio *IO) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: fleet slacker %s JOB_ID", action)
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	var resp struct {
-		Job slacker.Job `json:"job"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/slacker/jobs/"+url.PathEscape(args[0])+"/"+action, map[string]any{}, 15*time.Second, nil, &resp); err != nil {
-		return err
-	}
-	cio.printf("%s -> %s\n", resp.Job.ID, resp.Job.Status)
-	return nil
-}
-
 func cmdSlackerListen(args []string, cio *IO) error {
 	if len(args) > 0 {
 		return fmt.Errorf("usage: fleet slacker listen")
@@ -703,6 +561,7 @@ func cmdSlackerListen(args []string, cio *IO) error {
 }
 
 func cmdSlackerWorker(args []string, cio *IO) error {
+	_, _ = fmt.Fprintln(cio.Stderr, "warning: 'fleet slacker worker' is deprecated; run 'fleet agents worker install' to migrate to fleet-worker")
 	fs := flag.NewFlagSet("slacker worker", flag.ContinueOnError)
 	once := fs.Bool("once", false, "poll once and exit")
 	pollTimeout := fs.Float64("poll-timeout", 30.0, "long-poll seconds per request")
@@ -725,7 +584,7 @@ func cmdSlackerWorker(args []string, cio *IO) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return slacker.RunWorker(ctx, slacker.WorkerOpts{
+	return worker.RunWorker(ctx, worker.Opts{
 		Once:             *once,
 		PollTimeout:      *pollTimeout,
 		UseRex:           *useRex,
@@ -737,28 +596,12 @@ func cmdSlackerWorker(args []string, cio *IO) error {
 	})
 }
 
-func resolveSlackerServiceRoles(roleFlag string) (doListener, doWorker, isLighthouse bool, err error) {
+func isSlackerLighthouse() bool {
 	if node, nErr := client.LoadNode(); nErr == nil {
-		isLighthouse = strings.HasPrefix(node.API, "http://127.0.0.1")
-	} else {
-		_, sErr := os.Stat(filepath.Join(paths.StateDir(), "fleet.db"))
-		isLighthouse = sErr == nil
+		return strings.HasPrefix(node.API, "http://127.0.0.1")
 	}
-	switch strings.ToLower(cmp.Or(roleFlag, "auto")) {
-	case "auto":
-		if isLighthouse {
-			return true, false, true, nil
-		}
-		return false, true, false, nil
-	case "listener":
-		return true, false, isLighthouse, nil
-	case "worker":
-		return false, true, isLighthouse, nil
-	case "both":
-		return true, true, isLighthouse, nil
-	default:
-		return false, false, isLighthouse, fmt.Errorf("unknown --role %q (expected auto, listener, worker, or both)", roleFlag)
-	}
+	_, sErr := os.Stat(filepath.Join(paths.StateDir(), "fleet.db"))
+	return sErr == nil
 }
 
 func slackerWorkerLogPath() string {
@@ -766,117 +609,40 @@ func slackerWorkerLogPath() string {
 }
 
 func cmdSlackerServiceInstall(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("slacker install", flag.ContinueOnError)
-	role := fs.String("role", "auto", "service role (auto|listener|worker|both)")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet slacker install [--role auto|listener|worker|both]")
-	}
-	doListener, doWorker, _, err := resolveSlackerServiceRoles(*role)
-	if err != nil {
+	if err := parseFlagsNoPositional("slacker install", args); err != nil {
 		return err
 	}
 	instBin, err := ensureInstalledSelf()
 	if err != nil {
 		return err
 	}
-	if doListener {
-		if err := requireNotRoot("slacker install --role listener"); err != nil {
-			return err
-		}
-		stateDir := paths.StateDir()
-		owner := currentUsername()
-		if err := system.InstallSlackerDaemon(instBin, owner, stateDir, stateDir); err != nil {
-			return err
-		}
-		cio.info("installed and started " + paths.SlackerLabel)
+	if err := requireNotRoot("slacker install"); err != nil {
+		return err
 	}
-	if doWorker {
-		if err := requireNotRoot("slacker install --role worker"); err != nil {
-			return err
-		}
-		home, _ := os.UserHomeDir()
-		if err := system.InstallUserAgent(system.AgentOpts{
-			Label:     paths.SlackerWorkerLabel,
-			Args:      []string{instBin, "slacker", "worker"},
-			LogPath:   slackerWorkerLogPath(),
-			WorkDir:   home,
-			KeepAlive: true,
-		}); err != nil {
-			return err
-		}
-		cio.info("installed and started " + paths.SlackerWorkerLabel + " (logged-in user agent)")
+	stateDir := paths.StateDir()
+	owner := currentUsername()
+	if err := system.InstallSlackerDaemon(instBin, owner, stateDir, stateDir); err != nil {
+		return err
 	}
+	cio.info("installed and started " + paths.SlackerLabel)
 	return nil
 }
 
 func cmdSlackerServiceControl(args []string, start bool, cio *IO) error {
-	verb := "stop"
-	if start {
-		verb = "start"
-	}
-	fs := flag.NewFlagSet("slacker "+verb, flag.ContinueOnError)
-	role := fs.String("role", "auto", "service role (auto|listener|worker|both)")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet slacker %s [--role auto|listener|worker|both]", verb)
-	}
-	doListener, doWorker, _, err := resolveSlackerServiceRoles(*role)
-	if err != nil {
-		return err
-	}
-	if doListener {
-		if start {
-			if err := system.StartDaemon(paths.SlackerLabel); err != nil {
-				return err
-			}
-			cio.info("started " + paths.SlackerLabel)
-		} else {
-			if err := system.StopDaemon(paths.SlackerLabel); err != nil {
-				return err
-			}
-			cio.info("stopped " + paths.SlackerLabel)
-		}
-	}
-	if doWorker {
-		if start {
-			if err := system.StartUserAgent(paths.SlackerWorkerLabel); err != nil {
-				return err
-			}
-			cio.info("started " + paths.SlackerWorkerLabel)
-		} else {
-			if err := system.StopUserAgent(paths.SlackerWorkerLabel); err != nil {
-				return err
-			}
-			cio.info("stopped " + paths.SlackerWorkerLabel)
-		}
-	}
-	return nil
+	return controlLaunchdService("slacker", paths.SlackerLabel, false, start, args, cio)
 }
 
 func cmdSlackerStatus(args []string, cio *IO) error {
 	if len(args) > 0 {
 		return fmt.Errorf("usage: fleet slacker status")
 	}
-	_, _, isLighthouse, _ := resolveSlackerServiceRoles("auto")
-	if isLighthouse {
+	if isSlackerLighthouse() {
 		st := "NOT loaded"
 		if system.LaunchdLoaded(paths.SlackerLabel) {
 			st = "loaded"
 		}
 		cio.printf("%-44s %s\n", paths.SlackerLabel+":", st)
 	}
-	wst := "NOT loaded"
-	if system.UserAgentLoaded(paths.SlackerWorkerLabel) {
-		wst = "loaded"
-	}
-	cio.printf("%-44s %s\n", paths.SlackerWorkerLabel+":", wst)
 
 	api, err := client.ResolveAPI("")
 	if err != nil {
@@ -891,7 +657,7 @@ func cmdSlackerStatus(args []string, cio *IO) error {
 		cio.printf("lighthouse slacker API: %v\n", err)
 		return nil
 	}
-	cio.printf("enabled: %v · configured: %v · queued: %d · launched: %d · failed: %d\n",
+	cio.printf("enabled: %v · configured: %v · slack_jobs(queued=%d launched=%d failed=%d)\n",
 		stRes.Config.Enabled, stRes.Config.Configured,
 		stRes.Counts["queued"], stRes.Counts["launched"], stRes.Counts["failed"])
 	for _, rt := range stRes.Runtimes {
@@ -964,28 +730,16 @@ func tailLocalFile(path string, lines int, w io.Writer) error {
 
 func cmdSlackerLogs(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("slacker logs", flag.ContinueOnError)
-	role := fs.String("role", "auto", "log source (auto|listener|worker)")
 	lines := fs.Int("lines", 100, "number of lines")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet slacker logs [--role auto|listener|worker] [--lines N]")
+		return fmt.Errorf("usage: fleet slacker logs [--lines N]")
 	}
 	if *lines <= 0 {
 		return fmt.Errorf("--lines must be positive")
-	}
-	doListener, doWorker, _, err := resolveSlackerServiceRoles(*role)
-	if err != nil {
-		return err
-	}
-	if doWorker && !doListener {
-		p := slackerWorkerLogPath()
-		if err := tailLocalFile(p, *lines, cio.Stdout); err != nil {
-			return fmt.Errorf("read %s: %w", p, err)
-		}
-		return nil
 	}
 	localLog := filepath.Join(paths.StateDir(), "slacker.log")
 	if _, err := os.Stat(localLog); err == nil {
@@ -1009,87 +763,48 @@ func cmdSlackerLogs(args []string, cio *IO) error {
 
 func cmdSlackerCleanup(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("slacker cleanup", flag.ContinueOnError)
-	uninstall := fs.Bool("uninstall", false, "stop and remove slacker launchd services")
-	pruneJobs := fs.Bool("prune-jobs", false, "prune completed/failed/cancelled jobs from lighthouse slacker.db")
-	olderThan := fs.String("older-than", "", "only prune terminal jobs older than duration (e.g. 168h)")
+	uninstall := fs.Bool("uninstall", false, "stop and remove slacker listener service")
 	dryRun := fs.Bool("dry-run", false, "preview cleanup without modifying files or services")
 	yes := fs.Bool("yes", false, "skip confirmation prompt")
-	localDirFlag := fs.String("local-state-dir", "", "override local slacker worker state dir")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet slacker cleanup [--uninstall] [--prune-jobs] [--older-than 168h] [--dry-run] [--yes]")
+		return fmt.Errorf("usage: fleet slacker cleanup [--uninstall] [--dry-run] [--yes]")
 	}
 
-	localDir := cmp.Or(*localDirFlag, paths.SlackerLocalStateDir())
-	receiptsPath := filepath.Join(localDir, "receipts")
-	workerLock := filepath.Join(localDir, "worker.lock")
 	listenerLock := filepath.Join(paths.StateDir(), "slacker-listener.lock")
-	_, _, isLighthouse, _ := resolveSlackerServiceRoles("auto")
+	isLighthouse := isSlackerLighthouse()
 
 	if !*dryRun && !*yes {
-		if err := cio.confirm("Clean up slacker state/services (active sessions and repos will be preserved)?"); err != nil {
+		if err := cio.confirm("Clean up slacker listener lock/service (active sessions and repos will be preserved)?"); err != nil {
 			return err
 		}
 	}
 
 	if *dryRun {
 		cio.printf("dry-run: would preserve all active tmux/Rex sessions and repositories\n")
-		cio.printf("dry-run: would remove %s and %s\n", receiptsPath, workerLock)
-		if *uninstall {
-			cio.printf("dry-run: would stop and uninstall %s", paths.SlackerWorkerLabel)
-			if isLighthouse {
-				cio.printf(" and %s", paths.SlackerLabel)
-			}
-			cio.printf("\n")
+		if isLighthouse {
+			cio.printf("dry-run: would remove %s\n", listenerLock)
 		}
-		if *pruneJobs || *olderThan != "" {
-			cio.printf("dry-run: would prune terminal slacker jobs on lighthouse (older_than=%q)\n", cmp.Or(*olderThan, "all"))
+		if *uninstall && isLighthouse {
+			cio.printf("dry-run: would stop and uninstall %s\n", paths.SlackerLabel)
 		}
 		return nil
 	}
 
-	if *uninstall {
-		if err := system.UninstallUserAgent(paths.SlackerWorkerLabel); err != nil {
+	if *uninstall && isLighthouse {
+		if err := system.UninstallDaemon(paths.SlackerLabel); err != nil {
 			return err
 		}
-		cio.info("uninstalled " + paths.SlackerWorkerLabel)
-		if isLighthouse {
-			if err := system.UninstallDaemon(paths.SlackerLabel); err != nil {
-				return err
-			}
-			cio.info("uninstalled " + paths.SlackerLabel)
-		}
+		cio.info("uninstalled " + paths.SlackerLabel)
 	}
 
-	if err := os.RemoveAll(receiptsPath); err != nil {
-		return err
-	}
-	_ = os.Remove(workerLock)
 	if isLighthouse {
 		_ = os.Remove(listenerLock)
 	}
-	cio.info("cleaned local slacker receipts and locks (active sessions and repos preserved)")
-
-	if *pruneJobs || *olderThan != "" {
-		api, err := client.ResolveAPI("")
-		if err != nil {
-			return err
-		}
-		var res struct {
-			PrunedJobs    int64 `json:"pruned_jobs"`
-			PrunedWorkers int64 `json:"pruned_workers"`
-		}
-		if err := client.Call(api, http.MethodPost, "/v1/slacker/cleanup", map[string]any{
-			"older_than":   *olderThan,
-			"all_terminal": *olderThan == "",
-		}, 15*time.Second, nil, &res); err != nil {
-			return err
-		}
-		cio.info(fmt.Sprintf("pruned %d terminal job(s) and %d stale worker row(s)", res.PrunedJobs, res.PrunedWorkers))
-	}
+	cio.info("cleaned local slacker listener state (active sessions and repos preserved)")
 	return nil
 }
 
@@ -1366,9 +1081,6 @@ func cmdSlacker(args []string, cio *IO) error {
 		"channels": cmdSlackerChannels,
 		"read":     cmdSlackerRead,
 		"send":     cmdSlackerSend,
-		"jobs":     cmdSlackerJobs,
-		"retry":    func(a []string, c *IO) error { return cmdSlackerJobAction(a, "retry", c) },
-		"cancel":   func(a []string, c *IO) error { return cmdSlackerJobAction(a, "cancel", c) },
 		"listen":   cmdSlackerListen,
 		"worker":   cmdSlackerWorker,
 		"service":  cmdSlackerService,

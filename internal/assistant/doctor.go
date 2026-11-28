@@ -813,8 +813,8 @@ func (e *Engine) checkLighthouseWorkerDoctor(ctx context.Context) DoctorCheck {
 			return DoctorCheck{
 				Name:   "lighthouse_worker",
 				Status: "warn",
-				Detail: fmt.Sprintf("%s worker online, but listed in slacker default_devices", st.Device),
-				Hint:   fmt.Sprintf("Remove %q from slacker default_devices unless normal coding spawns should route to the lighthouse", st.Device),
+				Detail: fmt.Sprintf("%s worker online, but listed in agent default_devices", st.Device),
+				Hint:   fmt.Sprintf("Remove %q from agent default_devices unless normal coding spawns should route to the lighthouse", st.Device),
 			}
 		}
 		return DoctorCheck{
@@ -828,7 +828,7 @@ func (e *Engine) checkLighthouseWorkerDoctor(ctx context.Context) DoctorCheck {
 			Name:   "lighthouse_worker",
 			Status: "warn",
 			Detail: fmt.Sprintf("%s worker offline (last_poll=%s)", st.Device, st.LastPollAt),
-			Hint:   "Check ~/.fleet/slacker/worker.log or run `fleet assistant worker-install` on the lighthouse",
+			Hint:   "Check ~/.local/state/fleet-worker/worker.log or run `fleet assistant worker-install` on the lighthouse",
 		}
 	}
 	return DoctorCheck{

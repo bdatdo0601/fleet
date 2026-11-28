@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/paths"
-	"github.com/bdatdo0601/fleet/internal/session"
 )
 
 func normalizeAccounts(cfg *Config) {
@@ -39,25 +38,12 @@ func normalizeAccounts(cfg *Config) {
 	}
 }
 
-func normalizeDevices(devices map[string]DeviceConfig) {
-	for dev, dc := range devices {
-		if norm, err := normalizeWorkspaceDir(dc.WorkspaceDir); err == nil {
-			dc.WorkspaceDir = norm
-		}
-		if dc.WorkspaceDir == "" {
-			delete(devices, dev)
-		} else {
-			devices[dev] = dc
-		}
-	}
-}
-
 func normalizeChannelMappings(channels map[string]ChannelMapping) {
 	for k, ch := range channels {
 		if ch.Account == "" {
 			ch.Account = DefaultAccountID
 		}
-		devs := normalizeDeviceList(ch.Devices)
+		devs := agents.NormalizeDeviceList(ch.Devices)
 		if len(devs) == 0 && strings.TrimSpace(ch.Device) != "" {
 			devs = []string{strings.TrimSpace(ch.Device)}
 		}
@@ -67,10 +53,10 @@ func normalizeChannelMappings(channels map[string]ChannelMapping) {
 		} else {
 			ch.Device = ""
 		}
-		if strat, err := NormalizeStrategy(ch.Strategy); err == nil {
+		if strat, err := agents.NormalizeStrategy(ch.Strategy); err == nil {
 			ch.Strategy = strat
 		}
-		if pol, err := NormalizePolicy(ch.Policy); err == nil {
+		if pol, err := agents.NormalizePolicy(ch.Policy); err == nil {
 			ch.Policy = pol
 		}
 		channels[k] = ch
@@ -81,24 +67,13 @@ func normalizeLoadedConfig(cfg *Config) {
 	if cfg.Accounts == nil {
 		cfg.Accounts = map[string]AccountConfig{}
 	}
-	if cfg.Devices == nil {
-		cfg.Devices = map[string]DeviceConfig{}
-	}
 	if cfg.Channels == nil {
 		cfg.Channels = map[string]ChannelMapping{}
 	}
 	if cfg.Emojis == nil {
 		cfg.Emojis = map[string]string{}
 	}
-	cfg.DefaultDevices = normalizeDeviceList(cfg.DefaultDevices)
-	if strat, err := NormalizeStrategy(cfg.DefaultStrategy); err == nil {
-		cfg.DefaultStrategy = strat
-	}
-	if pol, err := NormalizePolicy(cfg.DefaultPolicy); err == nil {
-		cfg.DefaultPolicy = pol
-	}
 	normalizeAccounts(cfg)
-	normalizeDevices(cfg.Devices)
 	normalizeChannelMappings(cfg.Channels)
 }
 
@@ -106,7 +81,6 @@ func normalizeLoadedConfig(cfg *Config) {
 func LoadConfig(path string) (Config, error) {
 	cfg := Config{
 		Accounts: map[string]AccountConfig{},
-		Devices:  map[string]DeviceConfig{},
 		Channels: map[string]ChannelMapping{},
 		Emojis:   map[string]string{},
 	}
@@ -180,61 +154,15 @@ func (c Config) primaryAccount() (AccountConfig, bool) {
 	return AccountConfig{}, false
 }
 
-// EffectiveDefaultStrategy returns the configured global default routing strategy, defaulting to least_agents.
-func (c Config) EffectiveDefaultStrategy() string {
-	return cmp.Or(c.DefaultStrategy, StrategyLeastAgents)
-}
-
-// EffectiveChannelDevices returns the ordered candidate device list for ch, falling back to DefaultDevices.
-func (c Config) EffectiveChannelDevices(ch ChannelMapping) []string {
-	if devs := normalizeDeviceList(ch.Devices); len(devs) > 0 {
+// EffectiveChannelDevices returns ch's explicit devices or falls back to ch.Device.
+func EffectiveChannelDevices(ch ChannelMapping) []string {
+	if devs := agents.NormalizeDeviceList(ch.Devices); len(devs) > 0 {
 		return devs
 	}
 	if d := strings.TrimSpace(ch.Device); d != "" {
 		return []string{d}
 	}
-	return normalizeDeviceList(c.DefaultDevices)
-}
-
-// EffectiveChannelStrategy returns the routing strategy for ch, falling back to DefaultStrategy then least_agents.
-func (c Config) EffectiveChannelStrategy(ch ChannelMapping) string {
-	return cmp.Or(ch.Strategy, c.DefaultStrategy, StrategyLeastAgents)
-}
-
-// EffectiveDefaultPolicy returns the configured global default permission policy, defaulting to auto.
-func (c Config) EffectiveDefaultPolicy() string {
-	return cmp.Or(c.DefaultPolicy, string(session.PolicyAuto))
-}
-
-// EffectiveChannelPolicy returns the permission policy for ch, falling back to DefaultPolicy then auto.
-func (c Config) EffectiveChannelPolicy(ch ChannelMapping) string {
-	return cmp.Or(ch.Policy, c.DefaultPolicy, string(session.PolicyAuto))
-}
-
-// ResolveRepoPath resolves repoPath on device, joining relative subpaths (or blank) onto the device's workspace_dir.
-func (c Config) ResolveRepoPath(device, repoPath string) (string, error) {
-	repo := strings.TrimSpace(repoPath)
-	if strings.HasPrefix(repo, "/") || repo == "~" || strings.HasPrefix(repo, "~/") {
-		return repo, nil
-	}
-	if strings.HasPrefix(repo, "~") {
-		return "", newSlackerErr(fmt.Sprintf("repo_path %q must use ~/ or an absolute/relative path", repo), 400)
-	}
-	ws := strings.TrimSpace(c.Devices[device].WorkspaceDir)
-	if ws == "" {
-		return "", newSlackerErr(fmt.Sprintf("device %q has no workspace_dir configured for repo_path %q", device, repo), 400)
-	}
-	if repo == "" || repo == "." {
-		return ws, nil
-	}
-	clean := filepath.Clean(repo)
-	if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-		return "", newSlackerErr(fmt.Sprintf("relative repo_path %q cannot escape workspace_dir", repo), 400)
-	}
-	if clean == "." {
-		return ws, nil
-	}
-	return filepath.Join(ws, clean), nil
+	return nil
 }
 
 // View returns a redacted ConfigView safe for HTTP/CLI display.
@@ -243,12 +171,6 @@ func (c Config) View() ConfigView {
 	for k, ch := range c.Channels {
 		ch.Devices = slices.Clone(ch.Devices)
 		channels[k] = ch
-	}
-	devices := make(map[string]DeviceConfig, len(c.Devices))
-	maps.Copy(devices, c.Devices)
-	defDevices := []string{}
-	if len(c.DefaultDevices) > 0 {
-		defDevices = slices.Clone(c.DefaultDevices)
 	}
 	emojis := make(map[string]string, len(c.Emojis))
 	maps.Copy(emojis, c.Emojis)
@@ -265,16 +187,12 @@ func (c Config) View() ConfigView {
 		}
 	}
 	view := ConfigView{
-		Accounts:        accts,
-		Devices:         devices,
-		DefaultDevices:  defDevices,
-		DefaultStrategy: c.EffectiveDefaultStrategy(),
-		DefaultPolicy:   c.EffectiveDefaultPolicy(),
-		Enabled:         anyEnabled,
-		Configured:      anyConfigured,
-		Channels:        channels,
-		Emojis:          emojis,
-		UpdatedAt:       c.UpdatedAt,
+		Accounts:   accts,
+		Enabled:    anyEnabled,
+		Configured: anyConfigured,
+		Channels:   channels,
+		Emojis:     emojis,
+		UpdatedAt:  c.UpdatedAt,
 	}
 	if p, ok := c.primaryAccount(); ok {
 		pv := p.View()

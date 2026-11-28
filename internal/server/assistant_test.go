@@ -21,7 +21,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/registry"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 )
 
 func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
@@ -665,12 +664,12 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	// Simulate office worker polling job and posting launch receipt, then heartbeat binding watch -> deregister wakeup.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	var pollRes struct {
-		Job *slacker.Job `json:"job"`
+		Job *agents.Job `json:"job"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/poll", map[string]any{"timeout": 0.2}, 3*time.Second, nil, &pollRes); err != nil || pollRes.Job == nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/poll", map[string]any{"timeout": 0.2}, 3*time.Second, nil, &pollRes); err != nil || pollRes.Job == nil {
 		t.Fatalf("worker poll failed: %+v (err=%v)", pollRes, err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/receipt", slacker.Receipt{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
 		JobID:        pollRes.Job.ID,
 		ReceiptID:    "rcpt-srv-1",
 		SessionName:  pollRes.Job.SessionName,

@@ -221,7 +221,6 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 	// clear any leftover dead or stuck pre-SessionStart Rex session so reuse succeeds cleanly.
 	killRexSessionsByLabel(spec, session)
 	removeRexStartupFiles(spec, opts.Name)
-
 	var promptFile string
 	if opts.Prompt != "" {
 		var err error
@@ -305,8 +304,8 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 			return err
 		}
 	}
-	// When using __exec-prompt, BuildHarnessArgs gets empty prompt because __exec-prompt appends the prompt from promptFile.
-	baseArgs, err := BuildHarnessArgs(spec, opts.Name, self, opts.ResumeID, "", pol)
+	// When using __exec-prompt, BuildHarnessArgsForDir gets empty prompt because __exec-prompt appends the prompt from promptFile.
+	baseArgs, err := BuildHarnessArgsForDir(spec, opts.Name, directory, self, opts.ResumeID, "", pol)
 	if err != nil {
 		if promptFile != "" {
 			_ = os.Remove(promptFile)
@@ -329,6 +328,10 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 			_ = os.Remove(promptFile)
 		}
 		return err
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !tmuxHasSession(target) {
+		return fmt.Errorf("tmux session %s exited immediately after start", opts.Name)
 	}
 	_ = tmuxSetPaneOption(target+":", spec.ManagedOption, "1")
 	if opts.ResumeID != "" && spec.Name == HarnessAgy && tmuxShowPaneOption(target+":", spec.PaneOption) == "" {

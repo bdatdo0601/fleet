@@ -70,6 +70,7 @@ func (d *assistantDeps) ListPaths(device, query string, limit int) (any, error) 
 
 func (d *assistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgentRequest) (assistant.SpawnAgentResult, error) {
 	res, err := d.fleet.SpawnAgent(ctx, InternalAdminCaller(), SpawnAgentRequest{
+		Source:   "assistant",
 		Harness:  req.Harness,
 		Name:     req.Name,
 		Device:   req.Device,
@@ -188,12 +189,14 @@ func (d *assistantDeps) SystemHealth() (map[string]any, error) {
 		out["tls"] = map[string]any{"domain": tlsCfg.Domain, "cert": cert}
 	}
 	if d.fleet.Slacker != nil {
-		counts, _ := d.fleet.Slacker.JobCounts()
 		rts, _ := d.fleet.Slacker.ListRuntimes()
-		out["slacker_jobs"] = counts
 		out["slacker_runtimes"] = rts
 	}
 	if d.fleet.Agents != nil {
+		counts, _ := d.fleet.Agents.JobCounts("")
+		workers, _ := d.fleet.Agents.ListWorkers()
+		out["agent_jobs"] = counts
+		out["agent_workers"] = workers
 		if usage, err := d.fleet.Agents.ListUsage(); err == nil {
 			out["usage"] = usage
 		}
@@ -207,20 +210,19 @@ func (d *assistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatu
 		return assistant.LighthouseWorkerStatus{}
 	}
 	st := assistant.LighthouseWorkerStatus{Device: lh.Name}
-	if d.fleet.Slacker != nil {
-		online, _ := d.fleet.Slacker.OnlineWorkers(time.Now(), slacker.WorkerOnlineWindow)
+	if d.fleet.Agents != nil {
+		online, _ := d.fleet.Agents.OnlineWorkers(time.Now(), agents.WorkerOnlineWindow)
 		st.WorkerOnline = online[lh.Name]
-		if rts, rErr := d.fleet.Slacker.ListRuntimes(); rErr == nil {
-			role := "worker:" + lh.Name
-			for _, r := range rts {
-				if r.Role == role {
-					st.LastPollAt = r.LastPollAt
+		if workers, wErr := d.fleet.Agents.ListWorkers(); wErr == nil {
+			for _, w := range workers {
+				if w.Device == lh.Name {
+					st.LastPollAt = w.LastPollAt
 					break
 				}
 			}
 		}
 	}
-	if cfg, cErr := slacker.LoadConfig(d.fleet.SlackerConfigPath); cErr == nil {
+	if cfg, cErr := agents.LoadRoutingConfig(d.fleet.AgentConfigPath); cErr == nil {
 		st.InDefaultDevices = slices.Contains(cfg.DefaultDevices, lh.Name)
 	}
 	return st

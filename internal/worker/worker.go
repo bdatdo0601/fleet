@@ -1,18 +1,24 @@
-package slacker
+// Package worker implements the pull-based per-Mac agent task worker.
+package worker
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -22,7 +28,10 @@ import (
 
 const receiptTTL = 24 * time.Hour
 
-var safeReceiptIDRE = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+var (
+	safeReceiptIDRE = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+	pidLockMu       sync.Mutex
+)
 
 // LocalReceipt persists worker-side launch state for crash/restart reconciliation.
 type LocalReceipt struct {
@@ -39,8 +48,8 @@ type LocalReceipt struct {
 	CreatedAt    string `json:"created_at"`
 }
 
-// WorkerOpts configures RunWorker.
-type WorkerOpts struct {
+// Opts configures RunWorker.
+type Opts struct {
 	APIURL           string
 	LocalStateDir    string
 	PollTimeout      float64
@@ -52,8 +61,71 @@ type WorkerOpts struct {
 	Stderr           io.Writer
 	Stdout           io.Writer
 	SessionExists    func(harness, name string) (bool, string)
-	LaunchFn         func(job Job, useTmux bool, stdout, stderr io.Writer) (string, error)
-	KillFn           func(job Job, stdout, stderr io.Writer) (string, error)
+	LaunchFn         func(job agents.Job, useTmux bool, stdout, stderr io.Writer) (string, error)
+	KillFn           func(job agents.Job, stdout, stderr io.Writer) (string, error)
+}
+
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func acquirePIDLock(path, role string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	pidLockMu.Lock()
+	defer pidLockMu.Unlock()
+
+	guardPath := path + ".guard"
+	guardFile, err := os.OpenFile(guardPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = guardFile.Close() }()
+	if err := syscall.Flock(int(guardFile.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(guardFile.Fd()), syscall.LOCK_UN) }()
+
+	for range 2 {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		raw, rErr := os.ReadFile(path)
+		if rErr != nil {
+			if errors.Is(rErr, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if pErr == nil && pid != os.Getpid() && pidAlive(pid) {
+			return fmt.Errorf("another %s is already running (pid %d)", role, pid)
+		}
+		_ = os.Remove(path)
+	}
+	return fmt.Errorf("could not acquire %s lock %s", role, path)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func expandHomePath(p string) (string, error) {
@@ -70,15 +142,15 @@ func expandHomePath(p string) (string, error) {
 	return p, nil
 }
 
-func defaultLaunchJob(job Job, useTmux bool, stdout, stderr io.Writer) (string, error) {
+func defaultLaunchJob(job agents.Job, useTmux bool, stdout, stderr io.Writer) (string, error) {
 	return launchJobWithRex(job, false, useTmux, stdout, stderr)
 }
 
-func defaultLaunchJobRex(job Job, useTmux bool, stdout, stderr io.Writer) (string, error) {
+func defaultLaunchJobRex(job agents.Job, useTmux bool, stdout, stderr io.Writer) (string, error) {
 	return launchJobWithRex(job, true, useTmux, stdout, stderr)
 }
 
-func launchJobWithRex(job Job, useRex, useTmux bool, stdout, stderr io.Writer) (string, error) {
+func launchJobWithRex(job agents.Job, useRex, useTmux bool, stdout, stderr io.Writer) (string, error) {
 	dir, err := expandHomePath(job.RepoPath)
 	if err != nil {
 		return "", err
@@ -103,8 +175,8 @@ func launchJobWithRex(job Job, useRex, useTmux bool, stdout, stderr io.Writer) (
 	})
 }
 
-func defaultKillJob(job Job, stdout, stderr io.Writer) (string, error) {
-	switch job.Reaction {
+func defaultKillJob(job agents.Job, stdout, stderr io.Writer) (string, error) {
+	switch job.Action {
 	case "kill":
 		var target session.KillTarget
 		if strings.TrimSpace(job.Prompt) == "" || json.Unmarshal([]byte(job.Prompt), &target) != nil {
@@ -121,7 +193,7 @@ func defaultKillJob(job Job, stdout, stderr io.Writer) (string, error) {
 		}
 		return "kill-all", session.KillAllAgents(job.Harness, targets, stdout, stderr)
 	default:
-		return "", fmt.Errorf("unsupported kill reaction %q", job.Reaction)
+		return "", fmt.Errorf("unsupported kill action %q", job.Action)
 	}
 }
 
@@ -164,7 +236,7 @@ func saveLocalReceipt(path string, r LocalReceipt) error {
 }
 
 func postReceipt(ctx context.Context, api string, r LocalReceipt) error {
-	return client.CallContext(ctx, api, http.MethodPost, "/v1/slacker/worker/receipt", Receipt{
+	return client.CallContext(ctx, api, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
 		JobID:        r.JobID,
 		ReceiptID:    r.ReceiptID,
 		SessionName:  r.SessionName,
@@ -208,7 +280,7 @@ func replayPendingReceipts(ctx context.Context, api, localStateDir string, stder
 			continue
 		}
 		if err := postReceipt(ctx, api, r); err != nil {
-			_, _ = fmt.Fprintf(stderr, "slacker worker receipt replay failed for %s: %v\n", r.JobID, err)
+			_, _ = fmt.Fprintf(stderr, "agent worker receipt replay failed for %s: %v\n", r.JobID, err)
 			continue
 		}
 		r.Acked = true
@@ -216,14 +288,14 @@ func replayPendingReceipts(ctx context.Context, api, localStateDir string, stder
 	}
 }
 
-func shouldShortCircuitReceipt(existing LocalReceipt, job Job) bool {
+func shouldShortCircuitReceipt(existing LocalReceipt, job agents.Job) bool {
 	if existing.Status == "launched" {
 		return true
 	}
 	return existing.Status == "failed" && existing.AttemptCount >= job.AttemptCount
 }
 
-func processKillJob(ctx context.Context, api, rPath string, job Job, rec LocalReceipt, opts WorkerOpts) error {
+func processKillJob(ctx context.Context, api, rPath string, job agents.Job, rec LocalReceipt, opts Opts) error {
 	killFn := opts.KillFn
 	if killFn == nil {
 		killFn = defaultKillJob
@@ -234,7 +306,7 @@ func processKillJob(ctx context.Context, api, rPath string, job Job, rec LocalRe
 		rec.Error = err.Error()
 	} else {
 		rec.Status = "launched"
-		rec.Backend = cmp.Or(backend, job.Reaction)
+		rec.Backend = cmp.Or(backend, job.Action)
 	}
 	if err := saveLocalReceipt(rPath, rec); err != nil {
 		return err
@@ -246,7 +318,7 @@ func processKillJob(ctx context.Context, api, rPath string, job Job, rec LocalRe
 	return saveLocalReceipt(rPath, rec)
 }
 
-func processJob(ctx context.Context, api, localStateDir string, job Job, opts WorkerOpts) error {
+func processJob(ctx context.Context, api, localStateDir string, job agents.Job, opts Opts) error {
 	rPath := receiptPath(localStateDir, job.ID)
 	if existing, ok := loadLocalReceipt(rPath); ok && shouldShortCircuitReceipt(existing, job) {
 		if !existing.Acked {
@@ -268,7 +340,7 @@ func processJob(ctx context.Context, api, localStateDir string, job Job, opts Wo
 		CreatedAt:    registry.NowISO(),
 	}
 
-	if job.Reaction == "kill" || job.Reaction == "kill-all" {
+	if job.Action == "kill" || job.Action == "kill-all" {
 		return processKillJob(ctx, api, rPath, job, rec, opts)
 	}
 
@@ -286,8 +358,13 @@ func processJob(ctx context.Context, api, localStateDir string, job Job, opts Wo
 	}
 
 	if exists, backend := existsFn(job.Harness, job.SessionName); exists {
-		rec.Status = "launched"
-		rec.Backend = cmp.Or(backend, "existing")
+		if job.Source == "slack" || job.AttemptCount > 1 {
+			rec.Status = "launched"
+			rec.Backend = cmp.Or(backend, "existing")
+		} else {
+			rec.Status = "failed"
+			rec.Error = fmt.Sprintf("session %q (%s) already exists (%s); choose a different name or kill the existing session first", job.SessionName, job.Harness, cmp.Or(backend, "active"))
+		}
 	} else {
 		if job.Policy == "" && opts.Policy != "" {
 			job.Policy = string(opts.Policy)
@@ -319,19 +396,19 @@ func processJob(ctx context.Context, api, localStateDir string, job Job, opts Wo
 }
 
 // RunWorker runs the target Mac pull worker over Fleet's Nebula API as the logged-in user.
-func RunWorker(ctx context.Context, opts WorkerOpts) error {
+func RunWorker(ctx context.Context, opts Opts) error {
 	api, err := client.ResolveAPI(opts.APIURL)
 	if err != nil {
 		return err
 	}
-	localDir := cmp.Or(opts.LocalStateDir, paths.SlackerLocalStateDir())
+	localDir := cmp.Or(opts.LocalStateDir, paths.AgentWorkerLocalStateDir())
 	stdout := cmp.Or(opts.Stdout, io.Writer(os.Stdout))
 	stderr := cmp.Or(opts.Stderr, io.Writer(os.Stderr))
 	opts.Stdout = stdout
 	opts.Stderr = stderr
 
 	lockPath := filepath.Join(localDir, "worker.lock")
-	if err := acquirePIDLock(lockPath, "slacker worker"); err != nil {
+	if err := acquirePIDLock(lockPath, "agent worker"); err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(lockPath) }()
@@ -363,16 +440,16 @@ func RunWorker(ctx context.Context, opts WorkerOpts) error {
 		replayPendingReceipts(ctx, api, localDir, stderr)
 
 		var pollResp struct {
-			Job *Job `json:"job"`
+			Job *agents.Job `json:"job"`
 		}
 		callTimeout := time.Duration((pollTimeout+15.0)*float64(time.Second)) + 5*time.Second
-		if err := client.CallContext(ctx, api, http.MethodPost, "/v1/slacker/worker/poll", map[string]any{
+		if err := client.CallContext(ctx, api, http.MethodPost, "/v1/agents/worker/poll", map[string]any{
 			"timeout": pollTimeout,
 		}, callTimeout, nil, &pollResp); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			_, _ = fmt.Fprintf(stderr, "slacker worker poll error: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "agent worker poll error: %v\n", err)
 			if opts.Once {
 				return err
 			}
@@ -385,7 +462,7 @@ func RunWorker(ctx context.Context, opts WorkerOpts) error {
 		backoff = 2 * time.Second
 		if pollResp.Job != nil {
 			if err := processJob(ctx, api, localDir, *pollResp.Job, opts); err != nil {
-				_, _ = fmt.Fprintf(stderr, "slacker worker job %s error: %v\n", pollResp.Job.ID, err)
+				_, _ = fmt.Fprintf(stderr, "agent worker job %s error: %v\n", pollResp.Job.ID, err)
 			}
 		}
 		if opts.Once {

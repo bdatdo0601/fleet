@@ -22,16 +22,34 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-// ListenerOpts configures the lighthouse-hosted Socket Mode listener.
+// SpawnRequest is the JSON payload submitted to POST /v1/agents/spawn when a Slack reaction triggers a session.
+type SpawnRequest struct {
+	Source     string            `json:"source"`
+	DedupeKey  string            `json:"dedupe_key,omitempty"`
+	MessageKey string            `json:"message_key,omitempty"`
+	Harness    string            `json:"harness"`
+	Name       string            `json:"name"`
+	Devices    []string          `json:"devices,omitempty"`
+	Strategy   string            `json:"strategy,omitempty"`
+	Policy     string            `json:"policy,omitempty"`
+	RepoPath   string            `json:"repo_path,omitempty"`
+	UseTmux    bool              `json:"use_tmux,omitempty"`
+	Prompt     string            `json:"prompt,omitempty"`
+	Meta       map[string]string `json:"meta,omitempty"`
+}
+
+// SpawnFunc submits a Slack-triggered agent spawn request and returns the HTTP status code (or 0 on transport error).
+type SpawnFunc func(ctx context.Context, req SpawnRequest) (statusCode int, err error)
+
+// ListenerOpts configures the lighthouse-hosted Slack Socket Mode listener.
 type ListenerOpts struct {
 	StateDir    string
 	ConfigPath  string
 	Store       *Store
 	Slack       *SlackClient
 	TLSConfig   *tls.Config
-	NotifyURL   string
 	APIBaseURL  string
-	AgentLoadFn AgentLoadFunc
+	SpawnFn     SpawnFunc
 	Stderr      io.Writer
 	BackoffBase time.Duration
 }
@@ -116,21 +134,35 @@ func releaseListenerLock(path string) {
 	}
 }
 
-func notifyServeWake(ctx context.Context, notifyURL, device string) {
-	if notifyURL == "" {
-		return
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	body, _ := json.Marshal(map[string]string{"device": device})
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, notifyURL, bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
+func defaultSpawnFunc(apiBase string) SpawnFunc {
+	hc := &http.Client{Timeout: 15 * time.Second}
+	base := strings.TrimRight(apiBase, "/")
+	return func(ctx context.Context, reqBody SpawnRequest) (int, error) {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/agents/spawn", bytes.NewReader(raw))
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := hc.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp.StatusCode, nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errObj) == nil && errObj.Error != "" {
+			return resp.StatusCode, fmt.Errorf("spawn failed (%d): %s", resp.StatusCode, errObj.Error)
+		}
+		return resp.StatusCode, fmt.Errorf("spawn failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 }
 
@@ -143,15 +175,13 @@ type accountRunner struct {
 }
 
 type listenerHub struct {
-	opts       ListenerOpts
-	cfgPath    string
-	store      *Store
-	slack      *SlackClient
-	notifyURL  string
-	loadFn     AgentLoadFunc
-	stderr     io.Writer
-	backoff    time.Duration
-	dispatchMu sync.Mutex
+	opts    ListenerOpts
+	cfgPath string
+	store   *Store
+	slack   *SlackClient
+	spawnFn SpawnFunc
+	stderr  io.Writer
+	backoff time.Duration
 
 	mu      sync.Mutex
 	runners map[string]*accountRunner
@@ -338,7 +368,7 @@ func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acct
 			return "account disabled"
 		}
 
-		shouldACK, targetDev, procErr := handleAccountEnvelope(ctx, acct, cfg, env, h.store, h.slack, h.loadFn, &h.dispatchMu)
+		shouldACK, procErr := handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn)
 		if procErr != nil {
 			h.setConnected(acctID, true, "", procErr.Error())
 			_, _ = fmt.Fprintf(h.stderr, "slacker[%s] envelope error: %v\n", acctID, procErr)
@@ -349,9 +379,6 @@ func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acct
 			ackBytes, _ := json.Marshal(map[string]string{"envelope_id": env.EnvelopeID})
 			if wErr := conn.WriteText(ackBytes); wErr != nil {
 				return wErr.Error()
-			}
-			if targetDev != "" {
-				notifyServeWake(ctx, h.notifyURL, targetDev)
 			}
 		}
 	}
@@ -366,17 +393,10 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	if slack == nil {
 		slack = &SlackClient{}
 	}
-	notifyURL := opts.NotifyURL
-	if notifyURL == "" {
-		notifyURL = fmt.Sprintf("http://127.0.0.1:%d/v1/slacker/notify", paths.APIPort())
-	}
-	loadFn := opts.AgentLoadFn
-	if loadFn == nil {
-		apiBase := opts.APIBaseURL
-		if apiBase == "" && opts.NotifyURL == "" {
-			apiBase = fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort())
-		}
-		loadFn = DefaultAgentLoad(stateDir, apiBase)
+	spawnFn := opts.SpawnFn
+	if spawnFn == nil {
+		apiBase := cmp.Or(opts.APIBaseURL, fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()))
+		spawnFn = defaultSpawnFunc(apiBase)
 	}
 
 	store := opts.Store
@@ -396,15 +416,14 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	defer releaseListenerLock(lockPath)
 
 	hub := &listenerHub{
-		opts:      opts,
-		cfgPath:   cfgPath,
-		store:     store,
-		slack:     slack,
-		notifyURL: notifyURL,
-		loadFn:    loadFn,
-		stderr:    stderr,
-		backoff:   cmp.Or(opts.BackoffBase, 2*time.Second),
-		runners:   map[string]*accountRunner{},
+		opts:    opts,
+		cfgPath: cfgPath,
+		store:   store,
+		slack:   slack,
+		spawnFn: spawnFn,
+		stderr:  stderr,
+		backoff: cmp.Or(opts.BackoffBase, 2*time.Second),
+		runners: map[string]*accountRunner{},
 	}
 	defer func() {
 		hub.stopAll()
@@ -425,44 +444,32 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	}
 }
 
-func prefetchDeviceLoad(ctx context.Context, cfg Config, chMap ChannelMapping, loadFn AgentLoadFunc) AgentLoadFunc {
-	if loadFn == nil || len(cfg.EffectiveChannelDevices(chMap)) <= 1 || cfg.EffectiveChannelStrategy(chMap) == StrategyRoundRobin {
-		return nil
-	}
-	liveCounts, _ := loadFn(ctx)
-	return func(context.Context) (map[string]int, error) {
-		return liveCounts, nil
-	}
-}
-
 func handleAccountEnvelope(
 	ctx context.Context,
 	acct AccountConfig,
 	cfg Config,
 	env socketEnvelope,
-	store *Store,
 	slack *SlackClient,
-	loadFn AgentLoadFunc,
-	dispatchMu *sync.Mutex,
-) (shouldACK bool, notifyDevice string, err error) {
+	spawnFn SpawnFunc,
+) (shouldACK bool, err error) {
 	if env.Type != "events_api" || len(env.Payload) == 0 {
-		return true, "", nil
+		return true, nil
 	}
 	var p eventsAPIPayload
 	if err := json.Unmarshal(env.Payload, &p); err != nil {
-		return true, "", fmt.Errorf("decode events_api payload: %w", err)
+		return true, fmt.Errorf("decode events_api payload: %w", err)
 	}
 	if p.Event.Type != "reaction_added" || p.Event.Item.Type != "message" || acct.AuthorizedUserID == "" || p.Event.User != acct.AuthorizedUserID {
-		return true, "", nil
+		return true, nil
 	}
 	chMap, ok := cfg.FindChannel(acct.ID, p.Event.Item.Channel)
 	if !ok {
-		return true, "", nil
+		return true, nil
 	}
 	emoji := NormalizeEmoji(p.Event.Reaction)
 	harness, ok := cfg.Emojis[emoji]
 	if !ok {
-		return true, "", nil
+		return true, nil
 	}
 	acctID := cmp.Or(acct.ID, DefaultAccountID)
 	rawEventID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, p.Event.Item.Channel, p.Event.Item.TS, emoji))
@@ -471,21 +478,10 @@ func handleAccountEnvelope(
 		eventID = acctID + ":" + rawEventID
 	}
 
-	if exists, err := store.HasEvent(eventID); err != nil {
-		return false, "", err
-	} else if exists {
-		return true, "", nil
-	}
-	if msgExists, err := store.HasMessageJob(acctID, p.Event.Item.Channel, p.Event.Item.TS); err != nil {
-		return false, "", err
-	} else if msgExists {
-		return true, "", nil
-	}
-
 	msg, err := slack.FetchMessage(ctx, acct.UserToken, p.Event.Item.Channel, p.Event.Item.TS)
 	if err != nil {
 		// Transient fetch error: do NOT ACK so Slack retries delivery.
-		return false, "", err
+		return false, err
 	}
 	ev := ReactionEvent{
 		EventID:   eventID,
@@ -495,51 +491,39 @@ func handleAccountEnvelope(
 		MessageTS: p.Event.Item.TS,
 	}
 
-	// Fetch live agent load outside dispatchMu so network/HTTP I/O does not block other accounts.
-	cachedLoadFn := prefetchDeviceLoad(ctx, cfg, chMap, loadFn)
-
-	if dispatchMu != nil {
-		dispatchMu.Lock()
-		defer dispatchMu.Unlock()
-	}
-	targetDevice, resolvedRepo, scope, selErr := SelectTarget(ctx, cfg, acctID, chMap, store, cachedLoadFn, time.Now())
-	if selErr != nil {
-		// Configuration error: ACK to prevent Slack retry storm, while surfacing the error in runtime status.
-		return true, "", selErr
-	}
-	resolvedCh := chMap
-	resolvedCh.Device = targetDevice
-	resolvedCh.RepoPath = resolvedRepo
-
-	job := Job{
-		Account:      acctID,
-		EventID:      eventID,
-		ChannelID:    ev.ChannelID,
-		ChannelName:  cmp.Or(msg.ChannelName, chMap.ChannelName),
-		MessageTS:    ev.MessageTS,
-		ThreadTS:     msg.Message.ThreadTS,
-		Reaction:     emoji,
-		UserID:       ev.User,
-		TargetDevice: targetDevice,
-		RepoPath:     resolvedRepo,
-		UseTmux:      chMap.UseTmux,
-		Policy:       cfg.EffectiveChannelPolicy(chMap),
-		Harness:      harness,
-		SessionName:  DeterministicSessionNameForAccount(acctID, ev.ChannelID, ev.MessageTS),
-		Prompt:       FormatTaskPrompt(acctID, ev, msg, resolvedCh),
-		Permalink:    msg.Permalink,
+	req := SpawnRequest{
+		Source:     "slack",
+		DedupeKey:  eventID,
+		MessageKey: fmt.Sprintf("slack:%s:%s:%s", acctID, ev.ChannelID, ev.MessageTS),
+		Harness:    harness,
+		Name:       DeterministicSessionNameForAccount(acctID, ev.ChannelID, ev.MessageTS),
+		Devices:    EffectiveChannelDevices(chMap),
+		Strategy:   chMap.Strategy,
+		Policy:     chMap.Policy,
+		RepoPath:   chMap.RepoPath,
+		UseTmux:    chMap.UseTmux,
+		Prompt:     FormatTaskPrompt(acctID, ev, msg, chMap),
+		Meta: map[string]string{
+			"account":      acctID,
+			"channel_id":   ev.ChannelID,
+			"channel_name": cmp.Or(msg.ChannelName, chMap.ChannelName),
+			"message_ts":   ev.MessageTS,
+			"thread_ts":    msg.Message.ThreadTS,
+			"reaction":     emoji,
+			"user_id":      ev.User,
+			"permalink":    msg.Permalink,
+		},
 	}
 
-	inserted, _, err := store.EnqueueJobContext(ctx, job)
-	if err != nil {
-		// Persist failed: do NOT ACK!
-		return false, "", err
+	statusCode, sErr := spawnFn(ctx, req)
+	if sErr != nil {
+		// 4xx indicates a configuration/validation problem: ACK to avoid Slack retry storm.
+		if statusCode >= 400 && statusCode < 500 {
+			return true, sErr
+		}
+		return false, sErr
 	}
-	if inserted {
-		_ = store.SetLastDevice(scope, targetDevice)
-		return true, job.TargetDevice, nil
-	}
-	return true, "", nil
+	return true, nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

@@ -395,6 +395,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	}))
 
 	registerAgentRoutes(mux, fleet, route)
+	registerAgentJobRoutes(mux, fleet, route)
 	registerMemoryRoutes(mux, fleet, route)
 	registerSlackerRoutes(mux, fleet, route)
 	registerAssistantRoutes(mux, fleet, route)

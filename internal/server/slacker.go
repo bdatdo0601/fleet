@@ -3,47 +3,29 @@ package server
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
-	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/slacker"
 )
 
-func recordSlackerConfigPaths(fleet *core.Fleet, cfg slacker.Config) {
+func recordSlackerConfigPaths(fleet *core.Fleet, cfg slacker.Config, routing agents.RoutingConfig) {
 	if fleet.Agents == nil {
 		return
 	}
-	for dev, dc := range cfg.Devices {
-		if dc.WorkspaceDir != "" {
-			_ = fleet.Agents.RecordPath(dev, dc.WorkspaceDir, "", "slacker_config", false)
-		}
-	}
 	for _, ch := range cfg.Channels {
-		for _, dev := range cfg.EffectiveChannelDevices(ch) {
-			if resolved, err := cfg.ResolveRepoPath(dev, ch.RepoPath); err == nil && resolved != "" {
+		for _, dev := range routing.EffectiveDevices(slacker.EffectiveChannelDevices(ch)) {
+			if resolved, err := routing.ResolveRepoPath(dev, ch.RepoPath); err == nil && resolved != "" {
 				_ = fleet.Agents.RecordPath(dev, resolved, agents.RepoNameFromPath(resolved), "slacker_config", false)
 			}
 		}
 	}
-}
-
-func recordSlackerJobPath(fleet *core.Fleet, job slacker.Job, bump bool) {
-	if fleet.Agents == nil || job.RepoPath == "" || job.Reaction == "kill" || job.Reaction == "kill-all" {
-		return
-	}
-	_ = fleet.Agents.RecordPath(job.TargetDevice, job.RepoPath, agents.RepoNameFromPath(job.RepoPath), "slacker_job", bump)
 }
 
 func buildSlackerSummary(fleet *core.Fleet) map[string]any {
@@ -52,7 +34,7 @@ func buildSlackerSummary(fleet *core.Fleet) map[string]any {
 		return map[string]any{"configured": false, "enabled": false, "accounts": 0}
 	}
 	view := cfg.View()
-	counts, _ := fleet.Slacker.JobCounts()
+	counts, _ := fleet.Agents.JobCounts("slack")
 	runtimes, _ := fleet.Slacker.ListRuntimes()
 	listenerConnected := false
 	for _, rt := range runtimes {
@@ -140,10 +122,8 @@ func registerSlackerRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	registerSlackerAdminRoutes(mux, fleet, route)
-	registerSlackerJobRoutes(mux, fleet, route)
-	registerSlackerWorkerRoutes(mux, fleet, route)
 	registerSlackerAgentRoutes(mux, fleet, route)
-	registerAgentSpawnRoute(mux, fleet, route)
+	registerSlackerLegacyWorkerAliases(mux, fleet, route)
 }
 
 func registerSlackerAdminRoutes(
@@ -162,30 +142,14 @@ func registerSlackerAdminRoutes(
 		if err != nil {
 			return err
 		}
-		counts, err := fleet.Slacker.JobCounts()
+		counts, err := fleet.Agents.JobCounts("slack")
 		if err != nil {
 			return err
 		}
-		pendingCounts, err := fleet.Slacker.PendingJobCounts()
-		if err != nil {
-			pendingCounts = map[string]int{}
-		}
-		agentCounts := map[string]int{}
-		if fleet.Agents != nil {
-			if sessions, lErr := fleet.Agents.ListSessions("", "", "", "", false); lErr == nil {
-				for _, s := range sessions {
-					if s.Device != "" {
-						agentCounts[s.Device]++
-					}
-				}
-			}
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"config":         cfg.View(),
-			"runtimes":       runtimes,
-			"counts":         counts,
-			"agent_counts":   agentCounts,
-			"pending_counts": pendingCounts,
+			"config":   cfg.View(),
+			"runtimes": runtimes,
+			"counts":   counts,
 		})
 		return nil
 	}))
@@ -210,11 +174,15 @@ func registerSlackerAdminRoutes(
 		if err != nil {
 			return err
 		}
+		routing, err := agents.LoadRoutingConfig(fleet.AgentConfigPath)
+		if err != nil {
+			return err
+		}
 		activeDevs, err := fleet.ActiveDeviceNames()
 		if err != nil {
 			return err
 		}
-		next, err := slacker.ApplyUpdate(prev, upd, activeDevs)
+		next, err := slacker.ApplyUpdate(prev, upd, activeDevs, routing)
 		if err != nil {
 			return err
 		}
@@ -226,147 +194,21 @@ func registerSlackerAdminRoutes(
 		if err := slacker.SaveConfig(fleet.SlackerConfigPath, next); err != nil {
 			return err
 		}
-		recordSlackerConfigPaths(fleet, next)
+		recordSlackerConfigPaths(fleet, next, routing)
 		writeJSON(w, http.StatusOK, map[string]any{"config": next.View()})
 		return nil
 	}))
 }
 
-func registerSlackerJobRoutes(
+// registerSlackerLegacyWorkerAliases keeps /v1/slacker/worker/{poll,receipt} working for Macs
+// running an older slacker-worker LaunchAgent during rollout.
+func registerSlackerLegacyWorkerAliases(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/slacker/jobs", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		q := r.URL.Query()
-		jobs, err := fleet.Slacker.ListJobs(q.Get("device"), q.Get("status"), queryInt(r, "limit"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
-		return nil
-	}))
-
-	mux.HandleFunc("GET /v1/slacker/jobs/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		job, err := fleet.Slacker.GetJob(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		if job == nil {
-			return &core.FleetError{Msg: "job not found", Status: http.StatusNotFound}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"job": job})
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/slacker/jobs/{id}/retry", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		job, err := fleet.Slacker.RetryJob(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"job": job})
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/slacker/jobs/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		job, err := fleet.Slacker.CancelJob(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"job": job})
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/slacker/cleanup", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			OlderThan   string `json:"older_than"`
-			AllTerminal bool   `json:"all_terminal"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		var olderThan time.Duration
-		if req.OlderThan != "" {
-			d, err := time.ParseDuration(req.OlderThan)
-			if err != nil || d < 0 {
-				return &core.FleetError{Msg: "invalid older_than duration", Status: http.StatusBadRequest}
-			}
-			olderThan = d
-		}
-		prunedJobs, prunedWorkers, err := fleet.Slacker.Cleanup(olderThan, req.AllTerminal)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"pruned_jobs": prunedJobs, "pruned_workers": prunedWorkers})
-		return nil
-	}))
-}
-
-func registerSlackerWorkerRoutes(
-	mux *http.ServeMux,
-	fleet *core.Fleet,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("POST /v1/slacker/notify", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Device string `json:"device"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		if req.Device != "" {
-			fleet.Slacker.NotifyDevice(req.Device)
-		} else {
-			fleet.Slacker.NotifyAll()
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/slacker/worker/poll", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		var req struct {
-			Timeout *float64 `json:"timeout"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		timeoutSec := optFloat(req.Timeout, 30.0)
-		if timeoutSec <= 0 {
-			timeoutSec = 0.2
-		}
-		if timeoutSec > 55.0 {
-			timeoutSec = 55.0
-		}
-		job, err := fleet.Slacker.WaitForJob(r.Context(), c.Name, time.Duration(timeoutSec*float64(time.Second)), 90*time.Second)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return err
-			}
-			return err
-		}
-		if job != nil {
-			recordSlackerJobPath(fleet, *job, false)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"job": job, "device": c.Name})
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/slacker/worker/receipt", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		var rec slacker.Receipt
-		if err := readJSONBody(r, &rec); err != nil {
-			return err
-		}
-		job, err := fleet.Slacker.RecordReceipt(c.Name, rec)
-		if err != nil {
-			return err
-		}
-		if rec.Status == "launched" {
-			recordSlackerJobPath(fleet, job, true)
-		}
-		fleet.PublishSlackerReceiptEvent(job, rec)
-		writeJSON(w, http.StatusOK, map[string]any{"job": job})
-		return nil
-	}))
+	mux.HandleFunc("POST /v1/slacker/worker/poll", route(false, handleAgentWorkerPoll(fleet)))
+	mux.HandleFunc("POST /v1/slacker/worker/receipt", route(false, handleAgentWorkerReceipt(fleet)))
 }
 
 func registerSlackerAgentRoutes(
@@ -497,177 +339,6 @@ func handleSlackerSend(fleet *core.Fleet) func(http.ResponseWriter, *http.Reques
 		}
 		posted.Account = acct.ID
 		writeJSON(w, http.StatusOK, posted)
-		return nil
-	}
-}
-
-func randomHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-func registerAgentSpawnRoute(
-	mux *http.ServeMux,
-	fleet *core.Fleet,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("POST /v1/agents/spawn", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
-		var req core.SpawnAgentRequest
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		res, err := fleet.SpawnAgent(r.Context(), caller, req)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/agents/kill", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
-		var req struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		res, err := fleet.KillAgent(caller, req.SessionID)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/agents/kill-all", route(false, handleAgentKillAll(fleet)))
-}
-
-func resolveKillAllParams(fleet *core.Fleet, caller *registry.Device, rawHarness, rawDevice string) (agentHarness, sessHarness, targetDevice string, err error) {
-	cleanHarness := strings.ToLower(strings.TrimSpace(rawHarness))
-	sessHarness = "all"
-	if cleanHarness != "" && cleanHarness != "all" {
-		norm, ok := session.NormalizeHarness(cleanHarness)
-		if !ok {
-			return "", "", "", &core.FleetError{Msg: fmt.Sprintf("unknown harness %q (expected claude, agy, codex, or all)", rawHarness), Status: http.StatusBadRequest}
-		}
-		sessHarness = norm
-		if norm == session.HarnessAgy {
-			agentHarness = "antigravity"
-		} else {
-			agentHarness = norm
-		}
-	}
-	targetDevice = strings.TrimSpace(rawDevice)
-	if !core.IsAdmin(caller) {
-		if targetDevice != "" && targetDevice != caller.Name {
-			return "", "", "", &core.FleetError{Msg: fmt.Sprintf("%s cannot kill agents on %s", caller.Name, targetDevice), Status: http.StatusForbidden}
-		}
-		targetDevice = caller.Name
-	} else if targetDevice != "" {
-		activeDevs, aErr := fleet.ActiveDeviceNames()
-		if aErr != nil {
-			return "", "", "", aErr
-		}
-		if !activeDevs[targetDevice] {
-			return "", "", "", &core.FleetError{Msg: fmt.Sprintf("unknown or revoked device %q", targetDevice), Status: http.StatusBadRequest}
-		}
-	}
-	return agentHarness, sessHarness, targetDevice, nil
-}
-
-func handleAgentKillAll(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
-		var req struct {
-			Harness string `json:"harness"`
-			Device  string `json:"device"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		agentHarness, sessHarness, targetDevice, err := resolveKillAllParams(fleet, caller, req.Harness, req.Device)
-		if err != nil {
-			return err
-		}
-
-		liveSessions, err := fleet.Agents.ListSessions(targetDevice, "", agentHarness, "", false)
-		if err != nil {
-			return err
-		}
-		targetsByDevice := map[string][]session.KillTarget{}
-		for _, s := range liveSessions {
-			h, ok := session.NormalizeHarness(s.Harness)
-			if !ok {
-				h = s.Harness
-			}
-			targetsByDevice[s.Device] = append(targetsByDevice[s.Device], session.KillTarget{
-				SessionID: s.SessionID,
-				Harness:   h,
-				Name:      s.Name,
-				FullRawID: s.FullRawID,
-				PID:       s.PID,
-			})
-		}
-
-		onlineWorkers, _ := fleet.Slacker.OnlineWorkers(time.Now(), slacker.WorkerOnlineWindow)
-		var targetDevices []string
-		if targetDevice != "" {
-			targetDevices = []string{targetDevice}
-		} else {
-			devSet := map[string]bool{}
-			for d := range targetsByDevice {
-				devSet[d] = true
-			}
-			for d, online := range onlineWorkers {
-				if online {
-					devSet[d] = true
-				}
-			}
-			for d := range devSet {
-				targetDevices = append(targetDevices, d)
-			}
-			slices.Sort(targetDevices)
-		}
-
-		callerName := "admin"
-		if caller != nil && caller.Name != "" {
-			callerName = caller.Name
-		}
-		var jobs []slacker.Job
-		var offlineDevices []string
-		for _, dev := range targetDevices {
-			targetsJSON, _ := json.Marshal(targetsByDevice[dev])
-			_, job, jErr := fleet.Slacker.EnqueueJob(slacker.Job{
-				Account:      "ui",
-				EventID:      "ui-killall-" + dev + "-" + randomHex(6),
-				ChannelName:  "web-ui",
-				Reaction:     "kill-all",
-				UserID:       callerName,
-				TargetDevice: dev,
-				Harness:      sessHarness,
-				SessionName:  "kill-all-" + sessHarness,
-				Prompt:       string(targetsJSON),
-			})
-			if jErr != nil {
-				return jErr
-			}
-			jobs = append(jobs, job)
-			if !onlineWorkers[dev] {
-				offlineDevices = append(offlineDevices, dev)
-			}
-		}
-		for _, s := range liveSessions {
-			_ = fleet.Agents.DeregisterAny(s.SessionID)
-		}
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":              true,
-			"harness":         cmp.Or(agentHarness, "all"),
-			"deregistered":    len(liveSessions),
-			"devices":         targetDevices,
-			"offline_devices": offlineDevices,
-			"jobs":            jobs,
-		})
 		return nil
 	}
 }

@@ -23,7 +23,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/session"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/system"
 	"github.com/bdatdo0601/fleet/internal/waiter"
 )
@@ -64,6 +63,13 @@ Lifecycle & Relay:
   kill-all --yes [--harness claude|agy|codex|all] [--device DEV] [--json]
   wait     --session SID [--harness H] [--timeout S] [--poll-timeout S]
   relay    [--harness H[,H2...]] [--poll-timeout S] [--agentapi PATH]
+
+Jobs, Workers & Routing:
+  jobs     [--device D] [--status S] [--source S] [--limit N] [--json]
+           inspect|retry|cancel JOB_ID | cleanup [--older-than 168h] [--yes]
+  worker   [--once] [--poll-timeout S] [--use-rex | --use-tmux] [--policy auto|bypass|safe]
+           install|start|stop|status|logs
+  routing  ls | workspace DEVICE DIR | workspace rm DEVICE | default [--devices D1,D2] ...
 `
 }
 
@@ -151,7 +157,7 @@ func postLocalReceipt(api, jobID, sessionName, backend, status, errMsg string) {
 	if api == "" || jobID == "" {
 		return
 	}
-	_ = client.Call(api, http.MethodPost, "/v1/slacker/worker/receipt", slacker.Receipt{
+	_ = client.Call(api, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
 		JobID:       jobID,
 		ReceiptID:   fmt.Sprintf("local-%s-%d", jobID, time.Now().UnixNano()),
 		SessionName: sessionName,
@@ -807,7 +813,7 @@ func readSpawnPrompt(promptFlag, promptFile string, fromStdin bool, cio *IO) (st
 	return "", nil
 }
 
-func runLocalSpawnFallback(api string, job slacker.Job, fallbackPol session.Policy, localDev string, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
+func runLocalSpawnFallback(api string, job agents.Job, fallbackPol session.Policy, localDev string, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
 	dir := expandUserHomePath(job.RepoPath)
 	jobPol, _ := session.ParsePolicy(job.Policy, fallbackPol)
 	var outBuf, errBuf strings.Builder
@@ -873,7 +879,7 @@ func validateSpawnInputs(harnessRaw, name, policyRaw string, useRex, useTmux boo
 	return harness, pol, nil
 }
 
-func renderQueuedSpawn(api string, job slacker.Job, workerOnline, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
+func renderQueuedSpawn(api string, job agents.Job, workerOnline, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
 	var watch *agents.Watch
 	if watchOpts.Enabled {
 		var wErr error
@@ -897,7 +903,7 @@ func renderQueuedSpawn(api string, job slacker.Job, workerOnline, jsonOut bool, 
 		cio.printf("watching %s/%s (id=%s events=%s)\n", job.TargetDevice, job.SessionName, watch.ID, strings.Join(watch.Events, ","))
 	}
 	if !workerOnline {
-		cio.printf("warning: worker on %s is offline; session will start when `fleet slacker worker` connects\n", job.TargetDevice)
+		cio.printf("warning: worker on %s is offline; session will start when `fleet agents worker` connects\n", job.TargetDevice)
 	}
 	return nil
 }
@@ -922,10 +928,11 @@ func dispatchSpawnRequest(harness string, pol session.Policy, name, deviceFlag, 
 		repoPath = cwd
 	}
 	var spawnResp struct {
-		Job          slacker.Job `json:"job"`
-		WorkerOnline bool        `json:"worker_online"`
+		Job          agents.Job `json:"job"`
+		WorkerOnline bool       `json:"worker_online"`
 	}
 	err := client.Call(api, http.MethodPost, "/v1/agents/spawn", map[string]any{
+		"source":    "cli",
 		"harness":   harness,
 		"name":      strings.TrimSpace(name),
 		"devices":   devs,
@@ -1024,11 +1031,11 @@ func cmdAgentsKill(args []string, cio *IO) error {
 	}
 
 	var killResp struct {
-		OK           bool        `json:"ok"`
-		SessionID    string      `json:"session_id"`
-		Device       string      `json:"device"`
-		Job          slacker.Job `json:"job"`
-		WorkerOnline bool        `json:"worker_online"`
+		OK           bool       `json:"ok"`
+		SessionID    string     `json:"session_id"`
+		Device       string     `json:"device"`
+		Job          agents.Job `json:"job"`
+		WorkerOnline bool       `json:"worker_online"`
 	}
 	if err := client.Call(api, http.MethodPost, "/v1/agents/kill", map[string]string{
 		"session_id": detail.SessionID,
@@ -1131,12 +1138,12 @@ func cmdAgentsKillAll(args []string, cio *IO) error {
 	}
 
 	var kaResp struct {
-		OK             bool          `json:"ok"`
-		Harness        string        `json:"harness"`
-		Deregistered   int           `json:"deregistered"`
-		Devices        []string      `json:"devices"`
-		OfflineDevices []string      `json:"offline_devices"`
-		Jobs           []slacker.Job `json:"jobs"`
+		OK             bool         `json:"ok"`
+		Harness        string       `json:"harness"`
+		Deregistered   int          `json:"deregistered"`
+		Devices        []string     `json:"devices"`
+		OfflineDevices []string     `json:"offline_devices"`
+		Jobs           []agents.Job `json:"jobs"`
 	}
 	if err := client.Call(api, http.MethodPost, "/v1/agents/kill-all", map[string]string{
 		"harness": strings.TrimSpace(*harnessFlag),
@@ -1500,42 +1507,33 @@ func cmdAgentsWatch(args []string, cio *IO) error {
 
 func cmdAgents(args []string, cio *IO) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		switch args[0] {
-		case "help":
+		if args[0] == "help" {
 			_, _ = io.WriteString(cio.Stdout, agentsUsageText())
 			return nil
-		case "ls":
-			return cmdAgentsList(args[1:], cio)
-		case "inspect":
-			return cmdAgentsInspect(args[1:], cio)
-		case "paths":
-			return cmdAgentsPaths(args[1:], cio)
-		case "send":
-			return cmdAgentsSend(args[1:], cio)
-		case "inbox":
-			return cmdAgentsInbox(args[1:], cio)
-		case "ask":
-			return cmdAgentsAsk(args[1:], cio)
-		case "watches":
-			return cmdAgentsWatches(args[1:], cio)
-		case "unwatch":
-			return cmdAgentsUnwatch(args[1:], cio)
-		case "rename":
-			return cmdAgentsRename(args[1:], cio)
-		case "listen":
-			return cmdAgentsListen(args[1:], cio)
-		case "watch":
-			return cmdAgentsWatch(args[1:], cio)
-		case "spawn":
-			return cmdAgentsSpawn(args[1:], cio)
-		case "kill":
-			return cmdAgentsKill(args[1:], cio)
-		case "kill-all":
-			return cmdAgentsKillAll(args[1:], cio)
-		case "wait":
-			return cmdAgentsWait(args[1:], cio)
-		case "relay":
-			return cmdAgentsRelay(args[1:], cio)
+		}
+		handlers := map[string]func([]string, *IO) error{
+			"ls":       cmdAgentsList,
+			"inspect":  cmdAgentsInspect,
+			"paths":    cmdAgentsPaths,
+			"send":     cmdAgentsSend,
+			"inbox":    cmdAgentsInbox,
+			"ask":      cmdAgentsAsk,
+			"watches":  cmdAgentsWatches,
+			"unwatch":  cmdAgentsUnwatch,
+			"rename":   cmdAgentsRename,
+			"listen":   cmdAgentsListen,
+			"watch":    cmdAgentsWatch,
+			"spawn":    cmdAgentsSpawn,
+			"kill":     cmdAgentsKill,
+			"kill-all": cmdAgentsKillAll,
+			"wait":     cmdAgentsWait,
+			"relay":    cmdAgentsRelay,
+			"worker":   cmdAgentsWorker,
+			"jobs":     cmdAgentsJobs,
+			"routing":  cmdAgentsRouting,
+		}
+		if fn, ok := handlers[args[0]]; ok {
+			return fn(args[1:], cio)
 		}
 	}
 	return cmdAgentsList(args, cio)

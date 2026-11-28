@@ -365,6 +365,11 @@ func rexShow(spec Spec, sessionID string, stderr io.Writer) bool {
 	return shown
 }
 
+func currentWorkingDir() string {
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
 func readPromptFileIfSet(path string) (string, error) {
 	if path == "" {
 		return "", nil
@@ -486,7 +491,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		if err != nil {
 			return err
 		}
-		args, err := BuildHarnessArgs(spec, name, self, curResume, prompt, pol)
+		args, err := BuildHarnessArgsForDir(spec, name, currentWorkingDir(), self, curResume, prompt, pol)
 		if err != nil {
 			return err
 		}

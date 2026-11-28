@@ -64,6 +64,15 @@ function buildAlerts(ov, navigate) {
       "#devices",
     );
   }
+  if (ov.agent_jobs && ov.agent_jobs.failed_jobs > 0) {
+    pushAlert(
+      "warn",
+      "Spawn Jobs",
+      `${ov.agent_jobs.failed_jobs} agent spawn/kill job(s) failed.`,
+      "Inspect Jobs",
+      "#agents/jobs",
+    );
+  }
   if (ov.curator && ov.curator.last_error) {
     pushAlert("danger", "Curator", `Curator last error: ${ov.curator.last_error}`, "Open Curator", "#memory/curator");
   } else if (ov.curator && ov.curator.failed_jobs > 0) {
@@ -269,11 +278,12 @@ export async function renderOverview(root, ctx) {
   if (state.isAdmin && ov.slacker) {
     const slk = ov.slacker;
     const slkLabel = slk.enabled ? (slk.listener_connected ? "Online" : "Enabled") : slk.configured ? "Disabled" : "Not set";
+    const jobsSummary = ov.agent_jobs ? `${ov.agent_jobs.online_workers || 0} worker(s)` : `${slk.queued_jobs || 0} queued`;
     summaryGrid.appendChild(
       summaryCard(
         "Slacker",
         slkLabel,
-        `${slk.channels || 0} ch · ${slk.queued_jobs || 0} queued · ${slk.failed_jobs || 0} failed`,
+        `${slk.accounts || 0} acct · ${slk.channels || 0} ch · ${jobsSummary}`,
         "#slacker",
         badge(slkLabel, slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"),
       ),

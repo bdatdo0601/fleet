@@ -527,12 +527,15 @@ export async function fetchPathsCatalog(device = "", opts = {}) {
   }
 }
 
-export function isWorkerOnline(runtimes, dev, nowMs = Date.now()) {
-  const rt = (runtimes || []).find((r) => r.role === `worker:${dev}`);
-  if (!rt || !rt.connected) {
+export function isWorkerOnline(workersOrRuntimes, dev, nowMs = Date.now()) {
+  const row = (workersOrRuntimes || []).find((r) => r.device === dev || r.role === `worker:${dev}`);
+  if (!row || (!row.online && !row.connected)) {
     return false;
   }
-  const ts = Date.parse(rt.last_poll_at || rt.updated_at || "");
+  if (row.online === true && !row.last_poll_at && !row.updated_at) {
+    return true;
+  }
+  const ts = Date.parse(row.last_poll_at || row.updated_at || "");
   return Number.isFinite(ts) && nowMs - ts <= 90 * 1000;
 }
 

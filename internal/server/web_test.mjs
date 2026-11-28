@@ -23,7 +23,7 @@ import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, start
 import { classifyWidgetAction } from "./web/chat.js";
 import { canMergeTopics, filterTopicsForAutocomplete, findTopicTrigger, parseSlashMerge, sortTopicsForDrawer } from "./web/chat_topics.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
-import { bucketAgentSessions } from "./web/agents.js";
+import { bucketAgentJobs, bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
 import { bucketSlackerJobs } from "./web/slacker.js";
 
@@ -496,6 +496,13 @@ test("formatBytes, formatMessageTarget, and isWorkerOnline behave consistently",
   assert.equal(isWorkerOnline(runtimes, "old", now), false);
   assert.equal(isWorkerOnline(runtimes, "off", now), false);
   assert.equal(isWorkerOnline(runtimes, "missing", now), false);
+
+  const workers = [
+    { device: "laptop", online: true, connected: true, last_poll_at: "2026-11-28T11:59:20Z" },
+    { device: "mbpppf2", online: false, connected: false, last_poll_at: "2026-11-28T11:50:00Z" },
+  ];
+  assert.equal(isWorkerOnline(workers, "laptop", now), true);
+  assert.equal(isWorkerOnline(workers, "mbpppf2", now), false);
 });
 
 test("parseMCPOAuthPaste and buildMCPOAuthRedirectURI handle URLs, errors, and codes", () => {
@@ -800,6 +807,7 @@ test("bucketAgentSessions, bucketProposals, and bucketSlackerJobs group items ac
   assert.deepEqual(jobs.active.map((j) => j.id), [1, 2]);
   assert.deepEqual(jobs.launched.map((j) => j.id), [3]);
   assert.deepEqual(jobs.failed.map((j) => j.id), [4, 5]);
+  assert.equal(bucketSlackerJobs, bucketAgentJobs);
 });
 
 test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, dedupes base URL, validates JSON, and reloads timers in-place", async () => {

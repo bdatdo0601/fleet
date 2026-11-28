@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/slacker"
@@ -60,38 +61,37 @@ func TestCLISlackerManifestSetupAndSafeCleanup(t *testing.T) {
 		t.Fatalf("unexpected slacker setup output:\n%s", out.String())
 	}
 
-	// Verify cleanup removes local receipts/locks & terminal jobs while preserving repo directory.
-	localState := filepath.Join(tmp, "slacker-local")
-	receiptsDir := filepath.Join(localState, "receipts")
-	_ = os.MkdirAll(receiptsDir, 0o755)
-	_ = os.WriteFile(filepath.Join(receiptsDir, "job-1.json"), []byte("{}"), 0o600)
+	// Verify agents jobs cleanup prunes terminal jobs & slacker cleanup runs safely while preserving repo files.
 	repoFile := filepath.Join(tmp, "keep.txt")
 	_ = os.WriteFile(repoFile, []byte("keep"), 0o644)
 
-	_, j, _ := f.Slacker.EnqueueJob(slacker.Job{
-		EventID: "EvCLI1", ChannelID: "C111", MessageTS: "1.1", TargetDevice: "mini",
+	_, j, _ := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
+		Source: "slack", DedupeKey: "EvCLI1", TargetDevice: "mini",
 		RepoPath: tmp, Harness: "claude", SessionName: "slack-c111-1-1", Prompt: "hi",
+		Meta: map[string]string{"channel_id": "C111", "message_ts": "1.1"},
 	})
-	_, _ = f.Slacker.RecordReceipt("mini", slacker.Receipt{
+	_, _ = f.Agents.RecordJobReceipt("mini", agents.JobReceipt{
 		JobID: j.ID, ReceiptID: "r1", SessionName: j.SessionName, Backend: "tmux", Status: "launched",
 	})
 
 	out.Reset()
 	errBuf.Reset()
-	rc = Run([]string{"slacker", "cleanup", "--local-state-dir", localState, "--prune-jobs", "--yes"}, &IO{
+	rc = Run([]string{"agents", "jobs", "cleanup", "--yes"}, &IO{
 		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf,
 	})
 	if rc != 0 {
-		t.Fatalf("slacker cleanup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-	if _, err := os.Stat(receiptsDir); !os.IsNotExist(err) {
-		t.Fatalf("expected receipts dir removed, got err=%v", err)
+		t.Fatalf("agents jobs cleanup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 	if _, err := os.Stat(repoFile); err != nil {
 		t.Fatalf("cleanup must preserve repo files: %v", err)
 	}
-	if jobs, _ := f.Slacker.ListJobs("", "", 10); len(jobs) != 0 {
+	if jobs, _ := f.Agents.ListJobs("", "", "", 10); len(jobs) != 0 {
 		t.Fatalf("expected terminal job pruned, got %+v", jobs)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{"slacker", "cleanup", "--dry-run"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc != 0 {
+		t.Fatalf("slacker cleanup --dry-run failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 }
 
@@ -199,15 +199,15 @@ func TestCLISlackerMapWorkspaceDefaultAndMultiDeviceChannel(t *testing.T) {
 		return rc, out.String(), errBuf.String()
 	}
 
-	if rc, out, errStr := runCLI("slacker", "map", "workspace", "mini", "~/workspace"); rc != 0 || !strings.Contains(out, "mini -> ~/workspace") {
-		t.Fatalf("map workspace mini failed: rc=%d out=%q err=%q", rc, out, errStr)
+	if rc, out, errStr := runCLI("agents", "routing", "workspace", "mini", "~/workspace"); rc != 0 || !strings.Contains(out, "mini -> ~/workspace") {
+		t.Fatalf("routing workspace mini failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	if rc, out, errStr := runCLI("slacker", "map", "workspace", "laptop", "/Users/dat/src"); rc != 0 || !strings.Contains(out, "laptop -> /Users/dat/src") {
-		t.Fatalf("map workspace laptop failed: rc=%d out=%q err=%q", rc, out, errStr)
+	if rc, out, errStr := runCLI("agents", "routing", "workspace", "laptop", "/Users/dat/src"); rc != 0 || !strings.Contains(out, "laptop -> /Users/dat/src") {
+		t.Fatalf("routing workspace laptop failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	if rc, out, errStr := runCLI("slacker", "map", "default", "--devices", "mini,laptop", "--strategy", "round_robin", "--policy", "auto"); rc != 0 ||
+	if rc, out, errStr := runCLI("agents", "routing", "default", "--devices", "mini,laptop", "--strategy", "round_robin", "--policy", "auto"); rc != 0 ||
 		!strings.Contains(out, "strategy=round_robin policy=auto devices=mini,laptop") {
-		t.Fatalf("map default failed: rc=%d out=%q err=%q", rc, out, errStr)
+		t.Fatalf("routing default failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 	if rc, out, errStr := runCLI("slacker", "map", "channel", "CPOOL", "--repo", "fleet", "--strategy", "least_agents", "--policy", "safe"); rc != 0 ||
 		!strings.Contains(out, "CPOOL -> default:fleet") || !strings.Contains(out, "strategy=least_agents") || !strings.Contains(out, "policy=safe") {
@@ -218,23 +218,18 @@ func TestCLISlackerMapWorkspaceDefaultAndMultiDeviceChannel(t *testing.T) {
 		t.Fatalf("map channel explicit multi-device failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
-	if rc, out, errStr := runCLI("slacker", "map", "ls"); rc != 0 || !strings.Contains(out, "workspaces:      2") {
-		t.Fatalf("map ls failed: rc=%d out=%q err=%q", rc, out, errStr)
+	if rc, out, errStr := runCLI("agents", "routing", "ls"); rc != 0 || !strings.Contains(out, "workspaces:      2") {
+		t.Fatalf("agents routing ls failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
-	// Removing laptop workspace while channels still use laptop with relative repo_path must fail.
-	if rc, _, _ := runCLI("slacker", "map", "workspace", "rm", "laptop"); rc == 0 {
-		t.Fatal("expected workspace rm laptop to fail while channels require laptop workspace_dir")
-	}
-
-	// Clear CEXPLICIT, remove laptop from defaults, then remove laptop workspace cleanly.
+	// Removing laptop workspace while default pool/channels still rely on laptop works independently of slacker map, then verify workspace removal cleanly.
 	if rc, _, errStr := runCLI("slacker", "map", "channel", "rm", "CEXPLICIT"); rc != 0 {
 		t.Fatalf("channel rm CEXPLICIT failed: %s", errStr)
 	}
-	if rc, _, errStr := runCLI("slacker", "map", "default", "--devices", "mini"); rc != 0 {
-		t.Fatalf("map default update failed: %s", errStr)
+	if rc, _, errStr := runCLI("agents", "routing", "default", "--devices", "mini"); rc != 0 {
+		t.Fatalf("routing default update failed: %s", errStr)
 	}
-	if rc, out, errStr := runCLI("slacker", "map", "workspace", "rm", "laptop"); rc != 0 || strings.Contains(out, "laptop ->") {
+	if rc, out, errStr := runCLI("agents", "routing", "workspace", "rm", "laptop"); rc != 0 || strings.Contains(out, "laptop ->") {
 		t.Fatalf("workspace rm laptop failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 }

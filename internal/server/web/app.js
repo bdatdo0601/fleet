@@ -230,6 +230,7 @@ function renderTopbar(ov, activeSection) {
       const overflowAttention = Boolean(
         ov &&
           ((ov.devices && (ov.devices.expiring_soon > 0 || ov.devices.outdated > 0)) ||
+            (ov.agent_jobs && ov.agent_jobs.failed_jobs > 0) ||
             (ov.slacker && ov.slacker.failed_jobs > 0)),
       );
       mobileNav.appendChild(
@@ -631,7 +632,7 @@ function setAutoRefresh(ms) {
   if (ms > 0) {
     refreshTimer = setInterval(() => {
       const { section, sub } = parseHash();
-      const skipSection = section === "system" || section === "slacker" || section === "chat" || section === "skills" || (section === "memory" && sub === "curator") || (section === "agents" && sub === "messages");
+      const skipSection = section === "system" || section === "slacker" || section === "chat" || section === "skills" || (section === "memory" && sub === "curator") || (section === "agents" && (sub === "messages" || sub === "routing"));
       const ae = document.activeElement;
       const typing = Boolean(ae && ae.closest("#app-main") && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
       if (document.hidden || state.modalOpen || state.editing || typing || skipSection || navigator.onLine === false) {

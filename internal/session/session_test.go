@@ -1363,3 +1363,58 @@ exec sleep 30
 		t.Fatalf("expected replaced Rex session to be active, got (%v, %q)", exists, gotBackend)
 	}
 }
+
+func TestDiscoverUnapprovedClaudeMCPServersAndArgs(t *testing.T) {
+	se := newSessionEnv(t)
+	repoDir := filepath.Join(se.base, "ws", "fleet")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Parent HOME/.mcp.json defines "cubic", project/.mcp.json defines "proj-mcp" and "approved-mcp".
+	if err := os.WriteFile(filepath.Join(se.base, ".mcp.json"), []byte(`{"mcpServers":{"cubic":{"command":"echo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".mcp.json"), []byte(`{"mcpServers":{"proj-mcp":{"command":"echo"},"approved-mcp":{"command":"echo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Mark "approved-mcp" decided in ~/.claude.json projects entry for canonical path.
+	canonRepo, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		canonRepo = repoDir
+	}
+	claudeJSON := map[string]any{
+		"projects": map[string]any{
+			canonRepo: map[string]any{
+				"enabledMcpjsonServers": []string{"approved-mcp"},
+			},
+		},
+	}
+	b, _ := json.Marshal(claudeJSON)
+	if err := os.WriteFile(filepath.Join(se.base, ".claude.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := DiscoverUnapprovedClaudeMCPServers(repoDir)
+	if !slices.Equal(got, []string{"cubic", "proj-mcp"}) {
+		t.Fatalf("expected unapproved [cubic proj-mcp], got %v", got)
+	}
+
+	cSpec, _ := GetSpec(HarnessClaude)
+	args, err := BuildHarnessArgsForDir(cSpec, "s-mcp", repoDir, "/bin/fleet", "", "fix", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := slices.Index(args, "--settings")
+	if idx < 0 || idx+1 >= len(args) {
+		t.Fatalf("expected --settings flag in claude args, got %v", args)
+	}
+	var settings struct {
+		Disabled []string `json:"disabledMcpjsonServers"`
+	}
+	if err := json.Unmarshal([]byte(args[idx+1]), &settings); err != nil {
+		t.Fatalf("parse --settings %q: %v", args[idx+1], err)
+	}
+	if !slices.Equal(settings.Disabled, []string{"cubic", "proj-mcp"}) {
+		t.Fatalf("unexpected disabledMcpjsonServers: %+v", settings)
+	}
+}

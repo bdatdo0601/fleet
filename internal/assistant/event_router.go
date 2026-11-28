@@ -131,7 +131,7 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 			return routeEscalateGeneral, "general"
 		}
 		return routeOpsNotify, "fleet-ops"
-	case "slacker.job":
+	case "agent.job", "slacker.job":
 		if status, _ := ev.Payload["status"].(string); ev.Severity == "error" || status == "failed" {
 			return routeTriage, "fleet-ops"
 		}

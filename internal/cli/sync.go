@@ -273,6 +273,7 @@ func syncOwnerPost(cio *IO, stamp string, node client.NodeConfig) {
 		label string
 		name  string
 	}{
+		{paths.AgentWorkerLabel, "agent-worker"},
 		{paths.SlackerWorkerLabel, "slacker-worker"},
 		{paths.AgentRelayLabel, "agent-relay"},
 		{paths.SandboxAgentLabel, "sandbox-agent"},
@@ -421,7 +422,7 @@ func cmdStatus(args []string, cio *IO) error {
 			}
 		}
 	}
-	for _, label := range []string{paths.SlackerWorkerLabel, paths.AgentRelayLabel, paths.SandboxAgentLabel} {
+	for _, label := range []string{paths.AgentWorkerLabel, paths.SlackerWorkerLabel, paths.AgentRelayLabel, paths.SandboxAgentLabel} {
 		if _, err := os.Stat(system.LaunchAgentPath(label)); err == nil {
 			st := "NOT loaded"
 			if system.UserAgentLoaded(label) {

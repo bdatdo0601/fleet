@@ -8,42 +8,58 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/session"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 )
 
 // SpawnAgentRequest configures Fleet.SpawnAgent.
 type SpawnAgentRequest struct {
-	Harness  string   `json:"harness"`
-	Name     string   `json:"name"`
-	Device   string   `json:"device"`
-	Devices  []string `json:"devices"`
-	Strategy string   `json:"strategy"`
-	Policy   string   `json:"policy"`
-	Model    string   `json:"model"`
-	RepoPath string   `json:"repo_path"`
-	Prompt   string   `json:"prompt"`
-	UseTmux  bool     `json:"use_tmux"`
+	Source     string            `json:"source"`
+	DedupeKey  string            `json:"dedupe_key"`
+	MessageKey string            `json:"message_key"`
+	Harness    string            `json:"harness"`
+	Name       string            `json:"name"`
+	Device     string            `json:"device"`
+	Devices    []string          `json:"devices"`
+	Strategy   string            `json:"strategy"`
+	Policy     string            `json:"policy"`
+	Model      string            `json:"model"`
+	RepoPath   string            `json:"repo_path"`
+	Prompt     string            `json:"prompt"`
+	UseTmux    bool              `json:"use_tmux"`
+	Meta       map[string]string `json:"meta"`
 }
 
-// SpawnAgentResult reports the queued Slacker job and target worker availability.
+// SpawnAgentResult reports the queued agent job and target worker availability.
 type SpawnAgentResult struct {
-	Job          slacker.Job `json:"job"`
-	WorkerOnline bool        `json:"worker_online"`
+	Job          agents.Job `json:"job"`
+	WorkerOnline bool       `json:"worker_online"`
+	Deduplicated bool       `json:"deduplicated,omitempty"`
 }
 
-// KillAgentResult reports a queued Slacker kill job.
+// KillAgentResult reports a queued agent kill job.
 type KillAgentResult struct {
-	OK           bool        `json:"ok"`
-	SessionID    string      `json:"session_id"`
-	Device       string      `json:"device"`
-	Job          slacker.Job `json:"job"`
-	WorkerOnline bool        `json:"worker_online"`
+	OK           bool       `json:"ok"`
+	SessionID    string     `json:"session_id"`
+	Device       string     `json:"device"`
+	Job          agents.Job `json:"job"`
+	WorkerOnline bool       `json:"worker_online"`
+}
+
+// KillAllResult reports queued kill-all jobs across target devices.
+type KillAllResult struct {
+	OK             bool         `json:"ok"`
+	Harness        string       `json:"harness"`
+	Deregistered   int          `json:"deregistered"`
+	Devices        []string     `json:"devices"`
+	OfflineDevices []string     `json:"offline_devices"`
+	Jobs           []agents.Job `json:"jobs"`
 }
 
 // InternalAdminCaller returns the trusted in-process admin device identity for internal callers such as the assistant.
@@ -64,20 +80,19 @@ func dedupDevices(req SpawnAgentRequest) []string {
 	} else if strings.TrimSpace(req.Device) != "" {
 		rawDevs = []string{req.Device}
 	}
-	seen := make(map[string]bool, len(rawDevs))
-	var devs []string
-	for _, d := range rawDevs {
-		d = strings.TrimSpace(d)
-		if d == "" || seen[d] {
-			continue
-		}
-		seen[d] = true
-		devs = append(devs, d)
-	}
-	return devs
+	return agents.NormalizeDeviceList(rawDevs)
 }
 
-func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentRequest, cfg slacker.Config) ([]string, error) {
+func formatActiveDeviceList(activeDevs map[string]bool) string {
+	names := make([]string, 0, len(activeDevs))
+	for name := range activeDevs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
+func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentRequest, cfg agents.RoutingConfig) ([]string, error) {
 	if caller == nil {
 		return nil, newFleetErr("caller authentication required", http.StatusUnauthorized)
 	}
@@ -89,7 +104,7 @@ func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentReque
 		}
 		for _, d := range devs {
 			if !activeDevs[d] {
-				return nil, newFleetErr(fmt.Sprintf("unknown or revoked device %q", d), http.StatusBadRequest)
+				return nil, newFleetErr(fmt.Sprintf("unknown or revoked device %q (active devices: %s)", d, formatActiveDeviceList(activeDevs)), http.StatusBadRequest)
 			}
 			if !IsAdmin(caller) && d != caller.Name {
 				return nil, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, d), http.StatusForbidden)
@@ -103,41 +118,23 @@ func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentReque
 	return nil, nil
 }
 
-func (f *Fleet) buildSpawnChannel(devs []string, strat, pol, repoPath string, useTmux bool, cfg slacker.Config) slacker.ChannelMapping {
-	singleDev := ""
+func (f *Fleet) resolveSpawnRepoAndScope(devs []string, req SpawnAgentRequest, cfg agents.RoutingConfig) (repoPath, scope string) {
+	repoPath = strings.TrimSpace(req.RepoPath)
 	if len(devs) == 1 {
-		singleDev = devs[0]
-	}
-	ch := slacker.ChannelMapping{
-		ChannelID: strings.Join(devs, ","),
-		Device:    singleDev,
-		Devices:   devs,
-		Strategy:  strat,
-		Policy:    pol,
-		RepoPath:  strings.TrimSpace(repoPath),
-		UseTmux:   useTmux,
-	}
-	if len(devs) == 1 {
-		if lh, lErr := f.Registry.Lighthouse(); lErr == nil && lh != nil && devs[0] == lh.Name && ch.RepoPath == "" && strings.TrimSpace(cfg.Devices[lh.Name].WorkspaceDir) == "" {
-			ch.RepoPath = "~"
+		if lh, lErr := f.Registry.Lighthouse(); lErr == nil && lh != nil && devs[0] == lh.Name && repoPath == "" && strings.TrimSpace(cfg.Devices[lh.Name].WorkspaceDir) == "" {
+			repoPath = "~"
 		}
 	}
-	return ch
-}
-
-func (f *Fleet) sessionDeviceCounts(context.Context) (map[string]int, error) {
-	counts := map[string]int{}
-	if f.Agents == nil {
-		return counts, nil
+	switch {
+	case req.Source == "slack" && req.Meta != nil && req.Meta["channel_id"] != "":
+		acct := cmp.Or(req.Meta["account"], "default")
+		scope = "slack:" + acct + ":" + req.Meta["channel_id"]
+	case len(devs) > 0:
+		scope = "devs:" + strings.Join(devs, ",")
+	default:
+		scope = "default"
 	}
-	if sessions, err := f.Agents.ListSessions("", "", "", "", false); err == nil {
-		for _, s := range sessions {
-			if s.Device != "" {
-				counts[s.Device]++
-			}
-		}
-	}
-	return counts, nil
+	return repoPath, scope
 }
 
 func resolveSpawnSessionName(harness, rawName string) (string, error) {
@@ -166,7 +163,7 @@ func (f *Fleet) defaultSpawnHarness(req SpawnAgentRequest) string {
 	return req.Harness
 }
 
-// SpawnAgent queues a Slacker spawn job on the selected Mac device and records tracked paths.
+// SpawnAgent queues an agent spawn job on the selected Mac device and records tracked paths.
 func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
 	if caller == nil {
 		return SpawnAgentResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
@@ -180,15 +177,15 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	strat, err := slacker.NormalizeStrategy(req.Strategy)
+	strat, err := agents.NormalizeStrategy(req.Strategy)
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	pol, err := slacker.NormalizePolicy(req.Policy)
+	pol, err := agents.NormalizePolicy(req.Policy)
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	cfg, err := slacker.LoadConfig(f.SlackerConfigPath)
+	cfg, err := agents.LoadRoutingConfig(f.AgentConfigPath)
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
@@ -196,53 +193,58 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	ch := f.buildSpawnChannel(devs, strat, pol, req.RepoPath, req.UseTmux, cfg)
+	repoPath, scope := f.resolveSpawnRepoAndScope(devs, req, cfg)
 
 	f.spawnMu.Lock()
 	defer f.spawnMu.Unlock()
 
 	now := time.Now()
-	targetDevice, resolvedRepo, scope, err := slacker.SelectTarget(ctx, cfg, "ui", ch, f.Slacker, f.sessionDeviceCounts, now)
+	targetDevice, resolvedRepo, usedScope, err := agents.SelectTargetDevice(cfg, scope, devs, strat, repoPath, f.Agents, now)
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	onlineWorkers, _ := f.Slacker.OnlineWorkers(now, slacker.WorkerOnlineWindow)
+	onlineWorkers, _ := f.Agents.OnlineWorkers(now, agents.WorkerOnlineWindow)
 	workerOnline := onlineWorkers[targetDevice]
 
+	source := cmp.Or(strings.TrimSpace(req.Source), "api")
+	if !IsAdmin(caller) && source == "slack" {
+		source = "api"
+	}
 	callerName := cmp.Or(caller.Name, "admin")
-	inserted, job, err := f.Slacker.EnqueueJobContext(ctx, slacker.Job{
-		Account:      "ui",
-		EventID:      "ui-" + randomHex(8),
-		ChannelName:  "web-ui",
-		Reaction:     "spawn",
-		UserID:       callerName,
+	inserted, job, err := f.Agents.EnqueueJobContext(ctx, agents.Job{
+		Source:       source,
+		Action:       "spawn",
+		DedupeKey:    strings.TrimSpace(req.DedupeKey),
+		MessageKey:   strings.TrimSpace(req.MessageKey),
+		RequestedBy:  callerName,
 		TargetDevice: targetDevice,
 		RepoPath:     resolvedRepo,
 		UseTmux:      req.UseTmux,
-		Policy:       cfg.EffectiveChannelPolicy(ch),
+		Policy:       cfg.EffectivePolicy(pol),
 		Model:        strings.TrimSpace(req.Model),
 		Harness:      harness,
 		SessionName:  sessName,
 		Prompt:       strings.TrimSpace(req.Prompt),
+		Meta:         req.Meta,
 	})
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
 	if inserted {
-		_ = f.Slacker.SetLastDevice(scope, targetDevice)
-		if f.Agents != nil && resolvedRepo != "" && resolvedRepo != "~" {
+		_ = f.Agents.SetLastDevice(usedScope, targetDevice)
+		if resolvedRepo != "" && resolvedRepo != "~" {
 			_ = f.Agents.RecordPath(targetDevice, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
 		}
 	}
-	return SpawnAgentResult{Job: job, WorkerOnline: workerOnline}, nil
+	return SpawnAgentResult{Job: job, WorkerOnline: workerOnline, Deduplicated: !inserted}, nil
 }
 
-// KillAgent queues a Slacker kill job for target sessionID and deregisters it immediately.
+// KillAgent queues an agent kill job for target sessionID and deregisters it immediately.
 func (f *Fleet) KillAgent(caller *registry.Device, sessionID string) (KillAgentResult, error) {
 	return f.KillAgentContext(context.Background(), caller, sessionID)
 }
 
-// KillAgentContext queues a Slacker kill job for target sessionID using ctx and deregisters it immediately.
+// KillAgentContext queues an agent kill job for target sessionID using ctx and deregisters it immediately.
 func (f *Fleet) KillAgentContext(ctx context.Context, caller *registry.Device, sessionID string) (KillAgentResult, error) {
 	if caller == nil {
 		return KillAgentResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
@@ -268,14 +270,12 @@ func (f *Fleet) KillAgentContext(ctx context.Context, caller *registry.Device, s
 		FullRawID: detail.FullRawID,
 		PID:       detail.PID,
 	})
-	onlineWorkers, _ := f.Slacker.OnlineWorkers(time.Now(), slacker.WorkerOnlineWindow)
+	onlineWorkers, _ := f.Agents.OnlineWorkers(time.Now(), agents.WorkerOnlineWindow)
 	callerName := cmp.Or(caller.Name, "admin")
-	_, job, err := f.Slacker.EnqueueJobContext(ctx, slacker.Job{
-		Account:      "ui",
-		EventID:      "ui-kill-" + randomHex(8),
-		ChannelName:  "web-ui",
-		Reaction:     "kill",
-		UserID:       callerName,
+	_, job, err := f.Agents.EnqueueJobContext(ctx, agents.Job{
+		Source:       "api",
+		Action:       "kill",
+		RequestedBy:  callerName,
 		TargetDevice: detail.Device,
 		Harness:      sessHarness,
 		SessionName:  cmp.Or(detail.Name, detail.FullRawID, detail.SessionID),
@@ -291,5 +291,121 @@ func (f *Fleet) KillAgentContext(ctx context.Context, caller *registry.Device, s
 		Device:       detail.Device,
 		Job:          job,
 		WorkerOnline: onlineWorkers[detail.Device],
+	}, nil
+}
+
+func (f *Fleet) resolveKillAllParams(caller *registry.Device, rawHarness, rawDevice string) (agentHarness, sessHarness, targetDevice string, err error) {
+	cleanHarness := strings.ToLower(strings.TrimSpace(rawHarness))
+	sessHarness = "all"
+	if cleanHarness != "" && cleanHarness != "all" {
+		norm, ok := session.NormalizeHarness(cleanHarness)
+		if !ok {
+			return "", "", "", newFleetErr(fmt.Sprintf("unknown harness %q (expected claude, agy, codex, or all)", rawHarness), http.StatusBadRequest)
+		}
+		sessHarness = norm
+		if norm == session.HarnessAgy {
+			agentHarness = "antigravity"
+		} else {
+			agentHarness = norm
+		}
+	}
+	targetDevice = strings.TrimSpace(rawDevice)
+	if !IsAdmin(caller) {
+		if targetDevice != "" && targetDevice != caller.Name {
+			return "", "", "", newFleetErr(fmt.Sprintf("%s cannot kill agents on %s", caller.Name, targetDevice), http.StatusForbidden)
+		}
+		targetDevice = caller.Name
+	} else if targetDevice != "" {
+		activeDevs, aErr := f.ActiveDeviceNames()
+		if aErr != nil {
+			return "", "", "", aErr
+		}
+		if !activeDevs[targetDevice] {
+			return "", "", "", newFleetErr(fmt.Sprintf("unknown or revoked device %q (active devices: %s)", targetDevice, formatActiveDeviceList(activeDevs)), http.StatusBadRequest)
+		}
+	}
+	return agentHarness, sessHarness, targetDevice, nil
+}
+
+// KillAllAgents queues kill-all jobs across target device(s) and deregisters matching live sessions.
+func (f *Fleet) KillAllAgents(ctx context.Context, caller *registry.Device, rawHarness, rawDevice string) (KillAllResult, error) {
+	if caller == nil {
+		return KillAllResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
+	}
+	agentHarness, sessHarness, targetDevice, err := f.resolveKillAllParams(caller, rawHarness, rawDevice)
+	if err != nil {
+		return KillAllResult{}, err
+	}
+	liveSessions, err := f.Agents.ListSessions(targetDevice, "", agentHarness, "", false)
+	if err != nil {
+		return KillAllResult{}, err
+	}
+	targetsByDevice := map[string][]session.KillTarget{}
+	for _, s := range liveSessions {
+		h, ok := session.NormalizeHarness(s.Harness)
+		if !ok {
+			h = s.Harness
+		}
+		targetsByDevice[s.Device] = append(targetsByDevice[s.Device], session.KillTarget{
+			SessionID: s.SessionID,
+			Harness:   h,
+			Name:      s.Name,
+			FullRawID: s.FullRawID,
+			PID:       s.PID,
+		})
+	}
+
+	onlineWorkers, _ := f.Agents.OnlineWorkers(time.Now(), agents.WorkerOnlineWindow)
+	var targetDevices []string
+	if targetDevice != "" {
+		targetDevices = []string{targetDevice}
+	} else {
+		devSet := map[string]bool{}
+		for d := range targetsByDevice {
+			devSet[d] = true
+		}
+		for d, online := range onlineWorkers {
+			if online {
+				devSet[d] = true
+			}
+		}
+		for d := range devSet {
+			targetDevices = append(targetDevices, d)
+		}
+		slices.Sort(targetDevices)
+	}
+
+	callerName := cmp.Or(caller.Name, "admin")
+	var jobs []agents.Job
+	var offlineDevices []string
+	for _, dev := range targetDevices {
+		targetsJSON, _ := json.Marshal(targetsByDevice[dev])
+		_, job, jErr := f.Agents.EnqueueJobContext(ctx, agents.Job{
+			Source:       "api",
+			Action:       "kill-all",
+			RequestedBy:  callerName,
+			TargetDevice: dev,
+			Harness:      sessHarness,
+			SessionName:  "kill-all-" + sessHarness,
+			Prompt:       string(targetsJSON),
+		})
+		if jErr != nil {
+			return KillAllResult{}, jErr
+		}
+		jobs = append(jobs, job)
+		if !onlineWorkers[dev] {
+			offlineDevices = append(offlineDevices, dev)
+		}
+	}
+	for _, s := range liveSessions {
+		_ = f.Agents.DeregisterAny(s.SessionID)
+	}
+	return KillAllResult{
+		OK:             true,
+		Harness:        cmp.Or(agentHarness, "all"),
+		Deregistered:   len(liveSessions),
+		Devices:        targetDevices,
+		OfflineDevices: offlineDevices,
+		Jobs:           jobs,
 	}, nil
 }
