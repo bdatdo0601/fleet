@@ -1,6 +1,7 @@
 import { api, badge, cell, clear, confirmDialog, el, field, formatBytes, formatDuration, makeCopyBtn, relTime, section, shortDate, state, toast } from "./lib.js";
 
 const sysState = {
+  tab: "status", // status | logs
   logName: "serve",
   logLines: 150,
   logFilter: "",
@@ -549,32 +550,17 @@ async function renderLogsCard(container, signal) {
   updateFiltered();
 }
 
-export async function renderSystem(root, ctx) {
+export async function renderSystem(root, ctx, subRoute = "") {
   const signal = ctx && ctx.signal;
   if (!state.isAdmin) {
     root.appendChild(el("div", { className: "empty-state", text: "Admin privileges required to inspect lighthouse system internals." }));
     return;
   }
 
-  let ddnsData;
-  let tlsData;
-  let nebStatus = null;
-  try {
-    [ddnsData, tlsData, nebStatus] = await Promise.all([
-      api("GET", "/v1/ddns", undefined, { signal }),
-      api("GET", "/v1/tls", undefined, { signal }),
-      api("GET", "/v1/nebula/status", undefined, { signal }),
-    ]);
-  } catch (err) {
-    if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
-      return;
-    }
-    clear(root);
-    root.appendChild(el("div", { className: "alert-banner alert-danger", text: err.message }));
-    return;
-  }
-  if (signal && signal.aborted) {
-    return;
+  if (subRoute === "logs") {
+    sysState.tab = "logs";
+  } else if (subRoute === "status" || subRoute === "") {
+    sysState.tab = "status";
   }
 
   const ov = state.overview || {};
@@ -591,6 +577,57 @@ export async function renderSystem(root, ctx) {
       ),
     ),
   );
+
+  const tabDefs = [
+    ["status", "Status & Network", "#system"],
+    ["logs", "Service Logs", "#system/logs"],
+  ];
+  root.appendChild(
+    el(
+      "div",
+      { className: "sub-tabs", role: "tablist", "aria-label": "System views" },
+      ...tabDefs.map(([id, label, hash]) =>
+        el("button", {
+          type: "button",
+          role: "tab",
+          "aria-selected": sysState.tab === id ? "true" : "false",
+          className: `sub-tab${sysState.tab === id ? " active" : ""}`,
+          text: label,
+          onclick: () => {
+            sysState.tab = id;
+            ctx.navigate(hash);
+          },
+        }),
+      ),
+    ),
+  );
+
+  if (sysState.tab === "logs") {
+    const logsContainer = el("div");
+    root.appendChild(section("Lighthouse Logs", { className: "ui-section" }, logsContainer));
+    await renderLogsCard(logsContainer, signal);
+    return;
+  }
+
+  let ddnsData;
+  let tlsData;
+  let nebStatus = null;
+  try {
+    [ddnsData, tlsData, nebStatus] = await Promise.all([
+      api("GET", "/v1/ddns", undefined, { signal }),
+      api("GET", "/v1/tls", undefined, { signal }),
+      api("GET", "/v1/nebula/status", undefined, { signal }),
+    ]);
+  } catch (err) {
+    if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
+      return;
+    }
+    root.appendChild(el("div", { className: "alert-banner alert-danger", text: err.message }));
+    return;
+  }
+  if (signal && signal.aborted) {
+    return;
+  }
 
   const infraWrap = el("div");
   const drawInfra = (st) => {
@@ -616,10 +653,11 @@ export async function renderSystem(root, ctx) {
       infraWrap,
     ),
   );
-  root.appendChild(section("Dynamic DNS", { className: "ui-section" }, renderDDNSCard(ddnsData, ov)));
-  root.appendChild(section("TLS & Mesh DNS", { className: "ui-section" }, renderTLSCard(tlsData, ov)));
-
-  const logsContainer = el("div");
-  root.appendChild(section("Lighthouse Logs", { className: "ui-section" }, logsContainer));
-  await renderLogsCard(logsContainer, signal);
+  root.appendChild(
+    section(
+      "DNS & TLS",
+      { className: "ui-section" },
+      el("div", { className: "split-grid" }, renderDDNSCard(ddnsData, ov), renderTLSCard(tlsData, ov)),
+    ),
+  );
 }

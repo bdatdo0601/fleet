@@ -11,6 +11,8 @@ import {
   makeCopyBtn,
   openModal,
   relTime,
+  renderKanbanBoard,
+  renderViewToggle,
   section,
   state,
   toast,
@@ -18,6 +20,7 @@ import {
 
 const memState = {
   tab: "entries", // entries | proposals | context | history | curator
+  propViewMode: (typeof localStorage !== "undefined" && localStorage.getItem("fleet_proposals_view")) || "board",
   q: "",
   scope: "",
   kind: "",
@@ -30,6 +33,22 @@ const memState = {
   ctxDevice: "",
   curatorReports: null,
 };
+
+export function bucketProposals(proposals) {
+  const pending = [];
+  const approved = [];
+  const rejected = [];
+  for (const p of proposals || []) {
+    if (p.status === "approved") {
+      approved.push(p);
+    } else if (p.status === "rejected") {
+      rejected.push(p);
+    } else {
+      pending.push(p);
+    }
+  }
+  return { pending, approved, rejected };
+}
 
 function openNewMemoryModal(scopes, onDone) {
   const scopeInput = el("input", { type: "text", list: "mem-scopes-list", value: memState.scope || "global", placeholder: "global, repo:fleet, device:laptop" });
@@ -394,29 +413,6 @@ async function renderEntriesView(root, scopes, ctx, signal) {
     return;
   }
 
-  const scopeChips = [
-    el("button", {
-      type: "button",
-      className: `chip${memState.scope === "" ? " active" : ""}`,
-      text: "All scopes",
-      onclick: () => {
-        memState.scope = "";
-        ctx.refresh();
-      },
-    }),
-    ...scopes.map((sc) =>
-      el("button", {
-        type: "button",
-        className: `chip${memState.scope === sc ? " active" : ""}`,
-        text: sc,
-        onclick: () => {
-          memState.scope = sc;
-          ctx.refresh();
-        },
-      }),
-    ),
-  ];
-
   const searchIn = el("input", {
     type: "search",
     className: "grow",
@@ -430,6 +426,20 @@ async function renderEntriesView(root, scopes, ctx, signal) {
       }
     },
   });
+  const scopeSel = scopes.length > 6
+    ? el(
+        "select",
+        {
+          "aria-label": "Filter by scope",
+          onchange: (ev) => {
+            memState.scope = ev.target.value;
+            ctx.refresh();
+          },
+        },
+        el("option", { value: "", text: "All scopes", selected: memState.scope === "" }),
+        ...scopes.map((sc) => el("option", { value: sc, text: sc, selected: memState.scope === sc })),
+      )
+    : null;
   const kindSel = el(
     "select",
     {
@@ -469,10 +479,37 @@ async function renderEntriesView(root, scopes, ctx, signal) {
     el("option", { value: "superseded", text: "superseded", selected: memState.status === "superseded" }),
   );
 
+  const scopeChipsRow = !scopeSel
+    ? el(
+        "div",
+        { className: "chips-row mb-2" },
+        el("button", {
+          type: "button",
+          className: `chip${memState.scope === "" ? " active" : ""}`,
+          text: "All scopes",
+          onclick: () => {
+            memState.scope = "";
+            ctx.refresh();
+          },
+        }),
+        ...scopes.map((sc) =>
+          el("button", {
+            type: "button",
+            className: `chip${memState.scope === sc ? " active" : ""}`,
+            text: sc,
+            onclick: () => {
+              memState.scope = sc;
+              ctx.refresh();
+            },
+          }),
+        ),
+      )
+    : null;
+
   const filterBlock = el(
     "div",
     null,
-    el("div", { className: "chips-row mb-2" }, scopeChips),
+    scopeChipsRow,
     el(
       "div",
       { className: "toolbar" },
@@ -486,6 +523,7 @@ async function renderEntriesView(root, scopes, ctx, signal) {
           ctx.refresh();
         },
       }),
+      scopeSel,
       kindSel,
       tierSel,
       statusSel,
@@ -498,6 +536,14 @@ async function renderEntriesView(root, scopes, ctx, signal) {
   } else {
     const tbody = el("tbody");
     for (const it of items) {
+      const tagsCell = el(
+        "div",
+        { className: "actions-row" },
+        badge(it.kind, "neutral"),
+        badge(it.tier, it.tier === "always" ? "info" : "neutral"),
+        it.status !== "active" ? badge(it.status, "warn") : null,
+        it.locked ? badge("locked", "info") : null,
+      );
       tbody.appendChild(
         el(
           "tr",
@@ -505,13 +551,15 @@ async function renderEntriesView(root, scopes, ctx, signal) {
             className: "row-clickable",
             onclick: () => openMemoryDetailModal(it.scope, it.key, () => ctx.refresh()),
           },
-          cell("Scope / Key", { className: "cell-primary" }, el("div", { className: "mono small muted", text: it.scope }), el("strong", { className: "mono", text: it.key })),
-          cell("Kind", null, badge(it.kind, "neutral")),
-          cell("Tier", null, badge(it.tier, it.tier === "always" ? "info" : "neutral")),
-          cell("Status", null, badge(it.status, it.status === "active" ? "ok" : "warn")),
-          cell("Source", null, el("span", { className: "small", text: `${it.source} r${it.revision}` }), it.locked ? " " : null, it.locked ? badge("locked", "info") : null),
-          cell("Updated", { text: relTime(it.updated_at) }),
+          cell("Memory", { className: "cell-primary" }, el("div", { className: "mono small muted", text: it.scope }), el("strong", { className: "mono", text: it.key })),
+          cell("Tags", null, tagsCell),
           cell("Summary", { className: "small", text: it.summary }),
+          cell(
+            "Updated",
+            null,
+            el("div", { text: relTime(it.updated_at) }),
+            el("div", { className: "small muted", text: `${it.source} r${it.revision}` }),
+          ),
         ),
       );
     }
@@ -527,13 +575,10 @@ async function renderEntriesView(root, scopes, ctx, signal) {
           el(
             "tr",
             null,
-            el("th", { text: "Scope / Key" }),
-            el("th", { text: "Kind" }),
-            el("th", { text: "Tier" }),
-            el("th", { text: "Status" }),
-            el("th", { text: "Source" }),
-            el("th", { text: "Updated" }),
+            el("th", { text: "Memory" }),
+            el("th", { text: "Tags" }),
             el("th", { text: "Summary" }),
+            el("th", { text: "Updated" }),
           ),
         ),
         tbody,
@@ -545,7 +590,8 @@ async function renderEntriesView(root, scopes, ctx, signal) {
 }
 
 async function renderProposalsView(root, ctx, signal) {
-  const qs = memState.propStatus ? `?status=${encodeURIComponent(memState.propStatus)}&limit=200` : "?limit=200";
+  const isBoard = memState.propViewMode !== "list";
+  const qs = isBoard ? "?limit=200" : memState.propStatus ? `?status=${encodeURIComponent(memState.propStatus)}&limit=200` : "?limit=200";
   let proposals = [];
   try {
     const res = await api("GET", `/v1/memory/proposals${qs}`, undefined, { signal });
@@ -580,6 +626,187 @@ async function renderProposalsView(root, ctx, signal) {
     }
   };
 
+  const resolveOne = async (p, decision) => {
+    try {
+      await api("POST", "/v1/memory/proposals/resolve", { id: p.id, decision });
+      memState.selectedProps.delete(p.id);
+      toast(`Proposal #${p.id} ${decision}d`, "ok");
+      ctx.refresh();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  const rowCheckboxes = new Map();
+  const approveSelBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm btn-primary",
+    text: "Approve",
+    onclick: () => {
+      if (memState.selectedProps.size > 0) {
+        runBatch({ ids: [...memState.selectedProps], decision: "approve" }, "Approved");
+      } else {
+        confirmDialog("Approve All Pending?", "Approve all pending proposals?", "Approve All", false).then((ok) => {
+          if (ok) {
+            runBatch({ all_pending: true, decision: "approve" }, "Approved");
+          }
+        });
+      }
+    },
+  });
+  const rejectSelBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm btn-danger",
+    text: "Reject",
+    onclick: () => {
+      if (memState.selectedProps.size > 0) {
+        runBatch({ ids: [...memState.selectedProps], decision: "reject" }, "Rejected");
+      } else {
+        confirmDialog("Reject All Pending?", "Reject all pending proposals?", "Reject All", true).then((ok) => {
+          if (ok) {
+            runBatch({ all_pending: true, decision: "reject" }, "Rejected");
+          }
+        });
+      }
+    },
+  });
+
+  const syncSelectionUI = () => {
+    const n = memState.selectedProps.size;
+    const hasPending = pendingProps.length > 0;
+    approveSelBtn.disabled = !hasPending;
+    rejectSelBtn.disabled = !hasPending;
+    approveSelBtn.textContent = n > 0 ? `Approve (${n})` : "Approve All";
+    rejectSelBtn.textContent = n > 0 ? `Reject (${n})` : "Reject All";
+    for (const [id, cb] of rowCheckboxes) {
+      cb.checked = memState.selectedProps.has(id);
+    }
+  };
+
+  const viewToggle = renderViewToggle(memState.propViewMode, (next) => {
+    memState.propViewMode = next;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("fleet_proposals_view", next);
+    }
+    ctx.refresh();
+  });
+
+  if (isBoard) {
+    const { pending, approved, rejected } = bucketProposals(proposals);
+    const renderPendingCard = (p) => {
+      const cb = el("input", {
+        type: "checkbox",
+        "aria-label": `Select proposal #${p.id}`,
+        checked: memState.selectedProps.has(p.id),
+        onchange: (ev) => {
+          if (ev.target.checked) {
+            memState.selectedProps.add(p.id);
+          } else {
+            memState.selectedProps.delete(p.id);
+          }
+          syncSelectionUI();
+        },
+      });
+      rowCheckboxes.set(p.id, cb);
+
+      return el(
+        "article",
+        { className: "kanban-card" },
+        el(
+          "div",
+          { className: "kanban-card-head" },
+          el(
+            "label",
+            { className: "checkbox-row" },
+            cb,
+            el("strong", { className: "mono small", text: `#${p.id} ${p.target_scope}/${p.target_key}` }),
+          ),
+          badge(p.action, "info"),
+        ),
+        el("div", { className: "small", text: p.summary }),
+        p.reason ? el("div", { className: "small muted", text: `Reason: ${p.reason}` }) : null,
+        el(
+          "details",
+          { className: "details-box mt-1" },
+          el("summary", { text: "Proposed Body" }),
+          el("pre", { className: "code-block mt-2", text: p.body }),
+        ),
+        el(
+          "div",
+          { className: "kanban-card-foot" },
+          el("div", { className: "actions-row" }, badge(p.tier, "neutral"), el("span", { className: "small muted", text: relTime(p.created_at) })),
+          el(
+            "div",
+            { className: "actions-row" },
+            el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Reject", onclick: () => resolveOne(p, "reject") }),
+            el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => resolveOne(p, "approve") }),
+          ),
+        ),
+      );
+    };
+
+    const renderResolvedCard = (p) =>
+      el(
+        "article",
+        { className: "kanban-card" },
+        el(
+          "div",
+          { className: "kanban-card-head" },
+          el("strong", { className: "mono small", text: `#${p.id} ${p.target_scope}/${p.target_key}` }),
+          badge(p.action, "info"),
+        ),
+        el("div", { className: "small muted kanban-card-summary", text: p.summary || p.reason || "-" }),
+        el(
+          "div",
+          { className: "kanban-card-foot" },
+          badge(p.tier, "neutral"),
+          el("span", { className: "small muted", text: relTime(p.created_at) }),
+        ),
+      );
+
+    syncSelectionUI();
+    const pendingActions = el("div", { className: "actions-row" }, approveSelBtn, rejectSelBtn);
+    const board = renderKanbanBoard([
+      {
+        id: "pending",
+        title: "Pending Review",
+        variant: "warn",
+        items: pending,
+        emptyText: "No pending proposals",
+        headerActions: pending.length > 0 ? pendingActions : null,
+        renderCard: renderPendingCard,
+      },
+      {
+        id: "approved",
+        title: "Approved",
+        variant: "ok",
+        items: approved,
+        emptyText: "None approved",
+        renderCard: renderResolvedCard,
+      },
+      {
+        id: "rejected",
+        title: "Rejected",
+        variant: "danger",
+        items: rejected,
+        emptyText: "None rejected",
+        renderCard: renderResolvedCard,
+      },
+    ]);
+
+    root.appendChild(
+      section(
+        "Curator Proposals",
+        {
+          className: "ui-section",
+          actions: el("div", { className: "actions-row" }, viewToggle),
+        },
+        board,
+      ),
+    );
+    return;
+  }
+
   const statusSel = el(
     "select",
     {
@@ -596,33 +823,10 @@ async function renderProposalsView(root, ctx, signal) {
     el("option", { value: "rejected", text: "rejected", selected: memState.propStatus === "rejected" }),
   );
 
-  const rowCheckboxes = new Map();
-  const approveSelectedBtn = el("button", {
-    type: "button",
-    className: "btn btn-sm btn-primary",
-    text: "Approve Selected",
-    disabled: memState.selectedProps.size === 0,
-    onclick: () => runBatch({ ids: [...memState.selectedProps], decision: "approve" }, "Approved"),
-  });
-  const rejectSelectedBtn = el("button", {
-    type: "button",
-    className: "btn btn-sm btn-danger",
-    text: "Reject Selected",
-    disabled: memState.selectedProps.size === 0,
-    onclick: () => runBatch({ ids: [...memState.selectedProps], decision: "reject" }, "Rejected"),
-  });
-  const syncSelectionUI = () => {
-    const hasSel = memState.selectedProps.size > 0;
-    approveSelectedBtn.disabled = !hasSel;
-    rejectSelectedBtn.disabled = !hasSel;
-    for (const [id, cb] of rowCheckboxes) {
-      cb.checked = memState.selectedProps.has(id);
-    }
-  };
-
   const batchBar = el(
     "div",
     { className: "toolbar" },
+    viewToggle,
     statusSel,
     el("button", {
       type: "button",
@@ -636,31 +840,9 @@ async function renderProposalsView(root, ctx, signal) {
         syncSelectionUI();
       },
     }),
-    approveSelectedBtn,
-    rejectSelectedBtn,
     el("div", { className: "toolbar-spacer" }),
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Approve All Pending",
-      disabled: pendingProps.length === 0,
-      onclick: async () => {
-        if (await confirmDialog("Approve All Pending?", "Approve all pending proposals?", "Approve All", false)) {
-          await runBatch({ all_pending: true, decision: "approve" }, "Approved");
-        }
-      },
-    }),
-    el("button", {
-      type: "button",
-      className: "btn btn-sm btn-danger",
-      text: "Reject All Pending",
-      disabled: pendingProps.length === 0,
-      onclick: async () => {
-        if (await confirmDialog("Reject All Pending?", "Reject all pending proposals?", "Reject All", true)) {
-          await runBatch({ all_pending: true, decision: "reject" }, "Rejected");
-        }
-      },
-    }),
+    approveSelBtn,
+    rejectSelBtn,
   );
 
   const listWrap = el("div");
@@ -687,17 +869,6 @@ async function renderProposalsView(root, ctx, signal) {
       if (cb) {
         rowCheckboxes.set(p.id, cb);
       }
-
-      const resolveOne = async (decision) => {
-        try {
-          await api("POST", "/v1/memory/proposals/resolve", { id: p.id, decision });
-          memState.selectedProps.delete(p.id);
-          toast(`Proposal #${p.id} ${decision}d`, "ok");
-          ctx.refresh();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      };
 
       listWrap.appendChild(
         el(
@@ -729,15 +900,15 @@ async function renderProposalsView(root, ctx, signal) {
             ? el(
                 "div",
                 { className: "actions-row flex-end mt-2" },
-                el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Reject", onclick: () => resolveOne("reject") }),
-                el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => resolveOne("approve") }),
+                el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Reject", onclick: () => resolveOne(p, "reject") }),
+                el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => resolveOne(p, "approve") }),
               )
             : null,
         ),
       );
     }
   }
-
+  syncSelectionUI();
   root.appendChild(section("Curator Proposals", { className: "ui-section" }, batchBar, listWrap));
 }
 
@@ -921,32 +1092,26 @@ async function renderCuratorView(root, ctx, signal) {
     el(
       "div",
       { className: "card-header" },
-      el("h3", { className: "card-title", text: "LLM Memory Curator" }),
+      el("h3", { className: "card-title", text: "Status & Manual Run" }),
       badge(stateLabel, st.enabled ? "ok" : "neutral"),
     ),
     el(
-      "dl",
-      { className: "kv-list" },
-      el("dt", { className: "kv-label", text: "Provider / URL" }),
-      el("dd", { className: "kv-value mono", text: st.configured ? `${st.provider} (${st.base_url})` : "-" }),
-      el("dt", { className: "kv-label", text: "Model" }),
-      el("dd", { className: "kv-value mono", text: st.model || "-" }),
-      el("dt", { className: "kv-label", text: "API Key" }),
-      el("dd", { className: "kv-value mono", text: st.api_key_hint || "-" }),
-      el("dt", { className: "kv-label", text: "Global Mode" }),
-      el("dd", { className: "kv-value", text: st.review_global ? "Review queue (opt-in)" : "Auto-apply (opt-out)" }),
-      el("dt", { className: "kv-label", text: "Queue" }),
-      el("dd", { className: "kv-value", text: `${st.pending_jobs} pending · ${st.failed_jobs} failed · ${st.pending_proposals} proposals · ${st.processed_count} processed` }),
-      el("dt", { className: "kv-label", text: "Last Run" }),
-      el("dd", { className: "kv-value", text: st.last_run_at ? relTime(st.last_run_at) : "never" }),
-      st.last_error ? el("dt", { className: "kv-label", text: "Last Error" }) : null,
-      st.last_error ? el("dd", { className: "kv-value", text: st.last_error }) : null,
+      "div",
+      { className: "small muted mb-2" },
+      `${st.pending_jobs} pending · ${st.failed_jobs} failed · ${st.pending_proposals} proposals · ${st.processed_count} processed · Last run: ${st.last_run_at ? relTime(st.last_run_at) : "never"}`,
     ),
+    st.last_error ? el("div", { className: "alert-banner alert-danger mb-2", text: `Last error: ${st.last_error}` }) : null,
   );
-  root.appendChild(section("Curator Status", { className: "ui-section" }, statusCard));
 
   if (!state.isAdmin) {
-    root.appendChild(el("div", { className: "muted small", text: "Only admin devices can configure or manually trigger the curator." }));
+    statusCard.appendChild(
+      el(
+        "div",
+        { className: "small muted" },
+        `${st.provider || "-"} · ${st.model || "-"} · ${st.review_global ? "Review queue (opt-in)" : "Auto-apply (opt-out)"} — Only admin devices can configure or manually trigger the curator.`,
+      ),
+    );
+    root.appendChild(section("Curator", { className: "ui-section" }, statusCard));
     return;
   }
 
@@ -1012,9 +1177,7 @@ async function renderCuratorView(root, ctx, signal) {
     }
   });
 
-  const runCard = el(
-    "div",
-    { className: "card" },
+  statusCard.appendChild(
     el(
       "div",
       { className: "toolbar m-0" },
@@ -1023,9 +1186,9 @@ async function renderCuratorView(root, ctx, signal) {
       el("label", { className: "checkbox-row" }, includeAllCheck, "Include all active"),
       runBtn,
     ),
-    reportsBox,
   );
-  root.appendChild(section("Manual Run", { className: "ui-section" }, runCard));
+  statusCard.appendChild(reportsBox);
+  root.appendChild(section("Curator Runtime", { className: "ui-section" }, statusCard));
 
   const provSel = el(
     "select",

@@ -9,6 +9,8 @@ import {
   formatMessageTarget,
   isWorkerOnline,
   openModal,
+  renderKanbanBoard,
+  renderViewToggle,
   state,
 } from "./web/lib.js";
 import {
@@ -19,6 +21,10 @@ import {
 } from "./web/chat_markdown.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
 import { classifyWidgetAction } from "./web/chat.js";
+import { openAssistantSettingsModal } from "./web/chat_settings.js";
+import { bucketAgentSessions } from "./web/agents.js";
+import { bucketProposals } from "./web/memory.js";
+import { bucketSlackerJobs } from "./web/slacker.js";
 
 function createMockDOM() {
   class FakeClassList {
@@ -145,6 +151,18 @@ function createMockDOM() {
       doc.activeElement = this;
     }
     querySelector(sel) {
+      if (sel && sel.startsWith(".")) {
+        const cls = sel.slice(1);
+        const queue = [...this.children];
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          if (cur.classList && cur.classList.contains(cls)) {
+            return cur;
+          }
+          queue.push(...cur.children);
+        }
+        return null;
+      }
       // Minimal support for openModal focusTarget lookup.
       if (sel.includes("button")) {
         const queue = [...this.children];
@@ -672,5 +690,252 @@ test("closeModal guards lastFocusedEl.focus() when stacked parent modal is resto
     closeModal();
     assert.equal(state.modalOpen, false);
     assert.equal(triggerBtn.focusCalls, initialFocusCalls + 1);
+  });
+});
+
+test("openModal wide flag survives stacked confirmDialog and clears on final close", async () => {
+  await withMockDOM(async (doc) => {
+    state.modalOpen = false;
+    const backdrop = el("div", { id: "modal-backdrop", className: "hidden" });
+    const modalBox = el("div", { className: "modal" });
+    const titleEl = el("h2", { id: "modal-title" });
+    const bodyEl = el("div", { id: "modal-body" });
+    const closeBtn = el("button", { id: "modal-close", type: "button", text: "Close" });
+    modalBox.append(titleEl, bodyEl, closeBtn);
+    backdrop.appendChild(modalBox);
+    doc._byId.set("modal-backdrop", backdrop);
+    doc._byId.set("modal-title", titleEl);
+    doc._byId.set("modal-body", bodyEl);
+    doc._byId.set("modal-close", closeBtn);
+
+    openModal("Wide Settings", el("div", { text: "wide" }), { wide: true });
+    assert.equal(modalBox.classList.contains("modal-wide"), true);
+
+    const p = confirmDialog("Confirm", "Proceed?", "Yes", false);
+    closeModal();
+    assert.equal(await p, false);
+    assert.equal(state.modalOpen, true);
+    assert.equal(modalBox.classList.contains("modal-wide"), true);
+
+    closeModal();
+    assert.equal(state.modalOpen, false);
+    assert.equal(modalBox.classList.contains("modal-wide"), false);
+  });
+});
+
+test("renderKanbanBoard and renderViewToggle render columns, counts, empty states, and cards", async () => {
+  await withMockDOM(() => {
+    const board = renderKanbanBoard([
+      {
+        id: "waiting",
+        title: "Needs Attention",
+        variant: "warn",
+        highlight: true,
+        items: [{ name: "a1" }, { name: "a2" }],
+        renderCard: (it) => el("div", { className: "kanban-card", text: it.name }),
+      },
+      {
+        id: "idle",
+        title: "Idle",
+        variant: "ok",
+        items: [],
+        emptyText: "No idle sessions",
+        renderCard: () => null,
+      },
+    ]);
+    const cols = walkNodes(board, (n) => n.classList && n.classList.contains("kanban-col"));
+    assert.equal(cols.length, 2);
+    assert.equal(cols[0].classList.contains("kanban-col-highlight"), true);
+    assert.equal(cols[0].dataset.column, "waiting");
+    assert.ok(cols[0].textContent.includes("Needs Attention"));
+    assert.ok(cols[0].textContent.includes("2"));
+    assert.ok(cols[0].textContent.includes("a1"));
+    assert.ok(cols[1].textContent.includes("No idle sessions"));
+
+    let chosen = "";
+    const toggle = renderViewToggle("board", (next) => {
+      chosen = next;
+    });
+    const btns = walkNodes(toggle, (n) => n.tagName === "BUTTON");
+    assert.equal(btns.length, 2);
+    assert.equal(btns[0].getAttribute("aria-pressed"), "true");
+    assert.equal(btns[1].getAttribute("aria-pressed"), "false");
+    btns[1].click();
+    assert.equal(chosen, "list");
+  });
+});
+
+test("bucketAgentSessions, bucketProposals, and bucketSlackerJobs group items accurately", () => {
+  const sessions = bucketAgentSessions([
+    { session_id: "s1", live: true, state: "waiting_permission", waiting_seconds: 12 },
+    { session_id: "s2", live: true, state: "waiting_question", waiting_seconds: 90 },
+    { session_id: "s3", live: true, state: "working" },
+    { session_id: "s4", live: true, state: "idle" },
+    { session_id: "s5", live: false, state: "idle" },
+    { session_id: "s6", live: true, state: "exited" },
+  ]);
+  assert.deepEqual(sessions.waiting.map((s) => s.session_id), ["s2", "s1"]);
+  assert.deepEqual(sessions.working.map((s) => s.session_id), ["s3"]);
+  assert.deepEqual(sessions.idle.map((s) => s.session_id), ["s4"]);
+  assert.deepEqual(sessions.stale.map((s) => s.session_id), ["s5", "s6"]);
+
+  const props = bucketProposals([
+    { id: 1, status: "pending" },
+    { id: 2, status: "approved" },
+    { id: 3, status: "rejected" },
+    { id: 4, status: "pending" },
+  ]);
+  assert.deepEqual(props.pending.map((p) => p.id), [1, 4]);
+  assert.deepEqual(props.approved.map((p) => p.id), [2]);
+  assert.deepEqual(props.rejected.map((p) => p.id), [3]);
+
+  const jobs = bucketSlackerJobs([
+    { id: 1, status: "queued" },
+    { id: 2, status: "claimed" },
+    { id: 3, status: "launched" },
+    { id: 4, status: "failed" },
+    { id: 5, status: "cancelled" },
+  ]);
+  assert.deepEqual(jobs.active.map((j) => j.id), [1, 2]);
+  assert.deepEqual(jobs.launched.map((j) => j.id), [3]);
+  assert.deepEqual(jobs.failed.map((j) => j.id), [4, 5]);
+});
+
+test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, dedupes base URL, validates JSON, and reloads timers in-place", async () => {
+  await withMockDOM(async (doc) => {
+    const prevFetch = globalThis.fetch;
+    try {
+      state.modalOpen = false;
+      const backdrop = el("div", { id: "modal-backdrop", className: "hidden" });
+      const modalBox = el("div", { className: "modal" });
+      const titleEl = el("h2", { id: "modal-title" });
+      const bodyEl = el("div", { id: "modal-body" });
+      const closeBtn = el("button", { id: "modal-close", type: "button", text: "Close" });
+      modalBox.append(titleEl, bodyEl, closeBtn);
+      backdrop.appendChild(modalBox);
+      doc._byId.set("modal-backdrop", backdrop);
+      doc._byId.set("modal-title", titleEl);
+      doc._byId.set("modal-body", bodyEl);
+      doc._byId.set("modal-close", closeBtn);
+
+      let timers = [{ id: "t1", name: "existing-timer", channel_id: "general", next_run_at: "09:00" }];
+      const postConfigBodies = [];
+      globalThis.fetch = async (url, opts = {}) => {
+        const method = (opts.method || "GET").toUpperCase();
+        if (url === "/v1/assistant/config" && method === "GET") {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () =>
+              JSON.stringify({
+                config: {
+                  enabled: true,
+                  effective_vault_path: "/vault",
+                  models: { default_chat: "anthropic/claude-haiku-5.5" },
+                  routing: { mode: "hybrid" },
+                  local_llm: { enabled: false, base_url: "http://127.0.0.1:11434/v1" },
+                  host_access: { enabled: false, allow_exec: false, exec_timeout_sec: 30, paths: [] },
+                  discord: { enabled: false, fleet_base_url: "https://old.example" },
+                  notifications: { enabled: false, fleet_base_url: "https://old.example" },
+                  mcp_servers: [],
+                  extra_vaults: [],
+                },
+              }),
+          };
+        }
+        if (url === "/v1/assistant/timers" && method === "GET") {
+          return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ timers }) };
+        }
+        if (url === "/v1/assistant/timers" && method === "POST") {
+          timers = [...timers, { id: "t2", name: "morning-briefing", channel_id: "briefing", next_run_at: "08:00" }];
+          return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ ok: true }) };
+        }
+        if (url === "/v1/assistant/timers/t1" && method === "DELETE") {
+          timers = timers.filter((t) => t.id !== "t1");
+          return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ ok: true }) };
+        }
+        if (url === "/v1/assistant/mcp" && method === "GET") {
+          return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ servers: [], statuses: [] }) };
+        }
+        if (url === "/v1/assistant/config" && method === "POST") {
+          postConfigBodies.push(JSON.parse(opts.body));
+          return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ ok: true }) };
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      };
+
+      await openAssistantSettingsModal();
+      assert.equal(state.modalOpen, true);
+      assert.equal(modalBox.classList.contains("modal-wide"), true);
+
+      const navBtns = walkNodes(bodyEl, (n) => n.classList && n.classList.contains("settings-nav-btn"));
+      assert.deepEqual(
+        navBtns.map((b) => b.dataset.settingsTab),
+        ["general", "models", "integrations", "sandbox", "alerts", "timers"],
+      );
+      const panels = walkNodes(bodyEl, (n) => n.classList && n.classList.contains("settings-panel"));
+      assert.equal(panels.length, 6);
+      assert.equal(panels[0].classList.contains("hidden"), false);
+      assert.equal(panels[1].classList.contains("hidden"), true);
+
+      // Switch to Models & AI and test collapsible Local LLM feature card.
+      navBtns[1].click();
+      assert.equal(panels[1].classList.contains("hidden"), false);
+      const featureCards = walkNodes(panels[1], (n) => n.classList && n.classList.contains("settings-card"));
+      const localCard = featureCards.find((c) => c.textContent.includes("Local LLM"));
+      const localBody = walkNodes(localCard, (n) => n.classList && n.classList.contains("settings-card-body"))[0];
+      const localChk = walkNodes(localCard, (n) => n.tagName === "INPUT" && n.getAttribute("type") === "checkbox")[0];
+      assert.equal(localBody.classList.contains("hidden"), true);
+      localChk.checked = true;
+      for (const fn of localChk.listeners.get("change") || []) {
+        fn({ target: localChk });
+      }
+      assert.equal(localBody.classList.contains("hidden"), false);
+
+      // Switch to Alerts & Discord and edit shared Fleet Console Base URL.
+      navBtns[4].click();
+      const baseURLInput = walkNodes(panels[4], (n) => n.tagName === "INPUT" && n.value === "https://old.example")[0];
+      assert.ok(baseURLInput);
+      baseURLInput.value = "https://fleet.new.example";
+
+      // Switch to Timers & Health and test adding & deleting timers in-place without closing modal.
+      navBtns[5].click();
+      assert.ok(panels[5].textContent.includes("existing-timer"));
+      const addBriefingBtn = walkNodes(panels[5], (n) => n.tagName === "BUTTON" && n.textContent.includes("Morning Briefing"))[0];
+      addBriefingBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(state.modalOpen, true);
+      assert.ok(panels[5].textContent.includes("morning-briefing"));
+
+      const delBtn = walkNodes(panels[5], (n) => n.tagName === "BUTTON" && n.textContent === "Delete")[0];
+      delBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(state.modalOpen, true);
+      assert.equal(panels[5].textContent.includes("existing-timer"), false);
+
+      // Test invalid JSON jumps back to Integrations tab and aborts POST.
+      const mcpTextarea = walkNodes(panels[2], (n) => n.tagName === "TEXTAREA")[0];
+      mcpTextarea.value = "{bad json";
+      const saveBtn = walkNodes(bodyEl, (n) => n.tagName === "BUTTON" && n.textContent === "Save Settings")[0];
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(postConfigBodies.length, 0);
+      assert.equal(panels[2].classList.contains("hidden"), false);
+
+      // Fix JSON and save -> writes shared baseURL to both notifications and discord.
+      mcpTextarea.value = "[]";
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(postConfigBodies.length, 1);
+      assert.equal(postConfigBodies[0].local_llm.enabled, true);
+      assert.equal(postConfigBodies[0].host_access.enabled, false);
+      assert.equal(postConfigBodies[0].host_access.exec_timeout_sec, 30);
+      assert.equal(postConfigBodies[0].notifications.fleet_base_url, "https://fleet.new.example");
+      assert.equal(postConfigBodies[0].discord.fleet_base_url, "https://fleet.new.example");
+      assert.equal(state.modalOpen, false);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });

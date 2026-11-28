@@ -16,13 +16,13 @@ function summaryCard(title, value, subtitle, href, badgeNode = null) {
 }
 
 function buildAlerts(ov, navigate) {
-  const stack = el("section", { className: "alerts-stack", "aria-label": "Attention required" });
-  const pushAlert = (variant, text, btnLabel, hash) => {
-    stack.appendChild(
+  const rows = [];
+  const pushAlert = (variant, label, text, btnLabel, hash) => {
+    rows.push(
       el(
         "div",
-        { className: `alert-banner alert-${variant}` },
-        el("span", { text }),
+        { className: "attention-row" },
+        el("div", { className: "attention-row-text" }, badge(label, variant), el("span", { text })),
         el("button", { type: "button", className: "btn btn-sm", text: btnLabel, onclick: () => navigate(hash) }),
       ),
     );
@@ -31,6 +31,7 @@ function buildAlerts(ov, navigate) {
   if (ov.agents && ov.agents.waiting > 0) {
     pushAlert(
       "warn",
+      "Agents",
       `${ov.agents.waiting} agent session(s) waiting for permission or user question.`,
       "View Waiting",
       "#agents/waiting",
@@ -39,38 +40,45 @@ function buildAlerts(ov, navigate) {
   if (ov.memory && ov.memory.pending_proposals > 0) {
     pushAlert(
       "info",
+      "Proposals",
       `${ov.memory.pending_proposals} memory curator proposal(s) awaiting review.`,
-      "Review Proposals",
+      "Review",
       "#memory/proposals",
     );
   }
   if (ov.devices && ov.devices.expiring_soon > 0) {
     pushAlert(
       "warn",
+      "Certs",
       `${ov.devices.expiring_soon} active device certificate(s) expire within 30 days.`,
-      "Manage Devices",
+      "Manage",
       "#devices",
     );
   }
   if (ov.devices && ov.devices.outdated > 0) {
     pushAlert(
       "warn",
+      "Binaries",
       `${ov.devices.outdated} Mac device(s) have not yet synced to the latest published binary.`,
       "View Devices",
       "#devices",
     );
   }
   if (ov.curator && ov.curator.last_error) {
-    pushAlert("danger", `Curator last error: ${ov.curator.last_error}`, "Open Curator", "#memory/curator");
+    pushAlert("danger", "Curator", `Curator last error: ${ov.curator.last_error}`, "Open Curator", "#memory/curator");
   } else if (ov.curator && ov.curator.failed_jobs > 0) {
     pushAlert(
       "warn",
+      "Curator",
       `${ov.curator.failed_jobs} memory curation job(s) failed after retries.`,
-      "Inspect Curator",
+      "Inspect",
       "#memory/curator",
     );
   }
-  return stack.childElementCount > 0 ? stack : null;
+  if (rows.length === 0) {
+    return null;
+  }
+  return el("section", { className: "attention-strip", "aria-label": "Attention required" }, ...rows);
 }
 
 function renderWaitingCard(waiting, ctx) {
@@ -81,13 +89,9 @@ function renderWaitingCard(waiting, ctx) {
       "div",
       { className: "card-header" },
       el("h3", { className: "card-title", text: "Waiting Agents" }),
-      el("a", { href: "#agents/waiting", className: "small", text: "All waiting" }),
+      el("a", { href: "#agents/waiting", className: "small", text: "Open board" }),
     ),
   );
-  if (!waiting || waiting.length === 0) {
-    card.appendChild(el("div", { className: "muted small", text: "No agents currently waiting for permission or user input." }));
-    return card;
-  }
   for (const ag of waiting.slice(0, 6)) {
     const pending = ag.pending_action || {};
     const detail = [pending.tool, pending.detail].filter(Boolean).join(": ");
@@ -208,7 +212,7 @@ export async function renderOverview(root, ctx) {
         el("h1", { className: "page-title", text: "Fleet Overview" }),
         el("p", {
           className: "page-subtitle",
-          text: `Signed in as ${ov.caller.name} (${ov.caller.ip}, ${ov.caller.group}) · Lighthouse ${ov.server.version} (${ov.server.commit})`,
+          text: `Lighthouse ${ov.server.version} (${ov.server.commit}) · up ${formatDuration(ov.server.uptime_seconds)}`,
         }),
       ),
     ),
@@ -220,72 +224,76 @@ export async function renderOverview(root, ctx) {
   }
 
   const curLabel = ov.curator.enabled ? "Enabled" : ov.curator.configured ? "Disabled" : "Not set";
-  const workloadCards = el(
+  const curBadge = ov.memory.pending_proposals > 0
+    ? badge(`${ov.memory.pending_proposals} proposals`, "info")
+    : ov.curator.last_error
+      ? badge("curator error", "danger")
+      : badge(`Curator ${curLabel}`, ov.curator.enabled ? "ok" : "neutral");
+
+  const summaryGrid = el(
     "div",
     { className: "cards-grid" },
     summaryCard(
       "AI Agents",
       `${ov.agents.live} live`,
-      `${ov.agents.working} working · ${ov.agents.waiting} waiting · ${ov.agents.idle} idle · ${ov.agents.listening} listening`,
+      `${ov.agents.working} working · ${ov.agents.waiting} waiting · ${ov.agents.idle} idle`,
       "#agents",
       ov.agents.waiting > 0 ? badge(`${ov.agents.waiting} waiting`, "warn") : badge(`${ov.agents.stale} stale`, "neutral"),
     ),
     summaryCard(
       "Shared Memory",
       `${ov.memory.active} active`,
-      `${ov.memory.always_count} always · ${ov.memory.searchable_count} searchable · ${(ov.memory.scopes || []).length} scopes · ${ov.memory.total_revisions} rev`,
+      `${ov.memory.always_count} always · ${ov.memory.searchable_count} searchable · Curator: ${curLabel}${ov.curator.pending_jobs ? ` (${ov.curator.pending_jobs} queued)` : ""}`,
       "#memory",
-      ov.memory.pending_proposals > 0 ? badge(`${ov.memory.pending_proposals} proposals`, "info") : null,
-    ),
-    summaryCard(
-      "LLM Curator",
-      curLabel,
-      `${ov.curator.model || "no model"} · ${ov.curator.pending_jobs} queued · ${ov.curator.processed_count} processed`,
-      "#memory/curator",
-      badge(curLabel, ov.curator.enabled ? "ok" : "neutral"),
+      curBadge,
     ),
   );
-  root.appendChild(section("Agents & Memory", { className: "ui-section" }, workloadCards));
 
-  if (state.isAdmin && (ov.devices || ov.slacker || ov.ca)) {
-    const infraCards = el("div", { className: "cards-grid" });
-    if (ov.devices) {
-      infraCards.appendChild(
-        summaryCard(
-          "Devices",
-          `${ov.devices.active} active`,
-          `${ov.devices.admins} admin · ${ov.devices.managed} managed · ${ov.devices.mobiles} mobile · ${ov.devices.revoked} revoked`,
-          "#devices",
-          badge("admin", "info"),
-        ),
-      );
-    }
-    if (ov.slacker) {
-      const slk = ov.slacker;
-      const slkLabel = slk.enabled ? (slk.listener_connected ? "Online" : "Enabled") : slk.configured ? "Disabled" : "Not set";
-      infraCards.appendChild(
-        summaryCard(
-          "Slacker",
-          slkLabel,
-          `${slk.channels || 0} channel(s) · ${slk.queued_jobs || 0} queued · ${slk.failed_jobs || 0} failed`,
-          "#slacker",
-          badge(slkLabel, slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"),
-        ),
-      );
-    }
-    if (ov.ca) {
-      infraCards.appendChild(
-        summaryCard(
-          "Lighthouse & PKI",
-          `CA ${ov.ca.ca_id}`,
-          `${(ov.settings && ov.settings.lighthouse_host) || ov.server.lighthouse_ip}:${(ov.settings && ov.settings.lighthouse_port) || "443"} · expires ${shortDate(ov.ca.not_after)} · up ${formatDuration(ov.server.uptime_seconds)}`,
-          "#system",
-          ov.ddns && ov.ddns.configured ? badge("DDNS on", "ok") : badge("DDNS off", "neutral"),
-        ),
-      );
-    }
-    root.appendChild(section("Mesh & Services", { className: "ui-section" }, infraCards));
+  if (state.isAdmin && ov.devices) {
+    const devWarn = (ov.devices.expiring_soon || 0) + (ov.devices.outdated || 0);
+    const devBadge = devWarn > 0
+      ? badge(`${devWarn} attention`, "warn")
+      : ov.devices.revoked > 0
+        ? badge(`${ov.devices.revoked} revoked`, "neutral")
+        : badge("healthy", "ok");
+    summaryGrid.appendChild(
+      summaryCard(
+        "Devices",
+        `${ov.devices.active} active`,
+        `${ov.devices.admins} admin · ${ov.devices.managed} managed · ${ov.devices.mobiles} mobile`,
+        "#devices",
+        devBadge,
+      ),
+    );
   }
+  if (state.isAdmin && ov.slacker) {
+    const slk = ov.slacker;
+    const slkLabel = slk.enabled ? (slk.listener_connected ? "Online" : "Enabled") : slk.configured ? "Disabled" : "Not set";
+    summaryGrid.appendChild(
+      summaryCard(
+        "Slacker",
+        slkLabel,
+        `${slk.channels || 0} ch · ${slk.queued_jobs || 0} queued · ${slk.failed_jobs || 0} failed`,
+        "#slacker",
+        badge(slkLabel, slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"),
+      ),
+    );
+  }
+  if (state.isAdmin && ov.ca) {
+    const host = (ov.settings && ov.settings.lighthouse_host) || ov.server.lighthouse_ip;
+    const port = (ov.settings && ov.settings.lighthouse_port) || "443";
+    summaryGrid.appendChild(
+      summaryCard(
+        "Lighthouse & PKI",
+        `CA ${ov.ca.ca_id}`,
+        `${host}:${port} · expires ${shortDate(ov.ca.not_after)}`,
+        "#system",
+        ov.ddns && ov.ddns.configured ? badge("DDNS on", "ok") : badge("DDNS off", "neutral"),
+      ),
+    );
+  }
+
+  root.appendChild(section("Fleet Status", { className: "ui-section" }, summaryGrid));
 
   root.appendChild(
     section(
@@ -301,8 +309,13 @@ export async function renderOverview(root, ctx) {
   root.appendChild(
     section(
       "Live Activity",
-      { className: "ui-section" },
-      el("div", { className: "split-grid" }, renderWaitingCard(waiting, ctx), renderMessagesCard(messages)),
+      {
+        className: "ui-section",
+        actions: waiting.length === 0 ? badge("No agents waiting", "ok") : null,
+      },
+      waiting.length > 0
+        ? el("div", { className: "split-grid" }, renderWaitingCard(waiting, ctx), renderMessagesCard(messages))
+        : renderMessagesCard(messages),
     ),
   );
 }

@@ -17,15 +17,18 @@ import {
   openModal,
   populateDatalist,
   relTime,
+  renderKanbanBoard,
   renderTrackedPathsBox,
+  renderViewToggle,
   section,
   state,
   toast,
 } from "./lib.js";
-import { renderUsageCard } from "./usage.js";
 
 const agentsFilter = {
-  tab: "sessions", // sessions | messages | usage
+  tab: "sessions", // sessions | messages | paths
+  viewMode: (typeof localStorage !== "undefined" && localStorage.getItem("fleet_agents_view")) || "board",
+  showStale: false,
   stateChip: "live", // live | waiting | working | idle | all
   device: "",
   harness: "",
@@ -36,6 +39,26 @@ const agentsFilter = {
   msgThread: "",
   msgLimit: 50,
 };
+
+export function bucketAgentSessions(sessions) {
+  const waiting = [];
+  const working = [];
+  const idle = [];
+  const stale = [];
+  for (const s of sessions || []) {
+    if (!s.live || s.state === "exited") {
+      stale.push(s);
+    } else if (s.state === "waiting_permission" || s.state === "waiting_question") {
+      waiting.push(s);
+    } else if (s.state === "working") {
+      working.push(s);
+    } else {
+      idle.push(s);
+    }
+  }
+  waiting.sort((a, b) => (b.waiting_seconds || 0) - (a.waiting_seconds || 0));
+  return { waiting, working, idle, stale };
+}
 
 function stateVariant(st, live) {
   if (!live || st === "exited") {
@@ -373,44 +396,6 @@ export async function openSpawnSessionModal(onSpawned = null, initial = {}) {
   });
 }
 
-async function renameSessionPrompt(ag, onDone) {
-  const input = el("input", { type: "text", value: ag.name || "", placeholder: "new-session-name" });
-  const saveBtn = el("button", { type: "submit", className: "btn btn-primary", text: "Save Name" });
-  const form = el(
-    "form",
-    {
-      className: "form-grid",
-      onsubmit: async (ev) => {
-        ev.preventDefault();
-        const name = input.value.trim();
-        if (!name) {
-          toast("Session name is required", "warn");
-          return;
-        }
-        saveBtn.disabled = true;
-        try {
-          const res = await api("POST", "/v1/agents/rename", { session_id: ag.session_id, name });
-          toast(`Renamed -> ${res.name}`, "ok");
-          closeModal();
-          onDone();
-        } catch (err) {
-          toast(err.message, "error");
-        } finally {
-          saveBtn.disabled = false;
-        }
-      },
-    },
-    field("Session Handle", input),
-    el(
-      "div",
-      { className: "actions-row flex-end" },
-      el("button", { type: "button", className: "btn", text: "Cancel", onclick: closeModal }),
-      saveBtn,
-    ),
-  );
-  openModal(`Rename ${ag.session_id}`, form);
-}
-
 async function killSession(ag, onDone) {
   const ok = await confirmDialog(
     "Kill Agent Session?",
@@ -636,33 +621,88 @@ export async function openAgentInspectModal(sessionID, onDone) {
   });
 }
 
-function renderSessionsView(root, sessions, ctx, pathsCatalog) {
+function renderSessionKanbanCard(ag, ctx) {
+  const pending = ag.pending_action || {};
+  const pendingText = [pending.tool, pending.detail].filter(Boolean).join(": ");
+  const repoLabel = ag.repo ? (ag.branch ? `${ag.repo}@${ag.branch}` : ag.repo) : ag.cwd || "";
+  const waitStr = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : "";
+  const isWaiting = ag.live && (ag.state === "waiting_permission" || ag.state === "waiting_question");
+
+  const cardActions = el(
+    "div",
+    { className: "actions-row" },
+    el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      text: "Message",
+      onclick: (ev) => {
+        ev.stopPropagation();
+        openQuickMessageModal(ag.session_id, {}, () => ctx.refresh());
+      },
+    }),
+  );
+  if (canControlSession(ag) && ag.state !== "exited") {
+    cardActions.appendChild(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm btn-danger",
+        text: "Kill",
+        onclick: (ev) => {
+          ev.stopPropagation();
+          killSession(ag, () => ctx.refresh());
+        },
+      }),
+    );
+  }
+
+  return el(
+    "article",
+    {
+      className: "kanban-card",
+      onclick: () => openAgentInspectModal(ag.session_id, () => ctx.refresh()),
+    },
+    el(
+      "div",
+      { className: "kanban-card-head" },
+      el("strong", { className: "kanban-card-title", text: ag.name || ag.session_id }),
+      badge(ag.harness, "neutral"),
+    ),
+    el(
+      "div",
+      { className: "kanban-card-meta mono" },
+      el("span", { text: ag.device }),
+      repoLabel ? el("span", { text: `· ${repoLabel}` }) : null,
+    ),
+    ag.title || ag.summary ? el("div", { className: "kanban-card-summary", text: ag.title || ag.summary }) : null,
+    isWaiting || pendingText
+      ? el("div", {
+          className: "kanban-callout mono",
+          text: [waitStr ? `${ag.state} (${waitStr})` : ag.state, pendingText].filter(Boolean).join(" — "),
+        })
+      : null,
+    el(
+      "div",
+      { className: "kanban-card-foot" },
+      el(
+        "div",
+        { className: "actions-row" },
+        el("span", { className: "small muted", text: relTime(ag.updated_at) }),
+        ag.listening ? badge("listening", "ok") : null,
+        ag.delivery === "offline" ? badge("offline", "danger") : null,
+      ),
+      cardActions,
+    ),
+  );
+}
+
+function renderSessionsView(root, sessions, ctx, pathsCatalog, highlightWaiting = false) {
   const devices = [...new Set(sessions.map((s) => s.device).filter(Boolean))].sort();
   const harnesses = [...new Set(sessions.map((s) => s.harness).filter(Boolean))].sort();
   const repos = [...new Set([...sessions.map((s) => s.repo), ...(pathsCatalog.repos || [])].filter(Boolean))].sort();
 
-  const tableContainer = el("div");
-  const chips = [
-    ["live", "Live"],
-    ["waiting", "Waiting"],
-    ["working", "Working"],
-    ["idle", "Idle"],
-    ["all", "All (incl. stale)"],
-  ].map(([val, label]) =>
-    el("button", {
-      type: "button",
-      className: `chip${agentsFilter.stateChip === val ? " active" : ""}`,
-      dataset: { state: val },
-      text: label,
-      onclick: () => {
-        agentsFilter.stateChip = val;
-        for (const btn of chips) {
-          btn.classList.toggle("active", btn.dataset.state === val);
-        }
-        drawTable();
-      },
-    }),
-  );
+  const viewHost = el("div");
+  const modeSlot = el("div");
+  const extraControlsSlot = el("div", { className: "chips-row" });
 
   const devSel = el(
     "select",
@@ -670,7 +710,7 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
       "aria-label": "Filter by device",
       onchange: (ev) => {
         agentsFilter.device = ev.target.value;
-        drawTable();
+        drawView();
       },
     },
     el("option", { value: "", text: "All devices", selected: agentsFilter.device === "" }),
@@ -683,7 +723,7 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
       "aria-label": "Filter by harness",
       onchange: (ev) => {
         agentsFilter.harness = ev.target.value;
-        drawTable();
+        drawView();
       },
     },
     el("option", { value: "", text: "All harnesses", selected: agentsFilter.harness === "" }),
@@ -696,7 +736,7 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
       "aria-label": "Filter by repo",
       onchange: (ev) => {
         agentsFilter.repo = ev.target.value;
-        drawTable();
+        drawView();
       },
     },
     el("option", { value: "", text: "All repos", selected: agentsFilter.repo === "" }),
@@ -711,7 +751,7 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
     value: agentsFilter.query,
     oninput: (ev) => {
       agentsFilter.query = ev.target.value;
-      drawTable();
+      drawView();
     },
   });
 
@@ -773,11 +813,125 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
     );
   };
 
-  const drawTable = () => {
-    updateBulkControls();
-    clear(tableContainer);
+  const matchesFacetFilters = (s) => {
+    if (agentsFilter.device && s.device !== agentsFilter.device) {
+      return false;
+    }
+    if (agentsFilter.harness && s.harness !== agentsFilter.harness) {
+      return false;
+    }
+    if (agentsFilter.repo && s.repo !== agentsFilter.repo) {
+      return false;
+    }
     const q = agentsFilter.query.trim().toLowerCase();
-    const filtered = sessions.filter((s) => {
+    if (!q) {
+      return true;
+    }
+    return [s.name, s.title, s.summary, s.repo, s.branch, s.cwd, s.session_id, s.device, s.harness].some((v) =>
+      String(v || "").toLowerCase().includes(q),
+    );
+  };
+
+  const drawControls = (staleCount) => {
+    clear(modeSlot);
+    modeSlot.appendChild(
+      renderViewToggle(agentsFilter.viewMode, (next) => {
+        agentsFilter.viewMode = next;
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("fleet_agents_view", next);
+        }
+        drawView();
+      }),
+    );
+
+    clear(extraControlsSlot);
+    if (agentsFilter.viewMode === "board") {
+      extraControlsSlot.appendChild(
+        el("button", {
+          type: "button",
+          className: `chip${agentsFilter.showStale ? " active" : ""}`,
+          text: `Show stale (${staleCount})`,
+          onclick: () => {
+            agentsFilter.showStale = !agentsFilter.showStale;
+            drawView();
+          },
+        }),
+      );
+    } else {
+      for (const [val, label] of [
+        ["live", "Live"],
+        ["waiting", "Waiting"],
+        ["working", "Working"],
+        ["idle", "Idle"],
+        ["all", "All (incl. stale)"],
+      ]) {
+        extraControlsSlot.appendChild(
+          el("button", {
+            type: "button",
+            className: `chip${agentsFilter.stateChip === val ? " active" : ""}`,
+            dataset: { state: val },
+            text: label,
+            onclick: () => {
+              agentsFilter.stateChip = val;
+              drawView();
+            },
+          }),
+        );
+      }
+    }
+  };
+
+  const drawView = () => {
+    updateBulkControls();
+    clear(viewHost);
+
+    const facetMatched = sessions.filter(matchesFacetFilters);
+    const buckets = bucketAgentSessions(facetMatched);
+    drawControls(buckets.stale.length);
+
+    if (agentsFilter.viewMode === "board") {
+      const cols = [
+        {
+          id: "waiting",
+          title: "Needs Attention",
+          variant: "warn",
+          items: buckets.waiting,
+          emptyText: "No sessions waiting",
+          highlight: highlightWaiting,
+          renderCard: (ag) => renderSessionKanbanCard(ag, ctx),
+        },
+        {
+          id: "working",
+          title: "Working",
+          variant: "info",
+          items: buckets.working,
+          emptyText: "No sessions working",
+          renderCard: (ag) => renderSessionKanbanCard(ag, ctx),
+        },
+        {
+          id: "idle",
+          title: "Idle",
+          variant: "ok",
+          items: buckets.idle,
+          emptyText: "No idle sessions",
+          renderCard: (ag) => renderSessionKanbanCard(ag, ctx),
+        },
+      ];
+      if (agentsFilter.showStale) {
+        cols.push({
+          id: "stale",
+          title: "Stale / Exited",
+          variant: "neutral",
+          items: buckets.stale,
+          emptyText: "No stale sessions",
+          renderCard: (ag) => renderSessionKanbanCard(ag, ctx),
+        });
+      }
+      viewHost.appendChild(renderKanbanBoard(cols));
+      return;
+    }
+
+    const filtered = facetMatched.filter((s) => {
       if (agentsFilter.stateChip === "live" && !s.live) {
         return false;
       }
@@ -790,25 +944,11 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
       if (agentsFilter.stateChip === "idle" && (!s.live || s.state !== "idle")) {
         return false;
       }
-      if (agentsFilter.device && s.device !== agentsFilter.device) {
-        return false;
-      }
-      if (agentsFilter.harness && s.harness !== agentsFilter.harness) {
-        return false;
-      }
-      if (agentsFilter.repo && s.repo !== agentsFilter.repo) {
-        return false;
-      }
-      if (!q) {
-        return true;
-      }
-      return [s.name, s.title, s.summary, s.repo, s.branch, s.cwd, s.session_id, s.device, s.harness].some((v) =>
-        String(v || "").toLowerCase().includes(q),
-      );
+      return true;
     });
 
     if (filtered.length === 0) {
-      tableContainer.appendChild(el("div", { className: "empty-state", text: "No agent sessions match the current filters." }));
+      viewHost.appendChild(el("div", { className: "empty-state", text: "No agent sessions match the current filters." }));
       return;
     }
 
@@ -823,15 +963,6 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
         el("button", {
           type: "button",
           className: "btn btn-sm",
-          text: "Inspect",
-          onclick: (ev) => {
-            ev.stopPropagation();
-            openAgentInspectModal(ag.session_id, () => ctx.refresh());
-          },
-        }),
-        el("button", {
-          type: "button",
-          className: "btn btn-sm",
           text: "Message",
           onclick: (ev) => {
             ev.stopPropagation();
@@ -839,31 +970,18 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
           },
         }),
       );
-      if (canControlSession(ag)) {
+      if (canControlSession(ag) && ag.state !== "exited") {
         actions.appendChild(
           el("button", {
             type: "button",
-            className: "btn btn-sm",
-            text: "Rename",
+            className: "btn btn-sm btn-danger",
+            text: "Kill",
             onclick: (ev) => {
               ev.stopPropagation();
-              renameSessionPrompt(ag, () => ctx.refresh());
+              killSession(ag, () => ctx.refresh());
             },
           }),
         );
-        if (ag.state !== "exited") {
-          actions.appendChild(
-            el("button", {
-              type: "button",
-              className: "btn btn-sm btn-danger",
-              text: "Kill",
-              onclick: (ev) => {
-                ev.stopPropagation();
-                killSession(ag, () => ctx.refresh());
-              },
-            }),
-          );
-        }
       }
 
       const waitStr = ag.waiting_seconds != null ? ` (${formatDuration(ag.waiting_seconds)})` : "";
@@ -877,26 +995,26 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
           cell(
             "Session",
             { className: "cell-primary" },
-            el("div", null, el("strong", { text: ag.name || "-" })),
+            el("div", null, el("strong", { text: ag.name || ag.session_id })),
+            el("div", { className: "mono small muted", text: repoLabel }),
             ag.title || ag.summary ? el("div", { className: "small muted", text: ag.title || ag.summary }) : null,
-            el("div", { className: "mono small muted", text: ag.session_id }),
           ),
-          cell("Device / Harness", null, el("div", { text: ag.device }), badge(ag.harness, "neutral")),
-          cell("Repo", { className: "mono small", text: repoLabel }),
+          cell("Host", null, el("div", { text: ag.device }), badge(ag.harness, "neutral")),
           cell(
             "State",
             null,
             badge(`${ag.state}${!ag.live ? " (stale)" : waitStr}`, stateVariant(ag.state, ag.live)),
+            ag.listening ? el("div", { className: "mt-1" }, badge("listening", "ok")) : null,
+            ag.delivery === "offline" ? el("div", { className: "mt-1" }, badge("offline", "danger")) : null,
             pendingText ? el("div", { className: "mono small mt-1", text: pendingText }) : null,
           ),
-          cell("Delivery", null, badge(ag.delivery, deliveryVariant(ag.delivery)), ag.listening ? el("div", { className: "small muted mt-1", text: "listening" }) : null),
-          cell("Last Seen", { text: relTime(ag.updated_at) }),
+          cell("Updated", { text: relTime(ag.updated_at) }),
           cell("Actions", { className: "cell-actions" }, actions),
         ),
       );
     }
 
-    tableContainer.appendChild(
+    viewHost.appendChild(
       el(
         "div",
         { className: "table-wrap" },
@@ -910,11 +1028,9 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
               "tr",
               null,
               el("th", { text: "Session" }),
-              el("th", { text: "Device / Harness" }),
-              el("th", { text: "Repo" }),
+              el("th", { text: "Host" }),
               el("th", { text: "State" }),
-              el("th", { text: "Delivery" }),
-              el("th", { text: "Last Seen" }),
+              el("th", { text: "Updated" }),
               el("th", { text: "Actions" }),
             ),
           ),
@@ -924,18 +1040,30 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog) {
     );
   };
 
+  const toolbarItems = [modeSlot];
+  if (devices.length > 1 || agentsFilter.device) {
+    toolbarItems.push(devSel);
+  }
+  if (harnesses.length > 1 || agentsFilter.harness) {
+    toolbarItems.push(harSel);
+  }
+  if (repos.length > 1 || agentsFilter.repo) {
+    toolbarItems.push(repoSel);
+  }
+  toolbarItems.push(queryInput, extraControlsSlot);
+
   root.appendChild(
     section(
       "Agent Sessions",
       { className: "ui-section" },
-      el("div", { className: "toolbar" }, el("div", { className: "chips-row" }, chips), devSel, harSel, repoSel, queryInput),
-      tableContainer,
+      el("div", { className: "toolbar" }, ...toolbarItems),
+      viewHost,
     ),
   );
 
   root.appendChild(section(null, { ariaLabel: "Bulk session controls", className: "ui-section" }, killControls));
 
-  drawTable();
+  drawView();
 }
 
 async function renderMessagesView(root, sessions, ctx, pathsCatalog) {
@@ -1041,11 +1169,6 @@ async function renderMessagesView(root, sessions, ctx, pathsCatalog) {
     ...repos.map((r) => ({ value: `repo:${r}`, label: "repo" })),
     ...liveSessions.map((s) => ({ value: s.session_id, label: `${s.name || s.session_id} (${s.device}/${s.harness})` })),
   ];
-  const composeCard = el(
-    "div",
-    { className: "card" },
-    el("div", { className: "card-header" }, el("h3", { className: "card-title", text: "New Message" }), presetSel),
-  );
   const composeForm = buildSendMessageForm("", { targets: targetSuggestions }, () => loadFeed());
   const toField = composeForm.querySelector('input[type="text"]');
   presetSel.addEventListener("change", () => {
@@ -1053,8 +1176,12 @@ async function renderMessagesView(root, sessions, ctx, pathsCatalog) {
       toField.value = presetSel.value;
     }
   });
-  composeCard.appendChild(composeForm);
-  root.appendChild(section("Compose Message", { className: "ui-section" }, composeCard));
+  const composeDetails = el(
+    "details",
+    { className: "details-box mb-3 m-0" },
+    el("summary", { text: "+ Compose Fleet Message" }),
+    el("div", { className: "form-grid mt-2" }, el("div", { className: "actions-row flex-end" }, presetSel), composeForm),
+  );
 
   const sessionFilterInput = el("input", {
     type: "text",
@@ -1104,6 +1231,7 @@ async function renderMessagesView(root, sessions, ctx, pathsCatalog) {
     section(
       "Message Feed",
       { className: "ui-section" },
+      composeDetails,
       el("div", { className: "toolbar" }, devFilterSel, sessionFilterInput, threadFilterInput, applyBtn, clearBtn),
       feedBox,
     ),
@@ -1111,16 +1239,14 @@ async function renderMessagesView(root, sessions, ctx, pathsCatalog) {
   await loadFeed();
 }
 
-function renderUsageAndPathsView(root, sessions, ctx, pathsCatalog) {
+function renderDirectoriesView(root, sessions, ctx, pathsCatalog) {
   const devices = [...new Set(sessions.map((s) => s.device).filter(Boolean))].sort();
   root.appendChild(
-    section(
-      "Harness Usage & Quotas",
-      {
-        subtitle: "Claude statusLine · Codex app-server · Antigravity",
-        className: "ui-section",
-      },
-      renderUsageCard((state.overview && state.overview.usage) || [], { omitHeader: true }),
+    el(
+      "div",
+      { className: "alert-banner alert-info mb-3" },
+      el("span", { text: "Harness quotas and usage tiles are tracked on Overview." }),
+      el("a", { href: "#overview", className: "btn btn-sm", text: "View Quotas →" }),
     ),
   );
   root.appendChild(
@@ -1148,13 +1274,14 @@ function renderUsageAndPathsView(root, sessions, ctx, pathsCatalog) {
 
 export async function renderAgents(root, ctx, subRoute = "") {
   const signal = ctx && ctx.signal;
+  const highlightWaiting = subRoute === "waiting";
   if (subRoute === "waiting") {
     agentsFilter.tab = "sessions";
     agentsFilter.stateChip = "waiting";
   } else if (subRoute === "messages") {
     agentsFilter.tab = "messages";
-  } else if (subRoute === "usage") {
-    agentsFilter.tab = "usage";
+  } else if (subRoute === "paths" || subRoute === "usage") {
+    agentsFilter.tab = "paths";
   } else if (subRoute === "sessions") {
     agentsFilter.tab = "sessions";
   }
@@ -1222,7 +1349,7 @@ export async function renderAgents(root, ctx, subRoute = "") {
     const tabDefs = [
       ["sessions", `Sessions (${liveCount})`, "#agents"],
       ["messages", "Messages", "#agents/messages"],
-      ["usage", "Quotas & Paths", "#agents/usage"],
+      ["paths", "Directories", "#agents/paths"],
     ];
     root.appendChild(
       el(
@@ -1246,10 +1373,10 @@ export async function renderAgents(root, ctx, subRoute = "") {
 
     if (agentsFilter.tab === "messages") {
       await renderMessagesView(root, sessions, ctx, pathsCatalog);
-    } else if (agentsFilter.tab === "usage") {
-      renderUsageAndPathsView(root, sessions, ctx, pathsCatalog);
+    } else if (agentsFilter.tab === "paths") {
+      renderDirectoriesView(root, sessions, ctx, pathsCatalog);
     } else {
-      renderSessionsView(root, sessions, ctx, pathsCatalog);
+      renderSessionsView(root, sessions, ctx, pathsCatalog, highlightWaiting);
     }
   };
 

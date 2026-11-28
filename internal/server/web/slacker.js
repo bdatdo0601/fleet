@@ -14,7 +14,8 @@ import {
   makeCopyBtn,
   populateDatalist,
   relTime,
-  renderTrackedPathsBox,
+  renderKanbanBoard,
+  renderViewToggle,
   section,
   state,
   toast,
@@ -22,9 +23,26 @@ import {
 
 const slackerState = {
   tab: "jobs", // jobs | routing | accounts
+  jobsViewMode: (typeof localStorage !== "undefined" && localStorage.getItem("fleet_slacker_jobs_view")) || "board",
 };
 
-function renderStatusCard(statusRes) {
+export function bucketSlackerJobs(jobs) {
+  const active = [];
+  const launched = [];
+  const failed = [];
+  for (const j of jobs || []) {
+    if (j.status === "queued" || j.status === "claimed") {
+      active.push(j);
+    } else if (j.status === "launched") {
+      launched.push(j);
+    } else {
+      failed.push(j);
+    }
+  }
+  return { active, launched, failed };
+}
+
+function renderStatusStrip(statusRes) {
   const cfg = statusRes.config || {};
   const counts = statusRes.counts || {};
   const runtimes = statusRes.runtimes || [];
@@ -32,34 +50,49 @@ function renderStatusCard(statusRes) {
   const acctListeners = runtimes.filter((r) => r.role.startsWith("listener:"));
   const workers = runtimes.filter((r) => r.role.startsWith("worker:"));
 
+  const acctChips = acctListeners.length > 0
+    ? acctListeners.map((r) => badge(`${r.role.slice(9)}: ${r.connected ? "online" : "offline"}`, r.connected ? "ok" : "warn"))
+    : [badge(`${Object.keys(cfg.accounts || {}).length} accounts`, "neutral")];
+
+  const workerChips = workers.length > 0
+    ? workers.map((w) => {
+        const dev = w.role.slice(7);
+        const online = isWorkerOnline(runtimes, dev);
+        return badge(`${dev} (${relTime(w.last_poll_at || w.updated_at)})`, online ? "ok" : "neutral");
+      })
+    : [el("span", { className: "small muted", text: "no workers seen" })];
+
   const card = el(
-    "article",
+    "div",
     { className: "card" },
     el(
       "div",
-      { className: "card-header" },
-      el("h3", { className: "card-title", text: "Socket Mode & Worker Queue" }),
-      badge(cfg.enabled ? (listener && listener.connected ? "connected" : "enabled (offline)") : "disabled", cfg.enabled && listener && listener.connected ? "ok" : cfg.enabled ? "warn" : "neutral"),
+      { className: "actions-row flex-between" },
+      el(
+        "div",
+        { className: "actions-row" },
+        el("strong", { className: "small", text: "Socket Mode:" }),
+        badge(
+          cfg.enabled ? (listener && listener.connected ? "connected" : "enabled (offline)") : "disabled",
+          cfg.enabled && listener && listener.connected ? "ok" : cfg.enabled ? "warn" : "neutral",
+        ),
+        ...acctChips,
+      ),
+      el(
+        "div",
+        { className: "small muted" },
+        `${counts.queued || 0} queued · ${counts.claimed || 0} claimed · ${counts.launched || 0} launched · ${counts.failed || 0} failed`,
+      ),
     ),
     el(
-      "dl",
-      { className: "kv-list mb-2" },
-      el("dt", { className: "kv-label", text: "Accounts" }),
-      el("dd", {
-        className: "kv-value mono",
-        text: acctListeners.length > 0 ? acctListeners.map((r) => `${r.role.slice(9)} (${r.connected ? "online" : "offline"})`).join(", ") : `${Object.keys(cfg.accounts || {}).length} configured`,
-      }),
-      el("dt", { className: "kv-label", text: "Queue Counts" }),
-      el("dd", { className: "kv-value", text: `${counts.queued || 0} queued · ${counts.claimed || 0} claimed · ${counts.launched || 0} launched · ${counts.failed || 0} failed` }),
-      el("dt", { className: "kv-label", text: "Workers Seen" }),
-      el("dd", {
-        className: "kv-value mono",
-        text: workers.length > 0 ? workers.map((w) => `${w.role.slice(7)} (${relTime(w.last_poll_at || w.updated_at)})`).join(", ") : "none yet",
-      }),
+      "div",
+      { className: "actions-row mt-2" },
+      el("span", { className: "small muted", text: "Workers:" }),
+      ...workerChips,
     ),
   );
   if (listener && listener.last_error) {
-    card.appendChild(el("div", { className: "alert-banner alert-warn", text: `Listener: ${listener.last_error}` }));
+    card.appendChild(el("div", { className: "alert-banner alert-warn mt-2", text: `Listener: ${listener.last_error}` }));
   }
   return card;
 }
@@ -80,6 +113,13 @@ function renderAccountsCard(cfg, runtimes, ctx) {
   const userTokIn = el("input", { type: "password", autocomplete: "off", placeholder: "xoxp-..." });
   const botTokIn = el("input", { type: "password", autocomplete: "off", placeholder: "optional xoxb-... for agent sends" });
   const verifyChk = el("input", { type: "checkbox" });
+
+  const formSummary = el("summary", { text: accounts.length === 0 ? "Add Slack Account" : "+ Add Slack Account" });
+  const formDetails = el(
+    "details",
+    { className: "details-box m-0", open: accounts.length === 0 },
+    formSummary,
+  );
 
   if (accounts.length > 0) {
     const tbody = el("tbody");
@@ -115,6 +155,9 @@ function renderAccountsCard(cfg, runtimes, ctx) {
                   userTokIn.placeholder = a.has_user_token ? `Keep (${a.user_token_hint})` : "xoxp-...";
                   botTokIn.value = "";
                   botTokIn.placeholder = a.has_bot_token ? `Keep (${a.bot_token_hint})` : "optional xoxb-...";
+                  formSummary.textContent = `Edit Account: ${a.id}`;
+                  formDetails.open = true;
+                  idIn.focus();
                 },
               }),
               el("button", {
@@ -154,11 +197,11 @@ function renderAccountsCard(cfg, runtimes, ctx) {
   }
 
   const saveAcctBtn = el("button", { type: "submit", className: "btn btn-primary", text: "Save Account" });
-  card.appendChild(
+  formDetails.appendChild(
     el(
       "form",
       {
-        className: "form-grid",
+        className: "form-grid mt-2",
         onsubmit: async (ev) => {
           ev.preventDefault();
           const acctID = idIn.value.trim() || "default";
@@ -216,6 +259,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
       el("div", { className: "actions-row flex-end" }, saveAcctBtn),
     ),
   );
+  card.appendChild(formDetails);
   return card;
 }
 
@@ -563,95 +607,177 @@ function renderMappingsCard(cfg, devices, pathsCatalog, ctx) {
   );
 }
 
-function renderJobsSection(jobs, ctx) {
-  const tbody = el("tbody");
-  for (const j of jobs) {
-    const acts = el("div", { className: "actions-row" });
-    if (j.status === "failed" || j.status === "cancelled" || j.status === "claimed") {
-      acts.appendChild(
-        el("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Retry",
-          onclick: async () => {
-            try {
-              await api("POST", `/v1/slacker/jobs/${encodeURIComponent(j.id)}/retry`, {});
-              ctx.refresh();
-            } catch (err) {
-              toast(err.message, "error");
-            }
-          },
-        }),
-      );
-    }
-    if (j.status === "queued" || j.status === "claimed") {
-      acts.appendChild(
-        el("button", {
-          type: "button",
-          className: "btn btn-sm btn-danger",
-          text: "Cancel",
-          onclick: async () => {
-            try {
-              await api("POST", `/v1/slacker/jobs/${encodeURIComponent(j.id)}/cancel`, {});
-              ctx.refresh();
-            } catch (err) {
-              toast(err.message, "error");
-            }
-          },
-        }),
-      );
-    }
-    const variant = j.status === "launched" ? "ok" : j.status === "failed" ? "danger" : j.status === "queued" || j.status === "claimed" ? "warn" : "neutral";
-    const triggerText = j.account === "ui" ? "web-ui" : `:${j.reaction}: #${j.channel_name || j.channel_id}`;
-    tbody.appendChild(
-      el(
-        "tr",
-        null,
-        cell("Session", { className: "mono small cell-primary", text: j.session_name }),
-        cell("Account / Target", { className: "mono small", text: `${j.account || "default"} · ${j.target_device}/${j.harness}` }),
-        cell("Trigger", { className: "mono small", text: triggerText }),
-        cell("Status", null, badge(j.status, variant)),
-        cell("Detail", { className: "small", text: `${j.backend || "-"} · ${relTime(j.updated_at)}${j.error ? ` (${j.error})` : ""}` }),
-        cell("Actions", { className: acts.childElementCount > 0 ? "cell-actions" : "cell-actions cell-empty" }, acts),
-      ),
-    );
-  }
-
-  return section(
-    "Recent Dispatch Jobs",
-    {
-      className: "ui-section",
-      actions: el("button", {
+function buildJobActionButtons(j, ctx) {
+  const acts = el("div", { className: "actions-row" });
+  if (j.status === "failed" || j.status === "cancelled" || j.status === "claimed") {
+    acts.appendChild(
+      el("button", {
         type: "button",
         className: "btn btn-sm",
-        text: "Prune Completed",
+        text: "Retry",
         onclick: async () => {
-          if (!(await confirmDialog("Prune terminal jobs", "Delete launched, failed, and cancelled job records? Active sessions and repos are untouched.", "Prune"))) {
-            return;
-          }
           try {
-            const res = await api("POST", "/v1/slacker/cleanup", { all_terminal: true });
-            toast(`Pruned ${res.pruned_jobs || 0} job(s)`, "ok");
+            await api("POST", `/v1/slacker/jobs/${encodeURIComponent(j.id)}/retry`, {});
             ctx.refresh();
           } catch (err) {
             toast(err.message, "error");
           }
         },
       }),
-    },
-    jobs.length === 0
-      ? el("div", { className: "empty-state", text: "No Slack dispatch jobs recorded yet." })
-      : el(
-          "div",
-          { className: "table-wrap" },
-          el(
-            "table",
-            { className: "responsive-table" },
-            el("thead", null, el("tr", null, el("th", { text: "Session" }), el("th", { text: "Account / Target" }), el("th", { text: "Trigger" }), el("th", { text: "Status" }), el("th", { text: "Detail" }), el("th", { text: "Actions" }))),
-            tbody,
-          ),
-        ),
+    );
+  }
+  if (j.status === "queued" || j.status === "claimed") {
+    acts.appendChild(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm btn-danger",
+        text: "Cancel",
+        onclick: async () => {
+          try {
+            await api("POST", `/v1/slacker/jobs/${encodeURIComponent(j.id)}/cancel`, {});
+            ctx.refresh();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+      }),
+    );
+  }
+  return acts;
+}
+
+function renderJobKanbanCard(j, ctx) {
+  const variant = j.status === "launched" ? "ok" : j.status === "failed" ? "danger" : j.status === "queued" || j.status === "claimed" ? "warn" : "neutral";
+  const triggerText = j.account === "ui" ? "web-ui" : `:${j.reaction}: #${j.channel_name || j.channel_id}`;
+  return el(
+    "article",
+    { className: "kanban-card" },
+    el(
+      "div",
+      { className: "kanban-card-head" },
+      el("strong", { className: "mono small kanban-card-title", text: j.session_name }),
+      badge(j.status, variant),
+    ),
+    el("div", { className: "kanban-card-meta mono", text: `${j.target_device}/${j.harness} · ${j.account || "default"}` }),
+    el("div", { className: "small muted mono", text: `${triggerText}${j.backend ? ` · ${j.backend}` : ""}` }),
+    j.error ? el("div", { className: "kanban-callout mono", text: j.error }) : null,
+    el(
+      "div",
+      { className: "kanban-card-foot" },
+      el("span", { className: "small muted", text: relTime(j.updated_at) }),
+      buildJobActionButtons(j, ctx),
+    ),
   );
+}
+
+function renderJobsSection(jobs, ctx) {
+  const host = el("div");
+
+  const draw = () => {
+    clear(host);
+    if (jobs.length === 0) {
+      host.appendChild(el("div", { className: "empty-state", text: "No Slack dispatch jobs recorded yet." }));
+      return;
+    }
+
+    if (slackerState.jobsViewMode !== "list") {
+      const { active, launched, failed } = bucketSlackerJobs(jobs);
+      host.appendChild(
+        renderKanbanBoard([
+          {
+            id: "active",
+            title: "Queued / Claimed",
+            variant: "warn",
+            items: active,
+            emptyText: "Queue empty",
+            renderCard: (j) => renderJobKanbanCard(j, ctx),
+          },
+          {
+            id: "launched",
+            title: "Launched",
+            variant: "ok",
+            items: launched,
+            emptyText: "None launched",
+            renderCard: (j) => renderJobKanbanCard(j, ctx),
+          },
+          {
+            id: "failed",
+            title: "Failed / Cancelled",
+            variant: "danger",
+            items: failed,
+            emptyText: "No failures",
+            renderCard: (j) => renderJobKanbanCard(j, ctx),
+          },
+        ]),
+      );
+      return;
+    }
+
+    const tbody = el("tbody");
+    for (const j of jobs) {
+      const acts = buildJobActionButtons(j, ctx);
+      const variant = j.status === "launched" ? "ok" : j.status === "failed" ? "danger" : j.status === "queued" || j.status === "claimed" ? "warn" : "neutral";
+      const triggerText = j.account === "ui" ? "web-ui" : `:${j.reaction}: #${j.channel_name || j.channel_id}`;
+      tbody.appendChild(
+        el(
+          "tr",
+          null,
+          cell("Session", { className: "mono small cell-primary", text: j.session_name }),
+          cell("Account / Target", { className: "mono small", text: `${j.account || "default"} · ${j.target_device}/${j.harness}` }),
+          cell("Trigger", { className: "mono small", text: triggerText }),
+          cell("Status", null, badge(j.status, variant)),
+          cell("Detail", { className: "small", text: `${j.backend || "-"} · ${relTime(j.updated_at)}${j.error ? ` (${j.error})` : ""}` }),
+          cell("Actions", { className: acts.childElementCount > 0 ? "cell-actions" : "cell-actions cell-empty" }, acts),
+        ),
+      );
+    }
+
+    host.appendChild(
+      el(
+        "div",
+        { className: "table-wrap" },
+        el(
+          "table",
+          { className: "responsive-table" },
+          el("thead", null, el("tr", null, el("th", { text: "Session" }), el("th", { text: "Account / Target" }), el("th", { text: "Trigger" }), el("th", { text: "Status" }), el("th", { text: "Detail" }), el("th", { text: "Actions" }))),
+          tbody,
+        ),
+      ),
+    );
+  };
+
+  draw();
+
+  const headerActions = el(
+    "div",
+    { className: "actions-row" },
+    renderViewToggle(slackerState.jobsViewMode, (next) => {
+      slackerState.jobsViewMode = next;
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("fleet_slacker_jobs_view", next);
+      }
+      ctx.refresh();
+    }),
+    el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      text: "Prune Completed",
+      onclick: async () => {
+        if (!(await confirmDialog("Prune terminal jobs", "Delete launched, failed, and cancelled job records? Active sessions and repos are untouched.", "Prune"))) {
+          return;
+        }
+        try {
+          const res = await api("POST", "/v1/slacker/cleanup", { all_terminal: true });
+          toast(`Pruned ${res.pruned_jobs || 0} job(s)`, "ok");
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      },
+    }),
+  );
+
+  return section("Recent Dispatch Jobs", { className: "ui-section", actions: headerActions }, host);
 }
 
 export async function renderSlacker(root, ctx, subRoute = "") {
@@ -735,23 +861,16 @@ export async function renderSlacker(root, ctx, subRoute = "") {
   root.appendChild(el("div", { className: "sub-tabs", role: "tablist", "aria-label": "Slacker views" }, tabs));
 
   if (slackerState.tab === "routing") {
-    root.appendChild(section("Machines & Defaults", { className: "ui-section" }, renderMachinesCard(cfg, statusRes, devices, pathsCatalog, ctx)));
-    root.appendChild(section("Channel & Emoji Mappings", { className: "ui-section" }, renderMappingsCard(cfg, devices, pathsCatalog, ctx)));
     root.appendChild(
-      section(
-        "Known Directories & Repos",
-        { className: "ui-section" },
-        renderTrackedPathsBox(
-          pathsCatalog,
-          {
-            devices,
-            onUse: (p) => openSpawnSessionModal(() => ctx.refresh(), { device: p.device, repo_path: p.subpath || p.tilde_path || p.path }),
-            useLabel: "Spawn",
-          },
-          () => ctx.refresh(),
-        ),
+      el(
+        "div",
+        { className: "alert-banner alert-info mb-3" },
+        el("span", { text: "Manage tracked directories & repos used by channel presets." }),
+        el("a", { href: "#agents/paths", className: "btn btn-sm", text: "Agents → Directories" }),
       ),
     );
+    root.appendChild(section("Machines & Defaults", { className: "ui-section" }, renderMachinesCard(cfg, statusRes, devices, pathsCatalog, ctx)));
+    root.appendChild(section("Channel & Emoji Mappings", { className: "ui-section" }, renderMappingsCard(cfg, devices, pathsCatalog, ctx)));
   } else if (slackerState.tab === "accounts") {
     root.appendChild(section("Slack Accounts", { className: "ui-section" }, renderAccountsCard(cfg, runtimes, ctx)));
     root.appendChild(
@@ -768,7 +887,7 @@ export async function renderSlacker(root, ctx, subRoute = "") {
       ),
     );
   } else {
-    root.appendChild(section("Slacker Runtime", { className: "ui-section" }, renderStatusCard(statusRes)));
+    root.appendChild(section("Slacker Runtime", { className: "ui-section" }, renderStatusStrip(statusRes)));
     root.appendChild(renderJobsSection(jobs, ctx));
   }
 }

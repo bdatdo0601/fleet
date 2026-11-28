@@ -159,34 +159,49 @@ function updateOfflineBanner(forceOffline = false) {
 function renderTopbar(ov, activeSection) {
   const nav = document.getElementById("main-nav");
   const mobileNav = document.getElementById("mobile-nav");
-  const pills = document.getElementById("status-pills");
   const callerBadge = document.getElementById("caller-badge");
+  const controlsToggle = document.getElementById("controls-toggle");
 
   const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || state.isAdmin);
   const waitingCount = ov && ov.agents ? ov.agents.waiting || 0 : 0;
   const propCount = ov && ov.memory ? ov.memory.pending_proposals || 0 : 0;
   const aprCount = ov && ov.assistant ? ov.assistant.pending_approvals || 0 : 0;
+  const badgeFor = (id) => (id === "agents" ? waitingCount : id === "memory" ? propCount : id === "chat" ? aprCount : 0);
 
   if (nav) {
     clear(nav);
     for (const item of visibleItems) {
       const isActive = activeSection === item.id;
+      const count = badgeFor(item.id);
       nav.appendChild(
-        el("a", {
-          href: item.href,
-          className: `nav-link${isActive ? " active" : ""}`,
-          "aria-current": isActive ? "page" : null,
-          text: item.label,
-        }),
+        el(
+          "a",
+          {
+            href: item.href,
+            className: `nav-link${isActive ? " active" : ""}`,
+            "aria-current": isActive ? "page" : null,
+          },
+          el("span", { text: item.label }),
+          count > 0
+            ? el("span", {
+                className: `nav-badge ${item.id === "memory" ? "badge-info" : "badge-warn"}`,
+                text: count > 99 ? "99+" : String(count),
+              })
+            : null,
+        ),
       );
     }
   }
 
   if (mobileNav) {
     clear(mobileNav);
-    for (const item of visibleItems) {
+    const primaryMobileIDs = new Set(["chat", "overview", "agents", "memory"]);
+    const useOverflow = visibleItems.length > 5;
+    const barItems = useOverflow ? visibleItems.filter((item) => primaryMobileIDs.has(item.id)) : visibleItems;
+    const overflowItems = useOverflow ? visibleItems.filter((item) => !primaryMobileIDs.has(item.id)) : [];
+    for (const item of barItems) {
       const isActive = activeSection === item.id;
-      const badgeCount = item.id === "agents" ? waitingCount : item.id === "memory" ? propCount : item.id === "chat" ? aprCount : 0;
+      const badgeCount = badgeFor(item.id);
       mobileNav.appendChild(
         el(
           "a",
@@ -201,7 +216,7 @@ function renderTopbar(ov, activeSection) {
             svgIcon(item.icon, "bottom-nav-icon"),
             badgeCount > 0
               ? el("span", {
-                  className: `bottom-nav-dot ${item.id === "agents" ? "dot-warn" : "dot-info"}`,
+                  className: `bottom-nav-dot ${item.id === "memory" ? "dot-info" : "dot-warn"}`,
                   text: badgeCount > 9 ? "9+" : String(badgeCount),
                 })
               : null,
@@ -210,44 +225,40 @@ function renderTopbar(ov, activeSection) {
         ),
       );
     }
-  }
-
-  if (pills && ov) {
-    clear(pills);
-    if (waitingCount > 0) {
-      pills.appendChild(
-        el("button", {
-          type: "button",
-          className: "badge badge-warn pill-btn",
-          text: `${waitingCount} waiting`,
-          onclick: () => navigate("#agents/waiting"),
-        }),
+    if (overflowItems.length > 0) {
+      const overflowActive = overflowItems.some((item) => item.id === activeSection);
+      const overflowAttention = Boolean(
+        ov &&
+          ((ov.devices && (ov.devices.expiring_soon > 0 || ov.devices.outdated > 0)) ||
+            (ov.slacker && ov.slacker.failed_jobs > 0)),
       );
-    }
-    if (aprCount > 0) {
-      pills.appendChild(
-        el("button", {
-          type: "button",
-          className: "badge badge-warn pill-btn",
-          text: `${aprCount} approvals`,
-          onclick: () => navigate("#chat"),
-        }),
-      );
-    }
-    if (propCount > 0) {
-      pills.appendChild(
-        el("button", {
-          type: "button",
-          className: "badge badge-info pill-btn",
-          text: `${propCount} proposals`,
-          onclick: () => navigate("#memory/proposals"),
-        }),
+      mobileNav.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: `bottom-nav-link bottom-nav-btn${overflowActive ? " active" : ""}`,
+            "aria-label": "More sections",
+            onclick: () => setDrawerOpen(true),
+          },
+          el(
+            "span",
+            { className: "bottom-nav-icon-wrap" },
+            svgIcon(["M4 6h16", "M4 12h16", "M4 18h16"], "bottom-nav-icon"),
+            overflowAttention ? el("span", { className: "bottom-nav-dot dot-warn", text: "!" }) : null,
+          ),
+          el("span", { className: "bottom-nav-label", text: "More" }),
+        ),
       );
     }
   }
 
   if (callerBadge && ov && ov.caller) {
     callerBadge.textContent = `${ov.caller.name} · ${ov.caller.ip} · ${ov.caller.group}`;
+  }
+  if (controlsToggle && ov && ov.caller) {
+    controlsToggle.textContent = `${ov.caller.name} ▾`;
+    controlsToggle.title = `${ov.caller.name} · ${ov.caller.ip} · ${ov.caller.group}`;
   }
   syncOverviewBadgeCount();
   updateAlertsUI();
@@ -260,7 +271,7 @@ function renderTopbar(ov, activeSection) {
     clear(drawerNav);
     for (const item of visibleItems) {
       const isActive = activeSection === item.id;
-      const badgeCount = item.id === "agents" ? waitingCount : item.id === "memory" ? propCount : item.id === "chat" ? aprCount : 0;
+      const badgeCount = badgeFor(item.id);
       drawerNav.appendChild(
         el(
           "a",
@@ -273,7 +284,7 @@ function renderTopbar(ov, activeSection) {
           el("span", { className: "drawer-nav-left" }, svgIcon(item.icon, "bottom-nav-icon"), el("span", { text: item.label })),
           badgeCount > 0
             ? el("span", {
-                className: `badge ${item.id === "agents" ? "badge-warn" : "badge-info"}`,
+                className: `badge ${item.id === "memory" ? "badge-info" : "badge-warn"}`,
                 text: String(badgeCount),
               })
             : null,
@@ -390,7 +401,7 @@ async function renderCurrentRoute(seq) {
         await renderSlacker(main, ctx, sub);
         break;
       case "system":
-        await renderSystem(main, ctx);
+        await renderSystem(main, ctx, sub);
         break;
       default:
         await renderOverview(main, ctx);

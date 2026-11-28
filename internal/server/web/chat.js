@@ -1041,13 +1041,24 @@ export async function renderChat(main, ctx, sub) {
   }
 
   const setStatus = (txt, variant) => {
+    if (txt === "live") {
+      statusPill.textContent = "●";
+      statusPill.className = "chat-live-dot";
+      statusPill.title = "Connected (live)";
+      statusPill.setAttribute("aria-label", "Stream live");
+      return;
+    }
     statusPill.textContent = txt;
     statusPill.className = `badge badge-${variant}`;
+    statusPill.title = `Stream status: ${txt}`;
+    statusPill.setAttribute("aria-label", `Stream status: ${txt}`);
   };
   if (state.sseStatus === "live") {
     setStatus("live", "ok");
   } else if (state.sseStatus === "reconnecting") {
     setStatus("reconnecting", "warn");
+  } else {
+    setStatus("connecting", "neutral");
   }
   const onFleetSSE = (ev) => {
     const detail = ev.detail || {};

@@ -248,32 +248,38 @@ export async function renderSkills(main, ctx, sub) {
     ),
   );
 
-  const actions = el(
-    "div",
-    { className: "actions-row" },
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Install from Registry",
-      onclick: () => openSkillRegistryModal(() => ctx.refresh()),
-    }),
-    el("button", {
-      type: "button",
-      className: "btn btn-sm btn-primary",
-      text: "New Skill",
-      onclick: () => openSkillEditor(null, () => ctx.refresh()),
-    }),
-  );
+  const actions = tab === "library"
+    ? el(
+        "div",
+        { className: "actions-row" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "Install from Registry",
+          onclick: () => openSkillRegistryModal(() => ctx.refresh()),
+        }),
+        el("button", {
+          type: "button",
+          className: "btn btn-sm btn-primary",
+          text: "New Skill",
+          onclick: () => openSkillEditor(null, () => ctx.refresh()),
+        }),
+      )
+    : null;
 
   const body = el("div", { className: "stack" });
   main.appendChild(section("Skills & Second Brain", { subtitle: "Obsidian-backed SKILL.md library, agent directives, and Observational Memory", actions }, tabs, body));
 
   if (tab === "agent") {
-    await renderVaultFileEditor(body, "_agent/SOUL.md", "SOUL.md", "Static system directives cached at the top of every run.", null, signal);
-    if (signal && signal.aborted) {
-      return;
-    }
-    await renderVaultFileEditor(body, "_agent/HEARTBEAT.md", "HEARTBEAT.md", "Periodic autonomous checklist evaluated on the heartbeat timer.", null, signal);
+    const pair = el("div", { className: "split-grid" });
+    const left = el("div");
+    const right = el("div");
+    pair.append(left, right);
+    body.appendChild(pair);
+    await Promise.all([
+      renderVaultFileEditor(left, "_agent/SOUL.md", "SOUL.md", "Static system directives cached at the top of every run.", null, signal),
+      renderVaultFileEditor(right, "_agent/HEARTBEAT.md", "HEARTBEAT.md", "Periodic autonomous checklist evaluated on the heartbeat timer.", null, signal),
+    ]);
     return;
   }
 
@@ -310,11 +316,15 @@ export async function renderSkills(main, ctx, sub) {
         },
       }),
     );
-    await renderVaultFileEditor(body, "_agent/memory/REFLECTIONS.md", "REFLECTIONS.md", "Condensed long-term context kept in the cached prompt prefix.", observeActions, signal);
-    if (signal && signal.aborted) {
-      return;
-    }
-    await renderVaultFileEditor(body, "_agent/memory/OBSERVATIONS.md", "OBSERVATIONS.md", "Append-only dated observations distilled by the background Observer.", null, signal);
+    const pair = el("div", { className: "split-grid" });
+    const left = el("div");
+    const right = el("div");
+    pair.append(left, right);
+    body.appendChild(pair);
+    await Promise.all([
+      renderVaultFileEditor(left, "_agent/memory/REFLECTIONS.md", "REFLECTIONS.md", "Condensed long-term context kept in the cached prompt prefix.", observeActions, signal),
+      renderVaultFileEditor(right, "_agent/memory/OBSERVATIONS.md", "OBSERVATIONS.md", "Append-only dated observations distilled by the background Observer.", null, signal),
+    ]);
     return;
   }
 
@@ -508,64 +518,102 @@ export async function renderSkills(main, ctx, sub) {
     );
     return;
   }
+
+  let skillQuery = "";
   const grid = el("div", { className: "grid-2" });
-  for (const sk of skills) {
-    grid.appendChild(
-      el(
-        "article",
-        { className: "card" },
+  const drawSkills = () => {
+    clear(grid);
+    const q = skillQuery.trim().toLowerCase();
+    const visible = q
+      ? skills.filter((sk) =>
+          [sk.name, sk.description, sk.model, ...(sk.tags || []), sk.source && sk.source.source].some((v) =>
+            String(v || "").toLowerCase().includes(q),
+          ),
+        )
+      : skills;
+    if (visible.length === 0) {
+      grid.appendChild(el("div", { className: "empty-state", text: "No skills match that filter." }));
+      return;
+    }
+    for (const sk of visible) {
+      const metaBadges = el(
+        "div",
+        { className: "actions-row" },
+        sk.sync_to_fleet ? badge("sync_to_fleet", "ok") : null,
+        sk.source && sk.source.source ? badge(sk.source.source, "info") : null,
+        sk.files && sk.files.length > 0 ? badge(`+${sk.files.length} files`, "neutral") : null,
+        sk.model ? badge(sk.model, "info") : null,
+        ...(sk.tags || []).map((t) => badge(t, "neutral")),
+      );
+      grid.appendChild(
         el(
-          "div",
-          { className: "card-header" },
-          el("h3", { className: "card-title", text: sk.name }),
+          "article",
+          { className: "card" },
           el(
             "div",
-            { className: "actions-row" },
-            sk.sync_to_fleet ? badge("sync_to_fleet", "ok") : null,
-            sk.source && sk.source.source ? badge(sk.source.source, "info") : null,
-            sk.files && sk.files.length > 0 ? badge(`+${sk.files.length} files`, "neutral") : null,
-            sk.model ? badge(sk.model, "info") : null,
-            ...(sk.tags || []).map((t) => badge(t, "neutral")),
+            { className: "card-header" },
+            el("h3", { className: "card-title", text: sk.name }),
+            el(
+              "div",
+              { className: "actions-row" },
+              el("button", {
+                type: "button",
+                className: "btn btn-sm",
+                text: "Edit",
+                onclick: async () => {
+                  try {
+                    const detail = await api("GET", `/v1/assistant/skills/${encodeURIComponent(sk.name)}`);
+                    openSkillEditor(detail.skill, () => ctx.refresh());
+                  } catch (err) {
+                    toast(err.message, "error");
+                  }
+                },
+              }),
+              el("button", {
+                type: "button",
+                className: "btn btn-sm btn-danger",
+                text: "Delete",
+                onclick: async () => {
+                  const ok = await confirmDialog("Delete Skill?", `Delete skill "${sk.name}" from _skills/?`, "Delete", true);
+                  if (!ok) {
+                    return;
+                  }
+                  try {
+                    await api("DELETE", `/v1/assistant/skills/${encodeURIComponent(sk.name)}`);
+                    toast(`Deleted ${sk.name}`, "ok");
+                    ctx.refresh();
+                  } catch (err) {
+                    toast(err.message, "error");
+                  }
+                },
+              }),
+            ),
           ),
+          el("div", { className: "small muted mb-2", text: sk.description || "(no description)" }),
+          metaBadges.childElementCount > 0 ? metaBadges : null,
         ),
-        el("div", { className: "small muted mb-2", text: sk.description || "(no description)" }),
-        el(
-          "div",
-          { className: "actions-row" },
-          el("button", {
-            type: "button",
-            className: "btn btn-sm",
-            text: "Edit",
-            onclick: async () => {
-              try {
-                const detail = await api("GET", `/v1/assistant/skills/${encodeURIComponent(sk.name)}`);
-                openSkillEditor(detail.skill, () => ctx.refresh());
-              } catch (err) {
-                toast(err.message, "error");
-              }
-            },
-          }),
-          el("button", {
-            type: "button",
-            className: "btn btn-sm btn-danger",
-            text: "Delete",
-            onclick: async () => {
-              const ok = await confirmDialog("Delete Skill?", `Delete skill "${sk.name}" from _skills/?`, "Delete", true);
-              if (!ok) {
-                return;
-              }
-              try {
-                await api("DELETE", `/v1/assistant/skills/${encodeURIComponent(sk.name)}`);
-                toast(`Deleted ${sk.name}`, "ok");
-                ctx.refresh();
-              } catch (err) {
-                toast(err.message, "error");
-              }
-            },
-          }),
-        ),
+      );
+    }
+  };
+
+  if (skills.length > 3) {
+    body.appendChild(
+      el(
+        "div",
+        { className: "toolbar m-0" },
+        el("input", {
+          type: "search",
+          className: "grow",
+          "aria-label": "Filter skills",
+          placeholder: "Filter skills by name, tag, or description…",
+          oninput: (ev) => {
+            skillQuery = ev.target.value;
+            drawSkills();
+          },
+        }),
       ),
     );
   }
+  drawSkills();
   body.appendChild(grid);
 }

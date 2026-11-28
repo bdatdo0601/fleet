@@ -257,9 +257,17 @@ export async function copyText(text, triggerBtn) {
 let modalCleanup = null;
 let lastFocusedEl = null;
 
+function getModalBox(backdrop) {
+  return backdrop && typeof backdrop.querySelector === "function" ? backdrop.querySelector(".modal") : null;
+}
+
 export function closeModal() {
   const backdrop = document.getElementById("modal-backdrop");
   const body = document.getElementById("modal-body");
+  const modalBox = getModalBox(backdrop);
+  if (modalBox) {
+    modalBox.classList.remove("modal-wide");
+  }
   if (backdrop) {
     backdrop.classList.add("hidden");
     backdrop.setAttribute("aria-hidden", "true");
@@ -295,6 +303,10 @@ export function openModal(title, contentEl, opts = {}) {
     modalCleanup();
     modalCleanup = null;
   }
+  const modalBox = getModalBox(backdrop);
+  if (modalBox) {
+    modalBox.classList.toggle("modal-wide", Boolean(opts && opts.wide));
+  }
   titleEl.textContent = title;
   clear(body);
   if (contentEl) {
@@ -319,12 +331,15 @@ export function confirmDialog(title, message, confirmLabel = "Confirm", danger =
     const backdrop = document.getElementById("modal-backdrop");
     const titleEl = document.getElementById("modal-title");
     const body = document.getElementById("modal-body");
+    const modalBox = getModalBox(backdrop);
 
     let savedTitle = null;
     let savedFrag = null;
     let savedCleanup = null;
+    let savedWide = false;
     if (state.modalOpen && titleEl && body) {
       savedTitle = titleEl.textContent;
+      savedWide = Boolean(modalBox && modalBox.classList.contains("modal-wide"));
       savedFrag = document.createDocumentFragment();
       while (body.firstChild) {
         savedFrag.appendChild(body.firstChild);
@@ -344,6 +359,9 @@ export function confirmDialog(title, message, confirmLabel = "Confirm", danger =
       modalCleanup = savedCleanup;
       savedCleanup = null;
       state.modalOpen = true;
+      if (modalBox) {
+        modalBox.classList.toggle("modal-wide", savedWide);
+      }
       if (backdrop) {
         backdrop.classList.remove("hidden");
         backdrop.setAttribute("aria-hidden", "false");
@@ -813,4 +831,81 @@ export function renderTrackedPathsBox(catalog, opts = {}, onChanged = null) {
 
   details.appendChild(content);
   return details;
+}
+
+export function renderViewToggle(currentMode, onChange) {
+  const mode = currentMode === "list" ? "list" : "board";
+  return el(
+    "div",
+    { className: "seg-control", role: "group", "aria-label": "View mode" },
+    ...[
+      ["board", "Board"],
+      ["list", "List"],
+    ].map(([id, label]) =>
+      el("button", {
+        type: "button",
+        className: `seg-btn${mode === id ? " active" : ""}`,
+        "aria-pressed": mode === id ? "true" : "false",
+        text: label,
+        onclick: () => {
+          if (mode !== id && typeof onChange === "function") {
+            onChange(id);
+          }
+        },
+      }),
+    ),
+  );
+}
+
+export function renderKanbanBoard(columns, opts = {}) {
+  const cols = Array.isArray(columns) ? columns : [];
+  const boardCls = [
+    "kanban-board",
+    cols.length >= 4 ? "kanban-board-4" : "",
+    opts.className || "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const board = el("div", { className: boardCls });
+  for (const col of cols) {
+    const items = Array.isArray(col.items) ? col.items : [];
+    const variant = col.variant || "neutral";
+    const count = col.count != null ? col.count : items.length;
+    const bodyEl = el("div", { className: "kanban-col-body" });
+    if (items.length === 0) {
+      bodyEl.appendChild(el("div", { className: "kanban-empty", text: col.emptyText || "None" }));
+    } else if (typeof col.renderCard === "function") {
+      for (const item of items) {
+        const cardNode = col.renderCard(item);
+        if (cardNode) {
+          bodyEl.appendChild(cardNode);
+        }
+      }
+    }
+
+    board.appendChild(
+      el(
+        "section",
+        {
+          className: `kanban-col${col.highlight ? " kanban-col-highlight" : ""}`,
+          dataset: col.id ? { column: col.id } : null,
+        },
+        el(
+          "header",
+          { className: "kanban-col-head" },
+          el(
+            "div",
+            { className: "kanban-col-title-wrap" },
+            el("span", { className: `status-dot dot-${variant}`, "aria-hidden": "true" }),
+            el("h3", { className: "kanban-col-title", text: col.title || "" }),
+            badge(String(count), variant),
+          ),
+          col.headerActions || null,
+        ),
+        bodyEl,
+      ),
+    );
+  }
+  return board;
 }
