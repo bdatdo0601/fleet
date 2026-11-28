@@ -397,10 +397,6 @@ func OpenStore(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`UPDATE assistant_inbox SET status = 'queued', updated_at = ? WHERE status = 'running'`, registry.NowISO()); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
 	s := &Store{Path: path, db: db}
 	if err := s.seedDefaultChannels(); err != nil {
 		_ = db.Close()
@@ -832,31 +828,69 @@ func (s *Store) EnqueueInbox(channelID, source, dedupeKey string, payload any, m
 	}, true, nil
 }
 
-// ClaimNextInbox atomically claims the oldest queued inbox event.
-func (s *Store) ClaimNextInbox() (*InboxEvent, error) {
+// RecoverRunningInbox resets stale 'running' inbox rows back to 'queued' on daemon startup.
+// Call this only from the process that owns the assistant worker loop (Engine.Start).
+func (s *Store) RecoverRunningInbox() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var ev InboxEvent
-	err := s.db.QueryRow(
-		`SELECT id, channel_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
-		 FROM assistant_inbox WHERE status = 'queued' ORDER BY id ASC LIMIT 1`,
-	).Scan(&ev.ID, &ev.ChannelID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	if s.db == nil {
+		return 0, errors.New("assistant store is closed")
 	}
+	res, err := s.db.Exec(`UPDATE assistant_inbox SET status = 'queued', updated_at = ? WHERE status = 'running'`, registry.NowISO())
 	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ClaimNextInbox atomically claims the oldest queued inbox event whose channel is not
+// listed in any optional busyChannels exclusion set.
+func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var busy map[string]struct{}
+	if len(busyChannels) > 0 {
+		busy = busyChannels[0]
+	}
+	chosen, err := s.nextQueuedInboxLocked(busy)
+	if err != nil || chosen == nil {
 		return nil, err
 	}
 	now := registry.NowISO()
-	if _, err := s.db.Exec(`UPDATE assistant_inbox SET status = 'running', updated_at = ? WHERE id = ?`, now, ev.ID); err != nil {
+	if _, err := s.db.Exec(`UPDATE assistant_inbox SET status = 'running', updated_at = ? WHERE id = ?`, now, chosen.ID); err != nil {
 		return nil, err
 	}
-	ev.Status = "running"
-	ev.UpdatedAt = now
-	return &ev, nil
+	chosen.Status = "running"
+	chosen.UpdatedAt = now
+	return chosen, nil
 }
 
-// FinishInbox marks an inbox event as done or failed.
+func (s *Store) nextQueuedInboxLocked(busyChannels map[string]struct{}) (*InboxEvent, error) {
+	rows, err := s.db.Query(
+		`SELECT id, channel_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
+		 FROM assistant_inbox
+		 WHERE status = 'queued'
+		 ORDER BY id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var ev InboxEvent
+		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
+			return nil, scanErr
+		}
+		if _, busy := busyChannels[ev.ChannelID]; busy {
+			continue
+		}
+		return &ev, nil
+	}
+	return nil, rows.Err()
+}
+
+// FinishInbox marks an inbox event as done, failed, or cancelled.
 func (s *Store) FinishInbox(id int64, status, errMsg string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -865,6 +899,36 @@ func (s *Store) FinishInbox(id int64, status, errMsg string) error {
 		status, errMsg, registry.NowISO(), id,
 	)
 	return err
+}
+
+// CountQueuedInbox returns the number of queued inbox items waiting for channelID.
+func (s *Store) CountQueuedInbox(channelID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0
+	}
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE channel_id = ? AND status = 'queued'`, strings.TrimSpace(channelID)).Scan(&n)
+	return n
+}
+
+// CancelQueuedInbox marks queued inbox items for channelID as cancelled.
+func (s *Store) CancelQueuedInbox(channelID, reason string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("assistant store is closed")
+	}
+	res, err := s.db.Exec(
+		`UPDATE assistant_inbox SET status = 'cancelled', error = ?, updated_at = ? WHERE channel_id = ? AND status = 'queued'`,
+		reason, registry.NowISO(), strings.TrimSpace(channelID),
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // ListInbox returns queued/running/recent inbox wakeup items for diagnostics.

@@ -180,6 +180,26 @@ type Fleet struct {
 	IdentifyOverride  func(peerIP string) *registry.Device // optional hook for tests
 }
 
+// OpenRegistryOnly opens only fleet.db (without agents, memory, slacker, events, or assistant DBs).
+// Use this from lightweight lighthouse CLI commands (such as ddns/tls) so they do not contend
+// with or mutate live daemon state in other SQLite databases.
+func OpenRegistryOnly(root string) (*Fleet, error) {
+	if root == "" {
+		root = paths.StateDir()
+	}
+	reg, err := registry.Open(filepath.Join(root, "fleet.db"))
+	if err != nil {
+		return nil, err
+	}
+	return &Fleet{
+		Root:              root,
+		CAKey:             filepath.Join(root, "ca.key"),
+		CACrt:             filepath.Join(root, "ca.crt"),
+		SlackerConfigPath: filepath.Join(root, "slacker.json"),
+		Registry:          reg,
+	}, nil
+}
+
 // Open opens an existing fleet state directory (or creates the DBs if missing).
 func Open(root string) (*Fleet, error) {
 	if root == "" {

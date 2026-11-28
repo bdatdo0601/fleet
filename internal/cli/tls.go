@@ -96,7 +96,7 @@ func cmdTLSPolicy(args []string, cio *IO) error {
 	}
 	ddnsHost := strings.TrimSpace(*ddnsName)
 	if ddnsHost == "" {
-		if fleet, err := core.Open(""); err == nil {
+		if fleet, err := core.OpenRegistryOnly(""); err == nil {
 			if cfg, dErr := fleet.DDNSConfig(); dErr == nil && cfg != nil {
 				ddnsHost = cfg.Name
 			}
@@ -244,7 +244,7 @@ func cmdTLSSetup(args []string, cio *IO) error {
 		return err
 	}
 
-	fleet, err := core.Open("")
+	fleet, err := core.OpenRegistryOnly("")
 	if err != nil {
 		return err
 	}
@@ -390,7 +390,7 @@ func cmdTLSDisable(args []string, cio *IO) error {
 	if err := requireNotRoot("tls disable"); err != nil {
 		return err
 	}
-	fleet, err := core.Open("")
+	fleet, err := core.OpenRegistryOnly("")
 	if err != nil {
 		return err
 	}

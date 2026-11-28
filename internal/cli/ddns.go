@@ -68,7 +68,7 @@ func ddnsActivate(cio *IO, fleet *core.Fleet, cfg ddns.Route53, binPath, stateDi
 }
 
 func loadDDNSConfig() (ddns.Route53, error) {
-	fleet, err := core.Open("")
+	fleet, err := core.OpenRegistryOnly("")
 	if err != nil {
 		return ddns.Route53{}, err
 	}
@@ -98,7 +98,7 @@ func cmdDDNSSetup(args []string, cio *IO) error {
 	if err := requireNotRoot("ddns setup"); err != nil {
 		return err
 	}
-	fleet, err := core.Open("")
+	fleet, err := core.OpenRegistryOnly("")
 	if err != nil {
 		return err
 	}

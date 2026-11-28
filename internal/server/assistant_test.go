@@ -803,3 +803,65 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 		t.Fatalf("expected OBSERVATIONS.md to capture pre-reset turn, got: %s", obsBody)
 	}
 }
+
+func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
+	started := make(chan struct{}, 1)
+	stopMock := make(chan struct{})
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stopMock:
+		}
+	}))
+	defer func() {
+		close(stopMock)
+		mockLLM.Close()
+	}()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = assistant.RoutingModeOff
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"long task"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST message expected 202, got %d (%s)", st, string(b))
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for LLM stream to start")
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"queued followup"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST second message expected 202, got %d (%s)", st, string(b))
+	}
+
+	var msgResp struct {
+		ActiveRun   *assistant.ActiveRun `json:"active_run"`
+		QueuedCount int                  `json:"queued_count"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &msgResp); err != nil {
+		t.Fatalf("GET /v1/assistant/messages failed: %v", err)
+	}
+	if msgResp.ActiveRun == nil || msgResp.ActiveRun.ChannelID != "general" {
+		t.Fatalf("expected active_run for general, got %+v", msgResp.ActiveRun)
+	}
+	if msgResp.QueuedCount != 1 {
+		t.Fatalf("expected queued_count=1, got %d", msgResp.QueuedCount)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/cancel", http.MethodPost, `{"clear_queued":true}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"cancelled_run":true`) || !strings.Contains(string(b), `"cancelled_queued":1`) {
+		t.Fatalf("POST cancel unexpected response: %d %s", st, string(b))
+	}
+}

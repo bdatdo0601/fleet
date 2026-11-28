@@ -384,12 +384,25 @@ type mcpClientConn struct {
 	reader          *bufio.Reader
 	httpClient      *http.Client
 	oauth           *MCPOAuthManager
+	sessionMu       sync.RWMutex
 	sessionID       string
 	protocolVersion string
 	mu              sync.Mutex
 	nextID          atomic.Int64
 	tools           []ExternalTool
 	started         bool
+}
+
+func (c *mcpClientConn) getSessionID() string {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.sessionID
+}
+
+func (c *mcpClientConn) setSessionID(sid string) {
+	c.sessionMu.Lock()
+	c.sessionID = sid
+	c.sessionMu.Unlock()
 }
 
 func (c *mcpClientConn) effectiveProtocolVersion() string {
@@ -687,7 +700,7 @@ func (c *mcpClientConn) finishStdioWaitLocked() {
 		c.cmd = nil
 	}
 	c.reader = nil
-	c.sessionID = ""
+	c.setSessionID("")
 	c.protocolVersion = ""
 	c.started = false
 }
@@ -716,7 +729,7 @@ func (c *mcpClientConn) ensureStarted(ctx context.Context, opReader OPReaderFunc
 		c.started = true
 		if err := c.handshakeLocked(ctx, opReader); err != nil {
 			c.started = false
-			c.sessionID = ""
+			c.setSessionID("")
 			c.protocolVersion = ""
 			return err
 		}
@@ -977,23 +990,32 @@ func (c *mcpClientConn) findToolSchemaLocked(remoteName string) map[string]any {
 }
 
 func (c *mcpClientConn) callToolWithElicitation(ctx context.Context, opReader OPReaderFunc, remoteName string, args map[string]any, requestState string, inputResponses map[string]any) (any, error) {
+	if opReader == nil {
+		opReader = defaultOPReader
+	}
+	if c.cfg.Transport == "http" {
+		return c.callToolHTTP(ctx, opReader, remoteName, args, requestState, inputResponses)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.started {
 		return nil, errors.New("MCP server not running")
 	}
-	if opReader == nil {
-		opReader = defaultOPReader
+	params := buildMCPCallToolParams(remoteName, args, false, requestState, inputResponses)
+	raw, err := c.rpcCallWithHeadersLocked(ctx, opReader, "tools/call", params, nil)
+	if err != nil {
+		return nil, err
 	}
+	return c.decodeToolCallResult(raw, remoteName, args)
+}
+
+func buildMCPCallToolParams(remoteName string, args map[string]any, stateless bool, requestState string, inputResponses map[string]any) map[string]any {
 	params := map[string]any{
 		"name":      remoteName,
 		"arguments": cmp.Or[any](args, map[string]any{}),
 	}
-	var extraHeaders map[string]string
-	if c.useStatelessMeta() {
+	if stateless {
 		params["_meta"] = mcpStatelessMeta()
-		extraHeaders = map[string]string{"Mcp-Name": encodeMCPHeaderValue(remoteName)}
-		maps.Copy(extraHeaders, collectMCPHeaderParams(c.findToolSchemaLocked(remoteName), args))
 	}
 	if strings.TrimSpace(requestState) != "" {
 		params["requestState"] = requestState
@@ -1001,10 +1023,41 @@ func (c *mcpClientConn) callToolWithElicitation(ctx context.Context, opReader OP
 	if len(inputResponses) > 0 {
 		params["inputResponses"] = inputResponses
 	}
-	raw, err := c.rpcCallWithHeadersLocked(ctx, opReader, "tools/call", params, extraHeaders)
+	return params
+}
+
+func (c *mcpClientConn) callToolHTTP(ctx context.Context, opReader OPReaderFunc, remoteName string, args map[string]any, requestState string, inputResponses map[string]any) (any, error) {
+	c.mu.Lock()
+	if !c.started {
+		c.mu.Unlock()
+		return nil, errors.New("MCP server not running")
+	}
+	httpCli := c.httpClient
+	protoVer := c.effectiveProtocolVersion()
+	stateless := c.useStatelessMeta()
+	var extraHeaders map[string]string
+	if stateless {
+		extraHeaders = map[string]string{"Mcp-Name": encodeMCPHeaderValue(remoteName)}
+		maps.Copy(extraHeaders, collectMCPHeaderParams(c.findToolSchemaLocked(remoteName), args))
+	}
+	c.mu.Unlock()
+
+	params := buildMCPCallToolParams(remoteName, args, stateless, requestState, inputResponses)
+	id := c.nextID.Add(1)
+	reqBody := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "tools/call",
+		"params":  params,
+	}
+	raw, err := c.httpCall(ctx, opReader, httpCli, protoVer, stateless, "tools/call", reqBody, id, extraHeaders)
 	if err != nil {
 		return nil, err
 	}
+	return c.decodeToolCallResult(raw, remoteName, args)
+}
+
+func (c *mcpClientConn) decodeToolCallResult(raw json.RawMessage, remoteName string, args map[string]any) (any, error) {
 	if ch, ok := parseMCPElicitationChallenge(raw, c.cfg.Name, "mcp__"+c.cfg.Name+"__"+remoteName, remoteName, args); ok {
 		return nil, &MCPElicitationRequiredError{Challenge: ch}
 	}
@@ -1243,7 +1296,7 @@ func scrubAllSecrets(text string, secrets []string) string {
 	return out
 }
 
-func (c *mcpClientConn) doHTTPPostOnceLocked(ctx context.Context, opReader OPReaderFunc, raw []byte, extraHeaders map[string]string, forceRefresh bool) (int, http.Header, []byte, []string, error) {
+func (c *mcpClientConn) doHTTPPostOnce(ctx context.Context, opReader OPReaderFunc, httpCli *http.Client, protoVer string, stateless bool, raw []byte, extraHeaders map[string]string, forceRefresh bool) (int, http.Header, []byte, []string, error) {
 	hdrs, secrets, err := c.resolveHTTPHeadersLocked(ctx, opReader, forceRefresh)
 	if err != nil {
 		return 0, nil, nil, secrets, err
@@ -1259,22 +1312,22 @@ func (c *mcpClientConn) doHTTPPostOnceLocked(ctx context.Context, opReader OPRea
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", c.effectiveProtocolVersion())
-	if c.useStatelessMeta() {
+	req.Header.Set("MCP-Protocol-Version", protoVer)
+	if stateless {
 		for k, v := range extraHeaders {
 			req.Header.Set(k, v)
 		}
 	}
-	if c.sessionID != "" {
-		req.Header.Set("Mcp-Session-Id", c.sessionID)
+	if sid := c.getSessionID(); sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpCli.Do(req)
 	if err != nil {
 		return 0, nil, nil, secrets, errors.New(scrubAllSecrets(err.Error(), secrets))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); sid != "" {
-		c.sessionID = sid
+		c.setSessionID(sid)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, mcpMaxHTTPResponseBytes+1))
 	if err != nil {
@@ -1284,17 +1337,21 @@ func (c *mcpClientConn) doHTTPPostOnceLocked(ctx context.Context, opReader OPRea
 }
 
 func (c *mcpClientConn) httpPostLocked(ctx context.Context, opReader OPReaderFunc, payload any, wantID int64, extraHeaders map[string]string) (json.RawMessage, error) {
+	return c.httpPost(ctx, opReader, c.httpClient, c.effectiveProtocolVersion(), c.useStatelessMeta(), payload, wantID, extraHeaders)
+}
+
+func (c *mcpClientConn) httpPost(ctx context.Context, opReader OPReaderFunc, httpCli *http.Client, protoVer string, stateless bool, payload any, wantID int64, extraHeaders map[string]string) (json.RawMessage, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	status, respHdr, body, secrets, err := c.doHTTPPostOnceLocked(ctx, opReader, raw, extraHeaders, false)
+	status, respHdr, body, secrets, err := c.doHTTPPostOnce(ctx, opReader, httpCli, protoVer, stateless, raw, extraHeaders, false)
 	if err != nil {
 		return nil, err
 	}
 	if status == http.StatusUnauthorized && c.cfg.OAuth != nil && c.cfg.OAuth.Enabled && c.oauth != nil {
-		c.sessionID = ""
-		status, respHdr, body, secrets, err = c.doHTTPPostOnceLocked(ctx, opReader, raw, extraHeaders, true)
+		c.setSessionID("")
+		status, respHdr, body, secrets, err = c.doHTTPPostOnce(ctx, opReader, httpCli, protoVer, stateless, raw, extraHeaders, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1334,13 +1391,17 @@ func (c *mcpClientConn) httpPostLocked(ctx context.Context, opReader OPReaderFun
 }
 
 func (c *mcpClientConn) httpCallLocked(ctx context.Context, opReader OPReaderFunc, method string, reqBody any, id int64, extraHeaders map[string]string) (json.RawMessage, error) {
+	return c.httpCall(ctx, opReader, c.httpClient, c.effectiveProtocolVersion(), c.useStatelessMeta(), method, reqBody, id, extraHeaders)
+}
+
+func (c *mcpClientConn) httpCall(ctx context.Context, opReader OPReaderFunc, httpCli *http.Client, protoVer string, stateless bool, method string, reqBody any, id int64, extraHeaders map[string]string) (json.RawMessage, error) {
 	var hdrs map[string]string
-	if c.useStatelessMeta() {
+	if stateless {
 		hdrs = make(map[string]string, len(extraHeaders)+1)
 		maps.Copy(hdrs, extraHeaders)
 		hdrs["Mcp-Method"] = method
 	}
-	body, err := c.httpPostLocked(ctx, opReader, reqBody, id, hdrs)
+	body, err := c.httpPost(ctx, opReader, httpCli, protoVer, stateless, reqBody, id, hdrs)
 	if err != nil {
 		return nil, err
 	}

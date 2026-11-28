@@ -635,8 +635,71 @@ export async function renderChat(main, ctx, sub) {
   const fileInput = el("input", { type: "file", multiple: true, className: "hidden" });
   const attachBtn = el("button", { type: "button", className: "btn btn-sm", text: "📎", disabled: isEventsFeed, title: "Attach file(s) for sandbox", "aria-label": "Attach files" });
   const attachListEl = el("div", { className: "composer-attachments hidden" });
+  const stopBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm btn-danger hidden",
+    text: "Stop",
+    title: "Cancel the currently running assistant turn in this channel",
+  });
   const sendBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Send", disabled: isEventsFeed });
   let pendingFiles = [];
+  let activeRun = null;
+  let queuedCount = 0;
+
+  const formatActiveRunMeta = (run, queued) => {
+    if (!run) {
+      return "";
+    }
+    const parts = [];
+    const modelLabel = run.model ? shortModelName(run.model) : "assistant";
+    const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : "";
+    parts.push(`Running (${modelLabel}${gt})`);
+    if (run.round > 0) {
+      parts.push(`round ${run.round}/${run.max_rounds || 60}`);
+    }
+    if (run.tool_name) {
+      const callsSuffix = run.tool_calls > 1 ? ` · ${run.tool_calls} calls` : "";
+      parts.push(`Calling ${run.tool_name}${callsSuffix}`);
+    } else if (run.tool_calls > 0) {
+      parts.push(`${run.tool_calls} tool calls`);
+    }
+    if (queued > 0) {
+      parts.push(`${queued} queued`);
+    }
+    return `${parts.join(" · ")}…`;
+  };
+
+  const syncActiveRunUI = () => {
+    const running = Boolean(activeRun);
+    stopBtn.classList.toggle("hidden", !running);
+    if (!running) {
+      if (!streamText) {
+        streamBox.classList.add("hidden");
+      }
+      return;
+    }
+    streamMeta.textContent = formatActiveRunMeta(activeRun, queuedCount);
+    streamBox.classList.remove("hidden");
+    if (isNearBottom(msgListEl)) {
+      scrollMessagesToBottom();
+    }
+  };
+
+  stopBtn.addEventListener("click", async () => {
+    stopBtn.disabled = true;
+    try {
+      const res = await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/cancel`, {
+        clear_queued: false,
+      });
+      if (res && (res.cancelled_run || res.cancelled_queued > 0)) {
+        toast("Stopping current run…", "info");
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      stopBtn.disabled = false;
+    }
+  });
 
   const renderPendingFiles = () => {
     clear(attachListEl);
@@ -738,6 +801,13 @@ export async function renderChat(main, ctx, sub) {
       pendingApprovals = (aprRes.approvals || []).filter((a) => a.channel_id === activeChannel);
       updateGrantPill(msgRes.grant || null);
       renderMessages(msgRes.messages || []);
+      queuedCount = Number(msgRes.queued_count || 0);
+      if (msgRes.active_run) {
+        activeRun = { ...(activeRun || {}), ...msgRes.active_run };
+      } else {
+        activeRun = null;
+      }
+      syncActiveRunUI();
     } catch (err) {
       if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
         return;
@@ -975,6 +1045,7 @@ export async function renderChat(main, ctx, sub) {
         { className: "chat-composer-row" },
         attachBtn,
         inputEl,
+        stopBtn,
         sendBtn,
       ),
     ),
@@ -1078,18 +1149,44 @@ export async function renderChat(main, ctx, sub) {
       }
       cancelDeltaRAF();
       streamText = "";
-      const gt = d.data && d.data.grant_turn ? ` · topic ${d.data.grant_turn}/${d.data.grant_max_turns || 5}` : "";
-      streamMeta.textContent = `Running (${(d.data && d.data.model) || ""}${gt})…`;
       clear(streamBody);
-      streamBox.classList.remove("hidden");
-      if (isNearBottom(msgListEl)) {
-        scrollMessagesToBottom();
-      }
+      activeRun = {
+        model: (d.data && d.data.model) || "",
+        grant_turn: (d.data && d.data.grant_turn) || 0,
+        grant_max_turns: (d.data && d.data.grant_max_turns) || 5,
+        round: 1,
+        max_rounds: 60,
+        tool_calls: 0,
+        tool_name: "",
+      };
+      syncActiveRunUI();
       return;
     }
     if (type === "tool_start") {
       if (d.channel_id === activeChannel) {
-        streamMeta.textContent = `Calling ${(d.data && d.data.name) || "tool"}…`;
+        const td = d.data || {};
+        activeRun = {
+          ...(activeRun || {}),
+          model: td.model || (activeRun && activeRun.model) || "",
+          tool_name: td.name || "tool",
+          round: td.round || (activeRun && activeRun.round) || 0,
+          max_rounds: td.max_rounds || (activeRun && activeRun.max_rounds) || 60,
+          tool_calls: td.tool_calls || ((activeRun && activeRun.tool_calls) || 0) + 1,
+        };
+        syncActiveRunUI();
+      }
+      return;
+    }
+    if (type === "tool_done") {
+      if (d.channel_id === activeChannel && activeRun) {
+        const td = d.data || {};
+        activeRun = {
+          ...activeRun,
+          round: td.round || activeRun.round,
+          max_rounds: td.max_rounds || activeRun.max_rounds,
+          tool_calls: td.tool_calls || activeRun.tool_calls,
+        };
+        syncActiveRunUI();
       }
       return;
     }
@@ -1097,6 +1194,10 @@ export async function renderChat(main, ctx, sub) {
       if (d.channel_id !== activeChannel) {
         return;
       }
+      if (!activeRun) {
+        activeRun = { model: "", round: 0, max_rounds: 60, tool_calls: 0, tool_name: "" };
+      }
+      syncActiveRunUI();
       streamText += (d.data && d.data.delta) || "";
       if (!deltaRAF) {
         deltaRAF = requestAnimationFrame(flushDeltaRender);
@@ -1125,18 +1226,29 @@ export async function renderChat(main, ctx, sub) {
         .catch(() => {});
       return;
     }
-    if (type === "message" || type === "message_created" || type === "message_done" || type === "approval" || type === "approval_decided" || type === "channel_reset" || type === "grant_updated") {
+    if (type === "message_created") {
+      if (d.channel_id === activeChannel) {
+        loadChannelData();
+      }
+      return;
+    }
+    if (type === "message" || type === "message_done" || type === "approval" || type === "approval_decided" || type === "channel_reset" || type === "grant_updated" || type === "run_cancelled") {
       if (d.channel_id === activeChannel) {
         cancelDeltaRAF();
-        streamBox.classList.add("hidden");
+        activeRun = null;
         streamText = "";
+        clear(streamBody);
+        syncActiveRunUI();
         loadChannelData();
       }
       return;
     }
     if (type === "error" && d.channel_id === activeChannel && d.data && d.data.error) {
       cancelDeltaRAF();
-      streamBox.classList.add("hidden");
+      activeRun = null;
+      streamText = "";
+      clear(streamBody);
+      syncActiveRunUI();
       toast(d.data.error, "error");
     }
   };

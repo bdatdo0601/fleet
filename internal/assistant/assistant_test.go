@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2372,12 +2373,20 @@ func TestStoreRecoveryPermissionsAndPostClose(t *testing.T) {
 		t.Fatalf("expected idempotent Close, got %v", err)
 	}
 
-	// Reopening must recover stale 'running' inbox rows back to 'queued'.
+	// Simply reopening OpenStore (e.g. from a CLI command) must NOT clobber active 'running' rows.
 	st2, err := OpenStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = st2.Close() }()
+	if claimed2, err := st2.ClaimNextInbox(); err != nil || claimed2 != nil {
+		t.Fatalf("expected active running row to remain untouched on OpenStore alone, got %+v err=%v", claimed2, err)
+	}
+	// Explicit RecoverRunningInbox (called on Engine.Start) must recover stale 'running' rows back to 'queued'.
+	n, err := st2.RecoverRunningInbox()
+	if err != nil || n != 1 {
+		t.Fatalf("expected RecoverRunningInbox to recover 1 row, got n=%d err=%v", n, err)
+	}
 	recovered, err := st2.ClaimNextInbox()
 	if err != nil || recovered == nil || recovered.ID != ev.ID {
 		t.Fatalf("expected stale running row recovered and claimable, got %+v err=%v", recovered, err)
@@ -2545,5 +2554,249 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	}
 	if _, err := eng.PersonalVaultSearch(t.Context(), "test", "", 5); err == nil {
 		t.Fatalf("expected PersonalVaultSearch to reject when vault_exposure=assistant_only")
+	}
+}
+
+func TestParallelChannelWorkersAndCancel(t *testing.T) {
+	generalStarted := make(chan struct{}, 1)
+	generalRelease := make(chan struct{})
+	var closeOnce sync.Once
+	releaseGeneral := func() { closeOnce.Do(func() { close(generalRelease) }) }
+	defer releaseGeneral()
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		text := string(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(text, "SLOW_GENERAL_TASK") && !strings.Contains(text, "FOLLOWUP_GENERAL") {
+			select {
+			case generalStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-generalRelease:
+			}
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"slow-done\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"fast-reply\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	// Enqueue slow turn on #general and a second turn behind it on #general.
+	if _, _, err := eng.EnqueueUserMessage("general", "SLOW_GENERAL_TASK", ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-generalStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow #general turn to start")
+	}
+	if _, _, err := eng.EnqueueUserMessage("general", "FOLLOWUP_GENERAL", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.ActiveRun("general"); got == nil || got.ChannelID != "general" {
+		t.Fatalf("expected ActiveRun for general, got %+v", got)
+	}
+
+	// Enqueue a turn on #fleet-ops; it must complete immediately without waiting for #general.
+	if _, _, err := eng.EnqueueUserMessage("fleet-ops", "FAST_OPS_TASK", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	opsDone := false
+	for time.Now().Before(deadline) {
+		msgs, _ := eng.Store().ListMessages("fleet-ops", 10)
+		for _, m := range msgs {
+			if m.Role == "assistant" && m.Content == "fast-reply" {
+				opsDone = true
+				break
+			}
+		}
+		if opsDone {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !opsDone {
+		t.Fatal("expected #fleet-ops turn to complete while #general was still busy")
+	}
+
+	// Cancel the slow #general turn; the queued FOLLOWUP_GENERAL must then run and finish.
+	cancelled, _, err := eng.CancelChannelRun("general", false)
+	if err != nil || !cancelled {
+		t.Fatalf("expected CancelChannelRun to cancel active run, got cancelled=%v err=%v", cancelled, err)
+	}
+	deadline2 := time.Now().Add(4 * time.Second)
+	followupDone := false
+	for time.Now().Before(deadline2) {
+		msgs, _ := eng.Store().ListMessages("general", 10)
+		for _, m := range msgs {
+			if m.Role == "assistant" && m.Content == "fast-reply" {
+				followupDone = true
+				break
+			}
+		}
+		if followupDone {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !followupDone {
+		t.Fatal("expected queued #general followup to complete after cancelling stuck turn")
+	}
+}
+
+func TestParallelHTTPMCPToolCalls(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	twoInFlight := make(chan struct{}, 1)
+
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64          `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "server/discover":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion, "serverInfo": map[string]any{"name": "par"}, "capabilities": map[string]any{"tools": map[string]any{}}},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "work",
+						"description": "parallel work item",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"n": map[string]any{"type": "integer"}}},
+						"annotations": map[string]any{"readOnlyHint": true},
+					}},
+				},
+			})
+		case "tools/call":
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 2 {
+				select {
+				case twoInFlight <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-twoInFlight:
+				// Re-signal so other peers wake up immediately too.
+				select {
+				case twoInFlight <- struct{}{}:
+				default:
+				}
+			case <-time.After(300 * time.Millisecond):
+			}
+			inFlight.Add(-1)
+			args, _ := req.Params["arguments"].(map[string]any)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"n": args["n"]},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	var llmRound atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		round := llmRound.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if round == 1 {
+			tcs := []map[string]any{
+				{"index": 0, "id": "call_0", "type": "function", "function": map[string]any{"name": "mcp__par__work", "arguments": `{"n":1}`}},
+				{"index": 1, "id": "call_1", "type": "function", "function": map[string]any{"name": "mcp__par__work", "arguments": `{"n":2}`}},
+				{"index": 2, "id": "call_2", "type": "function", "function": map[string]any{"name": "mcp__par__work", "arguments": `{"n":3}`}},
+			}
+			raw, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": tcs}}}})
+			_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"all-3-done\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.AutoApprove = true
+	cfg.Routing.Mode = RoutingModeOff
+	cfg.MCPServers = []MCPServerConfig{{Name: "par", Transport: "http", URL: mcpSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	if _, _, err := eng.EnqueueUserMessage("general", "run 3 tools", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	var done bool
+	for time.Now().Before(deadline) {
+		msgs, _ := eng.Store().ListMessages("general", 10)
+		for _, m := range msgs {
+			if m.Role == "assistant" && m.Content == "all-3-done" {
+				done = true
+				break
+			}
+		}
+		if done {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !done {
+		t.Fatal("expected turn with 3 parallel MCP tool calls to complete")
+	}
+	if got := maxInFlight.Load(); got < 2 {
+		t.Fatalf("expected >= 2 concurrent HTTP MCP tool calls in flight, got %d", got)
 	}
 }

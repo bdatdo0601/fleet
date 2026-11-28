@@ -420,6 +420,7 @@ let assistantES = null;
 const SSE_EVENT_TYPES = [
   "ready",
   "run_start",
+  "run_cancelled",
   "tool_start",
   "tool_done",
   "delta",

@@ -9,15 +9,19 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
 const (
-	maxToolRounds = 14
+	maxToolRounds        = 60
+	maxConcurrentWorkers = 4
+	maxParallelToolCalls = 8
 
 	// FrontierEscalationTool is the synthetic HITL approval tool name used when gating frontier model escalation.
 	FrontierEscalationTool = "frontier_escalation"
@@ -66,6 +70,24 @@ type StreamEvent struct {
 	Type      string `json:"type"`
 	ChannelID string `json:"channel_id,omitempty"`
 	Data      any    `json:"data,omitempty"`
+}
+
+// ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
+type ActiveRun struct {
+	EventID   int64  `json:"event_id"`
+	ChannelID string `json:"channel_id"`
+	Model     string `json:"model,omitempty"`
+	Source    string `json:"source,omitempty"`
+	ToolName  string `json:"tool_name,omitempty"`
+	Round     int    `json:"round,omitempty"`
+	MaxRounds int    `json:"max_rounds,omitempty"`
+	ToolCalls int    `json:"tool_calls,omitempty"`
+	StartedAt string `json:"started_at"`
+}
+
+type activeRunEntry struct {
+	ActiveRun
+	cancel context.CancelFunc
 }
 
 // Engine coordinates assistant storage, Vault, OpenRouter, Decisions, MCP, sandbox, timers, and SSE streaming.
@@ -130,8 +152,10 @@ type Engine struct {
 	discordMaxUploadBytes int64
 	discordReloadCh       chan struct{}
 
-	notifyCh chan struct{}
-	wg       sync.WaitGroup
+	notifyCh   chan struct{}
+	runMu      sync.Mutex
+	activeRuns map[string]*activeRunEntry
+	wg         sync.WaitGroup
 }
 
 // Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
@@ -182,6 +206,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		certAlerted:     make(map[string]string),
 		discordReloadCh: make(chan struct{}, 1),
 		notifyCh:        make(chan struct{}, 1),
+		activeRuns:      make(map[string]*activeRunEntry),
 	}
 	return e, nil
 }
@@ -193,6 +218,7 @@ func (e *Engine) Start(parent context.Context) {
 		e.cfgMu.Unlock()
 		return
 	}
+	_, _ = e.store.RecoverRunningInbox()
 	ctx, cancel := context.WithCancel(parent)
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
@@ -686,6 +712,7 @@ func (e *Engine) ResetChannel(id string, clearHistory bool) (Channel, error) {
 }
 
 func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHistory bool, origin string) (Channel, error) {
+	_, _, _ = e.CancelChannelRun(id, true)
 	var pendingMsgs []Message
 	if msgs, err := e.store.ListUnobservedMessages(id, 200); err == nil {
 		pendingMsgs = msgs
@@ -711,30 +738,163 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	return ch, nil
 }
 
+// ActiveRuns returns a sorted snapshot of all currently running channel turns.
+func (e *Engine) ActiveRuns() []ActiveRun {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	if len(e.activeRuns) == 0 {
+		return []ActiveRun{}
+	}
+	out := make([]ActiveRun, 0, len(e.activeRuns))
+	for _, entry := range e.activeRuns {
+		out = append(out, entry.ActiveRun)
+	}
+	slices.SortFunc(out, func(a, b ActiveRun) int {
+		return cmp.Compare(a.ChannelID, b.ChannelID)
+	})
+	return out
+}
+
+// ActiveRun returns a snapshot of the currently running turn for channelID, or nil if idle.
+func (e *Engine) ActiveRun(channelID string) *ActiveRun {
+	clean := cmp.Or(strings.TrimSpace(channelID), "general")
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	entry, ok := e.activeRuns[clean]
+	if !ok {
+		return nil
+	}
+	cp := entry.ActiveRun
+	return &cp
+}
+
+func (e *Engine) updateActiveRun(channelID string, fn func(*ActiveRun)) {
+	e.runMu.Lock()
+	if entry, ok := e.activeRuns[channelID]; ok {
+		fn(&entry.ActiveRun)
+	}
+	e.runMu.Unlock()
+}
+
+// CancelChannelRun cancels an active turn in channelID and optionally cancels queued inbox items.
+func (e *Engine) CancelChannelRun(channelID string, clearQueued bool) (bool, int64, error) {
+	clean := cmp.Or(strings.TrimSpace(channelID), "general")
+	e.runMu.Lock()
+	entry, ok := e.activeRuns[clean]
+	var cancelFn context.CancelFunc
+	if ok {
+		cancelFn = entry.cancel
+	}
+	e.runMu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	var cancelledQueued int64
+	if clearQueued {
+		var err error
+		cancelledQueued, err = e.store.CancelQueuedInbox(clean, "cancelled by user")
+		if err != nil {
+			return ok, 0, err
+		}
+	}
+	if ok || cancelledQueued > 0 {
+		e.publishEvent(StreamEvent{
+			Type:      "run_cancelled",
+			ChannelID: clean,
+			Data: map[string]any{
+				"cancelled_run":    ok,
+				"cancelled_queued": cancelledQueued,
+			},
+		})
+	}
+	return ok, cancelledQueued, nil
+}
+
+func (e *Engine) busyChannelsSnapshot() (map[string]struct{}, int) {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	busy := make(map[string]struct{}, len(e.activeRuns))
+	for chID := range e.activeRuns {
+		busy[chID] = struct{}{}
+	}
+	return busy, len(e.activeRuns)
+}
+
 func (e *Engine) runWorker(ctx context.Context) {
 	defer e.wg.Done()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		ev, err := e.store.ClaimNextInbox()
-		if err != nil || ev == nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-e.notifyCh:
-			case <-time.After(2 * time.Second):
-			}
+		busy, activeCount := e.busyChannelsSnapshot()
+		if activeCount >= maxConcurrentWorkers {
+			e.waitWorkerWake(ctx)
 			continue
 		}
-		runErr := e.processInboxEvent(ctx, *ev)
-		if runErr != nil {
-			_ = e.store.FinishInbox(ev.ID, "failed", runErr.Error())
-			e.publishEvent(StreamEvent{Type: "error", ChannelID: ev.ChannelID, Data: map[string]string{"error": runErr.Error()}})
-		} else {
-			_ = e.store.FinishInbox(ev.ID, "done", "")
+		ev, err := e.store.ClaimNextInbox(busy)
+		if err != nil || ev == nil {
+			e.waitWorkerWake(ctx)
+			continue
 		}
+		e.launchInboxTurn(ctx, *ev)
 	}
+}
+
+func (e *Engine) waitWorkerWake(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-e.notifyCh:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
+	turnCtx, turnCancel := context.WithCancel(parent)
+	e.runMu.Lock()
+	e.activeRuns[ev.ChannelID] = &activeRunEntry{
+		ActiveRun: ActiveRun{
+			EventID:   ev.ID,
+			ChannelID: ev.ChannelID,
+			Source:    ev.Source,
+			MaxRounds: maxToolRounds,
+			StartedAt: registry.NowISO(),
+		},
+		cancel: turnCancel,
+	}
+	e.runMu.Unlock()
+
+	e.wg.Go(func() {
+		defer func() {
+			turnCancel()
+			e.runMu.Lock()
+			if cur, ok := e.activeRuns[ev.ChannelID]; ok && cur.EventID == ev.ID {
+				delete(e.activeRuns, ev.ChannelID)
+			}
+			e.runMu.Unlock()
+			e.notify()
+		}()
+
+		runErr := e.processInboxEvent(turnCtx, ev)
+		switch {
+		case runErr == nil:
+			_ = e.store.FinishInbox(ev.ID, "done", "")
+		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
+			_ = e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user")
+			e.publishEvent(StreamEvent{
+				Type:      "run_cancelled",
+				ChannelID: ev.ChannelID,
+				Data:      map[string]any{"event_id": ev.ID},
+			})
+		default:
+			_ = e.store.FinishInbox(ev.ID, "failed", runErr.Error())
+			e.publishEvent(StreamEvent{
+				Type:      "error",
+				ChannelID: ev.ChannelID,
+				Data:      map[string]string{"error": runErr.Error()},
+			})
+		}
+	})
 }
 
 func (e *Engine) runScheduler(ctx context.Context) {
@@ -1191,12 +1351,25 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 	tools := e.buildToolSpecs(ctx)
 
+	e.updateActiveRun(ch.ID, func(r *ActiveRun) {
+		r.Model = model
+		r.Round = 1
+		r.MaxRounds = maxToolRounds
+	})
 	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
 	tctx := &toolExecContext{ChannelID: ch.ID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets}
 
 	var totalUsage StreamUsage
-	for range maxToolRounds {
+	for round := range maxToolRounds {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		roundNum := round + 1
+		e.updateActiveRun(ch.ID, func(r *ActiveRun) {
+			r.Round = roundNum
+			r.ToolName = ""
+		})
 		turn, err := e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
 			e.publishEvent(StreamEvent{Type: "delta", ChannelID: ch.ID, Data: map[string]string{"delta": delta}})
 		})
@@ -1219,26 +1392,114 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			return nil
 		}
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
-		for _, tc := range turn.ToolCalls {
-			e.publishEvent(StreamEvent{Type: "tool_start", ChannelID: ch.ID, Data: map[string]string{"name": tc.Function.Name}})
-			outStr, execErr := e.executeTool(ctx, tc, tctx)
-			if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
-				return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr)
-			}
-			if execErr != nil {
-				outStr = fmt.Sprintf(`{"error":%q}`, execErr.Error())
-			} else {
-				outStr = e.formatToolResultForLLM(ch.ID, tc.Function.Name, outStr)
-			}
-			e.publishEvent(StreamEvent{Type: "tool_done", ChannelID: ch.ID, Data: map[string]string{"name": tc.Function.Name}})
-			msgs = append(msgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: outStr})
+		toolMsgs, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, model, roundNum, turn.ToolCalls, tctx)
+		if batchErr != nil {
+			return batchErr
 		}
+		if aprErr != nil {
+			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr)
+		}
+		msgs = append(msgs, toolMsgs...)
 	}
-	if err := e.finishTurnSuccess(ctx, cfg, ch, model, "Stopped after reaching max tool rounds.", totalUsage, widgets, opts); err != nil {
+	if err := e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts); err != nil {
 		return err
 	}
 	e.recordTurnGrantUsage(cfg, ch.ID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
 	return nil
+}
+
+type toolBatchOutcome struct {
+	outStr  string
+	execErr error
+	widgets []WidgetPayload
+}
+
+func (e *Engine) executeToolBatch(
+	ctx context.Context,
+	channelID, model string,
+	roundNum int,
+	calls []ToolCall,
+	tctx *toolExecContext,
+) ([]ChatMessage, *approvalRequiredError, error) {
+	outcomes := make([]toolBatchOutcome, len(calls))
+	runOne := func(idx int, tc ToolCall) {
+		var toolCount int
+		e.updateActiveRun(channelID, func(r *ActiveRun) {
+			r.ToolName = tc.Function.Name
+			r.Round = roundNum
+			r.ToolCalls++
+			toolCount = r.ToolCalls
+		})
+		e.publishEvent(StreamEvent{
+			Type:      "tool_start",
+			ChannelID: channelID,
+			Data: map[string]any{
+				"name":       tc.Function.Name,
+				"model":      model,
+				"round":      roundNum,
+				"max_rounds": maxToolRounds,
+				"tool_calls": toolCount,
+				"batch_size": len(calls),
+			},
+		})
+		var localWidgets []WidgetPayload
+		localCtx := *tctx
+		localCtx.Widgets = &localWidgets
+		outStr, execErr := e.executeTool(ctx, tc, &localCtx)
+		outcomes[idx] = toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets}
+		e.publishEvent(StreamEvent{
+			Type:      "tool_done",
+			ChannelID: channelID,
+			Data: map[string]any{
+				"name":       tc.Function.Name,
+				"round":      roundNum,
+				"max_rounds": maxToolRounds,
+				"tool_calls": toolCount,
+			},
+		})
+	}
+
+	if len(calls) == 1 {
+		runOne(0, calls[0])
+	} else {
+		sem := make(chan struct{}, min(maxParallelToolCalls, len(calls)))
+		var wg sync.WaitGroup
+		for i, tc := range calls {
+			if ctx.Err() != nil {
+				break
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(idx int, call ToolCall) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				runOne(idx, call)
+			}(i, tc)
+		}
+		wg.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	toolMsgs := make([]ChatMessage, 0, len(calls))
+	for i, tc := range calls {
+		res := outcomes[i]
+		if len(res.widgets) > 0 && tctx.Widgets != nil {
+			*tctx.Widgets = append(*tctx.Widgets, res.widgets...)
+		}
+		if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
+			return nil, aprErr, nil
+		}
+		outStr := res.outStr
+		if res.execErr != nil {
+			outStr = fmt.Sprintf(`{"error":%q}`, res.execErr.Error())
+		} else {
+			outStr = e.formatToolResultForLLM(channelID, tc.Function.Name, outStr)
+		}
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: outStr})
+	}
+	return toolMsgs, nil, nil
 }
 
 func buildFrontierRetryWidget(prompt, frontierModel string, prob float64) WidgetPayload {

@@ -347,6 +347,26 @@ func registerAssistantChatRoutes(
 		})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/channels/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			ClearQueued bool `json:"clear_queued"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := readJSONBody(r, &req); err != nil {
+				return err
+			}
+		}
+		cancelledRun, cancelledQueued, err := fleet.Assistant.CancelChannelRun(r.PathValue("id"), req.ClearQueued)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"cancelled_run":    cancelledRun,
+			"cancelled_queued": cancelledQueued,
+		})
+		return nil
+	}))
 	mux.HandleFunc("GET /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
 		msgs, err := fleet.Assistant.Store().ListMessages(ch, queryInt(r, "limit"))
@@ -354,9 +374,11 @@ func registerAssistantChatRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"channel":  ch,
-			"messages": msgs,
-			"grant":    fleet.Assistant.ActiveFrontierGrant(ch),
+			"channel":      ch,
+			"messages":     msgs,
+			"grant":        fleet.Assistant.ActiveFrontierGrant(ch),
+			"active_run":   fleet.Assistant.ActiveRun(ch),
+			"queued_count": fleet.Assistant.Store().CountQueuedInbox(ch),
 		})
 		return nil
 	}))

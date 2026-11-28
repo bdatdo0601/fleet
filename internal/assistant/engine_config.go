@@ -35,6 +35,7 @@ func (e *Engine) Status() map[string]any {
 		"config":            e.ConfigView(),
 		"summary":           e.store.Summary(),
 		"discord_connected": discConnected,
+		"active_runs":       e.ActiveRuns(),
 	}
 }
 
