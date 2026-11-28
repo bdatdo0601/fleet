@@ -6,6 +6,7 @@ import {
   createTopicsDrawer,
   filterTopicsForAutocomplete,
   findTopicTrigger,
+  parseSlashMerge,
   sortTopicsForDrawer,
   topicDotClass,
 } from "./chat_topics.js";
@@ -87,7 +88,7 @@ function findActiveWidgetFrame(msgListEl, source) {
   return null;
 }
 
-function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID) {
+function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction) {
   if (!w) {
     return null;
   }
@@ -278,6 +279,53 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID) {
     }
     card.appendChild(list);
     return card;
+  }
+  if (kind === "topic_split" && Array.isArray(data.parts) && data.parts.length > 0) {
+    const bar = el("div", { className: "topic-split-bar small" }, el("span", { className: "muted", text: "Split into:" }));
+    for (const part of data.parts) {
+      if (!part || !part.topic_id) {
+        continue;
+      }
+      bar.appendChild(
+        el("button", {
+          type: "button",
+          className: "topic-split-chip",
+          title: part.title || part.slug,
+          text: `$${part.slug || part.title || part.topic_id}`,
+          onclick: () => onTopicAction && onTopicAction("focus", part.topic_id),
+        }),
+      );
+    }
+    if (data.parts.length >= 2 && onTopicAction) {
+      bar.appendChild(
+        el("button", {
+          type: "button",
+          className: "btn btn-sm topic-split-merge-btn",
+          text: "Merge",
+          title: `Merge $${data.parts[1].slug || "second"} into $${data.parts[0].slug || "first"}`,
+          onclick: () => onTopicAction("merge", data.parts[1].topic_id, data.parts[0].topic_id),
+        }),
+      );
+    }
+    return bar;
+  }
+  if (kind === "topic_refs" && Array.isArray(data.refs) && data.refs.length > 0) {
+    const bar = el("div", { className: "topic-refs-bar small" }, el("span", { className: "muted", text: "Context:" }));
+    for (const ref of data.refs) {
+      if (!ref || !ref.topic_id) {
+        continue;
+      }
+      bar.appendChild(
+        el("button", {
+          type: "button",
+          className: "topic-split-chip",
+          title: ref.title || ref.slug,
+          text: `$${ref.slug || ref.title || ref.topic_id}`,
+          onclick: () => onTopicAction && onTopicAction("focus", ref.topic_id),
+        }),
+      );
+    }
+    return bar;
   }
   if (kind === "mcp_oauth" && data && typeof data === "object") {
     return renderMCPOAuthCard(card, data, sendPromptFn);
@@ -990,12 +1038,51 @@ export async function renderChat(main, ctx, sub) {
     );
   };
 
+  const mergeTopics = async (sourceID, targetID) => {
+    if (!sourceID || !targetID || sourceID === targetID) {
+      return;
+    }
+    try {
+      const res = await api("POST", `/v1/assistant/topics/${encodeURIComponent(sourceID)}/merge`, {
+        target_topic_id: targetID,
+      });
+      const merged = res && res.topic;
+      if (focusedTopicID === sourceID) {
+        focusedTopicID = (merged && merged.id) || targetID;
+        localStorage.setItem(`fleet_chat_topic:${activeChannel}`, focusedTopicID);
+      }
+      toast(`Merged into "${(merged && merged.title) || targetID}"`, "ok");
+      await loadChannelData();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  const resolveTopicBySlugToken = (tok) => {
+    const clean = String(tok || "").replace(/^\$/, "").trim().toLowerCase();
+    if (!clean) {
+      return null;
+    }
+    const exact = channelTopics.find((t) => String(t.slug || "").toLowerCase() === clean);
+    if (exact) {
+      return exact;
+    }
+    if (clean.length >= 3) {
+      const prefixMatches = channelTopics.filter((t) => String(t.slug || "").toLowerCase().startsWith(clean));
+      if (prefixMatches.length === 1) {
+        return prefixMatches[0];
+      }
+    }
+    return null;
+  };
+
   const topicsDrawer = createTopicsDrawer({
     onFocusTopic: (tid) => void setFocusedTopic(tid),
     onCreateTopic: openCreateTopicModal,
     onToggleStatus: (t, nextStatus) => void patchTopic(t.id, { status: nextStatus }),
     onTogglePin: (t) => void patchTopic(t.id, { pinned: !t.pinned }),
     onStopTopic: (tid) => void cancelStreamRun(tid, null),
+    onMergeTopic: (src, dst) => void mergeTopics(src.id, dst.id),
     onClose: () => shell.classList.remove("topics-drawer-open"),
   });
 
@@ -1138,6 +1225,26 @@ export async function renderChat(main, ctx, sub) {
     const text = (isComposer ? prevRaw : String(overrideText)).trim();
     const fileIDs = isComposer ? prevFiles.map((f) => f.id) : [];
     if (!text && fileIDs.length === 0) {
+      return;
+    }
+    const mergeCmd = parseSlashMerge(text);
+    if (mergeCmd) {
+      const srcTop = mergeCmd.sourceSlug
+        ? resolveTopicBySlugToken(mergeCmd.sourceSlug)
+        : topicByID.get(focusedTopicID || (prevReply && prevReply.topicId) || "");
+      const dstTop = resolveTopicBySlugToken(mergeCmd.targetSlug);
+      if (!srcTop || !dstTop) {
+        toast("Usage: /merge $source $target (or focus/reply to source and use /merge $target)", "warn");
+        return;
+      }
+      if (isComposer) {
+        inputEl.value = "";
+        replyTarget = null;
+        renderReplyChip();
+        hideAutocomplete();
+        resizeComposer();
+      }
+      await mergeTopics(srcTop.id, dstTop.id);
       return;
     }
     if (isComposer) {
@@ -1319,6 +1426,9 @@ export async function renderChat(main, ctx, sub) {
       } else {
         head.appendChild(el("span"));
       }
+      if (m.source === "split") {
+        head.appendChild(el("span", { className: "small muted topic-split-origin", text: "↳ split" }));
+      }
       if (m.id) {
         head.appendChild(
           el("button", {
@@ -1356,8 +1466,15 @@ export async function renderChat(main, ctx, sub) {
     }
     bubble.appendChild(renderMarkdownDOM(m.content));
     if (Array.isArray(m.widgets)) {
+      const onTopicWidgetAction = (action, idA, idB) => {
+        if (action === "focus") {
+          void setFocusedTopic(idA || "");
+        } else if (action === "merge") {
+          void mergeTopics(idA, idB);
+        }
+      };
       for (const w of m.widgets) {
-        const wNode = renderWidgetNode(w, (act) => sendMessage(act), retryWithFrontier, m.id);
+        const wNode = renderWidgetNode(w, (act) => sendMessage(act), retryWithFrontier, m.id, onTopicWidgetAction);
         if (wNode) {
           bubble.appendChild(wNode);
         }
@@ -1827,7 +1944,7 @@ export async function renderChat(main, ctx, sub) {
         .catch(() => {});
       return;
     }
-    if (type === "message_created" || type === "message_updated" || type === "topics_updated") {
+    if (type === "message_created" || type === "message_updated" || type === "messages_updated" || type === "topics_updated") {
       if (d.channel_id === activeChannel) {
         loadChannelData();
       }

@@ -956,4 +956,12 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=0", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
 		t.Fatalf("expected done topic excluded when include_archived=0, got %d (%s)", st, string(b))
 	}
+
+	// Merge c1 into c2 and verify c1 disappears while $c1-slug alias still routes to c2.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(c1.Topic.ID)+"/merge", http.MethodPost, fmt.Sprintf(`{"target_topic_id":%q}`, c2.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), c2.Topic.ID) {
+		t.Fatalf("POST merge failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=1", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
+		t.Fatalf("expected merged source topic removed, got %d (%s)", st, string(b))
+	}
 }

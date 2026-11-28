@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -557,5 +558,290 @@ func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
 	gotTop, _ := eng.store.GetTopic(top1.ID)
 	if gotTop == nil || gotTop.Status != TopicStatusDone {
 		t.Fatalf("expected /done $dns-fix to mark topic done, got %+v", gotTop)
+	}
+
+	// 4. Bot mirror records multiple external chunk IDs -> native reply to chunk 2 links to that assistant message & topic!
+	mirrorTrue := true
+	mirrorCfg := eng.Config()
+	mirrorCfg.Discord = dCfg
+	mirrorCfg.Discord.BotTokenOPRef = "op://Fleet-Agent/DiscordBot/token"
+	mirrorCfg.Discord.MirrorWebTurns = &mirrorTrue
+	eng.opReader = func(_ context.Context, _ string) (string, error) { return "tok", nil }
+	top2, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Hotel Booking", Slug: "hotel-booking"})
+	botMsg, _ := eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: 1, TopicID: top2.ID, Role: "assistant", Content: strings.Repeat("Hotel option details. ", 120),
+	})
+	discMu.Lock()
+	posted = nil
+	discMu.Unlock()
+	eng.mirrorTurnToDiscord(t.Context(), mirrorCfg, Channel{ID: "general"}, turnOptions{
+		TopicID:       top2.ID,
+		TriggerSource: "web",
+	}, botMsg.ID, botMsg.Content, nil)
+
+	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{
+		ID:        "disc-reply-bot-chunk",
+		ChannelID: "disc-ch-1",
+		Content:   "book the second one",
+		Author:    discordUser{ID: "user-1"},
+		MessageReference: &struct {
+			MessageID string `json:"message_id"`
+		}{MessageID: "disc-bot-2"},
+	})
+	top2Msgs, _ := eng.store.ListMessagesByTopic("general", top2.ID, 10)
+	if len(top2Msgs) != 2 || top2Msgs[1].ReplyToID != botMsg.ID {
+		t.Fatalf("expected reply to mirrored Discord bot chunk 2 to inherit top2 (%s) and reply_to_id=%d, got %+v", top2.ID, botMsg.ID, top2Msgs)
+	}
+
+	// 5. /merge $src $dst merges two Discord-visible topics.
+	if err := eng.store.TouchTopic(top1.ID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{
+		ID: "disc-cmd-3", ChannelID: "disc-ch-1", Content: "/merge $hotel-booking $dns-fix", Author: discordUser{ID: "user-1"},
+	})
+	if gone, _ := eng.store.GetTopic(top2.ID); gone != nil {
+		t.Fatalf("expected merged source topic %s removed, got %+v", top2.ID, gone)
+	}
+	if _, err := eng.store.GetTopic(top1.ID); err != nil {
+		t.Fatalf("expected target topic %s preserved: %v", top1.ID, err)
+	}
+}
+
+func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
+	var sawState atomic.Value
+	var mode atomic.Value
+	mode.Store("weak_new")
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/alpha/decisions" {
+			return
+		}
+		var req struct {
+			State map[string]any `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sawState.Store(req.State)
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load().(string) {
+		case "weak_new":
+			// Low-confidence new_topic on a short reply when assistant asked a question -> Smart-Continue bias keeps most recent topic!
+			_, _ = w.Write([]byte(`{"answers":{"target_topic":{"type":"choice","choice":"new_topic","confidence":0.52}}}`))
+		case "auto_refs":
+			rawTopics, _ := req.State["ongoing_topics"].([]any)
+			var firstID, secondID string
+			if len(rawTopics) >= 2 {
+				firstID, _ = rawTopics[0].(map[string]any)["id"].(string)
+				secondID, _ = rawTopics[1].(map[string]any)["id"].(string)
+			}
+			_, _ = fmt.Fprintf(w,
+				`{"answers":{"target_topic":{"type":"choice","choice":%q,"confidence":0.64,"probabilities":{%q:0.64,%q:0.28,"new_topic":0.08}}}}`,
+				firstID, firstID, secondID,
+			)
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = mockLLM.URL
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	topOld, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Flight Dates", Slug: "flight-dates"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topOld.ID, Role: "assistant", Content: "Outbound May 10, return May 20."})
+	time.Sleep(15 * time.Millisecond)
+
+	topRecent, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Tokyo Airbnb", Slug: "tokyo-airbnb"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topRecent.ID, Role: "user", Content: "Find hotels in Shibuya"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topRecent.ID, Role: "assistant", Content: "Should I pick option A or option B?"})
+
+	ch, _ := eng.store.GetChannel("general")
+	ongoing, _ := eng.store.ListTopics("general", 1, false)
+
+	res1 := eng.classifyTurnWithTopics(t.Context(), eng.Config(), *ch, "option B please", ongoing, false, false)
+	if res1.TopicID != topRecent.ID {
+		t.Fatalf("expected weak new_topic on short answer to stay on %s, got %q", topRecent.ID, res1.TopicID)
+	}
+	stMap, _ := sawState.Load().(map[string]any)
+	rawOngoing, _ := stMap["ongoing_topics"].([]any)
+	if len(rawOngoing) != 2 {
+		t.Fatalf("expected 2 ongoing topics in classifier state, got %+v", rawOngoing)
+	}
+	firstState, _ := rawOngoing[0].(map[string]any)
+	if asked, _ := firstState["assistant_asked_question"].(bool); !asked {
+		t.Fatalf("expected assistant_asked_question=true in classifier state, got %+v", firstState)
+	}
+	recentTurns, _ := firstState["recent_turns"].([]any)
+	if len(recentTurns) < 2 {
+		t.Fatalf("expected user+assistant recent_turns passed to classifier, got %+v", recentTurns)
+	}
+
+	mode.Store("auto_refs")
+	res2 := eng.classifyTurnWithTopics(t.Context(), eng.Config(), *ch, "check stays for those travel dates", ongoing, false, false)
+	if res2.TopicID != topRecent.ID || len(res2.ReferencedTopicIDs) != 1 || res2.ReferencedTopicIDs[0] != topOld.ID {
+		t.Fatalf("expected primary=%s with auto secondary ref=%s, got %+v", topRecent.ID, topOld.ID, res2)
+	}
+}
+
+func TestCompoundAskAutoSplitParallelAndIsolated(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"target_topic":{"type":"choice","choice":"new_topic","confidence":0.90},"is_compound_multi_topic":{"type":"noul","noul":0.91},"needs_frontier":{"type":"noul","noul":0.10}}}`))
+		case "/chat/completions":
+			var req struct {
+				Stream   bool          `json:"stream"`
+				Messages []ChatMessage `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"message": map[string]any{
+							"content": `{"parts":[{"topic_id":"new_topic","title":"Tokyo Flights","text":"Check Tokyo flights for June"},{"topic_id":"new_topic","title":"Renew TLS Cert","text":"Renew the home TLS certificate"}]}`,
+						},
+					}},
+				})
+				return
+			}
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"split-reply\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = mockLLM.URL
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+
+	_, _ = eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Existing Warm Topic", Slug: "warm-topic"})
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	parentMsg, _, err := eng.EnqueueUserMessage("general", "Check Tokyo flights for June and also renew the home TLS certificate", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dl := time.After(5 * time.Second)
+	doneCount := 0
+	for doneCount < 2 {
+		select {
+		case ev := <-sub:
+			if ev.Type == "message_done" {
+				doneCount++
+			}
+		case <-dl:
+			t.Fatalf("timed out waiting for 2 split message_done replies, got %d", doneCount)
+		}
+	}
+
+	updatedParent, _ := eng.store.GetMessageByID(parentMsg.ID)
+	hasSplitWidget := false
+	for _, w := range updatedParent.Widgets {
+		if w.Kind == "topic_split" {
+			hasSplitWidget = true
+		}
+	}
+	if !hasSplitWidget || updatedParent.TopicID != "" {
+		t.Fatalf("expected topic_split widget and empty topic_id on parent msg %d, got topic_id=%q widgets=%+v", parentMsg.ID, updatedParent.TopicID, updatedParent.Widgets)
+	}
+
+	// Unified All view hides internal `source=split` rows (1 parent + 2 replies = 3), while each split topic sees its isolated turn + reply.
+	allMsgs, _ := eng.store.ListMessagesByTopic("general", "", 20)
+	for _, m := range allMsgs {
+		if m.Source == "split" {
+			t.Fatalf("expected source=split hidden from unified view, found %+v", m)
+		}
+	}
+	topics, _ := eng.store.ListTopics("general", 1, false)
+	if len(topics) < 3 {
+		t.Fatalf("expected 2 newly split topics created, got %+v", topics)
+	}
+	for _, top := range topics {
+		if strings.Contains(top.Slug, "warm") {
+			continue
+		}
+		tMsgs, _ := eng.store.ListMessagesByTopic("general", top.ID, 10)
+		if len(tMsgs) != 2 || tMsgs[0].Source != "split" || tMsgs[1].Role != "assistant" {
+			t.Fatalf("expected exactly 2 isolated messages in split topic %s, got %+v", top.Slug, tMsgs)
+		}
+		if strings.Contains(top.Slug, "flight") && strings.Contains(tMsgs[0].Content, "TLS") {
+			t.Fatalf("expected flight topic isolated from TLS prompt, got %q", tMsgs[0].Content)
+		}
+		if strings.Contains(top.Slug, "tls") && strings.Contains(tMsgs[0].Content, "Tokyo") {
+			t.Fatalf("expected TLS topic isolated from Tokyo prompt, got %q", tMsgs[0].Content)
+		}
+	}
+}
+
+func TestMergeTopicsTransactionalAndSlugAlias(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	topA, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Old DNS Thread", Slug: "old-dns", Pinned: true})
+	topB, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Main Infra", Slug: "main-infra"})
+	mA, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "user", Content: "check dns"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topB.ID, Role: "user", Content: "check caddy"})
+	_, _ = eng.store.UpsertFrontierGrant(FrontierGrant{
+		ChannelID: "general", TopicID: topA.ID, ContextEpoch: 1, TopicSummary: "A",
+		ExpiresAt: time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339),
+	})
+
+	merged, err := eng.MergeChannelTopics(t.Context(), topA.ID, topB.ID)
+	if err != nil {
+		t.Fatalf("MergeChannelTopics failed: %v", err)
+	}
+	if !merged.Pinned || merged.ID != topB.ID {
+		t.Fatalf("expected pinned preserved on target %s, got %+v", topB.ID, merged)
+	}
+	if gone, _ := eng.store.GetTopic(topA.ID); gone != nil {
+		t.Fatalf("expected source topic deleted, got %+v", gone)
+	}
+	movedMsg, _ := eng.store.GetMessageByID(mA.ID)
+	if movedMsg.TopicID != topB.ID {
+		t.Fatalf("expected mA moved to %s, got %s", topB.ID, movedMsg.TopicID)
+	}
+	if grant, _ := eng.store.GetActiveTopicFrontierGrant("general", topB.ID, 1, time.Now().UTC()); grant == nil {
+		t.Fatalf("expected source frontier grant migrated to target topic")
+	}
+
+	// Typing the deleted source `$old-dns` still routes cleanly to topB via assistant_topic_aliases!
+	mAfter, _, err := eng.EnqueueUserMessage("general", "$old-dns follow up question", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mAfter.TopicID != topB.ID {
+		t.Fatalf("expected merged alias $old-dns to route to %s, got %s", topB.ID, mAfter.TopicID)
 	}
 }

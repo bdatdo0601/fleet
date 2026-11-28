@@ -481,6 +481,20 @@ func registerAssistantTopicRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"topic": top})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/topics/{id}/merge", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			TargetTopicID string `json:"target_topic_id"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		merged, err := fleet.Assistant.MergeChannelTopics(r.Context(), r.PathValue("id"), req.TargetTopicID)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"topic": merged})
+		return nil
+	}))
 	mux.HandleFunc("POST /v1/assistant/messages/{id}/topic", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		msgID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
 		if err != nil || msgID <= 0 {

@@ -28,7 +28,10 @@ const (
 	FrontierEscalationTool = "frontier_escalation"
 )
 
-var errRequeuedForBusyTopic = errors.New("requeued for busy topic")
+var (
+	errRequeuedForBusyTopic = errors.New("requeued for busy topic")
+	errSplitDispatched      = errors.New("compound message split across topics")
+)
 
 // UserMessageOptions configures optional topic, reply, attachment, and directive overrides when enqueueing a user message.
 type UserMessageOptions struct {
@@ -566,7 +569,8 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 		return "", content, nil, nil
 	}
 	allTopics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
-	parsed := parseTopicInput(content, allTopics, e.Config().Models.Aliases)
+	slugAliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
+	parsed := parseTopicInputWithAliases(content, allTopics, slugAliases, e.Config().Models.Aliases)
 	content = parsed.CleanedText
 	referencedIDs := parsed.ReferencedIDs
 	replyToID := opts.ReplyToID
@@ -1114,7 +1118,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		switch {
 		case errors.Is(runErr, errRequeuedForBusyTopic):
 			return
-		case runErr == nil:
+		case runErr == nil || errors.Is(runErr, errSplitDispatched):
 			_ = e.store.FinishInbox(ev.ID, "done", "")
 		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
 			_ = e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user")
@@ -1199,51 +1203,104 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	}
 }
 
-func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Channel, ev InboxEvent, userText string, msgID int64) (string, *float64, error) {
-	topicID := strings.TrimSpace(ev.TopicID)
-	if ch.ID == "events" || topicID != "" {
-		return topicID, nil, nil
+func mergeTopicRefIDs(existing, autoRefs []string) []string {
+	if len(autoRefs) == 0 {
+		return existing
 	}
-	var resolvedID, resolvedTitle string
-	var precomputedFrontierProb *float64
-	if ev.Source == "chat" {
-		ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
-		_, _, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
-		wantsFrontier := cfg.Routing.Mode != RoutingModeOff && strings.TrimSpace(ev.ModelOverride) == "" && strings.TrimSpace(ch.Model) == ""
-		resolvedID, precomputedFrontierProb = e.classifyTurnWithTopics(ctx, cfg, ch, cleanText, ongoing, wantsFrontier)
-		if resolvedID != "" {
-			for _, t := range ongoing {
-				if t.ID == resolvedID {
-					resolvedTitle = t.Title
-					break
-				}
+	seen := make(map[string]struct{}, len(existing)+len(autoRefs))
+	out := make([]string, 0, min(3, len(existing)+len(autoRefs)))
+	for _, id := range existing {
+		if id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
 			}
-			_ = e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true)
-		} else if created, cErr := e.store.CreateTopic(Topic{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			Title:        makeInitialTopicTitle(userText, cfg.Models.Aliases),
-			Summary:      truncateText(cleanText, 160),
-			Status:       TopicStatusOngoing,
-		}); cErr == nil {
-			resolvedID = created.ID
-			resolvedTitle = created.Title
 		}
-	} else if userText != "" {
+	}
+	for _, id := range autoRefs {
+		if len(out) >= 3 {
+			break
+		}
+		if id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) resolveChatOrNonChatTopic(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	ev InboxEvent,
+	payload map[string]any,
+	userText string,
+	msgID int64,
+) (resolvedID, resolvedTitle string, refs []string, pFrontier *float64, split bool) {
+	if ev.Source != "chat" {
+		if userText == "" {
+			return "", "", nil, nil, false
+		}
 		title := makeInitialTopicTitle(fmt.Sprintf("[%s] %s", ev.Source, userText), cfg.Models.Aliases)
-		if created, cErr := e.store.CreateTopic(Topic{
+		if created, err := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
 			ContextEpoch: ch.ContextEpoch,
 			Title:        title,
 			Summary:      truncateText(userText, 160),
 			Status:       TopicStatusOngoing,
-		}); cErr == nil {
-			resolvedID = created.ID
-			resolvedTitle = created.Title
+		}); err == nil {
+			return created.ID, created.Title, nil, nil, false
+		}
+		return "", "", nil, nil, false
+	}
+
+	ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+	_, _, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
+	wantsFrontier := cfg.Routing.Mode != RoutingModeOff && strings.TrimSpace(ev.ModelOverride) == "" && strings.TrimSpace(ch.Model) == ""
+	allowCompound := msgID > 0 && int64Arg(payload, "reply_to_id") == 0
+	cls := e.classifyTurnWithTopics(ctx, cfg, ch, cleanText, ongoing, wantsFrontier, allowCompound)
+	if cls.IsCompoundSplit && allowCompound {
+		if e.dispatchCompoundSplit(ctx, cfg, ch, ev, payload, userText, msgID, ongoing) {
+			return "", "", nil, nil, true
 		}
 	}
+	resolvedID = cls.TopicID
+	if resolvedID != "" {
+		for _, t := range ongoing {
+			if t.ID == resolvedID {
+				resolvedTitle = t.Title
+				break
+			}
+		}
+		_ = e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true)
+		return resolvedID, resolvedTitle, cls.ReferencedTopicIDs, cls.FrontierProb, false
+	}
+	if created, err := e.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        makeInitialTopicTitle(userText, cfg.Models.Aliases),
+		Summary:      truncateText(cleanText, 160),
+		Status:       TopicStatusOngoing,
+	}); err == nil {
+		return created.ID, created.Title, cls.ReferencedTopicIDs, cls.FrontierProb, false
+	}
+	return "", "", cls.ReferencedTopicIDs, cls.FrontierProb, false
+}
+
+func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Channel, ev InboxEvent, payload map[string]any, userText string, msgID int64) (string, []string, *float64, error) {
+	topicID := strings.TrimSpace(ev.TopicID)
+	if ch.ID == "events" || topicID != "" {
+		return topicID, nil, nil, nil
+	}
+	resolvedID, resolvedTitle, refs, pFrontier, split := e.resolveChatOrNonChatTopic(ctx, cfg, ch, ev, payload, userText, msgID)
+	if split {
+		return "", nil, nil, errSplitDispatched
+	}
 	if resolvedID == "" {
-		return "", precomputedFrontierProb, nil
+		return "", refs, pFrontier, nil
 	}
 	if msgID > 0 {
 		_ = e.store.SetMessageTopic(msgID, resolvedID)
@@ -1260,7 +1317,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 			e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
 		}
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
-		return "", nil, errRequeuedForBusyTopic
+		return "", nil, nil, errRequeuedForBusyTopic
 	}
 	if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
 		delete(e.activeRuns, ch.ID)
@@ -1275,7 +1332,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
 	e.notify()
-	return resolvedID, precomputedFrontierProb, nil
+	return resolvedID, refs, pFrontier, nil
 }
 
 func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText string) int64 {
@@ -1328,9 +1385,13 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	replyToID := int64Arg(payload, "reply_to_id")
 	referencedIDs := extractFileIDsFromPayloadKey(payload, "referenced_topic_ids")
 
-	topicID, precomputedFrontierProb, err := e.resolveTurnTopicAndLock(ctx, cfg, *ch, ev, userText, msgID)
+	topicID, autoRefs, precomputedFrontierProb, err := e.resolveTurnTopicAndLock(ctx, cfg, *ch, ev, payload, userText, msgID)
 	if err != nil {
 		return err
+	}
+	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
+	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
+		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
 	}
 	if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText); nonChatID > 0 {
 		msgID = nonChatID
@@ -1968,7 +2029,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	}
 	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
-	e.mirrorTurnToDiscord(ctx, cfg, ch, opts, msg.Content, widgets)
+	e.mirrorTurnToDiscord(ctx, cfg, ch, opts, msg.ID, msg.Content, widgets)
 	e.maybeAutoObserve(ctx, cfg, ch.ID)
 	return nil
 }

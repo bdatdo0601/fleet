@@ -21,7 +21,7 @@ import {
 } from "./web/chat_markdown.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
 import { classifyWidgetAction } from "./web/chat.js";
-import { filterTopicsForAutocomplete, findTopicTrigger, sortTopicsForDrawer } from "./web/chat_topics.js";
+import { canMergeTopics, filterTopicsForAutocomplete, findTopicTrigger, parseSlashMerge, sortTopicsForDrawer } from "./web/chat_topics.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
@@ -982,4 +982,18 @@ test("filterTopicsForAutocomplete and sortTopicsForDrawer prioritize ongoing and
     ac.archived.map((t) => t.id),
     ["t-arch"],
   );
+});
+
+test("canMergeTopics and parseSlashMerge handle drag/picker/command validation", () => {
+  const runningA = { id: "t1", attention_state: "running" };
+  const runningB = { id: "t2", attention_state: "running" };
+  const openC = { id: "t3", attention_state: "open" };
+  assert.equal(canMergeTopics(runningA, runningA), false);
+  assert.equal(canMergeTopics(runningA, runningB), false);
+  assert.equal(canMergeTopics(runningA, openC), true);
+
+  assert.deepEqual(parseSlashMerge("/merge $dns-fix $infra-ops"), { sourceSlug: "dns-fix", targetSlug: "infra-ops" });
+  assert.deepEqual(parseSlashMerge("/merge flights"), { sourceSlug: "", targetSlug: "flights" });
+  assert.equal(parseSlashMerge("/merge $same $same"), null);
+  assert.equal(parseSlashMerge("/merge"), null);
 });

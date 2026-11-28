@@ -160,12 +160,30 @@ func migrateTopicsSchema(db *sql.DB) error {
 		}
 	}
 
-	indexes := []string{
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS assistant_topic_aliases (
+			channel_id    TEXT NOT NULL,
+			context_epoch INTEGER NOT NULL,
+			alias_slug    TEXT NOT NULL,
+			topic_id      TEXT NOT NULL,
+			created_at    TEXT NOT NULL,
+			PRIMARY KEY (channel_id, context_epoch, alias_slug)
+		)`,
+		`CREATE TABLE IF NOT EXISTS assistant_external_message_refs (
+			source      TEXT NOT NULL,
+			external_id TEXT NOT NULL,
+			message_id  INTEGER NOT NULL,
+			channel_id  TEXT NOT NULL,
+			topic_id    TEXT NOT NULL DEFAULT '',
+			created_at  TEXT NOT NULL,
+			PRIMARY KEY (source, external_id)
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_messages_topic ON assistant_messages(channel_id, context_epoch, topic_id, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_inbox_topic ON assistant_inbox(channel_id, topic_id, status, id ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_approvals_topic ON assistant_approvals(channel_id, topic_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_aliases_topic ON assistant_topic_aliases(topic_id)`,
 	}
-	for _, stmt := range indexes {
+	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
@@ -480,6 +498,8 @@ func (s *Store) ListMessagesByTopic(channelID, topicID string, limit int) ([]Mes
 	if cleanTopic := strings.TrimSpace(topicID); cleanTopic != "" {
 		query += ` AND topic_id = ?`
 		args = append(args, cleanTopic)
+	} else {
+		query += ` AND source != 'split'`
 	}
 	query += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
@@ -561,22 +581,42 @@ func (s *Store) GetMessageByID(id int64) (*Message, error) {
 
 // FindMessageByExternalID finds an ingested or mirrored message by (source, external_id).
 func (s *Store) FindMessageByExternalID(source, externalID string) (*Message, error) {
-	if strings.TrimSpace(source) == "" || strings.TrimSpace(externalID) == "" {
+	cleanSource := strings.TrimSpace(source)
+	cleanExt := strings.TrimSpace(externalID)
+	if cleanSource == "" || cleanExt == "" {
 		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, err := scanMessage(s.db.QueryRow(
 		`SELECT `+messageSelectCols+` FROM assistant_messages WHERE source = ? AND external_id = ? LIMIT 1`,
-		source, externalID,
+		cleanSource, cleanExt,
 	))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	if err == nil {
+		return &m, nil
 	}
-	if err != nil {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	return &m, nil
+	var msgID int64
+	refErr := s.db.QueryRow(
+		`SELECT message_id FROM assistant_external_message_refs WHERE source = ? AND external_id = ? LIMIT 1`,
+		cleanSource, cleanExt,
+	).Scan(&msgID)
+	if errors.Is(refErr, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if refErr != nil {
+		return nil, refErr
+	}
+	linked, lErr := scanMessage(s.db.QueryRow(`SELECT `+messageSelectCols+` FROM assistant_messages WHERE id = ?`, msgID))
+	if errors.Is(lErr, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if lErr != nil {
+		return nil, lErr
+	}
+	return &linked, nil
 }
 
 // SetMessageTopic sets topic_id on a single message row.
@@ -976,4 +1016,312 @@ func (s *Store) CancelPendingTopicApprovalsByTool(channelID, topicID, toolName s
 		now, cleanCh, cleanTool,
 	)
 	return err
+}
+
+// RecordExternalMessageRef maps an external mirrored message (e.g. a Discord bot chunk ID) back to an assistant message & topic.
+func (s *Store) RecordExternalMessageRef(source, externalID string, messageID int64, channelID, topicID string) error {
+	cleanSource := strings.TrimSpace(source)
+	cleanExt := strings.TrimSpace(externalID)
+	if cleanSource == "" || cleanExt == "" || messageID <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT OR REPLACE INTO assistant_external_message_refs(source, external_id, message_id, channel_id, topic_id, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		cleanSource, cleanExt, messageID, cmp.Or(strings.TrimSpace(channelID), "general"), strings.TrimSpace(topicID), registry.NowISO(),
+	)
+	return err
+}
+
+// UpdateMessageWidgets overwrites widgets_json for a stored message.
+func (s *Store) UpdateMessageWidgets(msgID int64, widgets []WidgetPayload) error {
+	if msgID <= 0 {
+		return nil
+	}
+	var wJSON string
+	if len(widgets) > 0 {
+		raw, err := json.Marshal(widgets)
+		if err != nil {
+			return err
+		}
+		wJSON = string(raw)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE assistant_messages SET widgets_json = ? WHERE id = ?`, wJSON, msgID)
+	return err
+}
+
+// ListTopicAliases returns merged alias_slug -> topic_id mappings for (channelID, epoch).
+func (s *Store) ListTopicAliases(channelID string, epoch int) map[string]string {
+	out := make(map[string]string)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return out
+	}
+	rows, err := s.db.Query(
+		`SELECT alias_slug, topic_id FROM assistant_topic_aliases WHERE channel_id = ? AND context_epoch = ?`,
+		cmp.Or(strings.TrimSpace(channelID), "general"), max(epoch, 1),
+	)
+	if err != nil {
+		return out
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var slug, tid string
+		if rows.Scan(&slug, &tid) == nil && slug != "" && tid != "" {
+			out[slug] = tid
+		}
+	}
+	_ = rows.Err()
+	return out
+}
+
+func loadMergeTopicPairTx(tx *sql.Tx, srcID, dstID string) (src, dst Topic, err error) {
+	src, err = scanTopic(tx.QueryRow(`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, srcID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Topic{}, Topic{}, newErr(fmt.Sprintf("source topic %q not found", srcID), http.StatusNotFound)
+	}
+	if err != nil {
+		return Topic{}, Topic{}, err
+	}
+	dst, err = scanTopic(tx.QueryRow(`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, dstID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Topic{}, Topic{}, newErr(fmt.Sprintf("target topic %q not found", dstID), http.StatusNotFound)
+	}
+	if err != nil {
+		return Topic{}, Topic{}, err
+	}
+	if src.ChannelID != dst.ChannelID || src.ContextEpoch != dst.ContextEpoch {
+		return Topic{}, Topic{}, newErr("topics belong to different channels or epochs", http.StatusBadRequest)
+	}
+	return src, dst, nil
+}
+
+// MergeTopics atomically merges sourceID into targetID, moving messages/inbox/approvals/grants, recording a slug alias, and deleting sourceID.
+func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
+	srcID := strings.TrimSpace(sourceID)
+	dstID := strings.TrimSpace(targetID)
+	if srcID == "" || dstID == "" {
+		return Topic{}, newErr("source and target topic IDs are required", http.StatusBadRequest)
+	}
+	if srcID == dstID {
+		return Topic{}, newErr("cannot merge a topic into itself", http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Topic{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	src, dst, err := loadMergeTopicPairTx(tx, srcID, dstID)
+	if err != nil {
+		return Topic{}, err
+	}
+
+	for _, q := range []string{
+		`UPDATE assistant_messages SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_inbox SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_approvals SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_external_message_refs SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_topic_aliases SET topic_id = ? WHERE topic_id = ?`,
+	} {
+		if _, err := tx.Exec(q, dst.ID, src.ID); err != nil {
+			return Topic{}, err
+		}
+	}
+	if err := mergeFrontierGrantsTx(tx, dst.ChannelID, src.ID, dst.ID); err != nil {
+		return Topic{}, err
+	}
+
+	now := registry.NowISO()
+	if src.Slug != "" && src.Slug != dst.Slug {
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO assistant_topic_aliases(channel_id, context_epoch, alias_slug, topic_id, created_at)
+			 VALUES (?, ?, ?, ?, ?)`,
+			dst.ChannelID, dst.ContextEpoch, src.Slug, dst.ID, now,
+		); err != nil {
+			return Topic{}, err
+		}
+	}
+
+	dst.Pinned = dst.Pinned || src.Pinned
+	if dst.Status != TopicStatusOngoing && src.Status == TopicStatusOngoing {
+		dst.Status = TopicStatusOngoing
+		dst.ClosedAt = ""
+	}
+	dst.UpdatedAt = max(dst.UpdatedAt, src.UpdatedAt, now)
+	dst.ArchiveCheckCount = 0
+	dst.NextArchiveCheckAt = ""
+	pinnedInt := 0
+	if dst.Pinned {
+		pinnedInt = 1
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_topics
+		 SET status = ?, pinned = ?, archive_check_count = 0, next_archive_check_at = '', updated_at = ?, closed_at = ?
+		 WHERE id = ?`,
+		dst.Status, pinnedInt, dst.UpdatedAt, dst.ClosedAt, dst.ID,
+	); err != nil {
+		return Topic{}, err
+	}
+	if err := rewriteSplitWidgetsOnMergeTx(tx, dst.ChannelID, dst.ContextEpoch, src.ID, dst); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE id = ?`, src.ID); err != nil {
+		return Topic{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Topic{}, err
+	}
+	return dst, nil
+}
+
+func mergeFrontierGrantsTx(tx *sql.Tx, channelID, srcID, dstID string) error {
+	var srcExp, dstExp string
+	srcErr := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, srcID).Scan(&srcExp)
+	dstErr := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, dstID).Scan(&dstExp)
+	if errors.Is(srcErr, sql.ErrNoRows) {
+		return nil
+	}
+	if srcErr != nil {
+		return srcErr
+	}
+	if errors.Is(dstErr, sql.ErrNoRows) {
+		_, err := tx.Exec(`UPDATE assistant_frontier_grants SET topic_id = ? WHERE channel_id = ? AND topic_id = ?`, dstID, channelID, srcID)
+		return err
+	}
+	if dstErr != nil {
+		return dstErr
+	}
+	if srcExp > dstExp {
+		if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, dstID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE assistant_frontier_grants SET topic_id = ? WHERE channel_id = ? AND topic_id = ?`, dstID, channelID, srcID)
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, srcID)
+	return err
+}
+
+type splitWidgetRow struct {
+	id  int64
+	raw string
+}
+
+func loadSplitWidgetMessagesTx(tx *sql.Tx, channelID string, epoch int) ([]splitWidgetRow, error) {
+	rows, err := tx.Query(
+		`SELECT id, widgets_json FROM assistant_messages
+		 WHERE channel_id = ? AND context_epoch = ? AND widgets_json LIKE '%topic_split%'`,
+		channelID, epoch,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var list []splitWidgetRow
+	for rows.Next() {
+		var mw splitWidgetRow
+		if err := rows.Scan(&mw.id, &mw.raw); err != nil {
+			return nil, err
+		}
+		list = append(list, mw)
+	}
+	return list, rows.Err()
+}
+
+func rewriteSplitWidgetsOnMergeTx(tx *sql.Tx, channelID string, epoch int, srcID string, dst Topic) error {
+	list, err := loadSplitWidgetMessagesTx(tx, channelID, epoch)
+	if err != nil {
+		return err
+	}
+	for _, mw := range list {
+		updated, changed := rewriteSplitWidgetPayload(mw.raw, srcID, dst)
+		if !changed {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE assistant_messages SET widgets_json = ? WHERE id = ?`, updated, mw.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rewriteSplitWidgetPayload(rawJSON, srcID string, dst Topic) (string, bool) {
+	if !strings.Contains(rawJSON, srcID) {
+		return rawJSON, false
+	}
+	var widgets []WidgetPayload
+	if json.Unmarshal([]byte(rawJSON), &widgets) != nil {
+		return rawJSON, false
+	}
+	out := make([]WidgetPayload, 0, len(widgets))
+	changed := false
+	for _, w := range widgets {
+		if w.Kind != "topic_split" {
+			out = append(out, w)
+			continue
+		}
+		dataMap, ok := w.Data.(map[string]any)
+		if !ok {
+			out = append(out, w)
+			continue
+		}
+		rawParts, ok := dataMap["parts"].([]any)
+		if !ok {
+			out = append(out, w)
+			continue
+		}
+		seen := make(map[string]bool)
+		var nextParts []any
+		for _, item := range rawParts {
+			pm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			tid, _ := pm["topic_id"].(string)
+			if tid == srcID {
+				pm["topic_id"] = dst.ID
+				pm["slug"] = dst.Slug
+				pm["title"] = dst.Title
+				tid = dst.ID
+				changed = true
+			}
+			if tid == "" || seen[tid] {
+				continue
+			}
+			seen[tid] = true
+			nextParts = append(nextParts, pm)
+		}
+		if len(nextParts) > 1 {
+			dataMap["parts"] = nextParts
+			w.Data = dataMap
+			out = append(out, w)
+		} else {
+			changed = true
+		}
+	}
+	if !changed {
+		return rawJSON, false
+	}
+	if len(out) == 0 {
+		return "", true
+	}
+	enc, err := json.Marshal(out)
+	if err != nil {
+		return rawJSON, false
+	}
+	return string(enc), true
 }

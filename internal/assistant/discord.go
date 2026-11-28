@@ -735,7 +735,15 @@ func (e *Engine) handleDiscordMessageCreate(ctx context.Context, tok string, cfg
 	if content == "" && len(msg.Attachments) == 0 {
 		return
 	}
-	if len(msg.Attachments) == 0 && e.handleDiscordSlashCommand(ctx, tok, fleetCh, msg.ChannelID, content) {
+	var replyToID int64
+	var replyParent *Message
+	if msg.MessageReference != nil && strings.TrimSpace(msg.MessageReference.MessageID) != "" {
+		if parent, fErr := e.store.FindMessageByExternalID("discord", strings.TrimSpace(msg.MessageReference.MessageID)); fErr == nil && parent != nil && parent.ChannelID == fleetCh {
+			replyToID = parent.ID
+			replyParent = parent
+		}
+	}
+	if len(msg.Attachments) == 0 && e.handleDiscordSlashCommand(ctx, tok, fleetCh, msg.ChannelID, content, replyParent) {
 		return
 	}
 	if msg.ID != "" && e.store.HasExternalMessage("discord", msg.ID) {
@@ -747,12 +755,6 @@ func (e *Engine) handleDiscordMessageCreate(ctx context.Context, tok string, cfg
 	}
 	if content == "" && len(fileIDs) == 0 {
 		return
-	}
-	var replyToID int64
-	if msg.MessageReference != nil && strings.TrimSpace(msg.MessageReference.MessageID) != "" {
-		if parent, fErr := e.store.FindMessageByExternalID("discord", strings.TrimSpace(msg.MessageReference.MessageID)); fErr == nil && parent != nil && parent.ChannelID == fleetCh {
-			replyToID = parent.ID
-		}
 	}
 	if _, _, inserted, err := e.EnqueueExternalMessageReply(fleetCh, content, "discord", msg.ID, fileIDs, replyToID); err == nil && inserted {
 		e.spawnBG(ctx, 5*time.Second, func(tCtx context.Context) {
@@ -1250,7 +1252,7 @@ func (e *Engine) sendDiscordMirrorChunk(ctx context.Context, api *discordAPI, to
 	return msgID, nil
 }
 
-func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, content string, widgets []WidgetPayload) {
+func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, assistantMsgID int64, content string, widgets []WidgetPayload) {
 	if !cfg.Discord.Enabled || ch.ID == "events" {
 		return
 	}
@@ -1284,7 +1286,7 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 	if len(chunks) == 0 && (len(embeds) > 0 || len(attachments) > 0) {
 		chunks = []string{""}
 	}
-	e.deliverDiscordMirrorChunks(ctx, tok, ch.ID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, attachments)
+	e.deliverDiscordMirrorChunks(ctx, tok, ch.ID, opts.TopicID, assistantMsgID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, attachments)
 }
 
 func (e *Engine) prefixMirrorTopicTag(channelID, topicID, bodyText string) string {
@@ -1307,7 +1309,7 @@ func (e *Engine) prefixMirrorTopicTag(channelID, topicID, bodyText string) strin
 	return bodyText
 }
 
-func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID, discChannelID, deepLink, replyTo string, chunks []string, embeds []map[string]any, attachments []discordUploadFile) {
+func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID, topicID string, assistantMsgID int64, discChannelID, deepLink, replyTo string, chunks []string, embeds []map[string]any, attachments []discordUploadFile) {
 	api := e.discordClient()
 	for i, chunk := range chunks {
 		payload := map[string]any{"content": chunk}
@@ -1323,6 +1325,9 @@ func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID,
 		}
 		if msgID, pErr := e.sendDiscordMirrorChunk(ctx, api, tok, discChannelID, deepLink, payload, chunkAtts); pErr == nil && msgID != "" {
 			_ = e.store.SetDiscordCursor(fleetChID, discChannelID, msgID)
+			if assistantMsgID > 0 {
+				_ = e.store.RecordExternalMessageRef("discord", msgID, assistantMsgID, fleetChID, topicID)
+			}
 		}
 	}
 }
@@ -1401,7 +1406,7 @@ func (e *Engine) sendOutboxToDiscord(ctx context.Context, cfg Config, item Outbo
 	return true
 }
 
-func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, discChannelID, content string) bool {
+func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, discChannelID, content string, replyParent *Message) bool {
 	trimmed := strings.TrimSpace(content)
 	if strings.EqualFold(trimmed, "/new") || strings.EqualFold(trimmed, "/reset") {
 		if ch, err := e.resetChannelInternal(ctx, fleetCh, false, "discord"); err == nil {
@@ -1418,6 +1423,10 @@ func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, di
 	if strings.EqualFold(trimmed, "/done") || strings.HasPrefix(strings.ToLower(trimmed), "/done ") {
 		arg := strings.TrimSpace(trimmed[5:])
 		e.handleDiscordDoneCmd(ctx, tok, fleetCh, discChannelID, arg)
+		return true
+	}
+	if srcTok, dstTok, isMerge := parseMergeCommand(trimmed); isMerge {
+		e.handleDiscordMergeCmd(ctx, tok, fleetCh, discChannelID, srcTok, dstTok, replyParent)
 		return true
 	}
 	if action, scope, matched := parseDiscordAutoApproveCmd(content); matched {
@@ -1441,7 +1450,7 @@ func (e *Engine) handleDiscordTopicsCmd(ctx context.Context, tok, fleetCh, discC
 		for _, t := range topics {
 			fmt.Fprintf(&b, "- `$%s` — %s *(state: %s)*\n", t.Slug, t.Title, t.AttentionState)
 		}
-		b.WriteString("Tip: start a message with `$slug` to continue a topic, `/new <prompt>` for a fresh one, or `/done $slug` to close one.")
+		b.WriteString("Tip: start with `$slug` to continue a topic, `/new <prompt>` for a fresh one, `/done $slug` to close, or `/merge $src $dst` to combine.")
 		msg = b.String()
 	}
 	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg}); pErr == nil && msgID != "" {
@@ -1459,9 +1468,10 @@ func (e *Engine) handleDiscordDoneCmd(ctx context.Context, tok, fleetCh, discCha
 		_, _ = e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("No ongoing topics in `#%s`.", fleetCh)})
 		return
 	}
+	aliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
 	var target *Topic
 	if clean := strings.TrimSpace(arg); clean != "" {
-		target = resolveTopicByToken(topics, clean)
+		target = resolveTopicByTokenWithAliases(topics, aliases, clean)
 	} else {
 		target = &topics[0]
 	}
@@ -1476,6 +1486,38 @@ func (e *Engine) handleDiscordDoneCmd(ctx context.Context, tok, fleetCh, discCha
 		}); pErr == nil && msgID != "" {
 			_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
 		}
+	}
+}
+
+func (e *Engine) handleDiscordMergeCmd(ctx context.Context, tok, fleetCh, discChannelID, srcTok, dstTok string, replyParent *Message) {
+	ch, err := e.store.GetChannel(fleetCh)
+	if err != nil {
+		return
+	}
+	topics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
+	aliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
+	var src *Topic
+	if srcTok != "" {
+		src = resolveTopicByTokenWithAliases(topics, aliases, srcTok)
+	} else if replyParent != nil && replyParent.TopicID != "" {
+		for i := range topics {
+			if topics[i].ID == replyParent.TopicID {
+				src = &topics[i]
+				break
+			}
+		}
+	}
+	dst := resolveTopicByTokenWithAliases(topics, aliases, dstTok)
+	var outMsg string
+	if src == nil || dst == nil {
+		outMsg = "Usage: `/merge $source $target` (or reply to a topic message with `/merge $target`)."
+	} else if merged, mErr := e.MergeChannelTopics(ctx, src.ID, dst.ID); mErr != nil {
+		outMsg = fmt.Sprintf("Merge failed: %v", mErr)
+	} else {
+		outMsg = fmt.Sprintf("Merged `**$%s**` into `**$%s**` (%s).", src.Slug, merged.Slug, merged.Title)
+	}
+	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": outMsg}); pErr == nil && msgID != "" {
+		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
 	}
 }
 

@@ -183,12 +183,49 @@ export function formatTopicStatusText(t) {
 /**
  * Create a non-obstructive slide-in Topics drawer attached to the chat shell.
  */
+/**
+ * Return true when source topic can be merged into target topic.
+ */
+export function canMergeTopics(source, target) {
+  if (!source || !target || !source.id || !target.id || source.id === target.id) {
+    return false;
+  }
+  const sBusy = source.attention_state === "running";
+  const tBusy = target.attention_state === "running";
+  if (sBusy && tBusy) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Parse `/merge $src $dst` or `/merge $dst` slash commands.
+ */
+export function parseSlashMerge(text) {
+  const parts = String(text || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length < 2 || parts.length > 3 || parts[0].toLowerCase() !== "/merge") {
+    return null;
+  }
+  const cleanTok = (tok) => String(tok || "").replace(/^\$/, "").trim().toLowerCase();
+  if (parts.length === 2) {
+    const dst = cleanTok(parts[1]);
+    return dst ? { sourceSlug: "", targetSlug: dst } : null;
+  }
+  const src = cleanTok(parts[1]);
+  const dst = cleanTok(parts[2]);
+  if (!src || !dst || src === dst) {
+    return null;
+  }
+  return { sourceSlug: src, targetSlug: dst };
+}
+
 export function createTopicsDrawer({
   onFocusTopic,
   onCreateTopic,
   onToggleStatus,
   onTogglePin,
   onStopTopic,
+  onMergeTopic,
   onClose,
 }) {
   let isOpen = false;
@@ -197,6 +234,8 @@ export function createTopicsDrawer({
   let currentChannel = "general";
   let currentTopics = [];
   let currentFocusedID = "";
+  let mergePickerTopicID = "";
+  let draggingTopicID = "";
 
   const searchIn = el("input", {
     type: "search",
@@ -288,10 +327,59 @@ export function createTopicsDrawer({
         onclick: () => onToggleStatus && onToggleStatus(t, isArchived ? "ongoing" : "done"),
       }),
     );
+    const mergeTargets = currentTopics.filter((other) => canMergeTopics(t, other));
+    if (onMergeTopic && mergeTargets.length > 0) {
+      const pickerOpen = mergePickerTopicID === t.id;
+      acts.push(
+        el("button", {
+          type: "button",
+          className: `btn btn-sm${pickerOpen ? " btn-primary" : ""}`,
+          text: "Merge ▾",
+          title: "Merge this topic into another topic (or drag onto another card)",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            mergePickerTopicID = pickerOpen ? "" : t.id;
+            render();
+          },
+        }),
+      );
+    }
 
-    return el(
+    let mergePickerEl = null;
+    if (mergePickerTopicID === t.id && mergeTargets.length > 0) {
+      const sortedTargets = sortTopicsForDrawer(mergeTargets);
+      const orderedTargets = [...sortedTargets.ongoing, ...sortedTargets.archived];
+      mergePickerEl = el(
+        "div",
+        { className: "topic-merge-picker" },
+        el("div", { className: "small muted", text: `Merge "${t.title || t.slug}" into:` }),
+        ...orderedTargets.slice(0, 8).map((dst) =>
+          el(
+            "button",
+            {
+              type: "button",
+              className: "topic-merge-option",
+              onclick: (ev) => {
+                ev.stopPropagation();
+                mergePickerTopicID = "";
+                onMergeTopic(t, dst);
+              },
+            },
+            el("span", { className: topicDotClass(dst.attention_state) }),
+            el("code", { className: "inline-code small", text: `$${dst.slug}` }),
+            el("span", { className: "topic-ac-title", text: dst.title || "" }),
+          ),
+        ),
+      );
+    }
+
+    const card = el(
       "div",
-      { className: `topic-card${isFocused ? " topic-card-active" : ""}` },
+      {
+        className: `topic-card${isFocused ? " topic-card-active" : ""}`,
+        draggable: Boolean(onMergeTopic && mergeTargets.length > 0),
+        title: onMergeTopic && mergeTargets.length > 0 ? "Drag onto another topic to merge" : "",
+      },
       el(
         "div",
         {
@@ -315,7 +403,51 @@ export function createTopicsDrawer({
         preview ? el("div", { className: "topic-card-preview small muted", text: preview }) : null,
       ),
       el("div", { className: "actions-row topic-card-actions" }, ...acts),
+      mergePickerEl,
     );
+
+    if (onMergeTopic && currentTopics.length > 1) {
+      card.addEventListener("dragstart", (ev) => {
+        draggingTopicID = t.id;
+        card.classList.add("topic-card-dragging");
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("text/plain", t.id);
+        }
+      });
+      card.addEventListener("dragend", () => {
+        draggingTopicID = "";
+        card.classList.remove("topic-card-dragging");
+      });
+      card.addEventListener("dragover", (ev) => {
+        const srcID = draggingTopicID;
+        const src = currentTopics.find((item) => item.id === srcID);
+        if (!src || !canMergeTopics(src, t)) {
+          return;
+        }
+        ev.preventDefault();
+        if (ev.dataTransfer) {
+          ev.dataTransfer.dropEffect = "move";
+        }
+        card.classList.add("topic-card-drop-target");
+      });
+      card.addEventListener("dragleave", () => {
+        card.classList.remove("topic-card-drop-target");
+      });
+      card.addEventListener("drop", (ev) => {
+        card.classList.remove("topic-card-drop-target");
+        const srcID = draggingTopicID || (ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || "";
+        draggingTopicID = "";
+        const src = currentTopics.find((item) => item.id === srcID);
+        if (!src || !canMergeTopics(src, t)) {
+          return;
+        }
+        ev.preventDefault();
+        mergePickerTopicID = "";
+        onMergeTopic(src, t);
+      });
+    }
+    return card;
   };
 
   const render = () => {
