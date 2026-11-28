@@ -112,8 +112,9 @@ func (a DecisionAnswer) Prob(key string) float64 {
 }
 
 type openRouterClient struct {
-	http       *http.Client
-	streamHTTP *http.Client
+	http         *http.Client
+	streamHTTP   *http.Client
+	acquireLocal func(context.Context) (func(), error)
 }
 
 func newOpenRouterClient() *openRouterClient {
@@ -240,6 +241,13 @@ func (c *openRouterClient) StreamChat(
 	baseURL, apiKey, effModel, isLocal, err := resolveLLMTarget(cfg, model)
 	if err != nil {
 		return ChatTurnResult{}, err
+	}
+	if isLocal && c.acquireLocal != nil {
+		release, acqErr := c.acquireLocal(ctx)
+		if acqErr != nil {
+			return ChatTurnResult{}, acqErr
+		}
+		defer release()
 	}
 	payload := buildChatRequestBody(cfg, baseURL, effModel, msgs, tools, true, 8192, isLocal)
 	rawBody, err := json.Marshal(payload)
@@ -425,6 +433,13 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 	baseURL, apiKey, effModel, isLocal, err := resolveLLMTarget(cfg, model)
 	if err != nil {
 		return "", err
+	}
+	if isLocal && c.acquireLocal != nil {
+		release, acqErr := c.acquireLocal(ctx)
+		if acqErr != nil {
+			return "", acqErr
+		}
+		defer release()
 	}
 	msgs := []ChatMessage{
 		{Role: "system", Content: sysPrompt},

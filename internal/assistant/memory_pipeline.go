@@ -222,11 +222,45 @@ func (e *Engine) RunObserver(ctx context.Context, channelID string) (map[string]
 	return e.observeMessagesLocked(ctx, cfg, channelID, msgs, true)
 }
 
+func (e *Engine) flushObserverForTopicAsync(ctx context.Context, channelID, topicID string) {
+	if !canRunObserver(e.Config()) || strings.TrimSpace(topicID) == "" {
+		return
+	}
+	e.spawnBG(ctx, observerBGTimeout, func(obsCtx context.Context) {
+		if _, err := e.RunObserverForTopic(obsCtx, channelID, topicID); err != nil {
+			e.logObserver("topic-flush #%s/%s failed: %v", channelID, topicID, err)
+		}
+	})
+}
+
+// RunObserverForTopic distills unobserved messages belonging strictly to topicID and marks only those IDs observed.
+func (e *Engine) RunObserverForTopic(ctx context.Context, channelID, topicID string) (map[string]any, error) {
+	e.memoryMu.Lock()
+	defer e.memoryMu.Unlock()
+
+	cfg, err := e.resolveRuntimeConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := e.store.ListUnobservedTopicMessages(channelID, topicID, 200)
+	if err != nil {
+		return nil, err
+	}
+	if !hasSubstantiveMessages(msgs) {
+		return map[string]any{"observed": 0, "reflected": false}, nil
+	}
+	return e.observeMessagesScopedLocked(ctx, cfg, channelID, msgs, true, true)
+}
+
 func (e *Engine) observeMessagesLocked(ctx context.Context, cfg Config, channelID string, msgs []Message, markObserved bool) (map[string]any, error) {
+	return e.observeMessagesScopedLocked(ctx, cfg, channelID, msgs, markObserved, false)
+}
+
+func (e *Engine) observeMessagesScopedLocked(ctx context.Context, cfg Config, channelID string, msgs []Message, markObserved, byIDs bool) (map[string]any, error) {
 	filtered := make([]Message, 0, len(msgs))
 	for _, m := range msgs {
 		if m.ID > 0 && e.observedMaxID != nil {
-			if prev := e.observedMaxID[m.ChannelID]; prev > 0 && m.ID <= prev {
+			if prev := e.observedMaxID[runKey(m.ChannelID, m.TopicID)]; prev > 0 && m.ID <= prev {
 				continue
 			}
 		}
@@ -237,9 +271,13 @@ func (e *Engine) observeMessagesLocked(ctx context.Context, cfg Config, channelI
 	}
 	var transcript strings.Builder
 	var maxID int64
+	obsIDs := make([]int64, 0, len(filtered))
 	for _, m := range filtered {
 		if m.ID > maxID {
 			maxID = m.ID
+		}
+		if m.ID > 0 {
+			obsIDs = append(obsIDs, m.ID)
 		}
 		fmt.Fprintf(&transcript, "[%s #%s %s] %s\n", m.CreatedAt, m.ChannelID, m.Role, m.Content)
 	}
@@ -265,8 +303,8 @@ Omit small talk. Output only Markdown bullets.`
 	if _, err := v.AppendFile("_agent/memory/OBSERVATIONS.md", header); err != nil {
 		return nil, err
 	}
-	if markObserved && maxID > 0 {
-		if err := e.store.MarkMessagesObserved(channelID, maxID); err != nil {
+	if markObserved {
+		if err := e.markObservedMessages(channelID, byIDs, obsIDs, maxID); err != nil {
 			return nil, err
 		}
 	}
@@ -274,7 +312,8 @@ Omit small talk. Output only Markdown bullets.`
 		e.observedMaxID = make(map[string]int64)
 	}
 	for _, m := range filtered {
-		e.observedMaxID[m.ChannelID] = max(e.observedMaxID[m.ChannelID], m.ID)
+		k := runKey(m.ChannelID, m.TopicID)
+		e.observedMaxID[k] = max(e.observedMaxID[k], m.ID)
 	}
 	v.MaybeGitCommitContext(ctx, cfg.GitAutoCommit, "assistant: observational memory pass")
 
@@ -288,6 +327,16 @@ Omit small talk. Output only Markdown bullets.`
 	}
 	e.logObserver("distilled %d message(s) for #%s (reflected=%v)", len(filtered), cmp.Or(channelID, "all"), reflected)
 	return map[string]any{"observed": len(filtered), "reflected": reflected}, nil
+}
+
+func (e *Engine) markObservedMessages(channelID string, byIDs bool, obsIDs []int64, maxID int64) error {
+	if byIDs {
+		return e.store.MarkMessageIDsObserved(obsIDs)
+	}
+	if maxID > 0 {
+		return e.store.MarkMessagesObserved(channelID, maxID)
+	}
+	return nil
 }
 
 // RunReflector condenses _agent/memory/OBSERVATIONS.md into _agent/memory/REFLECTIONS.md and archives old observations.

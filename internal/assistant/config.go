@@ -59,8 +59,12 @@ const (
 	DefaultSandboxMemoryMB      = 4096
 	DefaultSandboxIdleMinutes   = 20
 	DefaultSandboxMaxFileMB     = 50
-	DefaultSandboxMaxActive     = 2
+	DefaultSandboxMaxActive     = 3
 	DefaultSandboxMaxTimeoutSec = 300
+
+	DefaultTopicAutoArchiveMinutes = 60
+	DefaultTopicAutoArchiveProb    = 0.70
+	DefaultTopicSmartContinueProb  = 0.55
 
 	DefaultLocalLLMURL       = "http://127.0.0.1:11434/v1"
 	DefaultLocalLLMModel     = "qwen3:8b"
@@ -124,6 +128,13 @@ type RoutingConfig struct {
 	GrantIdleMinutes  int     `json:"grant_idle_minutes,omitempty"`
 	DailySoftCapUSD   float64 `json:"daily_soft_cap_usd,omitempty"`
 	DecisionTimeoutMS int     `json:"decision_timeout_ms,omitempty"`
+}
+
+// TopicsConfig controls smart-continue topic routing and idle+decision auto-archiving.
+type TopicsConfig struct {
+	AutoArchiveMinutes *int    `json:"auto_archive_minutes,omitempty"`
+	AutoArchiveProb    float64 `json:"auto_archive_prob,omitempty"`
+	SmartContinueProb  float64 `json:"smart_continue_prob,omitempty"`
 }
 
 // MCPOAuthConfig configures OAuth 2.0 / 2.1 Authorization Code + PKCE for an HTTP MCP server.
@@ -312,6 +323,7 @@ type Config struct {
 	Embeddings               memory.EmbedConfig  `json:"embeddings"`
 	Transcribe               TranscribeConfig    `json:"transcribe"`
 	Routing                  RoutingConfig       `json:"routing"`
+	Topics                   TopicsConfig        `json:"topics"`
 	Events                   EventsConfig        `json:"events"`
 	MCPServers               []MCPServerConfig   `json:"mcp_servers,omitempty"`
 	Credentials              []CredentialPolicy  `json:"credentials,omitempty"`
@@ -357,6 +369,7 @@ type ConfigView struct {
 	Embeddings               memory.EmbedConfig  `json:"embeddings"`
 	Transcribe               TranscribeConfig    `json:"transcribe"`
 	Routing                  RoutingConfig       `json:"routing"`
+	Topics                   TopicsConfig        `json:"topics"`
 	Events                   EventsConfig        `json:"events"`
 	MCPServers               []MCPServerConfig   `json:"mcp_servers"`
 	Credentials              []CredentialView    `json:"credentials"`
@@ -533,6 +546,7 @@ func DefaultConfig() Config {
 		Embeddings: normalizeAssistantEmbedConfig(memory.EmbedConfig{}),
 		Transcribe: normalizeTranscribeConfig(TranscribeConfig{}),
 		Routing:    normalizeRoutingConfig(RoutingConfig{Mode: DefaultRoutingMode}),
+		Topics:     normalizeTopicsConfig(TopicsConfig{}),
 		Events:     DefaultEventsConfig(),
 		Sandbox:    normalizeSandboxConfig(SandboxConfig{}),
 		HostAccess: normalizeHostAccessConfig(HostAccessConfig{}),
@@ -549,6 +563,27 @@ func normalizeAssistantEmbedConfig(e memory.EmbedConfig) memory.EmbedConfig {
 	e.Model = cmp.Or(strings.TrimSpace(e.Model), memory.DefaultEmbedModel)
 	e.KeepAlive = cmp.Or(strings.TrimSpace(e.KeepAlive), memory.DefaultEmbedKeepAlive)
 	return e
+}
+
+func normalizeTopicsConfig(t TopicsConfig) TopicsConfig {
+	if t.AutoArchiveMinutes == nil {
+		mins := DefaultTopicAutoArchiveMinutes
+		t.AutoArchiveMinutes = &mins
+	} else {
+		mins := min(max(*t.AutoArchiveMinutes, 0), 10080)
+		t.AutoArchiveMinutes = &mins
+	}
+	if t.AutoArchiveProb <= 0 || t.AutoArchiveProb >= 1 {
+		t.AutoArchiveProb = DefaultTopicAutoArchiveProb
+	}
+	if t.SmartContinueProb <= 0 || t.SmartContinueProb >= 1 {
+		t.SmartContinueProb = DefaultTopicSmartContinueProb
+	}
+	return t
+}
+
+func copyTopicsConfig(t TopicsConfig) TopicsConfig {
+	return normalizeTopicsConfig(t)
 }
 
 func normalizeRoutingConfig(r RoutingConfig) RoutingConfig {
@@ -644,6 +679,7 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.Embeddings = normalizeAssistantEmbedConfig(cfg.Embeddings)
 	cfg.Transcribe = normalizeTranscribeConfig(cfg.Transcribe)
 	cfg.Routing = normalizeRoutingConfig(cfg.Routing)
+	cfg.Topics = normalizeTopicsConfig(cfg.Topics)
 	cfg.Events = normalizeEventsConfig(cfg.Events)
 	cfg.ExtraVaults = normalizeVaultMounts(cfg.ExtraVaults)
 	cfg.MCPServers = normalizeMCPServers(cfg.MCPServers)
@@ -1306,6 +1342,7 @@ func (c Config) View(effectiveVault string) ConfigView {
 		Embeddings:               embView,
 		Transcribe:               normalizeTranscribeConfig(c.Transcribe),
 		Routing:                  normalizeRoutingConfig(c.Routing),
+		Topics:                   copyTopicsConfig(c.Topics),
 		Events:                   copyEventsConfig(c.Events),
 		MCPServers:               redactMCPServers(c.MCPServers),
 		Credentials:              creds,

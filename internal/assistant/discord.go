@@ -91,11 +91,14 @@ type discordFileRef struct {
 }
 
 type discordMessage struct {
-	ID          string              `json:"id"`
-	ChannelID   string              `json:"channel_id"`
-	Content     string              `json:"content"`
-	Author      discordUser         `json:"author"`
-	Attachments []discordAttachment `json:"attachments,omitempty"`
+	ID               string              `json:"id"`
+	ChannelID        string              `json:"channel_id"`
+	Content          string              `json:"content"`
+	Author           discordUser         `json:"author"`
+	Attachments      []discordAttachment `json:"attachments,omitempty"`
+	MessageReference *struct {
+		MessageID string `json:"message_id"`
+	} `json:"message_reference,omitempty"`
 }
 
 type discordInteraction struct {
@@ -745,7 +748,13 @@ func (e *Engine) handleDiscordMessageCreate(ctx context.Context, tok string, cfg
 	if content == "" && len(fileIDs) == 0 {
 		return
 	}
-	if _, _, inserted, err := e.EnqueueExternalMessage(fleetCh, content, "discord", msg.ID, fileIDs); err == nil && inserted {
+	var replyToID int64
+	if msg.MessageReference != nil && strings.TrimSpace(msg.MessageReference.MessageID) != "" {
+		if parent, fErr := e.store.FindMessageByExternalID("discord", strings.TrimSpace(msg.MessageReference.MessageID)); fErr == nil && parent != nil && parent.ChannelID == fleetCh {
+			replyToID = parent.ID
+		}
+	}
+	if _, _, inserted, err := e.EnqueueExternalMessageReply(fleetCh, content, "discord", msg.ID, fileIDs, replyToID); err == nil && inserted {
 		e.spawnBG(ctx, 5*time.Second, func(tCtx context.Context) {
 			e.discordClient().TriggerTyping(tCtx, tok, msg.ChannelID)
 		})
@@ -1257,6 +1266,7 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 		return
 	}
 	bodyText, embeds, hasHTML := buildMirrorDiscordBody(opts, content, widgets)
+	bodyText = e.prefixMirrorTopicTag(ch.ID, opts.TopicID, bodyText)
 	attachments, skippedFiles := e.collectDiscordFiles(widgets)
 	var out strings.Builder
 	out.WriteString(bodyText)
@@ -1275,6 +1285,26 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 		chunks = []string{""}
 	}
 	e.deliverDiscordMirrorChunks(ctx, tok, ch.ID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, attachments)
+}
+
+func (e *Engine) prefixMirrorTopicTag(channelID, topicID, bodyText string) string {
+	if topicID == "" {
+		return bodyText
+	}
+	chObj, err := e.store.GetChannel(channelID)
+	if err != nil {
+		return bodyText
+	}
+	ongoing, err := e.store.ListTopics(channelID, chObj.ContextEpoch, false)
+	if err != nil || len(ongoing) <= 1 {
+		return bodyText
+	}
+	for _, t := range ongoing {
+		if t.ID == topicID && t.Slug != "" {
+			return fmt.Sprintf("**[$%s]** %s", t.Slug, bodyText)
+		}
+	}
+	return bodyText
 }
 
 func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID, discChannelID, deepLink, replyTo string, chunks []string, embeds []map[string]any, attachments []discordUploadFile) {
@@ -1372,7 +1402,8 @@ func (e *Engine) sendOutboxToDiscord(ctx context.Context, cfg Config, item Outbo
 }
 
 func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, discChannelID, content string) bool {
-	if strings.EqualFold(content, "/new") || strings.EqualFold(content, "/reset") {
+	trimmed := strings.TrimSpace(content)
+	if strings.EqualFold(trimmed, "/new") || strings.EqualFold(trimmed, "/reset") {
 		if ch, err := e.resetChannelInternal(ctx, fleetCh, false, "discord"); err == nil {
 			if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, buildContextClearedDiscordPayload(ch, "discord", false)); pErr == nil && msgID != "" {
 				_ = e.store.SetDiscordCursor(ch.ID, discChannelID, msgID)
@@ -1380,11 +1411,72 @@ func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, di
 		}
 		return true
 	}
+	if strings.EqualFold(trimmed, "/topics") {
+		e.handleDiscordTopicsCmd(ctx, tok, fleetCh, discChannelID)
+		return true
+	}
+	if strings.EqualFold(trimmed, "/done") || strings.HasPrefix(strings.ToLower(trimmed), "/done ") {
+		arg := strings.TrimSpace(trimmed[5:])
+		e.handleDiscordDoneCmd(ctx, tok, fleetCh, discChannelID, arg)
+		return true
+	}
 	if action, scope, matched := parseDiscordAutoApproveCmd(content); matched {
 		e.handleDiscordAutoApproveCmd(ctx, tok, fleetCh, discChannelID, action, scope)
 		return true
 	}
 	return false
+}
+
+func (e *Engine) handleDiscordTopicsCmd(ctx context.Context, tok, fleetCh, discChannelID string) {
+	topics, err := e.ListChannelTopics(fleetCh, false)
+	if err != nil {
+		return
+	}
+	var msg string
+	if len(topics) == 0 {
+		msg = fmt.Sprintf("No ongoing topics in `#%s`.", fleetCh)
+	} else {
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Ongoing topics in `#%s` (%d):**\n", fleetCh, len(topics))
+		for _, t := range topics {
+			fmt.Fprintf(&b, "- `$%s` — %s *(state: %s)*\n", t.Slug, t.Title, t.AttentionState)
+		}
+		b.WriteString("Tip: start a message with `$slug` to continue a topic, `/new <prompt>` for a fresh one, or `/done $slug` to close one.")
+		msg = b.String()
+	}
+	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg}); pErr == nil && msgID != "" {
+		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	}
+}
+
+func (e *Engine) handleDiscordDoneCmd(ctx context.Context, tok, fleetCh, discChannelID, arg string) {
+	ch, err := e.store.GetChannel(fleetCh)
+	if err != nil {
+		return
+	}
+	topics, err := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+	if err != nil || len(topics) == 0 {
+		_, _ = e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("No ongoing topics in `#%s`.", fleetCh)})
+		return
+	}
+	var target *Topic
+	if clean := strings.TrimSpace(arg); clean != "" {
+		target = resolveTopicByToken(topics, clean)
+	} else {
+		target = &topics[0]
+	}
+	if target == nil {
+		_, _ = e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("Topic %q not found in `#%s`.", arg, fleetCh)})
+		return
+	}
+	done := TopicStatusDone
+	if updated, uErr := e.UpdateChannelTopic(ctx, target.ID, TopicPatch{Status: &done}); uErr == nil {
+		if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{
+			"content": fmt.Sprintf("Marked `$%s` (%s) as done.", updated.Slug, updated.Title),
+		}); pErr == nil && msgID != "" {
+			_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+		}
+	}
 }
 
 func parseDiscordAutoApproveCmd(content string) (action, scope string, matched bool) {

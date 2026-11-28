@@ -2,6 +2,13 @@ import { api, badge, clear, closeModal, confirmDialog, el, field, formatBytes, o
 import { renderMarkdownDOM } from "./chat_markdown.js";
 import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
+import {
+  createTopicsDrawer,
+  filterTopicsForAutocomplete,
+  findTopicTrigger,
+  sortTopicsForDrawer,
+  topicDotClass,
+} from "./chat_topics.js";
 
 const MODEL_CHOICES = [
   { value: "", label: "Channel / Default" },
@@ -544,11 +551,8 @@ export async function renderChat(main, ctx, sub) {
   });
   const msgItemsEl = el("div", { className: "chat-msg-group" });
   const approvalsBox = el("div", { className: "chat-msg-group hidden" });
-  const streamBox = el("div", { className: "chat-msg chat-msg-assistant hidden" });
-  const streamMeta = el("div", { className: "small muted mb-1" });
-  const streamBody = el("div", { className: "chat-stream-body" });
-  streamBox.append(streamMeta, streamBody);
-  const msgInnerEl = el("div", { className: "chat-messages-inner" }, emptyBox, msgItemsEl, approvalsBox, streamBox);
+  const streamsBox = el("div", { className: "chat-msg-group chat-streams hidden" });
+  const msgInnerEl = el("div", { className: "chat-messages-inner" }, emptyBox, msgItemsEl, approvalsBox, streamsBox);
   const msgListEl = el("div", { className: "chat-messages" }, msgInnerEl);
   const statusPill = badge("connecting", "neutral");
   const autoApprovePill = el("button", {
@@ -563,6 +567,20 @@ export async function renderChat(main, ctx, sub) {
     className: "badge badge-info grant-pill hidden",
     title: "Active frontier topic grant — click to revoke",
   });
+  const isEventsFeed = activeChannel === "events";
+  const topicsBtnDot = el("span", { className: "topic-dot topic-dot-open hidden" });
+  const topicsBtnLabel = el("span", { text: "Topics" });
+  const topicsBtn = el(
+    "button",
+    {
+      type: "button",
+      className: `btn btn-sm topics-toggle-btn${isEventsFeed ? " hidden" : ""}`,
+      title: "Toggle topics drawer (⌘J / Ctrl+J)",
+    },
+    topicsBtnDot,
+    topicsBtnLabel,
+  );
+  const focusBar = el("div", { className: "topic-focus-bar hidden" });
 
   const channelSelect = el(
     "select",
@@ -625,26 +643,35 @@ export async function renderChat(main, ctx, sub) {
     { className: "chat-model-select", "aria-label": "Model override" },
     ...MODEL_CHOICES.map((m, idx) => el("option", { value: m.value, text: idx === 0 ? defaultChoiceLabel : m.label })),
   );
-  const isEventsFeed = activeChannel === "events";
   const inputEl = el("textarea", {
     className: "chat-input",
     rows: "1",
     disabled: isEventsFeed,
-    placeholder: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Message assistant… (/haiku, /sol, /auto-approve)",
+    placeholder: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Message assistant… ($topic, /new, /haiku, /sol)",
   });
   const fileInput = el("input", { type: "file", multiple: true, className: "hidden" });
   const attachBtn = el("button", { type: "button", className: "btn btn-sm", text: "📎", disabled: isEventsFeed, title: "Attach file(s) for sandbox", "aria-label": "Attach files" });
   const attachListEl = el("div", { className: "composer-attachments hidden" });
+  const replyChipEl = el("div", { className: "reply-chip hidden" });
+  const acBox = el("div", { className: "topic-autocomplete hidden", role: "listbox", "aria-label": "Topic suggestions" });
   const stopBtn = el("button", {
     type: "button",
     className: "btn btn-sm btn-danger hidden",
     text: "Stop",
-    title: "Cancel the currently running assistant turn in this channel",
+    title: "Cancel the currently running assistant turn",
   });
   const sendBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Send", disabled: isEventsFeed });
   let pendingFiles = [];
-  let activeRun = null;
+  let channelTopics = [];
+  let topicByID = new Map();
+  let focusedTopicID = isEventsFeed ? "" : localStorage.getItem(`fleet_chat_topic:${activeChannel}`) || "";
+  let replyTarget = null;
   let queuedCount = 0;
+  let lastLoadedMsgs = [];
+  let msgByID = new Map();
+  const activeStreams = new Map();
+
+  const streamKeyOf = (topicID) => String(topicID || "").trim();
 
   const formatActiveRunMeta = (run, queued) => {
     if (!run) {
@@ -663,42 +690,136 @@ export async function renderChat(main, ctx, sub) {
     } else if (run.tool_calls > 0) {
       parts.push(`${run.tool_calls} tool calls`);
     }
-    if (queued > 0) {
+    if (queued > 0 && activeStreams.size <= 1) {
       parts.push(`${queued} queued`);
     }
     return `${parts.join(" · ")}…`;
   };
 
-  const syncActiveRunUI = () => {
-    const running = Boolean(activeRun);
-    stopBtn.classList.toggle("hidden", !running);
-    if (!running) {
-      if (!streamText) {
-        streamBox.classList.add("hidden");
-      }
-      return;
+  const cancelStreamRun = async (topicID, btnEl) => {
+    if (btnEl) {
+      btnEl.disabled = true;
     }
-    streamMeta.textContent = formatActiveRunMeta(activeRun, queuedCount);
-    streamBox.classList.remove("hidden");
-    if (isNearBottom(msgListEl)) {
-      scrollMessagesToBottom();
-    }
-  };
-
-  stopBtn.addEventListener("click", async () => {
-    stopBtn.disabled = true;
     try {
       const res = await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/cancel`, {
+        topic_id: topicID || "",
         clear_queued: false,
       });
       if (res && (res.cancelled_run || res.cancelled_queued > 0)) {
-        toast("Stopping current run…", "info");
+        toast("Stopping run…", "info");
       }
     } catch (err) {
       toast(err.message, "error");
     } finally {
-      stopBtn.disabled = false;
+      if (btnEl) {
+        btnEl.disabled = false;
+      }
     }
+  };
+
+  const syncComposerStopBtn = () => {
+    let targetStream = null;
+    if (focusedTopicID) {
+      targetStream = activeStreams.get(focusedTopicID) || null;
+    } else if (activeStreams.size === 1) {
+      targetStream = activeStreams.values().next().value || null;
+    } else if (activeStreams.size > 1) {
+      targetStream = { run: { topic_id: "" } };
+    }
+    stopBtn.classList.toggle("hidden", !targetStream);
+    stopBtn.title = focusedTopicID ? "Cancel running turn in focused topic" : activeStreams.size > 1 ? "Cancel all running turns in this channel" : "Cancel running turn";
+    streamsBox.classList.toggle("hidden", activeStreams.size === 0);
+  };
+
+  const ensureStreamEntry = (topicID) => {
+    const key = streamKeyOf(topicID);
+    let entry = activeStreams.get(key);
+    if (entry) {
+      return entry;
+    }
+    const topicBadge = el("span", { className: "topic-pill small hidden" });
+    const metaEl = el("div", { className: "small muted" });
+    const stopStreamBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-danger",
+      text: "Stop",
+      onclick: () => void cancelStreamRun(key, stopStreamBtn),
+    });
+    const headRow = el("div", { className: "chat-stream-head" }, el("div", { className: "actions-row" }, topicBadge, metaEl), stopStreamBtn);
+    const bodyEl = el("div", { className: "chat-stream-body" });
+    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card" }, headRow, bodyEl);
+    entry = {
+      key,
+      run: { topic_id: key, model: "", round: 0, max_rounds: 60, tool_calls: 0, tool_name: "" },
+      text: "",
+      raf: 0,
+      node,
+      topicBadge,
+      metaEl,
+      bodyEl,
+    };
+    activeStreams.set(key, entry);
+    streamsBox.appendChild(node);
+    return entry;
+  };
+
+  const refreshStreamEntry = (entry) => {
+    const top = entry.key ? topicByID.get(entry.key) : null;
+    const title = top ? top.title : entry.run.topic_title || "";
+    if (title) {
+      entry.topicBadge.textContent = title;
+      entry.topicBadge.classList.remove("hidden");
+    } else {
+      entry.topicBadge.classList.add("hidden");
+    }
+    entry.metaEl.textContent = formatActiveRunMeta(entry.run, queuedCount);
+    const hiddenByFocus = Boolean(focusedTopicID && entry.key !== focusedTopicID);
+    entry.node.classList.toggle("hidden", hiddenByFocus);
+    syncComposerStopBtn();
+  };
+
+  const clearStreamEntry = (topicID) => {
+    const key = streamKeyOf(topicID);
+    const entry = activeStreams.get(key);
+    if (!entry) {
+      return;
+    }
+    if (entry.raf) {
+      cancelAnimationFrame(entry.raf);
+      entry.raf = 0;
+    }
+    entry.node.remove();
+    activeStreams.delete(key);
+    syncComposerStopBtn();
+  };
+
+  const clearAllStreams = () => {
+    for (const key of Array.from(activeStreams.keys())) {
+      clearStreamEntry(key);
+    }
+  };
+
+  const syncServerActiveRuns = (runsList) => {
+    const list = Array.isArray(runsList) ? runsList : [];
+    const seen = new Set();
+    for (const r of list) {
+      const k = streamKeyOf(r.topic_id);
+      seen.add(k);
+      const entry = ensureStreamEntry(k);
+      entry.run = { ...entry.run, ...r };
+      refreshStreamEntry(entry);
+    }
+    for (const k of Array.from(activeStreams.keys())) {
+      if (!seen.has(k)) {
+        clearStreamEntry(k);
+      }
+    }
+    syncComposerStopBtn();
+  };
+
+  stopBtn.addEventListener("click", () => {
+    const targetTopic = focusedTopicID || (activeStreams.size === 1 ? activeStreams.keys().next().value : "");
+    void cancelStreamRun(targetTopic, stopBtn);
   });
 
   const renderPendingFiles = () => {
@@ -776,6 +897,166 @@ export async function renderChat(main, ctx, sub) {
     msgListEl.scrollTop = msgListEl.scrollHeight;
   };
 
+  const renderReplyChip = () => {
+    clear(replyChipEl);
+    if (!replyTarget) {
+      replyChipEl.classList.add("hidden");
+      return;
+    }
+    replyChipEl.classList.remove("hidden");
+    replyChipEl.append(
+      el("span", { className: "small muted", text: `Replying to ${replyTarget.label}: ${replyTarget.preview}` }),
+      el("button", {
+        type: "button",
+        className: "attach-chip-rm",
+        "aria-label": "Clear reply target",
+        text: "×",
+        onclick: () => {
+          replyTarget = null;
+          renderReplyChip();
+        },
+      }),
+    );
+  };
+
+  const setReplyTarget = (msg) => {
+    if (!msg) {
+      replyTarget = null;
+      renderReplyChip();
+      return;
+    }
+    const top = msg.topic_id ? topicByID.get(msg.topic_id) : null;
+    const label = top ? top.title : msg.role === "user" ? "your message" : "assistant";
+    const preview = String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    replyTarget = { msgId: msg.id, topicId: msg.topic_id || "", label, preview };
+    renderReplyChip();
+    inputEl.focus();
+  };
+
+  const setFocusedTopic = async (topicID) => {
+    focusedTopicID = topicID || "";
+    if (focusedTopicID) {
+      localStorage.setItem(`fleet_chat_topic:${activeChannel}`, focusedTopicID);
+    } else {
+      localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
+    }
+    if (window.innerWidth <= 900) {
+      topicsDrawer.setOpen(false);
+    }
+    syncFocusAndDrawerUI();
+    await loadChannelData();
+  };
+
+  const patchTopic = async (topicID, patch) => {
+    try {
+      await api("PATCH", `/v1/assistant/topics/${encodeURIComponent(topicID)}`, patch);
+      if (patch.status && patch.status !== "ongoing" && focusedTopicID === topicID) {
+        focusedTopicID = "";
+        localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
+      }
+      await loadChannelData();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  const openCreateTopicModal = () => {
+    const titleIn = el("input", { type: "text", placeholder: "e.g. TLS cert renewal" });
+    openModal(
+      "New Topic",
+      el(
+        "div",
+        { className: "stack" },
+        field("Topic Title", titleIn),
+        el("button", {
+          type: "button",
+          className: "btn btn-primary",
+          text: "Create & Focus",
+          onclick: async () => {
+            try {
+              const res = await api("POST", "/v1/assistant/topics", { channel: activeChannel, title: titleIn.value.trim() });
+              closeModal();
+              if (res && res.topic) {
+                await setFocusedTopic(res.topic.id);
+              } else {
+                await loadChannelData();
+              }
+            } catch (err) {
+              toast(err.message, "error");
+            }
+          },
+        }),
+      ),
+    );
+  };
+
+  const topicsDrawer = createTopicsDrawer({
+    onFocusTopic: (tid) => void setFocusedTopic(tid),
+    onCreateTopic: openCreateTopicModal,
+    onToggleStatus: (t, nextStatus) => void patchTopic(t.id, { status: nextStatus }),
+    onTogglePin: (t) => void patchTopic(t.id, { pinned: !t.pinned }),
+    onStopTopic: (tid) => void cancelStreamRun(tid, null),
+    onClose: () => shell.classList.remove("topics-drawer-open"),
+  });
+
+  const syncFocusAndDrawerUI = () => {
+    const { ongoing } = sortTopicsForDrawer(channelTopics);
+    topicsBtn.classList.toggle("hidden", isEventsFeed);
+    topicsBtnLabel.textContent = ongoing.length > 0 ? `Topics ${ongoing.length}` : "Topics";
+    const hasNeeds = ongoing.some((t) => t.attention_state === "needs_user");
+    const hasRunning = ongoing.some((t) => t.attention_state === "running" || t.attention_state === "queued");
+    if (hasNeeds) {
+      topicsBtnDot.className = "topic-dot topic-dot-needs";
+    } else if (hasRunning) {
+      topicsBtnDot.className = "topic-dot topic-dot-running";
+    } else if (ongoing.length > 0) {
+      topicsBtnDot.className = "topic-dot topic-dot-open";
+    } else {
+      topicsBtnDot.className = "topic-dot hidden";
+    }
+
+    topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+
+    clear(focusBar);
+    const activeTop = focusedTopicID ? topicByID.get(focusedTopicID) : null;
+    if (!activeTop) {
+      focusBar.classList.add("hidden");
+      return;
+    }
+    focusBar.classList.remove("hidden");
+    const isArchived = activeTop.status === "archived" || activeTop.status === "done";
+    focusBar.append(
+      el(
+        "div",
+        { className: "actions-row topic-focus-left" },
+        el("span", { className: topicDotClass(activeTop.attention_state) }),
+        el("strong", { className: "small", text: activeTop.title }),
+        el("code", { className: "inline-code small", text: `$${activeTop.slug}` }),
+      ),
+      el(
+        "div",
+        { className: "actions-row" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "All messages",
+          onclick: () => void setFocusedTopic(""),
+        }),
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: isArchived ? "Reopen" : "✓ Done",
+          onclick: () => void patchTopic(activeTop.id, { status: isArchived ? "ongoing" : "done" }),
+        }),
+      ),
+    );
+  };
+
+  topicsBtn.addEventListener("click", () => {
+    topicsDrawer.toggle();
+    shell.classList.toggle("topics-drawer-open", topicsDrawer.isOpen());
+  });
+
   let pendingApprovals = [];
   let channelLoadSeq = 0;
   const updateGrantPill = (grant) => {
@@ -791,23 +1072,30 @@ export async function renderChat(main, ctx, sub) {
   const loadChannelData = async () => {
     const seq = ++channelLoadSeq;
     try {
+      const qTopic = focusedTopicID ? `&topic_id=${encodeURIComponent(focusedTopicID)}` : "";
       const [msgRes, aprRes] = await Promise.all([
-        api("GET", `/v1/assistant/messages?channel=${encodeURIComponent(activeChannel)}&limit=100`, undefined, { signal }),
+        api("GET", `/v1/assistant/messages?channel=${encodeURIComponent(activeChannel)}&limit=100${qTopic}`, undefined, { signal }),
         api("GET", "/v1/assistant/approvals?status=pending&limit=20", undefined, { signal }),
       ]);
       if (seq !== channelLoadSeq || (signal && signal.aborted)) {
         return;
       }
-      pendingApprovals = (aprRes.approvals || []).filter((a) => a.channel_id === activeChannel);
-      updateGrantPill(msgRes.grant || null);
-      renderMessages(msgRes.messages || []);
-      queuedCount = Number(msgRes.queued_count || 0);
-      if (msgRes.active_run) {
-        activeRun = { ...(activeRun || {}), ...msgRes.active_run };
-      } else {
-        activeRun = null;
+      channelTopics = Array.isArray(msgRes.topics) ? msgRes.topics : [];
+      topicByID = new Map(channelTopics.map((t) => [t.id, t]));
+      if (focusedTopicID && !topicByID.has(focusedTopicID)) {
+        focusedTopicID = "";
+        localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
       }
-      syncActiveRunUI();
+      const allPending = (aprRes.approvals || []).filter((a) => a.channel_id === activeChannel);
+      pendingApprovals = focusedTopicID ? allPending.filter((a) => a.topic_id === focusedTopicID || !a.topic_id) : allPending;
+      syncFocusAndDrawerUI();
+      updateGrantPill(msgRes.grant || null);
+      lastLoadedMsgs = msgRes.messages || [];
+      msgByID = new Map(lastLoadedMsgs.map((m) => [m.id, m]));
+      renderMessages(lastLoadedMsgs);
+      queuedCount = Number(msgRes.queued_count || 0);
+      const serverRuns = Array.isArray(msgRes.active_runs) ? msgRes.active_runs : msgRes.active_run ? [msgRes.active_run] : [];
+      syncServerActiveRuns(serverRuns);
     } catch (err) {
       if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
         return;
@@ -819,7 +1107,8 @@ export async function renderChat(main, ctx, sub) {
   };
   grantPill.addEventListener("click", async () => {
     try {
-      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/grant`);
+      const q = focusedTopicID ? `?topic_id=${encodeURIComponent(focusedTopicID)}` : "";
+      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/grant${q}`);
       toast("Frontier topic grant revoked", "info");
       await loadChannelData();
     } catch (err) {
@@ -845,6 +1134,7 @@ export async function renderChat(main, ctx, sub) {
     const isComposer = overrideText === null;
     const prevRaw = isComposer ? inputEl.value : "";
     const prevFiles = isComposer ? pendingFiles.slice() : [];
+    const prevReply = isComposer ? replyTarget : null;
     const text = (isComposer ? prevRaw : String(overrideText)).trim();
     const fileIDs = isComposer ? prevFiles.map((f) => f.id) : [];
     if (!text && fileIDs.length === 0) {
@@ -853,7 +1143,10 @@ export async function renderChat(main, ctx, sub) {
     if (isComposer) {
       inputEl.value = "";
       pendingFiles = [];
+      replyTarget = null;
       renderPendingFiles();
+      renderReplyChip();
+      hideAutocomplete();
       resizeComposer();
     }
     try {
@@ -862,6 +1155,8 @@ export async function renderChat(main, ctx, sub) {
         content: text,
         model: modelSelect.value,
         file_ids: fileIDs,
+        topic_id: focusedTopicID || (prevReply && prevReply.topicId) || "",
+        reply_to_id: (prevReply && prevReply.msgId) || 0,
       });
     } catch (err) {
       if (isComposer) {
@@ -877,18 +1172,188 @@ export async function renderChat(main, ctx, sub) {
           }
         }
         pendingFiles = [...restored, ...pendingFiles];
+        replyTarget = prevReply;
         renderPendingFiles();
+        renderReplyChip();
         resizeComposer();
       }
       toast(err.message, "error");
     }
   };
 
+  let openPopoverCleanup = null;
+  const closeTopicPopover = () => {
+    if (openPopoverCleanup) {
+      openPopoverCleanup();
+      openPopoverCleanup = null;
+    }
+  };
+
+  const openMoveTopicModal = (m) => {
+    const { ongoing, archived } = sortTopicsForDrawer(channelTopics);
+    const choices = [...ongoing, ...archived].filter((t) => t.id !== m.topic_id);
+    if (choices.length === 0) {
+      toast("No other topics in this channel yet — splitting into a new topic", "info");
+      void reassignMessage(m.id, "", true);
+      return;
+    }
+    const sel = el(
+      "select",
+      null,
+      ...choices.map((t) => el("option", { value: t.id, text: `${t.title} ($${t.slug})` })),
+    );
+    openModal(
+      "Move Message to Topic",
+      el(
+        "div",
+        { className: "stack" },
+        field("Destination Topic", sel),
+        el("button", {
+          type: "button",
+          className: "btn btn-primary",
+          text: "Move",
+          onclick: async () => {
+            closeModal();
+            await reassignMessage(m.id, sel.value, false);
+          },
+        }),
+      ),
+    );
+  };
+
+  const reassignMessage = async (msgID, topicID, split) => {
+    try {
+      const res = await api("POST", `/v1/assistant/messages/${encodeURIComponent(msgID)}/topic`, {
+        topic_id: topicID || "",
+        split: Boolean(split),
+      });
+      toast(split ? `Split into "${(res.topic && res.topic.title) || "new topic"}"` : "Moved message to topic", "ok");
+      await loadChannelData();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  const openMessageTopicPopover = (anchorBtn, m, top) => {
+    closeTopicPopover();
+    const pop = el(
+      "div",
+      { className: "topic-popover" },
+      el("button", {
+        type: "button",
+        className: "topic-popover-item",
+        text: focusedTopicID === top.id ? "Show all messages" : "Focus this topic",
+        onclick: () => {
+          closeTopicPopover();
+          void setFocusedTopic(focusedTopicID === top.id ? "" : top.id);
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "topic-popover-item",
+        text: "↩ Reply to message",
+        onclick: () => {
+          closeTopicPopover();
+          setReplyTarget(m);
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "topic-popover-item",
+        text: "Move to another topic…",
+        onclick: () => {
+          closeTopicPopover();
+          openMoveTopicModal(m);
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "topic-popover-item",
+        text: "Split into new topic",
+        onclick: () => {
+          closeTopicPopover();
+          void reassignMessage(m.id, "", true);
+        },
+      }),
+    );
+    anchorBtn.parentElement.appendChild(pop);
+    const onDocClick = (ev) => {
+      if (!pop.contains(ev.target) && ev.target !== anchorBtn) {
+        closeTopicPopover();
+      }
+    };
+    setTimeout(() => document.addEventListener("click", onDocClick), 0);
+    openPopoverCleanup = () => {
+      document.removeEventListener("click", onDocClick);
+      pop.remove();
+    };
+  };
+
   const renderedMsgs = new Map();
   const buildMessageBubble = (m) => {
     const isUser = m.role === "user";
     const hasHTMLWidget = Array.isArray(m.widgets) && m.widgets.some((w) => w && w.kind === "html");
-    const bubble = el("div", { className: `chat-msg ${isUser ? "chat-msg-user" : "chat-msg-assistant"}${hasHTMLWidget ? " chat-msg-has-widget" : ""}` });
+    const bubble = el("div", {
+      className: `chat-msg ${isUser ? "chat-msg-user" : "chat-msg-assistant"}${hasHTMLWidget ? " chat-msg-has-widget" : ""}`,
+      dataset: { msgId: String(m.id || "") },
+    });
+    const top = m.topic_id ? topicByID.get(m.topic_id) : null;
+    if (!isEventsFeed && (top || m.id)) {
+      const head = el("div", { className: "chat-msg-head" });
+      if (top) {
+        const pill = el(
+          "button",
+          {
+            type: "button",
+            className: "topic-pill",
+            title: `$${top.slug} — click for topic actions`,
+            onclick: (ev) => {
+              ev.stopPropagation();
+              openMessageTopicPopover(pill, m, top);
+            },
+          },
+          el("span", { className: topicDotClass(top.attention_state) }),
+          el("span", { className: "topic-pill-title", text: top.title || top.slug }),
+        );
+        head.appendChild(pill);
+      } else {
+        head.appendChild(el("span"));
+      }
+      if (m.id) {
+        head.appendChild(
+          el("button", {
+            type: "button",
+            className: "chat-reply-btn",
+            text: "↩",
+            title: "Reply to this message",
+            "aria-label": "Reply to message",
+            onclick: () => setReplyTarget(m),
+          }),
+        );
+      }
+      bubble.appendChild(head);
+    }
+    if (m.reply_to_id > 0) {
+      const parent = msgByID.get(m.reply_to_id);
+      if (parent) {
+        const snippet = String(parent.content || "").replace(/\s+/g, " ").trim().slice(0, 72);
+        bubble.appendChild(
+          el("button", {
+            type: "button",
+            className: "reply-quote",
+            text: `↩ "${snippet}${snippet.length >= 72 ? "…" : ""}"`,
+            onclick: () => {
+              const targetEl = msgItemsEl.querySelector(`[data-msg-id="${m.reply_to_id}"]`);
+              if (targetEl) {
+                targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                targetEl.classList.add("chat-msg-highlight");
+                setTimeout(() => targetEl.classList.remove("chat-msg-highlight"), 1400);
+              }
+            },
+          }),
+        );
+      }
+    }
     bubble.appendChild(renderMarkdownDOM(m.content));
     if (Array.isArray(m.widgets)) {
       for (const w of m.widgets) {
@@ -904,10 +1369,14 @@ export async function renderChat(main, ctx, sub) {
     }
     return bubble;
   };
-  const messageRenderKey = (m) =>
-    JSON.stringify([
+  const messageRenderKey = (m) => {
+    const top = m.topic_id ? topicByID.get(m.topic_id) : null;
+    return JSON.stringify([
       m.role || "",
       m.content || "",
+      m.topic_id || "",
+      m.reply_to_id || 0,
+      top ? `${top.title}:${top.attention_state}` : "",
       m.model || "",
       m.prompt_tokens || 0,
       m.cached_tokens || 0,
@@ -915,6 +1384,7 @@ export async function renderChat(main, ctx, sub) {
       m.cost_usd || 0,
       m.widgets || null,
     ]);
+  };
 
   const renderMessages = (messages) => {
     const shouldScroll = renderedMsgs.size === 0 || isNearBottom(msgListEl);
@@ -950,38 +1420,140 @@ export async function renderChat(main, ctx, sub) {
     clear(approvalsBox);
     approvalsBox.classList.toggle("hidden", pendingApprovals.length === 0);
     for (const apr of pendingApprovals) {
-      approvalsBox.appendChild(renderApprovalCard(apr, loadChannelData));
+      const card = renderApprovalCard(apr, loadChannelData);
+      if (apr.topic_id) {
+        const top = topicByID.get(apr.topic_id);
+        if (top) {
+          const head = card.querySelector(".approval-head");
+          if (head) {
+            head.appendChild(badge(`$${top.slug}`, "info"));
+          }
+        }
+      }
+      approvalsBox.appendChild(card);
     }
     if (shouldScroll) {
       scrollMessagesToBottom();
     }
   };
 
+  // --- `$topic` Autocomplete ---
+  let acState = null;
+  let acItems = [];
+  let acIndex = 0;
+
+  const hideAutocomplete = () => {
+    acState = null;
+    acItems = [];
+    acIndex = 0;
+    clear(acBox);
+    acBox.classList.add("hidden");
+  };
+
+  const applyAutocompleteItem = (topic) => {
+    if (!acState || !topic) {
+      return;
+    }
+    const val = inputEl.value;
+    const insert = `$${topic.slug} `;
+    const nextVal = val.slice(0, acState.start) + insert + val.slice(acState.end);
+    inputEl.value = nextVal;
+    const caret = acState.start + insert.length;
+    inputEl.setSelectionRange(caret, caret);
+    hideAutocomplete();
+    resizeComposer();
+    inputEl.focus();
+  };
+
+  const renderAutocomplete = () => {
+    if (!acState) {
+      hideAutocomplete();
+      return;
+    }
+    const { ongoing, archived } = filterTopicsForAutocomplete(channelTopics, acState.query);
+    acItems = [...ongoing.slice(0, 8), ...archived.slice(0, 4)];
+    if (acItems.length === 0) {
+      hideAutocomplete();
+      return;
+    }
+    if (acIndex >= acItems.length) {
+      acIndex = 0;
+    }
+    clear(acBox);
+    acBox.classList.remove("hidden");
+    let renderedArchivedDivider = false;
+    acItems.forEach((t, idx) => {
+      if (t.status && t.status !== "ongoing" && !renderedArchivedDivider) {
+        renderedArchivedDivider = true;
+        acBox.appendChild(el("div", { className: "topic-ac-divider small muted", text: "Archived & done (resurfaces on select)" }));
+      }
+      const row = el(
+        "button",
+        {
+          type: "button",
+          role: "option",
+          className: `topic-ac-item${idx === acIndex ? " active" : ""}`,
+          "aria-selected": idx === acIndex ? "true" : "false",
+          onmousedown: (ev) => {
+            ev.preventDefault();
+            applyAutocompleteItem(t);
+          },
+        },
+        el("span", { className: topicDotClass(t.attention_state) }),
+        el("code", { className: "inline-code small", text: `$${t.slug}` }),
+        el("span", { className: "topic-ac-title", text: t.title || "" }),
+      );
+      acBox.appendChild(row);
+    });
+  };
+
+  const updateAutocompleteFromCaret = () => {
+    if (isEventsFeed || channelTopics.length === 0) {
+      hideAutocomplete();
+      return;
+    }
+    const trig = findTopicTrigger(inputEl.value, inputEl.selectionStart);
+    if (!trig) {
+      hideAutocomplete();
+      return;
+    }
+    acState = trig;
+    renderAutocomplete();
+  };
+
+  inputEl.addEventListener("input", updateAutocompleteFromCaret);
+  inputEl.addEventListener("click", updateAutocompleteFromCaret);
   sendBtn.addEventListener("click", () => sendMessage(null));
   inputEl.addEventListener("keydown", (ev) => {
+    if (acState && acItems.length > 0) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        acIndex = (acIndex + 1) % acItems.length;
+        renderAutocomplete();
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        acIndex = (acIndex - 1 + acItems.length) % acItems.length;
+        renderAutocomplete();
+        return;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        ev.preventDefault();
+        applyAutocompleteItem(acItems[acIndex]);
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        hideAutocomplete();
+        return;
+      }
+    }
     if (ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
       sendMessage(null);
     }
   });
-
-  let streamText = "";
-  let deltaRAF = 0;
-  const cancelDeltaRAF = () => {
-    if (deltaRAF) {
-      cancelAnimationFrame(deltaRAF);
-      deltaRAF = 0;
-    }
-  };
-  const flushDeltaRender = () => {
-    deltaRAF = 0;
-    const nearBottom = isNearBottom(msgListEl);
-    clear(streamBody);
-    streamBody.appendChild(renderMarkdownDOM(streamText));
-    if (nearBottom) {
-      scrollMessagesToBottom();
-    }
-  };
 
   const topbar = el(
     "header",
@@ -1012,9 +1584,9 @@ export async function renderChat(main, ctx, sub) {
         onclick: async () => {
           try {
             await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/reset`, { clear_history: true });
-            cancelDeltaRAF();
-            streamBox.classList.add("hidden");
-            streamText = "";
+            clearAllStreams();
+            focusedTopicID = "";
+            localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
             await loadChannelData();
             toast("Chat cleared — long-term memory preserved", "ok");
           } catch (err) {
@@ -1022,6 +1594,7 @@ export async function renderChat(main, ctx, sub) {
           }
         },
       }),
+      topicsBtn,
       modelSelect,
       el("button", {
         type: "button",
@@ -1038,6 +1611,8 @@ export async function renderChat(main, ctx, sub) {
     el(
       "div",
       { className: "chat-composer-inner" },
+      acBox,
+      replyChipEl,
       attachListEl,
       fileInput,
       el(
@@ -1065,8 +1640,11 @@ export async function renderChat(main, ctx, sub) {
     "div",
     { className: "chat-shell" },
     topbar,
+    focusBar,
     msgListEl,
     composerBox,
+    topicsDrawer.backdropEl,
+    topicsDrawer.drawerEl,
   );
   main.appendChild(shell);
 
@@ -1147,10 +1725,16 @@ export async function renderChat(main, ctx, sub) {
       if (d.channel_id !== activeChannel) {
         return;
       }
-      cancelDeltaRAF();
-      streamText = "";
-      clear(streamBody);
-      activeRun = {
+      const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
+      const entry = ensureStreamEntry(tid);
+      if (entry.raf) {
+        cancelAnimationFrame(entry.raf);
+        entry.raf = 0;
+      }
+      entry.text = "";
+      clear(entry.bodyEl);
+      entry.run = {
+        topic_id: tid,
         model: (d.data && d.data.model) || "",
         grant_turn: (d.data && d.data.grant_turn) || 0,
         grant_max_turns: (d.data && d.data.grant_max_turns) || 5,
@@ -1159,34 +1743,43 @@ export async function renderChat(main, ctx, sub) {
         tool_calls: 0,
         tool_name: "",
       };
-      syncActiveRunUI();
+      refreshStreamEntry(entry);
+      if (isNearBottom(msgListEl)) {
+        scrollMessagesToBottom();
+      }
       return;
     }
     if (type === "tool_start") {
       if (d.channel_id === activeChannel) {
         const td = d.data || {};
-        activeRun = {
-          ...(activeRun || {}),
-          model: td.model || (activeRun && activeRun.model) || "",
+        const tid = streamKeyOf(d.topic_id || td.topic_id);
+        const entry = ensureStreamEntry(tid);
+        entry.run = {
+          ...entry.run,
+          model: td.model || entry.run.model || "",
           tool_name: td.name || "tool",
-          round: td.round || (activeRun && activeRun.round) || 0,
-          max_rounds: td.max_rounds || (activeRun && activeRun.max_rounds) || 60,
-          tool_calls: td.tool_calls || ((activeRun && activeRun.tool_calls) || 0) + 1,
+          round: td.round || entry.run.round || 0,
+          max_rounds: td.max_rounds || entry.run.max_rounds || 60,
+          tool_calls: td.tool_calls || (entry.run.tool_calls || 0) + 1,
         };
-        syncActiveRunUI();
+        refreshStreamEntry(entry);
       }
       return;
     }
     if (type === "tool_done") {
-      if (d.channel_id === activeChannel && activeRun) {
+      if (d.channel_id === activeChannel) {
         const td = d.data || {};
-        activeRun = {
-          ...activeRun,
-          round: td.round || activeRun.round,
-          max_rounds: td.max_rounds || activeRun.max_rounds,
-          tool_calls: td.tool_calls || activeRun.tool_calls,
-        };
-        syncActiveRunUI();
+        const tid = streamKeyOf(d.topic_id || td.topic_id);
+        const entry = activeStreams.get(tid);
+        if (entry) {
+          entry.run = {
+            ...entry.run,
+            round: td.round || entry.run.round,
+            max_rounds: td.max_rounds || entry.run.max_rounds,
+            tool_calls: td.tool_calls || entry.run.tool_calls,
+          };
+          refreshStreamEntry(entry);
+        }
       }
       return;
     }
@@ -1194,13 +1787,21 @@ export async function renderChat(main, ctx, sub) {
       if (d.channel_id !== activeChannel) {
         return;
       }
-      if (!activeRun) {
-        activeRun = { model: "", round: 0, max_rounds: 60, tool_calls: 0, tool_name: "" };
-      }
-      syncActiveRunUI();
-      streamText += (d.data && d.data.delta) || "";
-      if (!deltaRAF) {
-        deltaRAF = requestAnimationFrame(flushDeltaRender);
+      const td = d.data || {};
+      const tid = streamKeyOf(d.topic_id || td.topic_id);
+      const entry = ensureStreamEntry(tid);
+      refreshStreamEntry(entry);
+      entry.text += td.delta || "";
+      if (!entry.raf) {
+        entry.raf = requestAnimationFrame(() => {
+          entry.raf = 0;
+          const nearBottom = isNearBottom(msgListEl);
+          clear(entry.bodyEl);
+          entry.bodyEl.appendChild(renderMarkdownDOM(entry.text));
+          if (nearBottom) {
+            scrollMessagesToBottom();
+          }
+        });
       }
       return;
     }
@@ -1226,7 +1827,7 @@ export async function renderChat(main, ctx, sub) {
         .catch(() => {});
       return;
     }
-    if (type === "message_created") {
+    if (type === "message_created" || type === "message_updated" || type === "topics_updated") {
       if (d.channel_id === activeChannel) {
         loadChannelData();
       }
@@ -1234,21 +1835,23 @@ export async function renderChat(main, ctx, sub) {
     }
     if (type === "message" || type === "message_done" || type === "approval" || type === "approval_decided" || type === "channel_reset" || type === "grant_updated" || type === "run_cancelled") {
       if (d.channel_id === activeChannel) {
-        cancelDeltaRAF();
-        activeRun = null;
-        streamText = "";
-        clear(streamBody);
-        syncActiveRunUI();
+        const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
+        if (type === "channel_reset" || (!tid && activeStreams.size === 1)) {
+          clearAllStreams();
+        } else if (tid) {
+          clearStreamEntry(tid);
+        }
         loadChannelData();
       }
       return;
     }
     if (type === "error" && d.channel_id === activeChannel && d.data && d.data.error) {
-      cancelDeltaRAF();
-      activeRun = null;
-      streamText = "";
-      clear(streamBody);
-      syncActiveRunUI();
+      const tid = streamKeyOf(d.topic_id);
+      if (tid) {
+        clearStreamEntry(tid);
+      } else {
+        clearAllStreams();
+      }
       toast(d.data.error, "error");
     }
   };
@@ -1324,9 +1927,20 @@ export async function renderChat(main, ctx, sub) {
   };
   window.addEventListener("fleet-theme-change", syncWidgetThemes);
 
+  const onKeyShortcut = (ev) => {
+    if (!isEventsFeed && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
+      ev.preventDefault();
+      topicsDrawer.toggle();
+      shell.classList.toggle("topics-drawer-open", topicsDrawer.isOpen());
+    }
+  };
+  window.addEventListener("keydown", onKeyShortcut);
+
   state.routeCleanup = () => {
-    cancelDeltaRAF();
+    clearAllStreams();
+    closeTopicPopover();
     unsubOAuth();
+    window.removeEventListener("keydown", onKeyShortcut);
     window.removeEventListener("fleet-sse", onFleetSSE);
     window.removeEventListener("message", onWindowMsg);
     window.removeEventListener("fleet-theme-change", syncWidgetThemes);

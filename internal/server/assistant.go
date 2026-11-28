@@ -349,14 +349,15 @@ func registerAssistantChatRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/channels/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			ClearQueued bool `json:"clear_queued"`
+			TopicID     string `json:"topic_id"`
+			ClearQueued bool   `json:"clear_queued"`
 		}
 		if r.Body != nil && r.ContentLength != 0 {
 			if err := readJSONBody(r, &req); err != nil {
 				return err
 			}
 		}
-		cancelledRun, cancelledQueued, err := fleet.Assistant.CancelChannelRun(r.PathValue("id"), req.ClearQueued)
+		cancelledRun, cancelledQueued, err := fleet.Assistant.CancelTopicRun(r.PathValue("id"), req.TopicID, req.ClearQueued)
 		if err != nil {
 			return err
 		}
@@ -367,42 +368,138 @@ func registerAssistantChatRoutes(
 		})
 		return nil
 	}))
+	registerAssistantMessageRoutes(mux, fleet, route)
+	registerAssistantTopicRoutes(mux, fleet, route)
+	mux.HandleFunc("GET /v1/assistant/stream", route(true, handleAssistantSSE(fleet)))
+	registerAssistantRoutingRoutes(mux, fleet, route)
+	registerAssistantActionRoutes(mux, fleet, route)
+}
+
+func registerAssistantMessageRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
-		msgs, err := fleet.Assistant.Store().ListMessages(ch, queryInt(r, "limit"))
+		topicID := strings.TrimSpace(r.URL.Query().Get("topic_id"))
+		msgs, err := fleet.Assistant.Store().ListMessagesByTopic(ch, topicID, queryInt(r, "limit"))
 		if err != nil {
 			return err
 		}
+		topics, _ := fleet.Assistant.ListChannelTopics(ch, true)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"channel":      ch,
+			"topic_id":     topicID,
 			"messages":     msgs,
-			"grant":        fleet.Assistant.ActiveFrontierGrant(ch),
+			"topics":       topics,
+			"grant":        fleet.Assistant.ActiveTopicFrontierGrant(ch, topicID),
 			"active_run":   fleet.Assistant.ActiveRun(ch),
+			"active_runs":  fleet.Assistant.ActiveRunsForChannel(ch),
 			"queued_count": fleet.Assistant.Store().CountQueuedInbox(ch),
 		})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			Channel     string   `json:"channel"`
-			Content     string   `json:"content"`
-			Model       string   `json:"model"`
-			FileIDs     []string `json:"file_ids"`
-			AutoApprove bool     `json:"auto_approve"`
+			Channel       string   `json:"channel"`
+			Content       string   `json:"content"`
+			Model         string   `json:"model"`
+			FileIDs       []string `json:"file_ids"`
+			AutoApprove   bool     `json:"auto_approve"`
+			TopicID       string   `json:"topic_id"`
+			ReplyToID     int64    `json:"reply_to_id"`
+			ForceNewTopic bool     `json:"force_new_topic"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
-		msg, ev, err := fleet.Assistant.EnqueueUserMessageWithOptions(req.Channel, req.Content, req.Model, req.FileIDs, req.AutoApprove)
+		msg, ev, err := fleet.Assistant.EnqueueUserMessageWithTopic(req.Channel, req.Content, assistant.UserMessageOptions{
+			ModelOverride: req.Model,
+			FileIDs:       req.FileIDs,
+			AutoApprove:   req.AutoApprove,
+			TopicID:       req.TopicID,
+			ReplyToID:     req.ReplyToID,
+			ForceNewTopic: req.ForceNewTopic,
+			Source:        "web",
+		})
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"message": msg, "event": ev})
 		return nil
 	}))
-	mux.HandleFunc("GET /v1/assistant/stream", route(true, handleAssistantSSE(fleet)))
-	registerAssistantRoutingRoutes(mux, fleet, route)
-	registerAssistantActionRoutes(mux, fleet, route)
+}
+
+func registerAssistantTopicRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/topics", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
+		includeArchived := strings.TrimSpace(r.URL.Query().Get("include_archived")) != "0"
+		topics, err := fleet.Assistant.ListChannelTopics(ch, includeArchived)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"channel": ch, "topics": topics})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/topics", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Channel string `json:"channel"`
+			Title   string `json:"title"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		top, err := fleet.Assistant.CreateChannelTopic(req.Channel, req.Title)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"topic": top})
+		return nil
+	}))
+	mux.HandleFunc("PATCH /v1/assistant/topics/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Title  *string `json:"title"`
+			Status *string `json:"status"`
+			Pinned *bool   `json:"pinned"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		top, err := fleet.Assistant.UpdateChannelTopic(r.Context(), r.PathValue("id"), assistant.TopicPatch{
+			Title:  req.Title,
+			Status: req.Status,
+			Pinned: req.Pinned,
+		})
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"topic": top})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/messages/{id}/topic", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		msgID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+		if err != nil || msgID <= 0 {
+			return &core.FleetError{Msg: "invalid message id", Status: http.StatusBadRequest}
+		}
+		var req struct {
+			TopicID string `json:"topic_id"`
+			Split   bool   `json:"split"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		top, err := fleet.Assistant.ReassignMessageTopic(msgID, req.TopicID, req.Split)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"topic": top})
+		return nil
+	}))
 }
 
 func registerAssistantRoutingRoutes(
@@ -427,7 +524,7 @@ func registerAssistantRoutingRoutes(
 		return nil
 	}))
 	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if err := fleet.Assistant.RevokeFrontierGrant(r.PathValue("id")); err != nil {
+		if err := fleet.Assistant.RevokeTopicFrontierGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

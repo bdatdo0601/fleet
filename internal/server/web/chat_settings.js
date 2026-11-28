@@ -84,6 +84,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const grantCostIn = el("input", { type: "number", step: "0.05", min: "0.05", value: String(routing.grant_max_cost_usd ?? 0.25) });
   const grantIdleIn = el("input", { type: "number", value: String(routing.grant_idle_minutes ?? 25), min: "1", max: "240" });
   const dailyCapIn = el("input", { type: "number", step: "0.25", min: "0", value: String(routing.daily_soft_cap_usd ?? 0) });
+  const topicsCfg = cfg.topics || {};
+  const topicArchiveIn = el("input", { type: "number", min: "0", max: "10080", value: String(topicsCfg.auto_archive_minutes ?? 60) });
 
   const extraVaultsList = cfg.extra_vaults || [];
   const extraVaultsIn = el("textarea", {
@@ -241,7 +243,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const sbMemIn = el("input", { type: "number", min: "256", max: "8192", step: "128", value: String(sbCfg.memory_mb ?? 4096) });
   const sbIdleIn = el("input", { type: "number", min: "1", max: "120", value: String(sbCfg.idle_minutes ?? 20) });
   const sbMaxFileIn = el("input", { type: "number", min: "1", max: "100", value: String(sbCfg.max_file_mb ?? 50) });
-  const sbMaxActiveIn = el("input", { type: "number", min: "1", max: "3", value: String(sbCfg.max_active ?? 2) });
+  const sbMaxActiveIn = el("input", { type: "number", min: "1", max: "3", value: String(sbCfg.max_active ?? 3) });
   const sbProfiles = new Set(sbCfg.profiles || []);
   const sbProfileChks = {
     browser: el("input", { type: "checkbox", checked: sbProfiles.has("browser") }),
@@ -462,6 +464,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         field("Topic Grant Budget ($)", grantCostIn),
         field("Topic Grant Idle Timeout (mins)", grantIdleIn),
         field("Daily Spend Soft Cap ($, 0=off)", dailyCapIn),
+        field("Topic Auto-Archive Idle (mins, 0=off)", topicArchiveIn),
       ),
     ),
     localFeature.card,
@@ -994,6 +997,10 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           grant_idle_minutes: Number.parseInt(grantIdleIn.value || "25", 10) || 25,
           daily_soft_cap_usd: Math.max(0, Number.parseFloat(dailyCapIn.value || "0") || 0),
         },
+        topics: {
+          ...topicsCfg,
+          auto_archive_minutes: Math.max(0, Number.parseInt(topicArchiveIn.value === "" ? "60" : topicArchiveIn.value, 10) || 0),
+        },
         events: {
           ...evCfg,
           enabled: evEnabledChk.checked,
@@ -1032,7 +1039,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           memory_mb: Number.parseInt(sbMemIn.value || "4096", 10) || 4096,
           idle_minutes: Number.parseInt(sbIdleIn.value || "20", 10) || 20,
           max_file_mb: Number.parseInt(sbMaxFileIn.value || "50", 10) || 50,
-          max_active: Number.parseInt(sbMaxActiveIn.value || "2", 10) || 2,
+          max_active: Number.parseInt(sbMaxActiveIn.value || "3", 10) || 3,
           profiles: Object.entries(sbProfileChks)
             .filter(([, chk]) => chk.checked)
             .map(([name]) => name),

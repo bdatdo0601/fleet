@@ -724,9 +724,10 @@ func TestSandboxWarmLRUPoolAndProfiles(t *testing.T) {
 	mgr := NewSandboxManager(t.TempDir(), runner)
 	cfg := DefaultConfig().Sandbox
 	cfg.Enabled = true
-	if cfg.CPUs != 4 || cfg.MemoryMB != 4096 || cfg.IdleMinutes != 20 || cfg.MaxFileMB != 50 || cfg.MaxActive != 2 {
+	if cfg.CPUs != 4 || cfg.MemoryMB != 4096 || cfg.IdleMinutes != 20 || cfg.MaxFileMB != 50 || cfg.MaxActive != 3 {
 		t.Fatalf("unexpected 16GB default sandbox config: %+v", cfg)
 	}
+	cfg.MaxActive = 2
 
 	// Start two channels concurrently -> both remain warm in pool.
 	if _, err := mgr.Exec(t.Context(), cfg, "ch1", SandboxExecRequest{Command: "echo 1"}); err != nil {

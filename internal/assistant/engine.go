@@ -19,13 +19,28 @@ import (
 )
 
 const (
-	maxToolRounds        = 60
-	maxConcurrentWorkers = 4
-	maxParallelToolCalls = 8
+	maxToolRounds             = 60
+	maxConcurrentWorkers      = 8
+	maxParallelToolCalls      = 12
+	maxConcurrentLocalCompute = 2
 
 	// FrontierEscalationTool is the synthetic HITL approval tool name used when gating frontier model escalation.
 	FrontierEscalationTool = "frontier_escalation"
 )
+
+var errRequeuedForBusyTopic = errors.New("requeued for busy topic")
+
+// UserMessageOptions configures optional topic, reply, attachment, and directive overrides when enqueueing a user message.
+type UserMessageOptions struct {
+	ModelOverride string
+	FileIDs       []string
+	AutoApprove   bool
+	TopicID       string
+	ReplyToID     int64
+	ForceNewTopic bool
+	Source        string
+	ExternalID    string
+}
 
 type frontierEscalationArgs struct {
 	OriginalPrompt string  `json:"original_prompt"`
@@ -46,14 +61,19 @@ type ephemeralToolResult struct {
 }
 
 type turnOptions struct {
-	RetryReplaceMsgID   int64
-	TrackGrant          bool
-	AutoApprove         bool
-	TriggerSource       string
-	TriggerUserText     string
-	ReplyToExternalID   string
-	EphemeralToolResult *ephemeralToolResult
-	InitialWidgets      []WidgetPayload
+	TopicID                 string
+	ReplyToID               int64
+	UserMessageID           int64
+	ReferencedTopicIDs      []string
+	PrecomputedFrontierProb *float64
+	RetryReplaceMsgID       int64
+	TrackGrant              bool
+	AutoApprove             bool
+	TriggerSource           string
+	TriggerUserText         string
+	ReplyToExternalID       string
+	EphemeralToolResult     *ephemeralToolResult
+	InitialWidgets          []WidgetPayload
 }
 
 type turnRoute struct {
@@ -69,20 +89,23 @@ type turnRoute struct {
 type StreamEvent struct {
 	Type      string `json:"type"`
 	ChannelID string `json:"channel_id,omitempty"`
+	TopicID   string `json:"topic_id,omitempty"`
 	Data      any    `json:"data,omitempty"`
 }
 
 // ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
 type ActiveRun struct {
-	EventID   int64  `json:"event_id"`
-	ChannelID string `json:"channel_id"`
-	Model     string `json:"model,omitempty"`
-	Source    string `json:"source,omitempty"`
-	ToolName  string `json:"tool_name,omitempty"`
-	Round     int    `json:"round,omitempty"`
-	MaxRounds int    `json:"max_rounds,omitempty"`
-	ToolCalls int    `json:"tool_calls,omitempty"`
-	StartedAt string `json:"started_at"`
+	EventID    int64  `json:"event_id"`
+	ChannelID  string `json:"channel_id"`
+	TopicID    string `json:"topic_id,omitempty"`
+	TopicTitle string `json:"topic_title,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Source     string `json:"source,omitempty"`
+	ToolName   string `json:"tool_name,omitempty"`
+	Round      int    `json:"round,omitempty"`
+	MaxRounds  int    `json:"max_rounds,omitempty"`
+	ToolCalls  int    `json:"tool_calls,omitempty"`
+	StartedAt  string `json:"started_at"`
 }
 
 type activeRunEntry struct {
@@ -153,6 +176,9 @@ type Engine struct {
 	discordReloadCh       chan struct{}
 
 	notifyCh   chan struct{}
+	localSem   chan struct{}
+	archiveMu  sync.Mutex
+	archiveRun bool
 	runMu      sync.Mutex
 	activeRuns map[string]*activeRunEntry
 	wg         sync.WaitGroup
@@ -206,8 +232,10 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		certAlerted:     make(map[string]string),
 		discordReloadCh: make(chan struct{}, 1),
 		notifyCh:        make(chan struct{}, 1),
+		localSem:        make(chan struct{}, maxConcurrentLocalCompute),
 		activeRuns:      make(map[string]*activeRunEntry),
 	}
+	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
 }
 
@@ -470,7 +498,17 @@ func (e *Engine) EnqueueUserMessage(channelID, content, modelOverride string) (M
 
 // EnqueueExternalMessage idempotently ingests a user message from an external bridge (e.g. Discord).
 func (e *Engine) EnqueueExternalMessage(channelID, content, source, externalID string, fileIDs []string) (Message, InboxEvent, bool, error) {
-	return e.enqueueMessageInternal(channelID, content, "", fileIDs, source, externalID, false)
+	return e.EnqueueExternalMessageReply(channelID, content, source, externalID, fileIDs, 0)
+}
+
+// EnqueueExternalMessageReply idempotently ingests an external message with an optional parent replyToID.
+func (e *Engine) EnqueueExternalMessageReply(channelID, content, source, externalID string, fileIDs []string, replyToID int64) (Message, InboxEvent, bool, error) {
+	return e.enqueueMessageInternal(channelID, content, UserMessageOptions{
+		FileIDs:    fileIDs,
+		Source:     source,
+		ExternalID: externalID,
+		ReplyToID:  replyToID,
+	})
 }
 
 // EnqueueUserMessageWithFiles stores a user message with optional uploaded file attachments and wakes the worker.
@@ -480,14 +518,119 @@ func (e *Engine) EnqueueUserMessageWithFiles(channelID, content, modelOverride s
 
 // EnqueueUserMessageWithOptions stores a user message with optional attachments and per-turn auto-approve override.
 func (e *Engine) EnqueueUserMessageWithOptions(channelID, content, modelOverride string, fileIDs []string, autoApprove bool) (Message, InboxEvent, error) {
-	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, modelOverride, fileIDs, "web", "", autoApprove)
+	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, UserMessageOptions{
+		ModelOverride: modelOverride,
+		FileIDs:       fileIDs,
+		AutoApprove:   autoApprove,
+		Source:        "web",
+	})
 	return msg, ev, err
 }
 
-func (e *Engine) enqueueMessageInternal(channelID, content, modelOverride string, fileIDs []string, source, externalID string, autoApprove bool) (Message, InboxEvent, bool, error) {
+// EnqueueUserMessageWithTopic stores a user message with explicit topic, reply, or new-topic options.
+func (e *Engine) EnqueueUserMessageWithTopic(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, error) {
+	if strings.TrimSpace(opts.Source) == "" {
+		opts.Source = "web"
+	}
+	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, opts)
+	return msg, ev, err
+}
+
+func (e *Engine) buildAttachmentWidgets(channelID string, cleanIDs []string, content string) ([]WidgetPayload, string, error) {
+	if len(cleanIDs) == 0 {
+		return nil, content, nil
+	}
+	entries := make([]any, 0, len(cleanIDs))
+	for _, id := range cleanIDs {
+		f, fErr := e.store.GetFile(id)
+		if fErr != nil {
+			return nil, content, fErr
+		}
+		if f.ChannelID != channelID {
+			return nil, content, newErr(fmt.Sprintf("file %q belongs to channel #%s", id, f.ChannelID), http.StatusBadRequest)
+		}
+		entries = append(entries, fileWidgetEntry(*f))
+	}
+	widgets := []WidgetPayload{{
+		Kind: "files",
+		Data: map[string]any{"files": entries},
+	}}
+	if content == "" {
+		content = "Please inspect the attached file(s)."
+	}
+	return widgets, content, nil
+}
+
+func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessageOptions) (string, string, []string, error) {
+	if ch.ID == "events" {
+		return "", content, nil, nil
+	}
+	allTopics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
+	parsed := parseTopicInput(content, allTopics, e.Config().Models.Aliases)
+	content = parsed.CleanedText
+	referencedIDs := parsed.ReferencedIDs
+	replyToID := opts.ReplyToID
+
+	switch {
+	case strings.TrimSpace(opts.TopicID) != "":
+		top, err := e.store.GetTopic(opts.TopicID)
+		if err != nil {
+			return "", content, referencedIDs, err
+		}
+		if top.ChannelID != ch.ID {
+			return "", content, referencedIDs, newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
+		}
+		_ = e.store.TouchTopic(top.ID, "", true)
+		return top.ID, content, referencedIDs, nil
+	case replyToID > 0:
+		parent, err := e.store.GetMessageByID(replyToID)
+		if err != nil {
+			return "", content, referencedIDs, err
+		}
+		if parent.ChannelID != ch.ID {
+			return "", content, referencedIDs, newErr(fmt.Sprintf("reply target message %d belongs to #%s", replyToID, parent.ChannelID), http.StatusBadRequest)
+		}
+		if parent.TopicID != "" {
+			_ = e.store.TouchTopic(parent.TopicID, "", true)
+			return parent.TopicID, content, referencedIDs, nil
+		}
+		if created, cErr := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        makeInitialTopicTitle(parent.Content, e.Config().Models.Aliases),
+			Summary:      truncateText(parent.Content, 160),
+			Status:       TopicStatusOngoing,
+		}); cErr == nil {
+			_ = e.store.SetMessageTopic(parent.ID, created.ID)
+			return created.ID, content, referencedIDs, nil
+		}
+		return "", content, referencedIDs, nil
+	case parsed.TargetTopic != nil:
+		_ = e.store.TouchTopic(parsed.TargetTopic.ID, "", true)
+		return parsed.TargetTopic.ID, content, referencedIDs, nil
+	case opts.ForceNewTopic || parsed.ForceNew:
+		created, err := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        makeInitialTopicTitle(content, e.Config().Models.Aliases),
+			Summary:      truncateText(content, 160),
+			Status:       TopicStatusOngoing,
+		})
+		if err != nil {
+			return "", content, referencedIDs, err
+		}
+		return created.ID, content, referencedIDs, nil
+	default:
+		return "", content, referencedIDs, nil
+	}
+}
+
+func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, bool, error) {
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
 	content = strings.TrimSpace(content)
-	cleanIDs := normalizeStringListOrdered(fileIDs)
+	source := cmp.Or(strings.TrimSpace(opts.Source), "web")
+	externalID := strings.TrimSpace(opts.ExternalID)
+	cleanIDs := normalizeStringListOrdered(opts.FileIDs)
 	if content == "" && len(cleanIDs) == 0 {
 		return Message{}, InboxEvent{}, false, newErr("message content is required", http.StatusBadRequest)
 	}
@@ -498,30 +641,22 @@ func (e *Engine) enqueueMessageInternal(channelID, content, modelOverride string
 	if err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
-	var widgets []WidgetPayload
-	if len(cleanIDs) > 0 {
-		entries := make([]any, 0, len(cleanIDs))
-		for _, id := range cleanIDs {
-			f, fErr := e.store.GetFile(id)
-			if fErr != nil {
-				return Message{}, InboxEvent{}, false, fErr
-			}
-			if f.ChannelID != channelID {
-				return Message{}, InboxEvent{}, false, newErr(fmt.Sprintf("file %q belongs to channel #%s", id, f.ChannelID), http.StatusBadRequest)
-			}
-			entries = append(entries, fileWidgetEntry(*f))
-		}
-		widgets = append(widgets, WidgetPayload{
-			Kind: "files",
-			Data: map[string]any{"files": entries},
-		})
-		if content == "" {
-			content = "Please inspect the attached file(s)."
-		}
+	widgets, content, err := e.buildAttachmentWidgets(channelID, cleanIDs, content)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
 	}
+
+	replyToID := opts.ReplyToID
+	topicID, content, referencedIDs, err := e.resolveEnqueueTopic(ch, content, opts)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:    channelID,
 		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		ReplyToID:    replyToID,
 		Role:         "user",
 		Content:      content,
 		Widgets:      widgets,
@@ -534,8 +669,16 @@ func (e *Engine) enqueueMessageInternal(channelID, content, modelOverride string
 	if err := e.store.AttachFilesToMessage(channelID, msg.ID, cleanIDs); err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
-	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, Data: msg})
-	_ = e.store.CancelPendingApprovalsByTool(channelID, FrontierEscalationTool)
+	if topicID != "" {
+		_ = e.store.TouchTopic(topicID, truncateText(content, 160), true)
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
+	}
+	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, TopicID: topicID, Data: msg})
+	if topicID != "" {
+		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, topicID, FrontierEscalationTool)
+	} else {
+		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, "", FrontierEscalationTool)
+	}
 
 	dedupe := ""
 	if externalID != "" {
@@ -552,10 +695,16 @@ func (e *Engine) enqueueMessageInternal(channelID, content, modelOverride string
 	if len(cleanIDs) > 0 {
 		payload["file_ids"] = cleanIDs
 	}
-	if autoApprove {
+	if opts.AutoApprove {
 		payload["auto_approve"] = true
 	}
-	ev, _, err := e.store.EnqueueInbox(channelID, "chat", dedupe, payload, modelOverride)
+	if replyToID > 0 {
+		payload["reply_to_id"] = replyToID
+	}
+	if len(referencedIDs) > 0 {
+		payload["referenced_topic_ids"] = referencedIDs
+	}
+	ev, _, err := e.store.EnqueueInboxTopic(channelID, topicID, "chat", dedupe, payload, opts.ModelOverride)
 	if err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
@@ -607,8 +756,9 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	if err != nil {
 		return Approval{}, err
 	}
-	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, Data: apr})
-	_, _, err = e.store.EnqueueInbox(apr.ChannelID, "approval", "apr:"+apr.ID, map[string]any{
+	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, map[string]any{
 		"approval_id": apr.ID,
 		"approved":    approve,
 		"scope":       cleanScope,
@@ -623,24 +773,34 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 
 // ActiveFrontierGrant returns the currently valid frontier topic grant for channelID, if any.
 func (e *Engine) ActiveFrontierGrant(channelID string) *FrontierGrant {
+	return e.ActiveTopicFrontierGrant(channelID, "")
+}
+
+// ActiveTopicFrontierGrant returns the currently valid frontier topic grant for (channelID, topicID), if any.
+func (e *Engine) ActiveTopicFrontierGrant(channelID, topicID string) *FrontierGrant {
 	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(channelID), "general"))
 	if err != nil {
 		return nil
 	}
-	g, err := e.store.GetActiveFrontierGrant(ch.ID, ch.ContextEpoch, time.Now().UTC())
+	g, err := e.store.GetActiveTopicFrontierGrant(ch.ID, topicID, ch.ContextEpoch, time.Now().UTC())
 	if err != nil {
 		return nil
 	}
 	return g
 }
 
-// RevokeFrontierGrant clears any active frontier topic grant on channelID and notifies SSE clients.
+// RevokeFrontierGrant clears any active frontier topic grants on channelID and notifies SSE clients.
 func (e *Engine) RevokeFrontierGrant(channelID string) error {
+	return e.RevokeTopicFrontierGrant(channelID, "")
+}
+
+// RevokeTopicFrontierGrant clears the frontier grant for (channelID, topicID) (or all in channelID if topicID is empty).
+func (e *Engine) RevokeTopicFrontierGrant(channelID, topicID string) error {
 	clean := cmp.Or(strings.TrimSpace(channelID), "general")
-	if err := e.store.DeleteFrontierGrant(clean); err != nil {
+	if err := e.store.DeleteTopicFrontierGrant(clean, topicID); err != nil {
 		return err
 	}
-	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: clean})
+	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: clean, TopicID: strings.TrimSpace(topicID)})
 	return nil
 }
 
@@ -655,12 +815,21 @@ func (e *Engine) RetryWithFrontier(channelID string, replaceMsgID int64, prompt 
 	if err != nil {
 		return InboxEvent{}, err
 	}
-	_ = e.store.CancelPendingApprovalsByTool(ch.ID, FrontierEscalationTool)
+	var topicID string
+	var replyToID int64
+	if replaceMsgID > 0 {
+		if orig, mErr := e.store.GetMessageByID(replaceMsgID); mErr == nil && orig != nil && orig.ChannelID == ch.ID {
+			topicID = orig.TopicID
+			replyToID = orig.ReplyToID
+		}
+	}
+	_ = e.store.CancelPendingTopicApprovalsByTool(ch.ID, topicID, FrontierEscalationTool)
 	cfg := e.Config()
 	if grantTopic {
 		exp := time.Now().UTC().Add(time.Duration(cfg.Routing.GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
 		if _, gErr := e.store.UpsertFrontierGrant(FrontierGrant{
 			ChannelID:    ch.ID,
+			TopicID:      topicID,
 			ContextEpoch: ch.ContextEpoch,
 			TopicSummary: truncateText(prompt, 160),
 			TurnsUsed:    0,
@@ -671,13 +840,17 @@ func (e *Engine) RetryWithFrontier(channelID string, replaceMsgID int64, prompt 
 		}); gErr != nil {
 			return InboxEvent{}, gErr
 		}
-		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID})
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID, TopicID: topicID})
 	}
-	ev, _, err := e.store.EnqueueInbox(ch.ID, "chat", "", map[string]any{
+	payload := map[string]any{
 		"content":              prompt,
 		"retry_replace_msg_id": replaceMsgID,
 		"use_grant":            grantTopic,
-	}, cfg.Models.Frontier)
+	}
+	if replyToID > 0 {
+		payload["reply_to_id"] = replyToID
+	}
+	ev, _, err := e.store.EnqueueInboxTopic(ch.ID, topicID, "chat", "", payload, cfg.Models.Frontier)
 	if err != nil {
 		return InboxEvent{}, err
 	}
@@ -738,7 +911,7 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	return ch, nil
 }
 
-// ActiveRuns returns a sorted snapshot of all currently running channel turns.
+// ActiveRuns returns a sorted snapshot of all currently running topic/channel turns.
 func (e *Engine) ActiveRuns() []ActiveRun {
 	e.runMu.Lock()
 	defer e.runMu.Unlock()
@@ -750,17 +923,47 @@ func (e *Engine) ActiveRuns() []ActiveRun {
 		out = append(out, entry.ActiveRun)
 	}
 	slices.SortFunc(out, func(a, b ActiveRun) int {
-		return cmp.Compare(a.ChannelID, b.ChannelID)
+		if c := cmp.Compare(a.ChannelID, b.ChannelID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EventID, b.EventID)
 	})
 	return out
 }
 
-// ActiveRun returns a snapshot of the currently running turn for channelID, or nil if idle.
-func (e *Engine) ActiveRun(channelID string) *ActiveRun {
+// ActiveRunsForChannel returns all currently running turns in channelID.
+func (e *Engine) ActiveRunsForChannel(channelID string) []ActiveRun {
 	clean := cmp.Or(strings.TrimSpace(channelID), "general")
 	e.runMu.Lock()
 	defer e.runMu.Unlock()
-	entry, ok := e.activeRuns[clean]
+	var out []ActiveRun
+	for _, entry := range e.activeRuns {
+		if entry.ChannelID == clean {
+			out = append(out, entry.ActiveRun)
+		}
+	}
+	slices.SortFunc(out, func(a, b ActiveRun) int {
+		return cmp.Compare(a.EventID, b.EventID)
+	})
+	return out
+}
+
+// ActiveRun returns a snapshot of the first currently running turn for channelID, or nil if idle.
+func (e *Engine) ActiveRun(channelID string) *ActiveRun {
+	runs := e.ActiveRunsForChannel(channelID)
+	if len(runs) == 0 {
+		return nil
+	}
+	cp := runs[0]
+	return &cp
+}
+
+// ActiveRunForTopic returns a snapshot of the currently running turn for (channelID, topicID), or nil if idle.
+func (e *Engine) ActiveRunForTopic(channelID, topicID string) *ActiveRun {
+	key := runKey(channelID, topicID)
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	entry, ok := e.activeRuns[key]
 	if !ok {
 		return nil
 	}
@@ -768,32 +971,46 @@ func (e *Engine) ActiveRun(channelID string) *ActiveRun {
 	return &cp
 }
 
-func (e *Engine) updateActiveRun(channelID string, fn func(*ActiveRun)) {
+func (e *Engine) updateActiveRun(key string, fn func(*ActiveRun)) {
 	e.runMu.Lock()
-	if entry, ok := e.activeRuns[channelID]; ok {
+	if entry, ok := e.activeRuns[key]; ok {
 		fn(&entry.ActiveRun)
 	}
 	e.runMu.Unlock()
 }
 
-// CancelChannelRun cancels an active turn in channelID and optionally cancels queued inbox items.
+// CancelChannelRun cancels all active turns in channelID and optionally cancels queued inbox items.
 func (e *Engine) CancelChannelRun(channelID string, clearQueued bool) (bool, int64, error) {
-	clean := cmp.Or(strings.TrimSpace(channelID), "general")
+	return e.CancelTopicRun(channelID, "", clearQueued)
+}
+
+// CancelTopicRun cancels active turn(s) for topicID in channelID (or all turns in channelID if topicID is empty).
+func (e *Engine) CancelTopicRun(channelID, topicID string, clearQueued bool) (bool, int64, error) {
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
 	e.runMu.Lock()
-	entry, ok := e.activeRuns[clean]
-	var cancelFn context.CancelFunc
-	if ok {
-		cancelFn = entry.cancel
+	var cancels []context.CancelFunc
+	if cleanTop != "" {
+		if entry, ok := e.activeRuns[runKey(cleanCh, cleanTop)]; ok && entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
+	} else {
+		for _, entry := range e.activeRuns {
+			if entry.ChannelID == cleanCh && entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
+			}
+		}
 	}
 	e.runMu.Unlock()
 
-	if cancelFn != nil {
-		cancelFn()
+	for _, fn := range cancels {
+		fn()
 	}
+	ok := len(cancels) > 0
 	var cancelledQueued int64
 	if clearQueued {
 		var err error
-		cancelledQueued, err = e.store.CancelQueuedInbox(clean, "cancelled by user")
+		cancelledQueued, err = e.store.CancelTopicQueuedInbox(cleanCh, cleanTop, "cancelled by user")
 		if err != nil {
 			return ok, 0, err
 		}
@@ -801,22 +1018,25 @@ func (e *Engine) CancelChannelRun(channelID string, clearQueued bool) (bool, int
 	if ok || cancelledQueued > 0 {
 		e.publishEvent(StreamEvent{
 			Type:      "run_cancelled",
-			ChannelID: clean,
+			ChannelID: cleanCh,
+			TopicID:   cleanTop,
 			Data: map[string]any{
+				"topic_id":         cleanTop,
 				"cancelled_run":    ok,
 				"cancelled_queued": cancelledQueued,
 			},
 		})
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: cleanCh, TopicID: cleanTop})
 	}
 	return ok, cancelledQueued, nil
 }
 
-func (e *Engine) busyChannelsSnapshot() (map[string]struct{}, int) {
+func (e *Engine) busyRunKeysSnapshot() (map[string]struct{}, int) {
 	e.runMu.Lock()
 	defer e.runMu.Unlock()
 	busy := make(map[string]struct{}, len(e.activeRuns))
-	for chID := range e.activeRuns {
-		busy[chID] = struct{}{}
+	for k := range e.activeRuns {
+		busy[k] = struct{}{}
 	}
 	return busy, len(e.activeRuns)
 }
@@ -827,7 +1047,7 @@ func (e *Engine) runWorker(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		busy, activeCount := e.busyChannelsSnapshot()
+		busy, activeCount := e.busyRunKeysSnapshot()
 		if activeCount >= maxConcurrentWorkers {
 			e.waitWorkerWake(ctx)
 			continue
@@ -851,32 +1071,49 @@ func (e *Engine) waitWorkerWake(ctx context.Context) {
 
 func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	turnCtx, turnCancel := context.WithCancel(parent)
+	initKey := runKey(ev.ChannelID, ev.TopicID)
+	topicTitle := ""
+	if ev.TopicID != "" {
+		if t, err := e.store.GetTopic(ev.TopicID); err == nil && t != nil {
+			topicTitle = t.Title
+		}
+	}
 	e.runMu.Lock()
-	e.activeRuns[ev.ChannelID] = &activeRunEntry{
+	e.activeRuns[initKey] = &activeRunEntry{
 		ActiveRun: ActiveRun{
-			EventID:   ev.ID,
-			ChannelID: ev.ChannelID,
-			Source:    ev.Source,
-			MaxRounds: maxToolRounds,
-			StartedAt: registry.NowISO(),
+			EventID:    ev.ID,
+			ChannelID:  ev.ChannelID,
+			TopicID:    ev.TopicID,
+			TopicTitle: topicTitle,
+			Source:     ev.Source,
+			MaxRounds:  maxToolRounds,
+			StartedAt:  registry.NowISO(),
 		},
 		cancel: turnCancel,
 	}
 	e.runMu.Unlock()
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID})
 
 	e.wg.Go(func() {
 		defer func() {
 			turnCancel()
+			var finalTopicID string
 			e.runMu.Lock()
-			if cur, ok := e.activeRuns[ev.ChannelID]; ok && cur.EventID == ev.ID {
-				delete(e.activeRuns, ev.ChannelID)
+			for k, cur := range e.activeRuns {
+				if cur.EventID == ev.ID {
+					finalTopicID = cur.TopicID
+					delete(e.activeRuns, k)
+				}
 			}
 			e.runMu.Unlock()
+			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopicID})
 			e.notify()
 		}()
 
 		runErr := e.processInboxEvent(turnCtx, ev)
 		switch {
+		case errors.Is(runErr, errRequeuedForBusyTopic):
+			return
 		case runErr == nil:
 			_ = e.store.FinishInbox(ev.ID, "done", "")
 		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
@@ -884,13 +1121,15 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			e.publishEvent(StreamEvent{
 				Type:      "run_cancelled",
 				ChannelID: ev.ChannelID,
-				Data:      map[string]any{"event_id": ev.ID},
+				TopicID:   ev.TopicID,
+				Data:      map[string]any{"event_id": ev.ID, "topic_id": ev.TopicID},
 			})
 		default:
 			_ = e.store.FinishInbox(ev.ID, "failed", runErr.Error())
 			e.publishEvent(StreamEvent{
 				Type:      "error",
 				ChannelID: ev.ChannelID,
+				TopicID:   ev.TopicID,
 				Data:      map[string]string{"error": runErr.Error()},
 			})
 		}
@@ -911,46 +1150,156 @@ func (e *Engine) runScheduler(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			tickCount++
-			cfg := e.Config()
-			if e.sandbox != nil {
-				e.sandbox.ReapIdle(ctx, cfg.Sandbox.IdleMinutes)
-			}
-			if tickCount%10 == 1 {
-				e.SyncAllVaultIndexes(ctx)
-			}
-			if !cfg.Enabled || (strings.TrimSpace(cfg.APIKey) == "" && strings.TrimSpace(cfg.APIKeyOPRef) == "" && !cfg.LocalLLM.Enabled) {
-				if e.deps != nil {
-					e.deps.SweepStaleAgents(now)
-				}
-				continue
-			}
-			e.runEventSweeps(ctx, now, tickCount)
-			nowISO := now.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
-			if due, err := e.store.DueTimers(nowISO); err == nil {
-				for _, t := range due {
-					dedupe := fmt.Sprintf("tmr:%s:%s", t.ID, nowISO)
-					if _, ins, qErr := e.store.EnqueueInbox(t.ChannelID, "timer", dedupe, map[string]any{"timer_id": t.ID, "prompt": t.Prompt}, t.Model); qErr == nil && ins {
-						_ = e.store.MarkTimerRun(t, now)
-						e.notify()
-					}
-				}
-			}
-			if cfg.ObserverIdleMinutes > 0 && now.Sub(lastObserverCheck) >= observerCheckInterval {
-				lastObserverCheck = now
-				e.maybeScheduleIdleObserve(ctx, cfg, now)
-			}
-			if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
-				lastHeartbeat = now
-				if v, vErr := e.vault(); vErr == nil {
-					if hb, rErr := v.ReadFile("_agent/HEARTBEAT.md"); rErr == nil && NonEmptyBody(hb) {
-						dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
-						_, _, _ = e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": hb}, cfg.Models.Heartbeat)
-						e.notify()
-					}
-				}
+			e.runSchedulerTick(ctx, now, tickCount, &lastHeartbeat, &lastObserverCheck)
+		}
+	}
+}
+
+func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastHeartbeat, lastObserverCheck *time.Time) {
+	cfg := e.Config()
+	if e.sandbox != nil {
+		e.sandbox.ReapIdle(ctx, cfg.Sandbox.IdleMinutes)
+	}
+	if tickCount%10 == 1 {
+		e.SyncAllVaultIndexes(ctx)
+	}
+	if !cfg.Enabled || (strings.TrimSpace(cfg.APIKey) == "" && strings.TrimSpace(cfg.APIKeyOPRef) == "" && !cfg.LocalLLM.Enabled) {
+		if e.deps != nil {
+			e.deps.SweepStaleAgents(now)
+		}
+		return
+	}
+	e.runEventSweeps(ctx, now, tickCount)
+	nowISO := now.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
+	if due, err := e.store.DueTimers(nowISO); err == nil {
+		for _, t := range due {
+			dedupe := fmt.Sprintf("tmr:%s:%s", t.ID, nowISO)
+			if _, ins, qErr := e.store.EnqueueInbox(t.ChannelID, "timer", dedupe, map[string]any{"timer_id": t.ID, "prompt": t.Prompt}, t.Model); qErr == nil && ins {
+				_ = e.store.MarkTimerRun(t, now)
+				e.notify()
 			}
 		}
 	}
+	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
+		*lastObserverCheck = now
+		e.maybeScheduleIdleObserve(ctx, cfg, now)
+	}
+	if tickCount%4 == 0 {
+		e.maybeScheduleTopicAutoArchive(ctx, cfg, now)
+	}
+	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
+		*lastHeartbeat = now
+		if v, vErr := e.vault(); vErr == nil {
+			if hb, rErr := v.ReadFile("_agent/HEARTBEAT.md"); rErr == nil && NonEmptyBody(hb) {
+				dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
+				_, _, _ = e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": hb}, cfg.Models.Heartbeat)
+				e.notify()
+			}
+		}
+	}
+}
+
+func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Channel, ev InboxEvent, userText string, msgID int64) (string, *float64, error) {
+	topicID := strings.TrimSpace(ev.TopicID)
+	if ch.ID == "events" || topicID != "" {
+		return topicID, nil, nil
+	}
+	var resolvedID, resolvedTitle string
+	var precomputedFrontierProb *float64
+	if ev.Source == "chat" {
+		ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+		_, _, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
+		wantsFrontier := cfg.Routing.Mode != RoutingModeOff && strings.TrimSpace(ev.ModelOverride) == "" && strings.TrimSpace(ch.Model) == ""
+		resolvedID, precomputedFrontierProb = e.classifyTurnWithTopics(ctx, cfg, ch, cleanText, ongoing, wantsFrontier)
+		if resolvedID != "" {
+			for _, t := range ongoing {
+				if t.ID == resolvedID {
+					resolvedTitle = t.Title
+					break
+				}
+			}
+			_ = e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true)
+		} else if created, cErr := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        makeInitialTopicTitle(userText, cfg.Models.Aliases),
+			Summary:      truncateText(cleanText, 160),
+			Status:       TopicStatusOngoing,
+		}); cErr == nil {
+			resolvedID = created.ID
+			resolvedTitle = created.Title
+		}
+	} else if userText != "" {
+		title := makeInitialTopicTitle(fmt.Sprintf("[%s] %s", ev.Source, userText), cfg.Models.Aliases)
+		if created, cErr := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        title,
+			Summary:      truncateText(userText, 160),
+			Status:       TopicStatusOngoing,
+		}); cErr == nil {
+			resolvedID = created.ID
+			resolvedTitle = created.Title
+		}
+	}
+	if resolvedID == "" {
+		return "", precomputedFrontierProb, nil
+	}
+	if msgID > 0 {
+		_ = e.store.SetMessageTopic(msgID, resolvedID)
+	}
+	newKey := runKey(ch.ID, resolvedID)
+	e.runMu.Lock()
+	if existing, busy := e.activeRuns[newKey]; busy && existing.EventID != ev.ID {
+		if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
+			delete(e.activeRuns, ch.ID)
+		}
+		e.runMu.Unlock()
+		_ = e.store.RequeueInboxWithTopic(ev.ID, resolvedID)
+		if msgID > 0 {
+			e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
+		}
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
+		return "", nil, errRequeuedForBusyTopic
+	}
+	if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
+		delete(e.activeRuns, ch.ID)
+		cur.TopicID = resolvedID
+		cur.TopicTitle = resolvedTitle
+		e.activeRuns[newKey] = cur
+	}
+	e.runMu.Unlock()
+	_ = e.store.SetInboxTopic(ev.ID, resolvedID)
+	if msgID > 0 {
+		e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
+	}
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
+	e.notify()
+	return resolvedID, precomputedFrontierProb, nil
+}
+
+func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText string) int64 {
+	if source == "chat" || userText == "" {
+		return 0
+	}
+	appended, _ := e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		Role:         "user",
+		Content:      fmt.Sprintf("[%s] %s", source, userText),
+	})
+	if appended.ID > 0 {
+		e.publishEvent(StreamEvent{Type: "message_created", ChannelID: ch.ID, TopicID: topicID, Data: appended})
+	}
+	return appended.ID
+}
+
+func int64Arg(args map[string]any, key string) int64 {
+	if raw, ok := args[key].(float64); ok && raw > 0 {
+		return int64(raw)
+	}
+	return 0
 }
 
 func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
@@ -971,46 +1320,54 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	if ev.Source == "approval" {
 		return e.handleApprovalResume(ctx, cfg, *ch, payload)
 	}
-	userText, _ := payload["content"].(string)
-	if userText == "" {
-		userText, _ = payload["prompt"].(string)
-	}
+	userText := cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
 	if ev.Source == "chat" {
 		userText = e.autoTranscribeAttachments(ctx, cfg, *ch, payload, userText)
 	}
-	if ev.Source != "chat" && userText != "" {
-		prefix := ev.Source
-		switch ev.Source {
-		case "agent_watch":
-			prefix = "agent_watch"
-		case "agent_message":
-			prefix = "agent_message"
-		case "event":
-			prefix = "event"
-		}
-		_, _ = e.store.AppendMessage(Message{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			Role:         "user",
-			Content:      fmt.Sprintf("[%s] %s", prefix, userText),
-		})
+	msgID := int64Arg(payload, "message_id")
+	replyToID := int64Arg(payload, "reply_to_id")
+	referencedIDs := extractFileIDsFromPayloadKey(payload, "referenced_topic_ids")
+
+	topicID, precomputedFrontierProb, err := e.resolveTurnTopicAndLock(ctx, cfg, *ch, ev, userText, msgID)
+	if err != nil {
+		return err
 	}
-	var retryReplaceID int64
-	if rawID, ok := payload["retry_replace_msg_id"].(float64); ok && rawID > 0 {
-		retryReplaceID = int64(rawID)
+	if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText); nonChatID > 0 {
+		msgID = nonChatID
 	}
+	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
 	useGrant, _ := payload["use_grant"].(bool)
 	autoApprove, _ := payload["auto_approve"].(bool)
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
 	replyToExt := strArg(payload, "external_id")
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
-		RetryReplaceMsgID: retryReplaceID,
-		TrackGrant:        useGrant,
-		AutoApprove:       autoApprove,
-		TriggerSource:     trigSource,
-		TriggerUserText:   userText,
-		ReplyToExternalID: replyToExt,
+		TopicID:                 topicID,
+		ReplyToID:               cmp.Or(replyToID, msgID),
+		UserMessageID:           msgID,
+		ReferencedTopicIDs:      referencedIDs,
+		PrecomputedFrontierProb: precomputedFrontierProb,
+		RetryReplaceMsgID:       retryReplaceID,
+		TrackGrant:              useGrant,
+		AutoApprove:             autoApprove,
+		TriggerSource:           trigSource,
+		TriggerUserText:         userText,
+		ReplyToExternalID:       replyToExt,
 	})
+}
+
+func (e *Engine) acquireLocalCompute(ctx context.Context) (func(), error) {
+	if e.localSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case e.localSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-e.localSem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (e *Engine) getTranscriber() AudioTranscriber {
@@ -1024,7 +1381,11 @@ func (e *Engine) getTranscriber() AudioTranscriber {
 }
 
 func extractFileIDsFromPayload(payload map[string]any) []string {
-	raw, ok := payload["file_ids"]
+	return extractFileIDsFromPayloadKey(payload, "file_ids")
+}
+
+func extractFileIDsFromPayloadKey(payload map[string]any, key string) []string {
+	raw, ok := payload[key]
 	if !ok || raw == nil {
 		return nil
 	}
@@ -1060,7 +1421,13 @@ func (e *Engine) autoTranscribeAttachments(ctx context.Context, cfg Config, ch C
 		if err != nil || f == nil || !IsAudioFile(f.Name, f.MimeType) {
 			continue
 		}
+		release, acqErr := e.acquireLocalCompute(ctx)
+		if acqErr != nil {
+			sections = append(sections, fmt.Sprintf("[Audio transcription unavailable for %s: %v]", f.Name, acqErr))
+			continue
+		}
 		text, tErr := tr.Transcribe(ctx, tcfg, f.StoragePath)
+		release()
 		if tErr != nil {
 			sections = append(sections, fmt.Sprintf("[Audio transcription unavailable for %s: %v]", f.Name, tErr))
 			continue
@@ -1137,11 +1504,15 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	_, _ = e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
+		TopicID:      apr.TopicID,
+		ReplyToID:    apr.MessageID,
 		Role:         "user",
 		Content:      "[approval_result] " + toolSummary,
 	})
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+		TopicID:             apr.TopicID,
+		ReplyToID:           apr.MessageID,
 		TriggerSource:       "approval",
 		EphemeralToolResult: ephemeral,
 		InitialWidgets:      widgets,
@@ -1200,7 +1571,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 						Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
 						RiskLevel:  "mcp_elicitation",
 						ArgsJSON:   string(rawCh),
-					})
+					}, turnOptions{TopicID: apr.TopicID, ReplyToID: apr.MessageID})
 				}
 			}
 			if execErr != nil {
@@ -1244,10 +1615,14 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 	_, _ = e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
+		TopicID:      apr.TopicID,
+		ReplyToID:    apr.MessageID,
 		Role:         "user",
 		Content:      "[approval_result] " + toolSummary,
 	})
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+		TopicID:             apr.TopicID,
+		ReplyToID:           apr.MessageID,
 		TriggerSource:       "approval",
 		EphemeralToolResult: ephemeral,
 	})
@@ -1258,7 +1633,11 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 	_ = json.Unmarshal([]byte(apr.ArgsJSON), &args)
 	fallback := cmp.Or(args.FallbackModel, concreteDefaultChat(cfg))
 	if apr.Status != "approved" {
-		return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, fallback, turnOptions{TriggerSource: "approval"})
+		return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, fallback, turnOptions{
+			TopicID:       apr.TopicID,
+			ReplyToID:     apr.MessageID,
+			TriggerSource: "approval",
+		})
 	}
 	scope, _ := payload["scope"].(string)
 	isTopic := strings.EqualFold(scope, "topic") || strings.Contains(apr.DecisionNote, "scope:topic")
@@ -1267,6 +1646,7 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 		exp := time.Now().UTC().Add(time.Duration(cfg.Routing.GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
 		_, _ = e.store.UpsertFrontierGrant(FrontierGrant{
 			ChannelID:    ch.ID,
+			TopicID:      apr.TopicID,
 			ContextEpoch: ch.ContextEpoch,
 			TopicSummary: cmp.Or(args.TopicHint, truncateText(args.OriginalPrompt, 160)),
 			TurnsUsed:    0,
@@ -1275,14 +1655,19 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 			MaxCostUSD:   cfg.Routing.GrantMaxCostUSD,
 			ExpiresAt:    exp,
 		})
-		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID})
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID, TopicID: apr.TopicID})
 	}
 	_ = e.store.SetApprovalResult(apr.ID, "executed", "Approved model: "+frontierModel)
-	return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, frontierModel, turnOptions{TrackGrant: isTopic, TriggerSource: "approval"})
+	return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, frontierModel, turnOptions{
+		TopicID:       apr.TopicID,
+		ReplyToID:     apr.MessageID,
+		TrackGrant:    isTopic,
+		TriggerSource: "approval",
+	})
 }
 
 func (e *Engine) loadTurnTail(ch Channel, opts turnOptions) ([]Message, error) {
-	tail, err := e.store.ListContextMessages(ch.ID, ch.ContextEpoch, 40)
+	tail, err := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, 40)
 	if err != nil {
 		return nil, err
 	}
@@ -1300,9 +1685,12 @@ func (e *Engine) loadTurnTail(ch Channel, opts turnOptions) ([]Message, error) {
 
 func (e *Engine) buildRunStartData(chID, model string, route turnRoute, opts turnOptions) map[string]any {
 	startData := map[string]any{"model": model}
+	if opts.TopicID != "" {
+		startData["topic_id"] = opts.TopicID
+	}
 	grantForMeta := route.UsedGrant
 	if grantForMeta == nil && opts.TrackGrant {
-		grantForMeta = e.ActiveFrontierGrant(chID)
+		grantForMeta = e.ActiveTopicFrontierGrant(chID, opts.TopicID)
 	}
 	if grantForMeta != nil {
 		startData["grant_turn"] = grantForMeta.TurnsUsed + 1
@@ -1322,10 +1710,11 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
 	if route.Escalate != nil {
-		return e.pauseForFrontierEscalation(ctx, ch, route.Escalate)
+		return e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
 	}
 	model := route.Model
-	msgs := e.buildPromptMessages(ctx, ch, tail, cfg.Models.Aliases)
+	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
+	msgs := e.buildPromptMessagesWithRefs(ctx, ch, tail, cfg.Models.Aliases, refContext)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
 		msgs = append(msgs, ChatMessage{Role: "user", Content: userText})
 	}
@@ -1350,13 +1739,15 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		)
 	}
 	tools := e.buildToolSpecs(ctx)
+	activeKey := runKey(ch.ID, opts.TopicID)
 
-	e.updateActiveRun(ch.ID, func(r *ActiveRun) {
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Model = model
+		r.TopicID = opts.TopicID
 		r.Round = 1
 		r.MaxRounds = maxToolRounds
 	})
-	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
+	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
 	tctx := &toolExecContext{ChannelID: ch.ID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets}
 
@@ -1366,12 +1757,12 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			return err
 		}
 		roundNum := round + 1
-		e.updateActiveRun(ch.ID, func(r *ActiveRun) {
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
 			r.Round = roundNum
 			r.ToolName = ""
 		})
 		turn, err := e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
-			e.publishEvent(StreamEvent{Type: "delta", ChannelID: ch.ID, Data: map[string]string{"delta": delta}})
+			e.publishEvent(StreamEvent{Type: "delta", ChannelID: ch.ID, TopicID: opts.TopicID, Data: map[string]string{"delta": delta, "topic_id": opts.TopicID}})
 		})
 		if err != nil {
 			return err
@@ -1388,23 +1779,23 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			if err := e.finishTurnSuccess(ctx, cfg, ch, model, turn.Content, totalUsage, widgets, opts); err != nil {
 				return err
 			}
-			e.recordTurnGrantUsage(cfg, ch.ID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+			e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
 			return nil
 		}
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
-		toolMsgs, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, model, roundNum, turn.ToolCalls, tctx)
+		toolMsgs, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
 		if batchErr != nil {
 			return batchErr
 		}
 		if aprErr != nil {
-			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr)
+			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr, opts)
 		}
 		msgs = append(msgs, toolMsgs...)
 	}
 	if err := e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts); err != nil {
 		return err
 	}
-	e.recordTurnGrantUsage(cfg, ch.ID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
 	return nil
 }
 
@@ -1416,15 +1807,16 @@ type toolBatchOutcome struct {
 
 func (e *Engine) executeToolBatch(
 	ctx context.Context,
-	channelID, model string,
+	channelID, topicID, model string,
 	roundNum int,
 	calls []ToolCall,
 	tctx *toolExecContext,
 ) ([]ChatMessage, *approvalRequiredError, error) {
 	outcomes := make([]toolBatchOutcome, len(calls))
+	activeKey := runKey(channelID, topicID)
 	runOne := func(idx int, tc ToolCall) {
 		var toolCount int
-		e.updateActiveRun(channelID, func(r *ActiveRun) {
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
 			r.ToolName = tc.Function.Name
 			r.Round = roundNum
 			r.ToolCalls++
@@ -1433,7 +1825,9 @@ func (e *Engine) executeToolBatch(
 		e.publishEvent(StreamEvent{
 			Type:      "tool_start",
 			ChannelID: channelID,
+			TopicID:   topicID,
 			Data: map[string]any{
+				"topic_id":   topicID,
 				"name":       tc.Function.Name,
 				"model":      model,
 				"round":      roundNum,
@@ -1450,7 +1844,9 @@ func (e *Engine) executeToolBatch(
 		e.publishEvent(StreamEvent{
 			Type:      "tool_done",
 			ChannelID: channelID,
+			TopicID:   topicID,
 			Data: map[string]any{
+				"topic_id":   topicID,
 				"name":       tc.Function.Name,
 				"round":      roundNum,
 				"max_rounds": maxToolRounds,
@@ -1514,23 +1910,25 @@ func buildFrontierRetryWidget(prompt, frontierModel string, prob float64) Widget
 	}
 }
 
-func (e *Engine) recordTurnGrantUsage(cfg Config, channelID string, costUSD float64, track bool) {
+func (e *Engine) recordTurnGrantUsage(cfg Config, channelID, topicID string, costUSD float64, track bool) {
 	if !track {
 		return
 	}
 	exp := time.Now().UTC().Add(time.Duration(normalizeRoutingConfig(cfg.Routing).GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
-	if err := e.store.RecordFrontierGrantUsage(channelID, costUSD, exp); err == nil {
-		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: channelID})
+	if err := e.store.RecordTopicFrontierGrantUsage(channelID, topicID, costUSD, exp); err == nil {
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: channelID, TopicID: topicID})
 	}
 }
 
-func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc *frontierEscalationArgs) error {
+func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc *frontierEscalationArgs, opts turnOptions) error {
 	rawArgs, err := json.Marshal(esc)
 	if err != nil {
 		return err
 	}
 	apr, err := e.store.CreateApproval(Approval{
 		ChannelID: ch.ID,
+		TopicID:   opts.TopicID,
+		MessageID: opts.UserMessageID,
 		ToolName:  FrontierEscalationTool,
 		ArgsJSON:  string(rawArgs),
 		Summary:   fmt.Sprintf("Escalate to %s (%.0f%% complex)", esc.FrontierModel, esc.Probability*100),
@@ -1539,17 +1937,21 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 	if err != nil {
 		return err
 	}
-	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	_ = e.sendApprovalToDiscord(ctx, e.Config(), ch, apr)
 	return nil
 }
 
 func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, model, content string, usage StreamUsage, widgets []WidgetPayload, opts turnOptions) error {
+	trimmed := strings.TrimSpace(content)
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,
+		TopicID:          opts.TopicID,
+		ReplyToID:        opts.ReplyToID,
 		Role:             "assistant",
-		Content:          strings.TrimSpace(content),
+		Content:          trimmed,
 		Model:            model,
 		PromptTokens:     usage.PromptTokens,
 		CachedTokens:     usage.CachedTokens,
@@ -1560,16 +1962,23 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	if err != nil {
 		return err
 	}
-	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, Data: msg})
+	if opts.TopicID != "" {
+		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
+		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, opts.TriggerUserText, msg.Content)
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
+	}
+	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
 	e.mirrorTurnToDiscord(ctx, cfg, ch, opts, msg.Content, widgets)
 	e.maybeAutoObserve(ctx, cfg, ch.ID)
 	return nil
 }
 
-func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError) error {
+func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,
+		TopicID:          opts.TopicID,
+		ReplyToID:        opts.ReplyToID,
 		Role:             "assistant",
 		Content:          "Paused awaiting your approval: " + aprErr.Summary,
 		Model:            model,
@@ -1584,6 +1993,7 @@ func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string,
 	}
 	apr, err := e.store.CreateApproval(Approval{
 		ChannelID:  ch.ID,
+		TopicID:    opts.TopicID,
 		MessageID:  msg.ID,
 		ToolName:   aprErr.ToolName,
 		ServerName: aprErr.ServerName,
@@ -1594,8 +2004,9 @@ func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string,
 	if err != nil {
 		return err
 	}
-	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, Data: msg})
-	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
+	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	cfg := e.Config()
 	sentInteractive := e.sendApprovalToDiscord(ctx, cfg, ch, apr)
 	if !sentInteractive && cfg.Notifications.Enabled && (cfg.Notifications.NotifyApprovals == nil || *cfg.Notifications.NotifyApprovals) {

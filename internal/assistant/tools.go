@@ -787,6 +787,11 @@ func (e *Engine) execTranscribeAudioTool(ctx context.Context, args map[string]an
 	if fi.IsDir() {
 		return nil, newErr(fmt.Sprintf("%q is a directory", rawPath), http.StatusBadRequest)
 	}
+	release, acqErr := e.acquireLocalCompute(ctx)
+	if acqErr != nil {
+		return nil, acqErr
+	}
+	defer release()
 	text, err := e.getTranscriber().Transcribe(ctx, tcfg, absPath)
 	if err != nil {
 		return nil, err

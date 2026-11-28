@@ -1063,7 +1063,7 @@ func (c *mcpClientConn) decodeToolCallResult(raw json.RawMessage, remoteName str
 	}
 	var out any
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return string(raw), nil
+		return string(raw), nil //nolint:nilerr // Plain-text MCP result fallback
 	}
 	return out, nil
 }

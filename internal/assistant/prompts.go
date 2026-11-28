@@ -79,7 +79,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 	if source != "chat" {
 		return turnRoute{Model: e.decideLegacyTier(ctx, cfg, cleanText), CleanText: cleanText, BypassHITL: bypassHITL}
 	}
-	return e.routeInteractiveChat(ctx, cfg, ch, cleanText, userText, tail, bypassHITL)
+	return e.routeInteractiveChat(ctx, cfg, ch, cleanText, userText, tail, bypassHITL, opts)
 }
 
 func (e *Engine) decideLegacyTier(ctx context.Context, cfg Config, cleanText string) string {
@@ -141,7 +141,7 @@ func buildRoutingState(chID, cleanText, rawUserText string, tail []Message, acti
 	return state
 }
 
-func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channel, cleanText, rawUserText string, tail []Message, bypassHITL bool) turnRoute {
+func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channel, cleanText, rawUserText string, tail []Message, bypassHITL bool, opts turnOptions) turnRoute {
 	fallback := concreteDefaultChat(cfg)
 	routing := normalizeRoutingConfig(cfg.Routing)
 	effMode := routing.Mode
@@ -149,44 +149,49 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 		effMode = RoutingModeAuto
 	}
 	now := time.Now().UTC()
-	activeGrant, _ := e.store.GetActiveFrontierGrant(ch.ID, ch.ContextEpoch, now)
-	questions := []DecisionQuestion{{
-		ID:   "needs_frontier",
-		Type: "noul",
-		Instructions: "Does this turn require a frontier reasoning model (complex architecture, subtle debugging, multi-step planning, deep trade-off analysis) " +
-			"rather than a fast balanced assistant model (routine questions, status checks, simple edits, summarization)?",
-		Criteria: map[string]string{
-			"true":  "Requires deep reasoning, complex planning, architecture design, or subtle analysis",
-			"false": "Routine chat, lookups, greetings, simple tool calls, or straightforward summarization",
-		},
-	}}
-	if activeGrant != nil {
-		questions = append(questions, DecisionQuestion{
-			ID:           "same_topic",
-			Type:         "noul",
-			Instructions: "Is the latest user message continuing the same task/topic as active_frontier_topic and recent_context, rather than pivoting to a new unrelated topic?",
+	activeGrant, _ := e.store.GetActiveTopicFrontierGrant(ch.ID, opts.TopicID, ch.ContextEpoch, now)
+	var pFrontier float64
+	if opts.PrecomputedFrontierProb != nil && (activeGrant == nil || activeGrant.TopicID != "") {
+		pFrontier = *opts.PrecomputedFrontierProb
+	} else {
+		questions := []DecisionQuestion{{
+			ID:   "needs_frontier",
+			Type: "noul",
+			Instructions: "Does this turn require a frontier reasoning model (complex architecture, subtle debugging, multi-step planning, deep trade-off analysis) " +
+				"rather than a fast balanced assistant model (routine questions, status checks, simple edits, summarization)?",
 			Criteria: map[string]string{
-				"true":  "Continuation or follow-up on the active frontier topic",
-				"false": "New or unrelated topic pivot",
+				"true":  "Requires deep reasoning, complex planning, architecture design, or subtle analysis",
+				"false": "Routine chat, lookups, greetings, simple tool calls, or straightforward summarization",
 			},
-		})
-	}
-	state := buildRoutingState(ch.ID, cleanText, rawUserText, tail, activeGrant)
-	ans, err := e.llm.DecideState(ctx, cfg, state, questions)
-	if err != nil {
-		return turnRoute{Model: fallback, CleanText: cleanText, BypassHITL: bypassHITL}
-	}
-	pFrontier := ans["needs_frontier"].Prob("true")
-	if _, hasNF := ans["needs_frontier"]; !hasNF {
-		if tAns, hasTier := ans["tier"]; hasTier {
-			pFrontier = tAns.Prob("frontier")
+		}}
+		if activeGrant != nil {
+			questions = append(questions, DecisionQuestion{
+				ID:           "same_topic",
+				Type:         "noul",
+				Instructions: "Is the latest user message continuing the same task/topic as active_frontier_topic and recent_context, rather than pivoting to a new unrelated topic?",
+				Criteria: map[string]string{
+					"true":  "Continuation or follow-up on the active frontier topic",
+					"false": "New or unrelated topic pivot",
+				},
+			})
 		}
-	}
-	if activeGrant != nil {
-		if ans["same_topic"].Prob("true") < DefaultSameTopicProb {
-			_ = e.store.DeleteFrontierGrant(ch.ID)
-			e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID})
-			activeGrant = nil
+		state := buildRoutingState(ch.ID, cleanText, rawUserText, tail, activeGrant)
+		ans, err := e.llm.DecideState(ctx, cfg, state, questions)
+		if err != nil {
+			return turnRoute{Model: fallback, CleanText: cleanText, BypassHITL: bypassHITL}
+		}
+		pFrontier = ans["needs_frontier"].Prob("true")
+		if _, hasNF := ans["needs_frontier"]; !hasNF {
+			if tAns, hasTier := ans["tier"]; hasTier {
+				pFrontier = tAns.Prob("frontier")
+			}
+		}
+		if activeGrant != nil && activeGrant.TopicID == "" {
+			if ans["same_topic"].Prob("true") < DefaultSameTopicProb {
+				_ = e.store.DeleteTopicFrontierGrant(ch.ID, "")
+				e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID})
+				activeGrant = nil
+			}
 		}
 	}
 	if pFrontier >= routing.GateProb {
@@ -220,6 +225,10 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 }
 
 func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string) []ChatMessage {
+	return e.buildPromptMessagesWithRefs(ctx, ch, tail, slashAliases, "")
+}
+
+func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext string) []ChatMessage {
 	v, _ := e.vault()
 	var soul, reflections, observations, fleetCtx string
 	var skills []Skill
@@ -297,13 +306,22 @@ func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Mes
 		parts[0].CacheControl = map[string]any{"type": "ephemeral"}
 	}
 	out := []ChatMessage{{Role: "system", Content: parts}}
-	for _, m := range tail {
+	return append(out, buildChatTurnMessages(tail, slashAliases, refContext)...)
+}
+
+func buildChatTurnMessages(tail []Message, slashAliases map[string]string, refContext string) []ChatMessage {
+	out := make([]ChatMessage, 0, len(tail))
+	lastIdx := len(tail) - 1
+	for i, m := range tail {
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
 		}
 		txt := m.Content
 		if m.Role == "user" {
 			_, _, txt = parseTurnDirectives(txt, slashAliases)
+			if i == lastIdx && strings.TrimSpace(refContext) != "" {
+				txt = "[Cross-topic context referenced via $slug]\n" + refContext + "\n\n[Current message]\n" + txt
+			}
 			if hint := formatAttachedFilesHint(m.Widgets); hint != "" {
 				txt += "\n" + hint
 			}

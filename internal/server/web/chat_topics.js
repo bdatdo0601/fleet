@@ -1,0 +1,410 @@
+import { badge, clear, el, relTime } from "./lib.js";
+
+/**
+ * Detect an active `$slug` topic autocomplete trigger before the caret.
+ * Ignores currency (`$50`), uppercase env vars (`$HOME`), and code spans.
+ */
+export function findTopicTrigger(text, cursorPos) {
+  const src = String(text || "");
+  const pos = Math.max(0, Math.min(typeof cursorPos === "number" ? cursorPos : src.length, src.length));
+  const before = src.slice(0, pos);
+  if ((before.match(/```/g) || []).length % 2 === 1) {
+    return null;
+  }
+  const lastFence = before.lastIndexOf("```");
+  const afterFence = lastFence >= 0 ? before.slice(lastFence + 3) : before;
+  if ((afterFence.match(/`/g) || []).length % 2 === 1) {
+    return null;
+  }
+  const match = /(?:^|\s)\$([a-z][a-z0-9-]*)?$/.exec(before);
+  if (!match) {
+    return null;
+  }
+  // If user typed `$` followed by nothing yet, allow it; if followed by digit/uppercase/space, regex won't match.
+  const dollarIdx = before.lastIndexOf("$");
+  if (dollarIdx < 0) {
+    return null;
+  }
+  const afterDollar = before.slice(dollarIdx + 1);
+  if (afterDollar !== "" && !/^[a-z][a-z0-9-]*$/.test(afterDollar)) {
+    return null;
+  }
+  return {
+    start: dollarIdx,
+    end: pos,
+    query: afterDollar,
+  };
+}
+
+/**
+ * Filter channel topics for `$` autocomplete, prioritizing ongoing topics ahead of archived/done ones.
+ */
+export function filterTopicsForAutocomplete(topics, query) {
+  const q = String(query || "").trim().toLowerCase();
+  const list = Array.isArray(topics) ? topics : [];
+  const matches = (t) => {
+    if (!q) {
+      return true;
+    }
+    const slug = String(t.slug || "").toLowerCase();
+    const title = String(t.title || "").toLowerCase();
+    return slug.includes(q) || title.includes(q);
+  };
+  const score = (t) => {
+    if (!q) {
+      return 0;
+    }
+    const slug = String(t.slug || "").toLowerCase();
+    if (slug.startsWith(q)) {
+      return 0;
+    }
+    if (String(t.title || "").toLowerCase().startsWith(q)) {
+      return 1;
+    }
+    return 2;
+  };
+  const ongoing = [];
+  const archived = [];
+  for (const t of list) {
+    if (!t || !matches(t)) {
+      continue;
+    }
+    if (t.status === "ongoing" || !t.status) {
+      ongoing.push(t);
+    } else {
+      archived.push(t);
+    }
+  }
+  const byScoreThenUpdated = (a, b) => {
+    const sc = score(a) - score(b);
+    if (sc !== 0) {
+      return sc;
+    }
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+  };
+  ongoing.sort(byScoreThenUpdated);
+  archived.sort(byScoreThenUpdated);
+  return { ongoing, archived };
+}
+
+const ATTENTION_PRIORITY = {
+  needs_user: 0,
+  running: 1,
+  queued: 2,
+  waiting_agent: 3,
+  open: 4,
+  archived: 5,
+  done: 6,
+};
+
+/**
+ * Split and sort topics for the slide-in drawer: ongoing sorted by attention priority then pin/recency.
+ */
+export function sortTopicsForDrawer(topics) {
+  const list = Array.isArray(topics) ? topics : [];
+  const ongoing = [];
+  const archived = [];
+  for (const t of list) {
+    if (!t) {
+      continue;
+    }
+    if (t.status === "ongoing" || !t.status) {
+      ongoing.push(t);
+    } else {
+      archived.push(t);
+    }
+  }
+  ongoing.sort((a, b) => {
+    const pa = ATTENTION_PRIORITY[a.attention_state || "open"] ?? 4;
+    const pb = ATTENTION_PRIORITY[b.attention_state || "open"] ?? 4;
+    if (pa !== pb) {
+      return pa - pb;
+    }
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) {
+      return a.pinned ? -1 : 1;
+    }
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+  });
+  archived.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+  return { ongoing, archived };
+}
+
+export function topicDotClass(state) {
+  switch (state) {
+    case "needs_user":
+      return "topic-dot topic-dot-needs";
+    case "running":
+      return "topic-dot topic-dot-running";
+    case "queued":
+      return "topic-dot topic-dot-queued";
+    case "waiting_agent":
+      return "topic-dot topic-dot-agent";
+    case "archived":
+    case "done":
+      return "topic-dot topic-dot-archived";
+    default:
+      return "topic-dot topic-dot-open";
+  }
+}
+
+export function formatTopicStatusText(t) {
+  if (!t) {
+    return "";
+  }
+  if (t.attention_state === "needs_user") {
+    const n = t.pending_approvals || 1;
+    return n > 1 ? `Needs approval (${n})` : "Needs approval";
+  }
+  if (t.attention_state === "running" && t.active_run) {
+    const parts = ["Running"];
+    if (t.active_run.round > 0) {
+      parts.push(`round ${t.active_run.round}/${t.active_run.max_rounds || 60}`);
+    }
+    if (t.active_run.tool_name) {
+      parts.push(t.active_run.tool_name);
+    }
+    return parts.join(" · ");
+  }
+  if (t.attention_state === "queued") {
+    return `${t.queued_count || 1} queued`;
+  }
+  if (t.attention_state === "waiting_agent") {
+    return "Waiting on agent";
+  }
+  if (t.status === "archived") {
+    return "Archived";
+  }
+  if (t.status === "done") {
+    return "Done";
+  }
+  return "Open";
+}
+
+/**
+ * Create a non-obstructive slide-in Topics drawer attached to the chat shell.
+ */
+export function createTopicsDrawer({
+  onFocusTopic,
+  onCreateTopic,
+  onToggleStatus,
+  onTogglePin,
+  onStopTopic,
+  onClose,
+}) {
+  let isOpen = false;
+  let showArchived = false;
+  let filterText = "";
+  let currentChannel = "general";
+  let currentTopics = [];
+  let currentFocusedID = "";
+
+  const searchIn = el("input", {
+    type: "search",
+    className: "topics-search",
+    placeholder: "Filter topics…",
+    "aria-label": "Filter topics",
+  });
+  const titleEl = el("strong", { text: "Topics" });
+  const bodyEl = el("div", { className: "topics-drawer-body" });
+  const backdrop = el("div", {
+    className: "topics-drawer-backdrop hidden",
+    onclick: () => setOpen(false),
+  });
+  const drawer = el(
+    "aside",
+    {
+      className: "topics-drawer",
+      role: "dialog",
+      "aria-label": "Channel topics",
+      "aria-hidden": "true",
+    },
+    el(
+      "div",
+      { className: "topics-drawer-head" },
+      el("div", { className: "actions-row" }, titleEl),
+      el(
+        "div",
+        { className: "actions-row" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "+ New",
+          title: "Create a new topic in this channel",
+          onclick: () => onCreateTopic && onCreateTopic(),
+        }),
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "×",
+          "aria-label": "Close topics drawer",
+          onclick: () => setOpen(false),
+        }),
+      ),
+    ),
+    el("div", { className: "topics-drawer-filter" }, searchIn),
+    bodyEl,
+  );
+
+  const renderCard = (t) => {
+    const isFocused = currentFocusedID === t.id;
+    const isArchived = t.status === "archived" || t.status === "done";
+    const statusText = formatTopicStatusText(t);
+    const preview = t.last_preview || "";
+    const acts = [];
+    acts.push(
+      el("button", {
+        type: "button",
+        className: `btn btn-sm${isFocused ? " btn-primary" : ""}`,
+        text: isFocused ? "Focused" : "Focus",
+        onclick: () => {
+          onFocusTopic && onFocusTopic(isFocused ? "" : t.id);
+        },
+      }),
+    );
+    if (t.attention_state === "running" || t.attention_state === "queued") {
+      acts.push(
+        el("button", {
+          type: "button",
+          className: "btn btn-sm btn-danger",
+          text: "Stop",
+          onclick: () => onStopTopic && onStopTopic(t.id),
+        }),
+      );
+    }
+    acts.push(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: t.pinned ? "Unpin" : "Pin",
+        title: t.pinned ? "Unpin topic" : "Pin topic (prevents auto-archive)",
+        onclick: () => onTogglePin && onTogglePin(t),
+      }),
+    );
+    acts.push(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: isArchived ? "Reopen" : "✓ Done",
+        onclick: () => onToggleStatus && onToggleStatus(t, isArchived ? "ongoing" : "done"),
+      }),
+    );
+
+    return el(
+      "div",
+      { className: `topic-card${isFocused ? " topic-card-active" : ""}` },
+      el(
+        "div",
+        {
+          className: "topic-card-main",
+          onclick: () => onFocusTopic && onFocusTopic(t.id),
+        },
+        el(
+          "div",
+          { className: "topic-card-head" },
+          el("span", { className: topicDotClass(t.attention_state) }),
+          el("span", { className: "topic-card-title", text: t.title || t.slug }),
+          t.pinned ? badge("pinned", "info") : null,
+          el("span", { className: "small muted topic-card-time", text: relTime(t.updated_at) }),
+        ),
+        el(
+          "div",
+          { className: "topic-card-meta small muted" },
+          el("code", { className: "inline-code", text: `$${t.slug}` }),
+          statusText ? el("span", { text: ` · ${statusText}` }) : null,
+        ),
+        preview ? el("div", { className: "topic-card-preview small muted", text: preview }) : null,
+      ),
+      el("div", { className: "actions-row topic-card-actions" }, ...acts),
+    );
+  };
+
+  const render = () => {
+    titleEl.textContent = `Topics · #${currentChannel}`;
+    clear(bodyEl);
+    const allBtn = el(
+      "button",
+      {
+        type: "button",
+        className: `topic-all-btn${currentFocusedID === "" ? " active" : ""}`,
+        onclick: () => onFocusTopic && onFocusTopic(""),
+      },
+      el("span", { text: "◉ All messages (unified stream)" }),
+      currentFocusedID === "" ? badge("active", "ok") : null,
+    );
+    bodyEl.appendChild(allBtn);
+
+    const q = filterText.trim().toLowerCase();
+    const filtered = q
+      ? currentTopics.filter(
+          (t) =>
+            String(t.title || "").toLowerCase().includes(q) ||
+            String(t.slug || "").toLowerCase().includes(q) ||
+            String(t.last_preview || "").toLowerCase().includes(q),
+        )
+      : currentTopics;
+    const { ongoing, archived } = sortTopicsForDrawer(filtered);
+
+    bodyEl.appendChild(el("div", { className: "topic-section-label small muted", text: `ONGOING (${ongoing.length})` }));
+    if (ongoing.length === 0) {
+      bodyEl.appendChild(
+        el("div", {
+          className: "small muted topic-empty-note",
+          text: q ? "No matching ongoing topics." : "No ongoing topics yet. Send a message in chat to start one.",
+        }),
+      );
+    } else {
+      for (const t of ongoing) {
+        bodyEl.appendChild(renderCard(t));
+      }
+    }
+
+    if (archived.length > 0) {
+      const archToggle = el("button", {
+        type: "button",
+        className: "topic-archive-toggle small muted",
+        text: `${showArchived || q ? "▾" : "▸"} Archived & done (${archived.length})`,
+        onclick: () => {
+          showArchived = !showArchived;
+          render();
+        },
+      });
+      bodyEl.appendChild(archToggle);
+      if (showArchived || q) {
+        for (const t of archived) {
+          bodyEl.appendChild(renderCard(t));
+        }
+      }
+    }
+  };
+
+  searchIn.addEventListener("input", () => {
+    filterText = searchIn.value;
+    render();
+  });
+
+  function setOpen(next) {
+    isOpen = Boolean(next);
+    drawer.classList.toggle("open", isOpen);
+    drawer.setAttribute("aria-hidden", isOpen ? "false" : "true");
+    backdrop.classList.toggle("hidden", !isOpen);
+    if (isOpen) {
+      render();
+    } else if (onClose) {
+      onClose();
+    }
+  }
+
+  return {
+    drawerEl: drawer,
+    backdropEl: backdrop,
+    isOpen: () => isOpen,
+    setOpen,
+    toggle: () => setOpen(!isOpen),
+    update: ({ channel, topics, focusedTopicID }) => {
+      currentChannel = channel || currentChannel;
+      currentTopics = Array.isArray(topics) ? topics : [];
+      currentFocusedID = focusedTopicID || "";
+      render();
+    },
+  };
+}

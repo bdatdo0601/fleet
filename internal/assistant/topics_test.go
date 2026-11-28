@@ -1,0 +1,561 @@
+package assistant
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/registry"
+)
+
+func TestTopicsSchemaMigrationFromLegacyV2(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-v2.db")
+	db, err := registry.OpenSQLite(dbPath, `
+		CREATE TABLE assistant_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO assistant_meta(key, value) VALUES ('schema_version', '2');
+		CREATE TABLE assistant_channels (
+			id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '', context_epoch INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		);
+		CREATE TABLE assistant_messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT NOT NULL, context_epoch INTEGER NOT NULL DEFAULT 1,
+			role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+			prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+			completion_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+			tool_calls_json TEXT NOT NULL DEFAULT '', tool_call_id TEXT NOT NULL DEFAULT '',
+			widgets_json TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+			external_id TEXT NOT NULL DEFAULT '', observed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+		);
+		CREATE TABLE assistant_inbox (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT NOT NULL, source TEXT NOT NULL,
+			dedupe_key TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL DEFAULT '{}',
+			model_override TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+			error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		);
+		CREATE TABLE assistant_approvals (
+			id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id INTEGER NOT NULL DEFAULT 0,
+			tool_name TEXT NOT NULL, server_name TEXT NOT NULL DEFAULT '', args_json TEXT NOT NULL DEFAULT '{}',
+			summary TEXT NOT NULL DEFAULT '', risk_level TEXT NOT NULL DEFAULT 'write',
+			status TEXT NOT NULL DEFAULT 'pending', decision_note TEXT NOT NULL DEFAULT '',
+			result_json TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, decided_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE assistant_frontier_grants (
+			channel_id TEXT PRIMARY KEY, context_epoch INTEGER NOT NULL, topic_summary TEXT NOT NULL DEFAULT '',
+			turns_used INTEGER NOT NULL DEFAULT 0, max_turns INTEGER NOT NULL DEFAULT 5,
+			cost_usd REAL NOT NULL DEFAULT 0, max_cost_usd REAL NOT NULL DEFAULT 0.25,
+			expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		);
+	`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := registry.NowISO()
+	if _, err := db.Exec(`INSERT INTO assistant_messages(channel_id, context_epoch, role, content, created_at) VALUES ('general', 1, 'user', 'legacy message', ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO assistant_frontier_grants(channel_id, context_epoch, topic_summary, expires_at, created_at, updated_at) VALUES ('general', 1, 'legacy grant', ?, ?, ?)`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339), now, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore migration failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	msgs, err := st.ListMessages("general", 20)
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "legacy message" {
+		t.Fatalf("expected legacy v2 message preserved, got %+v (err=%v)", msgs, err)
+	}
+	grant, err := st.GetActiveTopicFrontierGrant("general", "top-any", 1, time.Now().UTC())
+	if err != nil || grant == nil || grant.TopicSummary != "legacy grant" {
+		t.Fatalf("expected migrated channel-level grant preserved, got %+v (err=%v)", grant, err)
+	}
+	top, err := st.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "TLS Cert Renewal"})
+	if err != nil || top.Slug != "tls-cert-renewal" {
+		t.Fatalf("expected created topic with slug tls-cert-renewal, got %+v (err=%v)", top, err)
+	}
+}
+
+func TestTopicDollarSlugParsingAndSafety(t *testing.T) {
+	topics := []Topic{
+		{ID: "top-1", Slug: "tls-fix", Title: "TLS Fix"},
+		{ID: "top-2", Slug: "flight-search", Title: "Flight Search"},
+	}
+
+	// Currency, env vars, and code spans must never trigger topic routing or cross-references.
+	p1 := parseTopicInput("Check $50 budget, $0.25 fee, $HOME path, `$tls-fix` and ```\n$flight-search\n```", topics, DefaultAliases())
+	if p1.TargetTopic != nil || len(p1.ReferencedIDs) != 0 || p1.ForceNew {
+		t.Fatalf("expected no topic triggers for currency/env/code, got %+v", p1)
+	}
+
+	// Leading $slug targets that topic and strips leading token.
+	p2 := parseTopicInput("/sol $tls-fix try DNS-01 instead", topics, DefaultAliases())
+	if p2.TargetTopic == nil || p2.TargetTopic.ID != "top-1" || p2.CleanedText != "/sol try DNS-01 instead" {
+		t.Fatalf("unexpected leading $slug parse: %+v", p2)
+	}
+
+	// Mid-message $slug collects read-only references without setting TargetTopic.
+	p3 := parseTopicInput("Compare $tls-fix with $flight-search for tomorrow", topics, DefaultAliases())
+	if p3.TargetTopic != nil || len(p3.ReferencedIDs) != 2 || p3.ReferencedIDs[0] != "top-1" || p3.ReferencedIDs[1] != "top-2" {
+		t.Fatalf("unexpected mid-message $slug refs: %+v", p3)
+	}
+
+	// /new <prompt> forces a new topic and strips /new.
+	p4 := parseTopicInput("/new plan Japan itinerary", topics, DefaultAliases())
+	if !p4.ForceNew || p4.CleanedText != "plan Japan itinerary" {
+		t.Fatalf("unexpected /new parse: %+v", p4)
+	}
+}
+
+func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
+	if maxConcurrentWorkers != 8 || maxParallelToolCalls != 12 || maxConcurrentLocalCompute != 2 || DefaultSandboxMaxActive != 3 {
+		t.Fatalf("unexpected concurrency defaults: workers=%d tools=%d local=%d sandbox=%d",
+			maxConcurrentWorkers, maxParallelToolCalls, maxConcurrentLocalCompute, DefaultSandboxMaxActive)
+	}
+
+	var mu sync.Mutex
+	var chatPrompts []string
+	barrierReady := make(chan struct{})
+	barrierOnce := sync.Once{}
+	topic1Entered := make(chan struct{}, 2)
+	topic2Entered := make(chan struct{}, 2)
+	releaseTopic1 := make(chan struct{})
+	var releaseOnce sync.Once
+	var activeCount atomic.Int32
+	var maxObservedConcurrent atomic.Int32
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			var req struct {
+				State map[string]any `json:"state"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			msg, _ := req.State["user_message"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(msg, "second turn on flight") {
+				// Route explicitly to the flight topic ID from ongoing_topics.
+				rawTopics, _ := req.State["ongoing_topics"].([]any)
+				var flightID string
+				for _, item := range rawTopics {
+					m, _ := item.(map[string]any)
+					if slug, _ := m["slug"].(string); strings.Contains(slug, "flight") {
+						flightID, _ = m["id"].(string)
+					}
+				}
+				_, _ = fmt.Fprintf(w, `{"answers":{"target_topic":{"type":"choice","choice":%q,"confidence":0.91},"needs_frontier":{"type":"noul","noul":0.10}}}`, flightID)
+				return
+			}
+			_, _ = w.Write([]byte(`{"answers":{"target_topic":{"type":"choice","choice":"new_topic","confidence":0.92},"needs_frontier":{"type":"noul","noul":0.10}}}`))
+
+		case "/chat/completions":
+			var req struct {
+				Messages []ChatMessage `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			lastUser := ""
+			for _, v := range slices.Backward(req.Messages) {
+				if v.Role == "user" {
+					lastUser, _ = v.Content.(string)
+					break
+				}
+			}
+			mu.Lock()
+			chatPrompts = append(chatPrompts, lastUser)
+			mu.Unlock()
+
+			cur := activeCount.Add(1)
+			for {
+				prev := maxObservedConcurrent.Load()
+				if cur <= prev || maxObservedConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer activeCount.Add(-1)
+
+			if strings.Contains(lastUser, "slow dns task") && !strings.Contains(lastUser, "TRANSCRIPT") {
+				select {
+				case topic1Entered <- struct{}{}:
+				default:
+				}
+				<-releaseTopic1
+			} else if strings.Contains(lastUser, "parallel flight lookup") && !strings.Contains(lastUser, "TRANSCRIPT") && !strings.Contains(lastUser, "[Cross-topic") {
+				select {
+				case topic2Entered <- struct{}{}:
+				default:
+				}
+				barrierOnce.Do(func() { close(barrierReady) })
+			}
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok:%s\"}}]}\n\n", lastUser)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+	defer releaseOnce.Do(func() { close(releaseTopic1) })
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = mockLLM.URL
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	waitMsgs := func(want int) {
+		t.Helper()
+		dl := time.After(5 * time.Second)
+		got := 0
+		for got < want {
+			select {
+			case ev := <-sub:
+				if ev.Type == "message_done" {
+					got++
+				}
+			case <-dl:
+				t.Fatalf("timed out waiting for %d message_done events (got %d)", want, got)
+			}
+		}
+	}
+
+	// Start slow Topic 1 in #general, wait until it is inside mockLLM.
+	m1, _, err := eng.EnqueueUserMessage("general", "slow dns task", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-topic1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("topic 1 did not enter LLM")
+	}
+
+	// Start Topic 2 in the SAME channel (#general) via /new while Topic 1 is still blocked -> must run concurrently!
+	m2, _, err := eng.EnqueueUserMessage("general", "/new parallel flight lookup", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-barrierReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("topic 2 did not run concurrently with topic 1 in #general")
+	}
+	if maxObservedConcurrent.Load() < 2 {
+		t.Fatalf("expected >= 2 concurrent topic workers in #general, got %d", maxObservedConcurrent.Load())
+	}
+
+	// Also queue an untagged Smart-Continue follow-up targeting Topic 1 while Topic 1 is busy -> must re-queue & wait until Topic 1 finishes!
+	// First wait for Topic 2 to finish so we have clean count.
+	waitMsgs(1)
+
+	// Re-open Topic 1 vs release it: send explicit reply to m1 while Topic 1 is still blocked -> queued behind Topic 1!
+	_, _, err = eng.EnqueueUserMessageWithTopic("general", "follow up on slow dns", UserMessageOptions{ReplyToID: m1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if runs := eng.ActiveRunsForChannel("general"); len(runs) != 1 || eng.store.CountQueuedInbox("general") != 1 {
+		t.Fatalf("expected 1 active run and 1 queued turn on same topic, runs=%+v queued=%d", runs, eng.store.CountQueuedInbox("general"))
+	}
+
+	// Release Topic 1 -> Topic 1 + queued follow-up both complete in order!
+	releaseOnce.Do(func() { close(releaseTopic1) })
+	waitMsgs(2)
+
+	// Test Smart-Continue routing onto Topic 2 ("second turn on flight").
+	if _, _, err := eng.EnqueueUserMessage("general", "second turn on flight", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitMsgs(1)
+
+	// Verify flight topic has both turns & DNS topic has its turns.
+	chObj, _ := eng.store.GetChannel("general")
+	topics, _ := eng.store.ListTopics("general", chObj.ContextEpoch, true)
+	var flightTopic Topic
+	for _, top := range topics {
+		if strings.Contains(top.Slug, "flight") {
+			flightTopic = top
+		}
+	}
+	if flightTopic.ID == "" {
+		t.Fatalf("expected flight topic, got %+v", topics)
+	}
+	flightMsgs, _ := eng.store.ListMessagesByTopic("general", flightTopic.ID, 20)
+	if len(flightMsgs) < 4 {
+		t.Fatalf("expected >= 4 messages in flight topic after Smart-Continue, got %d (%+v)", len(flightMsgs), flightMsgs)
+	}
+
+	// Archive flight topic, then reference it mid-message via $slug AND reopen via leading $slug.
+	archStatus := TopicStatusArchived
+	if _, err := eng.UpdateChannelTopic(t.Context(), flightTopic.ID, TopicPatch{Status: &archStatus}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.EnqueueUserMessage("general", fmt.Sprintf("Summarize $%s into my plan", flightTopic.Slug), ""); err != nil {
+		t.Fatal(err)
+	}
+	waitMsgs(1)
+
+	mu.Lock()
+	lastPrompt := chatPrompts[len(chatPrompts)-1]
+	mu.Unlock()
+	if !strings.Contains(lastPrompt, "[Cross-topic context referenced via $slug]") || !strings.Contains(lastPrompt, flightTopic.Title) {
+		t.Fatalf("expected cross-topic $slug context injected in prompt, got: %q", lastPrompt)
+	}
+
+	// Leading $slug reopens archived flight topic.
+	if _, _, err := eng.EnqueueUserMessage("general", fmt.Sprintf("$%s book cheapest option", flightTopic.Slug), ""); err != nil {
+		t.Fatal(err)
+	}
+	waitMsgs(1)
+	reopened, _ := eng.store.GetTopic(flightTopic.ID)
+	if reopened == nil || reopened.Status != TopicStatusOngoing {
+		t.Fatalf("expected leading $slug to reopen archived topic, got %+v", reopened)
+	}
+	_ = m2
+}
+
+func TestLocalComputeSemaphoreCapsConcurrencyAtTwo(t *testing.T) {
+	var cur atomic.Int32
+	var maxSeen atomic.Int32
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := cur.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if n <= prev || maxSeen.CompareAndSwap(prev, n) {
+				break
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+		cur.Add(-1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"local-ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer localSrv.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.LocalLLM.Enabled = true
+	cfg.LocalLLM.BaseURL = localSrv.URL
+	cfg.LocalLLM.Model = "qwen3:8b"
+
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			_, err := eng.llm.StreamChat(t.Context(), cfg, "local/default", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
+			if err != nil {
+				t.Errorf("StreamChat local failed: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if maxSeen.Load() > 2 {
+		t.Fatalf("expected local compute semaphore cap <= 2, observed %d", maxSeen.Load())
+	}
+	if maxSeen.Load() < 2 {
+		t.Fatalf("expected at least 2 concurrent local calls allowed, observed %d", maxSeen.Load())
+	}
+}
+
+func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
+	var archiveDecision atomic.Value
+	archiveDecision.Store(0.90)
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			p := archiveDecision.Load().(float64)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"answers":{"should_archive":{"type":"noul","noul":%v}}}`, p)
+		case "/chat/completions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": "- 🟢 Observed concluded topic A"}},
+				},
+			})
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	deps := &fakeDeps{}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = mockLLM.URL
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	oldISO := time.Now().UTC().Add(-90 * time.Minute).Format(time.RFC3339)
+
+	// Topic A: idle 90m, unpinned, substantive messages -> should archive + observe ONLY Topic A messages.
+	topA, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic A Done", Slug: "topic-a", UpdatedAt: oldISO})
+	mA1, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "user", Content: "What is 2+2? Please explain briefly."})
+	mA2, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "assistant", Content: "It is 4. Glad to help!"})
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topA.ID)
+	_, _ = eng.store.UpsertFrontierGrant(FrontierGrant{
+		ChannelID: "general", TopicID: topA.ID, ContextEpoch: 1, TopicSummary: "A",
+		ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+	})
+
+	// Topic B: pinned -> protected from auto-archive, its unobserved messages MUST remain observed=0!
+	topB, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic B Pinned", Slug: "topic-b", Pinned: true, UpdatedAt: oldISO})
+	mB1, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topB.ID, Role: "user", Content: "Ongoing pinned work"})
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topB.ID)
+
+	// Topic C: has pending approval -> protected!
+	topC, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic C Approval", Slug: "topic-c", UpdatedAt: oldISO})
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topC.ID)
+	_, _ = eng.store.CreateApproval(Approval{ChannelID: "general", TopicID: topC.ID, ToolName: "vault_write", Summary: "pending"})
+
+	// Run pass synchronously -> archives Topic A, leaves Topic B & C ongoing.
+	eng.runTopicAutoArchivePass(t.Context(), eng.Config(), time.Now().UTC())
+	// Wait briefly for async topic observer flush.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		gA, _ := eng.store.GetMessageByID(mA1.ID)
+		if gA != nil && gA.Observed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	gotA, _ := eng.store.GetTopic(topA.ID)
+	gotB, _ := eng.store.GetTopic(topB.ID)
+	gotC, _ := eng.store.GetTopic(topC.ID)
+	if gotA.Status != TopicStatusArchived || gotB.Status != TopicStatusOngoing || gotC.Status != TopicStatusOngoing {
+		t.Fatalf("unexpected statuses: A=%s B=%s C=%s", gotA.Status, gotB.Status, gotC.Status)
+	}
+	// Grant for Topic A was revoked.
+	if gGrant, _ := eng.store.GetActiveTopicFrontierGrant("general", topA.ID, 1, time.Now().UTC()); gGrant != nil {
+		t.Fatalf("expected Topic A frontier grant revoked on auto-archive, got %+v", gGrant)
+	}
+	// Only Topic A messages marked observed=1; Topic B remains observed=0!
+	gA2, _ := eng.store.GetMessageByID(mA2.ID)
+	gB1, _ := eng.store.GetMessageByID(mB1.ID)
+	if !gA2.Observed || gB1.Observed {
+		t.Fatalf("expected topic-scoped observer isolation (A2.Observed=%v, B1.Observed=%v)", gA2.Observed, gB1.Observed)
+	}
+
+	// Topic D: Decisions says keep open (0.20) -> stays ongoing with archive_check_count=1 and next_archive_check_at set.
+	archiveDecision.Store(0.20)
+	topD, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic D Active", Slug: "topic-d", UpdatedAt: oldISO})
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topD.ID)
+	eng.runTopicAutoArchivePass(t.Context(), eng.Config(), time.Now().UTC())
+	gotD, _ := eng.store.GetTopic(topD.ID)
+	if gotD.Status != TopicStatusOngoing || gotD.ArchiveCheckCount != 1 || gotD.NextArchiveCheckAt == "" {
+		t.Fatalf("expected Topic D kept open with backoff, got %+v", gotD)
+	}
+}
+
+func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	var posted []string
+	var discMu sync.Mutex
+	discSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		discMu.Lock()
+		if c, ok := body["content"].(string); ok {
+			posted = append(posted, c)
+		}
+		discMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": fmt.Sprintf("disc-bot-%d", len(posted))})
+	}))
+	defer discSrv.Close()
+
+	eng.discordMu.Lock()
+	eng.discordAPIBase = discSrv.URL
+	eng.discordBotUserID = "bot-1"
+	eng.discordMu.Unlock()
+
+	top1, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "DNS Fix", Slug: "dns-fix"})
+	_, _ = eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: 1, TopicID: top1.ID,
+		Role: "user", Content: "check dns", Source: "discord", ExternalID: "disc-msg-100",
+	})
+
+	dCfg := DiscordConfig{
+		Enabled:          true,
+		AuthorizedUserID: "user-1",
+		Channels:         map[string]string{"general": "disc-ch-1"},
+	}
+
+	// 1. /topics command posts active topics list.
+	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{
+		ID: "disc-cmd-1", ChannelID: "disc-ch-1", Content: "/topics", Author: discordUser{ID: "user-1"},
+	})
+	discMu.Lock()
+	if len(posted) == 0 || !strings.Contains(posted[len(posted)-1], "$dns-fix") {
+		discMu.Unlock()
+		t.Fatalf("expected /topics output containing $dns-fix, got %v", posted)
+	}
+	discMu.Unlock()
+
+	// 2. Native Discord reply (message_reference) inherits top1.ID and reply_to_id.
+	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{
+		ID:        "disc-reply-1",
+		ChannelID: "disc-ch-1",
+		Content:   "try restarting edge",
+		Author:    discordUser{ID: "user-1"},
+		MessageReference: &struct {
+			MessageID string `json:"message_id"`
+		}{MessageID: "disc-msg-100"},
+	})
+	msgs, _ := eng.store.ListMessagesByTopic("general", top1.ID, 10)
+	if len(msgs) != 2 || msgs[1].ReplyToID != msgs[0].ID {
+		t.Fatalf("expected Discord reply linked to parent message and topic, got %+v", msgs)
+	}
+
+	// 3. /done $dns-fix closes the topic.
+	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{
+		ID: "disc-cmd-2", ChannelID: "disc-ch-1", Content: "/done $dns-fix", Author: discordUser{ID: "user-1"},
+	})
+	gotTop, _ := eng.store.GetTopic(top1.ID)
+	if gotTop == nil || gotTop.Status != TopicStatusDone {
+		t.Fatalf("expected /done $dns-fix to mark topic done, got %+v", gotTop)
+	}
+}

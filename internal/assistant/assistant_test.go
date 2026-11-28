@@ -2735,7 +2735,7 @@ func TestParallelHTTPMCPToolCalls(t *testing.T) {
 	defer mcpSrv.Close()
 
 	var llmRound atomic.Int32
-	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		round := llmRound.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if round == 1 {

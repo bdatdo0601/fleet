@@ -21,6 +21,7 @@ import {
 } from "./web/chat_markdown.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
 import { classifyWidgetAction } from "./web/chat.js";
+import { filterTopicsForAutocomplete, findTopicTrigger, sortTopicsForDrawer } from "./web/chat_topics.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
@@ -938,4 +939,47 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       globalThis.fetch = prevFetch;
     }
   });
+});
+
+test("findTopicTrigger detects $slug triggers and ignores currency, env vars, and code spans", () => {
+  assert.deepEqual(findTopicTrigger("$", 1), { start: 0, end: 1, query: "" });
+  assert.deepEqual(findTopicTrigger("$tls-f", 6), { start: 0, end: 6, query: "tls-f" });
+  assert.deepEqual(findTopicTrigger("check $flight", 13), { start: 6, end: 13, query: "flight" });
+
+  // Currency, uppercase env vars, spaces, and inline/fenced code must return null.
+  assert.equal(findTopicTrigger("costs $50", 9), null);
+  assert.equal(findTopicTrigger("costs $0.25", 11), null);
+  assert.equal(findTopicTrigger("echo $HOME", 10), null);
+  assert.equal(findTopicTrigger("$ ", 2), null);
+  assert.equal(findTopicTrigger("run `$tls`", 9), null);
+  assert.equal(findTopicTrigger("```\n$tls\n```", 8), null);
+});
+
+test("filterTopicsForAutocomplete and sortTopicsForDrawer prioritize ongoing and attention states", () => {
+  const topics = [
+    { id: "t-open", slug: "misc-notes", title: "Misc Notes", status: "ongoing", attention_state: "open", updated_at: "2026-11-28T14:00:00Z" },
+    { id: "t-arch", slug: "tls-old", title: "Old TLS Check", status: "archived", attention_state: "archived", updated_at: "2026-11-28T13:00:00Z" },
+    { id: "t-need", slug: "tls-cert", title: "TLS Cert Renewal", status: "ongoing", attention_state: "needs_user", updated_at: "2026-11-28T12:00:00Z" },
+    { id: "t-run", slug: "flights", title: "Flight Search", status: "ongoing", attention_state: "running", updated_at: "2026-11-28T14:05:00Z" },
+  ];
+
+  const sorted = sortTopicsForDrawer(topics);
+  assert.deepEqual(
+    sorted.ongoing.map((t) => t.id),
+    ["t-need", "t-run", "t-open"],
+  );
+  assert.deepEqual(
+    sorted.archived.map((t) => t.id),
+    ["t-arch"],
+  );
+
+  const ac = filterTopicsForAutocomplete(topics, "tls");
+  assert.deepEqual(
+    ac.ongoing.map((t) => t.id),
+    ["t-need"],
+  );
+  assert.deepEqual(
+    ac.archived.map((t) => t.id),
+    ["t-arch"],
+  );
 });

@@ -79,6 +79,10 @@ func isZeroEventsConfig(ev EventsConfig) bool {
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 && len(ev.Routes) == 0
 }
 
+func isZeroTopicsConfig(t TopicsConfig) bool {
+	return t.AutoArchiveMinutes == nil && t.AutoArchiveProb == 0 && t.SmartContinueProb == 0
+}
+
 func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 	if !clearAPIKey && strings.TrimSpace(next.APIKey) == "" && strings.TrimSpace(next.APIKeyOPRef) == "" {
 		next.APIKey = cur.APIKey
@@ -114,6 +118,9 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	}
 	if next.Routing == (RoutingConfig{}) {
 		next.Routing = cur.Routing
+	}
+	if isZeroTopicsConfig(next.Topics) {
+		next.Topics = cur.Topics
 	}
 	if isZeroEventsConfig(next.Events) {
 		next.Events = cur.Events

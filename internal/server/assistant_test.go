@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -807,7 +808,7 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
 	started := make(chan struct{}, 1)
 	stopMock := make(chan struct{})
-	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {
 		case started <- struct{}{}:
 		default:
@@ -863,5 +864,96 @@ func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
 
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/cancel", http.MethodPost, `{"clear_queued":true}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"cancelled_run":true`) || !strings.Contains(string(b), `"cancelled_queued":1`) {
 		t.Fatalf("POST cancel unexpected response: %d %s", st, string(b))
+	}
+}
+
+func TestAssistantTopicEndpoints(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"topic-reply\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = assistant.RoutingModeOff
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two topics via HTTP.
+	st, _, b1 := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost, `{"channel":"general","title":"DNS Issue"}`, nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/topics expected 201, got %d (%s)", st, string(b1))
+	}
+	var c1 struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	_ = json.Unmarshal(b1, &c1)
+
+	st, _, b2 := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost, `{"channel":"general","title":"Flight Search"}`, nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST second topic expected 201, got %d (%s)", st, string(b2))
+	}
+	var c2 struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	_ = json.Unmarshal(b2, &c2)
+
+	// Send message explicitly into Topic 1.
+	st, _, msgRaw := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost,
+		fmt.Sprintf(`{"channel":"general","topic_id":%q,"content":"check cert"}`, c1.Topic.ID), nil, "")
+	if st != http.StatusAccepted {
+		t.Fatalf("POST message with topic_id expected 202, got %d (%s)", st, string(msgRaw))
+	}
+	var postMsg struct {
+		Message assistant.Message `json:"message"`
+	}
+	_ = json.Unmarshal(msgRaw, &postMsg)
+
+	// Wait for assistant reply on Topic 1.
+	deadline := time.Now().Add(4 * time.Second)
+	var filteredCount int
+	for time.Now().Before(deadline) {
+		var res struct {
+			Messages []assistant.Message   `json:"messages"`
+			Topics   []assistant.TopicView `json:"topics"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general&topic_id="+url.QueryEscape(c1.Topic.ID), nil, 3*time.Second, nil, &res); err == nil {
+			filteredCount = len(res.Messages)
+			if filteredCount >= 2 && len(res.Topics) >= 2 {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if filteredCount < 2 {
+		t.Fatalf("expected >= 2 messages in topic-filtered query, got %d", filteredCount)
+	}
+
+	// Move message to Topic 2, then split into new topic.
+	if st, _, b := doRawReq(t, fmt.Sprintf("%s/v1/assistant/messages/%d/topic", srv.URL, postMsg.Message.ID), http.MethodPost, fmt.Sprintf(`{"topic_id":%q}`, c2.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), c2.Topic.ID) {
+		t.Fatalf("move message topic failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, fmt.Sprintf("%s/v1/assistant/messages/%d/topic", srv.URL, postMsg.Message.ID), http.MethodPost, `{"split":true}`, nil, ""); st != http.StatusOK || strings.Contains(string(b), c2.Topic.ID) {
+		t.Fatalf("split message topic failed: %d (%s)", st, string(b))
+	}
+
+	// PATCH topic pin + done status, and verify GET /v1/assistant/topics?include_archived=0 hides done topic.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(c1.Topic.ID), http.MethodPatch, `{"pinned":true,"status":"done"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"status":"done"`) {
+		t.Fatalf("PATCH topic failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=0", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
+		t.Fatalf("expected done topic excluded when include_archived=0, got %d (%s)", st, string(b))
 	}
 }

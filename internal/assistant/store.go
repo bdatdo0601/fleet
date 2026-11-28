@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS assistant_outbox (
 );
 
 CREATE TABLE IF NOT EXISTS assistant_frontier_grants (
-  channel_id    TEXT PRIMARY KEY,
+  channel_id    TEXT NOT NULL,
+  topic_id      TEXT NOT NULL DEFAULT '',
   context_epoch INTEGER NOT NULL,
   topic_summary TEXT NOT NULL DEFAULT '',
   turns_used    INTEGER NOT NULL DEFAULT 0,
@@ -133,8 +134,29 @@ CREATE TABLE IF NOT EXISTS assistant_frontier_grants (
   max_cost_usd  REAL NOT NULL DEFAULT 0.25,
   expires_at    TEXT NOT NULL,
   created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (channel_id, topic_id)
 );
+
+CREATE TABLE IF NOT EXISTS assistant_topics (
+  id                    TEXT PRIMARY KEY,
+  channel_id            TEXT NOT NULL,
+  context_epoch         INTEGER NOT NULL DEFAULT 1,
+  slug                  TEXT NOT NULL,
+  title                 TEXT NOT NULL,
+  status                TEXT NOT NULL DEFAULT 'ongoing',
+  summary               TEXT NOT NULL DEFAULT '',
+  pinned                INTEGER NOT NULL DEFAULT 0,
+  title_refined         INTEGER NOT NULL DEFAULT 0,
+  archive_check_count   INTEGER NOT NULL DEFAULT 0,
+  next_archive_check_at TEXT NOT NULL DEFAULT '',
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL,
+  closed_at             TEXT NOT NULL DEFAULT '',
+  UNIQUE(channel_id, context_epoch, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_topics_lookup
+  ON assistant_topics(channel_id, context_epoch, status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS assistant_files (
   id           TEXT PRIMARY KEY,
@@ -237,6 +259,8 @@ type Message struct {
 	ID               int64           `json:"id"`
 	ChannelID        string          `json:"channel_id"`
 	ContextEpoch     int             `json:"context_epoch"`
+	TopicID          string          `json:"topic_id,omitempty"`
+	ReplyToID        int64           `json:"reply_to_id,omitempty"`
 	Role             string          `json:"role"`
 	Content          string          `json:"content"`
 	Model            string          `json:"model,omitempty"`
@@ -253,10 +277,11 @@ type Message struct {
 	CreatedAt        string          `json:"created_at"`
 }
 
-// InboxEvent is a queued wakeup stimulus for the single assistant worker.
+// InboxEvent is a queued wakeup stimulus for the assistant workers.
 type InboxEvent struct {
 	ID            int64  `json:"id"`
 	ChannelID     string `json:"channel_id"`
+	TopicID       string `json:"topic_id,omitempty"`
 	Source        string `json:"source"`
 	DedupeKey     string `json:"dedupe_key"`
 	PayloadJSON   string `json:"payload_json"`
@@ -289,6 +314,7 @@ type Timer struct {
 type Approval struct {
 	ID           string `json:"id"`
 	ChannelID    string `json:"channel_id"`
+	TopicID      string `json:"topic_id,omitempty"`
 	MessageID    int64  `json:"message_id"`
 	ToolName     string `json:"tool_name"`
 	ServerName   string `json:"server_name,omitempty"`
@@ -317,6 +343,7 @@ type OutboxItem struct {
 // FrontierGrant represents a context-scoped auto-approval grant for frontier model turns on a channel topic.
 type FrontierGrant struct {
 	ChannelID    string  `json:"channel_id"`
+	TopicID      string  `json:"topic_id,omitempty"`
 	ContextEpoch int     `json:"context_epoch"`
 	TopicSummary string  `json:"topic_summary"`
 	TurnsUsed    int     `json:"turns_used"`
@@ -409,8 +436,10 @@ func ensureV2Schema(db *sql.DB) error {
 	var ver string
 	err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = 'schema_version'`).Scan(&ver)
 	if err == nil && ver == "2" {
-		_, err = db.Exec(assistantSchema)
-		return err
+		if _, err = db.Exec(assistantSchema); err != nil {
+			return err
+		}
+		return migrateTopicsSchema(db)
 	}
 	// Clean v2 reset: drop v1 conversation/delegation/inbox/outbox tables while preserving OAuth tokens & vault index.
 	drops := []string{
@@ -431,6 +460,9 @@ func ensureV2Schema(db *sql.DB) error {
 		}
 	}
 	if _, err := db.Exec(assistantSchema); err != nil {
+		return err
+	}
+	if err := migrateTopicsSchema(db); err != nil {
 		return err
 	}
 	_, err = db.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_version', '2')`)
@@ -573,7 +605,17 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 	if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ?`, cleanID); err != nil {
 		return Channel{}, err
 	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_topics SET status = 'done', closed_at = ?, updated_at = ?
+		 WHERE channel_id = ? AND status != 'done'`,
+		now, now, cleanID,
+	); err != nil {
+		return Channel{}, err
+	}
 	if clearHistory {
+		if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE channel_id = ?`, cleanID); err != nil {
+			return Channel{}, err
+		}
 		if _, err := tx.Exec(`DELETE FROM assistant_messages WHERE channel_id = ?`, cleanID); err != nil {
 			return Channel{}, err
 		}
@@ -617,11 +659,11 @@ func (s *Store) AppendMessage(m Message) (Message, error) {
 	}
 	res, err := s.db.Exec(
 		`INSERT INTO assistant_messages(
-			channel_id, context_epoch, role, content, model,
+			channel_id, context_epoch, topic_id, reply_to_id, role, content, model,
 			prompt_tokens, cached_tokens, completion_tokens, cost_usd,
 			tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ChannelID, max(m.ContextEpoch, 1), m.Role, m.Content, m.Model,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ChannelID, max(m.ContextEpoch, 1), strings.TrimSpace(m.TopicID), m.ReplyToID, m.Role, m.Content, m.Model,
 		m.PromptTokens, m.CachedTokens, m.CompletionTokens, m.CostUSD,
 		m.ToolCallsJSON, m.ToolCallID, widgetsRaw, m.Source, m.ExternalID, obs, m.CreatedAt,
 	)
@@ -647,12 +689,16 @@ func (s *Store) UpdateMessageContent(id int64, content string) error {
 	return err
 }
 
-func scanMessage(rows *sql.Rows) (Message, error) {
+const messageSelectCols = `id, channel_id, context_epoch, topic_id, reply_to_id, role, content, model,
+	prompt_tokens, cached_tokens, completion_tokens, cost_usd,
+	tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at`
+
+func scanMessage(scanner interface{ Scan(...any) error }) (Message, error) {
 	var m Message
 	var widgetsRaw string
 	var obs int
-	if err := rows.Scan(
-		&m.ID, &m.ChannelID, &m.ContextEpoch, &m.Role, &m.Content, &m.Model,
+	if err := scanner.Scan(
+		&m.ID, &m.ChannelID, &m.ContextEpoch, &m.TopicID, &m.ReplyToID, &m.Role, &m.Content, &m.Model,
 		&m.PromptTokens, &m.CachedTokens, &m.CompletionTokens, &m.CostUSD,
 		&m.ToolCallsJSON, &m.ToolCallID, &widgetsRaw, &m.Source, &m.ExternalID, &obs, &m.CreatedAt,
 	); err != nil {
@@ -667,111 +713,17 @@ func scanMessage(rows *sql.Rows) (Message, error) {
 
 // ListMessages returns chronological messages for a channel (capped by limit).
 func (s *Store) ListMessages(channelID string, limit int) ([]Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	rows, err := s.db.Query(
-		`SELECT id, channel_id, context_epoch, role, content, model,
-		        prompt_tokens, cached_tokens, completion_tokens, cost_usd,
-		        tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at
-		 FROM assistant_messages
-		 WHERE channel_id = ?
-		 ORDER BY id DESC LIMIT ?`,
-		channelID, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var rev []Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		rev = append(rev, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev, nil
+	return s.ListMessagesByTopic(channelID, "", limit)
 }
 
 // ListContextMessages returns unobserved messages for the active (channel_id, context_epoch).
 func (s *Store) ListContextMessages(channelID string, epoch, limit int) ([]Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if limit <= 0 {
-		limit = 40
-	}
-	rows, err := s.db.Query(
-		`SELECT id, channel_id, context_epoch, role, content, model,
-		        prompt_tokens, cached_tokens, completion_tokens, cost_usd,
-		        tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at
-		 FROM assistant_messages
-		 WHERE channel_id = ? AND context_epoch = ? AND observed = 0
-		 ORDER BY id DESC LIMIT ?`,
-		channelID, max(epoch, 1), limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var rev []Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		rev = append(rev, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev, nil
+	return s.ListTopicContextMessages(channelID, epoch, "", limit)
 }
 
 // ListUnobservedMessages returns unobserved user/assistant messages across channels for Observational Memory.
 func (s *Store) ListUnobservedMessages(channelID string, limit int) ([]Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if limit <= 0 {
-		limit = 200
-	}
-	query := `SELECT id, channel_id, context_epoch, role, content, model,
-	        prompt_tokens, cached_tokens, completion_tokens, cost_usd,
-	        tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at
-	 FROM assistant_messages
-	 WHERE observed = 0 AND role IN ('user', 'assistant')`
-	var args []any
-	if channelID != "" {
-		query += " AND channel_id = ?"
-		args = append(args, channelID)
-	}
-	query += " ORDER BY id ASC LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return s.listUnobservedWhere(channelID, "", limit)
 }
 
 // MarkMessagesObserved marks message IDs <= maxID as observed.
@@ -788,44 +740,7 @@ func (s *Store) MarkMessagesObserved(channelID string, maxID int64) error {
 
 // EnqueueInbox inserts an event into assistant_inbox (deduplicating on dedupe_key).
 func (s *Store) EnqueueInbox(channelID, source, dedupeKey string, payload any, modelOverride string) (InboxEvent, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if dedupeKey == "" {
-		dedupeKey = randomHexID("ev")
-	}
-	rawPayload := "{}"
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return InboxEvent{}, false, err
-		}
-		rawPayload = string(b)
-	}
-	now := registry.NowISO()
-	res, err := s.db.Exec(
-		`INSERT OR IGNORE INTO assistant_inbox(channel_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, 'queued', '', ?, ?)`,
-		cmp.Or(channelID, "general"), source, dedupeKey, rawPayload, strings.TrimSpace(modelOverride), now, now,
-	)
-	if err != nil {
-		return InboxEvent{}, false, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return InboxEvent{}, false, nil
-	}
-	id, _ := res.LastInsertId()
-	return InboxEvent{
-		ID:            id,
-		ChannelID:     cmp.Or(channelID, "general"),
-		Source:        source,
-		DedupeKey:     dedupeKey,
-		PayloadJSON:   rawPayload,
-		ModelOverride: strings.TrimSpace(modelOverride),
-		Status:        "queued",
-		CreatedAt:     now,
-		UpdatedAt:     now,
-	}, true, nil
+	return s.EnqueueInboxTopic(channelID, "", source, dedupeKey, payload, modelOverride)
 }
 
 // RecoverRunningInbox resets stale 'running' inbox rows back to 'queued' on daemon startup.
@@ -866,9 +781,9 @@ func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent
 	return chosen, nil
 }
 
-func (s *Store) nextQueuedInboxLocked(busyChannels map[string]struct{}) (*InboxEvent, error) {
+func (s *Store) nextQueuedInboxLocked(busyKeys map[string]struct{}) (*InboxEvent, error) {
 	rows, err := s.db.Query(
-		`SELECT id, channel_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
+		`SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
 		 FROM assistant_inbox
 		 WHERE status = 'queued'
 		 ORDER BY id ASC`,
@@ -879,10 +794,10 @@ func (s *Store) nextQueuedInboxLocked(busyChannels map[string]struct{}) (*InboxE
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var ev InboxEvent
-		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
+		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
 			return nil, scanErr
 		}
-		if _, busy := busyChannels[ev.ChannelID]; busy {
+		if _, busy := busyKeys[runKey(ev.ChannelID, ev.TopicID)]; busy {
 			continue
 		}
 		return &ev, nil
@@ -938,7 +853,7 @@ func (s *Store) ListInbox(status string, limit int) ([]InboxEvent, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query := `SELECT id, channel_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at FROM assistant_inbox`
+	query := `SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at FROM assistant_inbox`
 	var args []any
 	if clean := strings.TrimSpace(status); clean != "" {
 		query += ` WHERE status = ?`
@@ -954,7 +869,7 @@ func (s *Store) ListInbox(status string, limit int) ([]InboxEvent, error) {
 	var out []InboxEvent
 	for rows.Next() {
 		var ev InboxEvent
-		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
+		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
 			return nil, scanErr
 		}
 		out = append(out, ev)
@@ -1223,11 +1138,23 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 	a.CreatedAt = cmp.Or(a.CreatedAt, registry.NowISO())
 	_, err := s.db.Exec(
 		`INSERT INTO assistant_approvals(
-			id, channel_id, message_id, tool_name, server_name, args_json, summary,
+			id, channel_id, topic_id, message_id, tool_name, server_name, args_json, summary,
 			risk_level, status, decision_note, result_json, created_at, decided_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
-		a.ID, a.ChannelID, a.MessageID, a.ToolName, a.ServerName, a.ArgsJSON, a.Summary,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, a.ToolName, a.ServerName, a.ArgsJSON, a.Summary,
 		a.RiskLevel, a.Status, a.CreatedAt,
+	)
+	return a, err
+}
+
+const approvalSelectCols = `id, channel_id, topic_id, message_id, tool_name, server_name, args_json, summary,
+	risk_level, status, decision_note, result_json, created_at, decided_at`
+
+func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
+	var a Approval
+	err := scanner.Scan(
+		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
+		&a.RiskLevel, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
 	)
 	return a, err
 }
@@ -1239,9 +1166,7 @@ func (s *Store) ListApprovals(status string, limit int) ([]Approval, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	query := `SELECT id, channel_id, message_id, tool_name, server_name, args_json, summary,
-		risk_level, status, decision_note, result_json, created_at, decided_at
-		FROM assistant_approvals`
+	query := `SELECT ` + approvalSelectCols + ` FROM assistant_approvals`
 	var args []any
 	if status != "" {
 		query += " WHERE status = ?"
@@ -1256,11 +1181,8 @@ func (s *Store) ListApprovals(status string, limit int) ([]Approval, error) {
 	defer func() { _ = rows.Close() }()
 	var out []Approval
 	for rows.Next() {
-		var a Approval
-		if err := rows.Scan(
-			&a.ID, &a.ChannelID, &a.MessageID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
-			&a.RiskLevel, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
-		); err != nil {
+		a, err := scanApproval(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -1272,15 +1194,9 @@ func (s *Store) ListApprovals(status string, limit int) ([]Approval, error) {
 func (s *Store) GetApproval(id string) (*Approval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var a Approval
-	err := s.db.QueryRow(
-		`SELECT id, channel_id, message_id, tool_name, server_name, args_json, summary,
-		 risk_level, status, decision_note, result_json, created_at, decided_at
-		 FROM assistant_approvals WHERE id = ?`, strings.TrimSpace(id),
-	).Scan(
-		&a.ID, &a.ChannelID, &a.MessageID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
-		&a.RiskLevel, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
-	)
+	a, err := scanApproval(s.db.QueryRow(
+		`SELECT `+approvalSelectCols+` FROM assistant_approvals WHERE id = ?`, strings.TrimSpace(id),
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, newErr(fmt.Sprintf("approval %q not found", id), http.StatusNotFound)
 	}
@@ -1310,15 +1226,10 @@ func (s *Store) DecideApproval(id string, approve bool, note string) (Approval, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return Approval{}, newErr("approval not found or already decided", http.StatusConflict)
 	}
-	var a Approval
-	if err := s.db.QueryRow(
-		`SELECT id, channel_id, message_id, tool_name, server_name, args_json, summary,
-		 risk_level, status, decision_note, result_json, created_at, decided_at
-		 FROM assistant_approvals WHERE id = ?`, strings.TrimSpace(id),
-	).Scan(
-		&a.ID, &a.ChannelID, &a.MessageID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
-		&a.RiskLevel, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
-	); err != nil {
+	a, err := scanApproval(s.db.QueryRow(
+		`SELECT `+approvalSelectCols+` FROM assistant_approvals WHERE id = ?`, strings.TrimSpace(id),
+	))
+	if err != nil {
 		return Approval{}, err
 	}
 	return a, nil
@@ -1331,18 +1242,6 @@ func (s *Store) SetApprovalResult(id, status, resultJSON string) error {
 	_, err := s.db.Exec(
 		`UPDATE assistant_approvals SET status = ?, result_json = ? WHERE id = ?`,
 		status, resultJSON, id,
-	)
-	return err
-}
-
-// CancelPendingApprovalsByTool cancels pending approvals for a given tool on a channel.
-func (s *Store) CancelPendingApprovalsByTool(channelID, toolName string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.Exec(
-		`UPDATE assistant_approvals SET status = 'cancelled', decided_at = ?
-		 WHERE channel_id = ? AND tool_name = ? AND status = 'pending'`,
-		registry.NowISO(), strings.TrimSpace(channelID), strings.TrimSpace(toolName),
 	)
 	return err
 }
@@ -1374,6 +1273,7 @@ func (s *Store) UpsertFrontierGrant(g FrontierGrant) (FrontierGrant, error) {
 	defer s.mu.Unlock()
 	now := registry.NowISO()
 	g.ChannelID = cmp.Or(strings.TrimSpace(g.ChannelID), "general")
+	g.TopicID = strings.TrimSpace(g.TopicID)
 	g.ContextEpoch = max(g.ContextEpoch, 1)
 	g.MaxTurns = max(g.MaxTurns, 1)
 	if g.MaxCostUSD <= 0 {
@@ -1383,10 +1283,10 @@ func (s *Store) UpsertFrontierGrant(g FrontierGrant) (FrontierGrant, error) {
 	g.UpdatedAt = now
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_frontier_grants(
-			channel_id, context_epoch, topic_summary, turns_used, max_turns,
+			channel_id, topic_id, context_epoch, topic_summary, turns_used, max_turns,
 			cost_usd, max_cost_usd, expires_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(channel_id) DO UPDATE SET
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(channel_id, topic_id) DO UPDATE SET
 			context_epoch = excluded.context_epoch,
 			topic_summary = excluded.topic_summary,
 			turns_used = excluded.turns_used,
@@ -1396,7 +1296,7 @@ func (s *Store) UpsertFrontierGrant(g FrontierGrant) (FrontierGrant, error) {
 			expires_at = excluded.expires_at,
 			created_at = excluded.created_at,
 			updated_at = excluded.updated_at`,
-		g.ChannelID, g.ContextEpoch, g.TopicSummary, g.TurnsUsed, g.MaxTurns,
+		g.ChannelID, g.TopicID, g.ContextEpoch, g.TopicSummary, g.TurnsUsed, g.MaxTurns,
 		g.CostUSD, g.MaxCostUSD, g.ExpiresAt, g.CreatedAt, g.UpdatedAt,
 	); err != nil {
 		return FrontierGrant{}, err
@@ -1404,58 +1304,19 @@ func (s *Store) UpsertFrontierGrant(g FrontierGrant) (FrontierGrant, error) {
 	return g, nil
 }
 
-// GetActiveFrontierGrant returns the active frontier topic grant if valid for epoch, time, turns, and cost.
+// GetActiveFrontierGrant returns the active frontier topic grant for channelID (legacy or most recent topic).
 func (s *Store) GetActiveFrontierGrant(channelID string, epoch int, now time.Time) (*FrontierGrant, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var g FrontierGrant
-	err := s.db.QueryRow(
-		`SELECT channel_id, context_epoch, topic_summary, turns_used, max_turns,
-		        cost_usd, max_cost_usd, expires_at, created_at, updated_at
-		 FROM assistant_frontier_grants WHERE channel_id = ?`,
-		strings.TrimSpace(channelID),
-	).Scan(
-		&g.ChannelID, &g.ContextEpoch, &g.TopicSummary, &g.TurnsUsed, &g.MaxTurns,
-		&g.CostUSD, &g.MaxCostUSD, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if g.ContextEpoch != max(epoch, 1) || g.TurnsUsed >= g.MaxTurns || g.CostUSD >= g.MaxCostUSD {
-		return nil, nil
-	}
-	exp, pErr := time.Parse(time.RFC3339, g.ExpiresAt)
-	if pErr != nil || !now.UTC().Before(exp.UTC()) {
-		return nil, nil
-	}
-	return &g, nil
+	return s.GetActiveTopicFrontierGrant(channelID, "", epoch, now)
 }
 
-// RecordFrontierGrantUsage increments turns_used and cost_usd and slides expires_at forward.
+// RecordFrontierGrantUsage increments turns_used and cost_usd for a channel grant.
 func (s *Store) RecordFrontierGrantUsage(channelID string, addCostUSD float64, newExpiresAt string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.Exec(
-		`UPDATE assistant_frontier_grants
-		 SET turns_used = turns_used + 1,
-		     cost_usd = cost_usd + ?,
-		     expires_at = CASE WHEN ? != '' THEN ? ELSE expires_at END,
-		     updated_at = ?
-		 WHERE channel_id = ?`,
-		max(addCostUSD, 0.0), newExpiresAt, newExpiresAt, registry.NowISO(), strings.TrimSpace(channelID),
-	)
-	return err
+	return s.RecordTopicFrontierGrantUsage(channelID, "", addCostUSD, newExpiresAt)
 }
 
-// DeleteFrontierGrant removes any frontier topic grant for channelID.
+// DeleteFrontierGrant removes all frontier topic grants for channelID.
 func (s *Store) DeleteFrontierGrant(channelID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ?`, strings.TrimSpace(channelID))
-	return err
+	return s.DeleteTopicFrontierGrant(channelID, "")
 }
 
 // AddOutbox stores an outbound proactive notification.
