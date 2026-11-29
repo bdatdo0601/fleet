@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/bdatdo0601/fleet/internal/node"
+	_ "modernc.org/sqlite"
 )
 
 func TestRunHookForwardsToLocalNodeUDSAndOutputsValidJSON(t *testing.T) {
@@ -51,5 +53,76 @@ func TestRunHookForwardsToLocalNodeUDSAndOutputsValidJSON(t *testing.T) {
 	env := <-gotCh
 	if env.RawID != "sess-9999" || env.State != "working" || env.ClaudeSocket != "/tmp/claude-msg.sock" || env.ClaudeToken != "secret-tok" {
 		t.Fatalf("unexpected forwarded HookEnvelope: %+v", env)
+	}
+}
+
+func TestRunHookSuppressesClaudeAndAgySubagents(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-sub-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+
+	agyDir := t.TempDir()
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", agyDir)
+	db, err := sql.Open("sqlite", filepath.Join(agyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL DEFAULT '',
+			workspace_uris TEXT NOT NULL DEFAULT '[]',
+			last_modified_time TEXT NOT NULL DEFAULT '',
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			nesting_depth INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE TABLE conversation_parents (
+			conversation_id TEXT PRIMARY KEY,
+			parent_id TEXT NOT NULL
+		);
+		INSERT INTO conversation_parents(conversation_id, parent_id) VALUES ('agy-sub-db', 'agy-parent');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	forwarded := 0
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		forwarded++
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	// 1. Claude subagent via agent_id.
+	var claudeOut bytes.Buffer
+	rc, err := RunHook("claude", strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"cl-sub","agent_id":"sub-1","cwd":"/tmp"}`), &claudeOut, "")
+	if err != nil || rc != 0 || strings.TrimSpace(claudeOut.String()) != "{}" {
+		t.Fatalf("claude subagent RunHook unexpected: rc=%d err=%v out=%q", rc, err, claudeOut.String())
+	}
+
+	// 2. Antigravity subagent via conversation_parents table still outputs allow without forwarding.
+	var agyOut bytes.Buffer
+	rc, err = RunHook("antigravity", strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"agy-sub-db","workspacePaths":["/tmp"]}`), &agyOut, "")
+	if err != nil || rc != 0 || !strings.Contains(agyOut.String(), `"decision":"allow"`) {
+		t.Fatalf("agy subagent RunHook unexpected: rc=%d err=%v out=%q", rc, err, agyOut.String())
+	}
+
+	// 3. Antigravity subagent via parentConversationId payload field.
+	var agyPayloadOut bytes.Buffer
+	rc, err = RunHook("antigravity", strings.NewReader(`{"hookEventName":"Stop","conversationId":"agy-sub-hook","parentConversationId":"agy-parent"}`), &agyPayloadOut, "")
+	if err != nil || rc != 0 || !strings.Contains(agyPayloadOut.String(), `"decision":"allow"`) {
+		t.Fatalf("agy payload subagent RunHook unexpected: rc=%d err=%v out=%q", rc, err, agyPayloadOut.String())
+	}
+
+	if forwarded != 0 {
+		t.Fatalf("expected 0 forwarded hooks for subagents, got %d", forwarded)
 	}
 }

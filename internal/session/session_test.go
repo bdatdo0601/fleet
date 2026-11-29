@@ -1418,3 +1418,63 @@ func TestDiscoverUnapprovedClaudeMCPServersAndArgs(t *testing.T) {
 		t.Fatalf("unexpected disabledMcpjsonServers: %+v", settings)
 	}
 }
+
+func TestLookupAgySubagentParentAndMetadataParsing(t *testing.T) {
+	agyDir := t.TempDir()
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", agyDir)
+
+	db, err := sql.Open("sqlite", filepath.Join(agyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL DEFAULT '',
+			workspace_uris TEXT NOT NULL DEFAULT '[]',
+			last_modified_time TEXT NOT NULL DEFAULT '',
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			nesting_depth INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE TABLE conversation_parents (
+			conversation_id TEXT PRIMARY KEY,
+			parent_id TEXT NOT NULL
+		);
+		INSERT INTO conversation_parents(conversation_id, parent_id) VALUES ('sub-parents', 'root-1');
+		INSERT INTO conversation_summaries(conversation_id, parent_conversation_id, nesting_depth) VALUES
+			('sub-summary', 'root-1', 1),
+			('sub-depth-only', '', 1),
+			('root-1', '', 0);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	if p, ok := LookupAgySubagentParent("sub-parents"); !ok || p != "root-1" {
+		t.Fatalf("sub-parents expected (root-1, true), got (%q, %v)", p, ok)
+	}
+	if p, ok := LookupAgySubagentParent("sub-summary"); !ok || p != "root-1" {
+		t.Fatalf("sub-summary expected (root-1, true), got (%q, %v)", p, ok)
+	}
+	if _, ok := LookupAgySubagentParent("sub-depth-only"); !ok {
+		t.Fatalf("expected nesting_depth > 0 to be detected as subagent")
+	}
+	if IsAgySubagentConversation("root-1") {
+		t.Fatalf("expected root-1 not to be detected as subagent")
+	}
+
+	// Verify CheckAgyConversationStatus still detects subagents from SQLite even if no Hub is running,
+	// and verify Hub JSON metadata fields decode rootConversationId/parentConversationId cleanly.
+	st, err := CheckAgyConversationStatus("sub-parents")
+	if err != nil || !st.IsSubagent || st.ParentID != "root-1" {
+		t.Fatalf("expected CheckAgyConversationStatus to report subagent without Hub, got %+v err=%v", st, err)
+	}
+	var conv agyConversation
+	raw := `{"id":"sub-hub","metadata":{"rootConversationId":"root-1","parentConversationId":"root-1"},"annotations":{"title":""}}`
+	if err := json.Unmarshal([]byte(raw), &conv); err != nil {
+		t.Fatal(err)
+	}
+	if conv.Metadata.RootConversationID != "root-1" || conv.Metadata.ParentConversationID != "root-1" {
+		t.Fatalf("unexpected decoded metadata: %+v", conv.Metadata)
+	}
+}

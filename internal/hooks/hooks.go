@@ -333,7 +333,13 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		stdout = os.Stdout
 	}
 	in, event, rawID, cwd, transcriptPath := parseHookInput(harness, stdin)
-	if os.Getenv("FLEET_SESSION_TARGET") != "" && !isSubagentHook(&in) && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
+	if isSubagentHook(&in) || (harness == "antigravity" && rawID != "" && rawID != "agy" && session.IsAgySubagentConversation(rawID)) {
+		output := formatHookOutput(harness, event, "", "", "")
+		b, _ := json.Marshal(output)
+		_, _ = stdout.Write(append(b, '\n'))
+		return 0, nil
+	}
+	if os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
 		session.RecordHookState(harness, rawID, cwd, transcriptPath)
 	}
 

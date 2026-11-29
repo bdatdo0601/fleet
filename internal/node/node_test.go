@@ -84,10 +84,10 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 			}
 			return []session.AgyAppSessionInfo{{Name: "agy-one", ConversationID: convID, Directory: t.TempDir()}}
 		},
-		CheckAgyStatusFn: func(id string) (bool, bool, string, error) {
+		CheckAgyStatusFn: func(id string) (session.AgyConversationStatus, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			return archived, false, "Redesign Chat", nil
+			return session.AgyConversationStatus{Archived: archived, Title: "Redesign Chat"}, nil
 		},
 	})
 	if err != nil {
@@ -238,5 +238,117 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 	})
 	if spCapErr == nil || spCapErr.Code != agents.ErrCodeCapabilityUnsupported {
 		t.Fatalf("expected capability_unsupported for claude:app, got %+v", spCapErr)
+	}
+}
+
+func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
+	hub, err := agents.Open(filepath.Join(t.TempDir(), "agents.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hub.Close() })
+
+	var isSub bool
+	var mu sync.Mutex
+	pushed := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/node/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, upErr := ws.Upgrade(w, r)
+		if upErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			raw, rErr := conn.ReadText(r.Context())
+			if rErr != nil {
+				return
+			}
+			var f agents.NodeFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			if f.Type == "event" && f.Event != nil {
+				mu.Lock()
+				pushed++
+				mu.Unlock()
+				_, _ = hub.ApplyNodeEvent("laptop", *f.Event)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	d, err := New(Opts{
+		Device:            "laptop",
+		APIURL:            srv.URL,
+		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+		ReconcileInterval: time.Hour,
+		CheckAgyStatusFn: func(id string) (session.AgyConversationStatus, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return session.AgyConversationStatus{IsSubagent: isSub, ParentID: "parent-1"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	go func() { _ = d.Run(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+
+	// 1. Subagent flag already true on first hook -> ProcessHook drops it before tracking/sending.
+	mu.Lock()
+	isSub = true
+	mu.Unlock()
+	d.ProcessHook(HookEnvelope{
+		Harness: "antigravity",
+		Event:   "PreToolUse",
+		RawID:   "sub-direct",
+		CWD:     t.TempDir(),
+		State:   "working",
+	})
+	d.mu.Lock()
+	_, trackedDirect := d.sessions["sub-direct"]
+	d.mu.Unlock()
+	if trackedDirect {
+		t.Fatalf("expected sub-direct not to be tracked in node daemon")
+	}
+
+	// 2. Race: hook arrives before SQLite DB records subagent row; Reconcile catches it later and purges hub.
+	mu.Lock()
+	isSub = false
+	mu.Unlock()
+	d.ProcessHook(HookEnvelope{
+		Harness: "antigravity",
+		Event:   "PreToolUse",
+		RawID:   "sub-late",
+		CWD:     t.TempDir(),
+		State:   "working",
+	})
+	time.Sleep(50 * time.Millisecond)
+	allBefore, _ := hub.ListSessions("", "", "", "", true)
+	if len(allBefore) != 1 || allBefore[0].FullRawID != "sub-late" {
+		t.Fatalf("expected sub-late seeded before flag flips, got %+v", allBefore)
+	}
+
+	mu.Lock()
+	isSub = true
+	mu.Unlock()
+	d.Reconcile()
+	time.Sleep(50 * time.Millisecond)
+
+	allAfter, _ := hub.ListSessions("", "", "", "", true)
+	if len(allAfter) != 0 {
+		t.Fatalf("expected sub-late purged completely from Hub on Reconcile, got %+v", allAfter)
+	}
+	d.mu.Lock()
+	_, stillTracked := d.sessions["sub-late"]
+	d.mu.Unlock()
+	if stillTracked {
+		t.Fatalf("expected sub-late removed from daemon tracked map")
 	}
 }

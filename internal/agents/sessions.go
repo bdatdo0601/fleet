@@ -426,6 +426,25 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 	if err != nil {
 		return Session{}, nil, nil, false, err
 	}
+	if state == "closed" && strings.TrimSpace(snap.CloseReason) == "subagent" {
+		_, _ = tx.Exec("DELETE FROM session_events WHERE session_id = ?", sid)
+		_, _ = tx.Exec("DELETE FROM session_artifacts WHERE session_id = ?", sid)
+		_, _ = tx.Exec("DELETE FROM session_notes WHERE session_id = ?", sid)
+		_, _ = tx.Exec("DELETE FROM session_watches WHERE target_session = ? OR watcher_session = ?", sid, sid)
+		_, _ = tx.Exec("DELETE FROM sessions WHERE session_id = ?", sid)
+		if err := tx.Commit(); err != nil {
+			return Session{}, nil, nil, false, err
+		}
+		return Session{
+			SessionID:   sid,
+			Device:      device,
+			Harness:     normHarness,
+			Backend:     cmp.Or(strings.TrimSpace(snap.Backend), BackendApp),
+			FullRawID:   fullRaw,
+			State:       "closed",
+			CloseReason: "subagent",
+		}, nil, nil, false, nil
+	}
 	if existing != nil && existing.state == "closed" && state != "closed" && eventKind == "" {
 		return rowToSession(existing, nowUTC), nil, nil, false, nil
 	}

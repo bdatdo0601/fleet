@@ -134,7 +134,7 @@ func (d *Daemon) isPIDAlive(pid int) bool {
 	return pidAlive(pid)
 }
 
-func (d *Daemon) checkAgyStatus(convID string) (archived, notFound bool, title string, err error) {
+func (d *Daemon) checkAgyStatus(convID string) (session.AgyConversationStatus, error) {
 	if d.opts.CheckAgyStatusFn != nil {
 		return d.opts.CheckAgyStatusFn(convID)
 	}
@@ -214,22 +214,27 @@ func (d *Daemon) reconcileOne(rawID string) {
 	harness, backend, cwd, pid := ts.harness, ts.backend, ts.cwd, ts.pid
 	d.mu.Unlock()
 
-	// Authoritative Agy UI archive / deletion check.
+	// Authoritative Agy UI archive / deletion / subagent check.
 	if harness == "antigravity" && backend == agents.BackendApp {
-		archived, notFound, title, err := d.checkAgyStatus(rawID)
-		if err == nil && (archived || notFound) {
+		st, err := d.checkAgyStatus(rawID)
+		if err == nil && st.IsSubagent {
+			session.ForgetAgyAppSessionByID(rawID)
+			d.closeTrackedSession(rawID, "subagent")
+			return
+		}
+		if err == nil && (st.Archived || st.NotFound) {
 			reason := "archived_in_ui"
-			if notFound {
+			if st.NotFound {
 				reason = "deleted_in_ui"
 			}
 			session.ForgetAgyAppSessionByID(rawID)
 			d.closeTrackedSession(rawID, reason)
 			return
 		}
-		if err == nil && title != "" {
+		if err == nil && st.Title != "" {
 			d.mu.Lock()
 			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
-				cur.title = title
+				cur.title = st.Title
 			}
 			d.mu.Unlock()
 		}

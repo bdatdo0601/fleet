@@ -64,7 +64,7 @@ type Opts struct {
 	ProbeProvidersFn   func() []agents.ProviderProfile
 	ProbeSocketFn      func(string) bool
 	PIDAliveFn         func(int) bool
-	CheckAgyStatusFn   func(string) (archived, notFound bool, title string, err error)
+	CheckAgyStatusFn   func(string) (session.AgyConversationStatus, error)
 	ListAgyAppFn       func() []session.AgyAppSessionInfo
 	CollectArtifactsFn func(harness, rawID, cwd string) []agents.ArtifactInfo
 	ReadArtifactFn     func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
@@ -258,6 +258,15 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 	if state == "closed" {
 		d.closeTrackedSession(rawID, "session_end_hook")
 		return
+	}
+
+	d.mu.Lock()
+	_, alreadyTracked := d.sessions[rawID]
+	d.mu.Unlock()
+	if !alreadyTracked && normHarness == "antigravity" {
+		if st, err := d.checkAgyStatus(rawID); err == nil && st.IsSubagent {
+			return
+		}
 	}
 
 	d.mu.Lock()

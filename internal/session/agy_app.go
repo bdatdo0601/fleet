@@ -39,8 +39,10 @@ type agyHubInfo struct {
 type agyConversation struct {
 	ID       string `json:"id"`
 	Metadata struct {
-		ProjectID string   `json:"projectId"`
-		Tags      []string `json:"tags"`
+		ProjectID            string   `json:"projectId"`
+		Tags                 []string `json:"tags"`
+		RootConversationID   string   `json:"rootConversationId"`
+		ParentConversationID string   `json:"parentConversationId"`
 	} `json:"metadata"`
 	Annotations struct {
 		Title    string `json:"title"`
@@ -50,6 +52,15 @@ type agyConversation struct {
 		Summary  string `json:"summary"`
 		RunState string `json:"runState"`
 	} `json:"state"`
+}
+
+// AgyConversationStatus describes the Antigravity UI & subagent status of a conversation.
+type AgyConversationStatus struct {
+	Archived   bool
+	NotFound   bool
+	IsSubagent bool
+	ParentID   string
+	Title      string
 }
 
 type connectError struct {
@@ -409,20 +420,88 @@ func ListAgyAppSessions() []AgyAppSessionInfo {
 	return out
 }
 
-// CheckAgyConversationStatus queries Antigravity's local Hub for a conversation's archived/missing state and title.
-func CheckAgyConversationStatus(conversationID string) (archived, notFound bool, title string, err error) {
+// LookupAgySubagentParent checks Antigravity's local SQLite summary DB to determine
+// whether conversationID is a child/subagent conversation and returns its parent ID if recorded.
+func LookupAgySubagentParent(conversationID string) (string, bool) {
+	cid := strings.TrimSpace(conversationID)
+	if cid == "" {
+		return "", false
+	}
+	dbPath := filepath.Join(agyAppDataDir(), "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return "", false
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(2000)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = db.Close() }()
+
+	var parentID string
+	if err := db.QueryRow(
+		`SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1`,
+		cid,
+	).Scan(&parentID); err == nil && strings.TrimSpace(parentID) != "" {
+		return strings.TrimSpace(parentID), true
+	}
+
+	var parentConvID string
+	var nestingDepth int
+	if err := db.QueryRow(
+		`SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`,
+		cid,
+	).Scan(&parentConvID, &nestingDepth); err == nil && (strings.TrimSpace(parentConvID) != "" || nestingDepth > 0) {
+		return strings.TrimSpace(parentConvID), true
+	}
+	return "", false
+}
+
+// IsAgySubagentConversation reports whether conversationID is a child/subagent Antigravity conversation.
+func IsAgySubagentConversation(conversationID string) bool {
+	_, ok := LookupAgySubagentParent(conversationID)
+	return ok
+}
+
+// CheckAgyConversationStatus queries Antigravity's local Hub and summary DB for archived/missing/subagent state and title.
+func CheckAgyConversationStatus(conversationID string) (AgyConversationStatus, error) {
+	parentID, isSub := LookupAgySubagentParent(conversationID)
 	hub, hErr := discoverAgyHub()
 	if hErr != nil {
-		return false, false, "", hErr
+		if isSub {
+			return AgyConversationStatus{IsSubagent: true, ParentID: parentID}, nil
+		}
+		return AgyConversationStatus{}, hErr
 	}
 	conv, gErr := agyGetConversation(hub, conversationID)
 	if gErr != nil {
 		if isConnectNotFound(gErr) {
-			return false, true, "", nil
+			return AgyConversationStatus{NotFound: true, IsSubagent: isSub, ParentID: parentID}, nil
 		}
-		return false, false, "", gErr
+		if isSub {
+			return AgyConversationStatus{IsSubagent: true, ParentID: parentID}, nil
+		}
+		return AgyConversationStatus{}, gErr
 	}
-	return conv.Annotations.Archived, false, strings.TrimSpace(conv.Annotations.Title), nil
+	metaParent := strings.TrimSpace(conv.Metadata.ParentConversationID)
+	metaRoot := strings.TrimSpace(conv.Metadata.RootConversationID)
+	if metaParent != "" {
+		isSub = true
+		parentID = cmp.Or(parentID, metaParent)
+	} else if metaRoot != "" && conv.ID != "" && metaRoot != conv.ID {
+		isSub = true
+		parentID = cmp.Or(parentID, metaRoot)
+	}
+	return AgyConversationStatus{
+		Archived:   conv.Annotations.Archived,
+		IsSubagent: isSub,
+		ParentID:   parentID,
+		Title:      strings.TrimSpace(conv.Annotations.Title),
+	}, nil
 }
 
 // ForgetAgyAppSessionByID removes local tracking state files for an archived/deleted Antigravity conversation.
