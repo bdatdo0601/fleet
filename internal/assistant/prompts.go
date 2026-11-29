@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/styleguide"
 )
 
 func isAutoApproveDirective(key string) bool {
@@ -228,12 +230,23 @@ func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Mes
 	return e.buildPromptMessagesWithContext(ctx, ch, tail, slashAliases, "", "")
 }
 
+func readSoulAndStyle(v *Vault) string {
+	if v == nil {
+		return ""
+	}
+	soul, _ := v.ReadFile("_agent/SOUL.md")
+	style, _ := v.ReadFile(styleguide.VaultRelPath)
+	if trimmed := strings.TrimSpace(style); trimmed != "" {
+		return soul + "\n\n" + trimmed + "\n"
+	}
+	return soul
+}
+
 func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
 	v, _ := e.vault()
-	var soul, reflections, observations, fleetCtx string
+	var reflections, observations, fleetCtx string
 	var skills []Skill
 	if v != nil {
-		soul, _ = v.ReadFile("_agent/SOUL.md")
 		reflections, _ = v.ReadFile("_agent/memory/REFLECTIONS.md")
 		observations, _ = v.ReadFile("_agent/memory/OBSERVATIONS.md")
 		skills, _ = v.ListSkills()
@@ -242,7 +255,7 @@ func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel,
 		fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
 	}
 	var sysStatic strings.Builder
-	sysStatic.WriteString(soul)
+	sysStatic.WriteString(readSoulAndStyle(v))
 	sysStatic.WriteString("\nCurrent UTC time: " + time.Now().UTC().Format(time.RFC3339) + "\n")
 	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
 	sysStatic.WriteString("\n## Channel & Alerting Discipline\n")

@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/bdatdo0601/fleet/internal/styleguide"
 )
 
 var vaultGitLocks sync.Map // map[string]*sync.Mutex
@@ -182,6 +184,7 @@ You are the user's calm, concise always-on chief of staff running on the Fleet l
 # Example:
 # - Check fleet_list_agents(state="waiting"); if any session has been waiting >10 minutes, send one concise notification.
 `,
+		styleguide.VaultRelPath: styleguide.DefaultGuide,
 		"_agent/memory/REFLECTIONS.md": `# Reflections
 _Condensed durable personal context and active projects._
 `,

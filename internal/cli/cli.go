@@ -38,6 +38,7 @@ Commands:
   slacker         lighthouse Slack Socket Mode dispatcher
   assistant       always-on lighthouse personal assistant, Obsidian skills & approvals
   memory          manage shared fleet agent memory and LLM curation
+  style           manage and install the shared communication style guide
   mcp             manage skills and lifecycle hooks for claude, codex, and antigravity
   agent-hook      (internal) handle a harness lifecycle hook
   version         print fleet version
@@ -81,6 +82,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"slacker":        cmdSlacker,
 		"assistant":      cmdAssistant,
 		"memory":         cmdMemory,
+		"style":          cmdStyle,
 		"mcp":            cmdMCP,
 		"agent-hook":     cmdAgentHook,
 	}

@@ -255,6 +255,20 @@ on the lighthouse across all active Macs (`admin` and `managed` alike).
 - **Async LLM curator (optional):** Configure an OpenRouter or OpenAI-compatible curator on the lighthouse from an admin Mac using 1Password (`fleet memory curator setup --provider openrouter --model openai/gpt-6-luna --op-ref "op://Vault/OpenRouter/credential"`). It runs automatically in the background to filter noise, merge duplicates, and auto-apply `global` promotions by default (opt out of any rule with `fleet memory rm`, or pass `--review-global` during setup to stage `global` promotions into `fleet memory review` / `approve` / `reject`).
 - **Human CLI curation:** `fleet memory ls|search|get|set|edit|rm|promote|history|revert|context`.
 
+## Shared communication style guide (`fleet style`)
+
+The lighthouse stores a canonical communication style guide at `_agent/STYLE.md` in the Assistant vault (seeded with an engineering-adapted ASD-STE100 guide and included in the Assistant's system prompt).
+
+- **View or update from any admin Mac or the Web Console:** Edit `_agent/STYLE.md` in Web UI `#skills` (`Agent` tab) or use `fleet style show|set|edit` (`GET /v1/style-guide` and admin `PUT /v1/style-guide`).
+- **One-off machine rollout with conflict detection:**
+  ```sh
+  fleet style check               # inspect local targets and flag drift or existing style rules
+  fleet style diff                # preview unified diffs before writing
+  fleet style install             # inject into ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, and Antigravity plugin
+  fleet style uninstall           # cleanly remove Fleet-managed blocks and plugin
+  ```
+- **Safe coexistence:** Claude and Codex use fenced `<!-- fleet:style-guide:start -->` ... `<!-- fleet:style-guide:end -->` blocks that preserve surrounding rules, while Antigravity installs a dedicated `fleet-style` global plugin (`~/.gemini/config/plugins/fleet-style/`). Conflicts prompt interactively (`[a]pply`, `[e]dit`, `[s]kip`, `[q]uit`) or require `--force` in non-interactive mode.
+
 ## Session management (`fleet session`)
 
 `fleet session` replaces the chezmoi `claude-session` and `agy-session` shell scripts with native Go session management for **Claude Code** (`claude`), **Antigravity** (`agy` / `antigravity`), and **Codex CLI** (`codex`).

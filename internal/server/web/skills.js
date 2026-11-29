@@ -275,11 +275,13 @@ export async function renderSkills(main, ctx, sub) {
     const pair = el("div", { className: "split-grid" });
     const left = el("div");
     const right = el("div");
+    const styleBox = el("div");
     pair.append(left, right);
-    body.appendChild(pair);
+    body.append(pair, styleBox);
     await Promise.all([
       renderVaultFileEditor(left, "_agent/SOUL.md", "SOUL.md", "Static system directives cached at the top of every run.", null, signal),
       renderVaultFileEditor(right, "_agent/HEARTBEAT.md", "HEARTBEAT.md", "Periodic autonomous checklist evaluated on the heartbeat timer.", null, signal),
+      renderVaultFileEditor(styleBox, "_agent/STYLE.md", "STYLE.md", "Fleet-wide communication style guide (installed on Macs via `fleet style install` and used by the Assistant).", null, signal),
     ]);
     return;
   }

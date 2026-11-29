@@ -381,6 +381,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerMemoryRoutes(mux, fleet, route)
 	registerSlackerRoutes(mux, fleet, route)
 	registerAssistantRoutes(mux, fleet, route)
+	registerStyleRoutes(mux, fleet, route)
 	registerEventRoutes(mux, fleet, route)
 	registerPersonalRoutes(mux, fleet, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, route)
