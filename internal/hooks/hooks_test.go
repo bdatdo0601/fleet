@@ -17,6 +17,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/server"
+	"github.com/bdatdo0601/fleet/internal/transcript"
 )
 
 func TestTranscriptTailParsers(t *testing.T) {
@@ -441,26 +442,26 @@ func TestReadTranscriptTailFinalAssistantCapAndDiscovery(t *testing.T) {
 	directFile := filepath.Join(slugDir, uuid+".jsonl")
 	_ = os.WriteFile(directFile, []byte("{}\n"), 0o644)
 
-	if got := FindClaudeTranscript("/Users/datdo/workspace/demo", uuid, claudeHome); got != directFile {
+	if got := transcript.FindClaude("/Users/datdo/workspace/demo", uuid, claudeHome); got != directFile {
 		t.Fatalf("direct slug match failed: got %q want %q", got, directFile)
 	}
-	if got := FindClaudeTranscript("/Users/datdo/workspace/other", uuid, claudeHome); got != directFile {
+	if got := transcript.FindClaude("/Users/datdo/workspace/other", uuid, claudeHome); got != directFile {
 		t.Fatalf("glob fallback failed: got %q want %q", got, directFile)
 	}
 	for _, bad := range []string{"", "pid-123", "../secret", "a/b", `a\b`} {
-		if got := FindClaudeTranscript("/Users/datdo/workspace/demo", bad, claudeHome); got != "" {
+		if got := transcript.FindClaude("/Users/datdo/workspace/demo", bad, claudeHome); got != "" {
 			t.Fatalf("expected empty for invalid id %q, got %q", bad, got)
 		}
 	}
 
-	// FindCodexTranscriptForSession: matches rollout-<ts>-<uuid>.jsonl.
+	// FindCodexForSession: matches rollout-<ts>-<uuid>.jsonl.
 	codexHome := filepath.Join(tmp, ".codex")
 	codexDir := filepath.Join(codexHome, "sessions", "2026", "11", "28")
 	_ = os.MkdirAll(codexDir, 0o755)
 	codexUUID := "01a21505-c4cd-71a0-bd2a-272af7cde762"
 	rolloutFile := filepath.Join(codexDir, "rollout-2026-11-28T00-00-00-"+codexUUID+".jsonl")
 	_ = os.WriteFile(rolloutFile, []byte("{}\n"), 0o644)
-	if got := FindCodexTranscriptForSession(codexUUID, "", codexHome); got != rolloutFile {
+	if got := transcript.FindCodexForSession(codexUUID, "", codexHome); got != rolloutFile {
 		t.Fatalf("codex UUID match failed: got %q want %q", got, rolloutFile)
 	}
 }

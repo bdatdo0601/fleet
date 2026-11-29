@@ -49,21 +49,6 @@ var (
 	codexIndexCache   = map[string]codexIndexCacheEntry{}
 )
 
-// FindCodexTranscript locates the most recent Codex rollout JSONL matching cwd.
-func FindCodexTranscript(cwd, codexHome string) string {
-	return transcript.FindCodex(cwd, codexHome)
-}
-
-// FindClaudeTranscript locates the Claude Code transcript JSONL for a session ID.
-func FindClaudeTranscript(cwd, fullRawID, claudeHome string) string {
-	return transcript.FindClaude(cwd, fullRawID, claudeHome)
-}
-
-// FindCodexTranscriptForSession locates a Codex rollout JSONL matching fullRawID, falling back to CWD matching.
-func FindCodexTranscriptForSession(fullRawID, cwd, codexHome string) string {
-	return transcript.FindCodexForSession(fullRawID, cwd, codexHome)
-}
-
 // FindSessionTranscript resolves the local transcript file path for a live harness session.
 func FindSessionTranscript(harness, fullRawID, cwd string) string {
 	return transcript.FindSession(harness, fullRawID, cwd)

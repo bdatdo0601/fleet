@@ -390,6 +390,11 @@ func processJob(ctx context.Context, api, localStateDir string, job agents.Job, 
 	if job.Action == "kill" || job.Action == "kill-all" {
 		return processKillJob(ctx, api, rPath, job, rec, opts)
 	}
+	if job.Action != "" && job.Action != "spawn" {
+		rec.Status = "failed"
+		rec.Error = fmt.Sprintf("unsupported worker job action %q", job.Action)
+		return postReceipt(ctx, api, rec)
+	}
 
 	existsFn := opts.SessionExists
 	if existsFn == nil {
