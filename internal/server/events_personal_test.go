@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -116,6 +117,9 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 		{http.MethodGet, "/v1/personal/vault/search?q=coffee", ""},
 		{http.MethodGet, "/v1/personal/vault/read?path=Inbox/todo.md", ""},
 		{http.MethodPost, "/v1/personal/vault/capture", `{"path":"Inbox/new.md","content":"hi"}`},
+		{http.MethodGet, "/v1/personal/location", ""},
+		{http.MethodPost, "/v1/personal/location", `{"lat":42.36,"lng":-71.05}`},
+		{http.MethodDelete, "/v1/personal/location", ""},
 	} {
 		st, _, b := doRawReq(t, srv.URL+tc.path, tc.method, tc.body, nil, "")
 		if st != http.StatusForbidden {
@@ -140,5 +144,37 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 	if st, _, _ := doRawReq(t, srv.URL+"/v1/personal/vault/capture", http.MethodPost, `{"path":"Outside/bad.md","content":"no"}`, nil, ""); st != http.StatusForbidden {
 		t.Fatalf("POST /v1/personal/vault/capture outside auto_write_dirs expected 403, got %d", st)
 	}
+
+	// Personal device can read/set/clear coarse location via /v1/personal/location and /v1/assistant/location.
+	f.Assistant.Probes.ReverseGeocode = func(_ context.Context, _, _ float64) (string, error) {
+		return "Boston, MA, US", nil
+	}
+	cfg.Location = assistant.LocationConfig{
+		Precision:    assistant.LocationPrecisionCoarse,
+		HomeAirports: []string{"BOS"},
+	}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/location", http.MethodPost, `{"lat":42.3649,"lng":-71.0549,"accuracy_m":15}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"Boston, MA, US"`) || !strings.Contains(string(b), `"lat":42.36`) {
+		t.Fatalf("POST /v1/personal/location failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/location", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"BOS"`) || !strings.Contains(string(b), `"Boston, MA, US"`) {
+		t.Fatalf("GET /v1/personal/location failed: %d (%s)", st, string(b))
+	}
 	f.IdentifyOverride = nil
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/location", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"Boston, MA, US"`) {
+		t.Fatalf("GET /v1/assistant/location failed: %d (%s)", st, string(b))
+	}
+	f.IdentifyOverride = func(string) *registry.Device { return personalDev }
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/personal/location", http.MethodDelete, "", nil, ""); st != http.StatusOK {
+		t.Fatalf("DELETE /v1/personal/location failed: %d", st)
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/location", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"unset"`) {
+		t.Fatalf("expected unset after DELETE /v1/personal/location, got %d (%s)", st, string(b))
+	}
+	f.IdentifyOverride = nil
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"nearby food","client_context":{"timezone":"America/New_York","location":{"lat":42.3649,"lng":-71.0549,"source":"web_gps"}}}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST /v1/assistant/messages with client_context failed: %d", st)
+	}
 }

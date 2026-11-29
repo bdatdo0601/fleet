@@ -200,7 +200,12 @@ func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
 			}
 
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok:%s\"}}]}\n\n", lastUser)
+			chunk, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{
+					{"delta": map[string]any{"content": fmt.Sprintf("ok:%s", lastUser)}},
+				},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 		}

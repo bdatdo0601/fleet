@@ -335,11 +335,11 @@ func fleetToolSpecs() []ToolSpec {
 			"title": strProp("Short title"), "body": strProp("Notification body"), "priority": strProp("low|normal|urgent"),
 		}, "body")),
 		makeToolSpec("render_card", "Attach a typed native UI card to this reply. Prefer this over render_widget for structured mobile cards.", schemaObj(map[string]any{
-			"kind":  strProp("choices | key_value | agents | agenda | markdown | mcp_oauth"),
+			"kind":  strProp("choices | key_value | agents | agenda | markdown | mcp_oauth | location_opt_in"),
 			"title": strProp("Card title"),
 			"data": map[string]any{
 				"type":        "object",
-				"description": "Payload matching kind: choices={choices:[{label,value}]}, key_value={key:val}, agents={agents:[{name,device,state}]}, agenda={items:[{time,title}]}, markdown={markdown}, mcp_oauth={server,provider,url,scopes,authorized,cli_command}",
+				"description": "Payload matching kind: choices={choices:[{label,value}]}, key_value={key:val}, agents={agents:[{name,device,state}]}, agenda={items:[{time,title}]}, markdown={markdown}, mcp_oauth={server,provider,url,scopes,authorized,cli_command}, location_opt_in={reason,follow_up}",
 			},
 		}, "kind", "data")),
 		makeToolSpec("render_widget", "Attach an interactive sandboxed HTML/CSS/SVG Generative UI widget to this reply (no external URLs; use CSS vars --text/--muted/--border/--accent/--surface and data-fleet-action=\"...\" for clickable prompts).", schemaObj(map[string]any{
@@ -1129,6 +1129,24 @@ func (e *Engine) buildRenderCardPayload(args map[string]any) (WidgetPayload, err
 			wp.Title = title
 		}
 		return wp, nil
+	case "location_opt_in":
+		dataMap, _ := data.(map[string]any)
+		reason := cmp.Or(strArg(dataMap, "reason"), "Enable approximate (~1 km) location sharing for maps, local search, and flights.")
+		followUp := strArg(dataMap, "follow_up")
+		resolved := e.ResolveUserLocation(nil)
+		cardData := map[string]any{
+			"reason":    reason,
+			"precision": resolved.Precision,
+			"status":    resolved.Status,
+		}
+		if followUp != "" {
+			cardData["follow_up"] = followUp
+		}
+		return WidgetPayload{
+			Kind:  "location_opt_in",
+			Title: cmp.Or(title, "Share approximate location?"),
+			Data:  cardData,
+		}, nil
 	default:
 		return WidgetPayload{}, newErr(fmt.Sprintf("unsupported render_card kind %q", kind), http.StatusBadRequest)
 	}

@@ -86,6 +86,24 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const dailyCapIn = el("input", { type: "number", step: "0.25", min: "0", value: String(routing.daily_soft_cap_usd ?? 0) });
   const topicsCfg = cfg.topics || {};
   const topicArchiveIn = el("input", { type: "number", min: "0", max: "10080", value: String(topicsCfg.auto_archive_minutes ?? 60) });
+  const locCfg = cfg.location || {};
+  const locPrecisionSel = el(
+    "select",
+    null,
+    ...[
+      { value: "coarse", label: "Coarse (~1 km, recommended)" },
+      { value: "exact", label: "Exact (~11 m)" },
+    ].map((opt) => el("option", { value: opt.value, text: opt.label, selected: (locCfg.precision || "coarse") === opt.value })),
+  );
+  const locReverseChk = el("input", { type: "checkbox", checked: locCfg.reverse_geocode !== false });
+  const locTTLIn = el("input", { type: "number", min: "5", max: "10080", value: String(locCfg.ttl_minutes ?? 360) });
+  const locHomeLabelIn = el("input", { type: "text", value: locCfg.home_label || "", placeholder: "e.g. Boston, MA" });
+  const locHomeAirportsIn = el("input", {
+    type: "text",
+    value: Array.isArray(locCfg.home_airports) ? locCfg.home_airports.join(", ") : "",
+    placeholder: "e.g. BOS or SFO, OAK, SJC",
+  });
+  const locDefaultTZIn = el("input", { type: "text", value: locCfg.default_timezone || "", placeholder: "e.g. America/New_York" });
 
   const extraVaultsList = cfg.extra_vaults || [];
   const extraVaultsIn = el("textarea", {
@@ -389,6 +407,39 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
               onNavigate("#skills/memory");
             } else {
               window.location.hash = "#skills/memory";
+            }
+          },
+        }),
+      ),
+    ),
+    el(
+      "section",
+      { className: "settings-card stack" },
+      el("h4", { className: "card-title m-0", text: "Location & Travel Defaults" }),
+      el("div", { className: "small muted", text: "Location sharing is opt-in per device. Used by Maps, Flights, and personal MCP tools." }),
+      el(
+        "div",
+        { className: "grid-2" },
+        field("Precision", locPrecisionSel),
+        field("Cache TTL (minutes)", locTTLIn),
+        field("Home City / Label (fallback)", locHomeLabelIn),
+        field("Home Airports (IATA/ICAO, comma-separated)", locHomeAirportsIn),
+        field("Default Timezone (IANA)", locDefaultTZIn),
+      ),
+      el("label", { className: "check-row" }, locReverseChk, el("span", { text: "Reverse-geocode coarse coordinates to city/region (cached)" })),
+      el(
+        "div",
+        { className: "actions-row" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "Clear Cached Location",
+          onclick: async () => {
+            try {
+              await api("DELETE", "/v1/assistant/location");
+              toast("Cleared cached server location", "ok");
+            } catch (err) {
+              toast(err.message, "error");
             }
           },
         }),
@@ -1009,6 +1060,18 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         topics: {
           ...topicsCfg,
           auto_archive_minutes: Math.max(0, Number.parseInt(topicArchiveIn.value === "" ? "60" : topicArchiveIn.value, 10) || 0),
+        },
+        location: {
+          ...locCfg,
+          precision: locPrecisionSel.value || "coarse",
+          reverse_geocode: locReverseChk.checked,
+          ttl_minutes: Math.min(10080, Math.max(5, Number.parseInt(locTTLIn.value || "360", 10) || 360)),
+          home_label: locHomeLabelIn.value.trim(),
+          home_airports: locHomeAirportsIn.value
+            .split(/[,\s]+/)
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean),
+          default_timezone: locDefaultTZIn.value.trim(),
         },
         events: {
           ...evCfg,

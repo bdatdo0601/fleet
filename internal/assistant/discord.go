@@ -908,6 +908,9 @@ func widgetToDiscordEmbed(w WidgetPayload) (map[string]any, bool) {
 			"description": truncateText(mcpOAuthEmbedDesc(dataMap), 1500),
 			"color":       0x0284c7,
 		}, true
+	case "location_opt_in":
+		reason := cmp.Or(strArg(dataMap, "reason"), "Enable approximate location sharing for maps, local search, and flights.")
+		desc = reason + "\n\nReply with `/loc <city or neighborhood>` to set an approximate location from Discord, or tap 📍 in Fleet Console."
 	}
 	if strings.TrimSpace(desc) == "" {
 		return nil, false
@@ -1440,7 +1443,68 @@ func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, di
 		e.handleDiscordModelCmd(ctx, tok, fleetCh, discChannelID, slot, value)
 		return true
 	}
+	if arg, isLoc := parseDiscordLocationCmd(trimmed); isLoc {
+		e.handleDiscordLocationCmd(ctx, tok, fleetCh, discChannelID, arg)
+		return true
+	}
 	return false
+}
+
+func parseDiscordLocationCmd(trimmed string) (string, bool) {
+	lower := strings.ToLower(trimmed)
+	switch {
+	case lower == "/loc" || lower == "/location":
+		return "", true
+	case strings.HasPrefix(lower, "/loc "):
+		return strings.TrimSpace(trimmed[5:]), true
+	case strings.HasPrefix(lower, "/location "):
+		return strings.TrimSpace(trimmed[10:]), true
+	default:
+		return "", false
+	}
+}
+
+func (e *Engine) handleDiscordLocationCmd(ctx context.Context, tok, fleetCh, discChannelID, arg string) {
+	var msg string
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "", "status":
+		res := e.ResolveUserLocation(nil)
+		if res.Available && res.Location != nil {
+			msg = fmt.Sprintf("📍 **Location (%s):** %s\nTimezone: `%s` (%s)", res.Status, formatLocationSummary(res), res.Timezone, res.LocalTime)
+		} else {
+			msg = fmt.Sprintf("📍 **Location:** %s (not enabled)\nTip: `/loc <city or lat,lng>` to set, or `/loc clear` to remove.", res.Status)
+		}
+		if len(res.HomeAirports) > 0 {
+			msg += "\nHome airports: `" + strings.Join(res.HomeAirports, ", ") + "`"
+		}
+	case "clear", "off":
+		res, err := e.ClearUserLocation()
+		switch {
+		case err != nil:
+			msg = "Failed to clear location: " + err.Error()
+		case res.Status == "home_default":
+			msg = fmt.Sprintf("📍 Cleared live/cached location (falling back to home default: %s).", formatLocationSummary(res))
+		default:
+			msg = "📍 Location sharing cleared."
+		}
+	default:
+		loc, err := ParseLocationString(arg)
+		if err != nil {
+			msg = "Invalid location: " + err.Error()
+		} else {
+			loc.Source = "discord_manual"
+			loc.Device = "discord"
+			res, sErr := e.SetUserLocation(ctx, loc)
+			if sErr != nil {
+				msg = "Failed to save location: " + sErr.Error()
+			} else {
+				msg = fmt.Sprintf("📍 Location set: **%s**", formatLocationSummary(res))
+			}
+		}
+	}
+	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg}); pErr == nil && msgID != "" {
+		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	}
 }
 
 func (e *Engine) handleDiscordTopicsCmd(ctx context.Context, tok, fleetCh, discChannelID string) {

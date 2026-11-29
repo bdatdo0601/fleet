@@ -83,6 +83,12 @@ func isZeroTopicsConfig(t TopicsConfig) bool {
 	return t.AutoArchiveMinutes == nil && t.AutoArchiveProb == 0 && t.SmartContinueProb == 0
 }
 
+func isZeroLocationConfig(l LocationConfig) bool {
+	return l.Precision == "" && l.ReverseGeocode == nil && l.TTLMinutes == 0 &&
+		l.HomeLabel == "" && l.HomeLat == nil && l.HomeLng == nil &&
+		len(l.HomeAirports) == 0 && l.DefaultTimezone == ""
+}
+
 func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 	if !clearAPIKey && strings.TrimSpace(next.APIKey) == "" && strings.TrimSpace(next.APIKeyOPRef) == "" {
 		next.APIKey = cur.APIKey
@@ -144,6 +150,9 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	}
 	if isZeroDiscordConfig(next.Discord) {
 		next.Discord = cur.Discord
+	}
+	if isZeroLocationConfig(next.Location) {
+		next.Location = cur.Location
 	}
 }
 
@@ -225,6 +234,9 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 		return ConfigView{}, err
 	}
 	if err := ValidateEventsConfig(next.Events); err != nil {
+		return ConfigView{}, err
+	}
+	if err := ValidateLocationConfig(next.Location); err != nil {
 		return ConfigView{}, err
 	}
 	vaultRoot := ResolveVaultRoot(next.VaultPath, e.vaultDir)

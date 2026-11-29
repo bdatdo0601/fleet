@@ -225,10 +225,10 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 }
 
 func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string) []ChatMessage {
-	return e.buildPromptMessagesWithRefs(ctx, ch, tail, slashAliases, "")
+	return e.buildPromptMessagesWithContext(ctx, ch, tail, slashAliases, "", "")
 }
 
-func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext string) []ChatMessage {
+func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
 	v, _ := e.vault()
 	var soul, reflections, observations, fleetCtx string
 	var skills []Skill
@@ -304,6 +304,7 @@ func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, ta
 		sysStatic.WriteString(lhSection)
 	}
 	sysStatic.WriteString(buildGenerativeUIPromptSection())
+	sysStatic.WriteString(buildLocationPromptSection())
 
 	var memPrefix strings.Builder
 	if reflections != "" {
@@ -324,10 +325,10 @@ func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, ta
 		parts[0].CacheControl = map[string]any{"type": "ephemeral"}
 	}
 	out := []ChatMessage{{Role: "system", Content: parts}}
-	return append(out, buildChatTurnMessages(tail, slashAliases, refContext)...)
+	return append(out, buildChatTurnMessages(tail, slashAliases, refContext, clientCtxLine)...)
 }
 
-func buildChatTurnMessages(tail []Message, slashAliases map[string]string, refContext string) []ChatMessage {
+func buildChatTurnMessages(tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
 	out := make([]ChatMessage, 0, len(tail))
 	lastIdx := len(tail) - 1
 	for i, m := range tail {
@@ -342,6 +343,9 @@ func buildChatTurnMessages(tail []Message, slashAliases map[string]string, refCo
 			}
 			if hint := formatAttachedFilesHint(m.Widgets); hint != "" {
 				txt += "\n" + hint
+			}
+			if i == lastIdx && strings.TrimSpace(clientCtxLine) != "" {
+				txt += "\n" + clientCtxLine
 			}
 		}
 		out = append(out, ChatMessage{Role: m.Role, Content: txt})
@@ -565,10 +569,20 @@ func buildGenerativeUIPromptSection() string {
   - ~agenda~: ~{"items":[{"time":"09:00","title":"..."}]}~
   - ~markdown~: ~{"markdown":"..."}~
   - ~mcp_oauth~: ~{"server":"..."}~ (prefer calling ~mcp_oauth_connect~ so server metadata and scopes are populated automatically)
+  - ~location_opt_in~: ~{"reason":"Why location helps","follow_up":"Optional prompt to retry once enabled"}~
 - NEVER build OAuth sign-in buttons, login forms, or external links with ~render_widget~ (its sandboxed iframe blocks popups, external navigation, and ~fetch~); always call ~mcp_oauth_connect~ for MCP OAuth sign-in cards.
 - ~render_widget~ rules (sandboxed iframe, strict CSP ~default-src 'none'~):
   - Self-contained HTML with inline ~<style>~, ~<svg viewBox="...">~ or ~<canvas>~, and inline ~<script>~ only (never wrap ~html~ in markdown code fences); external URLs/CDNs/Chart.js/D3/Plotly/fonts are blocked and rejected (only ~data:~ images work).
   - Style with host CSS variables (~--text~, ~--muted~, ~--border~, ~--accent~, ~--surface~) so light and dark themes adapt cleanly.
   - Add ~data-fleet-action="<prompt text>"~ to clickable elements to send follow-up prompts into ~#chat~; keep layouts mobile-friendly and compact (<= 480px tall).
+`, "~", "`")
+}
+
+func buildLocationPromptSection() string {
+	return strings.ReplaceAll(`
+## User Location & Local Context
+- The active user turn may end with a ~[Client context: ...]~ line showing local time, timezone, device, approximate location (coarse ~1 km by default), and ~home_airports~.
+- Use ~live~ or fresh ~cached~ location for Maps, nearby searches, directions, weather, and local recommendations; use ~home_airports~ (or the nearest airport when traveling) for flight searches. Never claim coarse ~1 km coordinates represent an exact street address.
+- If location is ~unset~, ~stale~, or only ~home_default~ and the user asks a location-dependent question ("near me", directions, local spots, departing flights without an origin), ask if they want to enable location sharing and attach ~render_card(kind="location_opt_in", title="Share approximate location?", data={"reason":"...","follow_up":"..."})~.
 `, "~", "`")
 }

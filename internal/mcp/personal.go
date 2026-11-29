@@ -59,6 +59,15 @@ var personalVaultTools = []dynamicToolDef{
 			Required: []string{"path", "content"},
 		},
 	},
+	{
+		Name: "personal_user_location",
+		Description: "Get the user's opt-in approximate (coarse) current location, reverse-geocoded city/region, timezone, local time, and configured home airports from the lighthouse for maps, flights, and local search. " +
+			"Returns status='unset' or 'stale' with an opt_in_hint if location sharing is disabled.",
+		InputSchema: toolInputSchema{
+			Type:       "object",
+			Properties: map[string]toolSchemaProp{},
+		},
+	},
 }
 
 func listPersonalProfileTools(ctx context.Context, apiURL string) ([]dynamicToolDef, error) {
@@ -141,6 +150,8 @@ func callPersonalProfileTool(ctx context.Context, name string, rawArgs json.RawM
 			"vault":   a.Vault,
 			"append":  a.Append,
 		}, 30*time.Second)
+	case "personal_user_location":
+		return callJSON(ctx, api, "GET", "/v1/personal/location", nil, 15*time.Second)
 	default:
 		if strings.HasPrefix(name, "mcp__") {
 			args := map[string]any{}

@@ -888,32 +888,74 @@ func cmdAssistantStatus(args []string, cio *IO) error {
 	return nil
 }
 
+func detectLocalIANATimezone() string {
+	if tz := strings.TrimSpace(os.Getenv("TZ")); tz != "" && !strings.EqualFold(tz, "Local") {
+		if loc, err := time.LoadLocation(tz); err == nil && loc != nil {
+			return loc.String()
+		}
+	}
+	if name := time.Now().Location().String(); name != "" && name != "Local" {
+		if loc, err := time.LoadLocation(name); err == nil && loc != nil {
+			return loc.String()
+		}
+	}
+	if target, err := os.Readlink("/etc/localtime"); err == nil {
+		if _, after, ok := strings.Cut(target, "zoneinfo/"); ok && after != "" {
+			if loc, lErr := time.LoadLocation(after); lErr == nil && loc != nil {
+				return loc.String()
+			}
+		}
+	}
+	return ""
+}
+
 func cmdAssistantAsk(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("assistant ask", flag.ContinueOnError)
 	ch := fs.String("channel", "general", "target channel")
 	model := fs.String("model", "", "optional model override")
 	autoApprove := fs.Bool("auto-approve", false, "bypass HITL approvals for this prompt")
+	location := fs.String("location", "", "optional opt-in location ('City, ST' or 'lat,lng')")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	prompt := strings.TrimSpace(strings.Join(pos, " "))
 	if prompt == "" {
-		return fmt.Errorf("usage: fleet assistant ask [--channel CH] [--model M] [--auto-approve] PROMPT")
+		return fmt.Errorf("usage: fleet assistant ask [--channel CH] [--model M] [--auto-approve] [--location LOC] PROMPT")
+	}
+	var clientCtx *assistant.ClientContext
+	tz := detectLocalIANATimezone()
+	if tz != "" {
+		clientCtx = &assistant.ClientContext{Timezone: tz}
+	}
+	if strings.TrimSpace(*location) != "" {
+		loc, lErr := assistant.ParseLocationString(*location)
+		if lErr != nil {
+			return lErr
+		}
+		loc.Source = "cli"
+		if clientCtx == nil {
+			clientCtx = &assistant.ClientContext{}
+		}
+		clientCtx.Location = &loc
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
-	var out struct {
-		Message assistant.Message `json:"message"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/assistant/messages", map[string]any{
+	reqBody := map[string]any{
 		"channel":      *ch,
 		"content":      prompt,
 		"model":        *model,
 		"auto_approve": *autoApprove,
-	}, 15*time.Second, nil, &out); err != nil {
+	}
+	if clientCtx != nil {
+		reqBody["client_context"] = clientCtx
+	}
+	var out struct {
+		Message assistant.Message `json:"message"`
+	}
+	if err := client.Call(api, http.MethodPost, "/v1/assistant/messages", reqBody, 15*time.Second, nil, &out); err != nil {
 		return err
 	}
 	cio.printf("queued message #%d on #%s\n", out.Message.ID, out.Message.ChannelID)

@@ -435,6 +435,7 @@ const SSE_EVENT_TYPES = [
   "channel_reset",
   "channels_updated",
   "config_updated",
+  "location_updated",
   "grant_updated",
   "outbox",
   "event_routed",

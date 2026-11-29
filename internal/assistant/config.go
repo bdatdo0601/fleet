@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -92,6 +93,11 @@ const (
 	MaxHostReadBytes          = 256 * 1024
 	MaxHostWriteBytes         = 512 * 1024
 	HostExecOutputCapBytes    = 16 * 1024
+
+	LocationPrecisionCoarse   = "coarse"
+	LocationPrecisionExact    = "exact"
+	DefaultLocationTTLMinutes = 360
+	MaxLocationTTLMinutes     = 10080
 )
 
 // AssistantError is an error carrying an HTTP status code for API handlers.
@@ -288,11 +294,24 @@ type HostAccessConfig struct {
 	Paths               []HostPathMount `json:"paths,omitempty"`
 }
 
+// LocationConfig configures opt-in user location sharing, precision, reverse geocoding, and travel defaults.
+type LocationConfig struct {
+	Precision       string   `json:"precision,omitempty"`
+	ReverseGeocode  *bool    `json:"reverse_geocode,omitempty"`
+	TTLMinutes      int      `json:"ttl_minutes,omitempty"`
+	HomeLabel       string   `json:"home_label,omitempty"`
+	HomeLat         *float64 `json:"home_lat,omitempty"`
+	HomeLng         *float64 `json:"home_lng,omitempty"`
+	HomeAirports    []string `json:"home_airports,omitempty"`
+	DefaultTimezone string   `json:"default_timezone,omitempty"`
+}
+
 var (
 	vaultNameRE        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	aptPkgNameRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,63}$`)
 	pipPkgSpecRE       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-\[\],<>=!~]{0,95}$`)
 	discordSnowflakeRE = regexp.MustCompile(`^[0-9]{15,22}$`)
+	airportCodeRE      = regexp.MustCompile(`^[A-Z0-9]{3,4}$`)
 )
 
 // IsValidVaultName reports whether name is a valid mounted extra vault identifier.
@@ -335,6 +354,7 @@ type Config struct {
 	Discord                  DiscordConfig       `json:"discord"`
 	Sandbox                  SandboxConfig       `json:"sandbox"`
 	HostAccess               HostAccessConfig    `json:"host_access"`
+	Location                 LocationConfig      `json:"location"`
 	UpdatedAt                string              `json:"updated_at,omitempty"`
 }
 
@@ -381,6 +401,7 @@ type ConfigView struct {
 	Discord                  DiscordConfig       `json:"discord"`
 	Sandbox                  SandboxConfig       `json:"sandbox"`
 	HostAccess               HostAccessConfig    `json:"host_access"`
+	Location                 LocationConfig      `json:"location"`
 	UpdatedAt                string              `json:"updated_at,omitempty"`
 }
 
@@ -554,6 +575,7 @@ func DefaultConfig() Config {
 		Events:     DefaultEventsConfig(),
 		Sandbox:    normalizeSandboxConfig(SandboxConfig{}),
 		HostAccess: normalizeHostAccessConfig(HostAccessConfig{}),
+		Location:   DefaultLocationConfig(),
 	}
 }
 
@@ -702,6 +724,7 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.Discord = normalizeDiscordConfig(cfg.Discord)
 	cfg.Sandbox = normalizeSandboxConfig(cfg.Sandbox)
 	cfg.HostAccess = normalizeHostAccessConfig(cfg.HostAccess)
+	cfg.Location = normalizeLocationConfig(cfg.Location)
 	return cfg
 }
 
@@ -1382,6 +1405,7 @@ func (c Config) View(effectiveVault string) ConfigView {
 		Discord:                  normalizeDiscordConfig(c.Discord),
 		Sandbox:                  copySandboxConfig(c.Sandbox),
 		HostAccess:               copyHostAccessConfig(c.HostAccess),
+		Location:                 copyLocationConfig(c.Location),
 		UpdatedAt:                c.UpdatedAt,
 	}
 }
@@ -1468,6 +1492,101 @@ func ValidateHostAccessConfig(h HostAccessConfig, stateRoot string) error {
 			if _, err := filepath.Match(pat, "sample.txt"); err != nil {
 				return newErr(fmt.Sprintf("host_access path %q invalid include glob %q: %v", m.Name, pat, err), http.StatusBadRequest)
 			}
+		}
+	}
+	return nil
+}
+
+// DefaultLocationConfig returns safe privacy-first location sharing defaults.
+func DefaultLocationConfig() LocationConfig {
+	on := true
+	return LocationConfig{
+		Precision:      LocationPrecisionCoarse,
+		ReverseGeocode: &on,
+		TTLMinutes:     DefaultLocationTTLMinutes,
+	}
+}
+
+func normalizeLocationConfig(l LocationConfig) LocationConfig {
+	l.Precision = cmp.Or(strings.ToLower(strings.TrimSpace(l.Precision)), LocationPrecisionCoarse)
+	if l.ReverseGeocode == nil {
+		on := true
+		l.ReverseGeocode = &on
+	} else {
+		v := *l.ReverseGeocode
+		l.ReverseGeocode = &v
+	}
+	if l.TTLMinutes <= 0 {
+		l.TTLMinutes = DefaultLocationTTLMinutes
+	} else if l.TTLMinutes > MaxLocationTTLMinutes {
+		l.TTLMinutes = MaxLocationTTLMinutes
+	}
+	l.HomeLabel = strings.TrimSpace(l.HomeLabel)
+	l.DefaultTimezone = strings.TrimSpace(l.DefaultTimezone)
+	if len(l.HomeAirports) > 0 {
+		seen := make(map[string]struct{}, len(l.HomeAirports))
+		out := make([]string, 0, len(l.HomeAirports))
+		for _, raw := range l.HomeAirports {
+			code := strings.ToUpper(strings.TrimSpace(raw))
+			if code == "" {
+				continue
+			}
+			if _, ok := seen[code]; ok {
+				continue
+			}
+			seen[code] = struct{}{}
+			out = append(out, code)
+		}
+		l.HomeAirports = out
+	}
+	return l
+}
+
+func copyLocationConfig(l LocationConfig) LocationConfig {
+	cp := normalizeLocationConfig(l)
+	if l.HomeLat != nil {
+		v := *l.HomeLat
+		cp.HomeLat = &v
+	}
+	if l.HomeLng != nil {
+		v := *l.HomeLng
+		cp.HomeLng = &v
+	}
+	if len(cp.HomeAirports) > 0 {
+		cp.HomeAirports = append([]string(nil), cp.HomeAirports...)
+	}
+	return cp
+}
+
+func isValidLatLng(lat, lng float64) bool {
+	return !math.IsNaN(lat) && !math.IsInf(lat, 0) &&
+		!math.IsNaN(lng) && !math.IsInf(lng, 0) &&
+		lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
+}
+
+// ValidateLocationConfig validates user location settings, home coordinates, airports, and timezone.
+func ValidateLocationConfig(l LocationConfig) error {
+	l = normalizeLocationConfig(l)
+	if l.Precision != LocationPrecisionCoarse && l.Precision != LocationPrecisionExact {
+		return newErr(fmt.Sprintf("invalid location.precision %q (expected %s or %s)", l.Precision, LocationPrecisionCoarse, LocationPrecisionExact), http.StatusBadRequest)
+	}
+	if (l.HomeLat == nil) != (l.HomeLng == nil) {
+		return newErr("location.home_lat and location.home_lng must both be set together", http.StatusBadRequest)
+	}
+	if l.HomeLat != nil && !isValidLatLng(*l.HomeLat, *l.HomeLng) {
+		return newErr("location.home_lat/home_lng out of range (lat -90..90, lng -180..180)", http.StatusBadRequest)
+	}
+	if len(l.HomeAirports) > 8 {
+		return newErr("location.home_airports cannot exceed 8 entries", http.StatusBadRequest)
+	}
+	for _, code := range l.HomeAirports {
+		if !airportCodeRE.MatchString(code) {
+			return newErr(fmt.Sprintf("invalid location.home_airports code %q (expected 3-4 alphanumeric IATA/ICAO chars)", code), http.StatusBadRequest)
+		}
+	}
+	if l.DefaultTimezone != "" && !strings.EqualFold(l.DefaultTimezone, "Local") {
+		if _, err := time.LoadLocation(l.DefaultTimezone); err != nil {
+			return newErr(fmt.Sprintf("invalid location.default_timezone %q: %v", l.DefaultTimezone, err), http.StatusBadRequest)
 		}
 	}
 	return nil

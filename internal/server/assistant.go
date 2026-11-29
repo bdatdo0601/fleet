@@ -251,6 +251,34 @@ func registerAssistantAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": opCheck.Status == "ok", "check": opCheck})
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/location", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		writeJSON(w, http.StatusOK, fleet.Assistant.ResolveUserLocation(nil))
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/location", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		var req assistant.UserLocation
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		if req.Device == "" && caller != nil {
+			req.Device = caller.Name
+		}
+		req.Source = cmp.Or(strings.TrimSpace(req.Source), "api")
+		res, err := fleet.Assistant.SetUserLocation(r.Context(), req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/location", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		res, err := fleet.Assistant.ClearUserLocation()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
+		return nil
+	}))
 	mux.HandleFunc("GET /assistant-widget", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -400,19 +428,27 @@ func registerAssistantMessageRoutes(
 		})
 		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("POST /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req struct {
-			Channel       string   `json:"channel"`
-			Content       string   `json:"content"`
-			Model         string   `json:"model"`
-			FileIDs       []string `json:"file_ids"`
-			AutoApprove   bool     `json:"auto_approve"`
-			TopicID       string   `json:"topic_id"`
-			ReplyToID     int64    `json:"reply_to_id"`
-			ForceNewTopic bool     `json:"force_new_topic"`
+			Channel       string                   `json:"channel"`
+			Content       string                   `json:"content"`
+			Model         string                   `json:"model"`
+			FileIDs       []string                 `json:"file_ids"`
+			AutoApprove   bool                     `json:"auto_approve"`
+			TopicID       string                   `json:"topic_id"`
+			ReplyToID     int64                    `json:"reply_to_id"`
+			ForceNewTopic bool                     `json:"force_new_topic"`
+			ClientContext *assistant.ClientContext `json:"client_context,omitempty"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			return err
+		}
+		if caller != nil && caller.Name != "" {
+			if req.ClientContext == nil {
+				req.ClientContext = &assistant.ClientContext{Device: caller.Name}
+			} else if req.ClientContext.Device == "" {
+				req.ClientContext.Device = caller.Name
+			}
 		}
 		msg, ev, err := fleet.Assistant.EnqueueUserMessageWithTopic(req.Channel, req.Content, assistant.UserMessageOptions{
 			ModelOverride: req.Model,
@@ -422,6 +458,7 @@ func registerAssistantMessageRoutes(
 			ReplyToID:     req.ReplyToID,
 			ForceNewTopic: req.ForceNewTopic,
 			Source:        "web",
+			ClientContext: req.ClientContext,
 		})
 		if err != nil {
 			return err

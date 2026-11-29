@@ -46,6 +46,7 @@ type DoctorProbes struct {
 	EmbeddingsProbe       func(context.Context, memory.EmbedConfig) DoctorCheck
 	TranscribeProbe       func(TranscribeConfig) DoctorCheck
 	LighthouseWorkerProbe func(context.Context) DoctorCheck
+	ReverseGeocode        func(context.Context, float64, float64) (string, error)
 }
 
 // FindOBBinary locates `ob` (obsidian-headless) across PATH, Homebrew, npm/nvm/fnm/volta/mise/pnpm, and login shell PATH.

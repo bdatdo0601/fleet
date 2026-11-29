@@ -22,23 +22,23 @@ const (
 
 // Topic represents one lightweight conversation thread/topic inside a channel.
 type Topic struct {
-	ID                 string `json:"id"`
-	ChannelID          string `json:"channel_id"`
-	ContextEpoch       int    `json:"context_epoch"`
-	Slug               string `json:"slug"`
-	Title              string `json:"title"`
-	Status             string `json:"status"`
-	Summary            string `json:"summary,omitempty"`
-	Pinned             bool   `json:"pinned"`
-	TitleRefined       bool   `json:"title_refined,omitempty"`
-	TitleMsgCount      int    `json:"title_msg_count,omitempty"`
-	TitleLocked        bool   `json:"title_locked,omitempty"`
+	ID                 string   `json:"id"`
+	ChannelID          string   `json:"channel_id"`
+	ContextEpoch       int      `json:"context_epoch"`
+	Slug               string   `json:"slug"`
+	Title              string   `json:"title"`
+	Status             string   `json:"status"`
+	Summary            string   `json:"summary,omitempty"`
+	Pinned             bool     `json:"pinned"`
+	TitleRefined       bool     `json:"title_refined,omitempty"`
+	TitleMsgCount      int      `json:"title_msg_count,omitempty"`
+	TitleLocked        bool     `json:"title_locked,omitempty"`
 	ArchiveCheckCount  int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   []string `json:"active_mcp_servers,omitempty"`
 	CreatedAt          string   `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
-	ClosedAt           string `json:"closed_at,omitempty"`
+	UpdatedAt          string   `json:"updated_at"`
+	ClosedAt           string   `json:"closed_at,omitempty"`
 }
 
 // TopicView enriches Topic with live attention state, counts, and running status for the UI.
@@ -54,14 +54,14 @@ type TopicView struct {
 
 // TopicPatch holds optional updates to a stored Topic.
 type TopicPatch struct {
-	Title              *string `json:"title,omitempty"`
-	Slug               *string `json:"slug,omitempty"`
-	Status             *string `json:"status,omitempty"`
-	Summary            *string `json:"summary,omitempty"`
-	Pinned             *bool   `json:"pinned,omitempty"`
-	TitleRefined       *bool   `json:"title_refined,omitempty"`
-	TitleMsgCount      *int    `json:"title_msg_count,omitempty"`
-	TitleLocked        *bool   `json:"title_locked,omitempty"`
+	Title              *string   `json:"title,omitempty"`
+	Slug               *string   `json:"slug,omitempty"`
+	Status             *string   `json:"status,omitempty"`
+	Summary            *string   `json:"summary,omitempty"`
+	Pinned             *bool     `json:"pinned,omitempty"`
+	TitleRefined       *bool     `json:"title_refined,omitempty"`
+	TitleMsgCount      *int      `json:"title_msg_count,omitempty"`
+	TitleLocked        *bool     `json:"title_locked,omitempty"`
 	ArchiveCheckCount  *int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   *[]string `json:"active_mcp_servers,omitempty"`

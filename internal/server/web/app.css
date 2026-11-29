@@ -2196,6 +2196,23 @@ html.kb-open .chat-composer {
   min-width: 0;
 }
 
+.loc-btn {
+  white-space: nowrap;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.loc-btn-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.location-opt-in-card {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
 .chat-input {
   flex: 1 1 auto;
   min-width: 0;

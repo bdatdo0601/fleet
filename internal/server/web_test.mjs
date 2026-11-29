@@ -36,6 +36,19 @@ import {
   parseSlashMerge,
   sortTopicsForDrawer,
 } from "./web/chat_topics.js";
+import {
+  buildClientContextPayload,
+  clearCachedLocation,
+  formatLocationButtonState,
+  isGeolocationAvailable,
+  loadCachedLocation,
+  loadLocationOptIn,
+  quantizeClientLocation,
+  roundCoord,
+  saveCachedLocation,
+  saveLocationOptIn,
+  shortLocationLabel,
+} from "./web/chat_location.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
@@ -909,6 +922,14 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       assert.ok(baseURLInput);
       baseURLInput.value = "https://fleet.new.example";
 
+      // Edit Location & Travel Defaults on General tab.
+      const homeLabelInput = walkNodes(panels[0], (n) => n.tagName === "INPUT" && n.getAttribute("placeholder") === "e.g. Boston, MA")[0];
+      const homeAirportsInput = walkNodes(panels[0], (n) => n.tagName === "INPUT" && n.getAttribute("placeholder") === "e.g. BOS or SFO, OAK, SJC")[0];
+      assert.ok(homeLabelInput);
+      assert.ok(homeAirportsInput);
+      homeLabelInput.value = "Boston, MA";
+      homeAirportsInput.value = "bos, pvd";
+
       // Switch to Timers & Health and test adding & deleting timers in-place without closing modal.
       navBtns[5].click();
       assert.ok(panels[5].textContent.includes("existing-timer"));
@@ -943,6 +964,10 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       assert.equal(postConfigBodies[0].host_access.exec_timeout_sec, 30);
       assert.equal(postConfigBodies[0].notifications.fleet_base_url, "https://fleet.new.example");
       assert.equal(postConfigBodies[0].discord.fleet_base_url, "https://fleet.new.example");
+      assert.equal(postConfigBodies[0].location.precision, "coarse");
+      assert.equal(postConfigBodies[0].location.reverse_geocode, true);
+      assert.equal(postConfigBodies[0].location.home_label, "Boston, MA");
+      assert.deepEqual(postConfigBodies[0].location.home_airports, ["BOS", "PVD"]);
       assert.equal(state.modalOpen, false);
     } finally {
       globalThis.fetch = prevFetch;
@@ -1183,4 +1208,75 @@ test("app.js SSE_EVENT_TYPES registers topics_updated and message_updated", () =
   assert.ok(appSrc.includes('"topics_updated"'), "expected topics_updated in SSE_EVENT_TYPES");
   assert.ok(appSrc.includes('"message_updated"'), "expected message_updated in SSE_EVENT_TYPES");
   assert.ok(appSrc.includes('"messages_updated"'), "expected messages_updated in SSE_EVENT_TYPES");
+  assert.ok(appSrc.includes('"location_updated"'), "expected location_updated in SSE_EVENT_TYPES");
+});
+
+test("chat_location helpers enforce coarse quantization, opt-in gating, and button formatting", () => {
+  assert.equal(roundCoord(42.364789, "coarse"), 42.36);
+  assert.equal(roundCoord(-71.054321, "exact"), -71.0543);
+
+  const qCoarse = quantizeClientLocation({ lat: 42.364789, lng: -71.054321, accuracy_m: 15 }, "coarse");
+  assert.deepEqual(qCoarse, {
+    precision: "coarse",
+    source: "web_gps",
+    lat: 42.36,
+    lng: -71.05,
+    accuracy_m: 1100,
+  });
+
+  // Never sends location when optIn is false, while still preserving timezone.
+  assert.deepEqual(
+    buildClientContextPayload({ optIn: false, cached: qCoarse, precision: "coarse", timezone: "America/New_York" }),
+    { timezone: "America/New_York" },
+  );
+  assert.deepEqual(
+    buildClientContextPayload({ optIn: true, cached: { lat: 42.3647, lng: -71.0543, accuracy_m: 20 }, precision: "coarse", timezone: "America/New_York" }),
+    {
+      timezone: "America/New_York",
+      location: {
+        precision: "coarse",
+        source: "web_gps",
+        lat: 42.36,
+        lng: -71.05,
+        accuracy_m: 1100,
+        timezone: "America/New_York",
+      },
+    },
+  );
+
+  assert.equal(shortLocationLabel("Cambridge, MA, US"), "Cambridge");
+  assert.deepEqual(
+    formatLocationButtonState({ optIn: false, supported: true }),
+    {
+      active: false,
+      text: "📍",
+      title: "Location sharing is off (tap to opt in with coarse ~1 km location)",
+    },
+  );
+  assert.deepEqual(
+    formatLocationButtonState({ optIn: true, cached: { label: "Boston, MA, US" }, supported: true }),
+    {
+      active: true,
+      text: "📍 Boston",
+      title: "Sharing approximate location: Boston, MA, US (tap to refresh or disable)",
+    },
+  );
+
+  assert.equal(isGeolocationAvailable({ isSecureContext: false, navigator: { geolocation: { getCurrentPosition() {} } } }), false);
+  assert.equal(isGeolocationAvailable({ isSecureContext: true, navigator: { geolocation: { getCurrentPosition() {} } } }), true);
+
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  assert.equal(loadLocationOptIn(fakeStorage), false);
+  saveLocationOptIn(fakeStorage, true);
+  assert.equal(loadLocationOptIn(fakeStorage), true);
+  saveCachedLocation(fakeStorage, { lat: 42.36, lng: -71.05, label: "Boston" }, 1000);
+  assert.equal(loadCachedLocation(fakeStorage, 2000, 5000).label, "Boston");
+  assert.equal(loadCachedLocation(fakeStorage, 10000, 5000), null);
+  clearCachedLocation(fakeStorage);
+  assert.equal(loadCachedLocation(fakeStorage, 2000, 5000), null);
 });

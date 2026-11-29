@@ -1,4 +1,15 @@
 import { api, badge, clear, closeModal, confirmDialog, el, field, formatBytes, openModal, state, toast } from "./lib.js";
+import {
+  buildClientContextPayload,
+  clearCachedLocation,
+  formatLocationButtonState,
+  isGeolocationAvailable,
+  loadCachedLocation,
+  loadLocationOptIn,
+  quantizeClientLocation,
+  saveCachedLocation,
+  saveLocationOptIn,
+} from "./chat_location.js";
 import { renderMarkdownDOM } from "./chat_markdown.js";
 import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
@@ -252,7 +263,7 @@ function findActiveWidgetFrame(msgListEl, source) {
   return null;
 }
 
-function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction) {
+function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction, onLocationOptIn) {
   if (!w) {
     return null;
   }
@@ -497,6 +508,37 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
   }
   if (kind === "mcp_oauth" && data && typeof data === "object") {
     return renderMCPOAuthCard(card, data, sendPromptFn);
+  }
+  if (kind === "location_opt_in" && data && typeof data === "object") {
+    card.classList.add("location-opt-in-card");
+    const reason = String(data.reason || "Enable approximate (~1 km) location sharing for maps, local search, and flights.");
+    const followUp = String(data.follow_up || "").trim();
+    card.appendChild(el("div", { className: "small", text: reason }));
+    const optedIn = loadLocationOptIn();
+    const row = el("div", { className: "actions-row mt-1" });
+    const enableBtn = el("button", {
+      type: "button",
+      className: optedIn ? "btn btn-sm" : "btn btn-sm btn-primary",
+      text: optedIn ? "📍 Location Enabled (Manage)" : "📍 Enable Approximate Location",
+      onclick: () => {
+        if (onLocationOptIn) {
+          onLocationOptIn(followUp);
+        }
+      },
+    });
+    row.appendChild(enableBtn);
+    if (optedIn && followUp) {
+      row.appendChild(
+        el("button", {
+          type: "button",
+          className: "btn btn-sm btn-primary",
+          text: "Retry with Location",
+          onclick: () => sendPromptFn(followUp),
+        }),
+      );
+    }
+    card.appendChild(row);
+    return card;
   }
   card.appendChild(el("pre", { className: "code-block" }, el("code", { text: JSON.stringify(data, null, 2) })));
   return card;
@@ -867,6 +909,7 @@ export async function renderChat(main, ctx, sub) {
   });
   const fileInput = el("input", { type: "file", multiple: true, className: "hidden" });
   const attachBtn = el("button", { type: "button", className: "btn btn-sm", text: "📎", disabled: isEventsFeed, title: "Attach file(s) for sandbox", "aria-label": "Attach files" });
+  const locBtn = el("button", { type: "button", className: "btn btn-sm loc-btn", text: "📍", disabled: isEventsFeed, title: "Location sharing", "aria-label": "Location sharing" });
   const attachListEl = el("div", { className: "composer-attachments hidden" });
   const replyChipEl = el("div", { className: "reply-chip hidden" });
   const activityStripEl = el("div", { className: "chat-activity-strip hidden", role: "status", "aria-live": "polite" });
@@ -886,6 +929,300 @@ export async function renderChat(main, ctx, sub) {
   const safetyCancelTimers = new Map();
   let activityTickTimer = null;
   let liveActivityRefs = [];
+  let locationPrecision = (cfgView.location && cfgView.location.precision) || "coarse";
+  let serverLocationResolved = null;
+
+  const browserTimezone = () => {
+    try {
+      return (Intl && Intl.DateTimeFormat && Intl.DateTimeFormat().resolvedOptions().timeZone) || "";
+    } catch {
+      return "";
+    }
+  };
+
+  const syncLocationButton = () => {
+    const optIn = loadLocationOptIn();
+    const cached = loadCachedLocation(undefined, Date.now(), 0);
+    const ui = formatLocationButtonState({
+      optIn,
+      cached,
+      serverResolved: serverLocationResolved,
+      supported: isGeolocationAvailable(window),
+    });
+    locBtn.textContent = ui.text;
+    locBtn.title = ui.title;
+    locBtn.classList.toggle("loc-btn-active", ui.active);
+    locBtn.setAttribute("aria-pressed", ui.active ? "true" : "false");
+  };
+
+  const fetchLocationStatus = async () => {
+    if (isEventsFeed) {
+      return;
+    }
+    try {
+      const res = await api("GET", "/v1/assistant/location", undefined, { signal });
+      if (signal && signal.aborted) {
+        return;
+      }
+      serverLocationResolved = res || null;
+      if (res && res.precision) {
+        locationPrecision = res.precision;
+      }
+      syncLocationButton();
+    } catch {
+      // keep existing UI state on transient offline errors
+    }
+  };
+
+  const syncLocationToServer = async (loc) => {
+    try {
+      const res = await api("POST", "/v1/assistant/location", {
+        ...loc,
+        timezone: loc.timezone || browserTimezone(),
+        source: loc.source || "web_gps",
+      });
+      if (res && res.resolved) {
+        serverLocationResolved = res.resolved;
+        if (res.resolved.location && res.resolved.location.label) {
+          const prev = loadCachedLocation(undefined, Date.now(), 0) || loc;
+          saveCachedLocation(undefined, { ...prev, ...res.resolved.location });
+        }
+        syncLocationButton();
+      }
+      return res && res.resolved;
+    } catch (err) {
+      toast(err.message, "error");
+      return null;
+    }
+  };
+
+  const acquireQuickLocationForSend = async () => {
+    if (!loadLocationOptIn()) {
+      return null;
+    }
+    const fresh = loadCachedLocation();
+    if (fresh && (fresh.lat !== undefined || fresh.label)) {
+      return fresh;
+    }
+    if (!isGeolocationAvailable(window)) {
+      return loadCachedLocation(undefined, Date.now(), 0);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+      const timer = setTimeout(() => {
+        done(loadCachedLocation(undefined, Date.now(), 0));
+      }, 1500);
+      window.navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          clearTimeout(timer);
+          const q = quantizeClientLocation(
+            {
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              accuracy_m: pos.coords.accuracy,
+              source: "web_gps",
+              captured_at: new Date().toISOString(),
+            },
+            locationPrecision,
+          );
+          if (q) {
+            saveCachedLocation(undefined, q);
+            syncLocationButton();
+            void syncLocationToServer(q);
+          }
+          done(q);
+        },
+        () => {
+          clearTimeout(timer);
+          done(loadCachedLocation(undefined, Date.now(), 0));
+        },
+        { enableHighAccuracy: false, maximumAge: 300000, timeout: 5000 },
+      );
+    });
+  };
+
+  const openLocationModal = (followUpPrompt = "") => {
+    const optIn = loadLocationOptIn();
+    const supported = isGeolocationAvailable(window);
+    const cached = loadCachedLocation(undefined, Date.now(), 0);
+    const manualIn = el("input", {
+      type: "text",
+      placeholder: "e.g. Boston, MA",
+      value: (serverLocationResolved && serverLocationResolved.location && serverLocationResolved.location.label) || "",
+    });
+    const saveManualLocation = async () => {
+      const label = manualIn.value.trim();
+      if (!label) {
+        toast("Enter a city or neighborhood first", "warn");
+        return;
+      }
+      const res = await syncLocationToServer({ label, source: "web_manual", timezone: browserTimezone() });
+      if (res) {
+        closeModal();
+        toast(`Location set: ${label}`, "ok");
+        if (followUpPrompt) {
+          await sendMessage(followUpPrompt);
+        }
+      }
+    };
+
+    if (!optIn) {
+      const precDesc = locationPrecision === "exact" ? "exact (~11 m)" : "coarse (~1 km, 2 decimals)";
+      const body = el(
+        "div",
+        { className: "stack" },
+        el("p", {
+          className: "small m-0",
+          text: `Share your ${precDesc} location with Fleet Assistant so maps, local search, and flight tools know where you are. Coordinates are quantized in the browser before upload, cached on the lighthouse for reverse geocoding to city/region, and never saved in chat history or Obsidian memory.`,
+        }),
+        !supported
+          ? el("div", {
+              className: "small muted",
+              text: "Browser GPS requires an HTTPS origin (your Fleet tlsdns URL). You can still set a city or neighborhood manually below.",
+            })
+          : null,
+        supported
+          ? el(
+              "div",
+              { className: "actions-row" },
+              el("button", {
+                type: "button",
+                className: "btn btn-primary",
+                text: locationPrecision === "exact" ? "Enable Exact Location" : "Enable Approximate Location (~1 km)",
+                onclick: () => {
+                  const errNote = (msg) => toast(msg, "warn");
+                  window.navigator.geolocation.getCurrentPosition(
+                    async (pos) => {
+                      saveLocationOptIn(undefined, true);
+                      const q = quantizeClientLocation(
+                        {
+                          lat: pos.coords.latitude,
+                          lng: pos.coords.longitude,
+                          accuracy_m: pos.coords.accuracy,
+                          source: "web_gps",
+                          captured_at: new Date().toISOString(),
+                        },
+                        locationPrecision,
+                      );
+                      if (q) {
+                        saveCachedLocation(undefined, q);
+                        const resolved = await syncLocationToServer(q);
+                        syncLocationButton();
+                        closeModal();
+                        const lbl = (resolved && resolved.location && resolved.location.label) || `${q.lat}, ${q.lng}`;
+                        toast(`Location enabled: ${lbl}`, "ok");
+                        if (followUpPrompt) {
+                          await sendMessage(followUpPrompt);
+                        }
+                      }
+                    },
+                    (geoErr) => {
+                      errNote(`Location permission declined or unavailable (${geoErr && geoErr.message ? geoErr.message : "denied"})`);
+                    },
+                    { enableHighAccuracy: false, maximumAge: 300000, timeout: 8000 },
+                  );
+                },
+              }),
+              el("button", { type: "button", className: "btn", text: "Not Now", onclick: closeModal }),
+            )
+          : null,
+        el(
+          "div",
+          { className: "stack-sm" },
+          field("Or set city / neighborhood manually", manualIn),
+          el("div", { className: "actions-row" }, el("button", { type: "button", className: "btn btn-sm", text: "Set City Manually", onclick: () => void saveManualLocation() })),
+        ),
+      );
+      openModal("Share Approximate Location?", body);
+      return;
+    }
+
+    const activeLoc = (serverLocationResolved && serverLocationResolved.location) || cached || {};
+    const coordText =
+      activeLoc.lat !== undefined && activeLoc.lng !== undefined ? `${activeLoc.lat}, ${activeLoc.lng} (${activeLoc.precision || locationPrecision})` : "city label only";
+    const statusBody = el(
+      "div",
+      { className: "stack" },
+      el(
+        "div",
+        { className: "kv-list small" },
+        el("div", { className: "kv-label", text: "Label" }),
+        el("div", { className: "kv-value", text: activeLoc.label || "(resolving…)" }),
+        el("div", { className: "kv-label", text: "Coordinates" }),
+        el("div", { className: "kv-value mono", text: coordText }),
+        el("div", { className: "kv-label", text: "Timezone" }),
+        el("div", { className: "kv-value mono", text: browserTimezone() || (serverLocationResolved && serverLocationResolved.timezone) || "UTC" }),
+      ),
+      el(
+        "div",
+        { className: "actions-row" },
+        supported
+          ? el("button", {
+              type: "button",
+              className: "btn btn-primary",
+              text: "Refresh Now",
+              onclick: () => {
+                window.navigator.geolocation.getCurrentPosition(
+                  async (pos) => {
+                    const q = quantizeClientLocation(
+                      {
+                        lat: pos.coords.latitude,
+                        lng: pos.coords.longitude,
+                        accuracy_m: pos.coords.accuracy,
+                        source: "web_gps",
+                        captured_at: new Date().toISOString(),
+                      },
+                      locationPrecision,
+                    );
+                    if (q) {
+                      saveCachedLocation(undefined, q);
+                      const resolved = await syncLocationToServer(q);
+                      syncLocationButton();
+                      closeModal();
+                      const lbl = (resolved && resolved.location && resolved.location.label) || `${q.lat}, ${q.lng}`;
+                      toast(`Location refreshed: ${lbl}`, "ok");
+                    }
+                  },
+                  (geoErr) => {
+                    toast(`Could not refresh location (${geoErr && geoErr.message ? geoErr.message : "error"})`, "warn");
+                  },
+                  { enableHighAccuracy: false, maximumAge: 0, timeout: 8000 },
+                );
+              },
+            })
+          : null,
+        el("button", {
+          type: "button",
+          className: "btn btn-danger",
+          text: "Disable & Clear",
+          onclick: async () => {
+            saveLocationOptIn(undefined, false);
+            clearCachedLocation();
+            try {
+              const res = await api("DELETE", "/v1/assistant/location");
+              serverLocationResolved = (res && res.resolved) || null;
+            } catch {
+              serverLocationResolved = null;
+            }
+            syncLocationButton();
+            closeModal();
+            toast("Location sharing disabled & cleared", "info");
+          },
+        }),
+        el("button", { type: "button", className: "btn", text: "Close", onclick: closeModal }),
+      ),
+    );
+    openModal("Location Sharing Active", statusBody);
+  };
+
+  locBtn.addEventListener("click", () => openLocationModal(""));
+  syncLocationButton();
 
   const streamKeyOf = (topicID) => String(topicID || "").trim();
 
@@ -1680,15 +2017,31 @@ export async function renderChat(main, ctx, sub) {
       hideAutocomplete();
       resizeComposer();
     }
+    let clientContext = null;
     try {
-      await api("POST", "/v1/assistant/messages", {
+      const locFix = await acquireQuickLocationForSend();
+      clientContext = buildClientContextPayload({
+        optIn: loadLocationOptIn(),
+        cached: locFix,
+        precision: locationPrecision,
+        timezone: browserTimezone(),
+      });
+    } catch {
+      clientContext = buildClientContextPayload({ optIn: false, timezone: browserTimezone() });
+    }
+    try {
+      const msgPayload = {
         channel: activeChannel,
         content: text,
         model: modelSelect.value,
         file_ids: fileIDs,
         topic_id: focusedTopicID || (prevReply && prevReply.topicId) || "",
         reply_to_id: (prevReply && prevReply.msgId) || 0,
-      });
+      };
+      if (clientContext) {
+        msgPayload.client_context = clientContext;
+      }
+      await api("POST", "/v1/assistant/messages", msgPayload);
     } catch (err) {
       if (isComposer) {
         if (!inputEl.value) {
@@ -1898,7 +2251,7 @@ export async function renderChat(main, ctx, sub) {
         }
       };
       for (const w of m.widgets) {
-        const wNode = renderWidgetNode(w, (act) => sendMessage(act), retryWithFrontier, m.id, onTopicWidgetAction);
+        const wNode = renderWidgetNode(w, (act) => sendMessage(act), retryWithFrontier, m.id, onTopicWidgetAction, (followUp) => openLocationModal(followUp));
         if (wNode) {
           bubble.appendChild(wNode);
         }
@@ -2161,6 +2514,7 @@ export async function renderChat(main, ctx, sub) {
         "div",
         { className: "chat-composer-row" },
         attachBtn,
+        locBtn,
         inputEl,
         sendBtn,
       ),
@@ -2193,6 +2547,7 @@ export async function renderChat(main, ctx, sub) {
   if (signal && signal.aborted) {
     return;
   }
+  void fetchLocationStatus();
 
   const kbTimers = new Set();
   const syncViewport = () => {
@@ -2407,6 +2762,15 @@ export async function renderChat(main, ctx, sub) {
     if (type === "config_updated") {
       const enabled = Boolean(d.data && d.data.auto_approve);
       autoApprovePill.classList.toggle("hidden", !enabled);
+      void fetchLocationStatus();
+      return;
+    }
+    if (type === "location_updated") {
+      serverLocationResolved = d.data || null;
+      if (serverLocationResolved && serverLocationResolved.precision) {
+        locationPrecision = serverLocationResolved.precision;
+      }
+      syncLocationButton();
       return;
     }
     if (type === "channels_updated") {

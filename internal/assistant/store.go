@@ -1620,3 +1620,50 @@ func (s *Store) DeleteMCPOAuthToken(serverName string) error {
 	_, err := s.db.Exec(`DELETE FROM assistant_mcp_oauth_tokens WHERE server_name = ?`, clean)
 	return err
 }
+
+// GetMeta fetches a string value from assistant_meta by key.
+func (s *Store) GetMeta(key string) (string, bool, error) {
+	clean := strings.TrimSpace(key)
+	if clean == "" {
+		return "", false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM assistant_meta WHERE key = ?`, clean).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+// SetMeta inserts or updates a key-value entry in assistant_meta.
+func (s *Store) SetMeta(key, value string) error {
+	clean := strings.TrimSpace(key)
+	if clean == "" {
+		return errors.New("meta key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(
+		`INSERT INTO assistant_meta(key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		clean, value,
+	)
+	return err
+}
+
+// DeleteMeta removes a key from assistant_meta.
+func (s *Store) DeleteMeta(key string) error {
+	clean := strings.TrimSpace(key)
+	if clean == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM assistant_meta WHERE key = ?`, clean)
+	return err
+}

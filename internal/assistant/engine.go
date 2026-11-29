@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -44,6 +45,7 @@ type UserMessageOptions struct {
 	ForceNewTopic bool
 	Source        string
 	ExternalID    string
+	ClientContext *ClientContext
 }
 
 type frontierEscalationArgs struct {
@@ -79,6 +81,7 @@ type turnOptions struct {
 	ReplyToExternalID       string
 	EphemeralToolResult     *ephemeralToolResult
 	InitialWidgets          []WidgetPayload
+	ClientContext           *ClientContext
 }
 
 type turnRoute struct {
@@ -209,6 +212,8 @@ type Engine struct {
 	archiveRun    bool
 	titleMu       sync.Mutex
 	titleRefining map[string]bool
+	geoMu         sync.Mutex
+	geoCache      map[string]geoCacheEntry
 	runMu         sync.Mutex
 	activeRuns    map[string]*activeRunEntry
 	activeMCPMu   sync.RWMutex
@@ -738,6 +743,9 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	}
 	if len(referencedIDs) > 0 {
 		payload["referenced_topic_ids"] = referencedIDs
+	}
+	if cc := e.sanitizeClientContextForPayload(opts.ClientContext); cc != nil {
+		payload["client_context"] = cc
 	}
 	ev, _, err := e.store.EnqueueInboxTopic(channelID, topicID, "chat", dedupe, payload, opts.ModelOverride)
 	if err != nil {
@@ -1506,6 +1514,10 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	autoApprove, _ := payload["auto_approve"].(bool)
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
 	replyToExt := strArg(payload, "external_id")
+	clientCtx := extractClientContextFromPayload(payload)
+	if ev.Source == "chat" {
+		clientCtx = e.enrichClientContext(ctx, clientCtx)
+	}
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
 		EventID:                 ev.ID,
 		TopicID:                 topicID,
@@ -1519,6 +1531,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		TriggerSource:           trigSource,
 		TriggerUserText:         userText,
 		ReplyToExternalID:       replyToExt,
+		ClientContext:           clientCtx,
 	})
 }
 
@@ -1915,9 +1928,10 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 	model := route.Model
 	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
-	msgs := e.buildPromptMessagesWithRefs(ctx, ch, tail, cfg.Models.Aliases, refContext)
+	clientCtxLine := e.buildTurnClientContextLine(source, opts)
+	msgs := e.buildPromptMessagesWithContext(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
-		msgs = append(msgs, ChatMessage{Role: "user", Content: userText})
+		msgs = append(msgs, ChatMessage{Role: "user", Content: userText + "\n" + clientCtxLine})
 	}
 	if ar := opts.EphemeralToolResult; ar != nil {
 		msgs = append(msgs,
@@ -1994,11 +2008,8 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			if len(turnSteps) > 0 {
 				widgets = append(widgets, buildToolStepsWidget(turnSteps))
 			}
-			if err := e.finishTurnSuccess(ctx, cfg, ch, model, turn.Content, totalUsage, widgets, opts); err != nil {
-				return err
-			}
 			e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
-			return nil
+			return e.finishTurnSuccess(ctx, cfg, ch, model, turn.Content, totalUsage, widgets, opts)
 		}
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
 		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
@@ -2020,11 +2031,8 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	if len(turnSteps) > 0 {
 		widgets = append(widgets, buildToolStepsWidget(turnSteps))
 	}
-	if err := e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts); err != nil {
-		return err
-	}
 	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
-	return nil
+	return e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts)
 }
 
 type toolBatchOutcome struct {
@@ -2570,9 +2578,7 @@ func (e *Engine) activeMCPServerSet(channelID, topicID string) map[string]bool {
 	}
 	e.activeMCP[key] = hydrated
 	out := make(map[string]bool, len(hydrated))
-	for k, v := range hydrated {
-		out[k] = v
-	}
+	maps.Copy(out, hydrated)
 	return out
 }
 

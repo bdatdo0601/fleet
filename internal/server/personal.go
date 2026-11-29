@@ -3,7 +3,9 @@ package server
 import (
 	"cmp"
 	"net/http"
+	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -119,6 +121,54 @@ func registerPersonalRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	registerPersonalLocationRoutes(mux, fleet, route)
+}
+
+func registerPersonalLocationRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/personal/location", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
+		if err := requirePersonalCaller(fleet, c); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, fleet.Assistant.ResolveUserLocation(nil))
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/personal/location", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		if err := requirePersonalCaller(fleet, c); err != nil {
+			return err
+		}
+		var req assistant.UserLocation
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		if req.Device == "" && c != nil {
+			req.Device = c.Name
+		}
+		req.Source = cmp.Or(strings.TrimSpace(req.Source), "personal_api")
+		res, err := fleet.Assistant.SetUserLocation(r.Context(), req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
+		return nil
+	}))
+
+	mux.HandleFunc("DELETE /v1/personal/location", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
+		if err := requirePersonalCaller(fleet, c); err != nil {
+			return err
+		}
+		res, err := fleet.Assistant.ClearUserLocation()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
 		return nil
 	}))
 }

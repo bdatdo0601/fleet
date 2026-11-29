@@ -1542,7 +1542,12 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 					}
 				}
 			}
-			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"reply-from-%s:%s\"}}]}\n\n", req.Model, lastUser)
+			chunk, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{
+					{"delta": map[string]any{"content": fmt.Sprintf("reply-from-%s:%s", req.Model, lastUser)}},
+				},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"cost\":%v}}\n\n", d.CostUSD)
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 		}
@@ -1936,7 +1941,12 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 						}
 					}
 				}
-				_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"reply:%s:%s\"}}]}\n\n", req.Model, lastUser)
+				chunk, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{
+						{"delta": map[string]any{"content": fmt.Sprintf("reply:%s:%s", req.Model, lastUser)}},
+					},
+				})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
 			}
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))

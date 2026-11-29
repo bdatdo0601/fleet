@@ -585,6 +585,8 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 			_, _ = w.Write([]byte(`{"tools":[{"full_name":"mcp__gcal__list_events","server_name":"gcal","remote_name":"list_events","description":"List events","input_schema":{"type":"object","properties":{}}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/personal/vault/search":
 			_, _ = w.Write([]byte(`{"query":"kyoto","hits":[{"vault":"agent","path":"Inbox/trip.md"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/personal/location":
+			_, _ = w.Write([]byte(`{"available":true,"status":"cached","precision":"coarse","timezone":"America/New_York","local_time":"2026-11-29 14:00 EST","home_airports":["BOS"],"location":{"lat":42.36,"lng":-71.05,"label":"Boston, MA, US","precision":"coarse"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/personal/mcp/call":
 			_, _ = w.Write([]byte(`{"result":{"items":["ok"]}}`))
 		default:
@@ -610,14 +612,15 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 		t.Fatalf("expected personal_vault_search rejected in core profile: %s", coreResps[4])
 	}
 
-	// Personal profile exposes only personal_vault_* + dynamic /v1/personal/mcp/tools and rejects core tools.
+	// Personal profile exposes only personal_vault_* + personal_user_location + dynamic /v1/personal/mcp/tools and rejects core tools.
 	persResps := runMCPSequential(t, ServeOpts{Harness: "antigravity", Profile: "personal", APIURL: srv.URL}, []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"personal_vault_search","arguments":{"query":"kyoto"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mcp__gcal__list_events","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_list_agents","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"personal_user_location","arguments":{}}}`,
 	})
-	if !strings.Contains(persResps[0], "personal_vault_search") || !strings.Contains(persResps[0], "mcp__gcal__list_events") || strings.Contains(persResps[0], "fleet_list_agents") {
+	if !strings.Contains(persResps[0], "personal_vault_search") || !strings.Contains(persResps[0], "personal_user_location") || !strings.Contains(persResps[0], "mcp__gcal__list_events") || strings.Contains(persResps[0], "fleet_list_agents") {
 		t.Fatalf("unexpected personal profile tools/list: %s", persResps[0])
 	}
 	if !strings.Contains(persResps[1], "Inbox/trip.md") || !strings.Contains(persResps[2], "items") {
@@ -625,5 +628,8 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 	}
 	if !strings.Contains(persResps[3], `"isError":true`) {
 		t.Fatalf("expected fleet_list_agents rejected in personal profile: %s", persResps[3])
+	}
+	if !strings.Contains(persResps[4], "Boston, MA, US") || !strings.Contains(persResps[4], "BOS") {
+		t.Fatalf("unexpected personal_user_location result: %s", persResps[4])
 	}
 }
