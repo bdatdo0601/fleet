@@ -3112,3 +3112,172 @@ func TestFleetSpawnAgentApprovalSummaryAndSchemaForOmittedRepoPath(t *testing.T)
 		t.Fatal("fleet_spawn_agent tool spec not found")
 	}
 }
+
+func TestSummarizeToolCallArgsAndDiscordWidget(t *testing.T) {
+	if got := summarizeToolCallArgs("host_exec", `{"mount":"repo","argv":["git","status","-sb"],"api_key":"secret-val"}`); got != "repo: git status -sb" {
+		t.Fatalf("unexpected host_exec summary: %q", got)
+	}
+	if got := summarizeToolCallArgs("host_read_file", `{"mount":"repo","path":"internal/server/web/chat.js"}`); got != "repo:internal/server/web/chat.js" {
+		t.Fatalf("unexpected host_read_file summary: %q", got)
+	}
+	if got := summarizeToolCallArgs("mcp__opentable__search", `{"query":"Shoo Loong Kan Fort Lee","api_token":"super-secret","bearer":"xyz"}`); got != "Shoo Loong Kan Fort Lee" {
+		t.Fatalf("unexpected mcp summary: %q", got)
+	}
+	if got := summarizeToolCallArgs("custom_tool", `{"password":"p1","secret":"s1","token":"t1","covers":4,"date":"2026-12-01"}`); strings.Contains(got, "p1") || strings.Contains(got, "s1") || strings.Contains(got, "t1") || !strings.Contains(got, "2026-12-01") {
+		t.Fatalf("expected secret redaction and non-secret value, got %q", got)
+	}
+	if emb, isHTML := widgetToDiscordEmbed(WidgetPayload{Kind: "tool_steps", Title: "1 tool used", Data: map[string]any{"steps": []ToolStep{{Name: "test", Status: "ok"}}}}); emb != nil || isHTML {
+		t.Fatalf("expected tool_steps widget to produce no Discord embed, got %+v isHTML=%v", emb, isHTML)
+	}
+}
+
+func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
+	toolEntered := make(chan struct{}, 1)
+	releaseTool := make(chan struct{})
+
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64          `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "server/discover":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion, "serverInfo": map[string]any{"name": "lookup"}, "capabilities": map[string]any{"tools": map[string]any{}}},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "search",
+						"description": "search restaurants",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}},
+						"annotations": map[string]any{"readOnlyHint": true},
+					}},
+				},
+			})
+		case "tools/call":
+			select {
+			case toolEntered <- struct{}{}:
+			default:
+			}
+			<-releaseTool
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"matches": []string{"Shoo Loong Kan"}},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	var llmRound atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		round := llmRound.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if round == 1 {
+			tcs := []map[string]any{
+				{"index": 0, "id": "call_lookup_1", "type": "function", "function": map[string]any{"name": "mcp__lookup__search", "arguments": `{"query":"Shoo Loong Kan"}`}},
+			}
+			raw, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": tcs}}}})
+			_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Found it.\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.AutoApprove = true
+	cfg.Routing.Mode = RoutingModeOff
+	cfg.ObserverThresholdTokens = 1
+	cfg.MCPServers = []MCPServerConfig{{Name: "lookup", Transport: "http", URL: mcpSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	for range 6 {
+		_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", Role: "user", Content: "prior message content to trigger observer"})
+	}
+
+	eng.memoryMu.Lock()
+	defer eng.memoryMu.Unlock()
+
+	if _, _, err := eng.EnqueueUserMessage("general", "search shoo loong kan", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-toolEntered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for tool call to start")
+	}
+
+	runs := eng.ActiveRunsForChannel("general")
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 active run while tool executing, got %+v", runs)
+	}
+	if runs[0].Phase != "tool" || len(runs[0].ActiveTools) != 1 || runs[0].ActiveTools[0].Name != "mcp__lookup__search" || runs[0].ActiveTools[0].Summary != "Shoo Loong Kan" {
+		t.Fatalf("unexpected active run tool telemetry: %+v", runs[0])
+	}
+	close(releaseTool)
+
+	var gotDoneMsg *Message
+	var activeRunsAtDone []ActiveRun
+	deadline := time.After(4 * time.Second)
+	for gotDoneMsg == nil {
+		select {
+		case ev := <-sub:
+			if ev.Type == "message_done" && ev.ChannelID == "general" {
+				activeRunsAtDone = eng.ActiveRunsForChannel("general")
+				if m, ok := ev.Data.(Message); ok {
+					gotDoneMsg = &m
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for message_done while memoryMu was held")
+		}
+	}
+	if len(activeRunsAtDone) != 0 {
+		t.Fatalf("expected activeRuns to already be empty on message_done, got %+v", activeRunsAtDone)
+	}
+	if gotDoneMsg == nil || gotDoneMsg.Content != "Found it." {
+		t.Fatalf("unexpected message_done payload: %+v", gotDoneMsg)
+	}
+	var foundStepsWidget bool
+	for _, w := range gotDoneMsg.Widgets {
+		if w.Kind == "tool_steps" {
+			foundStepsWidget = true
+			if w.Title != "1 tool used" {
+				t.Fatalf("unexpected tool_steps title: %q", w.Title)
+			}
+		}
+	}
+	if !foundStepsWidget {
+		t.Fatalf("expected tool_steps widget on finished message, got %+v", gotDoneMsg.Widgets)
+	}
+}

@@ -65,6 +65,7 @@ type ephemeralToolResult struct {
 }
 
 type turnOptions struct {
+	EventID                 int64
 	TopicID                 string
 	ReplyToID               int64
 	UserMessageID           int64
@@ -97,19 +98,42 @@ type StreamEvent struct {
 	Data      any    `json:"data,omitempty"`
 }
 
+// ActiveToolCall describes a tool call currently executing inside an active turn.
+type ActiveToolCall struct {
+	CallID    string `json:"call_id,omitempty"`
+	Name      string `json:"name"`
+	Summary   string `json:"summary,omitempty"`
+	StartedAt string `json:"started_at,omitempty"`
+}
+
+// ToolStep records one completed (or paused) tool invocation inside a turn.
+type ToolStep struct {
+	CallID     string `json:"call_id,omitempty"`
+	Name       string `json:"name"`
+	Summary    string `json:"summary,omitempty"`
+	Status     string `json:"status"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	Error      string `json:"error,omitempty"`
+	Round      int    `json:"round,omitempty"`
+}
+
 // ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
 type ActiveRun struct {
-	EventID    int64  `json:"event_id"`
-	ChannelID  string `json:"channel_id"`
-	TopicID    string `json:"topic_id,omitempty"`
-	TopicTitle string `json:"topic_title,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Source     string `json:"source,omitempty"`
-	ToolName   string `json:"tool_name,omitempty"`
-	Round      int    `json:"round,omitempty"`
-	MaxRounds  int    `json:"max_rounds,omitempty"`
-	ToolCalls  int    `json:"tool_calls,omitempty"`
-	StartedAt  string `json:"started_at"`
+	EventID        int64            `json:"event_id"`
+	ChannelID      string           `json:"channel_id"`
+	TopicID        string           `json:"topic_id,omitempty"`
+	TopicTitle     string           `json:"topic_title,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Source         string           `json:"source,omitempty"`
+	TriggerPreview string           `json:"trigger_preview,omitempty"`
+	Phase          string           `json:"phase,omitempty"`
+	ToolName       string           `json:"tool_name,omitempty"`
+	Round          int              `json:"round,omitempty"`
+	MaxRounds      int              `json:"max_rounds,omitempty"`
+	ToolCalls      int              `json:"tool_calls,omitempty"`
+	ActiveTools    []ActiveToolCall `json:"active_tools,omitempty"`
+	Steps          []ToolStep       `json:"steps,omitempty"`
+	StartedAt      string           `json:"started_at"`
 }
 
 type activeRunEntry struct {
@@ -923,6 +947,12 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	return ch, nil
 }
 
+func cloneActiveRun(r ActiveRun) ActiveRun {
+	r.ActiveTools = slices.Clone(r.ActiveTools)
+	r.Steps = slices.Clone(r.Steps)
+	return r
+}
+
 // ActiveRuns returns a sorted snapshot of all currently running topic/channel turns.
 func (e *Engine) ActiveRuns() []ActiveRun {
 	e.runMu.Lock()
@@ -932,7 +962,7 @@ func (e *Engine) ActiveRuns() []ActiveRun {
 	}
 	out := make([]ActiveRun, 0, len(e.activeRuns))
 	for _, entry := range e.activeRuns {
-		out = append(out, entry.ActiveRun)
+		out = append(out, cloneActiveRun(entry.ActiveRun))
 	}
 	slices.SortFunc(out, func(a, b ActiveRun) int {
 		if c := cmp.Compare(a.ChannelID, b.ChannelID); c != 0 {
@@ -951,7 +981,7 @@ func (e *Engine) ActiveRunsForChannel(channelID string) []ActiveRun {
 	var out []ActiveRun
 	for _, entry := range e.activeRuns {
 		if entry.ChannelID == clean {
-			out = append(out, entry.ActiveRun)
+			out = append(out, cloneActiveRun(entry.ActiveRun))
 		}
 	}
 	slices.SortFunc(out, func(a, b ActiveRun) int {
@@ -979,7 +1009,7 @@ func (e *Engine) ActiveRunForTopic(channelID, topicID string) *ActiveRun {
 	if !ok {
 		return nil
 	}
-	cp := entry.ActiveRun
+	cp := cloneActiveRun(entry.ActiveRun)
 	return &cp
 }
 
@@ -989,6 +1019,61 @@ func (e *Engine) updateActiveRun(key string, fn func(*ActiveRun)) {
 		fn(&entry.ActiveRun)
 	}
 	e.runMu.Unlock()
+}
+
+func (e *Engine) clearActiveRunByEvent(eventID int64) (string, bool) {
+	if eventID <= 0 {
+		return "", false
+	}
+	var finalTopicID string
+	var removed bool
+	e.runMu.Lock()
+	for k, cur := range e.activeRuns {
+		if cur.EventID == eventID {
+			finalTopicID = cur.TopicID
+			delete(e.activeRuns, k)
+			removed = true
+		}
+	}
+	e.runMu.Unlock()
+	return finalTopicID, removed
+}
+
+func (e *Engine) rekeyActiveRunByEvent(eventID int64, channelID, topicID, topicTitle, triggerPreview, phase string) {
+	if eventID <= 0 {
+		return
+	}
+	newKey := runKey(channelID, topicID)
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	var oldKey string
+	var entry *activeRunEntry
+	for k, cur := range e.activeRuns {
+		if cur.EventID == eventID {
+			oldKey = k
+			entry = cur
+			break
+		}
+	}
+	if entry == nil {
+		return
+	}
+	if topicID != "" {
+		entry.TopicID = topicID
+	}
+	if topicTitle != "" {
+		entry.TopicTitle = topicTitle
+	}
+	if triggerPreview != "" {
+		entry.TriggerPreview = triggerPreview
+	}
+	if phase != "" {
+		entry.Phase = phase
+	}
+	if oldKey != newKey {
+		delete(e.activeRuns, oldKey)
+		e.activeRuns[newKey] = entry
+	}
 }
 
 // CancelChannelRun cancels all active turns in channelID and optionally cancels queued inbox items.
@@ -1090,16 +1175,21 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			topicTitle = t.Title
 		}
 	}
+	var triggerPayload map[string]any
+	_ = json.Unmarshal([]byte(ev.PayloadJSON), &triggerPayload)
+	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"))), 90)
 	e.runMu.Lock()
 	e.activeRuns[initKey] = &activeRunEntry{
 		ActiveRun: ActiveRun{
-			EventID:    ev.ID,
-			ChannelID:  ev.ChannelID,
-			TopicID:    ev.TopicID,
-			TopicTitle: topicTitle,
-			Source:     ev.Source,
-			MaxRounds:  maxToolRounds,
-			StartedAt:  registry.NowISO(),
+			EventID:        ev.ID,
+			ChannelID:      ev.ChannelID,
+			TopicID:        ev.TopicID,
+			TopicTitle:     topicTitle,
+			Source:         ev.Source,
+			TriggerPreview: triggerPreview,
+			Phase:          "routing",
+			MaxRounds:      maxToolRounds,
+			StartedAt:      registry.NowISO(),
 		},
 		cancel: turnCancel,
 	}
@@ -1109,16 +1199,10 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	e.wg.Go(func() {
 		defer func() {
 			turnCancel()
-			var finalTopicID string
-			e.runMu.Lock()
-			for k, cur := range e.activeRuns {
-				if cur.EventID == ev.ID {
-					finalTopicID = cur.TopicID
-					delete(e.activeRuns, k)
-				}
+			finalTopicID, removed := e.clearActiveRunByEvent(ev.ID)
+			if removed {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopicID})
 			}
-			e.runMu.Unlock()
-			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopicID})
 			e.notify()
 		}()
 
@@ -1396,7 +1480,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
 
 	if ev.Source == "approval" {
-		return e.handleApprovalResume(ctx, cfg, *ch, payload)
+		return e.handleApprovalResume(ctx, cfg, *ch, ev.ID, payload)
 	}
 	userText := cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
 	if ev.Source == "chat" {
@@ -1423,6 +1507,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
 	replyToExt := strArg(payload, "external_id")
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
+		EventID:                 ev.ID,
 		TopicID:                 topicID,
 		ReplyToID:               cmp.Or(replyToID, msgID),
 		UserMessageID:           msgID,
@@ -1545,17 +1630,24 @@ func (e *Engine) autoTranscribeAttachments(ctx context.Context, cfg Config, ch C
 	return updated
 }
 
-func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channel, payload map[string]any) error {
+func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channel, eventID int64, payload map[string]any) error {
 	aprID, _ := payload["approval_id"].(string)
 	apr, err := e.store.GetApproval(aprID)
 	if err != nil {
 		return err
 	}
+	topicTitle := ""
+	if apr.TopicID != "" {
+		if t, err := e.store.GetTopic(apr.TopicID); err == nil && t != nil {
+			topicTitle = t.Title
+		}
+	}
+	e.rekeyActiveRunByEvent(eventID, ch.ID, apr.TopicID, topicTitle, "Approval: "+apr.ToolName, "thinking")
 	if apr.ToolName == FrontierEscalationTool {
-		return e.handleFrontierEscalationResume(ctx, cfg, ch, apr, payload)
+		return e.handleFrontierEscalationResume(ctx, cfg, ch, eventID, apr, payload)
 	}
 	if apr.ToolName == MCPElicitationApprovalTool {
-		return e.handleMCPElicitationResume(ctx, cfg, ch, apr, payload)
+		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload)
 	}
 	var toolSummary string
 	var widgets []WidgetPayload
@@ -1596,9 +1688,11 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	}
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+		EventID:             eventID,
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
 		TriggerSource:       "approval",
+		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
 		InitialWidgets:      widgets,
 	})
@@ -1626,7 +1720,7 @@ func (e *Engine) completeMCPElicitationApproval(ctx context.Context, cfg Config,
 	return res, err
 }
 
-func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch Channel, apr *Approval, payload map[string]any) error {
+func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any) error {
 	var challenge MCPElicitationChallenge
 	_ = json.Unmarshal([]byte(apr.ArgsJSON), &challenge)
 	choice := strings.TrimSpace(strArg(payload, "choice"))
@@ -1656,7 +1750,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 						Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
 						RiskLevel:  "mcp_elicitation",
 						ArgsJSON:   string(rawCh),
-					}, turnOptions{TopicID: apr.TopicID, ReplyToID: apr.MessageID})
+					}, turnOptions{EventID: eventID, TopicID: apr.TopicID, ReplyToID: apr.MessageID})
 				}
 			}
 			if execErr != nil {
@@ -1709,22 +1803,26 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
 	}
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+		EventID:             eventID,
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
 		TriggerSource:       "approval",
+		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
 	})
 }
 
-func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config, ch Channel, apr *Approval, payload map[string]any) error {
+func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any) error {
 	var args frontierEscalationArgs
 	_ = json.Unmarshal([]byte(apr.ArgsJSON), &args)
 	fallback := cmp.Or(args.FallbackModel, concreteDefaultChat(cfg))
 	if apr.Status != "approved" {
 		return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, fallback, turnOptions{
-			TopicID:       apr.TopicID,
-			ReplyToID:     apr.MessageID,
-			TriggerSource: "approval",
+			EventID:         eventID,
+			TopicID:         apr.TopicID,
+			ReplyToID:       apr.MessageID,
+			TriggerSource:   "approval",
+			TriggerUserText: args.OriginalPrompt,
 		})
 	}
 	scope, _ := payload["scope"].(string)
@@ -1747,10 +1845,12 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 	}
 	_ = e.store.SetApprovalResult(apr.ID, "executed", "Approved model: "+frontierModel)
 	return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, frontierModel, turnOptions{
-		TopicID:       apr.TopicID,
-		ReplyToID:     apr.MessageID,
-		TrackGrant:    isTopic,
-		TriggerSource: "approval",
+		EventID:         eventID,
+		TopicID:         apr.TopicID,
+		ReplyToID:       apr.MessageID,
+		TrackGrant:      isTopic,
+		TriggerSource:   "approval",
+		TriggerUserText: args.OriginalPrompt,
 	})
 }
 
@@ -1771,10 +1871,23 @@ func (e *Engine) loadTurnTail(ch Channel, opts turnOptions) ([]Message, error) {
 	return filtered, nil
 }
 
+const maxRunStepsTracked = 40
+
 func (e *Engine) buildRunStartData(chID, model string, route turnRoute, opts turnOptions) map[string]any {
-	startData := map[string]any{"model": model}
+	startedAt := registry.NowISO()
+	if cur := e.ActiveRunForTopic(chID, opts.TopicID); cur != nil && cur.StartedAt != "" {
+		startedAt = cur.StartedAt
+	}
+	startData := map[string]any{
+		"model":      model,
+		"phase":      "thinking",
+		"started_at": startedAt,
+	}
 	if opts.TopicID != "" {
 		startData["topic_id"] = opts.TopicID
+	}
+	if trig := truncateText(strings.Join(strings.Fields(opts.TriggerUserText), " "), 90); trig != "" {
+		startData["trigger_preview"] = trig
 	}
 	grantForMeta := route.UsedGrant
 	if grantForMeta == nil && opts.TrackGrant {
@@ -1832,11 +1945,15 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Model = model
 		r.TopicID = opts.TopicID
+		r.Phase = "thinking"
 		r.Round = 1
 		r.MaxRounds = maxToolRounds
+		r.ToolName = ""
+		r.ActiveTools = nil
 	})
 	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
+	var turnSteps []ToolStep
 	var toolsDirty atomic.Bool
 	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets, ToolsDirty: &toolsDirty}
 
@@ -1848,9 +1965,18 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		roundNum := round + 1
 		e.updateActiveRun(activeKey, func(r *ActiveRun) {
 			r.Round = roundNum
+			r.Phase = "thinking"
 			r.ToolName = ""
+			r.ActiveTools = nil
 		})
+		streamed := false
 		turn, err := e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
+			if !streamed && delta != "" {
+				streamed = true
+				e.updateActiveRun(activeKey, func(r *ActiveRun) {
+					r.Phase = "streaming"
+				})
+			}
 			e.publishEvent(StreamEvent{Type: "delta", ChannelID: ch.ID, TopicID: opts.TopicID, Data: map[string]string{"delta": delta, "topic_id": opts.TopicID}})
 		})
 		if err != nil {
@@ -1865,6 +1991,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			if route.BorderlineProb > 0 {
 				widgets = append(widgets, buildFrontierRetryWidget(route.CleanText, cfg.Models.Frontier, route.BorderlineProb))
 			}
+			if len(turnSteps) > 0 {
+				widgets = append(widgets, buildToolStepsWidget(turnSteps))
+			}
 			if err := e.finishTurnSuccess(ctx, cfg, ch, model, turn.Content, totalUsage, widgets, opts); err != nil {
 				return err
 			}
@@ -1872,17 +2001,24 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			return nil
 		}
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
-		toolMsgs, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
+		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
+		turnSteps = append(turnSteps, batchSteps...)
 		if batchErr != nil {
 			return batchErr
 		}
 		if aprErr != nil {
+			if len(turnSteps) > 0 {
+				widgets = append(widgets, buildToolStepsWidget(turnSteps))
+			}
 			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr, opts)
 		}
 		msgs = append(msgs, toolMsgs...)
 		if toolsDirty.Swap(false) {
 			tools = e.buildToolSpecs(ctx, ch.ID, opts.TopicID)
 		}
+	}
+	if len(turnSteps) > 0 {
+		widgets = append(widgets, buildToolStepsWidget(turnSteps))
 	}
 	if err := e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts); err != nil {
 		return err
@@ -1895,6 +2031,150 @@ type toolBatchOutcome struct {
 	outStr  string
 	execErr error
 	widgets []WidgetPayload
+	step    ToolStep
+}
+
+func isSensitiveArgKey(key string) bool {
+	low := strings.ToLower(strings.TrimSpace(key))
+	for _, tok := range []string{"password", "passwd", "secret", "token", "api_key", "apikey", "auth", "cookie", "credential", "private_key", "bearer"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func scalarArgString(v any) (string, bool) {
+	switch val := v.(type) {
+	case string:
+		s := strings.Join(strings.Fields(val), " ")
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	case float64:
+		return fmt.Sprintf("%g", val), true
+	case int:
+		return fmt.Sprintf("%d", val), true
+	case int64:
+		return fmt.Sprintf("%d", val), true
+	case bool:
+		return fmt.Sprintf("%t", val), true
+	default:
+		return "", false
+	}
+}
+
+func summarizeToolCallArgs(toolName, argsJSON string) string {
+	raw := strings.TrimSpace(argsJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return ""
+	}
+	clean := func(s string) string {
+		return truncateText(strings.Join(strings.Fields(s), " "), 80)
+	}
+
+	switch toolName {
+	case "host_exec", "sandbox_exec", "exec":
+		var cmd string
+		if rawArgv, ok := parsed["argv"].([]any); ok && len(rawArgv) > 0 {
+			parts := make([]string, 0, len(rawArgv))
+			for _, it := range rawArgv {
+				if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+					parts = append(parts, s)
+				}
+			}
+			cmd = strings.Join(parts, " ")
+		}
+		if cmd == "" {
+			cmd = cmp.Or(strArg(parsed, "command"), strArg(parsed, "cmd"))
+		}
+		if cmd == "" {
+			return ""
+		}
+		if mount := strArg(parsed, "mount"); mount != "" {
+			return clean(mount + ": " + cmd)
+		}
+		return clean(cmd)
+	case "host_read_file", "host_write_file", "host_edit_file", "read_file", "write_file", "list_files":
+		p := cmp.Or(strArg(parsed, "path"), strArg(parsed, "file_path"))
+		mount := strArg(parsed, "mount")
+		if mount != "" && p != "" {
+			return clean(mount + ":" + p)
+		}
+		if p != "" {
+			return clean(p)
+		}
+		if mount != "" {
+			return clean(mount)
+		}
+	}
+
+	priorityKeys := []string{
+		"query", "q", "term", "search", "url", "uri", "restaurant",
+		"name", "title", "location", "city", "channel", "topic",
+		"session_id", "device", "server", "action", "path",
+		"command", "prompt", "message", "id", "date",
+	}
+	var vals []string
+	seen := make(map[string]struct{})
+	for _, k := range priorityKeys {
+		if isSensitiveArgKey(k) {
+			continue
+		}
+		if v, ok := parsed[k]; ok {
+			if s, ok := scalarArgString(v); ok {
+				seen[k] = struct{}{}
+				vals = append(vals, s)
+				if len(vals) >= 2 {
+					return clean(strings.Join(vals, ", "))
+				}
+			}
+		}
+	}
+	if len(vals) > 0 {
+		return clean(strings.Join(vals, ", "))
+	}
+
+	keys := make([]string, 0, len(parsed))
+	for k := range parsed {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if _, ok := seen[k]; ok || isSensitiveArgKey(k) {
+			continue
+		}
+		if s, ok := scalarArgString(parsed[k]); ok {
+			vals = append(vals, fmt.Sprintf("%s=%s", k, s))
+			if len(vals) >= 2 {
+				break
+			}
+		}
+	}
+	return clean(strings.Join(vals, ", "))
+}
+
+func buildToolStepsWidget(steps []ToolStep) WidgetPayload {
+	capped := steps
+	if len(capped) > maxRunStepsTracked {
+		capped = capped[len(capped)-maxRunStepsTracked:]
+	}
+	plural := "s"
+	if len(steps) == 1 {
+		plural = ""
+	}
+	return WidgetPayload{
+		Kind:  "tool_steps",
+		Title: fmt.Sprintf("%d tool%s used", len(steps), plural),
+		Data: map[string]any{
+			"steps": append([]ToolStep(nil), capped...),
+		},
+	}
 }
 
 func (e *Engine) executeToolBatch(
@@ -1903,16 +2183,27 @@ func (e *Engine) executeToolBatch(
 	roundNum int,
 	calls []ToolCall,
 	tctx *toolExecContext,
-) ([]ChatMessage, *approvalRequiredError, error) {
+) ([]ChatMessage, []ToolStep, *approvalRequiredError, error) {
 	outcomes := make([]toolBatchOutcome, len(calls))
 	activeKey := runKey(channelID, topicID)
 	runOne := func(idx int, tc ToolCall) {
+		startedAt := time.Now()
+		startedISO := startedAt.UTC().Format(time.RFC3339)
+		callID := cmp.Or(strings.TrimSpace(tc.ID), fmt.Sprintf("r%d-%d", roundNum, idx))
+		summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
 		var toolCount int
 		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Phase = "tool"
 			r.ToolName = tc.Function.Name
 			r.Round = roundNum
 			r.ToolCalls++
 			toolCount = r.ToolCalls
+			r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
+				CallID:    callID,
+				Name:      tc.Function.Name,
+				Summary:   summary,
+				StartedAt: startedISO,
+			})
 		})
 		e.publishEvent(StreamEvent{
 			Type:      "tool_start",
@@ -1920,29 +2211,75 @@ func (e *Engine) executeToolBatch(
 			TopicID:   topicID,
 			Data: map[string]any{
 				"topic_id":   topicID,
+				"call_id":    callID,
 				"name":       tc.Function.Name,
+				"summary":    summary,
 				"model":      model,
 				"round":      roundNum,
 				"max_rounds": maxToolRounds,
 				"tool_calls": toolCount,
 				"batch_size": len(calls),
+				"started_at": startedISO,
 			},
 		})
 		var localWidgets []WidgetPayload
 		localCtx := *tctx
 		localCtx.Widgets = &localWidgets
 		outStr, execErr := e.executeTool(ctx, tc, &localCtx)
-		outcomes[idx] = toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets}
+		durMs := time.Since(startedAt).Milliseconds()
+		status := "ok"
+		errPreview := ""
+		if _, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
+			status = "approval"
+		} else if execErr != nil {
+			status = "error"
+			errPreview = truncateText(strings.Join(strings.Fields(execErr.Error()), " "), 120)
+		}
+		step := ToolStep{
+			CallID:     callID,
+			Name:       tc.Function.Name,
+			Summary:    summary,
+			Status:     status,
+			DurationMs: durMs,
+			Error:      errPreview,
+			Round:      roundNum,
+		}
+		outcomes[idx] = toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, step: step}
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
+			for _, at := range r.ActiveTools {
+				if at.CallID != callID {
+					nextActive = append(nextActive, at)
+				}
+			}
+			r.ActiveTools = nextActive
+			if len(nextActive) > 0 {
+				r.Phase = "tool"
+				r.ToolName = nextActive[0].Name
+			} else {
+				r.Phase = "thinking"
+				r.ToolName = ""
+			}
+			r.Steps = append(r.Steps, step)
+			if len(r.Steps) > maxRunStepsTracked {
+				r.Steps = r.Steps[len(r.Steps)-maxRunStepsTracked:]
+			}
+		})
 		e.publishEvent(StreamEvent{
 			Type:      "tool_done",
 			ChannelID: channelID,
 			TopicID:   topicID,
 			Data: map[string]any{
-				"topic_id":   topicID,
-				"name":       tc.Function.Name,
-				"round":      roundNum,
-				"max_rounds": maxToolRounds,
-				"tool_calls": toolCount,
+				"topic_id":    topicID,
+				"call_id":     callID,
+				"name":        tc.Function.Name,
+				"summary":     summary,
+				"status":      status,
+				"duration_ms": durMs,
+				"error":       errPreview,
+				"round":       roundNum,
+				"max_rounds":  maxToolRounds,
+				"tool_calls":  toolCount,
 			},
 		})
 	}
@@ -1967,17 +2304,19 @@ func (e *Engine) executeToolBatch(
 		wg.Wait()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	toolMsgs := make([]ChatMessage, 0, len(calls))
+	batchSteps := make([]ToolStep, 0, len(calls))
 	for i, tc := range calls {
 		res := outcomes[i]
+		batchSteps = append(batchSteps, res.step)
 		if len(res.widgets) > 0 && tctx.Widgets != nil {
 			*tctx.Widgets = append(*tctx.Widgets, res.widgets...)
 		}
 		if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
-			return nil, aprErr, nil
+			return nil, batchSteps, aprErr, nil
 		}
 		outStr := res.outStr
 		if res.execErr != nil {
@@ -1987,7 +2326,7 @@ func (e *Engine) executeToolBatch(
 		}
 		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: outStr})
 	}
-	return toolMsgs, nil, nil
+	return toolMsgs, batchSteps, nil, nil
 }
 
 func buildFrontierRetryWidget(prompt, frontierModel string, prob float64) WidgetPayload {
@@ -2029,6 +2368,9 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 	if err != nil {
 		return err
 	}
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	_ = e.sendApprovalToDiscord(ctx, e.Config(), ch, apr)
@@ -2057,11 +2399,18 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	if opts.TopicID != "" {
 		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
 		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, false)
+	}
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
+	if opts.TopicID != "" {
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	}
 	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
-	e.mirrorTurnToDiscord(ctx, cfg, ch, opts, msg.ID, msg.Content, widgets)
-	e.maybeAutoObserve(ctx, cfg, ch.ID)
+	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
+		e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		e.maybeAutoObserve(bgCtx, cfg, ch.ID)
+	})
 	return nil
 }
 
@@ -2095,6 +2444,9 @@ func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string,
 	})
 	if err != nil {
 		return err
+	}
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
 	}
 	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})

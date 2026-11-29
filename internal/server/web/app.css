@@ -3279,3 +3279,263 @@ html.view-chat .toast-container {
   padding: 4px 8px;
   font-size: 12px;
 }
+
+.chat-stream-topic {
+  display: inline-flex;
+  margin-bottom: 6px;
+}
+
+.chat-activity-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-activity-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  overflow: hidden;
+}
+
+.chat-activity-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  min-width: 0;
+}
+
+.chat-activity-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: activityPulse 1.4s ease-in-out infinite;
+}
+
+.chat-activity-dot.is-stopping {
+  background: var(--danger);
+}
+
+@keyframes activityPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.chat-activity-topic {
+  flex: 0 0 auto;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chat-activity-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.chat-activity-text:hover {
+  color: var(--text);
+}
+
+.chat-activity-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-activity-toggle {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+.chat-activity-stop {
+  font-size: 11px;
+  padding: 2px 9px;
+}
+
+.chat-activity-detail {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  padding: 7px 10px;
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.chat-activity-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.chat-activity-trigger {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 520px;
+}
+
+.chat-activity-step,
+.tool-step-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.chat-activity-step.is-running .tool-step-name {
+  color: var(--accent-text);
+}
+
+.tool-step-glyph {
+  flex: 0 0 auto;
+  width: 14px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.tool-step-ok {
+  color: var(--ok-text);
+}
+
+.tool-step-err {
+  color: var(--danger-text);
+}
+
+.tool-step-warn {
+  color: var(--warn-text);
+}
+
+.tool-step-running {
+  color: var(--accent);
+}
+
+.tool-step-name {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--text);
+}
+
+.tool-step-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.tool-step-dur {
+  flex: 0 0 auto;
+  font-size: 11px;
+}
+
+.tool-step-error {
+  margin-left: 21px;
+  color: var(--danger-text);
+  word-break: break-word;
+}
+
+.tool-steps-disclosure {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-alt);
+  padding: 4px 8px;
+}
+
+.tool-steps-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.tool-steps-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-steps-summary::after {
+  content: "▸";
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.tool-steps-disclosure[open] > .tool-steps-summary::after {
+  content: "▾";
+}
+
+.tool-steps-icon {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.tool-steps-list {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tool-step-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+@media (max-width: 768px) {
+  .chat-activity-row {
+    gap: 6px;
+    padding: 5px 7px;
+  }
+
+  .chat-activity-topic {
+    max-width: 96px;
+  }
+
+  .chat-activity-detail {
+    max-height: 150px;
+  }
+}

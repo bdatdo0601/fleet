@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import {
@@ -20,8 +21,21 @@ import {
   tokenizeInlineMarkdown,
 } from "./web/chat_markdown.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
-import { classifyWidgetAction } from "./web/chat.js";
-import { canMergeTopics, filterTopicsForAutocomplete, findTopicTrigger, parseSlashMerge, sortTopicsForDrawer } from "./web/chat_topics.js";
+import {
+  classifyWidgetAction,
+  formatActivityHeadline,
+  formatElapsedSince,
+  formatToolDuration,
+  renderToolStepsDisclosure,
+} from "./web/chat.js";
+import {
+  canMergeTopics,
+  filterTopicsForAutocomplete,
+  findTopicTrigger,
+  formatTopicStatusText,
+  parseSlashMerge,
+  sortTopicsForDrawer,
+} from "./web/chat_topics.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
@@ -1062,4 +1076,111 @@ test("canMergeTopics and parseSlashMerge handle drag/picker/command validation",
   assert.deepEqual(parseSlashMerge("/merge flights"), { sourceSlug: "", targetSlug: "flights" });
   assert.equal(parseSlashMerge("/merge $same $same"), null);
   assert.equal(parseSlashMerge("/merge"), null);
+});
+
+test("formatToolDuration and formatElapsedSince format compact timings", () => {
+  assert.equal(formatToolDuration(420), "420ms");
+  assert.equal(formatToolDuration(1460), "1.5s");
+  assert.equal(formatToolDuration(14200), "14s");
+  assert.equal(formatToolDuration(72000), "1m 12s");
+
+  const start = "2026-11-29T18:00:00Z";
+  assert.equal(formatElapsedSince(start, Date.parse("2026-11-29T18:00:00.500Z")), "");
+  assert.equal(formatElapsedSince(start, Date.parse("2026-11-29T18:00:04Z")), "4s");
+  assert.equal(formatElapsedSince(start, Date.parse("2026-11-29T18:01:05Z")), "1m 5s");
+});
+
+test("formatActivityHeadline formats routing, thinking, active tools, streaming, stopping, and queued states", () => {
+  const now = Date.parse("2026-11-29T18:00:05Z");
+  assert.equal(formatActivityHeadline({ phase: "routing", model: "" }, 0, now), "Routing…");
+  assert.equal(
+    formatActivityHeadline({ phase: "thinking", model: "anthropic/claude-haiku-5.5", round: 1, started_at: "2026-11-29T18:00:01Z" }, 0, now),
+    "Thinking (claude-haiku-5.5) · 4s",
+  );
+  assert.equal(
+    formatActivityHeadline(
+      {
+        phase: "tool",
+        model: "anthropic/claude-haiku-5.5",
+        active_tools: [{ call_id: "c1", name: "opentable.search", summary: "Shoo Loong Kan", started_at: "2026-11-29T18:00:02Z" }],
+      },
+      0,
+      now,
+    ),
+    "Calling opentable.search(Shoo Loong Kan) · 3s",
+  );
+  assert.equal(
+    formatActivityHeadline(
+      {
+        phase: "tool",
+        active_tools: [
+          { call_id: "c1", name: "web_search", started_at: "2026-11-29T18:00:03Z" },
+          { call_id: "c2", name: "host_exec", started_at: "2026-11-29T18:00:04Z" },
+          { call_id: "c3", name: "read_file", started_at: "2026-11-29T18:00:04Z" },
+        ],
+      },
+      2,
+      now,
+    ),
+    "Running 3 tools: web_search, host_exec +1 · 2s · 2 queued",
+  );
+  assert.equal(
+    formatActivityHeadline(
+      {
+        phase: "streaming",
+        has_text: true,
+        model: "anthropic/claude-haiku-5.5",
+        steps: [{ name: "opentable.search", status: "ok" }],
+      },
+      0,
+      now,
+    ),
+    "Writing (claude-haiku-5.5) · 1 tool used",
+  );
+  assert.equal(formatActivityHeadline({ stopping: true, model: "anthropic/claude-haiku-5.5" }, 0, now), "Stopping…");
+});
+
+test("renderToolStepsDisclosure builds collapsed <details> with statuses and errors", async () => {
+  assert.equal(renderToolStepsDisclosure([], "0 tools used"), null);
+  await withMockDOM(() => {
+    const node = renderToolStepsDisclosure(
+      [
+        { name: "resy.search", summary: "Fort Lee", status: "ok", duration_ms: 820 },
+        { name: "opentable.search", summary: "Shoo Loong Kan", status: "error", duration_ms: 1400, error: "CHALLENGE_REQUIRED" },
+      ],
+      "2 tools used",
+    );
+    assert.equal(node.tagName, "DETAILS");
+    assert.ok(node.classList.contains("tool-steps-disclosure"));
+    assert.ok(node.textContent.includes("2 tools used"));
+    assert.ok(node.textContent.includes("1 failed"));
+    assert.ok(node.textContent.includes("resy.search"));
+    assert.ok(node.textContent.includes("CHALLENGE_REQUIRED"));
+  });
+});
+
+test("formatTopicStatusText reflects active_tools and phase instead of generic Running", () => {
+  assert.equal(
+    formatTopicStatusText({ attention_state: "running", active_run: { phase: "tool", active_tools: [{ name: "opentable.search" }] } }),
+    "Calling opentable.search",
+  );
+  assert.equal(
+    formatTopicStatusText({ attention_state: "running", active_run: { phase: "thinking", model: "anthropic/claude-haiku-5.5", round: 1 } }),
+    "Thinking",
+  );
+  assert.equal(
+    formatTopicStatusText({ attention_state: "running", active_run: { phase: "routing" } }),
+    "Routing",
+  );
+  assert.equal(
+    formatTopicStatusText({ attention_state: "running", active_run: { phase: "streaming" } }),
+    "Writing",
+  );
+});
+
+test("app.js SSE_EVENT_TYPES registers topics_updated and message_updated", () => {
+  const appSrc = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appSrc.includes('"topics_updated"'), "expected topics_updated in SSE_EVENT_TYPES");
+  assert.ok(appSrc.includes('"message_updated"'), "expected message_updated in SSE_EVENT_TYPES");
+  assert.ok(appSrc.includes('"messages_updated"'), "expected messages_updated in SSE_EVENT_TYPES");
 });

@@ -851,6 +851,9 @@ func widgetToDiscordEmbed(w WidgetPayload) (map[string]any, bool) {
 	if w.Kind == "html" {
 		return nil, true
 	}
+	if w.Kind == "tool_steps" {
+		return nil, false
+	}
 	title := truncateText(cmp.Or(strings.TrimSpace(w.Title), strings.ToUpper(w.Kind)), 120)
 	dataMap, _ := w.Data.(map[string]any)
 	var desc string

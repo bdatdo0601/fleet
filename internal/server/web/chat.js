@@ -64,6 +64,170 @@ function shortModelName(slug) {
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
+/**
+ * Format a tool duration in milliseconds into a compact human label.
+ */
+export function formatToolDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) {
+    return "";
+  }
+  if (n < 1000) {
+    return `${Math.round(n)}ms`;
+  }
+  if (n < 10000) {
+    return `${(n / 1000).toFixed(1)}s`;
+  }
+  const totalSec = Math.round(n / 1000);
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+/**
+ * Format elapsed whole seconds/minutes since an ISO timestamp.
+ */
+export function formatElapsedSince(isoStr, nowMs = Date.now()) {
+  if (!isoStr) {
+    return "";
+  }
+  const ts = Date.parse(isoStr);
+  if (!Number.isFinite(ts)) {
+    return "";
+  }
+  const diffSec = Math.floor((nowMs - ts) / 1000);
+  if (diffSec < 1) {
+    return "";
+  }
+  if (diffSec < 60) {
+    return `${diffSec}s`;
+  }
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+/**
+ * Format a single-line status headline for an active assistant run.
+ */
+export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now()) {
+  if (!run) {
+    return "";
+  }
+  if (run.stopping) {
+    return "Stopping…";
+  }
+  const activeTools = Array.isArray(run.active_tools) ? run.active_tools : [];
+  const stepsCount = Array.isArray(run.steps) ? run.steps.length : Number(run.tool_calls || 0);
+  const modelLabel = run.model ? shortModelName(run.model) : "";
+  const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : "";
+
+  let base = "";
+  if (activeTools.length > 1) {
+    const names = activeTools
+      .slice(0, 2)
+      .map((t) => t && t.name)
+      .filter(Boolean)
+      .join(", ");
+    const extra = activeTools.length > 2 ? ` +${activeTools.length - 2}` : "";
+    const earliest =
+      activeTools
+        .map((t) => t && t.started_at)
+        .filter(Boolean)
+        .sort()[0] || run.started_at;
+    const elapsed = formatElapsedSince(earliest, nowMs);
+    base = `Running ${activeTools.length} tools${names ? `: ${names}${extra}` : ""}${elapsed ? ` · ${elapsed}` : ""}`;
+  } else if (activeTools.length === 1) {
+    const t = activeTools[0] || {};
+    const argPart = t.summary ? `(${t.summary})` : "";
+    const elapsed = formatElapsedSince(t.started_at || run.started_at, nowMs);
+    base = `Calling ${t.name || "tool"}${argPart}${elapsed ? ` · ${elapsed}` : ""}`;
+  } else if (run.tool_name) {
+    const elapsed = formatElapsedSince(run.started_at, nowMs);
+    base = `Calling ${run.tool_name}${elapsed ? ` · ${elapsed}` : ""}`;
+  } else if (run.phase === "streaming" || run.has_text) {
+    const toolsPart = stepsCount > 0 ? ` · ${stepsCount} tool${stepsCount === 1 ? "" : "s"} used` : "";
+    base = `Writing (${modelLabel || "assistant"}${gt})${toolsPart}`;
+  } else if (!run.model || run.phase === "routing") {
+    base = "Routing…";
+  } else {
+    const parts = [`Thinking (${modelLabel}${gt})`];
+    if (run.round > 1) {
+      parts.push(`round ${run.round}/${run.max_rounds || 60}`);
+    }
+    if (stepsCount > 0) {
+      parts.push(`${stepsCount} tool${stepsCount === 1 ? "" : "s"} used`);
+    }
+    const ts = run.started_at ? Date.parse(run.started_at) : NaN;
+    if (Number.isFinite(ts) && nowMs - ts >= 2000) {
+      const elapsed = formatElapsedSince(run.started_at, nowMs);
+      if (elapsed) {
+        parts.push(elapsed);
+      }
+    }
+    base = parts.join(" · ");
+  }
+
+  if (queuedCount > 0) {
+    return `${base} · ${queuedCount} queued`;
+  }
+  return base;
+}
+
+/**
+ * Render a collapsed <details> disclosure of tool steps executed during a turn.
+ */
+export function renderToolStepsDisclosure(steps, title = "") {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return null;
+  }
+  const totalMs = steps.reduce((acc, s) => acc + (Number(s && s.duration_ms) || 0), 0);
+  const errCount = steps.filter((s) => s && s.status === "error").length;
+  const label = title || `${steps.length} tool${steps.length === 1 ? "" : "s"} used`;
+  const durLabel = totalMs > 0 ? formatToolDuration(totalMs) : "";
+
+  const summaryEl = el(
+    "summary",
+    { className: "tool-steps-summary" },
+    el("span", { className: "tool-steps-icon", "aria-hidden": "true", text: "⚙" }),
+    el("span", { text: label }),
+    durLabel ? el("span", { className: "muted mono", text: `· ${durLabel}` }) : null,
+    errCount > 0 ? badge(`${errCount} failed`, "danger") : null,
+  );
+
+  const listEl = el("div", { className: "tool-steps-list" });
+  for (const s of steps) {
+    if (!s) {
+      continue;
+    }
+    const status = String(s.status || "ok");
+    const glyph = status === "error" ? "✗" : status === "approval" ? "⏸" : "✓";
+    const glyphClass = status === "error" ? "tool-step-err" : status === "approval" ? "tool-step-warn" : "tool-step-ok";
+    const stepDur = Number(s.duration_ms) > 0 ? formatToolDuration(s.duration_ms) : "";
+    listEl.appendChild(
+      el(
+        "div",
+        { className: "tool-step-entry" },
+        el(
+          "div",
+          { className: "tool-step-row" },
+          el("span", { className: `tool-step-glyph ${glyphClass}`, "aria-hidden": "true", text: glyph }),
+          el("code", { className: "tool-step-name mono", text: s.name || "tool" }),
+          s.summary
+            ? el("span", { className: "tool-step-summary muted", text: s.summary, title: s.summary })
+            : el("span", { className: "tool-step-summary" }),
+          stepDur ? el("span", { className: "tool-step-dur mono muted", text: stepDur }) : null,
+        ),
+        s.error ? el("div", { className: "tool-step-error small", text: s.error }) : null,
+      ),
+    );
+  }
+  return el("details", { className: "tool-steps-disclosure" }, summaryEl, listEl);
+}
+
 function currentTheme() {
   const explicit = document.documentElement.getAttribute("data-theme");
   if (explicit === "dark" || explicit === "light") {
@@ -161,6 +325,10 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
         data = { server: data };
       }
     }
+  }
+  if (kind === "tool_steps") {
+    const steps = Array.isArray(data.steps) ? data.steps : [];
+    return renderToolStepsDisclosure(steps, w.title || "");
   }
   const card = el("div", { className: "gen-native-card" }, w.title ? el("div", { className: "gen-widget-title", text: w.title }) : null);
   if (kind === "markdown") {
@@ -701,13 +869,8 @@ export async function renderChat(main, ctx, sub) {
   const attachBtn = el("button", { type: "button", className: "btn btn-sm", text: "📎", disabled: isEventsFeed, title: "Attach file(s) for sandbox", "aria-label": "Attach files" });
   const attachListEl = el("div", { className: "composer-attachments hidden" });
   const replyChipEl = el("div", { className: "reply-chip hidden" });
+  const activityStripEl = el("div", { className: "chat-activity-strip hidden", role: "status", "aria-live": "polite" });
   const acBox = el("div", { className: "topic-autocomplete hidden", role: "listbox", "aria-label": "Topic suggestions" });
-  const stopBtn = el("button", {
-    type: "button",
-    className: "btn btn-sm btn-danger hidden",
-    text: "Stop",
-    title: "Cancel the currently running assistant turn",
-  });
   const sendBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Send", disabled: isEventsFeed });
   let pendingFiles = [];
   let channelTopics = [];
@@ -718,65 +881,290 @@ export async function renderChat(main, ctx, sub) {
   let lastLoadedMsgs = [];
   let msgByID = new Map();
   const activeStreams = new Map();
+  const expandedRuns = new Set();
+  const routingRevealTimers = new Map();
+  const safetyCancelTimers = new Map();
+  let activityTickTimer = null;
+  let liveActivityRefs = [];
 
   const streamKeyOf = (topicID) => String(topicID || "").trim();
 
-  const formatActiveRunMeta = (run, queued) => {
-    if (!run) {
-      return "";
+  const stopActivityTicker = () => {
+    if (activityTickTimer) {
+      clearInterval(activityTickTimer);
+      activityTickTimer = null;
     }
-    const parts = [];
-    const modelLabel = run.model ? shortModelName(run.model) : "assistant";
-    const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : "";
-    parts.push(`Running (${modelLabel}${gt})`);
-    if (run.round > 0) {
-      parts.push(`round ${run.round}/${run.max_rounds || 60}`);
+  };
+
+  const updateActivityTimersInPlace = () => {
+    const nowMs = Date.now();
+    for (const ref of liveActivityRefs) {
+      if (ref.headlineEl) {
+        ref.headlineEl.textContent = formatActivityHeadline(ref.entry.run, ref.queued, nowMs);
+      }
+      if (ref.activeDurRefs) {
+        for (const d of ref.activeDurRefs) {
+          d.el.textContent = formatElapsedSince(d.startedAt || ref.entry.run.started_at, nowMs);
+        }
+      }
     }
-    if (run.tool_name) {
-      const callsSuffix = run.tool_calls > 1 ? ` · ${run.tool_calls} calls` : "";
-      parts.push(`Calling ${run.tool_name}${callsSuffix}`);
-    } else if (run.tool_calls > 0) {
-      parts.push(`${run.tool_calls} tool calls`);
+  };
+
+  const ensureActivityTicker = (hasVisible) => {
+    if (!hasVisible) {
+      stopActivityTicker();
+      return;
     }
-    if (queued > 0 && activeStreams.size <= 1) {
-      parts.push(`${queued} queued`);
+    if (!activityTickTimer) {
+      activityTickTimer = setInterval(updateActivityTimersInPlace, 1000);
     }
-    return `${parts.join(" · ")}…`;
+  };
+
+  const syncStreamBubblesBox = () => {
+    let visibleBubbles = 0;
+    for (const entry of activeStreams.values()) {
+      const hiddenByFocus = Boolean(focusedTopicID && entry.key !== focusedTopicID);
+      const hasText = Boolean(entry.text && entry.text.trim().length > 0);
+      const showBubble = !hiddenByFocus && hasText;
+      entry.node.classList.toggle("hidden", !showBubble);
+      if (showBubble) {
+        visibleBubbles++;
+      }
+    }
+    streamsBox.classList.toggle("hidden", visibleBubbles === 0);
+  };
+
+  const isPureRoutingRun = (entry) => {
+    const r = entry.run || {};
+    const hasTools = Array.isArray(r.active_tools) && r.active_tools.length > 0;
+    const hasSteps = Array.isArray(r.steps) && r.steps.length > 0;
+    return (!r.model || r.phase === "routing") && !r.has_text && !hasTools && !hasSteps && !r.stopping && !entry.routingRevealed;
+  };
+
+  const renderActivityStrip = () => {
+    const nowMs = Date.now();
+    const visible = [];
+    for (const entry of activeStreams.values()) {
+      if (focusedTopicID && entry.key !== focusedTopicID) {
+        continue;
+      }
+      if (isPureRoutingRun(entry)) {
+        if (!routingRevealTimers.has(entry.key)) {
+          const timer = setTimeout(() => {
+            routingRevealTimers.delete(entry.key);
+            const cur = activeStreams.get(entry.key);
+            if (cur) {
+              cur.routingRevealed = true;
+              renderActivityStrip();
+            }
+          }, 350);
+          routingRevealTimers.set(entry.key, timer);
+        }
+        continue;
+      }
+      visible.push(entry);
+    }
+
+    liveActivityRefs = [];
+    clear(activityStripEl);
+    activityStripEl.classList.toggle("hidden", visible.length === 0);
+    ensureActivityTicker(visible.length > 0);
+    if (visible.length === 0) {
+      return;
+    }
+
+    const showQueued = visible.length === 1 ? queuedCount : 0;
+    for (const entry of visible) {
+      const r = entry.run || {};
+      const top = entry.key ? topicByID.get(entry.key) : null;
+      const topicTitle = top ? top.title : r.topic_title || "";
+      const isExpanded = expandedRuns.has(entry.key);
+      const activeTools = Array.isArray(r.active_tools) ? r.active_tools : [];
+      const steps = Array.isArray(r.steps) ? r.steps : [];
+      const totalSteps = activeTools.length + steps.length;
+
+      const toggleExpand = () => {
+        if (expandedRuns.has(entry.key)) {
+          expandedRuns.delete(entry.key);
+        } else {
+          expandedRuns.add(entry.key);
+        }
+        renderActivityStrip();
+      };
+
+      const headlineEl = el("button", {
+        type: "button",
+        className: "chat-activity-text",
+        text: formatActivityHeadline(r, showQueued, nowMs),
+        title: "Click to show/hide live activity details",
+        onclick: toggleExpand,
+      });
+
+      const topicPill =
+        !focusedTopicID && topicTitle
+          ? el("button", {
+              type: "button",
+              className: "topic-pill small chat-activity-topic",
+              title: `Focus ${topicTitle}`,
+              text: topicTitle,
+              onclick: () => void setFocusedTopic(entry.key),
+            })
+          : null;
+
+      const detailsBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm chat-activity-toggle",
+        "aria-expanded": isExpanded ? "true" : "false",
+        text: isExpanded ? "Hide ▴" : totalSteps > 0 ? `${totalSteps} step${totalSteps === 1 ? "" : "s"} ▾` : "Details ▾",
+        onclick: toggleExpand,
+      });
+
+      const stopStreamBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm btn-danger chat-activity-stop",
+        text: r.stopping ? "Stopping…" : "Stop",
+        disabled: Boolean(r.stopping),
+        onclick: () => void cancelStreamRun(entry.key, stopStreamBtn),
+      });
+
+      const rowEl = el(
+        "div",
+        { className: "chat-activity-row" },
+        el("span", { className: `chat-activity-dot${r.stopping ? " is-stopping" : ""}`, "aria-hidden": "true" }),
+        topicPill,
+        headlineEl,
+        el("div", { className: "chat-activity-actions" }, detailsBtn, stopStreamBtn),
+      );
+
+      const itemEl = el("div", { className: "chat-activity-item" }, rowEl);
+      const activeDurRefs = [];
+
+      if (isExpanded) {
+        const detailEl = el("div", { className: "chat-activity-detail" });
+        const metaBits = [];
+        if (r.model) {
+          metaBits.push(shortModelName(r.model));
+        }
+        if (r.round > 0) {
+          metaBits.push(`round ${r.round}/${r.max_rounds || 60}`);
+        }
+        if (r.source && r.source !== "chat") {
+          metaBits.push(`source: ${r.source}`);
+        }
+        if (r.trigger_preview || metaBits.length > 0) {
+          detailEl.appendChild(
+            el(
+              "div",
+              { className: "chat-activity-meta small muted" },
+              r.trigger_preview ? el("span", { className: "chat-activity-trigger", text: `"${r.trigger_preview}"` }) : null,
+              metaBits.length > 0 ? el("span", { className: "mono", text: metaBits.join(" · ") }) : null,
+            ),
+          );
+        }
+
+        if (activeTools.length === 0 && steps.length === 0) {
+          const quiet = !r.model || r.phase === "routing" ? "Classifying topic & routing…" : r.phase === "streaming" ? "Streaming assistant response…" : "Waiting for model response…";
+          detailEl.appendChild(el("div", { className: "small muted", text: quiet }));
+        } else {
+          for (const st of steps) {
+            const status = String(st.status || "ok");
+            const glyph = status === "error" ? "✗" : status === "approval" ? "⏸" : "✓";
+            const glyphClass = status === "error" ? "tool-step-err" : status === "approval" ? "tool-step-warn" : "tool-step-ok";
+            const durText = Number(st.duration_ms) > 0 ? formatToolDuration(st.duration_ms) : "";
+            detailEl.appendChild(
+              el(
+                "div",
+                { className: "chat-activity-step" },
+                el("span", { className: `tool-step-glyph ${glyphClass}`, "aria-hidden": "true", text: glyph }),
+                el("code", { className: "tool-step-name mono", text: st.name || "tool" }),
+                st.summary ? el("span", { className: "tool-step-summary muted", text: st.summary, title: st.summary }) : el("span", { className: "tool-step-summary" }),
+                durText ? el("span", { className: "tool-step-dur mono muted", text: durText }) : null,
+              ),
+            );
+            if (st.error) {
+              detailEl.appendChild(el("div", { className: "tool-step-error small", text: st.error }));
+            }
+          }
+          for (const at of activeTools) {
+            const durEl = el("span", {
+              className: "tool-step-dur mono muted",
+              text: formatElapsedSince(at.started_at || r.started_at, nowMs),
+            });
+            activeDurRefs.push({ el: durEl, startedAt: at.started_at });
+            detailEl.appendChild(
+              el(
+                "div",
+                { className: "chat-activity-step is-running" },
+                el("span", { className: "tool-step-glyph tool-step-running", "aria-hidden": "true", text: "⟳" }),
+                el("code", { className: "tool-step-name mono", text: at.name || "tool" }),
+                at.summary ? el("span", { className: "tool-step-summary muted", text: at.summary, title: at.summary }) : el("span", { className: "tool-step-summary" }),
+                durEl,
+              ),
+            );
+          }
+        }
+        itemEl.appendChild(detailEl);
+      }
+
+      liveActivityRefs.push({ entry, queued: showQueued, headlineEl, activeDurRefs });
+      activityStripEl.appendChild(itemEl);
+    }
   };
 
   const cancelStreamRun = async (topicID, btnEl) => {
+    const key = streamKeyOf(topicID);
+    const markStopping = (val) => {
+      if (key) {
+        const cur = activeStreams.get(key);
+        if (cur) {
+          cur.run.stopping = val;
+        }
+      } else {
+        for (const cur of activeStreams.values()) {
+          cur.run.stopping = val;
+        }
+      }
+      renderActivityStrip();
+    };
     if (btnEl) {
       btnEl.disabled = true;
     }
+    markStopping(true);
     try {
       const res = await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/cancel`, {
-        topic_id: topicID || "",
+        topic_id: key,
         clear_queued: false,
       });
       if (res && (res.cancelled_run || res.cancelled_queued > 0)) {
         toast("Stopping run…", "info");
+        const prevTimer = safetyCancelTimers.get(key);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+        }
+        const safety = setTimeout(() => {
+          safetyCancelTimers.delete(key);
+          if ((key && activeStreams.has(key)) || (!key && activeStreams.size > 0)) {
+            void loadChannelData();
+          }
+        }, 2500);
+        safetyCancelTimers.set(key, safety);
+      } else {
+        if (key) {
+          clearStreamEntry(key);
+        } else {
+          clearAllStreams();
+        }
+        toast("Run already finished", "info");
+        void loadChannelData();
       }
     } catch (err) {
+      markStopping(false);
       toast(err.message, "error");
     } finally {
-      if (btnEl) {
+      if (btnEl && btnEl.isConnected) {
         btnEl.disabled = false;
       }
     }
-  };
-
-  const syncComposerStopBtn = () => {
-    let targetStream = null;
-    if (focusedTopicID) {
-      targetStream = activeStreams.get(focusedTopicID) || null;
-    } else if (activeStreams.size === 1) {
-      targetStream = activeStreams.values().next().value || null;
-    } else if (activeStreams.size > 1) {
-      targetStream = { run: { topic_id: "" } };
-    }
-    stopBtn.classList.toggle("hidden", !targetStream);
-    stopBtn.title = focusedTopicID ? "Cancel running turn in focused topic" : activeStreams.size > 1 ? "Cancel all running turns in this channel" : "Cancel running turn";
-    streamsBox.classList.toggle("hidden", activeStreams.size === 0);
   };
 
   const ensureStreamEntry = (topicID) => {
@@ -785,25 +1173,29 @@ export async function renderChat(main, ctx, sub) {
     if (entry) {
       return entry;
     }
-    const topicBadge = el("span", { className: "topic-pill small hidden" });
-    const metaEl = el("div", { className: "small muted" });
-    const stopStreamBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-danger",
-      text: "Stop",
-      onclick: () => void cancelStreamRun(key, stopStreamBtn),
-    });
-    const headRow = el("div", { className: "chat-stream-head" }, el("div", { className: "actions-row" }, topicBadge, metaEl), stopStreamBtn);
+    const topicBadge = el("span", { className: "topic-pill small chat-stream-topic hidden" });
     const bodyEl = el("div", { className: "chat-stream-body" });
-    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card" }, headRow, bodyEl);
+    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card hidden" }, topicBadge, bodyEl);
     entry = {
       key,
-      run: { topic_id: key, model: "", round: 0, max_rounds: 60, tool_calls: 0, tool_name: "" },
+      run: {
+        topic_id: key,
+        model: "",
+        phase: "routing",
+        round: 0,
+        max_rounds: 60,
+        tool_calls: 0,
+        tool_name: "",
+        active_tools: [],
+        steps: [],
+        stopping: false,
+        has_text: false,
+      },
       text: "",
       raf: 0,
+      routingRevealed: false,
       node,
       topicBadge,
-      metaEl,
       bodyEl,
     };
     activeStreams.set(key, entry);
@@ -814,22 +1206,32 @@ export async function renderChat(main, ctx, sub) {
   const refreshStreamEntry = (entry) => {
     const top = entry.key ? topicByID.get(entry.key) : null;
     const title = top ? top.title : entry.run.topic_title || "";
-    if (title) {
+    if (!focusedTopicID && title) {
       entry.topicBadge.textContent = title;
       entry.topicBadge.classList.remove("hidden");
     } else {
       entry.topicBadge.classList.add("hidden");
     }
-    entry.metaEl.textContent = formatActiveRunMeta(entry.run, queuedCount);
-    const hiddenByFocus = Boolean(focusedTopicID && entry.key !== focusedTopicID);
-    entry.node.classList.toggle("hidden", hiddenByFocus);
-    syncComposerStopBtn();
+    syncStreamBubblesBox();
+    renderActivityStrip();
   };
 
   const clearStreamEntry = (topicID) => {
     const key = streamKeyOf(topicID);
+    const rt = routingRevealTimers.get(key);
+    if (rt) {
+      clearTimeout(rt);
+      routingRevealTimers.delete(key);
+    }
+    const st = safetyCancelTimers.get(key);
+    if (st) {
+      clearTimeout(st);
+      safetyCancelTimers.delete(key);
+    }
+    expandedRuns.delete(key);
     const entry = activeStreams.get(key);
     if (!entry) {
+      renderActivityStrip();
       return;
     }
     if (entry.raf) {
@@ -838,13 +1240,24 @@ export async function renderChat(main, ctx, sub) {
     }
     entry.node.remove();
     activeStreams.delete(key);
-    syncComposerStopBtn();
+    syncStreamBubblesBox();
+    renderActivityStrip();
   };
 
   const clearAllStreams = () => {
+    for (const t of routingRevealTimers.values()) {
+      clearTimeout(t);
+    }
+    routingRevealTimers.clear();
+    for (const t of safetyCancelTimers.values()) {
+      clearTimeout(t);
+    }
+    safetyCancelTimers.clear();
+    expandedRuns.clear();
     for (const key of Array.from(activeStreams.keys())) {
       clearStreamEntry(key);
     }
+    renderActivityStrip();
   };
 
   const syncServerActiveRuns = (runsList) => {
@@ -854,7 +1267,19 @@ export async function renderChat(main, ctx, sub) {
       const k = streamKeyOf(r.topic_id);
       seen.add(k);
       const entry = ensureStreamEntry(k);
-      entry.run = { ...entry.run, ...r };
+      const wasStopping = Boolean(entry.run && entry.run.stopping);
+      const hadText = Boolean(entry.run && entry.run.has_text) || Boolean(entry.text && entry.text.trim().length > 0);
+      entry.run = {
+        ...entry.run,
+        ...r,
+        active_tools: Array.isArray(r.active_tools) ? r.active_tools : [],
+        steps: Array.isArray(r.steps) ? r.steps : [],
+        stopping: wasStopping,
+        has_text: hadText,
+      };
+      if (entry.run.model || (entry.run.phase && entry.run.phase !== "routing") || entry.run.active_tools.length > 0 || entry.run.steps.length > 0) {
+        entry.routingRevealed = true;
+      }
       refreshStreamEntry(entry);
     }
     for (const k of Array.from(activeStreams.keys())) {
@@ -862,13 +1287,9 @@ export async function renderChat(main, ctx, sub) {
         clearStreamEntry(k);
       }
     }
-    syncComposerStopBtn();
+    syncStreamBubblesBox();
+    renderActivityStrip();
   };
-
-  stopBtn.addEventListener("click", () => {
-    const targetTopic = focusedTopicID || (activeStreams.size === 1 ? activeStreams.keys().next().value : "");
-    void cancelStreamRun(targetTopic, stopBtn);
-  });
 
   const renderPendingFiles = () => {
     clear(attachListEl);
@@ -1104,6 +1525,8 @@ export async function renderChat(main, ctx, sub) {
     }
 
     topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+    syncStreamBubblesBox();
+    renderActivityStrip();
 
     clear(focusBar);
     const activeTop = focusedTopicID ? topicByID.get(focusedTopicID) : null;
@@ -1730,6 +2153,7 @@ export async function renderChat(main, ctx, sub) {
       "div",
       { className: "chat-composer-inner" },
       acBox,
+      activityStripEl,
       replyChipEl,
       attachListEl,
       fileInput,
@@ -1738,7 +2162,6 @@ export async function renderChat(main, ctx, sub) {
         { className: "chat-composer-row" },
         attachBtn,
         inputEl,
-        stopBtn,
         sendBtn,
       ),
     ),
@@ -1843,23 +2266,37 @@ export async function renderChat(main, ctx, sub) {
       if (d.channel_id !== activeChannel) {
         return;
       }
-      const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
+      const sd = d.data || {};
+      const tid = streamKeyOf(d.topic_id || sd.topic_id);
       const entry = ensureStreamEntry(tid);
       if (entry.raf) {
         cancelAnimationFrame(entry.raf);
         entry.raf = 0;
       }
+      const rt = routingRevealTimers.get(tid);
+      if (rt) {
+        clearTimeout(rt);
+        routingRevealTimers.delete(tid);
+      }
       entry.text = "";
+      entry.routingRevealed = true;
       clear(entry.bodyEl);
       entry.run = {
         topic_id: tid,
-        model: (d.data && d.data.model) || "",
-        grant_turn: (d.data && d.data.grant_turn) || 0,
-        grant_max_turns: (d.data && d.data.grant_max_turns) || 5,
+        model: sd.model || "",
+        phase: sd.phase || "thinking",
+        trigger_preview: sd.trigger_preview || entry.run.trigger_preview || "",
+        started_at: sd.started_at || entry.run.started_at || new Date().toISOString(),
+        grant_turn: sd.grant_turn || 0,
+        grant_max_turns: sd.grant_max_turns || 5,
         round: 1,
         max_rounds: 60,
         tool_calls: 0,
         tool_name: "",
+        active_tools: [],
+        steps: [],
+        stopping: false,
+        has_text: false,
       };
       refreshStreamEntry(entry);
       if (isNearBottom(msgListEl)) {
@@ -1872,13 +2309,25 @@ export async function renderChat(main, ctx, sub) {
         const td = d.data || {};
         const tid = streamKeyOf(d.topic_id || td.topic_id);
         const entry = ensureStreamEntry(tid);
+        entry.routingRevealed = true;
+        const callID = td.call_id || `${td.name || "tool"}-${td.round || 0}-${td.tool_calls || 0}`;
+        const prevActive = Array.isArray(entry.run.active_tools) ? entry.run.active_tools : [];
+        const nextActive = prevActive.filter((a) => a.call_id !== callID);
+        nextActive.push({
+          call_id: callID,
+          name: td.name || "tool",
+          summary: td.summary || "",
+          started_at: td.started_at || new Date().toISOString(),
+        });
         entry.run = {
           ...entry.run,
           model: td.model || entry.run.model || "",
+          phase: "tool",
           tool_name: td.name || "tool",
           round: td.round || entry.run.round || 0,
           max_rounds: td.max_rounds || entry.run.max_rounds || 60,
           tool_calls: td.tool_calls || (entry.run.tool_calls || 0) + 1,
+          active_tools: nextActive,
         };
         refreshStreamEntry(entry);
       }
@@ -1890,11 +2339,37 @@ export async function renderChat(main, ctx, sub) {
         const tid = streamKeyOf(d.topic_id || td.topic_id);
         const entry = activeStreams.get(tid);
         if (entry) {
+          const prevActive = Array.isArray(entry.run.active_tools) ? entry.run.active_tools : [];
+          let nextActive = prevActive;
+          if (td.call_id) {
+            nextActive = prevActive.filter((a) => a.call_id !== td.call_id);
+          } else if (td.name) {
+            const idx = prevActive.findIndex((a) => a.name === td.name);
+            if (idx >= 0) {
+              nextActive = [...prevActive.slice(0, idx), ...prevActive.slice(idx + 1)];
+            }
+          }
+          const prevSteps = Array.isArray(entry.run.steps) ? entry.run.steps : [];
+          const stepObj = {
+            call_id: td.call_id || "",
+            name: td.name || "tool",
+            summary: td.summary || "",
+            status: td.status || "ok",
+            duration_ms: td.duration_ms || 0,
+            error: td.error || "",
+            round: td.round || entry.run.round || 0,
+          };
+          const deduped = td.call_id ? prevSteps.filter((s) => s.call_id !== td.call_id) : prevSteps;
+          const nextSteps = [...deduped, stepObj].slice(-40);
           entry.run = {
             ...entry.run,
+            phase: nextActive.length > 0 ? "tool" : entry.run.has_text ? "streaming" : "thinking",
+            tool_name: nextActive.length > 0 ? nextActive[0].name : "",
             round: td.round || entry.run.round,
             max_rounds: td.max_rounds || entry.run.max_rounds,
             tool_calls: td.tool_calls || entry.run.tool_calls,
+            active_tools: nextActive,
+            steps: nextSteps,
           };
           refreshStreamEntry(entry);
         }
@@ -1908,14 +2383,20 @@ export async function renderChat(main, ctx, sub) {
       const td = d.data || {};
       const tid = streamKeyOf(d.topic_id || td.topic_id);
       const entry = ensureStreamEntry(tid);
-      refreshStreamEntry(entry);
+      entry.routingRevealed = true;
       entry.text += td.delta || "";
+      if (entry.text.trim().length > 0) {
+        entry.run.phase = "streaming";
+        entry.run.has_text = true;
+      }
+      refreshStreamEntry(entry);
       if (!entry.raf) {
         entry.raf = requestAnimationFrame(() => {
           entry.raf = 0;
           const nearBottom = isNearBottom(msgListEl);
           clear(entry.bodyEl);
           entry.bodyEl.appendChild(renderMarkdownDOM(entry.text));
+          syncStreamBubblesBox();
           if (nearBottom) {
             scrollMessagesToBottom();
           }
@@ -2055,6 +2536,7 @@ export async function renderChat(main, ctx, sub) {
   window.addEventListener("keydown", onKeyShortcut);
 
   state.routeCleanup = () => {
+    stopActivityTicker();
     clearAllStreams();
     closeTopicPopover();
     unsubOAuth();

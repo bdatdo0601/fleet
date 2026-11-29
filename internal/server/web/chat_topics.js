@@ -156,14 +156,28 @@ export function formatTopicStatusText(t) {
     return n > 1 ? `Needs approval (${n})` : "Needs approval";
   }
   if (t.attention_state === "running" && t.active_run) {
-    const parts = ["Running"];
-    if (t.active_run.round > 0) {
-      parts.push(`round ${t.active_run.round}/${t.active_run.max_rounds || 60}`);
+    const run = t.active_run;
+    const activeTools = Array.isArray(run.active_tools) ? run.active_tools : [];
+    if (activeTools.length > 1) {
+      const names = activeTools.slice(0, 2).map((a) => a && a.name).filter(Boolean).join(", ");
+      return `Running ${activeTools.length} tools${names ? `: ${names}` : ""}`;
     }
-    if (t.active_run.tool_name) {
-      parts.push(t.active_run.tool_name);
+    if (activeTools.length === 1 && activeTools[0] && activeTools[0].name) {
+      return `Calling ${activeTools[0].name}`;
     }
-    return parts.join(" · ");
+    if (run.tool_name) {
+      return `Calling ${run.tool_name}`;
+    }
+    if (run.phase === "streaming") {
+      return "Writing";
+    }
+    if (!run.model || run.phase === "routing") {
+      return "Routing";
+    }
+    if (run.round > 1) {
+      return `Thinking · round ${run.round}/${run.max_rounds || 60}`;
+    }
+    return "Thinking";
   }
   if (t.attention_state === "queued") {
     return `${t.queued_count || 1} queued`;
