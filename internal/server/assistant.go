@@ -23,8 +23,8 @@ const assistantWidgetHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root { color-scheme: light dark; --bg: transparent; --text: #0f172a; --muted: #475569; --border: #cbd5e1; --accent: #0284c7; --surface: #f8fafc; }
-:root[data-theme="dark"] { --text: #f1f5f9; --muted: #94a3b8; --border: #334155; --accent: #38bdf8; --surface: #0f172a; }
+:root { color-scheme: light dark; --bg: transparent; --text: #395252; --muted: #547075; --border: #7394a4; --accent: #e65239; --surface: #fafafa; }
+:root[data-theme="dark"] { --text: #fafafa; --muted: #a696a6; --border: #525252; --accent: #bd527b; --surface: #352d35; }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; word-break: break-word; }
 #root { padding: 8px 10px; max-width: 100%; overflow-x: auto; }
@@ -36,7 +36,7 @@ svg, canvas { max-width: 100%; display: block; }
 svg[viewBox] { height: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
-.widget-err { color: #ef4444; font-size: 12px; padding: 6px 8px; border: 1px solid #ef4444; border-radius: 6px; }
+.widget-err { color: #e93d3d; font-size: 12px; padding: 6px 8px; border: 1px solid #e93d3d; border-radius: 6px; }
 </style>
 </head>
 <body>

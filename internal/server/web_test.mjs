@@ -25,6 +25,7 @@ import {
   classifyWidgetAction,
   formatActivityHeadline,
   formatElapsedSince,
+  formatMessageTime,
   formatToolDuration,
   renderToolStepsDisclosure,
 } from "./web/chat.js";
@@ -1302,4 +1303,29 @@ test("chat_location helpers enforce coarse quantization, opt-in gating, and butt
   assert.equal(loadCachedLocation(fakeStorage, 10000, 5000), null);
   clearCachedLocation(fakeStorage);
   assert.equal(loadCachedLocation(fakeStorage, 2000, 5000), null);
+});
+
+test("formatMessageTime formats empty, same-day, and prior-day timestamps", () => {
+  assert.equal(formatMessageTime(""), "");
+  assert.equal(formatMessageTime("not-a-date"), "");
+
+  const now = new Date(2026, 10, 29, 15, 30, 0).getTime();
+  const sameDay = new Date(2026, 10, 29, 9, 5, 0);
+  const sameDayExpected = sameDay.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  assert.equal(formatMessageTime(sameDay.toISOString(), now), sameDayExpected);
+
+  const prevDay = new Date(2026, 10, 27, 18, 45, 0);
+  const prevExpected = `${prevDay.toLocaleDateString([], { month: "short", day: "numeric" })}, ${prevDay.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+  assert.equal(formatMessageTime(prevDay.toISOString(), now), prevExpected);
+});
+
+test("app.css applies datbdo.com theme palette and 1-row chat header/composer rules", () => {
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  for (const token of ["#292029", "#bd527b", "#c5cdde", "#e65239", "#8b2962"]) {
+    assert.ok(css.includes(token), `expected datbdo.com theme token ${token} in app.css`);
+  }
+  const topbarMatch = css.match(/\.chat-topbar\s*\{[^}]+\}/);
+  assert.ok(topbarMatch && topbarMatch[0].includes("flex-wrap: nowrap"), "expected .chat-topbar to enforce flex-wrap: nowrap");
+  const composerMatch = css.match(/\.chat-composer-row\s*\{[^}]+\}/);
+  assert.ok(composerMatch && composerMatch[0].includes("flex-wrap: nowrap"), "expected .chat-composer-row to enforce flex-wrap: nowrap");
 });

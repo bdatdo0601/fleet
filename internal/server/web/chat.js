@@ -1,4 +1,4 @@
-import { api, badge, clear, closeModal, confirmDialog, el, field, formatBytes, openModal, state, toast } from "./lib.js";
+import { api, badge, clear, closeModal, confirmDialog, el, field, formatBytes, openModal, state, svgIcon, toast } from "./lib.js";
 import {
   buildClientContextPayload,
   clearCachedLocation,
@@ -750,8 +750,37 @@ function renderApprovalCard(apr, onDecided) {
   return card;
 }
 
+/**
+ * Format an ISO timestamp into a compact message timestamp (time only if same day, else short date + time).
+ */
+export function formatMessageTime(isoStr, nowMs = Date.now()) {
+  if (!isoStr) {
+    return "";
+  }
+  const ts = Date.parse(isoStr);
+  if (!Number.isFinite(ts)) {
+    return "";
+  }
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const timePart = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return timePart;
+  }
+  const datePart = d.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `${datePart}, ${timePart}`;
+}
+
 function formatMessageFooter(m) {
   const parts = [];
+  const timeLabel = formatMessageTime(m && m.created_at);
+  if (timeLabel) {
+    parts.push(timeLabel);
+  }
   if (m.source === "discord") {
     parts.push("via Discord");
   }
@@ -827,16 +856,21 @@ export async function renderChat(main, ctx, sub) {
   });
   const isEventsFeed = activeChannel === "events";
   const topicsBtnDot = el("span", { className: "topic-dot topic-dot-open hidden" });
-  const topicsBtnLabel = el("span", { text: "Topics" });
+  const topicsBtnIcon = svgIcon(["M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01"], "chat-topbar-icon");
+  const topicsBtnLabel = el("span", { className: "chat-btn-label", text: "Topics" });
+  const topicsBtnCount = el("span", { className: "topics-btn-count hidden" });
   const topicsBtn = el(
     "button",
     {
       type: "button",
-      className: `btn btn-sm topics-toggle-btn${isEventsFeed ? " hidden" : ""}`,
+      className: `btn btn-sm chat-topbar-btn topics-toggle-btn${isEventsFeed ? " hidden" : ""}`,
       title: "Toggle topics drawer (⌘J / Ctrl+J)",
+      "aria-label": "Topics",
     },
     topicsBtnDot,
+    topicsBtnIcon,
     topicsBtnLabel,
+    topicsBtnCount,
   );
   const focusBar = el("div", { className: "topic-focus-bar hidden" });
 
@@ -905,16 +939,48 @@ export async function renderChat(main, ctx, sub) {
     className: "chat-input",
     rows: "1",
     disabled: isEventsFeed,
-    placeholder: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Message assistant… ($topic, /new, /haiku, /sol)",
+    title: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Tip: use $topic, /new, /haiku, /sol",
+    placeholder: isEventsFeed ? "#events is read-only" : "Message assistant…",
   });
   const fileInput = el("input", { type: "file", multiple: true, className: "hidden" });
-  const attachBtn = el("button", { type: "button", className: "btn btn-sm", text: "📎", disabled: isEventsFeed, title: "Attach file(s) for sandbox", "aria-label": "Attach files" });
-  const locBtn = el("button", { type: "button", className: "btn btn-sm loc-btn", text: "📍", disabled: isEventsFeed, title: "Location sharing", "aria-label": "Location sharing" });
+  const attachBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm chat-composer-icon-btn chat-composer-attach-btn",
+    text: "📎",
+    disabled: isEventsFeed,
+    title: "Attach file(s) for sandbox",
+    "aria-label": "Attach files",
+  });
+  const locBtnIcon = el("span", { className: "loc-btn-icon", text: "📍" });
+  const locBtnLabel = el("span", { className: "loc-btn-label hidden" });
+  const locBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-sm chat-composer-icon-btn loc-btn",
+      disabled: isEventsFeed,
+      title: "Location sharing",
+      "aria-label": "Location sharing",
+    },
+    locBtnIcon,
+    locBtnLabel,
+  );
   const attachListEl = el("div", { className: "composer-attachments hidden" });
   const replyChipEl = el("div", { className: "reply-chip hidden" });
   const activityStripEl = el("div", { className: "chat-activity-strip hidden", role: "status", "aria-live": "polite" });
   const acBox = el("div", { className: "topic-autocomplete hidden", role: "listbox", "aria-label": "Topic suggestions" });
-  const sendBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Send", disabled: isEventsFeed });
+  const sendBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-sm btn-primary chat-send-btn",
+      disabled: isEventsFeed,
+      title: "Send message",
+      "aria-label": "Send message",
+    },
+    svgIcon(["M12 19V5", "M5 12l7-7 7 7"], "chat-send-icon"),
+    el("span", { className: "chat-send-label", text: "Send" }),
+  );
   let pendingFiles = [];
   let channelTopics = [];
   let topicByID = new Map();
@@ -949,7 +1015,9 @@ export async function renderChat(main, ctx, sub) {
       serverResolved: serverLocationResolved,
       supported: isGeolocationAvailable(window),
     });
-    locBtn.textContent = ui.text;
+    const cityLabel = ui.text.replace(/^📍\s*/, "").trim();
+    locBtnLabel.textContent = cityLabel;
+    locBtnLabel.classList.toggle("hidden", !cityLabel);
     locBtn.title = ui.title;
     locBtn.classList.toggle("loc-btn-active", ui.active);
     locBtn.setAttribute("aria-pressed", ui.active ? "true" : "false");
@@ -1512,7 +1580,7 @@ export async function renderChat(main, ctx, sub) {
     }
     const topicBadge = el("span", { className: "topic-pill small chat-stream-topic hidden" });
     const bodyEl = el("div", { className: "chat-stream-body" });
-    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card hidden" }, topicBadge, bodyEl);
+    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card chat-msg-tail hidden" }, topicBadge, bodyEl);
     entry = {
       key,
       run: {
@@ -1694,8 +1762,15 @@ export async function renderChat(main, ctx, sub) {
   });
 
   const resizeComposer = () => {
+    if (inputEl.value === "") {
+      inputEl.style.height = "";
+      inputEl.style.overflowY = "hidden";
+      return;
+    }
     inputEl.style.height = "auto";
-    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 128)}px`;
+    const next = Math.min(inputEl.scrollHeight, 128);
+    inputEl.style.height = `${next}px`;
+    inputEl.style.overflowY = inputEl.scrollHeight > 128 ? "auto" : "hidden";
   };
   inputEl.addEventListener("input", resizeComposer);
 
@@ -1848,7 +1923,8 @@ export async function renderChat(main, ctx, sub) {
   const syncFocusAndDrawerUI = () => {
     const { ongoing } = sortTopicsForDrawer(channelTopics);
     topicsBtn.classList.toggle("hidden", isEventsFeed);
-    topicsBtnLabel.textContent = ongoing.length > 0 ? `Topics ${ongoing.length}` : "Topics";
+    topicsBtnCount.textContent = ongoing.length > 0 ? String(ongoing.length) : "";
+    topicsBtnCount.classList.toggle("hidden", ongoing.length === 0);
     const hasNeeds = ongoing.some((t) => t.attention_state === "needs_user");
     const hasRunning = ongoing.some((t) => t.attention_state === "running" || t.attention_state === "queued");
     if (hasNeeds) {
@@ -2182,7 +2258,7 @@ export async function renderChat(main, ctx, sub) {
       dataset: { msgId: String(m.id || "") },
     });
     const top = m.topic_id ? topicByID.get(m.topic_id) : null;
-    if (!isEventsFeed && (top || m.id)) {
+    if (!isEventsFeed && (top || m.source === "split")) {
       const head = el("div", { className: "chat-msg-head" });
       if (top) {
         const pill = el(
@@ -2205,18 +2281,6 @@ export async function renderChat(main, ctx, sub) {
       }
       if (m.source === "split") {
         head.appendChild(el("span", { className: "small muted topic-split-origin", text: "↳ split" }));
-      }
-      if (m.id) {
-        head.appendChild(
-          el("button", {
-            type: "button",
-            className: "chat-reply-btn",
-            text: "↩",
-            title: "Reply to this message",
-            "aria-label": "Reply to message",
-            onclick: () => setReplyTarget(m),
-          }),
-        );
       }
       bubble.appendChild(head);
     }
@@ -2258,8 +2322,26 @@ export async function renderChat(main, ctx, sub) {
       }
     }
     const footer = formatMessageFooter(m);
-    if (footer) {
-      bubble.appendChild(el("div", { className: "chat-msg-footer mono", text: footer }));
+    const replyBtn =
+      !isEventsFeed && m.id
+        ? el("button", {
+            type: "button",
+            className: "chat-reply-btn",
+            text: "↩",
+            title: "Reply to this message",
+            "aria-label": "Reply to message",
+            onclick: () => setReplyTarget(m),
+          })
+        : null;
+    if (footer || replyBtn) {
+      bubble.appendChild(
+        el(
+          "div",
+          { className: "chat-msg-foot-row" },
+          footer ? el("div", { className: "chat-msg-footer mono", text: footer }) : null,
+          replyBtn,
+        ),
+      );
     }
     return bubble;
   };
@@ -2270,6 +2352,8 @@ export async function renderChat(main, ctx, sub) {
       m.content || "",
       m.topic_id || "",
       m.reply_to_id || 0,
+      m.source || "",
+      m.created_at || "",
       top ? `${top.title}:${top.attention_state}` : "",
       m.model || "",
       m.prompt_tokens || 0,
@@ -2309,6 +2393,21 @@ export async function renderChat(main, ctx, sub) {
         entry.node.remove();
         renderedMsgs.delete(id);
       }
+    }
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      const id = m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`;
+      const rec = renderedMsgs.get(id);
+      if (!rec) {
+        continue;
+      }
+      const prev = i > 0 ? messages[i - 1] : null;
+      const next = i + 1 < messages.length ? messages[i + 1] : null;
+      const samePrev = Boolean(prev && prev.role === m.role);
+      const sameNext = Boolean(next && next.role === m.role);
+      rec.node.classList.toggle("chat-msg-first", !samePrev);
+      rec.node.classList.toggle("chat-msg-cont", samePrev);
+      rec.node.classList.toggle("chat-msg-tail", !sameNext);
     }
 
     clear(approvalsBox);
@@ -2470,32 +2569,46 @@ export async function renderChat(main, ctx, sub) {
     el(
       "div",
       { className: "chat-topbar-right" },
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "New Chat",
-        title: "Clear this chat thread & start fresh context (long-term memory stays intact)",
-        onclick: async () => {
-          try {
-            await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/reset`, { clear_history: true });
-            clearAllStreams();
-            focusedTopicID = "";
-            localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
-            await loadChannelData();
-            toast("Chat cleared — long-term memory preserved", "ok");
-          } catch (err) {
-            toast(err.message, "error");
-          }
+      el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-sm chat-topbar-btn",
+          title: "Clear this chat thread & start fresh context (long-term memory stays intact)",
+          "aria-label": "New Chat",
+          onclick: async () => {
+            try {
+              await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/reset`, { clear_history: true });
+              clearAllStreams();
+              focusedTopicID = "";
+              localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
+              await loadChannelData();
+              toast("Chat cleared — long-term memory preserved", "ok");
+            } catch (err) {
+              toast(err.message, "error");
+            }
+          },
         },
-      }),
+        svgIcon(["M12 5v14", "M5 12h14"], "chat-topbar-icon"),
+        el("span", { className: "chat-btn-label", text: "New Chat" }),
+      ),
       topicsBtn,
       modelSelect,
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Settings",
-        onclick: () => openAssistantSettingsModal(() => ctx.refresh(), (h) => ctx.navigate(h)),
-      }),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-sm chat-topbar-btn",
+          title: "Assistant Settings",
+          "aria-label": "Settings",
+          onclick: () => openAssistantSettingsModal(() => ctx.refresh(), (h) => ctx.navigate(h)),
+        },
+        svgIcon(
+          ["M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1", "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"],
+          "chat-topbar-icon",
+        ),
+        el("span", { className: "chat-btn-label", text: "Settings" }),
+      ),
     ),
   );
 
