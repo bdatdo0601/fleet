@@ -46,7 +46,7 @@ type HostExecRunner interface {
 }
 
 func hostExecToolSpec() ToolSpec {
-	return makeToolSpec("host_exec", "Run a quick command on the lighthouse host inside a macOS Seatbelt sandbox (direct user chat only; secret paths are kernel-denied, writes require writable=true + HITL approval, network requires network=true + HITL approval). Prefer argv for read-only inspection.", schemaObj(map[string]any{
+	return makeToolSpec("host_exec", "Run a quick command on the lighthouse host ONLY inside a macOS Seatbelt sandbox (direct user chat only; secret paths are kernel-denied). Prefer argv without shell for Tier-0 read-only checks. IMPORTANT: writable=true ONLY allows writes to /tmp and configured read_write host_access mounts — Seatbelt kernel-denies writes to /opt/homebrew, ~/.local/bin, ~/.nvm, unmounted repos, and LaunchAgents, so NEVER use host_exec for package installs/upgrades (use fleet_spawn_agent on the lighthouse) or assistant.json edits (use assistant_config_update).", schemaObj(map[string]any{
 		"argv": map[string]any{
 			"type":        "array",
 			"items":       map[string]any{"type": "string"},
@@ -55,8 +55,8 @@ func hostExecToolSpec() ToolSpec {
 		"command":     strProp("Shell command via /bin/sh -c (alternative to argv; always requires HITL approval)"),
 		"mount":       strProp("Optional host_access mount name for working directory"),
 		"subpath":     strProp("Optional relative subdirectory inside mount"),
-		"writable":    boolProp("Allow writes to configured read_write host_access mounts (always requires HITL approval)"),
-		"network":     boolProp("Allow outbound network access (always requires HITL approval)"),
+		"writable":    boolProp("Allow writes strictly inside /tmp and configured read_write host_access mounts (always requires HITL approval; does NOT unlock /opt/homebrew, ~/.local/bin, ~/.nvm, or LaunchAgents)"),
+		"network":     boolProp("Allow outbound network access (always requires HITL approval; does not relax the Seatbelt write jail)"),
 		"timeout_sec": intProp("Execution timeout in seconds (default 30, max 120)"),
 		"reason":      strProp("Short reason shown in the approval card"),
 	}))

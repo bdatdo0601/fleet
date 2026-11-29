@@ -600,3 +600,83 @@ func TestHostAccessDoctorAndConfigMerge(t *testing.T) {
 		t.Fatalf("expected fail host_access check with sandbox-install hint, got %+v", repFail.Checks)
 	}
 }
+
+func TestToolRoutingPromptAndSkillGuidance(t *testing.T) {
+	tmp := t.TempDir()
+	mountDir := filepath.Join(tmp, "dotfiles")
+	if err := os.MkdirAll(mountDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Sandbox.Enabled = true
+	cfg.HostAccess = HostAccessConfig{
+		Enabled:           true,
+		AllowExec:         true,
+		AutoAllowReadExec: true,
+		Paths: []HostPathMount{
+			{Name: "dotfiles", Path: mountDir, Mode: HostPathModeReadWrite},
+			{Name: "fleet-logs", Path: tmp, Mode: HostPathModeReadOnly},
+		},
+	}
+	lh := LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}
+
+	routing := buildToolRoutingPromptSection(cfg, lh)
+	for _, want := range []string{
+		"## Execution & Tool Routing",
+		"assistant_config_update",
+		"mcp_configure",
+		"dotfiles (" + mountDir + ")",
+		"CANNOT install/upgrade host packages",
+		"`fleet_spawn_agent` on `mini`",
+		`skill_read("lighthouse-self-config")`,
+		"sandbox_install_packages",
+	} {
+		if !strings.Contains(routing, want) {
+			t.Fatalf("expected routing prompt section to contain %q, got:\n%s", want, routing)
+		}
+	}
+
+	cfgRO := cfg
+	cfgRO.HostAccess.Paths = []HostPathMount{{Name: "fleet-logs", Path: tmp, Mode: HostPathModeReadOnly}}
+	routingRO := buildToolRoutingPromptSection(cfgRO, lh)
+	if !strings.Contains(routingRO, "`/tmp` only (no `read_write` mounts configured)") {
+		t.Fatalf("expected read-only mount note in routing section, got:\n%s", routingRO)
+	}
+
+	v, err := OpenVault(filepath.Join(tmp, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk, err := v.GetSkill("lighthouse-self-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Decision Matrix",
+		"assistant_config_update",
+		"host_exec",
+		"Hard Limits of `host_exec`",
+		"/opt/homebrew",
+		"sandbox_install_packages",
+		"fleet_spawn_agent",
+	} {
+		if !strings.Contains(sk.Content, want) {
+			t.Fatalf("expected lighthouse-self-config skill to contain %q", want)
+		}
+	}
+
+	if desc := hostExecToolSpec().Function.Description; !strings.Contains(desc, "/opt/homebrew") || !strings.Contains(desc, "assistant_config_update") {
+		t.Fatalf("expected host_exec tool description to state Seatbelt limits, got: %s", desc)
+	}
+	var spawnDesc string
+	for _, sp := range fleetToolSpecs() {
+		if sp.Function.Name == "fleet_spawn_agent" {
+			spawnDesc = sp.Function.Description
+			break
+		}
+	}
+	if !strings.Contains(spawnDesc, "assistant_config_update") || !strings.Contains(spawnDesc, "Seatbelt") {
+		t.Fatalf("expected fleet_spawn_agent description to clarify boundaries, got: %s", spawnDesc)
+	}
+}

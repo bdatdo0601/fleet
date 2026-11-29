@@ -647,7 +647,7 @@ func configToolSpecs() []ToolSpec {
 		),
 		makeToolSpec(
 			"assistant_config_update",
-			"Modify the assistant's own persistent configuration and settings in assistant.json (direct user chat only; approval-gated unless auto-approve is on). Pass only the top-level sections/fields to change (partial deep merge — omitted fields are preserved). Model slots accept configured aliases (e.g. haiku, sonnet, mini, inkling, sol, opus, gemini, neon, ember, local) or full provider/model slugs, and newly selected models are verified live before saving unless verify_models=false. Plaintext secrets, credentials policies, and discord.authorized_user_id cannot be changed here; use mcp_configure/mcp_remove for MCP servers.",
+			"Modify the assistant's own persistent configuration and settings in assistant.json (always use this instead of host_* or fleet_spawn_agent; direct user chat only; approval-gated unless auto-approve is on). Pass only the top-level sections/fields to change (partial deep merge — omitted fields are preserved). Model slots accept configured aliases (e.g. haiku, sonnet, mini, inkling, sol, opus, gemini, neon, ember, local) or full provider/model slugs, and newly selected models are verified live before saving unless verify_models=false. Plaintext secrets, credentials policies, and discord.authorized_user_id cannot be changed here; use mcp_configure/mcp_remove for MCP servers.",
 			schemaObj(map[string]any{
 				"models": map[string]any{
 					"type":        "object",

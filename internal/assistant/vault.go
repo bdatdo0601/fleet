@@ -189,35 +189,67 @@ _Append-only dated observation log maintained by the background Observer._
 `,
 		"_skills/lighthouse-self-config/SKILL.md": `---
 name: lighthouse-self-config
-description: Self-configure the Fleet lighthouse host (install CLIs/runtimes like uv or brew packages, troubleshoot stdio MCP servers, inspect local services/logs) by delegating to the lighthouse Fleet worker.
+description: Decision matrix and playbook for choosing between assistant_config_*, mcp_*, host_*/host_exec, sandbox_*, and fleet_spawn_agent (lighthouse vs remote Macs), plus safe lighthouse host administration.
 approval: required
-tags: [lighthouse, ops, self-config]
+tags: [lighthouse, ops, self-config, routing]
 ---
-# Lighthouse Host Self-Configuration
+# Host Operations, Self-Config & Execution Routing
 
-Use the lighthouse's local Fleet worker (` + "`agent-worker`" + ` running in ` + "`gui/<uid>`" + `) to configure or troubleshoot the machine ` + "`fleet serve`" + ` runs on.
+Pick the lightest, safest tool that actually has the permissions required. Never spawn a Fleet agent when a native tool can do the job, and never force ` + "`host_exec`" + ` to run package installs or service writes that Seatbelt blocks.
 
-## When to Use (and When Not To)
-- **Use ` + "`fleet_spawn_agent`" + ` targeting the lighthouse device** (shown in the ` + "`Lighthouse Host Worker`" + ` system section, e.g. ` + "`mini`" + `) with ` + "`harness: \"agy\"`" + ` (default on the lighthouse unless the user requests ` + "`claude`" + ` or ` + "`codex`" + `), ` + "`repo_path: \"~\"`" + `, and ` + "`policy: \"auto\"`" + ` (unless the user requests another policy) when:
-  - Installing missing host CLI dependencies or MCP runtimes (` + "`uv`" + `/` + "`uvx`" + `, ` + "`node`" + `/` + "`npx`" + `, ` + "`brew`" + ` formulae, etc.).
-  - Diagnosing failing stdio MCP server commands or verifying local runtime versions.
-  - Inspecting lighthouse launchd services or logs (` + "`~/.fleet/*.log`" + `).
-- **Do NOT use this for** document/data/file tasks (use ` + "`sandbox_*`" + ` micro-VM tools) or normal software repo coding (target awake Mac workstations such as ` + "`laptop`" + ` or ` + "`office`" + `).
+## 1. Decision Matrix — Pick the Right Tool
 
-## Pre-Flight & Offline Handling
-- Check the ` + "`Lighthouse Host Worker`" + ` section in the system prompt.
+| Goal | Use This | Do NOT Use |
+| --- | --- | --- |
+| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`heartbeat`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`auto_approve`" + `, ` + "`zdr`" + `, quiet hours, ` + "`host_access`" + `, ` + "`sandbox`" + `, ` + "`extra_vaults`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
+| Add, update, test, remove, or OAuth-connect MCP servers (` + "`mcp_servers`" + `) | ` + "`mcp_list`" + `, ` + "`onepassword_list_items`" + `/` + "`onepassword_get_item_meta`" + `, ` + "`mcp_configure`" + `, ` + "`mcp_oauth_connect`" + `, ` + "`mcp_test`" + `, ` + "`mcp_remove`" + ` | ` + "`assistant_config_update`" + `, ` + "`host_*`" + `, or spawning an agent (unless a stdio MCP binary itself must be installed on the host) |
+| Read lighthouse logs or files inside a configured ` + "`host_access.paths`" + ` mount (e.g. ` + "`~/.fleet/*.log`" + `, ` + "`~/.config/...`" + `) | ` + "`host_list_dir`" + `, ` + "`host_read_file`" + ` | ` + "`fleet_spawn_agent`" + ` or ` + "`host_exec`" + ` with ` + "`cat`" + ` |
+| Small targeted edit to a file inside a configured ` + "`read_write`" + ` ` + "`host_access.paths`" + ` mount | ` + "`host_edit_file`" + ` / ` + "`host_write_file`" + ` | ` + "`fleet_spawn_agent`" + ` |
+| Quick read-only check on the **lighthouse** (` + "`ls`" + `, ` + "`rg`" + `, ` + "`grep`" + `, ` + "`find`" + `, ` + "`head`" + `, ` + "`tail`" + `, ` + "`git status/diff/log`" + `, ` + "`brew list/info/outdated/services list`" + `, ` + "`launchctl list/print`" + `, ` + "`which`" + `, ` + "`ps`" + `, ` + "`df`" + `, ` + "`du`" + `, ` + "`sw_vers`" + `, ` + "`uname`" + `) | ` + "`host_exec`" + ` with ` + "`argv`" + ` (no ` + "`command`" + `, ` + "`writable=false`" + `, ` + "`network=false`" + `) — Tier 0 auto-runs when ` + "`auto_allow_read_exec=true`" + ` | ` + "`fleet_spawn_agent`" + ` |
+| Quick single-shot lighthouse check outside Tier 0 (e.g. ` + "`uv --version`" + `, ` + "`node --version`" + `, ` + "`python3 --version`" + `, ` + "`fleet status`" + `) or a write strictly inside ` + "`/tmp`" + ` or a ` + "`read_write`" + ` mount | ` + "`host_exec`" + ` (Tier 1, HITL-approved; set ` + "`writable=true`" + ` only for ` + "`/tmp`" + ` or ` + "`read_write`" + ` mounts, ` + "`network=true`" + ` only for read-only probes) | ` + "`host_exec`" + ` for package installs/upgrades or writes outside ` + "`read_write`" + ` mounts |
+| Install or upgrade **lighthouse** CLIs/packages/runtimes (` + "`brew install/upgrade`" + `, ` + "`uv self update`" + `, ` + "`nvm`" + `/` + "`node`" + `, ` + "`python`" + `, ` + "`ffmpeg`" + `, ` + "`whisper-cli`" + `, ` + "`ollama pull`" + `), fix/restart LaunchAgents, troubleshoot stdio MCP runtimes, or run ` + "`fleet sync`" + ` / ` + "`worker-install`" + ` / ` + "`sandbox-install`" + ` | ` + "`fleet_spawn_agent`" + ` targeting the **lighthouse** device (` + "`device=\"<lh>\"`" + `, ` + "`harness=\"agy\"`" + `, ` + "`repo_path=\"~\"`" + `, ` + "`policy=\"auto\"`" + `) | ` + "`host_exec`" + ` (Seatbelt blocks writes to ` + "`/opt/homebrew`" + `, ` + "`~/.local/bin`" + `, ` + "`~/.nvm`" + `, LaunchAgents) |
+| Software repo coding, git branches/PRs, test suites, or inspecting/configuring a **remote Mac** (` + "`laptop`" + `, ` + "`office`" + `) | Check ` + "`fleet_list_agents`" + ` first (reuse via ` + "`fleet_send_message`" + `/` + "`fleet_ask_agent`" + `/` + "`fleet_watch_agent`" + `) and ` + "`fleet_list_paths`" + `; otherwise ` + "`fleet_spawn_agent`" + ` targeting that workstation Mac (` + "`policy=\"auto\"`" + `) | ` + "`host_*`" + `/` + "`host_exec`" + ` (lighthouse-only) or spawning on the lighthouse for normal repo coding |
+| Process chat uploads (` + "`/work/in/`" + `), convert/generate files (PDF, DOCX, XLSX, PPTX, CSV, OCR, media), run skill scripts, or install **sandbox** Python/Debian packages | ` + "`sandbox_exec`" + `, ` + "`sandbox_read_file`" + `, ` + "`sandbox_write_file`" + `, ` + "`sandbox_publish_file`" + `, ` + "`sandbox_vault_bridge`" + `, ` + "`sandbox_install_packages`" + ` | ` + "`fleet_spawn_agent`" + ` (for file tasks or sandbox packages) or ` + "`sandbox_exec`" + ` for inline ` + "`#chat`" + ` charts (use ` + "`render_widget`" + ` unless user asked for a downloadable file) |
+| Obsidian notes, assistant skills, shared engineering memory, Fleet health/events, Slack, or authenticated API calls | ` + "`vault_*`" + `, ` + "`skill_*`" + `, ` + "`fleet_memory_*`" + `, ` + "`fleet_system_health`" + `, ` + "`fleet_events_list`" + `, ` + "`fleet_slack_*`" + `, ` + "`onepassword_*`" + ` + ` + "`http_request_with_credential`" + ` | ` + "`host_exec`" + ` or ` + "`fleet_spawn_agent`" + ` |
+
+## 2. Hard Limits of ` + "`host_exec`" + ` (Seatbelt Sandbox)
+Know these before calling ` + "`host_exec`" + `:
+- **Lighthouse only:** ` + "`host_exec`" + ` and ` + "`host_*`" + ` file tools ONLY run on the lighthouse host, never on ` + "`laptop`" + ` or ` + "`office`" + `.
+- **Write jail is strict:** Even with ` + "`writable=true`" + ` and ` + "`network=true`" + `, macOS Seatbelt **kernel-denies all writes outside ` + "`/tmp`" + ` and configured ` + "`read_write`" + ` ` + "`host_access.paths`" + ` mounts**.
+  - Therefore ` + "`brew install/upgrade`" + `, ` + "`uv self update`" + `, ` + "`npm install -g`" + `, ` + "`nvm install`" + `, ` + "`pip install`" + `, ` + "`ollama pull`" + `, editing unmounted repos, and ` + "`launchctl kickstart/bootout`" + ` **cannot succeed** in ` + "`host_exec`" + `.
+  - **Never** retry a package install or upgrade with ` + "`host_exec(..., writable=true, network=true)`" + `. If the user asks to do it directly without spawning an agent, explain that Seatbelt blocks host package/system writes and either request approval to spawn the lighthouse worker or give the exact command for them to run.
+- **Secrets are hard-denied:** ` + "`~/.fleet/assistant.json`" + `, ` + "`assistant.db*`" + `, ` + "`op-service-account.token`" + `, ` + "`edge.token`" + `, ` + "`agents.json`" + `, ` + "`slacker.json`" + `, ` + "`tls/`" + `, ` + "`pki/`" + `, ` + "`~/.ssh`" + `, ` + "`~/.aws`" + `, ` + "`~/.kube`" + `, Keychains, and 1Password stores are always blocked. Use ` + "`assistant_config_get`" + `, ` + "`mcp_list`" + `, or ` + "`onepassword_*`" + ` instead.
+- **Inspect first, spawn only when needed:** Before spawning a lighthouse worker to debug something, check ` + "`fleet_system_health`" + `, ` + "`fleet_events_list`" + `, ` + "`host_read_file`" + ` (e.g. ` + "`fleet-logs`" + `), or Tier-0 ` + "`host_exec`" + ` (` + "`argv`" + `) first so you only spawn when a real host mutation or deep investigation outside ` + "`host_access`" + ` is required.
+
+## 3. Lighthouse Worker Playbook (` + "`fleet_spawn_agent`" + ` on Lighthouse)
+
+### Pre-Flight & Offline Handling
+- Check the ` + "`Lighthouse Host Worker`" + ` section in the system prompt for the lighthouse device name (e.g. ` + "`mini`" + `) and online status.
 - If the lighthouse worker is **offline**, tell the user to run ` + "`fleet assistant worker-install`" + ` on the lighthouse (supports Rex automatically or ` + "`--use-tmux`" + `).
 
-## Prompt Guidelines for the Spawned Worker
-- Prefer idempotent, non-interactive commands (` + "`brew install <pkg>`" + ` or official non-interactive installers) and ask the worker to verify with ` + "`which <bin> && <bin> --version`" + `.
-- Explicitly instruct the worker **never** to read, print, or modify secret files (` + "`~/.fleet/op-service-account.token`" + `, ` + "`~/.fleet/assistant.db`" + `, OAuth tokens) and **not** to restart ` + "`fleet serve`" + ` unless explicitly requested.
+### Spawn Parameters
+- ` + "`device`" + `: the lighthouse device name shown in ` + "`Lighthouse Host Worker`" + ` (e.g. ` + "`\"mini\"`" + `).
+- ` + "`harness`" + `: ` + "`\"agy\"`" + ` (default on the lighthouse unless the user explicitly asks for ` + "`\"claude\"`" + ` or ` + "`\"codex\"`" + `).
+- ` + "`repo_path`" + `: ` + "`\"~\"`" + ` (or the specific host directory if appropriate).
+- ` + "`policy`" + `: ` + "`\"auto\"`" + ` unless the user requests another policy.
+
+### Prompt Guidelines for the Spawned Worker
+- Prefer idempotent, non-interactive commands (` + "`brew install <pkg>`" + `, ` + "`brew upgrade <pkg>`" + `, ` + "`uv self update`" + `, or official non-interactive installers) and ask the worker to verify with ` + "`which <bin> && <bin> --version`" + `.
+- Explicitly instruct the worker **never** to read, print, or modify secret files (` + "`~/.fleet/op-service-account.token`" + `, ` + "`~/.fleet/assistant.db`" + `, ` + "`~/.fleet/assistant.json`" + `, OAuth tokens) and **not** to restart ` + "`fleet serve`" + ` unless explicitly requested.
 - Keep scope minimal and ask for a concise summary of what changed.
 
-## After Completion
-- When the delegation wakes you up on completion (` + "`idle`" + `/` + "`exited`" + `), ` + "`MCPManager`" + ` automatically searches ` + "`/opt/homebrew/bin`" + `, ` + "`~/.local/bin`" + `, and common Node/Python shims — call ` + "`mcp_test`" + ` or ` + "`mcp_configure`" + ` directly to verify without restarting ` + "`fleet serve`" + `.
+### After Completion & Cleanup
+- When the watch wakes you on ` + "`idle`" + `/` + "`exited`" + `, call ` + "`fleet_agent_transcript(final_only=true)`" + ` (or ` + "`fleet_inspect_agent`" + `) if you need the full untruncated report.
+- For newly installed stdio MCP binaries, ` + "`MCPManager`" + ` automatically searches ` + "`/opt/homebrew/bin`" + `, ` + "`~/.local/bin`" + `, and common Node/Python shims — call ` + "`mcp_test`" + ` or ` + "`mcp_configure`" + ` directly without restarting ` + "`fleet serve`" + `.
+- Once the work is verified and no follow-up is needed, clean up the spawned session via ` + "`fleet_kill_agent`" + ` (requires user approval).
 
-## Approval Policy
+### Approval Policy
 - Spawning a worker on the lighthouse is only allowed during direct user chat and **always** pauses for explicit user approval (never bypassed by ` + "`auto_approve`" + `).
+
+## 4. Remote Mac Delegation Rules (` + "`laptop`" + `, ` + "`office`" + `, etc.)
+- Call ` + "`fleet_list_agents`" + ` first — if an active session is already open in the target repo/device, message or watch it (` + "`fleet_send_message`" + `, ` + "`fleet_ask_agent`" + `, ` + "`fleet_watch_agent`" + `) instead of spawning a duplicate.
+- Call ` + "`fleet_list_paths`" + ` when unsure which Mac has a repo or what its path is.
+- Spawn with ` + "`policy: \"auto\"`" + ` unless the user requests another policy, and clean up finished spawned sessions with ` + "`fleet_kill_agent`" + ` (approval-gated).
 `,
 	}
 	for rel, content := range seeds {

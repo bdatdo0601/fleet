@@ -76,7 +76,7 @@ func sandboxToolSpecs() []ToolSpec {
 			"vault_path":   strProp("Relative path inside the Obsidian vault"),
 			"sandbox_path": strProp("Path inside sandbox /work (required for export; optional for import)"),
 		}, "action", "vault_path")),
-		makeToolSpec("sandbox_install_packages", "Request one-time human approval to permanently add apt or pip packages to the sandbox image and rebuild it.", schemaObj(map[string]any{
+		makeToolSpec("sandbox_install_packages", "Request one-time human approval to permanently add Debian apt or Python pip packages to the isolated Linux sandbox micro-VM image and rebuild it (for sandbox_exec tasks only — NOT for macOS host CLI/package installs, which require fleet_spawn_agent on the lighthouse).", schemaObj(map[string]any{
 			"apt_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Debian apt package names"},
 			"pip_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "PyPI package specifiers"},
 			"reason":       strProp("Why these packages are needed"),

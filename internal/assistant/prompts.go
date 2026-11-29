@@ -267,23 +267,29 @@ func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, ta
 	if fleetCtx != "" {
 		sysStatic.WriteString("\n## Fleet Standing Memory\n" + fleetCtx + "\n")
 	}
-	sysStatic.WriteString(buildAssistantConfigPromptSection(e.Config()))
+	cfg := e.Config()
+	var lh LighthouseWorkerStatus
+	if e.deps != nil {
+		lh = e.deps.LighthouseWorkerStatus()
+	}
+	sysStatic.WriteString(buildToolRoutingPromptSection(cfg, lh))
+	sysStatic.WriteString(buildAssistantConfigPromptSection(cfg))
 	if vaultsSection := e.buildVaultsPromptSection(); vaultsSection != "" {
 		sysStatic.WriteString(vaultsSection)
 	}
 	if opSection := e.buildOPPromptSection(ctx); opSection != "" {
 		sysStatic.WriteString(opSection)
 	}
-	if sbSection := buildSandboxPromptSection(e.Config()); sbSection != "" {
+	if sbSection := buildSandboxPromptSection(cfg); sbSection != "" {
 		sysStatic.WriteString(sbSection)
 	}
-	if hostSection := buildHostAccessPromptSection(e.Config()); hostSection != "" {
+	if hostSection := buildHostAccessPromptSection(cfg); hostSection != "" {
 		sysStatic.WriteString(hostSection)
 	}
-	if e.Config().Transcribe.Enabled {
+	if cfg.Transcribe.Enabled {
 		sysStatic.WriteString("\n## Local Audio Transcription\n- Uploaded voice notes/audio files are transcribed locally on the lighthouse; use `transcribe_audio` to transcribe audio files in sandbox `/work` or mounted vaults.\n")
 	}
-	if lhSection := e.buildLighthouseWorkerPromptSection(); lhSection != "" {
+	if lhSection := buildLighthouseWorkerPromptSection(lh); lhSection != "" {
 		sysStatic.WriteString(lhSection)
 	}
 	sysStatic.WriteString(buildGenerativeUIPromptSection())
@@ -392,6 +398,40 @@ func (e *Engine) buildVaultsPromptSection() string {
 	return b.String()
 }
 
+func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string {
+	ha := normalizeHostAccessConfig(cfg.HostAccess)
+	var rwMounts []string
+	for _, m := range ha.Paths {
+		if m.Mode == HostPathModeReadWrite {
+			rwMounts = append(rwMounts, m.Name+" ("+m.Path+")")
+		}
+	}
+	lhLabel := "the lighthouse"
+	if lh.Device != "" {
+		lhLabel = fmt.Sprintf("the lighthouse (`%s`)", lh.Device)
+	}
+	var b strings.Builder
+	b.WriteString("\n## Execution & Tool Routing (Pick the Right Tool First)\n")
+	b.WriteString("- **Your own config & models (`assistant.json`):** ALWAYS use `assistant_config_get` / `assistant_config_update` (models, routing, quiet hours, `host_access`, `sandbox`, `extra_vaults`, `local_llm`, `transcribe`, `discord`, `channel_model`). Never use `host_*` (blocked) or `fleet_spawn_agent` to change assistant settings.\n")
+	b.WriteString("- **MCP servers & credentials:** Use `mcp_list`, `mcp_configure`, `mcp_oauth_connect`, `mcp_test`, `mcp_remove`, and `onepassword_*` / `http_request_with_credential`. Only spawn the lighthouse worker if a *stdio* MCP needs a missing host binary installed.\n")
+	if ha.Enabled && (len(ha.Paths) > 0 || ha.AllowExec) {
+		rwNote := "`/tmp` only (no `read_write` mounts configured)"
+		if len(rwMounts) > 0 {
+			rwNote = "`/tmp` + `read_write` mounts [" + strings.Join(rwMounts, ", ") + "]"
+		}
+		b.WriteString("- **Quick lighthouse inspection & small mount edits (`host_*` / `host_exec`):** Runs on " + lhLabel + " ONLY (never remote Macs). Inspect logs/files (`host_list_dir`/`host_read_file`), make small edits inside `read_write` mounts (`host_edit_file`/`host_write_file`), or run quick read-only `host_exec` (`argv` without shell). **Hard Seatbelt limit:** `host_exec` kernel-denies all writes outside " + rwNote + " — it CANNOT install/upgrade host packages (`brew`, `uv`, `node`, `nvm`, `pip`, `ollama`), edit unmounted repos, or restart LaunchAgents even with `writable=true, network=true`.\n")
+	}
+	if lh.Device != "" {
+		fmt.Fprintf(&b, "- **Lighthouse package installs, upgrades & service ops (`fleet_spawn_agent` on `%s`):** Use ONLY when lighthouse changes require writes/actions outside `host_access` (installing/upgrading `brew`/`uv`/`node`/`python`/`ffmpeg`/`whisper-cli`/`ollama`, fixing LaunchAgents, troubleshooting stdio MCP binaries, `fleet sync`). Inspect with `host_*` / `fleet_system_health` first, read `skill_read(\"lighthouse-self-config\")` before spawning, and explain Seatbelt's limit if asked to run installs directly via `host_exec`.\n", lh.Device)
+	}
+	b.WriteString("- **Software repo coding & remote Mac tasks (`laptop`, `office`, etc.):** Check `fleet_list_agents` (reuse active sessions via `fleet_send_message`/`fleet_ask_agent`/`fleet_watch_agent`) and `fleet_list_paths` first; spawn on an awake workstation Mac via `fleet_spawn_agent` (`policy=\"auto\"` default), never via `host_*` (lighthouse-only) and not on the lighthouse for normal repo work.\n")
+	if cfg.Sandbox.Enabled {
+		b.WriteString("- **Files, documents, data & scripts (`sandbox_*`):** Isolated Linux micro-VM (`/work`) for uploads, PDF/Office/CSV/media conversion, downloadable files (`sandbox_publish_file`), and skill scripts. Install missing *sandbox* packages via `sandbox_install_packages` (not lighthouse `fleet_spawn_agent`). Use `render_widget`/`render_card` for inline `#chat` charts/UI.\n")
+	}
+	b.WriteString("- **Notes, skills & memory:** Use `vault_*` for Obsidian notes, `skill_*` for playbooks, and `fleet_memory_*` for cross-device standing/repo memory.\n")
+	return b.String()
+}
+
 func buildHostAccessPromptSection(cfg Config) string {
 	ha := normalizeHostAccessConfig(cfg.HostAccess)
 	if !ha.Enabled || (len(ha.Paths) == 0 && !ha.AllowExec) {
@@ -408,16 +448,15 @@ func buildHostAccessPromptSection(cfg Config) string {
 			}
 			fmt.Fprintf(&b, "  - `%s` (%s, mode=%s%s)\n", m.Name, m.Path, m.Mode, inc)
 		}
-		b.WriteString("- Use `host_list_dir` and `host_read_file` for quick host file/config inspection; use `host_edit_file` / `host_write_file` for small config edits inside `read_write` mounts (direct user chat only; always pauses for HITL approval).\n")
+		b.WriteString("- Use `host_list_dir` and `host_read_file` for quick lighthouse file/log inspection; use `host_edit_file` / `host_write_file` for small config edits inside `read_write` mounts (direct user chat only; always pauses for HITL approval).\n")
 	}
 	if ha.AllowExec {
-		b.WriteString("- `host_exec` runs quick commands inside a macOS Seatbelt sandbox (direct user chat only; offline and read-only by default; writes require `writable=true`, network requires `network=true`, and Tier-1 commands always pause for HITL approval).\n")
+		b.WriteString("- `host_exec` runs quick commands on the lighthouse inside a macOS Seatbelt sandbox (direct user chat only; offline and read-only by default; `writable=true` ONLY unlocks `/tmp` + `read_write` mounts, never `/opt/homebrew`, `~/.local/bin`, `~/.nvm`, or LaunchAgents; `network=true` and all Tier-1 commands pause for HITL approval).\n")
 		if ha.AutoAllowReadExec {
 			b.WriteString("- Prefer `argv` (without shell) for read-only checks (`ls`, `rg`, `git status/diff/log`, `brew list`, `launchctl list`) so safe inspection runs without extra approval prompts.\n")
 		}
 	}
 	b.WriteString("- Secret stores (`~/.fleet/op-service-account.token`, `assistant.db*`, `assistant.json`, `~/.ssh`, `~/.aws`, Keychains) are hard-denied by policy and Seatbelt.\n")
-	b.WriteString("- Keep using `vault_*` for Obsidian notes, `assistant_config_get` / `assistant_config_update` for your own settings and models, `sandbox_*` for document/data processing, `mcp_configure` for MCP configs, and `fleet_spawn_agent` for multi-step coding or host package installs.\n")
 	return b.String()
 }
 
@@ -454,22 +493,18 @@ func (e *Engine) buildOPPromptSection(ctx context.Context) string {
 	return b.String()
 }
 
-func (e *Engine) buildLighthouseWorkerPromptSection() string {
-	if e.deps == nil {
-		return ""
-	}
-	lh := e.deps.LighthouseWorkerStatus()
+func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
 	if lh.Device == "" {
 		return ""
 	}
 	var b strings.Builder
 	if lh.WorkerOnline {
 		fmt.Fprintf(&b, "\n## Lighthouse Host Worker (%s, online)\n", lh.Device)
-		fmt.Fprintf(&b, "- `%s` has a local Fleet worker online for lighthouse host self-configuration (e.g. installing `uv`, `node`, `brew` packages, or troubleshooting stdio MCP servers) via `fleet_spawn_agent(device=%q, harness=\"agy\", repo_path=\"~\", ...)` (`harness` defaults to `agy` on `%s` unless the user specifies another harness) — call `skill_read(\"lighthouse-self-config\")` before spawning for the playbook. Always requires explicit user approval.\n", lh.Device, lh.Device, lh.Device)
-		b.WriteString("- Keep using `sandbox_*` for document/data/file tasks and other awake Macs (`laptop`/`office`) for normal software repo coding.\n")
+		fmt.Fprintf(&b, "- `%s` has a local Fleet worker online for lighthouse host operations outside Seatbelt `host_access` (installing/upgrading `brew`/`uv`/`node`/`python` packages, fixing LaunchAgents, troubleshooting stdio MCP binaries) via `fleet_spawn_agent(device=%q, harness=\"agy\", repo_path=\"~\", policy=\"auto\", ...)` (`harness` defaults to `agy` on `%s` unless the user specifies another harness) — call `skill_read(\"lighthouse-self-config\")` before spawning. Always requires explicit user approval.\n", lh.Device, lh.Device, lh.Device)
+		b.WriteString("- Do NOT spawn the lighthouse worker for assistant config/models (`assistant_config_update`), MCP config (`mcp_configure`), quick log/file/status checks (`host_*`), document/data tasks (`sandbox_*`), or normal repo coding (target awake Macs like `laptop`/`office`).\n")
 	} else {
 		fmt.Fprintf(&b, "\n## Lighthouse Host Worker (%s, offline)\n", lh.Device)
-		fmt.Fprintf(&b, "- `%s`'s host worker is currently offline; if host self-configuration is needed, tell the user they can enable it once with `fleet assistant worker-install` on `%s` (using Rex or tmux).\n", lh.Device, lh.Device)
+		fmt.Fprintf(&b, "- `%s`'s host worker is currently offline; if host package installs or service self-configuration are needed, tell the user they can enable it once with `fleet assistant worker-install` on `%s` (using Rex or tmux).\n", lh.Device, lh.Device)
 	}
 	return b.String()
 }
