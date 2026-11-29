@@ -161,11 +161,19 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
             );
           }
         }
-        const detail = st.error
-          ? st.error
-          : srv.enabled
-            ? `${st.tool_count || 0} tool(s) ready`
-            : "Disabled";
+        const loadMode = srv.load_mode === "on_demand" ? "on_demand" : "default";
+        let detail = "";
+        if (st.error) {
+          detail = st.error;
+        } else if (!srv.enabled) {
+          detail = "Disabled";
+        } else if (loadMode === "on_demand") {
+          detail = st.connected
+            ? `On-demand · ${st.tool_count || 0} tool(s) ready`
+            : "On-demand (loads via skill)";
+        } else {
+          detail = `${st.tool_count || 0} tool(s) ready`;
+        }
         mcpStatusBox.appendChild(
           el(
             "div",
@@ -175,6 +183,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
               { className: "gen-mini-row" },
               el("strong", { text: srv.name }),
               badge(srv.transport || "stdio", "neutral"),
+              badge(loadMode, loadMode === "on_demand" ? "info" : "neutral"),
               badge(srv.exposure === "personal_devices" ? "personal_devices" : "assistant_only", srv.exposure === "personal_devices" ? "ok" : "neutral"),
               oauthOn ? badge(st.oauth_authorized ? "OAuth: Authorized" : "OAuth: Not connected", st.oauth_authorized ? "ok" : "warn") : null,
             ),

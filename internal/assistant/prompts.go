@@ -254,16 +254,27 @@ func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, ta
 	sysStatic.WriteString("\n## Skills Catalog\n")
 	if len(skills) > 0 {
 		for _, sk := range skills {
-			extra := ""
+			var tags []string
+			if len(sk.MCPServers) > 0 {
+				tags = append(tags, "mcp: "+strings.Join(sk.MCPServers, ", "))
+			}
 			if len(sk.Files) > 0 {
-				extra = fmt.Sprintf(" (+%d files)", len(sk.Files))
+				tags = append(tags, fmt.Sprintf("+%d files", len(sk.Files)))
+			}
+			extra := ""
+			if len(tags) > 0 {
+				extra = " (" + strings.Join(tags, "; ") + ")"
 			}
 			fmt.Fprintf(&sysStatic, "- %s%s: %s\n", sk.Name, extra, cmp.Or(sk.Description, "(no description)"))
 		}
 	} else {
 		sysStatic.WriteString("- (no installed skills yet)\n")
 	}
-	sysStatic.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files; use `skill_search` + `skill_fetch` to discover/preview `skills.sh` or GitHub (`owner/repo@skill`) playbooks, `skill_install` (approval-gated, direct chat only) to install bundles, `skill_write` to author or adapt skills to Fleet tools, and `skill_remove` to uninstall. Bundled skill scripts are non-executable on the host and must only be inspected or run inside `sandbox_exec` if needed.\n")
+	sysStatic.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files — reading a skill automatically activates any `on_demand` MCP servers listed in its `mcp_servers` frontmatter for the rest of the turn and topic. Use `skill_search` + `skill_fetch` to discover/preview `skills.sh` or GitHub (`owner/repo@skill`) playbooks, `skill_install` (approval-gated, direct chat only) to install bundles, `skill_write` to author or adapt skills to Fleet tools, and `skill_remove` to uninstall. Bundled skill scripts are non-executable on the host and must only be inspected or run inside `sandbox_exec` if needed.\n")
+	sysStatic.WriteString("When asked to audit or reorganize skills and MCPs to reduce context bloat, inspect `mcp_list` (which includes `load_mode` and `skill_bindings`) and `skill_list`: keep everyday core MCPs on `load_mode: \"default\"`, move specialized MCPs to `load_mode: \"on_demand\"` via partial `mcp_configure(name, load_mode=\"on_demand\")`, and bind them in focused `SKILL.md` frontmatter (`mcp_servers: [...]`) with `skill_write`.\n")
+	if onDemandSection := buildOnDemandMCPPromptSection(e.Config(), skills); onDemandSection != "" {
+		sysStatic.WriteString(onDemandSection)
+	}
 	if fleetCtx != "" {
 		sysStatic.WriteString("\n## Fleet Standing Memory\n" + fleetCtx + "\n")
 	}
@@ -489,7 +500,41 @@ func (e *Engine) buildOPPromptSection(ctx context.Context) string {
 		b.WriteString("Accessible vaults: " + strings.Join(names, ", ") + "\n")
 	}
 	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential`, and `onepassword_store_item` to inspect item metadata/op:// references and inject credentials at runtime without ever requesting or displaying plaintext secrets.\n")
-	b.WriteString("For external or internal MCP setup, use `mcp_list`, `mcp_configure` (approval-gated; pass secrets via `op://` in `env_refs`, `header_refs`, or `oauth.client_secret_op_ref`, never plaintext; for official Google Workspace MCPs use `transport: \"http\"` with primary `/mcp/v1` endpoints like `https://gmailmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, or `https://drivemcp.googleapis.com/mcp/v1` — Fleet supports `2026-07-28` form elicitation natively — and `oauth: {\"enabled\":true,\"provider\":\"google\",\"client_id\":\"...\",\"client_secret_op_ref\":\"op://...\",\"scopes\":[...]}`, NOT stdio wrappers like `uvx workspace-mcp`), `mcp_oauth_connect` (attaches an interactive sign-in card in `#chat` whenever OAuth sign-in or re-authorization is needed), and `mcp_test`.\n")
+	b.WriteString("For external or internal MCP setup, use `mcp_list`, `mcp_activate`, `mcp_configure` (approval-gated; pass secrets via `op://` in `env_refs`, `header_refs`, or `oauth.client_secret_op_ref`, never plaintext; for official Google Workspace MCPs use `transport: \"http\"` with primary `/mcp/v1` endpoints like `https://gmailmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, or `https://drivemcp.googleapis.com/mcp/v1` — Fleet supports `2026-07-28` form elicitation natively — and `oauth: {\"enabled\":true,\"provider\":\"google\",\"client_id\":\"...\",\"client_secret_op_ref\":\"op://...\",\"scopes\":[...]}`, NOT stdio wrappers like `uvx workspace-mcp`), `mcp_oauth_connect` (attaches an interactive sign-in card in `#chat` whenever OAuth sign-in or re-authorization is needed), and `mcp_test`.\n")
+	return b.String()
+}
+
+func buildOnDemandMCPPromptSection(cfg Config, skills []Skill) string {
+	var onDemand []MCPServerConfig
+	for _, raw := range cfg.MCPServers {
+		srv := NormalizeMCPServerConfig(raw)
+		if srv.Name != "" && srv.Enabled && srv.LoadMode == MCPLoadModeOnDemand {
+			onDemand = append(onDemand, srv)
+		}
+	}
+	if len(onDemand) == 0 {
+		return ""
+	}
+	bindings := make(map[string][]string)
+	for _, sk := range skills {
+		for _, srvName := range sk.MCPServers {
+			bindings[srvName] = appendUniqueString(bindings[srvName], sk.Name)
+		}
+	}
+	var b strings.Builder
+	b.WriteString("\n## On-Demand MCP Servers (Load via Skill or mcp_activate)\n")
+	for _, srv := range onDemand {
+		bound := bindings[srv.Name]
+		if len(bound) > 0 {
+			reads := make([]string, 0, len(bound))
+			for _, skName := range bound {
+				reads = append(reads, fmt.Sprintf("`skill_read(%q)`", skName))
+			}
+			fmt.Fprintf(&b, "- `%s` (load via %s)\n", srv.Name, strings.Join(reads, " or "))
+		} else {
+			fmt.Fprintf(&b, "- `%s` (no skill bound — use `mcp_activate`)\n", srv.Name)
+		}
+	}
 	return b.String()
 }
 

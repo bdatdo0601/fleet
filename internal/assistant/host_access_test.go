@@ -168,7 +168,7 @@ func TestHostFileToolsSecurityAndHITL(t *testing.T) {
 	}
 
 	// Tools registered when enabled with paths.
-	specs := eng.buildToolSpecs(context.Background())
+	specs := eng.buildToolSpecs(context.Background(), "general", "")
 	hasEdit := false
 	for _, s := range specs {
 		if s.Function.Name == "host_edit_file" {

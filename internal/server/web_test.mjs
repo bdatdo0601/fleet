@@ -936,6 +936,77 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
   });
 });
 
+test("openAssistantSettingsModal renders on_demand MCP status badge and dormant text", async () => {
+  await withMockDOM(async (doc) => {
+    const prevFetch = globalThis.fetch;
+    try {
+      state.modalOpen = false;
+      const backdrop = el("div", { id: "modal-backdrop", className: "hidden" });
+      const modalBox = el("div", { className: "modal" });
+      const titleEl = el("h2", { id: "modal-title" });
+      const bodyEl = el("div", { id: "modal-body" });
+      const closeBtn = el("button", { id: "modal-close", type: "button", text: "Close" });
+      modalBox.append(titleEl, bodyEl, closeBtn);
+      backdrop.appendChild(modalBox);
+      doc._byId.set("modal-backdrop", backdrop);
+      doc._byId.set("modal-title", titleEl);
+      doc._byId.set("modal-body", bodyEl);
+      doc._byId.set("modal-close", closeBtn);
+
+      globalThis.fetch = async (url, opts = {}) => {
+        const method = (opts.method || "GET").toUpperCase();
+        if (url === "/v1/assistant/config" && method === "GET") {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () =>
+              JSON.stringify({
+                config: {
+                  enabled: true,
+                  effective_vault_path: "/vault",
+                  models: { default_chat: "anthropic/claude-haiku-5.5" },
+                  routing: { mode: "hybrid" },
+                  local_llm: { enabled: false },
+                  host_access: { enabled: false, paths: [] },
+                  discord: { enabled: false },
+                  notifications: { enabled: false },
+                  mcp_servers: [{ name: "stripe", transport: "http", url: "https://mcp.stripe.com", enabled: true, load_mode: "on_demand" }],
+                  extra_vaults: [],
+                },
+              }),
+          };
+        }
+        if (url === "/v1/assistant/timers" && method === "GET") {
+          return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ timers: [] }) };
+        }
+        if (url === "/v1/assistant/mcp" && method === "GET") {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () =>
+              JSON.stringify({
+                servers: [{ name: "stripe", transport: "http", url: "https://mcp.stripe.com", enabled: true, load_mode: "on_demand" }],
+                statuses: [{ name: "stripe", transport: "http", load_mode: "on_demand", enabled: true, connected: false, tool_count: 0 }],
+              }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      };
+
+      await openAssistantSettingsModal();
+      await new Promise((r) => setTimeout(r, 0));
+      const panels = walkNodes(bodyEl, (n) => n.classList && n.classList.contains("settings-panel"));
+      assert.ok(panels[2].textContent.includes("on_demand"));
+      assert.ok(panels[2].textContent.includes("On-demand (loads via skill)"));
+      closeModal();
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
 test("findTopicTrigger detects $slug triggers and ignores currency, env vars, and code spans", () => {
   assert.deepEqual(findTopicTrigger("$", 1), { start: 0, end: 1, query: "" });
   assert.deepEqual(findTopicTrigger("$tls-f", 6), { start: 0, end: 6, query: "tls-f" });

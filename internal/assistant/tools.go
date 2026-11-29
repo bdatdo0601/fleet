@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -130,6 +132,7 @@ type toolExecContext struct {
 	Config     Config
 	BypassHITL bool
 	Widgets    *[]WidgetPayload
+	ToolsDirty *atomic.Bool
 }
 
 type approvalRequiredError struct {
@@ -169,7 +172,7 @@ func makeToolSpec(name, desc string, params map[string]any) ToolSpec {
 	}
 }
 
-func (e *Engine) buildToolSpecs(ctx context.Context) []ToolSpec {
+func (e *Engine) buildToolSpecs(ctx context.Context, channelID, topicID string) []ToolSpec {
 	cfg := e.Config()
 	specs := fleetToolSpecs()
 	specs = append(specs, configToolSpecs()...)
@@ -190,7 +193,7 @@ func (e *Engine) buildToolSpecs(ctx context.Context) []ToolSpec {
 		specs = append(specs, transcribeToolSpec())
 	}
 	if e.mcp != nil {
-		for _, ext := range e.mcp.ListTools(ctx) {
+		for _, ext := range e.mcp.ListDefaultAndActiveTools(ctx, e.activeMCPServerSet(channelID, topicID)) {
 			specs = append(specs, makeToolSpec(ext.FullName, ext.Description, ext.InputSchema))
 		}
 	}
@@ -357,7 +360,7 @@ func skillToolSpecs() []ToolSpec {
 			"name": strProp("Skill slug"),
 			"file": strProp("Optional relative companion file inside the skill bundle (e.g. REFERENCE.md or references/guide.md); omit to read SKILL.md"),
 		}, "name")),
-		makeToolSpec("skill_write", "Create or update a SKILL.md playbook (direct user chat only).", schemaObj(map[string]any{
+		makeToolSpec("skill_write", "Create or update a SKILL.md playbook (direct user chat only). Supports optional YAML frontmatter mcp_servers: [server_name] to auto-activate on_demand MCP servers when skill_read loads the skill.", schemaObj(map[string]any{
 			"name": strProp("Skill slug (lowercase alphanumeric, - or _)"), "content": strProp("Full SKILL.md markdown including YAML frontmatter"),
 		}, "name", "content")),
 		makeToolSpec("skill_search", "Search the open agent skills registry (skills.sh) for installable SKILL.md playbooks.", schemaObj(map[string]any{
@@ -404,11 +407,15 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 			"method": strProp("HTTP method"), "url": strProp("Target URL"),
 			"body": strProp("Optional request body"),
 		}, "url")),
-		makeToolSpec("mcp_list", "List configured external/internal MCP servers and their discovered tools.", schemaObj(map[string]any{})),
+		makeToolSpec("mcp_list", "List configured external/internal MCP servers, their load_mode/status, and skill_bindings.", schemaObj(map[string]any{})),
+		makeToolSpec("mcp_activate", "Activate one or more configured on_demand MCP servers for the current topic so their mcp__<server>__<tool> tools become available on the next round.", schemaObj(map[string]any{
+			"name":  strProp("Single configured MCP server name"),
+			"names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of MCP server names to activate"},
+		})),
 		makeToolSpec("mcp_test", "Run an initialize + tools/list handshake test on a configured MCP server.", schemaObj(map[string]any{
 			"name": strProp("Configured MCP server name"),
 		}, "name")),
-		makeToolSpec("mcp_configure", "Add or update an external/internal stdio or HTTP/SSE MCP server in assistant.json (approval-gated; use op:// in env_refs/header_refs/oauth.client_secret_op_ref for secrets, and optional oauth for Google Workspace or OAuth 2.0/2.1 MCP servers).", schemaObj(map[string]any{
+		makeToolSpec("mcp_configure", "Add or update an external/internal stdio or HTTP/SSE MCP server in assistant.json (approval-gated; partial updates preserve omitted fields; use op:// in env_refs/header_refs/oauth.client_secret_op_ref for secrets, and optional oauth for Google Workspace or OAuth 2.0/2.1 MCP servers).", schemaObj(map[string]any{
 			"name":        strProp("Server slug ([a-z0-9][a-z0-9_-]*)"),
 			"transport":   strProp("stdio or http"),
 			"command":     strProp("Executable command for stdio transport"),
@@ -437,6 +444,7 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 			},
 			"enabled":                boolProp("Enable server (default true)"),
 			"exposure":               strProp("Optional exposure scope: assistant_only (default) or personal_devices (allow personal-profile devices via MCP proxy)"),
+			"load_mode":              strProp("Optional loading mode: default (loaded on every turn) or on_demand (loaded only when activated by a skill's mcp_servers frontmatter or mcp_activate). Partial updates to existing servers preserve omitted fields."),
 			"approval_policy":        strProp("Optional approval policy: all (gate every tool), writes_only (auto-allow tools declaring MCP annotations.readOnlyHint=true; gate writes/unannotated tools), or none (auto-allow unless listed in require_approval_tools)"),
 			"require_approval_tools": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Tool names requiring HITL approval (defaults to [\"*\"] for new servers unless approval_policy is set)"},
 		}, "name")),
@@ -503,7 +511,7 @@ func isCredentialTool(name string) bool {
 
 func isMCPManageTool(name string) bool {
 	switch name {
-	case "mcp_list", "mcp_test", "mcp_configure", "mcp_remove", "mcp_oauth_connect":
+	case "mcp_list", "mcp_activate", "mcp_test", "mcp_configure", "mcp_remove", "mcp_oauth_connect":
 		return true
 	default:
 		return false
@@ -685,6 +693,96 @@ func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[st
 	}
 }
 
+type activatedMCPInfo struct {
+	Name      string   `json:"name"`
+	Status    string   `json:"status"`
+	ToolCount int      `json:"tool_count,omitempty"`
+	Tools     []string `json:"tools,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	NextStep  string   `json:"next_step,omitempty"`
+}
+
+type skillReadResult struct {
+	Skill
+	ActivatedMCPServers []activatedMCPInfo `json:"activated_mcp_servers,omitempty"`
+}
+
+func (e *Engine) activateAndLoadMCPServers(ctx context.Context, tctx *toolExecContext, requested []string) []activatedMCPInfo {
+	if len(requested) == 0 {
+		return nil
+	}
+	byName := make(map[string]MCPServerConfig)
+	for _, raw := range e.Config().MCPServers {
+		srv := NormalizeMCPServerConfig(raw)
+		if srv.Name != "" {
+			byName[srv.Name] = srv
+		}
+	}
+	var channelID, topicID string
+	var widgets *[]WidgetPayload
+	var toolsDirty *atomic.Bool
+	if tctx != nil {
+		channelID = tctx.ChannelID
+		topicID = tctx.TopicID
+		widgets = tctx.Widgets
+		toolsDirty = tctx.ToolsDirty
+	}
+	seen := make(map[string]bool, len(requested))
+	out := make([]activatedMCPInfo, 0, len(requested))
+	for _, rawName := range requested {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		srv, ok := byName[name]
+		if !ok {
+			out = append(out, activatedMCPInfo{Name: name, Status: "not_found", Error: fmt.Sprintf("MCP server %q not configured", name)})
+			continue
+		}
+		if !srv.Enabled {
+			out = append(out, activatedMCPInfo{Name: name, Status: "disabled", Error: fmt.Sprintf("MCP server %q is disabled", name)})
+			continue
+		}
+		if e.mcp == nil {
+			out = append(out, activatedMCPInfo{Name: name, Status: "error", Error: "MCP manager unavailable"})
+			continue
+		}
+		if srv.OAuth != nil && srv.OAuth.Enabled && e.mcp.OAuth() != nil && !e.mcp.OAuth().TokenStatus(srv.Name).Authorized && srv.OAuth.RefreshTokenOPRef == "" {
+			if widgets != nil {
+				appendWidget(widgets, buildMCPOAuthWidget(srv, MCPOAuthStatus{}))
+			}
+			out = append(out, activatedMCPInfo{
+				Name:     srv.Name,
+				Status:   "oauth_required",
+				NextStep: fmt.Sprintf("Use the in-chat Connect OAuth card, click Connect OAuth in Settings, or run 'fleet assistant mcp-auth %s' on your Mac.", srv.Name),
+			})
+			continue
+		}
+		e.activateMCPServers(channelID, topicID, []string{srv.Name})
+		if toolsDirty != nil {
+			toolsDirty.Store(true)
+		}
+		conn, err := e.mcp.ensureConn(ctx, srv.Name)
+		if err != nil {
+			out = append(out, activatedMCPInfo{Name: srv.Name, Status: "error", Error: err.Error()})
+			continue
+		}
+		tools := conn.snapshotTools()
+		toolNames := make([]string, 0, len(tools))
+		for _, t := range tools {
+			toolNames = append(toolNames, t.RemoteName)
+		}
+		out = append(out, activatedMCPInfo{
+			Name:      srv.Name,
+			Status:    "active",
+			ToolCount: len(tools),
+			Tools:     toolNames,
+		})
+	}
+	return out
+}
+
 func (e *Engine) dispatchSkillTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	switch name {
 	case "skill_list":
@@ -704,9 +802,23 @@ func (e *Engine) dispatchSkillTool(ctx context.Context, name string, args map[st
 			if rErr != nil {
 				return nil, rErr
 			}
-			return map[string]any{"name": slug, "file": file, "content": content}, nil
+			out := map[string]any{"name": slug, "file": file, "content": content}
+			if sk, gErr := v.GetSkill(slug); gErr == nil && len(sk.MCPServers) > 0 {
+				if activated := e.activateAndLoadMCPServers(ctx, tctx, sk.MCPServers); len(activated) > 0 {
+					out["activated_mcp_servers"] = activated
+				}
+			}
+			return out, nil
 		}
-		return v.GetSkill(slug)
+		sk, err := v.GetSkill(slug)
+		if err != nil {
+			return nil, err
+		}
+		if len(sk.MCPServers) == 0 {
+			return sk, nil
+		}
+		activated := e.activateAndLoadMCPServers(ctx, tctx, sk.MCPServers)
+		return skillReadResult{Skill: sk, ActivatedMCPServers: activated}, nil
 	case "skill_write":
 		if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
 			return nil, newErr("skill_write is only allowed during direct user chat", http.StatusForbidden)
@@ -1362,42 +1474,90 @@ func parseMCPOAuthFromArgs(raw any) *MCPOAuthConfig {
 	return o
 }
 
+func cloneMCPServerConfig(src MCPServerConfig) MCPServerConfig {
+	cp := src
+	if src.Args != nil {
+		cp.Args = append([]string(nil), src.Args...)
+	}
+	if src.Env != nil {
+		cp.Env = maps.Clone(src.Env)
+	}
+	if src.EnvRefs != nil {
+		cp.EnvRefs = maps.Clone(src.EnvRefs)
+	}
+	if src.Headers != nil {
+		cp.Headers = maps.Clone(src.Headers)
+	}
+	if src.HeaderRefs != nil {
+		cp.HeaderRefs = maps.Clone(src.HeaderRefs)
+	}
+	if src.RequireApprovalTools != nil {
+		cp.RequireApprovalTools = append([]string(nil), src.RequireApprovalTools...)
+	}
+	if src.OAuth != nil {
+		cp.OAuth = copyMCPOAuthConfig(src.OAuth)
+	}
+	return cp
+}
+
 func parseMCPServerFromArgs(args map[string]any, existing *MCPServerConfig) MCPServerConfig {
 	srv := MCPServerConfig{
-		Name:                 strArg(args, "name"),
-		Transport:            strArg(args, "transport"),
-		Command:              strArg(args, "command"),
-		Args:                 strSliceArg(args, "args"),
-		Env:                  strMapArg(args, "env"),
-		EnvRefs:              strMapArg(args, "env_refs"),
-		URL:                  strArg(args, "url"),
-		Headers:              strMapArg(args, "headers"),
-		HeaderRefs:           strMapArg(args, "header_refs"),
-		Enabled:              true,
-		Exposure:             strArg(args, "exposure"),
-		ApprovalPolicy:       strArg(args, "approval_policy"),
-		RequireApprovalTools: strSliceArg(args, "require_approval_tools"),
+		Enabled:  true,
+		LoadMode: MCPLoadModeDefault,
+	}
+	if existing != nil {
+		srv = cloneMCPServerConfig(*existing)
+	}
+	if v, ok := args["name"]; ok && v != nil {
+		srv.Name = strArg(args, "name")
+	}
+	if _, ok := args["transport"]; ok {
+		srv.Transport = strArg(args, "transport")
+	}
+	if _, ok := args["command"]; ok {
+		srv.Command = strArg(args, "command")
+	}
+	if _, ok := args["args"]; ok {
+		srv.Args = strSliceArg(args, "args")
+	}
+	if _, ok := args["env"]; ok {
+		srv.Env = strMapArg(args, "env")
+	}
+	if _, ok := args["env_refs"]; ok {
+		srv.EnvRefs = strMapArg(args, "env_refs")
+	}
+	if _, ok := args["url"]; ok {
+		srv.URL = strArg(args, "url")
+	}
+	if _, ok := args["headers"]; ok {
+		srv.Headers = strMapArg(args, "headers")
+	}
+	if _, ok := args["header_refs"]; ok {
+		srv.HeaderRefs = strMapArg(args, "header_refs")
 	}
 	if rawOAuth, hasOAuth := args["oauth"]; hasOAuth {
-		srv.OAuth = parseMCPOAuthFromArgs(rawOAuth)
-	} else if existing != nil && existing.OAuth != nil {
-		srv.OAuth = copyMCPOAuthConfig(existing.OAuth)
+		if rawOAuth == nil {
+			srv.OAuth = nil
+		} else {
+			srv.OAuth = parseMCPOAuthFromArgs(rawOAuth)
+		}
 	}
 	if en, ok := args["enabled"].(bool); ok {
 		srv.Enabled = en
 	}
-	if _, hasExposure := args["exposure"]; !hasExposure && existing != nil {
-		srv.Exposure = existing.Exposure
+	if _, ok := args["exposure"]; ok {
+		srv.Exposure = strArg(args, "exposure")
 	}
-	if _, hasPolicy := args["approval_policy"]; !hasPolicy && existing != nil {
-		srv.ApprovalPolicy = existing.ApprovalPolicy
+	if _, ok := args["load_mode"]; ok {
+		srv.LoadMode = strArg(args, "load_mode")
 	}
-	if _, hasTools := args["require_approval_tools"]; !hasTools {
-		if existing != nil {
-			srv.RequireApprovalTools = append([]string(nil), existing.RequireApprovalTools...)
-		} else if srv.ApprovalPolicy == "" {
-			srv.RequireApprovalTools = []string{"*"}
-		}
+	if _, ok := args["approval_policy"]; ok {
+		srv.ApprovalPolicy = strArg(args, "approval_policy")
+	}
+	if _, ok := args["require_approval_tools"]; ok {
+		srv.RequireApprovalTools = strSliceArg(args, "require_approval_tools")
+	} else if existing == nil && srv.ApprovalPolicy == "" {
+		srv.RequireApprovalTools = []string{"*"}
 	}
 	return NormalizeMCPServerConfig(srv)
 }
@@ -1411,7 +1571,30 @@ func (e *Engine) dispatchMCPManageTool(ctx context.Context, name string, args ma
 		if e.mcp != nil {
 			statuses = e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
 		}
-		return map[string]any{"servers": view.MCPServers, "statuses": statuses}, nil
+		skillBindings := map[string][]string{}
+		if v, err := e.vault(); err == nil && v != nil {
+			if skills, sErr := v.ListSkills(); sErr == nil {
+				for _, sk := range skills {
+					for _, srvName := range sk.MCPServers {
+						skillBindings[srvName] = appendUniqueString(skillBindings[srvName], sk.Name)
+					}
+				}
+				for srvName := range skillBindings {
+					slices.Sort(skillBindings[srvName])
+				}
+			}
+		}
+		return map[string]any{"servers": view.MCPServers, "statuses": statuses, "skill_bindings": skillBindings}, nil
+	case "mcp_activate":
+		var names []string
+		if single := strArg(args, "name"); single != "" {
+			names = append(names, single)
+		}
+		names = append(names, strSliceArg(args, "names")...)
+		if len(names) == 0 {
+			return nil, newErr("name or names is required", http.StatusBadRequest)
+		}
+		return map[string]any{"activated": e.activateAndLoadMCPServers(ctx, tctx, names)}, nil
 	case "mcp_test":
 		srvName := strings.ToLower(strArg(args, "name"))
 		for _, srv := range cfg.MCPServers {
@@ -1512,10 +1695,14 @@ func (e *Engine) execMCPConfigureTool(ctx context.Context, args map[string]any, 
 	}
 	if !tctx.BypassHITL {
 		target := cmp.Or(srv.URL, strings.TrimSpace(srv.Command+" "+strings.Join(srv.Args, " ")))
+		verb := "Configure"
+		if existing != nil {
+			verb = "Update"
+		}
 		return nil, &approvalRequiredError{
 			ToolName:   "mcp_configure",
 			ServerName: srv.Name,
-			Summary:    fmt.Sprintf("Configure %s MCP server %q (%s)", srv.Transport, srv.Name, target),
+			Summary:    fmt.Sprintf("%s %s MCP server %q (%s, load_mode=%s)", verb, srv.Transport, srv.Name, target, srv.LoadMode),
 			RiskLevel:  "mcp_config",
 			ArgsJSON:   cmp.Or(rawArgs, "{}"),
 		}
@@ -1542,6 +1729,9 @@ func (e *Engine) execMCPConfigureTool(ctx context.Context, args map[string]any, 
 		return nil, err
 	}
 	tctx.Config = e.Config()
+	if tctx.ToolsDirty != nil {
+		tctx.ToolsDirty.Store(true)
+	}
 	res := map[string]any{"status": "saved", "server": redactMCPServers([]MCPServerConfig{srv})[0]}
 	e.populateConfiguredMCPResult(ctx, srv, tctx, res)
 	return res, nil
@@ -1605,6 +1795,9 @@ func (e *Engine) execMCPRemoveTool(args map[string]any, rawArgs string, tctx *to
 	}
 	_ = e.RevokeMCPOAuth(name)
 	tctx.Config = e.Config()
+	if tctx.ToolsDirty != nil {
+		tctx.ToolsDirty.Store(true)
+	}
 	return map[string]any{"status": "removed", "name": name}, nil
 }
 

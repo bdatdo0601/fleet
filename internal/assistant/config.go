@@ -75,6 +75,9 @@ const (
 	MCPApprovalPolicyWritesOnly = "writes_only"
 	MCPApprovalPolicyNone       = "none"
 
+	MCPLoadModeDefault  = "default"
+	MCPLoadModeOnDemand = "on_demand"
+
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
 
@@ -167,6 +170,7 @@ type MCPServerConfig struct {
 	OAuth                *MCPOAuthConfig   `json:"oauth,omitempty"`
 	Enabled              bool              `json:"enabled"`
 	Exposure             string            `json:"exposure,omitempty"`
+	LoadMode             string            `json:"load_mode,omitempty"`
 	ApprovalPolicy       string            `json:"approval_policy,omitempty"`
 	RequireApprovalTools []string          `json:"require_approval_tools,omitempty"`
 }
@@ -1089,12 +1093,24 @@ func normalizeMCPOAuthConfig(o *MCPOAuthConfig, serverURL string) *MCPOAuthConfi
 	return cp
 }
 
+// NormalizeMCPLoadMode returns MCPLoadModeOnDemand if configured, else MCPLoadModeDefault.
+func NormalizeMCPLoadMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), MCPLoadModeOnDemand) {
+		return MCPLoadModeOnDemand
+	}
+	return MCPLoadModeDefault
+}
+
 // NormalizeMCPServerConfig cleans fields and defaults transport on an MCPServerConfig.
 func NormalizeMCPServerConfig(srv MCPServerConfig) MCPServerConfig {
 	srv.Name = strings.ToLower(strings.TrimSpace(srv.Name))
 	srv.Command = strings.TrimSpace(srv.Command)
 	srv.URL = strings.TrimSpace(srv.URL)
 	srv.Exposure = NormalizeExposure(srv.Exposure)
+	srv.LoadMode = strings.ToLower(strings.TrimSpace(srv.LoadMode))
+	if srv.LoadMode == "" {
+		srv.LoadMode = MCPLoadModeDefault
+	}
 	srv.ApprovalPolicy = strings.ToLower(strings.TrimSpace(srv.ApprovalPolicy))
 	tr := strings.ToLower(strings.TrimSpace(srv.Transport))
 	if tr == "sse" || tr == "http" || (tr == "" && srv.URL != "") {
@@ -1253,6 +1269,11 @@ func ValidateMCPServerConfig(srv MCPServerConfig, selfSetup bool) error {
 				return newErr(fmt.Sprintf("plain headers[%q] rejected during self-setup: store secret in 1Password and use header_refs", k), http.StatusBadRequest)
 			}
 		}
+	}
+	switch srv.LoadMode {
+	case "", MCPLoadModeDefault, MCPLoadModeOnDemand:
+	default:
+		return newErr(fmt.Sprintf("MCP %q invalid load_mode %q (expected %s or %s)", srv.Name, srv.LoadMode, MCPLoadModeDefault, MCPLoadModeOnDemand), http.StatusBadRequest)
 	}
 	switch srv.ApprovalPolicy {
 	case "", MCPApprovalPolicyAll, MCPApprovalPolicyWritesOnly, MCPApprovalPolicyNone:

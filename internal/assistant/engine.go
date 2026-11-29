@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -186,6 +187,8 @@ type Engine struct {
 	titleRefining map[string]bool
 	runMu         sync.Mutex
 	activeRuns    map[string]*activeRunEntry
+	activeMCPMu   sync.RWMutex
+	activeMCP     map[string]map[string]bool
 	wg            sync.WaitGroup
 }
 
@@ -240,6 +243,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		localSem:        make(chan struct{}, maxConcurrentLocalCompute),
 		titleRefining:   make(map[string]bool),
 		activeRuns:      make(map[string]*activeRunEntry),
+		activeMCP:       make(map[string]map[string]bool),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
@@ -907,6 +911,7 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 		Data:      map[string]any{"channel": ch, "cleared": clearHistory},
 	})
 	e.flushObserverOnReset(ctx, ch.ID, pendingMsgs, clearHistory)
+	e.clearActiveMCPServers(ch.ID, "")
 	if origin != "discord" {
 		cfg := e.Config()
 		if cfg.Discord.Enabled && cfg.Discord.Channels[ch.ID] != "" {
@@ -1586,6 +1591,9 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		Role:         "user",
 		Content:      "[approval_result] " + toolSummary,
 	})
+	if apr.ServerName != "" {
+		e.activateMCPServers(ch.ID, apr.TopicID, []string{apr.ServerName})
+	}
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
 		TopicID:             apr.TopicID,
@@ -1697,6 +1705,9 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		Role:         "user",
 		Content:      "[approval_result] " + toolSummary,
 	})
+	if srvName := cmp.Or(challenge.ServerName, apr.ServerName); srvName != "" {
+		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
+	}
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
@@ -1815,7 +1826,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			},
 		)
 	}
-	tools := e.buildToolSpecs(ctx)
+	tools := e.buildToolSpecs(ctx, ch.ID, opts.TopicID)
 	activeKey := runKey(ch.ID, opts.TopicID)
 
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
@@ -1826,7 +1837,8 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	})
 	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
-	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets}
+	var toolsDirty atomic.Bool
+	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets, ToolsDirty: &toolsDirty}
 
 	var totalUsage StreamUsage
 	for round := range maxToolRounds {
@@ -1868,6 +1880,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr, opts)
 		}
 		msgs = append(msgs, toolMsgs...)
+		if toolsDirty.Swap(false) {
+			tools = e.buildToolSpecs(ctx, ch.ID, opts.TopicID)
+		}
 	}
 	if err := e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts); err != nil {
 		return err
@@ -2157,4 +2172,134 @@ func (e *Engine) TestNotification(ctx context.Context) error {
 			{Name: "Status", Value: "OK", Inline: true},
 		},
 	})
+}
+
+func (e *Engine) activeMCPServerSet(channelID, topicID string) map[string]bool {
+	key := runKey(channelID, topicID)
+	e.activeMCPMu.RLock()
+	set, ok := e.activeMCP[key]
+	if ok {
+		out := make(map[string]bool, len(set))
+		for k, v := range set {
+			if v {
+				out[k] = true
+			}
+		}
+		e.activeMCPMu.RUnlock()
+		return out
+	}
+	e.activeMCPMu.RUnlock()
+
+	cleanTop := strings.TrimSpace(topicID)
+	if cleanTop == "" || e.store == nil {
+		return nil
+	}
+	topic, err := e.store.GetTopic(cleanTop)
+	if err != nil {
+		return nil
+	}
+	e.activeMCPMu.Lock()
+	defer e.activeMCPMu.Unlock()
+	if existing, exists := e.activeMCP[key]; exists {
+		out := make(map[string]bool, len(existing))
+		for k, v := range existing {
+			if v {
+				out[k] = true
+			}
+		}
+		return out
+	}
+	hydrated := make(map[string]bool, len(topic.ActiveMCPServers))
+	for _, s := range topic.ActiveMCPServers {
+		clean := strings.ToLower(strings.TrimSpace(s))
+		if clean != "" {
+			hydrated[clean] = true
+		}
+	}
+	e.activeMCP[key] = hydrated
+	out := make(map[string]bool, len(hydrated))
+	for k, v := range hydrated {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *Engine) activateMCPServers(channelID, topicID string, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	enabled := make(map[string]bool)
+	for _, raw := range e.Config().MCPServers {
+		srv := NormalizeMCPServerConfig(raw)
+		if srv.Name != "" && srv.Enabled {
+			enabled[srv.Name] = true
+		}
+	}
+	var valid []string
+	seen := make(map[string]bool, len(names))
+	for _, raw := range names {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		if clean == "" || seen[clean] || !enabled[clean] {
+			continue
+		}
+		seen[clean] = true
+		valid = append(valid, clean)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+
+	// Ensure existing persisted topic state is hydrated before unioning.
+	_ = e.activeMCPServerSet(channelID, topicID)
+
+	key := runKey(channelID, topicID)
+	e.activeMCPMu.Lock()
+	set := e.activeMCP[key]
+	if set == nil {
+		set = make(map[string]bool, len(valid))
+		e.activeMCP[key] = set
+	}
+	changed := false
+	for _, name := range valid {
+		if !set[name] {
+			set[name] = true
+			changed = true
+		}
+	}
+	var all []string
+	if changed {
+		all = make([]string, 0, len(set))
+		for name, ok := range set {
+			if ok {
+				all = append(all, name)
+			}
+		}
+		slices.Sort(all)
+	}
+	e.activeMCPMu.Unlock()
+
+	if changed {
+		if cleanTop := strings.TrimSpace(topicID); cleanTop != "" && e.store != nil {
+			_, _ = e.store.UpdateTopic(cleanTop, TopicPatch{ActiveMCPServers: &all})
+		}
+	}
+	return valid
+}
+
+func (e *Engine) clearActiveMCPServers(channelID, topicID string) {
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	e.activeMCPMu.Lock()
+	defer e.activeMCPMu.Unlock()
+	if cleanTop != "" {
+		delete(e.activeMCP, runKey(cleanCh, cleanTop))
+		return
+	}
+	delete(e.activeMCP, cleanCh)
+	prefix := cleanCh + ":"
+	for k := range e.activeMCP {
+		if strings.HasPrefix(k, prefix) {
+			delete(e.activeMCP, k)
+		}
+	}
 }

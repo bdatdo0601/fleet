@@ -17,23 +17,16 @@ func (e *Engine) ListPersonalMCPTools(ctx context.Context) []ExternalTool {
 	if e == nil || e.mcp == nil {
 		return nil
 	}
-	allowedServers := make(map[string]bool)
+	var allowedNames []string
 	for _, srv := range e.Config().MCPServers {
 		if srv.Enabled && NormalizeExposure(srv.Exposure) == ExposurePersonalDevices {
-			allowedServers[strings.ToLower(srv.Name)] = true
+			allowedNames = append(allowedNames, strings.ToLower(srv.Name))
 		}
 	}
-	if len(allowedServers) == 0 {
+	if len(allowedNames) == 0 {
 		return nil
 	}
-	all := e.mcp.ListTools(ctx)
-	out := make([]ExternalTool, 0, len(all))
-	for _, t := range all {
-		if allowedServers[strings.ToLower(t.ServerName)] {
-			out = append(out, t)
-		}
-	}
-	return out
+	return e.mcp.ListToolsForServers(ctx, allowedNames)
 }
 
 // CallPersonalMCPTool invokes an external MCP tool exposed to personal devices, enforcing exposure and HITL approvals in #fleet-ops.

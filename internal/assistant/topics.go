@@ -946,6 +946,13 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	}
 	if before.Status == TopicStatusOngoing && updated.Status != TopicStatusOngoing {
 		_ = e.store.DeleteTopicFrontierGrant(updated.ChannelID, updated.ID)
+		e.clearActiveMCPServers(updated.ChannelID, updated.ID)
+		if len(updated.ActiveMCPServers) > 0 {
+			empty := []string{}
+			if cleared, cErr := e.store.UpdateTopic(updated.ID, TopicPatch{ActiveMCPServers: &empty}); cErr == nil {
+				updated = cleared
+			}
+		}
 		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
 		e.flushObserverForTopicAsync(ctx, updated.ChannelID, updated.ID)
 	}
@@ -1039,6 +1046,20 @@ func (e *Engine) MergeChannelTopics(ctx context.Context, sourceID, targetID stri
 		}
 	}
 	e.runMu.Unlock()
+
+	e.activeMCPMu.Lock()
+	if srcSet := e.activeMCP[srcKey]; len(srcSet) > 0 {
+		dstSet := e.activeMCP[dstKey]
+		if dstSet == nil {
+			dstSet = make(map[string]bool, len(srcSet))
+			e.activeMCP[dstKey] = dstSet
+		}
+		for srv := range srcSet {
+			dstSet[srv] = true
+		}
+	}
+	delete(e.activeMCP, srcKey)
+	e.activeMCPMu.Unlock()
 
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: merged.ChannelID, TopicID: merged.ID, Data: merged})
 	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: merged.ChannelID, TopicID: merged.ID})
@@ -1408,8 +1429,10 @@ func (e *Engine) evaluateTopicArchiveCandidate(ctx context.Context, cfg Config, 
 	if ans["should_archive"].Prob("true") >= tcfg.AutoArchiveProb {
 		archived := TopicStatusArchived
 		closed := nowISO
-		if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &archived, ClosedAt: &closed}); uErr == nil {
+		empty := []string{}
+		if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &archived, ClosedAt: &closed, ActiveMCPServers: &empty}); uErr == nil {
 			_ = e.store.DeleteTopicFrontierGrant(t.ChannelID, t.ID)
+			e.clearActiveMCPServers(t.ChannelID, t.ID)
 			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
 			e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
 		}

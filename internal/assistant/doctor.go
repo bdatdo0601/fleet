@@ -402,6 +402,8 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 	}
 	statuses := e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
 	totalTools := 0
+	dormantOnDemand := 0
+	defaultEnabled := 0
 	var needAuth []string
 	var errMsgs []string
 	for _, st := range statuses {
@@ -414,6 +416,10 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 			needAuth = append(needAuth, st.Name)
 		} else if st.Error != "" {
 			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", st.Name, st.Error))
+		} else if st.LoadMode == MCPLoadModeOnDemand && !st.Connected {
+			dormantOnDemand++
+		} else {
+			defaultEnabled++
 		}
 	}
 	if len(needAuth) > 0 {
@@ -428,7 +434,7 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 			Hint:   "Authorize via `" + strings.Join(cmds, "` / `") + "` or Fleet Console Settings",
 		}
 	}
-	if totalTools == 0 || len(errMsgs) > 0 {
+	if len(errMsgs) > 0 || (defaultEnabled > 0 && totalTools == 0) {
 		detail := fmt.Sprintf("%d external MCP server(s) enabled, %d tool(s) discovered", enabled, totalTools)
 		if len(errMsgs) > 0 {
 			detail = strings.Join(errMsgs, "; ")
@@ -440,10 +446,14 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 			Hint:   "Check URL/command, OAuth credentials, and 1Password env_refs/header_refs for configured MCP servers",
 		}
 	}
+	detail := fmt.Sprintf("%d external MCP server(s) enabled, %d tool(s) ready", enabled, totalTools)
+	if dormantOnDemand > 0 {
+		detail = fmt.Sprintf("%d enabled MCP server(s): %d tool(s) ready, %d on-demand dormant", enabled, totalTools, dormantOnDemand)
+	}
 	return DoctorCheck{
 		Name:   "mcp_servers",
 		Status: "ok",
-		Detail: fmt.Sprintf("%d external MCP server(s) enabled, %d tool(s) ready", enabled, totalTools),
+		Detail: detail,
 	}
 }
 

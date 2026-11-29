@@ -43,6 +43,7 @@ type Skill struct {
 	Approval    string           `json:"approval,omitempty"`
 	SyncToFleet bool             `json:"sync_to_fleet,omitempty"`
 	Tags        []string         `json:"tags,omitempty"`
+	MCPServers  []string         `json:"mcp_servers,omitempty"`
 	Path        string           `json:"path"`
 	Content     string           `json:"content,omitempty"`
 	Files       []string         `json:"files,omitempty"`
@@ -341,6 +342,13 @@ func (v *Vault) AppendFile(rel, addition string) (string, error) {
 	return norm, nil
 }
 
+func appendUniqueString(dst []string, item string) []string {
+	if item == "" || slices.Contains(dst, item) {
+		return dst
+	}
+	return append(dst, item)
+}
+
 // ParseSkillFrontmatter extracts metadata from a SKILL.md file's YAML frontmatter.
 func ParseSkillFrontmatter(slug, content string) Skill {
 	sk := Skill{Name: slug}
@@ -356,17 +364,25 @@ func ParseSkillFrontmatter(slug, content string) Skill {
 		return sk
 	}
 	fm := rest[:end]
-	inTags := false
+	listField := ""
 	for line := range strings.SplitSeq(fm, "\n") {
 		raw := strings.TrimSpace(line)
 		if raw == "" || strings.HasPrefix(raw, "#") {
 			continue
 		}
-		if inTags && strings.HasPrefix(raw, "- ") {
-			sk.Tags = append(sk.Tags, strings.Trim(strings.TrimSpace(raw[2:]), `"'`))
+		if listField != "" && strings.HasPrefix(raw, "- ") {
+			item := strings.Trim(strings.TrimSpace(raw[2:]), `"'`)
+			switch listField {
+			case "tags":
+				if item != "" {
+					sk.Tags = append(sk.Tags, item)
+				}
+			case "mcp_servers":
+				sk.MCPServers = appendUniqueString(sk.MCPServers, strings.ToLower(item))
+			}
 			continue
 		}
-		inTags = false
+		listField = ""
 		k, val, ok := strings.Cut(raw, ":")
 		if !ok {
 			continue
@@ -388,13 +404,23 @@ func ParseSkillFrontmatter(slug, content string) Skill {
 			sk.SyncToFleet = strings.EqualFold(val, "true")
 		case "tags":
 			if val == "" {
-				inTags = true
+				listField = "tags"
 			} else {
 				val = strings.Trim(val, "[]")
 				for t := range strings.SplitSeq(val, ",") {
 					if clean := strings.Trim(strings.TrimSpace(t), `"'`); clean != "" {
 						sk.Tags = append(sk.Tags, clean)
 					}
+				}
+			}
+		case "mcp_servers":
+			if val == "" {
+				listField = "mcp_servers"
+			} else {
+				val = strings.Trim(val, "[]")
+				for s := range strings.SplitSeq(val, ",") {
+					clean := strings.ToLower(strings.Trim(strings.TrimSpace(s), `"'`))
+					sk.MCPServers = appendUniqueString(sk.MCPServers, clean)
 				}
 			}
 		}

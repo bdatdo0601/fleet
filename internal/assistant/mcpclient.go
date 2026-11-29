@@ -366,7 +366,9 @@ func mcpToolRequiresApproval(cfg MCPServerConfig, remoteName string, readOnlyHin
 type MCPServerStatus struct {
 	Name            string   `json:"name"`
 	Transport       string   `json:"transport"`
+	LoadMode        string   `json:"load_mode,omitempty"`
 	Enabled         bool     `json:"enabled"`
+	Connected       bool     `json:"connected,omitempty"`
 	ToolCount       int      `json:"tool_count"`
 	Tools           []string `json:"tools,omitempty"`
 	Error           string   `json:"error,omitempty"`
@@ -579,7 +581,12 @@ func (m *MCPManager) ListServerStatuses(ctx context.Context, servers []MCPServer
 	out := make([]MCPServerStatus, 0, len(servers))
 	for _, raw := range servers {
 		srv := NormalizeMCPServerConfig(raw)
-		st := MCPServerStatus{Name: srv.Name, Transport: srv.Transport, Enabled: srv.Enabled}
+		st := MCPServerStatus{
+			Name:      srv.Name,
+			Transport: srv.Transport,
+			LoadMode:  NormalizeMCPLoadMode(srv.LoadMode),
+			Enabled:   srv.Enabled,
+		}
 		if srv.OAuth != nil && srv.OAuth.Enabled {
 			st.OAuthEnabled = true
 			if m.oauth != nil {
@@ -598,6 +605,21 @@ func (m *MCPManager) ListServerStatuses(ctx context.Context, servers []MCPServer
 			out = append(out, st)
 			continue
 		}
+		if st.LoadMode == MCPLoadModeOnDemand {
+			m.mu.Lock()
+			conn := m.conns[srv.Name]
+			m.mu.Unlock()
+			if conn != nil && conn.isStarted() {
+				tools := conn.snapshotTools()
+				st.Connected = true
+				st.ToolCount = len(tools)
+				for _, t := range tools {
+					st.Tools = append(st.Tools, t.RemoteName)
+				}
+			}
+			out = append(out, st)
+			continue
+		}
 		conn, err := m.ensureConn(ctx, srv.Name)
 		if err != nil {
 			st.Error = err.Error()
@@ -605,6 +627,7 @@ func (m *MCPManager) ListServerStatuses(ctx context.Context, servers []MCPServer
 			continue
 		}
 		tools := conn.snapshotTools()
+		st.Connected = true
 		st.ToolCount = len(tools)
 		for _, t := range tools {
 			st.Tools = append(st.Tools, t.RemoteName)
@@ -635,8 +658,83 @@ func (m *MCPManager) ListTools(ctx context.Context) []ExternalTool {
 	return out
 }
 
-// FindTool looks up a namespaced external tool by FullName.
+// ListToolsForServers ensures the specified enabled MCP servers are initialized and returns their namespaced tools.
+func (m *MCPManager) ListToolsForServers(ctx context.Context, serverNames []string) []ExternalTool {
+	seen := make(map[string]bool, len(serverNames))
+	m.mu.Lock()
+	names := make([]string, 0, len(serverNames))
+	for _, raw := range serverNames {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		if clean == "" || seen[clean] {
+			continue
+		}
+		if _, ok := m.configs[clean]; !ok {
+			continue
+		}
+		seen[clean] = true
+		names = append(names, clean)
+	}
+	m.mu.Unlock()
+	slices.Sort(names)
+
+	var out []ExternalTool
+	for _, name := range names {
+		conn, err := m.ensureConn(ctx, name)
+		if err != nil {
+			continue
+		}
+		out = append(out, conn.snapshotTools()...)
+	}
+	return out
+}
+
+// ListDefaultAndActiveTools ensures default-loaded and explicitly active on-demand MCP servers are initialized and returns their namespaced tools.
+func (m *MCPManager) ListDefaultAndActiveTools(ctx context.Context, activeServers map[string]bool) []ExternalTool {
+	m.mu.Lock()
+	names := make([]string, 0, len(m.configs))
+	for name, cfg := range m.configs {
+		if NormalizeMCPLoadMode(cfg.LoadMode) == MCPLoadModeDefault || activeServers[name] {
+			names = append(names, name)
+		}
+	}
+	m.mu.Unlock()
+	slices.Sort(names)
+
+	var out []ExternalTool
+	for _, name := range names {
+		conn, err := m.ensureConn(ctx, name)
+		if err != nil {
+			continue
+		}
+		out = append(out, conn.snapshotTools()...)
+	}
+	return out
+}
+
+// FindTool looks up a namespaced external tool by FullName without waking unrelated on-demand servers.
 func (m *MCPManager) FindTool(ctx context.Context, fullName string) (ExternalTool, bool) {
+	if rest, ok := strings.CutPrefix(fullName, "mcp__"); ok {
+		m.mu.Lock()
+		bestServer := ""
+		for name := range m.configs {
+			if strings.HasPrefix(rest, name+"__") && len(name) > len(bestServer) {
+				bestServer = name
+			}
+		}
+		m.mu.Unlock()
+		if bestServer != "" {
+			conn, err := m.ensureConn(ctx, bestServer)
+			if err != nil {
+				return ExternalTool{}, false
+			}
+			for _, t := range conn.snapshotTools() {
+				if t.FullName == fullName {
+					return t, true
+				}
+			}
+			return ExternalTool{}, false
+		}
+	}
 	for _, t := range m.ListTools(ctx) {
 		if t.FullName == fullName {
 			return t, true
@@ -664,6 +762,12 @@ func (m *MCPManager) CallToolWithElicitation(ctx context.Context, fullName strin
 	reader := m.reader
 	m.mu.Unlock()
 	return conn.callToolWithElicitation(ctx, reader, tool.RemoteName, args, requestState, inputResponses)
+}
+
+func (c *mcpClientConn) isStarted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.started
 }
 
 func (c *mcpClientConn) snapshotTools() []ExternalTool {

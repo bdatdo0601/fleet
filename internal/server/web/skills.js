@@ -4,6 +4,7 @@ const DEFAULT_SKILL_TEMPLATE = `---
 name: my-skill
 description: Short 1-line summary for progressive skill discovery
 tags: [assistant]
+# mcp_servers: [my-mcp]
 ---
 
 # Instructions
@@ -526,7 +527,7 @@ export async function renderSkills(main, ctx, sub) {
     const q = skillQuery.trim().toLowerCase();
     const visible = q
       ? skills.filter((sk) =>
-          [sk.name, sk.description, sk.model, ...(sk.tags || []), sk.source && sk.source.source].some((v) =>
+          [sk.name, sk.description, sk.model, ...(sk.tags || []), ...(sk.mcp_servers || []), sk.source && sk.source.source].some((v) =>
             String(v || "").toLowerCase().includes(q),
           ),
         )
@@ -543,6 +544,7 @@ export async function renderSkills(main, ctx, sub) {
         sk.source && sk.source.source ? badge(sk.source.source, "info") : null,
         sk.files && sk.files.length > 0 ? badge(`+${sk.files.length} files`, "neutral") : null,
         sk.model ? badge(sk.model, "info") : null,
+        ...(sk.mcp_servers || []).map((m) => badge(`mcp:${m}`, "info")),
         ...(sk.tags || []).map((t) => badge(t, "neutral")),
       );
       grid.appendChild(

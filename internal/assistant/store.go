@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS assistant_topics (
   title_refined         INTEGER NOT NULL DEFAULT 0,
   archive_check_count   INTEGER NOT NULL DEFAULT 0,
   next_archive_check_at TEXT NOT NULL DEFAULT '',
+  active_mcp_servers    TEXT NOT NULL DEFAULT '[]',
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL,
   closed_at             TEXT NOT NULL DEFAULT '',
