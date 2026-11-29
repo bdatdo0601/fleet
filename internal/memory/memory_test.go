@@ -1008,3 +1008,128 @@ func TestEmbeddingsAndHybridSearchAndDefaults(t *testing.T) {
 		t.Fatalf("expected Embedder disabled")
 	}
 }
+
+func TestCuratorOllamaReasoningEffortFallbackAndRetryEvents(t *testing.T) {
+	st := openTestStore(t)
+	cur := NewCurator(st, filepath.Join(t.TempDir(), "curator.json"))
+
+	var mu sync.Mutex
+	var seenReasoning []any
+	var rejectReasoning bool
+	var failUntil int
+	var decisionCalls int
+	var emitted []string
+
+	cur.SetOnEvent(func(kind, scope, key, detail string) {
+		mu.Lock()
+		emitted = append(emitted, kind+":"+scope+"/"+key)
+		mu.Unlock()
+	})
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		mu.Lock()
+		seenReasoning = append(seenReasoning, req["reasoning_effort"])
+		shouldReject := rejectReasoning
+		failLimit := failUntil
+		mu.Unlock()
+
+		if shouldReject {
+			if _, ok := req["reasoning_effort"]; ok {
+				http.Error(w, `{"error":{"message":"model does not support thinking"}}`, http.StatusBadRequest)
+				return
+			}
+		}
+
+		msgs := req["messages"].([]any)
+		userMsg := msgs[1].(map[string]any)["content"].(string)
+		if !strings.Contains(userMsg, "CANDIDATE:") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": `{"ok":true}`}}},
+			})
+			return
+		}
+
+		mu.Lock()
+		decisionCalls++
+		n := decisionCalls
+		mu.Unlock()
+		if n <= failLimit {
+			http.Error(w, "temporary timeout", http.StatusGatewayTimeout)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{
+				"content": `{"action":"keep","target_key":"","scope":"global","kind":"preference","tier":"always","summary":"","body":"","reason":"clean"}`,
+			}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	// 1. Ollama provider sends reasoning_effort="none", and falls back cleanly on non-thinking models.
+	rejectReasoning = true
+	if _, err := cur.Configure(context.Background(), CuratorConfig{
+		Enabled:  true,
+		Provider: "ollama",
+		BaseURL:  llmSrv.URL,
+		Model:    "llama3.2",
+	}, true); err != nil {
+		t.Fatalf("Ollama non-thinking fallback preflight failed: %v", err)
+	}
+	mu.Lock()
+	if len(seenReasoning) != 2 || seenReasoning[0] != "none" || seenReasoning[1] != nil {
+		mu.Unlock()
+		t.Fatalf("expected reasoning_effort=none then nil fallback, got %#v", seenReasoning)
+	}
+	rejectReasoning = false
+	failUntil = 1
+	mu.Unlock()
+
+	// 2. Transient failure on attempt 1 recovered on attempt 2 must NOT emit curator_failed or leave LastError set.
+	if _, err := st.Upsert(UpsertParams{
+		Scope: "global", Key: "transient-rule", Kind: "preference", Tier: "always",
+		Summary: "Retry test", Body: "Transient body", Source: "fleet",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cur.RunPending(context.Background(), 10, false, false); err != nil {
+		t.Fatalf("RunPending transient failed: %v", err)
+	}
+	stAfterRecover := cur.Status()
+	if stAfterRecover.LastError != "" || stAfterRecover.FailedJobs != 0 || stAfterRecover.ProcessedCount != 1 {
+		t.Fatalf("expected clean recovery after transient retry, got %+v", stAfterRecover)
+	}
+	mu.Lock()
+	if len(emitted) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected no curator_failed event for recovered transient error, got %v", emitted)
+	}
+	decisionCalls = 0
+	failUntil = 10
+	mu.Unlock()
+
+	// 3. Exhausting all 3 attempts emits curator_failed exactly once and sets LastError.
+	if _, err := st.Upsert(UpsertParams{
+		Scope: "global", Key: "permanent-fail", Kind: "preference", Tier: "always",
+		Summary: "Permanent fail", Body: "Fail body", Source: "fleet",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cur.RunPending(context.Background(), 10, false, false); err != nil {
+		t.Fatalf("RunPending permanent failed: %v", err)
+	}
+	stAfterFail := cur.Status()
+	if stAfterFail.FailedJobs != 1 || !strings.Contains(stAfterFail.LastError, "504") {
+		t.Fatalf("expected 1 exhausted failed job with 504 LastError, got %+v", stAfterFail)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 1 || emitted[0] != "curator_failed:global/permanent-fail" {
+		t.Fatalf("expected exactly one curator_failed event on final attempt, got %v", emitted)
+	}
+}

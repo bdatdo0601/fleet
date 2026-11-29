@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -436,6 +438,11 @@ func buildChatPayload(cfg CuratorConfig, messages []map[string]string, responseF
 		payload["provider"] = prov
 	}
 	if isOllamaConfig(cfg) {
+		// Disable extended thinking on local reasoning models (e.g. qwen3:8b) so
+		// structured JSON curation decisions don't burn thousands of reasoning tokens
+		// and exceed the HTTP timeout. Models that reject reasoning_effort are retried
+		// without it in doChatRequest.
+		payload["reasoning_effort"] = "none"
 		if cfg.KeepAlive != "" {
 			payload["keep_alive"] = cfg.KeepAlive
 		}
@@ -456,6 +463,21 @@ type chatResult struct {
 }
 
 func (c *Curator) doChatRequest(ctx context.Context, cfg CuratorConfig, payload map[string]any) (chatResult, error) {
+	res, err := c.doChatRequestOnce(ctx, cfg, payload)
+	if err != nil && res.status == 400 {
+		if _, hasReasoning := payload["reasoning_effort"]; hasReasoning {
+			low := strings.ToLower(res.rawBody)
+			if strings.Contains(low, "thinking") || strings.Contains(low, "reasoning") {
+				retryPayload := maps.Clone(payload)
+				delete(retryPayload, "reasoning_effort")
+				return c.doChatRequestOnce(ctx, cfg, retryPayload)
+			}
+		}
+	}
+	return res, err
+}
+
+func (c *Curator) doChatRequestOnce(ctx context.Context, cfg CuratorConfig, payload map[string]any) (chatResult, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return chatResult{}, err
@@ -852,9 +874,13 @@ func (c *Curator) drainQueue(ctx context.Context, limit int) {
 	_, _ = c.drainQueueLocked(ctx, limit)
 }
 
-func (c *Curator) failJob(jobID int64, scope, key, errMsg string) {
+const maxCurateAttempts = 3
+
+func (c *Curator) failJob(jobID int64, attempts int, scope, key, errMsg string) {
 	_ = c.store.FailJob(jobID, errMsg)
-	c.emitEvent("curator_failed", scope, key, errMsg)
+	if attempts >= maxCurateAttempts {
+		c.emitEvent("curator_failed", scope, key, errMsg)
+	}
 }
 
 func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActionReport, error) {
@@ -867,7 +893,15 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 	}
 	var reports []CurateActionReport
 	processed := 0
-	var lastErr string
+	var claimErr string
+	failedByJob := map[int64]string{}
+	var failedOrder []int64
+
+	recordFailure := func(job *CurationJob, scope, key, errMsg string) {
+		c.failJob(job.ID, job.Attempts, scope, key, errMsg)
+		failedByJob[job.ID] = errMsg
+		failedOrder = append(failedOrder, job.ID)
+	}
 
 	for range limit {
 		if ctx.Err() != nil {
@@ -875,7 +909,7 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 		}
 		job, err := c.store.ClaimNextJob()
 		if err != nil {
-			lastErr = err.Error()
+			claimErr = err.Error()
 			break
 		}
 		if job == nil {
@@ -883,37 +917,44 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 		}
 		cand, err := c.store.GetByID(job.MemoryID)
 		if err != nil {
-			c.failJob(job.ID, "", fmt.Sprintf("job-%d", job.ID), err.Error())
-			lastErr = err.Error()
+			recordFailure(job, "", fmt.Sprintf("job-%d", job.ID), err.Error())
 			continue
 		}
 		if cand == nil || cand.Status != "active" {
 			_ = c.store.CompleteJob(job.ID)
+			delete(failedByJob, job.ID)
 			continue
 		}
 		prompt, err := c.buildCandidatePrompt(*cand)
 		if err != nil {
-			c.failJob(job.ID, cand.Scope, cand.Key, err.Error())
-			lastErr = err.Error()
+			recordFailure(job, cand.Scope, cand.Key, err.Error())
 			continue
 		}
 		dec, err := c.callDecisionLLM(ctx, cfg, prompt)
 		if err != nil {
-			c.failJob(job.ID, cand.Scope, cand.Key, err.Error())
-			lastErr = err.Error()
+			recordFailure(job, cand.Scope, cand.Key, err.Error())
 			reports = append(reports, CurateActionReport{MemoryScope: cand.Scope, MemoryKey: cand.Key, Action: "error", Error: err.Error()})
 			continue
 		}
 		rep, err := c.applyDecision(*cand, cfg, dec)
 		if err != nil {
-			c.failJob(job.ID, cand.Scope, cand.Key, err.Error())
-			lastErr = err.Error()
+			recordFailure(job, cand.Scope, cand.Key, err.Error())
 			reports = append(reports, CurateActionReport{MemoryScope: cand.Scope, MemoryKey: cand.Key, Action: "error", Error: err.Error()})
 			continue
 		}
 		_ = c.store.CompleteJob(job.ID)
+		delete(failedByJob, job.ID)
 		processed++
 		reports = append(reports, rep)
+	}
+	lastErr := claimErr
+	if lastErr == "" {
+		for _, id := range slices.Backward(failedOrder) {
+			if msg, ok := failedByJob[id]; ok {
+				lastErr = msg
+				break
+			}
+		}
 	}
 	if processed > 0 || lastErr != "" {
 		c.recordRunStats(processed, lastErr)
