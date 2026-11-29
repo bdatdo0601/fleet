@@ -98,6 +98,7 @@ type sessionRow struct {
 	customName        int
 	summary           string
 	gitStatus         string
+	transcriptPath    string
 	tailJSON          string
 	turnCount         int
 	startedAt         string
@@ -105,11 +106,11 @@ type sessionRow struct {
 }
 
 const sessionListCols = "session_id, device, harness, raw_id, full_raw_id, pid, cwd, repo, branch, " +
-	"state, state_changed_at, pending_action_json, title, name, custom_name, summary, git_status, " +
+	"state, state_changed_at, pending_action_json, title, name, custom_name, summary, git_status, transcript_path, " +
 	"CASE WHEN json_valid(tail_json) THEN COALESCE(json_array_length(tail_json), 0) ELSE 0 END, started_at, updated_at"
 
 const sessionDetailCols = "session_id, device, harness, raw_id, full_raw_id, pid, cwd, repo, branch, " +
-	"state, state_changed_at, pending_action_json, title, name, custom_name, summary, git_status, tail_json, started_at, updated_at"
+	"state, state_changed_at, pending_action_json, title, name, custom_name, summary, git_status, transcript_path, tail_json, started_at, updated_at"
 
 func scanSessionListRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
 	var r sessionRow
@@ -117,7 +118,7 @@ func scanSessionListRow(scanner interface{ Scan(...any) error }) (*sessionRow, e
 		&r.sessionID, &r.device, &r.harness, &r.rawID, &r.fullRawID,
 		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state,
 		&r.stateChangedAt, &r.pendingActionJSON, &r.title, &r.name,
-		&r.customName, &r.summary, &r.gitStatus, &r.turnCount, &r.startedAt, &r.updatedAt,
+		&r.customName, &r.summary, &r.gitStatus, &r.transcriptPath, &r.turnCount, &r.startedAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -149,7 +150,7 @@ func scanSessionDetailRow(scanner interface{ Scan(...any) error }) (*sessionRow,
 		&r.sessionID, &r.device, &r.harness, &r.rawID, &r.fullRawID,
 		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state,
 		&r.stateChangedAt, &r.pendingActionJSON, &r.title, &r.name,
-		&r.customName, &r.summary, &r.gitStatus, &r.tailJSON, &r.startedAt, &r.updatedAt,
+		&r.customName, &r.summary, &r.gitStatus, &r.transcriptPath, &r.tailJSON, &r.startedAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -234,6 +235,7 @@ func rowToSession(r *sessionRow, now time.Time, listening bool) Session {
 		Name:            r.name,
 		Summary:         r.summary,
 		GitStatus:       r.gitStatus,
+		TranscriptPath:  r.transcriptPath,
 		TurnCount:       r.turnCount,
 		StartedAt:       r.startedAt,
 		UpdatedAt:       r.updatedAt,
@@ -501,13 +503,14 @@ func (h *Hub) heartbeatPromotedLocked(p HeartbeatParams, sessionID string, promo
 		newPID = p.PID
 	}
 	effCWD := cmp.Or(p.CWD, promoted.cwd)
+	effTranscript := cmp.Or(strings.TrimSpace(p.TranscriptPath), promoted.transcriptPath)
 	if _, err := tx.Exec(
 		"UPDATE agent_sessions SET pid = ?, cwd = ?, repo = ?, branch = ?, "+
 			"title = ?, name = ?, custom_name = ?, summary = ?, git_status = ?, "+
-			"tail_json = ?, updated_at = ? WHERE session_id = ?",
+			"transcript_path = ?, tail_json = ?, updated_at = ? WHERE session_id = ?",
 		newPID, effCWD, effRepo, cmp.Or(p.Branch, promoted.branch),
 		effTitle, effName, effCustom, optionalTruncated(p.Summary, promoted.summary, 160),
-		optionalTruncated(p.GitStatus, promoted.gitStatus, 1500), effTailJSON, nowISO, targetID,
+		optionalTruncated(p.GitStatus, promoted.gitStatus, 1500), effTranscript, effTailJSON, nowISO, targetID,
 	); err != nil {
 		return HeartbeatResult{}, err
 	}
@@ -542,12 +545,13 @@ func upsertSessionTxLocked(
 		_, err := tx.Exec(
 			"UPDATE agent_sessions SET full_raw_id = ?, pid = ?, cwd = ?, repo = ?, branch = ?, "+
 				"state = ?, state_changed_at = ?, pending_action_json = ?, title = ?, name = ?, "+
-				"custom_name = ?, summary = ?, git_status = ?, tail_json = ?, started_at = ?, "+
+				"custom_name = ?, summary = ?, git_status = ?, transcript_path = ?, tail_json = ?, started_at = ?, "+
 				"updated_at = ? WHERE session_id = ?",
 			cmp.Or(fullRaw, existing.fullRawID), pidVal, cmp.Or(p.CWD, existing.cwd), effRepo, cmp.Or(p.Branch, existing.branch),
 			p.State, newStateChangedAt, newPendingJSON, effTitle, effName, effCustom,
 			optionalTruncated(p.Summary, existing.summary, 160),
 			optionalTruncated(p.GitStatus, existing.gitStatus, 1500),
+			cmp.Or(strings.TrimSpace(p.TranscriptPath), existing.transcriptPath),
 			effTail, cmp.Or(oldStarted, existing.startedAt), nowISO, sessionID,
 		)
 		return err
@@ -559,12 +563,12 @@ func upsertSessionTxLocked(
 	_, err = tx.Exec(
 		"INSERT INTO agent_sessions(session_id, device, harness, raw_id, full_raw_id, pid, cwd, repo, "+
 			"branch, state, state_changed_at, pending_action_json, title, name, custom_name, summary, "+
-			"git_status, tail_json, started_at, updated_at) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"git_status, transcript_path, tail_json, started_at, updated_at) "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		sessionID, p.Device, p.Harness, shortID, fullRaw, oldPID, p.CWD, p.Repo,
 		p.Branch, p.State, newStateChangedAt, newPendingJSON, effTitle, effName, effCustom,
 		optionalTruncated(p.Summary, "", 160), optionalTruncated(p.GitStatus, "", 1500),
-		tailJSON, cmp.Or(oldStarted, nowISO), nowISO,
+		strings.TrimSpace(p.TranscriptPath), tailJSON, cmp.Or(oldStarted, nowISO), nowISO,
 	)
 	return err
 }

@@ -474,8 +474,11 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 	}
 	var parsed struct {
 		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				Reasoning        string `json:"reasoning"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -485,7 +488,12 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("LLM returned no choices")
 	}
-	return parsed.Choices[0].Message.Content, nil
+	choice := parsed.Choices[0]
+	if strings.TrimSpace(choice.Message.Content) == "" && (choice.FinishReason != "" || choice.Message.Reasoning != "" || choice.Message.ReasoningContent != "") {
+		hasReasoning := strings.TrimSpace(choice.Message.Reasoning) != "" || strings.TrimSpace(choice.Message.ReasoningContent) != ""
+		return "", fmt.Errorf("LLM %s returned empty content (finish_reason=%q, reasoning_present=%v)", effModel, choice.FinishReason, hasReasoning)
+	}
+	return choice.Message.Content, nil
 }
 
 func decisionsEndpoint(baseURL string) string {

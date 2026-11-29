@@ -1123,6 +1123,10 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			return
 		case runErr == nil || errors.Is(runErr, errSplitDispatched):
 			_ = e.store.FinishInbox(ev.ID, "done", "")
+		case parent.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)):
+			// Graceful daemon shutdown interrupted this turn: keep status='running'
+			// so RecoverRunningInbox() requeues and completes it on restart.
+			return
 		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
 			_ = e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user")
 			e.publishEvent(StreamEvent{
@@ -1338,9 +1342,16 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 	return resolvedID, refs, pFrontier, nil
 }
 
-func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText string) int64 {
+func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText string, inboxID int64) int64 {
 	if source == "chat" || userText == "" {
 		return 0
+	}
+	extID := ""
+	if inboxID > 0 {
+		extID = fmt.Sprintf("inbox:%d", inboxID)
+		if existing, err := e.store.FindMessageByExternalID(source, extID); err == nil && existing != nil && existing.ID > 0 {
+			return existing.ID
+		}
 	}
 	appended, _ := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
@@ -1348,6 +1359,8 @@ func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText
 		TopicID:      topicID,
 		Role:         "user",
 		Content:      fmt.Sprintf("[%s] %s", source, userText),
+		Source:       source,
+		ExternalID:   extID,
 	})
 	if appended.ID > 0 {
 		e.publishEvent(StreamEvent{Type: "message_created", ChannelID: ch.ID, TopicID: topicID, Data: appended})
@@ -1396,7 +1409,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
 		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
 	}
-	if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText); nonChatID > 0 {
+	if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText, ev.ID); nonChatID > 0 {
 		msgID = nonChatID
 	}
 	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
@@ -1547,7 +1560,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 			ID:       apr.ID,
 			Type:     "function",
 			Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
-		}, &toolExecContext{ChannelID: ch.ID, Source: "approval", Config: cfg, BypassHITL: true, Widgets: &widgets})
+		}, &toolExecContext{ChannelID: ch.ID, TopicID: apr.TopicID, Source: "approval", Config: cfg, BypassHITL: true, Widgets: &widgets})
 		if execErr != nil {
 			_ = e.store.SetApprovalResult(apr.ID, "failed", execErr.Error())
 			toolSummary = fmt.Sprintf("Approved action `%s` failed: %s", apr.ToolName, truncateText(execErr.Error(), 600))
@@ -1813,7 +1826,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	})
 	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
-	tctx := &toolExecContext{ChannelID: ch.ID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets}
+	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets}
 
 	var totalUsage StreamUsage
 	for round := range maxToolRounds {

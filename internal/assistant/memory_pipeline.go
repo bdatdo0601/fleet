@@ -286,8 +286,8 @@ Convert the raw transcript into concise, dated Markdown bullet observations usin
 - 🔴 critical decisions, blockers, explicit user instructions
 - 🟡 ongoing tasks, preferences, context
 - 🟢 minor FYI facts
-Omit small talk. Output only Markdown bullets.`
-	obsText, err := e.llm.CompleteText(ctx, cfg, cfg.Models.Observer, sys, transcript.String(), 1024)
+Omit small talk. Output only Markdown bullets. If nothing noteworthy occurred, output "- 🟢 No notable updates." rather than an empty response.`
+	obsText, err := e.completeTextWithFallback(ctx, cfg, cfg.Models.Observer, sys, transcript.String(), 2048)
 	if err != nil {
 		return nil, err
 	}
@@ -365,18 +365,47 @@ Merge the existing REFLECTIONS.md with new OBSERVATIONS.md into an updated, comp
 Preserve durable preferences, active projects, open follow-ups, and key dates; drop resolved or obsolete items.
 Output only the updated Markdown for REFLECTIONS.md.`
 	prompt := "## Current REFLECTIONS.md\n" + reflections + "\n\n## New OBSERVATIONS.md\n" + observations
-	nextRefl, err := e.llm.CompleteText(ctx, cfg, cfg.Models.Reflector, sys, prompt, 1500)
+	nextRefl, err := e.completeTextWithFallback(ctx, cfg, cfg.Models.Reflector, sys, prompt, 2500)
 	if err != nil {
 		return "", err
 	}
+	trimmedRefl := strings.TrimSpace(nextRefl)
+	if trimmedRefl == "" {
+		return "", errors.New("reflector returned empty content")
+	}
 	archiveRel := filepath.ToSlash(filepath.Join("_agent/memory/archive", time.Now().UTC().Format("2006-01")+".md"))
 	_, _ = v.AppendFile(archiveRel, observations)
-	if _, err := v.WriteFile("_agent/memory/REFLECTIONS.md", strings.TrimSpace(nextRefl)+"\n"); err != nil {
+	if _, err := v.WriteFile("_agent/memory/REFLECTIONS.md", trimmedRefl+"\n"); err != nil {
 		return "", err
 	}
 	if _, err := v.WriteFile("_agent/memory/OBSERVATIONS.md", "# Observations\n_Append-only dated observation log maintained by the background Observer._\n"); err != nil {
 		return "", err
 	}
 	v.MaybeGitCommitContext(ctx, cfg.GitAutoCommit, "assistant: reflector compaction")
-	return nextRefl, nil
+	return trimmedRefl, nil
+}
+
+func (e *Engine) completeTextWithFallback(ctx context.Context, cfg Config, primaryModel, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	out, err := e.llm.CompleteText(ctx, cfg, primaryModel, sysPrompt, userPrompt, maxTokens)
+	if err == nil && strings.TrimSpace(out) != "" {
+		return out, nil
+	}
+	primaryErr := err
+	if primaryErr == nil {
+		primaryErr = errors.New("model returned empty content")
+	}
+	fallbacks := []string{strings.TrimSpace(cfg.Models.Fast), strings.TrimSpace(concreteDefaultChat(cfg))}
+	seen := map[string]bool{strings.TrimSpace(primaryModel): true, "": true}
+	for _, fb := range fallbacks {
+		if seen[fb] {
+			continue
+		}
+		seen[fb] = true
+		fbOut, fbErr := e.llm.CompleteText(ctx, cfg, fb, sysPrompt, userPrompt, maxTokens)
+		if fbErr == nil && strings.TrimSpace(fbOut) != "" {
+			e.logObserver("fallback model %s succeeded after %s failed (%v)", fb, cmp.Or(primaryModel, "default"), primaryErr)
+			return fbOut, nil
+		}
+	}
+	return "", primaryErr
 }

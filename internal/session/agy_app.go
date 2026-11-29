@@ -353,6 +353,21 @@ func LookupAppSessionName(harness, conversationID string) string {
 	return ""
 }
 
+// LookupAppSessionDirectory returns the requested working directory for a tracked Antigravity app conversation ID.
+func LookupAppSessionDirectory(harness, conversationID string) string {
+	h, ok := NormalizeHarness(harness)
+	if !ok || h != HarnessAgy || strings.TrimSpace(conversationID) == "" {
+		return ""
+	}
+	id := strings.TrimSpace(conversationID)
+	for _, st := range listAppSessionStates() {
+		if st.ConversationID == id && strings.TrimSpace(st.Directory) != "" {
+			return strings.TrimSpace(st.Directory)
+		}
+	}
+	return ""
+}
+
 func listAppSessionStates() []appSessionState {
 	entries, err := os.ReadDir(appStateDir(HarnessAgy))
 	if err != nil {

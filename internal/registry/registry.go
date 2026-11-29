@@ -163,6 +163,11 @@ func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
 	return cols, rows.Err()
 }
 
+// MigrateTable adds any missing columns from migrations to table.
+func MigrateTable(db *sql.DB, table string, migrations []ColumnMigration) error {
+	return migrateTable(db, table, migrations)
+}
+
 func migrateTable(db *sql.DB, table string, migrations []ColumnMigration) error {
 	cols, err := tableColumns(db, table)
 	if err != nil {

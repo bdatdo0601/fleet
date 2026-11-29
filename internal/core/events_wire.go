@@ -77,6 +77,22 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		sev = "warn"
 	}
 	label := cmp.Or(ev.Name, ev.SessionID)
+	payload := map[string]any{
+		"watch_id":       w.ID,
+		"session_id":     ev.SessionID,
+		"device":         ev.Device,
+		"harness":        ev.Harness,
+		"name":           ev.Name,
+		"old_state":      ev.OldState,
+		"new_state":      ev.NewState,
+		"pending_action": ev.PendingAction,
+		"summary":        ev.Summary,
+		"git_status":     ev.GitStatus,
+		"last_assistant": ev.LastAssistant,
+	}
+	if w.TopicID != "" {
+		payload["topic_id"] = w.TopicID
+	}
 	_, _, _ = f.Events.Publish(events.Event{
 		Type:        "agent.watch",
 		Severity:    sev,
@@ -87,19 +103,7 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		DedupeKey:   fmt.Sprintf("watch:%s:%s:%d", w.ID, ev.NewState, time.Now().UTC().UnixNano()),
 		Title:       fmt.Sprintf("Watched agent %s: %s", label, ev.NewState),
 		Summary:     fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s.", ev.Harness, label, ev.SessionID, ev.Device, ev.NewState),
-		Payload: map[string]any{
-			"watch_id":       w.ID,
-			"session_id":     ev.SessionID,
-			"device":         ev.Device,
-			"harness":        ev.Harness,
-			"name":           ev.Name,
-			"old_state":      ev.OldState,
-			"new_state":      ev.NewState,
-			"pending_action": ev.PendingAction,
-			"summary":        ev.Summary,
-			"git_status":     ev.GitStatus,
-			"last_assistant": ev.LastAssistant,
-		},
+		Payload:     payload,
 	})
 }
 
@@ -219,7 +223,7 @@ func (f *Fleet) publishCuratorEvent(kind, scope, key, detail string) {
 
 // PublishAgentJobEvent records an agent worker job receipt onto the authoritative event bus.
 func (f *Fleet) PublishAgentJobEvent(job agents.Job, rec agents.JobReceipt) {
-	if f == nil || f.Events == nil {
+	if f == nil || f.Events == nil || job.Action == "transcript" {
 		return
 	}
 	sev := "info"

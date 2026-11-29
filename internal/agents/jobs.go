@@ -43,6 +43,7 @@ type Job struct {
 	ReceiptID      string            `json:"receipt_id,omitempty"`
 	Backend        string            `json:"backend,omitempty"`
 	RawSessionID   string            `json:"raw_session_id,omitempty"`
+	ResultJSON     string            `json:"result_json,omitempty"`
 	Error          string            `json:"error,omitempty"`
 	CreatedAt      string            `json:"created_at"`
 	UpdatedAt      string            `json:"updated_at"`
@@ -56,6 +57,7 @@ type JobReceipt struct {
 	RawSessionID string `json:"raw_session_id,omitempty"`
 	Backend      string `json:"backend"`
 	Status       string `json:"status"`
+	ResultJSON   string `json:"result_json,omitempty"`
 	Error        string `json:"error,omitempty"`
 }
 
@@ -72,7 +74,7 @@ type WorkerStatus struct {
 
 const jobSelectCols = `id, source, action, dedupe_key, message_key, requested_by,
   target_device, repo_path, use_tmux, policy, model, harness, session_name, prompt, meta_json,
-  status, attempt_count, claimed_by, claimed_at, lease_expires_at, receipt_id, backend, raw_session_id, error,
+  status, attempt_count, claimed_by, claimed_at, lease_expires_at, receipt_id, backend, raw_session_id, result_json, error,
   created_at, updated_at`
 
 func newJobID() string {
@@ -114,7 +116,7 @@ func scanJobRow(sc interface{ Scan(...any) error }) (Job, error) {
 	err := sc.Scan(
 		&j.ID, &j.Source, &j.Action, &j.DedupeKey, &j.MessageKey, &j.RequestedBy,
 		&j.TargetDevice, &j.RepoPath, &useTmux, &j.Policy, &j.Model, &j.Harness, &j.SessionName, &j.Prompt, &metaRaw,
-		&j.Status, &j.AttemptCount, &j.ClaimedBy, &j.ClaimedAt, &j.LeaseExpiresAt, &j.ReceiptID, &j.Backend, &j.RawSessionID, &j.Error,
+		&j.Status, &j.AttemptCount, &j.ClaimedBy, &j.ClaimedAt, &j.LeaseExpiresAt, &j.ReceiptID, &j.Backend, &j.RawSessionID, &j.ResultJSON, &j.Error,
 		&j.CreatedAt, &j.UpdatedAt,
 	)
 	j.UseTmux = useTmux != 0
@@ -418,6 +420,23 @@ func (h *Hub) WaitForJob(ctx context.Context, device string, timeout, lease time
 	}
 }
 
+func bindSpawnReceiptWatchLocked(tx *immediateTx, j Job, rawSessionID, now string) {
+	if j.Action != "spawn" || strings.TrimSpace(rawSessionID) == "" || j.SessionName == "" {
+		return
+	}
+	canonHarness := j.Harness
+	if strings.EqualFold(canonHarness, "agy") {
+		canonHarness = "antigravity"
+	}
+	if sid, _, mErr := MakeSessionID(j.TargetDevice, canonHarness, rawSessionID); mErr == nil {
+		_, _ = tx.Exec(
+			"UPDATE agent_watches SET target_session = ?, updated_at = ? "+
+				"WHERE target_session = '' AND (target_device = '' OR target_device = ?) AND LOWER(target_name) = LOWER(?)",
+			sid, now, j.TargetDevice, j.SessionName,
+		)
+	}
+}
+
 // RecordJobReceipt persists a target Mac worker's execution/reconciliation receipt for a job.
 func (h *Hub) RecordJobReceipt(device string, r JobReceipt) (Job, error) {
 	return h.RecordJobReceiptContext(context.Background(), device, r)
@@ -458,11 +477,14 @@ func (h *Hub) RecordJobReceiptContext(ctx context.Context, device string, r JobR
 
 	if _, err := tx.Exec(
 		`UPDATE agent_jobs
-		 SET status = ?, receipt_id = ?, backend = ?, raw_session_id = ?, error = ?, lease_expires_at = '', updated_at = ?
+		 SET status = ?, receipt_id = ?, backend = ?, raw_session_id = ?, result_json = ?, error = ?, lease_expires_at = '', updated_at = ?
 		 WHERE id = ?`,
-		r.Status, r.ReceiptID, r.Backend, r.RawSessionID, r.Error, now, r.JobID,
+		r.Status, r.ReceiptID, r.Backend, r.RawSessionID, r.ResultJSON, r.Error, now, r.JobID,
 	); err != nil {
 		return Job{}, err
+	}
+	if r.Status == "launched" {
+		bindSpawnReceiptWatchLocked(tx, j, r.RawSessionID, now)
 	}
 	if err := tx.Commit(); err != nil {
 		return Job{}, err
@@ -471,10 +493,78 @@ func (h *Hub) RecordJobReceiptContext(ctx context.Context, device string, r JobR
 	j.ReceiptID = r.ReceiptID
 	j.Backend = r.Backend
 	j.RawSessionID = r.RawSessionID
+	j.ResultJSON = r.ResultJSON
 	j.Error = r.Error
 	j.LeaseExpiresAt = ""
 	j.UpdatedAt = now
+	h.jobSubs.notify(j.ID)
 	return j, nil
+}
+
+// WaitForJobResult blocks until jobID reaches a terminal state (launched, failed, cancelled) or timeout/ctx expires.
+func (h *Hub) WaitForJobResult(ctx context.Context, jobID string, timeout time.Duration) (Job, bool, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for {
+		h.mu.Lock()
+		if err := h.checkOpenLocked(); err != nil {
+			h.mu.Unlock()
+			return Job{}, false, err
+		}
+		j, err := scanJobRow(h.db.QueryRow(`SELECT `+jobSelectCols+` FROM agent_jobs WHERE id = ?`, jobID))
+		if errors.Is(err, sql.ErrNoRows) {
+			h.mu.Unlock()
+			return Job{}, false, newAgentErr("job not found", 404)
+		}
+		if err != nil {
+			h.mu.Unlock()
+			return Job{}, false, err
+		}
+		if j.Status == "launched" || j.Status == "failed" || j.Status == "cancelled" {
+			h.mu.Unlock()
+			return j, true, nil
+		}
+		ch := h.jobSubs.subscribe(jobID)
+		doneCh := h.doneCh
+		h.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-timer.C:
+			h.mu.Lock()
+			h.jobSubs.unsubscribe(jobID, ch)
+			h.mu.Unlock()
+			return j, false, nil
+		case <-ctx.Done():
+			h.mu.Lock()
+			h.jobSubs.unsubscribe(jobID, ch)
+			h.mu.Unlock()
+			return Job{}, false, ctx.Err()
+		case <-doneCh:
+			h.mu.Lock()
+			h.jobSubs.unsubscribe(jobID, ch)
+			h.mu.Unlock()
+			return Job{}, false, newAgentErr("agent hub closed", 503)
+		}
+		h.mu.Lock()
+		h.jobSubs.unsubscribe(jobID, ch)
+		h.mu.Unlock()
+	}
+}
+
+// DeleteJob removes one job row by ID (used to clean up transient RPC jobs like transcript fetches).
+func (h *Hub) DeleteJob(id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return err
+	}
+	_, err := h.db.Exec(`DELETE FROM agent_jobs WHERE id = ?`, id)
+	return err
 }
 
 // GetJob returns one job by id, or nil if absent.
@@ -500,7 +590,7 @@ func (h *Hub) ListJobs(device, status, source string, limit int) ([]Job, error) 
 		limit = 50
 	}
 	limit = min(limit, 500)
-	var where []string
+	where := []string{"action != 'transcript'"}
 	var args []any
 	if device != "" {
 		where = append(where, "target_device = ?")
@@ -669,9 +759,9 @@ func (h *Hub) JobCounts(source string) (map[string]int, error) {
 	var rows *sql.Rows
 	var err error
 	if source != "" {
-		rows, err = h.db.Query(`SELECT status, COUNT(*) FROM agent_jobs WHERE source = ? GROUP BY status`, source)
+		rows, err = h.db.Query(`SELECT status, COUNT(*) FROM agent_jobs WHERE action != 'transcript' AND source = ? GROUP BY status`, source)
 	} else {
-		rows, err = h.db.Query(`SELECT status, COUNT(*) FROM agent_jobs GROUP BY status`)
+		rows, err = h.db.Query(`SELECT status, COUNT(*) FROM agent_jobs WHERE action != 'transcript' GROUP BY status`)
 	}
 	if err != nil {
 		return nil, err
@@ -698,7 +788,7 @@ func (h *Hub) PendingJobCounts() (map[string]int, error) {
 		return nil, err
 	}
 	rows, err := h.db.Query(
-		`SELECT target_device, COUNT(*) FROM agent_jobs WHERE status IN ('queued', 'claimed') GROUP BY target_device`,
+		`SELECT target_device, COUNT(*) FROM agent_jobs WHERE action != 'transcript' AND status IN ('queued', 'claimed') GROUP BY target_device`,
 	)
 	if err != nil {
 		return nil, err

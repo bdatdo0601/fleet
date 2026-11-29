@@ -51,6 +51,16 @@ func (f *fakeDeps) InspectAgent(target string) (any, error) {
 	return map[string]any{"target": target, "state": "idle"}, nil
 }
 
+func (f *fakeDeps) FetchAgentTranscript(_ context.Context, req AgentTranscriptRequest) (any, error) {
+	return map[string]any{
+		"session_id":     req.Target,
+		"source":         "local_transcript",
+		"total_items":    1,
+		"returned_items": 1,
+		"items":          []map[string]any{{"role": "assistant", "text": "full transcript output"}},
+	}, nil
+}
+
 func (f *fakeDeps) SendAgentMessage(fromChannel, to, body, threadID string, replyTo *int64) (any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -69,6 +79,7 @@ func (f *fakeDeps) WatchAgent(req AgentWatchRequest) (AgentWatchInfo, error) {
 	w := AgentWatchInfo{
 		ID:            fmt.Sprintf("w-%d", len(f.watches)+1),
 		ChannelID:     cmp.Or(req.ChannelID, "fleet-ops"),
+		TopicID:       req.TopicID,
 		TargetSession: req.Target,
 		Events:        req.Events,
 		Once:          req.Once,
@@ -2810,5 +2821,214 @@ func TestParallelHTTPMCPToolCalls(t *testing.T) {
 	}
 	if got := maxInFlight.Load(); got < 2 {
 		t.Fatalf("expected >= 2 concurrent HTTP MCP tool calls in flight, got %d", got)
+	}
+}
+
+func TestGracefulShutdownPreservesRunningInboxForRecovery(t *testing.T) {
+	inFlight := make(chan struct{})
+	releaseLLM := make(chan struct{})
+	var calls atomic.Int32
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			close(inFlight)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-releaseLLM:
+			}
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"recovered-reply\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+	defer close(releaseLLM)
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "assistant.db")
+	cfgPath := filepath.Join(tmp, "assistant.json")
+	vaultDir := filepath.Join(tmp, "vault")
+
+	eng1, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng1.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng1.Start(t.Context())
+
+	if _, _, err := eng1.EnqueueUserMessage("general", "run weekly brag", ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first turn to hit LLM")
+	}
+	// Graceful daemon stop cancels parent context while turn is in-flight.
+	eng1.Stop()
+	_ = eng1.Close()
+
+	// Reopen on restart: RecoverRunningInbox must recover the interrupted turn and complete it!
+	eng2, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close() }()
+	eng2.Start(t.Context())
+	defer eng2.Stop()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ := eng2.Store().ListMessages("general", 10)
+		for _, m := range msgs {
+			if m.Role == "assistant" && m.Content == "recovered-reply" {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("expected interrupted inbox turn to recover and complete after restart")
+}
+
+func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
+	tmp := t.TempDir()
+	deps := &fakeDeps{}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origTopic, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Try to run the brag weekly brief job",
+		Status:       TopicStatusDone, // even if auto-archived, watch wakeup should reopen it!
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// fleet_spawn_agent passes TopicID and PendingOnly=true to WatchAgent.
+	tctx := &toolExecContext{ChannelID: "general", TopicID: origTopic.ID, Source: "chat", Config: eng.Config(), BypassHITL: true}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:   "sp-topic",
+		Type: "function",
+		Function: ToolCallFunction{
+			Name:      "fleet_spawn_agent",
+			Arguments: `{"harness":"agy","device":"laptop","repo_path":"~/workspace","name":"weekly-brag-scan","prompt":"scan"}`,
+		},
+	}, tctx); err != nil {
+		t.Fatalf("fleet_spawn_agent failed: %v", err)
+	}
+	if len(deps.watches) == 0 || deps.watches[0].TopicID != origTopic.ID {
+		t.Fatalf("expected watch with TopicID=%s, got %+v", origTopic.ID, deps.watches)
+	}
+
+	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.
+	eng.enqueueEventTurn(events.Event{
+		ID:          42,
+		Type:        "agent.watch",
+		Subject:     "laptop:antigravity:abc123456789",
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"topic_id":   origTopic.ID,
+			"session_id": "laptop:antigravity:abc123456789",
+			"device":     "laptop",
+			"harness":    "antigravity",
+			"name":       "weekly-brag-scan",
+			"new_state":  "idle",
+		},
+	}, "general")
+
+	inbox, err := eng.Store().ListInbox("queued", 10)
+	if err != nil || len(inbox) == 0 {
+		t.Fatalf("expected queued inbox item, got %+v err=%v", inbox, err)
+	}
+	if inbox[0].TopicID != origTopic.ID {
+		t.Fatalf("expected agent_watch routed to originating topic %s, got %q", origTopic.ID, inbox[0].TopicID)
+	}
+	reopened, err := eng.Store().GetTopic(origTopic.ID)
+	if err != nil || reopened.Status != TopicStatusOngoing {
+		t.Fatalf("expected originating topic reopened to ongoing, got %+v err=%v", reopened, err)
+	}
+
+	// Verify fleet_agent_transcript executes read-only without approval.
+	res, err := eng.executeTool(t.Context(), ToolCall{
+		ID:   "tr-1",
+		Type: "function",
+		Function: ToolCallFunction{
+			Name:      "fleet_agent_transcript",
+			Arguments: `{"agent_id":"laptop:antigravity:abc123456789","final_only":true}`,
+		},
+	}, &toolExecContext{ChannelID: "general", TopicID: origTopic.ID, Source: "chat", Config: eng.Config(), BypassHITL: false})
+	if err != nil || !strings.Contains(res, "full transcript output") {
+		t.Fatalf("expected fleet_agent_transcript without approval, got res=%q err=%v", res, err)
+	}
+}
+
+func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
+	var seenModels []string
+	var mu sync.Mutex
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		seenModels = append(seenModels, body.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if body.Model == "meta/muse-ember" {
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":"","reasoning":"spent all tokens thinking"}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"- 🟡 Ran weekly brag job"}}]}`))
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Models.Observer = "meta/muse-ember"
+	cfg.Models.Fast = "openai/gpt-5-nano"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "Try to run weekly brag"})
+	_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "assistant", Content: "Started weekly brag scan"})
+
+	res, err := eng.RunObserver(t.Context(), "general")
+	if err != nil {
+		t.Fatalf("expected observer fallback to succeed, got err=%v", err)
+	}
+	if res["observed"] != 2 {
+		t.Fatalf("expected 2 observed messages, got %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenModels) != 2 || seenModels[0] != "meta/muse-ember" || seenModels[1] != "openai/gpt-5-nano" {
+		t.Fatalf("unexpected model fallback sequence: %v", seenModels)
 	}
 }

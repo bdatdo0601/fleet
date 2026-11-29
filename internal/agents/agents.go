@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   custom_name         INTEGER NOT NULL DEFAULT 0,
   summary             TEXT NOT NULL DEFAULT '',
   git_status          TEXT NOT NULL DEFAULT '',
+  transcript_path     TEXT NOT NULL DEFAULT '',
   tail_json           TEXT NOT NULL DEFAULT '[]',
   started_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
@@ -89,6 +90,7 @@ CREATE TABLE IF NOT EXISTS agent_watches (
   id                TEXT PRIMARY KEY,
   watcher_session   TEXT NOT NULL,
   watcher_device    TEXT NOT NULL,
+  topic_id          TEXT NOT NULL DEFAULT '',
   target_session    TEXT NOT NULL DEFAULT '',
   target_device     TEXT NOT NULL DEFAULT '',
   target_name       TEXT NOT NULL DEFAULT '',
@@ -125,6 +127,7 @@ CREATE TABLE IF NOT EXISTS agent_jobs (
   receipt_id       TEXT NOT NULL DEFAULT '',
   backend          TEXT NOT NULL DEFAULT '',
   raw_session_id   TEXT NOT NULL DEFAULT '',
+  result_json      TEXT NOT NULL DEFAULT '',
   error            TEXT NOT NULL DEFAULT '',
   created_at       TEXT NOT NULL,
   updated_at       TEXT NOT NULL
@@ -159,6 +162,15 @@ var sessionMigrations = []registry.ColumnMigration{
 	{Col: "title", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Col: "name", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Col: "custom_name", Def: "INTEGER NOT NULL DEFAULT 0"},
+	{Col: "transcript_path", Def: "TEXT NOT NULL DEFAULT ''"},
+}
+
+var watchMigrations = []registry.ColumnMigration{
+	{Col: "topic_id", Def: "TEXT NOT NULL DEFAULT ''"},
+}
+
+var jobMigrations = []registry.ColumnMigration{
+	{Col: "result_json", Def: "TEXT NOT NULL DEFAULT ''"},
 }
 
 const (
@@ -221,6 +233,7 @@ type Session struct {
 	Name            string            `json:"name"`
 	Summary         string            `json:"summary"`
 	GitStatus       string            `json:"git_status"`
+	TranscriptPath  string            `json:"transcript_path,omitempty"`
 	TurnCount       int               `json:"turn_count"`
 	StartedAt       string            `json:"started_at"`
 	UpdatedAt       string            `json:"updated_at"`
@@ -272,24 +285,25 @@ type SendResult struct {
 
 // HeartbeatParams contains fields accepted by Heartbeat.
 type HeartbeatParams struct {
-	Device        string            `json:"-"`
-	Harness       string            `json:"harness"`
-	RawID         string            `json:"raw_id"`
-	PID           *int              `json:"pid"`
-	CWD           string            `json:"cwd"`
-	Repo          string            `json:"repo"`
-	Branch        string            `json:"branch"`
-	State         string            `json:"state"`
-	PendingAction map[string]string `json:"pending_action,omitempty"`
-	Title         *string           `json:"title"`
-	Name          *string           `json:"name"`
-	ExplicitName  bool              `json:"explicit_name"`
-	Summary       *string           `json:"summary"`
-	GitStatus     *string           `json:"git_status"`
-	Tail          []TailItem        `json:"tail"`
-	DrainInbox    bool              `json:"drain_inbox"`
-	IncludeMemory bool              `json:"include_memory,omitempty"`
-	MemoryRepo    string            `json:"memory_repo,omitempty"`
+	Device         string            `json:"-"`
+	Harness        string            `json:"harness"`
+	RawID          string            `json:"raw_id"`
+	PID            *int              `json:"pid"`
+	CWD            string            `json:"cwd"`
+	Repo           string            `json:"repo"`
+	Branch         string            `json:"branch"`
+	State          string            `json:"state"`
+	PendingAction  map[string]string `json:"pending_action,omitempty"`
+	Title          *string           `json:"title"`
+	Name           *string           `json:"name"`
+	ExplicitName   bool              `json:"explicit_name"`
+	Summary        *string           `json:"summary"`
+	GitStatus      *string           `json:"git_status"`
+	TranscriptPath string            `json:"transcript_path,omitempty"`
+	Tail           []TailItem        `json:"tail"`
+	DrainInbox     bool              `json:"drain_inbox"`
+	IncludeMemory  bool              `json:"include_memory,omitempty"`
+	MemoryRepo     string            `json:"memory_repo,omitempty"`
 }
 
 // HeartbeatResult is returned by Heartbeat.
@@ -418,6 +432,7 @@ type Hub struct {
 	sessionSubs        subMap
 	harnessSubs        subMap
 	threadSubs         subMap
+	jobSubs            subMap
 	watchSubs          map[chan StateTransition]struct{}
 	onTransition       func(StateTransition)
 	onWatchTriggered   func(Watch, StateTransition)
@@ -433,6 +448,14 @@ type Hub struct {
 func Open(path string) (*Hub, error) {
 	db, err := registry.OpenSQLite(path, schema, "agent_sessions", sessionMigrations)
 	if err != nil {
+		return nil, err
+	}
+	if err := registry.MigrateTable(db, "agent_watches", watchMigrations); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := registry.MigrateTable(db, "agent_jobs", jobMigrations); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	if err := backfillPathsFromSessions(db); err != nil {
@@ -451,6 +474,7 @@ func Open(path string) (*Hub, error) {
 		sessionSubs:        subMap{},
 		harnessSubs:        subMap{},
 		threadSubs:         subMap{},
+		jobSubs:            subMap{},
 		watchSubs:          map[chan StateTransition]struct{}{},
 		workerWaiters:      map[string][]chan struct{}{},
 		doneCh:             make(chan struct{}),

@@ -33,6 +33,7 @@ type StateTransition struct {
 	GitStatus     string            `json:"git_status,omitempty"`
 	LastAssistant string            `json:"last_assistant,omitempty"`
 	ChangedAt     string            `json:"changed_at"`
+	StaleSweep    bool              `json:"-"`
 }
 
 // Watch represents a persistent subscription pushing state transitions to a watching session or assistant channel.
@@ -40,6 +41,7 @@ type Watch struct {
 	ID             string   `json:"id"`
 	WatcherSession string   `json:"watcher_session"`
 	WatcherDevice  string   `json:"watcher_device"`
+	TopicID        string   `json:"topic_id,omitempty"`
 	TargetSession  string   `json:"target_session"`
 	TargetDevice   string   `json:"target_device"`
 	TargetName     string   `json:"target_name"`
@@ -53,12 +55,14 @@ type Watch struct {
 type CreateWatchParams struct {
 	WatcherDevice  string
 	WatcherSession string
+	TopicID        string
 	Target         string
 	TargetDevice   string
 	TargetName     string
 	Events         []string
 	Once           bool
 	AllowPending   bool
+	PendingOnly    bool
 }
 
 // WatchWaitParams configures WaitForSessionEvent.
@@ -229,7 +233,7 @@ func scanWatchRow(scanner interface{ Scan(...any) error }) (watchRow, error) {
 	var eventsJSON string
 	var onceInt int
 	err := scanner.Scan(
-		&w.ID, &w.WatcherSession, &w.WatcherDevice, &w.TargetSession, &w.TargetDevice,
+		&w.ID, &w.WatcherSession, &w.WatcherDevice, &w.TopicID, &w.TargetSession, &w.TargetDevice,
 		&w.TargetName, &eventsJSON, &onceInt, &w.lastNotifiedKey, &w.CreatedAt, &w.UpdatedAt,
 	)
 	if err != nil {
@@ -240,7 +244,7 @@ func scanWatchRow(scanner interface{ Scan(...any) error }) (watchRow, error) {
 	return w, nil
 }
 
-const watchSelectCols = "id, watcher_session, watcher_device, target_session, target_device, target_name, events_json, once, last_notified_key, created_at, updated_at"
+const watchSelectCols = "id, watcher_session, watcher_device, topic_id, target_session, target_device, target_name, events_json, once, last_notified_key, created_at, updated_at"
 
 func scanAllWatches(rows *sql.Rows) ([]watchRow, error) {
 	defer func() { _ = rows.Close() }()
@@ -255,7 +259,7 @@ func scanAllWatches(rows *sql.Rows) ([]watchRow, error) {
 	return out, rows.Err()
 }
 
-func (h *Hub) resolveWatchTargetLocked(target, targetDevice, targetName string, allowPending bool) (sid, dev, name string, err error) {
+func (h *Hub) resolveWatchTargetLocked(target, targetDevice, targetName string, allowPending, pendingOnly bool) (sid, dev, name string, err error) {
 	t := strings.TrimSpace(target)
 	td := strings.TrimSpace(targetDevice)
 	tn := strings.TrimSpace(targetName)
@@ -269,10 +273,16 @@ func (h *Hub) resolveWatchTargetLocked(target, targetDevice, targetName string, 
 	if lookup == "" {
 		return "", "", "", newAgentErr("watch target or target_name is required", 400)
 	}
-	if det, gErr := h.getSessionLocked(lookup); gErr == nil {
-		return det.SessionID, det.Device, cmp.Or(det.Name, tn), nil
-	} else if !allowPending {
-		return "", "", "", gErr
+	if !pendingOnly {
+		if det, gErr := h.getSessionLocked(lookup); gErr == nil {
+			// When AllowPending is set (e.g. watching a session by name before launch),
+			// do not bind to an already-exited historical session of the same name.
+			if !allowPending || det.State != "exited" || strings.Contains(t, ":") {
+				return det.SessionID, det.Device, cmp.Or(det.Name, tn), nil
+			}
+		} else if !allowPending {
+			return "", "", "", gErr
+		}
 	}
 	if td == "" && tn == "" {
 		if dPart, nPart, ok := strings.Cut(t, "/"); ok && !strings.Contains(t, ":") && nPart != "" {
@@ -305,7 +315,7 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 		return Watch{}, err
 	}
 
-	targetSID, targetDev, targetName, err := h.resolveWatchTargetLocked(p.Target, p.TargetDevice, p.TargetName, p.AllowPending)
+	targetSID, targetDev, targetName, err := h.resolveWatchTargetLocked(p.Target, p.TargetDevice, p.TargetName, p.AllowPending || p.PendingOnly, p.PendingOnly)
 	if err != nil {
 		return Watch{}, err
 	}
@@ -319,6 +329,7 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 		onceInt = 1
 	}
 	nowISO := registry.NowISO()
+	topicID := strings.TrimSpace(p.TopicID)
 
 	var existingID string
 	if targetSID != "" {
@@ -334,8 +345,8 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 	}
 	if existingID != "" {
 		if _, err := h.db.Exec(
-			"UPDATE agent_watches SET target_device = ?, target_name = ?, events_json = ?, once = ?, updated_at = ? WHERE id = ?",
-			targetDev, targetName, string(eventsBytes), onceInt, nowISO, existingID,
+			"UPDATE agent_watches SET topic_id = CASE WHEN ? != '' THEN ? ELSE topic_id END, target_device = ?, target_name = ?, events_json = ?, once = ?, updated_at = ? WHERE id = ?",
+			topicID, topicID, targetDev, targetName, string(eventsBytes), onceInt, nowISO, existingID,
 		); err != nil {
 			return Watch{}, err
 		}
@@ -345,8 +356,8 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 
 	id := randomWatchID()
 	if _, err := h.db.Exec(
-		"INSERT INTO agent_watches(id, watcher_session, watcher_device, target_session, target_device, target_name, events_json, once, last_notified_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
-		id, p.WatcherSession, p.WatcherDevice, targetSID, targetDev, targetName, string(eventsBytes), onceInt, nowISO, nowISO,
+		"INSERT INTO agent_watches(id, watcher_session, watcher_device, topic_id, target_session, target_device, target_name, events_json, once, last_notified_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
+		id, p.WatcherSession, p.WatcherDevice, topicID, targetSID, targetDev, targetName, string(eventsBytes), onceInt, nowISO, nowISO,
 	); err != nil {
 		return Watch{}, err
 	}
@@ -478,7 +489,9 @@ func formatWatchMessage(ev StateTransition) string {
 }
 
 func (h *Hub) bindPendingWatchesLocked(ev StateTransition) {
-	if ev.Name == "" || ev.SessionID == "" {
+	// Never bind a pending watch to an exited transition: killing/sweeping an older
+	// stuck session of the same name must not hijack a watch waiting for a new spawn.
+	if ev.Name == "" || ev.SessionID == "" || ev.NewState == "exited" {
 		return
 	}
 	_, _ = h.db.Exec(
@@ -522,6 +535,12 @@ func (h *Hub) handleTransitionLocked(ev StateTransition) []watchTrigger {
 			if ev.NewState == "exited" {
 				_, _ = h.db.Exec("DELETE FROM agent_watches WHERE id = ?", w.ID)
 			}
+			continue
+		}
+		// Stale-heartbeat expiry after an already-reported idle completion is not a new
+		// actionable event (e.g. Antigravity going silent after finishing); clean up quietly.
+		if ev.StaleSweep && ev.OldState == "idle" && ev.NewState == "exited" && w.lastNotifiedKey == "idle" {
+			_, _ = h.db.Exec("DELETE FROM agent_watches WHERE id = ?", w.ID)
 			continue
 		}
 		if w.lastNotifiedKey == dedupeKey {
@@ -603,6 +622,7 @@ func (h *Hub) SweepStaleSessions(now time.Time) []StateTransition {
 		}
 		h.sessionSubs.notify(r.sessionID)
 		ev := buildExitTransition(r, nowISO)
+		ev.StaleSweep = true
 		triggers := h.handleTransitionLocked(ev)
 		fired = append(fired, pendingFire{ev: ev, triggers: triggers})
 	}
@@ -687,7 +707,7 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 		h.mu.Unlock()
 	}()
 
-	targetSID, targetDev, targetName, err := h.resolveWatchTargetLocked(p.Target, p.TargetDevice, p.TargetName, p.AllowPending)
+	targetSID, targetDev, targetName, err := h.resolveWatchTargetLocked(p.Target, p.TargetDevice, p.TargetName, p.AllowPending, false)
 	if err != nil {
 		return WatchWaitResult{}, err
 	}

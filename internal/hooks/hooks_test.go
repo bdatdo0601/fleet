@@ -417,10 +417,10 @@ func TestStopHookLastAssistantMessageAndTruncation(t *testing.T) {
 func TestReadTranscriptTailFinalAssistantCapAndDiscovery(t *testing.T) {
 	tmp := t.TempDir()
 
-	// ReadTranscriptTail keeps 2000 runes for last assistant and 400 for earlier assistant.
+	// ReadTranscriptTail keeps maxLastAssistantRunes for last assistant and maxTailItemRunes for earlier assistant.
 	claudeLog := filepath.Join(tmp, "tail-cap.jsonl")
 	firstResp := strings.Repeat("x", 800)
-	lastResp := strings.Repeat("y", 2500)
+	lastResp := strings.Repeat("y", maxLastAssistantRunes+500)
 	_ = os.WriteFile(claudeLog, []byte(strings.Join([]string{
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"` + firstResp + `"}]}}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"` + lastResp + `"}]}}`,
@@ -523,13 +523,16 @@ func TestRunHookEnvAndAppSessionNamePropagation(t *testing.T) {
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(appDir, "ui-agy-app1.json"), []byte(`{"name":"ui-agy-app1","conversation_id":"conv-app-1"}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(appDir, "ui-agy-app1.json"), []byte(`{"name":"ui-agy-app1","conversation_id":"conv-app-1","directory":"/Users/datdo/workspace"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fire("antigravity", map[string]any{"hookEventName": "SessionStart", "conversationId": "conv-app-1", "cwd": tmp})
+	fire("antigravity", map[string]any{"hookEventName": "SessionStart", "conversationId": "conv-app-1", "cwd": "/Users/datdo/.gemini/config"})
 	s3, err := f.Agents.GetSession("conv-app-1")
 	if err != nil || s3.Name != "ui-agy-app1" {
 		t.Fatalf("expected Name=ui-agy-app1 via app state lookup, got %+v (err=%v)", s3, err)
+	}
+	if s3.CWD != "/Users/datdo/workspace" {
+		t.Fatalf("expected tracked spawn directory /Users/datdo/workspace when workspacePaths empty, got cwd=%q", s3.CWD)
 	}
 
 	// 4. Explicit transcript title takes precedence over FLEET_SESSION_NAME.

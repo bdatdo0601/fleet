@@ -262,17 +262,129 @@ func TestAssistantWatchAndSweepStaleSessions(t *testing.T) {
 		t.Fatalf("unexpected watch trigger: %v", triggered)
 	}
 
-	// Simulate time advancing past AgentActiveSeconds without a deregister.
+	// Simulate time advancing past AgentActiveSeconds after an already-notified idle session:
+	// stale sweep transitions to exited and cleans up the watch silently (no duplicate wakeup spam).
 	trs := hub.SweepStaleSessions(time.Now().Add(15 * time.Minute))
 	if len(trs) != 1 || trs[0].NewState != "exited" {
 		t.Fatalf("expected stale sweep exited transition, got %+v", trs)
 	}
-	if len(triggered) != 2 || triggered[1] != "assistant:fleet-ops->laptop:codex:sess-watch-1:exited" {
-		t.Fatalf("expected exited watch trigger after sweep, got %v", triggered)
+	if len(triggered) != 1 {
+		t.Fatalf("expected stale sweep after idle not to emit duplicate watch trigger, got %v", triggered)
 	}
 	// Exited watches are automatically cleaned up.
 	rem, err := hub.ListWatches(AssistantDevice, "", "")
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected exited watch deleted, got %+v err=%v", rem, err)
+	}
+
+	// By contrast, a session that vanishes while still working MUST trigger an exited watch alert.
+	w2, err := hub.CreateWatch(CreateWatchParams{
+		WatcherDevice:  AssistantDevice,
+		WatcherSession: AssistantSessionID("fleet-ops"),
+		TopicID:        "top-work-crash",
+		Target:         "laptop/crash-job",
+		Events:         []string{"idle", "waiting", "exited"},
+		PendingOnly:    true,
+	})
+	if err != nil || w2.TopicID != "top-work-crash" {
+		t.Fatalf("CreateWatch pending failed: %+v err=%v", w2, err)
+	}
+	crashName := "crash-job"
+	if _, err := hub.Heartbeat(HeartbeatParams{
+		Device:  "laptop",
+		Harness: "claude",
+		RawID:   "sess-crash-1",
+		CWD:     "/repo",
+		State:   "working",
+		Name:    &crashName,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	trs2 := hub.SweepStaleSessions(time.Now().Add(15 * time.Minute))
+	if len(trs2) != 1 || trs2[0].NewState != "exited" {
+		t.Fatalf("expected stale sweep exited transition for crashed working session, got %+v", trs2)
+	}
+	if len(triggered) != 2 || triggered[1] != "assistant:fleet-ops->laptop:claude:sess-crash-1:exited" {
+		t.Fatalf("expected exited watch trigger when working session goes stale, got %v", triggered)
+	}
+}
+
+func TestPendingWatchIgnoresOldExitedSessionAndBindsNewSpawn(t *testing.T) {
+	hub := openTestHub(t)
+	defer func() { _ = hub.Close() }()
+
+	// Seed an older stuck session with the same name.
+	name := "weekly-brag-laptop-scan"
+	if _, err := hub.Heartbeat(HeartbeatParams{
+		Device:  "laptop",
+		Harness: "claude",
+		RawID:   "old-stuck-01",
+		CWD:     "/Users/datdo/workspace",
+		State:   "working",
+		Name:    &name,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var triggered []string
+	hub.SetOnWatchTriggered(func(w Watch, ev StateTransition) {
+		triggered = append(triggered, w.TopicID+":"+ev.SessionID+":"+ev.NewState)
+	})
+
+	// New spawn registers a PendingOnly watch with TopicID before the worker launches.
+	w, err := hub.CreateWatch(CreateWatchParams{
+		WatcherDevice:  AssistantDevice,
+		WatcherSession: AssistantSessionID("general"),
+		TopicID:        "top-brag-1",
+		Target:         "laptop/weekly-brag-laptop-scan",
+		Events:         []string{"idle", "waiting_permission", "waiting_question", "exited"},
+		PendingOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWatch failed: %v", err)
+	}
+	if w.TargetSession != "" {
+		t.Fatalf("expected PendingOnly watch to stay unbound, got target_session=%q", w.TargetSession)
+	}
+
+	// Clearing the old stuck session emits SessionEnd/exited — MUST NOT hijack the new pending watch!
+	if _, err := hub.Heartbeat(HeartbeatParams{
+		Device:  "laptop",
+		Harness: "claude",
+		RawID:   "old-stuck-01",
+		CWD:     "/Users/datdo/workspace",
+		State:   "exited",
+		Name:    &name,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(triggered) != 0 {
+		t.Fatalf("old session exit hijacked pending watch: %v", triggered)
+	}
+
+	// Now the new session starts and finishes idle — watch binds to it and fires with TopicID.
+	if _, err := hub.Heartbeat(HeartbeatParams{
+		Device:  "laptop",
+		Harness: "claude",
+		RawID:   "new-spawn-02",
+		CWD:     "/Users/datdo/workspace",
+		State:   "working",
+		Name:    &name,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.Heartbeat(HeartbeatParams{
+		Device:  "laptop",
+		Harness: "claude",
+		RawID:   "new-spawn-02",
+		CWD:     "/Users/datdo/workspace",
+		State:   "idle",
+		Name:    &name,
+		Tail:    []TailItem{{Role: "assistant", Text: "Weekly brag scan complete."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(triggered) != 1 || triggered[0] != "top-brag-1:laptop:claude:new-spawn-02:idle" {
+		t.Fatalf("expected watch to fire only for new session with TopicID, got %v", triggered)
 	}
 }

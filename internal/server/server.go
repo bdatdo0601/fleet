@@ -69,14 +69,18 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func readJSONBody(r *http.Request, dst any) error {
-	if r.ContentLength > MaxBody {
+	return readJSONBodyLimit(r, dst, MaxBody)
+}
+
+func readJSONBodyLimit(r *http.Request, dst any, maxBytes int64) error {
+	if r.ContentLength > maxBytes {
 		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxBody+1))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
 		return &core.FleetError{Msg: "failed to read body", Status: http.StatusBadRequest}
 	}
-	if len(data) > MaxBody {
+	if int64(len(data)) > maxBytes {
 		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {

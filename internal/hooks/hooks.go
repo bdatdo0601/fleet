@@ -330,11 +330,20 @@ func parseHookInput(harness string, stdin io.Reader) (in hookInput, event, rawID
 	}
 	cwdDefault, _ := os.Getwd()
 	if harness == "antigravity" {
+		rawID = cmp.Or(in.ConversationID, "agy")
 		fallbackWS := ""
 		if len(in.WorkspacePaths) > 0 {
 			fallbackWS = in.WorkspacePaths[0]
 		}
-		return in, in.HookEventName, cmp.Or(in.ConversationID, "agy"), cmp.Or(in.CWD, fallbackWS, cwdDefault), in.TranscriptPath, in.LastUserInput
+		effCWD := cmp.Or(in.CWD, fallbackWS, cwdDefault)
+		// When Antigravity launches without a bound project (no workspacePaths), it often
+		// defaults CWD to ~/.gemini/config; prefer the tracked Fleet spawn directory.
+		if fallbackWS == "" && in.ConversationID != "" {
+			if trackedDir := session.LookupAppSessionDirectory(harness, in.ConversationID); trackedDir != "" {
+				effCWD = trackedDir
+			}
+		}
+		return in, in.HookEventName, rawID, effCWD, in.TranscriptPath, in.LastUserInput
 	}
 	pid := os.Getppid()
 	if harness == "claude" {
@@ -496,7 +505,8 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		err := client.Call(api, "POST", "/v1/agents/heartbeat", agents.HeartbeatParams{
 			Harness: harness, RawID: rawID, PID: pidPtr, CWD: cwd, Repo: repo, Branch: branch,
 			State: state, PendingAction: pendingAction, Title: titlePtr, Name: namePtr,
-			ExplicitName: explicitName, Summary: sumPtr, GitStatus: &gitStatus, Tail: tail, DrainInbox: canInject,
+			ExplicitName: explicitName, Summary: sumPtr, GitStatus: &gitStatus, TranscriptPath: transcriptPath,
+			Tail: tail, DrainInbox: canInject,
 			IncludeMemory: event == "SessionStart", MemoryRepo: memRepo,
 		}, 2*time.Second, nil, &resp)
 		if err == nil {

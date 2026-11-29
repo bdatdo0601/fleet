@@ -50,16 +50,19 @@ type LighthouseWorkerStatus struct {
 
 // AgentWatchRequest describes a watch subscription created by the assistant.
 type AgentWatchRequest struct {
-	ChannelID string   `json:"channel_id"`
-	Target    string   `json:"target"`
-	Events    []string `json:"events,omitempty"`
-	Once      bool     `json:"once,omitempty"`
+	ChannelID   string   `json:"channel_id"`
+	TopicID     string   `json:"topic_id,omitempty"`
+	Target      string   `json:"target"`
+	Events      []string `json:"events,omitempty"`
+	Once        bool     `json:"once,omitempty"`
+	PendingOnly bool     `json:"pending_only,omitempty"`
 }
 
 // AgentWatchInfo summarizes an active watch owned by an assistant channel.
 type AgentWatchInfo struct {
 	ID            string   `json:"id"`
 	ChannelID     string   `json:"channel_id"`
+	TopicID       string   `json:"topic_id,omitempty"`
 	TargetSession string   `json:"target_session,omitempty"`
 	TargetDevice  string   `json:"target_device,omitempty"`
 	TargetName    string   `json:"target_name,omitempty"`
@@ -69,10 +72,22 @@ type AgentWatchInfo struct {
 	UpdatedAt     string   `json:"updated_at"`
 }
 
+// AgentTranscriptRequest describes a full agent transcript fetch request from the assistant.
+type AgentTranscriptRequest struct {
+	Target    string   `json:"target"`
+	LastN     int      `json:"last_n,omitempty"`
+	Offset    int      `json:"offset,omitempty"`
+	Limit     int      `json:"limit,omitempty"`
+	Roles     []string `json:"roles,omitempty"`
+	MaxChars  int      `json:"max_chars,omitempty"`
+	FinalOnly bool     `json:"final_only,omitempty"`
+}
+
 // FleetDeps abstracts Fleet subsystem access so assistant does not import core/slacker/agents directly.
 type FleetDeps interface {
 	ListAgents(device, repo, harness, state string, includeStale bool) (any, error)
 	InspectAgent(target string) (any, error)
+	FetchAgentTranscript(ctx context.Context, req AgentTranscriptRequest) (any, error)
 	SendAgentMessage(fromChannel, to, body, threadID string, replyTo *int64) (any, error)
 	AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error)
 	ListPaths(device, query string, limit int) (any, error)
@@ -101,6 +116,7 @@ type FleetDeps interface {
 
 type toolExecContext struct {
 	ChannelID  string
+	TopicID    string
 	Source     string
 	Config     Config
 	BypassHITL bool
@@ -178,8 +194,17 @@ func fleetToolSpecs() []ToolSpec {
 			"harness": strProp("Optional harness filter"), "state": strProp("Optional state filter (working, waiting, idle)"),
 			"include_stale": boolProp("Include recently exited/stale sessions"),
 		})),
-		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, pending prompt, and tail. state=\"idle\" means the last turn finished; use state_changed_at/state_age_seconds to tell when it finished rather than updated_at/age_seconds (which only reflect periodic 60s liveness pings).", schemaObj(map[string]any{
+		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, pending prompt, and recent tail. state=\"idle\" means the last turn finished; use state_changed_at/state_age_seconds to tell when it finished rather than updated_at/age_seconds. Tail entries may be truncated for long responses; call fleet_agent_transcript when you need the complete untruncated transcript or final reply.", schemaObj(map[string]any{
 			"agent_id": strProp("Session name, device/name, title, or session_id"),
+		}, "agent_id")),
+		makeToolSpec("fleet_agent_transcript", "Fetch the full untruncated transcript (or full final assistant response) for a Fleet agent session on the lighthouse or any online remote Mac. Use final_only=true to retrieve a long final report without tool-call noise, or paginate with offset/limit/last_n.", schemaObj(map[string]any{
+			"agent_id":   strProp("Session name, device/name, title, or session_id"),
+			"final_only": boolProp("Return only the complete untruncated final assistant response"),
+			"last_n":     intProp("Return only the last N transcript entries"),
+			"offset":     intProp("Starting item index for pagination (0-based)"),
+			"limit":      intProp("Maximum number of entries to return"),
+			"roles":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional role filter (user, assistant, tool)"},
+			"max_chars":  intProp("Total character budget (default 48000, max 512000)"),
 		}, "agent_id")),
 		makeToolSpec("fleet_send_message", "Send a message to a peer Fleet agent session or device.", schemaObj(map[string]any{
 			"to": strProp("Target session name, device/name, repo:name, or *"), "message": strProp("Message text"),
@@ -555,6 +580,16 @@ func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[st
 		return e.deps.ListAgents(strArg(args, "device"), strArg(args, "repo"), strArg(args, "harness"), strArg(args, "state"), boolArg(args, "include_stale"))
 	case "fleet_inspect_agent":
 		return e.deps.InspectAgent(strArg(args, "agent_id"))
+	case "fleet_agent_transcript":
+		return e.deps.FetchAgentTranscript(ctx, AgentTranscriptRequest{
+			Target:    strArg(args, "agent_id"),
+			LastN:     intArg(args, "last_n", 0),
+			Offset:    intArg(args, "offset", 0),
+			Limit:     intArg(args, "limit", 0),
+			Roles:     strSliceArg(args, "roles"),
+			MaxChars:  intArg(args, "max_chars", 48000),
+			FinalOnly: boolArg(args, "final_only"),
+		})
 	case "fleet_send_message":
 		return e.execFleetSendTool(args, tctx)
 	case "fleet_ask_agent":
@@ -1106,9 +1141,11 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		watchTarget = res.TargetDevice + "/" + res.SessionName
 	}
 	watch, wErr := e.deps.WatchAgent(AgentWatchRequest{
-		ChannelID: tctx.ChannelID,
-		Target:    watchTarget,
-		Events:    []string{"idle", "waiting_permission", "waiting_question", "exited"},
+		ChannelID:   tctx.ChannelID,
+		TopicID:     tctx.TopicID,
+		Target:      watchTarget,
+		Events:      []string{"idle", "waiting_permission", "waiting_question", "exited"},
+		PendingOnly: true,
 	})
 	if wErr == nil {
 		e.publishEvent(StreamEvent{Type: "watch_created", ChannelID: tctx.ChannelID, Data: watch})
@@ -1175,6 +1212,7 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 		}
 		return e.deps.WatchAgent(AgentWatchRequest{
 			ChannelID: chID,
+			TopicID:   tctx.TopicID,
 			Target:    target,
 			Events:    strSliceArg(args, "events"),
 			Once:      boolArg(args, "once"),

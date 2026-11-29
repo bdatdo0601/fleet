@@ -37,9 +37,10 @@ func agentsUsageText() string {
 	return `usage: fleet agents [command] [options]
 
 Discovery & Inspection:
-  ls       [--device D] [--repo R] [--harness H] [--state S] [--waiting] [--all] [--json]
-  inspect  TARGET [--tail N] [--json]
-  paths    [add|rm PATH] [--device D] [--repo R] [--q TEXT] [--json]
+  ls         [--device D] [--repo R] [--harness H] [--state S] [--waiting] [--all] [--json]
+  inspect    TARGET [--tail N] [--json]
+  transcript TARGET [--final] [--last N] [--offset N] [--limit N] [--roles R1,R2] [--max-chars N] [--json]
+  paths      [add|rm PATH] [--device D] [--repo R] [--q TEXT] [--json]
 
 Peer Messaging:
   send     TO [MESSAGE...] [--message TEXT] [--stdin] [--session SID] [--thread ID] [--reply-to ID] [--json]
@@ -355,6 +356,64 @@ func cmdAgentsInspect(args []string, cio *IO) error {
 		for _, it := range ag.Tail {
 			cio.printf("  [%s] %s\n", it.Role, it.Text)
 		}
+	}
+	return nil
+}
+
+func cmdAgentsTranscript(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents transcript", flag.ContinueOnError)
+	finalOnly := fs.Bool("final", false, "return only the complete final assistant response")
+	lastN := fs.Int("last", 0, "return only the last N transcript entries")
+	offset := fs.Int("offset", 0, "starting item index (0-based)")
+	limit := fs.Int("limit", 0, "maximum number of entries to return")
+	rolesRaw := fs.String("roles", "", "comma-separated role filter (user,assistant,tool)")
+	maxChars := fs.Int("max-chars", 0, "total character budget (default 120000, max 512000)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: fleet agents transcript TARGET [--final] [--last N] [--offset N] [--limit N] [--roles user,assistant] [--max-chars N] [--json]")
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	var roles []string
+	if strings.TrimSpace(*rolesRaw) != "" {
+		for part := range strings.SplitSeq(*rolesRaw, ",") {
+			if clean := strings.TrimSpace(part); clean != "" {
+				roles = append(roles, clean)
+			}
+		}
+	}
+	req := agents.TranscriptRequest{
+		Target:    pos[0],
+		LastN:     *lastN,
+		Offset:    *offset,
+		Limit:     *limit,
+		Roles:     roles,
+		MaxChars:  *maxChars,
+		FinalOnly: *finalOnly,
+	}
+	var resp struct {
+		Transcript agents.TranscriptResult `json:"transcript"`
+	}
+	if err := client.Call(api, http.MethodPost, "/v1/agents/transcript", req, 30*time.Second, nil, &resp); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, resp)
+	}
+	tr := resp.Transcript
+	cio.printf("session: %s (%s on %s, source=%s, items=%d/%d, offset=%d, truncated=%v)\n",
+		tr.SessionID, tr.Harness, tr.Device, tr.Source, tr.ReturnedItems, tr.TotalItems, tr.Offset, tr.Truncated)
+	if tr.Warning != "" {
+		cio.printf("warning: %s\n", tr.Warning)
+	}
+	for _, it := range tr.Items {
+		cio.printf("\n[%s]\n%s\n", it.Role, it.Text)
 	}
 	return nil
 }
@@ -1512,25 +1571,26 @@ func cmdAgents(args []string, cio *IO) error {
 			return nil
 		}
 		handlers := map[string]func([]string, *IO) error{
-			"ls":       cmdAgentsList,
-			"inspect":  cmdAgentsInspect,
-			"paths":    cmdAgentsPaths,
-			"send":     cmdAgentsSend,
-			"inbox":    cmdAgentsInbox,
-			"ask":      cmdAgentsAsk,
-			"watches":  cmdAgentsWatches,
-			"unwatch":  cmdAgentsUnwatch,
-			"rename":   cmdAgentsRename,
-			"listen":   cmdAgentsListen,
-			"watch":    cmdAgentsWatch,
-			"spawn":    cmdAgentsSpawn,
-			"kill":     cmdAgentsKill,
-			"kill-all": cmdAgentsKillAll,
-			"wait":     cmdAgentsWait,
-			"relay":    cmdAgentsRelay,
-			"worker":   cmdAgentsWorker,
-			"jobs":     cmdAgentsJobs,
-			"routing":  cmdAgentsRouting,
+			"ls":         cmdAgentsList,
+			"inspect":    cmdAgentsInspect,
+			"transcript": cmdAgentsTranscript,
+			"paths":      cmdAgentsPaths,
+			"send":       cmdAgentsSend,
+			"inbox":      cmdAgentsInbox,
+			"ask":        cmdAgentsAsk,
+			"watches":    cmdAgentsWatches,
+			"unwatch":    cmdAgentsUnwatch,
+			"rename":     cmdAgentsRename,
+			"listen":     cmdAgentsListen,
+			"watch":      cmdAgentsWatch,
+			"spawn":      cmdAgentsSpawn,
+			"kill":       cmdAgentsKill,
+			"kill-all":   cmdAgentsKillAll,
+			"wait":       cmdAgentsWait,
+			"relay":      cmdAgentsRelay,
+			"worker":     cmdAgentsWorker,
+			"jobs":       cmdAgentsJobs,
+			"routing":    cmdAgentsRouting,
 		}
 		if fn, ok := handlers[args[0]]; ok {
 			return fn(args[1:], cio)

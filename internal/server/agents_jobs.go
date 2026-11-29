@@ -24,7 +24,7 @@ func recordAgentConfigPaths(fleet *core.Fleet, cfg agents.RoutingConfig) {
 }
 
 func recordAgentJobPath(fleet *core.Fleet, job agents.Job, bump bool) {
-	if fleet.Agents == nil || job.RepoPath == "" || job.Action == "kill" || job.Action == "kill-all" {
+	if fleet.Agents == nil || job.RepoPath == "" || job.Action == "kill" || job.Action == "kill-all" || job.Action == "transcript" {
 		return
 	}
 	_ = fleet.Agents.RecordPath(job.TargetDevice, job.RepoPath, agents.RepoNameFromPath(job.RepoPath), "spawn", bump)
@@ -257,6 +257,19 @@ func registerAgentActionRoutes(
 		return nil
 	}))
 
+	mux.HandleFunc("POST /v1/agents/transcript", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		var req agents.TranscriptRequest
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.FetchAgentTranscript(r.Context(), caller, req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"transcript": res})
+		return nil
+	}))
+
 	mux.HandleFunc("POST /v1/agents/worker/poll", route(false, handleAgentWorkerPoll(fleet)))
 	mux.HandleFunc("POST /v1/agents/worker/receipt", route(false, handleAgentWorkerReceipt(fleet)))
 }
@@ -291,10 +304,12 @@ func handleAgentWorkerPoll(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 	}
 }
 
+const maxWorkerReceiptBodyBytes = 2 << 20
+
 func handleAgentWorkerReceipt(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var rec agents.JobReceipt
-		if err := readJSONBody(r, &rec); err != nil {
+		if err := readJSONBodyLimit(r, &rec, maxWorkerReceiptBodyBytes); err != nil {
 			return err
 		}
 		job, err := fleet.Agents.RecordJobReceiptContext(r.Context(), c.Name, rec)

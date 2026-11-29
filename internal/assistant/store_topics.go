@@ -965,6 +965,24 @@ func (s *Store) queryTopicMaxIDsLocked(channelID string, epoch int, counts map[s
 	return maxIDs
 }
 
+// FindTopicByMessageSubstring returns the most recent topic_id in (channelID, epoch) containing needle.
+func (s *Store) FindTopicByMessageSubstring(channelID string, epoch int, needle string) string {
+	cleanNeedle := strings.TrimSpace(needle)
+	if cleanNeedle == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var tid string
+	_ = s.db.QueryRow(
+		`SELECT topic_id FROM assistant_messages
+		 WHERE channel_id = ? AND context_epoch = ? AND topic_id != '' AND instr(content, ?) > 0
+		 ORDER BY id DESC LIMIT 1`,
+		strings.TrimSpace(channelID), epoch, cleanNeedle,
+	).Scan(&tid)
+	return strings.TrimSpace(tid)
+}
+
 // GetActiveTopicFrontierGrant returns an active grant for (channelID, topicID), checking channel-wide fallback when needed.
 func (s *Store) GetActiveTopicFrontierGrant(channelID, topicID string, epoch int, now time.Time) (*FrontierGrant, error) {
 	s.mu.Lock()

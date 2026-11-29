@@ -73,12 +73,29 @@ var Tools = []ToolDef{
 		Name: "fleet_inspect_agent",
 		Description: "Inspect another agent session's cwd, git branch/status, pending permission/question prompts (pending_action, waiting_seconds), " +
 			"state timestamps (state_changed_at/state_age_seconds show when it entered its current state, e.g. finished to idle, whereas updated_at/age_seconds reflect periodic liveness pings), " +
-			"and recent conversation/tool activity.",
+			"and recent conversation/tool activity. Call fleet_agent_transcript when you need the complete untruncated transcript or final reply.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
 				"agent_id":   {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
 				"tail_limit": {Type: "integer", Description: "Optional maximum number of recent tail entries to return."},
+			},
+			Required: []string{"agent_id"},
+		},
+	},
+	{
+		Name:        "fleet_agent_transcript",
+		Description: "Fetch the full untruncated transcript (or complete final assistant response) for a Fleet agent session across devices.",
+		InputSchema: toolInputSchema{
+			Type: "object",
+			Properties: map[string]toolSchemaProp{
+				"agent_id":   {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
+				"final_only": {Type: "boolean", Description: "Return only the complete untruncated final assistant response."},
+				"last_n":     {Type: "integer", Description: "Return only the last N transcript entries."},
+				"offset":     {Type: "integer", Description: "Starting item index for pagination (0-based)."},
+				"limit":      {Type: "integer", Description: "Maximum number of entries to return."},
+				"roles":      {Type: "array", Description: "Optional role filter (user, assistant, tool).", Items: map[string]string{"type": "string"}},
+				"max_chars":  {Type: "integer", Description: "Total character budget (default 120000, max 512000)."},
 			},
 			Required: []string{"agent_id"},
 		},
@@ -584,6 +601,34 @@ func callAskAgent(ctx context.Context, api, harness, cwd string, ppid int, rawAr
 	return callJSON(ctx, api, "POST", "/v1/agents/ask", body, time.Duration(httpTimeout*float64(time.Second)))
 }
 
+func callAgentTranscript(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		AgentID   string   `json:"agent_id"`
+		FinalOnly bool     `json:"final_only"`
+		LastN     int      `json:"last_n"`
+		Offset    int      `json:"offset"`
+		Limit     int      `json:"limit"`
+		Roles     []string `json:"roles"`
+		MaxChars  int      `json:"max_chars"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	agentID := strings.TrimSpace(a.AgentID)
+	if agentID == "" {
+		return nil, errors.New("agent_id is required")
+	}
+	return callJSON(ctx, api, "POST", "/v1/agents/transcript", agents.TranscriptRequest{
+		Target:    agentID,
+		FinalOnly: a.FinalOnly,
+		LastN:     a.LastN,
+		Offset:    a.Offset,
+		Limit:     a.Limit,
+		Roles:     a.Roles,
+		MaxChars:  a.MaxChars,
+	}, 30*time.Second)
+}
+
 func callTool(ctx context.Context, name string, rawArgs json.RawMessage, apiURL, harness string, ppid int, cwd string, listener waiter.SessionListener) (any, error) {
 	api, err := client.ResolveAPI(apiURL)
 	if err != nil {
@@ -594,6 +639,8 @@ func callTool(ctx context.Context, name string, rawArgs json.RawMessage, apiURL,
 		return callListAgents(ctx, api, rawArgs)
 	case "fleet_inspect_agent":
 		return callInspectAgent(ctx, api, rawArgs)
+	case "fleet_agent_transcript":
+		return callAgentTranscript(ctx, api, rawArgs)
 	case "fleet_send_message":
 		return callSendMessageTool(ctx, api, harness, cwd, ppid, rawArgs)
 

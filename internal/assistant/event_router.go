@@ -224,10 +224,46 @@ func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.E
 	}
 }
 
+func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
+	if ch.ID == "events" {
+		return ""
+	}
+	if rawTID, ok := ev.Payload["topic_id"].(string); ok {
+		if cleanTID := strings.TrimSpace(rawTID); cleanTID != "" {
+			if t, err := e.store.GetTopic(cleanTID); err == nil && t != nil && t.ChannelID == ch.ID && t.ContextEpoch == ch.ContextEpoch {
+				if t.Status != TopicStatusOngoing {
+					_ = e.store.TouchTopic(t.ID, "", true)
+				}
+				return t.ID
+			}
+		}
+	}
+	if ev.Type == "agent.watch" {
+		if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
+			if tid := e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, sid); tid != "" {
+				if t, err := e.store.GetTopic(tid); err == nil && t != nil && t.ChannelID == ch.ID && t.ContextEpoch == ch.ContextEpoch {
+					if t.Status != TopicStatusOngoing {
+						_ = e.store.TouchTopic(t.ID, "", true)
+					}
+					return t.ID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func strVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
 func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	chID := cmp.Or(strings.TrimSpace(targetChannel), "fleet-ops")
-	if _, err := e.store.GetChannel(chID); err != nil {
+	ch, err := e.store.GetChannel(chID)
+	if err != nil || ch == nil {
 		chID = "fleet-ops"
+		ch, _ = e.store.GetChannel(chID)
 	}
 	inboxSource := "event"
 	switch ev.Type {
@@ -236,7 +272,11 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	case "agent.message":
 		inboxSource = "agent_message"
 	}
-	prompt := buildEventInboxPrompt(ev, chID)
+	var topicID string
+	if ch != nil {
+		topicID = e.resolveEventTopicID(*ch, ev)
+	}
+	prompt := buildEventInboxPrompt(ev, chID, topicID != "")
 	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
 	payload := map[string]any{
 		"event_id":   ev.ID,
@@ -244,13 +284,13 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 		"subject":    ev.Subject,
 		"prompt":     prompt,
 	}
-	if _, ins, err := e.store.EnqueueInbox(chID, inboxSource, dedupe, payload, ""); err == nil && ins {
-		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, Data: ev})
+	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
+		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
 		e.notify()
 	}
 }
 
-func buildEventInboxPrompt(ev events.Event, channelID string) string {
+func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
 	switch ev.Type {
 	case "agent.message":
 		fromSess, _ := ev.Payload["from_session"].(string)
@@ -292,8 +332,14 @@ func buildEventInboxPrompt(ev events.Event, channelID string) string {
 				details = append(details, "Pending action: "+string(b))
 			}
 		}
-		out := fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_inspect_agent` if you need full output/blocker details, then give a concise update in #%s.",
-			harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
+		var out string
+		if resumedTopic {
+			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (such as saving outputs or follow-up steps), call `fleet_agent_transcript` or `fleet_inspect_agent` if you need the full untruncated response/blocker details, then give a concise update in #%s.",
+				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
+		} else {
+			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_agent_transcript` or `fleet_inspect_agent` if you need full untruncated output/blocker details, then give a concise update in #%s.",
+				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
+		}
 		if len(details) > 0 {
 			out += "\n" + strings.Join(details, "\n")
 		}

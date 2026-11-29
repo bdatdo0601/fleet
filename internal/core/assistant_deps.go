@@ -29,6 +29,18 @@ func (d *assistantDeps) InspectAgent(target string) (any, error) {
 	return d.fleet.Agents.GetSession(target)
 }
 
+func (d *assistantDeps) FetchAgentTranscript(ctx context.Context, req assistant.AgentTranscriptRequest) (any, error) {
+	return d.fleet.FetchAgentTranscript(ctx, InternalAdminCaller(), agents.TranscriptRequest{
+		Target:    req.Target,
+		LastN:     req.LastN,
+		Offset:    req.Offset,
+		Limit:     req.Limit,
+		Roles:     req.Roles,
+		MaxChars:  req.MaxChars,
+		FinalOnly: req.FinalOnly,
+	})
+}
+
 func (d *assistantDeps) SendAgentMessage(fromChannel, to, body, threadID string, replyTo *int64) (any, error) {
 	known, err := d.fleet.ActiveDeviceNames()
 	if err != nil {
@@ -106,6 +118,7 @@ func toAssistantWatchInfo(w agents.Watch) assistant.AgentWatchInfo {
 	return assistant.AgentWatchInfo{
 		ID:            w.ID,
 		ChannelID:     ch,
+		TopicID:       w.TopicID,
 		TargetSession: w.TargetSession,
 		TargetDevice:  w.TargetDevice,
 		TargetName:    w.TargetName,
@@ -120,10 +133,12 @@ func (d *assistantDeps) WatchAgent(req assistant.AgentWatchRequest) (assistant.A
 	w, err := d.fleet.Agents.CreateWatch(agents.CreateWatchParams{
 		WatcherDevice:  agents.AssistantDevice,
 		WatcherSession: agents.AssistantSessionID(req.ChannelID),
+		TopicID:        req.TopicID,
 		Target:         req.Target,
 		Events:         req.Events,
 		Once:           req.Once,
 		AllowPending:   true,
+		PendingOnly:    req.PendingOnly,
 	})
 	if err != nil {
 		return assistant.AgentWatchInfo{}, err

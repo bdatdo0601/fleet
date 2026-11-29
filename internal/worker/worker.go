@@ -23,6 +23,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/session"
+	"github.com/bdatdo0601/fleet/internal/transcript"
 	"github.com/bdatdo0601/fleet/internal/usage"
 )
 
@@ -43,6 +44,7 @@ type LocalReceipt struct {
 	Harness      string `json:"harness"`
 	Backend      string `json:"backend"`
 	Status       string `json:"status"`
+	ResultJSON   string `json:"result_json,omitempty"`
 	Error        string `json:"error,omitempty"`
 	Acked        bool   `json:"acked"`
 	CreatedAt    string `json:"created_at"`
@@ -63,6 +65,7 @@ type Opts struct {
 	SessionExists    func(harness, name string) (bool, string)
 	LaunchFn         func(job agents.Job, useTmux bool, stdout, stderr io.Writer) (string, error)
 	KillFn           func(job agents.Job, stdout, stderr io.Writer) (string, error)
+	TranscriptFn     func(req agents.TranscriptRequest) (agents.TranscriptResult, error)
 }
 
 func pidAlive(pid int) bool {
@@ -243,6 +246,7 @@ func postReceipt(ctx context.Context, api string, r LocalReceipt) error {
 		RawSessionID: r.RawSessionID,
 		Backend:      r.Backend,
 		Status:       r.Status,
+		ResultJSON:   r.ResultJSON,
 		Error:        r.Error,
 	}, 15*time.Second, nil, nil)
 }
@@ -318,7 +322,50 @@ func processKillJob(ctx context.Context, api, rPath string, job agents.Job, rec 
 	return saveLocalReceipt(rPath, rec)
 }
 
+func processTranscriptJob(ctx context.Context, api string, job agents.Job, rec LocalReceipt, opts Opts) error {
+	var req agents.TranscriptRequest
+	if err := json.Unmarshal([]byte(job.Prompt), &req); err != nil {
+		rec.Status = "failed"
+		rec.Error = fmt.Sprintf("invalid transcript request payload: %v", err)
+		return postReceipt(ctx, api, rec)
+	}
+	if req.Harness == "" {
+		req.Harness = job.Harness
+	}
+	readFn := opts.TranscriptFn
+	if readFn == nil {
+		readFn = transcript.ReadFull
+	}
+	res, err := readFn(req)
+	if err != nil {
+		rec.Status = "failed"
+		rec.Error = err.Error()
+		return postReceipt(ctx, api, rec)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		rec.Status = "failed"
+		rec.Error = err.Error()
+		return postReceipt(ctx, api, rec)
+	}
+	rec.Status = "launched"
+	rec.Backend = "transcript"
+	rec.ResultJSON = string(raw)
+	return postReceipt(ctx, api, rec)
+}
+
 func processJob(ctx context.Context, api, localStateDir string, job agents.Job, opts Opts) error {
+	if job.Action == "transcript" {
+		rec := LocalReceipt{
+			JobID:        job.ID,
+			ReceiptID:    fmt.Sprintf("rcpt-%s-%d", job.ID, time.Now().UnixNano()),
+			AttemptCount: job.AttemptCount,
+			SessionName:  job.SessionName,
+			Harness:      job.Harness,
+			CreatedAt:    registry.NowISO(),
+		}
+		return processTranscriptJob(ctx, api, job, rec, opts)
+	}
 	rPath := receiptPath(localStateDir, job.ID)
 	if existing, ok := loadLocalReceipt(rPath); ok && shouldShortCircuitReceipt(existing, job) {
 		if !existing.Acked {
