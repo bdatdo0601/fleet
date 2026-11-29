@@ -378,6 +378,23 @@ type MCPServerStatus struct {
 	OAuthScope      string   `json:"oauth_scope,omitempty"`
 }
 
+// MCPRestartResult summarizes restarting one configured MCP server and re-discovering its tools.
+type MCPRestartResult struct {
+	Name              string   `json:"name"`
+	Transport         string   `json:"transport,omitempty"`
+	LoadMode          string   `json:"load_mode,omitempty"`
+	Status            string   `json:"status"`
+	WasConnected      bool     `json:"was_connected"`
+	PreviousToolCount int      `json:"previous_tool_count"`
+	ToolCount         int      `json:"tool_count"`
+	Tools             []string `json:"tools,omitempty"`
+	AddedTools        []string `json:"added_tools,omitempty"`
+	RemovedTools      []string `json:"removed_tools,omitempty"`
+	ActiveInTopic     bool     `json:"active_in_topic,omitempty"`
+	Error             string   `json:"error,omitempty"`
+	NextStep          string   `json:"next_step,omitempty"`
+}
+
 type mcpClientConn struct {
 	cfg             MCPServerConfig
 	cmd             *exec.Cmd
@@ -476,6 +493,15 @@ func (m *MCPManager) OAuth() *MCPOAuthManager {
 	return m.oauth
 }
 
+// IsConnected reports whether the named MCP server currently has an active started connection.
+func (m *MCPManager) IsConnected(name string) bool {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	m.mu.Lock()
+	conn := m.conns[clean]
+	m.mu.Unlock()
+	return conn != nil && conn.isStarted()
+}
+
 // ResetServer closes and evicts any cached connection for name so the next call re-initializes cleanly.
 func (m *MCPManager) ResetServer(name string) {
 	clean := strings.ToLower(strings.TrimSpace(name))
@@ -488,6 +514,105 @@ func (m *MCPManager) ResetServer(name string) {
 	if ok && conn != nil {
 		conn.close()
 	}
+}
+
+// RestartServer closes any active connection for name, starts a fresh connection/session, and re-discovers tools.
+func (m *MCPManager) RestartServer(ctx context.Context, name string) (MCPRestartResult, error) {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	m.mu.Lock()
+	cfg, ok := m.configs[clean]
+	if !ok {
+		m.mu.Unlock()
+		return MCPRestartResult{}, fmt.Errorf("MCP server %q not enabled", clean)
+	}
+	oldConn := m.conns[clean]
+	reader := m.reader
+	newConn := &mcpClientConn{cfg: cfg, httpClient: m.httpClient, oauth: m.oauth}
+	// Acquire newConn.mu before publishing in m.conns (lock order: m.mu -> conn.mu).
+	newConn.mu.Lock()
+	m.conns[clean] = newConn
+	m.mu.Unlock()
+
+	var wasConnected bool
+	var prevNames []string
+	if oldConn != nil {
+		oldConn.mu.Lock()
+		wasConnected = oldConn.started
+		if len(oldConn.tools) > 0 {
+			prevNames = make([]string, 0, len(oldConn.tools))
+			for _, t := range oldConn.tools {
+				prevNames = append(prevNames, t.RemoteName)
+			}
+		}
+		oldConn.resetStdioLocked()
+		oldConn.mu.Unlock()
+	}
+
+	if err := newConn.ensureStartedLocked(ctx, reader); err != nil {
+		newConn.mu.Unlock()
+		m.mu.Lock()
+		if m.conns[clean] == newConn {
+			delete(m.conns, clean)
+		}
+		m.mu.Unlock()
+		return MCPRestartResult{
+			Name:              clean,
+			Transport:         cfg.Transport,
+			LoadMode:          NormalizeMCPLoadMode(cfg.LoadMode),
+			Status:            "error",
+			WasConnected:      wasConnected,
+			PreviousToolCount: len(prevNames),
+			Error:             err.Error(),
+		}, err
+	}
+
+	nextTools := append([]ExternalTool(nil), newConn.tools...)
+	newConn.mu.Unlock()
+
+	nextNames := make([]string, 0, len(nextTools))
+	for _, t := range nextTools {
+		nextNames = append(nextNames, t.RemoteName)
+	}
+	var added, removed []string
+	if wasConnected {
+		added, removed = diffStringSets(prevNames, nextNames)
+	}
+	return MCPRestartResult{
+		Name:              clean,
+		Transport:         cfg.Transport,
+		LoadMode:          NormalizeMCPLoadMode(cfg.LoadMode),
+		Status:            "restarted",
+		WasConnected:      wasConnected,
+		PreviousToolCount: len(prevNames),
+		ToolCount:         len(nextNames),
+		Tools:             nextNames,
+		AddedTools:        added,
+		RemovedTools:      removed,
+	}, nil
+}
+
+func diffStringSets(prev, next []string) (added, removed []string) {
+	prevSet := make(map[string]bool, len(prev))
+	for _, s := range prev {
+		prevSet[s] = true
+	}
+	nextSet := make(map[string]bool, len(next))
+	for _, s := range next {
+		nextSet[s] = true
+	}
+	for s := range nextSet {
+		if !prevSet[s] {
+			added = append(added, s)
+		}
+	}
+	for s := range prevSet {
+		if !nextSet[s] {
+			removed = append(removed, s)
+		}
+	}
+	slices.Sort(added)
+	slices.Sort(removed)
+	return added, removed
 }
 
 func mcpConfigEqual(a, b MCPServerConfig) bool {
@@ -804,6 +929,7 @@ func (c *mcpClientConn) finishStdioWaitLocked() {
 		c.cmd = nil
 	}
 	c.reader = nil
+	c.tools = nil
 	c.setSessionID("")
 	c.protocolVersion = ""
 	c.started = false
@@ -817,6 +943,10 @@ func (c *mcpClientConn) resetStdioLocked() {
 func (c *mcpClientConn) ensureStarted(ctx context.Context, opReader OPReaderFunc) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.ensureStartedLocked(ctx, opReader)
+}
+
+func (c *mcpClientConn) ensureStartedLocked(ctx context.Context, opReader OPReaderFunc) error {
 	if c.started {
 		return nil
 	}

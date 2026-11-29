@@ -1096,6 +1096,14 @@ func registerAssistantMCPRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"servers": servers, "statuses": statuses})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/mcp/{name}/restart", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		res, err := fleet.Assistant.RestartMCPServer(r.Context(), r.PathValue("name"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
 	mux.HandleFunc("POST /v1/assistant/mcp/{name}/oauth/start", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			RedirectURI string `json:"redirect_uri"`

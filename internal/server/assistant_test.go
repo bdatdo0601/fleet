@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -977,5 +978,74 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 	}
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=1", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
 		t.Fatalf("expected merged source topic removed, got %d (%s)", st, string(b))
+	}
+}
+
+func TestAssistantMCPRestartEndpoint(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	var mu sync.Mutex
+	toolsList := []string{"ping"}
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			mu.Lock()
+			list := append([]string(nil), toolsList...)
+			mu.Unlock()
+			items := make([]map[string]any, 0, len(list))
+			for _, name := range list {
+				items = append(items, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": items}})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	cfg := assistant.DefaultConfig()
+	cfg.MCPServers = []assistant.MCPServerConfig{
+		{Name: "ext", Transport: "http", URL: mcpSrv.URL, Enabled: true},
+		{Name: "disabled_ext", Transport: "http", URL: mcpSrv.URL, Enabled: false},
+	}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm initial connection so tools/list caches ["ping"].
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"ping"`) {
+		t.Fatalf("GET /v1/assistant/mcp unexpected: %d %s", st, string(b))
+	}
+
+	// Expose a new capability and restart via POST /v1/assistant/mcp/ext/restart.
+	mu.Lock()
+	toolsList = []string{"ping", "new_tool"}
+	mu.Unlock()
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/mcp/ext/restart", http.MethodPost, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/mcp/ext/restart expected 200, got %d (%s)", st, string(body))
+	}
+	var res assistant.MCPRestartResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode restart response: %v (%s)", err, string(body))
+	}
+	if res.Status != "restarted" || !res.WasConnected || res.ToolCount != 2 || len(res.AddedTools) != 1 || res.AddedTools[0] != "new_tool" {
+		t.Fatalf("unexpected restart result: %+v", res)
+	}
+
+	// Unknown server returns 404; disabled server returns 400.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/mcp/missing/restart", http.MethodPost, "", nil, ""); st != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown server, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/mcp/disabled_ext/restart", http.MethodPost, "", nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disabled server, got %d", st)
 	}
 }

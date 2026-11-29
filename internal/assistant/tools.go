@@ -415,6 +415,11 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 		makeToolSpec("mcp_test", "Run an initialize + tools/list handshake test on a configured MCP server.", schemaObj(map[string]any{
 			"name": strProp("Configured MCP server name"),
 		}, "name")),
+		makeToolSpec("mcp_restart", "Restart one or more configured MCP servers (stops running stdio process or clears HTTP session/tool cache, reconnects, and re-discovers tools) so newly added or updated capabilities become available on the next round.", schemaObj(map[string]any{
+			"name":  strProp("Single configured MCP server name to restart"),
+			"names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of MCP server names to restart"},
+			"all":   boolProp("When true, restart all enabled default MCP servers plus any currently connected or topic-active on_demand MCP servers (without waking dormant on_demand servers)"),
+		})),
 		makeToolSpec("mcp_configure", "Add or update an external/internal stdio or HTTP/SSE MCP server in assistant.json (approval-gated; partial updates preserve omitted fields; use op:// in env_refs/header_refs/oauth.client_secret_op_ref for secrets, and optional oauth for Google Workspace or OAuth 2.0/2.1 MCP servers).", schemaObj(map[string]any{
 			"name":        strProp("Server slug ([a-z0-9][a-z0-9_-]*)"),
 			"transport":   strProp("stdio or http"),
@@ -511,7 +516,7 @@ func isCredentialTool(name string) bool {
 
 func isMCPManageTool(name string) bool {
 	switch name {
-	case "mcp_list", "mcp_activate", "mcp_test", "mcp_configure", "mcp_remove", "mcp_oauth_connect":
+	case "mcp_list", "mcp_activate", "mcp_test", "mcp_restart", "mcp_configure", "mcp_remove", "mcp_oauth_connect":
 		return true
 	default:
 		return false
@@ -1580,29 +1585,55 @@ func parseMCPServerFromArgs(args map[string]any, existing *MCPServerConfig) MCPS
 	return NormalizeMCPServerConfig(srv)
 }
 
+func (e *Engine) execMCPListTool(ctx context.Context, cfg Config) any {
+	view := cfg.View("")
+	var statuses []MCPServerStatus
+	if e.mcp != nil {
+		statuses = e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
+	}
+	skillBindings := map[string][]string{}
+	if v, err := e.vault(); err == nil && v != nil {
+		if skills, sErr := v.ListSkills(); sErr == nil {
+			for _, sk := range skills {
+				for _, srvName := range sk.MCPServers {
+					skillBindings[srvName] = appendUniqueString(skillBindings[srvName], sk.Name)
+				}
+			}
+			for srvName := range skillBindings {
+				slices.Sort(skillBindings[srvName])
+			}
+		}
+	}
+	return map[string]any{"servers": view.MCPServers, "statuses": statuses, "skill_bindings": skillBindings}
+}
+
+func (e *Engine) execMCPTestTool(ctx context.Context, cfg Config, name string) (any, error) {
+	srvName := strings.ToLower(name)
+	for _, srv := range cfg.MCPServers {
+		if srv.Name != srvName {
+			continue
+		}
+		if e.mcp == nil {
+			return nil, newErr("MCP manager unavailable", http.StatusServiceUnavailable)
+		}
+		tools, err := e.mcp.TestServer(ctx, srv)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(tools))
+		for _, t := range tools {
+			names = append(names, t.RemoteName)
+		}
+		return map[string]any{"name": srv.Name, "transport": srv.Transport, "tool_count": len(tools), "tools": names}, nil
+	}
+	return nil, newErr(fmt.Sprintf("MCP server %q not found", srvName), http.StatusNotFound)
+}
+
 func (e *Engine) dispatchMCPManageTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	cfg := e.Config()
 	switch name {
 	case "mcp_list":
-		view := cfg.View("")
-		var statuses []MCPServerStatus
-		if e.mcp != nil {
-			statuses = e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
-		}
-		skillBindings := map[string][]string{}
-		if v, err := e.vault(); err == nil && v != nil {
-			if skills, sErr := v.ListSkills(); sErr == nil {
-				for _, sk := range skills {
-					for _, srvName := range sk.MCPServers {
-						skillBindings[srvName] = appendUniqueString(skillBindings[srvName], sk.Name)
-					}
-				}
-				for srvName := range skillBindings {
-					slices.Sort(skillBindings[srvName])
-				}
-			}
-		}
-		return map[string]any{"servers": view.MCPServers, "statuses": statuses, "skill_bindings": skillBindings}, nil
+		return e.execMCPListTool(ctx, cfg), nil
 	case "mcp_activate":
 		var names []string
 		if single := strArg(args, "name"); single != "" {
@@ -1614,24 +1645,9 @@ func (e *Engine) dispatchMCPManageTool(ctx context.Context, name string, args ma
 		}
 		return map[string]any{"activated": e.activateAndLoadMCPServers(ctx, tctx, names)}, nil
 	case "mcp_test":
-		srvName := strings.ToLower(strArg(args, "name"))
-		for _, srv := range cfg.MCPServers {
-			if srv.Name == srvName {
-				if e.mcp == nil {
-					return nil, newErr("MCP manager unavailable", http.StatusServiceUnavailable)
-				}
-				tools, err := e.mcp.TestServer(ctx, srv)
-				if err != nil {
-					return nil, err
-				}
-				names := make([]string, 0, len(tools))
-				for _, t := range tools {
-					names = append(names, t.RemoteName)
-				}
-				return map[string]any{"name": srv.Name, "transport": srv.Transport, "tool_count": len(tools), "tools": names}, nil
-			}
-		}
-		return nil, newErr(fmt.Sprintf("MCP server %q not found", srvName), http.StatusNotFound)
+		return e.execMCPTestTool(ctx, cfg, strArg(args, "name"))
+	case "mcp_restart":
+		return e.execMCPRestartTool(ctx, args, tctx)
 	case "mcp_configure":
 		return e.execMCPConfigureTool(ctx, args, rawArgs, tctx)
 	case "mcp_remove":
@@ -1641,6 +1657,118 @@ func (e *Engine) dispatchMCPManageTool(ctx context.Context, name string, args ma
 	default:
 		return nil, newErr("unknown MCP tool "+name, http.StatusBadRequest)
 	}
+}
+
+func (e *Engine) resolveMCPRestartTargets(args map[string]any, tctx *toolExecContext) (targets []string, explicitSet map[string]bool, byName map[string]MCPServerConfig, activeSet map[string]bool, err error) {
+	explicitSet = make(map[string]bool)
+	var explicit []string
+	addExplicit := func(raw string) {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		if clean == "" || explicitSet[clean] {
+			return
+		}
+		explicitSet[clean] = true
+		explicit = append(explicit, clean)
+	}
+	addExplicit(strArg(args, "name"))
+	for _, s := range strSliceArg(args, "names") {
+		addExplicit(s)
+	}
+	all := boolArg(args, "all")
+	if !all && len(explicit) == 0 {
+		return nil, nil, nil, nil, newErr("name, names, or all=true is required", http.StatusBadRequest)
+	}
+	byName = make(map[string]MCPServerConfig)
+	for _, raw := range e.Config().MCPServers {
+		srv := NormalizeMCPServerConfig(raw)
+		if srv.Name != "" {
+			byName[srv.Name] = srv
+		}
+	}
+	if tctx != nil {
+		activeSet = e.activeMCPServerSet(tctx.ChannelID, tctx.TopicID)
+	}
+	if !all {
+		return explicit, explicitSet, byName, activeSet, nil
+	}
+	seen := make(map[string]bool)
+	for name, srv := range byName {
+		if !srv.Enabled {
+			continue
+		}
+		isDefault := NormalizeMCPLoadMode(srv.LoadMode) == MCPLoadModeDefault
+		isConnected := e.mcp != nil && e.mcp.IsConnected(name)
+		if isDefault || isConnected || activeSet[name] {
+			targets = append(targets, name)
+			seen[name] = true
+		}
+	}
+	slices.Sort(targets)
+	for _, name := range explicit {
+		if !seen[name] {
+			targets = append(targets, name)
+			seen[name] = true
+		}
+	}
+	return targets, explicitSet, byName, activeSet, nil
+}
+
+func (e *Engine) execMCPRestartTool(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
+	targets, explicitSet, byName, activeSet, err := e.resolveMCPRestartTargets(args, tctx)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]MCPRestartResult, 0, len(targets))
+	for _, name := range targets {
+		srv, ok := byName[name]
+		if !ok {
+			results = append(results, MCPRestartResult{
+				Name:   name,
+				Status: "not_found",
+				Error:  fmt.Sprintf("MCP server %q not configured", name),
+			})
+			continue
+		}
+		if !srv.Enabled {
+			results = append(results, MCPRestartResult{
+				Name:      srv.Name,
+				Transport: srv.Transport,
+				LoadMode:  NormalizeMCPLoadMode(srv.LoadMode),
+				Status:    "disabled",
+				Error:     fmt.Sprintf("MCP server %q is disabled", srv.Name),
+			})
+			continue
+		}
+		res, rErr := e.RestartMCPServer(ctx, srv.Name)
+		if tctx != nil && tctx.ToolsDirty != nil {
+			tctx.ToolsDirty.Store(true)
+		}
+		if res.Status == "oauth_required" && tctx != nil && tctx.Widgets != nil {
+			appendWidget(tctx.Widgets, buildMCPOAuthWidget(srv, MCPOAuthStatus{}))
+		}
+		if rErr != nil {
+			res.Name = srv.Name
+			res.Transport = srv.Transport
+			res.LoadMode = NormalizeMCPLoadMode(srv.LoadMode)
+			res.Status = "error"
+			res.Error = rErr.Error()
+			results = append(results, res)
+			continue
+		}
+		if res.Status == "restarted" && tctx != nil {
+			switch {
+			case NormalizeMCPLoadMode(srv.LoadMode) == MCPLoadModeDefault:
+				res.ActiveInTopic = true
+			case explicitSet[srv.Name]:
+				e.activateMCPServers(tctx.ChannelID, tctx.TopicID, []string{srv.Name})
+				res.ActiveInTopic = true
+			default:
+				res.ActiveInTopic = activeSet[srv.Name]
+			}
+		}
+		results = append(results, res)
+	}
+	return map[string]any{"restarted": results}, nil
 }
 
 func buildMCPOAuthWidget(srv MCPServerConfig, st MCPOAuthStatus) WidgetPayload {

@@ -47,6 +47,7 @@ Subcommands:
   node-install    (lighthouse) install & start gui/<uid> host fleet-node daemon
   node-uninstall  (lighthouse) stop & remove the lighthouse host fleet-node LaunchAgent
   mcp-auth        authorize or revoke OAuth 2.0/2.1 for an HTTP MCP server (e.g. Google Workspace)
+  mcp-restart     restart a configured MCP server and re-discover its tools
 `
 }
 
@@ -77,6 +78,7 @@ func cmdAssistant(args []string, cio *IO) error {
 		"node-install":      cmdAssistantNodeInstall,
 		"node-uninstall":    cmdAssistantNodeUninstall,
 		"mcp-auth":          cmdAssistantMCPAuth,
+		"mcp-restart":       cmdAssistantMCPRestart,
 	}
 	sub, rest := args[0], args[1:]
 	fn, ok := handlers[sub]

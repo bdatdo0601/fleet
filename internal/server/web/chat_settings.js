@@ -179,6 +179,36 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
             );
           }
         }
+        if (srv.enabled) {
+          const restartBtn = el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Restart",
+            onclick: async () => {
+              restartBtn.disabled = true;
+              restartBtn.textContent = "Restarting...";
+              try {
+                const r = await api("POST", `/v1/assistant/mcp/${encodeURIComponent(srv.name)}/restart`);
+                if (r && r.status === "oauth_required") {
+                  toast(r.next_step || `${srv.name} requires OAuth sign-in`, "warn");
+                } else {
+                  const count = r && typeof r.tool_count === "number" ? r.tool_count : 0;
+                  const added = r && Array.isArray(r.added_tools) ? r.added_tools.length : 0;
+                  const removed = r && Array.isArray(r.removed_tools) ? r.removed_tools.length : 0;
+                  const diff = added || removed ? ` (+${added}/-${removed})` : "";
+                  toast(`Restarted ${srv.name} (${count} tool(s)${diff})`, "ok");
+                }
+              } catch (err) {
+                toast(err.message, "error");
+              } finally {
+                restartBtn.disabled = false;
+                restartBtn.textContent = "Restart";
+                await loadMCPStatus();
+              }
+            },
+          });
+          actions.push(restartBtn);
+        }
         const loadMode = srv.load_mode === "on_demand" ? "on_demand" : "default";
         let detail = "";
         if (st.error) {

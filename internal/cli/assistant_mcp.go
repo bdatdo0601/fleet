@@ -55,6 +55,41 @@ func cmdAssistantMCPAuth(args []string, cio *IO) error {
 	return runLoopbackMCPOAuth(api, srvName, *port, *redirectURI, *noOpen, cio)
 }
 
+func cmdAssistantMCPRestart(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("assistant mcp-restart", flag.ContinueOnError)
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+		return errors.New("usage: fleet assistant mcp-restart <server-name>")
+	}
+	srvName := strings.ToLower(strings.TrimSpace(pos[0]))
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	var out assistant.MCPRestartResult
+	if err := client.Call(api, http.MethodPost, "/v1/assistant/mcp/"+url.PathEscape(srvName)+"/restart", nil, 35*time.Second, nil, &out); err != nil {
+		return err
+	}
+	if out.Status == "oauth_required" {
+		cio.printf("warning: MCP server %q requires OAuth authorization: %s\n", cmp.Or(out.Name, srvName), out.NextStep)
+		return nil
+	}
+	cio.info(fmt.Sprintf("restarted MCP server %q (%d tool(s))", cmp.Or(out.Name, srvName), out.ToolCount))
+	if len(out.AddedTools) > 0 {
+		cio.info(fmt.Sprintf("added: %s", strings.Join(out.AddedTools, ", ")))
+	}
+	if len(out.RemovedTools) > 0 {
+		cio.info(fmt.Sprintf("removed: %s", strings.Join(out.RemovedTools, ", ")))
+	}
+	if len(out.Tools) > 0 {
+		cio.info(fmt.Sprintf("tools: %s", strings.Join(out.Tools, ", ")))
+	}
+	return nil
+}
+
 func startMCPOAuthFlow(api, srvName, redir string) (assistant.MCPOAuthStartResult, error) {
 	var out assistant.MCPOAuthStartResult
 	err := client.Call(api, http.MethodPost, "/v1/assistant/mcp/"+url.PathEscape(srvName)+"/oauth/start", map[string]string{

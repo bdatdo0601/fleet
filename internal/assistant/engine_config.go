@@ -517,6 +517,59 @@ func (e *Engine) RevokeMCPOAuth(serverName string) error {
 	return nil
 }
 
+// RestartMCPServer closes any active connection/process for serverName, reconnects, and re-discovers its tools.
+func (e *Engine) RestartMCPServer(ctx context.Context, serverName string) (MCPRestartResult, error) {
+	if e.mcp == nil {
+		return MCPRestartResult{}, newErr("MCP manager unavailable", http.StatusServiceUnavailable)
+	}
+	srv, err := e.findMCPServer(serverName)
+	if err != nil {
+		return MCPRestartResult{}, err
+	}
+	if !srv.Enabled {
+		return MCPRestartResult{}, newErr(fmt.Sprintf("MCP server %q is disabled", srv.Name), http.StatusBadRequest)
+	}
+	if srv.OAuth != nil && srv.OAuth.Enabled && e.mcp.OAuth() != nil && !e.mcp.OAuth().TokenStatus(srv.Name).Authorized && srv.OAuth.RefreshTokenOPRef == "" {
+		e.mcp.ResetServer(srv.Name)
+		return MCPRestartResult{
+			Name:      srv.Name,
+			Transport: srv.Transport,
+			LoadMode:  NormalizeMCPLoadMode(srv.LoadMode),
+			Status:    "oauth_required",
+			NextStep:  fmt.Sprintf("Use the in-chat Connect OAuth card, click Connect OAuth in Settings, or run 'fleet assistant mcp-auth %s' on your Mac.", srv.Name),
+		}, nil
+	}
+	rCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		rCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	res, err := e.mcp.RestartServer(rCtx, srv.Name)
+	if err != nil {
+		return res, newErr(err.Error(), http.StatusBadGateway)
+	}
+	if e.deps != nil {
+		_, _, _ = e.deps.PublishEvent(events.Event{
+			Type:      "mcp.restarted",
+			Severity:  "info",
+			Source:    "assistant",
+			Subject:   srv.Name,
+			DedupeKey: fmt.Sprintf("mcp-restart:%s:%d", srv.Name, time.Now().UTC().UnixNano()),
+			Title:     fmt.Sprintf("MCP restarted: %s", srv.Name),
+			Summary:   fmt.Sprintf("Restarted MCP server %q (%d tool(s) ready, +%d/-%d).", srv.Name, res.ToolCount, len(res.AddedTools), len(res.RemovedTools)),
+			Payload: map[string]any{
+				"server":              srv.Name,
+				"tool_count":          res.ToolCount,
+				"previous_tool_count": res.PreviousToolCount,
+				"added_tools":         res.AddedTools,
+				"removed_tools":       res.RemovedTools,
+			},
+		})
+	}
+	return res, nil
+}
+
 // TestConnection verifies OpenRouter connectivity and model response.
 func (e *Engine) TestConnection(ctx context.Context) error {
 	cfg, err := e.resolveRuntimeConfig(ctx)

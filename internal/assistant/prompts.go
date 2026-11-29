@@ -272,6 +272,7 @@ func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel,
 	}
 	sysStatic.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files — reading a skill automatically activates any `on_demand` MCP servers listed in its `mcp_servers` frontmatter for the rest of the turn and topic. Use `skill_search` + `skill_fetch` to discover/preview `skills.sh` or GitHub (`owner/repo@skill`) playbooks, `skill_install` (approval-gated, direct chat only) to install bundles, `skill_write` to author or adapt skills to Fleet tools, and `skill_remove` to uninstall. Bundled skill scripts are non-executable on the host and must only be inspected or run inside `sandbox_exec` if needed.\n")
 	sysStatic.WriteString("When asked to audit or reorganize skills and MCPs to reduce context bloat, inspect `mcp_list` (which includes `load_mode` and `skill_bindings`) and `skill_list`: keep everyday core MCPs on `load_mode: \"default\"`, move specialized MCPs to `load_mode: \"on_demand\"` via partial `mcp_configure(name, load_mode=\"on_demand\")`, and bind them in focused `SKILL.md` frontmatter (`mcp_servers: [...]`) with `skill_write`.\n")
+	sysStatic.WriteString("Use `mcp_restart` to restart a configured stdio or HTTP MCP server and re-discover its tools immediately (e.g., after updating an MCP binary/package or enabling a new server-side capability) without restarting `fleet serve`.\n")
 	if onDemandSection := buildOnDemandMCPPromptSection(e.Config(), skills); onDemandSection != "" {
 		sysStatic.WriteString(onDemandSection)
 	}
@@ -428,7 +429,7 @@ func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string
 	var b strings.Builder
 	b.WriteString("\n## Execution & Tool Routing (Pick the Right Tool First)\n")
 	b.WriteString("- **Your own config & models (`assistant.json`):** ALWAYS use `assistant_config_get` / `assistant_config_update` (models, routing, quiet hours, `host_access`, `sandbox`, `extra_vaults`, `local_llm`, `transcribe`, `discord`, `channel_model`). Never use `host_*` (blocked) or `fleet_spawn_agent` to change assistant settings.\n")
-	b.WriteString("- **MCP servers & credentials:** Use `mcp_list`, `mcp_configure`, `mcp_oauth_connect`, `mcp_test`, `mcp_remove`, and `onepassword_*` / `http_request_with_credential`. Only spawn the lighthouse worker if a *stdio* MCP needs a missing host binary installed.\n")
+	b.WriteString("- **MCP servers & credentials:** Use `mcp_list`, `mcp_activate`, `mcp_restart`, `mcp_configure`, `mcp_oauth_connect`, `mcp_test`, `mcp_remove`, and `onepassword_*` / `http_request_with_credential`. Only spawn the lighthouse worker if a *stdio* MCP needs a missing host binary installed.\n")
 	if ha.Enabled && (len(ha.Paths) > 0 || ha.AllowExec) {
 		rwNote := "`/tmp` only (no `read_write` mounts configured)"
 		if len(rwMounts) > 0 {
@@ -504,7 +505,7 @@ func (e *Engine) buildOPPromptSection(ctx context.Context) string {
 		b.WriteString("Accessible vaults: " + strings.Join(names, ", ") + "\n")
 	}
 	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential`, and `onepassword_store_item` to inspect item metadata/op:// references and inject credentials at runtime without ever requesting or displaying plaintext secrets.\n")
-	b.WriteString("For external or internal MCP setup, use `mcp_list`, `mcp_activate`, `mcp_configure` (approval-gated; pass secrets via `op://` in `env_refs`, `header_refs`, or `oauth.client_secret_op_ref`, never plaintext; for official Google Workspace MCPs use `transport: \"http\"` with primary `/mcp/v1` endpoints like `https://gmailmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, or `https://drivemcp.googleapis.com/mcp/v1` — Fleet supports `2026-07-28` form elicitation natively — and `oauth: {\"enabled\":true,\"provider\":\"google\",\"client_id\":\"...\",\"client_secret_op_ref\":\"op://...\",\"scopes\":[...]}`, NOT stdio wrappers like `uvx workspace-mcp`), `mcp_oauth_connect` (attaches an interactive sign-in card in `#chat` whenever OAuth sign-in or re-authorization is needed), and `mcp_test`.\n")
+	b.WriteString("For external or internal MCP setup, use `mcp_list`, `mcp_activate`, `mcp_restart`, `mcp_configure` (approval-gated; pass secrets via `op://` in `env_refs`, `header_refs`, or `oauth.client_secret_op_ref`, never plaintext; for official Google Workspace MCPs use `transport: \"http\"` with primary `/mcp/v1` endpoints like `https://gmailmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, or `https://drivemcp.googleapis.com/mcp/v1` — Fleet supports `2026-07-28` form elicitation natively — and `oauth: {\"enabled\":true,\"provider\":\"google\",\"client_id\":\"...\",\"client_secret_op_ref\":\"op://...\",\"scopes\":[...]}`, NOT stdio wrappers like `uvx workspace-mcp`), `mcp_oauth_connect` (attaches an interactive sign-in card in `#chat` whenever OAuth sign-in or re-authorization is needed), and `mcp_test`.\n")
 	return b.String()
 }
 

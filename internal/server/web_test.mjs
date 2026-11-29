@@ -992,8 +992,10 @@ test("openAssistantSettingsModal renders on_demand MCP status badge and dormant 
       doc._byId.set("modal-body", bodyEl);
       doc._byId.set("modal-close", closeBtn);
 
+      const calls = [];
       globalThis.fetch = async (url, opts = {}) => {
         const method = (opts.method || "GET").toUpperCase();
+        calls.push({ method, url });
         if (url === "/v1/assistant/config" && method === "GET") {
           return {
             ok: true,
@@ -1031,6 +1033,21 @@ test("openAssistantSettingsModal renders on_demand MCP status badge and dormant 
               }),
           };
         }
+        if (url === "/v1/assistant/mcp/stripe/restart" && method === "POST") {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () =>
+              JSON.stringify({
+                name: "stripe",
+                status: "restarted",
+                tool_count: 2,
+                tools: ["list_invoices", "create_refund"],
+                added_tools: ["create_refund"],
+              }),
+          };
+        }
         throw new Error(`Unexpected fetch: ${method} ${url}`);
       };
 
@@ -1039,8 +1056,14 @@ test("openAssistantSettingsModal renders on_demand MCP status badge and dormant 
       const panels = walkNodes(bodyEl, (n) => n.classList && n.classList.contains("settings-panel"));
       assert.ok(panels[2].textContent.includes("on_demand"));
       assert.ok(panels[2].textContent.includes("On-demand (loads via skill)"));
-      closeModal();
+      const restartBtn = walkNodes(panels[2], (n) => n.tagName === "BUTTON" && n.textContent === "Restart")[0];
+      assert.ok(restartBtn, "expected Restart button for enabled MCP server");
+      restartBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(calls.some((c) => c.method === "POST" && c.url === "/v1/assistant/mcp/stripe/restart"));
+      assert.ok(calls.filter((c) => c.method === "GET" && c.url === "/v1/assistant/mcp").length >= 2);
     } finally {
+      closeModal();
       globalThis.fetch = prevFetch;
     }
   });

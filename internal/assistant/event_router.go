@@ -108,6 +108,7 @@ var staticStage0Routes = map[string]string{
 	"memory.proposal":       routeEventsOnly,
 	"infra.tls_renewed":     routeEventsOnly,
 	"mcp.oauth":             routeEventsOnly,
+	"mcp.restarted":         routeEventsOnly,
 }
 
 func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel string) {

@@ -1,10 +1,17 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bdatdo0601/fleet/internal/assistant"
@@ -114,5 +121,62 @@ func TestAssistantSetupHostAccessFlags(t *testing.T) {
 		cfg.HostAccess.Paths[0].Name != "dots" || cfg.HostAccess.Paths[0].Mode != assistant.HostPathModeReadWrite ||
 		cfg.HostAccess.Paths[1].Name != "logs" || cfg.HostAccess.Paths[1].Mode != assistant.HostPathModeReadOnly {
 		t.Fatalf("unexpected HostAccess.Paths: %+v", cfg.HostAccess.Paths)
+	}
+}
+
+func TestAssistantMCPRestartCommand(t *testing.T) {
+	var callNum atomic.Int32
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		w.Header().Set("Content-Type", "application/json")
+		if callNum.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(assistant.MCPRestartResult{
+				Name:         "dyn",
+				Status:       "restarted",
+				ToolCount:    2,
+				Tools:        []string{"ping", "new_tool"},
+				AddedTools:   []string{"new_tool"},
+				RemovedTools: []string{"old_tool"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(assistant.MCPRestartResult{
+			Name:     "gcal",
+			Status:   "oauth_required",
+			NextStep: "Run 'fleet assistant mcp-auth gcal'",
+		})
+	}))
+	defer srv.Close()
+
+	etcDir := t.TempDir()
+	t.Setenv("FLEET_NEBULA_ETC", etcDir)
+	nodeCfg, _ := json.Marshal(map[string]string{"name": "laptop", "api": srv.URL})
+	if err := os.WriteFile(filepath.Join(etcDir, "fleet.json"), nodeCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	cio := &IO{Stdout: &out, Stderr: &out}
+	if err := cmdAssistant([]string{"mcp-restart", "Dyn"}, cio); err != nil {
+		t.Fatalf("cmdAssistant mcp-restart failed: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/assistant/mcp/dyn/restart" {
+		t.Fatalf("unexpected HTTP call: %s %s", gotMethod, gotPath)
+	}
+	text := out.String()
+	if !strings.Contains(text, `restarted MCP server "dyn" (2 tool(s))`) ||
+		!strings.Contains(text, "added: new_tool") ||
+		!strings.Contains(text, "removed: old_tool") {
+		t.Fatalf("unexpected CLI output: %s", text)
+	}
+
+	out.Reset()
+	if err := cmdAssistant([]string{"mcp-restart", "gcal"}, cio); err != nil {
+		t.Fatalf("cmdAssistant mcp-restart oauth failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "requires OAuth authorization") {
+		t.Fatalf("expected oauth_required warning, got: %s", out.String())
 	}
 }
