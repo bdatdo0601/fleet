@@ -1475,9 +1475,15 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 		case "/chat/completions":
 			var req struct {
 				Model    string        `json:"model"`
+				Stream   bool          `json:"stream"`
 				Messages []ChatMessage `json:"messages"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"KEEP"}}]}`))
+				return
+			}
 			recordedChatReqs = append(recordedChatReqs, struct {
 				Model    string
 				Messages []ChatMessage
@@ -1861,9 +1867,15 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 		case "/chat/completions":
 			var req struct {
 				Model    string        `json:"model"`
+				Stream   bool          `json:"stream"`
 				Messages []ChatMessage `json:"messages"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"KEEP"}}]}`))
+				return
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			switch step.Add(1) {
 			case 1:

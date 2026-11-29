@@ -178,13 +178,15 @@ type Engine struct {
 	discordMaxUploadBytes int64
 	discordReloadCh       chan struct{}
 
-	notifyCh   chan struct{}
-	localSem   chan struct{}
-	archiveMu  sync.Mutex
-	archiveRun bool
-	runMu      sync.Mutex
-	activeRuns map[string]*activeRunEntry
-	wg         sync.WaitGroup
+	notifyCh      chan struct{}
+	localSem      chan struct{}
+	archiveMu     sync.Mutex
+	archiveRun    bool
+	titleMu       sync.Mutex
+	titleRefining map[string]bool
+	runMu         sync.Mutex
+	activeRuns    map[string]*activeRunEntry
+	wg            sync.WaitGroup
 }
 
 // Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
@@ -236,6 +238,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		discordReloadCh: make(chan struct{}, 1),
 		notifyCh:        make(chan struct{}, 1),
 		localSem:        make(chan struct{}, maxConcurrentLocalCompute),
+		titleRefining:   make(map[string]bool),
 		activeRuns:      make(map[string]*activeRunEntry),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
@@ -2025,7 +2028,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	}
 	if opts.TopicID != "" {
 		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
-		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, opts.TriggerUserText, msg.Content)
+		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, false)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	}
 	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})

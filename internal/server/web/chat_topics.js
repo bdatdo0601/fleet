@@ -226,6 +226,7 @@ export function createTopicsDrawer({
   onTogglePin,
   onStopTopic,
   onMergeTopic,
+  onRenameTopic,
   onClose,
 }) {
   let isOpen = false;
@@ -235,6 +236,7 @@ export function createTopicsDrawer({
   let currentTopics = [];
   let currentFocusedID = "";
   let mergePickerTopicID = "";
+  let renameTopicID = "";
   let draggingTopicID = "";
 
   const searchIn = el("input", {
@@ -339,10 +341,77 @@ export function createTopicsDrawer({
           onclick: (ev) => {
             ev.stopPropagation();
             mergePickerTopicID = pickerOpen ? "" : t.id;
+            renameTopicID = "";
             render();
           },
         }),
       );
+    }
+    if (onRenameTopic) {
+      const editing = renameTopicID === t.id;
+      acts.push(
+        el("button", {
+          type: "button",
+          className: `btn btn-sm${editing ? " btn-primary" : ""}`,
+          text: "Rename",
+          title: "Rename topic (locks title from auto-updates)",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            renameTopicID = editing ? "" : t.id;
+            mergePickerTopicID = "";
+            render();
+          },
+        }),
+      );
+    }
+
+    let renameRowEl = null;
+    if (renameTopicID === t.id && onRenameTopic) {
+      const renameIn = el("input", {
+        type: "text",
+        className: "topic-rename-input",
+        value: t.title || "",
+        "aria-label": "New topic title",
+      });
+      const submitRename = () => {
+        const nextTitle = renameIn.value.trim();
+        renameTopicID = "";
+        if (nextTitle && nextTitle !== t.title) {
+          onRenameTopic(t, nextTitle);
+        } else {
+          render();
+        }
+      };
+      renameIn.addEventListener("keydown", (ev) => {
+        ev.stopPropagation();
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          submitRename();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          renameTopicID = "";
+          render();
+        }
+      });
+      renameRowEl = el(
+        "div",
+        { className: "topic-rename-row", onclick: (ev) => ev.stopPropagation() },
+        renameIn,
+        el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Save", onclick: submitRename }),
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "Cancel",
+          onclick: () => {
+            renameTopicID = "";
+            render();
+          },
+        }),
+      );
+      setTimeout(() => {
+        renameIn.focus();
+        renameIn.select();
+      }, 0);
     }
 
     let mergePickerEl = null;
@@ -403,6 +472,7 @@ export function createTopicsDrawer({
         preview ? el("div", { className: "topic-card-preview small muted", text: preview }) : null,
       ),
       el("div", { className: "actions-row topic-card-actions" }, ...acts),
+      renameRowEl,
       mergePickerEl,
     );
 

@@ -1083,6 +1083,7 @@ export async function renderChat(main, ctx, sub) {
     onTogglePin: (t) => void patchTopic(t.id, { pinned: !t.pinned }),
     onStopTopic: (tid) => void cancelStreamRun(tid, null),
     onMergeTopic: (src, dst) => void mergeTopics(src.id, dst.id),
+    onRenameTopic: (t, title) => void patchTopic(t.id, { title }),
     onClose: () => shell.classList.remove("topics-drawer-open"),
   });
 

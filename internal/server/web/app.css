@@ -3265,3 +3265,17 @@ html.view-chat .toast-container {
   margin-left: auto;
   margin-right: 4px;
 }
+
+.topic-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.topic-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+}

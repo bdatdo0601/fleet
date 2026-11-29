@@ -651,43 +651,144 @@ func (e *Engine) isStarted() bool {
 	return e.cancel != nil && !e.stopped
 }
 
-func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Channel, topicID, userText, assistantText string) {
-	if !e.isStarted() || strings.TrimSpace(topicID) == "" || !canRunObserver(cfg) || strings.TrimSpace(userText) == "" {
-		return
+func shouldRefineTopicTitle(top *Topic, msgCount int, force bool) bool {
+	if top == nil || top.TitleLocked || msgCount < 2 {
+		return false
 	}
-	_, _, cleanUser := parseTurnDirectives(userText, cfg.Models.Aliases)
-	trimmedClean := strings.TrimSpace(cleanUser)
-	if trimmedClean == "" || (len(trimmedClean) <= 52 && !strings.Contains(trimmedClean, "\n")) {
+	if force {
+		return true
+	}
+	needsInitial := strings.HasSuffix(top.Title, "…") || len([]rune(top.Title)) >= 45 || top.Title == "New Topic"
+	if top.TitleMsgCount == 0 && !top.TitleRefined && needsInitial {
+		return true
+	}
+	if top.TitleMsgCount < 4 && msgCount >= 4 {
+		return true
+	}
+	if top.TitleMsgCount < 10 && msgCount >= 10 {
+		return true
+	}
+	if top.TitleMsgCount < 20 && msgCount >= 20 {
+		return true
+	}
+	return msgCount >= 32 && msgCount-top.TitleMsgCount >= 12
+}
+
+func formatTopicTitleTranscript(msgs []Message) string {
+	var dialog []Message
+	for _, m := range msgs {
+		if (m.Role == "user" || m.Role == "assistant") && strings.TrimSpace(m.Content) != "" {
+			dialog = append(dialog, m)
+		}
+	}
+	if len(dialog) > 8 {
+		dialog = append(append([]Message(nil), dialog[:2]...), dialog[len(dialog)-6:]...)
+	}
+	var b strings.Builder
+	for i, m := range dialog {
+		if i == 2 && len(msgs) > 8 {
+			b.WriteString("...\n")
+		}
+		role := "User"
+		if m.Role == "assistant" {
+			role = "Assistant"
+		}
+		text := truncateText(strings.Join(strings.Fields(m.Content), " "), 220)
+		fmt.Fprintf(&b, "%s: %s\n", role, text)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func buildTopicTitlePrompt(top Topic, msgs []Message, force bool) (sys, prompt string) {
+	transcript := formatTopicTitleTranscript(msgs)
+	if !top.TitleRefined && top.TitleMsgCount == 0 && !force && (strings.HasSuffix(top.Title, "…") || top.Title == "New Topic") {
+		sys = "Generate a concise, specific 2-6 word title summarizing this conversation topic. Avoid generic filler like 'Quick Question' or 'Help With'. Reply ONLY with the plain title (no quotes, markdown, or trailing punctuation)."
+		prompt = transcript
+		return sys, prompt
+	}
+	sys = "Review the current topic title against the conversation excerpt. If the current title still accurately captures the full topic, reply ONLY with KEEP. Otherwise reply ONLY with a better, concise 2-6 word title (no quotes, markdown, or trailing punctuation)."
+	prompt = fmt.Sprintf("Current title: %s\n\nConversation:\n%s", top.Title, transcript)
+	return sys, prompt
+}
+
+func cleanRefinedTopicTitle(raw string) (title string, keep bool) {
+	cleaned := strings.Trim(strings.Join(strings.Fields(raw), " "), "\"'`.,:;-")
+	if cleaned == "" || strings.EqualFold(cleaned, "KEEP") || strings.HasPrefix(cleaned, "{") || strings.HasPrefix(cleaned, "[") {
+		return "", true
+	}
+	if len(cleaned) > 64 {
+		cleaned = strings.TrimSpace(cleaned[:64])
+	}
+	return cleaned, cleaned == ""
+}
+
+func (e *Engine) tryStartTitleRefine(topicID string) bool {
+	e.titleMu.Lock()
+	defer e.titleMu.Unlock()
+	if e.titleRefining == nil {
+		e.titleRefining = make(map[string]bool)
+	}
+	if e.titleRefining[topicID] {
+		return false
+	}
+	e.titleRefining[topicID] = true
+	return true
+}
+
+func (e *Engine) finishTitleRefine(topicID string) {
+	e.titleMu.Lock()
+	delete(e.titleRefining, topicID)
+	e.titleMu.Unlock()
+}
+
+func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Channel, topicID string, force bool) {
+	if !e.isStarted() || strings.TrimSpace(topicID) == "" || !canRunObserver(cfg) {
 		return
 	}
 	top, err := e.store.GetTopic(topicID)
-	if err != nil || top == nil || top.TitleRefined {
+	if err != nil || top == nil || top.TitleLocked {
 		return
 	}
+	msgCount, err := e.store.CountTopicDialogMessages(ch.ID, topicID)
+	if err != nil || !shouldRefineTopicTitle(top, msgCount, force) {
+		return
+	}
+	if !e.tryStartTitleRefine(topicID) {
+		return
+	}
+	snapshot := *top
 	e.spawnBG(ctx, 15*time.Second, func(tCtx context.Context) {
-		sys := "Generate a concise 2-5 word title for this chat topic. Return only the plain title without quotes, punctuation at the end, or markdown."
-		prompt := fmt.Sprintf("User: %s\nAssistant: %s", truncateText(cleanUser, 400), truncateText(assistantText, 300))
-		raw, err := e.llm.CompleteText(tCtx, cfg, cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg)), sys, prompt, 24)
-		if err != nil {
+		defer e.finishTitleRefine(topicID)
+		msgs, mErr := e.store.ListMessagesByTopic(ch.ID, topicID, 30)
+		if mErr != nil || len(msgs) == 0 {
 			return
 		}
-		cleaned := strings.Trim(strings.Join(strings.Fields(raw), " "), "\"'`.,:;-")
-		if cleaned == "" || len(cleaned) > 64 {
-			if len(cleaned) > 64 {
-				cleaned = strings.TrimSpace(cleaned[:64])
-			} else {
-				return
-			}
+		sys, prompt := buildTopicTitlePrompt(snapshot, msgs, force)
+		raw, cErr := e.llm.CompleteText(tCtx, cfg, cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg)), sys, prompt, 32)
+		if cErr != nil {
+			return
 		}
+		cleaned, keep := cleanRefinedTopicTitle(raw)
 		refined := true
-		newSlug := makeTopicSlugBase(cleaned)
-		if _, uErr := e.store.UpdateTopic(topicID, TopicPatch{
-			Title:        &cleaned,
-			Slug:         &newSlug,
-			TitleRefined: &refined,
-		}); uErr == nil {
+		patch := TopicPatch{
+			TitleRefined:  &refined,
+			TitleMsgCount: &msgCount,
+		}
+		changedTitle := false
+		if !keep && !strings.EqualFold(cleaned, snapshot.Title) {
+			newSlug := makeTopicSlugBase(cleaned)
+			patch.Title = &cleaned
+			patch.Slug = &newSlug
+			changedTitle = true
+		}
+		if _, uErr := e.store.UpdateTopic(topicID, patch); uErr == nil && changedTitle {
 			e.publishEvent(StreamEvent{
 				Type:      "topics_updated",
+				ChannelID: ch.ID,
+				TopicID:   topicID,
+			})
+			e.publishEvent(StreamEvent{
+				Type:      "messages_updated",
 				ChannelID: ch.ID,
 				TopicID:   topicID,
 			})
@@ -819,6 +920,7 @@ func (e *Engine) CreateChannelTopic(channelID, title string) (Topic, error) {
 		Title:        cleanTitle,
 		Status:       TopicStatusOngoing,
 		TitleRefined: strings.TrimSpace(title) != "",
+		TitleLocked:  strings.TrimSpace(title) != "",
 	})
 	if err != nil {
 		return Topic{}, err
@@ -833,6 +935,10 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	before, err := e.store.GetTopic(topicID)
 	if err != nil {
 		return Topic{}, err
+	}
+	if patch.Title != nil && strings.TrimSpace(*patch.Title) != "" && patch.TitleLocked != nil && *patch.TitleLocked && patch.Slug == nil {
+		derivedSlug := makeTopicSlugBase(*patch.Title)
+		patch.Slug = &derivedSlug
 	}
 	updated, err := e.store.UpdateTopic(topicID, patch)
 	if err != nil {
@@ -936,6 +1042,7 @@ func (e *Engine) MergeChannelTopics(ctx context.Context, sourceID, targetID stri
 
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: merged.ChannelID, TopicID: merged.ID, Data: merged})
 	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: merged.ChannelID, TopicID: merged.ID})
+	e.maybeRefineTopicTitle(ctx, e.Config(), Channel{ID: merged.ChannelID, ContextEpoch: merged.ContextEpoch}, merged.ID, true)
 	e.notify()
 	return merged, nil
 }
@@ -1065,12 +1172,13 @@ func (e *Engine) dispatchCompoundSplit(
 		}
 		title := cmp.Or(p.Title, makeInitialTopicTitle(p.Text, cfg.Models.Aliases))
 		created, cErr := e.store.CreateTopic(Topic{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			Title:        title,
-			Summary:      truncateText(p.Text, 160),
-			Status:       TopicStatusOngoing,
-			TitleRefined: p.Title != "",
+			ChannelID:     ch.ID,
+			ContextEpoch:  ch.ContextEpoch,
+			Title:         title,
+			Summary:       truncateText(p.Text, 160),
+			Status:        TopicStatusOngoing,
+			TitleRefined:  p.Title != "",
+			TitleMsgCount: 2,
 		})
 		if cErr != nil {
 			continue

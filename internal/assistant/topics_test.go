@@ -845,3 +845,152 @@ func TestMergeTopicsTransactionalAndSlugAlias(t *testing.T) {
 		t.Fatalf("expected merged alias $old-dns to route to %s, got %s", topB.ID, mAfter.TopicID)
 	}
 }
+
+func setupTitleEvolutionTestEngine(t *testing.T, step *atomic.Int32) (*Engine, func()) {
+	t.Helper()
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			return
+		}
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !req.Stream {
+			n := step.Add(1)
+			titleOut := "KEEP"
+			switch n {
+			case 1:
+				titleOut = "Docker Networking"
+			case 2:
+				titleOut = "Postgres Pool Timeout"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": titleOut}}},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		mockLLM.Close()
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = mockLLM.URL
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		_ = eng.Close()
+		mockLLM.Close()
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+	return eng, func() {
+		_ = eng.Close()
+		mockLLM.Close()
+	}
+}
+
+func waitTopicCondition(t *testing.T, eng *Engine, topicID string, pred func(*Topic) bool) *Topic {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if top, _ := eng.store.GetTopic(topicID); top != nil && pred(top) {
+			return top
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	top, _ := eng.store.GetTopic(topicID)
+	t.Fatalf("timed out waiting for topic %s condition, got %+v", topicID, top)
+	return nil
+}
+
+func TestProgressiveTopicTitleEvolutionKeepLockAndSlugAlias(t *testing.T) {
+	if shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix"}, 2, false) ||
+		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "This is a truncated opening…"}, 2, false) ||
+		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix"}, 4, false) ||
+		shouldRefineTopicTitle(&Topic{ID: "t", Title: "Docker Networking", TitleRefined: true, TitleMsgCount: 4}, 6, false) ||
+		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Docker Networking", TitleRefined: true, TitleMsgCount: 4}, 10, false) ||
+		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Docker Networking", TitleRefined: true, TitleMsgCount: 10}, 20, false) ||
+		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Docker Networking", TitleRefined: true, TitleMsgCount: 20}, 32, false) ||
+		shouldRefineTopicTitle(&Topic{ID: "t", TitleLocked: true}, 20, true) {
+		t.Fatalf("unexpected shouldRefineTopicTitle checkpoint behavior")
+	}
+
+	var step atomic.Int32
+	eng, cleanup := setupTitleEvolutionTestEngine(t, &step)
+	defer cleanup()
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+	waitDone := func() {
+		t.Helper()
+		dl := time.After(4 * time.Second)
+		for {
+			select {
+			case ev := <-sub:
+				if ev.Type == "message_done" {
+					return
+				}
+			case <-dl:
+				t.Fatal("timed out waiting for message_done")
+			}
+		}
+	}
+
+	// 1. Long truncated prompt creates `$long-slug` -> turn 1 (msgCount=2) refines to Docker Networking (`$docker-networking`) & aliases old slug.
+	m1, _, err := eng.EnqueueUserMessage("general", "quick question about our local container setup bridging localhost ports cleanly across services", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone()
+	m1Loaded, _ := eng.store.GetMessageByID(m1.ID)
+	topID := m1Loaded.TopicID
+	top1 := waitTopicCondition(t, eng, topID, func(top *Topic) bool { return top.Title == "Docker Networking" })
+	if top1.Slug != "docker-networking" || top1.TitleMsgCount != 2 {
+		t.Fatalf("expected turn-1 title evolution to Docker Networking, got %+v", top1)
+	}
+
+	// 2. Reach 4 messages (turn 2) -> evolves to Postgres Pool Timeout (`$postgres-pool-timeout`), aliasing `$docker-networking`.
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "actually it is postgres pool timeout on checkout", UserMessageOptions{TopicID: topID}); err != nil {
+		t.Fatal(err)
+	}
+	waitDone()
+	top2 := waitTopicCondition(t, eng, topID, func(top *Topic) bool { return top.Title == "Postgres Pool Timeout" })
+	if top2.Slug != "postgres-pool-timeout" || top2.TitleMsgCount != 4 {
+		t.Fatalf("expected checkpoint-4 evolution to Postgres Pool Timeout, got %+v", top2)
+	}
+
+	// Old slug `$docker-networking` still routes cleanly to topID!
+	mAlias, _, err := eng.EnqueueUserMessage("general", "$docker-networking verify connection string", "")
+	if err != nil || mAlias.TopicID != topID {
+		t.Fatalf("expected old slug alias $docker-networking to route to %s, got msg=%+v err=%v", topID, mAlias, err)
+	}
+	waitDone()
+
+	// 3. Force KEEP check -> preserves title & updated_at, advancing TitleMsgCount.
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = '2026-11-28T01:00:00Z' WHERE id = ?`, topID)
+	eng.maybeRefineTopicTitle(t.Context(), eng.Config(), Channel{ID: "general"}, topID, true)
+	topKeep := waitTopicCondition(t, eng, topID, func(top *Topic) bool { return top.TitleMsgCount >= 6 })
+	if topKeep.Title != "Postgres Pool Timeout" || topKeep.UpdatedAt != "2026-11-28T01:00:00Z" {
+		t.Fatalf("expected KEEP check to preserve title and updated_at, got %+v", topKeep)
+	}
+
+	// 4. Manual rename locks title and derives slug.
+	customTitle := "Prod PG Incident"
+	locked := true
+	if _, err := eng.UpdateChannelTopic(t.Context(), topID, TopicPatch{Title: &customTitle, TitleLocked: &locked}); err != nil {
+		t.Fatal(err)
+	}
+	topLocked, _ := eng.store.GetTopic(topID)
+	if !topLocked.TitleLocked || topLocked.Slug != "prod-pg-incident" {
+		t.Fatalf("expected locked manual rename with derived slug, got %+v", topLocked)
+	}
+}

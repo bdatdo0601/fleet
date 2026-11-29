@@ -30,6 +30,8 @@ type Topic struct {
 	Summary            string `json:"summary,omitempty"`
 	Pinned             bool   `json:"pinned"`
 	TitleRefined       bool   `json:"title_refined,omitempty"`
+	TitleMsgCount      int    `json:"title_msg_count,omitempty"`
+	TitleLocked        bool   `json:"title_locked,omitempty"`
 	ArchiveCheckCount  int    `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt string `json:"next_archive_check_at,omitempty"`
 	CreatedAt          string `json:"created_at"`
@@ -56,6 +58,8 @@ type TopicPatch struct {
 	Summary            *string `json:"summary,omitempty"`
 	Pinned             *bool   `json:"pinned,omitempty"`
 	TitleRefined       *bool   `json:"title_refined,omitempty"`
+	TitleMsgCount      *int    `json:"title_msg_count,omitempty"`
+	TitleLocked        *bool   `json:"title_locked,omitempty"`
 	ArchiveCheckCount  *int    `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string `json:"next_archive_check_at,omitempty"`
 	ClosedAt           *string `json:"closed_at,omitempty"`
@@ -109,6 +113,8 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_messages", "reply_to_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_inbox", "topic_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err
@@ -192,19 +198,20 @@ func migrateTopicsSchema(db *sql.DB) error {
 }
 
 const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, summary,
-	pinned, title_refined, archive_check_count, next_archive_check_at, created_at, updated_at, closed_at`
+	pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, created_at, updated_at, closed_at`
 
 func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var t Topic
-	var pinned, refined int
+	var pinned, refined, locked int
 	if err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Summary,
-		&pinned, &refined, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &refined, &t.TitleMsgCount, &locked, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
 	t.Pinned = pinned != 0
 	t.TitleRefined = refined != 0
+	t.TitleLocked = locked != 0
 	return t, nil
 }
 
@@ -231,6 +238,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if t.TitleRefined {
 		refined = 1
 	}
+	locked := 0
+	if t.TitleLocked {
+		locked = 1
+	}
 
 	slug := baseSlug
 	for suffix := 2; suffix <= 99; suffix++ {
@@ -252,10 +263,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
 			id, channel_id, context_epoch, slug, title, status, summary,
-			pinned, title_refined, archive_check_count, next_archive_check_at, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.Summary,
-		pinned, refined, t.ArchiveCheckCount, t.NextArchiveCheckAt, t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+		pinned, refined, t.TitleMsgCount, locked, t.ArchiveCheckCount, t.NextArchiveCheckAt, t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -332,35 +343,46 @@ func (s *Store) ListTopics(channelID string, epoch int, includeArchived bool) ([
 	return out, rows.Err()
 }
 
-// UpdateTopic applies partial updates to a topic row.
-func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, err := scanTopic(s.db.QueryRow(
-		`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, strings.TrimSpace(id),
-	))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Topic{}, newErr(fmt.Sprintf("topic %q not found", id), http.StatusNotFound)
+func (s *Store) applyTopicSlugPatchLocked(cur *Topic, requestedSlug, now string) {
+	baseSlug := sanitizeSlug(requestedSlug)
+	if baseSlug == "" || baseSlug == cur.Slug {
+		return
 	}
-	if err != nil {
-		return Topic{}, err
+	candidate := baseSlug
+	found := false
+	for suffix := 2; suffix <= 99; suffix++ {
+		var existing string
+		err := s.db.QueryRow(
+			`SELECT id FROM assistant_topics WHERE channel_id = ? AND context_epoch = ? AND slug = ? AND id != ?`,
+			cur.ChannelID, cur.ContextEpoch, candidate, cur.ID,
+		).Scan(&existing)
+		if errors.Is(err, sql.ErrNoRows) {
+			found = true
+			break
+		}
+		if err != nil {
+			return
+		}
+		candidate = fmt.Sprintf("%s-%d", trimSlugPrefix(baseSlug, 28), suffix)
 	}
-	now := registry.NowISO()
+	if !found || candidate == cur.Slug {
+		return
+	}
+	oldSlug := cur.Slug
+	cur.Slug = candidate
+	if oldSlug != "" {
+		_, _ = s.db.Exec(
+			`INSERT OR REPLACE INTO assistant_topic_aliases(channel_id, context_epoch, alias_slug, topic_id, created_at)
+			 VALUES (?, ?, ?, ?, ?)`,
+			cur.ChannelID, cur.ContextEpoch, oldSlug, cur.ID, now,
+		)
+	}
+}
+
+func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	if patch.Title != nil {
 		if clean := strings.TrimSpace(*patch.Title); clean != "" {
 			cur.Title = clean
-		}
-	}
-	if patch.Slug != nil {
-		if clean := sanitizeSlug(*patch.Slug); clean != "" && clean != cur.Slug {
-			var existing string
-			err := s.db.QueryRow(
-				`SELECT id FROM assistant_topics WHERE channel_id = ? AND context_epoch = ? AND slug = ? AND id != ?`,
-				cur.ChannelID, cur.ContextEpoch, clean, cur.ID,
-			).Scan(&existing)
-			if errors.Is(err, sql.ErrNoRows) {
-				cur.Slug = clean
-			}
 		}
 	}
 	if patch.Status != nil {
@@ -383,6 +405,12 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if patch.TitleRefined != nil {
 		cur.TitleRefined = *patch.TitleRefined
 	}
+	if patch.TitleMsgCount != nil {
+		cur.TitleMsgCount = max(*patch.TitleMsgCount, 0)
+	}
+	if patch.TitleLocked != nil {
+		cur.TitleLocked = *patch.TitleLocked
+	}
 	if patch.ArchiveCheckCount != nil {
 		cur.ArchiveCheckCount = max(*patch.ArchiveCheckCount, 0)
 	}
@@ -392,7 +420,29 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if patch.ClosedAt != nil {
 		cur.ClosedAt = strings.TrimSpace(*patch.ClosedAt)
 	}
-	cur.UpdatedAt = now
+	if patch.Title != nil || patch.Slug != nil || patch.Status != nil || patch.Summary != nil || patch.Pinned != nil || patch.ClosedAt != nil {
+		cur.UpdatedAt = now
+	}
+}
+
+// UpdateTopic applies partial updates to a topic row, automatically aliasing replaced slugs.
+func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := scanTopic(s.db.QueryRow(
+		`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, strings.TrimSpace(id),
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Topic{}, newErr(fmt.Sprintf("topic %q not found", id), http.StatusNotFound)
+	}
+	if err != nil {
+		return Topic{}, err
+	}
+	now := registry.NowISO()
+	if patch.Slug != nil {
+		s.applyTopicSlugPatchLocked(&cur, *patch.Slug, now)
+	}
+	applyTopicPatchFields(&cur, patch, now)
 	pinned := 0
 	if cur.Pinned {
 		pinned = 1
@@ -401,19 +451,41 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if cur.TitleRefined {
 		refined = 1
 	}
+	locked := 0
+	if cur.TitleLocked {
+		locked = 1
+	}
 	if _, err := s.db.Exec(
 		`UPDATE assistant_topics SET
 			slug = ?, title = ?, status = ?, summary = ?,
-			pinned = ?, title_refined = ?, archive_check_count = ?, next_archive_check_at = ?,
+			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?,
+			archive_check_count = ?, next_archive_check_at = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
 		cur.Slug, cur.Title, cur.Status, cur.Summary,
-		pinned, refined, cur.ArchiveCheckCount, cur.NextArchiveCheckAt,
+		pinned, refined, cur.TitleMsgCount, locked,
+		cur.ArchiveCheckCount, cur.NextArchiveCheckAt,
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {
 		return Topic{}, err
 	}
 	return cur, nil
+}
+
+// CountTopicDialogMessages returns the count of user/assistant messages inside (channelID, topicID).
+func (s *Store) CountTopicDialogMessages(channelID, topicID string) (int, error) {
+	cleanTop := strings.TrimSpace(topicID)
+	if cleanTop == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var cnt int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM assistant_messages WHERE channel_id = ? AND topic_id = ? AND role IN ('user', 'assistant')`,
+		cmp.Or(strings.TrimSpace(channelID), "general"), cleanTop,
+	).Scan(&cnt)
+	return cnt, err
 }
 
 // TouchTopic bumps updated_at, resets archive backoff, optionally updates summary, and reopens archived/done topics when reopen is true.

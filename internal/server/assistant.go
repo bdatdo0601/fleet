@@ -470,11 +470,16 @@ func registerAssistantTopicRoutes(
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
-		top, err := fleet.Assistant.UpdateChannelTopic(r.Context(), r.PathValue("id"), assistant.TopicPatch{
+		patch := assistant.TopicPatch{
 			Title:  req.Title,
 			Status: req.Status,
 			Pinned: req.Pinned,
-		})
+		}
+		if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+			locked := true
+			patch.TitleLocked = &locked
+		}
+		top, err := fleet.Assistant.UpdateChannelTopic(r.Context(), r.PathValue("id"), patch)
 		if err != nil {
 			return err
 		}
