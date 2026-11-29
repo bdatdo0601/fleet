@@ -268,7 +268,7 @@ export async function openSpawnSessionModal(onSpawned = null, initial = {}) {
     type: "text",
     list: "spawn-repo-list",
     value: initial.repo_path || "",
-    placeholder: "subpath (e.g. fleet), blank=workspace, or ~/path",
+    placeholder: "subpath (e.g. fleet), ~/path, or blank=~/workspace/<session>",
   });
   const repoChipsRow = el("div", { className: "chips-row mt-1" });
   const nameIn = el("input", { type: "text", placeholder: "auto-generated if blank" });

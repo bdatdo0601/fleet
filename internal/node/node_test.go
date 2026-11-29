@@ -352,3 +352,38 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 		t.Fatalf("expected sub-late removed from daemon tracked map")
 	}
 }
+
+func TestPrepareSpawnDirCreatesOnlyWhenFlagged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	flaggedDir, err := prepareSpawnDir(agents.NodeSpawnParams{
+		RepoPath:      "~/workspace/new-agent-dir",
+		CreateRepoDir: true,
+	})
+	if err != nil {
+		t.Fatalf("prepareSpawnDir(flagged) failed: %v", err)
+	}
+	wantFlagged := filepath.Join(home, "workspace", "new-agent-dir")
+	if flaggedDir != wantFlagged {
+		t.Fatalf("expected %q, got %q", wantFlagged, flaggedDir)
+	}
+	if fi, sErr := os.Stat(wantFlagged); sErr != nil || !fi.IsDir() {
+		t.Fatalf("expected flagged directory %q created, err=%v", wantFlagged, sErr)
+	}
+
+	explicitDir, err := prepareSpawnDir(agents.NodeSpawnParams{
+		RepoPath:      "~/workspace/typo-dir",
+		CreateRepoDir: false,
+	})
+	if err != nil {
+		t.Fatalf("prepareSpawnDir(unflagged) failed: %v", err)
+	}
+	wantExplicit := filepath.Join(home, "workspace", "typo-dir")
+	if explicitDir != wantExplicit {
+		t.Fatalf("expected %q, got %q", wantExplicit, explicitDir)
+	}
+	if _, sErr := os.Stat(wantExplicit); !os.IsNotExist(sErr) {
+		t.Fatalf("expected unflagged directory %q NOT created, stat err=%v", wantExplicit, sErr)
+	}
+}

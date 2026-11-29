@@ -156,13 +156,14 @@ type RPCResponse struct {
 
 // NodeSpawnParams is the RPC payload for `node.spawn`.
 type NodeSpawnParams struct {
-	Harness  string `json:"harness"`
-	Backend  string `json:"backend"`
-	Name     string `json:"name"`
-	RepoPath string `json:"repo_path"`
-	Prompt   string `json:"prompt,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Policy   string `json:"policy,omitempty"`
+	Harness       string `json:"harness"`
+	Backend       string `json:"backend"`
+	Name          string `json:"name"`
+	RepoPath      string `json:"repo_path"`
+	CreateRepoDir bool   `json:"create_repo_dir,omitempty"`
+	Prompt        string `json:"prompt,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Policy        string `json:"policy,omitempty"`
 }
 
 // NodeSpawnResult is returned by `node.spawn`.

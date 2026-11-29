@@ -565,6 +565,16 @@ func expandHome(p string) string {
 	return p
 }
 
+func prepareSpawnDir(p agents.NodeSpawnParams) (string, error) {
+	dir := expandHome(p.RepoPath)
+	if p.CreateRepoDir && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("create spawn workspace directory %s: %w", dir, err)
+		}
+	}
+	return dir, nil
+}
+
 func (d *Daemon) execSpawn(p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
 	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
 	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
@@ -579,7 +589,10 @@ func (d *Daemon) execSpawn(p agents.NodeSpawnParams) (agents.NodeSpawnResult, *a
 	if startFn == nil {
 		startFn = session.Start
 	}
-	dir := expandHome(p.RepoPath)
+	dir, err := prepareSpawnDir(p)
+	if err != nil {
+		return agents.NodeSpawnResult{}, nil, err
+	}
 	launchedBack, err := startFn(session.StartOpts{
 		Harness:   p.Harness,
 		Name:      p.Name,

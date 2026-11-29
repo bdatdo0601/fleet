@@ -459,3 +459,104 @@ func TestInitializeCleansUpPartialFilesOnFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawnAgentDefaultsOmittedRepoToDedicatedWorkspaceFolder(t *testing.T) {
+	f, tmp, _ := newTestFleet(t)
+
+	_, lapPub := makeKeypair(t, tmp, "laptop")
+	if _, err := f.Approve(ApproveOpts{
+		Name: "laptop", Pubkey: lapPub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, officePub := makeKeypair(t, tmp, "office")
+	if _, err := f.Approve(ApproveOpts{
+		Name: "office", Pubkey: officePub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := agents.SaveRoutingConfig(f.AgentConfigPath, agents.RoutingConfig{
+		Devices: map[string]agents.DeviceWorkspace{
+			"laptop": {WorkspaceDir: "~/workspace/iron-fillet"},
+		},
+		DefaultDevices: []string{"laptop"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var lapParams, officeParams []agents.NodeSpawnParams
+	registerMock := func(dev string, dst *[]agents.NodeSpawnParams) {
+		f.Broker.Register(dev, &fakeCoreNodeConn{
+			broker: f.Broker,
+			handler: func(req agents.RPCRequest) agents.RPCResponse {
+				var p agents.NodeSpawnParams
+				_ = json.Unmarshal(req.Params, &p)
+				*dst = append(*dst, p)
+				res, _ := json.Marshal(agents.NodeSpawnResult{
+					Backend: p.Backend,
+					RawID:   "conv-" + p.Name,
+					Name:    p.Name,
+					Session: &agents.SessionSnapshot{
+						Harness: p.Harness, Backend: p.Backend, RawID: "conv-" + p.Name,
+						CWD: p.RepoPath, Name: p.Name, ExplicitName: true, State: "working",
+					},
+				})
+				return agents.RPCResponse{Result: res}
+			},
+		}, agents.NodeHello{Device: dev, Providers: agents.DefaultProviderProfiles()})
+	}
+	registerMock("laptop", &lapParams)
+	registerMock("office", &officeParams)
+
+	// Omitted repo_path on a non-lighthouse device with an unrelated workspace_dir must get ~/workspace/<session_name>, NOT workspace_dir.
+	res1, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+		Harness: "agy",
+		Device:  "laptop",
+		Name:    "restaurant-mcp-eval",
+		Prompt:  "build mcp server",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAgent with omitted repo_path on laptop failed: %v", err)
+	}
+	if res1.RepoPath != "~/workspace/restaurant-mcp-eval" || len(lapParams) != 1 || lapParams[0].RepoPath != "~/workspace/restaurant-mcp-eval" || !lapParams[0].CreateRepoDir {
+		t.Fatalf("expected RepoPath=~/workspace/restaurant-mcp-eval with CreateRepoDir=true, got res=%+v params=%+v", res1, lapParams)
+	}
+	if list, err := f.Agents.ListPaths("laptop", ""); err != nil {
+		t.Fatalf("ListPaths(laptop) failed: %v", err)
+	} else {
+		for _, p := range list {
+			if p.Source == "spawn" || strings.Contains(p.Path, "iron-fillet") {
+				t.Fatalf("expected no spawn-sourced or iron-fillet tracked path, got %+v", list)
+			}
+		}
+	}
+
+	// Omitted repo_path and Name on a device without workspace_dir gets ~/workspace/<generated-session-name>.
+	res2, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+		Harness: "claude",
+		Device:  "office",
+		Prompt:  "standalone research",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAgent with omitted repo_path on office failed: %v", err)
+	}
+	wantRepo2 := "~/workspace/" + res2.SessionName
+	if res2.RepoPath != wantRepo2 || len(officeParams) != 1 || officeParams[0].RepoPath != wantRepo2 || !officeParams[0].CreateRepoDir {
+		t.Fatalf("expected RepoPath=%q with CreateRepoDir=true, got res=%+v params=%+v", wantRepo2, res2, officeParams)
+	}
+
+	// Explicit repo_path sets CreateRepoDir=false.
+	res3, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+		Harness:  "claude",
+		Device:   "laptop",
+		RepoPath: "~/workspace/custom-app",
+		Prompt:   "work in custom-app",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAgent with explicit repo_path failed: %v", err)
+	}
+	if res3.RepoPath != "~/workspace/custom-app" || len(lapParams) != 2 || lapParams[1].CreateRepoDir {
+		t.Fatalf("expected explicit repo_path with CreateRepoDir=false, got res=%+v params=%+v", res3, lapParams)
+	}
+}

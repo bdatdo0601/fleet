@@ -155,11 +155,17 @@ func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentReque
 	return nil, nil
 }
 
-func (f *Fleet) resolveSpawnRepoAndScope(devs []string, req SpawnAgentRequest, cfg agents.RoutingConfig) (repoPath, scope string) {
+func (f *Fleet) resolveSpawnRepoAndScope(devs []string, sessName string, req SpawnAgentRequest, cfg agents.RoutingConfig) (repoPath, scope string, createRepoDir bool) {
 	repoPath = strings.TrimSpace(req.RepoPath)
-	if len(devs) == 1 {
-		if lh, lErr := f.Registry.Lighthouse(); lErr == nil && lh != nil && devs[0] == lh.Name && repoPath == "" && strings.TrimSpace(cfg.Devices[lh.Name].WorkspaceDir) == "" {
-			repoPath = "~"
+	if repoPath == "" {
+		if len(devs) == 1 && f.Registry != nil {
+			if lh, lErr := f.Registry.Lighthouse(); lErr == nil && lh != nil && devs[0] == lh.Name && strings.TrimSpace(cfg.Devices[lh.Name].WorkspaceDir) == "" {
+				repoPath = "~"
+			}
+		}
+		if repoPath == "" {
+			repoPath = agents.DefaultSpawnRepoPath(sessName)
+			createRepoDir = true
 		}
 	}
 	switch {
@@ -171,7 +177,7 @@ func (f *Fleet) resolveSpawnRepoAndScope(devs []string, req SpawnAgentRequest, c
 	default:
 		scope = "default"
 	}
-	return repoPath, scope
+	return repoPath, scope, createRepoDir
 }
 
 func resolveSpawnSessionName(harness, rawName string) (string, error) {
@@ -260,7 +266,7 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	repoPath, scope := f.resolveSpawnRepoAndScope(devs, req, cfg)
+	repoPath, scope, createRepoDir := f.resolveSpawnRepoAndScope(devs, sessName, req, cfg)
 
 	f.spawnMu.Lock()
 	defer f.spawnMu.Unlock()
@@ -297,19 +303,20 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	defer cancel()
 	var rpcRes agents.NodeSpawnResult
 	if err := f.Broker.Call(rpcCtx, targetDevice, agents.RPCNodeSpawn, agents.NodeSpawnParams{
-		Harness:  harness,
-		Backend:  backend,
-		Name:     sessName,
-		RepoPath: resolvedRepo,
-		Prompt:   strings.TrimSpace(req.Prompt),
-		Model:    strings.TrimSpace(req.Model),
-		Policy:   cfg.EffectivePolicy(pol),
+		Harness:       harness,
+		Backend:       backend,
+		Name:          sessName,
+		RepoPath:      resolvedRepo,
+		CreateRepoDir: createRepoDir,
+		Prompt:        strings.TrimSpace(req.Prompt),
+		Model:         strings.TrimSpace(req.Model),
+		Policy:        cfg.EffectivePolicy(pol),
 	}, &rpcRes); err != nil {
 		return SpawnAgentResult{}, err
 	}
 
 	_ = f.Agents.SetLastDevice(usedScope, targetDevice)
-	if resolvedRepo != "" && resolvedRepo != "~" {
+	if resolvedRepo != "" && resolvedRepo != "~" && !createRepoDir {
 		_ = f.Agents.RecordPath(targetDevice, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
 	}
 

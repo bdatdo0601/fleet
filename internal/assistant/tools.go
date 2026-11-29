@@ -275,8 +275,8 @@ func fleetToolSpecs() []ToolSpec {
 		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an online Mac node (`fleet node`); spawned sessions automatically wake you on blockers, completion, or close (approval-gated). Check fleet_providers and fleet_list_agents first to reuse existing sessions or pick the best provider/backend (`auto`, `app`, `rex`, `tmux`). Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
 			"harness": strProp("agy | claude | codex (defaults to agy when targeting the lighthouse unless another harness is specified)"), "device": strProp("Optional target Mac (e.g. laptop, office)"),
 			"backend":   strProp("Optional backend: auto (default), app (agy desktop), rex, or tmux"),
-			"repo_path": strProp("Repo path, ~/path, or workspace subpath"), "prompt": strProp("Task prompt for the spawned coding agent"),
-			"name": strProp("Optional friendly session name"), "model": strProp("Optional model"),
+			"repo_path": strProp("Optional path (~/path, absolute path, or workspace subpath) for an existing repo; omit for standalone/new tasks unrelated to an existing repo so Fleet creates a dedicated folder ~/workspace/<session_name> on the target Mac (or uses ~ on the lighthouse) — never reuse an unrelated repo path"), "prompt": strProp("Task prompt for the spawned coding agent"),
+			"name": strProp("Optional friendly session name (also used as the folder name under ~/workspace when repo_path is omitted)"), "model": strProp("Optional model"),
 			"policy": strProp("Optional policy (auto|bypass|safe)"), "use_tmux": boolProp("Alias for backend=tmux"),
 		}, "prompt")),
 		makeToolSpec("fleet_kill_agent", "Terminate a Fleet coding agent session (approval-gated).", schemaObj(map[string]any{
@@ -1180,9 +1180,17 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		}
 		if !tctx.BypassHITL {
 			target := cmp.Or(req.Device, "auto")
+			repoDisplay := req.RepoPath
+			if repoDisplay == "" {
+				if req.Name != "" {
+					repoDisplay = "~/workspace/" + req.Name
+				} else {
+					repoDisplay = "~/workspace/<session-name>"
+				}
+			}
 			return nil, &approvalRequiredError{
 				ToolName:  "fleet_spawn_agent",
-				Summary:   fmt.Sprintf("Spawn %s session on %s (%s)", req.Harness, target, cmp.Or(req.RepoPath, "workspace")),
+				Summary:   fmt.Sprintf("Spawn %s session on %s (%s)", req.Harness, target, repoDisplay),
 				RiskLevel: "agent_spawn",
 				ArgsJSON:  cmp.Or(rawArgs, "{}"),
 			}

@@ -3056,3 +3056,59 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 		t.Fatalf("unexpected model fallback sequence: %v", seenModels)
 	}
 }
+
+func TestFleetSpawnAgentApprovalSummaryAndSchemaForOmittedRepoPath(t *testing.T) {
+	tmp := t.TempDir()
+	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: cfg, BypassHITL: false}
+
+	_, errNamed := eng.executeTool(t.Context(), ToolCall{
+		ID:   "sp-named",
+		Type: "function",
+		Function: ToolCallFunction{
+			Name:      "fleet_spawn_agent",
+			Arguments: `{"harness":"agy","device":"laptop","name":"restaurant-mcp-eval","prompt":"do research"}`,
+		},
+	}, chatCtx)
+	aprNamed, ok := errors.AsType[*approvalRequiredError](errNamed)
+	if !ok || !strings.Contains(aprNamed.Summary, "(~/workspace/restaurant-mcp-eval)") {
+		t.Fatalf("expected approval summary with ~/workspace/restaurant-mcp-eval, got %v", errNamed)
+	}
+
+	_, errUnnamed := eng.executeTool(t.Context(), ToolCall{
+		ID:   "sp-unnamed",
+		Type: "function",
+		Function: ToolCallFunction{
+			Name:      "fleet_spawn_agent",
+			Arguments: `{"harness":"claude","device":"laptop","prompt":"do research"}`,
+		},
+	}, chatCtx)
+	aprUnnamed, ok := errors.AsType[*approvalRequiredError](errUnnamed)
+	if !ok || !strings.Contains(aprUnnamed.Summary, "(~/workspace/<session-name>)") {
+		t.Fatalf("expected approval summary with ~/workspace/<session-name>, got %v", errUnnamed)
+	}
+
+	var foundSpec bool
+	for _, spec := range fleetToolSpecs() {
+		if spec.Function.Name != "fleet_spawn_agent" {
+			continue
+		}
+		foundSpec = true
+		props, _ := spec.Function.Parameters["properties"].(map[string]any)
+		repoProp, _ := props["repo_path"].(map[string]any)
+		desc, _ := repoProp["description"].(string)
+		if !strings.Contains(desc, "~/workspace/<session_name>") || !strings.Contains(desc, "omit for standalone/new tasks") {
+			t.Fatalf("expected fleet_spawn_agent repo_path description to explain dedicated ~/workspace/<session_name> default, got %q", desc)
+		}
+	}
+	if !foundSpec {
+		t.Fatal("fleet_spawn_agent tool spec not found")
+	}
+}

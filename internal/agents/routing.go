@@ -20,7 +20,20 @@ import (
 const (
 	StrategyLeastAgents = "least_agents"
 	StrategyRoundRobin  = "round_robin"
+
+	// DefaultWorkspaceRoot is the base directory used for dedicated per-session folders
+	// when a non-lighthouse spawn omits repo_path.
+	DefaultWorkspaceRoot = "~/workspace"
 )
+
+// DefaultSpawnRepoPath returns the dedicated default folder under ~/workspace for sessionName.
+func DefaultSpawnRepoPath(sessionName string) string {
+	name := strings.TrimSpace(sessionName)
+	if name == "" {
+		return DefaultWorkspaceRoot
+	}
+	return path.Join(DefaultWorkspaceRoot, name)
+}
 
 // DeviceWorkspace stores per-machine agent spawn defaults such as its workspace root directory.
 type DeviceWorkspace struct {
