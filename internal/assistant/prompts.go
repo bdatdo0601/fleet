@@ -267,6 +267,7 @@ func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, ta
 	if fleetCtx != "" {
 		sysStatic.WriteString("\n## Fleet Standing Memory\n" + fleetCtx + "\n")
 	}
+	sysStatic.WriteString(buildAssistantConfigPromptSection(e.Config()))
 	if vaultsSection := e.buildVaultsPromptSection(); vaultsSection != "" {
 		sysStatic.WriteString(vaultsSection)
 	}
@@ -416,7 +417,17 @@ func buildHostAccessPromptSection(cfg Config) string {
 		}
 	}
 	b.WriteString("- Secret stores (`~/.fleet/op-service-account.token`, `assistant.db*`, `assistant.json`, `~/.ssh`, `~/.aws`, Keychains) are hard-denied by policy and Seatbelt.\n")
-	b.WriteString("- Keep using `vault_*` for Obsidian notes, `sandbox_*` for document/data processing, `mcp_configure` for MCP configs, and `fleet_spawn_agent` for multi-step coding or host package installs.\n")
+	b.WriteString("- Keep using `vault_*` for Obsidian notes, `assistant_config_get` / `assistant_config_update` for your own settings and models, `sandbox_*` for document/data processing, `mcp_configure` for MCP configs, and `fleet_spawn_agent` for multi-step coding or host package installs.\n")
+	return b.String()
+}
+
+func buildAssistantConfigPromptSection(cfg Config) string {
+	var b strings.Builder
+	b.WriteString("\n## Assistant Configuration & Models\n")
+	fmt.Fprintf(&b, "- Active models: `default_chat=%s`, `fast=%s`, `heartbeat=%s`, `frontier=%s`, `decision=%s`, `observer=%s`, `routing.mode=%s` (zdr=%v).\n",
+		cfg.Models.DefaultChat, cfg.Models.Fast, cfg.Models.Heartbeat, cfg.Models.Frontier, cfg.Models.Decision, cfg.Models.Observer, cfg.Routing.Mode, cfg.ZDR)
+	b.WriteString("- Use `assistant_config_get` to inspect all live settings, model slots, slash aliases, and recommended defaults (never try to read `assistant.json` via `host_*` tools).\n")
+	b.WriteString("- Use `assistant_config_update` (direct user chat only; approval-gated unless auto-approve is on) to switch your own default/role models or modify assistant settings (`models`, `routing`, `heartbeat_interval_minutes`, `events`, `topics`, `local_llm`, `embeddings`, `transcribe`, `sandbox`, `host_access`, `notifications`, `discord`, `auto_approve`, `zdr`, `channel_model`). Model slots accept configured aliases (e.g. `haiku`, `sonnet`, `mini`, `inkling`, `sol`, `opus`, `gemini`, `neon`, `local`) or `provider/model` slugs and are verified live by default before saving.\n")
 	return b.String()
 }
 

@@ -183,7 +183,7 @@ func (e *Engine) checkOpenRouterDoctor(ctx context.Context, rawCfg, rtCfg Config
 			Hint:   "Check 1Password Service Account token (`fleet assistant op-setup`)",
 		}
 	}
-	if _, err := e.llm.CompleteText(ctx, rtCfg, rtCfg.Models.Fast, "Reply with OK.", "ping", 16); err != nil {
+	if _, err := e.llm.CompleteText(ctx, rtCfg, rtCfg.Models.Fast, "Reply with OK.", "ping", 256); err != nil {
 		return DoctorCheck{
 			Name:   "openrouter",
 			Status: "fail",

@@ -94,6 +94,9 @@ type assistantSetupFlags struct {
 	apiKey                string
 	vaultPath             string
 	model                 string
+	fastModel             string
+	heartbeatModel        string
+	frontierModel         string
 	routingMode           string
 	decisionModel         string
 	observerModel         string
@@ -230,6 +233,18 @@ func applyAssistantSetupFlags(cfg *assistant.Config, opts assistantSetupFlags, c
 	}
 	if opts.model != "" {
 		cfg.Models.DefaultChat = opts.model
+	}
+	if opts.fastModel != "" {
+		cfg.Models.Fast = opts.fastModel
+		if opts.heartbeatModel == "" {
+			cfg.Models.Heartbeat = opts.fastModel
+		}
+	}
+	if opts.heartbeatModel != "" {
+		cfg.Models.Heartbeat = opts.heartbeatModel
+	}
+	if opts.frontierModel != "" {
+		cfg.Models.Frontier = opts.frontierModel
 	}
 	if opts.routingMode != "" {
 		m := strings.ToLower(strings.TrimSpace(opts.routingMode))
@@ -470,6 +485,9 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.StringVar(&opts.apiKey, "api-key", "", "OpenRouter API key")
 	fs.StringVar(&opts.vaultPath, "vault", "", "Obsidian vault path on lighthouse")
 	fs.StringVar(&opts.model, "model", "", "default chat model")
+	fs.StringVar(&opts.fastModel, "fast-model", "", "fast utility model slug (also sets heartbeat unless --heartbeat-model is given)")
+	fs.StringVar(&opts.heartbeatModel, "heartbeat-model", "", "periodic heartbeat model slug")
+	fs.StringVar(&opts.frontierModel, "frontier-model", "", "frontier escalation model slug")
 	fs.StringVar(&opts.routingMode, "routing-mode", "", "auto frontier routing mode (hybrid|gate|auto|off)")
 	fs.StringVar(&opts.decisionModel, "decision-model", "", "decision model slug")
 	fs.StringVar(&opts.observerModel, "observer-model", "", "observer/reflector model slug")
@@ -852,8 +870,8 @@ func cmdAssistantStatus(args []string, cio *IO) error {
 		}
 		cio.printf("extra vault %-5s  %s (%s)\n", m.Name+":", m.Path, mode)
 	}
-	cio.printf("default model:     %s (decision=%s, observer=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Decision, res.Config.Models.Observer)
-	cio.printf("auto routing:      %s (frontier=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
+	cio.printf("default model:     %s (fast=%s, heartbeat=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Fast, res.Config.Models.Heartbeat)
+	cio.printf("routing/memory:    %s (frontier=%s, decision=%s, observer=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Models.Decision, res.Config.Models.Observer, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
 	profiles := ""
 	if len(res.Config.Sandbox.Profiles) > 0 {
 		profiles = ", profiles=" + strings.Join(res.Config.Sandbox.Profiles, ",")

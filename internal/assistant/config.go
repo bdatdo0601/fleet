@@ -28,7 +28,7 @@ const (
 
 	DefaultOpenRouterURL    = "https://openrouter.ai/api/v1"
 	DefaultChatModel        = "anthropic/claude-haiku-5.5"
-	DefaultFastModel        = "thinkingmachines/inkling-2-mini"
+	DefaultFastModel        = "anthropic/claude-haiku-5.5"
 	DefaultFrontierModel    = "openai/gpt-6.2-sol"
 	DefaultDecisionModel    = "typesafe/jev-1.14"
 	DefaultObserverModel    = "meta/muse-ember"
@@ -385,8 +385,8 @@ func DefaultAliases() map[string]string {
 	return map[string]string{
 		"auto":         "auto",
 		"local":        "local/default",
-		"mini":         DefaultFastModel,
-		"inkling-mini": DefaultFastModel,
+		"mini":         "thinkingmachines/inkling-2-mini",
+		"inkling-mini": "thinkingmachines/inkling-2-mini",
 		"nano":         DefaultFastModel,
 		"inkling":      "thinkingmachines/inkling-2-small",
 		"ember":        DefaultObserverModel,
@@ -410,7 +410,7 @@ var legacyAliasUpgrades = map[string]string{
 	"anthropic/claude-opus-4.5":   "anthropic/claude-opus-5.5",
 	"anthropic/claude-haiku-4.5":  "anthropic/claude-haiku-5.5",
 	"deepseek/deepseek-chat":      "deepseek/deepseek-v4.1-flash-1017",
-	"openai/gpt-5-nano":           "thinkingmachines/inkling-2-mini",
+	"openai/gpt-5-nano":           DefaultFastModel,
 }
 
 // NormalizeExposure normalizes an assistant capability exposure scope ("assistant_only" or "personal_devices").
@@ -630,6 +630,17 @@ func concreteDefaultChat(cfg Config) string {
 	return chat
 }
 
+func upgradeLegacyModel(raw, fallback string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return fallback
+	}
+	if upgraded, ok := legacyAliasUpgrades[clean]; ok {
+		return upgraded
+	}
+	return clean
+}
+
 // NormalizeConfig fills missing defaults and cleans fields.
 func NormalizeConfig(cfg Config) Config {
 	def := DefaultConfig()
@@ -656,16 +667,16 @@ func NormalizeConfig(cfg Config) Config {
 	if cfg.ReflectorThresholdBytes <= 0 {
 		cfg.ReflectorThresholdBytes = def.ReflectorThresholdBytes
 	}
-	cfg.Models.DefaultChat = cmp.Or(strings.TrimSpace(cfg.Models.DefaultChat), def.Models.DefaultChat)
-	cfg.Models.Fast = cmp.Or(strings.TrimSpace(cfg.Models.Fast), def.Models.Fast)
-	cfg.Models.Frontier = cmp.Or(strings.TrimSpace(cfg.Models.Frontier), def.Models.Frontier)
+	cfg.Models.DefaultChat = upgradeLegacyModel(cfg.Models.DefaultChat, def.Models.DefaultChat)
+	cfg.Models.Fast = upgradeLegacyModel(cfg.Models.Fast, def.Models.Fast)
+	cfg.Models.Frontier = upgradeLegacyModel(cfg.Models.Frontier, def.Models.Frontier)
 	cfg.Models.Decision = cmp.Or(strings.TrimSpace(cfg.Models.Decision), def.Models.Decision)
 	if cfg.ZDR && strings.Contains(strings.ToLower(cfg.BaseURL), "openrouter.ai") && cfg.Models.Decision == "google/gemini-decision-1" {
 		cfg.Models.Decision = DefaultDecisionModel
 	}
-	cfg.Models.Observer = cmp.Or(strings.TrimSpace(cfg.Models.Observer), def.Models.Observer)
-	cfg.Models.Reflector = cmp.Or(strings.TrimSpace(cfg.Models.Reflector), def.Models.Reflector)
-	cfg.Models.Heartbeat = cmp.Or(strings.TrimSpace(cfg.Models.Heartbeat), def.Models.Heartbeat)
+	cfg.Models.Observer = upgradeLegacyModel(cfg.Models.Observer, def.Models.Observer)
+	cfg.Models.Reflector = upgradeLegacyModel(cfg.Models.Reflector, def.Models.Reflector)
+	cfg.Models.Heartbeat = upgradeLegacyModel(cfg.Models.Heartbeat, def.Models.Heartbeat)
 	aliases := DefaultAliases()
 	for k, v := range cfg.Models.Aliases {
 		if upgraded, ok := legacyAliasUpgrades[v]; ok {

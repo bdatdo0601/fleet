@@ -1433,6 +1433,10 @@ func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, di
 		e.handleDiscordAutoApproveCmd(ctx, tok, fleetCh, discChannelID, action, scope)
 		return true
 	}
+	if slot, value, matched := parseDiscordModelCmd(content); matched {
+		e.handleDiscordModelCmd(ctx, tok, fleetCh, discChannelID, slot, value)
+		return true
+	}
 	return false
 }
 
@@ -1626,6 +1630,92 @@ func (e *Engine) handleDiscordAutoApproveCmd(ctx context.Context, tok, fleetCh, 
 		return
 	}
 	payload := buildAutoApproveDiscordPayload(fleetCh, action, scope, view)
+	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload); pErr == nil && msgID != "" {
+		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	}
+}
+
+func parseDiscordModelCmd(content string) (slot, value string, matched bool) {
+	fields := strings.Fields(strings.TrimSpace(content))
+	if len(fields) == 0 || !strings.EqualFold(fields[0], "/model") {
+		return "", "", false
+	}
+	rest := fields[1:]
+	switch len(rest) {
+	case 0:
+		return "status", "", true
+	case 1:
+		if strings.EqualFold(rest[0], "status") || strings.EqualFold(rest[0], "list") {
+			return "status", "", true
+		}
+		return "default_chat", rest[0], true
+	case 2:
+		slotName := strings.ToLower(strings.TrimSpace(rest[0]))
+		switch slotName {
+		case "default", "chat", "default_chat":
+			return "default_chat", rest[1], true
+		case "fast", "heartbeat", "frontier", "observer", "reflector", "decision":
+			return slotName, rest[1], true
+		case "routing", "routing_mode":
+			return "routing_mode", rest[1], true
+		}
+	}
+	return "", "", false
+}
+
+func buildModelUpdateForSlot(slot, value string) ModelUpdate {
+	switch slot {
+	case "default_chat":
+		return ModelUpdate{DefaultChat: &value}
+	case "fast":
+		return ModelUpdate{Fast: &value}
+	case "heartbeat":
+		return ModelUpdate{Heartbeat: &value}
+	case "frontier":
+		return ModelUpdate{Frontier: &value}
+	case "observer":
+		return ModelUpdate{Observer: &value}
+	case "reflector":
+		return ModelUpdate{Reflector: &value}
+	case "decision":
+		return ModelUpdate{Decision: &value}
+	case "routing_mode":
+		return ModelUpdate{RoutingMode: &value}
+	default:
+		return ModelUpdate{}
+	}
+}
+
+func buildModelDiscordPayload(chID, title, desc string, color int, view ConfigView) map[string]any {
+	return map[string]any{
+		"embeds": []map[string]any{{
+			"title":       title,
+			"description": desc + "\n\nCommands: `/model` (status), `/model <alias|slug>` (switch default chat model), or `/model <fast|heartbeat|frontier|observer|reflector|decision|routing> <value>`.",
+			"color":       color,
+			"fields": []map[string]any{
+				{"name": "Default Chat", "value": "`" + view.Models.DefaultChat + "`", "inline": true},
+				{"name": "Fast / Heartbeat", "value": fmt.Sprintf("`%s` / `%s`", view.Models.Fast, view.Models.Heartbeat), "inline": true},
+				{"name": "Frontier (Routing)", "value": fmt.Sprintf("`%s` (`%s`)", view.Models.Frontier, view.Routing.Mode), "inline": true},
+			},
+			"footer":    map[string]string{"text": "Fleet Assistant · #" + chID},
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+		}},
+	}
+}
+
+func (e *Engine) handleDiscordModelCmd(ctx context.Context, tok, fleetCh, discChannelID, slot, value string) {
+	var payload map[string]any
+	if slot == "status" {
+		view := e.ConfigView()
+		payload = buildModelDiscordPayload(fleetCh, "Assistant Models", "Current persistent model slots in `assistant.json`.", 0x3B82F6, view)
+	} else {
+		view, err := e.UpdateModels(ctx, buildModelUpdateForSlot(slot, value), true)
+		if err != nil {
+			payload = buildModelDiscordPayload(fleetCh, "Model Switch Failed", fmt.Sprintf("Could not update `%s` to `%s`: %v", slot, value, err), 0xEF4444, e.ConfigView())
+		} else {
+			payload = buildModelDiscordPayload(fleetCh, "Assistant Model Updated", fmt.Sprintf("Updated `%s` in `assistant.json`.", slot), 0x22C55E, view)
+		}
+	}
 	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload); pErr == nil && msgID != "" {
 		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
 	}

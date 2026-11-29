@@ -163,6 +163,7 @@ func makeToolSpec(name, desc string, params map[string]any) ToolSpec {
 func (e *Engine) buildToolSpecs(ctx context.Context) []ToolSpec {
 	cfg := e.Config()
 	specs := fleetToolSpecs()
+	specs = append(specs, configToolSpecs()...)
 	specs = append(specs, skillToolSpecs()...)
 	specs = append(specs, credentialAndMCPToolSpecs()...)
 	if cfg.Sandbox.Enabled {
@@ -505,6 +506,9 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	}
 	if isMCPManageTool(name) {
 		return e.dispatchMCPManageTool(ctx, name, args, rawArgs, tctx)
+	}
+	if strings.HasPrefix(name, "assistant_config_") {
+		return e.dispatchConfigTool(ctx, name, args, rawArgs, tctx)
 	}
 	if strings.HasPrefix(name, "sandbox_") {
 		return e.dispatchSandboxTool(ctx, name, args, rawArgs, tctx)

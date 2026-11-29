@@ -511,7 +511,7 @@ func (e *Engine) TestConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = e.llm.CompleteText(ctx, cfg, cfg.Models.Fast, "Reply with OK.", "ping", 16)
+	_, err = e.llm.CompleteText(ctx, cfg, cfg.Models.Fast, "Reply with OK.", "ping", 256)
 	return err
 }
 

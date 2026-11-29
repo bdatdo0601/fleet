@@ -3012,7 +3012,7 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-test"
 	cfg.Models.Observer = "meta/muse-ember"
-	cfg.Models.Fast = "openai/gpt-5-nano"
+	cfg.Models.Fast = DefaultFastModel
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -3028,7 +3028,7 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenModels) != 2 || seenModels[0] != "meta/muse-ember" || seenModels[1] != "openai/gpt-5-nano" {
+	if len(seenModels) != 2 || seenModels[0] != "meta/muse-ember" || seenModels[1] != DefaultFastModel {
 		t.Fatalf("unexpected model fallback sequence: %v", seenModels)
 	}
 }

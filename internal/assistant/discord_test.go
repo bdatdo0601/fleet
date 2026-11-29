@@ -1654,3 +1654,101 @@ func TestDiscordAutoApproveFlagAndCommands(t *testing.T) {
 		t.Fatalf("one-shot /yolo must not persist AutoApprove, got %+v", cfg)
 	}
 }
+
+func TestDiscordModelSlashCommand(t *testing.T) {
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "bad/missing-model" {
+			http.Error(w, `{"error":{"message":"not found"}}`, http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}`)
+	}, disc)
+
+	eng.Start(t.Context())
+	select {
+	case <-disc.identified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Discord Gateway Identify")
+	}
+
+	// 1. Unauthorized user cannot run /model.
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "MESSAGE_CREATE", "s": 2,
+		"d": map[string]any{
+			"id": "100000000000000801", "channel_id": "555555555555555555",
+			"content": "/model sonnet", "author": map[string]any{"id": "111111111111111111", "bot": false},
+		},
+	})
+	time.Sleep(100 * time.Millisecond)
+	if eng.Config().Models.DefaultChat != DefaultChatModel {
+		t.Fatalf("unauthorized /model must not change default_chat, got %q", eng.Config().Models.DefaultChat)
+	}
+
+	// 2. Authorized `/model sonnet` switches default_chat.
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "MESSAGE_CREATE", "s": 3,
+		"d": map[string]any{
+			"id": "100000000000000802", "channel_id": "555555555555555555",
+			"content": "/model sonnet", "author": map[string]any{"id": "222222222222222222", "bot": false},
+		},
+	})
+	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		embeds, _ := p.Payload["embeds"].([]any)
+		if len(embeds) == 0 {
+			return false
+		}
+		title, _ := embeds[0].(map[string]any)["title"].(string)
+		return strings.Contains(title, "Assistant Model Updated")
+	})
+	if eng.Config().Models.DefaultChat != "anthropic/claude-sonnet-5.5" {
+		t.Fatalf("expected default_chat switched to sonnet, got %q", eng.Config().Models.DefaultChat)
+	}
+
+	// 3. `/model heartbeat inkling` updates heartbeat slot.
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "MESSAGE_CREATE", "s": 4,
+		"d": map[string]any{
+			"id": "100000000000000803", "channel_id": "555555555555555555",
+			"content": "/model heartbeat inkling", "author": map[string]any{"id": "222222222222222222", "bot": false},
+		},
+	})
+	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		embeds, _ := p.Payload["embeds"].([]any)
+		if len(embeds) == 0 {
+			return false
+		}
+		desc, _ := embeds[0].(map[string]any)["description"].(string)
+		return strings.Contains(desc, "`heartbeat`")
+	})
+	if eng.Config().Models.Heartbeat != "thinkingmachines/inkling-2-small" {
+		t.Fatalf("expected heartbeat switched to inkling-2-small, got %q", eng.Config().Models.Heartbeat)
+	}
+
+	// 4. Failed probe reports error without overwriting default_chat.
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "MESSAGE_CREATE", "s": 5,
+		"d": map[string]any{
+			"id": "100000000000000804", "channel_id": "555555555555555555",
+			"content": "/model bad/missing-model", "author": map[string]any{"id": "222222222222222222", "bot": false},
+		},
+	})
+	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		embeds, _ := p.Payload["embeds"].([]any)
+		if len(embeds) == 0 {
+			return false
+		}
+		title, _ := embeds[0].(map[string]any)["title"].(string)
+		return strings.Contains(title, "Model Switch Failed")
+	})
+	if eng.Config().Models.DefaultChat != "anthropic/claude-sonnet-5.5" {
+		t.Fatalf("expected default_chat unchanged after failed /model probe, got %q", eng.Config().Models.DefaultChat)
+	}
+}
