@@ -1,4 +1,3 @@
-import { bucketAgentJobs, renderAgentJobsPanel } from "./agents.js";
 import {
   api,
   badge,
@@ -17,10 +16,8 @@ import {
   toast,
 } from "./lib.js";
 
-export { bucketAgentJobs as bucketSlackerJobs };
-
 const slackerState = {
-  tab: "jobs", // jobs | routing | accounts
+  tab: "status", // status | routing | accounts
 };
 
 function renderStatusStrip(statusRes) {
@@ -463,15 +460,13 @@ export async function renderSlacker(root, ctx, subRoute = "") {
   let statusRes;
   let cfgRes;
   let agentCfgRes;
-  let jobsRes;
   let devicesRes;
   let pathsCatalog;
   try {
-    [statusRes, cfgRes, agentCfgRes, jobsRes, devicesRes, pathsCatalog] = await Promise.all([
+    [statusRes, cfgRes, agentCfgRes, devicesRes, pathsCatalog] = await Promise.all([
       api("GET", "/v1/slacker/status", undefined, { signal }),
       api("GET", "/v1/slacker/config", undefined, { signal }),
       api("GET", "/v1/agents/config", undefined, { signal }),
-      api("GET", "/v1/agents/jobs?source=slack&limit=25", undefined, { signal }),
       api("GET", "/v1/devices", undefined, { signal }),
       fetchPathsCatalog("", { signal }),
     ]);
@@ -491,7 +486,6 @@ export async function renderSlacker(root, ctx, subRoute = "") {
   const agentCfg = agentCfgRes.config || {};
   const runtimes = statusRes.runtimes || [];
   const devices = (devicesRes.devices || []).filter((d) => !d.revoked_at && d.kind !== "mobile").map((d) => d.name);
-  const jobs = jobsRes.jobs || [];
 
   clear(root);
   root.appendChild(
@@ -508,7 +502,7 @@ export async function renderSlacker(root, ctx, subRoute = "") {
   );
 
   const tabs = [
-    ["jobs", `Listener & Slack Jobs (${jobs.length})`, "#slacker"],
+    ["status", "Listener Status", "#slacker"],
     ["routing", "Channel & Emoji Mappings", "#slacker/routing"],
     ["accounts", "Accounts & Manifest", "#slacker/accounts"],
   ].map(([id, label, hash]) =>
@@ -531,7 +525,7 @@ export async function renderSlacker(root, ctx, subRoute = "") {
       el(
         "div",
         { className: "alert-banner alert-info mb-3" },
-        el("span", { text: "Machine workspaces, default pool, and worker status live under Agents → Routing & Workspaces." }),
+        el("span", { text: "Machine workspaces, default pool, and node capabilities live under Agents → Nodes & Providers / Routing." }),
         el("a", { href: "#agents/routing", className: "btn btn-sm", text: "Agents → Routing" }),
         el("a", { href: "#agents/paths", className: "btn btn-sm", text: "Agents → Directories" }),
       ),
@@ -554,13 +548,5 @@ export async function renderSlacker(root, ctx, subRoute = "") {
     );
   } else {
     root.appendChild(section("Socket Mode Listener", { className: "ui-section" }, renderStatusStrip(statusRes)));
-    root.appendChild(
-      renderAgentJobsPanel(jobs, null, ctx, {
-        title: "Recent Slack Dispatch Jobs",
-        emptyText: "No Slack dispatch jobs recorded yet.",
-        pruneSource: "slack",
-        viewKey: "fleet_slacker_jobs_view",
-      }),
-    );
   }
 }

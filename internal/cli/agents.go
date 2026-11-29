@@ -3,74 +3,61 @@ package cli
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/session"
-	"github.com/bdatdo0601/fleet/internal/system"
-	"github.com/bdatdo0601/fleet/internal/waiter"
-)
-
-var (
-	sessionStartFn     = session.Start
-	sessionKillAgentFn = session.KillAgent
-	sessionKillAllFn   = session.KillAllAgents
 )
 
 func agentsUsageText() string {
 	return `usage: fleet agents [command] [options]
 
 Discovery & Inspection:
+  providers  [--device D] [--json]
   ls         [--device D] [--repo R] [--harness H] [--state S] [--waiting] [--all] [--json]
-  inspect    TARGET [--tail N] [--json]
-  transcript TARGET [--final] [--last N] [--offset N] [--limit N] [--roles R1,R2] [--max-chars N] [--json]
+  inspect    TARGET [--event-limit N] [--json]
+  events     TARGET [--kinds K1,K2] [--limit N] [--json]
+  artifacts  TARGET [--kind artifact|git_diff|transcript] [--path P] [--final] [--last N] [--max-chars N] [--json]
+  note       TARGET [BODY...] [--message TEXT] [--author NAME] [--limit N] [--json]
   paths      [add|rm PATH] [--device D] [--repo R] [--q TEXT] [--json]
 
-Peer Messaging:
-  send     TO [MESSAGE...] [--message TEXT] [--stdin] [--session SID] [--thread ID] [--reply-to ID] [--json]
-  inbox    [--session SID] [--all] [--no-mark-read] [--json]
-  ask      TO [QUESTION...] [--question TEXT] [--stdin] [--session SID] [--timeout S] [--wait-if-idle] [--json]
-  watch    TARGET [--session SID] [--on idle,waiting,exited] [--once] [--device D] [--pending] [--json]
-           TARGET --wait [--on idle,waiting,exited] [--timeout S] [--include-current] [--device D] [--pending] [--json]
-           ls [--session SID] [--all] [--json]
-           rm ID_OR_TARGET [--session SID] [--json]
-  watches  [--target TARGET] [--assistant] [--json]
-  unwatch  WATCH_ID_OR_TARGET [--json]
-  rename   [TARGET] NAME [--session SID] [--json]
-  listen   [--session SID] [--json]
+Interaction & Lifecycle:
+  follow-up  TARGET [MESSAGE...] [--message TEXT] [--stdin] [--mode auto|wake_idle|queue_next|steer] [--from LABEL] [--json]
+  ask        TARGET [QUESTION...] [--question TEXT] [--stdin] [--timeout S] [--from LABEL] [--json]
+  rename     [TARGET] NAME [--session SID] [--json]
+  spawn      --harness claude|agy|codex [--backend auto|app|rex|tmux] [--rex] [--tmux]
+             [--name NAME] [--device DEV] [--repo PATH]
+             [--prompt TEXT | --prompt-file PATH | --stdin] [--policy auto|bypass|safe]
+             [--model MODEL] [--strategy least_agents|round_robin]
+             [--watch] [--watch-on EVENTS] [--watch-once] [--session SID] [--json]
+  close      TARGET [--json]
+  close-all  --yes [--harness claude|agy|codex|all] [--device DEV] [--json]
 
-Lifecycle & Relay:
-  spawn    --harness claude|agy|codex [--name NAME] [--device DEV] [--repo PATH]
-           [--prompt TEXT | --prompt-file PATH | --stdin] [--policy auto|bypass|safe]
-           [--model MODEL] [--strategy least_agents|round_robin] [--tmux] [--rex] [--local]
-           [--watch] [--watch-on EVENTS] [--watch-once] [--session SID] [--json]
-  kill     TARGET [--session SID] [--force] [--json]
-  kill-all --yes [--harness claude|agy|codex|all] [--device DEV] [--json]
-  wait     --session SID [--harness H] [--timeout S] [--poll-timeout S]
-  relay    [--harness H[,H2...]] [--poll-timeout S] [--agentapi PATH]
-
-Jobs, Workers & Routing:
-  jobs     [--device D] [--status S] [--source S] [--limit N] [--json]
-           inspect|retry|cancel JOB_ID | cleanup [--older-than 168h] [--yes]
-  worker   [--once] [--poll-timeout S] [--use-rex | --use-tmux] [--policy auto|bypass|safe]
-           install|start|stop|status|logs
-  routing  ls | workspace DEVICE DIR | workspace rm DEVICE | default [--devices D1,D2] ...
+Watching & Routing:
+  watch      TARGET [--session SID] [--on idle,waiting,closed] [--once] [--device D] [--pending] [--json]
+             TARGET --wait [--on idle,waiting,closed] [--timeout S] [--include-current] [--device D] [--pending] [--json]
+             ls [--session SID] [--all] [--json]
+             rm ID_OR_TARGET [--session SID] [--json]
+  watches    [--target TARGET] [--assistant] [--json]
+  unwatch    WATCH_ID_OR_TARGET [--session SID] [--json]
+  routing    ls | workspace DEVICE DIR | workspace rm DEVICE | default [--devices D1,D2] [--strategy S] [--policy P]
 `
 }
 
@@ -98,8 +85,6 @@ func resolveCLICaller(explicitSID string) (sid, harness, cwd string) {
 			harness = "claude"
 		case os.Getenv("CODEX_THREAD_ID") != "":
 			harness = "codex"
-		case os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "":
-			harness = "antigravity"
 		default:
 			harness = "claude"
 		}
@@ -107,156 +92,134 @@ func resolveCLICaller(explicitSID string) (sid, harness, cwd string) {
 	return sid, harness, cwd
 }
 
-func readTextArg(pos []string, flagVal string, fromStdin bool, cio *IO) (string, error) {
-	if flagVal != "" {
+func readOptionalTextSource(flagVal string, posArgs []string, useStdin bool, stdin io.Reader) (string, error) {
+	if useStdin {
+		if stdin == nil {
+			stdin = os.Stdin
+		}
+		b, err := io.ReadAll(io.LimitReader(stdin, 512*1024))
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
+	if strings.TrimSpace(flagVal) != "" {
 		return flagVal, nil
 	}
-	if len(pos) == 1 && pos[0] == "-" {
-		raw, err := io.ReadAll(cio.Stdin)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimRight(string(raw), "\r\n"), nil
+	if len(posArgs) > 0 {
+		return strings.Join(posArgs, " "), nil
 	}
-	if len(pos) > 0 {
-		return strings.Join(pos, " "), nil
-	}
-	if fromStdin {
-		raw, err := io.ReadAll(cio.Stdin)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimRight(string(raw), "\r\n"), nil
-	}
-	return "", fmt.Errorf("text is required")
+	return "", nil
 }
 
-func localDeviceName() string {
-	n, err := client.LoadNode()
-	if err != nil {
-		return ""
+func writeCapabilityErrorJSONIfRequested(stdout io.Writer, jsonOut bool, err error) error {
+	if !jsonOut || err == nil {
+		return err
 	}
-	return strings.TrimSpace(n.Name)
-}
-
-func expandUserHomePath(p string) string {
-	if p == "~" {
-		if h, err := os.UserHomeDir(); err == nil && h != "" {
-			return h
-		}
-		return p
-	}
-	if strings.HasPrefix(p, "~/") {
-		if h, err := os.UserHomeDir(); err == nil && h != "" {
-			return filepath.Join(h, p[2:])
+	if apiErr, ok := errors.AsType[*client.APIError](err); ok && len(apiErr.RawBody) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(apiErr.RawBody, &obj) == nil && (obj["reason"] != nil || obj["capability"] != nil) {
+			_ = writeJSONOut(stdout, obj)
+			return err
 		}
 	}
-	return p
+	return err
 }
 
-func postLocalReceipt(api, jobID, sessionName, backend, status, errMsg string) {
-	if api == "" || jobID == "" {
-		return
-	}
-	_ = client.Call(api, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
-		JobID:       jobID,
-		ReceiptID:   fmt.Sprintf("local-%s-%d", jobID, time.Now().UnixNano()),
-		SessionName: sessionName,
-		Backend:     backend,
-		Status:      status,
-		Error:       errMsg,
-	}, 10*time.Second, nil, nil)
-}
-
-func randomAgentHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-func formatWaitDuration(secs int) string {
-	if secs < 0 {
-		secs = 0
-	}
-	if secs < 60 {
-		return fmt.Sprintf("%ds", secs)
-	}
-	mins := secs / 60
-	if mins < 60 {
-		return fmt.Sprintf("%dm", mins)
-	}
-	hours, rem := mins/60, mins%60
-	if rem > 0 {
-		return fmt.Sprintf("%dh%dm", hours, rem)
-	}
-	return fmt.Sprintf("%dh", hours)
-}
-
-func formatAgentState(ag agents.Session) string {
-	switch {
-	case !ag.Live:
-		return ag.State + " (stale)"
-	case ag.State == "waiting_permission" || ag.State == "waiting_question":
-		var tags []string
-		if ag.WaitingSeconds != nil {
-			tags = append(tags, formatWaitDuration(*ag.WaitingSeconds))
-		}
-		if ag.Listening {
-			tags = append(tags, "listening")
-		}
-		if len(tags) > 0 {
-			return fmt.Sprintf("%s (%s)", ag.State, strings.Join(tags, ", "))
-		}
-	case ag.Listening:
-		return ag.State + " (listening)"
-	}
-	return ag.State
-}
-
-func formatAgentTitle(ag agents.Session) string {
-	baseTitle := strings.TrimSpace(strings.ReplaceAll(cmp.Or(ag.Title, ag.Summary), "\n", " "))
-	if len(ag.PendingAction) == 0 {
-		return agents.TruncateRunes(baseTitle, 48)
-	}
-	tool := strings.TrimSpace(ag.PendingAction["tool"])
-	detail := strings.TrimSpace(strings.ReplaceAll(ag.PendingAction["detail"], "\n", " "))
-	snippet := ""
-	switch {
-	case tool != "" && detail != "":
-		snippet = fmt.Sprintf("[%s: %s]", tool, detail)
-	case tool != "" || detail != "":
-		snippet = fmt.Sprintf("[%s]", cmp.Or(tool, detail))
-	}
-	if snippet != "" && baseTitle != "" {
-		return agents.TruncateRunes(snippet+" "+baseTitle, 60)
-	}
-	return agents.TruncateRunes(cmp.Or(snippet, baseTitle), 60)
-}
-
-func cmdAgentsList(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents", flag.ContinueOnError)
-	all := fs.Bool("all", false, "include stale and exited sessions")
-	waiting := fs.Bool("waiting", false, "show only sessions waiting on permission or user input")
-	state := fs.String("state", "", "filter by session state")
-	device := fs.String("device", "", "filter by fleet device name")
-	repo := fs.String("repo", "", "filter by repository name")
-	harness := fs.String("harness", "", "filter by harness (claude, codex, antigravity)")
+func cmdAgentsProviders(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents providers", flag.ContinueOnError)
+	device := fs.String("device", "", "filter by device name")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("unknown agents subcommand or argument: %s", strings.Join(pos, " "))
+		return fmt.Errorf("usage: fleet agents providers [--device D] [--json]")
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	var res core.ProvidersResult
+	if err := client.Call(api, http.MethodGet, "/v1/providers", nil, 15*time.Second, nil, &res); err != nil {
+		return err
+	}
+	if filterDev := strings.TrimSpace(*device); filterDev != "" {
+		var kept []agents.NodeInfo
+		for _, n := range res.Nodes {
+			if strings.EqualFold(n.Device, filterDev) {
+				kept = append(kept, n)
+			}
+		}
+		res.Nodes = kept
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, res)
+	}
+	if len(res.Nodes) > 0 {
+		rows := [][]string{{"DEVICE", "ONLINE", "BACKEND", "SESSIONS", "PROVIDERS"}}
+		for _, n := range res.Nodes {
+			var pNames []string
+			for _, p := range n.Providers {
+				tag := p.Provider + ":" + p.Backend
+				if !p.Available {
+					tag += "(off)"
+				}
+				pNames = append(pNames, tag)
+			}
+			rows = append(rows, []string{
+				n.Device, fmt.Sprintf("%v", n.Online), cmp.Or(n.DefaultBack, "-"),
+				fmt.Sprintf("%d", n.LiveSessions), cmp.Or(strings.Join(pNames, ", "), "-"),
+			})
+		}
+		printTable(cio.Stdout, rows)
+		cio.printf("\n")
+	} else {
+		cio.printf("no connected nodes registered yet\n\n")
+	}
+	pRows := [][]string{{"PROVIDER", "BACKEND", "IDLE_FOLLOWUP", "QUEUE_BUSY", "STEER", "ASK", "ARCHIVE"}}
+	for _, p := range res.Profiles {
+		yesNo := func(r agents.CapabilityRule) string {
+			if !r.Supported {
+				return "no"
+			}
+			if r.RequiresRuntimeCheck {
+				return "probe(" + r.Mechanism + ")"
+			}
+			return cmp.Or(r.Mechanism, "yes")
+		}
+		pRows = append(pRows, []string{
+			p.Provider, p.Backend,
+			yesNo(p.FollowUpIdle), yesNo(p.QueueWhileBusy), yesNo(p.SteerMidTurn),
+			yesNo(p.TurnReplyCapture), yesNo(p.ArchiveReconcile),
+		})
+	}
+	printTable(cio.Stdout, pRows)
+	return nil
+}
+
+func cmdAgentsList(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents ls", flag.ContinueOnError)
+	device := fs.String("device", "", "filter by device name")
+	repo := fs.String("repo", "", "filter by repo name")
+	harness := fs.String("harness", "", "filter by harness (claude|codex|antigravity)")
+	state := fs.String("state", "", "filter by state (working|waiting|waiting_permission|waiting_question|idle|closed)")
+	waiting := fs.Bool("waiting", false, "shorthand for --state waiting")
+	all := fs.Bool("all", false, "include closed/archived sessions")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("usage: fleet agents ls [--device D] [--repo R] [--harness H] [--state S] [--waiting] [--all] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
 	q := url.Values{}
-	if *all {
-		q.Set("include_stale", "true")
-	}
 	if *device != "" {
 		q.Set("device", *device)
 	}
@@ -266,39 +229,46 @@ func cmdAgentsList(args []string, cio *IO) error {
 	if *harness != "" {
 		q.Set("harness", *harness)
 	}
-	stateFilter := *state
 	if *waiting {
-		stateFilter = "waiting"
+		q.Set("state", "waiting")
+	} else if *state != "" {
+		q.Set("state", *state)
 	}
-	if stateFilter != "" {
-		q.Set("state", stateFilter)
+	if *all {
+		q.Set("include_closed", "true")
 	}
 	qs := ""
 	if enc := q.Encode(); enc != "" {
 		qs = "?" + enc
 	}
 	var resp struct {
-		Agents []agents.Session `json:"agents"`
+		Sessions []agents.Session `json:"sessions"`
 	}
-	if err := client.Call(api, http.MethodGet, "/v1/agents"+qs, nil, 30*time.Second, nil, &resp); err != nil {
+	if err := client.Call(api, http.MethodGet, "/v1/sessions"+qs, nil, 30*time.Second, nil, &resp); err != nil {
 		return err
 	}
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, resp)
 	}
-	if len(resp.Agents) == 0 {
-		cio.printf("no active agent sessions\n")
+	if len(resp.Sessions) == 0 {
+		cio.printf("no agent sessions\n")
 	} else {
-		rows := [][]string{{"NAME", "DEVICE", "HARNESS", "REPO", "STATE", "LAST SEEN", "TITLE", "SESSION"}}
-		for _, ag := range resp.Agents {
-			repoLabel := ag.Repo
-			if ag.Repo != "" && ag.Branch != "" {
-				repoLabel = ag.Repo + "@" + ag.Branch
+		rows := [][]string{{"NAME", "DEVICE", "HARNESS", "BACKEND", "STATE", "REPO", "IDLE_FU", "AGE", "SESSION ID"}}
+		for _, s := range resp.Sessions {
+			idleFU := "no"
+			if s.Capabilities.FollowUpIdle.OK {
+				idleFU = cmp.Or(s.Capabilities.FollowUpIdle.Via, "yes")
 			}
-			ls := ag.UpdatedAt
 			rows = append(rows, []string{
-				cmp.Or(ag.Name, "-"), ag.Device, ag.Harness, cmp.Or(repoLabel, "-"),
-				formatAgentState(ag), ago(&ls), formatAgentTitle(ag), ag.SessionID,
+				cmp.Or(s.Name, "-"),
+				s.Device,
+				s.Harness,
+				cmp.Or(s.Backend, "-"),
+				s.State,
+				cmp.Or(s.Repo, "-"),
+				idleFU,
+				ago(&s.UpdatedAt),
+				s.SessionID,
 			})
 		}
 		printTable(cio.Stdout, rows)
@@ -306,7 +276,7 @@ func cmdAgentsList(args []string, cio *IO) error {
 	var uResp struct {
 		Usage []agents.HarnessUsage `json:"usage"`
 	}
-	if uErr := client.Call(api, http.MethodGet, "/v1/usage", nil, 3*time.Second, nil, &uResp); uErr == nil {
+	if err := client.Call(api, http.MethodGet, "/v1/usage", nil, 5*time.Second, nil, &uResp); err == nil {
 		if footer := formatCompactUsageFooter(uResp.Usage); footer != "" {
 			cio.printf("\n%s\n", footer)
 		}
@@ -316,435 +286,367 @@ func cmdAgentsList(args []string, cio *IO) error {
 
 func cmdAgentsInspect(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("agents inspect", flag.ContinueOnError)
-	tailLimit := fs.Int("tail", -1, "max recent tail entries")
+	eventLimit := fs.Int("event-limit", 25, "max recent events to show")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet agents inspect TARGET [--tail N] [--json]")
+		return fmt.Errorf("usage: fleet agents inspect TARGET [--event-limit N] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
 	var resp struct {
-		Agent agents.SessionDetail `json:"agent"`
+		Session agents.SessionDetail `json:"session"`
 	}
-	if err := client.Call(api, http.MethodGet, "/v1/agents/"+url.PathEscape(pos[0]), nil, 30*time.Second, nil, &resp); err != nil {
+	u := "/v1/sessions/" + url.PathEscape(pos[0]) + "?event_limit=" + strconv.Itoa(*eventLimit)
+	if err := client.Call(api, http.MethodGet, u, nil, 30*time.Second, nil, &resp); err != nil {
 		return err
-	}
-	if *tailLimit >= 0 && len(resp.Agent.Tail) > *tailLimit {
-		resp.Agent.Tail = resp.Agent.Tail[len(resp.Agent.Tail)-*tailLimit:]
 	}
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, resp)
 	}
-	ag := resp.Agent
-	cio.printf("session:   %s\nname:      %s\ndevice:    %s\nharness:   %s\nstate:     %s\ndelivery:  %s (listening=%v)\ncwd:       %s\nrepo:      %s (%s)\ntitle:     %s\n",
-		ag.SessionID, cmp.Or(ag.Name, "-"), ag.Device, ag.Harness, formatAgentState(ag.Session),
-		cmp.Or(ag.Delivery, "-"), ag.Listening, cmp.Or(ag.CWD, "-"), cmp.Or(ag.Repo, "-"), cmp.Or(ag.Branch, "-"), cmp.Or(ag.Title, ag.Summary, "-"))
-	if len(ag.PendingAction) > 0 {
-		cio.printf("pending:   %s (%s): %s\n", ag.PendingAction["kind"], ag.PendingAction["tool"], ag.PendingAction["detail"])
+	s := resp.Session
+	cio.printf("Session:     %s (%s)\n", s.SessionID, cmp.Or(s.Name, "-"))
+	cio.printf("Provider:    %s · Backend: %s · Device: %s\n", s.Harness, s.Backend, s.Device)
+	cio.printf("State:       %s · Repo: %s (%s) · CWD: %s\n", s.State, cmp.Or(s.Repo, "-"), cmp.Or(s.Branch, "-"), cmp.Or(s.CWD, "-"))
+	if s.CloseReason != "" {
+		cio.printf("CloseReason: %s\n", s.CloseReason)
 	}
-	if ag.GitStatus != "" {
-		cio.printf("\ngit status:\n%s\n", ag.GitStatus)
+	cio.printf("Capabilities: idle_follow_up=%v (%s) · queue=%v · steer=%v · ask=%v · artifacts=%v\n",
+		s.Capabilities.FollowUpIdle.OK, cmp.Or(s.Capabilities.FollowUpIdle.Reason, s.Capabilities.FollowUpIdle.Via, "-"),
+		s.Capabilities.QueueWhileBusy.OK, s.Capabilities.SteerMidTurn.OK,
+		s.Capabilities.TurnReply.OK, s.Capabilities.ReadArtifacts.OK,
+	)
+	if s.LastDigest != nil {
+		cio.printf("\nLast Turn (#%d, stop=%s):\n", s.LastDigest.TurnNumber, cmp.Or(s.LastDigest.StopReason, "-"))
+		if s.LastDigest.FinalAssistant != "" {
+			cio.printf("  %s\n", strings.ReplaceAll(s.LastDigest.FinalAssistant, "\n", "\n  "))
+		}
 	}
-	if len(ag.Tail) > 0 {
-		cio.printf("\nrecent tail (%d):\n", len(ag.Tail))
-		for _, it := range ag.Tail {
-			cio.printf("  [%s] %s\n", it.Role, it.Text)
+	if len(s.Artifacts) > 0 {
+		cio.printf("\nArtifacts (%d):\n", len(s.Artifacts))
+		for _, a := range s.Artifacts {
+			cio.printf("  [%s] %s (%dB)\n", a.Kind, a.Path, a.SizeBytes)
+		}
+	}
+	if len(s.Events) > 0 {
+		cio.printf("\nRecent Events (%d):\n", len(s.Events))
+		for _, ev := range s.Events {
+			cio.printf("  %s %-16s %s\n", ago(&ev.CreatedAt), ev.Kind, ev.Summary)
+		}
+	}
+	if len(s.Notes) > 0 {
+		cio.printf("\nNotes (%d):\n", len(s.Notes))
+		for _, n := range s.Notes {
+			cio.printf("  %s [%s] %s\n", ago(&n.CreatedAt), n.Author, n.Body)
 		}
 	}
 	return nil
 }
 
-func cmdAgentsTranscript(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents transcript", flag.ContinueOnError)
-	finalOnly := fs.Bool("final", false, "return only the complete final assistant response")
-	lastN := fs.Int("last", 0, "return only the last N transcript entries")
-	offset := fs.Int("offset", 0, "starting item index (0-based)")
-	limit := fs.Int("limit", 0, "maximum number of entries to return")
-	rolesRaw := fs.String("roles", "", "comma-separated role filter (user,assistant,tool)")
-	maxChars := fs.Int("max-chars", 0, "total character budget (default 120000, max 512000)")
+func cmdAgentsEvents(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents events", flag.ContinueOnError)
+	kinds := fs.String("kinds", "", "comma-separated event kinds filter")
+	limit := fs.Int("limit", 50, "maximum events to return")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet agents transcript TARGET [--final] [--last N] [--offset N] [--limit N] [--roles user,assistant] [--max-chars N] [--json]")
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	var roles []string
-	if strings.TrimSpace(*rolesRaw) != "" {
-		for part := range strings.SplitSeq(*rolesRaw, ",") {
-			if clean := strings.TrimSpace(part); clean != "" {
-				roles = append(roles, clean)
-			}
-		}
-	}
-	req := agents.TranscriptRequest{
-		Target:    pos[0],
-		LastN:     *lastN,
-		Offset:    *offset,
-		Limit:     *limit,
-		Roles:     roles,
-		MaxChars:  *maxChars,
-		FinalOnly: *finalOnly,
-	}
-	var resp struct {
-		Transcript agents.TranscriptResult `json:"transcript"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/agents/transcript", req, 30*time.Second, nil, &resp); err != nil {
-		return err
-	}
-	if *jsonOut {
-		return writeJSONOut(cio.Stdout, resp)
-	}
-	tr := resp.Transcript
-	cio.printf("session: %s (%s on %s, source=%s, items=%d/%d, offset=%d, truncated=%v)\n",
-		tr.SessionID, tr.Harness, tr.Device, tr.Source, tr.ReturnedItems, tr.TotalItems, tr.Offset, tr.Truncated)
-	if tr.Warning != "" {
-		cio.printf("warning: %s\n", tr.Warning)
-	}
-	for _, it := range tr.Items {
-		cio.printf("\n[%s]\n%s\n", it.Role, it.Text)
-	}
-	return nil
-}
-
-func cmdAgentsSend(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents send", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id")
-	msgFlag := fs.String("message", "", "message text")
-	threadID := fs.String("thread", "", "thread_id to continue")
-	replyTo := fs.Int64("reply-to", 0, "message id being replied to")
-	fromStdin := fs.Bool("stdin", false, "read message from stdin")
-	jsonOut := fs.Bool("json", false, "output JSON")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) < 1 {
-		return fmt.Errorf("usage: fleet agents send TO [MESSAGE...] [--message TEXT] [--stdin] [--session SID] [--thread ID] [--reply-to ID] [--json]")
-	}
-	to := pos[0]
-	text, err := readTextArg(pos[1:], *msgFlag, *fromStdin, cio)
-	if err != nil {
-		return fmt.Errorf("usage: fleet agents send TO [MESSAGE...] [--message TEXT] [--stdin]: %w", err)
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	sid, harness, cwd := resolveCLICaller(*sessionFlag)
-	body := map[string]any{"to": to, "body": text, "harness": harness, "cwd": cwd}
-	if sid != "" {
-		body["session_id"] = sid
-	}
-	if *threadID != "" {
-		body["thread_id"] = *threadID
-	}
-	if *replyTo > 0 {
-		body["reply_to"] = *replyTo
-	}
-	var res agents.SendResult
-	if err := client.Call(api, http.MethodPost, "/v1/agents/send", body, 30*time.Second, nil, &res); err != nil {
-		return err
-	}
-	if *jsonOut {
-		return writeJSONOut(cio.Stdout, res)
-	}
-	cio.printf("sent id=%d thread=%s delivery=%s\n", res.Message.ID, res.Message.ThreadID, res.Delivery)
-	if res.Warning != nil && *res.Warning != "" {
-		cio.printf("warning: %s\n", *res.Warning)
-	}
-	return nil
-}
-
-func cmdAgentsInbox(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents inbox", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id")
-	all := fs.Bool("all", false, "include already-read messages")
-	noMarkRead := fs.Bool("no-mark-read", false, "do not mark returned messages as read")
-	jsonOut := fs.Bool("json", false, "output JSON")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet agents inbox [--session SID] [--all] [--no-mark-read] [--json]")
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	sid, harness, cwd := resolveCLICaller(*sessionFlag)
-	body := map[string]any{
-		"harness":     harness,
-		"cwd":         cwd,
-		"unread_only": !*all,
-		"mark_read":   !*noMarkRead,
-	}
-	if sid != "" {
-		body["session_id"] = sid
-	}
-	var res struct {
-		SessionID string           `json:"session_id"`
-		Messages  []agents.Message `json:"messages"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/agents/inbox", body, 30*time.Second, nil, &res); err != nil {
-		return err
-	}
-	if *jsonOut {
-		return writeJSONOut(cio.Stdout, res)
-	}
-	if len(res.Messages) == 0 {
-		cio.printf("inbox empty (%s)\n", res.SessionID)
-		return nil
-	}
-	for _, m := range res.Messages {
-		from := cmp.Or(m.FromName, m.FromSession)
-		cio.printf("id=%d thread=%s from=%s: %s\n", m.ID, m.ThreadID, from, m.Body)
-	}
-	return nil
-}
-
-func cmdAgentsAsk(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents ask", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id")
-	questionFlag := fs.String("question", "", "question text")
-	timeoutSec := fs.Float64("timeout", 30.0, "max seconds to wait for reply (max 120)")
-	waitIfIdle := fs.Bool("wait-if-idle", false, "wait even if target is idle with no listener")
-	fromStdin := fs.Bool("stdin", false, "read question from stdin")
-	jsonOut := fs.Bool("json", false, "output JSON")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) < 1 {
-		return fmt.Errorf("usage: fleet agents ask TO [QUESTION...] [--question TEXT] [--stdin] [--session SID] [--timeout S] [--wait-if-idle] [--json]")
-	}
-	to := pos[0]
-	question, err := readTextArg(pos[1:], *questionFlag, *fromStdin, cio)
-	if err != nil {
-		return fmt.Errorf("usage: fleet agents ask TO [QUESTION...] [--question TEXT] [--stdin]: %w", err)
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	sid, harness, cwd := resolveCLICaller(*sessionFlag)
-	body := map[string]any{
-		"to":           to,
-		"body":         question,
-		"harness":      harness,
-		"cwd":          cwd,
-		"timeout":      *timeoutSec,
-		"wait_if_idle": *waitIfIdle,
-	}
-	if sid != "" {
-		body["session_id"] = sid
-	}
-	httpTimeout := time.Duration(max(min(*timeoutSec, 120.0)+10.0, 5.0) * float64(time.Second))
-	var res agents.AskResult
-	if err := client.Call(api, http.MethodPost, "/v1/agents/ask", body, httpTimeout, nil, &res); err != nil {
-		return err
-	}
-	if *jsonOut {
-		return writeJSONOut(cio.Stdout, res)
-	}
-	if res.Reply != nil {
-		from := cmp.Or(res.Reply.FromName, res.Reply.FromSession)
-		cio.printf("reply from %s (id=%d thread=%s): %s\n", from, res.Reply.ID, res.Reply.ThreadID, res.Reply.Body)
-		return nil
-	}
-	cio.printf("sent id=%d thread=%s delivery=%s timed_out=%v\n", res.Sent.ID, res.Sent.ThreadID, res.Delivery, res.TimedOut)
-	if res.Warning != nil && *res.Warning != "" {
-		cio.printf("warning: %s\n", *res.Warning)
-	}
-	return nil
-}
-
-func cmdAgentsWatches(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents watches", flag.ContinueOnError)
-	target := fs.String("target", "", "filter by target")
-	asAssistant := fs.Bool("assistant", false, "list assistant watches")
-	jsonOut := fs.Bool("json", false, "output JSON")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet agents watches [--target TARGET] [--assistant] [--json]")
+		return fmt.Errorf("usage: fleet agents events TARGET [--kinds K1,K2] [--limit N] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
 	q := url.Values{}
-	if *target != "" {
-		q.Set("target", *target)
+	if *kinds != "" {
+		q.Set("kinds", *kinds)
 	}
-	if *asAssistant {
-		q.Set("watcher", "assistant")
+	if *limit > 0 {
+		q.Set("limit", strconv.Itoa(*limit))
 	}
-	qs := ""
-	if enc := q.Encode(); enc != "" {
-		qs = "?" + enc
+	var resp struct {
+		SessionID string                `json:"session_id"`
+		Events    []agents.SessionEvent `json:"events"`
 	}
-	var res struct {
-		Watches []agents.Watch `json:"watches"`
-	}
-	if err := client.Call(api, http.MethodGet, "/v1/agents/watches"+qs, nil, 15*time.Second, nil, &res); err != nil {
+	u := "/v1/sessions/" + url.PathEscape(pos[0]) + "/events?" + q.Encode()
+	if err := client.Call(api, http.MethodGet, u, nil, 30*time.Second, nil, &resp); err != nil {
 		return err
 	}
 	if *jsonOut {
-		return writeJSONOut(cio.Stdout, res)
+		return writeJSONOut(cio.Stdout, resp)
 	}
-	if len(res.Watches) == 0 {
-		cio.printf("No active watches.\n")
+	if len(resp.Events) == 0 {
+		cio.printf("no events for %s\n", resp.SessionID)
 		return nil
 	}
-	for _, w := range res.Watches {
-		cio.printf("%s  %-22s -> %-24s [%s]\n", w.ID, w.WatcherSession, cmp.Or(w.TargetSession, w.TargetName), strings.Join(w.Events, ","))
+	for _, ev := range resp.Events {
+		cio.printf("%s %-16s %s\n", ago(&ev.CreatedAt), ev.Kind, ev.Summary)
 	}
 	return nil
 }
 
-func cmdAgentsUnwatch(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents unwatch", flag.ContinueOnError)
+func cmdAgentsArtifacts(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents artifacts", flag.ContinueOnError)
+	kind := fs.String("kind", "", "read kind: artifact|git_diff|transcript")
+	pathFlag := fs.String("path", "", "artifact file path when kind=artifact")
+	finalOnly := fs.Bool("final", false, "return only final assistant response (for transcript)")
+	lastN := fs.Int("last", 0, "last N transcript entries")
+	maxChars := fs.Int("max-chars", 0, "max character budget")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet agents unwatch WATCH_ID_OR_TARGET [--json]")
+		return fmt.Errorf("usage: fleet agents artifacts TARGET [--kind artifact|git_diff|transcript] [--path P] [--final] [--last N] [--max-chars N] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
-	id := strings.TrimSpace(pos[0])
-	path := "/v1/agents/watches/" + url.PathEscape(id)
-	if !strings.HasPrefix(id, "w-") {
-		path = "/v1/agents/watches/by-target?target=" + url.QueryEscape(id)
+	base := "/v1/sessions/" + url.PathEscape(pos[0])
+	if *kind == "" && *pathFlag == "" && !*finalOnly && *lastN == 0 {
+		var resp struct {
+			SessionID   string                `json:"session_id"`
+			GitDiffStat string                `json:"git_diff_stat"`
+			Artifacts   []agents.ArtifactInfo `json:"artifacts"`
+		}
+		if err := client.Call(api, http.MethodGet, base+"/artifacts", nil, 30*time.Second, nil, &resp); err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSONOut(cio.Stdout, resp)
+		}
+		if resp.GitDiffStat != "" {
+			cio.printf("Git Diff Stat:\n%s\n\n", resp.GitDiffStat)
+		}
+		if len(resp.Artifacts) == 0 {
+			cio.printf("no indexed artifacts\n")
+			return nil
+		}
+		rows := [][]string{{"KIND", "SIZE", "UPDATED", "PATH"}}
+		for _, a := range resp.Artifacts {
+			ts := a.UpdatedAt
+			rows = append(rows, []string{a.Kind, fmt.Sprintf("%d", a.SizeBytes), ago(&ts), a.Path})
+		}
+		printTable(cio.Stdout, rows)
+		return nil
 	}
-	var res map[string]any
-	if err := client.Call(api, http.MethodDelete, path, nil, 15*time.Second, nil, &res); err != nil {
-		return err
+
+	q := url.Values{}
+	if *kind != "" {
+		q.Set("kind", *kind)
+	}
+	if *pathFlag != "" {
+		q.Set("path", *pathFlag)
+	}
+	if *finalOnly {
+		q.Set("final_only", "1")
+	}
+	if *lastN > 0 {
+		q.Set("last_n", strconv.Itoa(*lastN))
+	}
+	if *maxChars > 0 {
+		q.Set("max_chars", strconv.Itoa(*maxChars))
+	}
+	var readResp agents.NodeReadArtifactResult
+	if err := client.Call(api, http.MethodGet, base+"/artifacts/read?"+q.Encode(), nil, 30*time.Second, nil, &readResp); err != nil {
+		return writeCapabilityErrorJSONIfRequested(cio.Stdout, *jsonOut, err)
 	}
 	if *jsonOut {
-		return writeJSONOut(cio.Stdout, res)
+		return writeJSONOut(cio.Stdout, readResp)
 	}
-	cio.printf("removed watch(es): %v\n", res["deleted"])
+	cio.printf("%s\n", readResp.Content)
 	return nil
 }
 
-func cmdAgentsRename(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents rename", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id (when renaming self)")
+func cmdAgentsNote(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents note", flag.ContinueOnError)
+	msg := fs.String("message", "", "note text to append")
+	author := fs.String("author", "", "note author")
+	limit := fs.Int("limit", 50, "max notes when listing")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 && len(pos) != 2 {
+	if len(pos) < 1 {
+		return fmt.Errorf("usage: fleet agents note TARGET [BODY...] [--message TEXT] [--author NAME] [--limit N] [--json]")
+	}
+	target := pos[0]
+	body := cmp.Or(strings.TrimSpace(*msg), strings.TrimSpace(strings.Join(pos[1:], " ")))
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	path := "/v1/sessions/" + url.PathEscape(target) + "/notes"
+	if body == "" {
+		var resp struct {
+			SessionID string               `json:"session_id"`
+			Notes     []agents.SessionNote `json:"notes"`
+		}
+		if err := client.Call(api, http.MethodGet, path+"?limit="+strconv.Itoa(*limit), nil, 15*time.Second, nil, &resp); err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSONOut(cio.Stdout, resp)
+		}
+		if len(resp.Notes) == 0 {
+			cio.printf("no notes\n")
+			return nil
+		}
+		for _, n := range resp.Notes {
+			cio.printf("%s [%s] %s\n", ago(&n.CreatedAt), n.Author, n.Body)
+		}
+		return nil
+	}
+	var addResp struct {
+		Note agents.SessionNote `json:"note"`
+	}
+	if err := client.Call(api, http.MethodPost, path, map[string]string{
+		"author": *author,
+		"body":   body,
+	}, 15*time.Second, nil, &addResp); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, addResp)
+	}
+	cio.printf("noted #%d on %s\n", addResp.Note.ID, addResp.Note.SessionID)
+	return nil
+}
+
+func cmdAgentsFollowUp(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents follow-up", flag.ContinueOnError)
+	msg := fs.String("message", "", "follow-up message")
+	useStdin := fs.Bool("stdin", false, "read message from stdin")
+	mode := fs.String("mode", "auto", "delivery mode (auto|wake_idle|queue_next|steer)")
+	from := fs.String("from", "", "sender label")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("usage: fleet agents follow-up TARGET [MESSAGE...] [--message TEXT] [--stdin] [--mode auto|wake_idle|queue_next|steer] [--json]")
+	}
+	text, err := readOptionalTextSource(*msg, pos[1:], *useStdin, cio.Stdin)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("follow-up message is required")
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	var res core.FollowUpResult
+	err = client.Call(api, http.MethodPost, "/v1/sessions/"+url.PathEscape(pos[0])+"/follow-up", map[string]string{
+		"message": text,
+		"mode":    *mode,
+		"from":    *from,
+	}, 30*time.Second, nil, &res)
+	if err != nil {
+		return writeCapabilityErrorJSONIfRequested(cio.Stdout, *jsonOut, err)
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, res)
+	}
+	cio.printf("delivered to %s (%s) via=%s mode=%s\n", res.SessionID, res.Device, res.Via, res.Mode)
+	return nil
+}
+
+func cmdAgentsAsk(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents ask", flag.ContinueOnError)
+	question := fs.String("question", "", "question text")
+	useStdin := fs.Bool("stdin", false, "read question from stdin")
+	timeoutSec := fs.Float64("timeout", 30.0, "max wait seconds")
+	from := fs.String("from", "", "sender label")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return fmt.Errorf("usage: fleet agents ask TARGET [QUESTION...] [--question TEXT] [--stdin] [--timeout S] [--json]")
+	}
+	qText, err := readOptionalTextSource(*question, pos[1:], *useStdin, cio.Stdin)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(qText) == "" {
+		return fmt.Errorf("question text is required")
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	httpTimeout := time.Duration(max(min(*timeoutSec, 120.0)+10.0, 10.0) * float64(time.Second))
+	var res core.AskAgentResult
+	err = client.Call(api, http.MethodPost, "/v1/sessions/"+url.PathEscape(pos[0])+"/ask", map[string]any{
+		"question": qText,
+		"timeout":  *timeoutSec,
+		"from":     *from,
+	}, httpTimeout, nil, &res)
+	if err != nil {
+		return writeCapabilityErrorJSONIfRequested(cio.Stdout, *jsonOut, err)
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, res)
+	}
+	if res.TimedOut {
+		cio.printf("timed out waiting for %s (state=%s)\n", res.SessionID, res.State)
+		return nil
+	}
+	cio.printf("%s\n", res.Answer)
+	return nil
+}
+
+func cmdAgentsRename(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents rename", flag.ContinueOnError)
+	sessionFlag := fs.String("session", "", "target session ID")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	var target, name string
+	switch len(pos) {
+	case 1:
+		sid, _, _ := resolveCLICaller(*sessionFlag)
+		if sid == "" {
+			return fmt.Errorf("usage: fleet agents rename [TARGET] NAME [--session SID] [--json]")
+		}
+		target = sid
+		name = pos[0]
+	case 2:
+		target = pos[0]
+		name = pos[1]
+	default:
 		return fmt.Errorf("usage: fleet agents rename [TARGET] NAME [--session SID] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
-	var payload map[string]any
-	if len(pos) == 2 {
-		var infoResp struct {
-			Agent agents.SessionDetail `json:"agent"`
-		}
-		if err := client.Call(api, http.MethodGet, "/v1/agents/"+url.PathEscape(pos[0]), nil, 30*time.Second, nil, &infoResp); err != nil {
-			return err
-		}
-		payload = map[string]any{"session_id": infoResp.Agent.SessionID, "name": pos[1]}
-	} else {
-		sid, harness, cwd := resolveCLICaller(*sessionFlag)
-		payload = map[string]any{"name": pos[0], "harness": harness, "cwd": cwd}
-		if sid != "" {
-			payload["session_id"] = sid
-		}
-	}
-	var res struct {
-		SessionID string `json:"session_id"`
-		Name      string `json:"name"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/agents/rename", payload, 30*time.Second, nil, &res); err != nil {
+	var res map[string]string
+	if err := client.Call(api, http.MethodPost, "/v1/sessions/"+url.PathEscape(target)+"/rename", map[string]string{
+		"name": name,
+	}, 15*time.Second, nil, &res); err != nil {
 		return err
 	}
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, res)
 	}
-	cio.printf("%s -> %s\n", res.SessionID, res.Name)
-	return nil
-}
-
-func cmdAgentsListen(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents listen", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id")
-	jsonOut := fs.Bool("json", false, "output JSON")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet agents listen [--session SID] [--json]")
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	sid, harness, cwd := resolveCLICaller(*sessionFlag)
-	if sid == "" {
-		var inboxResp struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := client.Call(api, http.MethodPost, "/v1/agents/inbox", map[string]any{
-			"harness": harness, "cwd": cwd, "unread_only": false, "mark_read": false,
-		}, 30*time.Second, nil, &inboxResp); err != nil {
-			return err
-		}
-		sid = inboxResp.SessionID
-	}
-	var detailResp struct {
-		Agent agents.SessionDetail `json:"agent"`
-	}
-	_ = client.Call(api, http.MethodGet, "/v1/agents/"+url.PathEscape(sid), nil, 15*time.Second, nil, &detailResp)
-
-	relayMode := "agent_relay"
-	relayLoaded := system.UserAgentLoaded(paths.AgentRelayLabel)
-	if detailResp.Agent.Harness == "antigravity" || harness == "antigravity" {
-		relayMode = "antigravity_sidecar"
-		relayLoaded = detailResp.Agent.Listening
-	}
-	out := map[string]any{
-		"session_id":   sid,
-		"harness":      cmp.Or(detailResp.Agent.Harness, harness),
-		"name":         detailResp.Agent.Name,
-		"listening":    detailResp.Agent.Listening,
-		"delivery":     cmp.Or(detailResp.Agent.Delivery, "offline"),
-		"relay_mode":   relayMode,
-		"relay_loaded": relayLoaded,
-	}
-	if *jsonOut {
-		return writeJSONOut(cio.Stdout, out)
-	}
-	cio.printf("session=%s name=%s listening=%v delivery=%s mode=%s relay_loaded=%v\n",
-		sid, cmp.Or(detailResp.Agent.Name, "-"), detailResp.Agent.Listening,
-		cmp.Or(detailResp.Agent.Delivery, "offline"), relayMode, relayLoaded)
+	cio.printf("renamed %s -> %s\n", res["session_id"], res["name"])
 	return nil
 }
 
@@ -753,16 +655,6 @@ type spawnWatchOpts struct {
 	SessionSID string
 	Events     []string
 	Once       bool
-}
-
-func parseWatchEventsFlag(raw string) []string {
-	var out []string
-	for tok := range strings.SplitSeq(raw, ",") {
-		if t := strings.TrimSpace(tok); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
 func registerAgentWatch(api, callerSID, target, targetDev, targetName string, events []string, once, allowPending bool) (*agents.Watch, error) {
@@ -783,774 +675,350 @@ func registerAgentWatch(api, callerSID, target, targetDev, targetName string, ev
 	var resp struct {
 		Watch agents.Watch `json:"watch"`
 	}
-	if err := client.Call(api, http.MethodPost, "/v1/agents/watch", body, 15*time.Second, nil, &resp); err != nil {
+	if err := client.Call(api, http.MethodPost, "/v1/sessions/watches", body, 15*time.Second, nil, &resp); err != nil {
 		return nil, err
 	}
 	return &resp.Watch, nil
 }
 
-func runLocalSpawn(harness, name, dir, model, prompt string, pol session.Policy, useRex, useTmux, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
-	sessName := strings.TrimSpace(name)
-	if sessName == "" {
-		sessName = "agent-" + harness + "-" + randomAgentHex(4)
-	}
-	if dir == "" {
-		var err error
-		if dir, err = os.Getwd(); err != nil {
-			return err
-		}
-	}
-	dir = expandUserHomePath(dir)
-	var outBuf, errBuf strings.Builder
-	backend, err := sessionStartFn(session.StartOpts{
-		Harness:   harness,
-		Name:      sessName,
-		Directory: dir,
-		UseRex:    useRex,
-		UseTmux:   useTmux,
-		Model:     model,
-		Policy:    pol,
-		Prompt:    prompt,
-		Stdout:    &outBuf,
-		Stderr:    &errBuf,
-	})
-	if err != nil {
-		return err
-	}
-	var watch *agents.Watch
-	if watchOpts.Enabled {
-		api, apiErr := client.ResolveAPI("")
-		if apiErr != nil {
-			return fmt.Errorf("started %s session %s, but failed to register watch: %w", harness, sessName, apiErr)
-		}
-		if watch, apiErr = registerAgentWatch(api, watchOpts.SessionSID, "", localDeviceName(), sessName, watchOpts.Events, watchOpts.Once, true); apiErr != nil {
-			return fmt.Errorf("started %s session %s, but failed to register watch: %w", harness, sessName, apiErr)
-		}
-	}
-	if jsonOut {
-		payload := map[string]any{
-			"executed_locally": true,
-			"backend":          backend,
-			"session_name":     sessName,
-			"harness":          harness,
-			"directory":        dir,
-		}
-		if watch != nil {
-			payload["watch"] = watch
-		}
-		return writeJSONOut(cio.Stdout, payload)
-	}
-	if outBuf.Len() > 0 {
-		_, _ = io.WriteString(cio.Stdout, outBuf.String())
-	} else {
-		cio.printf("Started %s session %s (%s) in %s\n", harness, sessName, backend, dir)
-	}
-	if watch != nil {
-		cio.printf("watching %s (id=%s events=%s)\n", sessName, watch.ID, strings.Join(watch.Events, ","))
-	}
-	return nil
-}
-
-func readSpawnPrompt(promptFlag, promptFile string, fromStdin bool, cio *IO) (string, error) {
-	if promptFlag != "" {
-		return promptFlag, nil
-	}
-	if promptFile != "" {
-		b, err := os.ReadFile(promptFile)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(b)), nil
-	}
-	if fromStdin {
-		b, err := io.ReadAll(cio.Stdin)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(b)), nil
-	}
-	return "", nil
-}
-
-func runLocalSpawnFallback(api string, job agents.Job, fallbackPol session.Policy, localDev string, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
-	dir := expandUserHomePath(job.RepoPath)
-	jobPol, _ := session.ParsePolicy(job.Policy, fallbackPol)
-	var outBuf, errBuf strings.Builder
-	backend, lErr := sessionStartFn(session.StartOpts{
-		Harness:   job.Harness,
-		Name:      job.SessionName,
-		Directory: dir,
-		UseTmux:   job.UseTmux,
-		Model:     job.Model,
-		Policy:    jobPol,
-		Prompt:    job.Prompt,
-		Stdout:    &outBuf,
-		Stderr:    &errBuf,
-	})
-	if lErr != nil {
-		postLocalReceipt(api, job.ID, job.SessionName, "", "failed", lErr.Error())
-		return lErr
-	}
-	postLocalReceipt(api, job.ID, job.SessionName, backend, "launched", "")
-	var watch *agents.Watch
-	if watchOpts.Enabled {
-		var wErr error
-		if watch, wErr = registerAgentWatch(api, watchOpts.SessionSID, "", job.TargetDevice, job.SessionName, watchOpts.Events, watchOpts.Once, true); wErr != nil {
-			return fmt.Errorf("spawned %s locally, but failed to register watch: %w", job.SessionName, wErr)
-		}
-	}
-	if jsonOut {
-		payload := map[string]any{
-			"job":              job,
-			"worker_online":    false,
-			"executed_locally": true,
-			"backend":          backend,
-		}
-		if watch != nil {
-			payload["watch"] = watch
-		}
-		return writeJSONOut(cio.Stdout, payload)
-	}
-	cio.printf("spawned %s (%s) locally on %s via %s (job=%s)\n", job.SessionName, job.Harness, localDev, backend, job.ID)
-	if watch != nil {
-		cio.printf("watching %s/%s (id=%s events=%s)\n", job.TargetDevice, job.SessionName, watch.ID, strings.Join(watch.Events, ","))
-	}
-	return nil
-}
-
-func validateSpawnInputs(harnessRaw, name, policyRaw string, useRex, useTmux bool) (string, session.Policy, error) {
-	harness, ok := session.NormalizeHarness(harnessRaw)
-	if !ok {
-		return "", "", fmt.Errorf("unknown harness %q (expected claude, agy, or codex)", harnessRaw)
-	}
-	if name != "" {
-		if err := session.ValidateName(name); err != nil {
-			return "", "", err
-		}
-	}
-	pol, err := session.ParsePolicy(policyRaw, session.PolicyAuto)
-	if err != nil {
-		return "", "", err
-	}
-	if useRex && useTmux {
-		return "", "", fmt.Errorf("--rex and --tmux cannot be combined")
-	}
-	return harness, pol, nil
-}
-
-func renderQueuedSpawn(api string, job agents.Job, workerOnline, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
-	var watch *agents.Watch
-	if watchOpts.Enabled {
-		var wErr error
-		if watch, wErr = registerAgentWatch(api, watchOpts.SessionSID, "", job.TargetDevice, job.SessionName, watchOpts.Events, watchOpts.Once, true); wErr != nil {
-			return fmt.Errorf("queued spawn job=%s, but failed to register watch: %w", job.ID, wErr)
-		}
-	}
-	if jsonOut {
-		payload := map[string]any{
-			"job":           job,
-			"worker_online": workerOnline,
-		}
-		if watch != nil {
-			payload["watch"] = watch
-		}
-		return writeJSONOut(cio.Stdout, payload)
-	}
-	cio.printf("queued spawn job=%s session=%s harness=%s device=%s worker_online=%v\n",
-		job.ID, job.SessionName, job.Harness, job.TargetDevice, workerOnline)
-	if watch != nil {
-		cio.printf("watching %s/%s (id=%s events=%s)\n", job.TargetDevice, job.SessionName, watch.ID, strings.Join(watch.Events, ","))
-	}
-	if !workerOnline {
-		cio.printf("warning: worker on %s is offline; session will start when `fleet agents worker` connects\n", job.TargetDevice)
-	}
-	return nil
-}
-
-func dispatchSpawnRequest(harness string, pol session.Policy, name, deviceFlag, strategy, model, repoPath, prompt string, useTmux, useRex, localOnly, jsonOut bool, watchOpts spawnWatchOpts, cio *IO) error {
-	cwd, _ := os.Getwd()
-	devs := parseCommaList(deviceFlag)
-	localDev := localDeviceName()
-	targetsLocal := len(devs) == 0 || (len(devs) == 1 && localDev != "" && devs[0] == localDev)
-
-	if localOnly || useRex {
-		return runLocalSpawn(harness, name, cmp.Or(repoPath, cwd), model, prompt, pol, useRex, useTmux, jsonOut, watchOpts, cio)
-	}
-	api, apiErr := client.ResolveAPI("")
-	if apiErr != nil {
-		if targetsLocal {
-			return runLocalSpawn(harness, name, cmp.Or(repoPath, cwd), model, prompt, pol, false, useTmux, jsonOut, watchOpts, cio)
-		}
-		return apiErr
-	}
-	if repoPath == "" && targetsLocal {
-		repoPath = cwd
-	}
-	var spawnResp struct {
-		Job          agents.Job `json:"job"`
-		WorkerOnline bool       `json:"worker_online"`
-	}
-	err := client.Call(api, http.MethodPost, "/v1/agents/spawn", map[string]any{
-		"source":    "cli",
-		"harness":   harness,
-		"name":      strings.TrimSpace(name),
-		"devices":   devs,
-		"strategy":  strings.TrimSpace(strategy),
-		"policy":    string(pol),
-		"model":     strings.TrimSpace(model),
-		"repo_path": repoPath,
-		"prompt":    prompt,
-		"use_tmux":  useTmux,
-	}, 30*time.Second, nil, &spawnResp)
-	if err != nil {
-		var ae *client.APIError
-		if targetsLocal && errors.As(err, &ae) && ae.StatusCode == 0 {
-			return runLocalSpawn(harness, name, cmp.Or(repoPath, cwd), model, prompt, pol, false, useTmux, jsonOut, watchOpts, cio)
-		}
-		return err
-	}
-	if !spawnResp.WorkerOnline && localDev != "" && spawnResp.Job.TargetDevice == localDev {
-		return runLocalSpawnFallback(api, spawnResp.Job, pol, localDev, jsonOut, watchOpts, cio)
-	}
-	return renderQueuedSpawn(api, spawnResp.Job, spawnResp.WorkerOnline, jsonOut, watchOpts, cio)
-}
-
 func cmdAgentsSpawn(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("agents spawn", flag.ContinueOnError)
-	harnessFlag := fs.String("harness", "", "target harness (claude, agy, codex)")
-	nameFlag := fs.String("name", "", "optional session name")
-	deviceFlag := fs.String("device", "", "target fleet device (or comma-separated list)")
-	repoFlag := fs.String("repo", "", "target repository path or workspace subpath")
-	dirFlag := fs.String("dir", "", "alias for --repo")
-	promptFlag := fs.String("prompt", "", "initial task prompt")
+	harness := fs.String("harness", "", "provider/harness (claude|agy|codex)")
+	backendFlag := fs.String("backend", "auto", "execution backend (auto|app|rex|tmux)")
+	useRex := fs.Bool("rex", false, "shorthand for --backend rex")
+	useTmux := fs.Bool("tmux", false, "shorthand for --backend tmux")
+	name := fs.String("name", "", "friendly handle")
+	device := fs.String("device", "", "target online fleet device")
+	repoPath := fs.String("repo", "", "repository name or directory path")
+	promptFlag := fs.String("prompt", "", "initial prompt")
 	promptFile := fs.String("prompt-file", "", "read initial prompt from file")
-	fromStdin := fs.Bool("stdin", false, "read initial prompt from stdin")
-	policyFlag := fs.String("policy", "", "permission policy (auto|bypass|safe)")
-	modelFlag := fs.String("model", "", "model override (for agy app sessions)")
-	strategyFlag := fs.String("strategy", "", "multi-device strategy (least_agents|round_robin)")
-	useTmux := fs.Bool("tmux", false, "force tmux backend")
-	useRex := fs.Bool("rex", false, "force Rex backend (local only)")
-	localOnly := fs.Bool("local", false, "launch directly on this machine without queueing")
-	watchFlag := fs.Bool("watch", false, "subscribe caller session to target state transitions")
-	watchOnFlag := fs.String("watch-on", "", "comma-separated states for --watch (default: idle,waiting,exited)")
-	watchOnceFlag := fs.Bool("watch-once", false, "auto-remove --watch after first notification")
-	sessionFlag := fs.String("session", "", "caller session_id for --watch")
+	useStdin := fs.Bool("stdin", false, "read initial prompt from stdin")
+	policyFlag := fs.String("policy", "auto", "permission policy (auto|bypass|safe)")
+	model := fs.String("model", "", "optional model override")
+	strategy := fs.String("strategy", "", "routing strategy (least_agents|round_robin)")
+	watchFlag := fs.Bool("watch", false, "subscribe caller session to transitions")
+	watchOn := fs.String("watch-on", "", "comma-separated watch events")
+	watchOnce := fs.Bool("watch-once", false, "remove watch after first transition")
+	sessionFlag := fs.String("session", "", "caller session ID for --watch")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) > 0 || strings.TrimSpace(*harnessFlag) == "" {
-		return fmt.Errorf("usage: fleet agents spawn --harness claude|agy|codex [--name NAME] [--device DEV] [--repo PATH] [--prompt TEXT] [--policy auto|bypass|safe] [--model MODEL] [--tmux] [--local] [--watch] [--json]")
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected positional args: %s", strings.Join(pos, " "))
 	}
-	harness, pol, err := validateSpawnInputs(*harnessFlag, *nameFlag, *policyFlag, *useRex, *useTmux)
+	if strings.TrimSpace(*harness) == "" {
+		return fmt.Errorf("--harness is required (claude, agy, codex)")
+	}
+	if *useRex && *useTmux {
+		return fmt.Errorf("--rex and --tmux cannot be combined")
+	}
+	backend := *backendFlag
+	if *useRex {
+		backend = agents.BackendRex
+	} else if *useTmux {
+		backend = agents.BackendTmux
+	}
+	pol, err := session.ParsePolicy(*policyFlag, session.PolicyAuto)
 	if err != nil {
 		return err
 	}
-	prompt, err := readSpawnPrompt(*promptFlag, *promptFile, *fromStdin, cio)
-	if err != nil {
-		return err
+	promptText := *promptFlag
+	if *promptFile != "" {
+		b, rErr := os.ReadFile(*promptFile)
+		if rErr != nil {
+			return rErr
+		}
+		promptText = string(b)
+	} else if *useStdin {
+		stdinR := cio.Stdin
+		if stdinR == nil {
+			stdinR = os.Stdin
+		}
+		b, rErr := io.ReadAll(io.LimitReader(stdinR, 512*1024))
+		if rErr != nil {
+			return rErr
+		}
+		promptText = strings.TrimRight(string(b), "\r\n")
+	}
+	var watchEvents []string
+	if *watchOn != "" {
+		watchEvents = strings.Split(*watchOn, ",")
 	}
 	watchOpts := spawnWatchOpts{
 		Enabled:    *watchFlag,
 		SessionSID: *sessionFlag,
-		Events:     parseWatchEventsFlag(*watchOnFlag),
-		Once:       *watchOnceFlag,
+		Events:     watchEvents,
+		Once:       *watchOnce,
 	}
-	repoPath := cmp.Or(strings.TrimSpace(*repoFlag), strings.TrimSpace(*dirFlag))
-	return dispatchSpawnRequest(harness, pol, *nameFlag, *deviceFlag, *strategyFlag, *modelFlag, repoPath, prompt, *useTmux, *useRex, *localOnly, *jsonOut, watchOpts, cio)
+
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	var res core.SpawnAgentResult
+	err = client.Call(api, http.MethodPost, "/v1/sessions/spawn", core.SpawnAgentRequest{
+		Source:   "cli",
+		Harness:  *harness,
+		Backend:  backend,
+		Name:     *name,
+		Device:   *device,
+		Strategy: *strategy,
+		Policy:   string(pol),
+		Model:    *model,
+		RepoPath: *repoPath,
+		Prompt:   promptText,
+		UseTmux:  backend == agents.BackendTmux,
+	}, 30*time.Second, nil, &res)
+	if err != nil {
+		return writeCapabilityErrorJSONIfRequested(cio.Stdout, *jsonOut, err)
+	}
+	var watch *agents.Watch
+	if watchOpts.Enabled {
+		target := cmp.Or(res.SessionID, res.SessionName)
+		if w, wErr := registerAgentWatch(api, watchOpts.SessionSID, target, res.TargetDevice, res.SessionName, watchOpts.Events, watchOpts.Once, true); wErr == nil {
+			watch = w
+		}
+	}
+	if *jsonOut {
+		if watch != nil {
+			return writeJSONOut(cio.Stdout, map[string]any{
+				"session_id":    res.SessionID,
+				"target_device": res.TargetDevice,
+				"harness":       res.Harness,
+				"backend":       res.Backend,
+				"session_name":  res.SessionName,
+				"repo_path":     res.RepoPath,
+				"raw_id":        res.RawID,
+				"status":        res.Status,
+				"worker_online": res.WorkerOnline,
+				"session":       res.Session,
+				"watch":         watch,
+			})
+		}
+		return writeJSONOut(cio.Stdout, res)
+	}
+	cio.printf("spawned %s (harness=%s backend=%s device=%s repo=%s)\n",
+		cmp.Or(res.SessionID, res.SessionName), res.Harness, res.Backend, res.TargetDevice, res.RepoPath)
+	if watch != nil {
+		cio.printf("watching %s -> %s (id=%s)\n", watch.TargetName, watch.WatcherSession, watch.ID)
+	}
+	return nil
 }
 
-func cmdAgentsKill(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents kill", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id (for self-kill guard)")
-	force := fs.Bool("force", false, "allow killing caller's own session")
+func cmdAgentsClose(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents close", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet agents kill TARGET [--session SID] [--force] [--json]")
+		return fmt.Errorf("usage: fleet agents close TARGET [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
-	var detResp struct {
-		Agent agents.SessionDetail `json:"agent"`
-	}
-	if err := client.Call(api, http.MethodGet, "/v1/agents/"+url.PathEscape(pos[0]), nil, 30*time.Second, nil, &detResp); err != nil {
+	var res core.KillAgentResult
+	if err := client.Call(api, http.MethodPost, "/v1/sessions/"+url.PathEscape(pos[0])+"/close", map[string]any{}, 30*time.Second, nil, &res); err != nil {
 		return err
 	}
-	detail := detResp.Agent
-	callerSID, _, _ := resolveCLICaller(*sessionFlag)
-	if callerSID != "" && callerSID == detail.SessionID && !*force {
-		return fmt.Errorf("refusing to kill caller's own session %s (pass --force to override)", callerSID)
-	}
-
-	var killResp struct {
-		OK           bool       `json:"ok"`
-		SessionID    string     `json:"session_id"`
-		Device       string     `json:"device"`
-		Job          agents.Job `json:"job"`
-		WorkerOnline bool       `json:"worker_online"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/agents/kill", map[string]string{
-		"session_id": detail.SessionID,
-	}, 30*time.Second, nil, &killResp); err != nil {
-		return err
-	}
-
-	executedLocally := false
-	localDev := localDeviceName()
-	if !killResp.WorkerOnline && localDev != "" && killResp.Device == localDev {
-		normH, ok := session.NormalizeHarness(detail.Harness)
-		if !ok {
-			normH = detail.Harness
-		}
-		var outBuf, errBuf strings.Builder
-		kErr := sessionKillAgentFn(session.KillTarget{
-			SessionID: detail.SessionID,
-			Harness:   normH,
-			Name:      detail.Name,
-			FullRawID: detail.FullRawID,
-			PID:       detail.PID,
-		}, &outBuf, &errBuf)
-		if kErr != nil {
-			postLocalReceipt(api, killResp.Job.ID, killResp.Job.SessionName, "kill", "failed", kErr.Error())
-			return kErr
-		}
-		postLocalReceipt(api, killResp.Job.ID, killResp.Job.SessionName, "kill", "launched", "")
-		executedLocally = true
-	}
-
 	if *jsonOut {
-		return writeJSONOut(cio.Stdout, map[string]any{
-			"ok":               killResp.OK,
-			"session_id":       killResp.SessionID,
-			"device":           killResp.Device,
-			"job":              killResp.Job,
-			"worker_online":    killResp.WorkerOnline,
-			"executed_locally": executedLocally,
-		})
+		return writeJSONOut(cio.Stdout, res)
 	}
-	cio.printf("killed %s on %s (job=%s executed_locally=%v)\n", killResp.SessionID, killResp.Device, killResp.Job.ID, executedLocally)
+	cio.printf("closed %s (%s)\n", res.SessionID, res.Device)
 	return nil
 }
 
-func fetchLocalKillTargets(api, localDev, harnessFilter string) []session.KillTarget {
-	q := url.Values{"device": {localDev}}
-	if h := strings.ToLower(strings.TrimSpace(harnessFilter)); h != "" && h != "all" {
-		if norm, ok := session.NormalizeHarness(h); ok {
-			if norm == session.HarnessAgy {
-				q.Set("harness", "antigravity")
-			} else {
-				q.Set("harness", norm)
-			}
-		}
-	}
-	var resp struct {
-		Agents []agents.Session `json:"agents"`
-	}
-	if err := client.Call(api, http.MethodGet, "/v1/agents?"+q.Encode(), nil, 15*time.Second, nil, &resp); err != nil {
-		return nil
-	}
-	targets := make([]session.KillTarget, 0, len(resp.Agents))
-	for _, s := range resp.Agents {
-		h, ok := session.NormalizeHarness(s.Harness)
-		if !ok {
-			h = s.Harness
-		}
-		targets = append(targets, session.KillTarget{
-			SessionID: s.SessionID, Harness: h, Name: s.Name, FullRawID: s.FullRawID, PID: s.PID,
-		})
-	}
-	return targets
-}
-
-func cmdAgentsKillAll(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents kill-all", flag.ContinueOnError)
-	harnessFlag := fs.String("harness", "", "harness filter (claude, agy, codex, or all)")
-	deviceFlag := fs.String("device", "", "device filter")
-	yes := fs.Bool("yes", false, "confirm killing all matching agent sessions")
+func cmdAgentsCloseAll(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents close-all", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "confirm closing all matching sessions")
+	harness := fs.String("harness", "all", "harness filter (claude|agy|codex|all)")
+	device := fs.String("device", "", "device filter")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet agents kill-all --yes [--harness claude|agy|codex|all] [--device DEV] [--json]")
+		return fmt.Errorf("unexpected positional args: %s", strings.Join(pos, " "))
 	}
 	if !*yes {
-		return fmt.Errorf("pass --yes to confirm killing all matching agent sessions")
+		return fmt.Errorf("refusing to close all sessions without --yes")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
-
-	localDev := localDeviceName()
-	var localTargets []session.KillTarget
-	if localDev != "" && (*deviceFlag == "" || *deviceFlag == localDev) {
-		localTargets = fetchLocalKillTargets(api, localDev, *harnessFlag)
-	}
-
-	var kaResp struct {
-		OK             bool         `json:"ok"`
-		Harness        string       `json:"harness"`
-		Deregistered   int          `json:"deregistered"`
-		Devices        []string     `json:"devices"`
-		OfflineDevices []string     `json:"offline_devices"`
-		Jobs           []agents.Job `json:"jobs"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/agents/kill-all", map[string]string{
-		"harness": strings.TrimSpace(*harnessFlag),
-		"device":  strings.TrimSpace(*deviceFlag),
-	}, 30*time.Second, nil, &kaResp); err != nil {
+	var res core.KillAllResult
+	if err := client.Call(api, http.MethodPost, "/v1/sessions/close-all", map[string]string{
+		"harness": *harness,
+		"device":  *device,
+	}, 30*time.Second, nil, &res); err != nil {
 		return err
 	}
-
-	executedLocally := false
-	if localDev != "" && slices.Contains(kaResp.OfflineDevices, localDev) {
-		var outBuf, errBuf strings.Builder
-		kErr := sessionKillAllFn(*harnessFlag, localTargets, &outBuf, &errBuf)
-		for _, j := range kaResp.Jobs {
-			if j.TargetDevice == localDev {
-				if kErr != nil {
-					postLocalReceipt(api, j.ID, j.SessionName, "kill-all", "failed", kErr.Error())
-				} else {
-					postLocalReceipt(api, j.ID, j.SessionName, "kill-all", "launched", "")
-				}
-			}
-		}
-		if kErr != nil {
-			return kErr
-		}
-		executedLocally = true
-	}
-
 	if *jsonOut {
-		return writeJSONOut(cio.Stdout, map[string]any{
-			"ok":               kaResp.OK,
-			"harness":          kaResp.Harness,
-			"deregistered":     kaResp.Deregistered,
-			"devices":          kaResp.Devices,
-			"offline_devices":  kaResp.OfflineDevices,
-			"jobs":             kaResp.Jobs,
-			"executed_locally": executedLocally,
-		})
+		return writeJSONOut(cio.Stdout, res)
 	}
-	cio.printf("killed %d session(s) across %v (executed_locally=%v)\n", kaResp.Deregistered, kaResp.Devices, executedLocally)
+	cio.printf("closed %d session(s) (harness=%s)\n", res.Closed, res.Harness)
 	return nil
 }
 
-func cmdAgentsWait(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents wait", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "session_id to wait on")
-	harness := fs.String("harness", "", "harness override")
-	timeout := fs.Float64("timeout", 0.0, "max wait seconds (0 = wait indefinitely)")
-	pollTimeout := fs.Float64("poll-timeout", 50.0, "per-request long-poll seconds")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 || *sessionFlag == "" {
-		return fmt.Errorf("usage: fleet agents wait --session SESSION_ID [--harness H] [--timeout S]")
-	}
-	if *harness != "" && !paths.ValidHarness(*harness) {
-		return fmt.Errorf("unknown harness %q", *harness)
-	}
-	rc, err := waiter.WaitForInboxCLI(waiter.WaitCLIOpts{
-		SessionID:   *sessionFlag,
-		Harness:     *harness,
-		MaxWait:     *timeout,
-		PollTimeout: *pollTimeout,
-		Stdout:      cio.Stdout,
-		WatchParent: true,
-	})
-	if err != nil {
-		return err
-	}
-	if rc != 0 {
-		return fmt.Errorf("wait failed")
-	}
-	return nil
-}
-
-func parseRelayHarnessesArg(raw string) ([]string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return []string{"antigravity"}, nil
-	}
-	if strings.EqualFold(trimmed, "all") {
-		return slices.Clone(paths.Harnesses), nil
-	}
-	var out []string
-	for part := range strings.SplitSeq(trimmed, ",") {
-		p := strings.ToLower(strings.TrimSpace(part))
-		if p == "agy" {
-			p = "antigravity"
-		}
-		if p == "" {
-			continue
-		}
-		if !paths.ValidHarness(p) {
-			return nil, fmt.Errorf("unknown harness %q", part)
-		}
-		if !slices.Contains(out, p) {
-			out = append(out, p)
-		}
-	}
-	if len(out) == 0 {
-		return []string{"antigravity"}, nil
-	}
-	return out, nil
-}
-
-func cmdAgentsRelay(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents relay", flag.ContinueOnError)
-	harness := fs.String("harness", "antigravity", "comma-separated harnesses (claude,codex,antigravity, or all)")
-	pollTimeout := fs.Float64("poll-timeout", 50.0, "per-request long-poll seconds")
-	agentAPI := fs.String("agentapi", "", "path to agentapi executable")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet agents relay [--harness antigravity|claude,codex|all] [--poll-timeout S] [--agentapi PATH]")
-	}
-	harnesses, err := parseRelayHarnessesArg(*harness)
-	if err != nil {
-		return err
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	var rc int
-	if len(harnesses) == 1 && harnesses[0] == "antigravity" {
-		rc, err = waiter.RunAntigravityRelay(ctx, waiter.RelayOpts{
-			Harness:     "antigravity",
-			AgentAPIBin: *agentAPI,
-			PollTimeout: *pollTimeout,
-			Stderr:      cio.Stderr,
-		})
-	} else {
-		rc, err = waiter.RunRelay(ctx, waiter.MultiRelayOpts{
-			Harnesses:   harnesses,
-			AgentAPIBin: *agentAPI,
-			PollTimeout: *pollTimeout,
-			Stderr:      cio.Stderr,
-		})
-	}
-	if err != nil {
-		return err
-	}
-	if rc != 0 {
-		return fmt.Errorf("relay failed")
-	}
-	return nil
-}
-
-func cmdAgentsWatchList(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents watch ls", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "filter by watcher session_id")
-	all := fs.Bool("all", false, "list all watches across sessions")
+func cmdAgentsWatches(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents watches", flag.ContinueOnError)
+	target := fs.String("target", "", "filter by target")
+	sessionFlag := fs.String("session", "", "filter by watcher session")
+	assistantOnly := fs.Bool("assistant", false, "show assistant watches")
+	all := fs.Bool("all", false, "show all watches")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet agents watch ls [--session SID] [--all] [--json]")
+		return fmt.Errorf("usage: fleet agents watches [--target TARGET] [--session SID] [--assistant] [--all] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
 	q := url.Values{}
-	if !*all {
-		sid, _, _ := resolveCLICaller(*sessionFlag)
-		if sid != "" {
-			q.Set("watcher", sid)
-		}
+	if *target != "" {
+		q.Set("target", *target)
+	}
+	if *assistantOnly {
+		q.Set("watcher", "assistant")
+	} else if !*all && *sessionFlag != "" {
+		q.Set("watcher", *sessionFlag)
 	}
 	qs := ""
 	if enc := q.Encode(); enc != "" {
 		qs = "?" + enc
 	}
-	var resp struct {
+	var res struct {
 		Watches []agents.Watch `json:"watches"`
 	}
-	if err := client.Call(api, http.MethodGet, "/v1/agents/watches"+qs, nil, 15*time.Second, nil, &resp); err != nil {
+	if err := client.Call(api, http.MethodGet, "/v1/sessions/watches"+qs, nil, 15*time.Second, nil, &res); err != nil {
 		return err
 	}
 	if *jsonOut {
-		return writeJSONOut(cio.Stdout, resp)
+		return writeJSONOut(cio.Stdout, res)
 	}
-	if len(resp.Watches) == 0 {
+	if len(res.Watches) == 0 {
 		cio.printf("no active watches\n")
 		return nil
 	}
 	rows := [][]string{{"ID", "WATCHER", "TARGET", "EVENTS", "ONCE"}}
-	for _, w := range resp.Watches {
-		targetLabel := w.TargetSession
-		if targetLabel == "" {
-			targetLabel = strings.TrimPrefix(w.TargetDevice+"/"+w.TargetName, "/") + " (pending)"
-		} else if w.TargetName != "" {
-			targetLabel = fmt.Sprintf("%s (%s)", w.TargetName, w.TargetSession)
-		}
+	for _, w := range res.Watches {
+		tDesc := cmp.Or(w.TargetSession, strings.TrimPrefix(w.TargetDevice+"/"+w.TargetName, "/"))
 		rows = append(rows, []string{
-			w.ID, w.WatcherSession, targetLabel, strings.Join(w.Events, ","), fmt.Sprintf("%v", w.Once),
+			w.ID, cmp.Or(w.WatcherSession, w.WatcherDevice, "-"), tDesc,
+			strings.Join(w.Events, ","), fmt.Sprintf("%v", w.Once),
 		})
 	}
 	printTable(cio.Stdout, rows)
 	return nil
 }
 
-func cmdAgentsWatchRemove(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("agents watch rm", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "caller session_id")
+func cmdAgentsUnwatch(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents unwatch", flag.ContinueOnError)
+	sessionFlag := fs.String("session", "", "watcher session ID")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet agents watch rm ID_OR_TARGET [--session SID] [--json]")
+		return fmt.Errorf("usage: fleet agents unwatch WATCH_ID_OR_TARGET [--session SID] [--json]")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
 	}
 	q := url.Values{}
-	if strings.HasPrefix(pos[0], "w-") {
-		q.Set("id", pos[0])
-	} else {
-		q.Set("target", pos[0])
+	if *sessionFlag != "" {
+		q.Set("watcher", *sessionFlag)
 	}
-	if sid, _, _ := resolveCLICaller(*sessionFlag); sid != "" {
-		q.Set("session_id", sid)
+	var res map[string]any
+	idOrTarget := pos[0]
+	u := "/v1/sessions/watches/" + url.PathEscape(idOrTarget)
+	if !strings.HasPrefix(idOrTarget, "w-") {
+		q.Set("target", idOrTarget)
+		u = "/v1/sessions/watches/by-target"
 	}
-	var resp struct {
-		OK      bool `json:"ok"`
-		Removed int  `json:"removed"`
+	if enc := q.Encode(); enc != "" {
+		u += "?" + enc
 	}
-	if err := client.Call(api, http.MethodDelete, "/v1/agents/watch?"+q.Encode(), nil, 15*time.Second, nil, &resp); err != nil {
+	if err := client.Call(api, http.MethodDelete, u, nil, 15*time.Second, nil, &res); err != nil {
 		return err
 	}
 	if *jsonOut {
-		return writeJSONOut(cio.Stdout, resp)
+		return writeJSONOut(cio.Stdout, res)
 	}
-	cio.printf("removed=%d\n", resp.Removed)
+	cio.printf("deleted=%v\n", res["deleted"])
 	return nil
-}
-
-func printWatchEvent(cio *IO, ev *agents.StateTransition, jsonOut bool, fullResp agents.WatchWaitResult) error {
-	if jsonOut {
-		return writeJSONOut(cio.Stdout, fullResp)
-	}
-	label := ev.SessionID
-	if ev.Name != "" {
-		label = fmt.Sprintf("%s (%s)", ev.Name, ev.SessionID)
-	}
-	if ev.OldState != "" {
-		cio.printf("%s %s -> %s (%s on %s)\n", label, ev.OldState, ev.NewState, ev.Harness, ev.Device)
-	} else {
-		cio.printf("%s -> %s (%s on %s)\n", label, ev.NewState, ev.Harness, ev.Device)
-	}
-	if len(ev.PendingAction) > 0 {
-		cio.printf("pending: %s %s\n", ev.PendingAction["tool"], ev.PendingAction["detail"])
-	}
-	if ev.LastAssistant != "" {
-		cio.printf("last response: %s\n", agents.TruncateRunes(ev.LastAssistant, 600))
-	}
-	return nil
-}
-
-func cmdAgentsWatchWait(target, device string, events []string, timeoutSec, pollSec float64, includeCur, allowPending, jsonOut bool, cio *IO) error {
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	hasDeadline := timeoutSec > 0
-	var deadline time.Time
-	if hasDeadline {
-		deadline = time.Now().Add(time.Duration(timeoutSec * float64(time.Second)))
-	}
-	if pollSec <= 0 || pollSec > 55.0 {
-		pollSec = 50.0
-	}
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		reqTimeout := pollSec
-		if hasDeadline {
-			rem := time.Until(deadline).Seconds()
-			if rem <= 0 {
-				if jsonOut {
-					_ = writeJSONOut(cio.Stdout, agents.WatchWaitResult{TimedOut: true})
-				}
-				return fmt.Errorf("watch timed out waiting for %s", target)
-			}
-			reqTimeout = min(reqTimeout, rem)
-		}
-		reqTimeout = max(0.05, reqTimeout)
-		var resp agents.WatchWaitResult
-		err := client.CallContext(ctx, api, http.MethodPost, "/v1/agents/watch-wait", map[string]any{
-			"target":          target,
-			"target_device":   device,
-			"events":          events,
-			"timeout":         reqTimeout,
-			"include_current": includeCur,
-			"allow_pending":   allowPending,
-		}, time.Duration((reqTimeout+15.0)*float64(time.Second)), nil, &resp)
-		if err != nil {
-			return err
-		}
-		if resp.Matched && resp.Event != nil {
-			return printWatchEvent(cio, resp.Event, jsonOut, resp)
-		}
-		includeCur = false
-	}
 }
 
 func cmdAgentsWatch(args []string, cio *IO) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
-		case "ls":
-			return cmdAgentsWatchList(args[1:], cio)
-		case "rm", "cancel", "delete":
-			return cmdAgentsWatchRemove(args[1:], cio)
+		case "ls", "list":
+			return cmdAgentsWatches(args[1:], cio)
+		case "rm", "delete":
+			return cmdAgentsUnwatch(args[1:], cio)
 		}
 	}
 	fs := flag.NewFlagSet("agents watch", flag.ContinueOnError)
-	sessionFlag := fs.String("session", "", "watcher session_id")
-	onFlag := fs.String("on", "", "comma-separated states (default: idle,waiting,exited)")
-	onceFlag := fs.Bool("once", false, "auto-remove watch after first notification")
-	waitFlag := fs.Bool("wait", false, "block in CLI until a matching state transition occurs")
-	timeoutFlag := fs.Float64("timeout", 0.0, "max wait seconds for --wait (0 = wait indefinitely)")
-	pollFlag := fs.Float64("poll-timeout", 50.0, "per-request long-poll seconds for --wait")
-	includeCur := fs.Bool("include-current", false, "return immediately if target is already in a matching state (--wait)")
-	deviceFlag := fs.String("device", "", "optional target device filter")
-	pendingFlag := fs.Bool("pending", false, "allow watching a session name that has not registered yet")
+	sessionFlag := fs.String("session", "", "watcher session ID")
+	onFlag := fs.String("on", "", "comma-separated events to watch")
+	onceFlag := fs.Bool("once", false, "trigger only once")
+	waitFlag := fs.Bool("wait", false, "block synchronously until matching state transition")
+	includeCur := fs.Bool("include-current", false, "for --wait, match immediately if current state matches")
+	timeoutSec := fs.Float64("timeout", 55.0, "for --wait, timeout in seconds")
+	deviceFlag := fs.String("device", "", "target device for pending watch")
+	pendingFlag := fs.Bool("pending", false, "allow pending session not yet online")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet agents watch TARGET [--session SID] [--on idle,waiting,exited] [--once] [--wait] [--timeout S] [--device D] [--pending] [--json]")
+		return fmt.Errorf("usage: fleet agents watch TARGET [flags]")
 	}
-	events := parseWatchEventsFlag(*onFlag)
-	if *waitFlag {
-		return cmdAgentsWatchWait(pos[0], *deviceFlag, events, *timeoutFlag, *pollFlag, *includeCur, *pendingFlag, *jsonOut, cio)
+	var events []string
+	if *onFlag != "" {
+		events = strings.Split(*onFlag, ",")
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
+	}
+	if *waitFlag {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		var res agents.WatchWaitResult
+		httpTimeout := time.Duration(max(*timeoutSec+10.0, 15.0) * float64(time.Second))
+		if err := client.CallContext(ctx, api, http.MethodPost, "/v1/sessions/watches/wait", map[string]any{
+			"target":          pos[0],
+			"target_device":   *deviceFlag,
+			"events":          events,
+			"timeout":         *timeoutSec,
+			"include_current": *includeCur,
+			"allow_pending":   *pendingFlag,
+		}, httpTimeout, nil, &res); err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSONOut(cio.Stdout, res)
+		}
+		if res.TimedOut || res.Event == nil {
+			cio.printf("timed out waiting for %s\n", pos[0])
+			return nil
+		}
+		cio.printf("%s -> %s (%s)\n", res.Event.SessionID, res.Event.NewState, cmp.Or(res.Event.LastAssistant, res.Event.Summary, "-"))
+		return nil
 	}
 	w, err := registerAgentWatch(api, *sessionFlag, pos[0], *deviceFlag, "", events, *onceFlag, *pendingFlag)
 	if err != nil {
@@ -1559,44 +1027,9 @@ func cmdAgentsWatch(args []string, cio *IO) error {
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, map[string]any{"watch": w})
 	}
-	targetDesc := cmp.Or(w.TargetSession, strings.TrimPrefix(w.TargetDevice+"/"+w.TargetName, "/"))
-	cio.printf("watching %s -> %s (id=%s events=%s once=%v)\n", targetDesc, w.WatcherSession, w.ID, strings.Join(w.Events, ","), w.Once)
+	tDesc := cmp.Or(w.TargetSession, strings.TrimPrefix(w.TargetDevice+"/"+w.TargetName, "/"))
+	cio.printf("watching %s -> %s (id=%s events=%s once=%v)\n", tDesc, w.WatcherSession, w.ID, strings.Join(w.Events, ","), w.Once)
 	return nil
-}
-
-func cmdAgents(args []string, cio *IO) error {
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		if args[0] == "help" {
-			_, _ = io.WriteString(cio.Stdout, agentsUsageText())
-			return nil
-		}
-		handlers := map[string]func([]string, *IO) error{
-			"ls":         cmdAgentsList,
-			"inspect":    cmdAgentsInspect,
-			"transcript": cmdAgentsTranscript,
-			"paths":      cmdAgentsPaths,
-			"send":       cmdAgentsSend,
-			"inbox":      cmdAgentsInbox,
-			"ask":        cmdAgentsAsk,
-			"watches":    cmdAgentsWatches,
-			"unwatch":    cmdAgentsUnwatch,
-			"rename":     cmdAgentsRename,
-			"listen":     cmdAgentsListen,
-			"watch":      cmdAgentsWatch,
-			"spawn":      cmdAgentsSpawn,
-			"kill":       cmdAgentsKill,
-			"kill-all":   cmdAgentsKillAll,
-			"wait":       cmdAgentsWait,
-			"relay":      cmdAgentsRelay,
-			"worker":     cmdAgentsWorker,
-			"jobs":       cmdAgentsJobs,
-			"routing":    cmdAgentsRouting,
-		}
-		if fn, ok := handlers[args[0]]; ok {
-			return fn(args[1:], cio)
-		}
-	}
-	return cmdAgentsList(args, cio)
 }
 
 func cmdAgentsPathsList(args []string, cio *IO) error {
@@ -1730,4 +1163,137 @@ func cmdAgentsPaths(args []string, cio *IO) error {
 		}
 	}
 	return cmdAgentsPathsList(args, cio)
+}
+
+func printRoutingConfig(cfg agents.RoutingConfig, cio *IO) {
+	cio.printf("strategy=%s policy=%s devices=%s\n",
+		cmp.Or(cfg.DefaultStrategy, agents.StrategyLeastAgents),
+		cmp.Or(cfg.DefaultPolicy, string(session.PolicyAuto)),
+		cmp.Or(strings.Join(cfg.DefaultDevices, ","), "-"),
+	)
+	cio.printf("%-16s %d\n", "workspaces:", len(cfg.Devices))
+	devs := make([]string, 0, len(cfg.Devices))
+	for d := range cfg.Devices {
+		devs = append(devs, d)
+	}
+	sort.Strings(devs)
+	for _, d := range devs {
+		cio.printf("  %s -> %s\n", d, cfg.Devices[d].WorkspaceDir)
+	}
+}
+
+func cmdAgentsRouting(args []string, cio *IO) error {
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 || args[0] == "ls" || args[0] == "show" {
+		var resp struct {
+			Config agents.RoutingConfig `json:"config"`
+		}
+		if err := client.Call(api, http.MethodGet, "/v1/agents/config", nil, 15*time.Second, nil, &resp); err != nil {
+			return err
+		}
+		printRoutingConfig(resp.Config, cio)
+		return nil
+	}
+	switch args[0] {
+	case "workspace":
+		sub := args[1:]
+		var cur struct {
+			Config agents.RoutingConfig `json:"config"`
+		}
+		if err := client.Call(api, http.MethodGet, "/v1/agents/config", nil, 15*time.Second, nil, &cur); err != nil {
+			return err
+		}
+		devs := map[string]agents.DeviceWorkspace{}
+		maps.Copy(devs, cur.Config.Devices)
+		if len(sub) == 2 && sub[0] == "rm" {
+			delete(devs, sub[1])
+		} else if len(sub) == 2 {
+			devs[sub[0]] = agents.DeviceWorkspace{WorkspaceDir: sub[1]}
+		} else {
+			return fmt.Errorf("usage: fleet agents routing workspace DEVICE DIR | workspace rm DEVICE")
+		}
+		var resp struct {
+			Config agents.RoutingConfig `json:"config"`
+		}
+		if err := client.Call(api, http.MethodPost, "/v1/agents/config", agents.RoutingConfigUpdate{
+			Devices: devs,
+		}, 15*time.Second, nil, &resp); err != nil {
+			return err
+		}
+		printRoutingConfig(resp.Config, cio)
+		return nil
+	case "default":
+		fs := flag.NewFlagSet("agents routing default", flag.ContinueOnError)
+		devicesFlag := fs.String("devices", "", "comma-separated default devices")
+		strategyFlag := fs.String("strategy", "", "routing strategy (least_agents|round_robin)")
+		policyFlag := fs.String("policy", "", "default permission policy (auto|bypass|safe)")
+		pos, err := parseFlagsInterspersed(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 {
+			return fmt.Errorf("usage: fleet agents routing default [--devices D1,D2] [--strategy S] [--policy P]")
+		}
+		upd := agents.RoutingConfigUpdate{}
+		if *devicesFlag != "" {
+			var list []string
+			for d := range strings.SplitSeq(*devicesFlag, ",") {
+				if trim := strings.TrimSpace(d); trim != "" {
+					list = append(list, trim)
+				}
+			}
+			upd.DefaultDevices = &list
+		}
+		if *strategyFlag != "" {
+			upd.DefaultStrategy = strategyFlag
+		}
+		if *policyFlag != "" {
+			upd.DefaultPolicy = policyFlag
+		}
+		var resp struct {
+			Config agents.RoutingConfig `json:"config"`
+		}
+		if err := client.Call(api, http.MethodPost, "/v1/agents/config", upd, 15*time.Second, nil, &resp); err != nil {
+			return err
+		}
+		printRoutingConfig(resp.Config, cio)
+		return nil
+	default:
+		return fmt.Errorf("usage: fleet agents routing ls | workspace DEVICE DIR | workspace rm DEVICE | default [--devices D1,D2]")
+	}
+}
+
+func cmdAgents(args []string, cio *IO) error {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		if args[0] == "help" {
+			_, _ = io.WriteString(cio.Stdout, agentsUsageText())
+			return nil
+		}
+		handlers := map[string]func([]string, *IO) error{
+			"providers": cmdAgentsProviders,
+			"ls":        cmdAgentsList,
+			"inspect":   cmdAgentsInspect,
+			"events":    cmdAgentsEvents,
+			"artifacts": cmdAgentsArtifacts,
+			"note":      cmdAgentsNote,
+			"follow-up": cmdAgentsFollowUp,
+			"ask":       cmdAgentsAsk,
+			"rename":    cmdAgentsRename,
+			"spawn":     cmdAgentsSpawn,
+			"close":     cmdAgentsClose,
+			"close-all": cmdAgentsCloseAll,
+			"watch":     cmdAgentsWatch,
+			"watches":   cmdAgentsWatches,
+			"unwatch":   cmdAgentsUnwatch,
+			"paths":     cmdAgentsPaths,
+			"routing":   cmdAgentsRouting,
+		}
+		if fn, ok := handlers[args[0]]; ok {
+			return fn(args[1:], cio)
+		}
+	}
+	return cmdAgentsList(args, cio)
 }

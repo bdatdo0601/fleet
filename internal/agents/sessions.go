@@ -2,10 +2,12 @@ package agents
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,15 +15,80 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-func isLiveRow(state string, age int) bool {
-	if state == "exited" {
-		return false
+type sessionRow struct {
+	sessionID         string
+	device            string
+	harness           string
+	backend           string
+	rawID             string
+	fullRawID         string
+	pid               *int
+	cwd               string
+	repo              string
+	branch            string
+	state             string
+	stopReason        string
+	closeReason       string
+	stateChangedAt    string
+	pendingActionJSON string
+	capabilitiesJSON  string
+	title             string
+	name              string
+	customName        int
+	summary           string
+	gitStatus         string
+	gitDiffStat       string
+	transcriptPath    string
+	lastDigestJSON    string
+	turnCount         int
+	startedAt         string
+	updatedAt         string
+}
+
+const sessionCols = "session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch, " +
+	"state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json, " +
+	"title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, last_digest_json, " +
+	"turn_count, started_at, updated_at"
+
+func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
+	var r sessionRow
+	err := scanner.Scan(
+		&r.sessionID, &r.device, &r.harness, &r.backend, &r.rawID, &r.fullRawID,
+		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state, &r.stopReason, &r.closeReason,
+		&r.stateChangedAt, &r.pendingActionJSON, &r.capabilitiesJSON,
+		&r.title, &r.name, &r.customName, &r.summary, &r.gitStatus, &r.gitDiffStat,
+		&r.transcriptPath, &r.lastDigestJSON, &r.turnCount, &r.startedAt, &r.updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	limit := paths.AgentActiveSeconds
-	if IsWaitingState(state) {
-		limit = paths.AgentWaitingActiveSeconds
+	if err != nil {
+		return nil, err
 	}
-	return age <= limit
+	return &r, nil
+}
+
+func scanAllSessionRows(rows *sql.Rows) ([]sessionRow, error) {
+	defer func() { _ = rows.Close() }()
+	var out []sessionRow
+	for rows.Next() {
+		r, err := scanSessionRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		if r != nil {
+			out = append(out, *r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func parseTS(iso string) time.Time {
+	t, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
 }
 
 func normalizePendingAction(action map[string]string) map[string]string {
@@ -40,8 +107,7 @@ func normalizePendingAction(action map[string]string) map[string]string {
 	cleaned := map[string]string{}
 	for _, spec := range limits {
 		if raw, ok := action[spec.key]; ok {
-			text := TruncateRunes(strings.TrimSpace(raw), spec.maxLen)
-			if text != "" {
+			if text := TruncateRunes(strings.TrimSpace(raw), spec.maxLen); text != "" {
 				cleaned[spec.key] = text
 			}
 		}
@@ -57,153 +123,47 @@ func parsePendingAction(raw string) map[string]string {
 		return nil
 	}
 	var obj map[string]string
-	if err := json.Unmarshal([]byte(raw), &obj); err != nil || len(obj) == 0 {
+	if json.Unmarshal([]byte(raw), &obj) != nil || len(obj) == 0 {
 		return nil
 	}
 	return obj
 }
 
-// DeliveryMode classifies how messages to a session are delivered.
-func DeliveryMode(live bool, state string, listening bool) string {
-	if !live || state == "exited" {
-		return "offline"
+func parseCapabilities(raw, harness, backend string) EffectiveCapabilities {
+	var c EffectiveCapabilities
+	if raw != "" && json.Unmarshal([]byte(raw), &c) == nil && (c.RemoteUI != "" || c.ReadArtifacts.OK || c.FollowUpIdle.Code != "" || c.FollowUpIdle.OK) {
+		return c
 	}
-	if IsWaitingState(state) {
-		return "waiting_user"
-	}
-	if listening {
-		return "immediate"
-	}
-	if state == "working" {
-		return "next_hook"
-	}
-	return "queued_idle"
+	return ComputeEffectiveCapabilities(ProfileFor(harness, backend), false, "")
 }
 
-type sessionRow struct {
-	sessionID         string
-	device            string
-	harness           string
-	rawID             string
-	fullRawID         string
-	pid               *int
-	cwd               string
-	repo              string
-	branch            string
-	state             string
-	stateChangedAt    string
-	pendingActionJSON string
-	title             string
-	name              string
-	customName        int
-	summary           string
-	gitStatus         string
-	transcriptPath    string
-	tailJSON          string
-	turnCount         int
-	startedAt         string
-	updatedAt         string
-}
-
-const sessionListCols = "session_id, device, harness, raw_id, full_raw_id, pid, cwd, repo, branch, " +
-	"state, state_changed_at, pending_action_json, title, name, custom_name, summary, git_status, transcript_path, " +
-	"CASE WHEN json_valid(tail_json) THEN COALESCE(json_array_length(tail_json), 0) ELSE 0 END, started_at, updated_at"
-
-const sessionDetailCols = "session_id, device, harness, raw_id, full_raw_id, pid, cwd, repo, branch, " +
-	"state, state_changed_at, pending_action_json, title, name, custom_name, summary, git_status, transcript_path, tail_json, started_at, updated_at"
-
-func scanSessionListRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
-	var r sessionRow
-	err := scanner.Scan(
-		&r.sessionID, &r.device, &r.harness, &r.rawID, &r.fullRawID,
-		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state,
-		&r.stateChangedAt, &r.pendingActionJSON, &r.title, &r.name,
-		&r.customName, &r.summary, &r.gitStatus, &r.transcriptPath, &r.turnCount, &r.startedAt, &r.updatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &r, nil
-}
-
-func scanAllSessionListRows(rows *sql.Rows) ([]sessionRow, error) {
-	defer func() { _ = rows.Close() }()
-	var out []sessionRow
-	for rows.Next() {
-		r, err := scanSessionListRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		if r != nil {
-			out = append(out, *r)
-		}
-	}
-	return out, rows.Err()
-}
-
-func scanSessionDetailRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
-	var r sessionRow
-	err := scanner.Scan(
-		&r.sessionID, &r.device, &r.harness, &r.rawID, &r.fullRawID,
-		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state,
-		&r.stateChangedAt, &r.pendingActionJSON, &r.title, &r.name,
-		&r.customName, &r.summary, &r.gitStatus, &r.transcriptPath, &r.tailJSON, &r.startedAt, &r.updatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	r.turnCount = len(parseTail(r.tailJSON))
-	return &r, nil
-}
-
-func scanAllSessionDetailRows(rows *sql.Rows) ([]sessionRow, error) {
-	defer func() { _ = rows.Close() }()
-	var out []sessionRow
-	for rows.Next() {
-		r, err := scanSessionDetailRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		if r != nil {
-			out = append(out, *r)
-		}
-	}
-	return out, rows.Err()
-}
-
-func parseTail(raw string) []TailItem {
+func parseDigest(raw string) *TurnDigest {
 	if raw == "" {
-		return []TailItem{}
+		return nil
 	}
-	var tail []TailItem
-	if err := json.Unmarshal([]byte(raw), &tail); err != nil || tail == nil {
-		return []TailItem{}
+	var d TurnDigest
+	if json.Unmarshal([]byte(raw), &d) != nil {
+		return nil
 	}
-	return tail
+	return &d
 }
 
-func parseTS(iso string) time.Time {
-	t, err := time.Parse(time.RFC3339, iso)
-	if err != nil {
-		return time.Time{}
+func isLiveRow(state string, age int) bool {
+	if state == "closed" || state == "exited" {
+		return false
 	}
-	return t.UTC()
+	limit := paths.AgentActiveSeconds
+	if IsWaitingState(state) {
+		limit = paths.AgentWaitingActiveSeconds
+	}
+	return age <= limit
 }
 
-func rowToSession(r *sessionRow, now time.Time, listening bool) Session {
+func rowToSession(r *sessionRow, now time.Time) Session {
 	updated := parseTS(r.updatedAt)
 	age := max(int(now.Sub(updated).Seconds()), 0)
 	live := isLiveRow(r.state, age)
-	stateChangedAt := r.stateChangedAt
-	if stateChangedAt == "" {
-		stateChangedAt = r.updatedAt
-	}
+	stateChangedAt := cmp.Or(r.stateChangedAt, r.updatedAt)
 	stateAge := max(int(now.Sub(parseTS(stateChangedAt)).Seconds()), 0)
 	var pendingAction map[string]string
 	var waitingSecs *int
@@ -212,781 +172,967 @@ func rowToSession(r *sessionRow, now time.Time, listening bool) Session {
 		ws := stateAge
 		waitingSecs = &ws
 	}
-	isListening := listening && live && r.state != "exited"
 	return Session{
 		SessionID:       r.sessionID,
 		Device:          r.device,
 		Harness:         r.harness,
+		Backend:         r.backend,
 		FullRawID:       r.fullRawID,
 		PID:             r.pid,
 		CWD:             r.cwd,
 		Repo:            r.repo,
 		Branch:          r.branch,
 		State:           r.state,
+		StopReason:      r.stopReason,
+		CloseReason:     r.closeReason,
 		StateChangedAt:  stateChangedAt,
 		StateAgeSeconds: stateAge,
 		WaitingSeconds:  waitingSecs,
 		PendingAction:   pendingAction,
+		Capabilities:    parseCapabilities(r.capabilitiesJSON, r.harness, r.backend),
 		Live:            live,
-		Listening:       isListening,
-		Delivery:        DeliveryMode(live, r.state, isListening),
 		AgeSeconds:      age,
 		Title:           r.title,
 		Name:            r.name,
 		Summary:         r.summary,
 		GitStatus:       r.gitStatus,
+		GitDiffStat:     r.gitDiffStat,
 		TranscriptPath:  r.transcriptPath,
+		LastDigest:      parseDigest(r.lastDigestJSON),
 		TurnCount:       r.turnCount,
 		StartedAt:       r.startedAt,
 		UpdatedAt:       r.updatedAt,
 	}
 }
 
-func (h *Hub) serializeSessionLocked(r *sessionRow, nowUTC time.Time, nowMono time.Time) Session {
-	updated := parseTS(r.updatedAt)
-	age := max(int(nowUTC.Sub(updated).Seconds()), 0)
-	live := isLiveRow(r.state, age)
-	listening := h.isListeningLocked(r.sessionID, r.state, live, nowMono)
-	return rowToSession(r, nowUTC, listening)
+func normalizeState(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "exited" {
+		return "closed"
+	}
+	if IsValidState(s) {
+		return s
+	}
+	return "working"
 }
 
-func (h *Hub) migrateSessionIdentityLocked(execer interface {
-	Exec(string, ...any) (sql.Result, error)
-}, oldID, targetID string,
-) error {
-	if oldID == targetID {
+func summarizeDigest(d *TurnDigest) string {
+	if d == nil {
+		return ""
+	}
+	if txt := strings.TrimSpace(d.FinalAssistant); txt != "" {
+		firstLine, _, _ := strings.Cut(txt, "\n")
+		return TruncateRunes(strings.TrimSpace(firstLine), 160)
+	}
+	if txt := strings.TrimSpace(d.UserPrompt); txt != "" {
+		return TruncateRunes(txt, 160)
+	}
+	return ""
+}
+
+func (h *Hub) upsertArtifactsLocked(tx *sql.Tx, sessionID string, artifacts []ArtifactInfo) error {
+	if artifacts == nil {
 		return nil
 	}
-	if _, err := execer.Exec("UPDATE agent_messages SET to_session = ? WHERE to_session = ?", targetID, oldID); err != nil {
+	if _, err := tx.Exec("DELETE FROM session_artifacts WHERE session_id = ?", sessionID); err != nil {
 		return err
 	}
-	if _, err := execer.Exec("UPDATE agent_messages SET from_session = ? WHERE from_session = ?", targetID, oldID); err != nil {
-		return err
-	}
-	if _, err := execer.Exec(
-		"INSERT OR IGNORE INTO agent_reads(session_id, message_id, read_at) "+
-			"SELECT ?, message_id, read_at FROM agent_reads WHERE session_id = ?",
-		targetID, oldID,
-	); err != nil {
-		return err
-	}
-	if _, err := execer.Exec("DELETE FROM agent_reads WHERE session_id = ?", oldID); err != nil {
-		return err
-	}
-	if _, err := execer.Exec("DELETE FROM agent_sessions WHERE session_id = ?", oldID); err != nil {
-		return err
-	}
-	if _, err := execer.Exec("UPDATE agent_watches SET target_session = ? WHERE target_session = ?", targetID, oldID); err != nil {
-		return err
-	}
-	if _, err := execer.Exec("UPDATE agent_watches SET watcher_session = ? WHERE watcher_session = ?", targetID, oldID); err != nil {
-		return err
+	nowISO := registry.NowISO()
+	for _, a := range artifacts {
+		if strings.TrimSpace(a.Path) == "" {
+			continue
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO session_artifacts(session_id, path, kind, title, size_bytes, sha256, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, a.Path, cmp.Or(a.Kind, "artifact"), TruncateRunes(a.Title, 160),
+			a.SizeBytes, a.SHA256, cmp.Or(a.UpdatedAt, nowISO),
+		); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-type placeholderRow struct {
-	sid        string
-	pid        *int
-	startedAt  string
-	title      string
-	name       string
-	customName int
-}
-
-func loadPlaceholdersLocked(tx *sql.Tx, device, harness, cwd string) ([]placeholderRow, error) {
-	cutoff := time.Now().UTC().Truncate(time.Second).Add(-time.Duration(paths.AgentActiveSeconds) * time.Second).Format("2006-01-02T15:04:05+00:00")
-	rows, err := tx.Query(
-		"SELECT session_id, pid, started_at, title, name, custom_name FROM agent_sessions "+
-			"WHERE device = ? AND harness = ? AND cwd = ? AND raw_id LIKE 'pid-%' "+
-			"AND state != 'exited' AND updated_at >= ? ORDER BY updated_at DESC",
-		device, harness, cwd, cutoff,
-	)
-	if err != nil {
-		return nil, err
+func (h *Hub) appendEventLocked(tx *sql.Tx, sessionID, kind, summary string, payload map[string]any, nowISO string) error {
+	if kind == "" {
+		return nil
 	}
-	defer func() { _ = rows.Close() }()
-	var cands []placeholderRow
-	for rows.Next() {
-		var r placeholderRow
-		if err := rows.Scan(&r.sid, &r.pid, &r.startedAt, &r.title, &r.name, &r.customName); err != nil {
-			return nil, err
-		}
-		cands = append(cands, r)
-	}
-	return cands, rows.Err()
-}
-
-func (h *Hub) promotePlaceholderLocked(
-	tx *sql.Tx,
-	device, harness, cwd string,
-	pid *int,
-	targetID string,
-) (promotedFrom string, outPID *int, startedAt, title, name string, customName int, err error) {
-	if cwd == "" {
-		return "", pid, "", "", "", 0, nil
-	}
-	cands, err := loadPlaceholdersLocked(tx, device, harness, cwd)
-	if err != nil || len(cands) == 0 {
-		return "", pid, "", "", "", 0, err
-	}
-	chosen := cands[0]
-	if pid != nil {
-		for _, c := range cands {
-			if c.pid != nil && *c.pid == *pid {
-				chosen = c
-				break
-			}
+	payloadJSON := "{}"
+	if len(payload) > 0 {
+		if b, err := json.Marshal(payload); err == nil {
+			payloadJSON = string(b)
 		}
 	}
-	if err := h.migrateSessionIdentityLocked(tx, chosen.sid, targetID); err != nil {
-		return "", pid, "", "", "", 0, err
-	}
-	outPID = pid
-	if outPID == nil {
-		outPID = chosen.pid
-	}
-	return chosen.sid, outPID, chosen.startedAt, chosen.title, chosen.name, chosen.customName, nil
-}
-
-func (h *Hub) findPromotedSessionLocked(device, harness string, pid int, cwd string) (*sessionRow, error) {
-	now := time.Now().UTC().Truncate(time.Second)
-	cutoff := now.Add(-time.Duration(paths.AgentActiveSeconds) * time.Second).Format("2006-01-02T15:04:05+00:00")
-	waitingCutoff := now.Add(-time.Duration(paths.AgentWaitingActiveSeconds) * time.Second).Format("2006-01-02T15:04:05+00:00")
-	byPID, err := scanSessionDetailRow(h.db.QueryRow(
-		"SELECT "+sessionDetailCols+" FROM agent_sessions "+
-			"WHERE device = ? AND harness = ? AND pid = ? AND raw_id NOT LIKE 'pid-%' "+
-			"AND state != 'exited' "+
-			"AND (updated_at >= ? OR (state IN ('waiting_permission', 'waiting_question') AND updated_at >= ?)) "+
-			"ORDER BY updated_at DESC LIMIT 1",
-		device, harness, pid, cutoff, waitingCutoff,
-	))
-	if err != nil {
-		return nil, err
-	}
-	if byPID != nil {
-		return byPID, nil
-	}
-	if cwd != "" {
-		rows, err := h.db.Query(
-			"SELECT "+sessionDetailCols+" FROM agent_sessions "+
-				"WHERE device = ? AND harness = ? AND cwd = ? AND pid IS NULL AND raw_id NOT LIKE 'pid-%' "+
-				"AND state != 'exited' "+
-				"AND (updated_at >= ? OR (state IN ('waiting_permission', 'waiting_question') AND updated_at >= ?)) "+
-				"ORDER BY updated_at DESC",
-			device, harness, cwd, cutoff, waitingCutoff,
-		)
-		if err != nil {
-			return nil, err
-		}
-		list, err := scanAllSessionDetailRows(rows)
-		if err != nil {
-			return nil, err
-		}
-		if len(list) == 1 {
-			return &list[0], nil
-		}
-	}
-	return nil, nil
-}
-
-func marshalTailSlice(tail []TailItem) (string, error) {
-	if len(tail) > 25 {
-		tail = tail[len(tail)-25:]
-	}
-	if tail == nil {
-		tail = []TailItem{}
-	}
-	b, err := json.Marshal(tail)
-	if err != nil {
-		return "[]", err
-	}
-	return string(b), nil
-}
-
-func resolvePendingAction(state string, incoming map[string]string, existing *sessionRow) (string, error) {
-	if !IsWaitingState(state) {
-		return "", nil
-	}
-	norm := normalizePendingAction(incoming)
-	sameState := existing != nil && existing.state == state
-	var existingPending map[string]string
-	if sameState {
-		existingPending = parsePendingAction(existing.pendingActionJSON)
-	}
-	if norm == nil || (sameState && existingPending != nil && existingPending["tool"] != "" && norm["tool"] == "") {
-		if sameState {
-			return existing.pendingActionJSON, nil
-		}
-		return "", nil
-	}
-	b, err := json.Marshal(norm)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-
-func resolveStateChangedAt(pState, newPendingJSON, nowISO string, existing *sessionRow) string {
-	if existing != nil && existing.state == pState && (!IsWaitingState(pState) || newPendingJSON == existing.pendingActionJSON) {
-		return cmp.Or(existing.stateChangedAt, existing.updatedAt)
-	}
-	return nowISO
-}
-
-func baseIdentity(existing *sessionRow, oldTitle, oldName string, oldCustom int) (string, string, int) {
-	baseTitle := oldTitle
-	if existing != nil && existing.title != "" {
-		baseTitle = existing.title
-	}
-	switch {
-	case existing != nil && existing.customName != 0:
-		return baseTitle, existing.name, 1
-	case oldCustom != 0:
-		return baseTitle, oldName, 1
-	case existing != nil && existing.name != "":
-		return baseTitle, existing.name, 0
-	default:
-		return baseTitle, oldName, 0
-	}
-}
-
-func optionalTruncated(ptr *string, fallback string, maxRunes int) string {
-	if ptr == nil {
-		return fallback
-	}
-	return TruncateRunes(*ptr, maxRunes)
-}
-
-func (h *Hub) finishHeartbeatLocked(device, sessionID, fullRaw, name, title string, drain bool) (HeartbeatResult, error) {
-	h.sessionSubs.notify(sessionID)
-	if key := deviceHarnessKey(sessionID); key != "" {
-		h.harnessSubs.notify(key)
-	}
-	unread := []Message{}
-	if drain {
-		var err error
-		if unread, err = h.fetchInboxLocked(device, sessionID, true, true, 50); err != nil {
-			return HeartbeatResult{}, err
-		}
-	}
-	return HeartbeatResult{SessionID: sessionID, FullRawID: fullRaw, Name: name, Title: title, Unread: unread}, nil
-}
-
-func (h *Hub) heartbeatPromotedLocked(p HeartbeatParams, sessionID string, promoted *sessionRow, nowISO string) (HeartbeatResult, error) {
-	targetID := promoted.sessionID
-	effRepo := cmp.Or(p.Repo, promoted.repo)
-	effTitle, effName, effCustom, err := h.resolveTitleAndNameLocked(
-		h.db, p.Device, targetID, effRepo,
-		p.Title, p.Name, p.ExplicitName,
-		promoted.title, promoted.name, promoted.customName,
-	)
-	if err != nil {
-		return HeartbeatResult{}, err
-	}
-	effTailJSON := promoted.tailJSON
-	if p.Tail != nil {
-		if effTailJSON, err = marshalTailSlice(p.Tail); err != nil {
-			return HeartbeatResult{}, err
-		}
-	}
-	tx, err := h.db.Begin()
-	if err != nil {
-		return HeartbeatResult{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := h.migrateSessionIdentityLocked(tx, sessionID, targetID); err != nil {
-		return HeartbeatResult{}, err
-	}
-	newPID := promoted.pid
-	if newPID == nil {
-		newPID = p.PID
-	}
-	effCWD := cmp.Or(p.CWD, promoted.cwd)
-	effTranscript := cmp.Or(strings.TrimSpace(p.TranscriptPath), promoted.transcriptPath)
 	if _, err := tx.Exec(
-		"UPDATE agent_sessions SET pid = ?, cwd = ?, repo = ?, branch = ?, "+
-			"title = ?, name = ?, custom_name = ?, summary = ?, git_status = ?, "+
-			"transcript_path = ?, tail_json = ?, updated_at = ? WHERE session_id = ?",
-		newPID, effCWD, effRepo, cmp.Or(p.Branch, promoted.branch),
-		effTitle, effName, effCustom, optionalTruncated(p.Summary, promoted.summary, 160),
-		optionalTruncated(p.GitStatus, promoted.gitStatus, 1500), effTranscript, effTailJSON, nowISO, targetID,
+		"INSERT INTO session_events(session_id, kind, summary, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+		sessionID, kind, TruncateRunes(strings.TrimSpace(summary), 500), payloadJSON, nowISO,
 	); err != nil {
-		return HeartbeatResult{}, err
-	}
-	bumpPath := p.CWD != "" && NormalizeTrackedPath(p.CWD) != NormalizeTrackedPath(promoted.cwd)
-	if err := recordPathExecLocked(tx, p.Device, effCWD, effRepo, "heartbeat", nowISO, bumpPath); err != nil {
-		return HeartbeatResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return HeartbeatResult{}, err
-	}
-	h.transferWaiterLocked(sessionID, targetID)
-	return h.finishHeartbeatLocked(p.Device, targetID, promoted.fullRawID, effName, effTitle, p.DrainInbox)
-}
-
-func upsertSessionTxLocked(
-	tx *sql.Tx, p HeartbeatParams, existing *sessionRow,
-	sessionID, shortID, fullRaw, effRepo, effTitle, effName string, effCustom int,
-	newPendingJSON, newStateChangedAt, oldStarted, nowISO string, oldPID *int,
-) error {
-	if existing != nil {
-		pidVal := oldPID
-		if pidVal == nil {
-			pidVal = existing.pid
-		}
-		effTail := existing.tailJSON
-		if p.Tail != nil {
-			var err error
-			if effTail, err = marshalTailSlice(p.Tail); err != nil {
-				return err
-			}
-		}
-		_, err := tx.Exec(
-			"UPDATE agent_sessions SET full_raw_id = ?, pid = ?, cwd = ?, repo = ?, branch = ?, "+
-				"state = ?, state_changed_at = ?, pending_action_json = ?, title = ?, name = ?, "+
-				"custom_name = ?, summary = ?, git_status = ?, transcript_path = ?, tail_json = ?, started_at = ?, "+
-				"updated_at = ? WHERE session_id = ?",
-			cmp.Or(fullRaw, existing.fullRawID), pidVal, cmp.Or(p.CWD, existing.cwd), effRepo, cmp.Or(p.Branch, existing.branch),
-			p.State, newStateChangedAt, newPendingJSON, effTitle, effName, effCustom,
-			optionalTruncated(p.Summary, existing.summary, 160),
-			optionalTruncated(p.GitStatus, existing.gitStatus, 1500),
-			cmp.Or(strings.TrimSpace(p.TranscriptPath), existing.transcriptPath),
-			effTail, cmp.Or(oldStarted, existing.startedAt), nowISO, sessionID,
-		)
 		return err
 	}
-	tailJSON, err := marshalTailSlice(p.Tail)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(
-		"INSERT INTO agent_sessions(session_id, device, harness, raw_id, full_raw_id, pid, cwd, repo, "+
-			"branch, state, state_changed_at, pending_action_json, title, name, custom_name, summary, "+
-			"git_status, transcript_path, tail_json, started_at, updated_at) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		sessionID, p.Device, p.Harness, shortID, fullRaw, oldPID, p.CWD, p.Repo,
-		p.Branch, p.State, newStateChangedAt, newPendingJSON, effTitle, effName, effCustom,
-		optionalTruncated(p.Summary, "", 160), optionalTruncated(p.GitStatus, "", 1500),
-		strings.TrimSpace(p.TranscriptPath), tailJSON, cmp.Or(oldStarted, nowISO), nowISO,
+	_, err := tx.Exec(
+		`DELETE FROM session_events WHERE session_id = ? AND id NOT IN (
+		   SELECT id FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT ?
+		 )`,
+		sessionID, sessionID, maxEventsPerSession,
 	)
 	return err
 }
 
-func resolveHeartbeatIdentity(existing *sessionRow, isPlaceholder bool, rawClean string) string {
-	if !isPlaceholder {
-		return rawClean
+func buildEventSummary(push NodeEventPush, sess Session) string {
+	if s := strings.TrimSpace(push.Summary); s != "" {
+		return s
 	}
-	if existing != nil {
-		return existing.fullRawID
+	switch push.EventKind {
+	case EventStateUpdate:
+		if sess.CloseReason != "" {
+			return fmt.Sprintf("state -> %s (%s)", sess.State, sess.CloseReason)
+		}
+		return fmt.Sprintf("state -> %s", sess.State)
+	case EventTurnDigest:
+		return cmp.Or(summarizeDigest(sess.LastDigest), fmt.Sprintf("turn %d completed", sess.TurnCount))
+	default:
+		return push.EventKind
 	}
-	return ""
 }
 
-func resolveHeartbeatRepo(pRepo string, existing *sessionRow) string {
-	if pRepo != "" {
-		return pRepo
+func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowISO string, snap SessionSnapshot, existing *sessionRow) (row sessionRow, digestUpdated bool) {
+	row = sessionRow{
+		sessionID:      sid,
+		device:         device,
+		harness:        normHarness,
+		backend:        strings.TrimSpace(snap.Backend),
+		rawID:          shortID,
+		fullRawID:      fullRaw,
+		pid:            snap.PID,
+		cwd:            strings.TrimSpace(snap.CWD),
+		repo:           strings.TrimSpace(snap.Repo),
+		branch:         strings.TrimSpace(snap.Branch),
+		state:          state,
+		stopReason:     strings.TrimSpace(snap.StopReason),
+		closeReason:    strings.TrimSpace(snap.CloseReason),
+		gitStatus:      strings.TrimSpace(snap.GitStatus),
+		gitDiffStat:    strings.TrimSpace(snap.GitDiffStat),
+		transcriptPath: strings.TrimSpace(snap.TranscriptPath),
+		startedAt:      nowISO,
+		updatedAt:      nowISO,
+		stateChangedAt: nowISO,
 	}
+	prevState, prevPending, prevChangedAt := "", "", nowISO
 	if existing != nil {
-		return existing.repo
+		row.cwd = cmp.Or(row.cwd, existing.cwd)
+		row.repo = cmp.Or(row.repo, existing.repo)
+		row.branch = cmp.Or(row.branch, existing.branch)
+		row.backend = cmp.Or(row.backend, existing.backend)
+		row.transcriptPath = cmp.Or(row.transcriptPath, existing.transcriptPath)
+		row.gitStatus = cmp.Or(row.gitStatus, existing.gitStatus)
+		row.gitDiffStat = cmp.Or(row.gitDiffStat, existing.gitDiffStat)
+		row.stopReason = cmp.Or(row.stopReason, existing.stopReason)
+		row.closeReason = cmp.Or(row.closeReason, existing.closeReason)
+		if row.pid == nil {
+			row.pid = existing.pid
+		}
+		row.startedAt = existing.startedAt
+		row.summary = existing.summary
+		row.lastDigestJSON = existing.lastDigestJSON
+		row.turnCount = existing.turnCount
+		prevState, prevPending, prevChangedAt = existing.state, existing.pendingActionJSON, existing.stateChangedAt
 	}
-	return ""
+	if row.backend == "" {
+		if normHarness == "antigravity" {
+			row.backend = BackendApp
+		} else {
+			row.backend = BackendRex
+		}
+	}
+	if row.repo == "" && row.cwd != "" {
+		row.repo = RepoNameFromPath(row.cwd)
+	}
+
+	if IsWaitingState(state) {
+		if normPA := normalizePendingAction(snap.PendingAction); len(normPA) > 0 {
+			if b, mErr := json.Marshal(normPA); mErr == nil {
+				row.pendingActionJSON = string(b)
+			}
+		} else if existing != nil && existing.state == state {
+			row.pendingActionJSON = existing.pendingActionJSON
+		}
+	}
+
+	caps := snap.Capabilities
+	if caps.RemoteUI == "" && !caps.ReadArtifacts.OK && caps.FollowUpIdle.Code == "" && !caps.FollowUpIdle.OK {
+		if existing != nil && existing.capabilitiesJSON != "" {
+			caps = parseCapabilities(existing.capabilitiesJSON, normHarness, row.backend)
+		} else {
+			caps = ComputeEffectiveCapabilities(ProfileFor(normHarness, row.backend), false, "")
+		}
+	}
+	capsBytes, _ := json.Marshal(caps)
+	row.capabilitiesJSON = string(capsBytes)
+
+	if snap.LastDigest != nil {
+		d := *snap.LastDigest
+		if d.TurnNumber <= 0 {
+			d.TurnNumber = row.turnCount + 1
+		}
+		if d.CompletedAt == "" {
+			d.CompletedAt = nowISO
+		}
+		if b, mErr := json.Marshal(d); mErr == nil && string(b) != row.lastDigestJSON {
+			digestUpdated = true
+			row.lastDigestJSON = string(b)
+			if d.TurnNumber > row.turnCount {
+				row.turnCount = d.TurnNumber
+			} else {
+				row.turnCount++
+			}
+		}
+		if sum := summarizeDigest(&d); sum != "" {
+			row.summary = sum
+		}
+	}
+	row.summary = TruncateRunes(row.summary, 160)
+	row.gitStatus = TruncateRunes(row.gitStatus, 1500)
+	row.gitDiffStat = TruncateRunes(row.gitDiffStat, 1500)
+
+	stateChanged := existing == nil || prevState != state || (IsWaitingState(state) && row.pendingActionJSON != prevPending)
+	if !stateChanged && prevChangedAt != "" {
+		row.stateChangedAt = prevChangedAt
+	}
+	return row, digestUpdated
 }
 
-// Heartbeat upserts session state and metadata, optionally draining unread inbox messages.
-func (h *Hub) Heartbeat(p HeartbeatParams) (HeartbeatResult, error) {
-	p.State = cmp.Or(p.State, "working")
-	if !IsValidState(p.State) {
-		return HeartbeatResult{}, newAgentErr(fmt.Sprintf("invalid state %q", p.State), 400)
+func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKind, eventSummary string, eventPayload map[string]any) (Session, *StateTransition, []watchTrigger, bool, error) {
+	normHarness, ok := NormalizeProvider(snap.Harness)
+	if !ok {
+		return Session{}, nil, nil, false, newAgentErr(fmt.Sprintf("unknown provider %q", snap.Harness), 400)
 	}
-	sessionID, shortID, err := MakeSessionID(p.Device, p.Harness, p.RawID)
+	fullRaw := strings.TrimSpace(snap.RawID)
+	sid, shortID, err := MakeSessionID(device, normHarness, fullRaw)
 	if err != nil {
-		return HeartbeatResult{}, err
+		return Session{}, nil, nil, false, err
 	}
-	rawClean := TruncateRunes(strings.TrimSpace(p.RawID), 128)
-	nowISO := registry.NowISO()
-
-	h.mu.Lock()
-	res, tr, triggers, trCb, watchCb, hErr := h.heartbeatLocked(p, sessionID, shortID, rawClean, nowISO)
-	h.mu.Unlock()
-	if hErr != nil {
-		return HeartbeatResult{}, hErr
-	}
-	h.fireTransitionCallbacks(trCb, watchCb, tr, triggers)
-	return res, nil
-}
-
-func (h *Hub) heartbeatLocked(
-	p HeartbeatParams, sessionID, shortID, rawClean, nowISO string,
-) (HeartbeatResult, StateTransition, []watchTrigger, func(StateTransition), func(Watch, StateTransition), error) {
-	if err := h.checkOpenLocked(); err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-	if err := h.pruneLocked(false); err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-
-	isPlaceholder := strings.HasPrefix(shortID, "pid-")
-	if isPlaceholder && p.PID != nil {
-		promoted, err := h.findPromotedSessionLocked(p.Device, p.Harness, *p.PID, p.CWD)
-		if err != nil {
-			return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-		}
-		if promoted != nil {
-			res, err := h.heartbeatPromotedLocked(p, sessionID, promoted, nowISO)
-			return res, StateTransition{}, nil, nil, nil, err
-		}
-	}
+	state := normalizeState(snap.State)
+	nowUTC := time.Now().UTC().Truncate(time.Second)
+	nowISO := nowUTC.Format("2006-01-02T15:04:05+00:00")
 
 	tx, err := h.db.Begin()
 	if err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
+		return Session{}, nil, nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	oldPID := p.PID
-	var promotedFrom, oldStarted, oldTitle, oldName string
-	var oldCustom int
-	if !isPlaceholder {
-		promotedFrom, oldPID, oldStarted, oldTitle, oldName, oldCustom, err = h.promotePlaceholderLocked(tx, p.Device, p.Harness, p.CWD, p.PID, sessionID)
-		if err != nil {
-			return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
+	existing, err := scanSessionRow(tx.QueryRow("SELECT "+sessionCols+" FROM sessions WHERE session_id = ?", sid))
+	if err != nil {
+		return Session{}, nil, nil, false, err
+	}
+	if existing != nil && existing.state == "closed" && state != "closed" && eventKind == "" {
+		return rowToSession(existing, nowUTC), nil, nil, false, nil
+	}
+
+	row, digestUpdated := mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowISO, snap, existing)
+	var baseTitle, baseName string
+	var baseCustom int
+	var prevState, prevPending string
+	if existing != nil {
+		baseTitle, baseName, baseCustom = existing.title, existing.name, existing.customName
+		prevState, prevPending = existing.state, existing.pendingActionJSON
+	}
+	var titlePtr, namePtr *string
+	if strings.TrimSpace(snap.Title) != "" {
+		t := snap.Title
+		titlePtr = &t
+	}
+	if strings.TrimSpace(snap.Name) != "" {
+		n := snap.Name
+		namePtr = &n
+	}
+	row.title, row.name, row.customName, err = h.resolveTitleAndNameLocked(tx, device, sid, row.repo, titlePtr, namePtr, snap.ExplicitName, baseTitle, baseName, baseCustom)
+	if err != nil {
+		return Session{}, nil, nil, false, err
+	}
+	stateChanged := existing == nil || prevState != state || (IsWaitingState(state) && row.pendingActionJSON != prevPending)
+
+	if _, err := tx.Exec(
+		`INSERT INTO sessions(
+		   session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch,
+		   state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json,
+		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, last_digest_json,
+		   turn_count, started_at, updated_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET
+		   backend = excluded.backend, full_raw_id = excluded.full_raw_id, pid = excluded.pid,
+		   cwd = excluded.cwd, repo = excluded.repo, branch = excluded.branch,
+		   state = excluded.state, stop_reason = excluded.stop_reason, close_reason = excluded.close_reason,
+		   state_changed_at = excluded.state_changed_at, pending_action_json = excluded.pending_action_json,
+		   capabilities_json = excluded.capabilities_json, title = excluded.title, name = excluded.name,
+		   custom_name = excluded.custom_name, summary = excluded.summary, git_status = excluded.git_status,
+		   git_diff_stat = excluded.git_diff_stat, transcript_path = excluded.transcript_path,
+		   last_digest_json = excluded.last_digest_json, turn_count = excluded.turn_count, updated_at = excluded.updated_at`,
+		row.sessionID, row.device, row.harness, row.backend, row.rawID, row.fullRawID, row.pid,
+		row.cwd, row.repo, row.branch, row.state, row.stopReason, row.closeReason, row.stateChangedAt,
+		row.pendingActionJSON, row.capabilitiesJSON, row.title, row.name, row.customName, row.summary,
+		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.lastDigestJSON, row.turnCount,
+		row.startedAt, row.updatedAt,
+	); err != nil {
+		return Session{}, nil, nil, false, err
+	}
+	if err := h.upsertArtifactsLocked(tx, sid, snap.Artifacts); err != nil {
+		return Session{}, nil, nil, false, err
+	}
+	if row.cwd != "" && row.cwd != "~" {
+		_ = recordPathExecLocked(tx, device, row.cwd, row.repo, "session", nowISO, false)
+	}
+
+	sess := rowToSession(&row, nowUTC)
+	if eventKind != "" {
+		evSum := buildEventSummary(NodeEventPush{EventKind: eventKind, Summary: eventSummary}, sess)
+		if err := h.appendEventLocked(tx, sid, eventKind, evSum, eventPayload, nowISO); err != nil {
+			return Session{}, nil, nil, false, err
+		}
+	} else if stateChanged {
+		if err := h.appendEventLocked(tx, sid, EventStateUpdate, buildEventSummary(NodeEventPush{EventKind: EventStateUpdate}, sess), map[string]any{
+			"old_state": prevState, "new_state": state, "stop_reason": row.stopReason, "close_reason": row.closeReason,
+		}, nowISO); err != nil {
+			return Session{}, nil, nil, false, err
 		}
 	}
-	existing, err := scanSessionDetailRow(tx.QueryRow("SELECT "+sessionDetailCols+" FROM agent_sessions WHERE session_id = ?", sessionID))
-	if err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-	baseTitle, baseName, baseCustom := baseIdentity(existing, oldTitle, oldName, oldCustom)
-	effRepo := resolveHeartbeatRepo(p.Repo, existing)
-	effTitle, effName, effCustom, err := h.resolveTitleAndNameLocked(tx, p.Device, sessionID, effRepo, p.Title, p.Name, p.ExplicitName, baseTitle, baseName, baseCustom)
-	if err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-	fullRaw := resolveHeartbeatIdentity(existing, isPlaceholder, rawClean)
-	newPendingJSON, err := resolvePendingAction(p.State, p.PendingAction, existing)
-	if err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-	newStateChangedAt := resolveStateChangedAt(p.State, newPendingJSON, nowISO, existing)
-	if err := upsertSessionTxLocked(tx, p, existing, sessionID, shortID, fullRaw, effRepo, effTitle, effName, effCustom, newPendingJSON, newStateChangedAt, oldStarted, nowISO, oldPID); err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-	if err := recordHeartbeatSessionPathLocked(tx, p, existing, effRepo, nowISO); err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
+
+	var tr *StateTransition
+	var triggers []watchTrigger
+	if stateChanged {
+		lastAsst := ""
+		if sess.LastDigest != nil {
+			lastAsst = sess.LastDigest.FinalAssistant
+		}
+		transition := StateTransition{
+			SessionID: sid, Device: device, Harness: normHarness, Backend: row.backend,
+			Name: row.name, Title: row.title, OldState: prevState, NewState: state,
+			CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
+			Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
+			LastAssistant: lastAsst, ChangedAt: row.stateChangedAt,
+		}
+		tr = &transition
+		triggers, err = h.dispatchWatchesLocked(tx, transition, nowISO)
+		if err != nil {
+			return Session{}, nil, nil, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
+		return Session{}, nil, nil, false, err
 	}
-	if promotedFrom != "" {
-		h.transferWaiterLocked(promotedFrom, sessionID)
-	}
-	res, err := h.finishHeartbeatLocked(p.Device, sessionID, fullRaw, effName, effTitle, p.DrainInbox)
-	if err != nil {
-		return HeartbeatResult{}, StateTransition{}, nil, nil, nil, err
-	}
-	tr := buildHeartbeatTransition(p, existing, sessionID, effTitle, effName, newPendingJSON, newStateChangedAt)
-	triggers := h.handleTransitionLocked(tr)
-	return res, tr, triggers, h.onTransition, h.onWatchTriggered, nil
+	return sess, tr, triggers, digestUpdated || stateChanged, nil
 }
 
-func recordHeartbeatSessionPathLocked(tx *sql.Tx, p HeartbeatParams, existing *sessionRow, effRepo, nowISO string) error {
-	effCWD := p.CWD
-	if effCWD == "" && existing != nil {
-		effCWD = existing.cwd
+// ApplyNodeEvent persists one node-pushed session update + ACP-shaped event and fires watchers.
+func (h *Hub) ApplyNodeEvent(device string, push NodeEventPush) (Session, error) {
+	h.mu.Lock()
+	if err := h.checkOpenLocked(); err != nil {
+		h.mu.Unlock()
+		return Session{}, err
 	}
-	bumpPath := existing == nil || (p.CWD != "" && NormalizeTrackedPath(p.CWD) != NormalizeTrackedPath(existing.cwd))
-	return recordPathExecLocked(tx, p.Device, effCWD, effRepo, "heartbeat", nowISO, bumpPath)
+	_ = h.pruneLocked(false)
+	sess, tr, triggers, notifyTurn, err := h.upsertSnapshotLocked(device, push.Session, push.EventKind, push.Summary, push.Payload)
+	if err == nil && notifyTurn {
+		h.turnSubs.notify(sess.SessionID)
+	}
+	onTr := h.onTransition
+	onWatch := h.onWatchTriggered
+	if err == nil && tr != nil {
+		h.broadcastTransitionLocked(*tr)
+	}
+	h.mu.Unlock()
+
+	if err != nil {
+		return Session{}, err
+	}
+	if tr != nil && onTr != nil {
+		onTr(*tr)
+	}
+	if onWatch != nil {
+		for _, trig := range triggers {
+			onWatch(trig.Watch, trig.Event)
+		}
+	}
+	return sess, nil
 }
 
-func (h *Hub) renameSessionRow(sessionID, newName, deviceFilter string) (string, error) {
-	slug, err := validateSessionName(newName)
-	if err != nil {
-		return "", err
+// ApplyNodeSnapshot reconciles a full node snapshot, closing any missing previously live sessions on device.
+func (h *Hub) ApplyNodeSnapshot(device string, snap NodeSnapshot) error {
+	h.mu.Lock()
+	if err := h.checkOpenLocked(); err != nil {
+		h.mu.Unlock()
+		return err
 	}
-	nowISO := registry.NowISO()
+	_ = h.pruneLocked(false)
+
+	seen := map[string]bool{}
+	var transitions []StateTransition
+	var allTriggers []watchTrigger
+
+	for _, s := range snap.Sessions {
+		sess, tr, trigs, notifyTurn, err := h.upsertSnapshotLocked(device, s, "", "", nil)
+		if err != nil {
+			continue
+		}
+		seen[sess.SessionID] = true
+		if notifyTurn {
+			h.turnSubs.notify(sess.SessionID)
+		}
+		if tr != nil {
+			transitions = append(transitions, *tr)
+			allTriggers = append(allTriggers, trigs...)
+		}
+	}
+
+	if snap.FullSync {
+		nowISO := registry.NowISO()
+		rows, err := h.db.Query("SELECT "+sessionCols+" FROM sessions WHERE device = ? AND state != 'closed'", device)
+		if err == nil {
+			existing, scanErr := scanAllSessionRows(rows)
+			if scanErr == nil {
+				for i := range existing {
+					r := &existing[i]
+					if seen[r.sessionID] {
+						continue
+					}
+					tr, trigs, cErr := h.closeRowLocked(r, "reconciled_missing", nowISO)
+					if cErr == nil && tr != nil {
+						transitions = append(transitions, *tr)
+						allTriggers = append(allTriggers, trigs...)
+						h.turnSubs.notify(r.sessionID)
+					}
+				}
+			}
+		}
+	}
+
+	onTr := h.onTransition
+	onWatch := h.onWatchTriggered
+	for _, tr := range transitions {
+		h.broadcastTransitionLocked(tr)
+	}
+	h.mu.Unlock()
+
+	if onTr != nil {
+		for _, tr := range transitions {
+			onTr(tr)
+		}
+	}
+	if onWatch != nil {
+		for _, trig := range allTriggers {
+			onWatch(trig.Watch, trig.Event)
+		}
+	}
+	return nil
+}
+
+func (h *Hub) closeRowLocked(r *sessionRow, reason, nowISO string) (*StateTransition, []watchTrigger, error) {
+	tx, err := h.db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(
+		"UPDATE sessions SET state = 'closed', close_reason = ?, pending_action_json = '', state_changed_at = ?, updated_at = ? WHERE session_id = ?",
+		reason, nowISO, nowISO, r.sessionID,
+	); err != nil {
+		return nil, nil, err
+	}
+	_ = h.appendEventLocked(tx, r.sessionID, EventStateUpdate, "state -> closed ("+reason+")", map[string]any{
+		"old_state":    r.state,
+		"new_state":    "closed",
+		"close_reason": reason,
+	}, nowISO)
+	tr := buildCloseTransition(r, reason, nowISO)
+	trigs, err := h.dispatchWatchesLocked(tx, tr, nowISO)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &tr, trigs, nil
+}
+
+// MarkSessionClosed marks a session closed with reason and fires transition/watch callbacks.
+func (h *Hub) MarkSessionClosed(sessionID, reason string) error {
+	h.mu.Lock()
+	if err := h.checkOpenLocked(); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	row, err := scanSessionRow(h.db.QueryRow("SELECT "+sessionCols+" FROM sessions WHERE session_id = ?", sessionID))
+	if err != nil || row == nil || row.state == "closed" {
+		h.mu.Unlock()
+		return err
+	}
+	tr, trigs, err := h.closeRowLocked(row, cmp.Or(reason, "closed"), registry.NowISO())
+	if err == nil {
+		h.turnSubs.notify(sessionID)
+		if tr != nil {
+			h.broadcastTransitionLocked(*tr)
+		}
+	}
+	onTr := h.onTransition
+	onWatch := h.onWatchTriggered
+	h.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	if tr != nil && onTr != nil {
+		onTr(*tr)
+	}
+	if onWatch != nil {
+		for _, trig := range trigs {
+			onWatch(trig.Watch, trig.Event)
+		}
+	}
+	return nil
+}
+
+// ListSessions returns sessions matching optional filters, sorted by waiting/working/idle/closed then updated_at desc.
+func (h *Hub) ListSessions(device, repo, harness, state string, includeClosed bool) ([]Session, error) {
+	if harness != "" {
+		if norm, ok := NormalizeProvider(harness); ok {
+			harness = norm
+		}
+	}
+	if state == "exited" {
+		state = "closed"
+	}
+	if state != "" && !IsValidStateFilter(state) {
+		return nil, newAgentErr(fmt.Sprintf("unknown state filter %q", state), 400)
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
-		return "", err
+		return nil, err
 	}
-	var res sql.Result
-	if deviceFilter != "" {
-		res, err = h.db.Exec(
-			"UPDATE agent_sessions SET name = ?, custom_name = 1, updated_at = ? WHERE device = ? AND session_id = ?",
-			slug, nowISO, deviceFilter, sessionID,
-		)
-	} else {
-		res, err = h.db.Exec(
-			"UPDATE agent_sessions SET name = ?, custom_name = 1, updated_at = ? WHERE session_id = ?",
-			slug, nowISO, sessionID,
-		)
-	}
-	if err != nil {
-		return "", err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	if affected == 0 {
-		return "", newAgentErr(fmt.Sprintf("no agent session %q", sessionID), 404)
-	}
-	return slug, nil
-}
-
-// RenameSession sets an explicit custom friendly handle on a session belonging to device.
-func (h *Hub) RenameSession(device, sessionID, newName string) (string, error) {
-	if !strings.HasPrefix(sessionID, device+":") {
-		return "", newAgentErr("session belongs to another device", 403)
-	}
-	return h.renameSessionRow(sessionID, newName, device)
-}
-
-// RenameSessionAny sets an explicit custom friendly handle on any session (for admin callers).
-func (h *Hub) RenameSessionAny(sessionID, newName string) (string, error) {
-	return h.renameSessionRow(sessionID, newName, "")
-}
-
-func (h *Hub) collectStringsLocked(query string, args ...any) ([]string, error) {
-	rows, err := h.db.Query(query, args...)
+	rows, err := h.db.Query("SELECT " + sessionCols + " FROM sessions ORDER BY updated_at DESC")
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var out []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
+	allRows, err := scanAllSessionRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	nowUTC := time.Now().UTC().Truncate(time.Second)
+	out := []Session{}
+	for i := range allRows {
+		s := rowToSession(&allRows[i], nowUTC)
+		if !includeClosed && state != "closed" && !s.Live {
+			continue
+		}
+		if device != "" && s.Device != device {
+			continue
+		}
+		if repo != "" && s.Repo != repo {
+			continue
+		}
+		if harness != "" && s.Harness != harness {
+			continue
+		}
+		if state == "waiting" && !IsWaitingState(s.State) {
+			continue
+		} else if state != "" && state != "waiting" && s.State != state {
+			continue
 		}
 		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-// ExitedSession describes a session transitioned to exited by DeregisterWithInfo or DeregisterAnyWithInfo.
-type ExitedSession struct {
-	SessionID string
-	Device    string
-	Harness   string
-	Name      string
-	Summary   string
-	GitStatus string
-}
-
-func (h *Hub) collectExitedRowsLocked(query string, args ...any) ([]*sessionRow, error) {
-	rows, err := h.db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	list, err := scanAllSessionDetailRows(rows)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*sessionRow, len(list))
-	for i := range list {
-		out[i] = &list[i]
 	}
 	return out, nil
 }
 
-func (h *Hub) emitExitedRowsLocked(rows []*sessionRow, nowISO string) ([]ExitedSession, []StateTransition, [][]watchTrigger) {
-	exited := make([]ExitedSession, 0, len(rows))
-	trs := make([]StateTransition, 0, len(rows))
-	trigs := make([][]watchTrigger, 0, len(rows))
-	for _, r := range rows {
-		exited = append(exited, ExitedSession{
-			SessionID: r.sessionID,
-			Device:    r.device,
-			Harness:   r.harness,
-			Name:      r.name,
-			Summary:   r.summary,
-			GitStatus: r.gitStatus,
-		})
-		tr := buildExitTransition(r, nowISO)
-		trs = append(trs, tr)
-		trigs = append(trigs, h.handleTransitionLocked(tr))
-	}
-	return exited, trs, trigs
-}
-
-// Deregister marks a session (or sessions matching harness+pid) as exited and wakes waiters.
-func (h *Hub) Deregister(device string, sessionID, harness *string, pid *int) error {
-	_, err := h.DeregisterWithInfo(device, sessionID, harness, pid)
-	return err
-}
-
-// DeregisterWithInfo marks matching sessions as exited, wakes waiters, and returns sessions that transitioned from non-exited.
-func (h *Hub) DeregisterWithInfo(device string, sessionID, harness *string, pid *int) ([]ExitedSession, error) {
-	if sessionID != nil && *sessionID != "" && !strings.HasPrefix(*sessionID, device+":") {
-		return nil, newAgentErr("session belongs to another device", 403)
-	}
-	nowISO := registry.NowISO()
+// GetSession resolves target and returns its Session summary.
+func (h *Hub) GetSession(target string) (Session, error) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
-		h.mu.Unlock()
-		return nil, err
+		return Session{}, err
 	}
-	var exitedRows []*sessionRow
-	switch {
-	case sessionID != nil && *sessionID != "":
-		exitedRows, _ = h.collectExitedRowsLocked(
-			"SELECT "+sessionDetailCols+" FROM agent_sessions WHERE device = ? AND session_id = ? AND state != 'exited'",
-			device, *sessionID,
-		)
-		if _, err := h.db.Exec(
-			"UPDATE agent_sessions SET state = 'exited', state_changed_at = ?, pending_action_json = '', updated_at = ? WHERE device = ? AND session_id = ?",
-			nowISO, nowISO, device, *sessionID,
-		); err != nil {
-			h.mu.Unlock()
-			return nil, err
-		}
-		h.sessionSubs.notify(*sessionID)
-	case harness != nil && *harness != "" && pid != nil:
-		exitedRows, _ = h.collectExitedRowsLocked(
-			"SELECT "+sessionDetailCols+" FROM agent_sessions WHERE device = ? AND harness = ? AND pid = ? AND state != 'exited'",
-			device, *harness, *pid,
-		)
-		sids, _ := h.collectStringsLocked(
-			"SELECT session_id FROM agent_sessions WHERE device = ? AND harness = ? AND pid = ?",
-			device, *harness, *pid,
-		)
-		if _, err := h.db.Exec(
-			"UPDATE agent_sessions SET state = 'exited', state_changed_at = ?, pending_action_json = '', updated_at = ? WHERE device = ? AND harness = ? AND pid = ?",
-			nowISO, nowISO, device, *harness, *pid,
-		); err != nil {
-			h.mu.Unlock()
-			return nil, err
-		}
-		for _, s := range sids {
-			h.sessionSubs.notify(s)
-		}
-	default:
-		h.mu.Unlock()
-		return nil, newAgentErr("session_id or (harness, pid) is required", 400)
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return Session{}, err
 	}
-	exited, trs, trigs := h.emitExitedRowsLocked(exitedRows, nowISO)
-	trCb, watchCb := h.onTransition, h.onWatchTriggered
-	h.mu.Unlock()
-
-	for i, tr := range trs {
-		h.fireTransitionCallbacks(trCb, watchCb, tr, trigs[i])
-	}
-	return exited, nil
+	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), nil
 }
 
-// DeregisterAny marks any session as exited and wakes waiters (for admin callers).
-func (h *Hub) DeregisterAny(sessionID string) error {
-	_, err := h.DeregisterAnyWithInfo(sessionID)
-	return err
-}
-
-// DeregisterAnyWithInfo marks any session as exited, wakes waiters, and returns its metadata if it transitioned from non-exited.
-func (h *Hub) DeregisterAnyWithInfo(sessionID string) (*ExitedSession, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return nil, newAgentErr("session_id is required", 400)
+// GetSessionDetail resolves target and returns SessionDetail including artifacts, shared notes, and recent events.
+func (h *Hub) GetSessionDetail(target string, eventLimit int) (SessionDetail, error) {
+	if eventLimit <= 0 {
+		eventLimit = 30
 	}
-	nowISO := registry.NowISO()
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
-		h.mu.Unlock()
-		return nil, err
+		return SessionDetail{}, err
 	}
-	exitedRows, _ := h.collectExitedRowsLocked(
-		"SELECT "+sessionDetailCols+" FROM agent_sessions WHERE session_id = ? AND state != 'exited'",
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return SessionDetail{}, err
+	}
+	sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+	artifacts, err := h.listArtifactsLocked(row.sessionID)
+	if err != nil {
+		return SessionDetail{}, err
+	}
+	notes, err := h.listNotesLocked(row.sessionID, 50)
+	if err != nil {
+		return SessionDetail{}, err
+	}
+	evts, err := h.listEventsLocked(row.sessionID, nil, eventLimit)
+	if err != nil {
+		return SessionDetail{}, err
+	}
+	return SessionDetail{
+		Session:   sess,
+		Artifacts: artifacts,
+		Notes:     notes,
+		Events:    evts,
+	}, nil
+}
+
+func (h *Hub) listArtifactsLocked(sessionID string) ([]ArtifactInfo, error) {
+	rows, err := h.db.Query(
+		"SELECT path, kind, title, size_bytes, sha256, updated_at FROM session_artifacts WHERE session_id = ? ORDER BY kind ASC, path ASC",
 		sessionID,
 	)
-	res, err := h.db.Exec(
-		"UPDATE agent_sessions SET state = 'exited', state_changed_at = ?, pending_action_json = '', updated_at = ? WHERE session_id = ?",
-		nowISO, nowISO, sessionID,
-	)
 	if err != nil {
-		h.mu.Unlock()
 		return nil, err
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		h.mu.Unlock()
-		return nil, err
+	defer func() { _ = rows.Close() }()
+	out := []ArtifactInfo{}
+	for rows.Next() {
+		var a ArtifactInfo
+		if err := rows.Scan(&a.Path, &a.Kind, &a.Title, &a.SizeBytes, &a.SHA256, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
 	}
-	if affected == 0 {
-		h.mu.Unlock()
-		return nil, newAgentErr(fmt.Sprintf("no agent session %q", sessionID), 404)
-	}
-	h.sessionSubs.notify(sessionID)
-	exitedList, trs, trigs := h.emitExitedRowsLocked(exitedRows, nowISO)
-	trCb, watchCb := h.onTransition, h.onWatchTriggered
-	h.mu.Unlock()
-
-	for i, tr := range trs {
-		h.fireTransitionCallbacks(trCb, watchCb, tr, trigs[i])
-	}
-	if len(exitedList) > 0 {
-		return &exitedList[0], nil
-	}
-	return nil, nil
+	return out, rows.Err()
 }
 
-// ListSessions returns active (or all) agent sessions filtered by optional criteria.
-func (h *Hub) ListSessions(device, repo, harness, state string, includeStale bool) ([]Session, error) {
-	if state != "" && !IsValidStateFilter(state) {
-		return nil, newAgentErr(fmt.Sprintf("invalid state filter %q", state), 400)
+// ListSessionArtifacts returns the indexed artifact manifest for target session.
+func (h *Hub) ListSessionArtifacts(target string) (Session, []ArtifactInfo, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return Session{}, nil, err
 	}
-	var devArg, repoArg, harArg any
-	if device != "" {
-		devArg = device
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return Session{}, nil, err
 	}
-	if repo != "" {
-		repoArg = repo
+	arts, err := h.listArtifactsLocked(row.sessionID)
+	if err != nil {
+		return Session{}, nil, err
 	}
-	if harness != "" {
-		harArg = harness
+	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), arts, nil
+}
+
+func (h *Hub) listEventsLocked(sessionID string, kinds []string, limit int) ([]SessionEvent, error) {
+	if limit <= 0 {
+		limit = 50
 	}
+	limit = min(limit, maxEventsPerSession)
+	cleanKinds := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		if c := strings.ToLower(strings.TrimSpace(k)); c != "" {
+			cleanKinds = append(cleanKinds, c)
+		}
+	}
+	var rows *sql.Rows
+	var err error
+	if len(cleanKinds) == 0 {
+		rows, err = h.db.Query(
+			"SELECT id, session_id, kind, summary, payload_json, created_at FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+			sessionID, limit,
+		)
+	} else {
+		placeholders := strings.Repeat("?,", len(cleanKinds))
+		placeholders = strings.TrimRight(placeholders, ",")
+		args := make([]any, 0, len(cleanKinds)+2)
+		args = append(args, sessionID)
+		for _, k := range cleanKinds {
+			args = append(args, k)
+		}
+		args = append(args, limit)
+		rows, err = h.db.Query(
+			"SELECT id, session_id, kind, summary, payload_json, created_at FROM session_events WHERE session_id = ? AND kind IN ("+placeholders+") ORDER BY id DESC LIMIT ?",
+			args...,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []SessionEvent{}
+	for rows.Next() {
+		var e SessionEvent
+		var payloadRaw string
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.Kind, &e.Summary, &payloadRaw, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		if payloadRaw != "" && payloadRaw != "{}" {
+			_ = json.Unmarshal([]byte(payloadRaw), &e.Payload)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
+// ListSessionEvents returns filtered ACP v2-shaped events for target session.
+func (h *Hub) ListSessionEvents(target string, kinds []string, limit int) (Session, []SessionEvent, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return Session{}, nil, err
+	}
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return Session{}, nil, err
+	}
+	evts, err := h.listEventsLocked(row.sessionID, kinds, limit)
+	if err != nil {
+		return Session{}, nil, err
+	}
+	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), evts, nil
+}
+
+func (h *Hub) listNotesLocked(sessionID string, limit int) ([]SessionNote, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := h.db.Query(
+		"SELECT id, session_id, author, body, created_at FROM session_notes WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+		sessionID, min(limit, 200),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []SessionNote{}
+	for rows.Next() {
+		var n SessionNote
+		if err := rows.Scan(&n.ID, &n.SessionID, &n.Author, &n.Body, &n.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
+// ListSessionNotes returns shared notes attached to target session.
+func (h *Hub) ListSessionNotes(target string, limit int) (Session, []SessionNote, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return Session{}, nil, err
+	}
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return Session{}, nil, err
+	}
+	notes, err := h.listNotesLocked(row.sessionID, limit)
+	if err != nil {
+		return Session{}, nil, err
+	}
+	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), notes, nil
+}
+
+// AddSessionNote appends a shared note to target session without waking it.
+func (h *Hub) AddSessionNote(target, author, body string) (SessionNote, error) {
+	text := strings.TrimSpace(body)
+	if text == "" {
+		return SessionNote{}, newAgentErr("note body is required", 400)
+	}
+	if len(text) > 32*1024 {
+		return SessionNote{}, newAgentErr("note too large (max 32 KB)", 413)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return SessionNote{}, err
+	}
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return SessionNote{}, err
+	}
+	nowISO := registry.NowISO()
+	cleanAuthor := cmp.Or(strings.TrimSpace(author), "fleet")
+	tx, err := h.db.Begin()
+	if err != nil {
+		return SessionNote{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(
+		"INSERT INTO session_notes(session_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+		row.sessionID, cleanAuthor, text, nowISO,
+	)
+	if err != nil {
+		return SessionNote{}, err
+	}
+	id, _ := res.LastInsertId()
+	_ = h.appendEventLocked(tx, row.sessionID, EventNoteUpdate, cleanAuthor+": "+TruncateRunes(text, 200), map[string]any{
+		"note_id": id,
+		"author":  cleanAuthor,
+	}, nowISO)
+	if err := tx.Commit(); err != nil {
+		return SessionNote{}, err
+	}
+	return SessionNote{
+		ID:        id,
+		SessionID: row.sessionID,
+		Author:    cleanAuthor,
+		Body:      text,
+		CreatedAt: nowISO,
+	}, nil
+}
+
+// RenameSession sets a custom friendly handle on target session.
+func (h *Hub) RenameSession(callerDevice string, isAdmin bool, target, newName string) (string, string, error) {
+	slug, err := validateSessionName(newName)
+	if err != nil {
+		return "", "", err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return "", "", err
+	}
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return "", "", err
+	}
+	if !isAdmin && row.device != callerDevice {
+		return "", "", newAgentErr("session belongs to another device", 403)
+	}
+	if _, err := h.db.Exec(
+		"UPDATE sessions SET name = ?, custom_name = 1, updated_at = ? WHERE session_id = ?",
+		slug, registry.NowISO(), row.sessionID,
+	); err != nil {
+		return "", "", err
+	}
+	return row.sessionID, slug, nil
+}
+
+// WaitForNextTurnDigest blocks until sessionID advances past afterTurnCount with a new TurnDigest,
+// enters a waiting/closed state, or timeout elapses.
+func (h *Hub) WaitForNextTurnDigest(ctx context.Context, sessionID string, afterTurnCount int, timeout time.Duration) (Session, bool, error) {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+
+	h.mu.Lock()
+	ch := h.turnSubs.subscribe(sessionID)
+	defer func() {
+		h.turnSubs.unsubscribe(sessionID, ch)
+		h.mu.Unlock()
+	}()
+
+	for {
+		if h.closed || h.db == nil {
+			return Session{}, true, ErrHubClosed
+		}
+		row, err := scanSessionRow(h.db.QueryRow("SELECT "+sessionCols+" FROM sessions WHERE session_id = ?", sessionID))
+		if err != nil {
+			return Session{}, false, err
+		}
+		if row == nil {
+			return Session{}, false, newAgentErr("session not found: "+sessionID, 404)
+		}
+		sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+		if sess.TurnCount > afterTurnCount && sess.State == "idle" && sess.LastDigest != nil {
+			return sess, false, nil
+		}
+		if sess.State == "closed" || IsWaitingState(sess.State) {
+			return sess, false, nil
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return sess, true, nil
+		}
+		done := h.doneCh
+		h.mu.Unlock()
+		timer := time.NewTimer(rem)
+		var ctxErr error
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-done:
+		case <-ctx.Done():
+			ctxErr = ctx.Err()
+		}
+		timer.Stop()
+		h.mu.Lock()
+		if ctxErr != nil {
+			return Session{}, false, ctxErr
+		}
+	}
+}
+
+// SweepStaleSessions transitions sessions whose TTL elapsed without node updates to closed and fires watchers.
+func (h *Hub) SweepStaleSessions(now time.Time) {
+	nowUTC := now.UTC().Truncate(time.Second)
+	nowISO := nowUTC.Format("2006-01-02T15:04:05+00:00")
+
 	h.mu.Lock()
 	if err := h.checkOpenLocked(); err != nil {
 		h.mu.Unlock()
-		return nil, err
+		return
 	}
-	rows, err := h.db.Query(
-		"SELECT "+sessionListCols+" FROM agent_sessions "+
-			"WHERE (? IS NULL OR device = ?) AND (? IS NULL OR repo = ?) AND (? IS NULL OR harness = ?) "+
-			"ORDER BY updated_at DESC",
-		devArg, devArg, repoArg, repoArg, harArg, harArg,
-	)
+	rows, err := h.db.Query("SELECT " + sessionCols + " FROM sessions WHERE state != 'closed'")
 	if err != nil {
 		h.mu.Unlock()
-		return nil, err
+		return
 	}
-	rawRows, err := scanAllSessionListRows(rows)
+	allRows, err := scanAllSessionRows(rows)
 	if err != nil {
 		h.mu.Unlock()
-		return nil, err
+		return
 	}
-	nowUTC := time.Now().UTC().Truncate(time.Second)
-	nowMono := time.Now()
-	sessions := make([]Session, 0, len(rawRows))
-	for i := range rawRows {
-		sessions = append(sessions, h.serializeSessionLocked(&rawRows[i], nowUTC, nowMono))
+	var transitions []StateTransition
+	var allTriggers []watchTrigger
+	for i := range allRows {
+		r := &allRows[i]
+		age := max(int(nowUTC.Sub(parseTS(r.updatedAt)).Seconds()), 0)
+		if isLiveRow(r.state, age) {
+			continue
+		}
+		tr, trigs, cErr := h.closeRowLocked(r, "stale_timeout", nowISO)
+		if cErr == nil && tr != nil {
+			tr.StaleSweep = true
+			transitions = append(transitions, *tr)
+			allTriggers = append(allTriggers, trigs...)
+			h.turnSubs.notify(r.sessionID)
+		}
+	}
+	onTr := h.onTransition
+	onWatch := h.onWatchTriggered
+	for _, tr := range transitions {
+		h.broadcastTransitionLocked(tr)
 	}
 	h.mu.Unlock()
 
-	filtered := make([]Session, 0, len(sessions))
-	for _, s := range sessions {
-		if !includeStale && !s.Live {
-			continue
+	if onTr != nil {
+		for _, tr := range transitions {
+			onTr(tr)
 		}
-		if state != "" {
-			if state == "waiting" {
-				if !IsWaitingState(s.State) {
-					continue
-				}
-			} else if s.State != state {
-				continue
-			}
-		}
-		filtered = append(filtered, s)
 	}
-	return filtered, nil
+	if onWatch != nil {
+		for _, trig := range allTriggers {
+			onWatch(trig.Watch, trig.Event)
+		}
+	}
 }

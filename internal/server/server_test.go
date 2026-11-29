@@ -19,8 +19,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/node"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
@@ -156,133 +158,156 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	}
 }
 
-func TestAgentsHTTPEndpointsAndWait(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
+func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_ = tmp
 
-	var hb1 map[string]any
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/heartbeat", map[string]any{
-		"harness": "claude", "raw_id": "s1", "cwd": "/a", "repo": "app", "state": "working",
-	}, 5*time.Second, nil, &hb1); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/heartbeat", map[string]any{
-		"harness": "codex", "raw_id": "s2", "cwd": "/b", "repo": "app", "state": "idle",
-	}, 5*time.Second, nil, nil); err != nil {
-		t.Fatal(err)
-	}
+	var mu sync.Mutex
+	delivered := []string{}
+	sockPath := filepath.Join(os.TempDir(), "srv-e2e-node.sock")
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
 
-	// Start HTTP /v1/agents/wait in background, then send a message
-	var waitOut map[string]any
-	var waitErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		waitErr = client.Call(srv.URL, http.MethodPost, "/v1/agents/wait", map[string]any{
-			"harness": "codex", "session_id": "mini:codex:s2", "timeout": 3.0,
-		}, 5*time.Second, nil, &waitOut)
+	d, err := node.New(node.Opts{
+		Device:            "mini",
+		APIURL:            srv.URL,
+		SocketPath:        sockPath,
+		ReconcileInterval: time.Hour,
+		AgentAPIBin:       "/bin/echo",
+		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+		RunCmdFn: func(_ context.Context, cmd []string) (int, string) {
+			mu.Lock()
+			delivered = append(delivered, strings.Join(cmd, " "))
+			mu.Unlock()
+			return 0, ""
+		},
+		StartSessionFn: func(o session.StartOpts) (string, error) {
+			return agents.BackendApp, nil
+		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nCtx, nCancel := context.WithCancel(t.Context())
+	defer nCancel()
+	go func() { _ = d.Run(nCtx) }()
 
-	for range 40 {
-		s, _ := f.Agents.GetSession("mini:codex:s2")
-		if s.Listening {
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.Broker.IsOnline("mini") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !f.Broker.IsOnline("mini") {
+		t.Fatal("mini node did not connect")
+	}
+
+	// Verify /v1/providers lists online mini node.
+	var provRes core.ProvidersResult
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(provRes.Nodes) == 0 || !provRes.Nodes[0].Online {
+		t.Fatalf("expected online mini node in /v1/providers, got %+v", provRes.Nodes)
+	}
+
+	// Push initial session working state via local UDS hook / ProcessHook.
+	d.ProcessHook(node.HookEnvelope{
+		Harness: "antigravity",
+		Event:   "SessionStart",
+		RawID:   "conv-e2e-1",
+		CWD:     t.TempDir(),
+		State:   "idle",
+		Name:    "e2e-agy",
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := f.Agents.GetSession("mini/e2e-agy"); err == nil {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 
-	var sendOut map[string]any
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/send", map[string]any{
-		"harness": "claude", "session_id": "mini:claude:s1", "to": "mini:codex:s2", "body": "hello via http",
-	}, 5*time.Second, nil, &sendOut); err != nil {
-		t.Fatal(err)
+	// Add a shared session note without waking the session.
+	var noteRes struct {
+		Note agents.SessionNote `json:"note"`
 	}
-	if sendOut["delivery"] != "immediate" {
-		t.Fatalf("expected immediate delivery, got %+v", sendOut)
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/notes", map[string]any{
+		"author": "human",
+		"body":   "Check edge cases first",
+	}, 5*time.Second, nil, &noteRes); err != nil || noteRes.Note.Body != "Check edge cases first" {
+		t.Fatalf("POST /v1/sessions/e2e-agy/notes failed: err=%v out=%+v", err, noteRes)
 	}
+
+	// Follow-up steer mode fails fast with 422 capability_unsupported.
+	steerErr := client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/follow-up", map[string]any{
+		"message": "change plan",
+		"mode":    "steer",
+	}, 5*time.Second, nil, nil)
+	if steerErr == nil || !strings.Contains(steerErr.Error(), "capability_unsupported") {
+		t.Fatalf("expected capability_unsupported for steer, got %v", steerErr)
+	}
+
+	// Ask resolves from next TurnDigest emitted by node!
+	var askOut core.AskAgentResult
+	var askErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		askErr = client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/ask", map[string]any{
+			"question": "what is status?",
+			"timeout":  5.0,
+		}, 6*time.Second, nil, &askOut)
+	})
+	time.Sleep(80 * time.Millisecond)
+
+	_, _ = f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "antigravity",
+			Backend: agents.BackendApp,
+			RawID:   "conv-e2e-1",
+			State:   "idle",
+			LastDigest: &agents.TurnDigest{
+				FinalAssistant: "Everything is green.",
+			},
+		},
+		EventKind: agents.EventTurnDigest,
+	})
 	wg.Wait()
-	if waitErr != nil {
-		t.Fatal(waitErr)
-	}
-	msgs, ok := waitOut["messages"].([]any)
-	if !ok || len(msgs) != 1 {
-		t.Fatalf("expected 1 message from wait, got %+v", waitOut)
+	if askErr != nil || !askOut.Answered || askOut.Answer != "Everything is green." {
+		t.Fatalf("unexpected ask result: err=%v out=%+v", askErr, askOut)
 	}
 
-	// Verify device/id and percent-encoded device%2Fid both route cleanly
-	for _, path := range []string{"/v1/agents/mini/s1", "/v1/agents/mini%2Fs1"} {
-		var detail map[string]any
-		if err := client.Call(srv.URL, http.MethodGet, path, nil, 5*time.Second, nil, &detail); err != nil {
-			t.Fatalf("GET %s failed: %v", path, err)
-		}
-	}
-
-	// Watch routes: POST /v1/agents/watch, GET /v1/agents/watches, POST /v1/agents/watch-wait, DELETE /v1/agents/watch
+	// Watch + close verification.
 	var watchCreate struct {
-		Watch struct {
-			ID string `json:"id"`
-		} `json:"watch"`
+		Watch agents.Watch `json:"watch"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/watch", map[string]any{
-		"harness": "codex", "session_id": "mini:codex:s2", "target": "mini:claude:s1",
-		"events": []string{"idle", "exited"},
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches", map[string]any{
+		"session_id": "mini:antigravity:other",
+		"target":     "mini/e2e-agy",
+		"events":     []string{"closed"},
 	}, 5*time.Second, nil, &watchCreate); err != nil || watchCreate.Watch.ID == "" {
-		t.Fatalf("POST /v1/agents/watch failed: err=%v out=%+v", err, watchCreate)
-	}
-	var watchList struct {
-		Watches []map[string]any `json:"watches"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/watches?watcher=mini:codex:s2", nil, 5*time.Second, nil, &watchList); err != nil || len(watchList.Watches) != 1 {
-		t.Fatalf("GET /v1/agents/watches failed: err=%v out=%+v", err, watchList)
+		t.Fatalf("POST /v1/sessions/watches failed: err=%v out=%+v", err, watchCreate)
 	}
 
-	var wwOut map[string]any
+	var wwOut agents.WatchWaitResult
 	var wwErr error
 	var wwWG sync.WaitGroup
 	wwWG.Go(func() {
-		wwErr = client.Call(srv.URL, http.MethodPost, "/v1/agents/watch-wait", map[string]any{
-			"target": "mini:claude:s1", "events": []string{"exited"}, "timeout": 3.0,
+		wwErr = client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches/wait", map[string]any{
+			"target": "mini/e2e-agy", "events": []string{"closed"}, "timeout": 3.0,
 		}, 5*time.Second, nil, &wwOut)
 	})
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
 
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/deregister", map[string]any{
-		"session_id": "mini:claude:s1",
-	}, 5*time.Second, nil, nil); err != nil {
-		t.Fatalf("POST /v1/agents/deregister failed: %v", err)
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/close", map[string]any{}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("POST /v1/sessions/e2e-agy/close failed: %v", err)
 	}
 	wwWG.Wait()
-	if wwErr != nil || wwOut["matched"] != true {
-		t.Fatalf("expected watch-wait matched on deregister, got err=%v out=%+v", wwErr, wwOut)
+	if wwErr != nil || !wwOut.Matched || wwOut.Event == nil || wwOut.Event.NewState != "closed" {
+		t.Fatalf("expected watch-wait matched closed, got err=%v out=%+v", wwErr, wwOut)
 	}
-	var inboxOut struct {
-		Messages []struct {
-			Body string `json:"body"`
-		} `json:"messages"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/inbox", map[string]any{
-		"harness": "codex", "session_id": "mini:codex:s2",
-	}, 5*time.Second, nil, &inboxOut); err != nil || len(inboxOut.Messages) != 1 || !strings.Contains(inboxOut.Messages[0].Body, "exited") {
-		t.Fatalf("expected watcher inbox wakeup after deregister, got err=%v out=%+v", err, inboxOut)
-	}
-
-	// Delete watch endpoint
-	var delCreate struct {
-		Watch struct {
-			ID string `json:"id"`
-		} `json:"watch"`
-	}
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{Device: "mini", Harness: "claude", RawID: "s3", CWD: "/c"})
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/watch", map[string]any{
-		"harness": "codex", "session_id": "mini:codex:s2", "target": "mini:claude:s3",
-	}, 5*time.Second, nil, &delCreate); err != nil {
-		t.Fatal(err)
-	}
-	var delResp map[string]any
-	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/watch?id="+delCreate.Watch.ID, nil, 5*time.Second, nil, &delResp); err != nil || delResp["removed"] != float64(1) {
-		t.Fatalf("DELETE /v1/agents/watch failed: err=%v out=%+v", err, delResp)
-	}
+	_ = json.Marshal
+	_ = httptest.NewServer
 }
 
-func TestServeUntilCanceledAbortsLongPollImmediately(t *testing.T) {
+func TestServeUntilCanceledAbortsLongWatchImmediately(t *testing.T) {
 	f, _, _ := setupTestServer(t)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -303,14 +328,14 @@ func TestServeUntilCanceledAbortsLongPollImmediately(t *testing.T) {
 	go func() {
 		close(pollStarted)
 		var out map[string]any
-		pollDone <- client.Call("http://"+ln.Addr().String(), http.MethodPost, "/v1/agents/wait-harness", map[string]any{
-			"harness": "antigravity",
-			"timeout": 30.0,
+		pollDone <- client.Call("http://"+ln.Addr().String(), http.MethodPost, "/v1/sessions/watches/wait", map[string]any{
+			"target":        "nonexistent",
+			"allow_pending": true,
+			"timeout":       30.0,
 		}, 35*time.Second, nil, &out)
 	}()
 
 	<-pollStarted
-	// Give the long-poll request a moment to reach WaitForHarnessMessages.
 	time.Sleep(100 * time.Millisecond)
 
 	start := time.Now()

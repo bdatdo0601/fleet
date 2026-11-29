@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
@@ -113,11 +112,18 @@ func TestCLIApproveReasksPassphraseAndLSAndAgents(t *testing.T) {
 	}
 
 	// `fleet agents` & `fleet agents rename`
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device: "mini", Harness: "antigravity", RawID: "agy-ss1", CWD: tmp,
-		State:         "waiting_permission",
-		PendingAction: map[string]string{"kind": "permission", "tool": "ask_permission", "detail": "Write /etc/hosts", "event": "PreToolUse"},
-	})
+	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness:       "antigravity",
+			Backend:       agents.BackendApp,
+			RawID:         "agy-ss1",
+			CWD:           tmp,
+			State:         "waiting_permission",
+			PendingAction: map[string]string{"kind": "permission", "tool": "ask_permission", "detail": "Write /etc/hosts", "event": "PreToolUse"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var rnOut bytes.Buffer
 	rc = Run([]string{"agents", "rename", "agy-ss1", "ui-lead"}, &IO{Stdin: strings.NewReader(""), Stdout: &rnOut, Stderr: &lsErr})
 	if rc != 0 || !strings.Contains(rnOut.String(), "mini:antigravity:agy-ss1 -> ui-lead") {
@@ -162,7 +168,8 @@ func TestParseSessionActionArgs(t *testing.T) {
 }
 
 func TestCLIUsageAndStatusLine(t *testing.T) {
-	_, srv, _ := setupCLIServer(t)
+	f, srv, _ := setupCLIServer(t)
+	_ = srv
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -190,9 +197,15 @@ func TestCLIUsageAndStatusLine(t *testing.T) {
 
 	// Verify compact usage footer appears in `fleet agents` output too.
 	out.Reset()
-	if err := client.Call(srv.URL, "POST", "/v1/agents/heartbeat", map[string]any{
-		"harness": "claude", "raw_id": "s1", "cwd": home, "state": "working",
-	}, 5*time.Second, nil, nil); err != nil {
+	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude",
+			Backend: agents.BackendRex,
+			RawID:   "s1",
+			CWD:     home,
+			State:   "working",
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	rc = Run([]string{"agents"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
@@ -258,25 +271,25 @@ func TestCLIAssistantAutoApproveFlags(t *testing.T) {
 	}
 }
 
-func TestCLIAssistantWorkerCommands(t *testing.T) {
+func TestCLIAssistantNodeCommands(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{"assistant", "--help"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "worker-install") || !strings.Contains(out.String(), "worker-uninstall") {
-		t.Fatalf("expected worker-install and worker-uninstall in assistant help, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	if rc != 0 || !strings.Contains(out.String(), "node-install") || !strings.Contains(out.String(), "node-uninstall") {
+		t.Fatalf("expected node-install and node-uninstall in assistant help, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	rc = Run([]string{"assistant", "worker-install", "--policy", "bogus"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	rc = Run([]string{"assistant", "node-install", "--policy", "bogus"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
 	if rc == 0 || !strings.Contains(errBuf.String(), "invalid policy") {
-		t.Fatalf("expected invalid policy error on worker-install, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+		t.Fatalf("expected invalid policy error on node-install, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	rc = Run([]string{"assistant", "worker-install", "--use-rex", "--use-tmux"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc == 0 || !strings.Contains(errBuf.String(), "cannot be combined") {
-		t.Fatalf("expected conflicting --use-rex/--use-tmux error on worker-install, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	rc = Run([]string{"assistant", "node-install", "--backend", "bogus"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc == 0 || !strings.Contains(errBuf.String(), "invalid --backend") {
+		t.Fatalf("expected invalid --backend error on node-install, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 }
 

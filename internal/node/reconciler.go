@@ -1,0 +1,336 @@
+package node
+
+import (
+	"cmp"
+	"errors"
+	"strings"
+	"syscall"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/session"
+)
+
+type trackedSession struct {
+	harness        string
+	backend        string
+	rawID          string
+	pid            *int
+	cwd            string
+	repo           string
+	branch         string
+	name           string
+	explicitName   bool
+	title          string
+	state          string
+	stopReason     string
+	pendingAction  map[string]string
+	gitStatus      string
+	gitDiffStat    string
+	transcriptPath string
+	claudeSocket   string
+	claudeToken    string
+	lastDigest     *agents.TurnDigest
+	turnCount      int
+	artifacts      map[string]agents.ArtifactInfo
+}
+
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func (d *Daemon) computeCapabilities(ts *trackedSession) agents.EffectiveCapabilities {
+	prof := agents.ProfileFor(ts.harness, ts.backend)
+	runtimeOK := true
+	runtimeWhy := ""
+	switch ts.harness {
+	case "claude":
+		if ts.claudeSocket == "" {
+			runtimeOK = false
+			runtimeWhy = "Claude UDS messaging socket not advertised by this session"
+		} else if d.opts.ProbeSocketFn != nil {
+			runtimeOK = d.opts.ProbeSocketFn(ts.claudeSocket)
+			if !runtimeOK {
+				runtimeWhy = "Claude UDS messaging socket is not active"
+			}
+		} else if !ProbeSocketLive(ts.claudeSocket) {
+			runtimeOK = false
+			runtimeWhy = "Claude UDS messaging socket is not active"
+		}
+	case "antigravity":
+		if cmp.Or(d.opts.AgentAPIBin, FindAgentAPIBinary()) == "" {
+			runtimeOK = false
+			runtimeWhy = "agentapi binary not found on node"
+		}
+	case "codex":
+		if cmp.Or(d.opts.CodexBin, FindCodexBinary()) == "" {
+			runtimeOK = false
+			runtimeWhy = "codex binary not found on node"
+		}
+	}
+	return agents.ComputeEffectiveCapabilities(prof, runtimeOK, runtimeWhy)
+}
+
+func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
+	arts := make([]agents.ArtifactInfo, 0, len(ts.artifacts))
+	for _, a := range ts.artifacts {
+		arts = append(arts, a)
+	}
+	return agents.SessionSnapshot{
+		Harness:        ts.harness,
+		Backend:        ts.backend,
+		RawID:          ts.rawID,
+		PID:            ts.pid,
+		CWD:            ts.cwd,
+		Repo:           ts.repo,
+		Branch:         ts.branch,
+		Name:           ts.name,
+		ExplicitName:   ts.explicitName,
+		Title:          ts.title,
+		State:          ts.state,
+		StopReason:     ts.stopReason,
+		PendingAction:  ts.pendingAction,
+		Capabilities:   d.computeCapabilities(ts),
+		GitStatus:      ts.gitStatus,
+		GitDiffStat:    ts.gitDiffStat,
+		TranscriptPath: ts.transcriptPath,
+		LastDigest:     ts.lastDigest,
+		Artifacts:      arts,
+	}
+}
+
+func (d *Daemon) lookupClaudeSocket(rawID string, pid *int) (socket, token string, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ts, exists := d.sessions[rawID]; exists && ts.claudeSocket != "" {
+		if d.socketLive(ts.claudeSocket) {
+			return ts.claudeSocket, ts.claudeToken, true
+		}
+	}
+	if pid != nil && *pid > 0 {
+		for _, ts := range d.sessions {
+			if ts.harness == "claude" && ts.pid != nil && *ts.pid == *pid && ts.claudeSocket != "" && d.socketLive(ts.claudeSocket) {
+				return ts.claudeSocket, ts.claudeToken, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (d *Daemon) socketLive(path string) bool {
+	if d.opts.ProbeSocketFn != nil {
+		return d.opts.ProbeSocketFn(path)
+	}
+	return ProbeSocketLive(path)
+}
+
+func (d *Daemon) isPIDAlive(pid int) bool {
+	if d.opts.PIDAliveFn != nil {
+		return d.opts.PIDAliveFn(pid)
+	}
+	return pidAlive(pid)
+}
+
+func (d *Daemon) checkAgyStatus(convID string) (archived, notFound bool, title string, err error) {
+	if d.opts.CheckAgyStatusFn != nil {
+		return d.opts.CheckAgyStatusFn(convID)
+	}
+	return session.CheckAgyConversationStatus(convID)
+}
+
+func (d *Daemon) listAgyAppSessions() []session.AgyAppSessionInfo {
+	if d.opts.ListAgyAppFn != nil {
+		return d.opts.ListAgyAppFn()
+	}
+	return session.ListAgyAppSessions()
+}
+
+func (d *Daemon) collectArtifacts(harness, rawID, cwd string) []agents.ArtifactInfo {
+	if d.opts.CollectArtifactsFn != nil {
+		return d.opts.CollectArtifactsFn(harness, rawID, cwd)
+	}
+	return CollectSessionArtifacts(harness, rawID, cwd)
+}
+
+func diffArtifacts(prev map[string]agents.ArtifactInfo, fresh []agents.ArtifactInfo) (updated []agents.ArtifactInfo, next map[string]agents.ArtifactInfo) {
+	next = make(map[string]agents.ArtifactInfo, len(fresh))
+	for _, a := range fresh {
+		next[a.Path] = a
+		old, existed := prev[a.Path]
+		if !existed || old.SHA256 != a.SHA256 {
+			updated = append(updated, a)
+		}
+	}
+	return updated, next
+}
+
+// Reconcile runs one authoritative reconciliation pass across Agy conversations, OS PIDs, Claude UDS sockets, and artifacts.
+func (d *Daemon) Reconcile() {
+	// 1. Seed any locally tracked Agy app sessions not yet in memory.
+	for _, info := range d.listAgyAppSessions() {
+		d.mu.Lock()
+		if _, ok := d.sessions[info.ConversationID]; !ok {
+			repo, branch, status, diffStat := CollectGitInfo(info.Directory)
+			d.sessions[info.ConversationID] = &trackedSession{
+				harness:      "antigravity",
+				backend:      agents.BackendApp,
+				rawID:        info.ConversationID,
+				cwd:          info.Directory,
+				repo:         repo,
+				branch:       branch,
+				name:         info.Name,
+				explicitName: info.Name != "",
+				state:        "idle",
+				gitStatus:    status,
+				gitDiffStat:  diffStat,
+				artifacts:    map[string]agents.ArtifactInfo{},
+			}
+		}
+		d.mu.Unlock()
+	}
+
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.sessions))
+	for id := range d.sessions {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+
+	for _, id := range ids {
+		d.reconcileOne(id)
+	}
+}
+
+func (d *Daemon) reconcileOne(rawID string) {
+	d.mu.Lock()
+	ts, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	harness, backend, cwd, pid := ts.harness, ts.backend, ts.cwd, ts.pid
+	d.mu.Unlock()
+
+	// Authoritative Agy UI archive / deletion check.
+	if harness == "antigravity" && backend == agents.BackendApp {
+		archived, notFound, title, err := d.checkAgyStatus(rawID)
+		if err == nil && (archived || notFound) {
+			reason := "archived_in_ui"
+			if notFound {
+				reason = "deleted_in_ui"
+			}
+			session.ForgetAgyAppSessionByID(rawID)
+			d.closeTrackedSession(rawID, reason)
+			return
+		}
+		if err == nil && title != "" {
+			d.mu.Lock()
+			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
+				cur.title = title
+			}
+			d.mu.Unlock()
+		}
+	} else if pid != nil && *pid > 1 && !d.isPIDAlive(*pid) {
+		d.closeTrackedSession(rawID, "process_exited")
+		return
+	}
+
+	// Refresh artifacts & git diff stat and emit filtered updates on changes.
+	freshArts := d.collectArtifacts(harness, rawID, cwd)
+	_, branch, status, diffStat := CollectGitInfo(cwd)
+
+	var pushes []agents.NodeEventPush
+	d.mu.Lock()
+	cur, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	prevDiff := cur.gitDiffStat
+	if branch != "" {
+		cur.branch = branch
+	}
+	cur.gitStatus = status
+	cur.gitDiffStat = diffStat
+	changedArts, nextMap := diffArtifacts(cur.artifacts, freshArts)
+	cur.artifacts = nextMap
+
+	snap := d.toSnapshot(cur)
+	for _, a := range changedArts {
+		kind := agents.EventArtifactUpdate
+		if a.Kind == "plan" {
+			kind = agents.EventPlanUpdate
+		}
+		pushes = append(pushes, agents.NodeEventPush{
+			Session:   snap,
+			EventKind: kind,
+			Summary:   "Updated " + a.Path + " (" + a.Title + ")",
+			Payload:   map[string]any{"path": a.Path, "kind": a.Kind, "title": a.Title, "size_bytes": a.SizeBytes},
+		})
+	}
+	if diffStat != "" && diffStat != prevDiff {
+		pushes = append(pushes, agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventDiffSummary,
+			Summary:   agents.TruncateRunes(diffStat, 200),
+			Payload:   map[string]any{"branch": branch, "diff_stat": diffStat},
+		})
+	}
+	d.mu.Unlock()
+
+	for _, push := range pushes {
+		d.sendFrame(agents.NodeFrame{Type: "event", Event: &push})
+	}
+}
+
+func (d *Daemon) closeTrackedSession(rawID, reason string) {
+	d.mu.Lock()
+	ts, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	snap := d.toSnapshot(ts)
+	snap.State = "closed"
+	snap.CloseReason = reason
+	delete(d.sessions, rawID)
+	d.mu.Unlock()
+
+	d.sendFrame(agents.NodeFrame{
+		Type: "event",
+		Event: &agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "state -> closed (" + reason + ")",
+			Payload:   map[string]any{"new_state": "closed", "close_reason": reason},
+		},
+	})
+}
+
+func (d *Daemon) buildFullSnapshot() agents.NodeSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	list := make([]agents.SessionSnapshot, 0, len(d.sessions))
+	for _, ts := range d.sessions {
+		list = append(list, d.toSnapshot(ts))
+	}
+	return agents.NodeSnapshot{Sessions: list, FullSync: true}
+}
+
+func (d *Daemon) removeTrackedByTarget(rawID, name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if rawID != "" {
+		delete(d.sessions, rawID)
+	}
+	if name != "" {
+		for k, ts := range d.sessions {
+			if strings.EqualFold(ts.name, name) {
+				delete(d.sessions, k)
+			}
+		}
+	}
+}

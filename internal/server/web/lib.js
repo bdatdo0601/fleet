@@ -34,9 +34,13 @@ export async function api(method, path, body, opts = {}) {
     }
   }
   if (!resp.ok) {
-    const msg = (data && data.error) || `${resp.status} ${resp.statusText}`;
+    const msg =
+      data && data.error && data.reason
+        ? `${data.error}: ${data.reason}`
+        : (data && (data.reason || data.error)) || `${resp.status} ${resp.statusText}`;
     const err = new Error(msg);
     err.status = resp.status;
+    err.data = data;
     throw err;
   }
   return data;

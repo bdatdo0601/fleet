@@ -23,9 +23,8 @@ import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, start
 import { classifyWidgetAction } from "./web/chat.js";
 import { canMergeTopics, filterTopicsForAutocomplete, findTopicTrigger, parseSlashMerge, sortTopicsForDrawer } from "./web/chat_topics.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
-import { bucketAgentJobs, bucketAgentSessions } from "./web/agents.js";
+import { bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
-import { bucketSlackerJobs } from "./web/slacker.js";
 
 function createMockDOM() {
   class FakeClassList {
@@ -773,14 +772,14 @@ test("renderKanbanBoard and renderViewToggle render columns, counts, empty state
   });
 });
 
-test("bucketAgentSessions, bucketProposals, and bucketSlackerJobs group items accurately", () => {
+test("bucketAgentSessions and bucketProposals group items accurately", () => {
   const sessions = bucketAgentSessions([
     { session_id: "s1", live: true, state: "waiting_permission", waiting_seconds: 12 },
     { session_id: "s2", live: true, state: "waiting_question", waiting_seconds: 90 },
     { session_id: "s3", live: true, state: "working" },
     { session_id: "s4", live: true, state: "idle" },
     { session_id: "s5", live: false, state: "idle" },
-    { session_id: "s6", live: true, state: "exited" },
+    { session_id: "s6", live: true, state: "closed" },
   ]);
   assert.deepEqual(sessions.waiting.map((s) => s.session_id), ["s2", "s1"]);
   assert.deepEqual(sessions.working.map((s) => s.session_id), ["s3"]);
@@ -796,18 +795,6 @@ test("bucketAgentSessions, bucketProposals, and bucketSlackerJobs group items ac
   assert.deepEqual(props.pending.map((p) => p.id), [1, 4]);
   assert.deepEqual(props.approved.map((p) => p.id), [2]);
   assert.deepEqual(props.rejected.map((p) => p.id), [3]);
-
-  const jobs = bucketSlackerJobs([
-    { id: 1, status: "queued" },
-    { id: 2, status: "claimed" },
-    { id: 3, status: "launched" },
-    { id: 4, status: "failed" },
-    { id: 5, status: "cancelled" },
-  ]);
-  assert.deepEqual(jobs.active.map((j) => j.id), [1, 2]);
-  assert.deepEqual(jobs.launched.map((j) => j.id), [3]);
-  assert.deepEqual(jobs.failed.map((j) => j.id), [4, 5]);
-  assert.equal(bucketSlackerJobs, bucketAgentJobs);
 });
 
 test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, dedupes base URL, validates JSON, and reloads timers in-place", async () => {

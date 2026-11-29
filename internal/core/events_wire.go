@@ -17,7 +17,6 @@ func (f *Fleet) wireEvents() {
 	if f.Agents != nil {
 		f.Agents.SetOnTransition(f.publishAgentTransition)
 		f.Agents.SetOnWatchTriggered(f.publishAssistantWatch)
-		f.Agents.SetOnAssistantMessage(f.publishAssistantMessage)
 		f.Agents.SetOnUsage(f.publishUsageThreshold)
 	}
 	if f.Curator != nil {
@@ -51,13 +50,16 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 			"session_id":     ev.SessionID,
 			"device":         ev.Device,
 			"harness":        ev.Harness,
+			"backend":        ev.Backend,
 			"name":           ev.Name,
 			"title":          ev.Title,
 			"old_state":      ev.OldState,
 			"new_state":      ev.NewState,
+			"close_reason":   ev.CloseReason,
 			"pending_action": ev.PendingAction,
 			"summary":        ev.Summary,
 			"git_status":     ev.GitStatus,
+			"git_diff_stat":  ev.GitDiffStat,
 			"last_assistant": ev.LastAssistant,
 			"changed_at":     ev.ChangedAt,
 		},
@@ -82,12 +84,15 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		"session_id":     ev.SessionID,
 		"device":         ev.Device,
 		"harness":        ev.Harness,
+		"backend":        ev.Backend,
 		"name":           ev.Name,
 		"old_state":      ev.OldState,
 		"new_state":      ev.NewState,
+		"close_reason":   ev.CloseReason,
 		"pending_action": ev.PendingAction,
 		"summary":        ev.Summary,
 		"git_status":     ev.GitStatus,
+		"git_diff_stat":  ev.GitDiffStat,
 		"last_assistant": ev.LastAssistant,
 	}
 	if w.TopicID != "" {
@@ -104,39 +109,6 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		Title:       fmt.Sprintf("Watched agent %s: %s", label, ev.NewState),
 		Summary:     fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s.", ev.Harness, label, ev.SessionID, ev.Device, ev.NewState),
 		Payload:     payload,
-	})
-}
-
-func (f *Fleet) publishAssistantMessage(msg agents.Message) {
-	if f.Events == nil || msg.ToSession == nil {
-		return
-	}
-	channelID, ok := agents.ParseAssistantTarget(*msg.ToSession)
-	if !ok {
-		channelID = "general"
-	}
-	sender := cmp.Or(msg.FromName, msg.FromSession)
-	_, _, _ = f.Events.Publish(events.Event{
-		Type:        "agent.message",
-		Severity:    "info",
-		Source:      "agents",
-		Actor:       msg.FromSession,
-		Subject:     msg.ThreadID,
-		ChannelHint: channelID,
-		DedupeKey:   fmt.Sprintf("amsg:%d", msg.ID),
-		Title:       fmt.Sprintf("Message from %s (%s)", sender, msg.FromDevice),
-		Summary:     msg.Body,
-		Payload: map[string]any{
-			"message_id":   msg.ID,
-			"thread_id":    msg.ThreadID,
-			"reply_to":     msg.ReplyTo,
-			"from_session": msg.FromSession,
-			"from_device":  msg.FromDevice,
-			"from_name":    msg.FromName,
-			"from_title":   msg.FromTitle,
-			"to_session":   *msg.ToSession,
-			"body":         msg.Body,
-		},
 	})
 }
 
@@ -218,54 +190,5 @@ func (f *Fleet) publishCuratorEvent(kind, scope, key, detail string) {
 			"key":    key,
 			"detail": detail,
 		},
-	})
-}
-
-// PublishAgentJobEvent records an agent worker job receipt onto the authoritative event bus.
-func (f *Fleet) PublishAgentJobEvent(job agents.Job, rec agents.JobReceipt) {
-	if f == nil || f.Events == nil || job.Action == "transcript" {
-		return
-	}
-	sev := "info"
-	if rec.Status == "failed" {
-		sev = "error"
-	}
-	src := "agents"
-	if job.Source == "slack" {
-		src = "slack"
-	}
-	action := cmp.Or(job.Action, "spawn")
-	summary := fmt.Sprintf("Agent %s job %s (%s on %s) %s", action, job.ID, job.SessionName, job.TargetDevice, rec.Status)
-	if rec.Error != "" {
-		summary += ": " + rec.Error
-	}
-	payload := map[string]any{
-		"job_id":       job.ID,
-		"source":       job.Source,
-		"action":       action,
-		"device":       job.TargetDevice,
-		"harness":      job.Harness,
-		"session_name": job.SessionName,
-		"status":       rec.Status,
-		"error":        rec.Error,
-	}
-	if job.Meta != nil {
-		if ch := job.Meta["channel_name"]; ch != "" {
-			payload["channel_name"] = ch
-		}
-		if pl := job.Meta["permalink"]; pl != "" {
-			payload["permalink"] = pl
-		}
-	}
-	_, _, _ = f.Events.Publish(events.Event{
-		Type:      "agent.job",
-		Severity:  sev,
-		Source:    src,
-		Actor:     job.TargetDevice,
-		Subject:   job.ID,
-		DedupeKey: fmt.Sprintf("agentjob:%s:%s", job.ID, rec.Status),
-		Title:     fmt.Sprintf("Agent %s %s: %s (%s)", action, rec.Status, job.SessionName, job.TargetDevice),
-		Summary:   summary,
-		Payload:   payload,
 	})
 }

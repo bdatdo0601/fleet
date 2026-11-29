@@ -46,21 +46,21 @@ Subcommands:
 func resolveMemoryRepoSlug(api, sessionID string) string {
 	if sid := strings.TrimSpace(sessionID); sid != "" && api != "" {
 		var resp struct {
-			Agent agents.SessionDetail `json:"agent"`
+			Session agents.SessionDetail `json:"session"`
 		}
-		if err := client.Call(api, http.MethodGet, "/v1/agents/"+url.PathEscape(sid), nil, 10*time.Second, nil, &resp); err == nil {
-			if resp.Agent.CWD != "" {
-				if fi, err := os.Stat(resp.Agent.CWD); err == nil && fi.IsDir() {
-					if repo := memory.CanonicalRepo(resp.Agent.CWD); repo != "" {
+		if err := client.Call(api, http.MethodGet, "/v1/sessions/"+url.PathEscape(sid), nil, 10*time.Second, nil, &resp); err == nil {
+			if resp.Session.CWD != "" {
+				if fi, err := os.Stat(resp.Session.CWD); err == nil && fi.IsDir() {
+					if repo := memory.CanonicalRepo(resp.Session.CWD); repo != "" {
 						return repo
 					}
 				}
 			}
-			if repo := memory.NormalizeSlug(resp.Agent.Repo, 80); repo != "" {
+			if repo := memory.NormalizeSlug(resp.Session.Repo, 80); repo != "" {
 				return repo
 			}
-			if resp.Agent.CWD != "" {
-				if repo := memory.CanonicalRepo(resp.Agent.CWD); repo != "" {
+			if resp.Session.CWD != "" {
+				if repo := memory.CanonicalRepo(resp.Session.CWD); repo != "" {
 					return repo
 				}
 			}

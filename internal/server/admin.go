@@ -36,18 +36,14 @@ func buildAgentSummary(fleet *core.Fleet) (map[string]int, error) {
 		"waiting_permission": 0,
 		"waiting_question":   0,
 		"idle":               0,
-		"listening":          0,
-		"stale":              0,
+		"closed":             0,
 	}
 	for _, s := range sessions {
 		if !s.Live {
-			summary["stale"]++
+			summary["closed"]++
 			continue
 		}
 		summary["live"]++
-		if s.Listening {
-			summary["listening"]++
-		}
 		switch s.State {
 		case "working":
 			summary["working"]++
@@ -217,8 +213,19 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 	if tlsSummary, err := buildTLSSummary(fleet, tlsMgr); err == nil {
 		payload["tls"] = tlsSummary
 	}
+	var online map[string]bool
+	if fleet.Broker != nil {
+		online = fleet.Broker.OnlineDevices()
+	}
+	nodes, _ := fleet.Agents.ListNodes(online)
+	onlineNodes := 0
+	for _, n := range nodes {
+		if n.Online {
+			onlineNodes++
+		}
+	}
 	payload["slacker"] = slkSummary
-	payload["agent_jobs"] = buildAgentJobsSummary(fleet)
+	payload["nodes"] = map[string]any{"online": onlineNodes, "total": len(nodes)}
 	payload["assistant"] = buildAssistantSummary(fleet)
 	return payload, nil
 }

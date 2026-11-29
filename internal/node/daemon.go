@@ -1,0 +1,691 @@
+package node
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/session"
+	"github.com/bdatdo0601/fleet/internal/version"
+	"github.com/bdatdo0601/fleet/internal/ws"
+)
+
+// HookEnvelope is the fast local UDS payload sent from `fleet agent-hook` to `fleet node`.
+type HookEnvelope struct {
+	Harness       string            `json:"harness"`
+	Event         string            `json:"event"`
+	RawID         string            `json:"raw_id"`
+	PID           *int              `json:"pid,omitempty"`
+	CWD           string            `json:"cwd,omitempty"`
+	Transcript    string            `json:"transcript_path,omitempty"`
+	State         string            `json:"state"`
+	StopReason    string            `json:"stop_reason,omitempty"`
+	PendingAction map[string]string `json:"pending_action,omitempty"`
+	Name          string            `json:"name,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	ClaudeSocket  string            `json:"claude_socket,omitempty"`
+	ClaudeToken   string            `json:"claude_token,omitempty"`
+	ToolError     string            `json:"tool_error,omitempty"`
+}
+
+// Opts configures the `fleet node` daemon.
+type Opts struct {
+	Device             string
+	APIURL             string
+	SocketPath         string
+	StateDir           string
+	DefaultBackend     string
+	DefaultPolicy      session.Policy
+	ReconcileInterval  time.Duration
+	AgentAPIBin        string
+	CodexBin           string
+	Stdout             io.Writer
+	Stderr             io.Writer
+	StartSessionFn     func(session.StartOpts) (string, error)
+	KillAgentFn        func(session.KillTarget, io.Writer, io.Writer) error
+	KillAllAgentsFn    func(string, []session.KillTarget, io.Writer, io.Writer) error
+	RunCmdFn           RunCmdFn
+	SendClaudeFn       SendClaudeUDSFn
+	ProbeProvidersFn   func() []agents.ProviderProfile
+	ProbeSocketFn      func(string) bool
+	PIDAliveFn         func(int) bool
+	CheckAgyStatusFn   func(string) (archived, notFound bool, title string, err error)
+	ListAgyAppFn       func() []session.AgyAppSessionInfo
+	CollectArtifactsFn func(harness, rawID, cwd string) []agents.ArtifactInfo
+	ReadArtifactFn     func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
+}
+
+// Daemon is the unified per-Mac Fleet node daemon.
+type Daemon struct {
+	opts     Opts
+	device   string
+	apiURL   string
+	mu       sync.Mutex
+	sessions map[string]*trackedSession
+	connMu   sync.Mutex
+	conn     *ws.WSConn
+}
+
+// New constructs a Daemon from opts.
+func New(opts Opts) (*Daemon, error) {
+	opts.Stdout = cmp.Or(opts.Stdout, io.Discard)
+	opts.Stderr = cmp.Or(opts.Stderr, io.Discard)
+	if opts.ReconcileInterval <= 0 {
+		opts.ReconcileInterval = 5 * time.Second
+	}
+	dev := strings.TrimSpace(opts.Device)
+	apiURL := strings.TrimSpace(opts.APIURL)
+	if dev == "" || apiURL == "" {
+		if nodeCfg, err := client.LoadNode(); err == nil {
+			dev = cmp.Or(dev, strings.TrimSpace(nodeCfg.Name))
+			apiURL = cmp.Or(apiURL, strings.TrimSpace(nodeCfg.API))
+		}
+	}
+	if apiURL == "" {
+		resolved, err := client.ResolveAPI("")
+		if err != nil {
+			return nil, err
+		}
+		apiURL = resolved
+	}
+	if dev == "" {
+		if h, err := os.Hostname(); err == nil {
+			dev = strings.ToLower(strings.TrimSuffix(h, ".local"))
+		}
+	}
+	return &Daemon{
+		opts:     opts,
+		device:   dev,
+		apiURL:   apiURL,
+		sessions: map[string]*trackedSession{},
+	}, nil
+}
+
+func apiToNodeWSURL(rawAPI string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawAPI))
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	case "ws", "wss":
+	default:
+		return "", fmt.Errorf("unsupported API scheme %q", u.Scheme)
+	}
+	u.Path = "/v1/node/ws"
+	u.RawQuery = ""
+	return u.String(), nil
+}
+
+// Run starts the local UDS hook receiver, reconciler loop, and persistent Lighthouse WS loop until ctx is canceled.
+func (d *Daemon) Run(ctx context.Context) error {
+	sockPath := cmp.Or(strings.TrimSpace(d.opts.SocketPath), paths.NodeSocketPath())
+	udsSrv, err := d.startLocalUDSServer(sockPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = udsSrv.Shutdown(shutCtx)
+		cancel()
+		_ = os.Remove(sockPath)
+	}()
+
+	go d.runReconcileLoop(ctx)
+
+	wsURL, err := apiToNodeWSURL(d.apiURL)
+	if err != nil {
+		return err
+	}
+
+	backoff := 1 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		connErr := d.runWSConnection(ctx, wsURL)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if connErr != nil {
+			_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node (%s) disconnected: %v; reconnecting in %s\n", d.device, connErr, backoff)
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		backoff = min(backoff*2, 15*time.Second)
+	}
+}
+
+func (d *Daemon) runReconcileLoop(ctx context.Context) {
+	ticker := time.NewTicker(d.opts.ReconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.Reconcile()
+		}
+	}
+}
+
+func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, error) {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
+	}
+	_ = os.Chmod(sockPath, 0o600)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", d.handleLocalHook)
+	mux.HandleFunc("GET /status", d.handleLocalStatus)
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node uds error: %v\n", err)
+		}
+	}()
+	return srv, nil
+}
+
+func (d *Daemon) handleLocalStatus(w http.ResponseWriter, _ *http.Request) {
+	d.connMu.Lock()
+	connected := d.conn != nil
+	d.connMu.Unlock()
+	d.mu.Lock()
+	count := len(d.sessions)
+	d.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"device":    d.device,
+		"connected": connected,
+		"sessions":  count,
+		"version":   version.String(),
+	})
+}
+
+func (d *Daemon) handleLocalHook(w http.ResponseWriter, r *http.Request) {
+	var env HookEnvelope
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&env); err != nil {
+		http.Error(w, "invalid hook payload", http.StatusBadRequest)
+		return
+	}
+	d.ProcessHook(env)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"ok":true}`)
+}
+
+// ProcessHook ingests a local lifecycle hook, applies edge filtering, updates local state, and emits normalized events.
+func (d *Daemon) ProcessHook(env HookEnvelope) {
+	normHarness, ok := agents.NormalizeProvider(env.Harness)
+	if !ok || strings.TrimSpace(env.RawID) == "" {
+		return
+	}
+	rawID := strings.TrimSpace(env.RawID)
+	state := strings.ToLower(strings.TrimSpace(env.State))
+	if state == "exited" {
+		state = "closed"
+	}
+
+	if state == "closed" {
+		d.closeTrackedSession(rawID, "session_end_hook")
+		return
+	}
+
+	d.mu.Lock()
+	ts, exists := d.sessions[rawID]
+	if !exists {
+		backend := agents.BackendRex
+		if normHarness == "antigravity" {
+			backend = agents.BackendApp
+		}
+		ts = &trackedSession{
+			harness:   normHarness,
+			backend:   backend,
+			rawID:     rawID,
+			artifacts: map[string]agents.ArtifactInfo{},
+		}
+		d.sessions[rawID] = ts
+	}
+	prevState := ts.state
+	if env.PID != nil && *env.PID > 0 {
+		ts.pid = env.PID
+	}
+	if strings.TrimSpace(env.CWD) != "" {
+		ts.cwd = strings.TrimSpace(env.CWD)
+	}
+	if strings.TrimSpace(env.Transcript) != "" {
+		ts.transcriptPath = strings.TrimSpace(env.Transcript)
+	}
+	if strings.TrimSpace(env.Name) != "" {
+		ts.name = strings.TrimSpace(env.Name)
+		ts.explicitName = true
+	}
+	if strings.TrimSpace(env.Title) != "" {
+		ts.title = strings.TrimSpace(env.Title)
+	}
+	if strings.TrimSpace(env.ClaudeSocket) != "" {
+		ts.claudeSocket = strings.TrimSpace(env.ClaudeSocket)
+		ts.claudeToken = env.ClaudeToken
+	}
+	if state != "" {
+		ts.state = state
+	}
+	if env.StopReason != "" {
+		ts.stopReason = env.StopReason
+	}
+	if agents.IsWaitingState(ts.state) {
+		ts.pendingAction = env.PendingAction
+	} else {
+		ts.pendingAction = nil
+	}
+
+	cwd, tp, turnNum := ts.cwd, ts.transcriptPath, ts.turnCount+1
+	d.mu.Unlock()
+
+	var digest *agents.TurnDigest
+	if state == "idle" {
+		digest = BuildTurnDigest(normHarness, rawID, tp, cwd, env.StopReason, turnNum)
+	}
+	repo, branch, gitStatus, diffStat := CollectGitInfo(cwd)
+	freshArts := d.collectArtifacts(normHarness, rawID, cwd)
+
+	d.mu.Lock()
+	cur, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	if repo != "" {
+		cur.repo = repo
+	}
+	if branch != "" {
+		cur.branch = branch
+	}
+	cur.gitStatus = gitStatus
+	cur.gitDiffStat = diffStat
+	if digest != nil {
+		cur.lastDigest = digest
+		cur.turnCount = digest.TurnNumber
+	}
+	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
+	snap := d.toSnapshot(cur)
+	d.mu.Unlock()
+
+	// Edge filter: emit state_update on state transitions, turn_digest on idle, tool_error on tool failures;
+	// suppress noisy intermediate working->working PostToolUse chatter.
+	switch {
+	case env.ToolError != "":
+		d.sendFrame(agents.NodeFrame{
+			Type: "event",
+			Event: &agents.NodeEventPush{
+				Session:   snap,
+				EventKind: agents.EventToolError,
+				Summary:   agents.TruncateRunes(env.ToolError, 300),
+			},
+		})
+	case state == "idle" && digest != nil:
+		d.sendFrame(agents.NodeFrame{
+			Type: "event",
+			Event: &agents.NodeEventPush{
+				Session:   snap,
+				EventKind: agents.EventTurnDigest,
+				Summary:   agents.TruncateRunes(cmp.Or(digest.FinalAssistant, "turn completed"), 200),
+				Payload: map[string]any{
+					"turn_number":    digest.TurnNumber,
+					"stop_reason":    digest.StopReason,
+					"files_modified": digest.FilesModified,
+					"git_diff_stat":  digest.GitDiffStat,
+				},
+			},
+		})
+	case !exists || prevState != state || agents.IsWaitingState(state):
+		d.sendFrame(agents.NodeFrame{
+			Type: "event",
+			Event: &agents.NodeEventPush{
+				Session:   snap,
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state":   prevState,
+					"new_state":   state,
+					"stop_reason": env.StopReason,
+				},
+			},
+		})
+	}
+}
+
+func (d *Daemon) probeProviders() []agents.ProviderProfile {
+	if d.opts.ProbeProvidersFn != nil {
+		return d.opts.ProbeProvidersFn()
+	}
+	return ProbeLocalProviders()
+}
+
+func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
+	conn, err := ws.DialWS(ctx, wsURL, nil)
+	if err != nil {
+		return err
+	}
+	d.connMu.Lock()
+	d.conn = conn
+	d.connMu.Unlock()
+	defer func() {
+		d.connMu.Lock()
+		if d.conn == conn {
+			d.conn = nil
+		}
+		d.connMu.Unlock()
+		_ = conn.Close()
+	}()
+
+	hello := agents.NodeHello{
+		Device:         d.device,
+		Version:        version.Version,
+		Commit:         version.Commit,
+		DefaultBackend: d.opts.DefaultBackend,
+		Providers:      d.probeProviders(),
+	}
+	if err := writeFrame(conn, agents.NodeFrame{Type: "hello", Hello: &hello}); err != nil {
+		return err
+	}
+	d.Reconcile()
+	snap := d.buildFullSnapshot()
+	if err := writeFrame(conn, agents.NodeFrame{Type: "snapshot", Snapshot: &snap}); err != nil {
+		return err
+	}
+
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	defer cancelPing()
+	go func() {
+		t := time.NewTicker(25 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-t.C:
+				_ = conn.WritePing([]byte("fleet-node"))
+			}
+		}
+	}()
+
+	for {
+		raw, err := conn.ReadText(ctx)
+		if err != nil {
+			return err
+		}
+		var frame agents.NodeFrame
+		if json.Unmarshal(raw, &frame) != nil {
+			continue
+		}
+		if frame.Type == "rpc_req" && frame.RPCReq != nil {
+			go d.handleRPC(ctx, conn, *frame.RPCReq)
+		}
+	}
+}
+
+func writeFrame(conn *ws.WSConn, frame agents.NodeFrame) error {
+	b, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	return conn.WriteText(b)
+}
+
+func (d *Daemon) sendFrame(frame agents.NodeFrame) {
+	d.connMu.Lock()
+	conn := d.conn
+	d.connMu.Unlock()
+	if conn == nil {
+		return
+	}
+	_ = writeFrame(conn, frame)
+}
+
+func (d *Daemon) handleRPC(ctx context.Context, conn *ws.WSConn, req agents.RPCRequest) {
+	resp := agents.RPCResponse{ID: req.ID}
+	switch req.Method {
+	case agents.RPCNodePing:
+		resp.Result = json.RawMessage(`{"ok":true}`)
+	case agents.RPCNodeSpawn:
+		var p agents.NodeSpawnParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid spawn params: " + err.Error()
+		} else {
+			res, capErr, err := d.execSpawn(p)
+			if capErr != nil {
+				resp.CapError = capErr
+			} else if err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Result, _ = json.Marshal(res)
+			}
+		}
+	case agents.RPCNodeFollowUp:
+		var p agents.NodeFollowUpParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid follow_up params: " + err.Error()
+		} else {
+			res, capErr := d.deliverFollowUp(ctx, p)
+			if capErr != nil {
+				resp.CapError = capErr
+			} else {
+				resp.Result, _ = json.Marshal(res)
+			}
+		}
+	case agents.RPCNodeClose:
+		var p agents.NodeCloseParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid close params: " + err.Error()
+		} else if err := d.execClose(p); err != nil {
+			resp.Error = err.Error()
+		} else {
+			resp.Result = json.RawMessage(`{"ok":true}`)
+		}
+	case agents.RPCNodeCloseAll:
+		var p agents.NodeCloseAllParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid close_all params: " + err.Error()
+		} else if err := d.execCloseAll(p); err != nil {
+			resp.Error = err.Error()
+		} else {
+			resp.Result = json.RawMessage(`{"ok":true}`)
+		}
+	case agents.RPCNodeReadArtifact:
+		var p agents.NodeReadArtifactParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid read_artifact params: " + err.Error()
+		} else {
+			readFn := d.opts.ReadArtifactFn
+			if readFn == nil {
+				readFn = ReadArtifact
+			}
+			res, err := readFn(p)
+			if err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Result, _ = json.Marshal(res)
+			}
+		}
+	default:
+		resp.Error = "unknown RPC method: " + req.Method
+	}
+	_ = writeFrame(conn, agents.NodeFrame{Type: "rpc_resp", RPCResp: &resp})
+}
+
+func expandHome(p string) string {
+	if p == "~" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return h
+		}
+	}
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return filepath.Join(h, p[2:])
+		}
+	}
+	return p
+}
+
+func (d *Daemon) execSpawn(p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
+	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
+	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
+	if capErr != nil {
+		return agents.NodeSpawnResult{}, capErr, nil
+	}
+	pol, err := session.ParsePolicy(p.Policy, cmp.Or(d.opts.DefaultPolicy, session.PolicyAuto))
+	if err != nil {
+		pol = session.PolicyAuto
+	}
+	startFn := d.opts.StartSessionFn
+	if startFn == nil {
+		startFn = session.Start
+	}
+	dir := expandHome(p.RepoPath)
+	launchedBack, err := startFn(session.StartOpts{
+		Harness:   p.Harness,
+		Name:      p.Name,
+		Directory: dir,
+		UseRex:    resolvedBack == agents.BackendRex,
+		UseTmux:   resolvedBack == agents.BackendTmux,
+		Model:     p.Model,
+		Policy:    pol,
+		Prompt:    p.Prompt,
+		Stdout:    d.opts.Stdout,
+		Stderr:    d.opts.Stderr,
+	})
+	if err != nil {
+		return agents.NodeSpawnResult{}, nil, err
+	}
+	normProv, _ := agents.NormalizeProvider(p.Harness)
+	rawID := ""
+	if normProv == "antigravity" && launchedBack == agents.BackendApp {
+		rawID = session.AppSessionConversationID(session.HarnessAgy, p.Name)
+	}
+	res := agents.NodeSpawnResult{
+		Backend: cmp.Or(launchedBack, resolvedBack),
+		RawID:   rawID,
+		Name:    p.Name,
+	}
+	if rawID != "" {
+		repo, branch, status, diffStat := CollectGitInfo(dir)
+		d.mu.Lock()
+		ts := &trackedSession{
+			harness:      normProv,
+			backend:      res.Backend,
+			rawID:        rawID,
+			cwd:          dir,
+			repo:         repo,
+			branch:       branch,
+			name:         p.Name,
+			explicitName: true,
+			state:        "working",
+			gitStatus:    status,
+			gitDiffStat:  diffStat,
+			artifacts:    map[string]agents.ArtifactInfo{},
+		}
+		d.sessions[rawID] = ts
+		snap := d.toSnapshot(ts)
+		d.mu.Unlock()
+		res.Session = &snap
+	}
+	return res, nil, nil
+}
+
+func (d *Daemon) execClose(p agents.NodeCloseParams) error {
+	killFn := d.opts.KillAgentFn
+	if killFn == nil {
+		killFn = session.KillAgent
+	}
+	sessHarness, ok := session.NormalizeHarness(p.Harness)
+	if !ok {
+		sessHarness = p.Harness
+	}
+	err := killFn(session.KillTarget{
+		SessionID: p.SessionID,
+		Harness:   sessHarness,
+		Name:      p.Name,
+		FullRawID: p.FullRawID,
+		PID:       p.PID,
+	}, d.opts.Stdout, d.opts.Stderr)
+	d.removeTrackedByTarget(p.FullRawID, p.Name)
+	return err
+}
+
+func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
+	killAllFn := d.opts.KillAllAgentsFn
+	if killAllFn == nil {
+		killAllFn = session.KillAllAgents
+	}
+	targets := make([]session.KillTarget, 0, len(p.Targets))
+	for _, t := range p.Targets {
+		sh, ok := session.NormalizeHarness(t.Harness)
+		if !ok {
+			sh = t.Harness
+		}
+		targets = append(targets, session.KillTarget{
+			SessionID: t.SessionID,
+			Harness:   sh,
+			Name:      t.Name,
+			FullRawID: t.FullRawID,
+			PID:       t.PID,
+		})
+	}
+	err := killAllFn(p.Harness, targets, d.opts.Stdout, d.opts.Stderr)
+	normFilter, hasFilter := agents.NormalizeProvider(p.Harness)
+	d.mu.Lock()
+	for id, ts := range d.sessions {
+		if !hasFilter || ts.harness == normFilter {
+			delete(d.sessions, id)
+		}
+	}
+	d.mu.Unlock()
+	return err
+}
+
+// AcquirePIDLock creates an exclusive PID lock file for `fleet node` and returns a release function.
+func AcquirePIDLock(stateDir string) (func(), error) {
+	dir := cmp.Or(strings.TrimSpace(stateDir), paths.NodeLocalStateDir())
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(dir, "node.pid")
+	if raw, err := os.ReadFile(lockPath); err == nil {
+		if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid != os.Getpid() && pidAlive(pid) {
+			return nil, fmt.Errorf("another fleet node is already running (pid %d)", pid)
+		}
+	}
+	if err := os.WriteFile(lockPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		return nil, err
+	}
+	return func() { _ = os.Remove(lockPath) }, nil
+}

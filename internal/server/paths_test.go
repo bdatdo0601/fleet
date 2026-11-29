@@ -16,16 +16,16 @@ import (
 func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-	_ = f.Agents.UpsertWorker("office", 101, true, "")
 
-	// 1. Heartbeat records cwd & repo.
-	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device:  "mini",
-		Harness: "claude",
-		RawID:   "hb1",
-		CWD:     "/Users/datmini/workspace/fleet",
-		Repo:    "fleet",
-		State:   "working",
+	// 1. Node event records cwd & repo.
+	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude",
+			RawID:   "hb1",
+			CWD:     "/Users/datmini/workspace/fleet",
+			Repo:    "fleet",
+			State:   "working",
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -48,38 +48,11 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 		t.Fatalf("POST /v1/slacker/config failed: %v", err)
 	}
 
-	// 3. Agent spawn records resolved target path.
-	var spawnRes struct {
-		Job agents.Job `json:"job"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
-		"harness":   "claude",
-		"device":    "office",
-		"repo_path": "beta",
-	}, 5*time.Second, nil, &spawnRes); err != nil {
-		t.Fatalf("POST /v1/agents/spawn failed: %v", err)
-	}
-	// Cancel spawn job so worker poll claims the Slack-reaction job below.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/"+spawnRes.Job.ID+"/cancel", map[string]any{}, 5*time.Second, nil, nil); err != nil {
+	// 3. RecordPath records spawned/tracked repos.
+	if err := f.Agents.RecordPath("office", "/Users/dat/src/beta", "beta", "spawn", true); err != nil {
 		t.Fatal(err)
 	}
-
-	// 4. Agent worker poll/receipt records Slack-reaction-originated jobs too.
-	_, job, err := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
-		Source: "slack", DedupeKey: "EvTrack1",
-		TargetDevice: "office", RepoPath: "/Users/dat/src/gamma", Harness: "claude", SessionName: "slack-c1-10-1", Prompt: "hi",
-		Meta: map[string]string{"channel_id": "C1", "message_ts": "10.1", "reaction": "claude", "user_id": "U1"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/poll", map[string]any{"timeout": 0.2}, 5*time.Second, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
-		JobID: job.ID, ReceiptID: "rcpt-track", SessionName: job.SessionName, Backend: "tmux", Status: "launched",
-	}, 5*time.Second, nil, nil); err != nil {
+	if err := f.Agents.RecordPath("office", "/Users/dat/src/gamma", "gamma", "spawn", true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -121,6 +94,7 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	}
 
 	// Managed device cannot add or delete paths on another device (403), but CAN on itself (200).
+	f.IdentifyOverride = func(string) *registry.Device { return office }
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/paths", map[string]string{
 		"device": "mini", "path": "/tmp/hijack",
 	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {

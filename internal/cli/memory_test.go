@@ -168,7 +168,15 @@ func TestCLIMemoryJSONScopeCurrentAndFleetSource(t *testing.T) {
 	f, _, tmp := setupCLIServer(t)
 	repoDir := filepath.Join(tmp, "fleet-app")
 	_ = os.MkdirAll(repoDir, 0o755)
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{Device: "mini", Harness: "claude", RawID: "mem-cli-1", CWD: repoDir})
+	_, _ = f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude",
+			Backend: agents.BackendRex,
+			RawID:   "mem-cli-1",
+			CWD:     repoDir,
+			State:   "working",
+		},
+	})
 
 	runCLI := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer

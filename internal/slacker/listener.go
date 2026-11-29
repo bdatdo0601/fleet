@@ -22,12 +22,13 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-// SpawnRequest is the JSON payload submitted to POST /v1/agents/spawn when a Slack reaction triggers a session.
+// SpawnRequest is the JSON payload submitted to POST /v1/sessions/spawn when a Slack reaction triggers a session.
 type SpawnRequest struct {
 	Source     string            `json:"source"`
 	DedupeKey  string            `json:"dedupe_key,omitempty"`
 	MessageKey string            `json:"message_key,omitempty"`
 	Harness    string            `json:"harness"`
+	Backend    string            `json:"backend,omitempty"`
 	Name       string            `json:"name"`
 	Devices    []string          `json:"devices,omitempty"`
 	Strategy   string            `json:"strategy,omitempty"`
@@ -142,7 +143,7 @@ func defaultSpawnFunc(apiBase string) SpawnFunc {
 		if err != nil {
 			return 0, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/agents/spawn", bytes.NewReader(raw))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/sessions/spawn", bytes.NewReader(raw))
 		if err != nil {
 			return 0, err
 		}
@@ -157,9 +158,13 @@ func defaultSpawnFunc(apiBase string) SpawnFunc {
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		var errObj struct {
-			Error string `json:"error"`
+			Error  string `json:"error"`
+			Reason string `json:"reason"`
 		}
 		if json.Unmarshal(body, &errObj) == nil && errObj.Error != "" {
+			if errObj.Reason != "" {
+				return resp.StatusCode, fmt.Errorf("spawn failed (%d): %s: %s", resp.StatusCode, errObj.Error, errObj.Reason)
+			}
 			return resp.StatusCode, fmt.Errorf("spawn failed (%d): %s", resp.StatusCode, errObj.Error)
 		}
 		return resp.StatusCode, fmt.Errorf("spawn failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))

@@ -28,6 +28,7 @@ const (
 	DDNSLabel          = LabelPrefix + ".ddns"
 	SlackerLabel       = LabelPrefix + ".slacker"
 	SlackerWorkerLabel = LabelPrefix + ".slacker-worker"
+	NodeLabel          = LabelPrefix + ".node"
 	AgentWorkerLabel   = LabelPrefix + ".agent-worker"
 	AgentRelayLabel    = LabelPrefix + ".agent-relay"
 	ObsidianSyncLabel  = LabelPrefix + ".obsidian-sync"
@@ -244,9 +245,22 @@ func SlackerLocalStateDir() string {
 	return filepath.Join(LocalStateRoot(), "fleet-slacker")
 }
 
-// AgentWorkerLocalStateDir returns the local agent worker state directory under LocalStateRoot.
+// AgentWorkerLocalStateDir returns the legacy local agent worker state directory under LocalStateRoot.
 func AgentWorkerLocalStateDir() string {
 	return filepath.Join(LocalStateRoot(), "fleet-worker")
+}
+
+// NodeLocalStateDir returns the local fleet node daemon state directory under LocalStateRoot.
+func NodeLocalStateDir() string {
+	return filepath.Join(LocalStateRoot(), "fleet-node")
+}
+
+// NodeSocketPath returns the local Unix domain socket path for `fleet node` hook & control RPCs.
+func NodeSocketPath() string {
+	if v := os.Getenv("FLEET_NODE_SOCK"); v != "" {
+		return v
+	}
+	return filepath.Join(CacheDir(), "node.sock")
 }
 
 // AgentRelayStateDir returns the local agent relay state directory under LocalStateRoot.

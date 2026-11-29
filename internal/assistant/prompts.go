@@ -250,7 +250,7 @@ func (e *Engine) buildPromptMessagesWithRefs(ctx context.Context, ch Channel, ta
 	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
 	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
 	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
-	sysStatic.WriteString("- Use `fleet_watch_agent` to follow existing coding agent sessions, `fleet_ask_agent` to query a peer synchronously, `fleet_events_list` / `fleet_system_health` to inspect system state, and `fleet_memory_proposals` to review memory updates.\n")
+	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, and `fleet_memory_proposals` for memory updates.\n")
 	sysStatic.WriteString("\n## Skills Catalog\n")
 	if len(skills) > 0 {
 		for _, sk := range skills {
@@ -424,7 +424,7 @@ func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string
 	if lh.Device != "" {
 		fmt.Fprintf(&b, "- **Lighthouse package installs, upgrades & service ops (`fleet_spawn_agent` on `%s`):** Use ONLY when lighthouse changes require writes/actions outside `host_access` (installing/upgrading `brew`/`uv`/`node`/`python`/`ffmpeg`/`whisper-cli`/`ollama`, fixing LaunchAgents, troubleshooting stdio MCP binaries, `fleet sync`). Inspect with `host_*` / `fleet_system_health` first, read `skill_read(\"lighthouse-self-config\")` before spawning, and explain Seatbelt's limit if asked to run installs directly via `host_exec`.\n", lh.Device)
 	}
-	b.WriteString("- **Software repo coding & remote Mac tasks (`laptop`, `office`, etc.):** Check `fleet_list_agents` (reuse active sessions via `fleet_send_message`/`fleet_ask_agent`/`fleet_watch_agent`) and `fleet_list_paths` first; spawn on an awake workstation Mac via `fleet_spawn_agent` (`policy=\"auto\"` default), never via `host_*` (lighthouse-only) and not on the lighthouse for normal repo work.\n")
+	b.WriteString("- **Software repo coding & remote Mac tasks (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents` (reuse active sessions via `fleet_follow_up`/`fleet_ask_agent`/`fleet_session_artifacts`/`fleet_session_note`/`fleet_watch_agent`) and `fleet_list_paths` first; spawn on an awake workstation Mac via `fleet_spawn_agent` (`policy=\"auto\"` default), never via `host_*` (lighthouse-only) and not on the lighthouse for normal repo work.\n")
 	if cfg.Sandbox.Enabled {
 		b.WriteString("- **Files, documents, data & scripts (`sandbox_*`):** Isolated Linux micro-VM (`/work`) for uploads, PDF/Office/CSV/media conversion, downloadable files (`sandbox_publish_file`), and skill scripts. Install missing *sandbox* packages via `sandbox_install_packages` (not lighthouse `fleet_spawn_agent`). Use `render_widget`/`render_card` for inline `#chat` charts/UI.\n")
 	}
@@ -504,7 +504,7 @@ func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
 		b.WriteString("- Do NOT spawn the lighthouse worker for assistant config/models (`assistant_config_update`), MCP config (`mcp_configure`), quick log/file/status checks (`host_*`), document/data tasks (`sandbox_*`), or normal repo coding (target awake Macs like `laptop`/`office`).\n")
 	} else {
 		fmt.Fprintf(&b, "\n## Lighthouse Host Worker (%s, offline)\n", lh.Device)
-		fmt.Fprintf(&b, "- `%s`'s host worker is currently offline; if host package installs or service self-configuration are needed, tell the user they can enable it once with `fleet assistant worker-install` on `%s` (using Rex or tmux).\n", lh.Device, lh.Device)
+		fmt.Fprintf(&b, "- `%s`'s local `fleet node` daemon is currently offline; if host package installs or service self-configuration are needed, tell the user they can enable it once with `fleet node install` on `%s` (using Rex or tmux).\n", lh.Device, lh.Device)
 	}
 	return b.String()
 }

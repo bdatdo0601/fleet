@@ -93,9 +93,6 @@ func (e *Engine) appendSystemChannelNotice(channelID, source, content string) {
 }
 
 func defaultEventTargetChannel(ev events.Event) string {
-	if ev.Type == "agent.message" {
-		return cmp.Or(strings.TrimSpace(ev.ChannelHint), "general")
-	}
 	if ch := strings.TrimSpace(ev.ChannelHint); ch != "" {
 		return ch
 	}
@@ -104,7 +101,6 @@ func defaultEventTargetChannel(ev events.Event) string {
 
 var staticStage0Routes = map[string]string{
 	"agent.watch":           routeWakeOps,
-	"agent.message":         routeWakeOps,
 	"infra.nebula_restart":  routeEscalateGeneral,
 	"infra.tls_error":       routeEscalateGeneral,
 	"infra.cert_expiring":   routeEscalateGeneral,
@@ -266,11 +262,8 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 		ch, _ = e.store.GetChannel(chID)
 	}
 	inboxSource := "event"
-	switch ev.Type {
-	case "agent.watch":
+	if ev.Type == "agent.watch" {
 		inboxSource = "agent_watch"
-	case "agent.message":
-		inboxSource = "agent_message"
 	}
 	var topicID string
 	if ch != nil {
@@ -292,39 +285,30 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 
 func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
 	switch ev.Type {
-	case "agent.message":
-		fromSess, _ := ev.Payload["from_session"].(string)
-		fromDev, _ := ev.Payload["from_device"].(string)
-		fromName, _ := ev.Payload["from_name"].(string)
-		threadID, _ := ev.Payload["thread_id"].(string)
-		body, _ := ev.Payload["body"].(string)
-		var msgID float64
-		if v, ok := ev.Payload["message_id"].(float64); ok {
-			msgID = v
-		} else if v, ok := ev.Payload["message_id"].(int64); ok {
-			msgID = float64(v)
-		}
-		return fmt.Sprintf(
-			"Incoming Fleet peer message for #%s from %s (%s, session %s, thread %s, message_id %.0f):\n%s\n\nRespond to the user concisely if needed, and if the peer expects a reply, send it with `fleet_send_message(to=%q, message=..., thread_id=%q, reply_to=%.0f)`.",
-			channelID, cmp.Or(fromName, fromSess), fromDev, fromSess, threadID, msgID, cmp.Or(body, ev.Summary), fromSess, threadID, msgID,
-		)
 	case "agent.watch":
 		sessID, _ := ev.Payload["session_id"].(string)
 		device, _ := ev.Payload["device"].(string)
 		harness, _ := ev.Payload["harness"].(string)
 		name, _ := ev.Payload["name"].(string)
 		newState, _ := ev.Payload["new_state"].(string)
+		closeReason, _ := ev.Payload["close_reason"].(string)
 		summary, _ := ev.Payload["summary"].(string)
 		gitStatus, _ := ev.Payload["git_status"].(string)
+		gitDiffStat, _ := ev.Payload["git_diff_stat"].(string)
 		lastAssistant, _ := ev.Payload["last_assistant"].(string)
 		var details []string
+		if closeReason != "" {
+			details = append(details, "Close reason: "+closeReason)
+		}
 		if summary != "" {
 			details = append(details, "Summary: "+truncateText(summary, 300))
 		}
 		if lastAssistant != "" {
 			details = append(details, "Last response: "+truncateText(lastAssistant, 600))
 		}
-		if gitStatus != "" {
+		if gitDiffStat != "" {
+			details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
+		} else if gitStatus != "" {
 			details = append(details, "Git status: "+truncateText(gitStatus, 250))
 		}
 		if rawPA, ok := ev.Payload["pending_action"]; ok && rawPA != nil {
@@ -334,10 +318,10 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 		}
 		var out string
 		if resumedTopic {
-			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (such as saving outputs or follow-up steps), call `fleet_agent_transcript` or `fleet_inspect_agent` if you need the full untruncated response/blocker details, then give a concise update in #%s.",
+			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (such as follow-up via `fleet_follow_up`, reading `fleet_session_artifacts`, or checking `fleet_session_events`), then give a concise update in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 		} else {
-			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_agent_transcript` or `fleet_inspect_agent` if you need full untruncated output/blocker details, then give a concise update in #%s.",
+			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a concise update in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 		}
 		if len(details) > 0 {

@@ -590,6 +590,35 @@ func UninstallUserAgent(label string) error {
 	return nil
 }
 
+// UninstallUserAgentForOwner stops and removes a logged-in user's LaunchAgent plist for owner.
+func UninstallUserAgentForOwner(owner, label string) (bool, error) {
+	if owner == "" || owner == "root" || label == "" {
+		return false, nil
+	}
+	home := paths.HomeForUser(owner)
+	if home == "" {
+		return false, nil
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
+	_, statErr := os.Stat(plistPath)
+	uid, _, uErr := paths.LookupUIDGID(owner)
+	loaded := false
+	if uErr == nil {
+		target := fmt.Sprintf("gui/%d/%s", uid, label)
+		if _, pErr := runCmdTimeout(nil, "launchctl", "print", target); pErr == nil {
+			loaded = true
+			_, _ = runCmdTimeout(nil, "launchctl", "bootout", target)
+		}
+	}
+	if statErr != nil && !loaded {
+		return false, nil
+	}
+	if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return loaded, err
+	}
+	return true, nil
+}
+
 func parseLaunchctlPID(out string) int {
 	for line := range strings.SplitSeq(out, "\n") {
 		trimmed := strings.TrimSpace(line)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -18,48 +17,86 @@ import (
 	"github.com/bdatdo0601/fleet/internal/session"
 )
 
+const nodeRPCTimeout = 20 * time.Second
+
 // SpawnAgentRequest configures Fleet.SpawnAgent.
 type SpawnAgentRequest struct {
-	Source     string            `json:"source"`
-	DedupeKey  string            `json:"dedupe_key"`
-	MessageKey string            `json:"message_key"`
-	Harness    string            `json:"harness"`
-	Name       string            `json:"name"`
-	Device     string            `json:"device"`
-	Devices    []string          `json:"devices"`
-	Strategy   string            `json:"strategy"`
-	Policy     string            `json:"policy"`
-	Model      string            `json:"model"`
-	RepoPath   string            `json:"repo_path"`
-	Prompt     string            `json:"prompt"`
-	UseTmux    bool              `json:"use_tmux"`
-	Meta       map[string]string `json:"meta"`
+	Source   string            `json:"source"`
+	Harness  string            `json:"harness"`
+	Backend  string            `json:"backend,omitempty"`
+	Name     string            `json:"name"`
+	Device   string            `json:"device"`
+	Devices  []string          `json:"devices"`
+	Strategy string            `json:"strategy"`
+	Policy   string            `json:"policy"`
+	Model    string            `json:"model"`
+	RepoPath string            `json:"repo_path"`
+	Prompt   string            `json:"prompt"`
+	UseTmux  bool              `json:"use_tmux"`
+	Meta     map[string]string `json:"meta"`
 }
 
-// SpawnAgentResult reports the queued agent job and target worker availability.
+// SpawnAgentResult reports an immediate WS-dispatched session launch.
 type SpawnAgentResult struct {
-	Job          agents.Job `json:"job"`
-	WorkerOnline bool       `json:"worker_online"`
-	Deduplicated bool       `json:"deduplicated,omitempty"`
+	SessionID    string          `json:"session_id,omitempty"`
+	TargetDevice string          `json:"target_device"`
+	Harness      string          `json:"harness"`
+	Backend      string          `json:"backend"`
+	SessionName  string          `json:"session_name"`
+	RepoPath     string          `json:"repo_path"`
+	RawID        string          `json:"raw_id,omitempty"`
+	Status       string          `json:"status"`
+	WorkerOnline bool            `json:"worker_online"`
+	Session      *agents.Session `json:"session,omitempty"`
 }
 
-// KillAgentResult reports a queued agent kill job.
+// FollowUpResult reports a capability-checked follow-up dispatch over WS.
+type FollowUpResult struct {
+	SessionID string `json:"session_id"`
+	Device    string `json:"device"`
+	Accepted  bool   `json:"accepted"`
+	Via       string `json:"via"`
+	Mode      string `json:"mode"`
+}
+
+// AskAgentResult reports a synchronous ask that resolves from the target's next TurnDigest.
+type AskAgentResult struct {
+	SessionID     string   `json:"session_id"`
+	Device        string   `json:"device"`
+	Accepted      bool     `json:"accepted"`
+	Via           string   `json:"via"`
+	Answered      bool     `json:"answered"`
+	TimedOut      bool     `json:"timed_out,omitempty"`
+	State         string   `json:"state"`
+	StopReason    string   `json:"stop_reason,omitempty"`
+	Answer        string   `json:"answer,omitempty"`
+	FilesModified []string `json:"files_modified,omitempty"`
+	GitDiffStat   string   `json:"git_diff_stat,omitempty"`
+	TurnNumber    int      `json:"turn_number,omitempty"`
+}
+
+// KillAgentResult reports an immediate WS-dispatched session close.
 type KillAgentResult struct {
-	OK           bool       `json:"ok"`
-	SessionID    string     `json:"session_id"`
-	Device       string     `json:"device"`
-	Job          agents.Job `json:"job"`
-	WorkerOnline bool       `json:"worker_online"`
+	OK           bool   `json:"ok"`
+	SessionID    string `json:"session_id"`
+	Device       string `json:"device"`
+	WorkerOnline bool   `json:"worker_online"`
 }
 
-// KillAllResult reports queued kill-all jobs across target devices.
+// KillAllResult reports immediate close-all results across target devices.
 type KillAllResult struct {
-	OK             bool         `json:"ok"`
-	Harness        string       `json:"harness"`
-	Deregistered   int          `json:"deregistered"`
-	Devices        []string     `json:"devices"`
-	OfflineDevices []string     `json:"offline_devices"`
-	Jobs           []agents.Job `json:"jobs"`
+	OK             bool     `json:"ok"`
+	Harness        string   `json:"harness"`
+	Closed         int      `json:"closed"`
+	Devices        []string `json:"devices"`
+	OfflineDevices []string `json:"offline_devices"`
+}
+
+// ProvidersResult describes connected nodes, provider capability profiles, and routing defaults.
+type ProvidersResult struct {
+	Nodes    []agents.NodeInfo        `json:"nodes"`
+	Profiles []agents.ProviderProfile `json:"profiles"`
+	Config   agents.RoutingConfig     `json:"config"`
 }
 
 // InternalAdminCaller returns the trusted in-process admin device identity for internal callers such as the assistant.
@@ -163,7 +200,29 @@ func (f *Fleet) defaultSpawnHarness(req SpawnAgentRequest) string {
 	return req.Harness
 }
 
-// SpawnAgent queues an agent spawn job on the selected Mac device and records tracked paths.
+// ListProviders returns connected nodes, capability profiles, and routing defaults.
+func (f *Fleet) ListProviders() (ProvidersResult, error) {
+	var online map[string]bool
+	if f.Broker != nil {
+		online = f.Broker.OnlineDevices()
+	}
+	nodes, err := f.Agents.ListNodes(online)
+	if err != nil {
+		return ProvidersResult{}, err
+	}
+	cfg, err := agents.LoadRoutingConfig(f.AgentConfigPath)
+	if err != nil {
+		return ProvidersResult{}, err
+	}
+	return ProvidersResult{
+		Nodes:    nodes,
+		Profiles: agents.DefaultProviderProfiles(),
+		Config:   cfg,
+	}, nil
+}
+
+// SpawnAgent resolves target device/backend capabilities and launches the session immediately via WS RPC.
+// Offline target nodes fail fast with *agents.CapabilityError (device_offline).
 func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
 	if caller == nil {
 		return SpawnAgentResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
@@ -172,6 +231,14 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	harness, ok := session.NormalizeHarness(req.Harness)
 	if !ok {
 		return SpawnAgentResult{}, newFleetErr(fmt.Sprintf("unknown harness %q (expected claude, agy, or codex)", req.Harness), http.StatusBadRequest)
+	}
+	rawBackend := req.Backend
+	if rawBackend == "" && req.UseTmux {
+		rawBackend = agents.BackendTmux
+	}
+	backend, err := agents.NormalizeBackend(rawBackend)
+	if err != nil {
+		return SpawnAgentResult{}, err
 	}
 	sessName, err := resolveSpawnSessionName(harness, req.Name)
 	if err != nil {
@@ -198,53 +265,223 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	f.spawnMu.Lock()
 	defer f.spawnMu.Unlock()
 
-	now := time.Now()
-	targetDevice, resolvedRepo, usedScope, err := agents.SelectTargetDevice(cfg, scope, devs, strat, repoPath, f.Agents, now)
+	var onlineMap map[string]bool
+	if f.Broker != nil {
+		onlineMap = f.Broker.OnlineDevices()
+	}
+	targetDevice, resolvedRepo, usedScope, err := agents.SelectTargetDevice(cfg, scope, devs, strat, repoPath, f.Agents, onlineMap)
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	onlineWorkers, _ := f.Agents.OnlineWorkers(now, agents.WorkerOnlineWindow)
-	workerOnline := onlineWorkers[targetDevice]
-
-	source := cmp.Or(strings.TrimSpace(req.Source), "api")
-	if !IsAdmin(caller) && source == "slack" {
-		source = "api"
-	}
-	callerName := cmp.Or(caller.Name, "admin")
-	inserted, job, err := f.Agents.EnqueueJobContext(ctx, agents.Job{
-		Source:       source,
-		Action:       "spawn",
-		DedupeKey:    strings.TrimSpace(req.DedupeKey),
-		MessageKey:   strings.TrimSpace(req.MessageKey),
-		RequestedBy:  callerName,
-		TargetDevice: targetDevice,
-		RepoPath:     resolvedRepo,
-		UseTmux:      req.UseTmux,
-		Policy:       cfg.EffectivePolicy(pol),
-		Model:        strings.TrimSpace(req.Model),
-		Harness:      harness,
-		SessionName:  sessName,
-		Prompt:       strings.TrimSpace(req.Prompt),
-		Meta:         req.Meta,
-	})
-	if err != nil {
-		return SpawnAgentResult{}, err
-	}
-	if inserted {
-		_ = f.Agents.SetLastDevice(usedScope, targetDevice)
-		if resolvedRepo != "" && resolvedRepo != "~" {
-			_ = f.Agents.RecordPath(targetDevice, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
+	if f.Broker == nil || !f.Broker.IsOnline(targetDevice) {
+		return SpawnAgentResult{}, &agents.CapabilityError{
+			Code:                  agents.ErrCodeDeviceOffline,
+			Status:                http.StatusServiceUnavailable,
+			Device:                targetDevice,
+			Provider:              cmp.Or(func() string { p, _ := agents.NormalizeProvider(harness); return p }(), harness),
+			Backend:               backend,
+			Capability:            "spawn",
+			Reason:                fmt.Sprintf("node %q is offline or asleep (no active fleet node connection)", targetDevice),
+			SupportedAlternatives: []string{"fleet_providers"},
 		}
 	}
-	return SpawnAgentResult{Job: job, WorkerOnline: workerOnline, Deduplicated: !inserted}, nil
+	if profs, ok := f.Broker.NodeProviders(targetDevice); ok {
+		resolvedBack, capErr := agents.ResolveSpawnBackend(targetDevice, harness, backend, profs)
+		if capErr != nil {
+			return SpawnAgentResult{}, capErr
+		}
+		backend = resolvedBack
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+	defer cancel()
+	var rpcRes agents.NodeSpawnResult
+	if err := f.Broker.Call(rpcCtx, targetDevice, agents.RPCNodeSpawn, agents.NodeSpawnParams{
+		Harness:  harness,
+		Backend:  backend,
+		Name:     sessName,
+		RepoPath: resolvedRepo,
+		Prompt:   strings.TrimSpace(req.Prompt),
+		Model:    strings.TrimSpace(req.Model),
+		Policy:   cfg.EffectivePolicy(pol),
+	}, &rpcRes); err != nil {
+		return SpawnAgentResult{}, err
+	}
+
+	_ = f.Agents.SetLastDevice(usedScope, targetDevice)
+	if resolvedRepo != "" && resolvedRepo != "~" {
+		_ = f.Agents.RecordPath(targetDevice, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
+	}
+
+	var storedSess *agents.Session
+	if rpcRes.Session != nil {
+		if s, aErr := f.Agents.ApplyNodeEvent(targetDevice, agents.NodeEventPush{
+			Session:   *rpcRes.Session,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "spawned via fleet",
+		}); aErr == nil {
+			storedSess = &s
+		}
+	}
+	sid := ""
+	if storedSess != nil {
+		sid = storedSess.SessionID
+	}
+	return SpawnAgentResult{
+		SessionID:    sid,
+		TargetDevice: targetDevice,
+		Harness:      harness,
+		Backend:      cmp.Or(rpcRes.Backend, backend),
+		SessionName:  cmp.Or(rpcRes.Name, sessName),
+		RepoPath:     resolvedRepo,
+		RawID:        rpcRes.RawID,
+		Status:       "launched",
+		WorkerOnline: true,
+		Session:      storedSess,
+	}, nil
 }
 
-// KillAgent queues an agent kill job for target sessionID and deregisters it immediately.
+// FollowUpSession validates effective capabilities and dispatches a follow-up prompt over WS RPC.
+func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, from, target, message, mode string) (FollowUpResult, error) {
+	if caller == nil {
+		return FollowUpResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
+	}
+	text := strings.TrimSpace(message)
+	if text == "" {
+		return FollowUpResult{}, newFleetErr("follow-up message is required", http.StatusBadRequest)
+	}
+	normMode, err := agents.NormalizeFollowUpMode(mode)
+	if err != nil {
+		return FollowUpResult{}, err
+	}
+	sess, err := f.Agents.GetSession(target)
+	if err != nil {
+		return FollowUpResult{}, err
+	}
+	if !IsAdmin(caller) && sess.Device != caller.Name {
+		return FollowUpResult{}, newFleetErr(fmt.Sprintf("%s cannot control session on %s", caller.Name, sess.Device), http.StatusForbidden)
+	}
+	if capErr := agents.EvaluateFollowUpCapability(sess, normMode); capErr != nil {
+		return FollowUpResult{}, capErr
+	}
+	if f.Broker == nil {
+		return FollowUpResult{}, &agents.CapabilityError{
+			Code:       agents.ErrCodeDeviceOffline,
+			Status:     http.StatusServiceUnavailable,
+			Device:     sess.Device,
+			SessionID:  sess.SessionID,
+			Capability: "follow_up",
+			Reason:     fmt.Sprintf("node %q is offline", sess.Device),
+		}
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+	defer cancel()
+	var rpcRes agents.NodeFollowUpResult
+	if err := f.Broker.Call(rpcCtx, sess.Device, agents.RPCNodeFollowUp, agents.NodeFollowUpParams{
+		SessionID: sess.SessionID,
+		Harness:   sess.Harness,
+		Backend:   sess.Backend,
+		FullRawID: sess.FullRawID,
+		PID:       sess.PID,
+		Message:   text,
+		Mode:      normMode,
+		From:      cmp.Or(strings.TrimSpace(from), caller.Name),
+	}, &rpcRes); err != nil {
+		return FollowUpResult{}, err
+	}
+	return FollowUpResult{
+		SessionID: sess.SessionID,
+		Device:    sess.Device,
+		Accepted:  rpcRes.Accepted,
+		Via:       rpcRes.Via,
+		Mode:      cmp.Or(rpcRes.Mode, normMode),
+	}, nil
+}
+
+// AskSession dispatches a capability-checked follow-up and waits for the target's next TurnDigest final response.
+func (f *Fleet) AskSession(ctx context.Context, caller *registry.Device, from, target, question string, timeoutSec float64) (AskAgentResult, error) {
+	sess, err := f.Agents.GetSession(target)
+	if err != nil {
+		return AskAgentResult{}, err
+	}
+	prevTurns := sess.TurnCount
+	fu, err := f.FollowUpSession(ctx, caller, from, sess.SessionID, question, agents.FollowUpWakeIdle)
+	if err != nil {
+		return AskAgentResult{}, err
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	timeoutSec = min(timeoutSec, 180)
+	updated, timedOut, err := f.Agents.WaitForNextTurnDigest(ctx, sess.SessionID, prevTurns, time.Duration(timeoutSec*float64(time.Second)))
+	if err != nil {
+		return AskAgentResult{}, err
+	}
+	res := AskAgentResult{
+		SessionID:  sess.SessionID,
+		Device:     sess.Device,
+		Accepted:   fu.Accepted,
+		Via:        fu.Via,
+		TimedOut:   timedOut,
+		State:      updated.State,
+		StopReason: updated.StopReason,
+		TurnNumber: updated.TurnCount,
+	}
+	if !timedOut && updated.LastDigest != nil && updated.TurnCount > prevTurns {
+		res.Answered = true
+		res.Answer = updated.LastDigest.FinalAssistant
+		res.FilesModified = updated.LastDigest.FilesModified
+		res.GitDiffStat = updated.LastDigest.GitDiffStat
+	}
+	return res, nil
+}
+
+// ReadSessionArtifact fetches an artifact, git diff, or transcript directly from the target node over WS RPC.
+func (f *Fleet) ReadSessionArtifact(ctx context.Context, caller *registry.Device, target, kind, path string, finalOnly bool, lastN, maxChars int) (agents.NodeReadArtifactResult, error) {
+	if caller == nil {
+		return agents.NodeReadArtifactResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
+	}
+	sess, err := f.Agents.GetSession(target)
+	if err != nil {
+		return agents.NodeReadArtifactResult{}, err
+	}
+	if !IsAdmin(caller) && sess.Device != caller.Name {
+		return agents.NodeReadArtifactResult{}, newFleetErr(fmt.Sprintf("%s cannot read artifacts on %s", caller.Name, sess.Device), http.StatusForbidden)
+	}
+	if f.Broker == nil {
+		return agents.NodeReadArtifactResult{}, &agents.CapabilityError{
+			Code:       agents.ErrCodeDeviceOffline,
+			Status:     http.StatusServiceUnavailable,
+			Device:     sess.Device,
+			SessionID:  sess.SessionID,
+			Capability: "read_artifacts",
+			Reason:     fmt.Sprintf("node %q is offline", sess.Device),
+		}
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+	defer cancel()
+	var res agents.NodeReadArtifactResult
+	err = f.Broker.Call(rpcCtx, sess.Device, agents.RPCNodeReadArtifact, agents.NodeReadArtifactParams{
+		SessionID:      sess.SessionID,
+		Harness:        sess.Harness,
+		FullRawID:      sess.FullRawID,
+		CWD:            sess.CWD,
+		TranscriptPath: sess.TranscriptPath,
+		Kind:           kind,
+		Path:           path,
+		FinalOnly:      finalOnly,
+		LastN:          lastN,
+		MaxChars:       maxChars,
+	}, &res)
+	return res, err
+}
+
+// KillAgent closes target session immediately via WS RPC and marks it closed in Hub.
 func (f *Fleet) KillAgent(caller *registry.Device, sessionID string) (KillAgentResult, error) {
 	return f.KillAgentContext(context.Background(), caller, sessionID)
 }
 
-// KillAgentContext queues an agent kill job for target sessionID using ctx and deregisters it immediately.
+// KillAgentContext closes target session via WS RPC and marks it closed in Hub.
 func (f *Fleet) KillAgentContext(ctx context.Context, caller *registry.Device, sessionID string) (KillAgentResult, error) {
 	if caller == nil {
 		return KillAgentResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
@@ -259,38 +496,24 @@ func (f *Fleet) KillAgentContext(ctx context.Context, caller *registry.Device, s
 	if !IsAdmin(caller) && detail.Device != caller.Name {
 		return KillAgentResult{}, newFleetErr(fmt.Sprintf("%s cannot kill session on %s", caller.Name, detail.Device), http.StatusForbidden)
 	}
-	sessHarness, ok := session.NormalizeHarness(detail.Harness)
-	if !ok {
-		sessHarness = detail.Harness
+	online := f.Broker != nil && f.Broker.IsOnline(detail.Device)
+	if online {
+		rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+		defer cancel()
+		_ = f.Broker.Call(rpcCtx, detail.Device, agents.RPCNodeClose, agents.NodeCloseParams{
+			SessionID: detail.SessionID,
+			Harness:   detail.Harness,
+			Name:      detail.Name,
+			FullRawID: detail.FullRawID,
+			PID:       detail.PID,
+		}, nil)
 	}
-	targetPayload, _ := json.Marshal(session.KillTarget{
-		SessionID: detail.SessionID,
-		Harness:   sessHarness,
-		Name:      detail.Name,
-		FullRawID: detail.FullRawID,
-		PID:       detail.PID,
-	})
-	onlineWorkers, _ := f.Agents.OnlineWorkers(time.Now(), agents.WorkerOnlineWindow)
-	callerName := cmp.Or(caller.Name, "admin")
-	_, job, err := f.Agents.EnqueueJobContext(ctx, agents.Job{
-		Source:       "api",
-		Action:       "kill",
-		RequestedBy:  callerName,
-		TargetDevice: detail.Device,
-		Harness:      sessHarness,
-		SessionName:  cmp.Or(detail.Name, detail.FullRawID, detail.SessionID),
-		Prompt:       string(targetPayload),
-	})
-	if err != nil {
-		return KillAgentResult{}, err
-	}
-	_ = f.Agents.DeregisterAny(detail.SessionID)
+	_ = f.Agents.MarkSessionClosed(detail.SessionID, "closed_by_fleet")
 	return KillAgentResult{
 		OK:           true,
 		SessionID:    detail.SessionID,
 		Device:       detail.Device,
-		Job:          job,
-		WorkerOnline: onlineWorkers[detail.Device],
+		WorkerOnline: online,
 	}, nil
 }
 
@@ -327,7 +550,7 @@ func (f *Fleet) resolveKillAllParams(caller *registry.Device, rawHarness, rawDev
 	return agentHarness, sessHarness, targetDevice, nil
 }
 
-// KillAllAgents queues kill-all jobs across target device(s) and deregisters matching live sessions.
+// KillAllAgents closes matching live sessions immediately via WS RPC across online target devices.
 func (f *Fleet) KillAllAgents(ctx context.Context, caller *registry.Device, rawHarness, rawDevice string) (KillAllResult, error) {
 	if caller == nil {
 		return KillAllResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
@@ -340,72 +563,61 @@ func (f *Fleet) KillAllAgents(ctx context.Context, caller *registry.Device, rawH
 	if err != nil {
 		return KillAllResult{}, err
 	}
-	targetsByDevice := map[string][]session.KillTarget{}
+	targetsByDevice := map[string][]agents.NodeCloseParams{}
 	for _, s := range liveSessions {
-		h, ok := session.NormalizeHarness(s.Harness)
-		if !ok {
-			h = s.Harness
-		}
-		targetsByDevice[s.Device] = append(targetsByDevice[s.Device], session.KillTarget{
+		targetsByDevice[s.Device] = append(targetsByDevice[s.Device], agents.NodeCloseParams{
 			SessionID: s.SessionID,
-			Harness:   h,
+			Harness:   s.Harness,
 			Name:      s.Name,
 			FullRawID: s.FullRawID,
 			PID:       s.PID,
 		})
 	}
 
-	onlineWorkers, _ := f.Agents.OnlineWorkers(time.Now(), agents.WorkerOnlineWindow)
-	var targetDevices []string
+	var onlineDevices map[string]bool
+	if f.Broker != nil {
+		onlineDevices = f.Broker.OnlineDevices()
+	}
+	devSet := map[string]bool{}
 	if targetDevice != "" {
-		targetDevices = []string{targetDevice}
+		devSet[targetDevice] = true
 	} else {
-		devSet := map[string]bool{}
 		for d := range targetsByDevice {
 			devSet[d] = true
 		}
-		for d, online := range onlineWorkers {
+		for d, online := range onlineDevices {
 			if online {
 				devSet[d] = true
 			}
 		}
-		for d := range devSet {
-			targetDevices = append(targetDevices, d)
-		}
-		slices.Sort(targetDevices)
 	}
+	targetDevices := make([]string, 0, len(devSet))
+	for d := range devSet {
+		targetDevices = append(targetDevices, d)
+	}
+	slices.Sort(targetDevices)
 
-	callerName := cmp.Or(caller.Name, "admin")
-	var jobs []agents.Job
 	var offlineDevices []string
 	for _, dev := range targetDevices {
-		targetsJSON, _ := json.Marshal(targetsByDevice[dev])
-		_, job, jErr := f.Agents.EnqueueJobContext(ctx, agents.Job{
-			Source:       "api",
-			Action:       "kill-all",
-			RequestedBy:  callerName,
-			TargetDevice: dev,
-			Harness:      sessHarness,
-			SessionName:  "kill-all-" + sessHarness,
-			Prompt:       string(targetsJSON),
-		})
-		if jErr != nil {
-			return KillAllResult{}, jErr
-		}
-		jobs = append(jobs, job)
-		if !onlineWorkers[dev] {
+		if !onlineDevices[dev] {
 			offlineDevices = append(offlineDevices, dev)
+			continue
 		}
+		rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+		_ = f.Broker.Call(rpcCtx, dev, agents.RPCNodeCloseAll, agents.NodeCloseAllParams{
+			Harness: sessHarness,
+			Targets: targetsByDevice[dev],
+		}, nil)
+		cancel()
 	}
 	for _, s := range liveSessions {
-		_ = f.Agents.DeregisterAny(s.SessionID)
+		_ = f.Agents.MarkSessionClosed(s.SessionID, "closed_by_fleet")
 	}
 	return KillAllResult{
 		OK:             true,
 		Harness:        cmp.Or(agentHarness, "all"),
-		Deregistered:   len(liveSessions),
+		Closed:         len(liveSessions),
 		Devices:        targetDevices,
 		OfflineDevices: offlineDevices,
-		Jobs:           jobs,
 	}, nil
 }

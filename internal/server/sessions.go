@@ -1,0 +1,388 @@
+package server
+
+import (
+	"cmp"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/registry"
+)
+
+func decodedSessionPathParam(r *http.Request) string {
+	raw := r.PathValue("id")
+	if raw == "" {
+		return ""
+	}
+	if unesc, err := url.PathUnescape(raw); err == nil {
+		return unesc
+	}
+	return raw
+}
+
+func registerSessionRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	registerAgentConfigRoutes(mux, fleet, route)
+	registerAgentPathRoutes(mux, fleet, route)
+	registerSessionWatchRoutes(mux, fleet, route)
+
+	mux.HandleFunc("GET /v1/providers", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		res, err := fleet.ListProviders()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/sessions", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		inc := strings.ToLower(cmp.Or(q.Get("include_closed"), q.Get("include_stale")))
+		list, err := fleet.Agents.ListSessions(q.Get("device"), q.Get("repo"), q.Get("harness"), q.Get("state"), inc == "1" || inc == "true")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/spawn", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		var req core.SpawnAgentRequest
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.SpawnAgent(r.Context(), caller, req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/close-all", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		var req struct {
+			Harness string `json:"harness"`
+			Device  string `json:"device"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.KillAllAgents(r.Context(), caller, req.Harness, req.Device)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/sessions/{id}", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		detail, err := fleet.Agents.GetSessionDetail(decodedSessionPathParam(r), queryInt(r, "event_limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session": detail})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/rename", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		sid, slug, err := fleet.Agents.RenameSession(c.Name, core.IsAdmin(c), decodedSessionPathParam(r), req.Name)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"session_id": sid, "name": slug})
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/sessions/{id}/events", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var kinds []string
+		if raw := strings.TrimSpace(r.URL.Query().Get("kinds")); raw != "" {
+			kinds = strings.Split(raw, ",")
+		}
+		sess, evts, err := fleet.Agents.ListSessionEvents(decodedSessionPathParam(r), kinds, queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session_id": sess.SessionID, "events": evts})
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/sessions/{id}/artifacts", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		sess, arts, err := fleet.Agents.ListSessionArtifacts(decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session_id": sess.SessionID, "git_diff_stat": sess.GitDiffStat, "artifacts": arts})
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/sessions/{id}/artifacts/read", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		q := r.URL.Query()
+		finalOnly := strings.EqualFold(q.Get("final_only"), "true") || q.Get("final_only") == "1"
+		res, err := fleet.ReadSessionArtifact(
+			r.Context(), c, decodedSessionPathParam(r),
+			q.Get("kind"), q.Get("path"), finalOnly, queryInt(r, "last_n"), queryInt(r, "max_chars"),
+		)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/sessions/{id}/notes", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		sess, notes, err := fleet.Agents.ListSessionNotes(decodedSessionPathParam(r), queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session_id": sess.SessionID, "notes": notes})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/notes", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req struct {
+			Author string `json:"author"`
+			Body   string `json:"body"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		note, err := fleet.Agents.AddSessionNote(decodedSessionPathParam(r), cmp.Or(req.Author, c.Name), req.Body)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"note": note})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/follow-up", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req struct {
+			Message string `json:"message"`
+			Mode    string `json:"mode"`
+			From    string `json:"from"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.FollowUpSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req.Message, req.Mode)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/ask", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req struct {
+			Question string   `json:"question"`
+			Timeout  *float64 `json:"timeout"`
+			From     string   `json:"from"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.AskSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req.Question, optFloat(req.Timeout, 30.0))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/close", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		res, err := fleet.KillAgentContext(r.Context(), c, decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("GET /v1/usage", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		list, err := fleet.Agents.ListUsage()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"usage": list})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/usage", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		return handleUsagePost(w, r, fleet, c)
+	}))
+}
+
+func registerAgentConfigRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	var cfgMu sync.Mutex
+
+	mux.HandleFunc("GET /v1/agents/config", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		cfg, err := agents.LoadRoutingConfig(fleet.AgentConfigPath)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"config": cfg})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/agents/config", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var upd agents.RoutingConfigUpdate
+		if err := readJSONBody(r, &upd); err != nil {
+			return err
+		}
+		cfgMu.Lock()
+		defer cfgMu.Unlock()
+		prev, err := agents.LoadRoutingConfig(fleet.AgentConfigPath)
+		if err != nil {
+			return err
+		}
+		activeDevs, err := fleet.ActiveDeviceNames()
+		if err != nil {
+			return err
+		}
+		next, err := agents.ApplyRoutingUpdate(prev, upd, activeDevs)
+		if err != nil {
+			return err
+		}
+		if err := agents.SaveRoutingConfig(fleet.AgentConfigPath, next); err != nil {
+			return err
+		}
+		for dev, dc := range next.Devices {
+			if dc.WorkspaceDir != "" {
+				_ = fleet.Agents.RecordPath(dev, dc.WorkspaceDir, "", "agent_config", false)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"config": next})
+		return nil
+	}))
+}
+
+func registerSessionWatchRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/sessions/watches", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		q := r.URL.Query()
+		watcherDev := strings.TrimSpace(q.Get("watcher_device"))
+		watcherSess := strings.TrimSpace(q.Get("watcher"))
+		if watcherSess == "assistant" {
+			watcherDev = agents.AssistantDevice
+			watcherSess = ""
+		} else if watcherDev == "" && !core.IsAdmin(c) {
+			watcherDev = c.Name
+		}
+		watches, err := fleet.Agents.ListWatches(watcherDev, watcherSess, strings.TrimSpace(q.Get("target")))
+		if err != nil {
+			return err
+		}
+		if watches == nil {
+			watches = []agents.Watch{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"watches": watches})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/watches", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var raw struct {
+			Harness      string   `json:"harness"`
+			CWD          string   `json:"cwd"`
+			SessionID    *string  `json:"session_id"`
+			Channel      string   `json:"channel"`
+			Target       string   `json:"target"`
+			TargetDevice string   `json:"target_device"`
+			TargetName   string   `json:"target_name"`
+			Events       []string `json:"events"`
+			Once         bool     `json:"once"`
+			AllowPending bool     `json:"allow_pending"`
+		}
+		if err := readJSONBody(r, &raw); err != nil {
+			return err
+		}
+		watcherDev := c.Name
+		watcherSess := ""
+		if raw.SessionID != nil {
+			watcherSess = strings.TrimSpace(*raw.SessionID)
+		}
+		if raw.Channel != "" && core.IsAdmin(c) {
+			watcherDev = agents.AssistantDevice
+			watcherSess = agents.AssistantSessionID(raw.Channel)
+		} else if watcherSess == "" {
+			resolved, rErr := fleet.Agents.ResolveCallerSession(c.Name, cmp.Or(raw.Harness, "claude"), nil, raw.CWD)
+			if rErr != nil {
+				return rErr
+			}
+			watcherSess = resolved
+		}
+		watch, err := fleet.Agents.CreateWatch(agents.CreateWatchParams{
+			WatcherDevice:  watcherDev,
+			WatcherSession: watcherSess,
+			Target:         raw.Target,
+			TargetDevice:   raw.TargetDevice,
+			TargetName:     raw.TargetName,
+			Events:         raw.Events,
+			Once:           raw.Once,
+			AllowPending:   raw.AllowPending,
+		})
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"watch": watch})
+		return nil
+	}))
+
+	mux.HandleFunc("DELETE /v1/sessions/watches/{id}", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "by-target" {
+			id = ""
+		}
+		deleted, err := fleet.Agents.DeleteWatch(c.Name, core.IsAdmin(c), id, r.URL.Query().Get("watcher"), r.URL.Query().Get("target"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/watches/wait", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Target         string   `json:"target"`
+			TargetDevice   string   `json:"target_device"`
+			TargetName     string   `json:"target_name"`
+			Events         []string `json:"events"`
+			Timeout        *float64 `json:"timeout"`
+			IncludeCurrent bool     `json:"include_current"`
+			AllowPending   bool     `json:"allow_pending"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.Agents.WaitForSessionEvent(r.Context(), agents.WatchWaitParams{
+			Target:         req.Target,
+			TargetDevice:   req.TargetDevice,
+			TargetName:     req.TargetName,
+			Events:         req.Events,
+			Timeout:        optFloat(req.Timeout, 55.0),
+			IncludeCurrent: req.IncludeCurrent,
+			AllowPending:   req.AllowPending,
+		})
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+}

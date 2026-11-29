@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/slacker"
@@ -61,38 +60,19 @@ func TestCLISlackerManifestSetupAndSafeCleanup(t *testing.T) {
 		t.Fatalf("unexpected slacker setup output:\n%s", out.String())
 	}
 
-	// Verify agents jobs cleanup prunes terminal jobs & slacker cleanup runs safely while preserving repo files.
+	// Verify slacker cleanup --dry-run runs safely while preserving repo files.
 	repoFile := filepath.Join(tmp, "keep.txt")
 	_ = os.WriteFile(repoFile, []byte("keep"), 0o644)
 
-	_, j, _ := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
-		Source: "slack", DedupeKey: "EvCLI1", TargetDevice: "mini",
-		RepoPath: tmp, Harness: "claude", SessionName: "slack-c111-1-1", Prompt: "hi",
-		Meta: map[string]string{"channel_id": "C111", "message_ts": "1.1"},
-	})
-	_, _ = f.Agents.RecordJobReceipt("mini", agents.JobReceipt{
-		JobID: j.ID, ReceiptID: "r1", SessionName: j.SessionName, Backend: "tmux", Status: "launched",
-	})
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"agents", "jobs", "cleanup", "--yes"}, &IO{
-		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf,
-	})
-	if rc != 0 {
-		t.Fatalf("agents jobs cleanup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-	if _, err := os.Stat(repoFile); err != nil {
-		t.Fatalf("cleanup must preserve repo files: %v", err)
-	}
-	if jobs, _ := f.Agents.ListJobs("", "", "", 10); len(jobs) != 0 {
-		t.Fatalf("expected terminal job pruned, got %+v", jobs)
-	}
 	out.Reset()
 	errBuf.Reset()
 	if rc := Run([]string{"slacker", "cleanup", "--dry-run"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc != 0 {
 		t.Fatalf("slacker cleanup --dry-run failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
+	if _, err := os.Stat(repoFile); err != nil {
+		t.Fatalf("cleanup must preserve repo files: %v", err)
+	}
+	_ = f
 }
 
 func TestCLISlackerMultiAccountReadSend(t *testing.T) {

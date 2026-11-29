@@ -230,7 +230,6 @@ function renderTopbar(ov, activeSection) {
       const overflowAttention = Boolean(
         ov &&
           ((ov.devices && (ov.devices.expiring_soon > 0 || ov.devices.outdated > 0)) ||
-            (ov.agent_jobs && ov.agent_jobs.failed_jobs > 0) ||
             (ov.slacker && ov.slacker.failed_jobs > 0)),
       );
       mobileNav.appendChild(

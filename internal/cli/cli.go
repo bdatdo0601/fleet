@@ -30,14 +30,15 @@ Commands:
   ddns            (lighthouse) keep the public DNS name pointed at home
   tls             (lighthouse/admin) manage Let's Encrypt HTTPS cert & private mesh DNS
   status          show this machine's fleet status
-  agents          list, inspect, message, spawn, or kill AI agent sessions across the fleet
+  node            run or manage the per-Mac fleet node session daemon (install|start|stop|status|logs)
+  agents          list, inspect, follow-up, ask, spawn, or close AI agent sessions across the fleet
   usage           show quota and usage status across claude, codex, and antigravity
   session         manage detached Claude, Antigravity (agy), and Codex sessions
   events          list, tail, or emit authoritative Fleet events
-  slacker         lighthouse Slack Socket Mode dispatcher & Mac task workers
+  slacker         lighthouse Slack Socket Mode dispatcher
   assistant       always-on lighthouse personal assistant, Obsidian skills & approvals
   memory          manage shared fleet agent memory and LLM curation
-  mcp             manage skills, lifecycle hooks, and agent relay for claude, codex, and antigravity
+  mcp             manage skills and lifecycle hooks for claude, codex, and antigravity
   agent-hook      (internal) handle a harness lifecycle hook
   version         print fleet version
 `
@@ -68,6 +69,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"set-profile":    cmdSetProfile,
 		"sync":           cmdSync,
 		"status":         cmdStatus,
+		"node":           cmdNode,
 		"ddns":           cmdDDNS,
 		"tls":            cmdTLS,
 		"edge":           cmdEdge,

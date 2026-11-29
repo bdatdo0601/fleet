@@ -165,8 +165,12 @@ func activateNodeRuntime(cio *IO, owner, root, syncWorkDir string, serve bool) (
 	if mcpUpdated, err := mcpinstall.Install(mcpinstall.InstallOpts{}); err == nil && len(mcpUpdated) > 0 {
 		cio.info(fmt.Sprintf("configured agent skills & hooks (%d file(s))", len(mcpUpdated)))
 	}
-	if _, rErr := installAgentRelayLaunchAgent(paths.LauncherPath(), mcpinstall.DetectHarnesses("", false)); rErr != nil {
-		cio.printf("warning: agent relay LaunchAgent: %v\n", rErr)
+	if os.Geteuid() != 0 {
+		if _, _, nErr := installNodeLaunchAgent("auto", "", "setup", cio); nErr != nil {
+			cio.printf("warning: fleet node LaunchAgent: %v\n", nErr)
+		}
+	} else {
+		cio.info("tip: run 'fleet node install' as your logged-in Mac user to start the session daemon")
 	}
 	return instBin, nil
 }

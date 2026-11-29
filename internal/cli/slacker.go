@@ -24,7 +24,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/system"
-	"github.com/bdatdo0601/fleet/internal/worker"
 )
 
 func slackerUsageText() string {
@@ -56,7 +55,7 @@ Runtime & Service (lighthouse Socket Mode listener):
   cleanup   [--uninstall] [--dry-run] [--yes]
                                         clean local listener lock (and optionally uninstall service)
 
-Note: Agent workers, job queues, and machine routing now live under 'fleet agents <worker|jobs|routing>'.
+Note: Node daemons, sessions, and machine routing now live under 'fleet node' and 'fleet agents'.
 `
 }
 
@@ -560,52 +559,12 @@ func cmdSlackerListen(args []string, cio *IO) error {
 	})
 }
 
-func cmdSlackerWorker(args []string, cio *IO) error {
-	_, _ = fmt.Fprintln(cio.Stderr, "warning: 'fleet slacker worker' is deprecated; run 'fleet agents worker install' to migrate to fleet-worker")
-	fs := flag.NewFlagSet("slacker worker", flag.ContinueOnError)
-	once := fs.Bool("once", false, "poll once and exit")
-	pollTimeout := fs.Float64("poll-timeout", 30.0, "long-poll seconds per request")
-	useRex := fs.Bool("use-rex", false, "force Rex for launched sessions (runs agy CLI in Rex instead of Antigravity app)")
-	useTmux := fs.Bool("use-tmux", false, "force tmux for launched sessions")
-	policyFlag := fs.String("policy", "", "fallback permission policy when job policy is unset (auto|bypass|safe)")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet slacker worker [--once] [--poll-timeout S] [--use-rex | --use-tmux] [--policy auto|bypass|safe]")
-	}
-	if *useRex && *useTmux {
-		return fmt.Errorf("--use-rex and --use-tmux cannot be combined")
-	}
-	pol, err := session.ParsePolicy(*policyFlag, session.PolicyAuto)
-	if err != nil {
-		return err
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return worker.RunWorker(ctx, worker.Opts{
-		Once:             *once,
-		PollTimeout:      *pollTimeout,
-		UseRex:           *useRex,
-		UseTmux:          *useTmux,
-		Policy:           pol,
-		RefreshShellPath: true,
-		Stdout:           cio.Stdout,
-		Stderr:           cio.Stderr,
-	})
-}
-
 func isSlackerLighthouse() bool {
 	if node, nErr := client.LoadNode(); nErr == nil {
 		return strings.HasPrefix(node.API, "http://127.0.0.1")
 	}
 	_, sErr := os.Stat(filepath.Join(paths.StateDir(), "fleet.db"))
 	return sErr == nil
-}
-
-func slackerWorkerLogPath() string {
-	return filepath.Join(paths.SlackerLocalStateDir(), "worker.log")
 }
 
 func cmdSlackerServiceInstall(args []string, cio *IO) error {
@@ -1082,7 +1041,6 @@ func cmdSlacker(args []string, cio *IO) error {
 		"read":     cmdSlackerRead,
 		"send":     cmdSlackerSend,
 		"listen":   cmdSlackerListen,
-		"worker":   cmdSlackerWorker,
 		"service":  cmdSlackerService,
 		"cleanup":  cmdSlackerCleanup,
 	}

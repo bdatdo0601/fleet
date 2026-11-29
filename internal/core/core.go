@@ -168,6 +168,7 @@ type Fleet struct {
 	SlackerConfigPath string
 	Registry          *registry.Registry
 	Agents            *agents.Hub
+	Broker            *agents.NodeBroker
 	Memory            *memory.Store
 	Curator           *memory.Curator
 	Embedder          *memory.Embedder
@@ -199,6 +200,7 @@ func OpenRegistryOnly(root string) (*Fleet, error) {
 		AgentConfigPath:   filepath.Join(root, "agents.json"),
 		SlackerConfigPath: filepath.Join(root, "slacker.json"),
 		Registry:          reg,
+		Broker:            agents.NewNodeBroker(),
 	}, nil
 }
 
@@ -248,13 +250,13 @@ func Open(root string) (*Fleet, error) {
 		SlackerConfigPath: filepath.Join(root, "slacker.json"),
 		Registry:          reg,
 		Agents:            hub,
+		Broker:            agents.NewNodeBroker(),
 		Memory:            mem,
 		Curator:           curator,
 		Embedder:          embedder,
 		Slacker:           slk,
 		Events:            evBus,
 	}
-	f.migrateSlackerRoutingAndJobsOnce()
 	f.wireEvents()
 	astEngine, err := assistant.Open(
 		filepath.Join(root, "assistant.db"),
@@ -298,14 +300,6 @@ func (f *Fleet) backfillPathsOnce() {
 					}
 				}
 			}
-		}
-	}
-	if jobs, err := f.Agents.ListJobs("", "", "", 500); err == nil {
-		for _, j := range jobs {
-			if j.RepoPath == "" || j.Action == "kill" || j.Action == "kill-all" {
-				continue
-			}
-			_ = f.Agents.RecordPath(j.TargetDevice, j.RepoPath, agents.RepoNameFromPath(j.RepoPath), "spawn", true)
 		}
 	}
 	_ = f.Registry.SetSetting("paths_backfilled", "1")

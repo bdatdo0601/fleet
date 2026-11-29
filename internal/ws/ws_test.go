@@ -287,3 +287,55 @@ func TestDialWSHandshakeTimeout(t *testing.T) {
 		t.Fatalf("DialWS did not honor handshake deadline promptly")
 	}
 }
+
+func TestServerUpgradeBidirectionalAndPing(t *testing.T) {
+	srvErr := make(chan error, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := Upgrade(w, r)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if err := conn.WritePing([]byte("keepalive")); err != nil {
+			srvErr <- err
+			return
+		}
+		msg, err := conn.ReadText(r.Context())
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		srvErr <- conn.WriteText([]byte("echo:" + string(msg)))
+	})
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := DialWS(ctx, "ws://"+ln.Addr().String()+"/ws", nil)
+	if err != nil {
+		t.Fatalf("DialWS failed: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if err := c.WriteText([]byte("hello-node")); err != nil {
+		t.Fatalf("WriteText: %v", err)
+	}
+	got, err := c.ReadText(ctx)
+	if err != nil {
+		t.Fatalf("ReadText: %v", err)
+	}
+	if string(got) != "echo:hello-node" {
+		t.Fatalf("got %q, want echo:hello-node", string(got))
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatalf("server error: %v", err)
+	}
+}

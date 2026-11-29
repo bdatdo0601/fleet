@@ -34,7 +34,6 @@ func buildSlackerSummary(fleet *core.Fleet) map[string]any {
 		return map[string]any{"configured": false, "enabled": false, "accounts": 0}
 	}
 	view := cfg.View()
-	counts, _ := fleet.Agents.JobCounts("slack")
 	runtimes, _ := fleet.Slacker.ListRuntimes()
 	listenerConnected := false
 	for _, rt := range runtimes {
@@ -50,8 +49,6 @@ func buildSlackerSummary(fleet *core.Fleet) map[string]any {
 		"listener_connected": listenerConnected,
 		"channels":           len(view.Channels),
 		"emojis":             len(view.Emojis),
-		"queued_jobs":        counts["queued"],
-		"failed_jobs":        counts["failed"],
 	}
 }
 
@@ -123,7 +120,6 @@ func registerSlackerRoutes(
 ) {
 	registerSlackerAdminRoutes(mux, fleet, route)
 	registerSlackerAgentRoutes(mux, fleet, route)
-	registerSlackerLegacyWorkerAliases(mux, fleet, route)
 }
 
 func registerSlackerAdminRoutes(
@@ -142,14 +138,9 @@ func registerSlackerAdminRoutes(
 		if err != nil {
 			return err
 		}
-		counts, err := fleet.Agents.JobCounts("slack")
-		if err != nil {
-			return err
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"config":   cfg.View(),
 			"runtimes": runtimes,
-			"counts":   counts,
 		})
 		return nil
 	}))
@@ -198,17 +189,6 @@ func registerSlackerAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"config": next.View()})
 		return nil
 	}))
-}
-
-// registerSlackerLegacyWorkerAliases keeps /v1/slacker/worker/{poll,receipt} working for Macs
-// running an older slacker-worker LaunchAgent during rollout.
-func registerSlackerLegacyWorkerAliases(
-	mux *http.ServeMux,
-	fleet *core.Fleet,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("POST /v1/slacker/worker/poll", route(false, handleAgentWorkerPoll(fleet)))
-	mux.HandleFunc("POST /v1/slacker/worker/receipt", route(false, handleAgentWorkerReceipt(fleet)))
 }
 
 func registerSlackerAgentRoutes(

@@ -474,9 +474,14 @@ func Install(opts InstallOpts) ([]string, error) {
 
 	if slices.Contains(harnesses, "antigravity") {
 		handler := map[string]any{"type": "command", "command": cmdBin + " agent-hook --harness antigravity", "timeout": 5}
-		cleanupSpecs = append(cleanupSpecs, jsonEditSpec{filepath.Join(".gemini", "config", "mcp_config.json"), func(d map[string]any) bool {
-			return deleteFleetKey(d, "mcpServers")
-		}})
+		cleanupSpecs = append(cleanupSpecs,
+			jsonEditSpec{filepath.Join(".gemini", "config", "mcp_config.json"), func(d map[string]any) bool {
+				return deleteFleetKey(d, "mcpServers")
+			}},
+			jsonEditSpec{filepath.Join(".gemini", "config", "config.json"), func(d map[string]any) bool {
+				return deleteFleetKey(d, "sidecars")
+			}},
+		)
 		createSpecs = append(createSpecs,
 			jsonEditSpec{filepath.Join(".gemini", "config", "hooks.json"), func(d map[string]any) bool {
 				d["fleet"] = map[string]any{
@@ -488,35 +493,19 @@ func Install(opts InstallOpts) ([]string, error) {
 				}
 				return true
 			}},
-			jsonEditSpec{filepath.Join(".gemini", "config", "sidecars", "fleet", "sidecar.json"), func(d map[string]any) bool {
-				d["display_name"] = "Fleet Message Relay"
-				d["description"] = "Delivers incoming Fleet peer messages directly to Antigravity conversations via agentapi."
-				d["command"] = cmdBin
-				d["args"] = []string{"agents", "relay", "--harness", "antigravity"}
-				d["restart_policy"] = "always"
-				return true
-			}},
-			jsonEditSpec{filepath.Join(".gemini", "config", "config.json"), func(d map[string]any) bool {
-				sidecars := subMap(d, "sidecars", true)
-				if sidecars == nil {
-					return false
-				}
-				fleetSidecar := subMap(sidecars, "fleet", true)
-				if fleetSidecar == nil {
-					return false
-				}
-				if enabled, ok := fleetSidecar["enabled"].(bool); ok && enabled {
-					return false
-				}
-				fleetSidecar["enabled"] = true
-				return true
-			}},
 		)
 	}
 
 	cleaned, err := applyEdits(targetHome, opts.UID, opts.GID, false, cleanupSpecs)
 	if err != nil {
 		return nil, err
+	}
+	if slices.Contains(harnesses, "antigravity") {
+		sidecarFile := filepath.Join(targetHome, ".gemini", "config", "sidecars", "fleet", "sidecar.json")
+		if err := os.Remove(sidecarFile); err == nil {
+			changed = append(changed, sidecarFile)
+			_ = os.Remove(filepath.Dir(sidecarFile))
+		}
 	}
 	edited, err := applyEdits(targetHome, opts.UID, opts.GID, true, createSpecs)
 	if err != nil {
@@ -684,22 +673,11 @@ func Status(home string) map[string]bool {
 		return ok
 	}
 
-	hasAntigravitySidecar := func() bool {
-		if !hasKey(filepath.Join(".gemini", "config", "sidecars", "fleet", "sidecar.json"), "", "command") {
-			return false
-		}
-		d, _ := loadJSON(filepath.Join(targetHome, ".gemini", "config", "config.json"))
-		sidecars := subMap(d, "sidecars", false)
-		fleetCfg := subMap(sidecars, "fleet", false)
-		enabled, _ := fleetCfg["enabled"].(bool)
-		return enabled
-	}
-
 	codexTOMLRaw, _ := os.ReadFile(filepath.Join(targetHome, ".codex", "config.toml"))
 	return map[string]bool{
 		"claude":      hasFleetHook(filepath.Join(".claude", "settings.json"), "claude") && hasAllSkills(filepath.Join(targetHome, ".claude", "skills")),
 		"codex":       codexHooksEnabled(string(codexTOMLRaw)) && hasFleetHook(filepath.Join(".codex", "hooks.json"), "codex") && hasAllSkills(filepath.Join(targetHome, ".codex", "skills")),
-		"antigravity": hasKey(filepath.Join(".gemini", "config", "hooks.json"), "", "fleet") && hasAntigravitySidecar() && hasAllSkills(filepath.Join(targetHome, ".gemini", "config", "skills")),
+		"antigravity": hasKey(filepath.Join(".gemini", "config", "hooks.json"), "", "fleet") && hasAllSkills(filepath.Join(targetHome, ".gemini", "config", "skills")),
 	}
 }
 

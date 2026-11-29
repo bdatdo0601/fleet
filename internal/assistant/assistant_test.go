@@ -43,6 +43,10 @@ func (f *fakeDeps) LighthouseWorkerStatus() LighthouseWorkerStatus {
 	return f.lhWorker
 }
 
+func (f *fakeDeps) ListProviders() (any, error) {
+	return map[string]any{"nodes": []map[string]any{{"device": "laptop", "online": true}}}, nil
+}
+
 func (f *fakeDeps) ListAgents(_, _, _, _ string, _ bool) (any, error) {
 	return []map[string]any{{"name": "auth-worker", "device": "laptop", "state": "waiting_permission"}}, nil
 }
@@ -51,20 +55,40 @@ func (f *fakeDeps) InspectAgent(target string) (any, error) {
 	return map[string]any{"target": target, "state": "idle"}, nil
 }
 
+func (f *fakeDeps) ListSessionEvents(target string, kinds []string, _ int) (any, error) {
+	return map[string]any{"session_id": target, "kinds": kinds, "events": []any{}}, nil
+}
+
+func (f *fakeDeps) ListSessionArtifacts(target string) (any, error) {
+	return map[string]any{"session_id": target, "artifacts": []any{}}, nil
+}
+
+func (f *fakeDeps) ReadSessionArtifact(_ context.Context, target, kind, path string, _ bool, _, _ int) (any, error) {
+	return map[string]any{"session_id": target, "kind": kind, "path": path, "content": "artifact body"}, nil
+}
+
+func (f *fakeDeps) ListSessionNotes(target string, _ int) (any, error) {
+	return map[string]any{"session_id": target, "notes": []any{}}, nil
+}
+
+func (f *fakeDeps) AddSessionNote(target, author, body string) (any, error) {
+	return map[string]any{"session_id": target, "author": author, "body": body}, nil
+}
+
 func (f *fakeDeps) FetchAgentTranscript(_ context.Context, req AgentTranscriptRequest) (any, error) {
 	return map[string]any{
 		"session_id":     req.Target,
-		"source":         "local_transcript",
+		"source":         "node_ws_rpc",
 		"total_items":    1,
 		"returned_items": 1,
 		"items":          []map[string]any{{"role": "assistant", "text": "full transcript output"}},
 	}, nil
 }
 
-func (f *fakeDeps) SendAgentMessage(fromChannel, to, body, threadID string, replyTo *int64) (any, error) {
+func (f *fakeDeps) FollowUpAgent(_ context.Context, fromChannel, to, message, mode string) (any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	msg := map[string]any{"from_channel": fromChannel, "to": to, "body": body, "thread_id": threadID, "reply_to": replyTo}
+	msg := map[string]any{"from_channel": fromChannel, "to": to, "message": message, "mode": mode, "accepted": true}
 	f.sentMessages = append(f.sentMessages, msg)
 	return msg, nil
 }
@@ -2110,7 +2134,7 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 	deps.lhWorker.WorkerOnline = false
 	msgsOffline := eng.buildPromptMessages(t.Context(), *ch, nil, DefaultAliases())
 	sysOffline := fmt.Sprint(msgsOffline[0].Content)
-	if !strings.Contains(sysOffline, "Lighthouse Host Worker (mini, offline)") || !strings.Contains(sysOffline, "worker-install") {
+	if !strings.Contains(sysOffline, "Lighthouse Host Worker (mini, offline)") || !strings.Contains(sysOffline, "fleet node install") {
 		t.Fatalf("expected offline worker guidance in prompt, got: %s", sysOffline)
 	}
 

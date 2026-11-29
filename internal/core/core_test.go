@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -301,8 +302,57 @@ func TestLegacyFleetDBMigrationAndNumericSort(t *testing.T) {
 	}
 }
 
-func TestSpawnAgentLighthouseDefaultsRepoToHome(t *testing.T) {
+type fakeCoreNodeConn struct {
+	broker  *agents.NodeBroker
+	handler func(agents.RPCRequest) agents.RPCResponse
+}
+
+func (c *fakeCoreNodeConn) WriteText(data []byte) error {
+	var f agents.NodeFrame
+	if json.Unmarshal(data, &f) == nil && f.Type == "rpc_req" && f.RPCReq != nil && c.handler != nil {
+		go func(req agents.RPCRequest) {
+			resp := c.handler(req)
+			resp.ID = req.ID
+			c.broker.HandleRPCResponse(resp)
+		}(*f.RPCReq)
+	}
+	return nil
+}
+
+func (c *fakeCoreNodeConn) Close() error { return nil }
+
+func TestSpawnAgentLighthouseDefaultsRepoToHomeAndFailsFastOffline(t *testing.T) {
 	f, _, _ := newTestFleet(t)
+
+	// Offline target fails fast with device_offline.
+	if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+		Device: "mini",
+		Prompt: "install uv",
+	}); err == nil {
+		t.Fatal("expected device_offline error when node disconnected")
+	} else if capErr, ok := errors.AsType[*agents.CapabilityError](err); !ok || capErr.Code != agents.ErrCodeDeviceOffline {
+		t.Fatalf("expected device_offline CapabilityError, got %T %v", err, err)
+	}
+
+	// Register mock connected lighthouse node and verify default harness=agy, backend=app, repo=~.
+	f.Broker.Register("mini", &fakeCoreNodeConn{
+		broker: f.Broker,
+		handler: func(req agents.RPCRequest) agents.RPCResponse {
+			var p agents.NodeSpawnParams
+			_ = json.Unmarshal(req.Params, &p)
+			res, _ := json.Marshal(agents.NodeSpawnResult{
+				Backend: p.Backend,
+				RawID:   "conv-lh-1",
+				Name:    p.Name,
+				Session: &agents.SessionSnapshot{
+					Harness: p.Harness, Backend: p.Backend, RawID: "conv-lh-1",
+					CWD: p.RepoPath, Name: p.Name, ExplicitName: true, State: "working",
+				},
+			})
+			return agents.RPCResponse{Result: res}
+		},
+	}, agents.NodeHello{Device: "mini", Providers: agents.DefaultProviderProfiles()})
+
 	res, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
 		Device: "mini",
 		Prompt: "install uv",
@@ -310,8 +360,8 @@ func TestSpawnAgentLighthouseDefaultsRepoToHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SpawnAgent on lighthouse failed: %v", err)
 	}
-	if res.Job.TargetDevice != "mini" || res.Job.Harness != "agy" || res.Job.RepoPath != "~" {
-		t.Fatalf("expected TargetDevice=mini Harness=agy RepoPath=~, got %+v", res.Job)
+	if res.TargetDevice != "mini" || res.Harness != "agy" || res.Backend != "app" || res.RepoPath != "~" {
+		t.Fatalf("expected TargetDevice=mini Harness=agy Backend=app RepoPath=~, got %+v", res)
 	}
 	if list, err := f.Agents.ListPaths("mini", ""); err != nil || len(list) != 0 {
 		t.Fatalf("expected ~ not recorded as project repo path, got %+v (err=%v)", list, err)
@@ -365,16 +415,17 @@ func TestSpawnAndKillAgentAuthBoundaries(t *testing.T) {
 	}
 
 	// Register a session on office and verify non-admin laptop cannot kill it.
-	hbRes, err := f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device:  "office",
-		Harness: "claude",
-		RawID:   "sess1",
-		State:   "working",
+	sess, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude",
+			RawID:   "sess1",
+			State:   "working",
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.KillAgent(laptopDev, hbRes.SessionID); err == nil {
+	if _, err := f.KillAgent(laptopDev, sess.SessionID); err == nil {
 		t.Fatal("expected non-admin cross-device KillAgent to fail")
 	} else if fe, ok := errors.AsType[*FleetError](err); !ok || fe.Status != 403 {
 		t.Fatalf("expected 403 FleetError, got %v", err)

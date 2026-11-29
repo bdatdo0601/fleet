@@ -241,53 +241,6 @@ func recordPathExecLocked(eq sqlExecQuerier, device, rawPath, repo, source, nowI
 	return err
 }
 
-func loadSessionPathSeeds(eq sqlExecQuerier) ([]struct{ device, cwd, repo, startedAt, updatedAt string }, error) {
-	rows, err := eq.Query(
-		`SELECT device, cwd, repo, started_at, updated_at
-		 FROM agent_sessions
-		 WHERE cwd != '' AND cwd != '/'
-		 ORDER BY updated_at ASC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var seeds []struct{ device, cwd, repo, startedAt, updatedAt string }
-	for rows.Next() {
-		var r struct{ device, cwd, repo, startedAt, updatedAt string }
-		if err := rows.Scan(&r.device, &r.cwd, &r.repo, &r.startedAt, &r.updatedAt); err != nil {
-			return nil, err
-		}
-		seeds = append(seeds, r)
-	}
-	return seeds, rows.Err()
-}
-
-func backfillPathsFromSessions(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var count int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM agent_paths`).Scan(&count); err != nil || count > 0 {
-		return err
-	}
-	seeds, err := loadSessionPathSeeds(tx)
-	if err != nil {
-		return err
-	}
-	for _, s := range seeds {
-		ts := cmp.Or(s.updatedAt, s.startedAt, registry.NowISO())
-		if err := recordPathExecLocked(tx, s.device, s.cwd, s.repo, "heartbeat", ts, true); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
 // RecordPath records or updates a tracked directory/repository on device.
 func (h *Hub) RecordPath(device, rawPath, repo, source string, bumpCount bool) error {
 	norm := NormalizeTrackedPath(rawPath)
@@ -392,7 +345,7 @@ func (h *Hub) DeletePath(device, rawPath string) (bool, error) {
 	return false, nil
 }
 
-// KnownRepos returns sorted distinct non-empty repository names across agent_paths and agent_sessions.
+// KnownRepos returns sorted distinct non-empty repository names across agent_paths and sessions.
 func (h *Hub) KnownRepos(device string) ([]string, error) {
 	dev := strings.TrimSpace(device)
 	h.mu.Lock()
@@ -424,14 +377,14 @@ func (h *Hub) KnownRepos(device string) ([]string, error) {
 		if err := collect(`SELECT DISTINCT repo FROM agent_paths WHERE device = ? AND repo != ''`, dev); err != nil {
 			return nil, err
 		}
-		if err := collect(`SELECT DISTINCT repo FROM agent_sessions WHERE device = ? AND repo != ''`, dev); err != nil {
+		if err := collect(`SELECT DISTINCT repo FROM sessions WHERE device = ? AND repo != ''`, dev); err != nil {
 			return nil, err
 		}
 	} else {
 		if err := collect(`SELECT DISTINCT repo FROM agent_paths WHERE repo != ''`); err != nil {
 			return nil, err
 		}
-		if err := collect(`SELECT DISTINCT repo FROM agent_sessions WHERE repo != ''`); err != nil {
+		if err := collect(`SELECT DISTINCT repo FROM sessions WHERE repo != ''`); err != nil {
 			return nil, err
 		}
 	}

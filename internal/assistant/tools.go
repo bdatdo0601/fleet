@@ -20,6 +20,7 @@ import (
 // SpawnAgentRequest describes an assistant-initiated remote coding session launch.
 type SpawnAgentRequest struct {
 	Harness  string `json:"harness"`
+	Backend  string `json:"backend,omitempty"`
 	Name     string `json:"name,omitempty"`
 	Device   string `json:"device,omitempty"`
 	RepoPath string `json:"repo_path,omitempty"`
@@ -29,11 +30,13 @@ type SpawnAgentRequest struct {
 	UseTmux  bool   `json:"use_tmux,omitempty"`
 }
 
-// SpawnAgentResult reports the queued Slacker job and target Mac worker availability.
+// SpawnAgentResult reports the launched session on the target Mac node.
 type SpawnAgentResult struct {
-	JobID        string `json:"job_id"`
+	JobID        string `json:"job_id,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
 	TargetDevice string `json:"target_device"`
 	Harness      string `json:"harness"`
+	Backend      string `json:"backend,omitempty"`
 	SessionName  string `json:"session_name"`
 	RepoPath     string `json:"repo_path"`
 	Status       string `json:"status"`
@@ -85,10 +88,16 @@ type AgentTranscriptRequest struct {
 
 // FleetDeps abstracts Fleet subsystem access so assistant does not import core/slacker/agents directly.
 type FleetDeps interface {
+	ListProviders() (any, error)
 	ListAgents(device, repo, harness, state string, includeStale bool) (any, error)
 	InspectAgent(target string) (any, error)
+	ListSessionEvents(target string, kinds []string, limit int) (any, error)
+	ListSessionArtifacts(target string) (any, error)
+	ReadSessionArtifact(ctx context.Context, target, kind, path string, finalOnly bool, lastN, maxChars int) (any, error)
+	ListSessionNotes(target string, limit int) (any, error)
+	AddSessionNote(target, author, body string) (any, error)
 	FetchAgentTranscript(ctx context.Context, req AgentTranscriptRequest) (any, error)
-	SendAgentMessage(fromChannel, to, body, threadID string, replyTo *int64) (any, error)
+	FollowUpAgent(ctx context.Context, fromChannel, to, message, mode string) (any, error)
 	AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error)
 	ListPaths(device, query string, limit int) (any, error)
 	SpawnAgent(ctx context.Context, req SpawnAgentRequest) (SpawnAgentResult, error)
@@ -190,15 +199,35 @@ func (e *Engine) buildToolSpecs(ctx context.Context) []ToolSpec {
 
 func fleetToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("fleet_list_agents", "List active Fleet AI agent sessions across Macs. state=\"idle\" means the agent finished its last turn and is waiting for input; state_changed_at/state_age_seconds show when it entered that state while updated_at/age_seconds reflect periodic liveness pings.", schemaObj(map[string]any{
+		makeToolSpec("fleet_providers", "List connected Fleet node daemons (`fleet node`), their online status, and static/runtime provider capability profiles (`agy:app`, `codex:rex`, `claude:rex`, `tmux`). Use this before spawning or following up to choose the best provider/backend.", schemaObj(map[string]any{})),
+		makeToolSpec("fleet_list_agents", "List active Fleet AI agent sessions across Macs with their state (working, waiting_permission, waiting_question, idle, closed), effective_capabilities, git_diff_stat, and last_digest.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "repo": strProp("Optional repo filter"),
-			"harness": strProp("Optional harness filter"), "state": strProp("Optional state filter (working, waiting, idle)"),
-			"include_stale": boolProp("Include recently exited/stale sessions"),
+			"harness": strProp("Optional provider filter (agy, claude, codex)"), "state": strProp("Optional state filter (working, waiting, idle, closed)"),
+			"include_stale": boolProp("Include recently closed sessions"),
 		})),
-		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, pending prompt, and recent tail. state=\"idle\" means the last turn finished; use state_changed_at/state_age_seconds to tell when it finished rather than updated_at/age_seconds. Tail entries may be truncated for long responses; call fleet_agent_transcript when you need the complete untruncated transcript or final reply.", schemaObj(map[string]any{
+		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, effective_capabilities, last_digest, artifact manifest, shared notes, and recent filtered events. Call fleet_session_artifacts or fleet_agent_transcript when you need full plan/diff/transcript bodies.", schemaObj(map[string]any{
 			"agent_id": strProp("Session name, device/name, title, or session_id"),
 		}, "agent_id")),
-		makeToolSpec("fleet_agent_transcript", "Fetch the full untruncated transcript (or full final assistant response) for a Fleet agent session on the lighthouse or any online remote Mac. Use final_only=true to retrieve a long final report without tool-call noise, or paginate with offset/limit/last_n.", schemaObj(map[string]any{
+		makeToolSpec("fleet_session_events", "Read filtered ACP v2-shaped telemetry events for a session (state_update, turn_digest, plan_update, artifact_update, diff_summary, tool_error, note_update) without raw tool-call noise.", schemaObj(map[string]any{
+			"agent_id": strProp("Session name, device/name, title, or session_id"),
+			"kinds":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional event kind filter"},
+			"limit":    intProp("Maximum events to return (default 30)"),
+		}, "agent_id")),
+		makeToolSpec("fleet_session_artifacts", "List or read a session's indexed artifacts (Agy brain plans/walkthroughs, Claude plans, live git diff, or transcript) directly over the node WebSocket without waking the session.", schemaObj(map[string]any{
+			"agent_id":   strProp("Session name, device/name, title, or session_id"),
+			"kind":       strProp("Read mode: omit to list manifest; or pass artifact, git_diff, or transcript"),
+			"path":       strProp("Artifact path from manifest when kind=artifact"),
+			"final_only": boolProp("When kind=transcript, return only the final assistant response"),
+			"last_n":     intProp("When kind=transcript, return last N entries"),
+			"max_chars":  intProp("Character budget when reading content"),
+		}, "agent_id")),
+		makeToolSpec("fleet_session_note", "Read or append lightweight shared notes on a session (does not wake the session; visible to peers, assistant, and Web UI).", schemaObj(map[string]any{
+			"agent_id": strProp("Session name, device/name, title, or session_id"),
+			"action":   strProp("list or add (default list, or add when body is provided)"),
+			"body":     strProp("Markdown note body to append"),
+			"limit":    intProp("Max notes to return when listing"),
+		}, "agent_id")),
+		makeToolSpec("fleet_agent_transcript", "Fetch the full untruncated transcript (or full final assistant response) for a Fleet agent session over the node WebSocket. Use final_only=true to retrieve a long final report without tool-call noise.", schemaObj(map[string]any{
 			"agent_id":   strProp("Session name, device/name, title, or session_id"),
 			"final_only": boolProp("Return only the complete untruncated final assistant response"),
 			"last_n":     intProp("Return only the last N transcript entries"),
@@ -207,18 +236,19 @@ func fleetToolSpecs() []ToolSpec {
 			"roles":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional role filter (user, assistant, tool)"},
 			"max_chars":  intProp("Total character budget (default 48000, max 512000)"),
 		}, "agent_id")),
-		makeToolSpec("fleet_send_message", "Send a message to a peer Fleet agent session or device.", schemaObj(map[string]any{
-			"to": strProp("Target session name, device/name, repo:name, or *"), "message": strProp("Message text"),
-			"thread_id": strProp("Optional thread ID to continue"), "reply_to": intProp("Optional parent message ID"),
+		makeToolSpec("fleet_follow_up", "Send a capability-checked follow-up prompt to a live Fleet agent session (wakes idle sessions or queues on busy sessions; fails fast with a typed CapabilityError if the session is blocked, closed, or its runtime mechanism is unavailable).", schemaObj(map[string]any{
+			"to":      strProp("Target session name, device/name, title, or session_id"),
+			"message": strProp("Follow-up prompt text"),
+			"mode":    strProp("wake_idle (default), queue_next, or steer"),
 		}, "to", "message")),
-		makeToolSpec("fleet_ask_agent", "Ask a peer Fleet agent session a question and wait for its reply (supports threads).", schemaObj(map[string]any{
+		makeToolSpec("fleet_ask_agent", "Ask a live Fleet agent session a question (capability-checked) and wait for its next TurnDigest final assistant output.", schemaObj(map[string]any{
 			"to": strProp("Target session name, device/name, or session_id"), "question": strProp("Question text"),
 			"timeout_sec": intProp("Wait timeout in seconds (default 30)"),
 		}, "to", "question")),
 		makeToolSpec("fleet_watch_agent", "Subscribe, list, or delete an authoritative Fleet agent state watch that wakes this channel on transitions.", schemaObj(map[string]any{
 			"action":   strProp("create, list, or delete (default create)"),
 			"target":   strProp("Target session ID or device/name (required for create)"),
-			"events":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "States to watch (default [idle, waiting_permission, waiting_question, exited])"},
+			"events":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "States to watch (default [idle, waiting_permission, waiting_question, closed])"},
 			"once":     boolProp("Automatically remove watch after firing once"),
 			"watch_id": strProp("Watch ID or target to delete"),
 		})),
@@ -242,11 +272,12 @@ func fleetToolSpecs() []ToolSpec {
 		makeToolSpec("fleet_list_paths", "List known project directories and repositories tracked across Fleet Macs.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "query": strProp("Optional path/repo substring"), "limit": intProp("Max results"),
 		})),
-		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an awake Mac; spawned sessions automatically wake you on blockers, completion, or exit (approval-gated). Check fleet_list_agents first to reuse existing sessions. Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
+		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an online Mac node (`fleet node`); spawned sessions automatically wake you on blockers, completion, or close (approval-gated). Check fleet_providers and fleet_list_agents first to reuse existing sessions or pick the best provider/backend (`auto`, `app`, `rex`, `tmux`). Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
 			"harness": strProp("agy | claude | codex (defaults to agy when targeting the lighthouse unless another harness is specified)"), "device": strProp("Optional target Mac (e.g. laptop, office)"),
+			"backend":   strProp("Optional backend: auto (default), app (agy desktop), rex, or tmux"),
 			"repo_path": strProp("Repo path, ~/path, or workspace subpath"), "prompt": strProp("Task prompt for the spawned coding agent"),
 			"name": strProp("Optional friendly session name"), "model": strProp("Optional model"),
-			"policy": strProp("Optional policy (auto|bypass|safe)"), "use_tmux": boolProp("Run inside tmux"),
+			"policy": strProp("Optional policy (auto|bypass|safe)"), "use_tmux": boolProp("Alias for backend=tmux"),
 		}, "prompt")),
 		makeToolSpec("fleet_kill_agent", "Terminate a Fleet coding agent session (approval-gated).", schemaObj(map[string]any{
 			"session_id": strProp("Session ID or target session"),
@@ -580,10 +611,27 @@ func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[st
 		return nil, newErr("fleet dependencies unavailable", http.StatusServiceUnavailable)
 	}
 	switch name {
+	case "fleet_providers":
+		return e.deps.ListProviders()
 	case "fleet_list_agents":
 		return e.deps.ListAgents(strArg(args, "device"), strArg(args, "repo"), strArg(args, "harness"), strArg(args, "state"), boolArg(args, "include_stale"))
 	case "fleet_inspect_agent":
 		return e.deps.InspectAgent(strArg(args, "agent_id"))
+	case "fleet_session_events":
+		return e.deps.ListSessionEvents(strArg(args, "agent_id"), strSliceArg(args, "kinds"), intArg(args, "limit", 30))
+	case "fleet_session_artifacts":
+		kind := strArg(args, "kind")
+		if kind == "" && strArg(args, "path") == "" && !boolArg(args, "final_only") && intArg(args, "last_n", 0) == 0 {
+			return e.deps.ListSessionArtifacts(strArg(args, "agent_id"))
+		}
+		return e.deps.ReadSessionArtifact(ctx, strArg(args, "agent_id"), cmp.Or(kind, "artifact"), strArg(args, "path"), boolArg(args, "final_only"), intArg(args, "last_n", 0), intArg(args, "max_chars", 0))
+	case "fleet_session_note":
+		body := strArg(args, "body")
+		action := strings.ToLower(cmp.Or(strArg(args, "action"), ""))
+		if action == "add" || (action == "" && body != "") {
+			return e.deps.AddSessionNote(strArg(args, "agent_id"), "assistant:"+cmp.Or(tctx.ChannelID, "general"), body)
+		}
+		return e.deps.ListSessionNotes(strArg(args, "agent_id"), intArg(args, "limit", 30))
 	case "fleet_agent_transcript":
 		return e.deps.FetchAgentTranscript(ctx, AgentTranscriptRequest{
 			Target:    strArg(args, "agent_id"),
@@ -594,8 +642,8 @@ func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[st
 			MaxChars:  intArg(args, "max_chars", 48000),
 			FinalOnly: boolArg(args, "final_only"),
 		})
-	case "fleet_send_message":
-		return e.execFleetSendTool(args, tctx)
+	case "fleet_follow_up":
+		return e.deps.FollowUpAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "message"), strArg(args, "mode"))
 	case "fleet_ask_agent":
 		return e.deps.AskAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "question"), float64(intArg(args, "timeout_sec", 30)))
 	case "fleet_watch_agent":
@@ -1093,6 +1141,7 @@ func (e *Engine) execCredentialHTTPTool(ctx context.Context, args map[string]any
 func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	req := SpawnAgentRequest{
 		Harness:  strArg(args, "harness"),
+		Backend:  strArg(args, "backend"),
 		Name:     strArg(args, "name"),
 		Device:   strArg(args, "device"),
 		RepoPath: strArg(args, "repo_path"),
@@ -1100,6 +1149,9 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		Model:    strArg(args, "model"),
 		Policy:   strArg(args, "policy"),
 		UseTmux:  boolArg(args, "use_tmux"),
+	}
+	if req.Backend == "" && req.UseTmux {
+		req.Backend = "tmux"
 	}
 	lh := e.deps.LighthouseWorkerStatus()
 	isLighthouse := lh.Device != "" && strings.EqualFold(req.Device, lh.Device)
@@ -1148,7 +1200,7 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		ChannelID:   tctx.ChannelID,
 		TopicID:     tctx.TopicID,
 		Target:      watchTarget,
-		Events:      []string{"idle", "waiting_permission", "waiting_question", "exited"},
+		Events:      []string{"idle", "waiting_permission", "waiting_question", "closed"},
 		PendingOnly: true,
 	})
 	if wErr == nil {
@@ -1156,18 +1208,9 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 	}
 	out := map[string]any{"spawn": res, "watch": watch}
 	if isLighthouse && !res.WorkerOnline {
-		out["hint"] = "Lighthouse worker is currently offline; run `fleet assistant worker-install` on the lighthouse so queued host tasks execute."
+		out["hint"] = "Lighthouse fleet node is currently offline; run `fleet node install` on the lighthouse so host tasks execute."
 	}
 	return out, nil
-}
-
-func (e *Engine) execFleetSendTool(args map[string]any, tctx *toolExecContext) (any, error) {
-	var replyTo *int64
-	if v := intArg(args, "reply_to", 0); v > 0 {
-		val := int64(v)
-		replyTo = &val
-	}
-	return e.deps.SendAgentMessage(tctx.ChannelID, strArg(args, "to"), strArg(args, "message"), strArg(args, "thread_id"), replyTo)
 }
 
 func (e *Engine) execFleetKillTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

@@ -2,9 +2,7 @@ package mcp
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -98,63 +95,53 @@ func runMCPSequential(t *testing.T, opts ServeOpts, reqs []string) []string {
 	return lines
 }
 
-func TestMCPStdioRoundtripAndDeregisterOnEOF(t *testing.T) {
+func TestMCPStdioV2ToolsAndCapabilityError(t *testing.T) {
 	f, srv := setupMCPServer(t)
 
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device: "mini", Harness: "antigravity", RawID: "conv-9999",
-		CWD: "/srv", Repo: "infra", Summary: new("checking logs"),
-		Tail: []agents.TailItem{{Role: "user", Text: "check logs"}},
-	})
-	ppid := os.Getppid()
-	cwd, _ := os.Getwd()
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device: "mini", Harness: "claude", RawID: fmt.Sprintf("pid-%d", ppid), PID: &ppid, CWD: cwd,
-	})
-	_, _ = f.Agents.SendMessageWithReport("mini", "mini:antigravity:conv-9999", fmt.Sprintf("mini:claude:pid-%d", ppid), "see line 12", nil, nil, nil)
-
-	bgCtx, bgCancel := context.WithCancel(context.Background())
-	var bgWG sync.WaitGroup
-	bgWG.Add(1)
-	defer func() {
-		bgCancel()
-		bgWG.Wait()
-	}()
-	go func() {
-		defer bgWG.Done()
-		for range 60 {
-			if bgCtx.Err() != nil {
-				return
-			}
-			msgs, _ := f.Agents.FetchInbox("mini", "mini:antigravity:conv-9999", true, true, 50)
-			for _, m := range msgs {
-				if m.Body == "which port?" {
-					_, _ = f.Agents.SendMessageWithReport("mini", "mini:antigravity:conv-9999", m.FromSession, "port 7443", nil, &m.ID, nil)
-					return
-				}
-			}
-			select {
-			case <-bgCtx.Done():
-				return
-			case <-time.After(20 * time.Millisecond):
-			}
-		}
-	}()
+	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "antigravity",
+			Backend: agents.BackendApp,
+			RawID:   "conv-9999",
+			CWD:     "/srv",
+			Repo:    "infra",
+			State:   "idle",
+			Capabilities: agents.ComputeEffectiveCapabilities(
+				agents.ProfileFor("antigravity", agents.BackendApp),
+				false,
+				"",
+			),
+			LastDigest: &agents.TurnDigest{
+				TurnNumber:     1,
+				StopReason:     "end_turn",
+				UserPrompt:     "check logs",
+				FinalAssistant: "port 7443 is healthy",
+			},
+			Artifacts: []agents.ArtifactInfo{
+				{Path: "/tmp/plan.md", Kind: "plan", SizeBytes: 128, UpdatedAt: "2026-11-28T00:00:00Z"},
+			},
+		},
+		EventKind: agents.EventTurnDigest,
+		Summary:   "turn 1 finished",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	reqs := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_list_agents","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_inspect_agent","arguments":{"agent_id":"conv-9999"}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_check_inbox","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fleet_send_message","arguments":{"to":"conv-9999","message":"got it"}}}`,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fleet_ask_agent","arguments":{"to":"conv-9999","question":"which port?","timeout_seconds":3}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_providers","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_list_agents","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_inspect_agent","arguments":{"agent_id":"conv-9999"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fleet_session_events","arguments":{"agent_id":"conv-9999"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fleet_session_note","arguments":{"agent_id":"conv-9999","action":"add","body":"checked ok"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fleet_follow_up","arguments":{"to":"conv-9999","message":"continue please"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fleet_session_artifacts","arguments":{"agent_id":"conv-9999","action":"list"}}}`,
 	}
 	lines := runMCPSequential(t, ServeOpts{
-		Harness:           "claude",
-		APIURL:            srv.URL,
-		HeartbeatInterval: 60.0,
+		Harness: "claude",
+		APIURL:  srv.URL,
 	}, reqs)
 
 	var resps []map[string]any
@@ -165,59 +152,43 @@ func TestMCPStdioRoundtripAndDeregisterOnEOF(t *testing.T) {
 		}
 		resps = append(resps, r)
 	}
-	if len(resps) != 7 {
-		t.Fatalf("expected 7 responses, got %d", len(resps))
+	if len(resps) != 9 {
+		t.Fatalf("expected 9 responses, got %d: %v", len(resps), lines)
 	}
 
-	askText := resps[6]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	var askData map[string]any
-	_ = json.Unmarshal([]byte(askText), &askData)
-	if askData["timed_out"] != false || askData["reply"].(map[string]any)["body"] != "port 7443" {
-		t.Fatalf("unexpected ask response: %s", askText)
+	// Verify v2 tools exposed and legacy tools absent.
+	listText := lines[1]
+	for _, want := range []string{"fleet_providers", "fleet_follow_up", "fleet_session_events", "fleet_session_artifacts", "fleet_session_note"} {
+		if !strings.Contains(listText, want) {
+			t.Fatalf("expected %q in tools/list", want)
+		}
+	}
+	for _, legacy := range []string{"fleet_send_message", "fleet_check_inbox", "fleet_listen", "fleet_agent_transcript"} {
+		if strings.Contains(listText, legacy) {
+			t.Fatalf("unexpected legacy tool %q in tools/list", legacy)
+		}
 	}
 
-	// Verify stdio session deregistered on EOF
-	liveAfter, _ := f.Agents.ListSessions("", "", "", "", false)
-	if len(liveAfter) != 1 || liveAfter[0].SessionID != "mini:antigravity:conv-9999" {
-		t.Fatalf("expected only antigravity live after EOF, got %+v", liveAfter)
+	// Verify fleet_session_note persisted note and fleet_session_artifacts listed plan.md.
+	if !strings.Contains(lines[6], "checked ok") {
+		t.Fatalf("expected note add response, got %s", lines[6])
 	}
-}
+	if !strings.Contains(lines[8], "/tmp/plan.md") {
+		t.Fatalf("expected artifact listing, got %s", lines[8])
+	}
 
-func TestMCPCodexAutoListenAndSetName(t *testing.T) {
-	f, srv := setupMCPServer(t)
-	ppid := os.Getppid()
-	cwd, _ := os.Getwd()
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device: "mini", Harness: "codex", RawID: "01a1ece5-f00c-7860-a0dc-6c1897e73f31", PID: &ppid, CWD: cwd,
-	})
-	reqs := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"action":"status"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"action":"stop"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"action":"start"}}}`,
+	// Verify fleet_follow_up surfaces structured CapabilityError JSON in MCP tool error.
+	fuRes := resps[7]["result"].(map[string]any)
+	if fuRes["isError"] != true {
+		t.Fatalf("expected fleet_follow_up on idle antigravity:app to return isError=true, got %+v", fuRes)
 	}
-	auto := true
-	lines := runMCPSequential(t, ServeOpts{
-		Harness:           "codex",
-		APIURL:            srv.URL,
-		HeartbeatInterval: 60.0,
-		AutoListen:        &auto,
-		CodexRunQueueFn:   func([]string) (int, string) { return 0, "" },
-	}, reqs)
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 responses, got %d", len(lines))
+	fuErrText := fuRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	var capErr map[string]any
+	if err := json.Unmarshal([]byte(fuErrText), &capErr); err != nil {
+		t.Fatalf("expected structured JSON CapabilityError in MCP error, got %q (%v)", fuErrText, err)
 	}
-	parseText := func(idx int) map[string]any {
-		var r map[string]any
-		_ = json.Unmarshal([]byte(lines[idx]), &r)
-		txt := r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-		var d map[string]any
-		_ = json.Unmarshal([]byte(txt), &d)
-		return d
-	}
-	st0, st1, st2 := parseText(1), parseText(2), parseText(3)
-	if st0["mode"] != "mcp_codex_queue" || st0["enabled"] != true || st1["enabled"] != false || st2["enabled"] != true {
-		t.Fatalf("unexpected codex listen states: %v / %v / %v", st0, st1, st2)
+	if capErr["error"] != agents.ErrCodeDeviceOffline || capErr["capability"] != "node.follow_up" {
+		t.Fatalf("unexpected CapabilityError JSON: %+v", capErr)
 	}
 }
 
@@ -235,9 +206,8 @@ func TestMCPMemoryToolsRoundtrip(t *testing.T) {
 	}
 
 	lines := runMCPSequential(t, ServeOpts{
-		Harness:           "antigravity",
-		APIURL:            srv.URL,
-		HeartbeatInterval: 60.0,
+		Harness: "antigravity",
+		APIURL:  srv.URL,
 	}, reqs)
 	if len(lines) != 7 {
 		t.Fatalf("expected 7 responses, got %d (%v)", len(lines), lines)
@@ -296,12 +266,15 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 		}
 	}
 
-	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device:  "mini",
-		Harness: "antigravity",
-		RawID:   "conv-mem-1",
-		CWD:     repoDir,
-		Repo:    "wt-alias",
+	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "antigravity",
+			Backend: agents.BackendApp,
+			RawID:   "conv-mem-1",
+			CWD:     repoDir,
+			Repo:    "wt-alias",
+			State:   "working",
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -326,10 +299,9 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 	}
 
 	lines := runMCPSequential(t, ServeOpts{
-		Harness:           "antigravity",
-		APIURL:            srv.URL,
-		CWD:               "/",
-		HeartbeatInterval: 60.0,
+		Harness: "antigravity",
+		APIURL:  srv.URL,
+		CWD:     "/",
 	}, reqs)
 	if len(lines) != 6 {
 		t.Fatalf("expected 6 responses, got %d (%v)", len(lines), lines)
@@ -387,65 +359,44 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 	}
 }
 
-func TestMCPClaudeAutoListenAndAntigravitySidecarStatus(t *testing.T) {
+func TestMCPSetNameAndSpawnValidation(t *testing.T) {
 	f, srv := setupMCPServer(t)
 	ppid := os.Getppid()
 	cwd, _ := os.Getwd()
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device: "mini", Harness: "claude", RawID: "cl-mcp-1", PID: &ppid, CWD: cwd,
-	})
+	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude",
+			Backend: agents.BackendRex,
+			RawID:   "cl-mcp-1",
+			PID:     &ppid,
+			CWD:     cwd,
+			State:   "idle",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	reqs := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"action":"status"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"action":"stop"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"action":"start"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_set_name","arguments":{"name":"mcp-renamed"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_spawn_agent","arguments":{"harness":"codex","backend":"app","device":"mini","repo_path":"/tmp"}}}`,
 	}
-	auto := true
 	lines := runMCPSequential(t, ServeOpts{
-		Harness:           "claude",
-		APIURL:            srv.URL,
-		HeartbeatInterval: 60.0,
-		AutoListen:        &auto,
-		ClaudeSocketPath:  filepath.Join(t.TempDir(), "claude.sock"),
-		ClaudeSocketToken: "tok",
-		ClaudeCacheDir:    t.TempDir(),
-		ClaudeSendFn:      func(string, string, string) error { return nil },
-	}, reqs)
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 responses, got %d", len(lines))
-	}
-	parseText := func(idx int) map[string]any {
-		var r map[string]any
-		_ = json.Unmarshal([]byte(lines[idx]), &r)
-		txt := r["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-		var d map[string]any
-		_ = json.Unmarshal([]byte(txt), &d)
-		return d
-	}
-	st0, st1, st2 := parseText(1), parseText(2), parseText(3)
-	if st0["mode"] != "mcp_claude_socket" || st0["enabled"] != true || st1["enabled"] != false || st2["enabled"] != true {
-		t.Fatalf("unexpected claude listen states: %v / %v / %v", st0, st1, st2)
-	}
-
-	// Antigravity fleet_listen reports sidecar status.
-	_, _ = f.Agents.Heartbeat(agents.HeartbeatParams{
-		Device: "mini", Harness: "antigravity", RawID: "agy-sidecar-1", CWD: cwd,
-	})
-	agyReqs := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_listen","arguments":{"session_id":"mini:antigravity:agy-sidecar-1"}}}`,
-	}
-	agyLines := runMCPSequential(t, ServeOpts{
-		Harness: "antigravity",
+		Harness: "claude",
 		APIURL:  srv.URL,
-	}, agyReqs)
-	var agyR map[string]any
-	_ = json.Unmarshal([]byte(agyLines[1]), &agyR)
-	agyTxt := agyR["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	var agyData map[string]any
-	_ = json.Unmarshal([]byte(agyTxt), &agyData)
-	if agyData["mode"] != "antigravity_sidecar" || agyData["listening"] != false {
-		t.Fatalf("unexpected antigravity fleet_listen response: %+v", agyData)
+		CWD:     cwd,
+	}, reqs)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines))
+	}
+	if !strings.Contains(lines[1], "mcp-renamed") {
+		t.Fatalf("expected fleet_set_name response, got %s", lines[1])
+	}
+	det, err := f.Agents.GetSession("mini:claude:cl-mcp-1")
+	if err != nil || det.Name != "mcp-renamed" {
+		t.Fatalf("expected renamed session, got %+v err=%v", det, err)
+	}
+	if !strings.Contains(lines[2], `"isError":true`) {
+		t.Fatalf("expected invalid spawn codex/app to fail: %s", lines[2])
 	}
 }
 
@@ -490,9 +441,8 @@ func TestMCPSlackTools(t *testing.T) {
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_slack_send","arguments":{"channel":"CWORK","thread_ts":"100.0","text":"Fixed in commit abc"}}}`,
 	}
 	lines := runMCPSequential(t, ServeOpts{
-		Harness:           "claude",
-		APIURL:            srv.URL,
-		HeartbeatInterval: 60.0,
+		Harness: "claude",
+		APIURL:  srv.URL,
 	}, reqs)
 	if len(lines) != 5 {
 		t.Fatalf("expected 5 responses, got %d: %v", len(lines), lines)
@@ -528,7 +478,7 @@ func TestMCPConcurrentToolsCallEOFCancelAndMalformedParams(t *testing.T) {
 	slowCanceled := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/agents/ask":
+		case "/v1/sessions/x/ask":
 			_, _ = io.Copy(io.Discard, r.Body)
 			close(slowStarted)
 			select {
@@ -536,8 +486,8 @@ func TestMCPConcurrentToolsCallEOFCancelAndMalformedParams(t *testing.T) {
 				close(slowCanceled)
 			case <-time.After(5 * time.Second):
 			}
-		case "/v1/agents":
-			_, _ = w.Write([]byte(`{"agents":[]}`))
+		case "/v1/sessions":
+			_, _ = w.Write([]byte(`{"sessions":[]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -547,14 +497,12 @@ func TestMCPConcurrentToolsCallEOFCancelAndMalformedParams(t *testing.T) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	doneCh := make(chan error, 1)
-	auto := false
 	go func() {
 		_, err := ServeStdio(ServeOpts{
-			Harness:    "antigravity",
-			Stdin:      inR,
-			Stdout:     outW,
-			APIURL:     srv.URL,
-			AutoListen: &auto,
+			Harness: "antigravity",
+			Stdin:   inR,
+			Stdout:  outW,
+			APIURL:  srv.URL,
 		})
 		_ = outW.Close()
 		doneCh <- err
@@ -627,7 +575,7 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/agents/watches":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions/watches":
 			_, _ = w.Write([]byte(`{"watch":{"id":"w-test1","target_name":"worker-1","events":["idle"]}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/events":
 			_, _ = w.Write([]byte(`{"ok":true,"event":{"id":42,"type":"external.event"}}`))
@@ -644,10 +592,8 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	auto := false
-
 	// Core profile includes fleet_watch_agent, fleet_events_emit, fleet_events_list and excludes personal_* tools.
-	coreResps := runMCPSequential(t, ServeOpts{Harness: "antigravity", Profile: "core", APIURL: srv.URL, AutoListen: &auto}, []string{
+	coreResps := runMCPSequential(t, ServeOpts{Harness: "antigravity", Profile: "core", APIURL: srv.URL}, []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_watch_agent","arguments":{"action":"create","target":"worker-1","session_id":"laptop:antigravity:s1"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_events_emit","arguments":{"title":"Deployed"}}}`,
@@ -665,7 +611,7 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 	}
 
 	// Personal profile exposes only personal_vault_* + dynamic /v1/personal/mcp/tools and rejects core tools.
-	persResps := runMCPSequential(t, ServeOpts{Harness: "antigravity", Profile: "personal", APIURL: srv.URL, AutoListen: &auto}, []string{
+	persResps := runMCPSequential(t, ServeOpts{Harness: "antigravity", Profile: "personal", APIURL: srv.URL}, []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"personal_vault_search","arguments":{"query":"kyoto"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mcp__gcal__list_events","arguments":{}}}`,

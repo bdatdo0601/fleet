@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -269,13 +268,19 @@ func syncOwnerPost(cio *IO, stamp string, node client.NodeConfig) {
 	if node.Owner == "" {
 		return
 	}
+	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel} {
+		if removed, uErr := system.UninstallUserAgentForOwner(node.Owner, legacyLabel); uErr != nil {
+			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, legacyLabel, uErr)
+		} else if removed {
+			cio.printf("%s uninstalled legacy %s\n", stamp, legacyLabel)
+		}
+	}
 	for _, item := range []struct {
 		label string
 		name  string
 	}{
-		{paths.AgentWorkerLabel, "agent-worker"},
+		{paths.NodeLabel, "fleet-node"},
 		{paths.SlackerWorkerLabel, "slacker-worker"},
-		{paths.AgentRelayLabel, "agent-relay"},
 		{paths.SandboxAgentLabel, "sandbox-agent"},
 	} {
 		if restarted, rErr := system.RestartStaleUserAgent(node.Owner, item.label, paths.InstalledBinaryPath()); rErr != nil {
@@ -422,7 +427,7 @@ func cmdStatus(args []string, cio *IO) error {
 			}
 		}
 	}
-	for _, label := range []string{paths.AgentWorkerLabel, paths.SlackerWorkerLabel, paths.AgentRelayLabel, paths.SandboxAgentLabel} {
+	for _, label := range []string{paths.NodeLabel, paths.SlackerWorkerLabel, paths.SandboxAgentLabel} {
 		if _, err := os.Stat(system.LaunchAgentPath(label)); err == nil {
 			st := "NOT loaded"
 			if system.UserAgentLoaded(label) {
@@ -444,21 +449,6 @@ func cmdStatus(args []string, cio *IO) error {
 	return nil
 }
 
-func installAgentRelayLaunchAgent(binPath string, harnesses []string) (bool, error) {
-	if !slices.Contains(harnesses, "claude") && !slices.Contains(harnesses, "codex") {
-		return false, nil
-	}
-	home, _ := os.UserHomeDir()
-	err := system.InstallUserAgent(system.AgentOpts{
-		Label:     paths.AgentRelayLabel,
-		Args:      []string{binPath, "agents", "relay", "--harness", "claude,codex"},
-		LogPath:   filepath.Join(paths.AgentRelayStateDir(), "relay.log"),
-		WorkDir:   home,
-		KeepAlive: true,
-	})
-	return err == nil, err
-}
-
 func cmdMCPInstall(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("mcp install", flag.ContinueOnError)
 	all := fs.Bool("all", false, "write configs for all harnesses")
@@ -476,16 +466,15 @@ func cmdMCPInstall(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
+	_ = system.UninstallUserAgent(paths.AgentRelayLabel)
 	for _, p := range updated {
 		cio.printf("updated %s\n", p)
 	}
-	harnesses := mcpinstall.DetectHarnesses("", *all)
-	if installed, rErr := installAgentRelayLaunchAgent(paths.LauncherPath(), harnesses); rErr != nil {
-		return rErr
-	} else if installed {
-		cio.printf("installed %s (claude,codex relay)\n", paths.AgentRelayLabel)
-	} else if len(updated) == 0 {
+	if len(updated) == 0 {
 		cio.printf("already up to date\n")
+	}
+	if !system.UserAgentLoaded(paths.NodeLabel) {
+		cio.printf("tip: run 'fleet node install' so this Mac connects to the lighthouse\n")
 	}
 	return nil
 }
@@ -501,14 +490,7 @@ func cmdMCPUninstall(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
-	relayPlist := system.LaunchAgentPath(paths.AgentRelayLabel)
-	_, statErr := os.Stat(relayPlist)
-	if err := system.UninstallUserAgent(paths.AgentRelayLabel); err != nil {
-		return err
-	}
-	if statErr == nil {
-		removed = append(removed, relayPlist)
-	}
+	_ = system.UninstallUserAgent(paths.AgentRelayLabel)
 	if len(removed) == 0 {
 		cio.printf("no fleet skills/hook entries found\n")
 		return nil
@@ -538,13 +520,11 @@ func cmdMCPStatus(args []string, cio *IO) error {
 			cio.printf("  warning: %s\n", mcpinstall.FormatStaleWarning(s))
 		}
 	}
-	if st["claude"] || st["codex"] || system.UserAgentLoaded(paths.AgentRelayLabel) {
-		rState := "NOT loaded"
-		if system.UserAgentLoaded(paths.AgentRelayLabel) {
-			rState = "loaded"
-		}
-		cio.printf("%-14s %s (%s)\n", "agent-relay:", rState, paths.AgentRelayLabel)
+	nState := "NOT loaded"
+	if system.UserAgentLoaded(paths.NodeLabel) {
+		nState = "loaded"
 	}
+	cio.printf("%-14s %s (%s)\n", "fleet-node:", nState, paths.NodeLabel)
 	return nil
 }
 

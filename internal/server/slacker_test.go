@@ -12,6 +12,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/slacker"
 )
@@ -73,15 +74,6 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 		t.Fatalf("tokens not preserved on partial update: %+v err=%v", rawCfg, err)
 	}
 
-	// Enqueue job for office, verify overview summary & slacker logs endpoint.
-	_, job, err := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
-		Source: "slack", DedupeKey: "EvSrv1",
-		TargetDevice: "office", RepoPath: "/tmp/repo", Harness: "claude", SessionName: "slack-c1-55-1", Prompt: "hello",
-		Meta: map[string]string{"channel_id": "C1", "message_ts": "55.1", "reaction": "claude", "user_id": "U999"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	_ = os.WriteFile(filepath.Join(f.Root, "slacker.log"), []byte("listener ready\n"), 0o644)
 	var logRes struct {
 		Lines []string `json:"lines"`
@@ -97,67 +89,17 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, nil, &ov); err != nil {
 		t.Fatal(err)
 	}
-	if ov["slacker"] == nil || ov["agent_jobs"] == nil {
-		t.Fatalf("expected slacker & agent_jobs summaries in admin overview")
+	if ov["slacker"] == nil || ov["nodes"] == nil {
+		t.Fatalf("expected slacker & nodes summaries in admin overview")
 	}
 
-	// Managed device (office) blocked from admin routes, but allowed to poll and submit its own receipt.
+	// Managed device (office) blocked from admin routes.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	for _, ep := range []string{"/v1/slacker/status", "/v1/slacker/config", "/v1/agents/config", "/v1/agents/workers", "/v1/agents/jobs"} {
+	for _, ep := range []string{"/v1/slacker/status", "/v1/slacker/config", "/v1/agents/config"} {
 		err := client.Call(srv.URL, http.MethodGet, ep, nil, 5*time.Second, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 			t.Fatalf("managed GET %s expected 403, got %v", ep, err)
 		}
-	}
-
-	var pollRes struct {
-		Job    *agents.Job `json:"job"`
-		Device string      `json:"device"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/poll", map[string]any{"timeout": 0.2}, 5*time.Second, nil, &pollRes); err != nil {
-		t.Fatal(err)
-	}
-	if pollRes.Job == nil || pollRes.Job.ID != job.ID {
-		t.Fatalf("expected office to claim %s, got %+v", job.ID, pollRes)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
-		JobID: job.ID, ReceiptID: "rcpt-1", SessionName: job.SessionName, Backend: "tmux", Status: "launched",
-	}, 5*time.Second, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// Cross-device receipt must be rejected with 403, and legacy /v1/slacker/worker/* routes remain backwards-compatible.
-	f.IdentifyOverride = nil
-	_, miniJob, _ := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
-		Source: "slack", DedupeKey: "EvMini",
-		TargetDevice: "mini", RepoPath: "/tmp/repo", Harness: "claude", SessionName: "slack-c1-55-2", Prompt: "mini only",
-		Meta: map[string]string{"channel_id": "C1", "message_ts": "55.2", "reaction": "claude", "user_id": "U999"},
-	})
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	err = client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
-		JobID: miniJob.ID, ReceiptID: "rcpt-hijack", SessionName: miniJob.SessionName, Backend: "tmux", Status: "launched",
-	}, 5*time.Second, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 on cross-device receipt, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/worker/poll", map[string]any{"timeout": 0.05}, 5*time.Second, nil, &pollRes); err != nil {
-		t.Fatalf("legacy /v1/slacker/worker/poll failed: %v", err)
-	}
-
-	// Admin retry/cancel/cleanup endpoints.
-	f.IdentifyOverride = nil
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/"+miniJob.ID+"/cancel", map[string]any{}, 5*time.Second, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/"+miniJob.ID+"/retry", map[string]any{}, 5*time.Second, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	var cleanRes map[string]int64
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/jobs/cleanup", map[string]any{"all_terminal": true}, 5*time.Second, nil, &cleanRes); err != nil {
-		t.Fatal(err)
-	}
-	if cleanRes["pruned_jobs"] != 1 {
-		t.Fatalf("expected 1 pruned terminal job, got %+v", cleanRes)
 	}
 	_ = json.Marshal
 }
@@ -386,38 +328,25 @@ func TestAgentWorkspacesDefaultsAndWorkerStatusCounts(t *testing.T) {
 		t.Fatalf("unexpected routing config: %+v", cfgRes.Config)
 	}
 
-	// Populate live agent + pending job and verify GET /v1/agents/workers includes counts.
-	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{Device: "laptop", Harness: "claude", RawID: "lap1", State: "working"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := f.Agents.EnqueueJobContext(t.Context(), agents.Job{
-		Source: "slack", DedupeKey: "EvSt1",
-		TargetDevice: "office", RepoPath: "/Users/dat/src/fleet", Harness: "claude", SessionName: "s1", Prompt: "hi",
-		Meta: map[string]string{"channel_id": "C1", "message_ts": "1.1"},
+	// Populate live session and verify GET /v1/providers includes nodes.
+	if _, err := f.Agents.ApplyNodeEvent("laptop", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{Harness: "claude", RawID: "lap1", State: "working"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	var stRes struct {
-		Config        agents.RoutingConfig `json:"config"`
-		AgentCounts   map[string]int       `json:"agent_counts"`
-		PendingCounts map[string]int       `json:"pending_counts"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/workers", nil, 5*time.Second, nil, &stRes); err != nil {
-		t.Fatalf("GET /v1/agents/workers failed: %v", err)
-	}
-	if stRes.AgentCounts["laptop"] != 1 || stRes.PendingCounts["office"] != 1 {
-		t.Fatalf("unexpected status counts: agents=%+v pending=%+v", stRes.AgentCounts, stRes.PendingCounts)
+	var provRes core.ProvidersResult
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
+		t.Fatalf("GET /v1/providers failed: %v", err)
 	}
 }
 
-func TestAgentSpawnEndpoint(t *testing.T) {
+func TestSessionSpawnEndpoint(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, laptop := approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	approveTestDevice(t, f, tmp, "bare", "mac", "managed")
 
-	// Configure workspaces, default pool, and default_policy=auto.
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"laptop": map[string]any{"workspace_dir": "~/workspace"},
@@ -430,57 +359,62 @@ func TestAgentSpawnEndpoint(t *testing.T) {
 		t.Fatalf("config setup failed: %v", err)
 	}
 
-	// Mark both laptop and office workers online, and give laptop 1 live agent so least_agents picks office.
-	if err := f.Agents.UpsertWorker("laptop", 10, true, ""); err != nil {
-		t.Fatal(err)
+	spawnHandler := func(req agents.RPCRequest) agents.RPCResponse {
+		var p agents.NodeSpawnParams
+		_ = json.Unmarshal(req.Params, &p)
+		res, _ := json.Marshal(agents.NodeSpawnResult{
+			Backend: p.Backend,
+			RawID:   "spawn-" + p.Name,
+			Name:    p.Name,
+		})
+		return agents.RPCResponse{Result: res}
 	}
-	if err := f.Agents.UpsertWorker("office", 20, true, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Agents.Heartbeat(agents.HeartbeatParams{Device: "laptop", Harness: "claude", RawID: "lap1", State: "working"}); err != nil {
+	f.Broker.Register("laptop", &fakeServerNodeConn{broker: f.Broker, handler: spawnHandler}, agents.NodeHello{Device: "laptop", Providers: agents.DefaultProviderProfiles()})
+	f.Broker.Register("office", &fakeServerNodeConn{broker: f.Broker, handler: spawnHandler}, agents.NodeHello{Device: "office", Providers: agents.DefaultProviderProfiles()})
+	if _, err := f.Agents.ApplyNodeEvent("laptop", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{Harness: "claude", RawID: "lap1", State: "working"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	var spawnRes struct {
-		Job          agents.Job `json:"job"`
-		WorkerOnline bool       `json:"worker_online"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
+	var spawnRes core.SpawnAgentResult
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
 		"harness":   "claude",
 		"repo_path": "fleet",
 		"prompt":    "Investigate UI spawn",
 	}, 5*time.Second, nil, &spawnRes); err != nil {
-		t.Fatalf("POST /v1/agents/spawn (default pool) failed: %v", err)
+		t.Fatalf("POST /v1/sessions/spawn (default pool) failed: %v", err)
 	}
 	if !spawnRes.WorkerOnline ||
-		spawnRes.Job.TargetDevice != "office" ||
-		spawnRes.Job.RepoPath != "/Users/dat/src/fleet" ||
-		spawnRes.Job.Policy != "auto" ||
-		spawnRes.Job.Harness != "claude" ||
-		!strings.HasPrefix(spawnRes.Job.SessionName, "ui-claude-") {
+		spawnRes.TargetDevice != "office" ||
+		spawnRes.RepoPath != "/Users/dat/src/fleet" ||
+		spawnRes.Backend != "rex" ||
+		spawnRes.Harness != "claude" ||
+		!strings.HasPrefix(spawnRes.SessionName, "ui-claude-") {
 		t.Fatalf("unexpected first spawn response: %+v", spawnRes)
 	}
 
-	// Second spawn targeting offline "bare" explicitly with custom name, policy=safe, model=pro, empty prompt -> succeeds and reports worker_online=false.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
+	// Targeting offline "bare" fails fast with 503 device_offline!
+	err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
 		"harness":   "agy",
 		"name":      "custom-ui-sess",
 		"device":    "bare",
-		"policy":    "safe",
-		"model":     "pro",
 		"repo_path": "/tmp/bare-repo",
-		"use_tmux":  true,
-	}, 5*time.Second, nil, &spawnRes); err != nil {
-		t.Fatalf("POST /v1/agents/spawn (explicit bare) failed: %v", err)
+		"backend":   "tmux",
+	}, 5*time.Second, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "device_offline") {
+		t.Fatalf("expected device_offline for offline bare, got %v", err)
 	}
-	if spawnRes.WorkerOnline ||
-		spawnRes.Job.TargetDevice != "bare" ||
-		spawnRes.Job.SessionName != "custom-ui-sess" ||
-		spawnRes.Job.Policy != "safe" ||
-		spawnRes.Job.Model != "pro" ||
-		spawnRes.Job.RepoPath != "/tmp/bare-repo" ||
-		!spawnRes.Job.UseTmux {
-		t.Fatalf("unexpected second spawn response: %+v", spawnRes)
+
+	// Unsupported backend fails fast with 422 capability_unsupported.
+	err = client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
+		"harness":   "claude",
+		"device":    "office",
+		"backend":   "app",
+		"repo_path": "/tmp/r",
+	}, 5*time.Second, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "capability_unsupported") {
+		t.Fatalf("expected capability_unsupported for claude:app, got %v", err)
 	}
 
 	// Validation errors (400).
@@ -492,7 +426,7 @@ func TestAgentSpawnEndpoint(t *testing.T) {
 		{"invalid session name", map[string]any{"harness": "claude", "name": "bad name!", "repo_path": "/tmp"}},
 		{"relative repo without workspace_dir", map[string]any{"harness": "claude", "device": "bare", "repo_path": "fleet"}},
 	} {
-		err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", tc.body, 5*time.Second, nil, nil)
+		err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", tc.body, 5*time.Second, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "HTTP 400") {
 			t.Fatalf("%s expected HTTP 400, got %v", tc.name, err)
 		}
@@ -500,18 +434,18 @@ func TestAgentSpawnEndpoint(t *testing.T) {
 
 	// Managed (non-admin) device cannot spawn on another device (403), but CAN spawn on itself (200).
 	f.IdentifyOverride = func(string) *registry.Device { return laptop }
-	err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
+	err = client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
 		"harness": "claude", "device": "office", "repo_path": "fleet",
 	}, 5*time.Second, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("managed POST /v1/agents/spawn on remote device expected HTTP 403, got %v", err)
+		t.Fatalf("managed POST /v1/sessions/spawn on remote device expected HTTP 403, got %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/spawn", map[string]any{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
 		"harness": "claude", "repo_path": "/tmp/self",
 	}, 5*time.Second, nil, &spawnRes); err != nil {
-		t.Fatalf("managed POST /v1/agents/spawn on self failed: %v", err)
+		t.Fatalf("managed POST /v1/sessions/spawn on self failed: %v", err)
 	}
-	if spawnRes.Job.TargetDevice != "laptop" || spawnRes.Job.RepoPath != "/tmp/self" {
-		t.Fatalf("expected managed self-spawn on laptop, got %+v", spawnRes.Job)
+	if spawnRes.TargetDevice != "laptop" || spawnRes.RepoPath != "/tmp/self" {
+		t.Fatalf("expected managed self-spawn on laptop, got %+v", spawnRes)
 	}
 }

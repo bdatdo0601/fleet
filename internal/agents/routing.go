@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -379,7 +378,7 @@ func narrowCandidatesByTrackedPath(cfg RoutingConfig, candidates []string, repoP
 	return candidates
 }
 
-// SelectTargetDevice chooses the target device and resolved repo_path using online worker preference,
+// SelectTargetDevice chooses the target device and resolved repo_path using online node preference,
 // tracked-path affinity, least_agents (with round-robin tie-breaking) or round_robin scheduling,
 // and per-device workspace_dir.
 func SelectTargetDevice(
@@ -389,25 +388,27 @@ func SelectTargetDevice(
 	explicitStrategy string,
 	repoPath string,
 	hub *Hub,
-	now time.Time,
+	onlineOverride map[string]bool,
 ) (device, resolvedRepo, usedScope string, err error) {
 	allDevices := cfg.EffectiveDevices(explicitDevices)
 	if len(allDevices) == 0 {
 		return "", "", "", newAgentErr("no target devices or default_devices configured", 400)
 	}
 
+	online := onlineOverride
+	if online == nil && hub != nil {
+		online, _ = hub.OnlineNodes()
+	}
 	candidates := allDevices
-	if hub != nil {
-		if online, oErr := hub.OnlineWorkers(now, WorkerOnlineWindow); oErr == nil && len(online) > 0 {
-			var filtered []string
-			for _, d := range allDevices {
-				if online[d] {
-					filtered = append(filtered, d)
-				}
+	if len(online) > 0 {
+		var filtered []string
+		for _, d := range allDevices {
+			if online[d] {
+				filtered = append(filtered, d)
 			}
-			if len(filtered) > 0 {
-				candidates = filtered
-			}
+		}
+		if len(filtered) > 0 {
+			candidates = filtered
 		}
 	}
 
@@ -428,7 +429,6 @@ func SelectTargetDevice(
 		picked = pickNextCyclic(allDevices, candidates, lastDevice)
 	default:
 		liveCounts := map[string]int{}
-		pendingCounts := map[string]int{}
 		if hub != nil {
 			if sessions, sErr := hub.ListSessions("", "", "", "", false); sErr == nil {
 				for _, s := range sessions {
@@ -437,12 +437,11 @@ func SelectTargetDevice(
 					}
 				}
 			}
-			pendingCounts, _ = hub.PendingJobCounts()
 		}
 		minLoad := -1
 		var tied []string
 		for _, d := range candidates {
-			load := liveCounts[d] + pendingCounts[d]
+			load := liveCounts[d]
 			if minLoad == -1 || load < minLoad {
 				minLoad = load
 				tied = []string{d}

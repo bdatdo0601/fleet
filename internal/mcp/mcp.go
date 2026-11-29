@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +23,11 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/version"
-	"github.com/bdatdo0601/fleet/internal/waiter"
 )
 
 const (
-	HeartbeatIntervalSeconds = 45.0
-	maxMCPRequestBytes       = 4 * 1024 * 1024
-	maxConcurrentToolCalls   = 16
+	maxMCPRequestBytes     = 4 * 1024 * 1024
+	maxConcurrentToolCalls = 16
 )
 
 type toolSchemaProp struct {
@@ -51,117 +50,165 @@ type ToolDef struct {
 	InputSchema toolInputSchema `json:"inputSchema"`
 }
 
-// Tools defines the 11 MCP tools exposed to agent harnesses.
+// Tools defines the MCP tools exposed to agent harnesses.
 var Tools = []ToolDef{
 	{
-		Name: "fleet_list_agents",
-		Description: "List active AI agent sessions (claude, codex, antigravity) across the Nebula fleet, " +
-			"including friendly names, titles, state (working, waiting_permission, waiting_question, idle), " +
-			"waiting_seconds, pending_action, listening status, and delivery modes.",
+		Name: "fleet_providers",
+		Description: "Inspect connected machines (`fleet node` daemons), providers (`claude`, `codex`, `antigravity`), " +
+			"available backends (`app`, `rex`, `tmux`), capability profiles, and routing configuration. " +
+			"Call this before spawning or selecting a backend so you know what each machine supports upfront.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"device":        {Type: "string", Description: "Optional fleet device name filter (e.g. mini, laptop)."},
-				"repo":          {Type: "string", Description: "Optional repository name filter."},
-				"harness":       {Type: "string", Enum: paths.Harnesses, Description: "Optional harness filter."},
-				"state":         {Type: "string", Enum: []string{"working", "waiting", "waiting_permission", "waiting_question", "idle", "exited"}, Description: "Optional state filter ('waiting' matches waiting_permission and waiting_question)."},
-				"include_stale": {Type: "boolean", Description: "Include recently inactive or exited sessions."},
+				"device": {Type: "string", Description: "Optional device filter."},
+			},
+		},
+	},
+	{
+		Name: "fleet_list_agents",
+		Description: "List AI agent sessions (claude, codex, antigravity) across the Fleet, including backend (`app`, `rex`, `tmux`), " +
+			"state (`working`, `waiting_permission`, `waiting_question`, `idle`, `closed`), live capabilities, last TurnDigest summary, and pending actions.",
+		InputSchema: toolInputSchema{
+			Type: "object",
+			Properties: map[string]toolSchemaProp{
+				"device":         {Type: "string", Description: "Optional fleet device name filter (e.g. mini, laptop)."},
+				"repo":           {Type: "string", Description: "Optional repository name filter."},
+				"harness":        {Type: "string", Enum: paths.Harnesses, Description: "Optional provider/harness filter."},
+				"state":          {Type: "string", Enum: []string{"working", "waiting", "waiting_permission", "waiting_question", "idle", "closed"}, Description: "Optional state filter ('waiting' matches waiting_permission and waiting_question)."},
+				"include_closed": {Type: "boolean", Description: "Include recently closed or archived sessions."},
 			},
 		},
 	},
 	{
 		Name: "fleet_inspect_agent",
-		Description: "Inspect another agent session's cwd, git branch/status, pending permission/question prompts (pending_action, waiting_seconds), " +
-			"state timestamps (state_changed_at/state_age_seconds show when it entered its current state, e.g. finished to idle, whereas updated_at/age_seconds reflect periodic liveness pings), " +
-			"and recent conversation/tool activity. Call fleet_agent_transcript when you need the complete untruncated transcript or final reply.",
+		Description: "Inspect one Fleet session's full state, backend, live capabilities, pending permission/question prompt, " +
+			"last TurnDigest, git status/diff summary, filtered ACP events, indexed artifacts, and shared notes.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"agent_id":   {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
-				"tail_limit": {Type: "integer", Description: "Optional maximum number of recent tail entries to return."},
+				"agent_id":    {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
+				"event_limit": {Type: "integer", Description: "Optional maximum number of recent filtered events to include."},
 			},
 			Required: []string{"agent_id"},
 		},
 	},
 	{
-		Name:        "fleet_agent_transcript",
-		Description: "Fetch the full untruncated transcript (or complete final assistant response) for a Fleet agent session across devices.",
+		Name: "fleet_session_events",
+		Description: "Read ACP v2-shaped filtered events for a session (`state_update`, `turn_digest`, `plan_update`, `artifact_update`, `diff_summary`, `tool_error`, `note_update`). " +
+			"Does not wake or interrupt the target session.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"agent_id":   {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
-				"final_only": {Type: "boolean", Description: "Return only the complete untruncated final assistant response."},
-				"last_n":     {Type: "integer", Description: "Return only the last N transcript entries."},
-				"offset":     {Type: "integer", Description: "Starting item index for pagination (0-based)."},
-				"limit":      {Type: "integer", Description: "Maximum number of entries to return."},
-				"roles":      {Type: "array", Description: "Optional role filter (user, assistant, tool).", Items: map[string]string{"type": "string"}},
-				"max_chars":  {Type: "integer", Description: "Total character budget (default 120000, max 512000)."},
+				"agent_id": {Type: "string", Description: "Target session name, device/name, short ID, or full session_id."},
+				"kinds":    {Type: "array", Items: map[string]string{"type": "string"}, Description: "Optional event kinds to include."},
+				"limit":    {Type: "integer", Description: "Maximum events to return (default 50)."},
 			},
 			Required: []string{"agent_id"},
 		},
 	},
 	{
-		Name:        "fleet_send_message",
-		Description: "Send a message to a peer agent session, device (device:name), repo (repo:name), or all (*).",
+		Name:        "fleet_session_artifacts",
+		Description: "List indexed artifacts & git diff summary for a session, or read a specific artifact, git diff, or bounded transcript on demand from its `fleet node`.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"to":         {Type: "string", Description: "Recipient session name (or device/name), title, short id, full session_id, device name, device:<name>, repo:<name>, or '*'."},
-				"message":    {Type: "string", Description: "Message text to deliver."},
-				"session_id": {Type: "string", Description: "Caller session_id if explicitly provided."},
-				"thread_id":  {Type: "string", Description: "Optional thread_id to continue an existing thread."},
-				"reply_to":   {Type: "integer", Description: "Optional message id being replied to."},
+				"agent_id":   {Type: "string", Description: "Target session name, device/name, short ID, or full session_id."},
+				"action":     {Type: "string", Enum: []string{"list", "read"}, Description: "Action ('list' indexed artifacts or 'read' artifact/git_diff/transcript; defaults to 'read' when kind/path is set)."},
+				"kind":       {Type: "string", Enum: []string{"artifact", "git_diff", "transcript"}, Description: "Artifact kind when reading (default: artifact if path given, else git_diff)."},
+				"path":       {Type: "string", Description: "Indexed artifact file path (for kind='artifact')."},
+				"final_only": {Type: "boolean", Description: "When kind='transcript', return only the complete final assistant response."},
+				"last_n":     {Type: "integer", Description: "When kind='transcript', return only the last N transcript entries."},
+				"max_chars":  {Type: "integer", Description: "Maximum response character budget (default 120000)."},
+			},
+			Required: []string{"agent_id"},
+		},
+	},
+	{
+		Name:        "fleet_session_note",
+		Description: "List or append shared notes attached to a session without waking or interrupting it.",
+		InputSchema: toolInputSchema{
+			Type: "object",
+			Properties: map[string]toolSchemaProp{
+				"agent_id": {Type: "string", Description: "Target session name, device/name, short ID, or full session_id."},
+				"action":   {Type: "string", Enum: []string{"list", "add"}, Description: "Action ('add' when body is provided, otherwise 'list')."},
+				"body":     {Type: "string", Description: "Note body to attach (for action='add')."},
+				"author":   {Type: "string", Description: "Optional author label."},
+				"limit":    {Type: "integer", Description: "Max notes to return when listing (default 50)."},
+			},
+			Required: []string{"agent_id"},
+		},
+	},
+	{
+		Name: "fleet_follow_up",
+		Description: "Send a follow-up prompt/instruction to a live Fleet session via its `fleet node`, validated upfront against live provider capabilities. " +
+			"Returns structured capability error JSON (`capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, `session_closed`) when a delivery path is unsupported or unavailable.",
+		InputSchema: toolInputSchema{
+			Type: "object",
+			Properties: map[string]toolSchemaProp{
+				"to":      {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
+				"message": {Type: "string", Description: "Follow-up instruction or message text."},
+				"mode":    {Type: "string", Enum: []string{"auto", "wake_idle", "queue_next", "steer"}, Description: "Delivery mode (default: auto)."},
+				"from":    {Type: "string", Description: "Optional sender label."},
 			},
 			Required: []string{"to", "message"},
 		},
 	},
 	{
-		Name:        "fleet_check_inbox",
-		Description: "Check incoming peer messages for this agent session.",
-		InputSchema: toolInputSchema{
-			Type: "object",
-			Properties: map[string]toolSchemaProp{
-				"session_id":  {Type: "string", Description: "Caller session_id if explicitly provided."},
-				"unread_only": {Type: "boolean", Description: "Return only unread messages (default true)."},
-			},
-		},
-	},
-	{
 		Name:        "fleet_ask_agent",
-		Description: "Send a question to another agent session and wait for its reply.",
+		Description: "Send a question to another capable Fleet session and wait for its next TurnDigest reply.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"to":              {Type: "string", Description: "Target session name (or device/name), title, short id, or full session_id."},
-				"question":        {Type: "string", Description: "Question to ask the peer agent."},
-				"session_id":      {Type: "string", Description: "Caller session_id if explicitly provided."},
+				"to":              {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
+				"question":        {Type: "string", Description: "Question to ask the peer session."},
 				"timeout_seconds": {Type: "number", Description: "Maximum seconds to wait for a reply (default 30, max 120)."},
-				"wait_if_idle":    {Type: "boolean", Description: "Wait for a reply even if the target is currently idle with no listener (default false)."},
+				"from":            {Type: "string", Description: "Optional sender label."},
 			},
 			Required: []string{"to", "question"},
 		},
 	},
 	{
-		Name:        "fleet_set_name",
-		Description: "Set a friendly name for this agent session so peers can address it easily.",
+		Name:        "fleet_spawn_agent",
+		Description: "Spawn a new provider session on any online `fleet node`, choosing explicit backend (`auto`, `app`, `rex`, `tmux`).",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"name":       {Type: "string", Description: "Friendly handle for this session (e.g. auth-worker)."},
-				"session_id": {Type: "string", Description: "Caller session_id if explicitly provided."},
+				"harness":   {Type: "string", Enum: paths.Harnesses, Description: "Provider/harness to spawn (`claude`, `codex`, or `antigravity`)."},
+				"backend":   {Type: "string", Enum: []string{"auto", "app", "rex", "tmux"}, Description: "Execution backend (`auto` uses provider default; `rex` or `tmux` spawns inside terminal)."},
+				"device":    {Type: "string", Description: "Target online machine (optional; defaults to routing config)."},
+				"repo_path": {Type: "string", Description: "Repository name or directory path on the target machine."},
+				"name":      {Type: "string", Description: "Optional friendly session handle."},
+				"prompt":    {Type: "string", Description: "Optional initial task prompt."},
+				"policy":    {Type: "string", Enum: []string{"auto", "bypass", "safe"}, Description: "Execution permission policy (default: auto)."},
+				"model":     {Type: "string", Description: "Optional model override."},
+				"strategy":  {Type: "string", Description: "Optional device selection strategy when device is omitted."},
 			},
-			Required: []string{"name"},
+			Required: []string{"harness"},
 		},
 	},
 	{
-		Name:        "fleet_listen",
-		Description: "Check, start, or stop real-time background inbox listening for this session.",
+		Name:        "fleet_kill_agent",
+		Description: "Close a single Fleet session (by agent_id) or all matching sessions (`all: true`) via its `fleet node`.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"action":     {Type: "string", Enum: []string{"status", "start", "stop"}, Description: "Listener action (default status)."},
-				"session_id": {Type: "string", Description: "Caller session_id if explicitly provided."},
+				"agent_id": {Type: "string", Description: "Target session name, device/name, short ID, or full session_id (required unless all=true)."},
+				"all":      {Type: "boolean", Description: "Close all matching live sessions instead of a single session."},
+				"harness":  {Type: "string", Description: "Optional harness filter when all=true (`claude`, `codex`, `antigravity`, `all`)."},
+				"device":   {Type: "string", Description: "Optional device filter when all=true."},
 			},
+		},
+	},
+	{
+		Name:        "fleet_set_name",
+		Description: "Set a friendly handle for a Fleet agent session so peers can address it easily.",
+		InputSchema: toolInputSchema{
+			Type: "object",
+			Properties: map[string]toolSchemaProp{
+				"name":       {Type: "string", Description: "Friendly handle for the session (e.g. auth-worker)."},
+				"session_id": {Type: "string", Description: "Target session name, short ID, or session_id (optional if caller session can be inferred from cwd)."},
+			},
+			Required: []string{"name"},
 		},
 	},
 	{
@@ -266,19 +313,21 @@ var Tools = []ToolDef{
 	},
 	{
 		Name:        "fleet_watch_agent",
-		Description: "Subscribe, list, or delete an authoritative Fleet agent state watch pushing lifecycle transitions to your inbox (or assistant:<channel> when specified).",
+		Description: "Subscribe, list, delete, or synchronously wait on authoritative Fleet session lifecycle transitions.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"action":        {Type: "string", Enum: []string{"create", "list", "delete"}, Description: "Action to perform (default: create)."},
-				"target":        {Type: "string", Description: "Target session name, device/name, or session_id (required for create)."},
-				"target_device": {Type: "string", Description: "Optional target device name for pending watch."},
-				"target_name":   {Type: "string", Description: "Optional target session name for pending watch."},
-				"events":        {Type: "array", Items: map[string]string{"type": "string"}, Description: "States to watch (default: idle, waiting_permission, waiting_question, exited)."},
-				"once":          {Type: "boolean", Description: "Remove watch automatically after first trigger."},
-				"allow_pending": {Type: "boolean", Description: "Allow watching a session name before it starts heartbeating."},
-				"watch_id":      {Type: "string", Description: "Watch ID to delete (optional for delete; otherwise matches target)."},
-				"session_id":    {Type: "string", Description: "Caller session_id if explicitly provided."},
+				"action":          {Type: "string", Enum: []string{"create", "list", "delete", "wait"}, Description: "Action to perform (default: create)."},
+				"target":          {Type: "string", Description: "Target session name, device/name, or session_id."},
+				"target_device":   {Type: "string", Description: "Optional target device name for pending watch."},
+				"target_name":     {Type: "string", Description: "Optional target session name for pending watch."},
+				"events":          {Type: "array", Items: map[string]string{"type": "string"}, Description: "States to watch (default: idle, waiting_permission, waiting_question, closed)."},
+				"once":            {Type: "boolean", Description: "Remove watch automatically after first trigger."},
+				"allow_pending":   {Type: "boolean", Description: "Allow watching a session name before it starts reporting."},
+				"include_current": {Type: "boolean", Description: "For action='wait', match immediately if current state already qualifies."},
+				"timeout_seconds": {Type: "number", Description: "For action='wait', maximum seconds to wait (default 30, max 120)."},
+				"watch_id":        {Type: "string", Description: "Watch ID to delete (optional for delete; otherwise matches target)."},
+				"session_id":      {Type: "string", Description: "Caller session_id if explicitly provided."},
 			},
 		},
 	},
@@ -317,93 +366,12 @@ var Tools = []ToolDef{
 
 // ServeOpts configures ServeStdio.
 type ServeOpts struct {
-	Harness           string
-	Profile           string
-	Stdin             io.Reader
-	Stdout            io.Writer
-	APIURL            string
-	CWD               string
-	HeartbeatInterval float64
-	AutoListen        *bool // nil defaults to true
-	CodexRunQueueFn   waiter.RunQueueFn
-	ClaudeSendFn      waiter.SendClaudeSocketFn
-	ClaudeSocketPath  string
-	ClaudeSocketToken string
-	ClaudeCacheDir    string
-}
-
-func sendHeartbeat(apiURL, harness string, ppid int, cwd, knownFullID string) string {
-	api, err := client.ResolveAPI(apiURL)
-	if err != nil {
-		return knownFullID
-	}
-	repo, branch, gitStatus := hooks.GitContext(cwd)
-	summary, tail := hooks.ReadTranscriptTail(harness, "", cwd, 20)
-	title, isExplicit := hooks.ReadSessionTitle(harness, knownFullID, "", "", "")
-	var titlePtr, namePtr, sumPtr *string
-	explicitName := isExplicit && title != ""
-	if title != "" {
-		titlePtr = &title
-		if isExplicit {
-			namePtr = &title
-		}
-	}
-	if namePtr == nil {
-		if envName := hooks.EnvSessionName(harness); envName != "" {
-			namePtr = &envName
-			explicitName = true
-		}
-	}
-	if summary != "" {
-		sumPtr = &summary
-	}
-	var resp agents.HeartbeatResult
-	err = client.Call(api, "POST", "/v1/agents/heartbeat", agents.HeartbeatParams{
-		Harness:      harness,
-		RawID:        fmt.Sprintf("pid-%d", ppid),
-		PID:          &ppid,
-		CWD:          cwd,
-		Repo:         repo,
-		Branch:       branch,
-		State:        "working",
-		Title:        titlePtr,
-		Name:         namePtr,
-		ExplicitName: explicitName,
-		Summary:      sumPtr,
-		GitStatus:    &gitStatus,
-		Tail:         tail,
-	}, 2*time.Second, nil, &resp)
-	if err == nil && resp.FullRawID != "" {
-		return resp.FullRawID
-	}
-	return knownFullID
-}
-
-func deregister(apiURL, harness string, ppid int) {
-	api, err := client.ResolveAPI(apiURL)
-	if err != nil {
-		return
-	}
-	_ = client.Call(api, "POST", "/v1/agents/deregister", map[string]any{"harness": harness, "pid": ppid}, 2*time.Second, nil, nil)
-}
-
-func resolveSIDNonDestructive(ctx context.Context, api, harness, cwd string, ppid int, explicitSID string) (string, error) {
-	if explicitSID != "" {
-		return explicitSID, nil
-	}
-	var resp struct {
-		SessionID string `json:"session_id"`
-	}
-	if err := client.CallContext(ctx, api, "POST", "/v1/agents/inbox", map[string]any{
-		"harness":     harness,
-		"cwd":         cwd,
-		"pid":         ppid,
-		"unread_only": false,
-		"mark_read":   false,
-	}, 30*time.Second, nil, &resp); err != nil {
-		return "", err
-	}
-	return resp.SessionID, nil
+	Harness string
+	Profile string
+	Stdin   io.Reader
+	Stdout  io.Writer
+	APIURL  string
+	CWD     string
 }
 
 func fetchAgentSession(ctx context.Context, api, sid string) *agents.SessionDetail {
@@ -411,12 +379,47 @@ func fetchAgentSession(ctx context.Context, api, sid string) *agents.SessionDeta
 		return nil
 	}
 	var resp struct {
-		Agent agents.SessionDetail `json:"agent"`
+		Session agents.SessionDetail `json:"session"`
 	}
-	if err := client.CallContext(ctx, api, "GET", "/v1/agents/"+url.PathEscape(sid), nil, 30*time.Second, nil, &resp); err != nil {
+	if err := client.CallContext(ctx, api, "GET", "/v1/sessions/"+url.PathEscape(sid), nil, 30*time.Second, nil, &resp); err != nil {
 		return nil
 	}
-	return &resp.Agent
+	return &resp.Session
+}
+
+func resolveCallerSessionID(ctx context.Context, api, harness, cwd string, ppid int, explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	q := url.Values{}
+	if harness != "" {
+		q.Set("harness", harness)
+	}
+	var resp struct {
+		Sessions []agents.Session `json:"sessions"`
+	}
+	qs := ""
+	if enc := q.Encode(); enc != "" {
+		qs = "?" + enc
+	}
+	if err := client.CallContext(ctx, api, "GET", "/v1/sessions"+qs, nil, 5*time.Second, nil, &resp); err != nil {
+		return ""
+	}
+	for _, s := range resp.Sessions {
+		if ppid > 0 && s.PID != nil && *s.PID == ppid {
+			return s.SessionID
+		}
+	}
+	var matchCWD string
+	for _, s := range resp.Sessions {
+		if cwd != "" && s.CWD == cwd {
+			if matchCWD != "" {
+				return ""
+			}
+			matchCWD = s.SessionID
+		}
+	}
+	return matchCWD
 }
 
 func decodeArgs[T any](raw json.RawMessage) (T, error) {
@@ -436,98 +439,43 @@ func callJSON(ctx context.Context, api, method, path string, body any, timeout t
 	return out, nil
 }
 
-func callListenTool(ctx context.Context, api, harness, cwd string, ppid int, listener waiter.SessionListener, action, explicitSID string) (any, error) {
-	action = cmp.Or(action, "status")
-	if action != "status" && action != "start" && action != "stop" {
-		return nil, fmt.Errorf("invalid action %q", action)
-	}
-	if listener != nil {
-		return callSessionListener(ctx, api, harness, cwd, ppid, listener, action, explicitSID), nil
-	}
-	sid, err := resolveSIDNonDestructive(ctx, api, harness, cwd, ppid, explicitSID)
+func callProviders(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		Device string `json:"device"`
+	}](rawArgs)
 	if err != nil {
 		return nil, err
 	}
-	sess := fetchAgentSession(ctx, api, sid)
-	var sessName string
-	var listening bool
-	delivery := "offline"
-	if sess != nil {
-		sessName = sess.Name
-		listening = sess.Listening
-		delivery = cmp.Or(sess.Delivery, "offline")
+	out, err := callJSON(ctx, api, "GET", "/v1/providers", nil, 15*time.Second)
+	if err != nil || strings.TrimSpace(a.Device) == "" {
+		return out, err
 	}
-	if harness == "antigravity" {
-		out := map[string]any{
-			"harness": harness, "mode": "antigravity_sidecar", "action": action,
-			"session_id": sid, "name": sessName, "listening": listening, "delivery": delivery,
-		}
-		if listening {
-			out["instruction"] = "Antigravity fleet sidecar is actively delivering incoming messages via agentapi."
-		} else {
-			out["command"] = "fleet agents wait --session " + sid
-			out["instruction"] = "Antigravity fleet sidecar is not active (restart Antigravity App after running `fleet mcp install`, or run the fallback wait command when using standalone `agy` CLI)."
-		}
+	m, ok := out.(map[string]any)
+	if !ok {
 		return out, nil
 	}
-	hint := "Run this command in the background with Bash(run_in_background=true), and re-run it after handling each incoming message."
-	if harness != "claude" {
-		hint = "Run this command in the background with run_command(WaitMsBeforeAsync=500, IsDaemon=false), and re-run it after handling each incoming message."
-	}
-	return map[string]any{
-		"harness": harness, "mode": "background_command", "action": action,
-		"session_id": sid, "name": sessName, "listening": listening,
-		"delivery": delivery, "command": "fleet agents wait --session " + sid, "instruction": hint,
-	}, nil
-}
-
-func callSessionListener(ctx context.Context, api, harness, cwd string, ppid int, listener waiter.SessionListener, action, explicitSID string) map[string]any {
-	var st waiter.ListenerStatus
-	switch action {
-	case "start":
-		st = listener.Start()
-	case "stop":
-		st = listener.Pause()
-	default:
-		st = listener.Status()
-	}
-	sid := cmp.Or(explicitSID, st.SessionID)
-	if sid == "" {
-		if resolved, err := resolveSIDNonDestructive(ctx, api, harness, cwd, ppid, ""); err == nil {
-			sid = resolved
+	if nodes, ok := m["nodes"].([]any); ok {
+		filtered := make([]any, 0, 1)
+		for _, n := range nodes {
+			if nm, ok := n.(map[string]any); ok {
+				if dev, _ := nm["device"].(string); strings.EqualFold(dev, strings.TrimSpace(a.Device)) {
+					filtered = append(filtered, n)
+				}
+			}
 		}
+		m["nodes"] = filtered
 	}
-	sess := fetchAgentSession(ctx, api, sid)
-	var sessName string
-	listening := st.Enabled
-	delivery := "queued_idle"
-	if st.Enabled {
-		delivery = "immediate"
-	}
-	if sess != nil {
-		sessName = sess.Name
-		listening = sess.Listening
-		delivery = cmp.Or(sess.Delivery, delivery)
-	}
-	out := map[string]any{
-		"harness": harness, "mode": listener.Mode(), "action": action,
-		"running": st.Running, "enabled": st.Enabled, "session_id": sid,
-		"full_raw_id": st.FullRawID, "delivered_count": st.DeliveredCount,
-		"last_error": st.LastError, "name": sessName, "listening": listening, "delivery": delivery,
-	}
-	if st.Socket != "" {
-		out["socket"] = st.Socket
-	}
-	return out
+	return m, nil
 }
 
 func callListAgents(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
-		Device       string `json:"device"`
-		Repo         string `json:"repo"`
-		Harness      string `json:"harness"`
-		State        string `json:"state"`
-		IncludeStale bool   `json:"include_stale"`
+		Device        string `json:"device"`
+		Repo          string `json:"repo"`
+		Harness       string `json:"harness"`
+		State         string `json:"state"`
+		IncludeClosed bool   `json:"include_closed"`
+		IncludeStale  bool   `json:"include_stale"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
@@ -538,20 +486,20 @@ func callListAgents(ctx context.Context, api string, rawArgs json.RawMessage) (a
 			q.Set(k, v)
 		}
 	}
-	if a.IncludeStale {
-		q.Set("include_stale", "true")
+	if a.IncludeClosed || a.IncludeStale {
+		q.Set("include_closed", "true")
 	}
 	qs := ""
 	if enc := q.Encode(); enc != "" {
 		qs = "?" + enc
 	}
-	return callJSON(ctx, api, "GET", "/v1/agents"+qs, nil, 30*time.Second)
+	return callJSON(ctx, api, "GET", "/v1/sessions"+qs, nil, 30*time.Second)
 }
 
 func callInspectAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
-		AgentID   string `json:"agent_id"`
-		TailLimit *int   `json:"tail_limit"`
+		AgentID    string `json:"agent_id"`
+		EventLimit *int   `json:"event_limit"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
@@ -560,123 +508,281 @@ func callInspectAgent(ctx context.Context, api string, rawArgs json.RawMessage) 
 	if agentID == "" {
 		return nil, errors.New("agent_id is required")
 	}
-	var out map[string]any
-	if err := client.CallContext(ctx, api, "GET", "/v1/agents/"+url.PathEscape(agentID), nil, 30*time.Second, nil, &out); err != nil {
-		return nil, err
+	qs := ""
+	if a.EventLimit != nil && *a.EventLimit > 0 {
+		qs = "?event_limit=" + strconv.Itoa(*a.EventLimit)
 	}
-	if a.TailLimit != nil {
-		lim := max(*a.TailLimit, 0)
-		if agent, ok := out["agent"].(map[string]any); ok {
-			if tail, ok := agent["tail"].([]any); ok && len(tail) > lim {
-				agent["tail"] = tail[len(tail)-lim:]
-			}
-		}
-	}
-	return out, nil
+	return callJSON(ctx, api, "GET", "/v1/sessions/"+url.PathEscape(agentID)+qs, nil, 30*time.Second)
 }
 
-func callAskAgent(ctx context.Context, api, harness, cwd string, ppid int, rawArgs json.RawMessage) (any, error) {
+func callSessionEvents(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
-		To             string   `json:"to"`
-		Question       string   `json:"question"`
-		SessionID      string   `json:"session_id"`
-		TimeoutSeconds *float64 `json:"timeout_seconds"`
-		WaitIfIdle     bool     `json:"wait_if_idle"`
+		AgentID string   `json:"agent_id"`
+		Kinds   []string `json:"kinds"`
+		Limit   *int     `json:"limit"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
+	}
+	agentID := strings.TrimSpace(a.AgentID)
+	if agentID == "" {
+		return nil, errors.New("agent_id is required")
+	}
+	q := url.Values{}
+	if len(a.Kinds) > 0 {
+		q.Set("kinds", strings.Join(a.Kinds, ","))
+	}
+	if a.Limit != nil && *a.Limit > 0 {
+		q.Set("limit", strconv.Itoa(*a.Limit))
+	}
+	qs := ""
+	if enc := q.Encode(); enc != "" {
+		qs = "?" + enc
+	}
+	return callJSON(ctx, api, "GET", "/v1/sessions/"+url.PathEscape(agentID)+"/events"+qs, nil, 30*time.Second)
+}
+
+func callSessionArtifacts(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		AgentID   string `json:"agent_id"`
+		Action    string `json:"action"`
+		Kind      string `json:"kind"`
+		Path      string `json:"path"`
+		FinalOnly bool   `json:"final_only"`
+		LastN     int    `json:"last_n"`
+		MaxChars  int    `json:"max_chars"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	agentID := strings.TrimSpace(a.AgentID)
+	if agentID == "" {
+		return nil, errors.New("agent_id is required")
+	}
+	action := strings.ToLower(strings.TrimSpace(a.Action))
+	if action == "" {
+		if a.Kind != "" || a.Path != "" || a.FinalOnly || a.LastN > 0 {
+			action = "read"
+		} else {
+			action = "list"
+		}
+	}
+	base := "/v1/sessions/" + url.PathEscape(agentID)
+	if action == "list" {
+		return callJSON(ctx, api, "GET", base+"/artifacts", nil, 30*time.Second)
+	}
+	if action != "read" {
+		return nil, fmt.Errorf("unknown fleet_session_artifacts action %q (expected list or read)", action)
+	}
+	q := url.Values{}
+	if a.Kind != "" {
+		q.Set("kind", a.Kind)
+	}
+	if a.Path != "" {
+		q.Set("path", a.Path)
+	}
+	if a.FinalOnly {
+		q.Set("final_only", "1")
+	}
+	if a.LastN > 0 {
+		q.Set("last_n", strconv.Itoa(a.LastN))
+	}
+	if a.MaxChars > 0 {
+		q.Set("max_chars", strconv.Itoa(a.MaxChars))
+	}
+	qs := ""
+	if enc := q.Encode(); enc != "" {
+		qs = "?" + enc
+	}
+	return callJSON(ctx, api, "GET", base+"/artifacts/read"+qs, nil, 30*time.Second)
+}
+
+func callSessionNote(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		AgentID string `json:"agent_id"`
+		Action  string `json:"action"`
+		Body    string `json:"body"`
+		Author  string `json:"author"`
+		Limit   *int   `json:"limit"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	agentID := strings.TrimSpace(a.AgentID)
+	if agentID == "" {
+		return nil, errors.New("agent_id is required")
+	}
+	action := strings.ToLower(strings.TrimSpace(a.Action))
+	if action == "" {
+		if strings.TrimSpace(a.Body) != "" {
+			action = "add"
+		} else {
+			action = "list"
+		}
+	}
+	path := "/v1/sessions/" + url.PathEscape(agentID) + "/notes"
+	if action == "list" {
+		if a.Limit != nil && *a.Limit > 0 {
+			path += "?limit=" + strconv.Itoa(*a.Limit)
+		}
+		return callJSON(ctx, api, "GET", path, nil, 30*time.Second)
+	}
+	if action == "add" {
+		return callJSON(ctx, api, "POST", path, map[string]string{
+			"body":   a.Body,
+			"author": a.Author,
+		}, 30*time.Second)
+	}
+	return nil, fmt.Errorf("unknown fleet_session_note action %q (expected list or add)", action)
+}
+
+func callFollowUp(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		To      string `json:"to"`
+		Message string `json:"message"`
+		Mode    string `json:"mode"`
+		From    string `json:"from"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	target := strings.TrimSpace(a.To)
+	if target == "" {
+		return nil, errors.New("to is required")
+	}
+	if strings.TrimSpace(a.Message) == "" {
+		return nil, errors.New("message is required")
+	}
+	return callJSON(ctx, api, "POST", "/v1/sessions/"+url.PathEscape(target)+"/follow-up", map[string]any{
+		"message": a.Message,
+		"mode":    a.Mode,
+		"from":    a.From,
+	}, 30*time.Second)
+}
+
+func callAskAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		To             string   `json:"to"`
+		Question       string   `json:"question"`
+		TimeoutSeconds *float64 `json:"timeout_seconds"`
+		From           string   `json:"from"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	target := strings.TrimSpace(a.To)
+	if target == "" {
+		return nil, errors.New("to is required")
+	}
+	if strings.TrimSpace(a.Question) == "" {
+		return nil, errors.New("question is required")
 	}
 	timeoutSec := 30.0
 	if a.TimeoutSeconds != nil {
 		timeoutSec = *a.TimeoutSeconds
 	}
-	body := map[string]any{
-		"to": a.To, "body": a.Question, "harness": harness, "cwd": cwd,
-		"pid": ppid, "timeout": timeoutSec, "wait_if_idle": a.WaitIfIdle,
-	}
-	if a.SessionID != "" {
-		body["session_id"] = a.SessionID
-	}
 	httpTimeout := max(min(timeoutSec, 120.0)+10.0, 5.0)
-	return callJSON(ctx, api, "POST", "/v1/agents/ask", body, time.Duration(httpTimeout*float64(time.Second)))
+	return callJSON(ctx, api, "POST", "/v1/sessions/"+url.PathEscape(target)+"/ask", map[string]any{
+		"question": a.Question,
+		"timeout":  timeoutSec,
+		"from":     a.From,
+	}, time.Duration(httpTimeout*float64(time.Second)))
 }
 
-func callAgentTranscript(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+func callSpawnAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
-		AgentID   string   `json:"agent_id"`
-		FinalOnly bool     `json:"final_only"`
-		LastN     int      `json:"last_n"`
-		Offset    int      `json:"offset"`
-		Limit     int      `json:"limit"`
-		Roles     []string `json:"roles"`
-		MaxChars  int      `json:"max_chars"`
+		Harness  string `json:"harness"`
+		Backend  string `json:"backend"`
+		Device   string `json:"device"`
+		RepoPath string `json:"repo_path"`
+		Name     string `json:"name"`
+		Prompt   string `json:"prompt"`
+		Policy   string `json:"policy"`
+		Model    string `json:"model"`
+		Strategy string `json:"strategy"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
 	}
-	agentID := strings.TrimSpace(a.AgentID)
-	if agentID == "" {
-		return nil, errors.New("agent_id is required")
-	}
-	return callJSON(ctx, api, "POST", "/v1/agents/transcript", agents.TranscriptRequest{
-		Target:    agentID,
-		FinalOnly: a.FinalOnly,
-		LastN:     a.LastN,
-		Offset:    a.Offset,
-		Limit:     a.Limit,
-		Roles:     a.Roles,
-		MaxChars:  a.MaxChars,
+	return callJSON(ctx, api, "POST", "/v1/sessions/spawn", map[string]any{
+		"source":    "mcp",
+		"harness":   a.Harness,
+		"backend":   a.Backend,
+		"device":    a.Device,
+		"repo_path": a.RepoPath,
+		"name":      a.Name,
+		"prompt":    a.Prompt,
+		"policy":    a.Policy,
+		"model":     a.Model,
+		"strategy":  a.Strategy,
 	}, 30*time.Second)
 }
 
-func callTool(ctx context.Context, name string, rawArgs json.RawMessage, apiURL, harness string, ppid int, cwd string, listener waiter.SessionListener) (any, error) {
+func callKillAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		AgentID string `json:"agent_id"`
+		All     bool   `json:"all"`
+		Harness string `json:"harness"`
+		Device  string `json:"device"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	if a.All {
+		return callJSON(ctx, api, "POST", "/v1/sessions/close-all", map[string]string{
+			"harness": a.Harness,
+			"device":  a.Device,
+		}, 30*time.Second)
+	}
+	target := strings.TrimSpace(a.AgentID)
+	if target == "" {
+		return nil, errors.New("agent_id is required unless all=true")
+	}
+	return callJSON(ctx, api, "POST", "/v1/sessions/"+url.PathEscape(target)+"/close", map[string]any{}, 30*time.Second)
+}
+
+func callTool(ctx context.Context, name string, rawArgs json.RawMessage, apiURL, harness string, ppid int, cwd string) (any, error) {
 	api, err := client.ResolveAPI(apiURL)
 	if err != nil {
 		return nil, err
 	}
 	switch name {
+	case "fleet_providers":
+		return callProviders(ctx, api, rawArgs)
 	case "fleet_list_agents":
 		return callListAgents(ctx, api, rawArgs)
 	case "fleet_inspect_agent":
 		return callInspectAgent(ctx, api, rawArgs)
-	case "fleet_agent_transcript":
-		return callAgentTranscript(ctx, api, rawArgs)
-	case "fleet_send_message":
-		return callSendMessageTool(ctx, api, harness, cwd, ppid, rawArgs)
-
-	case "fleet_check_inbox":
-		a, err := decodeArgs[struct {
-			SessionID  string `json:"session_id"`
-			UnreadOnly *bool  `json:"unread_only"`
-		}](rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		body := map[string]any{"harness": harness, "cwd": cwd, "pid": ppid, "unread_only": a.UnreadOnly == nil || *a.UnreadOnly, "mark_read": true}
-		if a.SessionID != "" {
-			body["session_id"] = a.SessionID
-		}
-		return callJSON(ctx, api, "POST", "/v1/agents/inbox", body, 30*time.Second)
-
+	case "fleet_session_events":
+		return callSessionEvents(ctx, api, rawArgs)
+	case "fleet_session_artifacts":
+		return callSessionArtifacts(ctx, api, rawArgs)
+	case "fleet_session_note":
+		return callSessionNote(ctx, api, rawArgs)
+	case "fleet_follow_up":
+		return callFollowUp(ctx, api, rawArgs)
 	case "fleet_ask_agent":
-		return callAskAgent(ctx, api, harness, cwd, ppid, rawArgs)
-
+		return callAskAgent(ctx, api, rawArgs)
+	case "fleet_spawn_agent":
+		return callSpawnAgent(ctx, api, rawArgs)
+	case "fleet_kill_agent":
+		return callKillAgent(ctx, api, rawArgs)
 	case "fleet_set_name":
 		a, err := decodeArgs[struct {
 			Name      string `json:"name"`
 			SessionID string `json:"session_id"`
+			AgentID   string `json:"agent_id"`
 		}](rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		body := map[string]any{"name": a.Name, "harness": harness, "cwd": cwd, "pid": ppid}
-		if a.SessionID != "" {
-			body["session_id"] = a.SessionID
+		target := resolveCallerSessionID(ctx, api, harness, cwd, ppid, cmp.Or(a.SessionID, a.AgentID))
+		if target == "" {
+			return nil, errors.New("session_id could not be inferred; pass session_id explicitly")
 		}
-		return callJSON(ctx, api, "POST", "/v1/agents/rename", body, 30*time.Second)
-
-	case "fleet_listen":
-		return callListenArgTool(ctx, api, harness, cwd, ppid, listener, rawArgs)
+		return callJSON(ctx, api, "POST", "/v1/sessions/"+url.PathEscape(target)+"/rename", map[string]string{
+			"name": a.Name,
+		}, 30*time.Second)
 
 	case "fleet_memory_search", "fleet_memory_get", "fleet_memory_set", "fleet_memory_delete":
 		return callMemoryTool(ctx, name, rawArgs, api, harness, cwd)
@@ -693,6 +799,18 @@ func callTool(ctx context.Context, name string, rawArgs json.RawMessage, apiURL,
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+func formatToolError(err error) string {
+	if apiErr, ok := errors.AsType[*client.APIError](err); ok && len(apiErr.RawBody) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(apiErr.RawBody, &obj) == nil && (obj["reason"] != nil || obj["capability"] != nil || obj["session_state"] != nil) {
+			if pretty, mErr := json.MarshalIndent(obj, "", "  "); mErr == nil {
+				return string(pretty)
+			}
+		}
+	}
+	return err.Error()
 }
 
 type rpcRequest struct {
@@ -723,7 +841,7 @@ type toolCallResult struct {
 	IsError bool          `json:"isError"`
 }
 
-func dispatchRPC(ctx context.Context, req rpcRequest, opts ServeOpts, ppid int, cwd string, listener waiter.SessionListener) rpcResponse {
+func dispatchRPC(ctx context.Context, req rpcRequest, opts ServeOpts, ppid int, cwd string) rpcResponse {
 	switch req.Method {
 	case "initialize":
 		var p struct {
@@ -768,11 +886,11 @@ func dispatchRPC(ctx context.Context, req rpcRequest, opts ServeOpts, ppid int, 
 		if strings.EqualFold(strings.TrimSpace(opts.Profile), "personal") {
 			data, callErr = callPersonalProfileTool(ctx, p.Name, p.Arguments, opts.APIURL)
 		} else {
-			data, callErr = callTool(ctx, p.Name, p.Arguments, opts.APIURL, opts.Harness, ppid, cwd, listener)
+			data, callErr = callTool(ctx, p.Name, p.Arguments, opts.APIURL, opts.Harness, ppid, cwd)
 		}
 		if callErr != nil {
 			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: toolCallResult{
-				Content: []textContent{{Type: "text", Text: callErr.Error()}},
+				Content: []textContent{{Type: "text", Text: formatToolError(callErr)}},
 				IsError: true,
 			}}
 		}
@@ -784,51 +902,6 @@ func dispatchRPC(ctx context.Context, req rpcRequest, opts ServeOpts, ppid int, 
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)}}
 	}
-}
-
-func startBackgroundWorkers(opts ServeOpts, ppid int, cwd string, stopCh <-chan struct{}) (chan struct{}, waiter.SessionListener) {
-	hbInterval := opts.HeartbeatInterval
-	if hbInterval <= 0 {
-		hbInterval = HeartbeatIntervalSeconds
-	}
-	var hbDone chan struct{}
-	if opts.Harness == "claude" || opts.Harness == "codex" {
-		hbDone = make(chan struct{})
-		go func() {
-			defer close(hbDone)
-			knownFull := sendHeartbeat(opts.APIURL, opts.Harness, ppid, cwd, "")
-			ticker := time.NewTicker(time.Duration(hbInterval * float64(time.Second)))
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopCh:
-					return
-				case <-ticker.C:
-					knownFull = sendHeartbeat(opts.APIURL, opts.Harness, ppid, cwd, knownFull)
-				}
-			}
-		}()
-	}
-	var listener waiter.SessionListener
-	if opts.AutoListen == nil || *opts.AutoListen {
-		switch opts.Harness {
-		case "codex":
-			l := waiter.NewCodexQueueListener(waiter.CodexListenerOpts{
-				APIURL: opts.APIURL, PPID: ppid, CWD: cwd, RunQueueFn: opts.CodexRunQueueFn,
-			})
-			l.Start()
-			listener = l
-		case "claude":
-			l := waiter.NewClaudeSocketListener(waiter.ClaudeListenerOpts{
-				APIURL: opts.APIURL, PPID: ppid, CWD: cwd,
-				CacheDir: opts.ClaudeCacheDir, SocketPath: opts.ClaudeSocketPath,
-				Token: opts.ClaudeSocketToken, SendFn: opts.ClaudeSendFn,
-			})
-			l.Start()
-			listener = l
-		}
-	}
-	return hbDone, listener
 }
 
 func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
@@ -854,7 +927,6 @@ func handleRPCLine(
 	opts ServeOpts,
 	ppid int,
 	cwd string,
-	listener waiter.SessionListener,
 	sem chan struct{},
 	rpcWG *sync.WaitGroup,
 	writeResp func(rpcResponse),
@@ -868,7 +940,7 @@ func handleRPCLine(
 		return
 	}
 	if req.Method != "tools/call" {
-		writeResp(dispatchRPC(rpcCtx, req, opts, ppid, cwd, listener))
+		writeResp(dispatchRPC(rpcCtx, req, opts, ppid, cwd))
 		return
 	}
 	select {
@@ -877,7 +949,7 @@ func handleRPCLine(
 		go func(r rpcRequest) {
 			defer rpcWG.Done()
 			defer func() { <-sem }()
-			writeResp(dispatchRPC(rpcCtx, r, opts, ppid, cwd, listener))
+			writeResp(dispatchRPC(rpcCtx, r, opts, ppid, cwd))
 		}(req)
 	case <-rpcCtx.Done():
 	}
@@ -904,26 +976,6 @@ func ServeStdio(opts ServeOpts) (int, error) {
 		cwd, _ = os.Getwd()
 	}
 
-	stopCh := make(chan struct{})
-	var hbDone chan struct{}
-	var listener waiter.SessionListener
-	if opts.Profile != "personal" {
-		hbDone, listener = startBackgroundWorkers(opts, ppid, cwd, stopCh)
-	}
-	defer func() {
-		close(stopCh)
-		if listener != nil {
-			listener.Stop()
-		}
-		if hbDone != nil {
-			select {
-			case <-hbDone:
-			case <-time.After(1 * time.Second):
-			}
-			deregister(opts.APIURL, opts.Harness, ppid)
-		}
-	}()
-
 	var writeMu sync.Mutex
 	writeResp := func(v rpcResponse) {
 		if b, err := json.Marshal(v); err == nil {
@@ -944,7 +996,7 @@ func ServeStdio(opts ServeOpts) (int, error) {
 		if tooLong {
 			writeResp(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "request exceeds maximum line size"}})
 		} else if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			handleRPCLine(rpcCtx, trimmed, opts, ppid, cwd, listener, sem, &rpcWG, writeResp)
+			handleRPCLine(rpcCtx, trimmed, opts, ppid, cwd, sem, &rpcWG, writeResp)
 		}
 		if err != nil {
 			break

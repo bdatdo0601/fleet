@@ -3,8 +3,6 @@ package core
 import (
 	"cmp"
 	"context"
-	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -21,52 +19,62 @@ type assistantDeps struct {
 	fleet *Fleet
 }
 
+func (d *assistantDeps) ListProviders() (any, error) {
+	return d.fleet.ListProviders()
+}
+
 func (d *assistantDeps) ListAgents(device, repo, harness, state string, includeStale bool) (any, error) {
 	return d.fleet.Agents.ListSessions(device, repo, harness, state, includeStale)
 }
 
 func (d *assistantDeps) InspectAgent(target string) (any, error) {
-	return d.fleet.Agents.GetSession(target)
+	return d.fleet.Agents.GetSessionDetail(target, 30)
+}
+
+func (d *assistantDeps) ListSessionEvents(target string, kinds []string, limit int) (any, error) {
+	sess, evts, err := d.fleet.Agents.ListSessionEvents(target, kinds, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"session_id": sess.SessionID, "events": evts}, nil
+}
+
+func (d *assistantDeps) ListSessionArtifacts(target string) (any, error) {
+	sess, arts, err := d.fleet.Agents.ListSessionArtifacts(target)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"session_id": sess.SessionID, "git_diff_stat": sess.GitDiffStat, "artifacts": arts}, nil
+}
+
+func (d *assistantDeps) ReadSessionArtifact(ctx context.Context, target, kind, path string, finalOnly bool, lastN, maxChars int) (any, error) {
+	return d.fleet.ReadSessionArtifact(ctx, InternalAdminCaller(), target, kind, path, finalOnly, lastN, maxChars)
+}
+
+func (d *assistantDeps) ListSessionNotes(target string, limit int) (any, error) {
+	sess, notes, err := d.fleet.Agents.ListSessionNotes(target, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"session_id": sess.SessionID, "notes": notes}, nil
+}
+
+func (d *assistantDeps) AddSessionNote(target, author, body string) (any, error) {
+	return d.fleet.Agents.AddSessionNote(target, author, body)
 }
 
 func (d *assistantDeps) FetchAgentTranscript(ctx context.Context, req assistant.AgentTranscriptRequest) (any, error) {
-	return d.fleet.FetchAgentTranscript(ctx, InternalAdminCaller(), agents.TranscriptRequest{
-		Target:    req.Target,
-		LastN:     req.LastN,
-		Offset:    req.Offset,
-		Limit:     req.Limit,
-		Roles:     req.Roles,
-		MaxChars:  req.MaxChars,
-		FinalOnly: req.FinalOnly,
-	})
+	return d.fleet.ReadSessionArtifact(ctx, InternalAdminCaller(), req.Target, "transcript", "", req.FinalOnly, req.LastN, req.MaxChars)
 }
 
-func (d *assistantDeps) SendAgentMessage(fromChannel, to, body, threadID string, replyTo *int64) (any, error) {
-	known, err := d.fleet.ActiveDeviceNames()
-	if err != nil {
-		return nil, err
-	}
-	var tid *string
-	if strings.TrimSpace(threadID) != "" {
-		clean := strings.TrimSpace(threadID)
-		tid = &clean
-	}
-	return d.fleet.Agents.SendMessageWithReport(agents.AssistantDevice, agents.AssistantSessionID(fromChannel), to, body, tid, replyTo, known)
+func (d *assistantDeps) FollowUpAgent(ctx context.Context, fromChannel, to, message, mode string) (any, error) {
+	from := agents.AssistantSessionID(fromChannel)
+	return d.fleet.FollowUpSession(ctx, InternalAdminCaller(), from, to, message, mode)
 }
 
 func (d *assistantDeps) AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error) {
-	known, err := d.fleet.ActiveDeviceNames()
-	if err != nil {
-		return nil, err
-	}
-	return d.fleet.Agents.Ask(ctx, agents.AskParams{
-		Device:       agents.AssistantDevice,
-		FromSession:  agents.AssistantSessionID(fromChannel),
-		To:           to,
-		Body:         question,
-		Timeout:      timeoutSec,
-		KnownDevices: known,
-	})
+	from := agents.AssistantSessionID(fromChannel)
+	return d.fleet.AskSession(ctx, InternalAdminCaller(), from, to, question, timeoutSec)
 }
 
 func (d *assistantDeps) ListPaths(device, query string, limit int) (any, error) {
@@ -84,6 +92,7 @@ func (d *assistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgent
 	res, err := d.fleet.SpawnAgent(ctx, InternalAdminCaller(), SpawnAgentRequest{
 		Source:   "assistant",
 		Harness:  req.Harness,
+		Backend:  req.Backend,
 		Name:     req.Name,
 		Device:   req.Device,
 		RepoPath: req.RepoPath,
@@ -96,12 +105,13 @@ func (d *assistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgent
 		return assistant.SpawnAgentResult{}, err
 	}
 	return assistant.SpawnAgentResult{
-		JobID:        res.Job.ID,
-		TargetDevice: res.Job.TargetDevice,
-		Harness:      res.Job.Harness,
-		SessionName:  res.Job.SessionName,
-		RepoPath:     res.Job.RepoPath,
-		Status:       res.Job.Status,
+		SessionID:    res.SessionID,
+		TargetDevice: res.TargetDevice,
+		Harness:      res.Harness,
+		Backend:      res.Backend,
+		SessionName:  res.SessionName,
+		RepoPath:     res.RepoPath,
+		Status:       res.Status,
 		WorkerOnline: res.WorkerOnline,
 	}, nil
 }
@@ -208,10 +218,12 @@ func (d *assistantDeps) SystemHealth() (map[string]any, error) {
 		out["slacker_runtimes"] = rts
 	}
 	if d.fleet.Agents != nil {
-		counts, _ := d.fleet.Agents.JobCounts("")
-		workers, _ := d.fleet.Agents.ListWorkers()
-		out["agent_jobs"] = counts
-		out["agent_workers"] = workers
+		var online map[string]bool
+		if d.fleet.Broker != nil {
+			online = d.fleet.Broker.OnlineDevices()
+		}
+		nodes, _ := d.fleet.Agents.ListNodes(online)
+		out["nodes"] = nodes
 		if usage, err := d.fleet.Agents.ListUsage(); err == nil {
 			out["usage"] = usage
 		}
@@ -225,20 +237,26 @@ func (d *assistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatu
 		return assistant.LighthouseWorkerStatus{}
 	}
 	st := assistant.LighthouseWorkerStatus{Device: lh.Name}
+	if d.fleet.Broker != nil {
+		st.WorkerOnline = d.fleet.Broker.IsOnline(lh.Name)
+	}
 	if d.fleet.Agents != nil {
-		online, _ := d.fleet.Agents.OnlineWorkers(time.Now(), agents.WorkerOnlineWindow)
-		st.WorkerOnline = online[lh.Name]
-		if workers, wErr := d.fleet.Agents.ListWorkers(); wErr == nil {
-			for _, w := range workers {
-				if w.Device == lh.Name {
-					st.LastPollAt = w.LastPollAt
+		if nodes, nErr := d.fleet.Agents.ListNodes(nil); nErr == nil {
+			for _, n := range nodes {
+				if n.Device == lh.Name {
+					st.LastPollAt = n.LastSeenAt
+					if d.fleet.Broker == nil {
+						st.WorkerOnline = n.Online
+					}
 					break
 				}
 			}
 		}
 	}
 	if cfg, cErr := agents.LoadRoutingConfig(d.fleet.AgentConfigPath); cErr == nil {
-		st.InDefaultDevices = slices.Contains(cfg.DefaultDevices, lh.Name)
+		if slices.Contains(cfg.DefaultDevices, lh.Name) {
+			st.InDefaultDevices = true
+		}
 	}
 	return st
 }
@@ -325,7 +343,7 @@ func (d *assistantDeps) SlackChannels(ctx context.Context, account string, inclu
 			return nil, rErr
 		}
 		if acct.UserToken == "" {
-			return nil, newFleetErr(fmt.Sprintf("account %q has no user_token configured", acct.ID), http.StatusBadRequest)
+			return nil, newFleetErr("account "+acct.ID+" has no user_token configured", 400)
 		}
 		chs, lErr := d.slackClient().ListUserChannels(ctx, acct.UserToken, limit)
 		if lErr != nil {
@@ -346,7 +364,7 @@ func (d *assistantDeps) SlackRead(ctx context.Context, account, channel, threadT
 		return nil, err
 	}
 	if acct.UserToken == "" {
-		return nil, newFleetErr(fmt.Sprintf("account %q has no user_token configured", acct.ID), http.StatusBadRequest)
+		return nil, newFleetErr("account "+acct.ID+" has no user_token configured", 400)
 	}
 	return d.slackClient().ReadMessages(ctx, acct.UserToken, slacker.ReadMessagesOpts{
 		ChannelID: channel,
@@ -366,11 +384,11 @@ func (d *assistantDeps) SlackSend(ctx context.Context, account, channel, text, t
 		return nil, err
 	}
 	if !cfg.CanSendToChannel(acct.ID, channel) {
-		return nil, newFleetErr(fmt.Sprintf("channel %q is not mapped on account %q", channel, acct.ID), http.StatusForbidden)
+		return nil, newFleetErr("channel "+channel+" is not mapped on account "+acct.ID, 403)
 	}
 	tok := cmp.Or(acct.BotToken, acct.UserToken)
 	if tok == "" {
-		return nil, newFleetErr(fmt.Sprintf("account %q has no user_token or bot_token configured", acct.ID), http.StatusBadRequest)
+		return nil, newFleetErr("account "+acct.ID+" has no user_token or bot_token configured", 400)
 	}
 	return d.slackClient().PostMessage(ctx, tok, channel, text, threadTS)
 }

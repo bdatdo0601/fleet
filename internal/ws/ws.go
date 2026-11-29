@@ -26,13 +26,59 @@ const (
 	handshakeTimeout = 15 * time.Second
 )
 
-// WSConn is a minimal RFC 6455 WebSocket client built on Go stdlib networking.
+// WSConn is a minimal RFC 6455 WebSocket connection built on Go stdlib networking.
 type WSConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
-	closeMu sync.Mutex
-	closed  bool
+	conn       net.Conn
+	br         *bufio.Reader
+	serverMode bool
+	writeMu    sync.Mutex
+	closeMu    sync.Mutex
+	closed     bool
+}
+
+func headerContainsToken(values []string, token string) bool {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Upgrade performs an RFC 6455 server-side WebSocket handshake via http.Hijacker.
+func Upgrade(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
+	if r.Method != http.MethodGet {
+		return nil, errors.New("websocket upgrade requires GET")
+	}
+	if !headerContainsToken(r.Header.Values("Connection"), "upgrade") ||
+		!headerContainsToken(r.Header.Values("Upgrade"), "websocket") {
+		return nil, errors.New("missing websocket upgrade headers")
+	}
+	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if key == "" {
+		return nil, errors.New("missing Sec-WebSocket-Key")
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, err
+	}
+	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + AcceptHash(key) + "\r\n\r\n"
+	_ = conn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	if _, err := io.WriteString(conn, resp); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	return &WSConn{conn: conn, br: rw.Reader, serverMode: true}, nil
 }
 
 func wsDialTarget(rawURL string) (u *url.URL, host, hostname string, err error) {
@@ -152,9 +198,14 @@ func AcceptHash(key string) string {
 	return base64.StdEncoding.EncodeToString(h[:])
 }
 
-// WriteText sends a masked text frame to the server.
+// WriteText sends a text frame (masked in client mode, unmasked in server mode).
 func (c *WSConn) WriteText(data []byte) error {
 	return c.writeFrame(0x1, data)
+}
+
+// WritePing sends a ping control frame.
+func (c *WSConn) WritePing(data []byte) error {
+	return c.writeFrame(0x9, data)
 }
 
 func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
@@ -163,37 +214,44 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 
 	var hdr [14]byte
 	hdr[0] = 0x80 | (opcode & 0x0f)
+	maskBit := byte(0x80)
+	if c.serverMode {
+		maskBit = 0
+	}
 	n := len(payload)
 	hdrLen := 2
 	switch {
 	case n < 126:
-		hdr[1] = 0x80 | byte(n)
+		hdr[1] = maskBit | byte(n)
 	case n <= 65535:
-		hdr[1] = 0x80 | 126
+		hdr[1] = maskBit | 126
 		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
 		hdrLen = 4
 	default:
-		hdr[1] = 0x80 | 127
+		hdr[1] = maskBit | 127
 		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
 		hdrLen = 10
 	}
-	var mask [4]byte
-	if _, err := rand.Read(mask[:]); err != nil {
-		return err
-	}
-	copy(hdr[hdrLen:hdrLen+4], mask[:])
-	hdrLen += 4
-
-	masked := make([]byte, n)
-	for i := range n {
-		masked[i] = payload[i] ^ mask[i%4]
+	outPayload := payload
+	if !c.serverMode {
+		var mask [4]byte
+		if _, err := rand.Read(mask[:]); err != nil {
+			return err
+		}
+		copy(hdr[hdrLen:hdrLen+4], mask[:])
+		hdrLen += 4
+		masked := make([]byte, n)
+		for i := range n {
+			masked[i] = payload[i] ^ mask[i%4]
+		}
+		outPayload = masked
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if _, err := c.conn.Write(hdr[:hdrLen]); err != nil {
 		return err
 	}
 	if n > 0 {
-		if _, err := c.conn.Write(masked); err != nil {
+		if _, err := c.conn.Write(outPayload); err != nil {
 			return err
 		}
 	}

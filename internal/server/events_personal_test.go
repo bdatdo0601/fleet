@@ -39,29 +39,31 @@ func TestEventsAndAgentWatchRoutes(t *testing.T) {
 	}
 
 	// Register a pending watch, list it, and delete it.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/heartbeat", map[string]any{
-		"harness": "claude",
-		"raw_id":  "s-watcher",
-		"state":   "working",
-		"cwd":     "/tmp/w",
-	}, 3*time.Second, nil, nil); err != nil {
+	if _, err := f.Agents.ApplyNodeEvent("laptop", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude",
+			RawID:   "s-watcher",
+			State:   "working",
+			CWD:     "/tmp/w",
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var createRes struct {
 		Watch agents.Watch `json:"watch"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/watches", map[string]any{
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches", map[string]any{
 		"session_id":    "laptop:claude:s-watcher",
 		"target":        "laptop/worker-2",
 		"allow_pending": true,
 	}, 3*time.Second, nil, &createRes); err != nil || createRes.Watch.ID == "" {
-		t.Fatalf("POST /v1/agents/watches failed: err=%v res=%+v", err, createRes)
+		t.Fatalf("POST /v1/sessions/watches failed: err=%v res=%+v", err, createRes)
 	}
-	if st, _, b := doRawReq(t, srv.URL+"/v1/agents/watches", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), createRes.Watch.ID) {
-		t.Fatalf("GET /v1/agents/watches expected watch %s, got %d (%s)", createRes.Watch.ID, st, string(b))
+	if st, _, b := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), createRes.Watch.ID) {
+		t.Fatalf("GET /v1/sessions/watches expected watch %s, got %d (%s)", createRes.Watch.ID, st, string(b))
 	}
-	if st, _, _ := doRawReq(t, srv.URL+"/v1/agents/watches/"+createRes.Watch.ID, http.MethodDelete, "", nil, ""); st != http.StatusOK {
-		t.Fatalf("DELETE /v1/agents/watches/{id} expected 200, got %d", st)
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/watches/"+createRes.Watch.ID, http.MethodDelete, "", nil, ""); st != http.StatusOK {
+		t.Fatalf("DELETE /v1/sessions/watches/{id} expected 200, got %d", st)
 	}
 	f.IdentifyOverride = nil
 

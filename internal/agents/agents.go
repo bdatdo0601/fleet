@@ -1,8 +1,10 @@
-// Package agents implements the SQLite agent session registry and cross-node message broker (agents.db).
+// Package agents implements the SQLite v2 session registry, capability model, ACP-shaped event store, and node broker.
 package agents
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -12,11 +14,35 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-const schema = `
-CREATE TABLE IF NOT EXISTS agent_sessions (
+const schemaVersionV2 = 2
+
+const dropLegacyTablesSQL = `
+DROP TABLE IF EXISTS agent_messages;
+DROP TABLE IF EXISTS agent_reads;
+DROP TABLE IF EXISTS agent_jobs;
+DROP TABLE IF EXISTS agent_workers;
+DROP TABLE IF EXISTS agent_sessions;
+DROP TABLE IF EXISTS agent_watches;
+`
+
+const schemaV2 = `
+CREATE TABLE IF NOT EXISTS nodes (
+  device          TEXT PRIMARY KEY,
+  version         TEXT NOT NULL DEFAULT '',
+  commit_sha      TEXT NOT NULL DEFAULT '',
+  online          INTEGER NOT NULL DEFAULT 0,
+  workspace_dir   TEXT NOT NULL DEFAULT '',
+  default_backend TEXT NOT NULL DEFAULT '',
+  providers_json  TEXT NOT NULL DEFAULT '[]',
+  connected_at    TEXT NOT NULL DEFAULT '',
+  last_seen_at    TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
   session_id          TEXT PRIMARY KEY,
   device              TEXT NOT NULL,
   harness             TEXT NOT NULL,
+  backend             TEXT NOT NULL DEFAULT '',
   raw_id              TEXT NOT NULL,
   full_raw_id         TEXT NOT NULL DEFAULT '',
   pid                 INTEGER,
@@ -24,42 +50,74 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   repo                TEXT NOT NULL DEFAULT '',
   branch              TEXT NOT NULL DEFAULT '',
   state               TEXT NOT NULL DEFAULT 'working',
+  stop_reason         TEXT NOT NULL DEFAULT '',
+  close_reason        TEXT NOT NULL DEFAULT '',
   state_changed_at    TEXT NOT NULL DEFAULT '',
   pending_action_json TEXT NOT NULL DEFAULT '',
+  capabilities_json   TEXT NOT NULL DEFAULT '{}',
   title               TEXT NOT NULL DEFAULT '',
   name                TEXT NOT NULL DEFAULT '',
   custom_name         INTEGER NOT NULL DEFAULT 0,
   summary             TEXT NOT NULL DEFAULT '',
   git_status          TEXT NOT NULL DEFAULT '',
+  git_diff_stat       TEXT NOT NULL DEFAULT '',
   transcript_path     TEXT NOT NULL DEFAULT '',
-  tail_json           TEXT NOT NULL DEFAULT '[]',
+  last_digest_json    TEXT NOT NULL DEFAULT '',
+  turn_count          INTEGER NOT NULL DEFAULT 0,
   started_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_agent_sessions_lookup
-  ON agent_sessions(device, harness, cwd, updated_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_lookup
+  ON sessions(device, harness, state, updated_at);
 
-CREATE TABLE IF NOT EXISTS agent_messages (
+CREATE TABLE IF NOT EXISTS session_events (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  thread_id    TEXT NOT NULL,
-  reply_to     INTEGER,
-  from_session TEXT NOT NULL,
-  from_device  TEXT NOT NULL,
-  to_device    TEXT,
-  to_session   TEXT,
-  to_repo      TEXT,
-  body         TEXT NOT NULL,
+  session_id   TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  summary      TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
   created_at   TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_agent_messages_inbox
-  ON agent_messages(to_session, to_device, id);
+CREATE INDEX IF NOT EXISTS idx_session_events_sid
+  ON session_events(session_id, id DESC);
 
-CREATE TABLE IF NOT EXISTS agent_reads (
-  session_id  TEXT NOT NULL,
-  message_id  INTEGER NOT NULL,
-  read_at     TEXT NOT NULL,
-  PRIMARY KEY (session_id, message_id)
+CREATE TABLE IF NOT EXISTS session_artifacts (
+  session_id TEXT NOT NULL,
+  path       TEXT NOT NULL,
+  kind       TEXT NOT NULL DEFAULT 'artifact',
+  title      TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256     TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, path)
 );
+
+CREATE TABLE IF NOT EXISTS session_notes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  author     TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_notes_sid
+  ON session_notes(session_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS session_watches (
+  id                TEXT PRIMARY KEY,
+  watcher_session   TEXT NOT NULL,
+  watcher_device    TEXT NOT NULL,
+  topic_id          TEXT NOT NULL DEFAULT '',
+  target_session    TEXT NOT NULL DEFAULT '',
+  target_device     TEXT NOT NULL DEFAULT '',
+  target_name       TEXT NOT NULL DEFAULT '',
+  events_json       TEXT NOT NULL,
+  once              INTEGER NOT NULL DEFAULT 0,
+  last_notified_key TEXT NOT NULL DEFAULT '',
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_watches_target
+  ON session_watches(target_session, target_name);
 
 CREATE TABLE IF NOT EXISTS harness_usage (
   harness      TEXT PRIMARY KEY,
@@ -86,68 +144,6 @@ CREATE TABLE IF NOT EXISTS agent_paths (
 CREATE INDEX IF NOT EXISTS idx_agent_paths_last_seen
   ON agent_paths(last_seen DESC);
 
-CREATE TABLE IF NOT EXISTS agent_watches (
-  id                TEXT PRIMARY KEY,
-  watcher_session   TEXT NOT NULL,
-  watcher_device    TEXT NOT NULL,
-  topic_id          TEXT NOT NULL DEFAULT '',
-  target_session    TEXT NOT NULL DEFAULT '',
-  target_device     TEXT NOT NULL DEFAULT '',
-  target_name       TEXT NOT NULL DEFAULT '',
-  events_json       TEXT NOT NULL,
-  once              INTEGER NOT NULL DEFAULT 0,
-  last_notified_key TEXT NOT NULL DEFAULT '',
-  created_at        TEXT NOT NULL,
-  updated_at        TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_agent_watches_target
-  ON agent_watches(target_session, target_name);
-
-CREATE TABLE IF NOT EXISTS agent_jobs (
-  id               TEXT PRIMARY KEY,
-  source           TEXT NOT NULL DEFAULT 'api',
-  action           TEXT NOT NULL DEFAULT 'spawn',
-  dedupe_key       TEXT NOT NULL DEFAULT '',
-  message_key      TEXT NOT NULL DEFAULT '',
-  requested_by     TEXT NOT NULL DEFAULT '',
-  target_device    TEXT NOT NULL,
-  repo_path        TEXT NOT NULL DEFAULT '',
-  use_tmux         INTEGER NOT NULL DEFAULT 0,
-  policy           TEXT NOT NULL DEFAULT '',
-  model            TEXT NOT NULL DEFAULT '',
-  harness          TEXT NOT NULL,
-  session_name     TEXT NOT NULL,
-  prompt           TEXT NOT NULL DEFAULT '',
-  meta_json        TEXT NOT NULL DEFAULT '{}',
-  status           TEXT NOT NULL DEFAULT 'queued',
-  attempt_count    INTEGER NOT NULL DEFAULT 0,
-  claimed_by       TEXT NOT NULL DEFAULT '',
-  claimed_at       TEXT NOT NULL DEFAULT '',
-  lease_expires_at TEXT NOT NULL DEFAULT '',
-  receipt_id       TEXT NOT NULL DEFAULT '',
-  backend          TEXT NOT NULL DEFAULT '',
-  raw_session_id   TEXT NOT NULL DEFAULT '',
-  result_json      TEXT NOT NULL DEFAULT '',
-  error            TEXT NOT NULL DEFAULT '',
-  created_at       TEXT NOT NULL,
-  updated_at       TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_agent_jobs_device_status
-  ON agent_jobs(target_device, status, created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_jobs_dedupe
-  ON agent_jobs(dedupe_key) WHERE dedupe_key != '';
-CREATE INDEX IF NOT EXISTS idx_agent_jobs_message_key
-  ON agent_jobs(message_key, status) WHERE message_key != '';
-
-CREATE TABLE IF NOT EXISTS agent_workers (
-  device       TEXT PRIMARY KEY,
-  pid          INTEGER NOT NULL DEFAULT 0,
-  connected    INTEGER NOT NULL DEFAULT 0,
-  last_poll_at TEXT NOT NULL DEFAULT '',
-  last_error   TEXT NOT NULL DEFAULT '',
-  updated_at   TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS agent_dispatch_state (
   scope       TEXT PRIMARY KEY,
   last_device TEXT NOT NULL DEFAULT '',
@@ -155,32 +151,13 @@ CREATE TABLE IF NOT EXISTS agent_dispatch_state (
 );
 `
 
-var sessionMigrations = []registry.ColumnMigration{
-	{Col: "full_raw_id", Def: "TEXT NOT NULL DEFAULT ''"},
-	{Col: "state_changed_at", Def: "TEXT NOT NULL DEFAULT ''"},
-	{Col: "pending_action_json", Def: "TEXT NOT NULL DEFAULT ''"},
-	{Col: "title", Def: "TEXT NOT NULL DEFAULT ''"},
-	{Col: "name", Def: "TEXT NOT NULL DEFAULT ''"},
-	{Col: "custom_name", Def: "INTEGER NOT NULL DEFAULT 0"},
-	{Col: "transcript_path", Def: "TEXT NOT NULL DEFAULT ''"},
-}
-
-var watchMigrations = []registry.ColumnMigration{
-	{Col: "topic_id", Def: "TEXT NOT NULL DEFAULT ''"},
-}
-
-var jobMigrations = []registry.ColumnMigration{
-	{Col: "result_json", Def: "TEXT NOT NULL DEFAULT ''"},
-}
-
 const (
-	MaxMessageBytes         = 32 * 1024
-	WaiterRearmGraceSeconds = 20.0
-
 	// AssistantDevice is the virtual peer device name for the always-on lighthouse assistant.
 	AssistantDevice = "assistant"
 	// AssistantSessionPrefix is the virtual peer session_id prefix ("assistant:<channel>").
 	AssistantSessionPrefix = "assistant:"
+
+	maxEventsPerSession = 200
 )
 
 // ErrHubClosed is returned when operations are invoked on a closed Hub.
@@ -204,187 +181,51 @@ func newAgentErr(msg string, status int) *AgentError {
 	return &AgentError{Msg: msg, Status: status}
 }
 
-// TailItem is a normalized transcript entry stored on a session.
+// TailItem is a normalized transcript entry used by transcript slicing and node collectors.
 type TailItem struct {
 	Role string `json:"role"`
 	Text string `json:"text"`
 }
 
-// Session represents a serialized agent session in list/report responses.
+// Session represents a serialized v2 Fleet agent session.
 type Session struct {
-	SessionID       string            `json:"session_id"`
-	Device          string            `json:"device"`
-	Harness         string            `json:"harness"`
-	FullRawID       string            `json:"full_raw_id"`
-	PID             *int              `json:"pid"`
-	CWD             string            `json:"cwd"`
-	Repo            string            `json:"repo"`
-	Branch          string            `json:"branch"`
-	State           string            `json:"state"`
-	StateChangedAt  string            `json:"state_changed_at"`
-	StateAgeSeconds int               `json:"state_age_seconds"`
-	WaitingSeconds  *int              `json:"waiting_seconds"`
-	PendingAction   map[string]string `json:"pending_action"`
-	Live            bool              `json:"live"`
-	Listening       bool              `json:"listening"`
-	Delivery        string            `json:"delivery"`
-	AgeSeconds      int               `json:"age_seconds"`
-	Title           string            `json:"title"`
-	Name            string            `json:"name"`
-	Summary         string            `json:"summary"`
-	GitStatus       string            `json:"git_status"`
-	TranscriptPath  string            `json:"transcript_path,omitempty"`
-	TurnCount       int               `json:"turn_count"`
-	StartedAt       string            `json:"started_at"`
-	UpdatedAt       string            `json:"updated_at"`
+	SessionID       string                `json:"session_id"`
+	Device          string                `json:"device"`
+	Harness         string                `json:"harness"`
+	Backend         string                `json:"backend"`
+	FullRawID       string                `json:"full_raw_id"`
+	PID             *int                  `json:"pid,omitempty"`
+	CWD             string                `json:"cwd"`
+	Repo            string                `json:"repo"`
+	Branch          string                `json:"branch"`
+	State           string                `json:"state"`
+	StopReason      string                `json:"stop_reason,omitempty"`
+	CloseReason     string                `json:"close_reason,omitempty"`
+	StateChangedAt  string                `json:"state_changed_at"`
+	StateAgeSeconds int                   `json:"state_age_seconds"`
+	WaitingSeconds  *int                  `json:"waiting_seconds,omitempty"`
+	PendingAction   map[string]string     `json:"pending_action,omitempty"`
+	Capabilities    EffectiveCapabilities `json:"effective_capabilities"`
+	Live            bool                  `json:"live"`
+	AgeSeconds      int                   `json:"age_seconds"`
+	Title           string                `json:"title"`
+	Name            string                `json:"name"`
+	Summary         string                `json:"summary"`
+	GitStatus       string                `json:"git_status,omitempty"`
+	GitDiffStat     string                `json:"git_diff_stat,omitempty"`
+	TranscriptPath  string                `json:"transcript_path,omitempty"`
+	LastDigest      *TurnDigest           `json:"last_digest,omitempty"`
+	TurnCount       int                   `json:"turn_count"`
+	StartedAt       string                `json:"started_at"`
+	UpdatedAt       string                `json:"updated_at"`
 }
 
-// SessionDetail extends Session with the recent transcript tail.
+// SessionDetail extends Session with its artifact manifest, shared notes, and recent filtered events.
 type SessionDetail struct {
 	Session
-	Tail []TailItem `json:"tail"`
-}
-
-// Message represents a peer message in agents.db.
-type Message struct {
-	ID          int64   `json:"id"`
-	ThreadID    string  `json:"thread_id"`
-	ReplyTo     *int64  `json:"reply_to"`
-	FromSession string  `json:"from_session"`
-	FromDevice  string  `json:"from_device"`
-	FromName    string  `json:"from_name"`
-	FromTitle   string  `json:"from_title"`
-	ToDevice    *string `json:"to_device"`
-	ToSession   *string `json:"to_session"`
-	ToRepo      *string `json:"to_repo"`
-	Body        string  `json:"body"`
-	CreatedAt   string  `json:"created_at"`
-}
-
-// RecipientsMap groups live broadcast recipients by delivery channel.
-type RecipientsMap struct {
-	Immediate   []string `json:"immediate"`
-	NextHook    []string `json:"next_hook"`
-	WaitingUser []string `json:"waiting_user"`
-	QueuedIdle  []string `json:"queued_idle"`
-}
-
-// DeliveryReport describes how a sent message is expected to reach its recipient(s).
-type DeliveryReport struct {
-	Delivery    string         `json:"delivery"`
-	WokeWaiters int            `json:"woke_waiters"`
-	Recipients  *RecipientsMap `json:"recipients"`
-	Warning     *string        `json:"warning"`
-}
-
-// SendResult is returned by SendMessageWithReport.
-type SendResult struct {
-	Message Message `json:"message"`
-	DeliveryReport
-}
-
-// HeartbeatParams contains fields accepted by Heartbeat.
-type HeartbeatParams struct {
-	Device         string            `json:"-"`
-	Harness        string            `json:"harness"`
-	RawID          string            `json:"raw_id"`
-	PID            *int              `json:"pid"`
-	CWD            string            `json:"cwd"`
-	Repo           string            `json:"repo"`
-	Branch         string            `json:"branch"`
-	State          string            `json:"state"`
-	PendingAction  map[string]string `json:"pending_action,omitempty"`
-	Title          *string           `json:"title"`
-	Name           *string           `json:"name"`
-	ExplicitName   bool              `json:"explicit_name"`
-	Summary        *string           `json:"summary"`
-	GitStatus      *string           `json:"git_status"`
-	TranscriptPath string            `json:"transcript_path,omitempty"`
-	Tail           []TailItem        `json:"tail"`
-	DrainInbox     bool              `json:"drain_inbox"`
-	IncludeMemory  bool              `json:"include_memory,omitempty"`
-	MemoryRepo     string            `json:"memory_repo,omitempty"`
-}
-
-// HeartbeatResult is returned by Heartbeat.
-type HeartbeatResult struct {
-	SessionID     string    `json:"session_id"`
-	FullRawID     string    `json:"full_raw_id"`
-	Name          string    `json:"name"`
-	Title         string    `json:"title"`
-	Unread        []Message `json:"unread"`
-	MemoryContext string    `json:"memory_context,omitempty"`
-}
-
-// WaitParams controls WaitForMessages.
-type WaitParams struct {
-	Device        string
-	SessionID     string
-	Timeout       float64
-	MarkRead      bool
-	Limit         int
-	RequireFullID bool
-}
-
-// WaitResult is returned by WaitForMessages.
-type WaitResult struct {
-	SessionID string    `json:"session_id"`
-	FullRawID string    `json:"full_raw_id"`
-	Name      string    `json:"name"`
-	Title     string    `json:"title"`
-	Messages  []Message `json:"messages"`
-	TimedOut  bool      `json:"timed_out"`
-	Exited    bool      `json:"exited"`
-}
-
-// HarnessWaitParams controls WaitForHarnessMessages.
-type HarnessWaitParams struct {
-	Device        string
-	Harness       string
-	Timeout       float64
-	MarkRead      bool
-	Limit         int
-	RequireFullID bool
-	ExcludeIDs    []string
-}
-
-// SessionMessages groups unread messages for a single session returned by WaitForHarnessMessages.
-type SessionMessages struct {
-	SessionID string    `json:"session_id"`
-	FullRawID string    `json:"full_raw_id"`
-	PID       *int      `json:"pid,omitempty"`
-	Name      string    `json:"name"`
-	Title     string    `json:"title"`
-	Messages  []Message `json:"messages"`
-}
-
-// HarnessWaitResult is returned by WaitForHarnessMessages.
-type HarnessWaitResult struct {
-	Device   string            `json:"device"`
-	Harness  string            `json:"harness"`
-	Batches  []SessionMessages `json:"batches"`
-	TimedOut bool              `json:"timed_out"`
-}
-
-// AskParams controls Ask.
-type AskParams struct {
-	Device       string
-	FromSession  string
-	To           string
-	Body         string
-	Timeout      float64
-	WaitIfIdle   bool
-	KnownDevices map[string]bool
-}
-
-// AskResult is returned by Ask.
-type AskResult struct {
-	Sent      Message  `json:"sent"`
-	Reply     *Message `json:"reply"`
-	TimedOut  bool     `json:"timed_out"`
-	Delivered bool     `json:"delivered"`
-	Delivery  string   `json:"delivery"`
-	Warning   *string  `json:"warning"`
+	Artifacts []ArtifactInfo `json:"artifacts"`
+	Notes     []SessionNote  `json:"notes"`
+	Events    []SessionEvent `json:"events"`
 }
 
 type subMap map[string]map[chan struct{}]struct{}
@@ -418,70 +259,59 @@ func (m subMap) notify(key string) {
 	}
 }
 
-// Hub is the SQLite agent session registry and cross-node message broker.
+// Hub is the SQLite v2 session registry, filtered event store, and watch dispatcher.
 type Hub struct {
-	Path               string
-	mu                 sync.Mutex
-	db                 *sql.DB
-	lastPrune          time.Time
-	waiters            map[string]int
-	waitSeenAt         map[string]time.Time
-	harnessRelays      map[string]int
-	harnessRelaySeenAt map[string]time.Time
-	promotedTo         map[string]string
-	sessionSubs        subMap
-	harnessSubs        subMap
-	threadSubs         subMap
-	jobSubs            subMap
-	watchSubs          map[chan StateTransition]struct{}
-	onTransition       func(StateTransition)
-	onWatchTriggered   func(Watch, StateTransition)
-	onAssistantMessage func(Message)
-	onUsage            func(*HarnessUsage, HarnessUsage)
-	workerWaitMu       sync.Mutex
-	workerWaiters      map[string][]chan struct{}
-	closed             bool
-	doneCh             chan struct{}
+	Path             string
+	mu               sync.Mutex
+	db               *sql.DB
+	lastPrune        time.Time
+	turnSubs         subMap
+	watchSubs        map[chan StateTransition]struct{}
+	onTransition     func(StateTransition)
+	onWatchTriggered func(Watch, StateTransition)
+	onUsage          func(*HarnessUsage, HarnessUsage)
+	closed           bool
+	doneCh           chan struct{}
 }
 
-// Open opens or initializes agents.db at path, creating its parent directory and running migrations.
+// Open initializes or resets agents.db to the clean v2 schema.
 func Open(path string) (*Hub, error) {
-	db, err := registry.OpenSQLite(path, schema, "agent_sessions", sessionMigrations)
+	db, err := registry.OpenSQLite(path, "", "", nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := registry.MigrateTable(db, "agent_watches", watchMigrations); err != nil {
+	var curVer int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&curVer); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := registry.MigrateTable(db, "agent_jobs", jobMigrations); err != nil {
+	if curVer < schemaVersionV2 {
+		if _, err := db.Exec(dropLegacyTablesSQL); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if _, err := db.Exec("PRAGMA user_version = 2"); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	if _, err := db.Exec(schemaV2); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := backfillPathsFromSessions(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
+	// On fresh lighthouse startup, mark previously persisted nodes offline until they reconnect over WS.
+	_, _ = db.Exec("UPDATE nodes SET online = 0")
 	_ = os.Chmod(path, 0o600)
 	return &Hub{
-		Path:               path,
-		db:                 db,
-		waiters:            map[string]int{},
-		waitSeenAt:         map[string]time.Time{},
-		harnessRelays:      map[string]int{},
-		harnessRelaySeenAt: map[string]time.Time{},
-		promotedTo:         map[string]string{},
-		sessionSubs:        subMap{},
-		harnessSubs:        subMap{},
-		threadSubs:         subMap{},
-		jobSubs:            subMap{},
-		watchSubs:          map[chan StateTransition]struct{}{},
-		workerWaiters:      map[string][]chan struct{}{},
-		doneCh:             make(chan struct{}),
+		Path:      path,
+		db:        db,
+		turnSubs:  subMap{},
+		watchSubs: map[chan StateTransition]struct{}{},
+		doneCh:    make(chan struct{}),
 	}, nil
 }
 
-// Close shuts down waiters and closes agents.db.
+// Close shuts down subscribers and closes agents.db.
 func (h *Hub) Close() error {
 	h.mu.Lock()
 	if h.closed {
@@ -496,7 +326,6 @@ func (h *Hub) Close() error {
 		h.db = nil
 	}
 	h.mu.Unlock()
-	h.NotifyAllWorkers()
 	return err
 }
 
@@ -505,67 +334,6 @@ func (h *Hub) checkOpenLocked() error {
 		return ErrHubClosed
 	}
 	return nil
-}
-
-func (h *Hub) notifyBroadcastLocked(fromSession string, toDevice *string) {
-	for sid := range h.sessionSubs {
-		if sid == fromSession {
-			continue
-		}
-		if toDevice != nil {
-			dev, _, _ := strings.Cut(sid, ":")
-			if dev != *toDevice {
-				continue
-			}
-		}
-		h.sessionSubs.notify(sid)
-	}
-	for key := range h.harnessSubs {
-		if toDevice != nil {
-			dev, _, _ := strings.Cut(key, ":")
-			if dev != *toDevice {
-				continue
-			}
-		}
-		h.harnessSubs.notify(key)
-	}
-}
-
-func (h *Hub) pruneMemoryMapsLocked(now time.Time) {
-	grace := time.Duration(WaiterRearmGraceSeconds*2) * time.Second
-	for sid, ts := range h.waitSeenAt {
-		if h.waiters[sid] == 0 && now.Sub(ts) > grace {
-			delete(h.waitSeenAt, sid)
-		}
-	}
-	for key, ts := range h.harnessRelaySeenAt {
-		if h.harnessRelays[key] == 0 && now.Sub(ts) > grace {
-			delete(h.harnessRelaySeenAt, key)
-		}
-	}
-	if len(h.promotedTo) == 0 || h.db == nil {
-		return
-	}
-	rows, err := h.db.Query("SELECT session_id FROM agent_sessions")
-	if err != nil {
-		return
-	}
-	defer func() { _ = rows.Close() }()
-	liveIDs := make(map[string]bool)
-	for rows.Next() {
-		var sid string
-		if rows.Scan(&sid) == nil {
-			liveIDs[sid] = true
-		}
-	}
-	if rows.Err() != nil {
-		return
-	}
-	for oldID := range h.promotedTo {
-		if !liveIDs[h.resolvePromotedLocked(oldID)] {
-			delete(h.promotedTo, oldID)
-		}
-	}
 }
 
 func (h *Hub) pruneLocked(force bool) error {
@@ -580,24 +348,189 @@ func (h *Hub) pruneLocked(force bool) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec("DELETE FROM agent_sessions WHERE updated_at < ?", cutoff); err != nil {
+	for _, stmt := range []string{
+		"DELETE FROM sessions WHERE updated_at < ?",
+		"DELETE FROM session_events WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+		"DELETE FROM session_artifacts WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+		"DELETE FROM session_notes WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+		"DELETE FROM session_watches WHERE updated_at < ?",
+	} {
+		var execErr error
+		if strings.Contains(stmt, "?") {
+			_, execErr = tx.Exec(stmt, cutoff)
+		} else {
+			_, execErr = tx.Exec(stmt)
+		}
+		if execErr != nil {
+			return execErr
+		}
+	}
+	return tx.Commit()
+}
+
+// UpsertNode records a connected `fleet node` hello metadata snapshot.
+func (h *Hub) UpsertNode(hello NodeHello, online bool) error {
+	dev := strings.TrimSpace(hello.Device)
+	if dev == "" {
+		return newAgentErr("node device name is required", 400)
+	}
+	provs := hello.Providers
+	if provs == nil {
+		provs = []ProviderProfile{}
+	}
+	provJSON, err := json.Marshal(provs)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM agent_messages WHERE created_at < ?", cutoff); err != nil {
+	nowISO := registry.NowISO()
+	onlineInt := 0
+	if online {
+		onlineInt = 1
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(
-		"DELETE FROM agent_reads WHERE read_at < ? OR message_id NOT IN (SELECT id FROM agent_messages)",
-		cutoff,
-	); err != nil {
+	_, err = h.db.Exec(
+		`INSERT INTO nodes(device, version, commit_sha, online, workspace_dir, default_backend, providers_json, connected_at, last_seen_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(device) DO UPDATE SET
+		   version = excluded.version,
+		   commit_sha = excluded.commit_sha,
+		   online = excluded.online,
+		   workspace_dir = CASE WHEN excluded.workspace_dir != '' THEN excluded.workspace_dir ELSE nodes.workspace_dir END,
+		   default_backend = excluded.default_backend,
+		   providers_json = excluded.providers_json,
+		   connected_at = CASE WHEN excluded.online = 1 THEN excluded.connected_at ELSE nodes.connected_at END,
+		   last_seen_at = excluded.last_seen_at`,
+		dev, strings.TrimSpace(hello.Version), strings.TrimSpace(hello.Commit), onlineInt,
+		strings.TrimSpace(hello.WorkspaceDir), strings.TrimSpace(hello.DefaultBackend),
+		string(provJSON), nowISO, nowISO,
+	)
+	return err
+}
+
+// MarkNodeOffline marks device offline in the nodes table.
+func (h *Hub) MarkNodeOffline(device string) error {
+	dev := strings.TrimSpace(device)
+	if dev == "" {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM agent_watches WHERE updated_at < ?", cutoff); err != nil {
+	_, err := h.db.Exec("UPDATE nodes SET online = 0, last_seen_at = ? WHERE device = ?", registry.NowISO(), dev)
+	return err
+}
+
+// ListNodes returns all known `fleet node` daemons with their live status, capabilities, and active session counts.
+func (h *Hub) ListNodes(onlineOverride map[string]bool) ([]NodeInfo, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	cRows, err := h.db.Query("SELECT device, COUNT(*) FROM sessions WHERE state != 'closed' GROUP BY device")
+	if err == nil {
+		defer func() { _ = cRows.Close() }()
+		for cRows.Next() {
+			var dev string
+			var cnt int
+			if cRows.Scan(&dev, &cnt) == nil {
+				counts[dev] = cnt
+			}
+		}
+		if err := cRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err := h.db.Query(
+		"SELECT device, version, commit_sha, online, workspace_dir, default_backend, providers_json, connected_at, last_seen_at " +
+			"FROM nodes ORDER BY online DESC, device ASC",
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []NodeInfo{}
+	for rows.Next() {
+		var n NodeInfo
+		var onlineInt int
+		var provRaw string
+		if err := rows.Scan(
+			&n.Device, &n.Version, &n.Commit, &onlineInt, &n.WorkspaceDir,
+			&n.DefaultBack, &provRaw, &n.ConnectedAt, &n.LastSeenAt,
+		); err != nil {
+			return nil, err
+		}
+		n.Online = onlineInt != 0
+		if onlineOverride != nil {
+			n.Online = onlineOverride[n.Device]
+		}
+		if json.Unmarshal([]byte(provRaw), &n.Providers) != nil || n.Providers == nil {
+			n.Providers = []ProviderProfile{}
+		}
+		n.LiveSessions = counts[n.Device]
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// OnlineNodes returns the set of device names marked online in the nodes table.
+func (h *Hub) OnlineNodes() (map[string]bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	rows, err := h.db.Query("SELECT device FROM nodes WHERE online = 1")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]bool{}
+	for rows.Next() {
+		var dev string
+		if err := rows.Scan(&dev); err != nil {
+			return nil, err
+		}
+		out[dev] = true
+	}
+	return out, rows.Err()
+}
+
+// GetLastDevice returns the last dispatched device for a routing scope.
+func (h *Hub) GetLastDevice(scope string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return "", err
+	}
+	var dev string
+	err := h.db.QueryRow("SELECT last_device FROM agent_dispatch_state WHERE scope = ?", scope).Scan(&dev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return dev, err
+}
+
+// SetLastDevice records the last dispatched device for a routing scope.
+func (h *Hub) SetLastDevice(scope, device string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	h.pruneMemoryMapsLocked(now)
-	return nil
+	_, err := h.db.Exec(
+		`INSERT INTO agent_dispatch_state(scope, last_device, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(scope) DO UPDATE SET last_device = excluded.last_device, updated_at = excluded.updated_at`,
+		scope, device, registry.NowISO(),
+	)
+	return err
 }

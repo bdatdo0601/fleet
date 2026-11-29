@@ -603,6 +603,25 @@ func TestAssistantAutoApproveRoutes(t *testing.T) {
 	}
 }
 
+type fakeServerNodeConn struct {
+	broker  *agents.NodeBroker
+	handler func(agents.RPCRequest) agents.RPCResponse
+}
+
+func (c *fakeServerNodeConn) WriteText(data []byte) error {
+	var f agents.NodeFrame
+	if json.Unmarshal(data, &f) == nil && f.Type == "rpc_req" && f.RPCReq != nil && c.handler != nil {
+		go func(req agents.RPCRequest) {
+			resp := c.handler(req)
+			resp.ID = req.ID
+			c.broker.HandleRPCResponse(resp)
+		}(*f.RPCReq)
+	}
+	return nil
+}
+
+func (c *fakeServerNodeConn) Close() error { return nil }
+
 func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	var step atomic.Int32
 	var gotExitWakeup atomic.Bool
@@ -622,7 +641,7 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Spawned ui-agy-srv1.\"}}]}\n\n"))
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
 			default:
-				if strings.Contains(string(bodyBytes), "office:antigravity:conv-srv-123") && strings.Contains(string(bodyBytes), "exited") {
+				if strings.Contains(string(bodyBytes), "office:antigravity:conv-srv-123") && strings.Contains(string(bodyBytes), "closed") {
 					gotExitWakeup.Store(true)
 				}
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Watched session exited.\"}}]}\n\n"))
@@ -635,6 +654,21 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	f.Broker.Register("office", &fakeServerNodeConn{
+		broker: f.Broker,
+		handler: func(req agents.RPCRequest) agents.RPCResponse {
+			if req.Method == agents.RPCNodeSpawn {
+				b, _ := json.Marshal(agents.NodeSpawnResult{
+					Backend: agents.BackendApp,
+					RawID:   "conv-srv-123",
+					Name:    "ui-agy-srv1",
+				})
+				return agents.RPCResponse{Result: b}
+			}
+			return agents.RPCResponse{Result: json.RawMessage(`{"ok":true}`)}
+		},
+	}, agents.NodeHello{Device: "office", Providers: agents.DefaultProviderProfiles()})
+	_ = office
 	f.Assistant.Start(t.Context())
 	defer f.Assistant.Stop()
 
@@ -651,7 +685,7 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 		var res struct {
 			Watches []agents.Watch `json:"watches"`
 		}
-		if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/watches?watcher=assistant", nil, 3*time.Second, nil, &res); err == nil && len(res.Watches) > 0 {
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &res); err == nil && len(res.Watches) > 0 {
 			watch = res.Watches[0]
 			break
 		}
@@ -661,69 +695,50 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 		t.Fatalf("expected created assistant watch, got %+v", watch)
 	}
 
-	// Simulate office worker polling job and posting launch receipt, then heartbeat binding watch -> deregister wakeup.
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	var pollRes struct {
-		Job *agents.Job `json:"job"`
+	if _, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness:      "antigravity",
+			Backend:      agents.BackendApp,
+			RawID:        "conv-srv-123",
+			Name:         "ui-agy-srv1",
+			ExplicitName: true,
+			State:        "working",
+			CWD:          "/tmp/repo",
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeEvent working failed: %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/poll", map[string]any{"timeout": 0.2}, 3*time.Second, nil, &pollRes); err != nil || pollRes.Job == nil {
-		t.Fatalf("worker poll failed: %+v (err=%v)", pollRes, err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/worker/receipt", agents.JobReceipt{
-		JobID:        pollRes.Job.ID,
-		ReceiptID:    "rcpt-srv-1",
-		SessionName:  pollRes.Job.SessionName,
-		RawSessionID: "conv-srv-123",
-		Backend:      "app",
-		Status:       "launched",
-	}, 3*time.Second, nil, nil); err != nil {
-		t.Fatalf("worker receipt failed: %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/heartbeat", map[string]any{
-		"harness": "antigravity",
-		"raw_id":  "conv-srv-123",
-		"name":    "ui-agy-srv1",
-		"state":   "working",
-		"cwd":     "/tmp/repo",
-	}, 3*time.Second, nil, nil); err != nil {
-		t.Fatalf("heartbeat failed: %v", err)
-	}
-	f.IdentifyOverride = nil
 
 	var watchesAfterHB struct {
 		Watches []agents.Watch `json:"watches"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterHB); err != nil || len(watchesAfterHB.Watches) == 0 {
-		t.Fatalf("GET /v1/agents/watches failed: %v", err)
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterHB); err != nil || len(watchesAfterHB.Watches) == 0 {
+		t.Fatalf("GET /v1/sessions/watches failed: %v", err)
 	}
 	if watchesAfterHB.Watches[0].TargetSession != "office:antigravity:conv-srv-123" {
-		t.Fatalf("expected heartbeat to bind target_session=office:antigravity:conv-srv-123, got %+v", watchesAfterHB.Watches[0])
+		t.Fatalf("expected node event to bind target_session=office:antigravity:conv-srv-123, got %+v", watchesAfterHB.Watches[0])
 	}
 
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/deregister", map[string]any{
-		"session_id": "office:antigravity:conv-srv-123",
-	}, 3*time.Second, nil, nil); err != nil {
-		t.Fatalf("deregister failed: %v", err)
+	if err := f.Agents.MarkSessionClosed("office:antigravity:conv-srv-123", "archived_in_ui"); err != nil {
+		t.Fatalf("MarkSessionClosed failed: %v", err)
 	}
-	f.IdentifyOverride = nil
 
 	dl2 := time.Now().Add(4 * time.Second)
 	for time.Now().Before(dl2) && !gotExitWakeup.Load() {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !gotExitWakeup.Load() {
-		t.Fatalf("expected assistant to wake up on POST /v1/agents/deregister via agent.watch")
+		t.Fatalf("expected assistant to wake up on MarkSessionClosed via agent.watch")
 	}
 
 	var watchesAfterExit struct {
 		Watches []agents.Watch `json:"watches"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterExit); err != nil {
-		t.Fatalf("GET /v1/agents/watches after exit failed: %v", err)
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterExit); err != nil {
+		t.Fatalf("GET /v1/sessions/watches after close failed: %v", err)
 	}
 	if len(watchesAfterExit.Watches) != 0 {
-		t.Fatalf("expected exited watch to be cleaned up, got %+v", watchesAfterExit.Watches)
+		t.Fatalf("expected closed watch to be cleaned up, got %+v", watchesAfterExit.Watches)
 	}
 }
 

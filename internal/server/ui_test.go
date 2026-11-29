@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,14 +21,22 @@ import (
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
-func agentsHeartbeat(device, harness, rawID, state string) agents.HeartbeatParams {
-	return agents.HeartbeatParams{
-		Device:  device,
-		Harness: harness,
-		RawID:   rawID,
-		CWD:     "/tmp/repo",
-		Repo:    "fleet",
-		State:   state,
+func seedTestSession(t *testing.T, f *core.Fleet, device, harness, rawID, state string) {
+	t.Helper()
+	_, err := f.Agents.ApplyNodeEvent(device, agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: harness,
+			Backend: "rex",
+			RawID:   rawID,
+			CWD:     "/tmp/repo",
+			Repo:    "fleet",
+			State:   state,
+		},
+		EventKind: agents.EventStateUpdate,
+		Summary:   "state -> " + state,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -204,7 +211,7 @@ func TestBrowserOriginAndDNSRebindingProtection(t *testing.T) {
 	}
 
 	// Cross-site POST rejected even without Origin.
-	st, _, _ = doRawReq(t, srv.URL+"/v1/agents/messages", http.MethodPost, `{"to":"all","body":"hi"}`, map[string]string{
+	st, _, _ = doRawReq(t, srv.URL+"/v1/sessions/close-all", http.MethodPost, `{}`, map[string]string{
 		"Sec-Fetch-Site": "cross-site",
 	}, "")
 	if st != http.StatusForbidden {
@@ -232,9 +239,7 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := f.Agents.Heartbeat(agentsHeartbeat("office", "claude", "s1", "waiting_permission")); err != nil {
-		t.Fatal(err)
-	}
+	seedTestSession(t, f, "office", "claude", "s1", "waiting_permission")
 	if _, err := f.Memory.Upsert(memory.UpsertParams{
 		Scope: "global", Key: "style", Kind: "preference", Body: "concise", EnqueueCurate: new(false),
 	}); err != nil {
@@ -444,110 +449,85 @@ func TestAdminJoinDecodeConfigRevocationsDDNSAndLogs(t *testing.T) {
 	}
 }
 
-func TestAgentMessagesAndAdminControls(t *testing.T) {
+func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
-	if _, err := f.Agents.Heartbeat(agentsHeartbeat("office", "claude", "s1", "idle")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Agents.Heartbeat(agentsHeartbeat("mini", "codex", "s2", "working")); err != nil {
-		t.Fatal(err)
-	}
+	seedTestSession(t, f, "office", "claude", "s1", "idle")
+	seedTestSession(t, f, "mini", "codex", "s2", "working")
 
-	// Start waiter for office:claude:s1.
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	var waitOut map[string]any
-	var waitErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		waitErr = client.Call(srv.URL, http.MethodPost, "/v1/agents/wait", map[string]any{
-			"harness": "claude", "session_id": "office:claude:s1", "timeout": 3.0,
-		}, 5*time.Second, nil, &waitOut)
-	})
-	for range 40 {
-		s, _ := f.Agents.GetSession("office:claude:s1")
-		if s.Listening {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	// Add a shared note as admin mini and verify no phantom session is created.
+	var noteRes struct {
+		Note agents.SessionNote `json:"note"`
 	}
-
-	// Switch to admin mini and send via web operator endpoint.
-	f.IdentifyOverride = nil
-	var sendRes map[string]any
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/messages", map[string]any{
-		"to":   "office:claude:s1",
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:s1/notes", map[string]string{
 		"body": "hello from web",
-	}, 5*time.Second, nil, &sendRes); err != nil {
-		t.Fatalf("POST /v1/agents/messages failed: %v", err)
+	}, 5*time.Second, nil, &noteRes); err != nil {
+		t.Fatalf("POST /v1/sessions/{id}/notes failed: %v", err)
 	}
-	if sendRes["delivery"] != "immediate" {
-		t.Fatalf("expected immediate delivery, got %+v", sendRes)
-	}
-
-	wg.Wait()
-	if waitErr != nil {
-		t.Fatal(waitErr)
-	}
-	msgs, ok := waitOut["messages"].([]any)
-	if !ok || len(msgs) != 1 || msgs[0].(map[string]any)["from_session"] != "mini:web:ui" {
-		t.Fatalf("unexpected wait messages: %+v", waitOut)
+	if noteRes.Note.Author != "mini" || noteRes.Note.Body != "hello from web" {
+		t.Fatalf("unexpected note response: %+v", noteRes)
 	}
 
-	// Verify no phantom session was created for mini:web:ui.
 	var listRes struct {
-		Agents []map[string]any `json:"agents"`
+		Sessions []agents.Session `json:"sessions"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents?include_stale=true", nil, 5*time.Second, nil, &listRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions?include_closed=true", nil, 5*time.Second, nil, &listRes); err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range listRes.Agents {
-		if a["session_id"] == "mini:web:ui" {
-			t.Fatalf("operator message created phantom session: %+v", a)
+	for _, a := range listRes.Sessions {
+		if a.Device == "mini" && a.Harness != "codex" {
+			t.Fatalf("operator note created unexpected session: %+v", a)
 		}
 	}
 
-	// Message feed contains the sent message.
-	var feedRes struct {
-		Messages []map[string]any `json:"messages"`
+	var notesFeed struct {
+		Notes []agents.SessionNote `json:"notes"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/messages?session=office:claude:s1", nil, 5*time.Second, nil, &feedRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/office:claude:s1/notes", nil, 5*time.Second, nil, &notesFeed); err != nil {
 		t.Fatal(err)
 	}
-	if len(feedRes.Messages) != 1 || feedRes.Messages[0]["body"] != "hello from web" {
-		t.Fatalf("unexpected messages feed: %+v", feedRes.Messages)
+	if len(notesFeed.Notes) != 1 || notesFeed.Notes[0].Body != "hello from web" {
+		t.Fatalf("unexpected notes feed: %+v", notesFeed.Notes)
 	}
 
-	// Admin can rename and deregister another device's session.
+	// Events feed includes both state_update and note_update.
+	var eventsFeed struct {
+		Events []agents.SessionEvent `json:"events"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/office:claude:s1/events", nil, 5*time.Second, nil, &eventsFeed); err != nil {
+		t.Fatal(err)
+	}
+	if len(eventsFeed.Events) < 2 {
+		t.Fatalf("expected >= 2 session events, got %+v", eventsFeed.Events)
+	}
+
+	// Admin can rename and close another device's session.
 	var renameRes map[string]string
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/rename", map[string]string{
-		"session_id": "office:claude:s1",
-		"name":       "office-renamed",
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:s1/rename", map[string]string{
+		"name": "office-renamed",
 	}, 5*time.Second, nil, &renameRes); err != nil {
 		t.Fatalf("admin cross-device rename failed: %v", err)
 	}
 	if renameRes["name"] != "office-renamed" {
 		t.Fatalf("unexpected rename response: %+v", renameRes)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/deregister", map[string]string{
-		"session_id": "office:claude:s1",
-	}, 5*time.Second, nil, nil); err != nil {
-		t.Fatalf("admin cross-device deregister failed: %v", err)
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:s1/close", map[string]string{}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("admin cross-device close failed: %v", err)
 	}
 	detail, err := f.Agents.GetSession("office:claude:s1")
-	if err != nil || detail.State != "exited" || detail.Name != "office-renamed" {
-		t.Fatalf("expected exited + renamed session, got %+v, err=%v", detail, err)
+	if err != nil || detail.State != "closed" || detail.Name != "office-renamed" {
+		t.Fatalf("expected closed + renamed session, got %+v, err=%v", detail, err)
 	}
 
-	// Managed device cannot rename or deregister mini's session.
+	// Managed device cannot rename or close mini's session.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	for _, ep := range []struct {
 		path string
 		body map[string]string
 	}{
-		{"/v1/agents/rename", map[string]string{"session_id": "mini:codex:s2", "name": "hijack"}},
-		{"/v1/agents/deregister", map[string]string{"session_id": "mini:codex:s2"}},
+		{"/v1/sessions/mini:codex:s2/rename", map[string]string{"name": "hijack"}},
+		{"/v1/sessions/mini:codex:s2/close", map[string]string{}},
 	} {
 		err := client.Call(srv.URL, http.MethodPost, ep.path, ep.body, 5*time.Second, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
@@ -667,80 +647,76 @@ func TestUsageEndpointsAndOverviewIntegration(t *testing.T) {
 func TestAgentKillAndKillAllEndpoints(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-	_ = f.Agents.UpsertWorker("office", 200, true, "")
 
-	for _, hb := range []agents.HeartbeatParams{
-		agentsHeartbeat("office", "claude", "c1", "working"),
-		agentsHeartbeat("office", "codex", "x1", "working"),
-		agentsHeartbeat("mini", "codex", "x2", "idle"),
-		agentsHeartbeat("mini", "antigravity", "a1", "working"),
+	for _, tc := range []struct{ dev, harness, id, state string }{
+		{"office", "claude", "c1", "working"},
+		{"office", "codex", "x1", "working"},
+		{"mini", "codex", "x2", "idle"},
+		{"mini", "antigravity", "a1", "working"},
 	} {
-		if _, err := f.Agents.Heartbeat(hb); err != nil {
-			t.Fatal(err)
-		}
+		seedTestSession(t, f, tc.dev, tc.harness, tc.id, tc.state)
 	}
 
-	// Managed device cannot kill mini's session.
+	// Managed device cannot close mini's session.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/kill", map[string]string{"session_id": "mini:codex:x2"}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed kill on other device, got %v", err)
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/mini:codex:x2/close", map[string]string{}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected 403 for managed close on other device, got %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/kill-all", map[string]string{"harness": "codex", "device": "mini"}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed kill-all on other device, got %v", err)
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{"harness": "codex", "device": "mini"}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected 403 for managed close-all on other device, got %v", err)
 	}
 
-	// Admin kills single session (office:claude:c1).
+	// Admin closes single session (office:claude:c1).
 	f.IdentifyOverride = nil
 	var killRes struct {
-		OK           bool           `json:"ok"`
-		Device       string         `json:"device"`
-		WorkerOnline bool           `json:"worker_online"`
-		Job          map[string]any `json:"job"`
+		OK        bool   `json:"ok"`
+		SessionID string `json:"session_id"`
+		Device    string `json:"device"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/kill", map[string]string{"session_id": "office:claude:c1"}, 5*time.Second, nil, &killRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:c1/close", map[string]string{}, 5*time.Second, nil, &killRes); err != nil {
 		t.Fatal(err)
 	}
-	if !killRes.OK || killRes.Device != "office" || !killRes.WorkerOnline || killRes.Job["action"] != "kill" {
-		t.Fatalf("unexpected kill response: %+v", killRes)
+	if !killRes.OK || killRes.Device != "office" || killRes.SessionID != "office:claude:c1" {
+		t.Fatalf("unexpected close response: %+v", killRes)
 	}
-	if det, err := f.Agents.GetSession("office:claude:c1"); err != nil || det.State != "exited" {
-		t.Fatalf("expected office:claude:c1 exited after kill, got %+v err=%v", det, err)
+	if det, err := f.Agents.GetSession("office:claude:c1"); err != nil || det.State != "closed" {
+		t.Fatalf("expected office:claude:c1 closed after close, got %+v err=%v", det, err)
 	}
 
-	// Admin kills all codex sessions -> deregisters x1 & x2, leaves a1 live.
+	// Admin closes all codex sessions -> closes x1 & x2, leaves a1 live.
 	var kaCodex struct {
-		OK           bool     `json:"ok"`
-		Harness      string   `json:"harness"`
-		Deregistered int      `json:"deregistered"`
-		Devices      []string `json:"devices"`
+		OK      bool     `json:"ok"`
+		Harness string   `json:"harness"`
+		Closed  int      `json:"closed"`
+		Devices []string `json:"devices"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/kill-all", map[string]string{"harness": "codex"}, 5*time.Second, nil, &kaCodex); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{"harness": "codex"}, 5*time.Second, nil, &kaCodex); err != nil {
 		t.Fatal(err)
 	}
-	if !kaCodex.OK || kaCodex.Harness != "codex" || kaCodex.Deregistered != 2 {
-		t.Fatalf("unexpected kill-all codex response: %+v", kaCodex)
+	if !kaCodex.OK || kaCodex.Harness != "codex" || kaCodex.Closed != 2 {
+		t.Fatalf("unexpected close-all codex response: %+v", kaCodex)
 	}
 	live, err := f.Agents.ListSessions("", "", "", "", false)
 	if err != nil || len(live) != 1 || live[0].SessionID != "mini:antigravity:a1" {
 		t.Fatalf("expected only mini:antigravity:a1 left live, got %+v err=%v", live, err)
 	}
 
-	// Admin kills all remaining sessions across all harnesses.
+	// Admin closes all remaining sessions across all harnesses.
 	var kaAll struct {
-		OK           bool     `json:"ok"`
-		Harness      string   `json:"harness"`
-		Deregistered int      `json:"deregistered"`
-		Devices      []string `json:"devices"`
+		OK      bool     `json:"ok"`
+		Harness string   `json:"harness"`
+		Closed  int      `json:"closed"`
+		Devices []string `json:"devices"`
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/kill-all", map[string]string{}, 5*time.Second, nil, &kaAll); err != nil {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{}, 5*time.Second, nil, &kaAll); err != nil {
 		t.Fatal(err)
 	}
-	if !kaAll.OK || kaAll.Harness != "all" || kaAll.Deregistered != 1 {
-		t.Fatalf("unexpected kill-all all response: %+v", kaAll)
+	if !kaAll.OK || kaAll.Harness != "all" || kaAll.Closed != 1 {
+		t.Fatalf("unexpected close-all all response: %+v", kaAll)
 	}
 	liveAfter, err := f.Agents.ListSessions("", "", "", "", false)
 	if err != nil || len(liveAfter) != 0 {
-		t.Fatalf("expected 0 live agents after kill-all, got %+v err=%v", liveAfter, err)
+		t.Fatalf("expected 0 live agents after close-all, got %+v err=%v", liveAfter, err)
 	}
 }
 

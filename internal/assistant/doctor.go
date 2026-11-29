@@ -827,14 +827,14 @@ func (e *Engine) checkLighthouseWorkerDoctor(ctx context.Context) DoctorCheck {
 		return DoctorCheck{
 			Name:   "lighthouse_worker",
 			Status: "warn",
-			Detail: fmt.Sprintf("%s worker offline (last_poll=%s)", st.Device, st.LastPollAt),
-			Hint:   "Check ~/.local/state/fleet-worker/worker.log or run `fleet assistant worker-install` on the lighthouse",
+			Detail: fmt.Sprintf("%s node offline (last_seen=%s)", st.Device, st.LastPollAt),
+			Hint:   "Check ~/.local/state/fleet-node/node.log or run `fleet node install` on the lighthouse",
 		}
 	}
 	return DoctorCheck{
 		Name:   "lighthouse_worker",
 		Status: "skip",
-		Detail: fmt.Sprintf("%s host worker not enabled", st.Device),
-		Hint:   "Run `fleet assistant worker-install` on the lighthouse (with Rex or tmux + claude/codex) to enable approval-gated host self-configuration",
+		Detail: fmt.Sprintf("%s node not enabled", st.Device),
+		Hint:   "Run `fleet node install` on the lighthouse to enable approval-gated host self-configuration",
 	}
 }

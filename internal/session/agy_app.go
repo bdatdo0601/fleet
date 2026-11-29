@@ -386,6 +386,67 @@ func listAppSessionStates() []appSessionState {
 	return out
 }
 
+// AgyAppSessionInfo describes a locally tracked Antigravity app session.
+type AgyAppSessionInfo struct {
+	Name           string
+	ConversationID string
+	Directory      string
+	ProjectID      string
+}
+
+// ListAgyAppSessions returns all locally tracked Antigravity app sessions.
+func ListAgyAppSessions() []AgyAppSessionInfo {
+	states := listAppSessionStates()
+	out := make([]AgyAppSessionInfo, 0, len(states))
+	for _, st := range states {
+		out = append(out, AgyAppSessionInfo{
+			Name:           st.Name,
+			ConversationID: st.ConversationID,
+			Directory:      st.Directory,
+			ProjectID:      st.ProjectID,
+		})
+	}
+	return out
+}
+
+// CheckAgyConversationStatus queries Antigravity's local Hub for a conversation's archived/missing state and title.
+func CheckAgyConversationStatus(conversationID string) (archived, notFound bool, title string, err error) {
+	hub, hErr := discoverAgyHub()
+	if hErr != nil {
+		return false, false, "", hErr
+	}
+	conv, gErr := agyGetConversation(hub, conversationID)
+	if gErr != nil {
+		if isConnectNotFound(gErr) {
+			return false, true, "", nil
+		}
+		return false, false, "", gErr
+	}
+	return conv.Annotations.Archived, false, strings.TrimSpace(conv.Annotations.Title), nil
+}
+
+// ForgetAgyAppSessionByID removes local tracking state files for an archived/deleted Antigravity conversation.
+func ForgetAgyAppSessionByID(conversationID string) {
+	for _, st := range listAppSessionStates() {
+		if st.ConversationID == conversationID {
+			removeAppSessionState(st.Name)
+		}
+	}
+}
+
+// AgyAppAvailable reports whether an active Antigravity desktop Hub is currently running locally.
+func AgyAppAvailable() (bool, string) {
+	if _, err := discoverAgyHub(); err != nil {
+		return false, err.Error()
+	}
+	return true, ""
+}
+
+// AgyAppDataDir returns the Antigravity app data directory (respecting FLEET_AGY_APP_DATA_DIR).
+func AgyAppDataDir() string {
+	return agyAppDataDir()
+}
+
 func agyAppSessionActive(name string) (appSessionState, bool) {
 	st, ok := readAppSessionState(HarnessAgy, name)
 	if !ok {

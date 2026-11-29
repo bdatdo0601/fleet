@@ -1,8 +1,6 @@
 package agents
 
 import (
-	"database/sql"
-	"path/filepath"
 	"testing"
 )
 
@@ -56,25 +54,27 @@ func TestTrackedPathsHeartbeatAndTildeDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Heartbeat from laptop arrives with resolved /Users/datdo/workspace/fleet -> upgrades row without duplicating.
-	if _, err := hub.Heartbeat(HeartbeatParams{
-		Device:  "laptop",
-		Harness: "claude",
-		RawID:   "sess-1",
-		CWD:     "/Users/datdo/workspace/fleet/",
-		Repo:    "fleet",
-		State:   "working",
+	// 2. Node event from laptop arrives with resolved /Users/datdo/workspace/fleet -> upgrades row without duplicating.
+	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "claude",
+			RawID:   "sess-1",
+			CWD:     "/Users/datdo/workspace/fleet/",
+			Repo:    "fleet",
+			State:   "working",
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Repeated heartbeat for same session+cwd does NOT inflate use_count.
-	if _, err := hub.Heartbeat(HeartbeatParams{
-		Device:  "laptop",
-		Harness: "claude",
-		RawID:   "sess-1",
-		CWD:     "/Users/datdo/workspace/fleet",
-		Repo:    "fleet",
-		State:   "idle",
+	// Repeated event for same session+cwd does NOT inflate use_count.
+	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "claude",
+			RawID:   "sess-1",
+			CWD:     "/Users/datdo/workspace/fleet",
+			Repo:    "fleet",
+			State:   "idle",
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestTrackedPathsHeartbeatAndTildeDedup(t *testing.T) {
 	if len(paths) != 1 {
 		t.Fatalf("expected 1 unified path row, got %+v", paths)
 	}
-	if paths[0].Path != "/Users/datdo/workspace/fleet" || paths[0].TildePath != "~/workspace/fleet" || paths[0].Repo != "fleet" || paths[0].UseCount != 3 {
+	if paths[0].Path != "/Users/datdo/workspace/fleet" || paths[0].TildePath != "~/workspace/fleet" || paths[0].Repo != "fleet" || paths[0].UseCount != 2 {
 		t.Fatalf("unexpected tracked path row: %+v", paths[0])
 	}
 
@@ -102,36 +102,5 @@ func TestTrackedPathsHeartbeatAndTildeDedup(t *testing.T) {
 	}
 	if after, _ := hub.ListPaths("laptop", ""); len(after) != 0 {
 		t.Fatalf("expected empty paths after delete, got %+v", after)
-	}
-}
-
-func TestBackfillPathsFromExistingSessions(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "agents.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(schema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(
-		`INSERT INTO agent_sessions(session_id, device, harness, raw_id, cwd, repo, state, started_at, updated_at)
-		 VALUES ('mini:claude:s1', 'mini', 'claude', 's1', '/Users/dat/code/app', 'app', 'idle', '2026-11-26T09:00:00+00:00', '2026-11-26T10:00:00+00:00')`,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = db.Close()
-
-	hub, err := Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	paths, err := hub.ListPaths("mini", "")
-	if err != nil || len(paths) != 1 || paths[0].Path != "/Users/dat/code/app" || paths[0].Repo != "app" {
-		t.Fatalf("expected backfilled path from agent_sessions, got %+v err=%v", paths, err)
 	}
 }

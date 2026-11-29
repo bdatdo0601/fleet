@@ -34,11 +34,12 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 			"[mcp_servers.fleet]\ncommand = \"/opt/homebrew/bin/fleet\"\nargs = [\"mcp\", \"serve\", \"--harness\", \"codex\"]\n",
 	), 0o644)
 
-	// Antigravity mcp_config.json with legacy fleet MCP + other server, plus existing config.json
-	_ = os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755)
+	// Antigravity mcp_config.json with legacy fleet MCP + other server, plus stale fleet sidecar and existing config.json
+	_ = os.MkdirAll(filepath.Join(home, ".gemini", "config", "sidecars", "fleet"), 0o755)
 	_ = os.WriteFile(filepath.Join(home, ".gemini", "config", "mcp_config.json"), []byte(`{"mcpServers":{"fleet":{"command":"old"},"other":{"command":"y"}}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(home, ".gemini", "config", "sidecars", "fleet", "sidecar.json"), []byte(`{"command":"old"}`), 0o644)
 	_ = os.WriteFile(filepath.Join(home, ".gemini", "config", "config.json"), []byte(
-		`{"plugins":{"swarm":{"enabled":true}},"sidecars":{"swarm/swarm_board":{"projectId":"p1","enabled":true}},"userSettings":{"fastMode":true}}`,
+		`{"plugins":{"swarm":{"enabled":true}},"sidecars":{"fleet":{"enabled":true},"swarm/swarm_board":{"projectId":"p1","enabled":true}},"userSettings":{"fastMode":true}}`,
 	), 0o644)
 
 	changed, err := Install(InstallOpts{Home: home, BinPath: "/opt/homebrew/bin/fleet"})
@@ -81,15 +82,14 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 		t.Fatalf("unexpected antigravity mcp_config.json after install: %+v", agyMCP)
 	}
 
-	// Verify Antigravity sidecar.json and preserved config.json
-	sidecarCfg, _ := loadJSON(filepath.Join(home, ".gemini", "config", "sidecars", "fleet", "sidecar.json"))
-	if sidecarCfg["command"] != "/opt/homebrew/bin/fleet" || sidecarCfg["restart_policy"] != "always" {
-		t.Fatalf("unexpected sidecar.json: %+v", sidecarCfg)
+	// Verify legacy Antigravity fleet sidecar was removed while preserving other config keys.
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "config", "sidecars", "fleet", "sidecar.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale sidecar.json removed on install, err=%v", err)
 	}
 	agyCfg, _ := loadJSON(filepath.Join(home, ".gemini", "config", "config.json"))
 	agySidecars := subMap(agyCfg, "sidecars", false)
-	if agySidecars["swarm/swarm_board"] == nil || subMap(agySidecars, "fleet", false)["enabled"] != true || subMap(agyCfg, "userSettings", false)["fastMode"] != true {
-		t.Fatalf("config.json lost existing keys or missing fleet sidecar: %+v", agyCfg)
+	if agySidecars["swarm/swarm_board"] == nil || agySidecars["fleet"] != nil || subMap(agyCfg, "userSettings", false)["fastMode"] != true {
+		t.Fatalf("config.json lost existing keys or retained stale fleet sidecar: %+v", agyCfg)
 	}
 
 	// Verify order preservation and crossSessionInbound default

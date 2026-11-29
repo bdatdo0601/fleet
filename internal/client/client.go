@@ -66,6 +66,7 @@ func ResolveAPI(override string) (string, error) {
 type APIError struct {
 	Msg        string
 	StatusCode int
+	RawBody    []byte
 }
 
 func (e *APIError) Error() string { return e.Msg }
@@ -82,9 +83,13 @@ var sharedClient = &http.Client{
 
 func parseErrorMsg(statusCode int, statusText string, body []byte) string {
 	var parsed struct {
-		Error string `json:"error"`
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
 	}
 	if json.Unmarshal(body, &parsed) == nil && parsed.Error != "" {
+		if parsed.Reason != "" {
+			return fmt.Sprintf("%s: %s (HTTP %d)", parsed.Error, parsed.Reason, statusCode)
+		}
 		return fmt.Sprintf("%s (HTTP %d)", parsed.Error, statusCode)
 	}
 	reason := strings.TrimPrefix(statusText, fmt.Sprintf("%d ", statusCode))
@@ -146,6 +151,7 @@ func CallContext(ctx context.Context, api, method, path string, body any, timeou
 		return &APIError{
 			Msg:        parseErrorMsg(resp.StatusCode, resp.Status, respBytes),
 			StatusCode: resp.StatusCode,
+			RawBody:    respBytes,
 		}
 	}
 	if out != nil && len(respBytes) > 0 {

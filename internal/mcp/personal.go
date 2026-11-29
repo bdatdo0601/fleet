@@ -11,43 +11,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/client"
-	"github.com/bdatdo0601/fleet/internal/waiter"
 )
-
-func callSendMessageTool(ctx context.Context, api, harness, cwd string, ppid int, rawArgs json.RawMessage) (any, error) {
-	a, err := decodeArgs[struct {
-		To        string `json:"to"`
-		Message   string `json:"message"`
-		SessionID string `json:"session_id"`
-		ThreadID  string `json:"thread_id"`
-		ReplyTo   *int64 `json:"reply_to"`
-	}](rawArgs)
-	if err != nil {
-		return nil, err
-	}
-	body := map[string]any{"to": a.To, "body": a.Message, "harness": harness, "cwd": cwd, "pid": ppid}
-	if a.SessionID != "" {
-		body["session_id"] = a.SessionID
-	}
-	if a.ThreadID != "" {
-		body["thread_id"] = a.ThreadID
-	}
-	if a.ReplyTo != nil {
-		body["reply_to"] = *a.ReplyTo
-	}
-	return callJSON(ctx, api, "POST", "/v1/agents/send", body, 30*time.Second)
-}
-
-func callListenArgTool(ctx context.Context, api, harness, cwd string, ppid int, listener waiter.SessionListener, rawArgs json.RawMessage) (any, error) {
-	a, err := decodeArgs[struct {
-		Action    string `json:"action"`
-		SessionID string `json:"session_id"`
-	}](rawArgs)
-	if err != nil {
-		return nil, err
-	}
-	return callListenTool(ctx, api, harness, cwd, ppid, listener, a.Action, a.SessionID)
-}
 
 type dynamicToolDef struct {
 	Name        string `json:"name"`
@@ -196,15 +160,17 @@ func callPersonalProfileTool(ctx context.Context, name string, rawArgs json.RawM
 
 func callWatchTool(ctx context.Context, api, harness, cwd string, ppid int, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
-		Action       string   `json:"action"`
-		Target       string   `json:"target"`
-		TargetDevice string   `json:"target_device"`
-		TargetName   string   `json:"target_name"`
-		Events       []string `json:"events"`
-		Once         bool     `json:"once"`
-		AllowPending bool     `json:"allow_pending"`
-		WatchID      string   `json:"watch_id"`
-		SessionID    string   `json:"session_id"`
+		Action         string   `json:"action"`
+		Target         string   `json:"target"`
+		TargetDevice   string   `json:"target_device"`
+		TargetName     string   `json:"target_name"`
+		Events         []string `json:"events"`
+		Once           bool     `json:"once"`
+		AllowPending   bool     `json:"allow_pending"`
+		IncludeCurrent bool     `json:"include_current"`
+		TimeoutSeconds *float64 `json:"timeout_seconds"`
+		WatchID        string   `json:"watch_id"`
+		SessionID      string   `json:"session_id"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
@@ -220,7 +186,7 @@ func callWatchTool(ctx context.Context, api, harness, cwd string, ppid int, rawA
 		if enc := q.Encode(); enc != "" {
 			qs = "?" + enc
 		}
-		return callJSON(ctx, api, "GET", "/v1/agents/watches"+qs, nil, 30*time.Second)
+		return callJSON(ctx, api, "GET", "/v1/sessions/watches"+qs, nil, 30*time.Second)
 	case "delete":
 		id := cmp.Or(strings.TrimSpace(a.WatchID), "by-target")
 		q := url.Values{}
@@ -231,12 +197,30 @@ func callWatchTool(ctx context.Context, api, harness, cwd string, ppid int, rawA
 		if enc := q.Encode(); enc != "" {
 			qs = "?" + enc
 		}
-		return callJSON(ctx, api, "DELETE", "/v1/agents/watches/"+url.PathEscape(id)+qs, nil, 30*time.Second)
-	case "create":
+		return callJSON(ctx, api, "DELETE", "/v1/sessions/watches/"+url.PathEscape(id)+qs, nil, 30*time.Second)
+	case "wait":
+		timeout := 30.0
+		if a.TimeoutSeconds != nil && *a.TimeoutSeconds > 0 {
+			timeout = *a.TimeoutSeconds
+		}
 		body := map[string]any{
-			"harness":       harness,
-			"cwd":           cwd,
-			"pid":           ppid,
+			"target":          a.Target,
+			"target_device":   a.TargetDevice,
+			"target_name":     a.TargetName,
+			"events":          a.Events,
+			"timeout":         timeout,
+			"include_current": a.IncludeCurrent,
+			"allow_pending":   a.AllowPending,
+		}
+		httpTimeout := max(min(timeout, 120.0)+10.0, 5.0)
+		return callJSON(ctx, api, "POST", "/v1/sessions/watches/wait", body, time.Duration(httpTimeout*float64(time.Second)))
+	case "create":
+		sid := a.SessionID
+		if sid == "" {
+			sid = resolveCallerSessionID(ctx, api, harness, cwd, ppid, "")
+		}
+		body := map[string]any{
+			"session_id":    sid,
 			"target":        a.Target,
 			"target_device": a.TargetDevice,
 			"target_name":   a.TargetName,
@@ -244,10 +228,7 @@ func callWatchTool(ctx context.Context, api, harness, cwd string, ppid int, rawA
 			"once":          a.Once,
 			"allow_pending": a.AllowPending,
 		}
-		if a.SessionID != "" {
-			body["session_id"] = a.SessionID
-		}
-		return callJSON(ctx, api, "POST", "/v1/agents/watches", body, 30*time.Second)
+		return callJSON(ctx, api, "POST", "/v1/sessions/watches", body, 30*time.Second)
 	default:
 		return nil, fmt.Errorf("unknown fleet_watch_agent action %q", action)
 	}

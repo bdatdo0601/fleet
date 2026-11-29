@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/memory"
@@ -55,7 +54,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 		t.Fatalf("unexpected curator status: %+v", st)
 	}
 
-	// Managed device can read/write memories and trigger heartbeat with include_memory.
+	// Managed device can read/write memories and fetch context.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 
 	var upRes memory.UpsertResult
@@ -68,19 +67,12 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 		t.Fatalf("managed memory write failed: %v", err)
 	}
 
-	var hbRes agents.HeartbeatResult
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/heartbeat", map[string]any{
-		"harness":        "codex",
-		"raw_id":         "s-mem-1",
-		"cwd":            "/tmp/iron-fillet",
-		"repo":           "iron-fillet",
-		"include_memory": true,
-		"memory_repo":    "iron-fillet",
-	}, 5*time.Second, nil, &hbRes); err != nil {
-		t.Fatalf("heartbeat failed: %v", err)
+	var ctxRes memory.ContextResult
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/context?repo=iron-fillet", nil, 5*time.Second, nil, &ctxRes); err != nil {
+		t.Fatalf("GET /v1/memory/context failed: %v", err)
 	}
-	if !strings.Contains(hbRes.MemoryContext, "prefer-few-prs") {
-		t.Fatalf("expected memory context in heartbeat, got %q", hbRes.MemoryContext)
+	if !strings.Contains(ctxRes.Rendered, "prefer-few-prs") {
+		t.Fatalf("expected memory context, got %q", ctxRes.Rendered)
 	}
 
 	// Managed device is forbidden from configuring or triggering curator.

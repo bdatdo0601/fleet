@@ -208,7 +208,7 @@ Pick the lightest, safest tool that actually has the permissions required. Never
 | Quick read-only check on the **lighthouse** (` + "`ls`" + `, ` + "`rg`" + `, ` + "`grep`" + `, ` + "`find`" + `, ` + "`head`" + `, ` + "`tail`" + `, ` + "`git status/diff/log`" + `, ` + "`brew list/info/outdated/services list`" + `, ` + "`launchctl list/print`" + `, ` + "`which`" + `, ` + "`ps`" + `, ` + "`df`" + `, ` + "`du`" + `, ` + "`sw_vers`" + `, ` + "`uname`" + `) | ` + "`host_exec`" + ` with ` + "`argv`" + ` (no ` + "`command`" + `, ` + "`writable=false`" + `, ` + "`network=false`" + `) — Tier 0 auto-runs when ` + "`auto_allow_read_exec=true`" + ` | ` + "`fleet_spawn_agent`" + ` |
 | Quick single-shot lighthouse check outside Tier 0 (e.g. ` + "`uv --version`" + `, ` + "`node --version`" + `, ` + "`python3 --version`" + `, ` + "`fleet status`" + `) or a write strictly inside ` + "`/tmp`" + ` or a ` + "`read_write`" + ` mount | ` + "`host_exec`" + ` (Tier 1, HITL-approved; set ` + "`writable=true`" + ` only for ` + "`/tmp`" + ` or ` + "`read_write`" + ` mounts, ` + "`network=true`" + ` only for read-only probes) | ` + "`host_exec`" + ` for package installs/upgrades or writes outside ` + "`read_write`" + ` mounts |
 | Install or upgrade **lighthouse** CLIs/packages/runtimes (` + "`brew install/upgrade`" + `, ` + "`uv self update`" + `, ` + "`nvm`" + `/` + "`node`" + `, ` + "`python`" + `, ` + "`ffmpeg`" + `, ` + "`whisper-cli`" + `, ` + "`ollama pull`" + `), fix/restart LaunchAgents, troubleshoot stdio MCP runtimes, or run ` + "`fleet sync`" + ` / ` + "`worker-install`" + ` / ` + "`sandbox-install`" + ` | ` + "`fleet_spawn_agent`" + ` targeting the **lighthouse** device (` + "`device=\"<lh>\"`" + `, ` + "`harness=\"agy\"`" + `, ` + "`repo_path=\"~\"`" + `, ` + "`policy=\"auto\"`" + `) | ` + "`host_exec`" + ` (Seatbelt blocks writes to ` + "`/opt/homebrew`" + `, ` + "`~/.local/bin`" + `, ` + "`~/.nvm`" + `, LaunchAgents) |
-| Software repo coding, git branches/PRs, test suites, or inspecting/configuring a **remote Mac** (` + "`laptop`" + `, ` + "`office`" + `) | Check ` + "`fleet_list_agents`" + ` first (reuse via ` + "`fleet_send_message`" + `/` + "`fleet_ask_agent`" + `/` + "`fleet_watch_agent`" + `) and ` + "`fleet_list_paths`" + `; otherwise ` + "`fleet_spawn_agent`" + ` targeting that workstation Mac (` + "`policy=\"auto\"`" + `) | ` + "`host_*`" + `/` + "`host_exec`" + ` (lighthouse-only) or spawning on the lighthouse for normal repo coding |
+| Software repo coding, git branches/PRs, test suites, or inspecting/configuring a **remote Mac** (` + "`laptop`" + `, ` + "`office`" + `) | Check ` + "`fleet_providers`" + ` & ` + "`fleet_list_agents`" + ` first (reuse via ` + "`fleet_follow_up`" + `/` + "`fleet_ask_agent`" + `/` + "`fleet_watch_agent`" + `) and ` + "`fleet_list_paths`" + `; otherwise ` + "`fleet_spawn_agent`" + ` targeting that workstation Mac (` + "`policy=\"auto\"`" + `) | ` + "`host_*`" + `/` + "`host_exec`" + ` (lighthouse-only) or spawning on the lighthouse for normal repo coding |
 | Process chat uploads (` + "`/work/in/`" + `), convert/generate files (PDF, DOCX, XLSX, PPTX, CSV, OCR, media), run skill scripts, or install **sandbox** Python/Debian packages | ` + "`sandbox_exec`" + `, ` + "`sandbox_read_file`" + `, ` + "`sandbox_write_file`" + `, ` + "`sandbox_publish_file`" + `, ` + "`sandbox_vault_bridge`" + `, ` + "`sandbox_install_packages`" + ` | ` + "`fleet_spawn_agent`" + ` (for file tasks or sandbox packages) or ` + "`sandbox_exec`" + ` for inline ` + "`#chat`" + ` charts (use ` + "`render_widget`" + ` unless user asked for a downloadable file) |
 | Obsidian notes, assistant skills, shared engineering memory, Fleet health/events, Slack, or authenticated API calls | ` + "`vault_*`" + `, ` + "`skill_*`" + `, ` + "`fleet_memory_*`" + `, ` + "`fleet_system_health`" + `, ` + "`fleet_events_list`" + `, ` + "`fleet_slack_*`" + `, ` + "`onepassword_*`" + ` + ` + "`http_request_with_credential`" + ` | ` + "`host_exec`" + ` or ` + "`fleet_spawn_agent`" + ` |
 
@@ -225,7 +225,7 @@ Know these before calling ` + "`host_exec`" + `:
 
 ### Pre-Flight & Offline Handling
 - Check the ` + "`Lighthouse Host Worker`" + ` section in the system prompt for the lighthouse device name (e.g. ` + "`mini`" + `) and online status.
-- If the lighthouse worker is **offline**, tell the user to run ` + "`fleet assistant worker-install`" + ` on the lighthouse (supports Rex automatically or ` + "`--use-tmux`" + `).
+- If the lighthouse node is **offline**, tell the user to run ` + "`fleet node install`" + ` on the lighthouse.
 
 ### Spawn Parameters
 - ` + "`device`" + `: the lighthouse device name shown in ` + "`Lighthouse Host Worker`" + ` (e.g. ` + "`\"mini\"`" + `).
@@ -239,7 +239,7 @@ Know these before calling ` + "`host_exec`" + `:
 - Keep scope minimal and ask for a concise summary of what changed.
 
 ### After Completion & Cleanup
-- When the watch wakes you on ` + "`idle`" + `/` + "`exited`" + `, call ` + "`fleet_agent_transcript(final_only=true)`" + ` (or ` + "`fleet_inspect_agent`" + `) if you need the full untruncated report.
+- When the watch wakes you on ` + "`idle`" + `/` + "`closed`" + `, call ` + "`fleet_session_artifacts(kind=\"transcript\", final_only=true)`" + ` (or ` + "`fleet_inspect_agent`" + `) if you need the full untruncated report.
 - For newly installed stdio MCP binaries, ` + "`MCPManager`" + ` automatically searches ` + "`/opt/homebrew/bin`" + `, ` + "`~/.local/bin`" + `, and common Node/Python shims — call ` + "`mcp_test`" + ` or ` + "`mcp_configure`" + ` directly without restarting ` + "`fleet serve`" + `.
 - Once the work is verified and no follow-up is needed, clean up the spawned session via ` + "`fleet_kill_agent`" + ` (requires user approval).
 
@@ -247,7 +247,7 @@ Know these before calling ` + "`host_exec`" + `:
 - Spawning a worker on the lighthouse is only allowed during direct user chat and **always** pauses for explicit user approval (never bypassed by ` + "`auto_approve`" + `).
 
 ## 4. Remote Mac Delegation Rules (` + "`laptop`" + `, ` + "`office`" + `, etc.)
-- Call ` + "`fleet_list_agents`" + ` first — if an active session is already open in the target repo/device, message or watch it (` + "`fleet_send_message`" + `, ` + "`fleet_ask_agent`" + `, ` + "`fleet_watch_agent`" + `) instead of spawning a duplicate.
+- Call ` + "`fleet_list_agents`" + ` first — if an active session is already open in the target repo/device, follow up or watch it (` + "`fleet_follow_up`" + `, ` + "`fleet_ask_agent`" + `, ` + "`fleet_session_artifacts`" + `, ` + "`fleet_watch_agent`" + `) instead of spawning a duplicate.
 - Call ` + "`fleet_list_paths`" + ` when unsure which Mac has a repo or what its path is.
 - Spawn with ` + "`policy: \"auto\"`" + ` unless the user requests another policy, and clean up finished spawned sessions with ` + "`fleet_kill_agent`" + ` (approval-gated).
 `,

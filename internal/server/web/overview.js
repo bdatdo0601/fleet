@@ -1,5 +1,5 @@
-import { api, badge, clear, el, formatDuration, formatMessageTarget, relTime, section, shortDate, state, toast } from "./lib.js";
-import { openAgentInspectModal, openQuickMessageModal } from "./agents.js";
+import { api, badge, clear, el, formatDuration, relTime, section, shortDate, state, toast } from "./lib.js";
+import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
 import { renderUsageCard } from "./usage.js";
 
 function summaryCard(title, value, subtitle, href, badgeNode = null) {
@@ -64,15 +64,6 @@ function buildAlerts(ov, navigate) {
       "#devices",
     );
   }
-  if (ov.agent_jobs && ov.agent_jobs.failed_jobs > 0) {
-    pushAlert(
-      "warn",
-      "Spawn Jobs",
-      `${ov.agent_jobs.failed_jobs} agent spawn/kill job(s) failed.`,
-      "Inspect Jobs",
-      "#agents/jobs",
-    );
-  }
   if (ov.curator && ov.curator.last_error) {
     pushAlert("danger", "Curator", `Curator last error: ${ov.curator.last_error}`, "Open Curator", "#memory/curator");
   } else if (ov.curator && ov.curator.failed_jobs > 0) {
@@ -135,8 +126,8 @@ function renderWaitingCard(waiting, ctx) {
           el("button", {
             type: "button",
             className: "btn btn-sm",
-            text: "Message",
-            onclick: () => openQuickMessageModal(ag.session_id, {}, () => ctx.refresh()),
+            text: "Follow Up",
+            onclick: () => openFollowUpModal(ag, () => ctx.refresh()),
           }),
         ),
       ),
@@ -145,35 +136,41 @@ function renderWaitingCard(waiting, ctx) {
   return card;
 }
 
-function renderMessagesCard(messages) {
+function renderRecentSessionsCard(sessions, ctx) {
   const card = el(
     "article",
     { className: "card" },
     el(
       "div",
       { className: "card-header" },
-      el("h3", { className: "card-title", text: "Recent Fleet Messages" }),
-      el("a", { href: "#agents/messages", className: "small", text: "Open Messages" }),
+      el("h3", { className: "card-title", text: "Recent Sessions" }),
+      el("a", { href: "#agents", className: "small", text: "Open Sessions" }),
     ),
   );
-  if (!messages || messages.length === 0) {
-    card.appendChild(el("div", { className: "muted small", text: "No agent messages recorded yet." }));
+  if (!sessions || sessions.length === 0) {
+    card.appendChild(el("div", { className: "muted small", text: "No live sessions active right now." }));
     return card;
   }
-  for (const m of messages.slice(0, 6)) {
-    const sender = m.from_name ? `${m.from_name} (${m.from_device})` : m.from_session;
-    const snippet = m.body.length > 180 ? `${m.body.slice(0, 180)}…` : m.body;
+  for (const s of sessions.slice(0, 6)) {
+    const digestTxt = (s.last_digest && s.last_digest.final_assistant) || s.title || s.summary || "";
+    const snippet = digestTxt.length > 160 ? `${digestTxt.slice(0, 160)}…` : digestTxt;
     card.appendChild(
       el(
         "div",
-        { className: "message-card" },
+        { className: "message-card row-clickable", onclick: () => openAgentInspectModal(s.session_id, () => ctx.refresh()) },
         el(
           "div",
           { className: "message-meta" },
-          el("span", null, el("strong", { text: sender }), " → ", el("span", { className: "mono", text: formatMessageTarget(m) })),
-          el("span", { text: relTime(m.created_at) }),
+          el(
+            "span",
+            null,
+            el("strong", { text: s.name || s.session_id }),
+            " · ",
+            el("span", { className: "mono", text: `${s.device}/${s.harness}:${s.backend || "rex"}` }),
+          ),
+          el("span", null, badge(s.state, s.state === "working" ? "info" : "neutral"), " ", relTime(s.updated_at)),
         ),
-        el("div", { className: "message-body small", text: snippet }),
+        snippet ? el("div", { className: "message-body small", text: snippet }) : null,
       ),
     );
   }
@@ -189,17 +186,15 @@ export async function renderOverview(root, ctx) {
   }
 
   let waiting = [];
-  let messages = [];
+  let recentSessions = [];
   try {
-    const [wRes, mRes] = await Promise.all([
-      api("GET", "/v1/agents?state=waiting", undefined, { signal }),
-      api("GET", "/v1/agents/messages?limit=8", undefined, { signal }),
-    ]);
+    const sRes = await api("GET", "/v1/sessions", undefined, { signal });
     if (signal && signal.aborted) {
       return;
     }
-    waiting = wRes.agents || [];
-    messages = mRes.messages || [];
+    const allLive = sRes.sessions || [];
+    recentSessions = allLive;
+    waiting = allLive.filter((s) => s.state === "waiting_permission" || s.state === "waiting_question");
   } catch (err) {
     if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
       return;
@@ -239,15 +234,16 @@ export async function renderOverview(root, ctx) {
       ? badge("curator error", "danger")
       : badge(`Curator ${curLabel}`, ov.curator.enabled ? "ok" : "neutral");
 
+  const nodeSummaryText = ov.nodes ? ` · ${ov.nodes.online || 0}/${ov.nodes.total || 0} nodes` : "";
   const summaryGrid = el(
     "div",
     { className: "cards-grid" },
     summaryCard(
       "AI Agents",
       `${ov.agents.live} live`,
-      `${ov.agents.working} working · ${ov.agents.waiting} waiting · ${ov.agents.idle} idle`,
+      `${ov.agents.working} working · ${ov.agents.waiting} waiting · ${ov.agents.idle} idle${nodeSummaryText}`,
       "#agents",
-      ov.agents.waiting > 0 ? badge(`${ov.agents.waiting} waiting`, "warn") : badge(`${ov.agents.stale} stale`, "neutral"),
+      ov.agents.waiting > 0 ? badge(`${ov.agents.waiting} waiting`, "warn") : badge(`${ov.agents.closed || 0} closed`, "neutral"),
     ),
     summaryCard(
       "Shared Memory",
@@ -278,12 +274,11 @@ export async function renderOverview(root, ctx) {
   if (state.isAdmin && ov.slacker) {
     const slk = ov.slacker;
     const slkLabel = slk.enabled ? (slk.listener_connected ? "Online" : "Enabled") : slk.configured ? "Disabled" : "Not set";
-    const jobsSummary = ov.agent_jobs ? `${ov.agent_jobs.online_workers || 0} worker(s)` : `${slk.queued_jobs || 0} queued`;
     summaryGrid.appendChild(
       summaryCard(
         "Slacker",
         slkLabel,
-        `${slk.accounts || 0} acct · ${slk.channels || 0} ch · ${jobsSummary}`,
+        `${slk.accounts || 0} acct · ${slk.channels || 0} ch`,
         "#slacker",
         badge(slkLabel, slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"),
       ),
@@ -324,8 +319,8 @@ export async function renderOverview(root, ctx) {
         actions: waiting.length === 0 ? badge("No agents waiting", "ok") : null,
       },
       waiting.length > 0
-        ? el("div", { className: "split-grid" }, renderWaitingCard(waiting, ctx), renderMessagesCard(messages))
-        : renderMessagesCard(messages),
+        ? el("div", { className: "split-grid" }, renderWaitingCard(waiting, ctx), renderRecentSessionsCard(recentSessions, ctx))
+        : renderRecentSessionsCard(recentSessions, ctx),
     ),
   );
 }
