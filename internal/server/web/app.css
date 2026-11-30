@@ -3198,20 +3198,30 @@ html.view-chat .toast-container {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 6px 14px;
   background: var(--accent-soft);
   border-bottom: 1px solid var(--border);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.topic-focus-bar::-webkit-scrollbar {
-  display: none;
+  overflow: hidden;
 }
 
 .topic-focus-left {
+  flex: 1 1 auto;
   min-width: 0;
   flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.topic-focus-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topic-focus-slug {
+  flex: 0 1 auto;
+  max-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

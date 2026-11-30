@@ -87,6 +87,105 @@ export function parseChatSub(sub) {
   };
 }
 
+/**
+ * Determine the initial focused topic ID for a chat route render.
+ */
+export function resolveInitialFocusedTopic({ isEventsFeed = false, parsedSub = null, savedTopicID = "" } = {}) {
+  if (isEventsFeed) {
+    return "";
+  }
+  if (parsedSub && parsedSub.msgId) {
+    return "";
+  }
+  if (parsedSub && parsedSub.topicId) {
+    return parsedSub.topicId;
+  }
+  return savedTopicID || "";
+}
+
+/**
+ * Reconcile message DOM nodes in exact array order while preserving unchanged nodes.
+ */
+export function reconcileMessageNodes(container, renderedMap, items, getId, getKey, buildNode) {
+  const nextIds = new Set();
+  for (let i = 0; i < items.length; i++) {
+    nextIds.add(getId(items[i], i));
+  }
+  for (const [id, entry] of renderedMap) {
+    if (!nextIds.has(id)) {
+      entry.node.remove();
+      renderedMap.delete(id);
+    }
+  }
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const id = getId(item, i);
+    const key = getKey(item);
+    const existing = renderedMap.get(id);
+    let node;
+    if (existing && existing.key === key) {
+      node = existing.node;
+    } else {
+      node = buildNode(item, i);
+      if (existing && existing.node && existing.node.parentNode === container) {
+        container.replaceChild(node, existing.node);
+      }
+      renderedMap.set(id, { node, key });
+    }
+    const curAtIndex = container.children[i] || null;
+    if (curAtIndex !== node) {
+      container.insertBefore(node, curAtIndex);
+    }
+  }
+}
+
+/**
+ * Classify a keydown event on the chat composer textarea into an action.
+ */
+export function classifyChatComposerKey(ev, opts = {}) {
+  if (!ev || ev.isComposing || ev.keyCode === 229) {
+    return "ignore";
+  }
+  if (ev.key === "Enter" && ev.shiftKey) {
+    return "newline";
+  }
+  if (opts.autocompleteOpen) {
+    if (ev.key === "ArrowDown") {
+      return "ac_next";
+    }
+    if (ev.key === "ArrowUp") {
+      return "ac_prev";
+    }
+    if (ev.key === "Escape") {
+      return "ac_close";
+    }
+    if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+      return "ac_apply";
+    }
+  }
+  if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
+    return "send";
+  }
+  return "ignore";
+}
+
+/**
+ * Compute target height and overflowY for the chat composer textarea.
+ */
+export function computeComposerHeight(el, maxHeight = 128) {
+  if (!el || el.value === "") {
+    return { height: "", overflowY: "hidden" };
+  }
+  el.style.height = "auto";
+  const borderY = Math.max(0, (el.offsetHeight || 0) - (el.clientHeight || 0));
+  const contentHeight = (el.scrollHeight || 0) + borderY;
+  const next = Math.min(contentHeight, maxHeight);
+  return {
+    height: next > 0 ? `${next}px` : "",
+    overflowY: contentHeight > maxHeight ? "auto" : "hidden",
+  };
+}
+
 function shortModelName(slug) {
   const s = String(slug || "").trim();
   const idx = s.indexOf("/");
@@ -958,7 +1057,7 @@ export async function renderChat(main, ctx, sub) {
     className: "chat-input",
     rows: "1",
     disabled: isEventsFeed,
-    title: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Tip: use $topic, /new, /haiku, /sol",
+    title: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Enter to send · Shift+Enter for newline · Tip: $topic, /new, /haiku, /sol",
     placeholder: isEventsFeed ? "#events is read-only" : "Message assistant…",
   });
   const fileInput = el("input", { type: "file", multiple: true, className: "hidden" });
@@ -1003,10 +1102,28 @@ export async function renderChat(main, ctx, sub) {
   let pendingFiles = [];
   let channelTopics = [];
   let topicByID = new Map();
-  let focusedTopicID = isEventsFeed ? "" : parsedSub.topicId || localStorage.getItem(`fleet_chat_topic:${activeChannel}`) || "";
-  if (parsedSub.topicId && !isEventsFeed) {
+  let focusedTopicID = resolveInitialFocusedTopic({
+    isEventsFeed,
+    parsedSub,
+    savedTopicID: localStorage.getItem(`fleet_chat_topic:${activeChannel}`) || "",
+  });
+  if (!isEventsFeed && parsedSub.msgId) {
+    localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
+  } else if (!isEventsFeed && parsedSub.topicId) {
     localStorage.setItem(`fleet_chat_topic:${activeChannel}`, parsedSub.topicId);
   }
+  const clearDeepLinkHash = () => {
+    if (
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.hash === "string" &&
+      window.location.hash.includes("?") &&
+      typeof history !== "undefined" &&
+      typeof history.replaceState === "function"
+    ) {
+      history.replaceState(null, "", `#chat/${encodeURIComponent(activeChannel)}`);
+    }
+  };
   let replyTarget = null;
   let queuedCount = 0;
   let lastLoadedMsgs = [];
@@ -1784,15 +1901,9 @@ export async function renderChat(main, ctx, sub) {
   });
 
   const resizeComposer = () => {
-    if (inputEl.value === "") {
-      inputEl.style.height = "";
-      inputEl.style.overflowY = "hidden";
-      return;
-    }
-    inputEl.style.height = "auto";
-    const next = Math.min(inputEl.scrollHeight, 128);
-    inputEl.style.height = `${next}px`;
-    inputEl.style.overflowY = inputEl.scrollHeight > 128 ? "auto" : "hidden";
+    const { height, overflowY } = computeComposerHeight(inputEl, 128);
+    inputEl.style.height = height;
+    inputEl.style.overflowY = overflowY;
   };
   inputEl.addEventListener("input", resizeComposer);
 
@@ -1843,11 +1954,12 @@ export async function renderChat(main, ctx, sub) {
     } else {
       localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
     }
+    clearDeepLinkHash();
     if (window.innerWidth <= 900) {
       topicsDrawer.setOpen(false);
     }
     syncFocusAndDrawerUI();
-    await loadChannelData();
+    await loadChannelData({ forceScrollBottom: true });
   };
 
   const patchTopic = async (topicID, patch) => {
@@ -1976,8 +2088,8 @@ export async function renderChat(main, ctx, sub) {
         "div",
         { className: "actions-row topic-focus-left" },
         el("span", { className: topicDotClass(activeTop.attention_state) }),
-        el("strong", { className: "small", text: activeTop.title }),
-        el("code", { className: "inline-code small", text: `$${activeTop.slug}` }),
+        el("strong", { className: "small topic-focus-title", text: activeTop.title, title: activeTop.title }),
+        el("code", { className: "inline-code small topic-focus-slug", text: `$${activeTop.slug}` }),
       ),
       el(
         "div",
@@ -2015,7 +2127,7 @@ export async function renderChat(main, ctx, sub) {
     grantPill.textContent = `Frontier topic (${grant.turns_used || 0}/${grant.max_turns || 5} · $${cost}) ×`;
     grantPill.classList.remove("hidden");
   };
-  const loadChannelData = async () => {
+  const loadChannelData = async (opts = {}) => {
     const seq = ++channelLoadSeq;
     try {
       const qTopic = focusedTopicID ? `&topic_id=${encodeURIComponent(focusedTopicID)}` : "";
@@ -2031,6 +2143,8 @@ export async function renderChat(main, ctx, sub) {
       if (focusedTopicID && !topicByID.has(focusedTopicID)) {
         focusedTopicID = "";
         localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
+        clearDeepLinkHash();
+        return loadChannelData(opts);
       }
       const allPending = (aprRes.approvals || []).filter((a) => a.channel_id === activeChannel);
       pendingApprovals = focusedTopicID ? allPending.filter((a) => a.topic_id === focusedTopicID || !a.topic_id) : allPending;
@@ -2038,7 +2152,7 @@ export async function renderChat(main, ctx, sub) {
       updateGrantPill(msgRes.grant || null);
       lastLoadedMsgs = msgRes.messages || [];
       msgByID = new Map(lastLoadedMsgs.map((m) => [m.id, m]));
-      renderMessages(lastLoadedMsgs);
+      renderMessages(lastLoadedMsgs, opts);
       queuedCount = Number(msgRes.queued_count || 0);
       const serverRuns = Array.isArray(msgRes.active_runs) ? msgRes.active_runs : msgRes.active_run ? [msgRes.active_run] : [];
       syncServerActiveRuns(serverRuns);
@@ -2386,36 +2500,21 @@ export async function renderChat(main, ctx, sub) {
     ]);
   };
 
-  const renderMessages = (messages) => {
-    const shouldScroll = renderedMsgs.size === 0 || isNearBottom(msgListEl);
+  const renderMessages = (messages, opts = {}) => {
+    const wasEmpty = renderedMsgs.size === 0;
+    const shouldScroll = !opts.skipScroll && (Boolean(opts.forceScrollBottom) || wasEmpty || isNearBottom(msgListEl));
     const isEmpty = messages.length === 0 && pendingApprovals.length === 0;
     emptyBox.classList.toggle("hidden", !isEmpty);
     msgItemsEl.classList.toggle("hidden", messages.length === 0);
 
-    const nextIds = new Set();
-    for (let i = 0; i < messages.length; i++) {
-      const m = messages[i];
-      const id = m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`;
-      nextIds.add(id);
-      const key = messageRenderKey(m);
-      const existing = renderedMsgs.get(id);
-      if (existing && existing.key === key) {
-        continue;
-      }
-      const bubble = buildMessageBubble(m);
-      if (existing) {
-        msgItemsEl.replaceChild(bubble, existing.node);
-      } else {
-        msgItemsEl.appendChild(bubble);
-      }
-      renderedMsgs.set(id, { node: bubble, key });
-    }
-    for (const [id, entry] of renderedMsgs) {
-      if (!nextIds.has(id)) {
-        entry.node.remove();
-        renderedMsgs.delete(id);
-      }
-    }
+    reconcileMessageNodes(
+      msgItemsEl,
+      renderedMsgs,
+      messages,
+      (m, i) => (m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`),
+      messageRenderKey,
+      (m) => buildMessageBubble(m),
+    );
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
       const id = m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`;
@@ -2540,31 +2639,26 @@ export async function renderChat(main, ctx, sub) {
   inputEl.addEventListener("click", updateAutocompleteFromCaret);
   sendBtn.addEventListener("click", () => sendMessage(null));
   inputEl.addEventListener("keydown", (ev) => {
-    if (acState && acItems.length > 0) {
-      if (ev.key === "ArrowDown") {
-        ev.preventDefault();
-        acIndex = (acIndex + 1) % acItems.length;
-        renderAutocomplete();
-        return;
-      }
-      if (ev.key === "ArrowUp") {
-        ev.preventDefault();
-        acIndex = (acIndex - 1 + acItems.length) % acItems.length;
-        renderAutocomplete();
-        return;
-      }
-      if (ev.key === "Enter" || ev.key === "Tab") {
-        ev.preventDefault();
-        applyAutocompleteItem(acItems[acIndex]);
-        return;
-      }
-      if (ev.key === "Escape") {
-        ev.preventDefault();
+    const action = classifyChatComposerKey(ev, { autocompleteOpen: Boolean(acState && acItems.length > 0) });
+    if (action === "ac_next") {
+      ev.preventDefault();
+      acIndex = (acIndex + 1) % acItems.length;
+      renderAutocomplete();
+    } else if (action === "ac_prev") {
+      ev.preventDefault();
+      acIndex = (acIndex - 1 + acItems.length) % acItems.length;
+      renderAutocomplete();
+    } else if (action === "ac_apply") {
+      ev.preventDefault();
+      applyAutocompleteItem(acItems[acIndex]);
+    } else if (action === "ac_close") {
+      ev.preventDefault();
+      hideAutocomplete();
+    } else if (action === "newline") {
+      if (acState) {
         hideAutocomplete();
-        return;
       }
-    }
-    if (ev.key === "Enter" && !ev.shiftKey) {
+    } else if (action === "send") {
       ev.preventDefault();
       sendMessage(null);
     }
@@ -2678,23 +2772,28 @@ export async function renderChat(main, ctx, sub) {
   );
   main.appendChild(shell);
 
-  await loadChannelData();
+  await loadChannelData({ skipScroll: Boolean(parsedSub.msgId) });
   if (signal && signal.aborted) {
     return;
   }
+  let jumpedToMsg = false;
   if (parsedSub.msgId) {
     const safeID = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(parsedSub.msgId) : parsedSub.msgId.replace(/"/g, '\\"');
     const targetEl = msgItemsEl.querySelector(`[data-msg-id="${safeID}"]`);
     if (targetEl) {
-      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      jumpedToMsg = true;
+      targetEl.scrollIntoView({ behavior: "auto", block: "center" });
       targetEl.classList.add("chat-msg-highlight");
       setTimeout(() => targetEl.classList.remove("chat-msg-highlight"), 2000);
+    } else {
+      scrollMessagesToBottom();
     }
+    clearDeepLinkHash();
   }
   void fetchLocationStatus();
 
   const kbTimers = new Set();
-  const syncViewport = () => {
+  const syncViewport = (opts = {}) => {
     const vv = window.visualViewport;
     const vh = vv ? vv.height : window.innerHeight;
     const vt = vv ? vv.offsetTop : 0;
@@ -2706,7 +2805,7 @@ export async function renderChat(main, ctx, sub) {
     if (kbOpen) {
       window.scrollTo(0, 0);
     }
-    if (kbOpen || nearBottom) {
+    if (!opts.preserveScroll && (kbOpen || nearBottom)) {
       scrollMessagesToBottom();
     }
   };
@@ -2721,7 +2820,7 @@ export async function renderChat(main, ctx, sub) {
       kbTimers.add(id);
     }
   };
-  syncViewport();
+  syncViewport({ preserveScroll: jumpedToMsg });
   window.addEventListener("resize", syncViewport);
   inputEl.addEventListener("focus", onFocusInput);
   if (window.visualViewport) {

@@ -22,13 +22,17 @@ import {
 } from "./web/chat_markdown.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
 import {
+  classifyChatComposerKey,
   classifyWidgetAction,
+  computeComposerHeight,
   formatActivityHeadline,
   formatElapsedSince,
   formatMessageTime,
   formatToolDuration,
   parseChatSub,
+  reconcileMessageNodes,
   renderToolStepsDisclosure,
+  resolveInitialFocusedTopic,
 } from "./web/chat.js";
 import {
   canMergeTopics,
@@ -154,6 +158,43 @@ function createMockDOM() {
         child.parentNode = null;
       }
       return child;
+    }
+    insertBefore(child, refNode) {
+      if (child.parentNode) {
+        child.parentNode.removeChild(child);
+      }
+      child.parentNode = this;
+      if (!refNode) {
+        this.children.push(child);
+      } else {
+        const idx = this.children.indexOf(refNode);
+        if (idx >= 0) {
+          this.children.splice(idx, 0, child);
+        } else {
+          this.children.push(child);
+        }
+      }
+      return child;
+    }
+    replaceChild(newChild, oldChild) {
+      if (newChild === oldChild) {
+        return oldChild;
+      }
+      if (newChild.parentNode) {
+        newChild.parentNode.removeChild(newChild);
+      }
+      const idx = this.children.indexOf(oldChild);
+      if (idx >= 0) {
+        oldChild.parentNode = null;
+        newChild.parentNode = this;
+        this.children[idx] = newChild;
+      }
+      return oldChild;
+    }
+    remove() {
+      if (this.parentNode) {
+        this.parentNode.removeChild(this);
+      }
     }
     setAttribute(k, v) {
       this.attributes.set(k, String(v));
@@ -1347,4 +1388,151 @@ test("parseChatSub extracts channel, topic, and message deep-link params", () =>
   assert.deepEqual(parseChatSub("fleet-ops"), { channel: "fleet-ops", topicId: "", msgId: "" });
   assert.deepEqual(parseChatSub("general?topic=t-42&msg=99"), { channel: "general", topicId: "t-42", msgId: "99" });
   assert.deepEqual(parseChatSub("ops%20room?topic=t%2D1"), { channel: "ops room", topicId: "t-1", msgId: "" });
+});
+
+test("classifyChatComposerKey handles Enter, Shift+Enter, autocomplete, modifiers, and IME", () => {
+  // Normal Enter sends, Shift+Enter inserts newline.
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: false }), "send");
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true }), "newline");
+
+  // Shift+Enter still inserts newline even when topic autocomplete is open.
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true }, { autocompleteOpen: true }), "newline");
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: false }, { autocompleteOpen: true }), "ac_apply");
+  assert.equal(classifyChatComposerKey({ key: "Tab", shiftKey: false }, { autocompleteOpen: true }), "ac_apply");
+  assert.equal(classifyChatComposerKey({ key: "ArrowDown" }, { autocompleteOpen: true }), "ac_next");
+  assert.equal(classifyChatComposerKey({ key: "ArrowUp" }, { autocompleteOpen: true }), "ac_prev");
+  assert.equal(classifyChatComposerKey({ key: "Escape" }, { autocompleteOpen: true }), "ac_close");
+
+  // When autocomplete is closed, navigation/tab keys do not trigger autocomplete actions.
+  assert.equal(classifyChatComposerKey({ key: "Tab" }, { autocompleteOpen: false }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "ArrowDown" }, { autocompleteOpen: false }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "ArrowUp" }, { autocompleteOpen: false }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "Escape" }, { autocompleteOpen: false }), "ignore");
+
+  // IME composition and modifier edge cases.
+  assert.equal(classifyChatComposerKey({ key: "Enter", isComposing: true }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true, isComposing: true }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "Enter", keyCode: 229 }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "Enter", altKey: true }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "Enter", ctrlKey: true }), "send");
+  assert.equal(classifyChatComposerKey({ key: "Enter", metaKey: true }), "send");
+});
+
+test("computeComposerHeight resets on empty, adds border-box offset, and clamps at maxHeight", () => {
+  const emptyEl = { value: "", style: { height: "56px" }, scrollHeight: 36, offsetHeight: 38, clientHeight: 36 };
+  assert.deepEqual(computeComposerHeight(emptyEl, 128), { height: "", overflowY: "hidden" });
+
+  const multiLineEl = { value: "line 1\nline 2", style: { height: "38px" }, scrollHeight: 54, offsetHeight: 38, clientHeight: 36 };
+  assert.deepEqual(computeComposerHeight(multiLineEl, 128), { height: "56px", overflowY: "hidden" });
+  assert.equal(multiLineEl.style.height, "auto");
+
+  const tallEl = { value: "a\nb\nc\nd\ne\nf", style: {}, scrollHeight: 160, offsetHeight: 130, clientHeight: 128 };
+  assert.deepEqual(computeComposerHeight(tallEl, 128), { height: "128px", overflowY: "auto" });
+});
+
+test("reconcileMessageNodes preserves chronological order when switching from topic to all messages", () => {
+  const { doc } = createMockDOM();
+  const container = doc.createElement("div");
+  const rendered = new Map();
+  let builds = 0;
+  const getId = (m) => `id:${m.id}`;
+  const getKey = (m) => `${m.id}:${m.text}`;
+  const buildNode = (m) => {
+    builds += 1;
+    const node = doc.createElement("div");
+    node.dataset.msgId = String(m.id);
+    node.textContent = m.text;
+    return node;
+  };
+
+  // 1. Start focused on a topic subset [98, 99, 100].
+  const topicMsgs = [
+    { id: 98, text: "t-98" },
+    { id: 99, text: "t-99" },
+    { id: 100, text: "t-100" },
+  ];
+  reconcileMessageNodes(container, rendered, topicMsgs, getId, getKey, buildNode);
+  assert.deepEqual(container.children.map((c) => Number(c.dataset.msgId)), [98, 99, 100]);
+  const node98 = rendered.get("id:98").node;
+  const node99 = rendered.get("id:99").node;
+  const node100 = rendered.get("id:100").node;
+
+  // 2. Switch to "All messages" [1, 2, 3, 98, 99, 100]: older messages must prepend before 98..100.
+  const allMsgs = [
+    { id: 1, text: "m-1" },
+    { id: 2, text: "m-2" },
+    { id: 3, text: "m-3" },
+    ...topicMsgs,
+  ];
+  reconcileMessageNodes(container, rendered, allMsgs, getId, getKey, buildNode);
+  assert.deepEqual(container.children.map((c) => Number(c.dataset.msgId)), [1, 2, 3, 98, 99, 100]);
+  assert.equal(rendered.get("id:98").node, node98);
+  assert.equal(rendered.get("id:99").node, node99);
+  assert.equal(rendered.get("id:100").node, node100);
+  assert.equal(builds, 6);
+
+  // 3. Switch back to subset [98, 100]: stale nodes removed, order preserved without rebuilds.
+  reconcileMessageNodes(container, rendered, [{ id: 98, text: "t-98" }, { id: 100, text: "t-100" }], getId, getKey, buildNode);
+  assert.deepEqual(container.children.map((c) => Number(c.dataset.msgId)), [98, 100]);
+  assert.equal(rendered.size, 2);
+  assert.equal(builds, 6);
+
+  // 4. Interleaved insertions and changed-key replacement preserve exact order.
+  reconcileMessageNodes(
+    container,
+    rendered,
+    [
+      { id: 98, text: "t-98-edited" },
+      { id: 99, text: "t-99-new" },
+      { id: 100, text: "t-100" },
+    ],
+    getId,
+    getKey,
+    buildNode,
+  );
+  assert.deepEqual(container.children.map((c) => c.textContent), ["t-98-edited", "t-99-new", "t-100"]);
+  assert.equal(builds, 8);
+});
+
+test("resolveInitialFocusedTopic prevents message deep links from popping up topic filter", () => {
+  assert.equal(
+    resolveInitialFocusedTopic({
+      isEventsFeed: false,
+      parsedSub: { channel: "general", topicId: "t-1", msgId: "99" },
+      savedTopicID: "t-saved",
+    }),
+    "",
+  );
+  assert.equal(
+    resolveInitialFocusedTopic({
+      isEventsFeed: false,
+      parsedSub: { channel: "general", topicId: "", msgId: "99" },
+      savedTopicID: "t-saved",
+    }),
+    "",
+  );
+  assert.equal(
+    resolveInitialFocusedTopic({
+      isEventsFeed: false,
+      parsedSub: { channel: "general", topicId: "t-explicit", msgId: "" },
+      savedTopicID: "t-saved",
+    }),
+    "t-explicit",
+  );
+  assert.equal(
+    resolveInitialFocusedTopic({
+      isEventsFeed: false,
+      parsedSub: { channel: "general", topicId: "", msgId: "" },
+      savedTopicID: "t-saved",
+    }),
+    "t-saved",
+  );
+  assert.equal(
+    resolveInitialFocusedTopic({
+      isEventsFeed: true,
+      parsedSub: { channel: "events", topicId: "t-explicit", msgId: "" },
+      savedTopicID: "t-saved",
+    }),
+    "",
+  );
 });

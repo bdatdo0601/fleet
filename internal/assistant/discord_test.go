@@ -1974,3 +1974,15 @@ func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
 		t.Fatalf("expected choice prompt routed to topic %s, got %+v", top.ID, topMsgs)
 	}
 }
+
+func TestBuildFleetMessageDeepLink(t *testing.T) {
+	if got := buildFleetMessageDeepLink("https://fleet.example.com/", "general", "t-1", 42); got != "https://fleet.example.com/#chat/general?msg=42" {
+		t.Fatalf("expected msg deep link without topic filter, got %q", got)
+	}
+	if got := buildFleetMessageDeepLink("https://fleet.example.com", "general", "t-1", 0); got != "https://fleet.example.com/#chat/general?topic=t-1" {
+		t.Fatalf("expected topic-only deep link when msgID==0, got %q", got)
+	}
+	if got := buildFleetMessageDeepLink("https://fleet.example.com", "general", "", 0); got != "https://fleet.example.com/#chat/general" {
+		t.Fatalf("expected plain channel deep link, got %q", got)
+	}
+}
