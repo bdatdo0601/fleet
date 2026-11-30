@@ -863,12 +863,33 @@ func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
 		t.Fatalf("POST second message expected 202, got %d (%s)", st, string(b))
 	}
 
-	var msgResp struct {
-		ActiveRun   *assistant.ActiveRun `json:"active_run"`
-		QueuedCount int                  `json:"queued_count"`
+	type msgPollResp struct {
+		ActiveRun   *assistant.ActiveRun  `json:"active_run"`
+		ActiveRuns  []assistant.ActiveRun `json:"active_runs"`
+		QueuedCount int                   `json:"queued_count"`
+		Topics      []assistant.TopicView `json:"topics"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &msgResp); err != nil {
-		t.Fatalf("GET /v1/assistant/messages failed: %v", err)
+	var msgResp msgPollResp
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		msgResp = msgPollResp{}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &msgResp); err != nil {
+			t.Fatalf("GET /v1/assistant/messages failed: %v", err)
+		}
+		topicQueued := false
+		for _, top := range msgResp.Topics {
+			if top.QueuedCount == 1 {
+				topicQueued = true
+				break
+			}
+		}
+		if msgResp.ActiveRun != nil && msgResp.ActiveRun.ChannelID == "general" && len(msgResp.ActiveRuns) == 1 && msgResp.QueuedCount == 1 && topicQueued {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if msgResp.ActiveRun == nil || msgResp.ActiveRun.ChannelID != "general" {
 		t.Fatalf("expected active_run for general, got %+v", msgResp.ActiveRun)
