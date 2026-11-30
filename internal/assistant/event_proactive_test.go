@@ -76,9 +76,12 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 		t.Fatalf("expected 1 event_batch inbox item in #fleet-ops, got %+v", inbox)
 	}
 
-	// Another burst within the same hour (reaching max_wait) hits MaxWakesPerHour=1 and is deferred without calling System-1.
+	// Another burst within the same hour (above threshold, reaching max_wait) hits MaxWakesPerHour=1 and is deferred without calling System-1.
 	eng.enqueueProactiveBatch(events.Event{
 		ID: 12, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#99", Title: "CI failed #99",
+	}, t0.Add(2*time.Minute))
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 13, Type: "slack.mention", Severity: "warn", Subject: "github:org/repo#99", Title: "Mentioned on #99",
 	}, t0.Add(2*time.Minute))
 	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
 		t.Fatal("expected budget check flush to drain pending batch")
@@ -153,29 +156,140 @@ func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
-	// Default scaffold has only comments in HEARTBEAT.md and 0 events -> skips heartbeat (0 tokens).
-	if _, _, ok := eng.buildBriefingHeartbeatPrompt(eng.Config(), time.Now()); ok {
-		t.Fatal("expected heartbeat skipped when HEARTBEAT.md is comments-only and 0 unread events exist")
+	// Default scaffold has only comments in HEARTBEAT.md and 0 events -> skips heartbeat and digest (0 tokens).
+	if _, ok := eng.buildHeartbeatChecklistPrompt(); ok {
+		t.Fatal("expected heartbeat checklist skipped when HEARTBEAT.md is comments-only")
+	}
+	if _, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
+		t.Fatal("expected digest skipped when 0 unread events exist")
 	}
 
-	// Publish an event -> heartbeat includes unread digest and advances cursor.
+	// Publish an event -> digest includes unread event and advances cursor; handled/muted/slack.self events are skipped.
 	_, _, _ = deps.PublishEvent(events.Event{
 		Type: "github.pr.merged", Severity: "info", Source: "github", Subject: "github:org/repo#15", Title: "PR #15 merged",
 	})
-	prompt, maxID, ok := eng.buildBriefingHeartbeatPrompt(eng.Config(), time.Now())
-	if !ok || maxID != 1 || !strings.Contains(prompt, "Unread Event Digest") || !strings.Contains(prompt, "PR #15 merged") {
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "slack.self", Severity: "info", Source: "slack:socket:work", Subject: "slack:C1", Title: "Own Slack message",
+	})
+	prompt, maxID, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
+	if !ok || maxID != 2 || !strings.Contains(prompt, "Unread Event Digest") || !strings.Contains(prompt, "PR #15 merged") {
 		t.Fatalf("unexpected digest prompt: ok=%v maxID=%d prompt=%q", ok, maxID, prompt)
 	}
-	_ = eng.store.SetMeta(metaKeyDigestCursor, "1")
-	if _, _, ok2 := eng.buildBriefingHeartbeatPrompt(eng.Config(), time.Now()); ok2 {
-		t.Fatal("expected heartbeat skipped once digest cursor caught up")
+	if strings.Contains(prompt, "Own Slack message") {
+		t.Fatalf("expected slack.self excluded from digest highlights, got %q", prompt)
+	}
+	_ = eng.store.SetMeta(metaKeyDigestCursor, "2")
+	if _, _, ok2 := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok2 {
+		t.Fatal("expected digest skipped once digest cursor caught up")
 	}
 
-	// Verify action-biased instructions are included in system prompt.
+	// Handled event is skipped by scheduled digest.
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:org/repo#16", Title: "CI failed #16",
+	})
+	eng.markEventsHandled(3)
+	if _, maxSkipped, ok3 := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok3 || maxSkipped != 3 {
+		t.Fatalf("expected handled event skipped with maxID=3, got ok=%v maxID=%d", ok3, maxSkipped)
+	}
+
+	// Verify action-biased instructions and output clarity contract are included in system prompt.
 	ch, _ := eng.store.GetChannel("general")
 	msgs := eng.buildPromptMessages(t.Context(), *ch, nil, nil)
 	rawSys, _ := json.Marshal(msgs)
-	if len(msgs) == 0 || !strings.Contains(string(rawSys), "Bias to Action") {
-		t.Fatalf("expected Bias to Action section in system prompt")
+	if len(msgs) == 0 || !strings.Contains(string(rawSys), "Bias to Action") || !strings.Contains(string(rawSys), "Output Format") {
+		t.Fatalf("expected Bias to Action and Output Format sections in system prompt")
+	}
+}
+
+func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
+	var decisionCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			decisionCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "escalate", "prob": 0.95},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.DigestTimes = []string{"08:30", "17:30"}
+	cfg.Events.Proactive.BatchMaxWaitMinutes = 10
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. agent.watch note & stale_timeout go to #events only (no LLM wake).
+	for _, tc := range []map[string]any{
+		{"session_id": "s1", "new_state": "note", "summary": "Working"},
+		{"session_id": "s2", "new_state": "closed", "close_reason": "stale_timeout"},
+	} {
+		action, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: tc})
+		if action != routeEventsOnly {
+			t.Fatalf("expected agent.watch %+v -> events_only, got %s", tc, action)
+		}
+	}
+	actionDone, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s3", "new_state": "idle"}})
+	if actionDone != routeWakeOps {
+		t.Fatalf("expected agent.watch idle -> wake_ops, got %s", actionDone)
+	}
+
+	// 2. slack.self and github.push have 0.0 weight -> never enter pending batch.
+	eng.HandleBusEvent(t.Context(), events.Event{ID: 1, Type: "slack.self", Severity: "info", Subject: "slack:C1"})
+	eng.HandleBusEvent(t.Context(), events.Event{ID: 2, Type: "github.push", Severity: "info", Subject: "github:org/repo@main"})
+	eng.routerMu.Lock()
+	if len(eng.pendingBatch) != 0 {
+		t.Fatalf("expected 0 weight events skipped from pendingBatch, got %d", len(eng.pendingBatch))
+	}
+	eng.routerMu.Unlock()
+
+	// 3. Low-salience batch expires silently on maxWait without waking System-1.
+	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	eng.enqueueProactiveBatch(events.Event{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3"}, t0)
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); flushed {
+		t.Fatal("expected low-salience batch to expire silently without waking LLM")
+	}
+	if decisionCalls != 0 {
+		t.Fatalf("expected 0 System-1 calls for low-salience expiration, got %d", decisionCalls)
+	}
+
+	// 4. escalate decision wakes #fleet-ops once and does NOT double-escalate to #general.
+	eng.executeBatchDecision(cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, "escalate", "fleet-ops", t0)
+	genMsgs, _ := eng.store.ListMessages("general", 10)
+	if len(genMsgs) != 0 {
+		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)
+	}
+
+	// 5. Fixed digest_times slot triggers once per slot.
+	slot1, ok1 := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 8, 35, 0, 0, time.UTC), "")
+	if !ok1 || slot1 != "2026-11-30@08:30" {
+		t.Fatalf("expected 08:30 slot due, got ok=%v slot=%q", ok1, slot1)
+	}
+	if _, okRepeat := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), slot1); okRepeat {
+		t.Fatal("expected same digest slot not to repeat")
+	}
+	slot2, ok2 := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 17, 30, 0, 0, time.UTC), slot1)
+	if !ok2 || slot2 != "2026-11-30@17:30" {
+		t.Fatalf("expected 17:30 slot due, got ok=%v slot=%q", ok2, slot2)
+	}
+
+	// 6. NO_REPLY is suppressed for heartbeat and event_batch turns.
+	for _, src := range []string{"agent_watch", "event", "event_batch", "heartbeat"} {
+		if !isSilentTurnContent(src, "NO_REPLY") {
+			t.Fatalf("expected NO_REPLY recognized for source %q", src)
+		}
 	}
 }

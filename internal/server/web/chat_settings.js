@@ -283,10 +283,14 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const discAllowApprovalsChk = el("input", { type: "checkbox", checked: discCfg.allow_approvals !== false });
   const discAutoApproveChk = el("input", { type: "checkbox", checked: Boolean(discCfg.auto_approve) });
   const discMirrorWebChk = el("input", { type: "checkbox", checked: discCfg.mirror_web_turns !== false });
+  const discSilentMirrorsChk = el("input", { type: "checkbox", checked: discCfg.silent_web_mirrors !== false });
   const discTokenRefIn = el("input", { type: "text", value: discCfg.bot_token_op_ref || "", placeholder: "op://Fleet-Agent/Discord/bot_token" });
   const discUserIDIn = el("input", { type: "text", value: discCfg.authorized_user_id || "", placeholder: "18-digit Discord User ID" });
   const discGuildIDIn = el("input", { type: "text", value: discCfg.guild_id || "", placeholder: "Auto-detected if in 1 server" });
   const discCategoryIn = el("input", { type: "text", value: discCfg.category_name || "Fleet Assistant", placeholder: "Fleet Assistant" });
+  const discPingNameIn = el("input", { type: "text", value: discCfg.ping_channel_name || "pings", placeholder: "pings" });
+  const discPingIDIn = el("input", { type: "text", value: discCfg.ping_channel_id || "", placeholder: "Auto-synced #pings channel ID" });
+  const discAsyncPingSecIn = el("input", { type: "number", min: "5", max: "3600", value: String(discCfg.async_ping_min_seconds ?? 30) });
   const discChannelsIn = el("textarea", {
     rows: "4",
     className: "mono",
@@ -343,7 +347,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const evQuietStartIn = el("input", { type: "text", value: evCfg.quiet_hours_start || "23:00", placeholder: "23:00" });
   const evQuietEndIn = el("input", { type: "text", value: evCfg.quiet_hours_end || "07:00", placeholder: "07:00" });
   const evTZIn = el("input", { type: "text", value: evCfg.timezone || "Local", placeholder: "Local" });
-  const evDwellIn = el("input", { type: "number", min: "1", value: String(evCfg.waiting_dwell_minutes ?? 5) });
+  const evDwellIn = el("input", { type: "number", min: "1", value: String(evCfg.waiting_dwell_minutes ?? 15) });
   const evCooldownIn = el("input", { type: "number", min: "1", value: String(evCfg.escalation_cooldown_minutes ?? 30) });
 
   const transCfg = cfg.transcribe || {};
@@ -720,7 +724,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
       el("label", { className: "check-row" }, discAutoSyncChk, el("span", { text: "Auto-manage Discord channels under category (requires Manage Channels)" })),
       el("label", { className: "check-row" }, discAllowApprovalsChk, el("span", { text: "Allow interactive Approve / Deny buttons in Discord" })),
       el("label", { className: "check-row" }, discAutoApproveChk, el("span", { text: "Auto-approve Discord turns (bypass HITL for Discord messages)" })),
-      el("label", { className: "check-row" }, discMirrorWebChk, el("span", { text: "Mirror Fleet Console & timer turns to Discord (non-spoofed blockquote)" })),
+      el("label", { className: "check-row" }, discMirrorWebChk, el("span", { text: "Mirror Fleet Console & timer turns to Discord (keeps history synced)" })),
+      el("label", { className: "check-row" }, discSilentMirrorsChk, el("span", { text: "Suppress notifications on Web mirrors (flags: 4096; ping #pings only when async/done)" })),
       el(
         "div",
         { className: "grid-2" },
@@ -728,6 +733,9 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         field("Authorized Discord User ID", discUserIDIn),
         field("Discord Server ID (optional if 1 server)", discGuildIDIn),
         field("Category Name", discCategoryIn),
+        field("Ping Channel Name", discPingNameIn),
+        field("Ping Channel ID (auto-synced)", discPingIDIn),
+        field("Async Done Ping Threshold (sec)", discAsyncPingSecIn),
       ),
       discChannelsDetails,
       el(
@@ -746,6 +754,9 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
               const s = res.sync || {};
               if (s.guild_id) {
                 discGuildIDIn.value = s.guild_id;
+              }
+              if (s.ping_channel_id) {
+                discPingIDIn.value = s.ping_channel_id;
               }
               if (s.channels) {
                 discChannelsIn.value = JSON.stringify(s.channels, null, 2);
@@ -1109,7 +1120,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           quiet_hours_start: evQuietStartIn.value.trim() || "23:00",
           quiet_hours_end: evQuietEndIn.value.trim() || "07:00",
           timezone: evTZIn.value.trim() || "Local",
-          waiting_dwell_minutes: Math.max(1, Number.parseInt(evDwellIn.value || "5", 10) || 5),
+          waiting_dwell_minutes: Math.max(1, Number.parseInt(evDwellIn.value || "15", 10) || 15),
           escalation_cooldown_minutes: Math.max(1, Number.parseInt(evCooldownIn.value || "30", 10) || 30),
         },
         mcp_servers: mcpServers,
@@ -1127,11 +1138,15 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           authorized_user_id: discUserIDIn.value.trim(),
           guild_id: discGuildIDIn.value.trim(),
           category_name: discCategoryIn.value.trim(),
+          ping_channel_name: discPingNameIn.value.trim() || "pings",
+          ping_channel_id: discPingIDIn.value.trim(),
           auto_sync_channels: discAutoSyncChk.checked,
           channels: discordChannels,
           allow_approvals: discAllowApprovalsChk.checked,
           auto_approve: discAutoApproveChk.checked,
           mirror_web_turns: discMirrorWebChk.checked,
+          silent_web_mirrors: discSilentMirrorsChk.checked,
+          async_ping_min_seconds: Math.max(5, Number.parseInt(discAsyncPingSecIn.value || "30", 10) || 30),
           fleet_base_url: baseURL,
         },
         sandbox: {

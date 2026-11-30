@@ -381,7 +381,7 @@ func TestLocationPromptInjectionAndDiscordCommands(t *testing.T) {
 	if len(widgets) != 1 || widgets[0].Kind != "location_opt_in" {
 		t.Fatalf("unexpected widgets: %+v", widgets)
 	}
-	emb, _ := widgetToDiscordEmbed(widgets[0])
+	emb, _ := widgetToDiscordEmbed(widgets[0], false)
 	if emb == nil || !strings.Contains(emb["description"].(string), "/loc") {
 		t.Fatalf("expected Discord embed mentioning /loc, got %+v", emb)
 	}

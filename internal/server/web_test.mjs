@@ -27,6 +27,7 @@ import {
   formatElapsedSince,
   formatMessageTime,
   formatToolDuration,
+  parseChatSub,
   renderToolStepsDisclosure,
 } from "./web/chat.js";
 import {
@@ -965,6 +966,9 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       assert.equal(postConfigBodies[0].host_access.exec_timeout_sec, 30);
       assert.equal(postConfigBodies[0].notifications.fleet_base_url, "https://fleet.new.example");
       assert.equal(postConfigBodies[0].discord.fleet_base_url, "https://fleet.new.example");
+      assert.equal(postConfigBodies[0].discord.ping_channel_name, "pings");
+      assert.equal(postConfigBodies[0].discord.silent_web_mirrors, true);
+      assert.equal(postConfigBodies[0].discord.async_ping_min_seconds, 30);
       assert.equal(postConfigBodies[0].location.precision, "coarse");
       assert.equal(postConfigBodies[0].location.reverse_geocode, true);
       assert.equal(postConfigBodies[0].location.home_label, "Boston, MA");
@@ -1334,5 +1338,13 @@ test("app.js and chat.js handle run_silent SSE events", () => {
   const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
   const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
   assert.ok(appJS.includes('"run_silent"'), "expected app.js SSE list to include run_silent");
+  assert.ok(appJS.includes("/v1/assistant/presence"), "expected app.js to report tab visibility presence");
   assert.ok(chatJS.includes('type === "run_silent"'), "expected chat.js to handle run_silent");
+});
+
+test("parseChatSub extracts channel, topic, and message deep-link params", () => {
+  assert.deepEqual(parseChatSub(""), { channel: "", topicId: "", msgId: "" });
+  assert.deepEqual(parseChatSub("fleet-ops"), { channel: "fleet-ops", topicId: "", msgId: "" });
+  assert.deepEqual(parseChatSub("general?topic=t-42&msg=99"), { channel: "general", topicId: "t-42", msgId: "99" });
+  assert.deepEqual(parseChatSub("ops%20room?topic=t%2D1"), { channel: "ops room", topicId: "t-1", msgId: "" });
 });

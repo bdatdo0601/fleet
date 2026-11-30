@@ -14,10 +14,22 @@ func isAutoApproveDirective(key string) bool {
 	return key == "auto-approve" || key == "autoapprove" || key == "yolo"
 }
 
-func parseTurnDirectives(text string, aliases map[string]string) (model string, autoApprove bool, cleaned string) {
+func isPingDirective(key string) bool {
+	return key == "ping" || key == "notify"
+}
+
+type turnDirectives struct {
+	Model        string
+	AutoApprove  bool
+	NotifyOnDone bool
+	Cleaned      string
+}
+
+func parseTurnDirectivesFull(text string, aliases map[string]string) turnDirectives {
 	cur := strings.TrimSpace(text)
 	matched := false
-	for range 2 {
+	var res turnDirectives
+	for range 3 {
 		if !strings.HasPrefix(cur, "/") {
 			break
 		}
@@ -27,14 +39,20 @@ func parseTurnDirectives(text string, aliases map[string]string) (model string, 
 			break
 		}
 		key := strings.ToLower(strings.TrimPrefix(first, "/"))
-		if isAutoApproveDirective(key) && !autoApprove {
-			autoApprove = true
+		if isAutoApproveDirective(key) && !res.AutoApprove {
+			res.AutoApprove = true
 			cur = rest
 			matched = true
 			continue
 		}
-		if resolved, ok := aliases[key]; ok && model == "" {
-			model = resolved
+		if isPingDirective(key) && !res.NotifyOnDone {
+			res.NotifyOnDone = true
+			cur = rest
+			matched = true
+			continue
+		}
+		if resolved, ok := aliases[key]; ok && res.Model == "" {
+			res.Model = resolved
 			cur = rest
 			matched = true
 			continue
@@ -42,14 +60,23 @@ func parseTurnDirectives(text string, aliases map[string]string) (model string, 
 		break
 	}
 	if !matched {
-		return "", false, text
+		res.Cleaned = text
+		return res
 	}
-	return model, autoApprove, cur
+	res.Cleaned = cur
+	return res
+}
+
+func parseTurnDirectives(text string, aliases map[string]string) (model string, autoApprove bool, cleaned string) {
+	d := parseTurnDirectivesFull(text, aliases)
+	return d.Model, d.AutoApprove, d.Cleaned
 }
 
 func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, source, userText, explicit string, tail []Message, skills []Skill, opts turnOptions) turnRoute {
-	slashModel, slashAutoApprove, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
+	dirs := parseTurnDirectivesFull(userText, cfg.Models.Aliases)
+	slashModel, slashAutoApprove, cleanText := dirs.Model, dirs.AutoApprove, dirs.Cleaned
 	bypassHITL := cfg.AutoApprove || opts.AutoApprove || slashAutoApprove || (opts.TriggerSource == "discord" && cfg.Discord.AutoApprove)
+	notifyOnDone := opts.NotifyOnDone || dirs.NotifyOnDone
 	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit))
 	if chosen == "" {
 		for _, sk := range skills {
@@ -76,12 +103,14 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 		chosen = alias
 	}
 	if !strings.EqualFold(chosen, "auto") {
-		return turnRoute{Model: chosen, CleanText: cleanText, BypassHITL: bypassHITL}
+		return turnRoute{Model: chosen, CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
 	}
 	if source != "chat" {
-		return turnRoute{Model: e.decideLegacyTier(ctx, cfg, cleanText), CleanText: cleanText, BypassHITL: bypassHITL}
+		return turnRoute{Model: e.decideLegacyTier(ctx, cfg, cleanText), CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
 	}
-	return e.routeInteractiveChat(ctx, cfg, ch, cleanText, userText, tail, bypassHITL, opts)
+	route := e.routeInteractiveChat(ctx, cfg, ch, cleanText, userText, tail, bypassHITL, opts)
+	route.NotifyOnDone = notifyOnDone
+	return route
 }
 
 func (e *Engine) decideLegacyTier(ctx context.Context, cfg Config, cleanText string) string {
@@ -227,7 +256,7 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 }
 
 func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string) []ChatMessage {
-	return e.buildPromptMessagesWithContext(ctx, ch, tail, slashAliases, "", "")
+	return e.buildPromptMessagesWithTurnContext(ctx, ch, tail, slashAliases, "", "", "", "")
 }
 
 func readSoulAndStyle(v *Vault) string {
@@ -270,7 +299,28 @@ func writeSkillsCatalogSection(b *strings.Builder, cfg Config, skills []Skill) {
 	}
 }
 
-func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
+func buildTurnVerbositySection(channelID, source, proactiveDecision string) string {
+	var b strings.Builder
+	b.WriteString("\n## Output Format & Notification Clarity\n")
+	switch {
+	case source == "agent_watch" || source == "event" || source == "event_batch":
+		b.WriteString("- **Line 1:** One plain-text headline (<= 80 chars) stating the outcome and subject (no `#` headings or `[tags]`; this line appears verbatim on phone/watch notifications).\n")
+		b.WriteString("- **Body:** At most 3 short bullets (<= 350 chars total). Summarize root cause and next action; never paste raw logs or long tool output.\n")
+		if proactiveDecision == "quiet_prep" {
+			b.WriteString("- This is a silent `quiet_prep` inspection: reply exact `NO_REPLY` if nothing actionable was found.\n")
+		} else {
+			b.WriteString("- Reply exact `NO_REPLY` if no user awareness or action is needed.\n")
+		}
+	case source == "heartbeat" || channelID == "briefing":
+		b.WriteString("- **Line 1:** One plain-text summary headline (<= 80 chars, e.g. `Morning briefing: 2 PRs need review`).\n")
+		b.WriteString("- **Body:** At most 8 single-line bullets grouped by topic; omit empty sections. Reply exact `NO_REPLY` if everything is routine.\n")
+	default:
+		b.WriteString("- Lead with the direct answer on line 1 (<= 100 chars when practical) so mobile/watch notifications are immediately clear. Keep routine replies under 5 lines unless asked for depth.\n")
+	}
+	return b.String()
+}
+
+func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision string) []ChatMessage {
 	v, _ := e.vault()
 	var reflections, observations, fleetCtx string
 	var skills []Skill
@@ -326,6 +376,7 @@ func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel,
 	}
 	sysStatic.WriteString(buildGenerativeUIPromptSection())
 	sysStatic.WriteString(buildLocationPromptSection())
+	sysStatic.WriteString(buildTurnVerbositySection(ch.ID, source, proactiveDecision))
 
 	var memPrefix strings.Builder
 	if reflections != "" {
@@ -600,6 +651,7 @@ func buildGenerativeUIPromptSection() string {
   - ~location_opt_in~: ~{"reason":"Why location helps","follow_up":"Optional prompt to retry once enabled"}~
 - NEVER build OAuth sign-in buttons, login forms, or external links with ~render_widget~ (its sandboxed iframe blocks popups, external navigation, and ~fetch~); always call ~mcp_oauth_connect~ for MCP OAuth sign-in cards.
 - ~render_widget~ rules (sandboxed iframe, strict CSP ~default-src 'none'~):
+  - Always pass ~summary~ (1-2 plain-text sentences) so Discord and notifications show a clear takeaway with an Open in Fleet link.
   - Self-contained HTML with inline ~<style>~, ~<svg viewBox="...">~ or ~<canvas>~, and inline ~<script>~ only (never wrap ~html~ in markdown code fences); external URLs/CDNs/Chart.js/D3/Plotly/fonts are blocked and rejected (only ~data:~ images work).
   - Style with host CSS variables (~--text~, ~--muted~, ~--border~, ~--accent~, ~--surface~) so light and dark themes adapt cleanly.
   - Add ~data-fleet-action="<prompt text>"~ to clickable elements to send follow-up prompts into ~#chat~; keep layouts mobile-friendly and compact (<= 480px tall).

@@ -3139,7 +3139,7 @@ func TestSummarizeToolCallArgsAndDiscordWidget(t *testing.T) {
 	if got := summarizeToolCallArgs("custom_tool", `{"password":"p1","secret":"s1","token":"t1","covers":4,"date":"2026-12-01"}`); strings.Contains(got, "p1") || strings.Contains(got, "s1") || strings.Contains(got, "t1") || !strings.Contains(got, "2026-12-01") {
 		t.Fatalf("expected secret redaction and non-secret value, got %q", got)
 	}
-	if emb, isHTML := widgetToDiscordEmbed(WidgetPayload{Kind: "tool_steps", Title: "1 tool used", Data: map[string]any{"steps": []ToolStep{{Name: "test", Status: "ok"}}}}); emb != nil || isHTML {
+	if emb, isHTML := widgetToDiscordEmbed(WidgetPayload{Kind: "tool_steps", Title: "1 tool used", Data: map[string]any{"steps": []ToolStep{{Name: "test", Status: "ok"}}}}, false); emb != nil || isHTML {
 		t.Fatalf("expected tool_steps widget to produce no Discord embed, got %+v isHTML=%v", emb, isHTML)
 	}
 }

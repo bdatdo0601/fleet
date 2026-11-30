@@ -624,7 +624,7 @@ func TestDiscordWebTurnMirrorAndWidgets(t *testing.T) {
 		switch step.Add(1) {
 		case 1:
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_card\",\"type\":\"function\",\"function\":{\"name\":\"render_card\",\"arguments\":\"{\\\"title\\\":\\\"Fleet Snapshot\\\",\\\"kind\\\":\\\"key_value\\\",\\\"data\\\":{\\\"Online\\\":3}}\"}}]}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"tc_html\",\"type\":\"function\",\"function\":{\"name\":\"render_widget\",\"arguments\":\"{\\\"title\\\":\\\"Usage Chart\\\",\\\"html\\\":\\\"<div>chart</div>\\\"}\"}}]}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"tc_html\",\"type\":\"function\",\"function\":{\"name\":\"render_widget\",\"arguments\":\"{\\\"title\\\":\\\"Usage Chart\\\",\\\"summary\\\":\\\"3 nodes active today.\\\",\\\"html\\\":\\\"<div>chart</div>\\\"}\"}}]}}]}\n\n")
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n")
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		default:
@@ -641,20 +641,40 @@ func TestDiscordWebTurnMirrorAndWidgets(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	userMirror := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return strings.Contains(c, "> **You:** show status")
+	})
+	if flags, _ := userMirror.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d on Web user mirror, got %v", discordFlagSuppressNotifications, userMirror.Payload["flags"])
+	}
+
 	mirrored := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		c, _ := p.Payload["content"].(string)
 		return strings.Contains(c, "Status rendered.")
 	})
 	content, _ := mirrored.Payload["content"].(string)
-	if !strings.Contains(content, "> **You (Fleet Web):** show status") {
-		t.Fatalf("expected non-spoofed Web origin quote header, got %q", content)
+	if strings.Contains(content, "> **You") {
+		t.Fatalf("expected assistant reply line 1 free of user quote prefix, got %q", content)
 	}
-	if !strings.Contains(content, "Interactive widget attached") || !strings.Contains(content, "http://127.0.0.1:4771/#chat/general") {
-		t.Fatalf("expected HTML widget deep-link fallback note, got %q", content)
+	if flags, _ := mirrored.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d on Web assistant mirror, got %v", discordFlagSuppressNotifications, mirrored.Payload["flags"])
 	}
 	embeds, _ := mirrored.Payload["embeds"].([]any)
-	if len(embeds) != 1 {
-		t.Fatalf("expected 1 Discord embed for render_card, got %+v", mirrored.Payload["embeds"])
+	if len(embeds) != 2 {
+		t.Fatalf("expected 2 Discord embeds (key_value card + html widget summary), got %+v", mirrored.Payload["embeds"])
+	}
+	htmlEmb, _ := embeds[1].(map[string]any)
+	if !strings.Contains(fmt.Sprint(htmlEmb["description"]), "3 nodes active today.") {
+		t.Fatalf("expected html widget summary in embed description, got %+v", htmlEmb)
+	}
+	comps, _ := mirrored.Payload["components"].([]any)
+	if len(comps) != 1 {
+		t.Fatalf("expected Open in Fleet link button row, got %+v", mirrored.Payload["components"])
+	}
+	btn := comps[0].(map[string]any)["components"].([]any)[0].(map[string]any)
+	if int(btn["style"].(float64)) != 5 || !strings.Contains(fmt.Sprint(btn["url"]), "http://127.0.0.1:4771/#chat/general") {
+		t.Fatalf("expected Open in Fleet deep-link button, got %+v", btn)
 	}
 }
 
@@ -756,8 +776,14 @@ func TestDiscordInteractiveApprovals(t *testing.T) {
 		t.Fatalf("expected type 7 component update response, got %+v", authResp.Payload)
 	}
 	dataMap, _ := authResp.Payload["data"].(map[string]any)
-	if comps, _ := dataMap["components"].([]any); len(comps) != 0 {
-		t.Fatalf("expected decided approval to clear buttons, got %+v", comps)
+	if comps, _ := dataMap["components"].([]any); len(comps) > 0 {
+		btns, _ := comps[0].(map[string]any)["components"].([]any)
+		for _, rawBtn := range btns {
+			b, _ := rawBtn.(map[string]any)
+			if int(b["style"].(float64)) != 5 {
+				t.Fatalf("expected decided approval to clear action buttons (only link button allowed), got %+v", comps)
+			}
+		}
 	}
 
 	resumed := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
@@ -900,6 +926,12 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 	opsDiscID := syncedCfg.Channels["fleet-ops"]
 	if opsDiscID == "" || syncedCfg.Channels["briefing"] == "" {
 		t.Fatalf("expected #fleet-ops and #briefing auto-created in Discord, got %+v", syncedCfg.Channels)
+	}
+	if syncedCfg.PingChannelID == "" || syncedCfg.Channels["pings"] != "" {
+		t.Fatalf("expected #pings auto-created as PingChannelID and excluded from synced workspace map, got ping=%q channels=%+v", syncedCfg.PingChannelID, syncedCfg.Channels)
+	}
+	if _, err := eng.store.GetChannel("pings"); err == nil {
+		t.Fatalf("expected #pings not imported into assistant_channels")
 	}
 
 	// Verify persistence across reload from disk.
@@ -1312,8 +1344,12 @@ func TestDiscordOutboundFileAttachmentOversizedAndFallback(t *testing.T) {
 			t.Fatalf("expected oversized file not uploaded as multipart, got %d files", len(post.Files))
 		}
 		c, _ := post.Payload["content"].(string)
-		if !strings.Contains(c, "big.txt") || !strings.Contains(c, "http://127.0.0.1:4771/#chat/general") {
-			t.Fatalf("expected fallback Fleet Console link and filename, got %q", c)
+		if !strings.Contains(c, "big.txt") {
+			t.Fatalf("expected skipped filename note, got %q", c)
+		}
+		comps, _ := post.Payload["components"].([]any)
+		if len(comps) != 1 || !strings.Contains(fmt.Sprint(comps[0]), "http://127.0.0.1:4771/#chat/general") {
+			t.Fatalf("expected Open in Fleet link button for oversized file, got %+v", post.Payload["components"])
 		}
 	})
 
@@ -1750,5 +1786,191 @@ func TestDiscordModelSlashCommand(t *testing.T) {
 	})
 	if eng.Config().Models.DefaultChat != "anthropic/claude-sonnet-5.5" {
 		t.Fatalf("expected default_chat unchanged after failed /model probe, got %q", eng.Config().Models.DefaultChat)
+	}
+}
+
+func TestDiscordPingChannelSilentWebMirrorsAndAsyncDone(t *testing.T) {
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
+	disc.mu.Lock()
+	disc.channels = append(disc.channels, pingCh)
+	disc.mu.Unlock()
+
+	var step atomic.Int32
+	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""}}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if step.Add(1) == 1 {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Fast answer from Web.\"}}]}\n\n")
+		} else {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Report generated and ready for review.\\n- Checked 3 PRs\"}}]}\n\n")
+		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}, disc)
+
+	cfg.Discord.PingChannelID = pingCh.ID
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+
+	// 1. Web user actively viewing: fast turn mirrors silently to #general and sends NO #pings alert.
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+	eng.RecordWebPresence(true, "general")
+
+	if _, _, err := eng.EnqueueUserMessage("general", "quick question", ""); err != nil {
+		t.Fatal(err)
+	}
+	fastMirror := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return p.ChannelID == "555555555555555555" && strings.Contains(c, "Fast answer from Web.")
+	})
+	if flags, _ := fastMirror.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d on fast mirror, got %v", discordFlagSuppressNotifications, fastMirror.Payload["flags"])
+	}
+	select {
+	case unexpected := <-disc.postCh:
+		if unexpected.ChannelID == pingCh.ID {
+			t.Fatalf("did not expect #pings alert for fast active-Web turn: %+v", unexpected)
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. Web turn with /ping triggers silent workspace mirror + loud watch-first #pings alert with deep-link.
+	if _, _, err := eng.EnqueueUserMessage("general", "/ping build report", ""); err != nil {
+		t.Fatal(err)
+	}
+	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		return p.ChannelID == pingCh.ID
+	})
+	if flags, _ := pingPost.Payload["flags"].(float64); int(flags) != 0 {
+		t.Fatalf("expected #pings notification NOT suppressed, got flags=%v", pingPost.Payload["flags"])
+	}
+	pingContent, _ := pingPost.Payload["content"].(string)
+	if !strings.HasPrefix(pingContent, "Report generated and ready for review.") {
+		t.Fatalf("expected clean watch-first headline on #pings, got %q", pingContent)
+	}
+	comps, _ := pingPost.Payload["components"].([]any)
+	if len(comps) != 1 || !strings.Contains(fmt.Sprint(comps[0]), "http://127.0.0.1:4771/#chat/general?msg=") {
+		t.Fatalf("expected Open in Fleet deep-link button on #pings, got %+v", pingPost.Payload["components"])
+	}
+}
+
+func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	var step atomic.Int32
+	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""}}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch step.Add(1) {
+		case 1:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_ch\",\"type\":\"function\",\"function\":{\"name\":\"render_card\",\"arguments\":\"{\\\"title\\\":\\\"Next Step\\\",\\\"kind\\\":\\\"choices\\\",\\\"data\\\":{\\\"choices\\\":[{\\\"label\\\":\\\"Deploy Fix\\\",\\\"value\\\":\\\"deploy the fix now\\\"},{\\\"label\\\":\\\"Snooze 4h\\\",\\\"value\\\":\\\"snooze this alert for 4h\\\"}]}}\"}}]}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case 2:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"CI failed on PR #42 — timeout in router tests.\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Snoozed for 4h.\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}
+	}, disc)
+	_ = cfg
+
+	eng.Start(t.Context())
+	select {
+	case <-disc.identified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Discord Gateway Identify")
+	}
+
+	top, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "CI Timeout", Slug: "ci-timeout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.EnqueueUserMessage("general", "$ci-timeout check failure", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	choicePost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return strings.Contains(c, "CI failed on PR #42")
+	})
+	comps, _ := choicePost.Payload["components"].([]any)
+	if len(comps) != 1 {
+		t.Fatalf("expected action row with choice buttons + Open in Fleet, got %+v", choicePost.Payload["components"])
+	}
+	btns := comps[0].(map[string]any)["components"].([]any)
+	if len(btns) != 3 {
+		t.Fatalf("expected 2 choice buttons + 1 Open in Fleet button, got %+v", btns)
+	}
+	snoozeID, _ := btns[1].(map[string]any)["custom_id"].(string)
+	if !strings.HasPrefix(snoozeID, "fleet_choice:") {
+		t.Fatalf("expected fleet_choice custom_id, got %q", snoozeID)
+	}
+
+	// Clicking "Snooze 4h" routes choice value into the original topic.
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "INTERACTION_CREATE", "s": 2,
+		"d": map[string]any{
+			"id": "inter-choice-1", "type": 3, "token": "tok-choice",
+			"user": map[string]any{"id": "222222222222222222"},
+			"data": map[string]any{"custom_id": snoozeID},
+		},
+	})
+	var cb recordedDiscordInteractionResp
+	select {
+	case cb = <-disc.interCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for choice interaction callback")
+	}
+	if int(cb.Payload["type"].(float64)) != 4 {
+		t.Fatalf("expected ephemeral type 4 response, got %+v", cb.Payload)
+	}
+	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return strings.Contains(c, "Snoozed for 4h.")
+	})
+	topMsgs, _ := eng.store.ListMessagesByTopic("general", top.ID, 10)
+	var sawChoice bool
+	for _, m := range topMsgs {
+		if m.Role == "user" && m.Content == "snooze this alert for 4h" {
+			sawChoice = true
+		}
+	}
+	if !sawChoice {
+		t.Fatalf("expected choice prompt routed to topic %s, got %+v", top.ID, topMsgs)
 	}
 }

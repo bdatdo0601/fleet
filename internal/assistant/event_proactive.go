@@ -16,7 +16,10 @@ import (
 const (
 	metaKeyProactiveCursor = "events_proactive_cursor"
 	metaKeyDigestCursor    = "events_digest_cursor"
+	metaKeyDigestLastSlot  = "events_digest_last_slot"
 	metaKeyProactiveMutes  = "events_proactive_mutes"
+	metaKeyHandledEventIDs = "events_handled_ids"
+	maxHandledEventIDs     = 500
 )
 
 // EventMuteRule suppresses or snoozes proactive batching for matching event types or subjects.
@@ -35,19 +38,19 @@ var defaultSalienceWeights = map[string]float64{
 	"github.pr.changes_requested": 3.0,
 	"slack.mention":               3.0,
 	"slack.dm":                    3.0,
-	"slack.self":                  2.0,
-	"github.pr.comment":           2.0,
-	"github.issue.comment":        2.0,
-	"github.pr.review_submitted":  2.0,
-	"github.pr.opened":            2.0,
-	"slack.message":               1.5,
-	"slack.webhook":               1.5,
-	"external.event":              1.5,
-	"github.push":                 0.5,
-	"github.ci.succeeded":         0.5,
-	"github.pr.merged":            0.5,
-	"github.ping":                 0.2,
-	"agent.transition":            0.5,
+	"slack.self":                  0.0,
+	"github.pr.comment":           1.5,
+	"github.issue.comment":        1.5,
+	"github.pr.review_submitted":  1.5,
+	"github.pr.opened":            1.0,
+	"slack.message":               1.0,
+	"slack.webhook":               1.0,
+	"external.event":              1.0,
+	"github.push":                 0.0,
+	"github.ci.succeeded":         0.0,
+	"github.pr.merged":            0.0,
+	"github.ping":                 0.0,
+	"agent.transition":            0.0,
 }
 
 func proactiveEnabled(cfg EventsConfig) bool {
@@ -158,6 +161,10 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 		return
 	}
 	weight := eventSalienceWeight(cfg.Proactive, ev)
+	if weight <= 0 {
+		e.advanceProactiveCursor(ev.ID)
+		return
+	}
 	e.routerMu.Lock()
 	if len(e.pendingBatch) == 0 {
 		e.batchFirstAt = now
@@ -190,7 +197,7 @@ func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev eve
 	return false
 }
 
-// FlushProactiveBatchIfReady evaluates accumulated Lane-2 events once debounce or max-wait thresholds trigger.
+// FlushProactiveBatchIfReady evaluates accumulated Lane-2 events once salience + debounce or max-wait thresholds trigger.
 func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, force bool) bool {
 	if e == nil || e.store == nil {
 		return false
@@ -211,9 +218,10 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 	}
 	debounce := time.Duration(max(pCfg.BatchDebounceSeconds, 1)) * time.Second
 	maxWait := time.Duration(max(pCfg.BatchMaxWaitMinutes, 1)) * time.Minute
-	salienceReady := e.batchSalience >= pCfg.SalienceThreshold && now.Sub(e.batchLastAt) >= debounce
-	maxWaitReady := e.batchSalience > 0 && now.Sub(e.batchFirstAt) >= maxWait
-	if !force && !salienceReady && !maxWaitReady {
+	aboveThreshold := e.batchSalience >= pCfg.SalienceThreshold
+	debounced := aboveThreshold && now.Sub(e.batchLastAt) >= debounce
+	maxWaited := now.Sub(e.batchFirstAt) >= maxWait
+	if !force && !debounced && !maxWaited {
 		e.routerMu.Unlock()
 		return false
 	}
@@ -226,8 +234,13 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 	e.routerMu.Unlock()
 
 	maxID := maxEventID(batch)
+	// Low-salience batches expire silently into the scheduled #briefing digest instead of waking an LLM.
+	if !force && !aboveThreshold {
+		e.advanceProactiveCursor(maxID)
+		return false
+	}
 	if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-		e.appendSystemChannelNotice("fleet-ops", "event:batch",
+		e.appendSystemChannelNotice("events", "event:batch",
 			fmt.Sprintf("Deferred %d batched event(s) (salience %.1f) to `#briefing` digest — hourly proactive wake budget (%d/h) reached.",
 				len(batch), salience, pCfg.MaxWakesPerHour))
 		e.advanceProactiveCursor(maxID)
@@ -235,7 +248,7 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 	}
 
 	decision, targetChannel := e.triageEventBatchWithSystem1(ctx, batch, salience)
-	e.executeBatchDecision(ctx, cfg.Events, batch, salience, decision, targetChannel, now)
+	e.executeBatchDecision(cfg.Events, batch, salience, decision, targetChannel, now)
 	e.advanceProactiveCursor(maxID)
 	return true
 }
@@ -352,7 +365,7 @@ func (e *Engine) activeTopicHints() []string {
 	return hints
 }
 
-func (e *Engine) executeBatchDecision(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, decision, targetChannel string, now time.Time) {
+func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, salience float64, decision, targetChannel string, now time.Time) {
 	if decision == "sleep" {
 		return
 	}
@@ -383,19 +396,19 @@ func (e *Engine) executeBatchDecision(ctx context.Context, cfg EventsConfig, bat
 		"prompt":      prompt,
 	}
 	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
+		ids := make([]int64, 0, len(batch))
+		for _, ev := range batch {
+			if ev.ID > 0 {
+				ids = append(ids, ev.ID)
+			}
+		}
+		e.markEventsHandled(ids...)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
 			"decision":    decision,
 			"event_count": len(batch),
 			"salience":    salience,
 		}})
 		e.notify()
-	}
-	if decision == "escalate" && len(batch) > 0 {
-		headline := fmt.Sprintf("Proactive Alert (%d events)", len(batch))
-		if len(batch) == 1 {
-			headline = cmp.Or(batch[0].Title, batch[0].Type)
-		}
-		_, _ = e.EscalateToGeneral(ctx, headline, formatBatchSummaryLines(batch), "normal", "batch:"+cmp.Or(batch[0].Subject, batch[0].Type))
 	}
 }
 
@@ -405,11 +418,11 @@ func buildBatchInboxPrompt(batch []events.Event, salience float64, decision, cha
 	b.WriteString(formatBatchSummaryLines(batch))
 	switch decision {
 	case "quiet_prep":
-		fmt.Fprintf(&b, "\nRun read-only investigation tools now to gather context and root cause without asking permission. Summarize findings concisely in #%s, and do NOT call `escalate_to_general` unless you uncover an urgent blocker.", channelID)
+		fmt.Fprintf(&b, "\nRun read-only investigation tools now to gather context and root cause without asking permission. Summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply `NO_REPLY` if nothing needs follow-up. Do NOT call `escalate_to_general` unless you uncover an urgent blocker.", channelID)
 	case "escalate":
-		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report the root cause and concrete recommended fix in #%s. Include 1-tap `render_card` (`choices`) for follow-up actions (plus `Snooze 4h` / `Mute similar` via `fleet_events_mute`).", channelID)
+		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Attach 1-tap `render_card` (`choices`) for follow-up actions (plus `Snooze 4h` / `Mute similar` via `fleet_events_mute`).", channelID)
 	default:
-		fmt.Fprintf(&b, "\nComplete any safe read-only checks first without asking. Then present a concise brief in #%s and attach a `render_card` (`choices`) offering concrete next actions (such as spawning a fix agent or reviewing) plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
+		fmt.Fprintf(&b, "\nComplete safe read-only checks first without asking. Present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and attach a `render_card` (`choices`) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	}
 	return b.String()
 }
@@ -438,47 +451,172 @@ func formatBatchSummaryLines(batch []events.Event) string {
 	return b.String()
 }
 
-func (e *Engine) buildBriefingHeartbeatPrompt(cfg Config, now time.Time) (string, int64, bool) {
-	var hb string
-	if v, vErr := e.vault(); vErr == nil {
-		if raw, rErr := v.ReadFile("_agent/HEARTBEAT.md"); rErr == nil && NonEmptyBody(raw) {
-			hb = strings.TrimSpace(raw)
+func (e *Engine) loadHandledEventIDs() map[int64]bool {
+	out := make(map[int64]bool)
+	if e == nil || e.store == nil {
+		return out
+	}
+	raw, ok, err := e.store.GetMeta(metaKeyHandledEventIDs)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return out
+	}
+	var ids []int64
+	if json.Unmarshal([]byte(raw), &ids) != nil {
+		return out
+	}
+	for _, id := range ids {
+		if id > 0 {
+			out[id] = true
 		}
 	}
+	return out
+}
 
-	var digestSection string
-	var maxDigestID int64
-	if cfg.Events.Proactive.DigestEnabled == nil || *cfg.Events.Proactive.DigestEnabled {
-		if e.deps != nil {
-			var sinceID int64
-			if e.store != nil {
-				if raw, ok, _ := e.store.GetMeta(metaKeyDigestCursor); ok {
-					_, _ = fmt.Sscan(raw, &sinceID)
-				}
-			}
-			evList, err := e.deps.ListEvents(events.Filter{SinceID: sinceID, Limit: 80})
-			if err == nil && len(evList) > 0 {
-				maxDigestID = maxEventID(evList)
-				digestSection = formatEventDigestPrompt(evList)
-			}
+func (e *Engine) markEventsHandled(ids ...int64) {
+	if e == nil || e.store == nil || len(ids) == 0 {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	seen := e.loadHandledEventIDs()
+	changed := false
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			changed = true
 		}
 	}
+	if !changed {
+		return
+	}
+	all := make([]int64, 0, len(seen))
+	for id := range seen {
+		all = append(all, id)
+	}
+	slices.Sort(all)
+	if len(all) > maxHandledEventIDs {
+		all = all[len(all)-maxHandledEventIDs:]
+	}
+	if b, err := json.Marshal(all); err == nil {
+		_ = e.store.SetMeta(metaKeyHandledEventIDs, string(b))
+	}
+}
 
-	if hb == "" && digestSection == "" {
+func resolveEventsTimezone(tz string) *time.Location {
+	clean := strings.TrimSpace(tz)
+	switch {
+	case clean == "" || strings.EqualFold(clean, "Local"):
+		return time.Local
+	case strings.EqualFold(clean, "UTC"):
+		return time.UTC
+	default:
+		if loc, err := time.LoadLocation(clean); err == nil {
+			return loc
+		}
+		return time.Local
+	}
+}
+
+func dueDigestSlot(cfg EventsConfig, now time.Time, lastSlot string) (string, bool) {
+	pCfg := normalizeEventProactiveConfig(cfg.Proactive)
+	if len(pCfg.DigestTimes) == 0 {
+		return "", false
+	}
+	localNow := now.In(resolveEventsTimezone(cfg.Timezone))
+	curMin := localNow.Hour()*60 + localNow.Minute()
+	dayPrefix := localNow.Format("2006-01-02") + "@"
+	bestMin := -1
+	bestSlot := ""
+	for _, raw := range pCfg.DigestTimes {
+		m, ok := parseHHMM(raw)
+		if !ok || m > curMin {
+			continue
+		}
+		if m >= bestMin {
+			bestMin = m
+			bestSlot = dayPrefix + fmt.Sprintf("%02d:%02d", m/60, m%60)
+		}
+	}
+	if bestSlot == "" || bestSlot <= lastSlot {
+		return "", false
+	}
+	return bestSlot, true
+}
+
+func (e *Engine) buildHeartbeatChecklistPrompt() (string, bool) {
+	v, err := e.vault()
+	if err != nil {
+		return "", false
+	}
+	raw, err := v.ReadFile("_agent/HEARTBEAT.md")
+	if err != nil || !NonEmptyBody(raw) {
+		return "", false
+	}
+	return strings.TrimSpace(raw), true
+}
+
+func (e *Engine) buildScheduledDigestPrompt(cfg Config, now time.Time) (string, int64, string, bool) {
+	if e == nil || e.store == nil {
+		return "", 0, "", false
+	}
+	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
+		return "", 0, "", false
+	}
+	lastSlot, _, _ := e.store.GetMeta(metaKeyDigestLastSlot)
+	slotKey, due := dueDigestSlot(cfg.Events, now, lastSlot)
+	if !due {
+		return "", 0, "", false
+	}
+	prompt, maxID, ok := e.buildBriefingDigestPrompt(cfg, now)
+	if !ok {
+		if maxID > 0 {
+			_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxID))
+		}
+		_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
+		return "", 0, "", false
+	}
+	return prompt, maxID, slotKey, true
+}
+
+func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, int64, bool) {
+	if e == nil || e.deps == nil {
 		return "", 0, false
 	}
-	var out strings.Builder
-	if hb != "" {
-		out.WriteString(hb)
+	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
+		return "", 0, false
 	}
-	if digestSection != "" {
-		if out.Len() > 0 {
-			out.WriteString("\n\n")
+	var sinceID int64
+	if e.store != nil {
+		if raw, ok, _ := e.store.GetMeta(metaKeyDigestCursor); ok {
+			_, _ = fmt.Sscan(raw, &sinceID)
 		}
-		out.WriteString(digestSection)
 	}
-	_ = now
-	return out.String(), maxDigestID, true
+	evList, err := e.deps.ListEvents(events.Filter{SinceID: sinceID, Limit: 80})
+	if err != nil || len(evList) == 0 {
+		return "", 0, false
+	}
+	maxDigestID := maxEventID(evList)
+	handled := e.loadHandledEventIDs()
+	mutes := e.loadEventMutes(now)
+	filtered := make([]events.Event, 0, len(evList))
+	for _, ev := range evList {
+		if handled[ev.ID] || eventMatchesMutes(ev, mutes) {
+			continue
+		}
+		evType := strings.ToLower(strings.TrimSpace(ev.Type))
+		if evType == "slack.self" || evType == "github.ping" {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	if len(filtered) == 0 {
+		return "", maxDigestID, false
+	}
+	prompt := formatEventDigestPrompt(filtered)
+	if prompt == "" {
+		return "", maxDigestID, false
+	}
+	return prompt, maxDigestID, true
 }
 
 func formatEventDigestPrompt(evList []events.Event) string {
@@ -490,6 +628,9 @@ func formatEventDigestPrompt(evList []events.Event) string {
 			noteworthy = append(noteworthy, ev)
 		}
 	}
+	if len(noteworthy) == 0 {
+		return ""
+	}
 	var types []string
 	for k := range counts {
 		types = append(types, k)
@@ -497,19 +638,17 @@ func formatEventDigestPrompt(evList []events.Event) string {
 	sort.Strings(types)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Unread Event Digest (%d events since last briefing)\nCounts: ", len(evList))
+	fmt.Fprintf(&b, "## Unread Event Digest (%d unhandled events since last briefing)\nCounts: ", len(evList))
 	parts := make([]string, 0, len(types))
 	for _, t := range types[:min(len(types), 10)] {
 		parts = append(parts, fmt.Sprintf("%s=%d", t, counts[t]))
 	}
 	b.WriteString(strings.Join(parts, ", ") + "\n")
-	if len(noteworthy) > 0 {
-		b.WriteString("Highlights:\n")
-		for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
-			fmt.Fprintf(&b, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
-		}
+	b.WriteString("Highlights:\n")
+	for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
+		fmt.Fprintf(&b, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
 	}
-	b.WriteString("Produce a concise `#briefing` digest if any items deserve awareness or follow-up; reply `NO_REPLY` if everything is routine.")
+	b.WriteString("Produce a `#briefing` digest (1-line summary + max 8 single-line bullets, omit empty sections) if any items deserve awareness or follow-up; reply exact `NO_REPLY` if everything is routine.")
 	return b.String()
 }
 

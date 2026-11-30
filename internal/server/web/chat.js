@@ -69,6 +69,24 @@ export function classifyWidgetAction(action) {
   return { kind: "allow", action: trimmed };
 }
 
+export function parseChatSub(sub) {
+  const raw = String(sub || "").trim();
+  if (!raw) {
+    return { channel: "", topicId: "", msgId: "" };
+  }
+  const qIdx = raw.indexOf("?");
+  if (qIdx < 0) {
+    return { channel: decodeURIComponent(raw), topicId: "", msgId: "" };
+  }
+  const chPart = raw.slice(0, qIdx).trim();
+  const params = new URLSearchParams(raw.slice(qIdx + 1));
+  return {
+    channel: chPart ? decodeURIComponent(chPart) : "",
+    topicId: (params.get("topic") || "").trim(),
+    msgId: (params.get("msg") || "").trim(),
+  };
+}
+
 function shortModelName(slug) {
   const s = String(slug || "").trim();
   const idx = s.indexOf("/");
@@ -823,7 +841,8 @@ export async function renderChat(main, ctx, sub) {
     return;
   }
 
-  let activeChannel = (sub || "").trim() || localStorage.getItem("fleet_chat_channel") || "general";
+  const parsedSub = parseChatSub(sub);
+  let activeChannel = parsedSub.channel || localStorage.getItem("fleet_chat_channel") || "general";
   if (!channels.some((c) => c.id === activeChannel) && channels.length > 0) {
     activeChannel = channels[0].id;
   }
@@ -984,7 +1003,10 @@ export async function renderChat(main, ctx, sub) {
   let pendingFiles = [];
   let channelTopics = [];
   let topicByID = new Map();
-  let focusedTopicID = isEventsFeed ? "" : localStorage.getItem(`fleet_chat_topic:${activeChannel}`) || "";
+  let focusedTopicID = isEventsFeed ? "" : parsedSub.topicId || localStorage.getItem(`fleet_chat_topic:${activeChannel}`) || "";
+  if (parsedSub.topicId && !isEventsFeed) {
+    localStorage.setItem(`fleet_chat_topic:${activeChannel}`, parsedSub.topicId);
+  }
   let replyTarget = null;
   let queuedCount = 0;
   let lastLoadedMsgs = [];
@@ -2659,6 +2681,15 @@ export async function renderChat(main, ctx, sub) {
   await loadChannelData();
   if (signal && signal.aborted) {
     return;
+  }
+  if (parsedSub.msgId) {
+    const safeID = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(parsedSub.msgId) : parsedSub.msgId.replace(/"/g, '\\"');
+    const targetEl = msgItemsEl.querySelector(`[data-msg-id="${safeID}"]`);
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      targetEl.classList.add("chat-msg-highlight");
+      setTimeout(() => targetEl.classList.remove("chat-msg-highlight"), 2000);
+    }
   }
   void fetchLocationStatus();
 

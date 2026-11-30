@@ -342,7 +342,7 @@ func TestMCPOAuthFullPKCEFlowRefreshPaginationAnd401Retry(t *testing.T) {
 	if err != nil || !strings.Contains(connOut, `"attached":true`) || len(connectWidgets) != 1 || connectWidgets[0].Kind != "mcp_oauth" {
 		t.Fatalf("mcp_oauth_connect failed: out=%s widgets=%+v err=%v", connOut, connectWidgets, err)
 	}
-	emb, needLink := widgetToDiscordEmbed(connectWidgets[0])
+	emb, needLink := widgetToDiscordEmbed(connectWidgets[0], false)
 	if !needLink || emb == nil || !strings.Contains(fmt.Sprint(emb["description"]), "fleet assistant mcp-auth gworkspace") {
 		t.Fatalf("unexpected Discord embed for mcp_oauth: %+v (needLink=%v)", emb, needLink)
 	}

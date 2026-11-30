@@ -80,8 +80,11 @@ type turnOptions struct {
 	RetryReplaceMsgID       int64
 	TrackGrant              bool
 	AutoApprove             bool
+	NotifyOnDone            bool
 	TriggerSource           string
 	TriggerUserText         string
+	ProactiveDecision       string
+	TurnStartedAt           time.Time
 	ReplyToExternalID       string
 	EphemeralUserPrompt     string
 	EphemeralToolResult     *ephemeralToolResult
@@ -93,6 +96,7 @@ type turnRoute struct {
 	Model          string
 	CleanText      string
 	BypassHITL     bool
+	NotifyOnDone   bool
 	Escalate       *frontierEscalationArgs
 	BorderlineProb float64
 	UsedGrant      *FrontierGrant
@@ -192,6 +196,11 @@ type Engine struct {
 
 	subMu       sync.Mutex
 	subscribers map[chan StreamEvent]struct{}
+
+	presenceMu        sync.Mutex
+	webPresenceSeen   bool
+	webLastVisibleAt  time.Time
+	webVisibleChannel string
 
 	notifyMu sync.RWMutex
 	notifier Notifier
@@ -535,6 +544,44 @@ func (e *Engine) Unsubscribe(ch chan StreamEvent) {
 	e.subMu.Lock()
 	delete(e.subscribers, ch)
 	e.subMu.Unlock()
+}
+
+func (e *Engine) hasSubscribers() bool {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	return len(e.subscribers) > 0
+}
+
+// RecordWebPresence tracks whether an authenticated Fleet Console tab is actively visible.
+func (e *Engine) RecordWebPresence(visible bool, channelID string) {
+	if e == nil {
+		return
+	}
+	e.presenceMu.Lock()
+	e.webPresenceSeen = true
+	if visible {
+		e.webLastVisibleAt = time.Now()
+		e.webVisibleChannel = strings.TrimSpace(channelID)
+	} else {
+		e.webLastVisibleAt = time.Time{}
+		e.webVisibleChannel = ""
+	}
+	e.presenceMu.Unlock()
+}
+
+// IsWebUserViewing reports whether an open Fleet Console tab was recently reported visible.
+func (e *Engine) IsWebUserViewing(now time.Time) bool {
+	if e == nil || !e.hasSubscribers() {
+		return false
+	}
+	e.presenceMu.Lock()
+	seen := e.webPresenceSeen
+	last := e.webLastVisibleAt
+	e.presenceMu.Unlock()
+	if !seen {
+		return true
+	}
+	return !last.IsZero() && now.Sub(last) <= 90*time.Second
 }
 
 func (e *Engine) publishEvent(ev StreamEvent) {
@@ -1322,16 +1369,27 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	if tickCount%4 == 0 {
 		e.maybeScheduleTopicAutoArchive(ctx, cfg, now)
 	}
+	e.maybeScheduleHeartbeatAndDigest(cfg, now, lastHeartbeat)
+}
+
+func (e *Engine) maybeScheduleHeartbeatAndDigest(cfg Config, now time.Time, lastHeartbeat *time.Time) {
 	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
 		*lastHeartbeat = now
-		if prompt, maxDigestID, ok := e.buildBriefingHeartbeatPrompt(cfg, now); ok {
+		if prompt, ok := e.buildHeartbeatChecklistPrompt(); ok {
 			dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
 			if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
-				if maxDigestID > 0 {
-					_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID))
-				}
 				e.notify()
 			}
+		}
+	}
+	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(cfg, now); ok {
+		dedupe := "digest:" + slotKey
+		if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+			if maxDigestID > 0 {
+				_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID))
+			}
+			_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
+			e.notify()
 		}
 	}
 }
@@ -1536,9 +1594,9 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
 	}
 	ephemeralUserPrompt := ""
-	if ev.Source == "agent_watch" {
+	if isSilentTurnSource(ev.Source) {
 		if strings.TrimSpace(userText) != "" {
-			ephemeralUserPrompt = "[agent_watch] " + userText
+			ephemeralUserPrompt = fmt.Sprintf("[%s] %s", ev.Source, userText)
 		}
 	} else if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText, ev.ID); nonChatID > 0 {
 		msgID = nonChatID
@@ -1546,7 +1604,9 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
 	useGrant, _ := payload["use_grant"].(bool)
 	autoApprove, _ := payload["auto_approve"].(bool)
+	notifyOnDone, _ := payload["notify_on_done"].(bool)
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
+	proactiveDecision := strArg(payload, "decision")
 	replyToExt := strArg(payload, "external_id")
 	clientCtx := extractClientContextFromPayload(payload)
 	if ev.Source == "chat" {
@@ -1562,8 +1622,11 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		RetryReplaceMsgID:       retryReplaceID,
 		TrackGrant:              useGrant,
 		AutoApprove:             autoApprove,
+		NotifyOnDone:            notifyOnDone,
 		TriggerSource:           trigSource,
 		TriggerUserText:         userText,
+		ProactiveDecision:       proactiveDecision,
+		TurnStartedAt:           time.Now(),
 		ReplyToExternalID:       replyToExt,
 		EphemeralUserPrompt:     ephemeralUserPrompt,
 		ClientContext:           clientCtx,
@@ -1968,7 +2031,7 @@ func (e *Engine) prepareTurnMessages(
 			}
 		}
 	}
-	msgs := e.buildPromptMessagesWithContext(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine)
+	msgs := e.buildPromptMessagesWithTurnContext(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
 		msgs = append(msgs, ChatMessage{Role: "user", Content: userText + "\n" + clientCtxLine})
 	}
@@ -2065,6 +2128,12 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		return err
 	}
 	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
+	if route.NotifyOnDone {
+		opts.NotifyOnDone = true
+	}
+	if opts.TurnStartedAt.IsZero() {
+		opts.TurnStartedAt = time.Now()
+	}
 	if route.Escalate != nil {
 		return e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
 	}
@@ -2088,7 +2157,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	var toolsDirty atomic.Bool
 	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets, ToolsDirty: &toolsDirty}
 
-	canBeSilent := source == "agent_watch" || source == "event"
+	canBeSilent := isSilentTurnSource(source)
 	var totalUsage StreamUsage
 	for round := range maxToolRounds {
 		if err := ctx.Err(); err != nil {
@@ -2506,12 +2575,18 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 	}
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
-	_ = e.sendApprovalToDiscord(ctx, e.Config(), ch, apr)
+	if opts.TriggerSource == "discord" || !e.IsWebUserViewing(time.Now()) {
+		_ = e.sendApprovalToDiscord(ctx, e.Config(), ch, apr)
+	}
 	return nil
 }
 
+func isSilentTurnSource(source string) bool {
+	return source == "agent_watch" || source == "event" || source == "event_batch" || source == "heartbeat"
+}
+
 func isSilentTurnContent(source, content string) bool {
-	if source != "agent_watch" && source != "event" {
+	if !isSilentTurnSource(source) {
 		return false
 	}
 	trimmed := strings.TrimSpace(content)

@@ -249,10 +249,11 @@ type Channel struct {
 
 // WidgetPayload represents either a typed native UI card or a sandboxed generative HTML widget.
 type WidgetPayload struct {
-	Kind  string `json:"kind"`
-	Title string `json:"title,omitempty"`
-	HTML  string `json:"html,omitempty"`
-	Data  any    `json:"data,omitempty"`
+	Kind    string `json:"kind"`
+	Title   string `json:"title,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	HTML    string `json:"html,omitempty"`
+	Data    any    `json:"data,omitempty"`
 }
 
 // Message represents one stored user, assistant, or tool message.

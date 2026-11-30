@@ -46,9 +46,11 @@ func isZeroNotificationsConfig(n NotificationsConfig) bool {
 }
 
 func isZeroDiscordConfig(d DiscordConfig) bool {
-	return d.AllowApprovals == nil && d.MirrorWebTurns == nil && d.AutoSyncChannels == nil &&
-		!d.Enabled && !d.AutoApprove && d.BotTokenOPRef == "" && d.AuthorizedUserID == "" &&
-		d.GuildID == "" && d.CategoryName == "" && len(d.Channels) == 0 && d.FleetBaseURL == ""
+	return d.AllowApprovals == nil && d.MirrorWebTurns == nil && d.SilentWebMirrors == nil &&
+		d.AutoSyncChannels == nil && !d.Enabled && !d.AutoApprove &&
+		d.BotTokenOPRef == "" && d.AuthorizedUserID == "" && d.GuildID == "" &&
+		d.CategoryName == "" && d.PingChannelID == "" && d.PingChannelName == "" &&
+		d.AsyncPingMinSeconds == 0 && len(d.Channels) == 0 && d.FleetBaseURL == ""
 }
 
 func isZeroSandboxConfig(s SandboxConfig) bool {
@@ -78,7 +80,8 @@ func isZeroTranscribeConfig(t TranscribeConfig) bool {
 func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
 	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.BatchMaxWaitMinutes == 0 &&
 		p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 && p.MaxWakesPerHour == 0 &&
-		p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil && len(p.SalienceWeights) == 0
+		p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil && p.DigestPing == nil &&
+		p.DigestTimes == nil && len(p.SalienceWeights) == 0
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {
@@ -321,7 +324,7 @@ func (e *Engine) SetAutoApprove(global, discord *bool) (ConfigView, error) {
 	return view, nil
 }
 
-func (e *Engine) persistDiscordMapping(guildID string, channels map[string]string) error {
+func (e *Engine) persistDiscordMapping(guildID, pingChannelID string, channels map[string]string) error {
 	e.configWriteMu.Lock()
 	defer e.configWriteMu.Unlock()
 
@@ -330,6 +333,9 @@ func (e *Engine) persistDiscordMapping(guildID string, channels map[string]strin
 	next := e.cfg
 	if guildID != "" {
 		next.Discord.GuildID = guildID
+	}
+	if pingChannelID != "" {
+		next.Discord.PingChannelID = pingChannelID
 	}
 	next.Discord.Channels = maps.Clone(channels)
 	next = NormalizeConfig(next)

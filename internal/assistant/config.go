@@ -82,7 +82,7 @@ const (
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
 
-	DefaultEventsWaitingDwellMins     = 5
+	DefaultEventsWaitingDwellMins     = 15
 	DefaultEventsCooldownMins         = 30
 	DefaultProactiveBatchDebounceSec  = 120
 	DefaultProactiveBatchMaxWaitMins  = 30
@@ -200,6 +200,8 @@ type EventProactiveConfig struct {
 	MaxWakesPerHour      int                `json:"max_wakes_per_hour,omitempty"`
 	MaxGeneralPingsHour  int                `json:"max_general_pings_per_hour,omitempty"`
 	DigestEnabled        *bool              `json:"digest_enabled,omitempty"`
+	DigestTimes          []string           `json:"digest_times,omitempty"`
+	DigestPing           *bool              `json:"digest_ping,omitempty"`
 	SalienceWeights      map[string]float64 `json:"salience_weights,omitempty"`
 }
 
@@ -257,22 +259,32 @@ type NotificationsConfig struct {
 	MinPriority          string            `json:"min_priority,omitempty"`
 }
 
-// DefaultDiscordCategoryName is the Discord server category used to group auto-synced Fleet channels.
-const DefaultDiscordCategoryName = "Fleet Assistant"
+const (
+	// DefaultDiscordCategoryName is the Discord server category used to group auto-synced Fleet channels.
+	DefaultDiscordCategoryName = "Fleet Assistant"
+	// DefaultDiscordPingChannelName is the unmuted Discord alert channel for approvals, errors, and done pings.
+	DefaultDiscordPingChannelName = "pings"
+	// DefaultDiscordAsyncPingMinSec is the elapsed turn duration threshold for Web-to-Discord done pings.
+	DefaultDiscordAsyncPingMinSec = 30
+)
 
 // DiscordConfig configures the outbound Discord Gateway bot for two-way 1-to-1 channel sync & approvals.
 type DiscordConfig struct {
-	Enabled          bool              `json:"enabled"`
-	BotTokenOPRef    string            `json:"bot_token_op_ref,omitempty"`
-	AuthorizedUserID string            `json:"authorized_user_id,omitempty"`
-	GuildID          string            `json:"guild_id,omitempty"`
-	CategoryName     string            `json:"category_name,omitempty"`
-	AutoSyncChannels *bool             `json:"auto_sync_channels,omitempty"`
-	Channels         map[string]string `json:"channels,omitempty"`
-	AllowApprovals   *bool             `json:"allow_approvals,omitempty"`
-	AutoApprove      bool              `json:"auto_approve,omitempty"`
-	MirrorWebTurns   *bool             `json:"mirror_web_turns,omitempty"`
-	FleetBaseURL     string            `json:"fleet_base_url,omitempty"`
+	Enabled             bool              `json:"enabled"`
+	BotTokenOPRef       string            `json:"bot_token_op_ref,omitempty"`
+	AuthorizedUserID    string            `json:"authorized_user_id,omitempty"`
+	GuildID             string            `json:"guild_id,omitempty"`
+	CategoryName        string            `json:"category_name,omitempty"`
+	PingChannelID       string            `json:"ping_channel_id,omitempty"`
+	PingChannelName     string            `json:"ping_channel_name,omitempty"`
+	AutoSyncChannels    *bool             `json:"auto_sync_channels,omitempty"`
+	Channels            map[string]string `json:"channels,omitempty"`
+	AllowApprovals      *bool             `json:"allow_approvals,omitempty"`
+	AutoApprove         bool              `json:"auto_approve,omitempty"`
+	MirrorWebTurns      *bool             `json:"mirror_web_turns,omitempty"`
+	SilentWebMirrors    *bool             `json:"silent_web_mirrors,omitempty"`
+	AsyncPingMinSeconds int               `json:"async_ping_min_seconds,omitempty"`
+	FleetBaseURL        string            `json:"fleet_base_url,omitempty"`
 }
 
 // CredentialPolicy defines a zero-exposure 1Password HTTP credential alias.
@@ -510,10 +522,15 @@ func ValidateExposure(raw, label string) error {
 	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices), http.StatusBadRequest)
 }
 
+func defaultProactiveDigestTimes() []string {
+	return []string{"08:30", "17:30"}
+}
+
 // DefaultEventProactiveConfig returns default settings for the 3-lane proactive event batch router.
 func DefaultEventProactiveConfig() EventProactiveConfig {
 	on := true
 	digest := true
+	digestPing := false
 	return EventProactiveConfig{
 		Enabled:              &on,
 		BatchDebounceSeconds: DefaultProactiveBatchDebounceSec,
@@ -523,6 +540,8 @@ func DefaultEventProactiveConfig() EventProactiveConfig {
 		MaxWakesPerHour:      DefaultProactiveMaxWakesPerHour,
 		MaxGeneralPingsHour:  DefaultProactiveMaxGeneralPingsHr,
 		DigestEnabled:        &digest,
+		DigestTimes:          defaultProactiveDigestTimes(),
+		DigestPing:           &digestPing,
 	}
 }
 
@@ -565,6 +584,12 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 	def := DefaultEventProactiveConfig()
 	p.Enabled = cloneBoolPtr(p.Enabled, def.Enabled)
 	p.DigestEnabled = cloneBoolPtr(p.DigestEnabled, def.DigestEnabled)
+	p.DigestPing = cloneBoolPtr(p.DigestPing, def.DigestPing)
+	if p.DigestTimes == nil {
+		p.DigestTimes = defaultProactiveDigestTimes()
+	} else if len(p.DigestTimes) > 0 {
+		p.DigestTimes = normalizeStringList(p.DigestTimes)
+	}
 	if p.BatchDebounceSeconds <= 0 {
 		p.BatchDebounceSeconds = def.BatchDebounceSeconds
 	}
@@ -669,6 +694,9 @@ func copyEventsConfig(e EventsConfig) EventsConfig {
 	cp := normalizeEventsConfig(e)
 	if len(cp.Routes) > 0 {
 		cp.Routes = maps.Clone(cp.Routes)
+	}
+	if cp.Proactive.DigestTimes != nil {
+		cp.Proactive.DigestTimes = slices.Clone(cp.Proactive.DigestTimes)
 	}
 	if len(cp.Proactive.SalienceWeights) > 0 {
 		cp.Proactive.SalienceWeights = maps.Clone(cp.Proactive.SalienceWeights)
@@ -804,6 +832,11 @@ func ValidateEventsConfig(e EventsConfig) error {
 	}
 	if e.Proactive.SalienceThreshold < 0.1 || e.Proactive.SalienceThreshold > 100 {
 		return newErr("events.proactive.salience_threshold must be between 0.1 and 100", http.StatusBadRequest)
+	}
+	for _, slot := range e.Proactive.DigestTimes {
+		if _, ok := parseHHMM(slot); !ok {
+			return newErr(fmt.Sprintf("events.proactive.digest_times entry %q must be HH:MM (00:00-23:59)", slot), http.StatusBadRequest)
+		}
 	}
 	return validateEventInboxConfig(e.Inbox)
 }
@@ -1452,6 +1485,8 @@ func normalizeDiscordConfig(d DiscordConfig) DiscordConfig {
 	d.AuthorizedUserID = strings.TrimSpace(d.AuthorizedUserID)
 	d.GuildID = strings.TrimSpace(d.GuildID)
 	d.CategoryName = cmp.Or(strings.TrimSpace(d.CategoryName), DefaultDiscordCategoryName)
+	d.PingChannelID = strings.TrimSpace(d.PingChannelID)
+	d.PingChannelName = cmp.Or(sanitizeFleetChannelID(d.PingChannelName), DefaultDiscordPingChannelName)
 	d.FleetBaseURL = strings.TrimRight(strings.TrimSpace(d.FleetBaseURL), "/")
 	if d.AutoSyncChannels == nil {
 		t := true
@@ -1464,6 +1499,15 @@ func normalizeDiscordConfig(d DiscordConfig) DiscordConfig {
 	if d.MirrorWebTurns == nil {
 		t := true
 		d.MirrorWebTurns = &t
+	}
+	if d.SilentWebMirrors == nil {
+		t := true
+		d.SilentWebMirrors = &t
+	}
+	if d.AsyncPingMinSeconds <= 0 {
+		d.AsyncPingMinSeconds = DefaultDiscordAsyncPingMinSec
+	} else {
+		d.AsyncPingMinSeconds = min(d.AsyncPingMinSeconds, 3600)
 	}
 	if len(d.Channels) > 0 {
 		clean := make(map[string]string, len(d.Channels))
@@ -1493,6 +1537,9 @@ func ValidateDiscordConfig(d DiscordConfig) error {
 	}
 	if d.GuildID != "" && !discordSnowflakeRE.MatchString(d.GuildID) {
 		return newErr("discord.guild_id must be a numeric Discord server ID (15-22 digits)", http.StatusBadRequest)
+	}
+	if d.PingChannelID != "" && !discordSnowflakeRE.MatchString(d.PingChannelID) {
+		return newErr("discord.ping_channel_id must be a numeric Discord channel ID (15-22 digits)", http.StatusBadRequest)
 	}
 	for ch, id := range d.Channels {
 		if !discordSnowflakeRE.MatchString(id) {
