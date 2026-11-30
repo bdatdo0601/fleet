@@ -586,6 +586,18 @@ func registerAssistantRoutingRoutes(
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/presence", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Visible   bool   `json:"visible"`
+			ChannelID string `json:"channel_id"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		fleet.Assistant.RecordWebPresence(req.Visible, req.ChannelID)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
 }
 
 func handleAssistantSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {

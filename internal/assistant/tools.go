@@ -365,7 +365,9 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			},
 		}, "kind", "data")),
 		makeToolSpec("render_widget", "Attach an interactive sandboxed HTML/CSS/SVG Generative UI widget to this reply (no external URLs; use CSS vars --text/--muted/--border/--accent/--surface and data-fleet-action=\"...\" for clickable prompts).", schemaObj(map[string]any{
-			"title": strProp("Widget title"), "html": strProp("Self-contained HTML snippet (inline <style>/<script>/<svg> only; no external URLs)"),
+			"title":   strProp("Widget title"),
+			"summary": strProp("1-2 sentence plain-text takeaway shown in Discord and notifications where interactive HTML cannot render"),
+			"html":    strProp("Self-contained HTML snippet (inline <style>/<script>/<svg> only; no external URLs)"),
 		}, "title", "html")),
 		makeToolSpec("tool_output_read", "Read a slice of a truncated tool output saved earlier in this channel by output_id.", schemaObj(map[string]any{
 			"output_id": strProp("Saved output ID (e.g. out-a1b2c3d4e5f6) from a truncation notice"),
@@ -1230,9 +1232,10 @@ func (e *Engine) dispatchUITool(name string, args map[string]any, tctx *toolExec
 			return nil, err
 		}
 		wp = WidgetPayload{
-			Kind:  "html",
-			Title: strArg(args, "title"),
-			HTML:  html,
+			Kind:    "html",
+			Title:   strArg(args, "title"),
+			Summary: strArg(args, "summary"),
+			HTML:    html,
 		}
 	}
 	appendWidget(tctx.Widgets, wp)

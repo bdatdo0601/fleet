@@ -133,6 +133,21 @@ func buildFleetDeepLink(baseURL, channelID string) string {
 	return base + "/#chat/" + url.PathEscape(ch)
 }
 
+func buildFleetMessageDeepLink(baseURL, channelID, topicID string, msgID int64) string {
+	link := buildFleetDeepLink(baseURL, channelID)
+	q := url.Values{}
+	if tid := strings.TrimSpace(topicID); tid != "" {
+		q.Set("topic", tid)
+	}
+	if msgID > 0 {
+		q.Set("msg", fmt.Sprint(msgID))
+	}
+	if len(q) == 0 {
+		return link
+	}
+	return link + "?" + q.Encode()
+}
+
 // Send resolves the Discord webhook from 1Password and posts a concise privacy-bounded embed.
 func (d *DiscordWebhookNotifier) Send(ctx context.Context, n Notification) error {
 	ref := d.resolveOPRef(n)

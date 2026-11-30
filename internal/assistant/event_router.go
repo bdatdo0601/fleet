@@ -115,7 +115,6 @@ func defaultEventTargetChannel(ev events.Event) string {
 }
 
 var staticStage0Routes = map[string]string{
-	"agent.watch":           routeWakeOps,
 	"infra.nebula_restart":  routeEscalateGeneral,
 	"infra.tls_error":       routeEscalateGeneral,
 	"infra.cert_expiring":   routeEscalateGeneral,
@@ -138,6 +137,13 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		return staticAction, targetChannel
 	}
 	switch ev.Type {
+	case "agent.watch":
+		newState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
+		closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
+		if newState == "note" || (newState == "closed" && closeReason == "stale_timeout") {
+			return routeEventsOnly, "events"
+		}
+		return routeWakeOps, targetChannel
 	case "usage.threshold":
 		if ev.Severity == "critical" {
 			return routeEscalateGeneral, "general"
@@ -234,11 +240,13 @@ func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.E
 		return
 	case routeOpsNotify:
 		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
+		e.markEventsHandled(ev.ID)
 	case routeBatch:
 		e.enqueueProactiveBatch(ev, time.Now())
 	case routeWakeOps:
 		e.enqueueEventTurn(ev, targetChannel)
 	case routeEscalateGeneral:
+		e.markEventsHandled(ev.ID)
 		if reason := e.escalationSuppressionReason(cfg.Events, ev, time.Now()); reason != "" {
 			e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
 			return
@@ -321,6 +329,7 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 		"prompt":     prompt,
 	}
 	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
+		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
 		e.notify()
 	}
@@ -362,22 +371,22 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 		var guidance string
 		switch {
 		case newState == "note":
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) posted a milestone note. Give a concise progress update in #%s (do NOT send a status-check `fleet_follow_up`).",
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) posted a milestone note. Give a 1-line headline + <=2 short bullets in #%s (do NOT send a status-check `fleet_follow_up`).",
 				harness, cmp.Or(name, sessID), sessID, device, channelID)
 		case newState == "closed" && closeReason == "stale_timeout":
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) went quiet and hit stale_timeout (the node may have paused or slept; the watch remains active if it resumes). Inspect `fleet_session_events` / `fleet_session_artifacts` only if needed, then give a concise update in #%s.",
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) went quiet and hit stale_timeout (the node may have paused or slept; the watch remains active if it resumes). Inspect `fleet_session_events` / `fleet_session_artifacts` only if needed, then give a 1-line headline + <=2 short bullets in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, channelID)
 		case newState == "idle":
 			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to idle. "+
 				"If its last response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
 				"Never call `fleet_follow_up` just to ask a running/waiting session for status. "+
-				"If `Last response` appears truncated and contains a plan, table, or report meant for the user, call `fleet_agent_transcript(final_only=true)` first before summarizing in #%s.",
+				"If `Last response` appears truncated and contains a plan, table, or report meant for the user, call `fleet_agent_transcript(final_only=true)` first before summarizing in #%s (1-line headline <=80 chars + <=3 short bullets).",
 				harness, cmp.Or(name, sessID), sessID, device, channelID)
 		case resumedTopic:
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a concise update in #%s.",
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 		default:
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a concise update in #%s.",
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 		}
 		if len(details) > 0 {
@@ -391,7 +400,7 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 				out += "\nPayload: " + truncateText(string(b), 600)
 			}
 		}
-		return out + fmt.Sprintf("\nInvestigate briefly if needed and summarize findings concisely in #%s. Only call `escalate_to_general` if urgent human attention is required.", channelID)
+		return out + fmt.Sprintf("\nInvestigate briefly if needed and summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID)
 	}
 }
 

@@ -530,6 +530,37 @@ function showBrowserAlert(title, body, channelID) {
   }
 }
 
+function reportWebPresence(visible) {
+  if (!state.isAdmin) {
+    return;
+  }
+  fetch("/v1/assistant/presence", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ visible: Boolean(visible), channel_id: state.activeChatChannel || "" }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+let presenceTimer = null;
+
+function startPresenceHeartbeat() {
+  if (presenceTimer) {
+    return;
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (state.sseStatus === "live") {
+      reportWebPresence(!document.hidden);
+    }
+  });
+  window.addEventListener("pagehide", () => reportWebPresence(false));
+  presenceTimer = setInterval(() => {
+    if (!document.hidden && state.sseStatus === "live") {
+      reportWebPresence(true);
+    }
+  }, 45000);
+}
+
 function dispatchSSE(type, payload) {
   window.dispatchEvent(new CustomEvent("fleet-sse", { detail: { type, payload } }));
 }
@@ -576,6 +607,8 @@ function ensureAssistantSSE() {
       if (evType === "ready") {
         state.sseStatus = "live";
         dispatchSSE("status", { status: "live" });
+        startPresenceHeartbeat();
+        reportWebPresence(!document.hidden);
       } else if (evType === "outbox") {
         const it = payload.data || {};
         const ch = payload.channel_id || it.channel_id || "briefing";
