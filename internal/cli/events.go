@@ -23,9 +23,14 @@ func eventsUsageText() string {
 	return `usage: fleet events <command> [options]
 
 Commands:
-  ls     [--type PREFIX] [--severity S] [--source SRC] [--subject SUB] [--limit N] [--json]
-  tail   (stream live events over SSE)
-  emit   [--type T] [--severity info|warn|error|critical] [--subject SUB] [--channel CH] [--title TITLE] [--summary BODY] [--json]
+  ls               [--type PREFIX] [--severity S] [--source SRC] [--subject SUB] [--limit N] [--json]
+  tail             (stream live events over SSE)
+  emit             [--type T] [--severity info|warn|error|critical] [--subject SUB] [--channel CH] [--title TITLE] [--summary BODY] [--json]
+  inbox-deploy     [--region us-east-2] [--domain inbox.fleet.datbdo.com] [--zone-id Z...] [--stack fleet-inbox] [--token SECRET] [--profile P]
+  inbox-policy     [--queue-arn ARN] [--stack fleet-inbox] [--region us-east-2] [--profile P]
+  inbox-configure  [--queue-url URL] [--region us-east-2] [--aws-access-key-op-ref op://...] [--aws-secret-key-op-ref op://...] [--github-secret-op-ref op://...] [--slack-secret-op-ref op://...] [--generic-secret-op-ref op://...] [--enable|--disable]
+  inbox-status     [--json]
+  inbox-template   (print embedded AWS CloudFormation template)
 `
 }
 
@@ -41,6 +46,16 @@ func cmdEvents(args []string, cio *IO) error {
 			return cmdEventsTail(args[1:], cio)
 		case "emit", "publish":
 			return cmdEventsEmit(args[1:], cio)
+		case "inbox-deploy":
+			return cmdEventsInboxDeploy(args[1:], cio)
+		case "inbox-policy":
+			return cmdEventsInboxPolicy(args[1:], cio)
+		case "inbox-configure":
+			return cmdEventsInboxConfigure(args[1:], cio)
+		case "inbox-status":
+			return cmdEventsInboxStatus(args[1:], cio)
+		case "inbox-template":
+			return cmdEventsInboxTemplate(args[1:], cio)
 		default:
 			return fmt.Errorf("unknown events subcommand %q\n\n%s", args[0], eventsUsageText())
 		}

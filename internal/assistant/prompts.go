@@ -266,7 +266,7 @@ func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel,
 	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
 	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
 	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
-	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, and `fleet_memory_proposals` for memory updates.\n")
+	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, `fleet_events_mute` to snooze/mute noisy patterns, and `fleet_memory_proposals` for memory updates.\n" + buildBiasToActionPromptSection())
 	sysStatic.WriteString("\n## Skills Catalog\n")
 	if len(skills) > 0 {
 		for _, sk := range skills {
@@ -490,6 +490,13 @@ func buildHostAccessPromptSection(cfg Config) string {
 	}
 	b.WriteString("- Secret stores (`~/.fleet/op-service-account.token`, `assistant.db*`, `assistant.json`, `~/.ssh`, `~/.aws`, Keychains) are hard-denied by policy and Seatbelt.\n")
 	return b.String()
+}
+
+func buildBiasToActionPromptSection() string {
+	return "\n## Bias to Action (Stop Double-Asking)\n" +
+		"- Always run read-only inspection and prep first without asking permission (`fleet_list_agents`, `fleet_session_events`, `fleet_events_list`, `vault_search`, `host_read_file`, Tier-0 `host_exec`, read-only MCPs).\n" +
+		"- Never ask in prose before invoking an approval-gated tool (`fleet_spawn_agent`, `fleet_slack_send`, protected `vault_write`, `mcp_configure`) when it is the clear next step — call the tool directly so the native Approve/Deny card is the prompt.\n" +
+		"- Avoid passive sign-offs like \"Let me know if you want me to...\"; deliver completed findings and, when multiple next actions exist, attach 1-tap `render_card` (`choices`) buttons (including `Snooze 4h` / `Mute similar` on proactive event briefs).\n"
 }
 
 func buildAssistantConfigPromptSection(cfg Config) string {

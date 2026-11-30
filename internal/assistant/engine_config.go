@@ -35,6 +35,7 @@ func (e *Engine) Status() map[string]any {
 		"config":            e.ConfigView(),
 		"summary":           e.store.Summary(),
 		"discord_connected": discConnected,
+		"inbox":             e.InboxStatus(),
 		"active_runs":       e.ActiveRuns(),
 	}
 }
@@ -74,9 +75,22 @@ func isZeroTranscribeConfig(t TranscribeConfig) bool {
 	return !t.Enabled && t.Command == "" && t.ModelPath == "" && t.Language == "" && t.AutoTranscribe == nil
 }
 
+func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
+	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.BatchMaxWaitMinutes == 0 &&
+		p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 && p.MaxWakesPerHour == 0 &&
+		p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil && len(p.SalienceWeights) == 0
+}
+
+func isZeroEventInboxConfig(in EventInboxConfig) bool {
+	return !in.Enabled && in.SQSQueueURL == "" && in.AWSRegion == "" &&
+		in.AWSAccessKeyOPRef == "" && in.AWSSecretKeyOPRef == "" &&
+		in.PollWaitSeconds == 0 && len(in.Sources) == 0 && len(in.PullSources) == 0
+}
+
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
-		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 && len(ev.Routes) == 0
+		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
+		len(ev.Routes) == 0 && isZeroEventProactiveConfig(ev.Proactive) && isZeroEventInboxConfig(ev.Inbox)
 }
 
 func isZeroTopicsConfig(t TopicsConfig) bool {
@@ -130,6 +144,13 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	}
 	if isZeroEventsConfig(next.Events) {
 		next.Events = cur.Events
+	} else {
+		if isZeroEventProactiveConfig(next.Events.Proactive) {
+			next.Events.Proactive = cur.Events.Proactive
+		}
+		if isZeroEventInboxConfig(next.Events.Inbox) {
+			next.Events.Inbox = cur.Events.Inbox
+		}
 	}
 	if isZeroLocalLLMConfig(next.LocalLLM) {
 		next.LocalLLM = cur.LocalLLM
@@ -255,6 +276,7 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 		e.mcp.Reload(next.MCPServers)
 	}
 	e.notifyDiscordReload()
+	e.notifyInboxReload()
 	e.notify()
 	view := next.View(vaultRoot)
 	e.publishEvent(StreamEvent{

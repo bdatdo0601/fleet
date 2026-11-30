@@ -1,0 +1,449 @@
+package assistant
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	opSecretCacheTTL       = 5 * time.Minute
+	maxSQSReceiveBatchSize = 10
+)
+
+type sqsMessageAttr struct {
+	DataType    string `json:"DataType"`
+	StringValue string `json:"StringValue,omitempty"`
+}
+
+type sqsMessage struct {
+	MessageID         string                    `json:"MessageId"`
+	ReceiptHandle     string                    `json:"ReceiptHandle"`
+	Body              string                    `json:"Body"`
+	MessageAttributes map[string]sqsMessageAttr `json:"MessageAttributes"`
+}
+
+type sqsReceiveResponse struct {
+	Messages []sqsMessage `json:"Messages"`
+}
+
+// InboxStatus reports non-secret health and counters for the SQS webhook consumer and pull pollers.
+type InboxStatus struct {
+	Enabled       bool     `json:"enabled"`
+	Running       bool     `json:"running"`
+	Connected     bool     `json:"connected"`
+	QueueURL      string   `json:"queue_url,omitempty"`
+	AWSRegion     string   `json:"aws_region,omitempty"`
+	Sources       []string `json:"sources,omitempty"`
+	PullSources   []string `json:"pull_sources,omitempty"`
+	LastPollAt    string   `json:"last_poll_at,omitempty"`
+	ReceivedCount int64    `json:"received_count"`
+	DroppedCount  int64    `json:"dropped_count"`
+	LastError     string   `json:"last_error,omitempty"`
+}
+
+type opSecretCacheEntry struct {
+	value     string
+	fetchedAt time.Time
+}
+
+func (e *Engine) readOPSecretCached(ctx context.Context, ref string) (string, error) {
+	clean := strings.TrimSpace(ref)
+	if clean == "" {
+		return "", nil
+	}
+	now := time.Now()
+	e.inboxMu.RLock()
+	if cached, ok := e.opSecretCache[clean]; ok && now.Sub(cached.fetchedAt) < opSecretCacheTTL {
+		e.inboxMu.RUnlock()
+		return cached.value, nil
+	}
+	e.inboxMu.RUnlock()
+
+	reader := e.getOPReader()
+	if reader == nil {
+		return "", fmt.Errorf("1Password reader unavailable for %s", clean)
+	}
+	val, err := reader(ctx, clean)
+	if err != nil {
+		return "", err
+	}
+	val = strings.TrimSpace(val)
+	e.inboxMu.Lock()
+	if e.opSecretCache == nil {
+		e.opSecretCache = make(map[string]opSecretCacheEntry)
+	}
+	e.opSecretCache[clean] = opSecretCacheEntry{value: val, fetchedAt: now}
+	e.inboxMu.Unlock()
+	return val, nil
+}
+
+func (e *Engine) notifyInboxReload() {
+	if e == nil || e.inboxReloadCh == nil {
+		return
+	}
+	select {
+	case e.inboxReloadCh <- struct{}{}:
+	default:
+	}
+}
+
+// InboxStatus returns the current non-secret state of the SQS inbox poller.
+func (e *Engine) InboxStatus() InboxStatus {
+	cfg := e.Config().Events.Inbox
+	e.inboxMu.RLock()
+	st := e.inboxStatus
+	e.inboxMu.RUnlock()
+	st.Enabled = cfg.Enabled
+	st.QueueURL = cfg.SQSQueueURL
+	st.AWSRegion = cfg.AWSRegion
+	if len(cfg.Sources) > 0 {
+		sources := make([]string, 0, len(cfg.Sources))
+		for k, s := range cfg.Sources {
+			if s.Enabled == nil || *s.Enabled {
+				sources = append(sources, k)
+			}
+		}
+		sort.Strings(sources)
+		st.Sources = sources
+	}
+	if len(cfg.PullSources) > 0 {
+		pulls := make([]string, 0, len(cfg.PullSources))
+		for _, ps := range cfg.PullSources {
+			if ps.Enabled == nil || *ps.Enabled {
+				pulls = append(pulls, ps.Name)
+			}
+		}
+		st.PullSources = pulls
+	}
+	return st
+}
+
+func (e *Engine) setInboxState(fn func(*InboxStatus)) {
+	e.inboxMu.Lock()
+	fn(&e.inboxStatus)
+	e.inboxMu.Unlock()
+}
+
+func (e *Engine) runInboxPoller(ctx context.Context) {
+	defer e.wg.Done()
+	backoff := 2 * time.Second
+	for {
+		cfg := e.Config().Events.Inbox
+		if !cfg.Enabled || strings.TrimSpace(cfg.SQSQueueURL) == "" {
+			e.setInboxState(func(st *InboxStatus) {
+				st.Running = false
+				st.Connected = false
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-e.inboxReloadCh:
+				backoff = 2 * time.Second
+				continue
+			}
+		}
+
+		e.setInboxState(func(st *InboxStatus) {
+			st.Running = true
+		})
+
+		err := e.pollSQSOnce(ctx, cfg)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			e.setInboxState(func(st *InboxStatus) {
+				st.Connected = false
+				st.LastError = truncateText(err.Error(), 240)
+				st.LastPollAt = time.Now().UTC().Format(time.RFC3339)
+			})
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-e.inboxReloadCh:
+				timer.Stop()
+				backoff = 2 * time.Second
+			case <-timer.C:
+				backoff = min(backoff*2, 60*time.Second)
+			}
+			continue
+		}
+
+		backoff = 2 * time.Second
+		e.setInboxState(func(st *InboxStatus) {
+			st.Connected = true
+			st.LastError = ""
+			st.LastPollAt = time.Now().UTC().Format(time.RFC3339)
+		})
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.inboxReloadCh:
+		default:
+		}
+	}
+}
+
+func (e *Engine) pollSQSOnce(ctx context.Context, cfg EventInboxConfig) error {
+	ak, err := e.readOPSecretCached(ctx, cfg.AWSAccessKeyOPRef)
+	if err != nil {
+		return fmt.Errorf("read aws access key: %w", err)
+	}
+	sk, err := e.readOPSecretCached(ctx, cfg.AWSSecretKeyOPRef)
+	if err != nil {
+		return fmt.Errorf("read aws secret key: %w", err)
+	}
+	if ak == "" || sk == "" {
+		return fmt.Errorf("empty AWS credentials resolved from 1Password")
+	}
+
+	waitSec := min(max(cfg.PollWaitSeconds, 1), 20)
+	pollCtx, cancel := context.WithTimeout(ctx, time.Duration(waitSec+10)*time.Second)
+	defer cancel()
+
+	msgs, err := sqsReceiveMessages(pollCtx, e.sqsHTTPClient(), cfg.SQSQueueURL, cfg.AWSRegion, ak, sk, waitSec)
+	if err != nil {
+		return err
+	}
+	for _, msg := range msgs {
+		shouldDelete := e.processInboxSQSMessage(ctx, cfg, msg)
+		if shouldDelete && msg.ReceiptHandle != "" {
+			delCtx, delCancel := context.WithTimeout(ctx, 10*time.Second)
+			_ = sqsDeleteMessage(delCtx, e.sqsHTTPClient(), cfg.SQSQueueURL, cfg.AWSRegion, ak, sk, msg.ReceiptHandle)
+			delCancel()
+		}
+	}
+	return nil
+}
+
+func (e *Engine) sqsHTTPClient() *http.Client {
+	if e != nil && e.inboxHTTP != nil {
+		return e.inboxHTTP
+	}
+	return &http.Client{Timeout: 35 * time.Second}
+}
+
+func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfig, msg sqsMessage) bool {
+	headers := extractWebhookHeaders(msg.MessageAttributes)
+	source := strings.ToLower(cmp.Or(headers["source"], "generic"))
+	srcCfg, hasSrc := cfg.Sources[source]
+	if hasSrc && srcCfg.Enabled != nil && !*srcCfg.Enabled {
+		e.setInboxState(func(st *InboxStatus) {
+			st.DroppedCount++
+			st.LastError = fmt.Sprintf("source %q is disabled", source)
+		})
+		return true
+	}
+
+	var secret string
+	if srcCfg.WebhookSecretOPRef != "" {
+		val, err := e.readOPSecretCached(ctx, srcCfg.WebhookSecretOPRef)
+		if err != nil {
+			e.setInboxState(func(st *InboxStatus) {
+				st.LastError = truncateText(fmt.Sprintf("read %s webhook secret: %v", source, err), 240)
+			})
+			return false
+		}
+		secret = val
+	}
+
+	rawBody := []byte(msg.Body)
+	if err := verifyWebhookSignature(source, rawBody, headers, srcCfg, secret, time.Now()); err != nil {
+		e.setInboxState(func(st *InboxStatus) {
+			st.DroppedCount++
+			st.LastError = truncateText(fmt.Sprintf("%s webhook rejected: %v", source, err), 240)
+		})
+		return true
+	}
+
+	ev, keep, err := normalizeInboxWebhook(source, rawBody, headers, srcCfg.DefaultChannel)
+	if err != nil {
+		e.setInboxState(func(st *InboxStatus) {
+			st.DroppedCount++
+			st.LastError = truncateText(fmt.Sprintf("%s normalize failed: %v", source, err), 240)
+		})
+		return true
+	}
+	if !keep {
+		return true
+	}
+	if e.deps == nil {
+		return false
+	}
+	if _, _, err := e.deps.PublishEvent(ev); err != nil {
+		e.setInboxState(func(st *InboxStatus) {
+			st.LastError = truncateText(fmt.Sprintf("publish %s event: %v", source, err), 240)
+		})
+		return false
+	}
+	e.setInboxState(func(st *InboxStatus) {
+		st.ReceivedCount++
+	})
+	return true
+}
+
+func sqsEndpointURL(queueURL string) (string, string, error) {
+	u, err := url.Parse(strings.TrimSpace(queueURL))
+	if err != nil || u.Host == "" {
+		return "", "", fmt.Errorf("invalid SQS queue URL %q", queueURL)
+	}
+	endpoint := u.Scheme + "://" + u.Host + "/"
+	return endpoint, u.Host, nil
+}
+
+func sqsReceiveMessages(ctx context.Context, client *http.Client, queueURL, region, accessKey, secretKey string, waitSec int) ([]sqsMessage, error) {
+	payload := map[string]any{
+		"QueueUrl":              queueURL,
+		"MaxNumberOfMessages":   maxSQSReceiveBatchSize,
+		"WaitTimeSeconds":       min(max(waitSec, 0), 20),
+		"MessageAttributeNames": []string{"All"},
+	}
+	respBody, err := callSQSJSON(ctx, client, queueURL, region, accessKey, secretKey, "AmazonSQS.ReceiveMessage", payload)
+	if err != nil {
+		return nil, err
+	}
+	var out sqsReceiveResponse
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return nil, fmt.Errorf("decode SQS ReceiveMessage response: %w", err)
+	}
+	return out.Messages, nil
+}
+
+func sqsDeleteMessage(ctx context.Context, client *http.Client, queueURL, region, accessKey, secretKey, receiptHandle string) error {
+	payload := map[string]any{
+		"QueueUrl":      queueURL,
+		"ReceiptHandle": receiptHandle,
+	}
+	_, err := callSQSJSON(ctx, client, queueURL, region, accessKey, secretKey, "AmazonSQS.DeleteMessage", payload)
+	return err
+}
+
+func callSQSJSON(ctx context.Context, client *http.Client, queueURL, region, accessKey, secretKey, target string, payload map[string]any) ([]byte, error) {
+	endpoint, _, err := sqsEndpointURL(queueURL)
+	if err != nil {
+		return nil, err
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+	req.Header.Set("X-Amz-Target", target)
+	signAWSV4(req, bodyBytes, accessKey, secretKey, cmp.Or(region, DefaultInboxAWSRegion), "sqs", time.Now().UTC())
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if rErr != nil {
+		return nil, rErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("SQS %s HTTP %d: %s", target, resp.StatusCode, truncateText(string(respBytes), 240))
+	}
+	return respBytes, nil
+}
+
+func hmacBytes(key []byte, data string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(data))
+	return mac.Sum(nil)
+}
+
+// signAWSV4 attaches AWS Signature Version 4 headers for SQS JSON 1.0 requests.
+func signAWSV4(req *http.Request, body []byte, accessKey, secretKey, region, service string, now time.Time) {
+	amzDate := now.UTC().Format("20060102T150405Z")
+	dateStamp := now.UTC().Format("20060102")
+	host := req.Host
+	if host == "" && req.URL != nil {
+		host = req.URL.Host
+	}
+	req.Header.Set("Host", host)
+	req.Header.Set("X-Amz-Date", amzDate)
+
+	canonicalURI := "/"
+	if req.URL != nil && req.URL.Path != "" {
+		canonicalURI = req.URL.EscapedPath()
+	}
+	canonicalQuery := ""
+	if req.URL != nil {
+		canonicalQuery = req.URL.RawQuery
+	}
+
+	contentType := strings.TrimSpace(req.Header.Get("Content-Type"))
+	amzTarget := strings.TrimSpace(req.Header.Get("X-Amz-Target"))
+	var headerLines strings.Builder
+	var signedNames []string
+	if contentType != "" {
+		headerLines.WriteString("content-type:" + contentType + "\n")
+		signedNames = append(signedNames, "content-type")
+	}
+	headerLines.WriteString("host:" + host + "\n")
+	signedNames = append(signedNames, "host")
+	headerLines.WriteString("x-amz-date:" + amzDate + "\n")
+	signedNames = append(signedNames, "x-amz-date")
+	if amzTarget != "" {
+		headerLines.WriteString("x-amz-target:" + amzTarget + "\n")
+		signedNames = append(signedNames, "x-amz-target")
+	}
+	sort.Strings(signedNames)
+	// Rebuild canonical headers strictly in sorted order to match signedNames.
+	headerMap := map[string]string{
+		"content-type": contentType,
+		"host":         host,
+		"x-amz-date":   amzDate,
+		"x-amz-target": amzTarget,
+	}
+	headerLines.Reset()
+	for _, name := range signedNames {
+		headerLines.WriteString(name + ":" + headerMap[name] + "\n")
+	}
+	signedHeaders := strings.Join(signedNames, ";")
+	payloadHash := sha256Hex(body)
+	canonicalReq := strings.Join([]string{
+		req.Method,
+		canonicalURI,
+		canonicalQuery,
+		headerLines.String(),
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		sha256Hex([]byte(canonicalReq)),
+	}, "\n")
+
+	kDate := hmacBytes([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacBytes(kDate, region)
+	kService := hmacBytes(kRegion, service)
+	kSigning := hmacBytes(kService, "aws4_request")
+	sig := hex.EncodeToString(hmacBytes(kSigning, stringToSign))
+
+	auth := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", accessKey, scope, signedHeaders, sig)
+	req.Header.Set("Authorization", auth)
+}

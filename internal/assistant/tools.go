@@ -265,6 +265,14 @@ func fleetToolSpecs() []ToolSpec {
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),
 			"source": strProp("Optional source"), "subject": strProp("Optional subject"), "limit": intProp("Max events (default 50)"),
 		})),
+		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns or subjects (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
+			"action":  strProp("list, snooze, mute, or unmute (default list)"),
+			"pattern": strProp("Event type prefix to mute/snooze (e.g. github.push, slack.message)"),
+			"subject": strProp("Exact event subject to mute/snooze (e.g. github:org/repo#42)"),
+			"hours":   intProp("Snooze duration in hours (defaults to 4 for snooze; 0 means permanent mute)"),
+			"reason":  strProp("Optional note for why this was muted/snoozed"),
+			"id":      strProp("Rule ID for unmute"),
+		})),
 		makeToolSpec("fleet_system_health", "Inspect Fleet device cert expirations, Nebula mesh health, TLS cert expiry, Slacker job counts, and harness usage.", schemaObj(map[string]any{})),
 		makeToolSpec("fleet_memory_proposals", "List, approve, or reject curated Fleet shared memory proposals.", schemaObj(map[string]any{
 			"action":      strProp("list, approve, or reject (default list)"),
@@ -663,6 +671,8 @@ func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[st
 		return e.execFleetWatchTool(args, tctx)
 	case "fleet_events_list":
 		return e.execFleetEventsListTool(args)
+	case "fleet_events_mute":
+		return e.execEventsMuteTool(args)
 	case "fleet_system_health":
 		return e.deps.SystemHealth()
 	case "fleet_memory_proposals":

@@ -249,3 +249,25 @@ For quick host config reads/edits and lightweight inspections without spinning u
    - **Slide-in Drawer & Discord Continuity:** `#chat` provides a non-obstructive slide-in Topics drawer (`Topics N`, `⌘J`/`Ctrl+J`) sorted by attention (`needs_user` > `running` > `queued` > `waiting_agent` > `open`), independent per-topic live streaming cards with **Stop**, 1-tap message Move/Split, and composer `$` autocomplete. Discord records mirrored bot chunk IDs in `assistant_external_message_refs` so native replies to *any* bot chunk stay linked to that topic, alongside `/topics`, `/done [$slug]`, `/merge [$src] $dst`, and `/new <prompt>`.
    - **Smart `1h` + System-1 Auto-Archive:** Unpinned idle topics (`topics.auto_archive_minutes`, default `60`) with no active run, queue, pending approval, or matching agent watch are evaluated via `should_archive` (`typesafe/jev-1.14`, backoff `+4h` -> `+12h` -> `+24h` when still active, conservative skip when offline), and flush topic-scoped Observational Memory (`MarkMessageIDsObserved`) on archive/done.
    - **Mac mini 16GB Concurrency Caps:** Up to `8` concurrent `(channel_id, topic_id)` inbox workers (FIFO within each topic), `12` parallel tool calls per round, `3` active Apple `container` micro-VMs (`DefaultSandboxMaxActive = 3`), and a `2`-slot `localSem` semaphore bounding local Ollama/MLX LLM + Whisper transcription.
+
+---
+
+## 8. Proactive Event Inbox & Push/Pull Ingestion (`infra/inbox.yaml`, `internal/assistant/inbox_*.go`, `event_proactive.go`)
+
+1. **Zero-Lambda Public Webhook Pipe (`inbox.fleet.datbdo.com` in `us-east-2`):**
+   - Deployed via a single embedded CloudFormation template (`infra/inbox.yaml`, `fleet events inbox-deploy`): ACM DNS-validated cert + Route 53 Alias + HTTP API v2 (`$default` stage with rate throttling) + direct `IntegrationSubtype: SQS-SendMessage` + encrypted SQS queue (`fleet-inbox-events`, 14-day retention, 20s long-polling, DLQ).
+   - Explicit source routes under a secret `NoEcho` `IngestToken` path (`/in/<token>/github`, `/in/<token>/slack`, `/in/<token>/generic`) forward `$request.body` verbatim and pack relevant headers into prefixed `v:${request.header.*}` SQS `MessageAttributes` (preventing empty-attribute SQS rejections).
+   - `fleet serve` long-polls SQS outbound via pure-Go SigV4 (`inbox_sqs.go`, zero external AWS SDK deps), verifies provider HMAC signatures (`X-Hub-Signature-256`, `X-Slack-Signature` + replay window, `X-Fleet-Signature`) using 1Password `op://` secrets, and normalizes payloads (`inbox_normalizers.go`) into `events.db`.
+2. **Scheduled Pull Adapters (`inbox_pull.go`):**
+   - `events.inbox.pull_sources` runs periodic ETag-cached pollers (`github_notifications`, `http_json`) inside `runSchedulerTick` using `assistant_meta` cursors (`304 Not Modified` uses zero GitHub rate-limit quota) and shares the same `events.db` deduplication and normalizer pipeline.
+3. **3-Lane Proactive Router & Action-Biased Personality (`event_proactive.go`, `prompts.go`, `vault.go`):**
+   - **Lane 1 (Immediate + Burst Debounce):** `agent.watch` and `critical` infra wake immediately; repeated non-`agent.watch` bursts on the same `subject` within `immediate_debounce_seconds` (45s) coalesce into the batch.
+   - **Lane 2 (Salience-Batched System-1 Triage):** Inbound `github.*`, `slack.*`, and `external.*` events accumulate salience weights until hitting `salience_threshold` (`5.0`) + `batch_debounce_seconds` (`120s`) or `batch_max_wait_minutes` (`30m`), respect quiet hours and `max_wakes_per_hour` / `max_general_pings_per_hour`, and run one `jev-1.14` batch triage (`sleep` | `quiet_prep` | `suggest` | `escalate`). Subject-based matching resumes matching `assistant_topics`, and `fleet_events_mute` supports `snooze` / `mute` / `unmute`.
+   - **Lane 3 (Event-Aware `#briefing` Digest):** Heartbeat runs consume unread `events.db` entries since `events_digest_cursor` and skip the LLM call completely when neither `HEARTBEAT.md` nor unread events have work.
+   - **Bias to Action:** `_agent/SOUL.md` and `buildPromptMessagesWithContext` direct the assistant to run read-only inspection first without asking, invoke HITL-gated tools directly so the native Approve/Deny card is the prompt, and offer 1-tap `render_card` (`choices`) next actions instead of passive offers.
+4. **Setup Runbook (`fleet events inbox-*`):**
+   - `fleet events inbox-deploy` (deploys CloudFormation stack in `us-east-2` and prints private webhook URLs)
+   - `fleet events inbox-policy` (prints least-privilege SQS reader IAM JSON for 1Password credentials)
+   - `fleet events inbox-configure --queue-url ... --aws-access-key-op-ref ... --aws-secret-key-op-ref ... --enable`
+   - `fleet events inbox-status` (inspects live SQS consumer state and counters)
+

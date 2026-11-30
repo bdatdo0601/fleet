@@ -584,6 +584,9 @@ func (e *Engine) PatchConfig(ctx context.Context, rawPatch map[string]any, verif
 	if prep.discordChanged {
 		e.notifyDiscordReload()
 	}
+	if _, hasEvents := rawPatch["events"]; hasEvents {
+		e.notifyInboxReload()
+	}
 	e.notify()
 	view := prep.next.View(vaultRoot)
 	e.publishEvent(StreamEvent{
@@ -679,7 +682,7 @@ func configToolSpecs() []ToolSpec {
 				"auto_write_dirs":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
 				"extra_vaults":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Mounted extra Obsidian vaults"},
 				"topics":                     map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
-				"events":                     map[string]any{"type": "object", "description": "Event router & quiet hours settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes)"},
+				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, proactive 3-lane batching, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes, proactive, inbox)"},
 				"local_llm":                  map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
 				"embeddings":                 map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
 				"transcribe":                 map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},

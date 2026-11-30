@@ -14,6 +14,7 @@ import (
 const (
 	routeEventsOnly      = "events_only"
 	routeOpsNotify       = "ops_notify"
+	routeBatch           = "batch"
 	routeTriage          = "triage"
 	routeWakeOps         = "wake_ops"
 	routeEscalateGeneral = "escalate_general"
@@ -30,10 +31,15 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 	}
 	defer e.deps.UnsubscribeEvents(ch)
 
+	batchTicker := time.NewTicker(15 * time.Second)
+	defer batchTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-batchTicker.C:
+			e.FlushProactiveBatchIfReady(ctx, now, false)
 		case ev, ok := <-ch:
 			if !ok {
 				return
@@ -43,7 +49,7 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 	}
 }
 
-// HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the 3-stage alert router.
+// HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the 3-lane router.
 func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	if e == nil || e.store == nil {
 		return
@@ -56,6 +62,11 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	}
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
+	now := time.Now()
+	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
+		e.enqueueProactiveBatch(ev, now)
+		return
+	}
 	if action == routeTriage {
 		action, targetChannel = e.triageEventWithSystem1(ctx, ev, targetChannel)
 	}
@@ -136,8 +147,22 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 	case "agent.transition":
 		return routeBySeverity(ev.Severity, false)
 	default:
+		if ev.Severity == "critical" {
+			return routeEscalateGeneral, "general"
+		}
+		if proactiveEnabled(cfg) && isProactiveBatchCandidate(ev) {
+			return routeBatch, targetChannel
+		}
 		return routeBySeverity(ev.Severity, true)
 	}
+}
+
+func isProactiveBatchCandidate(ev events.Event) bool {
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	if strings.HasPrefix(evType, "github.") || strings.HasPrefix(evType, "slack.") || strings.HasPrefix(evType, "external.") {
+		return true
+	}
+	return ev.Severity == "warn" || ev.Severity == "error"
 }
 
 func routeBySeverity(severity string, triageWarn bool) (string, string) {
@@ -205,6 +230,8 @@ func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.E
 		return
 	case routeOpsNotify:
 		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
+	case routeBatch:
+		e.enqueueProactiveBatch(ev, time.Now())
 	case routeWakeOps:
 		e.enqueueEventTurn(ev, targetChannel)
 	case routeEscalateGeneral:
@@ -221,31 +248,37 @@ func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.E
 	}
 }
 
+func (e *Engine) resumeTopicByID(ch Channel, tid string) string {
+	clean := strings.TrimSpace(tid)
+	if clean == "" {
+		return ""
+	}
+	t, err := e.store.GetTopic(clean)
+	if err != nil || t == nil || t.ChannelID != ch.ID || t.ContextEpoch != ch.ContextEpoch {
+		return ""
+	}
+	if t.Status != TopicStatusOngoing {
+		_ = e.store.TouchTopic(t.ID, "", true)
+	}
+	return t.ID
+}
+
 func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 	if ch.ID == "events" {
 		return ""
 	}
-	if rawTID, ok := ev.Payload["topic_id"].(string); ok {
-		if cleanTID := strings.TrimSpace(rawTID); cleanTID != "" {
-			if t, err := e.store.GetTopic(cleanTID); err == nil && t != nil && t.ChannelID == ch.ID && t.ContextEpoch == ch.ContextEpoch {
-				if t.Status != TopicStatusOngoing {
-					_ = e.store.TouchTopic(t.ID, "", true)
-				}
-				return t.ID
-			}
-		}
+	if tid := e.resumeTopicByID(ch, strVal(ev.Payload["topic_id"])); tid != "" {
+		return tid
 	}
 	if ev.Type == "agent.watch" {
 		if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
-			if tid := e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, sid); tid != "" {
-				if t, err := e.store.GetTopic(tid); err == nil && t != nil && t.ChannelID == ch.ID && t.ContextEpoch == ch.ContextEpoch {
-					if t.Status != TopicStatusOngoing {
-						_ = e.store.TouchTopic(t.ID, "", true)
-					}
-					return t.ID
-				}
+			if tid := e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, sid)); tid != "" {
+				return tid
 			}
 		}
+	}
+	if subj := strings.TrimSpace(ev.Subject); len(subj) >= 4 {
+		return e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj))
 	}
 	return ""
 }

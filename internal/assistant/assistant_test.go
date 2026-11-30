@@ -171,6 +171,9 @@ func (f *fakeDeps) ListEvents(filter events.Filter) ([]events.Event, error) {
 	defer f.mu.Unlock()
 	var out []events.Event
 	for _, ev := range f.events {
+		if filter.SinceID > 0 && ev.ID <= filter.SinceID {
+			continue
+		}
 		if filter.TypePrefix != "" && !strings.HasPrefix(ev.Type, filter.TypePrefix) {
 			continue
 		}

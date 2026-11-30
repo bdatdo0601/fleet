@@ -82,8 +82,17 @@ const (
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
 
-	DefaultEventsWaitingDwellMins = 5
-	DefaultEventsCooldownMins     = 30
+	DefaultEventsWaitingDwellMins     = 5
+	DefaultEventsCooldownMins         = 30
+	DefaultProactiveBatchDebounceSec  = 120
+	DefaultProactiveBatchMaxWaitMins  = 30
+	DefaultProactiveSalienceThreshold = 5.0
+	DefaultProactiveImmediateDebounce = 45
+	DefaultProactiveMaxWakesPerHour   = 4
+	DefaultProactiveMaxGeneralPingsHr = 2
+	DefaultInboxAWSRegion             = "us-east-2"
+	DefaultInboxPollWaitSeconds       = 20
+	DefaultPullSourceIntervalMinutes  = 15
 
 	HostPathModeReadOnly      = "read_only"
 	HostPathModeReadWrite     = "read_write"
@@ -181,15 +190,61 @@ type MCPServerConfig struct {
 	RequireApprovalTools []string          `json:"require_approval_tools,omitempty"`
 }
 
-// EventsConfig controls the unified assistant event router, smart System-1 triage, quiet hours, and escalation cooldowns.
+// EventProactiveConfig controls the 3-lane batched event router, salience threshold, and wake/ping budgets.
+type EventProactiveConfig struct {
+	Enabled              *bool              `json:"enabled,omitempty"`
+	BatchDebounceSeconds int                `json:"batch_debounce_seconds,omitempty"`
+	BatchMaxWaitMinutes  int                `json:"batch_max_wait_minutes,omitempty"`
+	SalienceThreshold    float64            `json:"salience_threshold,omitempty"`
+	ImmediateDebounceSec int                `json:"immediate_debounce_seconds,omitempty"`
+	MaxWakesPerHour      int                `json:"max_wakes_per_hour,omitempty"`
+	MaxGeneralPingsHour  int                `json:"max_general_pings_per_hour,omitempty"`
+	DigestEnabled        *bool              `json:"digest_enabled,omitempty"`
+	SalienceWeights      map[string]float64 `json:"salience_weights,omitempty"`
+}
+
+// InboxSourceConfig configures one push webhook source received via AWS HTTP API v2 -> SQS.
+type InboxSourceConfig struct {
+	Enabled            *bool  `json:"enabled,omitempty"`
+	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
+	AllowUnsigned      bool   `json:"allow_unsigned,omitempty"`
+	DefaultChannel     string `json:"default_channel,omitempty"`
+}
+
+// PullSourceConfig configures one scheduled outbound pull event adapter.
+type PullSourceConfig struct {
+	Name            string `json:"name"`
+	Kind            string `json:"kind"` // github_notifications | http_json
+	Enabled         *bool  `json:"enabled,omitempty"`
+	IntervalMinutes int    `json:"interval_minutes,omitempty"`
+	TokenOPRef      string `json:"token_op_ref,omitempty"`
+	URL             string `json:"url,omitempty"`
+	DefaultChannel  string `json:"default_channel,omitempty"`
+}
+
+// EventInboxConfig configures the AWS SQS webhook consumer and scheduled pull adapters.
+type EventInboxConfig struct {
+	Enabled           bool                         `json:"enabled"`
+	SQSQueueURL       string                       `json:"sqs_queue_url,omitempty"`
+	AWSRegion         string                       `json:"aws_region,omitempty"`
+	AWSAccessKeyOPRef string                       `json:"aws_access_key_op_ref,omitempty"`
+	AWSSecretKeyOPRef string                       `json:"aws_secret_key_op_ref,omitempty"`
+	PollWaitSeconds   int                          `json:"poll_wait_seconds,omitempty"`
+	Sources           map[string]InboxSourceConfig `json:"sources,omitempty"`
+	PullSources       []PullSourceConfig           `json:"pull_sources,omitempty"`
+}
+
+// EventsConfig controls the unified assistant event router, smart System-1 triage, quiet hours, proactive batching, and SQS inbox.
 type EventsConfig struct {
-	Enabled                   *bool             `json:"enabled,omitempty"`
-	QuietHoursStart           string            `json:"quiet_hours_start,omitempty"`
-	QuietHoursEnd             string            `json:"quiet_hours_end,omitempty"`
-	Timezone                  string            `json:"timezone,omitempty"`
-	WaitingDwellMinutes       int               `json:"waiting_dwell_minutes,omitempty"`
-	EscalationCooldownMinutes int               `json:"escalation_cooldown_minutes,omitempty"`
-	Routes                    map[string]string `json:"routes,omitempty"`
+	Enabled                   *bool                `json:"enabled,omitempty"`
+	QuietHoursStart           string               `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd             string               `json:"quiet_hours_end,omitempty"`
+	Timezone                  string               `json:"timezone,omitempty"`
+	WaitingDwellMinutes       int                  `json:"waiting_dwell_minutes,omitempty"`
+	EscalationCooldownMinutes int                  `json:"escalation_cooldown_minutes,omitempty"`
+	Routes                    map[string]string    `json:"routes,omitempty"`
+	Proactive                 EventProactiveConfig `json:"proactive,omitzero"`
+	Inbox                     EventInboxConfig     `json:"inbox,omitzero"`
 }
 
 // NotificationsConfig configures outbound-only notifications (e.g. Discord Webhook into read-only alert channels).
@@ -455,6 +510,30 @@ func ValidateExposure(raw, label string) error {
 	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices), http.StatusBadRequest)
 }
 
+// DefaultEventProactiveConfig returns default settings for the 3-lane proactive event batch router.
+func DefaultEventProactiveConfig() EventProactiveConfig {
+	on := true
+	digest := true
+	return EventProactiveConfig{
+		Enabled:              &on,
+		BatchDebounceSeconds: DefaultProactiveBatchDebounceSec,
+		BatchMaxWaitMinutes:  DefaultProactiveBatchMaxWaitMins,
+		SalienceThreshold:    DefaultProactiveSalienceThreshold,
+		ImmediateDebounceSec: DefaultProactiveImmediateDebounce,
+		MaxWakesPerHour:      DefaultProactiveMaxWakesPerHour,
+		MaxGeneralPingsHour:  DefaultProactiveMaxGeneralPingsHr,
+		DigestEnabled:        &digest,
+	}
+}
+
+// DefaultEventInboxConfig returns default settings for the SQS webhook inbox and scheduled pullers.
+func DefaultEventInboxConfig() EventInboxConfig {
+	return EventInboxConfig{
+		AWSRegion:       DefaultInboxAWSRegion,
+		PollWaitSeconds: DefaultInboxPollWaitSeconds,
+	}
+}
+
 // DefaultEventsConfig returns default settings for the unified assistant event router.
 func DefaultEventsConfig() EventsConfig {
 	on := true
@@ -465,17 +544,102 @@ func DefaultEventsConfig() EventsConfig {
 		Timezone:                  "Local",
 		WaitingDwellMinutes:       DefaultEventsWaitingDwellMins,
 		EscalationCooldownMinutes: DefaultEventsCooldownMins,
+		Proactive:                 DefaultEventProactiveConfig(),
+		Inbox:                     DefaultEventInboxConfig(),
 	}
+}
+
+func cloneBoolPtr(src, fallback *bool) *bool {
+	if src == nil {
+		if fallback == nil {
+			return nil
+		}
+		v := *fallback
+		return &v
+	}
+	v := *src
+	return &v
+}
+
+func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig {
+	def := DefaultEventProactiveConfig()
+	p.Enabled = cloneBoolPtr(p.Enabled, def.Enabled)
+	p.DigestEnabled = cloneBoolPtr(p.DigestEnabled, def.DigestEnabled)
+	if p.BatchDebounceSeconds <= 0 {
+		p.BatchDebounceSeconds = def.BatchDebounceSeconds
+	}
+	if p.BatchMaxWaitMinutes <= 0 {
+		p.BatchMaxWaitMinutes = def.BatchMaxWaitMinutes
+	}
+	if p.SalienceThreshold <= 0 {
+		p.SalienceThreshold = def.SalienceThreshold
+	}
+	if p.ImmediateDebounceSec <= 0 {
+		p.ImmediateDebounceSec = def.ImmediateDebounceSec
+	}
+	if p.MaxWakesPerHour <= 0 {
+		p.MaxWakesPerHour = def.MaxWakesPerHour
+	}
+	if p.MaxGeneralPingsHour <= 0 {
+		p.MaxGeneralPingsHour = def.MaxGeneralPingsHour
+	}
+	if len(p.SalienceWeights) > 0 {
+		clean := make(map[string]float64, len(p.SalienceWeights))
+		for k, v := range p.SalienceWeights {
+			if ck := strings.ToLower(strings.TrimSpace(k)); ck != "" {
+				clean[ck] = v
+			}
+		}
+		p.SalienceWeights = clean
+	}
+	return p
+}
+
+func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
+	in.SQSQueueURL = strings.TrimSpace(in.SQSQueueURL)
+	in.AWSRegion = cmp.Or(strings.TrimSpace(in.AWSRegion), DefaultInboxAWSRegion)
+	in.AWSAccessKeyOPRef = strings.TrimSpace(in.AWSAccessKeyOPRef)
+	in.AWSSecretKeyOPRef = strings.TrimSpace(in.AWSSecretKeyOPRef)
+	if in.PollWaitSeconds <= 0 {
+		in.PollWaitSeconds = DefaultInboxPollWaitSeconds
+	}
+	in.PollWaitSeconds = min(max(in.PollWaitSeconds, 1), 20)
+	if len(in.Sources) > 0 {
+		clean := make(map[string]InboxSourceConfig, len(in.Sources))
+		for k, src := range in.Sources {
+			ck := strings.ToLower(strings.TrimSpace(k))
+			if ck == "" {
+				continue
+			}
+			src.Enabled = cloneBoolPtr(src.Enabled, nil)
+			src.WebhookSecretOPRef = strings.TrimSpace(src.WebhookSecretOPRef)
+			src.DefaultChannel = strings.TrimSpace(src.DefaultChannel)
+			clean[ck] = src
+		}
+		in.Sources = clean
+	}
+	if len(in.PullSources) > 0 {
+		cleanPull := make([]PullSourceConfig, 0, len(in.PullSources))
+		for _, ps := range in.PullSources {
+			ps.Name = strings.TrimSpace(ps.Name)
+			ps.Kind = strings.ToLower(strings.TrimSpace(ps.Kind))
+			ps.Enabled = cloneBoolPtr(ps.Enabled, nil)
+			if ps.IntervalMinutes <= 0 {
+				ps.IntervalMinutes = DefaultPullSourceIntervalMinutes
+			}
+			ps.TokenOPRef = strings.TrimSpace(ps.TokenOPRef)
+			ps.URL = strings.TrimSpace(ps.URL)
+			ps.DefaultChannel = strings.TrimSpace(ps.DefaultChannel)
+			cleanPull = append(cleanPull, ps)
+		}
+		in.PullSources = cleanPull
+	}
+	return in
 }
 
 func normalizeEventsConfig(e EventsConfig) EventsConfig {
 	def := DefaultEventsConfig()
-	if e.Enabled == nil {
-		e.Enabled = def.Enabled
-	} else {
-		v := *e.Enabled
-		e.Enabled = &v
-	}
+	e.Enabled = cloneBoolPtr(e.Enabled, def.Enabled)
 	e.QuietHoursStart = cmp.Or(strings.TrimSpace(e.QuietHoursStart), def.QuietHoursStart)
 	e.QuietHoursEnd = cmp.Or(strings.TrimSpace(e.QuietHoursEnd), def.QuietHoursEnd)
 	e.Timezone = cmp.Or(strings.TrimSpace(e.Timezone), def.Timezone)
@@ -496,13 +660,24 @@ func normalizeEventsConfig(e EventsConfig) EventsConfig {
 		}
 		e.Routes = clean
 	}
+	e.Proactive = normalizeEventProactiveConfig(e.Proactive)
+	e.Inbox = normalizeEventInboxConfig(e.Inbox)
 	return e
 }
 
 func copyEventsConfig(e EventsConfig) EventsConfig {
 	cp := normalizeEventsConfig(e)
-	if len(e.Routes) > 0 {
+	if len(cp.Routes) > 0 {
 		cp.Routes = maps.Clone(cp.Routes)
+	}
+	if len(cp.Proactive.SalienceWeights) > 0 {
+		cp.Proactive.SalienceWeights = maps.Clone(cp.Proactive.SalienceWeights)
+	}
+	if len(cp.Inbox.Sources) > 0 {
+		cp.Inbox.Sources = maps.Clone(cp.Inbox.Sources)
+	}
+	if len(cp.Inbox.PullSources) > 0 {
+		cp.Inbox.PullSources = slices.Clone(cp.Inbox.PullSources)
 	}
 	return cp
 }
@@ -518,6 +693,87 @@ func parseHHMM(raw string) (int, bool) {
 		return 0, false
 	}
 	return hh*60 + mm, true
+}
+
+func validateInboxQueueURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return newErr("events.inbox.sqs_queue_url must be a valid URL", http.StatusBadRequest)
+	}
+	host := strings.ToLower(u.Hostname())
+	isLocal := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if u.Scheme == "https" || (u.Scheme == "http" && isLocal) {
+		return nil
+	}
+	return newErr("events.inbox.sqs_queue_url must use https://", http.StatusBadRequest)
+}
+
+func validateOPRefOptional(ref, field string) error {
+	if strings.TrimSpace(ref) == "" {
+		return nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(ref), "op://") {
+		return newErr(fmt.Sprintf("%s must start with op://", field), http.StatusBadRequest)
+	}
+	return nil
+}
+
+func validateEventInboxConfig(in EventInboxConfig) error {
+	if in.Enabled {
+		if err := validateInboxQueueURL(in.SQSQueueURL); err != nil {
+			return err
+		}
+		if strings.TrimSpace(in.AWSRegion) == "" {
+			return newErr("events.inbox.aws_region is required when inbox is enabled", http.StatusBadRequest)
+		}
+		if !strings.HasPrefix(in.AWSAccessKeyOPRef, "op://") || !strings.HasPrefix(in.AWSSecretKeyOPRef, "op://") {
+			return newErr("events.inbox.aws_access_key_op_ref and aws_secret_key_op_ref must start with op:// when inbox is enabled", http.StatusBadRequest)
+		}
+	} else if in.SQSQueueURL != "" {
+		if err := validateInboxQueueURL(in.SQSQueueURL); err != nil {
+			return err
+		}
+	}
+	if err := validateOPRefOptional(in.AWSAccessKeyOPRef, "events.inbox.aws_access_key_op_ref"); err != nil {
+		return err
+	}
+	if err := validateOPRefOptional(in.AWSSecretKeyOPRef, "events.inbox.aws_secret_key_op_ref"); err != nil {
+		return err
+	}
+	for name, src := range in.Sources {
+		if err := validateOPRefOptional(src.WebhookSecretOPRef, fmt.Sprintf("events.inbox.sources[%q].webhook_secret_op_ref", name)); err != nil {
+			return err
+		}
+	}
+	seenPull := make(map[string]struct{}, len(in.PullSources))
+	for i, ps := range in.PullSources {
+		if ps.Name == "" {
+			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].name is required", i), http.StatusBadRequest)
+		}
+		key := strings.ToLower(ps.Name)
+		if _, dup := seenPull[key]; dup {
+			return newErr(fmt.Sprintf("events.inbox.pull_sources duplicate name %q", ps.Name), http.StatusBadRequest)
+		}
+		seenPull[key] = struct{}{}
+		switch ps.Kind {
+		case "github_notifications":
+			if ps.URL != "" {
+				if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
+					return err
+				}
+			}
+		case "http_json":
+			if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
+				return err
+			}
+		default:
+			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].kind %q must be github_notifications or http_json", i, ps.Kind), http.StatusBadRequest)
+		}
+		if err := validateOPRefOptional(ps.TokenOPRef, fmt.Sprintf("events.inbox.pull_sources[%d].token_op_ref", i)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ValidateEventsConfig validates EventsConfig fields.
@@ -536,12 +792,20 @@ func ValidateEventsConfig(e EventsConfig) error {
 	}
 	for evType, route := range e.Routes {
 		switch route {
-		case "events_only", "ops_notify", "triage", "wake_ops", "escalate_general":
+		case "events_only", "ops_notify", "batch", "triage", "wake_ops", "escalate_general":
 		default:
-			return newErr(fmt.Sprintf("events.routes[%q] invalid action %q (expected events_only, ops_notify, triage, wake_ops, or escalate_general)", evType, route), http.StatusBadRequest)
+			return newErr(fmt.Sprintf("events.routes[%q] invalid action %q (expected events_only, ops_notify, batch, triage, wake_ops, or escalate_general)", evType, route), http.StatusBadRequest)
 		}
 	}
-	return nil
+	for k, w := range e.Proactive.SalienceWeights {
+		if math.IsNaN(w) || math.IsInf(w, 0) || w < 0 || w > 100 {
+			return newErr(fmt.Sprintf("events.proactive.salience_weights[%q] must be between 0 and 100", k), http.StatusBadRequest)
+		}
+	}
+	if e.Proactive.SalienceThreshold < 0.1 || e.Proactive.SalienceThreshold > 100 {
+		return newErr("events.proactive.salience_threshold must be between 0.1 and 100", http.StatusBadRequest)
+	}
+	return validateEventInboxConfig(e.Inbox)
 }
 
 // DefaultConfig returns a baseline assistant configuration with safe defaults.

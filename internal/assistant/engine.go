@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -195,10 +196,25 @@ type Engine struct {
 	notifyMu sync.RWMutex
 	notifier Notifier
 
-	routerMu       sync.Mutex
-	lastEscalate   map[string]time.Time
-	waitingAlerted map[string]string
-	certAlerted    map[string]string
+	routerMu              sync.Mutex
+	lastEscalate          map[string]time.Time
+	waitingAlerted        map[string]string
+	certAlerted           map[string]string
+	lastImmediateBySub    map[string]time.Time
+	pendingBatch          []events.Event
+	batchFirstAt          time.Time
+	batchLastAt           time.Time
+	batchSalience         float64
+	proactiveWakes        []time.Time
+	proactiveGeneralPings []time.Time
+
+	inboxMu       sync.RWMutex
+	inboxStatus   InboxStatus
+	opSecretCache map[string]opSecretCacheEntry
+	inboxReloadCh chan struct{}
+	inboxHTTP     *http.Client
+	pullMu        sync.Mutex
+	pullLastRun   map[string]time.Time
 
 	discordMu             sync.RWMutex
 	discordSyncMu         sync.Mutex
@@ -251,32 +267,36 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	mcpMgr := NewMCPManager(cfg.MCPServers, opReader)
 	mcpMgr.SetOAuthStore(store)
 	e := &Engine{
-		store:           store,
-		configPath:      configPath,
-		stateRoot:       stateRoot,
-		opTokenPath:     opTokenPath,
-		vaultDir:        defaultVaultDir,
-		filesDir:        filepath.Join(stateRoot, "assistant-files"),
-		deps:            deps,
-		llm:             newOpenRouterClient(),
-		mcp:             mcpMgr,
-		skills:          NewSkillRegistry(),
-		sandbox:         NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
-		hostExec:        NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
-		transcriber:     NewLocalWhisperTranscriber(),
-		opReader:        opReader,
-		cfg:             cfg,
-		observedMaxID:   make(map[string]int64),
-		subscribers:     make(map[chan StreamEvent]struct{}),
-		lastEscalate:    make(map[string]time.Time),
-		waitingAlerted:  make(map[string]string),
-		certAlerted:     make(map[string]string),
-		discordReloadCh: make(chan struct{}, 1),
-		notifyCh:        make(chan struct{}, 1),
-		localSem:        make(chan struct{}, maxConcurrentLocalCompute),
-		titleRefining:   make(map[string]bool),
-		activeRuns:      make(map[string]*activeRunEntry),
-		activeMCP:       make(map[string]map[string]bool),
+		store:              store,
+		configPath:         configPath,
+		stateRoot:          stateRoot,
+		opTokenPath:        opTokenPath,
+		vaultDir:           defaultVaultDir,
+		filesDir:           filepath.Join(stateRoot, "assistant-files"),
+		deps:               deps,
+		llm:                newOpenRouterClient(),
+		mcp:                mcpMgr,
+		skills:             NewSkillRegistry(),
+		sandbox:            NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
+		hostExec:           NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
+		transcriber:        NewLocalWhisperTranscriber(),
+		opReader:           opReader,
+		cfg:                cfg,
+		observedMaxID:      make(map[string]int64),
+		subscribers:        make(map[chan StreamEvent]struct{}),
+		lastEscalate:       make(map[string]time.Time),
+		waitingAlerted:     make(map[string]string),
+		certAlerted:        make(map[string]string),
+		lastImmediateBySub: make(map[string]time.Time),
+		opSecretCache:      make(map[string]opSecretCacheEntry),
+		inboxReloadCh:      make(chan struct{}, 1),
+		pullLastRun:        make(map[string]time.Time),
+		discordReloadCh:    make(chan struct{}, 1),
+		notifyCh:           make(chan struct{}, 1),
+		localSem:           make(chan struct{}, maxConcurrentLocalCompute),
+		titleRefining:      make(map[string]bool),
+		activeRuns:         make(map[string]*activeRunEntry),
+		activeMCP:          make(map[string]map[string]bool),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
@@ -294,13 +314,14 @@ func (e *Engine) Start(parent context.Context) {
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
 	e.stopped = false
-	e.wg.Add(4)
+	e.wg.Add(5)
 	e.cfgMu.Unlock()
 
 	go e.runWorker(ctx)
 	go e.runEventRouter(ctx)
 	go e.runScheduler(ctx)
 	go e.runDiscordGateway(ctx)
+	go e.runInboxPoller(ctx)
 }
 
 func (e *Engine) trackWG(fn func()) {
@@ -1282,6 +1303,8 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 		return
 	}
 	e.runEventSweeps(ctx, now, tickCount)
+	e.runPullSources(ctx, cfg.Events.Inbox, now)
+	e.FlushProactiveBatchIfReady(ctx, now, false)
 	nowISO := now.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
 	if due, err := e.store.DueTimers(nowISO); err == nil {
 		for _, t := range due {
@@ -1301,10 +1324,12 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	}
 	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
 		*lastHeartbeat = now
-		if v, vErr := e.vault(); vErr == nil {
-			if hb, rErr := v.ReadFile("_agent/HEARTBEAT.md"); rErr == nil && NonEmptyBody(hb) {
-				dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
-				_, _, _ = e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": hb}, cfg.Models.Heartbeat)
+		if prompt, maxDigestID, ok := e.buildBriefingHeartbeatPrompt(cfg, now); ok {
+			dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
+			if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+				if maxDigestID > 0 {
+					_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID))
+				}
 				e.notify()
 			}
 		}

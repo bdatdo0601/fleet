@@ -136,6 +136,7 @@ func (e *Engine) Doctor(ctx context.Context) DoctorReport {
 	checks = append(checks, e.checkSandboxDoctor(ctx, cfg))
 	checks = append(checks, e.checkHostAccessDoctor(ctx, cfg))
 	checks = append(checks, e.checkTranscribeDoctor(cfg))
+	checks = append(checks, e.checkInboxDoctor(ctx, cfg))
 	checks = append(checks, e.checkLighthouseWorkerDoctor(ctx))
 
 	ok := true
@@ -342,6 +343,9 @@ func opRequiredByConfig(cfg Config) bool {
 		return true
 	}
 	if cfg.Notifications.Enabled && (strings.TrimSpace(cfg.Notifications.DiscordWebhookOPRef) != "" || len(cfg.Notifications.DiscordChannelOPRefs) > 0) {
+		return true
+	}
+	if cfg.Events.Inbox.Enabled && (cfg.Events.Inbox.AWSAccessKeyOPRef != "" || cfg.Events.Inbox.AWSSecretKeyOPRef != "") {
 		return true
 	}
 	for _, s := range cfg.MCPServers {
@@ -847,5 +851,52 @@ func (e *Engine) checkLighthouseWorkerDoctor(ctx context.Context) DoctorCheck {
 		Status: "skip",
 		Detail: fmt.Sprintf("%s node not enabled", st.Device),
 		Hint:   "Run `fleet node install` on the lighthouse to enable approval-gated host self-configuration",
+	}
+}
+
+func (e *Engine) checkInboxDoctor(ctx context.Context, cfg Config) DoctorCheck {
+	in := cfg.Events.Inbox
+	if !in.Enabled {
+		return DoctorCheck{Name: "event_inbox", Status: "skip", Detail: "SQS event inbox disabled"}
+	}
+	if err := validateEventInboxConfig(in); err != nil {
+		return DoctorCheck{Name: "event_inbox", Status: "fail", Detail: err.Error()}
+	}
+	ak, err1 := e.readOPSecretCached(ctx, in.AWSAccessKeyOPRef)
+	sk, err2 := e.readOPSecretCached(ctx, in.AWSSecretKeyOPRef)
+	if err1 != nil || err2 != nil || ak == "" || sk == "" {
+		return DoctorCheck{
+			Name:   "event_inbox",
+			Status: "fail",
+			Detail: fmt.Sprintf("Failed to resolve AWS SQS credentials from 1Password (%v / %v)", err1, err2),
+			Hint:   "Verify AWS access_key and secret_key items exist in your 1Password Fleet-Agent vault",
+		}
+	}
+	for name, src := range in.Sources {
+		if src.Enabled != nil && !*src.Enabled {
+			continue
+		}
+		if src.WebhookSecretOPRef != "" {
+			if val, err := e.readOPSecretCached(ctx, src.WebhookSecretOPRef); err != nil || val == "" {
+				return DoctorCheck{
+					Name:   "event_inbox",
+					Status: "warn",
+					Detail: fmt.Sprintf("Webhook source %q secret %s unresolved: %v", name, src.WebhookSecretOPRef, err),
+				}
+			}
+		}
+	}
+	st := e.InboxStatus()
+	if st.LastError != "" && !st.Connected {
+		return DoctorCheck{
+			Name:   "event_inbox",
+			Status: "warn",
+			Detail: fmt.Sprintf("SQS inbox (%s) last error: %s", in.AWSRegion, st.LastError),
+		}
+	}
+	return DoctorCheck{
+		Name:   "event_inbox",
+		Status: "ok",
+		Detail: fmt.Sprintf("SQS inbox active (%s, sources=%d, pull=%d, received=%d)", in.AWSRegion, len(st.Sources), len(st.PullSources), st.ReceivedCount),
 	}
 }

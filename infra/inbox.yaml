@@ -1,0 +1,256 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fleet Always-On Assistant Event Inbox (HTTP API v2 -> SQS, us-east-2)
+
+Parameters:
+  DomainName:
+    Type: String
+    Default: inbox.fleet.datbdo.com
+    Description: Public HTTPS hostname for incoming webhooks.
+  HostedZoneId:
+    Type: String
+    MinLength: 1
+    Description: Route 53 Hosted Zone ID for DomainName.
+  IngestToken:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Secret path token embedded in /in/<token>/<source> to reject random internet traffic.
+  QueueName:
+    Type: String
+    Default: fleet-inbox-events
+    Description: SQS queue name for buffered webhook envelopes.
+  ThrottleRateLimit:
+    Type: Number
+    Default: 5
+    Description: API Gateway steady-state requests per second.
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 10
+    Description: API Gateway burst limit.
+
+Resources:
+  InboxDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${QueueName}-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  InboxQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Ref QueueName
+      MessageRetentionPeriod: 1209600
+      ReceiveMessageWaitTimeSeconds: 20
+      VisibilityTimeout: 60
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt InboxDLQ.Arn
+        maxReceiveCount: 5
+
+  InboxCert:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  ApiGatewaySQSRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowSendInboxSQS
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt InboxQueue.Arn
+
+  InboxHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      ProtocolType: HTTP
+      DisableExecuteApiEndpoint: true
+
+  InboxStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      StageName: "$default"
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+        ThrottlingRateLimit: !Ref ThrottleRateLimit
+
+  GitHubIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationSubtype: SQS-SendMessage
+      CredentialsArn: !GetAtt ApiGatewaySQSRole.Arn
+      PayloadFormatVersion: "1.0"
+      RequestParameters:
+        QueueUrl: !Ref InboxQueue
+        MessageBody: "$request.body"
+        MessageAttributes: >-
+          {
+            "source": {
+              "DataType": "String",
+              "StringValue": "github"
+            },
+            "x-github-event": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-github-event}"
+            },
+            "x-github-delivery": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-github-delivery}"
+            },
+            "x-hub-signature-256": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-hub-signature-256}"
+            }
+          }
+
+  GitHubRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      RouteKey: !Sub "POST /in/${IngestToken}/github"
+      Target: !Sub "integrations/${GitHubIntegration}"
+
+  SlackIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationSubtype: SQS-SendMessage
+      CredentialsArn: !GetAtt ApiGatewaySQSRole.Arn
+      PayloadFormatVersion: "1.0"
+      RequestParameters:
+        QueueUrl: !Ref InboxQueue
+        MessageBody: "$request.body"
+        MessageAttributes: >-
+          {
+            "source": {
+              "DataType": "String",
+              "StringValue": "slack"
+            },
+            "x-slack-signature": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-slack-signature}"
+            },
+            "x-slack-request-timestamp": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-slack-request-timestamp}"
+            },
+            "x-slack-retry-num": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-slack-retry-num}"
+            }
+          }
+
+  SlackRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      RouteKey: !Sub "POST /in/${IngestToken}/slack"
+      Target: !Sub "integrations/${SlackIntegration}"
+
+  GenericIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationSubtype: SQS-SendMessage
+      CredentialsArn: !GetAtt ApiGatewaySQSRole.Arn
+      PayloadFormatVersion: "1.0"
+      RequestParameters:
+        QueueUrl: !Ref InboxQueue
+        MessageBody: "$request.body"
+        MessageAttributes: >-
+          {
+            "source": {
+              "DataType": "String",
+              "StringValue": "generic"
+            },
+            "x-fleet-source": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-fleet-source}"
+            },
+            "x-fleet-event": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-fleet-event}"
+            },
+            "x-fleet-delivery": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-fleet-delivery}"
+            },
+            "x-fleet-signature": {
+              "DataType": "String",
+              "StringValue": "v:${request.header.x-fleet-signature}"
+            }
+          }
+
+  GenericRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      RouteKey: !Sub "POST /in/${IngestToken}/generic"
+      Target: !Sub "integrations/${GenericIntegration}"
+
+  InboxDomainName:
+    Type: AWS::ApiGatewayV2::DomainName
+    Properties:
+      DomainName: !Ref DomainName
+      DomainNameConfigurations:
+        - CertificateArn: !Ref InboxCert
+          EndpointType: REGIONAL
+
+  InboxApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    DependsOn: InboxStage
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      DomainName: !Ref InboxDomainName
+      Stage: !Ref InboxStage
+
+  InboxDnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt InboxDomainName.RegionalDomainName
+        HostedZoneId: !GetAtt InboxDomainName.RegionalHostedZoneId
+
+Outputs:
+  QueueUrl:
+    Description: SQS Queue URL to configure in fleet events inbox-configure
+    Value: !Ref InboxQueue
+  QueueArn:
+    Description: SQS Queue ARN for least-privilege IAM reader policy
+    Value: !GetAtt InboxQueue.Arn
+  DLQArn:
+    Description: Dead-letter queue ARN
+    Value: !GetAtt InboxDLQ.Arn
+  DomainName:
+    Description: Custom HTTPS domain for webhook ingestion
+    Value: !Ref DomainName
+  ApiId:
+    Description: HTTP API v2 ID
+    Value: !Ref InboxHttpApi
