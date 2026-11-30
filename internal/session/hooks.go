@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -136,9 +138,70 @@ func HandleHook(harness string, stdin io.Reader, stdout io.Writer) error {
 	return nil
 }
 
+func hookPIDAlive(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// IsNestedSessionChild reports whether a hook invocation belongs to a child CLI process spawned inside a live Rex or tmux Fleet session.
+func IsNestedSessionChild(harness, rawID string, pid int) bool {
+	if rawID == "" || pid <= 0 {
+		return false
+	}
+	spec, err := GetSpec(harness)
+	if err != nil {
+		return false
+	}
+	target := cmp.Or(os.Getenv("FLEET_SESSION_TARGET"), os.Getenv("AGY_SESSION_TARGET"))
+	if target == "" {
+		if spec.Name == HarnessClaude && os.Getenv("TMUX_PANE") != "" {
+			target = "tmux"
+		} else {
+			return false
+		}
+	}
+	var st trackedState
+	var ok bool
+	switch target {
+	case "rex":
+		stateFile := cmp.Or(os.Getenv("FLEET_SESSION_STATE_FILE"), os.Getenv("AGY_SESSION_STATE_FILE"))
+		if stateFile == "" {
+			return false
+		}
+		st, ok = readTrackedStateFile(stateFile)
+	case "tmux":
+		pane := os.Getenv("TMUX_PANE")
+		if pane == "" {
+			return false
+		}
+		st, ok = parseTrackedState(tmuxShowPaneOption(pane, spec.PaneOption))
+	default:
+		return false
+	}
+	if !ok || st.ID == "" || st.ID == rawID {
+		return false
+	}
+	rootPID, err := strconv.Atoi(strings.TrimSpace(st.PID))
+	if err != nil || rootPID <= 1 || rootPID == pid {
+		return false
+	}
+	return hookPIDAlive(rootPID)
+}
+
 // RecordHookState updates tmux pane or Rex state tracking when a session was started via `fleet session`.
 func RecordHookState(harness, rawID, cwd, transcript string) {
+	RecordHookStateWithPID(harness, rawID, cwd, transcript, 0)
+}
+
+// RecordHookStateWithPID updates tmux pane or Rex state tracking, preserving the root PID and ignoring nested child processes.
+func RecordHookStateWithPID(harness, rawID, cwd, transcript string, pid int) {
 	if rawID == "" || cwd == "" {
+		return
+	}
+	if IsNestedSessionChild(harness, rawID, pid) {
 		return
 	}
 	spec, err := GetSpec(harness)
@@ -190,10 +253,17 @@ func RecordHookState(harness, rawID, cwd, transcript string) {
 		if stateFile == "" {
 			return
 		}
+		pidStr := ""
+		if pid > 0 {
+			pidStr = strconv.Itoa(pid)
+		} else if existing, ok := readTrackedStateFile(stateFile); ok {
+			pidStr = existing.PID
+		}
 		_ = writeTrackedStateFile(stateFile, trackedState{
 			ID:         rawID,
 			Directory:  cwd,
 			Transcript: transcript,
+			PID:        pidStr,
 			Policy:     policy,
 			Started:    float64(time.Now().UnixNano()) / 1e9,
 		})

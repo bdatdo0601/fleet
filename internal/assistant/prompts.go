@@ -260,6 +260,9 @@ func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel,
 	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
 	sysStatic.WriteString("\n## Channel & Alerting Discipline\n")
 	sysStatic.WriteString("- `#general` is the user's calm chat and high-signal alert space: avoid noisy agent churn or speculative pings here.\n")
+	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant. If a spawned session says it is waiting on \"the lighthouse session\" or \"the assistant\", it means you.\n")
+	sysStatic.WriteString("- On `[agent_watch]` wakeups where a session went `idle` only while waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` (suppressed from chat) and NEVER send a status-check `fleet_follow_up`.\n")
+	sysStatic.WriteString("- Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.\n")
 	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
 	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
 	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
@@ -453,7 +456,7 @@ func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string
 	if lh.Device != "" {
 		fmt.Fprintf(&b, "- **Lighthouse package installs, upgrades & service ops (`fleet_spawn_agent` on `%s`):** Use ONLY when lighthouse changes require writes/actions outside `host_access` (installing/upgrading `brew`/`uv`/`node`/`python`/`ffmpeg`/`whisper-cli`/`ollama`, fixing LaunchAgents, troubleshooting stdio MCP binaries, `fleet sync`). Inspect with `host_*` / `fleet_system_health` first, read `skill_read(\"lighthouse-self-config\")` before spawning, and explain Seatbelt's limit if asked to run installs directly via `host_exec`.\n", lh.Device)
 	}
-	b.WriteString("- **Software repo coding & remote Mac tasks (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents` (reuse active sessions via `fleet_follow_up`/`fleet_ask_agent`/`fleet_session_artifacts`/`fleet_session_note`/`fleet_watch_agent`) and `fleet_list_paths` first; spawn on an awake workstation Mac via `fleet_spawn_agent` (`policy=\"auto\"` default), never via `host_*` (lighthouse-only) and not on the lighthouse for normal repo work.\n")
+	b.WriteString("- **Software repo coding & remote Mac tasks (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents` (reuse active sessions via `fleet_follow_up`/`fleet_ask_agent`/`fleet_session_artifacts`/`fleet_session_note`/`fleet_watch_agent`) and `fleet_list_paths` first; spawn on an awake workstation Mac via `fleet_spawn_agent` (`policy=\"auto\"` default), never via `host_*` (lighthouse-only) and not on the lighthouse for normal repo work. If the user explicitly names a device that does not match an online node in `fleet_providers` (e.g. a typo like `mbppf2` vs `mbpppf2`), ask the user to confirm instead of silently substituting another device.\n")
 	if cfg.Sandbox.Enabled {
 		b.WriteString("- **Files, documents, data & scripts (`sandbox_*`):** Isolated Linux micro-VM (`/work`) for uploads, PDF/Office/CSV/media conversion, downloadable files (`sandbox_publish_file`), and skill scripts. Install missing *sandbox* packages via `sandbox_install_packages` (not lighthouse `fleet_spawn_agent`). Use `render_widget`/`render_card` for inline `#chat` charts/UI.\n")
 	}

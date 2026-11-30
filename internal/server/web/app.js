@@ -440,6 +440,7 @@ const SSE_EVENT_TYPES = [
   "outbox",
   "event_routed",
   "watch_created",
+  "run_silent",
   "error",
 ];
 

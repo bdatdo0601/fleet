@@ -270,8 +270,16 @@ type Hub struct {
 	onTransition     func(StateTransition)
 	onWatchTriggered func(Watch, StateTransition)
 	onUsage          func(*HarnessUsage, HarnessUsage)
+	onlineDevicesFn  func() map[string]bool
 	closed           bool
 	doneCh           chan struct{}
+}
+
+// SetOnlineDevicesFn registers an optional callback returning currently connected node device names.
+func (h *Hub) SetOnlineDevicesFn(fn func() map[string]bool) {
+	h.mu.Lock()
+	h.onlineDevicesFn = fn
+	h.mu.Unlock()
 }
 
 // Open initializes or resets agents.db to the clean v2 schema.

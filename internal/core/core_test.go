@@ -559,4 +559,13 @@ func TestSpawnAgentDefaultsOmittedRepoToDedicatedWorkspaceFolder(t *testing.T) {
 	if res3.RepoPath != "~/workspace/custom-app" || len(lapParams) != 2 || lapParams[1].CreateRepoDir {
 		t.Fatalf("expected explicit repo_path with CreateRepoDir=false, got res=%+v params=%+v", res3, lapParams)
 	}
+
+	// Typo in explicit device name returns a 400 with a fuzzy "did you mean" suggestion.
+	if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+		Harness: "claude",
+		Device:  "lapto",
+		Prompt:  "typo check",
+	}); err == nil || !strings.Contains(err.Error(), `did you mean "laptop"`) {
+		t.Fatalf("expected fuzzy device suggestion for lapto, got %v", err)
+	}
 }

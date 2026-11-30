@@ -3291,3 +3291,125 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 		t.Fatalf("expected tool_steps widget on finished message, got %+v", gotDoneMsg.Widgets)
 	}
 }
+
+func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
+	var sawPrompt atomic.Value
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
+		case "/chat/completions":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			sawPrompt.Store(string(bodyBytes))
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"NO\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"_REPLY\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-or-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Watch quiet check",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// buildEventInboxPrompt keeps >600-char last_assistant tables up to 2400 chars.
+	longTable := "| Issue | Status |\n|---|---|\n" + strings.Repeat("| #12345 | ready |\n", 60)
+	built := buildEventInboxPrompt(events.Event{
+		Type: "agent.watch",
+		Payload: map[string]any{
+			"session_id":     "laptop:claude:abc1",
+			"device":         "laptop",
+			"harness":        "claude",
+			"name":           "issue-sweep",
+			"new_state":      "idle",
+			"last_assistant": longTable,
+		},
+	}, "general", true)
+	if len(built) < 1100 {
+		t.Fatalf("expected buildEventInboxPrompt to preserve >600-char last_assistant, got len=%d", len(built))
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	eng.enqueueEventTurn(events.Event{
+		ID:          99,
+		Type:        "agent.watch",
+		Subject:     "laptop:claude:abc1",
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"topic_id":       top.ID,
+			"session_id":     "laptop:claude:abc1",
+			"device":         "laptop",
+			"harness":        "claude",
+			"name":           "issue-sweep",
+			"new_state":      "idle",
+			"last_assistant": "All 8 triage agents are running in the background.",
+		},
+	}, "general")
+
+	var gotSilent, gotDelta, gotMsgDone bool
+	deadline := time.After(4 * time.Second)
+	for !gotSilent {
+		select {
+		case ev := <-sub:
+			switch ev.Type {
+			case "delta":
+				gotDelta = true
+			case "message_done":
+				gotMsgDone = true
+			case "run_silent":
+				if ev.ChannelID == "general" && ev.TopicID == top.ID {
+					gotSilent = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for run_silent event (gotDelta=%v gotMsgDone=%v)", gotDelta, gotMsgDone)
+		}
+	}
+	if gotDelta || gotMsgDone {
+		t.Fatalf("expected silent turn not to emit delta/message_done (gotDelta=%v gotMsgDone=%v)", gotDelta, gotMsgDone)
+	}
+	if msgs, err := eng.Store().ListMessagesByTopic("general", top.ID, 20); err != nil || len(msgs) != 0 {
+		t.Fatalf("expected zero visible messages in #general after silent agent_watch, got %+v err=%v", msgs, err)
+	}
+	if runs := eng.ActiveRunsForChannel("general"); len(runs) != 0 {
+		t.Fatalf("expected active runs cleared after run_silent, got %+v", runs)
+	}
+	promptSeen, _ := sawPrompt.Load().(string)
+	if !strings.Contains(promptSeen, "[agent_watch]") || !strings.Contains(promptSeen, "laptop:claude:abc1") {
+		t.Fatalf("expected ephemeral [agent_watch] prompt and bound session in LLM request, got %q", promptSeen)
+	}
+}

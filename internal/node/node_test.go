@@ -387,3 +387,87 @@ func TestPrepareSpawnDirCreatesOnlyWhenFlagged(t *testing.T) {
 		t.Fatalf("expected unflagged directory %q NOT created, stat err=%v", wantExplicit, sErr)
 	}
 }
+
+func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
+	hbCh := make(chan agents.NodeHeartbeat, 4)
+	errCh := make(chan agents.NodeEventPush, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/node/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, upErr := ws.Upgrade(w, r)
+		if upErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			raw, rErr := conn.ReadText(r.Context())
+			if rErr != nil {
+				return
+			}
+			var f agents.NodeFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			switch f.Type {
+			case "heartbeat":
+				if f.Heartbeat != nil {
+					hbCh <- *f.Heartbeat
+				}
+			case "event":
+				if f.Event != nil && f.Event.EventKind == agents.EventToolError {
+					errCh <- *f.Event
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	d, err := New(Opts{
+		Device:            "laptop",
+		APIURL:            srv.URL,
+		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+		ReconcileInterval: time.Hour,
+		HeartbeatInterval: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = d.Run(t.Context()) }()
+
+	cwd := t.TempDir()
+	d.ProcessHook(HookEnvelope{
+		Harness:   "claude",
+		Event:     "PostToolUseFailure",
+		RawID:     "cl-err-1",
+		CWD:       cwd,
+		State:     "working",
+		ToolError: "jq failed",
+	})
+
+	select {
+	case ev := <-errCh:
+		if ev.Payload["turn_number"] != float64(1) {
+			t.Fatalf("expected tool_error turn_number=1, got %+v", ev.Payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tool_error frame")
+	}
+
+	var gotIDs bool
+	deadline := time.After(2 * time.Second)
+	for !gotIDs {
+		select {
+		case hb := <-hbCh:
+			for _, id := range hb.RawIDs {
+				if id == "cl-err-1" {
+					gotIDs = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for heartbeat frame containing cl-err-1")
+		}
+	}
+}

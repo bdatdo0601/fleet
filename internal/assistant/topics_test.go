@@ -999,3 +999,73 @@ func TestProgressiveTopicTitleEvolutionKeepLockAndSlugAlias(t *testing.T) {
 		t.Fatalf("expected locked manual rename with derived slug, got %+v", topLocked)
 	}
 }
+
+func TestTopicBindsSpawnedSessionsAndMatchesWatches(t *testing.T) {
+	tmp := t.TempDir()
+	deps := &fakeDeps{}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	topA, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Iron Fillet Issues",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topB, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Unrelated Dinner Plans",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tctx := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "chat", Config: eng.Config(), BypassHITL: true}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:   "sp-bind-1",
+		Type: "function",
+		Function: ToolCallFunction{
+			Name:      "fleet_spawn_agent",
+			Arguments: `{"harness":"claude","device":"laptop","repo_path":"~/workspace/iron-fillet","name":"issue-sweep","prompt":"triage"}`,
+		},
+	}, tctx); err != nil {
+		t.Fatalf("fleet_spawn_agent failed: %v", err)
+	}
+
+	reloadedA, err := eng.Store().GetTopic(topA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(reloadedA.ActiveSessions, "laptop/issue-sweep") {
+		t.Fatalf("expected laptop/issue-sweep bound to topic ActiveSessions, got %+v", reloadedA.ActiveSessions)
+	}
+
+	// topicMatchesWatch matches via explicit w.TopicID first, and via ActiveSessions when TopicID is blank.
+	if !topicMatchesWatch(*reloadedA, "", AgentWatchInfo{TopicID: topA.ID, TargetName: "other"}) {
+		t.Fatalf("expected explicit TopicID watch to match topA")
+	}
+	if topicMatchesWatch(topB, "", AgentWatchInfo{TopicID: topA.ID, TargetName: "Dinner"}) {
+		t.Fatalf("expected explicit TopicID watch NOT to match topB even with matching text")
+	}
+	if !topicMatchesWatch(*reloadedA, "", AgentWatchInfo{TargetDevice: "laptop", TargetName: "issue-sweep"}) {
+		t.Fatalf("expected ActiveSessions match without TopicID")
+	}
+
+	// formatTopicSnapshot exposes active_sessions in classification state.
+	_, stateObj, _ := formatTopicSnapshot(*reloadedA, nil, 0, time.Now().UTC(), 0)
+	if _, ok := stateObj["active_sessions"]; !ok {
+		t.Fatalf("expected active_sessions in formatTopicSnapshot stateObj: %+v", stateObj)
+	}
+}

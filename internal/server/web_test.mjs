@@ -1329,3 +1329,10 @@ test("app.css applies datbdo.com theme palette and 1-row chat header/composer ru
   const composerMatch = css.match(/\.chat-composer-row\s*\{[^}]+\}/);
   assert.ok(composerMatch && composerMatch[0].includes("flex-wrap: nowrap"), "expected .chat-composer-row to enforce flex-wrap: nowrap");
 });
+
+test("app.js and chat.js handle run_silent SSE events", () => {
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  assert.ok(appJS.includes('"run_silent"'), "expected app.js SSE list to include run_silent");
+  assert.ok(chatJS.includes('type === "run_silent"'), "expected chat.js to handle run_silent");
+});

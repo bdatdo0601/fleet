@@ -275,7 +275,7 @@ func fleetToolSpecs() []ToolSpec {
 		makeToolSpec("fleet_list_paths", "List known project directories and repositories tracked across Fleet Macs.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "query": strProp("Optional path/repo substring"), "limit": intProp("Max results"),
 		})),
-		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an online Mac node (`fleet node`); spawned sessions automatically wake you on blockers, completion, or close (approval-gated). Check fleet_providers and fleet_list_agents first to reuse existing sessions or pick the best provider/backend (`auto`, `app`, `rex`, `tmux`). Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
+		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an online Mac node (`fleet node`); spawned sessions automatically wake you on blockers, completion, milestone notes, or close (approval-gated). Check fleet_providers and fleet_list_agents first to reuse existing sessions or pick the best provider/backend (`auto`, `app`, `rex`, `tmux`). Never silently substitute a different device when the user explicitly named one that is not in fleet_providers — ask them to confirm first. Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
 			"harness": strProp("agy | claude | codex (defaults to agy when targeting the lighthouse unless another harness is specified)"), "device": strProp("Optional target Mac (e.g. laptop, office)"),
 			"backend":   strProp("Optional backend: auto (default), app (agy desktop), rex, or tmux"),
 			"repo_path": strProp("Optional path (~/path, absolute path, or workspace subpath) for an existing repo; omit for standalone/new tasks unrelated to an existing repo so Fleet creates a dedicated folder ~/workspace/<session_name> on the target Mac (or uses ~ on the lighthouse) — never reuse an unrelated repo path"), "prompt": strProp("Task prompt for the spawned coding agent"),
@@ -1343,11 +1343,14 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		ChannelID:   tctx.ChannelID,
 		TopicID:     tctx.TopicID,
 		Target:      watchTarget,
-		Events:      []string{"idle", "waiting_permission", "waiting_question", "closed"},
+		Events:      []string{"idle", "waiting_permission", "waiting_question", "note", "closed"},
 		PendingOnly: true,
 	})
 	if wErr == nil {
 		e.publishEvent(StreamEvent{Type: "watch_created", ChannelID: tctx.ChannelID, Data: watch})
+	}
+	if tctx.TopicID != "" {
+		e.bindTopicSession(tctx.TopicID, res.SessionID, watchTarget)
 	}
 	out := map[string]any{"spawn": res, "watch": watch}
 	if isLighthouse && !res.WorkerOnline {

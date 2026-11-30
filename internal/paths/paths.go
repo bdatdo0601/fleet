@@ -18,8 +18,10 @@ const (
 
 	MobileCertHours           = 8760  // phones/tablets: 1 year, re-sign with `fleet set`
 	CAHours                   = 43800 // 5 years
-	AgentActiveSeconds        = 300
+	AgentActiveSeconds        = 900
+	AgentIdleActiveSeconds    = 3600
 	AgentWaitingActiveSeconds = 3600
+	AgentOnlineActiveSeconds  = 14400
 	AgentRetentionSeconds     = 172800
 
 	LabelPrefix        = "io.github.bdatdo0601.fleet"

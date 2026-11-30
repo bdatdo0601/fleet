@@ -52,6 +52,7 @@ type Opts struct {
 	DefaultBackend     string
 	DefaultPolicy      session.Policy
 	ReconcileInterval  time.Duration
+	HeartbeatInterval  time.Duration
 	AgentAPIBin        string
 	CodexBin           string
 	Stdout             io.Writer
@@ -87,6 +88,9 @@ func New(opts Opts) (*Daemon, error) {
 	opts.Stderr = cmp.Or(opts.Stderr, io.Discard)
 	if opts.ReconcileInterval <= 0 {
 		opts.ReconcileInterval = 5 * time.Second
+	}
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = 60 * time.Second
 	}
 	dev := strings.TrimSpace(opts.Device)
 	apiURL := strings.TrimSpace(opts.APIURL)
@@ -359,6 +363,7 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 				Session:   snap,
 				EventKind: agents.EventToolError,
 				Summary:   agents.TruncateRunes(env.ToolError, 300),
+				Payload:   map[string]any{"turn_number": turnNum},
 			},
 		})
 	case state == "idle" && digest != nil:
@@ -436,13 +441,17 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	defer cancelPing()
 	go func() {
 		t := time.NewTicker(25 * time.Second)
+		hb := time.NewTicker(d.opts.HeartbeatInterval)
 		defer t.Stop()
+		defer hb.Stop()
 		for {
 			select {
 			case <-pingCtx.Done():
 				return
 			case <-t.C:
 				_ = conn.WritePing([]byte("fleet-node"))
+			case <-hb.C:
+				d.sendHeartbeat()
 			}
 		}
 	}()
@@ -478,6 +487,19 @@ func (d *Daemon) sendFrame(frame agents.NodeFrame) {
 		return
 	}
 	_ = writeFrame(conn, frame)
+}
+
+func (d *Daemon) sendHeartbeat() {
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.sessions))
+	for id := range d.sessions {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+	d.sendFrame(agents.NodeFrame{
+		Type:      "heartbeat",
+		Heartbeat: &agents.NodeHeartbeat{RawIDs: ids},
+	})
 }
 
 func (d *Daemon) handleRPC(ctx context.Context, conn *ws.WSConn, req agents.RPCRequest) {

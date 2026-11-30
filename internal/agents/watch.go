@@ -137,10 +137,10 @@ func ParseWatchEvents(raw []string) ([]string, error) {
 				add("waiting_question")
 			case "exited", "closed":
 				add("closed")
-			case "working", "idle", "waiting_permission", "waiting_question":
+			case "working", "idle", "waiting_permission", "waiting_question", "note":
 				add(ev)
 			default:
-				return nil, newAgentErr(fmt.Sprintf("unknown watch event %q (expected working, idle, waiting, waiting_permission, waiting_question, or closed)", ev), 400)
+				return nil, newAgentErr(fmt.Sprintf("unknown watch event %q (expected working, idle, waiting, waiting_permission, waiting_question, note, or closed)", ev), 400)
 			}
 		}
 	}
@@ -253,6 +253,9 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 		return nil, err
 	}
 	notifyKey := ev.SessionID + "|" + ev.NewState + "|" + ev.ChangedAt
+	if ev.NewState == "note" {
+		notifyKey += "|" + ev.Summary
+	}
 	var fired []watchTrigger
 	for _, w := range cands {
 		if w.TargetSession == "" {
@@ -277,7 +280,8 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 		if !slices.Contains(w.Events, ev.NewState) || w.lastNotifiedKey == notifyKey {
 			continue
 		}
-		if w.Once || ev.NewState == "closed" {
+		shouldDelete := w.Once || (ev.NewState == "closed" && ev.CloseReason != "stale_timeout")
+		if shouldDelete {
 			if _, err := tx.Exec("DELETE FROM session_watches WHERE id = ?", w.ID); err != nil {
 				return nil, err
 			}
@@ -317,13 +321,51 @@ func splitPendingTarget(target, targetDevice, targetName string) (dev, name stri
 	return dev, name
 }
 
-// CreateWatch creates a persistent watch subscription on a live or pending session.
+func mergeWatchEvents(existing, added []string) []string {
+	seen := make(map[string]bool, len(existing)+len(added))
+	out := make([]string, 0, len(existing)+len(added))
+	for _, ev := range existing {
+		if !seen[ev] {
+			seen[ev] = true
+			out = append(out, ev)
+		}
+	}
+	for _, ev := range added {
+		if !seen[ev] {
+			seen[ev] = true
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func (h *Hub) findExistingWatchLocked(watcherSession, targetSID, targetDev, targetName string) (*watchRow, error) {
+	var rows *sql.Rows
+	var err error
+	if targetSID != "" {
+		rows, err = h.db.Query(
+			"SELECT "+watchSelectCols+" FROM session_watches WHERE watcher_session = ? AND target_session = ? ORDER BY created_at DESC LIMIT 1",
+			watcherSession, targetSID,
+		)
+	} else {
+		rows, err = h.db.Query(
+			"SELECT "+watchSelectCols+" FROM session_watches WHERE watcher_session = ? AND target_session = '' AND LOWER(target_device) = LOWER(?) AND LOWER(target_name) = LOWER(?) ORDER BY created_at DESC LIMIT 1",
+			watcherSession, targetDev, targetName,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	list, err := scanAllWatches(rows)
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	return &list[0], nil
+}
+
+// CreateWatch creates a persistent watch subscription on a live or pending session, deduplicating matching watches.
 func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 	events, err := ParseWatchEvents(p.Events)
-	if err != nil {
-		return Watch{}, err
-	}
-	eventsJSON, err := json.Marshal(events)
 	if err != nil {
 		return Watch{}, err
 	}
@@ -350,16 +392,50 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 		}
 	}
 
+	watcherSession := strings.TrimSpace(p.WatcherSession)
+	watcherDevice := strings.TrimSpace(p.WatcherDevice)
+	topicID := strings.TrimSpace(p.TopicID)
 	nowISO := registry.NowISO()
+
+	if existing, fErr := h.findExistingWatchLocked(watcherSession, targetSID, targetDev, targetName); fErr == nil && existing != nil {
+		mergedEvents := mergeWatchEvents(existing.Events, events)
+		mergedEventsJSON, mErr := json.Marshal(mergedEvents)
+		if mErr != nil {
+			return Watch{}, mErr
+		}
+		mergedOnce := existing.Once && p.Once
+		mergedTopic := cmp.Or(topicID, existing.TopicID)
+		onceInt := 0
+		if mergedOnce {
+			onceInt = 1
+		}
+		if _, uErr := h.db.Exec(
+			"UPDATE session_watches SET events_json = ?, once = ?, topic_id = ?, updated_at = ? WHERE id = ?",
+			string(mergedEventsJSON), onceInt, mergedTopic, nowISO, existing.ID,
+		); uErr != nil {
+			return Watch{}, uErr
+		}
+		updated := existing.Watch
+		updated.Events = mergedEvents
+		updated.Once = mergedOnce
+		updated.TopicID = mergedTopic
+		updated.UpdatedAt = nowISO
+		return updated, nil
+	}
+
+	eventsJSON, err := json.Marshal(events)
+	if err != nil {
+		return Watch{}, err
+	}
 	onceInt := 0
 	if p.Once {
 		onceInt = 1
 	}
 	w := Watch{
 		ID:             randomWatchID(),
-		WatcherSession: strings.TrimSpace(p.WatcherSession),
-		WatcherDevice:  strings.TrimSpace(p.WatcherDevice),
-		TopicID:        strings.TrimSpace(p.TopicID),
+		WatcherSession: watcherSession,
+		WatcherDevice:  watcherDevice,
+		TopicID:        topicID,
 		TargetSession:  targetSID,
 		TargetDevice:   targetDev,
 		TargetName:     targetName,

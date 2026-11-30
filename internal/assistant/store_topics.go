@@ -36,6 +36,7 @@ type Topic struct {
 	ArchiveCheckCount  int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   []string `json:"active_mcp_servers,omitempty"`
+	ActiveSessions     []string `json:"active_sessions,omitempty"`
 	CreatedAt          string   `json:"created_at"`
 	UpdatedAt          string   `json:"updated_at"`
 	ClosedAt           string   `json:"closed_at,omitempty"`
@@ -65,6 +66,7 @@ type TopicPatch struct {
 	ArchiveCheckCount  *int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   *[]string `json:"active_mcp_servers,omitempty"`
+	ActiveSessions     *[]string `json:"active_sessions,omitempty"`
 	ClosedAt           *string   `json:"closed_at,omitempty"`
 }
 
@@ -119,6 +121,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err
@@ -202,7 +205,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 }
 
 const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, summary,
-	pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at`
+	pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
 	if len(items) == 0 {
@@ -237,13 +240,49 @@ func marshalStringSliceJSON(items []string) string {
 	return string(b)
 }
 
+func normalizeSessionRefs(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		clean := strings.TrimSpace(raw)
+		key := strings.ToLower(clean)
+		if clean == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	if len(out) > 8 {
+		out = out[len(out)-8:]
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalSessionRefsJSON(items []string) string {
+	norm := normalizeSessionRefs(items)
+	if len(norm) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
 func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var t Topic
 	var pinned, refined, locked int
-	var activeMCPJSON string
+	var activeMCPJSON, activeSessionsJSON string
 	if err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Summary,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &refined, &t.TitleMsgCount, &locked, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -254,6 +293,12 @@ func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 		var list []string
 		if json.Unmarshal([]byte(activeMCPJSON), &list) == nil {
 			t.ActiveMCPServers = normalizeStringSlice(list)
+		}
+	}
+	if strings.TrimSpace(activeSessionsJSON) != "" && activeSessionsJSON != "[]" {
+		var list []string
+		if json.Unmarshal([]byte(activeSessionsJSON), &list) == nil {
+			t.ActiveSessions = normalizeSessionRefs(list)
 		}
 	}
 	return t, nil
@@ -305,13 +350,14 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	t.Slug = slug
 
 	t.ActiveMCPServers = normalizeStringSlice(t.ActiveMCPServers)
+	t.ActiveSessions = normalizeSessionRefs(t.ActiveSessions)
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
 			id, channel_id, context_epoch, slug, title, status, summary,
-			pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.Summary,
-		pinned, refined, t.TitleMsgCount, locked, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+		pinned, refined, t.TitleMsgCount, locked, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -465,6 +511,9 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	if patch.ActiveMCPServers != nil {
 		cur.ActiveMCPServers = normalizeStringSlice(*patch.ActiveMCPServers)
 	}
+	if patch.ActiveSessions != nil {
+		cur.ActiveSessions = normalizeSessionRefs(*patch.ActiveSessions)
+	}
 	if patch.ClosedAt != nil {
 		cur.ClosedAt = strings.TrimSpace(*patch.ClosedAt)
 	}
@@ -507,12 +556,12 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 		`UPDATE assistant_topics SET
 			slug = ?, title = ?, status = ?, summary = ?,
 			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?,
-			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?,
+			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?, active_sessions = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
 		cur.Slug, cur.Title, cur.Status, cur.Summary,
 		pinned, refined, cur.TitleMsgCount, locked,
-		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers),
+		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers), marshalSessionRefsJSON(cur.ActiveSessions),
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {
 		return Topic{}, err
@@ -1303,15 +1352,16 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	dst.ArchiveCheckCount = 0
 	dst.NextArchiveCheckAt = ""
 	dst.ActiveMCPServers = normalizeStringSlice(append(append([]string(nil), dst.ActiveMCPServers...), src.ActiveMCPServers...))
+	dst.ActiveSessions = normalizeSessionRefs(append(append([]string(nil), dst.ActiveSessions...), src.ActiveSessions...))
 	pinnedInt := 0
 	if dst.Pinned {
 		pinnedInt = 1
 	}
 	if _, err := tx.Exec(
 		`UPDATE assistant_topics
-		 SET status = ?, pinned = ?, archive_check_count = 0, next_archive_check_at = '', active_mcp_servers = ?, updated_at = ?, closed_at = ?
+		 SET status = ?, pinned = ?, archive_check_count = 0, next_archive_check_at = '', active_mcp_servers = ?, active_sessions = ?, updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
-		dst.Status, pinnedInt, marshalStringSliceJSON(dst.ActiveMCPServers), dst.UpdatedAt, dst.ClosedAt, dst.ID,
+		dst.Status, pinnedInt, marshalStringSliceJSON(dst.ActiveMCPServers), marshalSessionRefsJSON(dst.ActiveSessions), dst.UpdatedAt, dst.ClosedAt, dst.ID,
 	); err != nil {
 		return Topic{}, err
 	}

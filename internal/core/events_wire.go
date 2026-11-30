@@ -11,6 +11,9 @@ import (
 )
 
 func (f *Fleet) wireEvents() {
+	if f.Agents != nil && f.Broker != nil {
+		f.Agents.SetOnlineDevicesFn(f.Broker.OnlineDevices)
+	}
 	if f.Events == nil {
 		return
 	}

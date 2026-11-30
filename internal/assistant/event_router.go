@@ -269,6 +269,11 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	var topicID string
 	if ch != nil {
 		topicID = e.resolveEventTopicID(*ch, ev)
+		if topicID != "" && ev.Type == "agent.watch" {
+			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
+				e.bindTopicSession(topicID, sid)
+			}
+		}
 	}
 	prompt := buildEventInboxPrompt(ev, chID, topicID != "")
 	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
@@ -302,10 +307,10 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 			details = append(details, "Close reason: "+closeReason)
 		}
 		if summary != "" {
-			details = append(details, "Summary: "+truncateText(summary, 300))
+			details = append(details, "Summary: "+truncateText(summary, 500))
 		}
 		if lastAssistant != "" {
-			details = append(details, "Last response: "+truncateText(lastAssistant, 600))
+			details = append(details, "Last response: "+truncateText(lastAssistant, 2400))
 		}
 		if gitDiffStat != "" {
 			details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
@@ -317,18 +322,31 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 				details = append(details, "Pending action: "+string(b))
 			}
 		}
-		var out string
-		if resumedTopic {
-			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (such as follow-up via `fleet_follow_up`, reading `fleet_session_artifacts`, or checking `fleet_session_events`), then give a concise update in #%s.",
+		var guidance string
+		switch {
+		case newState == "note":
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) posted a milestone note. Give a concise progress update in #%s (do NOT send a status-check `fleet_follow_up`).",
+				harness, cmp.Or(name, sessID), sessID, device, channelID)
+		case newState == "closed" && closeReason == "stale_timeout":
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) went quiet and hit stale_timeout (the node may have paused or slept; the watch remains active if it resumes). Inspect `fleet_session_events` / `fleet_session_artifacts` only if needed, then give a concise update in #%s.",
+				harness, cmp.Or(name, sessID), sessID, device, channelID)
+		case newState == "idle":
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to idle. "+
+				"If its last response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
+				"Never call `fleet_follow_up` just to ask a running/waiting session for status. "+
+				"If `Last response` appears truncated and contains a plan, table, or report meant for the user, call `fleet_agent_transcript(final_only=true)` first before summarizing in #%s.",
+				harness, cmp.Or(name, sessID), sessID, device, channelID)
+		case resumedTopic:
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a concise update in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
-		} else {
-			out = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a concise update in #%s.",
+		default:
+			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a concise update in #%s.",
 				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 		}
 		if len(details) > 0 {
-			out += "\n" + strings.Join(details, "\n")
+			guidance += "\n" + strings.Join(details, "\n")
 		}
-		return out
+		return guidance
 	default:
 		out := fmt.Sprintf("Fleet event [%s] %s: %s", ev.Type, ev.Title, ev.Summary)
 		if len(ev.Payload) > 0 {

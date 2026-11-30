@@ -129,6 +129,55 @@ func formatActiveDeviceList(activeDevs map[string]bool) string {
 	return strings.Join(names, ", ")
 }
 
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i, ca := range ra {
+		cur[0] = i + 1
+		for j, cb := range rb {
+			cost := 1
+			if ca == cb {
+				cost = 0
+			}
+			cur[j+1] = min(cur[j]+1, prev[j+1]+1, prev[j]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(rb)]
+}
+
+func closestDeviceName(input string, activeDevs map[string]bool) string {
+	clean := strings.ToLower(strings.TrimSpace(input))
+	if clean == "" || len(activeDevs) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(activeDevs))
+	for name := range activeDevs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	best := ""
+	bestDist := 3
+	for _, name := range names {
+		d := editDistance(clean, strings.ToLower(name))
+		if d < bestDist {
+			bestDist = d
+			best = name
+		}
+	}
+	return best
+}
+
 func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentRequest, cfg agents.RoutingConfig) ([]string, error) {
 	if caller == nil {
 		return nil, newFleetErr("caller authentication required", http.StatusUnauthorized)
@@ -141,7 +190,11 @@ func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentReque
 		}
 		for _, d := range devs {
 			if !activeDevs[d] {
-				return nil, newFleetErr(fmt.Sprintf("unknown or revoked device %q (active devices: %s)", d, formatActiveDeviceList(activeDevs)), http.StatusBadRequest)
+				hint := ""
+				if cand := closestDeviceName(d, activeDevs); cand != "" {
+					hint = fmt.Sprintf(" — did you mean %q?", cand)
+				}
+				return nil, newFleetErr(fmt.Sprintf("unknown or revoked device %q%s (active devices: %s)", d, hint, formatActiveDeviceList(activeDevs)), http.StatusBadRequest)
 			}
 			if !IsAdmin(caller) && d != caller.Name {
 				return nil, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, d), http.StatusForbidden)

@@ -54,6 +54,11 @@ func registerNodeWSRoute(
 					continue
 				}
 				_ = fleet.Agents.ApplyNodeSnapshot(device, *frame.Snapshot)
+			case "heartbeat":
+				if frame.Heartbeat == nil {
+					continue
+				}
+				_ = fleet.Agents.TouchDeviceSessions(device, frame.Heartbeat.RawIDs)
 			case "event":
 				if frame.Event == nil {
 					continue

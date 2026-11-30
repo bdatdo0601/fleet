@@ -57,8 +57,9 @@ func sessionStartMessage(sessionID, sessionName string) string {
 	}
 	return fmt.Sprintf(
 		"Fleet session: %s. Managed by `fleet node` (ACP-shaped collector & capability-aware control plane). "+
-			"Use the `fleet-agents`, `fleet-memory`, or `fleet-slack` skills (pass `--session %s` to `fleet` CLI).",
-		idLabel, sessionID,
+			"Use the `fleet-agents`, `fleet-memory`, or `fleet-slack` skills (pass `--session %s` to `fleet` CLI). "+
+			"Push milestone progress (plan ready, PR opened/merged, blocker) via `fleet agents note %s \"...\"`.",
+		idLabel, sessionID, sessionID,
 	)
 }
 
@@ -333,30 +334,30 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		stdout = os.Stdout
 	}
 	in, event, rawID, cwd, transcriptPath := parseHookInput(harness, stdin)
-	if isSubagentHook(&in) || (harness == "antigravity" && rawID != "" && rawID != "agy" && session.IsAgySubagentConversation(rawID)) {
+	var pidPtr *int
+	var pidVal int
+	switch harness {
+	case "claude":
+		pidVal = ClaudeProcessPID()
+		pidPtr = &pidVal
+	case "codex":
+		pidVal = os.Getppid()
+		pidPtr = &pidVal
+	}
+	if isSubagentHook(&in) || (harness == "antigravity" && rawID != "" && rawID != "agy" && session.IsAgySubagentConversation(rawID)) || session.IsNestedSessionChild(harness, rawID, pidVal) {
 		output := formatHookOutput(harness, event, "", "", "")
 		b, _ := json.Marshal(output)
 		_, _ = stdout.Write(append(b, '\n'))
 		return 0, nil
 	}
 	if os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
-		session.RecordHookState(harness, rawID, cwd, transcriptPath)
+		session.RecordHookStateWithPID(harness, rawID, cwd, transcriptPath, pidVal)
 	}
 
 	state, stopReason, toolErr, pending := classifyHookEvent(harness, event, &in)
 	if state == "" {
 		_, _ = io.WriteString(stdout, "{}\n")
 		return 0, nil
-	}
-
-	var pidPtr *int
-	switch harness {
-	case "claude":
-		p := ClaudeProcessPID()
-		pidPtr = &p
-	case "codex":
-		p := os.Getppid()
-		pidPtr = &p
 	}
 
 	sessName := EnvSessionName(harness)

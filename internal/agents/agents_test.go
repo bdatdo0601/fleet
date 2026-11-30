@@ -260,3 +260,126 @@ func TestNodeBrokerFailFastAndRPC(t *testing.T) {
 		t.Fatalf("unexpected RPC result: %+v", out)
 	}
 }
+
+func TestTouchDeviceSessionsOnlineSweepAndRecoveredErrors(t *testing.T) {
+	hub := openTestHub(t)
+	if err := hub.UpsertNode(NodeHello{Device: "laptop", Providers: DefaultProviderProfiles()}, true); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "claude",
+			Backend: BackendRex,
+			RawID:   "raw-hb-1",
+			Name:    "hb-task",
+			State:   "working",
+		},
+		EventKind: EventStateUpdate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Record a tool_error in turn 1, then complete turn 1 with a turn_digest.
+	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "claude",
+			Backend: BackendRex,
+			RawID:   "raw-hb-1",
+			State:   "working",
+		},
+		EventKind: EventToolError,
+		Summary:   "jq: temporary error",
+		Payload:   map[string]any{"turn_number": 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness:    "claude",
+			Backend:    BackendRex,
+			RawID:      "raw-hb-1",
+			State:      "idle",
+			LastDigest: &TurnDigest{TurnNumber: 1, FinalAssistant: "All done."},
+		},
+		EventKind: EventTurnDigest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, evts, err := hub.ListSessionEvents(sess.SessionID, []string{EventToolError}, 10)
+	if err != nil || len(evts) != 1 {
+		t.Fatalf("expected 1 tool_error event, got %+v err=%v", evts, err)
+	}
+	if rec, _ := evts[0].Payload["recovered_in_completed_turn"].(bool); !rec {
+		t.Fatalf("expected recovered_in_completed_turn=true, got %+v", evts[0].Payload)
+	}
+	detail, err := hub.GetSessionDetail(sess.SessionID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundRecovered bool
+	for _, ev := range detail.Events {
+		if ev.Kind == EventToolError {
+			foundRecovered, _ = ev.Payload["recovered_in_completed_turn"].(bool)
+		}
+	}
+	if !foundRecovered {
+		t.Fatalf("expected GetSessionDetail to annotate recovered tool_error")
+	}
+
+	// Age updated_at by 35 minutes (past AgentActiveSeconds=900, within AgentOnlineActiveSeconds=14400).
+	oldTS := time.Now().UTC().Add(-35 * time.Minute).Format("2006-01-02T15:04:05+00:00")
+	if _, err := hub.db.Exec("UPDATE sessions SET updated_at = ? WHERE session_id = ?", oldTS, sess.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	online := true
+	hub.SetOnlineDevicesFn(func() map[string]bool {
+		if online {
+			return map[string]bool{"laptop": true}
+		}
+		return map[string]bool{}
+	})
+	hub.SweepStaleSessions(time.Now().UTC())
+	stillAlive, err := hub.GetSession(sess.SessionID)
+	if err != nil || stillAlive.State == "closed" {
+		t.Fatalf("expected online device session to survive 35m sweep, got %+v err=%v", stillAlive, err)
+	}
+
+	// TouchDeviceSessions refreshes updated_at so even if device appears offline briefly, it stays live.
+	if err := hub.TouchDeviceSessions("laptop", []string{"raw-hb-1"}); err != nil {
+		t.Fatal(err)
+	}
+	online = false
+	hub.SweepStaleSessions(time.Now().UTC())
+	touched, err := hub.GetSession(sess.SessionID)
+	if err != nil || touched.State == "closed" {
+		t.Fatalf("expected touched session to stay live, got %+v err=%v", touched, err)
+	}
+
+	// Once offline and older than AgentIdleActiveSeconds (3600s), sweep closes it with stale_timeout;
+	// a later snapshot revives it and clears close_reason.
+	veryOldTS := time.Now().UTC().Add(-2 * time.Hour).Format("2006-01-02T15:04:05+00:00")
+	if _, err := hub.db.Exec("UPDATE sessions SET updated_at = ? WHERE session_id = ?", veryOldTS, sess.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	hub.SweepStaleSessions(time.Now().UTC())
+	staleClosed, _ := hub.GetSession(sess.SessionID)
+	if staleClosed.State != "closed" || staleClosed.CloseReason != "stale_timeout" {
+		t.Fatalf("expected stale_timeout close, got %+v", staleClosed)
+	}
+	if err := hub.ApplyNodeSnapshot("laptop", NodeSnapshot{
+		FullSync: true,
+		Sessions: []SessionSnapshot{{
+			Harness: "claude",
+			Backend: BackendRex,
+			RawID:   "raw-hb-1",
+			State:   "working",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revived, _ := hub.GetSession(sess.SessionID)
+	if revived.State != "working" || revived.CloseReason != "" {
+		t.Fatalf("expected stale_timeout session to revive with cleared close_reason, got %+v", revived)
+	}
+}

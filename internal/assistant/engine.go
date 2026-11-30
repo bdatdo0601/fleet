@@ -28,6 +28,9 @@ const (
 
 	// FrontierEscalationTool is the synthetic HITL approval tool name used when gating frontier model escalation.
 	FrontierEscalationTool = "frontier_escalation"
+
+	// SilentTurnToken instructs an agent_watch or event turn to finish silently without posting to chat.
+	SilentTurnToken = "NO_REPLY"
 )
 
 var (
@@ -79,6 +82,7 @@ type turnOptions struct {
 	TriggerSource           string
 	TriggerUserText         string
 	ReplyToExternalID       string
+	EphemeralUserPrompt     string
 	EphemeralToolResult     *ephemeralToolResult
 	InitialWidgets          []WidgetPayload
 	ClientContext           *ClientContext
@@ -1506,7 +1510,12 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
 		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
 	}
-	if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText, ev.ID); nonChatID > 0 {
+	ephemeralUserPrompt := ""
+	if ev.Source == "agent_watch" {
+		if strings.TrimSpace(userText) != "" {
+			ephemeralUserPrompt = "[agent_watch] " + userText
+		}
+	} else if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText, ev.ID); nonChatID > 0 {
 		msgID = nonChatID
 	}
 	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
@@ -1531,6 +1540,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		TriggerSource:           trigSource,
 		TriggerUserText:         userText,
 		ReplyToExternalID:       replyToExt,
+		EphemeralUserPrompt:     ephemeralUserPrompt,
 		ClientContext:           clientCtx,
 	})
 }
@@ -1929,9 +1939,26 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	model := route.Model
 	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
 	clientCtxLine := e.buildTurnClientContextLine(source, opts)
+	if opts.TopicID != "" {
+		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
+			sessLine := "[Active Fleet sessions bound to this topic: " + strings.Join(top.ActiveSessions, ", ") + "]"
+			if clientCtxLine != "" {
+				clientCtxLine += "\n" + sessLine
+			} else {
+				clientCtxLine = sessLine
+			}
+		}
+	}
 	msgs := e.buildPromptMessagesWithContext(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
 		msgs = append(msgs, ChatMessage{Role: "user", Content: userText + "\n" + clientCtxLine})
+	}
+	if strings.TrimSpace(opts.EphemeralUserPrompt) != "" {
+		ephem := opts.EphemeralUserPrompt
+		if clientCtxLine != "" {
+			ephem += "\n" + clientCtxLine
+		}
+		msgs = append(msgs, ChatMessage{Role: "user", Content: ephem})
 	}
 	if ar := opts.EphemeralToolResult; ar != nil {
 		msgs = append(msgs,
@@ -1971,6 +1998,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	var toolsDirty atomic.Bool
 	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets, ToolsDirty: &toolsDirty}
 
+	canBeSilent := source == "agent_watch" || source == "event"
 	var totalUsage StreamUsage
 	for round := range maxToolRounds {
 		if err := ctx.Err(); err != nil {
@@ -1984,8 +2012,23 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			r.ActiveTools = nil
 		})
 		streamed := false
+		streamingOpen := !canBeSilent
+		var deltaBuf strings.Builder
 		turn, err := e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
-			if !streamed && delta != "" {
+			if delta == "" {
+				return
+			}
+			if !streamingOpen {
+				deltaBuf.WriteString(delta)
+				cur := deltaBuf.String()
+				if len(cur) <= 24 && couldMatchSilentPrefix(cur) {
+					return
+				}
+				streamingOpen = true
+				delta = cur
+				deltaBuf.Reset()
+			}
+			if !streamed {
 				streamed = true
 				e.updateActiveRun(activeKey, func(r *ActiveRun) {
 					r.Phase = "streaming"
@@ -2002,6 +2045,17 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		totalUsage.CostUSD += turn.Usage.CostUSD
 
 		if len(turn.ToolCalls) == 0 {
+			if isSilentTurnContent(source, turn.Content) {
+				e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+				if opts.EventID > 0 {
+					e.clearActiveRunByEvent(opts.EventID)
+				}
+				e.publishEvent(StreamEvent{Type: "run_silent", ChannelID: ch.ID, TopicID: opts.TopicID})
+				if opts.TopicID != "" {
+					e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
+				}
+				return nil
+			}
 			if route.BorderlineProb > 0 {
 				widgets = append(widgets, buildFrontierRetryWidget(route.CleanText, cfg.Models.Frontier, route.BorderlineProb))
 			}
@@ -2383,6 +2437,28 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	_ = e.sendApprovalToDiscord(ctx, e.Config(), ch, apr)
 	return nil
+}
+
+func isSilentTurnContent(source, content string) bool {
+	if source != "agent_watch" && source != "event" {
+		return false
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || strings.EqualFold(trimmed, SilentTurnToken) {
+		return true
+	}
+	cleaned := strings.Trim(trimmed, "`*_ \t\r\n.")
+	return strings.EqualFold(cleaned, SilentTurnToken)
+}
+
+func couldMatchSilentPrefix(raw string) bool {
+	cleaned := strings.Trim(strings.TrimSpace(raw), "`*_.")
+	if cleaned == "" {
+		return true
+	}
+	low := strings.ToLower(cleaned)
+	tok := strings.ToLower(SilentTurnToken)
+	return strings.HasPrefix(tok, low) || low == tok
 }
 
 func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, model, content string, usage StreamUsage, widgets []WidgetPayload, opts turnOptions) error {

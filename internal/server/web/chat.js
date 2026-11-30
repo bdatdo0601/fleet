@@ -2909,7 +2909,7 @@ export async function renderChat(main, ctx, sub) {
       }
       return;
     }
-    if (type === "message" || type === "message_done" || type === "approval" || type === "approval_decided" || type === "channel_reset" || type === "grant_updated" || type === "run_cancelled") {
+    if (type === "message" || type === "message_done" || type === "approval" || type === "approval_decided" || type === "channel_reset" || type === "grant_updated" || type === "run_cancelled" || type === "run_silent") {
       if (d.channel_id === activeChannel) {
         const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
         if (type === "channel_reset" || (!tid && activeStreams.size === 1)) {

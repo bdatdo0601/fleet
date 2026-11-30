@@ -80,15 +80,21 @@ type NodeInfo struct {
 	LiveSessions int               `json:"live_sessions"`
 }
 
+// NodeHeartbeat refreshes liveness timestamps on the lighthouse for active sessions on a connected node.
+type NodeHeartbeat struct {
+	RawIDs []string `json:"raw_ids"`
+}
+
 // NodeFrame is the multiplexed JSON envelope exchanged over `/v1/node/ws`.
 type NodeFrame struct {
-	Type     string          `json:"type"` // hello | snapshot | event | rpc_req | rpc_resp | ping | pong
-	Hello    *NodeHello      `json:"hello,omitempty"`
-	Snapshot *NodeSnapshot   `json:"snapshot,omitempty"`
-	Event    *NodeEventPush  `json:"event,omitempty"`
-	RPCReq   *RPCRequest     `json:"rpc_req,omitempty"`
-	RPCResp  *RPCResponse    `json:"rpc_resp,omitempty"`
-	Raw      json.RawMessage `json:"raw,omitempty"`
+	Type      string          `json:"type"` // hello | snapshot | heartbeat | event | rpc_req | rpc_resp | ping | pong
+	Hello     *NodeHello      `json:"hello,omitempty"`
+	Snapshot  *NodeSnapshot   `json:"snapshot,omitempty"`
+	Heartbeat *NodeHeartbeat  `json:"heartbeat,omitempty"`
+	Event     *NodeEventPush  `json:"event,omitempty"`
+	RPCReq    *RPCRequest     `json:"rpc_req,omitempty"`
+	RPCResp   *RPCResponse    `json:"rpc_resp,omitempty"`
+	Raw       json.RawMessage `json:"raw,omitempty"`
 }
 
 // NodeHello is sent immediately by `fleet node` when `/v1/node/ws` connects.

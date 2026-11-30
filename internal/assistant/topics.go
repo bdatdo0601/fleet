@@ -410,6 +410,9 @@ func formatTopicSnapshot(t Topic, msgs []Message, pendingCount int, now time.Tim
 		"summary":                  truncateText(cmp.Or(t.Summary, t.Title), 180),
 		"recent_turns":             recentTurns,
 	}
+	if len(t.ActiveSessions) > 0 {
+		stateObj["active_sessions"] = t.ActiveSessions
+	}
 	return criterion, stateObj, meta
 }
 
@@ -422,7 +425,7 @@ func (e *Engine) buildTopicClassificationInputs(
 	now := time.Now().UTC()
 	pendingByTopic := e.store.PendingApprovalsByTopic(ch.ID)
 	criteria := make(map[string]string, len(candidates)+1)
-	criteria["new_topic"] = "Start a brand new topic ONLY if this clearly begins an unrelated subject (not a follow-up, short reply, or clarification to any ongoing topic)"
+	criteria["new_topic"] = "Start a brand new topic if this begins an unrelated subject or a new coding/agent task targeting a different repo or goal (not a follow-up, short reply, or clarification to any ongoing topic)"
 	topicSummaryList := make([]map[string]any, 0, len(candidates))
 	candSet := make(map[string]Topic, len(candidates))
 	metaMap := make(map[string]topicCandidateMeta, len(candidates))
@@ -796,7 +799,53 @@ func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Chann
 	})
 }
 
+func (e *Engine) bindTopicSession(topicID string, refs ...string) {
+	cleanTopic := strings.TrimSpace(topicID)
+	if cleanTopic == "" || e.store == nil {
+		return
+	}
+	var add []string
+	for _, r := range refs {
+		if c := strings.TrimSpace(r); c != "" {
+			add = append(add, c)
+		}
+	}
+	if len(add) == 0 {
+		return
+	}
+	top, err := e.store.GetTopic(cleanTopic)
+	if err != nil {
+		return
+	}
+	merged := normalizeSessionRefs(append(append([]string(nil), top.ActiveSessions...), add...))
+	if slices.Equal(merged, top.ActiveSessions) {
+		return
+	}
+	_, _ = e.store.UpdateTopic(cleanTopic, TopicPatch{ActiveSessions: &merged})
+}
+
 func topicMatchesWatch(t Topic, preview string, w AgentWatchInfo) bool {
+	if strings.TrimSpace(w.TopicID) != "" {
+		return strings.TrimSpace(w.TopicID) == t.ID
+	}
+	var targets []string
+	for _, cand := range []string{w.TargetSession, w.TargetName} {
+		if c := strings.ToLower(strings.TrimSpace(cand)); c != "" {
+			targets = append(targets, c)
+		}
+	}
+	if w.TargetDevice != "" && w.TargetName != "" {
+		targets = append(targets, strings.ToLower(strings.TrimSpace(w.TargetDevice)+"/"+strings.TrimSpace(w.TargetName)))
+	}
+	for _, bound := range t.ActiveSessions {
+		b := strings.ToLower(strings.TrimSpace(bound))
+		if b == "" {
+			continue
+		}
+		if slices.Contains(targets, b) {
+			return true
+		}
+	}
 	hay := strings.ToLower(t.Title + " " + t.Summary + " " + preview)
 	for _, needle := range []string{w.TargetName, w.TargetSession} {
 		n := strings.ToLower(strings.TrimSpace(needle))
@@ -879,7 +928,7 @@ func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]To
 		default:
 			tv.AttentionState = "open"
 			for _, w := range watches {
-				if topicMatchesWatch(t, prev, w) || len(topics) == 1 {
+				if topicMatchesWatch(t, prev, w) || (w.TopicID == "" && len(topics) == 1) {
 					tv.AttentionState = "waiting_agent"
 					break
 				}

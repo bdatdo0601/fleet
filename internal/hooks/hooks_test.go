@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -124,5 +126,82 @@ func TestRunHookSuppressesClaudeAndAgySubagents(t *testing.T) {
 
 	if forwarded != 0 {
 		t.Fatalf("expected 0 forwarded hooks for subagents, got %d", forwarded)
+	}
+}
+
+func TestRunHookSuppressesNestedChildInLiveRexSession(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-nested-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+
+	stateFile := filepath.Join(t.TempDir(), "rex.state.json")
+	t.Setenv("FLEET_SESSION_TARGET", "rex")
+	t.Setenv("FLEET_SESSION_NAME", "root-task")
+	t.Setenv("FLEET_SESSION_STATE_FILE", stateFile)
+
+	// Start an actual short-lived sleep process as the live root PID.
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	rootPID := cmd.Process.Pid
+
+	forwarded := 0
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		forwarded++
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	// 1. Root session records state file with rootPID.
+	t.Setenv("CLAUDE_PID", fmt.Sprintf("%d", rootPID))
+	var rootOut bytes.Buffer
+	rc, err := RunHook("claude", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"root-uuid","cwd":"/tmp/repo"}`), &rootOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("root RunHook failed: rc=%d err=%v", rc, err)
+	}
+	if forwarded != 1 {
+		t.Fatalf("expected root hook forwarded once, got %d", forwarded)
+	}
+
+	// 2. Child CLI spawned inside the root session inherits FLEET_SESSION_* with a different PID & session_id -> suppressed!
+	t.Setenv("CLAUDE_PID", fmt.Sprintf("%d", rootPID+9999))
+	var childOut bytes.Buffer
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"child-uuid","cwd":"/tmp/repo"}`), &childOut, "")
+	if err != nil || rc != 0 || strings.TrimSpace(childOut.String()) != "{}" {
+		t.Fatalf("expected nested child hook suppressed with {}, got rc=%d err=%v out=%q", rc, err, childOut.String())
+	}
+	if forwarded != 1 {
+		t.Fatalf("expected nested child hook NOT forwarded, got forwarded=%d", forwarded)
+	}
+	rawState, err := os.ReadFile(stateFile)
+	if err != nil || !strings.Contains(string(rawState), "root-uuid") {
+		t.Fatalf("expected state file to preserve root-uuid, got %q err=%v", string(rawState), err)
+	}
+
+	// 3. Once rootPID exits, a restarted/resumed session can register cleanly.
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
+	var nextOut bytes.Buffer
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"next-uuid","cwd":"/tmp/repo"}`), &nextOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("post-exit RunHook failed: rc=%d err=%v", rc, err)
+	}
+	if forwarded != 2 {
+		t.Fatalf("expected post-exit session forwarded, got forwarded=%d", forwarded)
 	}
 }
