@@ -1,0 +1,163 @@
+#!/bin/sh
+set -eu
+
+HOOK_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=_common.sh
+. "$HOOK_DIR/_common.sh"
+setup_hook_path
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+cd "$REPO_ROOT"
+
+TMPDIR_HOOK=$(mktemp -d "${TMPDIR:-/tmp}/fleet-pre-commit.XXXXXX")
+cleanup() {
+	rm -rf "$TMPDIR_HOOK"
+}
+trap cleanup EXIT INT TERM
+
+has_go_files() {
+	for _gf in "$1"/*.go; do
+		[ -e "$_gf" ] && return 0
+	done
+	return 1
+}
+
+git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR >"$TMPDIR_HOOK/staged_existing"
+git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD >"$TMPDIR_HOOK/staged_all"
+
+if [ ! -s "$TMPDIR_HOOK/staged_all" ]; then
+	exit 0
+fi
+
+: >"$TMPDIR_HOOK/go_clean"
+: >"$TMPDIR_HOOK/go_partial"
+: >"$TMPDIR_HOOK/go_pkgs_raw"
+: >"$TMPDIR_HOOK/web_js"
+: >"$TMPDIR_HOOK/shell_files"
+
+run_all_go_pkgs=0
+has_unstaged_go=0
+run_web_test=0
+
+while IFS= read -r f; do
+	[ -n "$f" ] || continue
+	case "$f" in
+	*.go)
+		if git diff --quiet -- "$f"; then
+			printf '%s\n' "$f" >>"$TMPDIR_HOOK/go_clean"
+		else
+			printf '%s\n' "$f" >>"$TMPDIR_HOOK/go_partial"
+			has_unstaged_go=1
+		fi
+		;;
+	internal/server/web/*.js)
+		printf '%s\n' "$f" >>"$TMPDIR_HOOK/web_js"
+		;;
+	shell/gauth.zsh | bin/ssh-harden | .githooks/*)
+		printf '%s\n' "$f" >>"$TMPDIR_HOOK/shell_files"
+		;;
+	esac
+done <"$TMPDIR_HOOK/staged_existing"
+
+while IFS= read -r f; do
+	[ -n "$f" ] || continue
+	case "$f" in
+	go.mod | go.sum | .golangci.yml)
+		run_all_go_pkgs=1
+		;;
+	*.go)
+		dir=$(dirname -- "$f")
+		if has_go_files "$dir"; then
+			if [ "$dir" = "." ]; then
+				printf '.\n' >>"$TMPDIR_HOOK/go_pkgs_raw"
+			else
+				printf './%s\n' "$dir" >>"$TMPDIR_HOOK/go_pkgs_raw"
+			fi
+		fi
+		if [ -e "$f" ] && ! git diff --quiet -- "$f"; then
+			has_unstaged_go=1
+		fi
+		;;
+	internal/server/web/* | internal/server/web_test.mjs)
+		run_web_test=1
+		;;
+	esac
+done <"$TMPDIR_HOOK/staged_all"
+
+if [ -s "$TMPDIR_HOOK/go_clean" ] || [ -s "$TMPDIR_HOOK/go_partial" ]; then
+	require_tool golangci-lint "brew install golangci-lint"
+fi
+
+if [ -s "$TMPDIR_HOOK/go_clean" ]; then
+	set --
+	while IFS= read -r f; do
+		set -- "$@" "$f"
+	done <"$TMPDIR_HOOK/go_clean"
+	fmt_diff=$(golangci-lint fmt --diff "$@")
+	if [ -n "$fmt_diff" ]; then
+		printf '%s\n' "$fmt_diff"
+		printf "Run 'make fmt' to fix formatting.\n" >&2
+		exit 1
+	fi
+fi
+
+if [ -s "$TMPDIR_HOOK/go_partial" ]; then
+	while IFS= read -r f; do
+		git show ":$f" >"$TMPDIR_HOOK/staged.go"
+		golangci-lint fmt --stdin <"$TMPDIR_HOOK/staged.go" >"$TMPDIR_HOOK/formatted.go"
+		if ! cmp -s "$TMPDIR_HOOK/staged.go" "$TMPDIR_HOOK/formatted.go"; then
+			printf 'Formatting diff for staged %s:\n' "$f" >&2
+			diff -u --label "a/$f" --label "b/$f" "$TMPDIR_HOOK/staged.go" "$TMPDIR_HOOK/formatted.go" || true
+			printf "Run 'make fmt' to fix formatting.\n" >&2
+			exit 1
+		fi
+	done <"$TMPDIR_HOOK/go_partial"
+fi
+
+if [ "$run_all_go_pkgs" = "1" ] || [ -s "$TMPDIR_HOOK/go_pkgs_raw" ]; then
+	require_tool go "install Go (see go.mod)"
+	require_tool golangci-lint "brew install golangci-lint"
+	if [ "$has_unstaged_go" = "1" ]; then
+		printf 'Note: package-level Go checks include unstaged working-tree edits.\n' >&2
+	fi
+	if [ "$run_all_go_pkgs" = "1" ]; then
+		set -- ./...
+	else
+		sort -u "$TMPDIR_HOOK/go_pkgs_raw" >"$TMPDIR_HOOK/go_pkgs"
+		set --
+		while IFS= read -r pkg; do
+			set -- "$@" "$pkg"
+		done <"$TMPDIR_HOOK/go_pkgs"
+	fi
+	go vet "$@"
+	fix_diff=$(go fix -diff "$@")
+	if [ -n "$fix_diff" ]; then
+		printf '%s\n' "$fix_diff"
+		printf "Run 'go fix ./...' to apply fixes.\n" >&2
+		exit 1
+	fi
+	golangci-lint run "$@"
+fi
+
+if [ -s "$TMPDIR_HOOK/web_js" ] || [ "$run_web_test" = "1" ]; then
+	require_tool node "install Node 22"
+fi
+
+if [ -s "$TMPDIR_HOOK/web_js" ]; then
+	while IFS= read -r f; do
+		node --check "$f"
+	done <"$TMPDIR_HOOK/web_js"
+fi
+
+if [ "$run_web_test" = "1" ] && [ -f internal/server/web_test.mjs ]; then
+	node --test internal/server/web_test.mjs
+fi
+
+if [ -s "$TMPDIR_HOOK/shell_files" ]; then
+	require_tool shellcheck "brew install shellcheck"
+	set --
+	while IFS= read -r f; do
+		set -- "$@" "$f"
+	done <"$TMPDIR_HOOK/shell_files"
+	shellcheck "$@"
+fi

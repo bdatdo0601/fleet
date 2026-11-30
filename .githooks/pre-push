@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+HOOK_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=_common.sh
+. "$HOOK_DIR/_common.sh"
+setup_hook_path
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+TMPDIR_HOOK=$(mktemp -d "${TMPDIR:-/tmp}/fleet-pre-push.XXXXXX")
+WORKTREE_DIR=""
+cleanup() {
+	if [ -n "$WORKTREE_DIR" ] && [ -d "$WORKTREE_DIR" ]; then
+		git worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || rm -rf "$WORKTREE_DIR"
+	fi
+	rm -rf "$TMPDIR_HOOK"
+}
+trap cleanup EXIT INT TERM
+
+: >"$TMPDIR_HOOK/shas_raw"
+local_sha=""
+while IFS=' ' read -r _local_ref local_sha _remote_ref _remote_sha || [ -n "${local_sha:-}" ]; do
+	if [ -n "${local_sha:-}" ] && [ "$local_sha" != "$ZERO_SHA" ]; then
+		printf '%s\n' "$local_sha" >>"$TMPDIR_HOOK/shas_raw"
+	fi
+	local_sha=""
+done
+
+if [ ! -s "$TMPDIR_HOOK/shas_raw" ]; then
+	exit 0
+fi
+
+sort -u "$TMPDIR_HOOK/shas_raw" >"$TMPDIR_HOOK/shas"
+
+check_ci_tools
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+cd "$REPO_ROOT"
+
+HEAD_SHA=$(git rev-parse HEAD 2>/dev/null || true)
+IS_CLEAN=0
+if git diff --quiet && git diff --cached --quiet; then
+	IS_CLEAN=1
+fi
+
+while IFS= read -r sha; do
+	if [ "$sha" = "$HEAD_SHA" ] && [ "$IS_CLEAN" = "1" ]; then
+		make check
+	else
+		printf 'Verifying %s in temporary detached worktree...\n' "$sha" >&2
+		WORKTREE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fleet-pre-push-wt.XXXXXX")
+		git worktree add --detach --quiet "$WORKTREE_DIR" "$sha"
+		make -C "$WORKTREE_DIR" check
+		git worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || rm -rf "$WORKTREE_DIR"
+		WORKTREE_DIR=""
+	fi
+done <"$TMPDIR_HOOK/shas"
