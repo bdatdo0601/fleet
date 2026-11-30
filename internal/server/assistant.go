@@ -435,6 +435,7 @@ func registerAssistantMessageRoutes(
 			Model         string                   `json:"model"`
 			FileIDs       []string                 `json:"file_ids"`
 			AutoApprove   bool                     `json:"auto_approve"`
+			SandboxMode   string                   `json:"sandbox_mode"`
 			TopicID       string                   `json:"topic_id"`
 			ReplyToID     int64                    `json:"reply_to_id"`
 			ForceNewTopic bool                     `json:"force_new_topic"`
@@ -454,6 +455,7 @@ func registerAssistantMessageRoutes(
 			ModelOverride: req.Model,
 			FileIDs:       req.FileIDs,
 			AutoApprove:   req.AutoApprove,
+			SandboxMode:   req.SandboxMode,
 			TopicID:       req.TopicID,
 			ReplyToID:     req.ReplyToID,
 			ForceNewTopic: req.ForceNewTopic,
@@ -916,6 +918,14 @@ func registerAssistantVaultRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"hits": hits})
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/vault/files", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		files, err := fleet.Assistant.ListVaultFiles(r.URL.Query().Get("vault"), r.URL.Query().Get("q"), queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"files": files})
+		return nil
+	}))
 	mux.HandleFunc("POST /v1/assistant/memory/observe", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Channel string `json:"channel"`
@@ -939,6 +949,14 @@ func registerAssistantVaultRoutes(
 		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
+	registerAssistantVaultGitRoutes(mux, fleet, route)
+}
+
+func registerAssistantVaultGitRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/assistant/vault/history", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		v, mount, err := fleet.Assistant.ResolveVault(r.URL.Query().Get("vault"))
 		if err != nil {
@@ -1074,6 +1092,68 @@ func registerAssistantSandboxRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "channel": ch, "clear_output": req.ClearOutput})
+		return nil
+	}))
+	registerAssistantSandboxWorkspaceRoutes(mux, fleet, route)
+}
+
+func registerAssistantSandboxWorkspaceRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/sandbox/files", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
+		listing, err := fleet.Assistant.ListSandboxWorkspace(ch)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, listing)
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/sandbox/file", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
+		relPath := r.URL.Query().Get("path")
+		name, mimeType, fh, err := fleet.Assistant.OpenSandboxFile(ch, relPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = fh.Close() }()
+		w.Header().Set("Content-Type", cmp.Or(mimeType, "application/octet-stream"))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, no-store")
+		disp := "attachment"
+		if queryBool(r, "inline") && assistant.IsSafeInlinePreviewMIME(mimeType) {
+			disp = "inline"
+		}
+		w.Header().Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": name}))
+		http.ServeContent(w, r, name, time.Time{}, fh)
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/sandbox/file", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
+		relPath := r.URL.Query().Get("path")
+		if err := fleet.Assistant.DeleteSandboxFile(ch, relPath); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "channel": ch, "path": relPath})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/sandbox/vault-import", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Channel   string `json:"channel"`
+			Vault     string `json:"vault"`
+			VaultPath string `json:"vault_path"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		ch := cmp.Or(strings.TrimSpace(req.Channel), "general")
+		rec, err := fleet.Assistant.ImportVaultFileToSandbox(ch, req.Vault, req.VaultPath)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"file": rec})
 		return nil
 	}))
 }

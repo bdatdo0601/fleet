@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -125,14 +127,39 @@ type FleetDeps interface {
 	UnsubscribeEvents(ch chan events.Event)
 }
 
+type publishedPathTracker struct {
+	mu    sync.Mutex
+	paths map[string]bool
+}
+
+func (p *publishedPathTracker) markPublished(rel string) bool {
+	if p == nil {
+		return true
+	}
+	clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/work/")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.paths == nil {
+		p.paths = make(map[string]bool)
+	}
+	if p.paths[clean] {
+		return false
+	}
+	p.paths[clean] = true
+	return true
+}
+
 type toolExecContext struct {
-	ChannelID  string
-	TopicID    string
-	Source     string
-	Config     Config
-	BypassHITL bool
-	Widgets    *[]WidgetPayload
-	ToolsDirty *atomic.Bool
+	ChannelID    string
+	TopicID      string
+	Source       string
+	Config       Config
+	BypassHITL   bool
+	SandboxMode  string
+	Widgets      *[]WidgetPayload
+	PendingMedia *[]ContentPart
+	Published    *publishedPathTracker
+	ToolsDirty   *atomic.Bool
 }
 
 type approvalRequiredError struct {
@@ -173,12 +200,16 @@ func makeToolSpec(name, desc string, params map[string]any) ToolSpec {
 }
 
 func (e *Engine) buildToolSpecs(ctx context.Context, channelID, topicID string) []ToolSpec {
+	return e.buildToolSpecsForMode(ctx, channelID, topicID, "")
+}
+
+func (e *Engine) buildToolSpecsForMode(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
 	cfg := e.Config()
 	specs := fleetToolSpecs()
 	specs = append(specs, configToolSpecs()...)
 	specs = append(specs, skillToolSpecs()...)
 	specs = append(specs, credentialAndMCPToolSpecs()...)
-	if cfg.Sandbox.Enabled {
+	if cfg.Sandbox.Enabled && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
 		specs = append(specs, sandboxToolSpecs()...)
 	}
 	if cfg.HostAccess.Enabled {
@@ -425,11 +456,18 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 			"category": strProp("Category (default API Credential)"), "url": strProp("Associated API/website URL"),
 			"fields": map[string]any{"type": "object", "description": "Field label->value pairs"},
 		}, "vault", "title")),
-		makeToolSpec("http_request_with_credential", "Perform an HTTP request injecting a 1Password secret (via configured alias or op_ref+item) into an allowlisted host without exposing the secret.", schemaObj(map[string]any{
-			"alias": strProp("Configured credential alias"), "op_ref": strProp("op://Vault/Item/field reference"),
-			"item": strProp("1Password item name (required with op_ref to enforce URL host allowlist)"), "vault": strProp("Optional 1Password vault"),
-			"method": strProp("HTTP method"), "url": strProp("Target URL"),
-			"body": strProp("Optional request body"),
+		makeToolSpec("http_request_with_credential", "Perform an HTTP request injecting a 1Password secret (alias or op_ref+item) or an OAuth MCP server Bearer token (oauth_server, e.g. \"google-gmail\") into an allowlisted host without exposing the secret. Optionally save binary or base64-JSON responses directly to sandbox /work/in/.", schemaObj(map[string]any{
+			"alias":                    strProp("Configured credential alias"),
+			"op_ref":                   strProp("op://Vault/Item/field reference"),
+			"item":                     strProp("1Password item name (required with op_ref to enforce URL host allowlist)"),
+			"vault":                    strProp("Optional 1Password vault"),
+			"oauth_server":             strProp("Configured OAuth MCP server name (e.g. \"google-gmail\", \"google-workspace\", \"google-calendar\") to inject its OAuth Bearer token"),
+			"method":                   strProp("HTTP method (default GET)"),
+			"url":                      strProp("Target URL"),
+			"headers":                  map[string]any{"type": "object", "description": "Optional non-secret HTTP request headers"},
+			"body":                     strProp("Optional request body"),
+			"save_to_sandbox":          strProp("Optional destination path inside sandbox /work (e.g. \"in/invoice.pdf\") to write binary response bytes directly"),
+			"decode_json_base64_field": strProp("Optional JSON field name (e.g. \"data\" for Gmail attachments.get) whose base64/base64url string is decoded before saving to save_to_sandbox"),
 		}, "url")),
 		makeToolSpec("mcp_list", "List configured external/internal MCP servers, their load_mode/status, and skill_bindings.", schemaObj(map[string]any{})),
 		makeToolSpec("mcp_activate", "Activate one or more configured on_demand MCP servers for the current topic so their mcp__<server>__<tool> tools become available on the next round.", schemaObj(map[string]any{
@@ -1275,61 +1313,226 @@ func (e *Engine) dispatchCredentialTool(ctx context.Context, name string, args m
 	}
 }
 
-func (e *Engine) execCredentialHTTPTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	alias := strArg(args, "alias")
-	opRef := strArg(args, "op_ref")
-	if opRef != "" {
-		item := strArg(args, "item")
-		if item == "" {
-			return nil, newErr("item is required when using op_ref", http.StatusBadRequest)
-		}
-		if !tctx.BypassHITL {
-			return nil, &approvalRequiredError{
-				ToolName:  "http_request_with_credential",
-				Summary:   fmt.Sprintf("Authenticated HTTP %s %s (1Password ref %s)", cmp.Or(strArg(args, "method"), "GET"), strArg(args, "url"), opRef),
-				RiskLevel: "credential_http",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
-			}
-		}
-		meta, err := GetOPItemMeta(ctx, e.opTokenPath, item, strArg(args, "vault"))
-		if err != nil {
-			return nil, err
-		}
-		var allowed []string
-		for _, rawURL := range meta.URLs {
-			if u, uErr := url.Parse(rawURL); uErr == nil && u.Hostname() != "" {
-				allowed = append(allowed, u.Hostname())
-			}
-		}
-		if len(allowed) == 0 {
-			return nil, newErr(fmt.Sprintf("1Password item %q has no URLs configured for host allowlist", item), http.StatusForbidden)
-		}
-		return ExecuteCredentialHTTP(ctx, tctx.Config, e.getOPReader(), nil, CredentialHTTPRequest{
-			OPRef:        opRef,
-			AllowedHosts: allowed,
-			Method:       strArg(args, "method"),
-			URL:          strArg(args, "url"),
-			Body:         strArg(args, "body"),
-		})
+func (e *Engine) resolveSandboxSaveTarget(tctx *toolExecContext, rawDest string) (absDst, cleanRel string, err error) {
+	dest := strings.TrimSpace(rawDest)
+	if dest == "" {
+		return "", "", nil
 	}
-	cp, ok := findCredentialPolicy(tctx.Config, alias)
-	if !ok {
-		return nil, newErr(fmt.Sprintf("unknown credential alias %q", alias), http.StatusNotFound)
+	if !tctx.Config.Sandbox.Enabled || e.sandbox == nil || strings.EqualFold(strings.TrimSpace(tctx.SandboxMode), "off") {
+		return "", "", newErr("sandbox is disabled; cannot save response to sandbox", http.StatusBadRequest)
 	}
-	if cp.RequireApproval && !tctx.BypassHITL {
-		return nil, &approvalRequiredError{
+	trimmed := strings.TrimPrefix(filepath.ToSlash(dest), "/work/")
+	if !strings.Contains(trimmed, "/") {
+		trimmed = "in/" + SanitizeFileName(trimmed)
+	}
+	return e.sandbox.ResolveWorkPath(tctx.ChannelID, trimmed)
+}
+
+func (e *Engine) prepareOAuthCredentialRequest(ctx context.Context, oauthServer, rawArgs string, req CredentialHTTPRequest, tctx *toolExecContext) (CredentialHTTPRequest, *MCPServerConfig, error) {
+	srv, err := e.findMCPServer(oauthServer)
+	if err != nil {
+		return CredentialHTTPRequest{}, nil, err
+	}
+	if !srv.Enabled || srv.OAuth == nil || !srv.OAuth.Enabled {
+		return CredentialHTTPRequest{}, nil, newErr(fmt.Sprintf("MCP server %q does not have OAuth enabled", srv.Name), http.StatusBadRequest)
+	}
+	if e.mcp == nil || e.mcp.OAuth() == nil {
+		return CredentialHTTPRequest{}, nil, newErr("MCP OAuth manager unavailable", http.StatusServiceUnavailable)
+	}
+	method := strings.ToUpper(req.Method)
+	isRead := method == http.MethodGet || method == http.MethodHead
+	canAutoRead := srv.ApprovalPolicy == MCPApprovalPolicyWritesOnly || srv.ApprovalPolicy == MCPApprovalPolicyNone
+	if (!isRead || !canAutoRead) && !tctx.BypassHITL {
+		return CredentialHTTPRequest{}, nil, &approvalRequiredError{
 			ToolName:  "http_request_with_credential",
-			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (credential %s)", cmp.Or(strArg(args, "method"), "GET"), strArg(args, "url"), alias),
+			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (OAuth %s)", method, req.URL, srv.Name),
 			RiskLevel: "credential_http",
 			ArgsJSON:  cmp.Or(rawArgs, "{}"),
 		}
 	}
-	return ExecuteCredentialHTTP(ctx, tctx.Config, e.getOPReader(), nil, CredentialHTTPRequest{
-		Alias:  alias,
-		Method: strArg(args, "method"),
-		URL:    strArg(args, "url"),
-		Body:   strArg(args, "body"),
-	})
+	var allowed []string
+	if isGoogleMCPOAuth(srv) {
+		allowed = []string{"*.googleapis.com"}
+	} else if u, uErr := url.Parse(srv.URL); uErr == nil && u.Hostname() != "" {
+		allowed = []string{u.Hostname()}
+	}
+	if len(allowed) == 0 {
+		return CredentialHTTPRequest{}, nil, newErr(fmt.Sprintf("OAuth MCP server %q has no allowlisted API host", srv.Name), http.StatusForbidden)
+	}
+	tok, secrets, err := e.mcp.OAuth().GetAccessToken(ctx, srv, e.getOPReader(), false)
+	if err != nil {
+		return CredentialHTTPRequest{}, nil, err
+	}
+	req.Alias = srv.Name
+	req.BearerToken = tok
+	req.ScrubSecrets = secrets
+	req.AllowedHosts = allowed
+	return req, &srv, nil
+}
+
+func (e *Engine) prepareOPRefCredentialRequest(ctx context.Context, opRef string, args map[string]any, rawArgs string, req CredentialHTTPRequest, tctx *toolExecContext) (CredentialHTTPRequest, error) {
+	item := strArg(args, "item")
+	if item == "" {
+		return CredentialHTTPRequest{}, newErr("item is required when using op_ref", http.StatusBadRequest)
+	}
+	if !tctx.BypassHITL {
+		return CredentialHTTPRequest{}, &approvalRequiredError{
+			ToolName:  "http_request_with_credential",
+			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (1Password ref %s)", req.Method, req.URL, opRef),
+			RiskLevel: "credential_http",
+			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+		}
+	}
+	meta, err := GetOPItemMeta(ctx, e.opTokenPath, item, strArg(args, "vault"))
+	if err != nil {
+		return CredentialHTTPRequest{}, err
+	}
+	var allowed []string
+	for _, rawURL := range meta.URLs {
+		if u, uErr := url.Parse(rawURL); uErr == nil && u.Hostname() != "" {
+			allowed = append(allowed, u.Hostname())
+		}
+	}
+	if len(allowed) == 0 {
+		return CredentialHTTPRequest{}, newErr(fmt.Sprintf("1Password item %q has no URLs configured for host allowlist", item), http.StatusForbidden)
+	}
+	req.OPRef = opRef
+	req.AllowedHosts = allowed
+	return req, nil
+}
+
+func prepareAliasCredentialRequest(alias, rawArgs string, req CredentialHTTPRequest, tctx *toolExecContext) (CredentialHTTPRequest, error) {
+	cp, ok := findCredentialPolicy(tctx.Config, alias)
+	if !ok {
+		return CredentialHTTPRequest{}, newErr(fmt.Sprintf("unknown credential alias %q", alias), http.StatusNotFound)
+	}
+	if cp.RequireApproval && !tctx.BypassHITL {
+		return CredentialHTTPRequest{}, &approvalRequiredError{
+			ToolName:  "http_request_with_credential",
+			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (credential %s)", req.Method, req.URL, alias),
+			RiskLevel: "credential_http",
+			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+		}
+	}
+	req.Alias = alias
+	return req, nil
+}
+
+func (e *Engine) prepareCredentialHTTPRequest(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (CredentialHTTPRequest, *MCPServerConfig, error) {
+	alias := strArg(args, "alias")
+	opRef := strArg(args, "op_ref")
+	oauthServer := strArg(args, "oauth_server")
+	sources := 0
+	for _, s := range []string{alias, opRef, oauthServer} {
+		if s != "" {
+			sources++
+		}
+	}
+	if sources != 1 {
+		return CredentialHTTPRequest{}, nil, newErr("specify exactly one of alias, op_ref, or oauth_server", http.StatusBadRequest)
+	}
+	req := CredentialHTTPRequest{
+		Method:  cmp.Or(strArg(args, "method"), http.MethodGet),
+		URL:     strArg(args, "url"),
+		Headers: strMapArg(args, "headers"),
+		Body:    strArg(args, "body"),
+	}
+	if oauthServer != "" {
+		return e.prepareOAuthCredentialRequest(ctx, oauthServer, rawArgs, req, tctx)
+	}
+	if opRef != "" {
+		out, err := e.prepareOPRefCredentialRequest(ctx, opRef, args, rawArgs, req, tctx)
+		return out, nil, err
+	}
+	out, err := prepareAliasCredentialRequest(alias, rawArgs, req, tctx)
+	return out, nil, err
+}
+
+func (e *Engine) writeCredentialResponseToSandbox(res CredentialHTTPBinaryResult, secrets []string, absDst, cleanRel, decodeField string, maxBytes int64) (any, error) {
+	if res.Status >= 400 {
+		return nil, newErr(fmt.Sprintf("HTTP %d saving to sandbox: %s", res.Status, truncateText(scrubAllSecrets(string(res.Body), secrets), 400)), http.StatusBadGateway)
+	}
+	if res.Truncated {
+		return nil, newErr(fmt.Sprintf("response exceeds %d MB sandbox file limit", e.Config().Sandbox.MaxFileMB), http.StatusRequestEntityTooLarge)
+	}
+	outBytes := res.Body
+	if decodeField != "" {
+		var parsed map[string]any
+		if jErr := json.Unmarshal(res.Body, &parsed); jErr != nil {
+			return nil, newErr("expected JSON response for decode_json_base64_field: "+jErr.Error(), http.StatusBadGateway)
+		}
+		encoded, _ := parsed[decodeField].(string)
+		if strings.TrimSpace(encoded) == "" {
+			return nil, newErr(fmt.Sprintf("JSON field %q missing or empty in response", decodeField), http.StatusBadGateway)
+		}
+		var err error
+		outBytes, err = decodeBase64Payload(encoded)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if int64(len(outBytes)) > maxBytes {
+		return nil, newErr(fmt.Sprintf("decoded file exceeds %d MB sandbox file limit", e.Config().Sandbox.MaxFileMB), http.StatusRequestEntityTooLarge)
+	}
+	if err := os.MkdirAll(filepath.Dir(absDst), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(absDst, outBytes, 0o644); err != nil {
+		return nil, err
+	}
+	mimeType := detectFileMIME(cleanRel, res.ContentType, outBytes[:min(512, len(outBytes))])
+	return map[string]any{
+		"status":       res.Status,
+		"content_type": res.ContentType,
+		"sandbox_path": "/work/" + cleanRel,
+		"rel_path":     cleanRel,
+		"size_bytes":   len(outBytes),
+		"mime_type":    mimeType,
+		"is_image":     isSafeInlineImageMIME(mimeType),
+	}, nil
+}
+
+func (e *Engine) execCredentialHTTPTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+	saveTo := strArg(args, "save_to_sandbox")
+	decodeField := strArg(args, "decode_json_base64_field")
+	if decodeField != "" && saveTo == "" {
+		return nil, newErr("decode_json_base64_field requires save_to_sandbox", http.StatusBadRequest)
+	}
+	absDst, cleanRel, err := e.resolveSandboxSaveTarget(tctx, saveTo)
+	if err != nil {
+		return nil, err
+	}
+	req, oauthSrv, err := e.prepareCredentialHTTPRequest(ctx, args, rawArgs, tctx)
+	if err != nil {
+		return nil, err
+	}
+	maxBytes := e.maxSandboxFileBytes()
+	if saveTo != "" {
+		req.MaxResponseBytes = maxBytes
+		if decodeField != "" {
+			// Base64 JSON expands payload ~1.37x over raw file size.
+			req.MaxResponseBytes = (maxBytes * 2) + 64*1024
+		}
+	}
+	res, secrets, err := ExecuteCredentialHTTPBytes(ctx, tctx.Config, e.getOPReader(), e.credHTTPClient, req)
+	if err == nil && res.Status == http.StatusUnauthorized && oauthSrv != nil && e.mcp != nil && e.mcp.OAuth() != nil {
+		if tok, refSecrets, tokErr := e.mcp.OAuth().GetAccessToken(ctx, *oauthSrv, e.getOPReader(), true); tokErr == nil && tok != "" {
+			req.BearerToken = tok
+			req.ScrubSecrets = refSecrets
+			res, secrets, err = ExecuteCredentialHTTPBytes(ctx, tctx.Config, e.getOPReader(), e.credHTTPClient, req)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if saveTo == "" {
+		return map[string]any{
+			"status":       res.Status,
+			"content_type": res.ContentType,
+			"body":         scrubAllSecrets(string(res.Body), secrets),
+		}, nil
+	}
+	return e.writeCredentialResponseToSandbox(res, secrets, absDst, cleanRel, decodeField, maxBytes)
 }
 
 func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

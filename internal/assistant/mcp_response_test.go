@@ -2,12 +2,14 @@ package assistant
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -478,4 +480,55 @@ func TestMCPApprovalPolicyAndReadOnlyHint(t *testing.T) {
 func isApprovalErr(err error) bool {
 	_, ok := errors.AsType[*approvalRequiredError](err)
 	return ok
+}
+
+func TestMCPBinaryAndResourceStagingToSandbox(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	pngB64 := base64.StdEncoding.EncodeToString(makeTestPNGBytes(t, 12, 12))
+	pdfBytes := []byte("%PDF-1.4\nMCP Invoice\n")
+	pdfB64 := base64.StdEncoding.EncodeToString(pdfBytes)
+	rawEnvelope, _ := json.Marshal(map[string]any{
+		"content": []any{
+			map[string]any{"type": "text", "text": "Downloaded attachments:"},
+			map[string]any{"type": "image", "data": pngB64, "mimeType": "image/png"},
+			map[string]any{
+				"type": "resource",
+				"resource": map[string]any{
+					"uri":      "gmail-attachment://m1/invoice_85451301.pdf",
+					"mimeType": "application/pdf",
+					"blob":     pdfB64,
+				},
+			},
+		},
+	})
+
+	var media []ContentPart
+	out := eng.formatToolResultForLLMWithMedia("general", "mcp__gmail__download", string(rawEnvelope), &media)
+	if !strings.Contains(out, "Downloaded attachments:") {
+		t.Fatalf("expected text part preserved, got %q", out)
+	}
+	if !strings.Contains(out, "staged at /work/in/invoice_85451301.pdf") {
+		t.Fatalf("expected staged PDF path in output, got %q", out)
+	}
+	if countVisionImageParts(media) != 1 {
+		t.Fatalf("expected 1 image attached to PendingMedia, got %d", len(media))
+	}
+	workDir, _ := eng.sandbox.WorkDir("general")
+	gotPDF, err := os.ReadFile(filepath.Join(workDir, "in", "invoice_85451301.pdf"))
+	if err != nil || string(gotPDF) != string(pdfBytes) {
+		t.Fatalf("expected staged PDF bytes on disk, got %q err=%v", string(gotPDF), err)
+	}
 }

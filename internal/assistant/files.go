@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"io"
@@ -345,4 +346,121 @@ func (e *Engine) PublishSandboxFile(channelID, sandboxRelPath, title string) (As
 		Data:  map[string]any{"files": []any{fileWidgetEntry(rec)}},
 	}
 	return rec, widget, nil
+}
+
+// SandboxWorkspaceListing reports files currently staged inside a channel's /work workspace.
+type SandboxWorkspaceListing struct {
+	Channel string            `json:"channel"`
+	Enabled bool              `json:"enabled"`
+	In      []SandboxFileInfo `json:"in"`
+	Out     []SandboxFileInfo `json:"out"`
+	Root    []SandboxFileInfo `json:"root"`
+}
+
+// ImportVaultFileToSandbox copies a vault file into channel persistent storage and stages it in /work/in/.
+func (e *Engine) ImportVaultFileToSandbox(channelID, vaultName, vaultPath string) (AssistantFile, error) {
+	if strings.TrimSpace(vaultPath) == "" {
+		return AssistantFile{}, newErr("vault_path is required", http.StatusBadRequest)
+	}
+	v, _, err := e.ResolveVault(vaultName)
+	if err != nil {
+		return AssistantFile{}, err
+	}
+	data, err := v.ReadFileBytes(vaultPath, e.maxSandboxFileBytes())
+	if err != nil {
+		return AssistantFile{}, err
+	}
+	return e.SaveUploadedFile(channelID, filepath.Base(vaultPath), "", bytes.NewReader(data))
+}
+
+// ListSandboxWorkspace returns files inside /work/in, /work/out, and /work root for channelID.
+func (e *Engine) ListSandboxWorkspace(channelID string) (SandboxWorkspaceListing, error) {
+	ch := cmp.Or(strings.TrimSpace(channelID), "general")
+	cfg := e.Config()
+	res := SandboxWorkspaceListing{
+		Channel: ch,
+		Enabled: cfg.Sandbox.Enabled && e.sandbox != nil,
+		In:      []SandboxFileInfo{},
+		Out:     []SandboxFileInfo{},
+		Root:    []SandboxFileInfo{},
+	}
+	if e.sandbox == nil {
+		return res, nil
+	}
+	if inFiles, err := e.sandbox.ListFiles(ch, "in"); err == nil {
+		res.In = inFiles
+	} else {
+		return res, err
+	}
+	if outFiles, err := e.sandbox.ListFiles(ch, "out"); err == nil {
+		res.Out = outFiles
+	} else {
+		return res, err
+	}
+	if rootFiles, err := e.sandbox.ListFiles(ch, "."); err == nil {
+		for _, item := range rootFiles {
+			if item.IsDir && (item.Path == "in" || item.Path == "out") {
+				continue
+			}
+			res.Root = append(res.Root, item)
+		}
+	} else {
+		return res, err
+	}
+	return res, nil
+}
+
+// OpenSandboxFile opens a regular file inside a channel's /work workspace for preview or download.
+func (e *Engine) OpenSandboxFile(channelID, relPath string) (name, mimeType string, fh *os.File, err error) {
+	if e.sandbox == nil {
+		return "", "", nil, newErr("sandbox unavailable", http.StatusServiceUnavailable)
+	}
+	ch := cmp.Or(strings.TrimSpace(channelID), "general")
+	absPath, _, err := e.sandbox.ResolveWorkPath(ch, relPath)
+	if err != nil {
+		return "", "", nil, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", "", nil, newErr(fmt.Sprintf("sandbox file %q not found", relPath), http.StatusNotFound)
+		}
+		return "", "", nil, err
+	}
+	if info.IsDir() {
+		return "", "", nil, newErr("cannot download a directory", http.StatusBadRequest)
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", "", nil, err
+	}
+	fileName := filepath.Base(absPath)
+	detected := detectFileMIME(fileName, "", readHeadSample(absPath, 512))
+	return fileName, detected, f, nil
+}
+
+// DeleteSandboxFile removes a single regular file strictly inside /work/in/ or /work/out/.
+func (e *Engine) DeleteSandboxFile(channelID, relPath string) error {
+	if e.sandbox == nil {
+		return newErr("sandbox unavailable", http.StatusServiceUnavailable)
+	}
+	ch := cmp.Or(strings.TrimSpace(channelID), "general")
+	absPath, cleanRel, err := e.sandbox.ResolveWorkPath(ch, relPath)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(cleanRel, "in/") && !strings.HasPrefix(cleanRel, "out/") {
+		return newErr("only files inside in/ or out/ can be deleted", http.StatusForbidden)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return newErr(fmt.Sprintf("sandbox file %q not found", relPath), http.StatusNotFound)
+		}
+		return err
+	}
+	if info.IsDir() {
+		return newErr("cannot delete a directory", http.StatusBadRequest)
+	}
+	return os.Remove(absPath)
 }

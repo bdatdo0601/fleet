@@ -28,9 +28,12 @@ import {
   formatActivityHeadline,
   formatElapsedSince,
   formatMessageTime,
+  formatSandboxModeLabel,
   formatToolDuration,
+  nextSandboxMode,
   parseChatSub,
   reconcileMessageNodes,
+  renderSandboxRunCard,
   renderToolStepsDisclosure,
   resolveInitialFocusedTopic,
 } from "./web/chat.js";
@@ -1535,4 +1538,39 @@ test("resolveInitialFocusedTopic prevents message deep links from popping up top
     }),
     "",
   );
+});
+
+test("sandbox mode helpers cycle and format labels", () => {
+  assert.equal(nextSandboxMode("auto"), "force");
+  assert.equal(nextSandboxMode("force"), "off");
+  assert.equal(nextSandboxMode("off"), "auto");
+  assert.equal(formatSandboxModeLabel("auto"), "Sandbox: Auto");
+  assert.equal(formatSandboxModeLabel("force"), "Sandbox: Force");
+  assert.equal(formatSandboxModeLabel("off"), "Sandbox: Off");
+});
+
+test("renderSandboxRunCard builds collapsible execution card with code, stdout, stderr, and files", async () => {
+  await withMockDOM(() => {
+    const card = renderSandboxRunCard({
+      lang: "python",
+      code: "print(1+1)",
+      exit_code: 0,
+      duration_ms: 420,
+      stdout: "2",
+      stderr: "",
+      new_files: ["out/chart.png"],
+      contacted_hosts: [],
+      internet: false,
+    });
+    assert.equal(card.tagName, "DETAILS");
+    assert.equal(card.className, "sandbox-run-card");
+    const summary = card.children[0];
+    assert.equal(summary.tagName, "SUMMARY");
+    assert.ok(summary.textContent.includes("Python"));
+    assert.ok(summary.textContent.includes("ok"));
+    assert.ok(summary.textContent.includes("1 file"));
+    const body = card.children[1];
+    assert.ok(body.textContent.includes("print(1+1)"));
+    assert.ok(body.textContent.includes("out/chart.png"));
+  });
 });

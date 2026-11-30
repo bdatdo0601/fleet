@@ -1046,7 +1046,7 @@ func formatWidgetEmbedDescription(w WidgetPayload, dataMap map[string]any) strin
 
 func widgetToDiscordEmbed(w WidgetPayload, hasChoiceButtons bool) (map[string]any, bool) {
 	switch w.Kind {
-	case "tool_steps", "frontier_retry", "files":
+	case "tool_steps", "frontier_retry", "files", "sandbox_run":
 		return nil, false
 	case "html":
 		title := truncateText(cmp.Or(strings.TrimSpace(w.Title), "Interactive Widget"), 120)

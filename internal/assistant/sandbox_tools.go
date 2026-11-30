@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -21,6 +22,7 @@ func buildSandboxPromptSection(cfg Config) string {
 	b.WriteString("- Use `sandbox_*` tools for reading, analyzing, converting, or generating files (PDF, DOCX, XLSX, PPTX, CSV, static chart image files, OCR, archives); use `render_widget` for inline interactive Generative UI charts in `#chat`. Do NOT use `fleet_spawn_agent` for document/file tasks.\n")
 	b.WriteString("- Uploaded chat attachments are staged in `/work/in/`. Write generated deliverables to `/work/out/` and call `sandbox_publish_file` so the user receives a downloadable card/preview in `#chat`.\n")
 	b.WriteString("- Pre-installed offline tools: Python 3 (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), `pandoc`, `poppler-utils` (`pdftotext`, `pdftoppm`), `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv`.\n")
+	b.WriteString("- Visual media inspection: use `sandbox_view_media` to visually inspect PNG/JPEG/WebP/GIF images, render PDF pages (e.g. scanned receipts, charts, tables), or extract video keyframes into your vision context.\n")
 	if len(cfg.Sandbox.Profiles) > 0 {
 		fmt.Fprintf(&b, "- Enabled sandbox profiles: [%s]\n", strings.Join(cfg.Sandbox.Profiles, ", "))
 		for _, p := range cfg.Sandbox.Profiles {
@@ -62,6 +64,12 @@ func sandboxToolSpecs() []ToolSpec {
 			"path":      strProp("Path inside /work (e.g. out/summary.txt)"),
 			"max_bytes": intProp("Max bytes to read (default 65536)"),
 		}, "path")),
+		makeToolSpec("sandbox_view_media", "Visually inspect an image, PDF (rendered via pdftoppm), or video (keyframes via ffmpeg) inside sandbox /work by attaching rendered images to your vision context.", schemaObj(map[string]any{
+			"path":       strProp("Path inside /work (e.g. in/invoice.pdf, out/chart.png, in/clip.mp4)"),
+			"pages":      strProp("For PDFs: 1-based page numbers/ranges (e.g. \"1\", \"1-3\", \"2,4\"; default \"1-2\", max 4 pages)"),
+			"dpi":        intProp("For PDFs: render DPI (default 150, range 72-220)"),
+			"timestamps": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "For videos: timestamps (e.g. [\"00:00:01\", \"00:00:05\"], max 4 frames)"},
+		}, "path")),
 		makeToolSpec("sandbox_write_file", "Write UTF-8 text to a file inside sandbox /work.", schemaObj(map[string]any{
 			"path":    strProp("Path inside /work (e.g. script.py or out/notes.md)"),
 			"content": strProp("File text content"),
@@ -91,6 +99,9 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 	if !tctx.Config.Sandbox.Enabled {
 		return nil, newErr("sandbox is disabled; enable it in Assistant Settings", http.StatusBadRequest)
 	}
+	if strings.EqualFold(strings.TrimSpace(tctx.SandboxMode), "off") {
+		return nil, newErr("sandbox is disabled for this turn", http.StatusBadRequest)
+	}
 	if e.sandbox == nil {
 		return nil, newErr("sandbox manager unavailable", http.StatusServiceUnavailable)
 	}
@@ -105,6 +116,8 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 			return nil, err
 		}
 		return map[string]any{"path": strArg(args, "path"), "size_bytes": size, "truncated": truncated, "content": content}, nil
+	case "sandbox_view_media":
+		return e.execSandboxViewMediaTool(ctx, args, tctx)
 	case "sandbox_write_file":
 		rel, err := e.sandbox.WriteTextFile(tctx.ChannelID, strArg(args, "path"), strArg(args, "content"))
 		if err != nil {
@@ -112,11 +125,12 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 		}
 		return map[string]any{"path": rel, "status": "written"}, nil
 	case "sandbox_publish_file":
-		f, w, err := e.PublishSandboxFile(tctx.ChannelID, strArg(args, "path"), strArg(args, "title"))
+		relPath := strArg(args, "path")
+		f, w, err := e.PublishSandboxFile(tctx.ChannelID, relPath, strArg(args, "title"))
 		if err != nil {
 			return nil, err
 		}
-		if tctx.Widgets != nil {
+		if tctx.Widgets != nil && (tctx.Published == nil || tctx.Published.markPublished(relPath)) {
 			*tctx.Widgets = append(*tctx.Widgets, w)
 		}
 		return map[string]any{"published": true, "file": f}, nil
@@ -174,7 +188,318 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 			}
 		}
 	}
-	return e.sandbox.Exec(ctx, tctx.Config.Sandbox, tctx.ChannelID, req)
+	started := time.Now()
+	res, err := e.sandbox.Exec(ctx, tctx.Config.Sandbox, tctx.ChannelID, req)
+	if err != nil {
+		return nil, err
+	}
+	durMs := time.Since(started).Milliseconds()
+	e.recordSandboxRunWidget(tctx, req, res, durMs)
+	autoPublished := e.autoPublishSandboxImages(tctx, res.NewFiles)
+	return map[string]any{
+		"exit_code":            res.ExitCode,
+		"stdout":               res.Stdout,
+		"stderr":               res.Stderr,
+		"truncated":            res.Truncated,
+		"new_files":            res.NewFiles,
+		"contacted_hosts":      res.ContactedHosts,
+		"auto_published_files": autoPublished,
+	}, nil
+}
+
+func (e *Engine) recordSandboxRunWidget(tctx *toolExecContext, req SandboxExecRequest, res SandboxExecResult, durMs int64) {
+	if tctx == nil || tctx.Widgets == nil {
+		return
+	}
+	effLang := strings.ToLower(cmp.Or(strings.TrimSpace(req.Lang), "python"))
+	if strings.TrimSpace(req.Script) == "" && strings.TrimSpace(req.Command) != "" {
+		effLang = "sh"
+	}
+	*tctx.Widgets = append(*tctx.Widgets, WidgetPayload{
+		Kind:  "sandbox_run",
+		Title: fmt.Sprintf("%s · %dms", effLang, durMs),
+		Data: map[string]any{
+			"lang":            effLang,
+			"code":            truncateText(cmp.Or(strings.TrimSpace(req.Script), strings.TrimSpace(req.Command)), 4000),
+			"exit_code":       res.ExitCode,
+			"duration_ms":     durMs,
+			"stdout":          truncateText(res.Stdout, 4000),
+			"stderr":          truncateText(res.Stderr, 4000),
+			"truncated":       res.Truncated,
+			"new_files":       res.NewFiles,
+			"contacted_hosts": res.ContactedHosts,
+			"internet":        req.Internet,
+		},
+	})
+}
+
+func (e *Engine) autoPublishSandboxImages(tctx *toolExecContext, newFiles []string) []string {
+	if tctx == nil || tctx.Widgets == nil || len(newFiles) == 0 {
+		return nil
+	}
+	var published []string
+	var entries []any
+	for _, rel := range newFiles {
+		if len(published) >= maxVisionImagesPerMessage {
+			break
+		}
+		absPath, cleanRel, err := e.sandbox.ResolveWorkPath(tctx.ChannelID, rel)
+		if err != nil {
+			continue
+		}
+		mimeType := detectFileMIME(cleanRel, "", readHeadSample(absPath, 512))
+		if !isSafeInlineImageMIME(mimeType) {
+			continue
+		}
+		if tctx.Published != nil && !tctx.Published.markPublished(cleanRel) {
+			continue
+		}
+		f, w, pubErr := e.PublishSandboxFile(tctx.ChannelID, cleanRel, "")
+		if pubErr != nil {
+			continue
+		}
+		published = append(published, cleanRel)
+		if dm, ok := w.Data.(map[string]any); ok {
+			if rawList, ok := dm["files"].([]any); ok {
+				entries = append(entries, rawList...)
+				continue
+			}
+		}
+		entries = append(entries, fileWidgetEntry(f))
+	}
+	if len(entries) > 0 {
+		*tctx.Widgets = append(*tctx.Widgets, WidgetPayload{
+			Kind:  "files",
+			Title: "Generated Images",
+			Data:  map[string]any{"files": entries},
+		})
+	}
+	return published
+}
+
+func isVideoMIME(m string) bool {
+	base := normalizeMIMEType(m)
+	return strings.HasPrefix(base, "video/")
+}
+
+func (e *Engine) execSandboxViewMediaTool(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
+	relPath := strArg(args, "path")
+	if relPath == "" {
+		return nil, newErr("path is required", http.StatusBadRequest)
+	}
+	absPath, cleanRel, err := e.sandbox.ResolveWorkPath(tctx.ChannelID, relPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, newErr(fmt.Sprintf("sandbox file %q not found", relPath), http.StatusNotFound)
+		}
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, newErr(fmt.Sprintf("%q is a directory", relPath), http.StatusBadRequest)
+	}
+	mimeType := detectFileMIME(cleanRel, "", readHeadSample(absPath, 512))
+	if isSafeInlineImageMIME(mimeType) {
+		return e.attachSandboxImageForVision(cleanRel, absPath, mimeType, tctx)
+	}
+	if normalizeMIMEType(mimeType) == "application/pdf" {
+		return e.viewSandboxPDFPages(ctx, cleanRel, args, tctx)
+	}
+	if isVideoMIME(mimeType) {
+		return e.viewSandboxVideoFrames(ctx, cleanRel, mimeType, args, tctx)
+	}
+	return nil, newErr(fmt.Sprintf("sandbox_view_media supports images, PDFs, and videos (got %s)", mimeType), http.StatusBadRequest)
+}
+
+func (e *Engine) attachSandboxImageForVision(cleanRel, absPath, mimeType string, tctx *toolExecContext) (any, error) {
+	dataURI, outMIME, sizeBytes, err := encodeImageFileDataURI(absPath, mimeType, e.maxSandboxFileBytes())
+	if err != nil {
+		return nil, err
+	}
+	if tctx.PendingMedia != nil {
+		appendVisionMediaParts(tctx.PendingMedia, []ContentPart{
+			{Type: "text", Text: fmt.Sprintf("[Sandbox image /work/%s (%s, %s)]", cleanRel, formatByteSize(sizeBytes), outMIME)},
+			{Type: "image_url", ImageURL: &ImageURLPart{URL: dataURI, Detail: "auto"}},
+		})
+	}
+	return map[string]any{
+		"path":            cleanRel,
+		"mime_type":       outMIME,
+		"size_bytes":      sizeBytes,
+		"images_attached": 1,
+	}, nil
+}
+
+func (e *Engine) viewSandboxPDFPages(ctx context.Context, cleanRel string, args map[string]any, tctx *toolExecContext) (any, error) {
+	pages, err := parsePageRanges(strArg(args, "pages"), maxVisionPDFPages)
+	if err != nil {
+		return nil, err
+	}
+	dpi := min(max(intArg(args, "dpi", 150), 72), 220)
+	tag := randomScriptTag()
+	workDir, err := e.sandbox.WorkDir(tctx.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupSandboxViewArtifacts(workDir, tag)
+
+	payloadJSON, _ := json.Marshal(map[string]any{
+		"pdf":    "/work/" + cleanRel,
+		"pages":  pages,
+		"dpi":    dpi,
+		"prefix": "/work/.fleet_view_" + tag,
+	})
+	script := fmt.Sprintf(`import json, subprocess, sys
+cfg = json.loads(%q)
+for p in cfg["pages"]:
+    out_prefix = f"{cfg['prefix']}_p{p}"
+    proc = subprocess.run(
+        ["pdftoppm", "-png", "-singlefile", "-r", str(cfg["dpi"]), "-f", str(p), "-l", str(p), cfg["pdf"], out_prefix],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f"page {p}: {proc.stderr.strip()}\n")
+`, string(payloadJSON))
+
+	res, err := e.sandbox.Exec(ctx, tctx.Config.Sandbox, tctx.ChannelID, SandboxExecRequest{
+		Script:     script,
+		Lang:       "python",
+		TimeoutSec: 60,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 && strings.TrimSpace(res.Stderr) != "" {
+		return nil, newErr("failed to render PDF pages: "+strings.TrimSpace(res.Stderr), http.StatusBadRequest)
+	}
+
+	renderedIdx, attached := e.attachRenderedViewPNGs(
+		workDir,
+		func(i int) string { return fmt.Sprintf(".fleet_view_%s_p%d.png", tag, pages[i]) },
+		func(i int) string { return fmt.Sprintf("[Sandbox PDF /work/%s page %d]", cleanRel, pages[i]) },
+		len(pages),
+		tctx.PendingMedia,
+	)
+	rendered := make([]int, 0, len(renderedIdx))
+	for _, i := range renderedIdx {
+		rendered = append(rendered, pages[i])
+	}
+	if len(rendered) == 0 {
+		return nil, newErr(cmp.Or(strings.TrimSpace(res.Stderr), "no PDF pages rendered (check page range or pdftoppm availability)"), http.StatusBadRequest)
+	}
+	return map[string]any{
+		"path":            cleanRel,
+		"mime_type":       "application/pdf",
+		"pages_rendered":  rendered,
+		"dpi":             dpi,
+		"images_attached": attached,
+	}, nil
+}
+
+func (e *Engine) attachRenderedViewPNGs(
+	workDir string,
+	filenameAt func(int) string,
+	captionAt func(int) string,
+	count int,
+	pendingMedia *[]ContentPart,
+) ([]int, int) {
+	var matched []int
+	attached := 0
+	maxBytes := e.maxSandboxFileBytes()
+	for i := range count {
+		pngPath := filepath.Join(workDir, filenameAt(i))
+		if _, sErr := os.Stat(pngPath); sErr != nil {
+			continue
+		}
+		dataURI, _, _, encErr := encodeImageFileDataURI(pngPath, "image/png", maxBytes)
+		if encErr != nil {
+			continue
+		}
+		matched = append(matched, i)
+		if pendingMedia != nil {
+			appendVisionMediaParts(pendingMedia, []ContentPart{
+				{Type: "text", Text: captionAt(i)},
+				{Type: "image_url", ImageURL: &ImageURLPart{URL: dataURI, Detail: "auto"}},
+			})
+			attached++
+		}
+	}
+	return matched, attached
+}
+
+func (e *Engine) viewSandboxVideoFrames(ctx context.Context, cleanRel, mimeType string, args map[string]any, tctx *toolExecContext) (any, error) {
+	if !slices.Contains(tctx.Config.Sandbox.Profiles, "media") {
+		return nil, newErr("video frame extraction requires the \"media\" sandbox profile (ffmpeg)", http.StatusFailedDependency)
+	}
+	timestamps, err := validateVideoTimestamps(strSliceArg(args, "timestamps"), maxVisionVideoFrames)
+	if err != nil {
+		return nil, err
+	}
+	tag := randomScriptTag()
+	workDir, err := e.sandbox.WorkDir(tctx.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupSandboxViewArtifacts(workDir, tag)
+
+	payloadJSON, _ := json.Marshal(map[string]any{
+		"video":      "/work/" + cleanRel,
+		"timestamps": timestamps,
+		"prefix":     "/work/.fleet_view_" + tag,
+	})
+	script := fmt.Sprintf(`import json, subprocess, sys
+cfg = json.loads(%q)
+for idx, ts in enumerate(cfg["timestamps"]):
+    out_png = f"{cfg['prefix']}_f{idx}.png"
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-ss", ts, "-i", cfg["video"], "-frames:v", "1", "-q:v", "2", out_png],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f"{ts}: {proc.stderr.strip()}\n")
+`, string(payloadJSON))
+
+	res, err := e.sandbox.Exec(ctx, tctx.Config.Sandbox, tctx.ChannelID, SandboxExecRequest{
+		Script:     script,
+		Lang:       "python",
+		TimeoutSec: 60,
+	})
+	if err != nil {
+		return nil, err
+	}
+	matchedIdx, attached := e.attachRenderedViewPNGs(
+		workDir,
+		func(i int) string { return fmt.Sprintf(".fleet_view_%s_f%d.png", tag, i) },
+		func(i int) string { return fmt.Sprintf("[Sandbox video /work/%s frame @ %s]", cleanRel, timestamps[i]) },
+		len(timestamps),
+		tctx.PendingMedia,
+	)
+	extracted := make([]string, 0, len(matchedIdx))
+	for _, i := range matchedIdx {
+		extracted = append(extracted, timestamps[i])
+	}
+	if len(extracted) == 0 {
+		return nil, newErr(cmp.Or(strings.TrimSpace(res.Stderr), "no video frames extracted"), http.StatusBadRequest)
+	}
+	return map[string]any{
+		"path":            cleanRel,
+		"mime_type":       mimeType,
+		"timestamps":      extracted,
+		"images_attached": attached,
+	}, nil
+}
+
+func cleanupSandboxViewArtifacts(workDir, tag string) {
+	matches, err := filepath.Glob(filepath.Join(workDir, ".fleet_view_"+tag+"_*"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
 }
 
 func (e *Engine) execSandboxVaultBridgeTool(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {

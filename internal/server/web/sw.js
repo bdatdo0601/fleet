@@ -1,4 +1,4 @@
-const CACHE_NAME = "fleet-console-v26";
+const CACHE_NAME = "fleet-console-v27";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",

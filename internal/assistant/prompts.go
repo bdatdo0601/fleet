@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -321,6 +322,10 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 }
 
 func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision string) []ChatMessage {
+	return e.buildPromptMessagesWithSandboxMode(ctx, ch, tail, slashAliases, refContext, clientCtxLine, source, proactiveDecision, "")
+}
+
+func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string) []ChatMessage {
 	v, _ := e.vault()
 	var reflections, observations, fleetCtx string
 	var skills []Skill
@@ -362,8 +367,10 @@ func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Chan
 	if opSection := e.buildOPPromptSection(ctx); opSection != "" {
 		sysStatic.WriteString(opSection)
 	}
-	if sbSection := buildSandboxPromptSection(cfg); sbSection != "" {
-		sysStatic.WriteString(sbSection)
+	if !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
+		if sbSection := buildSandboxPromptSection(cfg); sbSection != "" {
+			sysStatic.WriteString(sbSection)
+		}
 	}
 	if hostSection := buildHostAccessPromptSection(cfg); hostSection != "" {
 		sysStatic.WriteString(hostSection)
@@ -397,17 +404,91 @@ func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Chan
 		parts[0].CacheControl = map[string]any{"type": "ephemeral"}
 	}
 	out := []ChatMessage{{Role: "system", Content: parts}}
-	return append(out, buildChatTurnMessages(tail, slashAliases, refContext, clientCtxLine)...)
+	return append(out, e.buildChatTurnMessages(tail, slashAliases, refContext, clientCtxLine)...)
 }
 
-func buildChatTurnMessages(tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
+func extractImageFileIDsFromWidgets(widgets []WidgetPayload) []string {
+	var ids []string
+	for _, w := range widgets {
+		if w.Kind != "files" {
+			continue
+		}
+		dataMap, ok := w.Data.(map[string]any)
+		if !ok {
+			continue
+		}
+		rawFiles, ok := dataMap["files"].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range rawFiles {
+			fm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			isImg, _ := fm["is_image"].(bool)
+			id, _ := fm["id"].(string)
+			if isImg && strings.TrimSpace(id) != "" {
+				ids = append(ids, strings.TrimSpace(id))
+			}
+		}
+	}
+	return ids
+}
+
+func (e *Engine) loadUserImageParts(widgets []WidgetPayload, remaining int) []ContentPart {
+	if remaining <= 0 || e == nil || e.store == nil {
+		return nil
+	}
+	ids := extractImageFileIDsFromWidgets(widgets)
+	if len(ids) == 0 {
+		return nil
+	}
+	maxBytes := e.maxSandboxFileBytes()
+	var parts []ContentPart
+	for _, id := range ids {
+		if len(parts) >= remaining {
+			break
+		}
+		f, err := e.store.GetFile(id)
+		if err != nil || f == nil || !isSafeInlineImageMIME(f.MimeType) {
+			continue
+		}
+		dataURI, _, _, encErr := encodeImageFileDataURI(f.StoragePath, f.MimeType, maxBytes)
+		if encErr != nil {
+			continue
+		}
+		parts = append(parts, ContentPart{
+			Type:     "image_url",
+			ImageURL: &ImageURLPart{URL: dataURI, Detail: "auto"},
+		})
+	}
+	return parts
+}
+
+func (e *Engine) buildChatTurnMessages(tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
 	out := make([]ChatMessage, 0, len(tail))
 	lastIdx := len(tail) - 1
+	lastUserIdx := -1
+	prevUserIdx := -1
+	for i, m := range slices.Backward(tail) {
+		if m.Role != "user" {
+			continue
+		}
+		if lastUserIdx < 0 {
+			lastUserIdx = i
+		} else {
+			prevUserIdx = i
+			break
+		}
+	}
+	remainingImgs := maxVisionImagesPerMessage
 	for i, m := range tail {
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
 		}
 		txt := m.Content
+		var imgParts []ContentPart
 		if m.Role == "user" {
 			_, _, txt = parseTurnDirectives(txt, slashAliases)
 			if i == lastIdx && strings.TrimSpace(refContext) != "" {
@@ -419,6 +500,17 @@ func buildChatTurnMessages(tail []Message, slashAliases map[string]string, refCo
 			if i == lastIdx && strings.TrimSpace(clientCtxLine) != "" {
 				txt += "\n" + clientCtxLine
 			}
+			if (i == lastUserIdx || i == prevUserIdx) && remainingImgs > 0 {
+				imgParts = e.loadUserImageParts(m.Widgets, remainingImgs)
+				remainingImgs -= len(imgParts)
+			}
+		}
+		if len(imgParts) > 0 {
+			parts := make([]ContentPart, 0, 1+len(imgParts))
+			parts = append(parts, ContentPart{Type: "text", Text: txt})
+			parts = append(parts, imgParts...)
+			out = append(out, ChatMessage{Role: m.Role, Content: parts})
+			continue
 		}
 		out = append(out, ChatMessage{Role: m.Role, Content: txt})
 	}
@@ -583,6 +675,7 @@ func (e *Engine) buildOPPromptSection(ctx context.Context) string {
 		b.WriteString("Accessible vaults: " + strings.Join(names, ", ") + "\n")
 	}
 	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential`, and `onepassword_store_item` to inspect item metadata/op:// references and inject credentials at runtime without ever requesting or displaying plaintext secrets.\n")
+	b.WriteString("To fetch authenticated binary attachments or API exports directly into sandbox `/work/in/` (e.g., Gmail PDFs via `gmail.googleapis.com/gmail/v1/users/me/messages/{id}/attachments/{attId}` with `decode_json_base64_field=\"data\"`, Drive files, or GitHub CI log zips) without spawning remote agents, call `http_request_with_credential` with `oauth_server` (e.g. `\"google-gmail\"`, `\"google-workspace\"`) or `alias` and `save_to_sandbox=\"in/<filename>\"`.\n")
 	b.WriteString("For external or internal MCP setup, use `mcp_list`, `mcp_activate`, `mcp_restart`, `mcp_configure` (approval-gated; pass secrets via `op://` in `env_refs`, `header_refs`, or `oauth.client_secret_op_ref`, never plaintext; for official Google Workspace MCPs use `transport: \"http\"` with primary `/mcp/v1` endpoints like `https://gmailmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, or `https://drivemcp.googleapis.com/mcp/v1` — Fleet supports `2026-07-28` form elicitation natively — and `oauth: {\"enabled\":true,\"provider\":\"google\",\"client_id\":\"...\",\"client_secret_op_ref\":\"op://...\",\"scopes\":[...]}`, NOT stdio wrappers like `uvx workspace-mcp`), `mcp_oauth_connect` (attaches an interactive sign-in card in `#chat` whenever OAuth sign-in or re-authorization is needed), and `mcp_test`.\n")
 	return b.String()
 }

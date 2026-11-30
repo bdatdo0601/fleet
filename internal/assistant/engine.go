@@ -44,6 +44,7 @@ type UserMessageOptions struct {
 	ModelOverride string
 	FileIDs       []string
 	AutoApprove   bool
+	SandboxMode   string
 	TopicID       string
 	ReplyToID     int64
 	ForceNewTopic bool
@@ -80,6 +81,7 @@ type turnOptions struct {
 	RetryReplaceMsgID       int64
 	TrackGrant              bool
 	AutoApprove             bool
+	SandboxMode             string
 	NotifyOnDone            bool
 	TriggerSource           string
 	TriggerUserText         string
@@ -235,19 +237,20 @@ type Engine struct {
 	discordMaxUploadBytes int64
 	discordReloadCh       chan struct{}
 
-	notifyCh      chan struct{}
-	localSem      chan struct{}
-	archiveMu     sync.Mutex
-	archiveRun    bool
-	titleMu       sync.Mutex
-	titleRefining map[string]bool
-	geoMu         sync.Mutex
-	geoCache      map[string]geoCacheEntry
-	runMu         sync.Mutex
-	activeRuns    map[string]*activeRunEntry
-	activeMCPMu   sync.RWMutex
-	activeMCP     map[string]map[string]bool
-	wg            sync.WaitGroup
+	notifyCh       chan struct{}
+	localSem       chan struct{}
+	archiveMu      sync.Mutex
+	archiveRun     bool
+	titleMu        sync.Mutex
+	titleRefining  map[string]bool
+	geoMu          sync.Mutex
+	geoCache       map[string]geoCacheEntry
+	runMu          sync.Mutex
+	activeRuns     map[string]*activeRunEntry
+	activeMCPMu    sync.RWMutex
+	activeMCP      map[string]map[string]bool
+	credHTTPClient *http.Client
+	wg             sync.WaitGroup
 }
 
 // Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
@@ -530,6 +533,61 @@ func (e *Engine) SearchVaultsContext(ctx context.Context, vaultName, query strin
 	return out, nil
 }
 
+// ListVaultFiles lists files across a specific mounted vault or all mounted vaults ("all" or empty).
+func (e *Engine) ListVaultFiles(vaultName, query string, limit int) ([]VaultFileInfo, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	target := strings.ToLower(strings.TrimSpace(vaultName))
+	if target != "" && target != "all" {
+		v, mount, err := e.ResolveVault(target)
+		if err != nil {
+			return nil, err
+		}
+		files, err := v.ListFiles(query, limit)
+		if err != nil {
+			return nil, err
+		}
+		for i := range files {
+			files[i].Vault = mount.Name
+		}
+		return files, nil
+	}
+	var out []VaultFileInfo
+	if pv, err := e.vault(); err == nil {
+		if files, lErr := pv.ListFiles(query, limit); lErr == nil {
+			for i := range files {
+				files[i].Vault = PrimaryVaultName
+			}
+			out = append(out, files...)
+		}
+	}
+	for _, m := range e.Config().ExtraVaults {
+		v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, ""))
+		if err != nil {
+			continue
+		}
+		files, lErr := v.ListFiles(query, limit)
+		if lErr != nil {
+			continue
+		}
+		for i := range files {
+			files[i].Vault = m.Name
+		}
+		out = append(out, files...)
+	}
+	slices.SortFunc(out, func(a, b VaultFileInfo) int {
+		if a.ModTimeNs != b.ModTimeNs {
+			return cmp.Compare(b.ModTimeNs, a.ModTimeNs)
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 // Subscribe registers an SSE subscriber channel.
 func (e *Engine) Subscribe() chan StreamEvent {
 	ch := make(chan StreamEvent, 64)
@@ -737,9 +795,24 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 	}
 }
 
+func normalizeSandboxMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "", nil
+	case "force", "off":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", newErr(fmt.Sprintf("invalid sandbox_mode %q (expected auto, force, or off)", raw), http.StatusBadRequest)
+	}
+}
+
 func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, bool, error) {
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
 	content = strings.TrimSpace(content)
+	sandboxMode, sbErr := normalizeSandboxMode(opts.SandboxMode)
+	if sbErr != nil {
+		return Message{}, InboxEvent{}, false, sbErr
+	}
 	source := cmp.Or(strings.TrimSpace(opts.Source), "web")
 	externalID := strings.TrimSpace(opts.ExternalID)
 	cleanIDs := normalizeStringListOrdered(opts.FileIDs)
@@ -809,6 +882,9 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	}
 	if opts.AutoApprove {
 		payload["auto_approve"] = true
+	}
+	if sandboxMode != "" {
+		payload["sandbox_mode"] = sandboxMode
 	}
 	if replyToID > 0 {
 		payload["reply_to_id"] = replyToID
@@ -1604,6 +1680,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
 	useGrant, _ := payload["use_grant"].(bool)
 	autoApprove, _ := payload["auto_approve"].(bool)
+	sandboxMode, _ := normalizeSandboxMode(strArg(payload, "sandbox_mode"))
 	notifyOnDone, _ := payload["notify_on_done"].(bool)
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
 	proactiveDecision := strArg(payload, "decision")
@@ -1622,6 +1699,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		RetryReplaceMsgID:       retryReplaceID,
 		TrackGrant:              useGrant,
 		AutoApprove:             autoApprove,
+		SandboxMode:             sandboxMode,
 		NotifyOnDone:            notifyOnDone,
 		TriggerSource:           trigSource,
 		TriggerUserText:         userText,
@@ -2031,7 +2109,15 @@ func (e *Engine) prepareTurnMessages(
 			}
 		}
 	}
-	msgs := e.buildPromptMessagesWithTurnContext(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision)
+	if opts.SandboxMode == "force" {
+		forceLine := "[Sandbox mode: FORCE — use `sandbox_exec` / `sandbox_*` tools to analyze files, perform calculations, or verify outputs.]"
+		if clientCtxLine != "" {
+			clientCtxLine += "\n" + forceLine
+		} else {
+			clientCtxLine = forceLine
+		}
+	}
+	msgs := e.buildPromptMessagesWithSandboxMode(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
 		msgs = append(msgs, ChatMessage{Role: "user", Content: userText + "\n" + clientCtxLine})
 	}
@@ -2139,7 +2225,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 	model := route.Model
 	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
-	tools := e.buildToolSpecs(ctx, ch.ID, opts.TopicID)
+	tools := e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 	activeKey := runKey(ch.ID, opts.TopicID)
 
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
@@ -2155,7 +2241,17 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
 	var turnSteps []ToolStep
 	var toolsDirty atomic.Bool
-	tctx := &toolExecContext{ChannelID: ch.ID, TopicID: opts.TopicID, Source: source, Config: cfg, BypassHITL: route.BypassHITL, Widgets: &widgets, ToolsDirty: &toolsDirty}
+	tctx := &toolExecContext{
+		ChannelID:   ch.ID,
+		TopicID:     opts.TopicID,
+		Source:      source,
+		Config:      cfg,
+		BypassHITL:  route.BypassHITL,
+		SandboxMode: opts.SandboxMode,
+		Widgets:     &widgets,
+		Published:   &publishedPathTracker{},
+		ToolsDirty:  &toolsDirty,
+	}
 
 	canBeSilent := isSilentTurnSource(source)
 	var totalUsage StreamUsage
@@ -2201,7 +2297,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		}
 		msgs = append(msgs, toolMsgs...)
 		if toolsDirty.Swap(false) {
-			tools = e.buildToolSpecs(ctx, ch.ID, opts.TopicID)
+			tools = e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 		}
 	}
 	if len(turnSteps) > 0 {
@@ -2215,6 +2311,7 @@ type toolBatchOutcome struct {
 	outStr  string
 	execErr error
 	widgets []WidgetPayload
+	media   []ContentPart
 	step    ToolStep
 }
 
@@ -2417,8 +2514,10 @@ func (e *Engine) executeSingleToolCall(
 		},
 	})
 	var localWidgets []WidgetPayload
+	var localMedia []ContentPart
 	localCtx := *tctx
 	localCtx.Widgets = &localWidgets
+	localCtx.PendingMedia = &localMedia
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
 	durMs := time.Since(startedAt).Milliseconds()
 	status := "ok"
@@ -2475,7 +2574,7 @@ func (e *Engine) executeSingleToolCall(
 			"tool_calls":  toolCount,
 		},
 	})
-	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, step: step}
+	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, media: localMedia, step: step}
 }
 
 func (e *Engine) executeToolBatch(
@@ -2509,13 +2608,17 @@ func (e *Engine) executeToolBatch(
 		return nil, nil, nil, err
 	}
 
-	toolMsgs := make([]ChatMessage, 0, len(calls))
+	toolMsgs := make([]ChatMessage, 0, len(calls)+1)
 	batchSteps := make([]ToolStep, 0, len(calls))
+	var batchMedia []ContentPart
 	for i, tc := range calls {
 		res := outcomes[i]
 		batchSteps = append(batchSteps, res.step)
 		if len(res.widgets) > 0 && tctx.Widgets != nil {
 			*tctx.Widgets = append(*tctx.Widgets, res.widgets...)
+		}
+		if len(res.media) > 0 {
+			appendVisionMediaParts(&batchMedia, res.media)
 		}
 		if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
 			return nil, batchSteps, aprErr, nil
@@ -2524,9 +2627,15 @@ func (e *Engine) executeToolBatch(
 		if res.execErr != nil {
 			outStr = fmt.Sprintf(`{"error":%q}`, res.execErr.Error())
 		} else {
-			outStr = e.formatToolResultForLLM(channelID, tc.Function.Name, outStr)
+			outStr = e.formatToolResultForLLMWithMedia(channelID, tc.Function.Name, outStr, &batchMedia)
 		}
 		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: outStr})
+	}
+	if len(batchMedia) > 0 {
+		parts := make([]ContentPart, 0, 1+len(batchMedia))
+		parts = append(parts, ContentPart{Type: "text", Text: "[Visual media loaded from tools/sandbox for inspection:]"})
+		parts = append(parts, batchMedia...)
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "user", Content: parts})
 	}
 	return toolMsgs, batchSteps, nil, nil
 }
