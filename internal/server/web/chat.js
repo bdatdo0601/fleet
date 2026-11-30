@@ -356,6 +356,95 @@ export function renderToolStepsDisclosure(steps, title = "") {
   return el("details", { className: "tool-steps-disclosure" }, summaryEl, listEl);
 }
 
+/**
+ * Cycle per-turn sandbox execution mode: auto -> force -> off -> auto.
+ */
+export function nextSandboxMode(cur) {
+  const norm = String(cur || "auto").toLowerCase();
+  if (norm === "auto" || norm === "") {
+    return "force";
+  }
+  if (norm === "force") {
+    return "off";
+  }
+  return "auto";
+}
+
+/**
+ * Format human-readable label for a per-turn sandbox mode.
+ */
+export function formatSandboxModeLabel(mode) {
+  const norm = String(mode || "auto").toLowerCase();
+  if (norm === "force") {
+    return "Sandbox: Force";
+  }
+  if (norm === "off") {
+    return "Sandbox: Off";
+  }
+  return "Sandbox: Auto";
+}
+
+/**
+ * Render a collapsible sandbox execution card (Onyx Code Interpreter style).
+ */
+export function renderSandboxRunCard(data, title = "") {
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+  const lang = String(data.lang || "python").toLowerCase();
+  const langLabel = lang === "sh" || lang === "bash" ? "Shell" : "Python";
+  const exitCode = Number(data.exit_code || 0);
+  const durMs = Number(data.duration_ms || 0);
+  const durLabel = durMs > 0 ? formatToolDuration(durMs) : "";
+  const newFiles = Array.isArray(data.new_files) ? data.new_files : [];
+  const hosts = Array.isArray(data.contacted_hosts) ? data.contacted_hosts : [];
+  const code = String(data.code || "").trim();
+  const stdout = String(data.stdout || "").trim();
+  const stderr = String(data.stderr || "").trim();
+
+  const summary = el(
+    "summary",
+    { className: "sandbox-run-summary" },
+    el("span", { className: "sandbox-lang-pill mono", text: langLabel }),
+    badge(exitCode === 0 ? "ok" : `exit ${exitCode}`, exitCode === 0 ? "ok" : "danger"),
+    durLabel ? el("span", { className: "muted mono small", text: durLabel }) : null,
+    newFiles.length > 0
+      ? el("span", { className: "muted small", text: `· ${newFiles.length} file${newFiles.length === 1 ? "" : "s"}` })
+      : null,
+    data.internet ? el("span", { className: "muted small", text: "· net" }) : null,
+    title ? el("span", { className: "sr-only", text: title }) : null,
+  );
+
+  const body = el("div", { className: "sandbox-run-body" });
+  if (code) {
+    body.appendChild(
+      el("div", { className: "sandbox-run-section" }, el("div", { className: "sandbox-run-label small muted", text: "Code" }), el("pre", { className: "sandbox-run-pre mono" }, el("code", { text: code }))),
+    );
+  }
+  if (stdout) {
+    body.appendChild(
+      el("div", { className: "sandbox-run-section" }, el("div", { className: "sandbox-run-label small muted", text: "Output" }), el("pre", { className: "sandbox-run-pre mono", text: stdout })),
+    );
+  }
+  if (stderr) {
+    body.appendChild(
+      el("div", { className: "sandbox-run-section" }, el("div", { className: "sandbox-run-label small muted", text: "Stderr" }), el("pre", { className: "sandbox-run-pre sandbox-run-stderr mono", text: stderr })),
+    );
+  }
+  if (newFiles.length > 0 || hosts.length > 0) {
+    const chips = el("div", { className: "sandbox-run-chips" });
+    for (const f of newFiles) {
+      chips.appendChild(el("span", { className: "sandbox-file-chip mono small", text: String(f) }));
+    }
+    for (const h of hosts) {
+      chips.appendChild(el("span", { className: "sandbox-host-chip mono small", text: `↗ ${h}` }));
+    }
+    body.appendChild(chips);
+  }
+
+  return el("details", { className: "sandbox-run-card" }, summary, body);
+}
+
 function currentTheme() {
   const explicit = document.documentElement.getAttribute("data-theme");
   if (explicit === "dark" || explicit === "light") {
@@ -458,6 +547,9 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
     const steps = Array.isArray(data.steps) ? data.steps : [];
     return renderToolStepsDisclosure(steps, w.title || "");
   }
+  if (kind === "sandbox_run" && data && typeof data === "object") {
+    return renderSandboxRunCard(data, w.title || "");
+  }
   const card = el("div", { className: "gen-native-card" }, w.title ? el("div", { className: "gen-widget-title", text: w.title }) : null);
   if (kind === "markdown") {
     const md = typeof data === "string" ? data : data.markdown || data.content || data.text || "";
@@ -557,12 +649,19 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
       if (!f || !f.url) {
         continue;
       }
+      const item = el("div", { className: "file-card-item" });
+      if (f.is_image) {
+        item.appendChild(
+          el(
+            "a",
+            { className: "file-inline-preview-link", href: `${f.url}?inline=1`, target: "_blank", rel: "noopener noreferrer" },
+            el("img", { className: "file-inline-preview", src: `${f.url}?inline=1`, alt: f.name || "attachment", loading: "lazy" }),
+          ),
+        );
+      }
       const row = el(
         "div",
         { className: "file-card-row" },
-        f.is_image
-          ? el("a", { href: `${f.url}?inline=1`, target: "_blank", rel: "noopener noreferrer" }, el("img", { className: "file-thumb", src: `${f.url}?inline=1`, alt: f.name || "attachment", loading: "lazy" }))
-          : null,
         el(
           "div",
           { className: "file-card-meta" },
@@ -571,7 +670,8 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
         ),
         el("a", { className: "btn btn-sm", href: f.url, download: f.name || "file", text: "Download" }),
       );
-      list.appendChild(row);
+      item.appendChild(row);
+      list.appendChild(item);
     }
     card.appendChild(list);
     return card;
@@ -973,6 +1073,21 @@ export async function renderChat(main, ctx, sub) {
     title: "Active frontier topic grant — click to revoke",
   });
   const isEventsFeed = activeChannel === "events";
+  const sandboxEnabled = Boolean(cfgView.sandbox && cfgView.sandbox.enabled);
+  const transcribeEnabled = Boolean(cfgView.transcribe && cfgView.transcribe.enabled);
+  const workBtnCount = el("span", { className: "work-btn-count hidden" });
+  const workBtn = el(
+    "button",
+    {
+      type: "button",
+      className: `btn btn-sm chat-topbar-btn work-toggle-btn${sandboxEnabled && !isEventsFeed ? "" : " hidden"}`,
+      title: "Inspect /work sandbox files",
+      "aria-label": "Sandbox Work Files",
+    },
+    svgIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"], "chat-topbar-icon"),
+    el("span", { className: "chat-btn-label", text: "Work" }),
+    workBtnCount,
+  );
   const topicsBtnDot = el("span", { className: "topic-dot topic-dot-open hidden" });
   const topicsBtnIcon = svgIcon(["M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01"], "chat-topbar-icon");
   const topicsBtnLabel = el("span", { className: "chat-btn-label", text: "Topics" });
@@ -1064,11 +1179,20 @@ export async function renderChat(main, ctx, sub) {
   const attachBtn = el("button", {
     type: "button",
     className: "btn btn-sm chat-composer-icon-btn chat-composer-attach-btn",
-    text: "📎",
+    text: "+",
     disabled: isEventsFeed,
-    title: "Attach file(s) for sandbox",
-    "aria-label": "Attach files",
+    title: "Attach files, Vault notes, Sandbox mode, or Voice",
+    "aria-label": "Attachments and tools",
+    "aria-expanded": "false",
   });
+  const actionsMenuEl = el("div", { className: "composer-actions-menu hidden", role: "menu" });
+  const sandboxModeChipEl = el("div", { className: "sandbox-mode-chip hidden" });
+  const recChipEl = el("div", { className: "rec-chip hidden" });
+  let sandboxMode = "auto";
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let recTimer = null;
+  let recStartMs = 0;
   const locBtnIcon = el("span", { className: "loc-btn-icon", text: "📍" });
   const locBtnLabel = el("span", { className: "loc-btn-label hidden" });
   const locBtn = el(
@@ -1839,10 +1963,13 @@ export async function renderChat(main, ctx, sub) {
     clear(attachListEl);
     attachListEl.classList.toggle("hidden", pendingFiles.length === 0);
     for (const f of pendingFiles) {
+      const isImg = Boolean(f.is_image || (f.mime_type && String(f.mime_type).startsWith("image/")));
+      const previewURL = `${f.url || `/v1/assistant/files/${f.id}`}?inline=1`;
       attachListEl.appendChild(
         el(
           "span",
           { className: "attach-chip mono small" },
+          isImg ? el("img", { className: "attach-chip-thumb", src: previewURL, alt: f.name || "image" }) : null,
           el("span", { text: f.name }),
           el("button", {
             type: "button",
@@ -1856,6 +1983,20 @@ export async function renderChat(main, ctx, sub) {
           }),
         ),
       );
+    }
+  };
+
+  const refreshWorkspaceCount = async () => {
+    if (!sandboxEnabled || isEventsFeed) {
+      return;
+    }
+    try {
+      const res = await api("GET", `/v1/assistant/sandbox/files?channel=${encodeURIComponent(activeChannel)}`, undefined, { signal });
+      const total = (Array.isArray(res.in) ? res.in.length : 0) + (Array.isArray(res.out) ? res.out.length : 0);
+      workBtnCount.textContent = total > 0 ? String(total) : "";
+      workBtnCount.classList.toggle("hidden", total === 0);
+    } catch {
+      // Non-fatal workspace badge poll
     }
   };
 
@@ -1879,6 +2020,7 @@ export async function renderChat(main, ctx, sub) {
         }
       }
       renderPendingFiles();
+      void refreshWorkspaceCount();
     } catch (err) {
       if (err && err.name === "AbortError") {
         return;
@@ -1890,7 +2032,328 @@ export async function renderChat(main, ctx, sub) {
     }
   };
 
-  attachBtn.addEventListener("click", () => fileInput.click());
+  const renderSandboxModeChip = () => {
+    clear(sandboxModeChipEl);
+    if (sandboxMode === "auto" || !sandboxEnabled) {
+      sandboxModeChipEl.classList.add("hidden");
+      return;
+    }
+    sandboxModeChipEl.classList.remove("hidden");
+    sandboxModeChipEl.append(
+      el("span", { className: `badge ${sandboxMode === "force" ? "badge-info" : "badge-warn"}`, text: formatSandboxModeLabel(sandboxMode) }),
+      el("button", {
+        type: "button",
+        className: "attach-chip-rm",
+        "aria-label": "Reset sandbox mode to Auto",
+        text: "×",
+        onclick: () => {
+          sandboxMode = "auto";
+          renderSandboxModeChip();
+        },
+      }),
+    );
+  };
+
+  const closeActionsMenu = () => {
+    actionsMenuEl.classList.add("hidden");
+    attachBtn.setAttribute("aria-expanded", "false");
+  };
+
+  const openVaultPickerModal = () => {
+    const searchIn = el("input", { type: "search", placeholder: "Filter Obsidian vault files (PDF, CSV, images, notes)…" });
+    const listEl = el("div", { className: "vault-picker-list stack" }, el("div", { className: "muted small", text: "Loading vault files…" }));
+    const loadVaultFiles = async (q) => {
+      try {
+        const res = await api("GET", `/v1/assistant/vault/files?vault=all&limit=40&q=${encodeURIComponent(q || "")}`, undefined, { signal });
+        const files = Array.isArray(res.files) ? res.files : [];
+        clear(listEl);
+        if (files.length === 0) {
+          listEl.appendChild(el("div", { className: "muted small", text: "No matching files found." }));
+          return;
+        }
+        for (const vf of files) {
+          listEl.appendChild(
+            el(
+              "button",
+              {
+                type: "button",
+                className: "vault-picker-item",
+                onclick: async () => {
+                  try {
+                    const imp = await api("POST", "/v1/assistant/sandbox/vault-import", {
+                      channel: activeChannel,
+                      vault: vf.vault || "agent",
+                      vault_path: vf.path,
+                    });
+                    if (imp && imp.file) {
+                      pendingFiles.push(imp.file);
+                      renderPendingFiles();
+                      void refreshWorkspaceCount();
+                      toast(`Staged ${vf.name} to /work/in/`, "ok");
+                    }
+                    closeModal();
+                  } catch (err) {
+                    toast(err.message, "error");
+                  }
+                },
+              },
+              el("div", { className: "mono small", text: vf.path }),
+              el("div", { className: "muted small", text: `${vf.vault || "agent"} · ${formatBytes(vf.size_bytes)} · ${vf.mime_type || "file"}` }),
+            ),
+          );
+        }
+      } catch (err) {
+        clear(listEl);
+        listEl.appendChild(el("div", { className: "muted small", text: err.message }));
+      }
+    };
+    let searchTimer = null;
+    searchIn.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => void loadVaultFiles(searchIn.value), 160);
+    });
+    openModal("Attach from Obsidian Vault", el("div", { className: "stack" }, searchIn, listEl));
+    void loadVaultFiles("");
+  };
+
+  const stopVoiceRecording = () => {
+    clearInterval(recTimer);
+    recTimer = null;
+    recChipEl.classList.add("hidden");
+    clear(recChipEl);
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      try {
+        mediaRecorder.stop();
+      } catch {
+        // ignore stop error
+      }
+    }
+    if (mediaStream) {
+      for (const tr of mediaStream.getTracks()) {
+        tr.stop();
+      }
+      mediaStream = null;
+    }
+  };
+
+  const toggleVoiceRecording = async () => {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      stopVoiceRecording();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      toast("Voice recording is not supported in this browser", "warn");
+      return;
+    }
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      const rec = new MediaRecorder(mediaStream);
+      mediaRecorder = rec;
+      recStartMs = Date.now();
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          chunks.push(ev.data);
+        }
+      };
+      rec.onstop = () => {
+        const mime = rec.mimeType || "audio/webm";
+        const ext = mime.includes("mp4") ? "m4a" : mime.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(chunks, { type: mime });
+        mediaRecorder = null;
+        if (blob.size > 0) {
+          const f = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: mime });
+          void uploadSelectedFiles([f]);
+        }
+      };
+      const renderRecChip = () => {
+        const sec = Math.max(0, Math.floor((Date.now() - recStartMs) / 1000));
+        clear(recChipEl);
+        recChipEl.classList.remove("hidden");
+        recChipEl.append(
+          el("span", { className: "badge badge-danger", text: `● Recording ${sec}s` }),
+          el("button", { type: "button", className: "btn btn-sm", text: "Stop & Attach", onclick: () => stopVoiceRecording() }),
+        );
+      };
+      rec.start();
+      renderRecChip();
+      recTimer = setInterval(renderRecChip, 500);
+    } catch (err) {
+      stopVoiceRecording();
+      toast(err.message || "Microphone access denied", "error");
+    }
+  };
+
+  const renderActionsMenu = () => {
+    clear(actionsMenuEl);
+    actionsMenuEl.append(
+      el("button", {
+        type: "button",
+        className: "composer-action-item",
+        role: "menuitem",
+        text: "📎 Upload file to /work/in/",
+        onclick: () => {
+          closeActionsMenu();
+          fileInput.click();
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "composer-action-item",
+        role: "menuitem",
+        text: "🗂 Attach from Obsidian Vault…",
+        onclick: () => {
+          closeActionsMenu();
+          openVaultPickerModal();
+        },
+      }),
+    );
+    if (sandboxEnabled) {
+      actionsMenuEl.appendChild(
+        el("button", {
+          type: "button",
+          className: "composer-action-item",
+          role: "menuitem",
+          text: `🧪 ${formatSandboxModeLabel(sandboxMode)} (click to cycle)`,
+          onclick: () => {
+            sandboxMode = nextSandboxMode(sandboxMode);
+            renderSandboxModeChip();
+            closeActionsMenu();
+          },
+        }),
+      );
+    }
+    if (transcribeEnabled && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof MediaRecorder !== "undefined") {
+      actionsMenuEl.appendChild(
+        el("button", {
+          type: "button",
+          className: "composer-action-item",
+          role: "menuitem",
+          text: mediaRecorder && mediaRecorder.state === "recording" ? "⏹ Stop voice recording" : "🎙 Record voice note",
+          onclick: () => {
+            closeActionsMenu();
+            void toggleVoiceRecording();
+          },
+        }),
+      );
+    }
+  };
+
+  const openWorkspaceModal = async () => {
+    const body = el("div", { className: "stack" }, el("div", { className: "muted small", text: "Loading /work workspace…" }));
+    const loadWorkspace = async () => {
+      try {
+        const res = await api("GET", `/v1/assistant/sandbox/files?channel=${encodeURIComponent(activeChannel)}`, undefined, { signal });
+        clear(body);
+        const actions = el(
+          "div",
+          { className: "actions-row" },
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-primary",
+            text: "Upload to /work/in/",
+            onclick: () => fileInput.click(),
+          }),
+          el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Reset Sandbox",
+            onclick: async () => {
+              const ok = await confirmDialog("Reset Sandbox", `Stop & reset sandbox micro-VM for #${activeChannel}? (Clears /work/out/)`, "Reset", true);
+              if (!ok) {
+                return;
+              }
+              await api("POST", "/v1/assistant/sandbox/reset", { channel: activeChannel, clear_output: true });
+              toast("Sandbox reset", "ok");
+              await loadWorkspace();
+              void refreshWorkspaceCount();
+            },
+          }),
+        );
+        body.appendChild(actions);
+
+        const renderSection = (heading, items, deletable) => {
+          body.appendChild(el("div", { className: "small muted", text: `${heading} (${items.length})` }));
+          if (items.length === 0) {
+            body.appendChild(el("div", { className: "muted small", text: "(empty)" }));
+            return;
+          }
+          const list = el("div", { className: "file-card-list" });
+          for (const item of items) {
+            const fileURL = `/v1/assistant/sandbox/file?channel=${encodeURIComponent(activeChannel)}&path=${encodeURIComponent(item.path)}`;
+            const isImg = Boolean(item.mime_type && String(item.mime_type).startsWith("image/"));
+            const isPreview = isImg || item.mime_type === "application/pdf";
+            list.appendChild(
+              el(
+                "div",
+                { className: "file-card-row" },
+                isImg ? el("img", { className: "file-thumb", src: `${fileURL}&inline=1`, alt: item.path }) : null,
+                el(
+                  "div",
+                  { className: "file-card-meta" },
+                  el("div", { className: "mono small", text: `/work/${item.path}` }),
+                  el("div", { className: "muted small", text: item.is_dir ? "directory" : `${formatBytes(item.size_bytes)} · ${item.mime_type || "file"}` }),
+                ),
+                !item.is_dir
+                  ? el(
+                      "div",
+                      { className: "actions-row" },
+                      isPreview ? el("a", { className: "btn btn-sm", href: `${fileURL}&inline=1`, target: "_blank", rel: "noopener noreferrer", text: "View" }) : null,
+                      el("a", { className: "btn btn-sm", href: fileURL, download: item.path.split("/").pop() || "file", text: "Download" }),
+                      deletable
+                        ? el("button", {
+                            type: "button",
+                            className: "btn btn-sm",
+                            text: "×",
+                            "aria-label": `Delete ${item.path}`,
+                            onclick: async () => {
+                              await api("DELETE", fileURL);
+                              await loadWorkspace();
+                              void refreshWorkspaceCount();
+                            },
+                          })
+                        : null,
+                    )
+                  : null,
+              ),
+            );
+          }
+          body.appendChild(list);
+        };
+
+        renderSection("/work/in/ (Inputs)", Array.isArray(res.in) ? res.in : [], true);
+        renderSection("/work/out/ (Outputs)", Array.isArray(res.out) ? res.out : [], true);
+        if (Array.isArray(res.root) && res.root.length > 0) {
+          renderSection("/work/ (Workspace)", res.root, false);
+        }
+      } catch (err) {
+        clear(body);
+        body.appendChild(el("div", { className: "muted small", text: err.message }));
+      }
+    };
+    openModal(`Sandbox Workspace (#${activeChannel})`, body);
+    await loadWorkspace();
+  };
+
+  workBtn.addEventListener("click", () => void openWorkspaceModal());
+
+  attachBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const willOpen = actionsMenuEl.classList.contains("hidden");
+    if (willOpen) {
+      renderActionsMenu();
+      actionsMenuEl.classList.remove("hidden");
+      attachBtn.setAttribute("aria-expanded", "true");
+    } else {
+      closeActionsMenu();
+    }
+  });
+  const onDocClickActions = (ev) => {
+    if (!actionsMenuEl.classList.contains("hidden") && !actionsMenuEl.contains(ev.target) && ev.target !== attachBtn) {
+      closeActionsMenu();
+    }
+  };
+  document.addEventListener("click", onDocClickActions);
   fileInput.addEventListener("change", () => uploadSelectedFiles(Array.from(fileInput.files || [])));
   inputEl.addEventListener("paste", (ev) => {
     const files = Array.from((ev.clipboardData && ev.clipboardData.files) || []);
@@ -2156,6 +2619,7 @@ export async function renderChat(main, ctx, sub) {
       queuedCount = Number(msgRes.queued_count || 0);
       const serverRuns = Array.isArray(msgRes.active_runs) ? msgRes.active_runs : msgRes.active_run ? [msgRes.active_run] : [];
       syncServerActiveRuns(serverRuns);
+      void refreshWorkspaceCount();
     } catch (err) {
       if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
         return;
@@ -2250,6 +2714,9 @@ export async function renderChat(main, ctx, sub) {
         topic_id: focusedTopicID || (prevReply && prevReply.topicId) || "",
         reply_to_id: (prevReply && prevReply.msgId) || 0,
       };
+      if (sandboxMode !== "auto") {
+        msgPayload.sandbox_mode = sandboxMode;
+      }
       if (clientContext) {
         msgPayload.client_context = clientContext;
       }
@@ -2708,6 +3175,7 @@ export async function renderChat(main, ctx, sub) {
         svgIcon(["M12 5v14", "M5 12h14"], "chat-topbar-icon"),
         el("span", { className: "chat-btn-label", text: "New Chat" }),
       ),
+      workBtn,
       topicsBtn,
       modelSelect,
       el(
@@ -2735,7 +3203,10 @@ export async function renderChat(main, ctx, sub) {
       "div",
       { className: "chat-composer-inner" },
       acBox,
+      actionsMenuEl,
       activityStripEl,
+      sandboxModeChipEl,
+      recChipEl,
       replyChipEl,
       attachListEl,
       fileInput,
@@ -3144,9 +3615,11 @@ export async function renderChat(main, ctx, sub) {
 
   state.routeCleanup = () => {
     stopActivityTicker();
+    stopVoiceRecording();
     clearAllStreams();
     closeTopicPopover();
     unsubOAuth();
+    document.removeEventListener("click", onDocClickActions);
     window.removeEventListener("keydown", onKeyShortcut);
     window.removeEventListener("fleet-sse", onFleetSSE);
     window.removeEventListener("message", onWindowMsg);

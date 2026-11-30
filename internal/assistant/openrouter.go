@@ -48,6 +48,20 @@ type PromptPart struct {
 	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
+// ImageURLPart references an inline or remote image in OpenAI/OpenRouter multimodal content parts.
+type ImageURLPart struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// ContentPart represents a multimodal text or image block inside a ChatMessage.
+type ContentPart struct {
+	Type         string         `json:"type"`
+	Text         string         `json:"text,omitempty"`
+	ImageURL     *ImageURLPart  `json:"image_url,omitempty"`
+	CacheControl map[string]any `json:"cache_control,omitempty"`
+}
+
 // ChatMessage represents a message sent to OpenRouter /chat/completions.
 type ChatMessage struct {
 	Role       string     `json:"role"`
@@ -165,7 +179,8 @@ func flattenPromptParts(msgs []ChatMessage) []ChatMessage {
 	out := make([]ChatMessage, len(msgs))
 	for i, m := range msgs {
 		out[i] = m
-		if parts, ok := m.Content.([]PromptPart); ok {
+		switch parts := m.Content.(type) {
+		case []PromptPart:
 			var b strings.Builder
 			for _, p := range parts {
 				if p.Text == "" {
@@ -175,6 +190,26 @@ func flattenPromptParts(msgs []ChatMessage) []ChatMessage {
 					b.WriteString("\n\n")
 				}
 				b.WriteString(p.Text)
+			}
+			out[i].Content = b.String()
+		case []ContentPart:
+			var b strings.Builder
+			imageCount := 0
+			for _, p := range parts {
+				if p.Type == "image_url" || p.ImageURL != nil {
+					imageCount++
+					continue
+				}
+				if p.Text == "" {
+					continue
+				}
+				if b.Len() > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString(p.Text)
+			}
+			if imageCount > 0 && b.Len() == 0 {
+				b.WriteString("[image omitted for local model]")
 			}
 			out[i].Content = b.String()
 		}

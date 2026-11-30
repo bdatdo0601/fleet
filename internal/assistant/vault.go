@@ -62,6 +62,17 @@ type VaultSearchHit struct {
 	Score   float64 `json:"score,omitempty"`
 }
 
+// VaultFileInfo describes a file inside a mounted Obsidian vault for UI/sandbox import.
+type VaultFileInfo struct {
+	Vault     string `json:"vault,omitempty"`
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"size_bytes"`
+	MimeType  string `json:"mime_type"`
+	IsImage   bool   `json:"is_image,omitempty"`
+	ModTimeNs int64  `json:"-"`
+}
+
 // Vault manages path-jailed Markdown operations on an Obsidian vault or local assistant workspace.
 type Vault struct {
 	Root string
@@ -920,4 +931,62 @@ func NonEmptyBody(content string) bool {
 		return true
 	}
 	return false
+}
+
+// ListFiles lists regular files inside the vault matching query (case-insensitive path substring), sorted newest first.
+func (v *Vault) ListFiles(query string, limit int) ([]VaultFileInfo, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	var out []VaultFileInfo
+	err := filepath.WalkDir(v.Root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return walkErr
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == ".git" || name == ".obsidian" || name == ".trash" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, rErr := filepath.Rel(v.Root, path)
+		if rErr == nil {
+			slashRel := filepath.ToSlash(rel)
+			if needle == "" || strings.Contains(strings.ToLower(slashRel), needle) {
+				if info, iErr := d.Info(); iErr == nil {
+					mimeType := detectFileMIME(name, "", readHeadSample(path, 256))
+					out = append(out, VaultFileInfo{
+						Path:      slashRel,
+						Name:      name,
+						SizeBytes: info.Size(),
+						MimeType:  mimeType,
+						IsImage:   isSafeInlineImageMIME(mimeType),
+						ModTimeNs: info.ModTime().UnixNano(),
+					})
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ModTimeNs != out[j].ModTimeNs {
+			return out[i].ModTimeNs > out[j].ModTimeNs
+		}
+		return out[i].Path < out[j].Path
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

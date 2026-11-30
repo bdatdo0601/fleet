@@ -5,7 +5,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,17 +26,99 @@ const (
 
 var toolOutputIDRE = regexp.MustCompile(`^out-[0-9a-f]{12}$`)
 
-// unwrapMCPToolResult extracts text/structured content from standard MCP tools/call envelopes.
-func unwrapMCPToolResult(raw string) string {
+type mcpEmbeddedResource struct {
+	URI      string `json:"uri"`
+	MimeType string `json:"mimeType"`
+	Text     string `json:"text"`
+	Blob     string `json:"blob"`
+}
+
+func mcpMediaExtension(mimeType string) string {
+	base := normalizeMIMEType(mimeType)
+	switch base {
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "application/pdf":
+		return ".pdf"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/wav":
+		return ".wav"
+	case "audio/mp4":
+		return ".m4a"
+	case "audio/ogg":
+		return ".ogg"
+	}
+	if exts, err := mime.ExtensionsByType(base); err == nil && len(exts) > 0 {
+		return exts[0]
+	}
+	return ".bin"
+}
+
+func mcpStagedFilename(kind, uri, mimeType string) string {
+	baseName := ""
+	if strings.TrimSpace(uri) != "" {
+		if u, err := url.Parse(strings.TrimSpace(uri)); err == nil && u.Path != "" {
+			baseName = filepath.Base(u.Path)
+		} else {
+			baseName = filepath.Base(strings.TrimSpace(uri))
+		}
+	}
+	if baseName == "" || baseName == "." || baseName == "/" || baseName == ".." {
+		baseName = fmt.Sprintf("mcp_%s_%s%s", cmp.Or(kind, "blob"), randomScriptTag(), mcpMediaExtension(mimeType))
+	}
+	safe := SanitizeFileName(baseName)
+	if filepath.Ext(safe) == "" {
+		safe += mcpMediaExtension(mimeType)
+	}
+	return safe
+}
+
+type mcpContentItem struct {
+	Type     string               `json:"type"`
+	Text     string               `json:"text"`
+	Data     string               `json:"data"`
+	MimeType string               `json:"mimeType"`
+	URI      string               `json:"uri"`
+	Resource *mcpEmbeddedResource `json:"resource"`
+}
+
+func formatMCPContentItem(item mcpContentItem, onBinary func(kind, uri, mimeType, b64 string) string) string {
+	if item.Type == "text" || (item.Type == "" && item.Text != "") {
+		return item.Text
+	}
+	if item.Type == "resource" && item.Resource != nil {
+		if item.Resource.Text != "" {
+			return item.Resource.Text
+		}
+		uri := cmp.Or(item.Resource.URI, item.URI)
+		mimeType := cmp.Or(item.Resource.MimeType, item.MimeType)
+		if item.Resource.Blob != "" && onBinary != nil {
+			if note := onBinary("resource", uri, mimeType, item.Resource.Blob); note != "" {
+				return note
+			}
+		}
+		return fmt.Sprintf("[resource content: %s]", cmp.Or(mimeType, uri, "omitted"))
+	}
+	if item.Data != "" && onBinary != nil {
+		if note := onBinary(cmp.Or(item.Type, "binary"), item.URI, item.MimeType, item.Data); note != "" {
+			return note
+		}
+	}
+	return fmt.Sprintf("[%s content: %s]", cmp.Or(item.Type, "binary"), cmp.Or(item.MimeType, item.URI, "omitted"))
+}
+
+func unwrapMCPToolResultWithMedia(raw string, onBinary func(kind, uri, mimeType, b64 string) string) string {
 	var env struct {
-		Content []struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			MimeType string `json:"mimeType"`
-			URI      string `json:"uri"`
-		} `json:"content"`
-		StructuredContent json.RawMessage `json:"structuredContent"`
-		IsError           bool            `json:"isError"`
+		Content           []mcpContentItem `json:"content"`
+		StructuredContent json.RawMessage  `json:"structuredContent"`
+		IsError           bool             `json:"isError"`
 	}
 	if err := json.Unmarshal([]byte(raw), &env); err != nil {
 		return raw
@@ -46,13 +130,9 @@ func unwrapMCPToolResult(raw string) string {
 
 	parts := make([]string, 0, len(env.Content)+1)
 	for _, item := range env.Content {
-		if item.Type == "text" || (item.Type == "" && item.Text != "") {
-			if item.Text != "" {
-				parts = append(parts, item.Text)
-			}
-			continue
+		if part := formatMCPContentItem(item, onBinary); part != "" {
+			parts = append(parts, part)
 		}
-		parts = append(parts, fmt.Sprintf("[%s content: %s]", cmp.Or(item.Type, "binary"), cmp.Or(item.MimeType, item.URI, "omitted")))
 	}
 	if len(parts) == 0 && len(structured) > 0 && !bytes.Equal(structured, []byte("null")) {
 		parts = append(parts, string(structured))
@@ -133,13 +213,51 @@ func pruneToolOutputs(dir string, keep int) {
 	}
 }
 
+func (e *Engine) stageMCPBinaryContent(channelID, kind, uri, mimeType, b64 string, pendingMedia *[]ContentPart) string {
+	data, err := decodeBase64Payload(b64)
+	if err != nil {
+		return ""
+	}
+	maxBytes := e.maxSandboxFileBytes()
+	if int64(len(data)) > maxBytes {
+		return fmt.Sprintf("[MCP %s (%s) exceeds %d MB sandbox limit]", kind, formatByteSize(int64(len(data))), maxBytes/(1024*1024))
+	}
+	effMIME := detectFileMIME(uri, mimeType, data[:min(512, len(data))])
+	if pendingMedia != nil && isSafeInlineImageMIME(effMIME) {
+		if dataURI, outMIME, encErr := encodeImageBytesDataURI(data, effMIME); encErr == nil {
+			appendVisionMediaParts(pendingMedia, []ContentPart{
+				{Type: "text", Text: fmt.Sprintf("[MCP %s image (%s, %s)]", kind, formatByteSize(int64(len(data))), outMIME)},
+				{Type: "image_url", ImageURL: &ImageURLPart{URL: dataURI, Detail: "auto"}},
+			})
+		}
+	}
+	if e != nil && e.Config().Sandbox.Enabled && e.sandbox != nil {
+		safeName := mcpStagedFilename(kind, uri, effMIME)
+		absDst, cleanRel, pathErr := e.sandbox.ResolveWorkPath(cmp.Or(strings.TrimSpace(channelID), "general"), "in/"+safeName)
+		if pathErr == nil {
+			if mkErr := os.MkdirAll(filepath.Dir(absDst), 0o755); mkErr == nil {
+				if wErr := os.WriteFile(absDst, data, 0o644); wErr == nil {
+					return fmt.Sprintf("[MCP %s staged at /work/%s (%s, %s)]", kind, cleanRel, formatByteSize(int64(len(data))), effMIME)
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("[%s content: %s (%s)]", kind, effMIME, formatByteSize(int64(len(data))))
+}
+
 func (e *Engine) formatToolResultForLLM(channelID, toolName, raw string) string {
+	return e.formatToolResultForLLMWithMedia(channelID, toolName, raw, nil)
+}
+
+func (e *Engine) formatToolResultForLLMWithMedia(channelID, toolName, raw string, pendingMedia *[]ContentPart) string {
 	if toolName == "tool_output_read" {
 		return raw
 	}
 	shaped := raw
 	if strings.HasPrefix(toolName, "mcp__") {
-		shaped = unwrapMCPToolResult(raw)
+		shaped = unwrapMCPToolResultWithMedia(raw, func(kind, uri, mimeType, b64 string) string {
+			return e.stageMCPBinaryContent(channelID, kind, uri, mimeType, b64, pendingMedia)
+		})
 	}
 	if len(shaped) <= defaultToolResultMaxBytes {
 		return shaped

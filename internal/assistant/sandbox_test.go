@@ -310,8 +310,8 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sandbox_publish_file failed: %v", err)
 	}
-	if !strings.Contains(pubRaw, `"published":true`) || len(*tctx.Widgets) != 1 || (*tctx.Widgets)[0].Kind != "files" {
-		t.Fatalf("expected published files widget, got raw=%s widgets=%+v", pubRaw, *tctx.Widgets)
+	if !strings.Contains(pubRaw, `"published":true`) || len(*tctx.Widgets) != 2 || (*tctx.Widgets)[0].Kind != "sandbox_run" || (*tctx.Widgets)[1].Kind != "files" {
+		t.Fatalf("expected sandbox_run + published files widgets, got raw=%s widgets=%+v", pubRaw, *tctx.Widgets)
 	}
 
 	// Path traversal must be rejected.
@@ -807,5 +807,82 @@ func TestSandboxWarmLRUPoolAndProfiles(t *testing.T) {
 	mgr.mu.Unlock()
 	if activeAfterClose != 0 {
 		t.Fatalf("expected 0 active after Close, got %d", activeAfterClose)
+	}
+}
+
+func TestSandboxAutoPublishRunWidgetAndMode(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	runner := newMockSandboxRunner()
+	eng.SetSandboxRunner(runner)
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir, err := eng.sandbox.WorkDir("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := makeTestPNGBytes(t, 20, 20)
+	runner.execFn = func(_ SandboxExecOpts) (SandboxRawResult, error) {
+		_ = os.WriteFile(filepath.Join(workDir, "out", "plot.png"), pngBytes, 0o644)
+		return SandboxRawResult{ExitCode: 0, Stdout: "plotted\n"}, nil
+	}
+
+	var widgets []WidgetPayload
+	tctx := &toolExecContext{
+		ChannelID: "general",
+		Source:    "chat",
+		Config:    eng.Config(),
+		Widgets:   &widgets,
+		Published: &publishedPathTracker{},
+	}
+	raw, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "s1", Type: "function",
+		Function: ToolCallFunction{Name: "sandbox_exec", Arguments: `{"script":"print('plotted')","lang":"python"}`},
+	}, tctx)
+	if err != nil {
+		t.Fatalf("sandbox_exec failed: %v", err)
+	}
+	if !strings.Contains(raw, `"auto_published_files":["out/plot.png"]`) {
+		t.Fatalf("expected auto_published_files out/plot.png, got %s", raw)
+	}
+	if len(widgets) != 2 || widgets[0].Kind != "sandbox_run" || widgets[1].Kind != "files" {
+		t.Fatalf("expected sandbox_run + files widgets, got %+v", widgets)
+	}
+	// Duplicate explicit sandbox_publish_file on out/plot.png should not add another files widget.
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "s2", Type: "function",
+		Function: ToolCallFunction{Name: "sandbox_publish_file", Arguments: `{"path":"out/plot.png"}`},
+	}, tctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(widgets) != 2 {
+		t.Fatalf("expected deduped widgets len=2, got %d (%+v)", len(widgets), widgets)
+	}
+
+	// Discord embed skips sandbox_run internal widget.
+	if emb, isHTML := widgetToDiscordEmbed(widgets[0], false); emb != nil || isHTML {
+		t.Fatalf("expected sandbox_run to produce no Discord embed, got %+v isHTML=%v", emb, isHTML)
+	}
+
+	// sandbox_mode="off" omits sandbox tools; invalid sandbox_mode fails with 400.
+	offTools := eng.buildToolSpecsForMode(t.Context(), "general", "", "off")
+	for _, ts := range offTools {
+		if strings.HasPrefix(ts.Function.Name, "sandbox_") {
+			t.Fatalf("expected no sandbox_* tools when mode=off, found %s", ts.Function.Name)
+		}
+	}
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "hello", UserMessageOptions{SandboxMode: "bogus"}); err == nil {
+		t.Fatal("expected invalid sandbox_mode to be rejected")
 	}
 }

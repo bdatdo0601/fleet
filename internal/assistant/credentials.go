@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -21,17 +24,28 @@ import (
 // OPReaderFunc resolves a 1Password op:// reference without persisting plaintext.
 type OPReaderFunc func(ctx context.Context, ref string) (string, error)
 
-// CredentialHTTPRequest defines an outbound HTTP call authenticated via a 1Password alias or op:// ref.
+// CredentialHTTPRequest defines an outbound HTTP call authenticated via a 1Password alias, op:// ref, or OAuth Bearer token.
 type CredentialHTTPRequest struct {
-	Alias        string            `json:"alias,omitempty"`
-	OPRef        string            `json:"op_ref,omitempty"`
-	AllowedHosts []string          `json:"allowed_hosts,omitempty"`
-	HeaderName   string            `json:"header_name,omitempty"`
-	HeaderPrefix string            `json:"header_prefix,omitempty"`
-	Method       string            `json:"method"`
-	URL          string            `json:"url"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	Body         string            `json:"body,omitempty"`
+	Alias            string            `json:"alias,omitempty"`
+	OPRef            string            `json:"op_ref,omitempty"`
+	BearerToken      string            `json:"-"`
+	ScrubSecrets     []string          `json:"-"`
+	AllowedHosts     []string          `json:"allowed_hosts,omitempty"`
+	HeaderName       string            `json:"header_name,omitempty"`
+	HeaderPrefix     string            `json:"header_prefix,omitempty"`
+	Method           string            `json:"method"`
+	URL              string            `json:"url"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	Body             string            `json:"body,omitempty"`
+	MaxResponseBytes int64             `json:"-"`
+}
+
+// CredentialHTTPBinaryResult holds the raw response status, content type, and bytes from an authenticated HTTP call.
+type CredentialHTTPBinaryResult struct {
+	Status      int
+	ContentType string
+	Body        []byte
+	Truncated   bool
 }
 
 // OPVaultMeta describes a 1Password vault visible to the assistant's Service Account.
@@ -487,12 +501,64 @@ func scrubSecret(text, secret string) string {
 	return out
 }
 
+func decodeBase64Payload(raw string) ([]byte, error) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return nil, newErr("base64 payload is empty", http.StatusBadRequest)
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(clean); err == nil {
+			return b, nil
+		}
+	}
+	return nil, newErr("invalid base64 payload", http.StatusBadRequest)
+}
+
+func safeCredentialDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid target address %q", addr)
+	}
+	cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+	var ips []netip.Addr
+	if literal, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		ips = []netip.Addr{literal}
+	} else {
+		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", cleanHost)
+		if err != nil {
+			return nil, fmt.Errorf("dns lookup failed for %q: %w", cleanHost, err)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %q", cleanHost)
+	}
+	for _, ip := range ips {
+		if IsBlockedEgressAddr(ip) {
+			return nil, newErr(fmt.Sprintf("egress to %q (%s) blocked: private/internal/mesh IP", cleanHost, ip), http.StatusForbidden)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+}
+
 func credentialHTTPClient(base *http.Client, initialURL *url.URL, allowedHosts []string, hdrName, label string) *http.Client {
 	var cli http.Client
 	if base != nil {
 		cli = *base
 	} else {
 		cli.Timeout = 30 * time.Second
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := tr.Clone()
+			cloned.DialContext = safeCredentialDialContext
+			cli.Transport = cloned
+		} else {
+			cli.Transport = &http.Transport{DialContext: safeCredentialDialContext}
+		}
 	}
 	prevRedirect := cli.CheckRedirect
 	initialHost := initialURL.Hostname()
@@ -525,17 +591,22 @@ func credentialHTTPClient(base *http.Client, initialURL *url.URL, allowedHosts [
 	return &cli
 }
 
-// ExecuteCredentialHTTP resolves a 1Password secret in memory, enforces host allowlisting,
-// sends the HTTP request, and scrubs any echoed secret before returning the response.
-func ExecuteCredentialHTTP(
+func resolveCredentialHTTPAuth(
 	ctx context.Context,
 	cfg Config,
 	reader OPReaderFunc,
-	httpClient *http.Client,
 	reqSpec CredentialHTTPRequest,
-) (map[string]any, error) {
-	var opRef, headerName, headerPrefix, label string
-	var allowedHosts []string
+) (secret string, allowedHosts []string, headerName, headerPrefix, label string, secrets []string, err error) {
+	if strings.TrimSpace(reqSpec.BearerToken) != "" {
+		secret = strings.TrimSpace(reqSpec.BearerToken)
+		allowedHosts = reqSpec.AllowedHosts
+		headerName = cmp.Or(strings.TrimSpace(reqSpec.HeaderName), "Authorization")
+		headerPrefix = cmp.Or(reqSpec.HeaderPrefix, "Bearer ")
+		label = cmp.Or(strings.TrimSpace(reqSpec.Alias), "oauth")
+		secrets = append([]string{secret}, reqSpec.ScrubSecrets...)
+		return secret, allowedHosts, headerName, headerPrefix, label, secrets, nil
+	}
+	var opRef string
 	if strings.TrimSpace(reqSpec.OPRef) != "" {
 		opRef = strings.TrimSpace(reqSpec.OPRef)
 		allowedHosts = reqSpec.AllowedHosts
@@ -545,7 +616,7 @@ func ExecuteCredentialHTTP(
 	} else {
 		cp, ok := findCredentialPolicy(cfg, reqSpec.Alias)
 		if !ok {
-			return nil, newErr(fmt.Sprintf("unknown credential alias %q", reqSpec.Alias), http.StatusNotFound)
+			return "", nil, "", "", "", nil, newErr(fmt.Sprintf("unknown credential alias %q", reqSpec.Alias), http.StatusNotFound)
 		}
 		opRef = cp.OPRef
 		allowedHosts = cp.AllowedHosts
@@ -553,21 +624,37 @@ func ExecuteCredentialHTTP(
 		headerPrefix = cp.HeaderPrefix
 		label = cp.Alias
 	}
-	u, err := url.Parse(strings.TrimSpace(reqSpec.URL))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
-		return nil, newErr("valid http/https url is required", http.StatusBadRequest)
-	}
-	if !hostAllowed(u.Hostname(), allowedHosts) {
-		return nil, newErr(fmt.Sprintf("host %q is not allowlisted for credential %q", u.Hostname(), label), http.StatusForbidden)
-	}
 	if reader == nil {
 		reader = defaultOPReader
 	}
-	secret, err := reader(ctx, opRef)
+	secret, err = reader(ctx, opRef)
 	if err != nil {
-		return nil, err
+		return "", nil, "", "", "", nil, err
 	}
+	secrets = append([]string{secret}, reqSpec.ScrubSecrets...)
+	return secret, allowedHosts, headerName, headerPrefix, label, secrets, nil
+}
 
+// ExecuteCredentialHTTPBytes resolves credentials in memory, enforces host allowlisting,
+// sends the HTTP request, and returns raw response bytes up to MaxResponseBytes (default 256 KB).
+func ExecuteCredentialHTTPBytes(
+	ctx context.Context,
+	cfg Config,
+	reader OPReaderFunc,
+	httpClient *http.Client,
+	reqSpec CredentialHTTPRequest,
+) (CredentialHTTPBinaryResult, []string, error) {
+	secret, allowedHosts, headerName, headerPrefix, label, secrets, err := resolveCredentialHTTPAuth(ctx, cfg, reader, reqSpec)
+	if err != nil {
+		return CredentialHTTPBinaryResult{}, nil, err
+	}
+	u, err := url.Parse(strings.TrimSpace(reqSpec.URL))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return CredentialHTTPBinaryResult{}, secrets, newErr("valid http/https url is required", http.StatusBadRequest)
+	}
+	if !hostAllowed(u.Hostname(), allowedHosts) {
+		return CredentialHTTPBinaryResult{}, secrets, newErr(fmt.Sprintf("host %q is not allowlisted for credential %q", u.Hostname(), label), http.StatusForbidden)
+	}
 	method := strings.ToUpper(cmp.Or(strings.TrimSpace(reqSpec.Method), http.MethodGet))
 	var bodyReader io.Reader
 	if reqSpec.Body != "" {
@@ -575,12 +662,15 @@ func ExecuteCredentialHTTP(
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, err
-	}
-	for k, v := range reqSpec.Headers {
-		req.Header.Set(k, v)
+		return CredentialHTTPBinaryResult{}, secrets, err
 	}
 	hdrName := cmp.Or(strings.TrimSpace(headerName), "Authorization")
+	for k, v := range reqSpec.Headers {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, hdrName) {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 	hdrVal := headerPrefix + secret
 	if headerName == "" && headerPrefix == "" {
 		hdrVal = "Bearer " + secret
@@ -590,17 +680,46 @@ func ExecuteCredentialHTTP(
 	cli := credentialHTTPClient(httpClient, u, allowedHosts, hdrName, label)
 	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, errors.New(scrubSecret(err.Error(), secret))
+		return CredentialHTTPBinaryResult{}, secrets, errors.New(scrubAllSecrets(err.Error(), secrets))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	maxBytes := reqSpec.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = 256 * 1024
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, errors.New(scrubSecret(err.Error(), secret))
+		return CredentialHTTPBinaryResult{}, secrets, errors.New(scrubAllSecrets(err.Error(), secrets))
+	}
+	truncated := int64(len(rawResp)) > maxBytes
+	if truncated {
+		rawResp = rawResp[:maxBytes]
+	}
+	return CredentialHTTPBinaryResult{
+		Status:      resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Body:        rawResp,
+		Truncated:   truncated,
+	}, secrets, nil
+}
+
+// ExecuteCredentialHTTP resolves a 1Password secret in memory, enforces host allowlisting,
+// sends the HTTP request, and scrubs any echoed secret before returning the response.
+func ExecuteCredentialHTTP(
+	ctx context.Context,
+	cfg Config,
+	reader OPReaderFunc,
+	httpClient *http.Client,
+	reqSpec CredentialHTTPRequest,
+) (map[string]any, error) {
+	res, secrets, err := ExecuteCredentialHTTPBytes(ctx, cfg, reader, httpClient, reqSpec)
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{
-		"status":       resp.StatusCode,
-		"content_type": resp.Header.Get("Content-Type"),
-		"body":         scrubSecret(string(rawResp), secret),
+		"status":       res.Status,
+		"content_type": res.ContentType,
+		"body":         scrubAllSecrets(string(res.Body), secrets),
 	}, nil
 }

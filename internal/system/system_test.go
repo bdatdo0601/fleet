@@ -368,7 +368,15 @@ func TestPullLighthouseRepoIgnoresPullRebaseAndMultipleMergeRefs(t *testing.T) {
 		if dir != "" {
 			cmdArgs = append([]string{"-C", dir}, args...)
 		}
-		out, err := exec.Command("git", cmdArgs...).CombinedOutput()
+		cmd := exec.Command("git", cmdArgs...)
+		var cleanEnv []string
+		for _, env := range os.Environ() {
+			if !strings.HasPrefix(env, "GIT_") {
+				cleanEnv = append(cleanEnv, env)
+			}
+		}
+		cmd.Env = cleanEnv
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v failed: %v\n%s", cmdArgs, err, string(out))
 		}

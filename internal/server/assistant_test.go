@@ -1049,3 +1049,61 @@ func TestAssistantMCPRestartEndpoint(t *testing.T) {
 		t.Fatalf("expected 400 for disabled server, got %d", st)
 	}
 }
+
+func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	v, _, err := f.Assistant.ResolveVault("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("Inbox/sample.md", "# Sample\nhello\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// List vault files.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/vault/files?vault=all&q=sample", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"Inbox/sample.md"`) {
+		t.Fatalf("GET /v1/assistant/vault/files unexpected: %d %s", st, string(body))
+	}
+
+	// Import vault file into sandbox /work/in/.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/vault-import", http.MethodPost, `{"channel":"general","vault":"agent","vault_path":"Inbox/sample.md"}`, nil, "")
+	if st != http.StatusCreated || !strings.Contains(string(body), `"sample.md"`) {
+		t.Fatalf("POST /v1/assistant/sandbox/vault-import unexpected: %d %s", st, string(body))
+	}
+
+	// List sandbox /work files.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/files?channel=general", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"in/sample.md"`) {
+		t.Fatalf("GET /v1/assistant/sandbox/files unexpected: %d %s", st, string(body))
+	}
+
+	// Download sandbox file and reject path traversal.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=in/sample.md", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), "# Sample") {
+		t.Fatalf("GET /v1/assistant/sandbox/file unexpected: %d %s", st, string(body))
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=../../etc/passwd", http.MethodGet, "", nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 on sandbox file traversal, got %d", st)
+	}
+
+	// Delete sandbox file inside in/; reject root deletion.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=in/sample.md", http.MethodDelete, "", nil, ""); st != http.StatusOK {
+		t.Fatalf("DELETE /v1/assistant/sandbox/file expected 200, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=root.txt", http.MethodDelete, "", nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting outside in/out, got %d", st)
+	}
+
+	// Reject invalid sandbox_mode on POST /v1/assistant/messages.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi","sandbox_mode":"bad"}`, nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid sandbox_mode, got %d", st)
+	}
+}
