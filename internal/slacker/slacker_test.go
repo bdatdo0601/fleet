@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 type mockSlackServer struct {
@@ -805,5 +806,95 @@ func TestReadMessagesThreadOldestLatestAndStoreRuntime(t *testing.T) {
 	}
 	if _, err := store.ListRuntimes(); err == nil {
 		t.Fatal("expected error rather than panic on post-Close ListRuntimes")
+	}
+}
+
+func TestSlackSocketModeEventForwardingAndManifest(t *testing.T) {
+	acct := AccountConfig{
+		ID:               "work",
+		AuthorizedUserID: "UADMIN",
+		TeamID:           "T1",
+		TeamName:         "Acme",
+	}
+	cfg := Config{
+		Channels: map[string]ChannelMapping{
+			"work:CMAPPED": {Account: "work", ChannelID: "CMAPPED", ChannelName: "eng-ops"},
+		},
+	}
+
+	var published []events.Event
+	pubFn := func(_ context.Context, ev events.Event) (int, error) {
+		published = append(published, ev)
+		return 200, nil
+	}
+
+	makeEnv := func(evID string, ev map[string]any) socketEnvelope {
+		raw, _ := json.Marshal(map[string]any{"event_id": evID, "event": ev})
+		return socketEnvelope{EnvelopeID: "env-" + evID, Type: "events_api", Payload: raw}
+	}
+
+	// 1. DM -> slack.dm (warn)
+	ack, err := handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e1", map[string]any{
+		"type": "message", "channel": "D1", "channel_type": "im", "user": "UALICE", "text": "Can you check PR #9?", "ts": "100.1",
+	}), nil, nil, pubFn)
+	if err != nil || !ack {
+		t.Fatalf("DM envelope failed: ack=%v err=%v", ack, err)
+	}
+
+	// 2. Mention of authorized user in unmapped channel -> slack.mention (warn)
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e2", map[string]any{
+		"type": "message", "channel": "COTHER", "channel_type": "channel", "user": "UBOB", "text": "Hey <@UADMIN> review needed", "ts": "100.2", "thread_ts": "100.0",
+	}), nil, nil, pubFn)
+
+	// 3. Message in mapped channel -> slack.message (info)
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e3", map[string]any{
+		"type": "message", "channel": "CMAPPED", "channel_type": "channel", "user": "UCAROL", "text": "Deploy starting", "ts": "100.3",
+	}), nil, nil, pubFn)
+
+	// 4. Ignored: unmentioned in unmapped channel, self-message, bot message, subtype=message_changed
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e4", map[string]any{
+		"type": "message", "channel": "COTHER", "channel_type": "channel", "user": "UBOB", "text": "random chatter", "ts": "100.4",
+	}), nil, nil, pubFn)
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e5", map[string]any{
+		"type": "message", "channel": "D1", "channel_type": "im", "user": "UADMIN", "text": "my own note", "ts": "100.5",
+	}), nil, nil, pubFn)
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e6", map[string]any{
+		"type": "message", "channel": "D1", "channel_type": "im", "user": "UBOT", "bot_id": "B1", "text": "bot msg", "ts": "100.6",
+	}), nil, nil, pubFn)
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e7", map[string]any{
+		"type": "message", "subtype": "message_changed", "channel": "CMAPPED", "user": "UCAROL", "text": "edited", "ts": "100.7",
+	}), nil, nil, pubFn)
+
+	if len(published) != 3 {
+		t.Fatalf("expected 3 published events, got %d: %+v", len(published), published)
+	}
+	if published[0].Type != "slack.dm" || published[0].Severity != "warn" || published[0].Source != "slack:socket:work" || published[0].DedupeKey != "slack-sm:work:e1" {
+		t.Fatalf("unexpected DM event: %+v", published[0])
+	}
+	if published[1].Type != "slack.mention" || published[1].Severity != "warn" || published[1].Subject != "slack:work:COTHER:100.0" {
+		t.Fatalf("unexpected mention event: %+v", published[1])
+	}
+	if published[2].Type != "slack.message" || published[2].Severity != "info" || published[2].Title != "Slack message in eng-ops (work)" {
+		t.Fatalf("unexpected mapped channel event: %+v", published[2])
+	}
+
+	// 5. Transport 5xx error returns shouldACK=false so Slack retries.
+	failPub := func(_ context.Context, _ events.Event) (int, error) {
+		return 503, errors.New("hub unavailable")
+	}
+	ackFail, fErr := handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("e8", map[string]any{
+		"type": "app_mention", "channel": "COTHER", "user": "UBOB", "text": "ping", "ts": "100.8",
+	}), nil, nil, failPub)
+	if ackFail || fErr == nil {
+		t.Fatalf("expected shouldACK=false on 503, got ack=%v err=%v", ackFail, fErr)
+	}
+
+	// 6. Manifest includes message.* user events for Socket Mode inbox streaming.
+	yamlOut := ManifestYAML()
+	jsonOut := ManifestJSON()
+	for _, evName := range []string{"reaction_added", "message.im", "message.mpim", "message.channels", "message.groups"} {
+		if !strings.Contains(yamlOut, evName) || !strings.Contains(jsonOut, evName) {
+			t.Fatalf("expected manifests to include %q", evName)
+		}
 	}
 }

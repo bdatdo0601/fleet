@@ -75,7 +75,11 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 
 func formatEventLogLine(ev events.Event) string {
 	sev := strings.ToUpper(cmp.Or(ev.Severity, "info"))
-	line := fmt.Sprintf("[%s] `%s` — %s", sev, ev.Type, cmp.Or(ev.Title, ev.Type))
+	src := ""
+	if s := strings.TrimSpace(ev.Source); s != "" {
+		src = " [" + s + "]"
+	}
+	line := fmt.Sprintf("[%s] `%s`%s — %s", sev, ev.Type, src, cmp.Or(ev.Title, ev.Type))
 	if sum := strings.TrimSpace(ev.Summary); sum != "" && sum != ev.Title {
 		line += "\n" + truncateText(sum, 400)
 	}

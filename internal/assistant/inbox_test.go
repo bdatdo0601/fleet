@@ -52,7 +52,7 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 		if err != nil || !keep {
 			t.Fatalf("expected kept normalized event, got keep=%v err=%v", keep, err)
 		}
-		if ev.Type != "github.pr.review_requested" || ev.Subject != "github:org/repo#42" || ev.Severity != "warn" || ev.DedupeKey != "gh:deliv-1" {
+		if ev.Type != "github.pr.review_requested" || ev.Source != "github:webhook" || ev.Subject != "github:org/repo#42" || ev.Severity != "warn" || ev.DedupeKey != "gh:deliv-1" {
 			t.Fatalf("unexpected github event: %+v", ev)
 		}
 	})
@@ -86,7 +86,7 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 		if err != nil || !keep {
 			t.Fatalf("normalize slack failed: keep=%v err=%v", keep, err)
 		}
-		if ev.Type != "slack.mention" || ev.Severity != "warn" || ev.Subject != "slack:C99:1700000000.000100" {
+		if ev.Type != "slack.mention" || ev.Source != "slack:webhook" || ev.Severity != "warn" || ev.Subject != "slack:C99:1700000000.000100" {
 			t.Fatalf("unexpected slack event: %+v", ev)
 		}
 
@@ -113,7 +113,7 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 			t.Fatalf("expected valid generic sig, got %v", err)
 		}
 		ev, keep, err := normalizeInboxWebhook("generic", body, headers, "")
-		if err != nil || !keep || ev.Source != "sentry" || ev.Type != "deploy.finished" {
+		if err != nil || !keep || ev.Source != "generic:sentry" || ev.Type != "deploy.finished" {
 			t.Fatalf("unexpected generic event: keep=%v err=%v ev=%+v", keep, err, ev)
 		}
 	})
@@ -273,7 +273,7 @@ func TestGitHubNotificationsPullETag(t *testing.T) {
 
 	now := time.Now().UTC()
 	eng.runPullSources(t.Context(), inCfg, now)
-	if len(deps.events) != 1 || deps.events[0].Subject != "github:org/repo#88" {
+	if len(deps.events) != 1 || deps.events[0].Subject != "github:org/repo#88" || deps.events[0].Source != "github:pull" {
 		t.Fatalf("expected 1 pulled github notification, got %+v", deps.events)
 	}
 

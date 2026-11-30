@@ -102,7 +102,7 @@ func cmdEventsList(args []string, cio *IO) error {
 		return nil
 	}
 	for _, ev := range res.Events {
-		cio.printf("#%-5d %-20s [%-8s] %-16s %s\n", ev.ID, ev.CreatedAt, ev.Severity, ev.Type, cmp.Or(ev.Title, ev.Summary))
+		cio.printf("#%-5d %-20s [%-8s] %-16s %-20s %s\n", ev.ID, ev.CreatedAt, ev.Severity, ev.Type, ev.Source, cmp.Or(ev.Title, ev.Summary))
 	}
 	return nil
 }
@@ -183,7 +183,7 @@ func cmdEventsTail(args []string, cio *IO) error {
 		}
 		var ev events.Event
 		if json.Unmarshal([]byte(raw), &ev) == nil && ev.Type != "" {
-			cio.printf("#%-5d %-20s [%-8s] %-16s %s\n", ev.ID, ev.CreatedAt, ev.Severity, ev.Type, cmp.Or(ev.Title, ev.Summary))
+			cio.printf("#%-5d %-20s [%-8s] %-16s %-20s %s\n", ev.ID, ev.CreatedAt, ev.Severity, ev.Type, ev.Source, cmp.Or(ev.Title, ev.Summary))
 		}
 	}
 	return nil

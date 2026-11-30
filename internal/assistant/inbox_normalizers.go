@@ -146,7 +146,7 @@ func normalizeGitHubWebhook(rawBody []byte, headers map[string]string, defaultCh
 	ev := events.Event{
 		Type:        "github." + ghEvent,
 		Severity:    "info",
-		Source:      "github",
+		Source:      "github:webhook",
 		Actor:       actor,
 		ChannelHint: defaultChannel,
 		Payload: map[string]any{
@@ -341,7 +341,7 @@ func normalizeSlackWebhook(rawBody []byte, headers map[string]string, defaultCha
 		return events.Event{
 			Type:        evType,
 			Severity:    sev,
-			Source:      "slack",
+			Source:      "slack:webhook",
 			Actor:       user,
 			Subject:     subj,
 			ChannelHint: defaultChannel,
@@ -372,7 +372,7 @@ func normalizeSlackWebhook(rawBody []byte, headers map[string]string, defaultCha
 	return events.Event{
 		Type:        cmp.Or(strVal(body["type"]), "slack.webhook"),
 		Severity:    sev,
-		Source:      "slack",
+		Source:      "slack:webhook",
 		Actor:       user,
 		Subject:     subj,
 		ChannelHint: cmp.Or(strVal(body["channel_hint"]), defaultChannel),
@@ -393,7 +393,15 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 		return events.Event{}, false, fmt.Errorf("decode generic webhook payload: %w", err)
 	}
 	evType := cmp.Or(headers["x-fleet-event"], strVal(body["type"]), strVal(body["event"]), "external.event")
-	src := cmp.Or(headers["x-fleet-source"], strVal(body["source"]), "generic")
+	rawSrc := strings.ToLower(cmp.Or(headers["x-fleet-source"], strVal(body["source"])))
+	src := "generic:webhook"
+	if rawSrc != "" && rawSrc != "generic" {
+		if strings.HasPrefix(rawSrc, "generic:") {
+			src = rawSrc
+		} else {
+			src = "generic:" + rawSrc
+		}
+	}
 	delivery := cmp.Or(headers["x-fleet-delivery"], strVal(body["dedupe_key"]), strVal(body["id"]))
 	sev := events.NormalizeSeverity(strVal(body["severity"]))
 	subj := cmp.Or(strVal(body["subject"]), strVal(body["entity"]), strVal(body["repo"]), src)

@@ -285,8 +285,8 @@ func (b *Bus) List(f Filter) ([]Event, error) {
 		args = append(args, NormalizeSeverity(sev))
 	}
 	if src := strings.TrimSpace(f.Source); src != "" {
-		clauses = append(clauses, "source = ?")
-		args = append(args, src)
+		clauses = append(clauses, "(source = ? OR source LIKE ?)")
+		args = append(args, src, src+":%")
 	}
 	if sub := strings.TrimSpace(f.Subject); sub != "" {
 		clauses = append(clauses, "subject = ?")

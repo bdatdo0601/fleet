@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -42,17 +43,21 @@ type SpawnRequest struct {
 // SpawnFunc submits a Slack-triggered agent spawn request and returns the HTTP status code (or 0 on transport error).
 type SpawnFunc func(ctx context.Context, req SpawnRequest) (statusCode int, err error)
 
+// EventPublishFunc forwards a normalized Slack Socket Mode event to Fleet's authoritative Event Bus.
+type EventPublishFunc func(ctx context.Context, ev events.Event) (statusCode int, err error)
+
 // ListenerOpts configures the lighthouse-hosted Slack Socket Mode listener.
 type ListenerOpts struct {
-	StateDir    string
-	ConfigPath  string
-	Store       *Store
-	Slack       *SlackClient
-	TLSConfig   *tls.Config
-	APIBaseURL  string
-	SpawnFn     SpawnFunc
-	Stderr      io.Writer
-	BackoffBase time.Duration
+	StateDir       string
+	ConfigPath     string
+	Store          *Store
+	Slack          *SlackClient
+	TLSConfig      *tls.Config
+	APIBaseURL     string
+	SpawnFn        SpawnFunc
+	PublishEventFn EventPublishFunc
+	Stderr         io.Writer
+	BackoffBase    time.Duration
 }
 
 type socketEnvelope struct {
@@ -64,10 +69,17 @@ type socketEnvelope struct {
 type eventsAPIPayload struct {
 	EventID string `json:"event_id"`
 	Event   struct {
-		Type     string `json:"type"`
-		User     string `json:"user"`
-		Reaction string `json:"reaction"`
-		Item     struct {
+		Type        string `json:"type"`
+		Subtype     string `json:"subtype"`
+		User        string `json:"user"`
+		BotID       string `json:"bot_id"`
+		Channel     string `json:"channel"`
+		ChannelType string `json:"channel_type"`
+		Text        string `json:"text"`
+		TS          string `json:"ts"`
+		ThreadTS    string `json:"thread_ts"`
+		Reaction    string `json:"reaction"`
+		Item        struct {
 			Type    string `json:"type"`
 			Channel string `json:"channel"`
 			TS      string `json:"ts"`
@@ -180,16 +192,43 @@ type accountRunner struct {
 }
 
 type listenerHub struct {
-	opts    ListenerOpts
-	cfgPath string
-	store   *Store
-	slack   *SlackClient
-	spawnFn SpawnFunc
-	stderr  io.Writer
-	backoff time.Duration
+	opts           ListenerOpts
+	cfgPath        string
+	store          *Store
+	slack          *SlackClient
+	spawnFn        SpawnFunc
+	publishEventFn EventPublishFunc
+	stderr         io.Writer
+	backoff        time.Duration
 
 	mu      sync.Mutex
 	runners map[string]*accountRunner
+}
+
+func defaultEventPublishFunc(apiBase string) EventPublishFunc {
+	hc := &http.Client{Timeout: 10 * time.Second}
+	base := strings.TrimRight(apiBase, "/")
+	return func(ctx context.Context, ev events.Event) (int, error) {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return 0, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/events", bytes.NewReader(raw))
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := hc.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp.StatusCode, nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, fmt.Errorf("publish event failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 }
 
 func (h *listenerHub) setConnected(acctID string, connected bool, lastEventAt, lastErr string) {
@@ -373,7 +412,7 @@ func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acct
 			return "account disabled"
 		}
 
-		shouldACK, procErr := handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn)
+		shouldACK, procErr := handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn)
 		if procErr != nil {
 			h.setConnected(acctID, true, "", procErr.Error())
 			_, _ = fmt.Fprintf(h.stderr, "slacker[%s] envelope error: %v\n", acctID, procErr)
@@ -398,10 +437,14 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	if slack == nil {
 		slack = &SlackClient{}
 	}
+	apiBase := cmp.Or(opts.APIBaseURL, fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()))
 	spawnFn := opts.SpawnFn
 	if spawnFn == nil {
-		apiBase := cmp.Or(opts.APIBaseURL, fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()))
 		spawnFn = defaultSpawnFunc(apiBase)
+	}
+	publishEventFn := opts.PublishEventFn
+	if publishEventFn == nil {
+		publishEventFn = defaultEventPublishFunc(apiBase)
 	}
 
 	store := opts.Store
@@ -421,14 +464,15 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	defer releaseListenerLock(lockPath)
 
 	hub := &listenerHub{
-		opts:    opts,
-		cfgPath: cfgPath,
-		store:   store,
-		slack:   slack,
-		spawnFn: spawnFn,
-		stderr:  stderr,
-		backoff: cmp.Or(opts.BackoffBase, 2*time.Second),
-		runners: map[string]*accountRunner{},
+		opts:           opts,
+		cfgPath:        cfgPath,
+		store:          store,
+		slack:          slack,
+		spawnFn:        spawnFn,
+		publishEventFn: publishEventFn,
+		stderr:         stderr,
+		backoff:        cmp.Or(opts.BackoffBase, 2*time.Second),
+		runners:        map[string]*accountRunner{},
 	}
 	defer func() {
 		hub.stopAll()
@@ -456,6 +500,7 @@ func handleAccountEnvelope(
 	env socketEnvelope,
 	slack *SlackClient,
 	spawnFn SpawnFunc,
+	publishEventFn EventPublishFunc,
 ) (shouldACK bool, err error) {
 	if env.Type != "events_api" || len(env.Payload) == 0 {
 		return true, nil
@@ -464,7 +509,125 @@ func handleAccountEnvelope(
 	if err := json.Unmarshal(env.Payload, &p); err != nil {
 		return true, fmt.Errorf("decode events_api payload: %w", err)
 	}
-	if p.Event.Type != "reaction_added" || p.Event.Item.Type != "message" || acct.AuthorizedUserID == "" || p.Event.User != acct.AuthorizedUserID {
+	switch p.Event.Type {
+	case "reaction_added":
+		return handleReactionSpawn(ctx, acct, cfg, p, slack, spawnFn)
+	case "app_mention", "message":
+		return handleSlackMessageEvent(ctx, acct, cfg, p, publishEventFn)
+	default:
+		return true, nil
+	}
+}
+
+func handleSlackMessageEvent(
+	ctx context.Context,
+	acct AccountConfig,
+	cfg Config,
+	p eventsAPIPayload,
+	publishEventFn EventPublishFunc,
+) (shouldACK bool, err error) {
+	if publishEventFn == nil {
+		return true, nil
+	}
+	ev, ok := buildSlackSocketEvent(acct, cfg, p)
+	if !ok {
+		return true, nil
+	}
+	statusCode, pubErr := publishEventFn(ctx, ev)
+	if pubErr != nil {
+		if statusCode >= 400 && statusCode < 500 {
+			return true, pubErr
+		}
+		return false, pubErr
+	}
+	return true, nil
+}
+
+func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (events.Event, bool) {
+	if p.Event.Subtype != "" && p.Event.Subtype != "file_share" {
+		return events.Event{}, false
+	}
+	if p.Event.BotID != "" {
+		return events.Event{}, false
+	}
+	if acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID {
+		return events.Event{}, false
+	}
+	text := strings.TrimSpace(p.Event.Text)
+	if text == "" || p.Event.Channel == "" {
+		return events.Event{}, false
+	}
+	acctID := cmp.Or(acct.ID, DefaultAccountID)
+	chMap, isMapped := cfg.FindChannel(acctID, p.Event.Channel)
+
+	isMention := p.Event.Type == "app_mention" ||
+		(acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">"))
+	isDM := p.Event.ChannelType == "im" || p.Event.ChannelType == "mpim"
+
+	var evType, sev, kindLabel string
+	switch {
+	case isMention:
+		evType, sev, kindLabel = "slack.mention", "warn", "mention"
+	case isDM:
+		evType, sev, kindLabel = "slack.dm", "warn", "DM"
+	case isMapped:
+		evType, sev, kindLabel = "slack.message", "info", "message"
+	default:
+		return events.Event{}, false
+	}
+
+	threadOrTS := cmp.Or(p.Event.ThreadTS, p.Event.TS)
+	dedupeID := cmp.Or(p.EventID, p.Event.Channel+":"+p.Event.TS)
+	chLabel := cmp.Or(chMap.ChannelName, p.Event.Channel)
+
+	return events.Event{
+		Type:      evType,
+		Severity:  sev,
+		Source:    "slack:socket:" + acctID,
+		Actor:     p.Event.User,
+		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
+		DedupeKey: fmt.Sprintf("slack-sm:%s:%s", acctID, dedupeID),
+		Title:     fmt.Sprintf("Slack %s in %s (%s)", kindLabel, chLabel, acctID),
+		Summary:   truncateSlackSummary(text, 280),
+		Payload: map[string]any{
+			"account":      acctID,
+			"team_id":      acct.TeamID,
+			"team_name":    acct.TeamName,
+			"channel_id":   p.Event.Channel,
+			"channel_name": chMap.ChannelName,
+			"channel_type": p.Event.ChannelType,
+			"user_id":      p.Event.User,
+			"ts":           p.Event.TS,
+			"thread_ts":    p.Event.ThreadTS,
+			"event_type":   p.Event.Type,
+		},
+	}, true
+}
+
+func truncateSlackSummary(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func handleReactionSpawn(
+	ctx context.Context,
+	acct AccountConfig,
+	cfg Config,
+	p eventsAPIPayload,
+	slack *SlackClient,
+	spawnFn SpawnFunc,
+) (shouldACK bool, err error) {
+	if p.Event.Item.Type != "message" || acct.AuthorizedUserID == "" || p.Event.User != acct.AuthorizedUserID {
 		return true, nil
 	}
 	chMap, ok := cfg.FindChannel(acct.ID, p.Event.Item.Channel)

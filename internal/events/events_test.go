@@ -89,6 +89,30 @@ func TestPublishDedupeListAndSubscribe(t *testing.T) {
 	if err != nil || len(since) != 1 || since[0].ID != ev2.ID {
 		t.Fatalf("unexpected since list: %+v err=%v", since, err)
 	}
+
+	// Hierarchical colon-prefix source filtering: "slack" matches "slack:socket:work" and "slack:webhook",
+	// while "agents" must not match "agents2".
+	for _, item := range []Event{
+		{Type: "slack.dm", Severity: "warn", Source: "slack:socket:work", DedupeKey: "s1", Title: "DM"},
+		{Type: "slack.webhook", Severity: "info", Source: "slack:webhook", DedupeKey: "s2", Title: "Webhook"},
+		{Type: "external.event", Severity: "info", Source: "agents2", DedupeKey: "a2", Title: "Other"},
+	} {
+		if _, _, err := bus.Publish(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slackList, err := bus.List(Filter{Source: "slack"})
+	if err != nil || len(slackList) != 2 {
+		t.Fatalf("expected 2 slack events for prefix source filter, got %+v err=%v", slackList, err)
+	}
+	socketOnly, err := bus.List(Filter{Source: "slack:socket"})
+	if err != nil || len(socketOnly) != 1 || socketOnly[0].Source != "slack:socket:work" {
+		t.Fatalf("expected 1 slack:socket event, got %+v err=%v", socketOnly, err)
+	}
+	agentsOnly, err := bus.List(Filter{Source: "agents"})
+	if err != nil || len(agentsOnly) != 1 || agentsOnly[0].Source != "agents" {
+		t.Fatalf("expected agents filter not to match agents2, got %+v err=%v", agentsOnly, err)
+	}
 }
 
 func TestPruneAndCloseSafety(t *testing.T) {

@@ -170,7 +170,7 @@ func normalizeGitHubNotification(n ghNotification, defaultChannel string) events
 	return events.Event{
 		Type:        "github.notification." + reason,
 		Severity:    sev,
-		Source:      "github_pull",
+		Source:      "github:pull",
 		Subject:     subj,
 		ChannelHint: defaultChannel,
 		DedupeKey:   fmt.Sprintf("ghnotif:%s:%s", n.ID, n.UpdatedAt),
@@ -235,6 +235,7 @@ func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token st
 	}
 
 	headers := map[string]string{"x-fleet-source": ps.Name}
+	pullSource := "pull:" + strings.ToLower(ps.Name)
 	trimmed := strings.TrimSpace(string(body))
 	if strings.HasPrefix(trimmed, "[") {
 		var arr []json.RawMessage
@@ -243,10 +244,12 @@ func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token st
 		}
 		for _, raw := range arr {
 			if ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel); nErr == nil && keep {
+				ev.Source = pullSource
 				_, _, _ = e.deps.PublishEvent(ev)
 			}
 		}
 	} else if ev, keep, nErr := normalizeGenericWebhook([]byte(trimmed), headers, ps.DefaultChannel); nErr == nil && keep {
+		ev.Source = pullSource
 		_, _, _ = e.deps.PublishEvent(ev)
 	}
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {

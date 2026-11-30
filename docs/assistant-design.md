@@ -258,6 +258,10 @@ For quick host config reads/edits and lightweight inspections without spinning u
    - Deployed via a single embedded CloudFormation template (`infra/inbox.yaml`, `fleet events inbox-deploy`): ACM DNS-validated cert + Route 53 Alias + HTTP API v2 (`$default` stage with rate throttling) + direct `IntegrationSubtype: SQS-SendMessage` + encrypted SQS queue (`fleet-inbox-events`, 14-day retention, 20s long-polling, DLQ).
    - Explicit source routes under a secret `NoEcho` `IngestToken` path (`/in/<token>/github`, `/in/<token>/slack`, `/in/<token>/generic`) forward `$request.body` verbatim and pack relevant headers into prefixed `v:${request.header.*}` SQS `MessageAttributes` (preventing empty-attribute SQS rejections).
    - `fleet serve` long-polls SQS outbound via pure-Go SigV4 (`inbox_sqs.go`, zero external AWS SDK deps), verifies provider HMAC signatures (`X-Hub-Signature-256`, `X-Slack-Signature` + replay window, `X-Fleet-Signature`) using 1Password `op://` secrets, and normalizes payloads (`inbox_normalizers.go`) into `events.db`.
+   - **Standardized Event Source Pattern (`<provider>:<transport>[:<qualifier>]`):** `events.db` `source` values follow a clean hierarchical scheme so `fleet events ls --source <prefix>` matches prefixes cleanly (e.g., `--source slack` matches both `slack:socket:work` and `slack:webhook`):
+     - `github:webhook` (SQS push) and `github:pull` (ETag puller)
+     - `slack:socket:<account>` (`fleet slacker` Socket Mode forwarding DMs, mentions, and mapped-channel messages without HTTP `url_verification`) and `slack:webhook` (SQS push)
+     - `generic:webhook` / `generic:<name>` (SQS push) and `pull:<name>` (`http_json` pullers)
 2. **Scheduled Pull Adapters (`inbox_pull.go`):**
    - `events.inbox.pull_sources` runs periodic ETag-cached pollers (`github_notifications`, `http_json`) inside `runSchedulerTick` using `assistant_meta` cursors (`304 Not Modified` uses zero GitHub rate-limit quota) and shares the same `events.db` deduplication and normalizer pipeline.
 3. **3-Lane Proactive Router & Action-Biased Personality (`event_proactive.go`, `prompts.go`, `vault.go`):**

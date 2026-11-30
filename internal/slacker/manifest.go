@@ -29,6 +29,10 @@ settings:
   event_subscriptions:
     user_events:
       - reaction_added
+      - message.im
+      - message.mpim
+      - message.channels
+      - message.groups
   interactivity:
     is_enabled: false
   org_deploy_enabled: false
@@ -53,7 +57,13 @@ func ManifestJSON() string {
 		},
 		"settings": map[string]any{
 			"event_subscriptions": map[string]any{
-				"user_events": []string{"reaction_added"},
+				"user_events": []string{
+					"reaction_added",
+					"message.im",
+					"message.mpim",
+					"message.channels",
+					"message.groups",
+				},
 			},
 			"interactivity":          map[string]any{"is_enabled": false},
 			"org_deploy_enabled":     false,
