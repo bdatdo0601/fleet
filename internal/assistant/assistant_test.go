@@ -1334,7 +1334,9 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 		{"-C", vaultDir, "add", "-A"},
 		{"-C", vaultDir, "commit", "-m", "initial scaffold"},
 	} {
-		if out, gErr := exec.Command("git", args...).CombinedOutput(); gErr != nil {
+		cmd := exec.Command("git", args...)
+		cmd.Env = cleanGitEnv()
+		if out, gErr := cmd.CombinedOutput(); gErr != nil {
 			t.Fatalf("git %v failed: %v (%s)", args, gErr, string(out))
 		}
 	}

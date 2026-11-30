@@ -816,6 +816,30 @@ func validateGitSHA(sha string) (string, error) {
 	return clean, nil
 }
 
+func cleanGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX":
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func vaultGitCmd(ctx context.Context, root string, args ...string) *exec.Cmd {
+	cmdArgs := make([]string, 0, len(args)+2)
+	cmdArgs = append(cmdArgs, "-C", root)
+	cmdArgs = append(cmdArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+	cmd.Env = cleanGitEnv()
+	return cmd
+}
+
 // GitHistory returns recent commits in the vault git repo (or empty slice if not git-backed).
 func (v *Vault) GitHistory(limit int) ([]VaultCommit, error) {
 	if _, err := os.Stat(filepath.Join(v.Root, ".git")); errors.Is(err, os.ErrNotExist) {
@@ -826,7 +850,7 @@ func (v *Vault) GitHistory(limit int) ([]VaultCommit, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	out, err := exec.Command("git", "-C", v.Root, "log", fmt.Sprintf("-n%d", limit), "--format=%H\t%h\t%cI\t%s").Output()
+	out, err := vaultGitCmd(context.Background(), v.Root, "log", fmt.Sprintf("-n%d", limit), "--format=%H\t%h\t%cI\t%s").Output()
 	if err != nil {
 		return []VaultCommit{}, err
 	}
@@ -853,7 +877,7 @@ func (v *Vault) GitDiff(sha string) (string, error) {
 	if _, err := os.Stat(filepath.Join(v.Root, ".git")); err != nil {
 		return "", newErr("vault is not a git repository", http.StatusBadRequest)
 	}
-	out, err := exec.Command("git", "-C", v.Root, "show", "--stat", "--patch", clean).CombinedOutput()
+	out, err := vaultGitCmd(context.Background(), v.Root, "show", "--stat", "--patch", clean).CombinedOutput()
 	if err != nil {
 		return "", newErr(fmt.Sprintf("git show %s failed: %s", clean, strings.TrimSpace(string(out))), http.StatusNotFound)
 	}
@@ -878,7 +902,7 @@ func (v *Vault) GitRollback(sha string) (VaultCommit, error) {
 	defer mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "git", "-C", v.Root, "checkout", clean, "--", ".").CombinedOutput(); err != nil {
+	if out, err := vaultGitCmd(ctx, v.Root, "checkout", clean, "--", ".").CombinedOutput(); err != nil {
 		return VaultCommit{}, newErr(fmt.Sprintf("git checkout %s failed: %s", clean, strings.TrimSpace(string(out))), http.StatusBadRequest)
 	}
 	short := clean
@@ -886,8 +910,8 @@ func (v *Vault) GitRollback(sha string) (VaultCommit, error) {
 		short = short[:7]
 	}
 	msg := "ui: rollback vault to " + short
-	_ = exec.CommandContext(ctx, "git", "-C", v.Root, "add", "-A").Run()
-	_ = exec.CommandContext(ctx, "git", "-C", v.Root, "commit", "--allow-empty", "-m", msg, "--quiet").Run()
+	_ = vaultGitCmd(ctx, v.Root, "add", "-A").Run()
+	_ = vaultGitCmd(ctx, v.Root, "commit", "--allow-empty", "-m", msg, "--quiet").Run()
 	hist, _ := v.GitHistory(1)
 	if len(hist) > 0 {
 		return hist[0], nil
@@ -913,12 +937,12 @@ func (v *Vault) MaybeGitCommitContext(ctx context.Context, enabled bool, msg str
 	defer mu.Unlock()
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	addCmd := exec.CommandContext(runCtx, "git", "-C", v.Root, "add", "-A")
+	addCmd := vaultGitCmd(runCtx, v.Root, "add", "-A")
 	if err := addCmd.Run(); err != nil {
 		return
 	}
 	commitMsg := cmp.Or(strings.TrimSpace(msg), "assistant: update vault")
-	_ = exec.CommandContext(runCtx, "git", "-C", v.Root, "commit", "-m", commitMsg, "--quiet").Run()
+	_ = vaultGitCmd(runCtx, v.Root, "commit", "-m", commitMsg, "--quiet").Run()
 }
 
 // NonEmptyBody reports whether a markdown file has non-comment, non-heading content.

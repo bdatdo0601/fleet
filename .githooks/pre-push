@@ -46,12 +46,12 @@ fi
 
 while IFS= read -r sha; do
 	if [ "$sha" = "$HEAD_SHA" ] && [ "$IS_CLEAN" = "1" ]; then
-		(unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES && make check)
+		run_without_git_env make check
 	else
 		printf 'Verifying %s in temporary detached worktree...\n' "$sha" >&2
 		WORKTREE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fleet-pre-push-wt.XXXXXX")
 		git worktree add --detach --quiet "$WORKTREE_DIR" "$sha"
-		(unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES && make -C "$WORKTREE_DIR" check)
+		run_without_git_env make -C "$WORKTREE_DIR" check
 		git worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || rm -rf "$WORKTREE_DIR"
 		WORKTREE_DIR=""
 	fi

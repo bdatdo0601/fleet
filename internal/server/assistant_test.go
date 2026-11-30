@@ -146,6 +146,19 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/delegations", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"delegations"`) {
 		t.Fatalf("GET /v1/assistant/delegations expected 200, got %d (%s)", st, string(b))
 	}
+	cleanEnv := func() []string {
+		var env []string
+		for _, entry := range os.Environ() {
+			k, _, _ := strings.Cut(entry, "=")
+			switch k {
+			case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+				"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX":
+				continue
+			}
+			env = append(env, entry)
+		}
+		return env
+	}()
 	if v, vErr := f.Assistant.Vault(); vErr == nil {
 		for _, args := range [][]string{
 			{"-C", v.Root, "init"},
@@ -154,7 +167,9 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 			{"-C", v.Root, "add", "-A"},
 			{"-C", v.Root, "commit", "-m", "seed"},
 		} {
-			_ = exec.Command("git", args...).Run()
+			cmd := exec.Command("git", args...)
+			cmd.Env = cleanEnv
+			_ = cmd.Run()
 		}
 		if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/history?vault=agent", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"commits"`) {
 			t.Fatalf("GET /v1/assistant/vault/history expected 200, got %d (%s)", st, string(b))
