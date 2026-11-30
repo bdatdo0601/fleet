@@ -542,6 +542,9 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 	if text == "" {
 		return FollowUpResult{}, newFleetErr("follow-up message is required", http.StatusBadRequest)
 	}
+	if ch, ok := agents.ParseAssistantTarget(target); ok {
+		return f.followUpAssistant(ctx, caller, from, target, ch, text)
+	}
 	normMode, err := agents.NormalizeFollowUpMode(mode)
 	if err != nil {
 		return FollowUpResult{}, err

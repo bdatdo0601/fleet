@@ -304,6 +304,55 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 	return fired, nil
 }
 
+func (h *Hub) findAssistantWatchLocked(tx *sql.Tx, row *sessionRow, nowISO string) (*Watch, error) {
+	if row == nil {
+		return nil, nil
+	}
+	rows, err := tx.Query(
+		"SELECT "+watchSelectCols+` FROM session_watches
+		 WHERE watcher_device = ?
+		   AND (
+		     target_session = ?
+		     OR (
+		       target_session = ''
+		       AND (target_device = '' OR LOWER(target_device) = LOWER(?))
+		       AND (
+		         ( ? != '' AND LOWER(target_name) = LOWER(?) )
+		         OR ( ? != '' AND LOWER(target_name) = LOWER(?) )
+		       )
+		     )
+		   )
+		 ORDER BY CASE WHEN target_session = ? THEN 0 ELSE 1 END, updated_at DESC
+		 LIMIT 1`,
+		AssistantDevice,
+		row.sessionID,
+		row.device,
+		row.name, row.name,
+		row.title, row.title,
+		row.sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	cands, err := scanAllWatches(rows)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+	w := cands[0].Watch
+	if w.TargetSession == "" {
+		w.TargetSession = row.sessionID
+		w.TargetDevice = row.device
+		w.TargetName = cmp.Or(row.name, w.TargetName)
+		if _, err := tx.Exec(
+			"UPDATE session_watches SET target_session = ?, target_device = ?, target_name = ?, updated_at = ? WHERE id = ?",
+			w.TargetSession, w.TargetDevice, w.TargetName, nowISO, w.ID,
+		); err != nil {
+			return nil, err
+		}
+	}
+	return &w, nil
+}
+
 func (h *Hub) broadcastTransitionLocked(ev StateTransition) {
 	for ch := range h.watchSubs {
 		select {

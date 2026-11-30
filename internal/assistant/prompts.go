@@ -304,7 +304,7 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 	var b strings.Builder
 	b.WriteString("\n## Output Format & Notification Clarity\n")
 	switch {
-	case source == "agent_watch" || source == "event" || source == "event_batch":
+	case source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch":
 		b.WriteString("- **Line 1:** One plain-text headline (<= 80 chars) stating the outcome and subject (no `#` headings or `[tags]`; this line appears verbatim on phone/watch notifications).\n")
 		b.WriteString("- **Body:** At most 3 short bullets (<= 350 chars total). Summarize root cause and next action; never paste raw logs or long tool output.\n")
 		if proactiveDecision == "quiet_prep" {
@@ -346,6 +346,7 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 	sysStatic.WriteString("- `#general` is the user's calm chat and high-signal alert space: avoid noisy agent churn or speculative pings here.\n")
 	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant. If a spawned session says it is waiting on \"the lighthouse session\" or \"the assistant\", it means you.\n")
 	sysStatic.WriteString("- On `[agent_watch]` wakeups where a session went `idle` only while waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` (suppressed from chat) and NEVER send a status-check `fleet_follow_up`.\n")
+	sysStatic.WriteString("- On `[agent_handoff]` wakeups, a Fleet session explicitly handed off results or requested the next step: continue the topic workflow or surface any required approval/decision to the user instead of sending status-check pokes.\n")
 	sysStatic.WriteString("- Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.\n")
 	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
 	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")

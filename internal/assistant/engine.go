@@ -212,6 +212,7 @@ type Engine struct {
 	waitingAlerted        map[string]string
 	certAlerted           map[string]string
 	lastImmediateBySub    map[string]time.Time
+	lastHandoffAt         map[string]time.Time
 	pendingBatch          []events.Event
 	batchFirstAt          time.Time
 	batchLastAt           time.Time
@@ -300,6 +301,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		waitingAlerted:     make(map[string]string),
 		certAlerted:        make(map[string]string),
 		lastImmediateBySub: make(map[string]time.Time),
+		lastHandoffAt:      make(map[string]time.Time),
 		opSecretCache:      make(map[string]opSecretCacheEntry),
 		inboxReloadCh:      make(chan struct{}, 1),
 		pullLastRun:        make(map[string]time.Time),
@@ -2691,7 +2693,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "event" || source == "event_batch" || source == "heartbeat"
+	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat"
 }
 
 func isSilentTurnContent(source, content string) bool {

@@ -3418,3 +3418,103 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 		t.Fatalf("expected ephemeral [agent_watch] prompt and bound session in LLM request, got %q", promptSeen)
 	}
 }
+
+func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := eng.Config()
+	cfg.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Deploy fix",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := "office:claude:ho-1"
+	eng.bindTopicSession(top.ID, sid)
+
+	// 1. Hand off without explicit topic_id -> resolves topic via ActiveSessions and enqueues agent_handoff.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          101,
+		Type:        "agent.handoff",
+		Severity:    "info",
+		Source:      "agents",
+		Actor:       sid,
+		Subject:     sid,
+		ChannelHint: "general",
+		Title:       "Handoff from fix-worker (ready)",
+		Summary:     "Patch verified",
+		Payload: map[string]any{
+			"session_id": sid,
+			"device":     "office",
+			"harness":    "claude",
+			"name":       "fix-worker",
+			"status":     "ready",
+			"message":    "Patch verified and tests pass.",
+			"next_step":  "Deploy to staging.",
+		},
+	})
+
+	inbox, err := eng.Store().ListInbox("queued", 20)
+	if err != nil || len(inbox) != 1 {
+		t.Fatalf("expected 1 queued inbox item after handoff, got %+v err=%v", inbox, err)
+	}
+	if inbox[0].ChannelID != "general" || inbox[0].TopicID != top.ID || inbox[0].Source != "agent_handoff" {
+		t.Fatalf("unexpected handoff inbox item: %+v", inbox[0])
+	}
+	if !strings.Contains(inbox[0].PayloadJSON, "Deploy to staging.") {
+		t.Fatalf("expected next_step in handoff prompt, got %s", inbox[0].PayloadJSON)
+	}
+
+	// 2. Immediate follow-on agent.watch idle for the same session is suppressed to avoid double wakeup.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          102,
+		Type:        "agent.watch",
+		Severity:    "info",
+		Source:      "agents",
+		Actor:       sid,
+		Subject:     sid,
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"session_id": sid,
+			"new_state":  "idle",
+		},
+	})
+	inbox, _ = eng.Store().ListInbox("queued", 20)
+	if len(inbox) != 1 {
+		t.Fatalf("expected redundant idle watch suppressed after handoff, got %d items: %+v", len(inbox), inbox)
+	}
+
+	// 3. waiting_question is NOT suppressed even right after handoff.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          103,
+		Type:        "agent.watch",
+		Severity:    "warn",
+		Source:      "agents",
+		Actor:       sid,
+		Subject:     sid,
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"session_id": sid,
+			"new_state":  "waiting_question",
+		},
+	})
+	inbox, _ = eng.Store().ListInbox("queued", 20)
+	if len(inbox) != 2 || inbox[0].Source != "agent_watch" || inbox[1].Source != "agent_handoff" {
+		t.Fatalf("expected waiting_question NOT suppressed, got %+v", inbox)
+	}
+}

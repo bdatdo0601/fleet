@@ -1540,7 +1540,7 @@ func shouldSendDiscordPing(cfg DiscordConfig, proactive EventProactiveConfig, op
 		}
 		minDur := time.Duration(max(cfg.AsyncPingMinSeconds, 1)) * time.Second
 		return now.Sub(opts.TurnStartedAt) >= minDur
-	case "agent_watch":
+	case "agent_watch", "agent_handoff":
 		return true
 	case "event_batch":
 		return opts.ProactiveDecision == "escalate"

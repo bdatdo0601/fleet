@@ -40,6 +40,7 @@ Discovery & Inspection:
 
 Interaction & Lifecycle:
   follow-up  TARGET [MESSAGE...] [--message TEXT] [--stdin] [--mode auto|wake_idle|queue_next|steer] [--from LABEL] [--json]
+  handoff    [MESSAGE...] [--session SID] [--message TEXT] [--next-step TEXT] [--status ready|done|blocked|needs_input|progress] [--channel CH] [--topic ID] [--stdin] [--json]
   ask        TARGET [QUESTION...] [--question TEXT] [--stdin] [--timeout S] [--from LABEL] [--json]
   rename     [TARGET] NAME [--session SID] [--json]
   spawn      --harness claude|agy|codex [--backend auto|app|rex|tmux] [--rex] [--tmux]
@@ -548,11 +549,19 @@ func cmdAgentsFollowUp(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
+	fromLabel := strings.TrimSpace(*from)
+	if fromLabel == "" {
+		if _, ok := agents.ParseAssistantTarget(pos[0]); ok {
+			if sid, _, _ := resolveCLICaller(""); sid != "" {
+				fromLabel = sid
+			}
+		}
+	}
 	var res core.FollowUpResult
 	err = client.Call(api, http.MethodPost, "/v1/sessions/"+url.PathEscape(pos[0])+"/follow-up", map[string]string{
 		"message": text,
 		"mode":    *mode,
-		"from":    *from,
+		"from":    fromLabel,
 	}, 30*time.Second, nil, &res)
 	if err != nil {
 		return writeCapabilityErrorJSONIfRequested(cio.Stdout, *jsonOut, err)
@@ -561,6 +570,61 @@ func cmdAgentsFollowUp(args []string, cio *IO) error {
 		return writeJSONOut(cio.Stdout, res)
 	}
 	cio.printf("delivered to %s (%s) via=%s mode=%s\n", res.SessionID, res.Device, res.Via, res.Mode)
+	return nil
+}
+
+func cmdAgentsHandoff(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents handoff", flag.ContinueOnError)
+	sessionFlag := fs.String("session", "", "source session ID (auto-detected if omitted)")
+	msg := fs.String("message", "", "handoff summary message")
+	nextStep := fs.String("next-step", "", "requested next step for the assistant")
+	status := fs.String("status", "ready", "handoff status (ready|done|blocked|needs_input|progress)")
+	channel := fs.String("channel", "", "override assistant target channel")
+	topic := fs.String("topic", "", "override assistant target topic ID")
+	useStdin := fs.Bool("stdin", false, "read handoff message from stdin")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	text, err := readOptionalTextSource(*msg, pos, *useStdin, cio.Stdin)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("usage: fleet agents handoff [MESSAGE...] [--session SID] [--message TEXT] [--next-step TEXT] [--status ready|done|blocked|needs_input|progress] [--channel CH] [--topic ID] [--stdin] [--json]")
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	sid, harness, cwd := resolveCLICaller(*sessionFlag)
+	endpoint := "/v1/sessions/handoff"
+	body := map[string]any{
+		"message":   text,
+		"next_step": strings.TrimSpace(*nextStep),
+		"status":    strings.TrimSpace(*status),
+		"channel":   strings.TrimSpace(*channel),
+		"topic_id":  strings.TrimSpace(*topic),
+	}
+	if sid != "" {
+		endpoint = "/v1/sessions/" + url.PathEscape(sid) + "/handoff"
+	} else {
+		body["harness"] = harness
+		body["cwd"] = cwd
+	}
+	var res core.HandoffResult
+	if err := client.Call(api, http.MethodPost, endpoint, body, 30*time.Second, nil, &res); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, res)
+	}
+	topicPart := ""
+	if res.TopicID != "" {
+		topicPart = " topic=" + res.TopicID
+	}
+	cio.printf("handed off %s -> #%s (%s%s)\n", res.SessionID, res.ChannelID, res.Status, topicPart)
 	return nil
 }
 
@@ -1300,6 +1364,7 @@ func cmdAgents(args []string, cio *IO) error {
 			"artifacts": cmdAgentsArtifacts,
 			"note":      cmdAgentsNote,
 			"follow-up": cmdAgentsFollowUp,
+			"handoff":   cmdAgentsHandoff,
 			"ask":       cmdAgentsAsk,
 			"rename":    cmdAgentsRename,
 			"spawn":     cmdAgentsSpawn,

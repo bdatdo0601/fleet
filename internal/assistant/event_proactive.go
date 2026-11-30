@@ -176,7 +176,7 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 }
 
 func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev events.Event, now time.Time) bool {
-	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Severity == "critical" {
+	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Severity == "critical" {
 		return false
 	}
 	if action != routeWakeOps && action != routeTriage {

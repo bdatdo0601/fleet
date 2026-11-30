@@ -11,7 +11,7 @@ description: >-
 # Fleet Agents v2
 
 Every Mac runs a single `fleet node` daemon over a persistent WebSocket to the lighthouse (`fleet node install|status|logs`).
-MCP tools use the same capability-checked v2 API (`fleet_providers`, `fleet_list_agents`, `fleet_inspect_agent`, `fleet_session_events`, `fleet_session_artifacts`, `fleet_session_note`, `fleet_follow_up`, `fleet_ask_agent`, `fleet_spawn_agent`, `fleet_kill_agent`, `fleet_set_name`, `fleet_watch_agent`, `fleet_events_emit`, `fleet_events_list`). Pass `--json` to any CLI command for structured output.
+MCP tools use the same capability-checked v2 API (`fleet_providers`, `fleet_list_agents`, `fleet_inspect_agent`, `fleet_session_events`, `fleet_session_artifacts`, `fleet_session_note`, `fleet_follow_up`, `fleet_handoff`, `fleet_ask_agent`, `fleet_spawn_agent`, `fleet_kill_agent`, `fleet_set_name`, `fleet_watch_agent`, `fleet_events_emit`, `fleet_events_list`). Pass `--json` to any CLI command for structured output.
 
 ## Capability Discovery & Session Inspection
 
@@ -31,9 +31,12 @@ MCP tools use the same capability-checked v2 API (`fleet_providers`, `fleet_list
 - **List known directories and repos across devices:**
   `fleet agents paths [--device D] [--q TEXT] [--json]`
 
-## Follow-ups, Asking & Naming
+## Follow-ups, Handoff, Asking & Naming
 
-- **Send a capability-checked follow-up prompt via `fleet node`:**
+- **Hand off back to the always-on assistant for the next step (especially when spawned/watched by the assistant):**
+  `fleet agents handoff [--session SID] (--message TEXT | --stdin) [--next-step TEXT] [--status ready|done|blocked|needs_input|progress] [--channel CH] [--topic ID] [--json]` (or MCP `fleet_handoff`)
+  (Routes automatically to the originating assistant channel and topic when watched, or `#fleet-ops` otherwise.)
+- **Send a capability-checked follow-up prompt via `fleet node` (or target `assistant` / `assistant:<channel>`):**
   `fleet agents follow-up TARGET (--message TEXT | --stdin) [--mode auto|wake_idle|queue_next|steer] [--from LABEL] [--json]`
   (Fails fast with structured JSON `capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, or `session_closed` if the provider/backend cannot deliver in its current state.)
 - **Ask a session a question and wait for its next TurnDigest reply:**

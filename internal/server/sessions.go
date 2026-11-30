@@ -32,6 +32,7 @@ func registerSessionRoutes(
 	registerAgentPathRoutes(mux, fleet, route)
 	registerSessionWatchRoutes(mux, fleet, route)
 	registerSessionInteractionRoutes(mux, fleet, route)
+	registerSessionHandoffRoutes(mux, fleet, route)
 
 	mux.HandleFunc("GET /v1/providers", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		res, err := fleet.ListProviders()
@@ -226,6 +227,61 @@ func registerSessionInteractionRoutes(
 	}))
 	mux.HandleFunc("POST /v1/usage", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		return handleUsagePost(w, r, fleet, c)
+	}))
+}
+
+func registerSessionHandoffRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("POST /v1/sessions/handoff", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req struct {
+			SessionID string `json:"session_id"`
+			Harness   string `json:"harness"`
+			CWD       string `json:"cwd"`
+			Message   string `json:"message"`
+			NextStep  string `json:"next_step"`
+			Status    string `json:"status"`
+			Channel   string `json:"channel"`
+			TopicID   string `json:"topic_id"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		target := strings.TrimSpace(req.SessionID)
+		if target == "" {
+			resolved, rErr := fleet.Agents.ResolveCallerSession(c.Name, cmp.Or(req.Harness, "claude"), nil, req.CWD)
+			if rErr != nil {
+				return rErr
+			}
+			target = resolved
+		}
+		res, err := fleet.HandoffSession(r.Context(), c, target, core.HandoffRequest{
+			Message:  req.Message,
+			NextStep: req.NextStep,
+			Status:   req.Status,
+			Channel:  req.Channel,
+			TopicID:  req.TopicID,
+		})
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/handoff", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req core.HandoffRequest
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.HandoffSession(r.Context(), c, decodedSessionPathParam(r), req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
 	}))
 }
 

@@ -58,8 +58,9 @@ func sessionStartMessage(sessionID, sessionName string) string {
 	return fmt.Sprintf(
 		"Fleet session: %s. Managed by `fleet node` (ACP-shaped collector & capability-aware control plane). "+
 			"Use the `fleet-agents`, `fleet-memory`, or `fleet-slack` skills (pass `--session %s` to `fleet` CLI). "+
-			"Push milestone progress (plan ready, PR opened/merged, blocker) via `fleet agents note %s \"...\"`.",
-		idLabel, sessionID, sessionID,
+			"Push milestone progress (plan ready, PR opened/merged, blocker) via `fleet agents note %s \"...\"`, "+
+			"or hand off back to the always-on assistant for the next step via `fleet agents handoff --session %s \"...\"` (or MCP `fleet_handoff`).",
+		idLabel, sessionID, sessionID, sessionID,
 	)
 }
 

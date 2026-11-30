@@ -11,6 +11,7 @@ const (
 	EventDiffSummary    = "diff_summary"
 	EventToolError      = "tool_error"
 	EventNoteUpdate     = "note_update"
+	EventHandoff        = "handoff"
 )
 
 // Node WS RPC method names.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ const (
 	routeTriage          = "triage"
 	routeWakeOps         = "wake_ops"
 	routeEscalateGeneral = "escalate_general"
+
+	handoffIdleSuppressWindow = 30 * time.Second
 )
 
 func (e *Engine) runEventRouter(ctx context.Context) {
@@ -63,6 +66,13 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
 	now := time.Now()
+	if ev.Type == "agent.watch" && strings.EqualFold(strVal(ev.Payload["new_state"]), "idle") {
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		if e.isRecentSessionHandoff(sid, now) {
+			e.markEventsHandled(ev.ID)
+			return
+		}
+	}
 	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
 		e.enqueueProactiveBatch(ev, now)
 		return
@@ -143,6 +153,8 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		if newState == "note" || (newState == "closed" && closeReason == "stale_timeout") {
 			return routeEventsOnly, "events"
 		}
+		return routeWakeOps, targetChannel
+	case "agent.handoff":
 		return routeWakeOps, targetChannel
 	case "usage.threshold":
 		if ev.Severity == "critical" {
@@ -275,6 +287,60 @@ func (e *Engine) resumeTopicByID(ch Channel, tid string) string {
 	return t.ID
 }
 
+func (e *Engine) recordSessionHandoff(sid string, now time.Time) {
+	clean := strings.TrimSpace(sid)
+	if e == nil || clean == "" {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	if e.lastHandoffAt == nil {
+		e.lastHandoffAt = make(map[string]time.Time)
+	}
+	cutoff := now.Add(-handoffIdleSuppressWindow)
+	for k, ts := range e.lastHandoffAt {
+		if ts.Before(cutoff) {
+			delete(e.lastHandoffAt, k)
+		}
+	}
+	e.lastHandoffAt[clean] = now
+}
+
+func (e *Engine) isRecentSessionHandoff(sid string, now time.Time) bool {
+	clean := strings.TrimSpace(sid)
+	if e == nil || clean == "" {
+		return false
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	ts := e.lastHandoffAt[clean]
+	return !ts.IsZero() && now.Sub(ts) <= handoffIdleSuppressWindow
+}
+
+func (e *Engine) findTopicBySessionRef(ch Channel, refs ...string) string {
+	var cleanRefs []string
+	for _, r := range refs {
+		if c := strings.TrimSpace(r); c != "" {
+			cleanRefs = append(cleanRefs, strings.ToLower(c))
+		}
+	}
+	if len(cleanRefs) == 0 || e.store == nil {
+		return ""
+	}
+	topics, err := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+	if err != nil {
+		return ""
+	}
+	for _, t := range topics {
+		for _, bound := range t.ActiveSessions {
+			if slices.Contains(cleanRefs, strings.ToLower(strings.TrimSpace(bound))) {
+				return e.resumeTopicByID(ch, t.ID)
+			}
+		}
+	}
+	return ""
+}
+
 func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 	if ch.ID == "events" {
 		return ""
@@ -282,8 +348,18 @@ func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 	if tid := e.resumeTopicByID(ch, strVal(ev.Payload["topic_id"])); tid != "" {
 		return tid
 	}
-	if ev.Type == "agent.watch" {
-		if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
+	if ev.Type == "agent.watch" || ev.Type == "agent.handoff" {
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		dev := strings.TrimSpace(strVal(ev.Payload["device"]))
+		name := strings.TrimSpace(strVal(ev.Payload["name"]))
+		devName := ""
+		if dev != "" && name != "" {
+			devName = dev + "/" + name
+		}
+		if tid := e.findTopicBySessionRef(ch, sid, devName); tid != "" {
+			return tid
+		}
+		if sid != "" {
 			if tid := e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, sid)); tid != "" {
 				return tid
 			}
@@ -308,13 +384,16 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 		ch, _ = e.store.GetChannel(chID)
 	}
 	inboxSource := "event"
-	if ev.Type == "agent.watch" {
+	switch ev.Type {
+	case "agent.watch":
 		inboxSource = "agent_watch"
+	case "agent.handoff":
+		inboxSource = "agent_handoff"
 	}
 	var topicID string
 	if ch != nil {
 		topicID = e.resolveEventTopicID(*ch, ev)
-		if topicID != "" && ev.Type == "agent.watch" {
+		if topicID != "" && (ev.Type == "agent.watch" || ev.Type == "agent.handoff") {
 			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
 				e.bindTopicSession(topicID, sid)
 			}
@@ -329,70 +408,69 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 		"prompt":     prompt,
 	}
 	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
+		if ev.Type == "agent.handoff" {
+			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
+				e.recordSessionHandoff(sid, time.Now())
+			}
+		}
 		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
 		e.notify()
 	}
 }
 
+func buildHandoffInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
+	sessID := strVal(ev.Payload["session_id"])
+	device := strVal(ev.Payload["device"])
+	harness := strVal(ev.Payload["harness"])
+	name := strVal(ev.Payload["name"])
+	repo := strVal(ev.Payload["repo"])
+	branch := strVal(ev.Payload["branch"])
+	status := cmp.Or(strVal(ev.Payload["status"]), "ready")
+	msg := cmp.Or(strVal(ev.Payload["message"]), ev.Summary)
+	nextStep := strVal(ev.Payload["next_step"])
+	diffStat := strVal(ev.Payload["git_diff_stat"])
+	from := strVal(ev.Payload["from"])
+
+	subjectDesc := cmp.Or(from, ev.Actor, "Fleet session")
+	if sessID != "" {
+		subjectDesc = fmt.Sprintf("%s session %s (%s on %s)", cmp.Or(harness, "agent"), cmp.Or(name, sessID), sessID, cmp.Or(device, "unknown"))
+	}
+	if repo != "" {
+		if branch != "" {
+			subjectDesc += fmt.Sprintf(" [%s@%s]", repo, branch)
+		} else {
+			subjectDesc += fmt.Sprintf(" [%s]", repo)
+		}
+	}
+
+	var details []string
+	details = append(details, "Status: "+status)
+	if msg != "" {
+		details = append(details, "Message: "+truncateText(msg, 4000))
+	}
+	if nextStep != "" {
+		details = append(details, "Requested next step: "+truncateText(nextStep, 1200))
+	}
+	if diffStat != "" {
+		details = append(details, "Diff stat: "+truncateText(diffStat, 250))
+	}
+
+	actionHint := "Execute the requested next step or continue the topic workflow (surfacing any required approval or user decision directly)."
+	if !resumedTopic && nextStep == "" {
+		actionHint = "Review the handoff details, execute any clear safe next step or surface required decisions to the user."
+	}
+	guidance := fmt.Sprintf("Explicit handoff from %s. %s Do NOT send status-check `fleet_follow_up` pokes. Report the outcome concisely in #%s (1-line headline <=80 chars + <=3 short bullets; do not suppress with `NO_REPLY` when a next step or user decision was requested).",
+		subjectDesc, actionHint, channelID)
+	return guidance + "\n" + strings.Join(details, "\n")
+}
+
 func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
 	switch ev.Type {
+	case "agent.handoff":
+		return buildHandoffInboxPrompt(ev, channelID, resumedTopic)
 	case "agent.watch":
-		sessID, _ := ev.Payload["session_id"].(string)
-		device, _ := ev.Payload["device"].(string)
-		harness, _ := ev.Payload["harness"].(string)
-		name, _ := ev.Payload["name"].(string)
-		newState, _ := ev.Payload["new_state"].(string)
-		closeReason, _ := ev.Payload["close_reason"].(string)
-		summary, _ := ev.Payload["summary"].(string)
-		gitStatus, _ := ev.Payload["git_status"].(string)
-		gitDiffStat, _ := ev.Payload["git_diff_stat"].(string)
-		lastAssistant, _ := ev.Payload["last_assistant"].(string)
-		var details []string
-		if closeReason != "" {
-			details = append(details, "Close reason: "+closeReason)
-		}
-		if summary != "" {
-			details = append(details, "Summary: "+truncateText(summary, 500))
-		}
-		if lastAssistant != "" {
-			details = append(details, "Last response: "+truncateText(lastAssistant, 2400))
-		}
-		if gitDiffStat != "" {
-			details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
-		} else if gitStatus != "" {
-			details = append(details, "Git status: "+truncateText(gitStatus, 250))
-		}
-		if rawPA, ok := ev.Payload["pending_action"]; ok && rawPA != nil {
-			if b, err := json.Marshal(rawPA); err == nil && string(b) != "{}" && string(b) != "null" {
-				details = append(details, "Pending action: "+string(b))
-			}
-		}
-		var guidance string
-		switch {
-		case newState == "note":
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) posted a milestone note. Give a 1-line headline + <=2 short bullets in #%s (do NOT send a status-check `fleet_follow_up`).",
-				harness, cmp.Or(name, sessID), sessID, device, channelID)
-		case newState == "closed" && closeReason == "stale_timeout":
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) went quiet and hit stale_timeout (the node may have paused or slept; the watch remains active if it resumes). Inspect `fleet_session_events` / `fleet_session_artifacts` only if needed, then give a 1-line headline + <=2 short bullets in #%s.",
-				harness, cmp.Or(name, sessID), sessID, device, channelID)
-		case newState == "idle":
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to idle. "+
-				"If its last response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
-				"Never call `fleet_follow_up` just to ask a running/waiting session for status. "+
-				"If `Last response` appears truncated and contains a plan, table, or report meant for the user, call `fleet_agent_transcript(final_only=true)` first before summarizing in #%s (1-line headline <=80 chars + <=3 short bullets).",
-				harness, cmp.Or(name, sessID), sessID, device, channelID)
-		case resumedTopic:
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
-				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
-		default:
-			guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
-				harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
-		}
-		if len(details) > 0 {
-			guidance += "\n" + strings.Join(details, "\n")
-		}
-		return guidance
+		return buildWatchInboxPrompt(ev, channelID, resumedTopic)
 	default:
 		out := fmt.Sprintf("Fleet event [%s] %s: %s", ev.Type, ev.Title, ev.Summary)
 		if len(ev.Payload) > 0 {
@@ -402,6 +480,64 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 		}
 		return out + fmt.Sprintf("\nInvestigate briefly if needed and summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID)
 	}
+}
+
+func buildWatchInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
+	sessID, _ := ev.Payload["session_id"].(string)
+	device, _ := ev.Payload["device"].(string)
+	harness, _ := ev.Payload["harness"].(string)
+	name, _ := ev.Payload["name"].(string)
+	newState, _ := ev.Payload["new_state"].(string)
+	closeReason, _ := ev.Payload["close_reason"].(string)
+	summary, _ := ev.Payload["summary"].(string)
+	gitStatus, _ := ev.Payload["git_status"].(string)
+	gitDiffStat, _ := ev.Payload["git_diff_stat"].(string)
+	lastAssistant, _ := ev.Payload["last_assistant"].(string)
+	var details []string
+	if closeReason != "" {
+		details = append(details, "Close reason: "+closeReason)
+	}
+	if summary != "" {
+		details = append(details, "Summary: "+truncateText(summary, 500))
+	}
+	if lastAssistant != "" {
+		details = append(details, "Last response: "+truncateText(lastAssistant, 2400))
+	}
+	if gitDiffStat != "" {
+		details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
+	} else if gitStatus != "" {
+		details = append(details, "Git status: "+truncateText(gitStatus, 250))
+	}
+	if rawPA, ok := ev.Payload["pending_action"]; ok && rawPA != nil {
+		if b, err := json.Marshal(rawPA); err == nil && string(b) != "{}" && string(b) != "null" {
+			details = append(details, "Pending action: "+string(b))
+		}
+	}
+	var guidance string
+	switch {
+	case newState == "note":
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) posted a milestone note. Give a 1-line headline + <=2 short bullets in #%s (do NOT send a status-check `fleet_follow_up`).",
+			harness, cmp.Or(name, sessID), sessID, device, channelID)
+	case newState == "closed" && closeReason == "stale_timeout":
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) went quiet and hit stale_timeout (the node may have paused or slept; the watch remains active if it resumes). Inspect `fleet_session_events` / `fleet_session_artifacts` only if needed, then give a 1-line headline + <=2 short bullets in #%s.",
+			harness, cmp.Or(name, sessID), sessID, device, channelID)
+	case newState == "idle":
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to idle. "+
+			"If its last response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
+			"Never call `fleet_follow_up` just to ask a running/waiting session for status. "+
+			"If `Last response` appears truncated and contains a plan, table, or report meant for the user, call `fleet_agent_transcript(final_only=true)` first before summarizing in #%s (1-line headline <=80 chars + <=3 short bullets).",
+			harness, cmp.Or(name, sessID), sessID, device, channelID)
+	case resumedTopic:
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
+			harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
+	default:
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
+			harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
+	}
+	if len(details) > 0 {
+		guidance += "\n" + strings.Join(details, "\n")
+	}
+	return guidance
 }
 
 func inQuietHours(cfg EventsConfig, now time.Time) bool {

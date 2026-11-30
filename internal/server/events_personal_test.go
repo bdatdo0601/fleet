@@ -178,3 +178,47 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 		t.Fatalf("POST /v1/assistant/messages with client_context failed: %d", st)
 	}
 }
+
+func TestSessionHandoffRoutesAndAuth(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, workDev := approveTestDevice(t, f, tmp, "workbox", "mac", "managed")
+	_, homeDev := approveTestDevice(t, f, tmp, "homebox", "mac", "managed")
+
+	sess, err := f.Agents.ApplyNodeEvent("workbox", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness:      "claude",
+			Backend:      agents.BackendRex,
+			RawID:        "srv-ho-1",
+			CWD:          "/tmp/repo-ho",
+			Name:         "srv-worker",
+			ExplicitName: true,
+			State:        "working",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Agents.CreateWatch(agents.CreateWatchParams{
+		WatcherDevice:  agents.AssistantDevice,
+		WatcherSession: agents.AssistantSessionID("general"),
+		TopicID:        "topic-srv-1",
+		Target:         sess.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-device handoff by non-admin device fails closed with 403.
+	f.IdentifyOverride = func(string) *registry.Device { return homeDev }
+	if st, _, b := doRawReq(t, srv.URL+"/v1/sessions/"+sess.SessionID+"/handoff", http.MethodPost, `{"message":"hi"}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("cross-device handoff expected 403, got %d (%s)", st, string(b))
+	}
+
+	// Owning non-admin device succeeds via both /v1/sessions/{id}/handoff and /v1/sessions/handoff.
+	f.IdentifyOverride = func(string) *registry.Device { return workDev }
+	if st, _, b := doRawReq(t, srv.URL+"/v1/sessions/"+sess.SessionID+"/handoff", http.MethodPost, `{"message":"Step 1 done","next_step":"Run step 2","status":"ready"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"channel_id":"general"`) || !strings.Contains(string(b), `"topic_id":"topic-srv-1"`) {
+		t.Fatalf("POST /v1/sessions/{id}/handoff failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/sessions/handoff", http.MethodPost, `{"harness":"claude","cwd":"/tmp/repo-ho","message":"Inferred session handoff"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), sess.SessionID) {
+		t.Fatalf("POST /v1/sessions/handoff failed: %d (%s)", st, string(b))
+	}
+}

@@ -56,6 +56,9 @@ func TestRunHookForwardsToLocalNodeUDSAndOutputsValidJSON(t *testing.T) {
 	if env.RawID != "sess-9999" || env.State != "working" || env.ClaudeSocket != "/tmp/claude-msg.sock" || env.ClaudeToken != "secret-tok" {
 		t.Fatalf("unexpected forwarded HookEnvelope: %+v", env)
 	}
+	if !strings.Contains(stdout.String(), "fleet agents handoff --session") || !strings.Contains(stdout.String(), "fleet_handoff") {
+		t.Fatalf("expected SessionStart output to mention handoff CLI and MCP tool, got %s", stdout.String())
+	}
 }
 
 func TestRunHookSuppressesClaudeAndAgySubagents(t *testing.T) {

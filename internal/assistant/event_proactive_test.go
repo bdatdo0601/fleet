@@ -246,6 +246,16 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	if actionDone != routeWakeOps {
 		t.Fatalf("expected agent.watch idle -> wake_ops, got %s", actionDone)
 	}
+	actionHandoff, chHandoff := decideStage0Route(cfg.Events, events.Event{Type: "agent.handoff", ChannelHint: "general", Payload: map[string]any{"session_id": "s4"}})
+	if actionHandoff != routeWakeOps || chHandoff != "general" {
+		t.Fatalf("expected agent.handoff -> wake_ops/general, got %s/%s", actionHandoff, chHandoff)
+	}
+	if eng.shouldDebounceImmediate(cfg.Events, routeWakeOps, events.Event{Type: "agent.handoff", Subject: "s4"}, time.Now()) {
+		t.Fatal("expected agent.handoff never debounced")
+	}
+	if !shouldSendDiscordPing(DiscordConfig{PingChannelID: "123"}, EventProactiveConfig{}, turnOptions{TriggerSource: "agent_handoff"}, false, time.Now()) {
+		t.Fatal("expected shouldSendDiscordPing true for agent_handoff")
+	}
 
 	// 2. slack.self and github.push have 0.0 weight -> never enter pending batch.
 	eng.HandleBusEvent(t.Context(), events.Event{ID: 1, Type: "slack.self", Severity: "info", Subject: "slack:C1"})
@@ -286,8 +296,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatalf("expected 17:30 slot due, got ok=%v slot=%q", ok2, slot2)
 	}
 
-	// 6. NO_REPLY is suppressed for heartbeat and event_batch turns.
-	for _, src := range []string{"agent_watch", "event", "event_batch", "heartbeat"} {
+	// 6. NO_REPLY is suppressed for heartbeat, event_batch, and handoff turns.
+	for _, src := range []string{"agent_watch", "agent_handoff", "event", "event_batch", "heartbeat"} {
 		if !isSilentTurnContent(src, "NO_REPLY") {
 			t.Fatalf("expected NO_REPLY recognized for source %q", src)
 		}

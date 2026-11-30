@@ -633,3 +633,40 @@ func TestMCPProfilesWatchAndEventsTools(t *testing.T) {
 		t.Fatalf("unexpected personal_user_location result: %s", persResps[4])
 	}
 }
+
+func TestMCPHandoffAndFollowUpAssistant(t *testing.T) {
+	var sawHandoffPath, sawHandoffBody, sawFollowUpBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		bodyBytes, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/sessions"):
+			_, _ = w.Write([]byte(`{"sessions":[{"session_id":"office:claude:s-ho","device":"office","harness":"claude","cwd":"/repo/app","state":"working"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions/office:claude:s-ho/handoff":
+			sawHandoffPath = r.URL.Path
+			sawHandoffBody = string(bodyBytes)
+			_, _ = w.Write([]byte(`{"ok":true,"session_id":"office:claude:s-ho","channel_id":"general","topic_id":"top-1","status":"ready"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions/assistant/follow-up":
+			sawFollowUpBody = string(bodyBytes)
+			_, _ = w.Write([]byte(`{"session_id":"assistant:general","device":"assistant","accepted":true,"via":"event_bus","mode":"handoff"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	resps := runMCPSequential(t, ServeOpts{Harness: "claude", Profile: "core", APIURL: srv.URL, CWD: "/repo/app"}, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_handoff","arguments":{"message":"Done with step 1","next_step":"Run step 2","status":"ready"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_follow_up","arguments":{"to":"assistant","message":"Check PR #7"}}}`,
+	})
+	if !strings.Contains(resps[0], "fleet_handoff") {
+		t.Fatalf("expected fleet_handoff in tools/list: %s", resps[0])
+	}
+	if sawHandoffPath != "/v1/sessions/office:claude:s-ho/handoff" || !strings.Contains(sawHandoffBody, "Run step 2") || !strings.Contains(resps[1], `"isError":false`) || !strings.Contains(resps[1], `\"channel_id\": \"general\"`) || !strings.Contains(resps[1], `\"topic_id\": \"top-1\"`) {
+		t.Fatalf("unexpected fleet_handoff call: path=%q body=%q resp=%s", sawHandoffPath, sawHandoffBody, resps[1])
+	}
+	if !strings.Contains(sawFollowUpBody, `"from":"office:claude:s-ho"`) || !strings.Contains(resps[2], `"isError":false`) || !strings.Contains(resps[2], `\"mode\": \"handoff\"`) || !strings.Contains(resps[2], `\"session_id\": \"assistant:general\"`) {
+		t.Fatalf("expected inferred from in fleet_follow_up(to=assistant): body=%q resp=%s", sawFollowUpBody, resps[2])
+	}
+}

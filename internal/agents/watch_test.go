@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -208,5 +209,67 @@ func TestWatchDedupPreserveStaleAndNotes(t *testing.T) {
 	afterRealClose, _ := hub.ListWatches(AssistantDevice, AssistantSessionID("general"), "")
 	if len(afterRealClose) != 0 {
 		t.Fatalf("expected watch deleted after real close, got %+v", afterRealClose)
+	}
+}
+
+func TestRecordSessionHandoffAndPendingWatchBinding(t *testing.T) {
+	hub := openTestHub(t)
+
+	fired := make(chan StateTransition, 4)
+	hub.SetOnWatchTriggered(func(_ Watch, ev StateTransition) {
+		fired <- ev
+	})
+
+	// Create pending assistant watch before session reports.
+	w, err := hub.CreateWatch(CreateWatchParams{
+		WatcherDevice:  AssistantDevice,
+		WatcherSession: AssistantSessionID("general"),
+		TopicID:        "topic-handoff-1",
+		Target:         "office/worker-handoff",
+		Events:         []string{"idle", "note", "closed"},
+		AllowPending:   true,
+		PendingOnly:    true,
+	})
+	if err != nil || w.TargetSession != "" {
+		t.Fatalf("CreateWatch pending failed: %+v err=%v", w, err)
+	}
+
+	sess, err := hub.ApplyNodeEvent("office", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness:      "codex",
+			Backend:      BackendRex,
+			RawID:        "raw-handoff-1",
+			Name:         "worker-handoff",
+			ExplicitName: true,
+			State:        "working",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotSess, note, matchedWatch, err := hub.RecordSessionHandoff(sess.SessionID, "ready", "PR #99 opened", "Review and merge PR #99")
+	if err != nil {
+		t.Fatalf("RecordSessionHandoff failed: %v", err)
+	}
+	if gotSess.SessionID != sess.SessionID {
+		t.Fatalf("expected session %s, got %s", sess.SessionID, gotSess.SessionID)
+	}
+	if note.Author != "handoff:codex" || !strings.Contains(note.Body, "[handoff:ready] PR #99 opened") || !strings.Contains(note.Body, "Next step: Review and merge PR #99") {
+		t.Fatalf("unexpected handoff note: %+v", note)
+	}
+	if matchedWatch == nil || matchedWatch.ID != w.ID || matchedWatch.TopicID != "topic-handoff-1" || matchedWatch.TargetSession != sess.SessionID {
+		t.Fatalf("expected pending watch bound and returned, got %+v", matchedWatch)
+	}
+
+	// Verify note + EventHandoff persisted and NO note watch trigger fired.
+	select {
+	case ev := <-fired:
+		t.Fatalf("expected RecordSessionHandoff not to fire note watch trigger, got %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+	_, evts, err := hub.ListSessionEvents(sess.SessionID, []string{EventHandoff}, 10)
+	if err != nil || len(evts) != 1 || evts[0].Kind != EventHandoff {
+		t.Fatalf("expected EventHandoff persisted, got %+v err=%v", evts, err)
 	}
 }

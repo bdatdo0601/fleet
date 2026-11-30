@@ -1248,6 +1248,79 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 	}, triggers, h.onWatchTriggered, nil
 }
 
+// RecordSessionHandoff persists a handoff note and ACP event on target session and resolves/binds any matching assistant watch.
+func (h *Hub) RecordSessionHandoff(target, status, message, nextStep string) (Session, SessionNote, *Watch, error) {
+	text := strings.TrimSpace(message)
+	if text == "" {
+		return Session{}, SessionNote{}, nil, newAgentErr("handoff message is required", 400)
+	}
+	if len(text) > 16*1024 {
+		return Session{}, SessionNote{}, nil, newAgentErr("handoff message too large (max 16 KB)", 413)
+	}
+	cleanNext := strings.TrimSpace(nextStep)
+	cleanStatus := cmp.Or(strings.TrimSpace(status), "ready")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	row, err := h.resolveSessionRowLocked(target)
+	if err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	nowISO := registry.NowISO()
+	tx, err := h.db.Begin()
+	if err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	matchedWatch, err := h.findAssistantWatchLocked(tx, row, nowISO)
+	if err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	noteBody := fmt.Sprintf("[handoff:%s] %s", cleanStatus, text)
+	if cleanNext != "" {
+		noteBody += "\nNext step: " + cleanNext
+	}
+	cleanAuthor := "handoff:" + cmp.Or(row.harness, "session")
+	res, err := tx.Exec(
+		"INSERT INTO session_notes(session_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+		row.sessionID, cleanAuthor, noteBody, nowISO,
+	)
+	if err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	noteID, _ := res.LastInsertId()
+	watchID := ""
+	if matchedWatch != nil {
+		watchID = matchedWatch.ID
+	}
+	evPayload := map[string]any{
+		"note_id":   noteID,
+		"status":    cleanStatus,
+		"next_step": cleanNext,
+		"watch_id":  watchID,
+	}
+	summary := fmt.Sprintf("[%s] %s", cleanStatus, TruncateRunes(text, 200))
+	if _, err := h.appendEventLocked(tx, row.sessionID, EventHandoff, summary, evPayload, nowISO); err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, SessionNote{}, nil, err
+	}
+	sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+	note := SessionNote{
+		ID:        noteID,
+		SessionID: row.sessionID,
+		Author:    cleanAuthor,
+		Body:      noteBody,
+		CreatedAt: nowISO,
+	}
+	return sess, note, matchedWatch, nil
+}
+
 // RenameSession sets a custom friendly handle on target session.
 func (h *Hub) RenameSession(callerDevice string, isAdmin bool, target, newName string) (string, string, error) {
 	slug, err := validateSessionName(newName)

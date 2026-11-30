@@ -221,3 +221,36 @@ func TestCLIAgentsWatchAndWait(t *testing.T) {
 	var res core.ProvidersResult
 	_ = res
 }
+
+func TestCLIAgentsHandoffAndFollowUpAssistant(t *testing.T) {
+	f, _, tmp := setupCLIServer(t)
+
+	sess, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness: "claude", Backend: agents.BackendRex, RawID: "cli-ho-1", CWD: tmp,
+			Name: "ho-worker", ExplicitName: true, State: "working",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Agents.CreateWatch(agents.CreateWatchParams{
+		WatcherDevice:  agents.AssistantDevice,
+		WatcherSession: agents.AssistantSessionID("general"),
+		TopicID:        "topic-cli-1",
+		Target:         sess.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rc, out, errStr := runAgentCLI("agents", "handoff", "--session", sess.SessionID, "--next-step", "Merge PR", "--status", "ready", "--json", "PR #12 ready")
+	if rc != 0 || !strings.Contains(out, `"channel_id": "general"`) || !strings.Contains(out, `"topic_id": "topic-cli-1"`) {
+		t.Fatalf("agents handoff failed: rc=%d out=%q err=%q", rc, out, errStr)
+	}
+
+	t.Setenv("FLEET_SESSION_ID", sess.SessionID)
+	rc, out, errStr = runAgentCLI("agents", "follow-up", "assistant", "Ready for next step", "--json")
+	if rc != 0 || !strings.Contains(out, `"session_id": "assistant:general"`) || !strings.Contains(out, `"mode": "handoff"`) {
+		t.Fatalf("agents follow-up assistant failed: rc=%d out=%q err=%q", rc, out, errStr)
+	}
+}

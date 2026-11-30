@@ -140,17 +140,35 @@ var Tools = []ToolDef{
 	},
 	{
 		Name: "fleet_follow_up",
-		Description: "Send a follow-up prompt/instruction to a live Fleet session via its `fleet node`, validated upfront against live provider capabilities. " +
+		Description: "Send a follow-up prompt/instruction to a live Fleet session via its `fleet node`, validated upfront against live provider capabilities, " +
+			"or hand off to the always-on assistant via `assistant` / `assistant:<channel>`. " +
 			"Returns structured capability error JSON (`capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, `session_closed`) when a delivery path is unsupported or unavailable.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
-				"to":      {Type: "string", Description: "Target session name (or device/name), title, short ID, or full session_id."},
+				"to":      {Type: "string", Description: "Target session name (or device/name), title, short ID, full session_id, or 'assistant' / 'assistant:<channel>'."},
 				"message": {Type: "string", Description: "Follow-up instruction or message text."},
 				"mode":    {Type: "string", Enum: []string{"auto", "wake_idle", "queue_next", "steer"}, Description: "Delivery mode (default: auto)."},
 				"from":    {Type: "string", Description: "Optional sender label."},
 			},
 			Required: []string{"to", "message"},
+		},
+	},
+	{
+		Name: "fleet_handoff",
+		Description: "Hand off results, blockers, or a requested next step from the current Fleet session back to the always-on assistant, " +
+			"routing to the originating watched channel and topic when available (works from any enrolled device).",
+		InputSchema: toolInputSchema{
+			Type: "object",
+			Properties: map[string]toolSchemaProp{
+				"message":    {Type: "string", Description: "Summary of what was completed, discovered, or is blocked."},
+				"next_step":  {Type: "string", Description: "Optional explicit next action requested from the assistant."},
+				"status":     {Type: "string", Enum: []string{"ready", "done", "blocked", "needs_input", "progress"}, Description: "Handoff status (default: ready)."},
+				"session_id": {Type: "string", Description: "Source session ID or handle (optional; inferred when omitted)."},
+				"channel":    {Type: "string", Description: "Optional target assistant channel override (e.g. fleet-ops, general)."},
+				"topic_id":   {Type: "string", Description: "Optional target assistant topic ID override."},
+			},
+			Required: []string{"message"},
 		},
 	},
 	{
@@ -636,7 +654,7 @@ func callSessionNote(ctx context.Context, api string, rawArgs json.RawMessage) (
 	return nil, fmt.Errorf("unknown fleet_session_note action %q (expected list or add)", action)
 }
 
-func callFollowUp(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
+func callFollowUp(ctx context.Context, api, harness, cwd string, ppid int, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
 		To      string `json:"to"`
 		Message string `json:"message"`
@@ -653,11 +671,48 @@ func callFollowUp(ctx context.Context, api string, rawArgs json.RawMessage) (any
 	if strings.TrimSpace(a.Message) == "" {
 		return nil, errors.New("message is required")
 	}
+	from := strings.TrimSpace(a.From)
+	if from == "" {
+		if _, ok := agents.ParseAssistantTarget(target); ok {
+			from = resolveCallerSessionID(ctx, api, harness, cwd, ppid, "")
+		}
+	}
 	return callJSON(ctx, api, "POST", "/v1/sessions/"+url.PathEscape(target)+"/follow-up", map[string]any{
 		"message": a.Message,
 		"mode":    a.Mode,
-		"from":    a.From,
+		"from":    from,
 	}, 30*time.Second)
+}
+
+func callHandoff(ctx context.Context, api, harness, cwd string, ppid int, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeArgs[struct {
+		Message   string `json:"message"`
+		NextStep  string `json:"next_step"`
+		Status    string `json:"status"`
+		SessionID string `json:"session_id"`
+		Channel   string `json:"channel"`
+		TopicID   string `json:"topic_id"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.Message) == "" {
+		return nil, errors.New("message is required")
+	}
+	sid := resolveCallerSessionID(ctx, api, harness, cwd, ppid, a.SessionID)
+	body := map[string]any{
+		"message":   a.Message,
+		"next_step": a.NextStep,
+		"status":    a.Status,
+		"channel":   a.Channel,
+		"topic_id":  a.TopicID,
+	}
+	if sid != "" {
+		return callJSON(ctx, api, "POST", "/v1/sessions/"+url.PathEscape(sid)+"/handoff", body, 30*time.Second)
+	}
+	body["harness"] = harness
+	body["cwd"] = cwd
+	return callJSON(ctx, api, "POST", "/v1/sessions/handoff", body, 30*time.Second)
 }
 
 func callAskAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
@@ -762,7 +817,9 @@ func callTool(ctx context.Context, name string, rawArgs json.RawMessage, apiURL,
 	case "fleet_session_note":
 		return callSessionNote(ctx, api, rawArgs)
 	case "fleet_follow_up":
-		return callFollowUp(ctx, api, rawArgs)
+		return callFollowUp(ctx, api, harness, cwd, ppid, rawArgs)
+	case "fleet_handoff":
+		return callHandoff(ctx, api, harness, cwd, ppid, rawArgs)
 	case "fleet_ask_agent":
 		return callAskAgent(ctx, api, rawArgs)
 	case "fleet_spawn_agent":
