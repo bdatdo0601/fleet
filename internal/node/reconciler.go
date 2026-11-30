@@ -247,7 +247,6 @@ func (d *Daemon) reconcileOne(rawID string) {
 	freshArts := d.collectArtifacts(harness, rawID, cwd)
 	_, branch, status, diffStat := CollectGitInfo(cwd)
 
-	var pushes []agents.NodeEventPush
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
 	if !ok {
@@ -269,7 +268,7 @@ func (d *Daemon) reconcileOne(rawID string) {
 		if a.Kind == "plan" {
 			kind = agents.EventPlanUpdate
 		}
-		pushes = append(pushes, agents.NodeEventPush{
+		d.enqueueEventLocked(agents.NodeEventPush{
 			Session:   snap,
 			EventKind: kind,
 			Summary:   "Updated " + a.Path + " (" + a.Title + ")",
@@ -277,7 +276,7 @@ func (d *Daemon) reconcileOne(rawID string) {
 		})
 	}
 	if diffStat != "" && diffStat != prevDiff {
-		pushes = append(pushes, agents.NodeEventPush{
+		d.enqueueEventLocked(agents.NodeEventPush{
 			Session:   snap,
 			EventKind: agents.EventDiffSummary,
 			Summary:   agents.TruncateRunes(diffStat, 200),
@@ -285,10 +284,6 @@ func (d *Daemon) reconcileOne(rawID string) {
 		})
 	}
 	d.mu.Unlock()
-
-	for _, push := range pushes {
-		d.sendFrame(agents.NodeFrame{Type: "event", Event: &push})
-	}
 }
 
 func (d *Daemon) closeTrackedSession(rawID, reason string) {
@@ -302,27 +297,13 @@ func (d *Daemon) closeTrackedSession(rawID, reason string) {
 	snap.State = "closed"
 	snap.CloseReason = reason
 	delete(d.sessions, rawID)
-	d.mu.Unlock()
-
-	d.sendFrame(agents.NodeFrame{
-		Type: "event",
-		Event: &agents.NodeEventPush{
-			Session:   snap,
-			EventKind: agents.EventStateUpdate,
-			Summary:   "state -> closed (" + reason + ")",
-			Payload:   map[string]any{"new_state": "closed", "close_reason": reason},
-		},
+	d.enqueueEventLocked(agents.NodeEventPush{
+		Session:   snap,
+		EventKind: agents.EventStateUpdate,
+		Summary:   "state -> closed (" + reason + ")",
+		Payload:   map[string]any{"new_state": "closed", "close_reason": reason},
 	})
-}
-
-func (d *Daemon) buildFullSnapshot() agents.NodeSnapshot {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	list := make([]agents.SessionSnapshot, 0, len(d.sessions))
-	for _, ts := range d.sessions {
-		list = append(list, d.toSnapshot(ts))
-	}
-	return agents.NodeSnapshot{Sessions: list, FullSync: true}
+	d.mu.Unlock()
 }
 
 func (d *Daemon) removeTrackedByTarget(rawID, name string) {

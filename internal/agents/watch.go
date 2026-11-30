@@ -37,6 +37,9 @@ type StateTransition struct {
 	LastAssistant string            `json:"last_assistant,omitempty"`
 	ChangedAt     string            `json:"changed_at"`
 	StaleSweep    bool              `json:"-"`
+	// EventID is the session_events row written in the same transaction; it identifies
+	// this transition uniquely, unlike ChangedAt, which has 1-second resolution.
+	EventID int64 `json:"-"`
 }
 
 // Watch represents a persistent subscription pushing state transitions to a watcher or assistant channel.
@@ -240,6 +243,12 @@ func watchMatchesEvent(w watchRow, ev StateTransition) bool {
 	return false
 }
 
+// transitionNotifyKey identifies one committed transition for watch de-duplication. It keys on
+// the transition's session_events row, because two transitions can share a 1-second ChangedAt.
+func transitionNotifyKey(ev StateTransition) string {
+	return fmt.Sprintf("%s|%s|e%d", ev.SessionID, ev.NewState, ev.EventID)
+}
+
 func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO string) ([]watchTrigger, error) {
 	rows, err := tx.Query(
 		"SELECT "+watchSelectCols+" FROM session_watches WHERE target_session = ? OR (target_session = '' AND (LOWER(target_name) = LOWER(?) OR LOWER(target_name) = LOWER(?)))",
@@ -252,10 +261,7 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 	if err != nil {
 		return nil, err
 	}
-	notifyKey := ev.SessionID + "|" + ev.NewState + "|" + ev.ChangedAt
-	if ev.NewState == "note" {
-		notifyKey += "|" + ev.Summary
-	}
+	notifyKey := transitionNotifyKey(ev)
 	var fired []watchTrigger
 	for _, w := range cands {
 		if w.TargetSession == "" {
@@ -280,7 +286,7 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 		if !slices.Contains(w.Events, ev.NewState) || w.lastNotifiedKey == notifyKey {
 			continue
 		}
-		shouldDelete := w.Once || (ev.NewState == "closed" && ev.CloseReason != "stale_timeout")
+		shouldDelete := w.Once || (ev.NewState == "closed" && ev.CloseReason != closeReasonStale)
 		if shouldDelete {
 			if _, err := tx.Exec("DELETE FROM session_watches WHERE id = ?", w.ID); err != nil {
 				return nil, err

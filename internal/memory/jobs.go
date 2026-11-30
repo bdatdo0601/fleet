@@ -55,20 +55,10 @@ func (s *Store) ClaimNextJob() (*CurationJob, error) {
 	return &job, nil
 }
 
-// CompleteJob removes a completed curation job from the queue.
-func (s *Store) CompleteJob(id int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	db, err := s.dbLocked()
-	if err != nil {
-		return err
-	}
-	_, err = db.Exec("DELETE FROM curation_jobs WHERE id = ?", id)
-	return err
-}
-
-// FailJob marks a curation job failed with the given error message.
-func (s *Store) FailJob(id int64, errMsg string) error {
+// CompleteJob removes a finished curation job, but only if the row is still the run that
+// ClaimNextJob handed out. A memory write during the run re-enqueues the same row as pending
+// (enqueueJobTx); that newer request must survive so the new revision gets curated.
+func (s *Store) CompleteJob(job *CurationJob) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	db, err := s.dbLocked()
@@ -76,8 +66,23 @@ func (s *Store) FailJob(id int64, errMsg string) error {
 		return err
 	}
 	_, err = db.Exec(
-		"UPDATE curation_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?",
-		TruncateRunes(errMsg, 400), registry.NowISO(), id,
+		"DELETE FROM curation_jobs WHERE id = ? AND status = 'running' AND updated_at = ?",
+		job.ID, job.UpdatedAt,
+	)
+	return err
+}
+
+// FailJob marks a claimed curation job failed, with the same claimed-run guard as CompleteJob.
+func (s *Store) FailJob(job *CurationJob, errMsg string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(
+		"UPDATE curation_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
+		TruncateRunes(errMsg, 400), registry.NowISO(), job.ID, job.UpdatedAt,
 	)
 	return err
 }

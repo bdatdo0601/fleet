@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
@@ -80,6 +81,12 @@ type Daemon struct {
 	sessions map[string]*trackedSession
 	connMu   sync.Mutex
 	conn     *ws.WSConn
+
+	// Ordered node->hub frame queue, guarded by mu (see outbox.go).
+	out     []agents.NodeFrame
+	outGen  uint64 // current connection generation; 0 while offline
+	outSeq  uint64
+	outWake chan struct{}
 }
 
 // New constructs a Daemon from opts.
@@ -351,50 +358,42 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 	}
 	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
 	snap := d.toSnapshot(cur)
-	d.mu.Unlock()
 
 	// Edge filter: emit state_update on state transitions, turn_digest on idle, tool_error on tool failures;
-	// suppress noisy intermediate working->working PostToolUse chatter.
+	// suppress noisy intermediate working->working PostToolUse chatter. Enqueue while still holding d.mu so
+	// a slower handler can never deliver its older snapshot after a newer one.
 	switch {
 	case env.ToolError != "":
-		d.sendFrame(agents.NodeFrame{
-			Type: "event",
-			Event: &agents.NodeEventPush{
-				Session:   snap,
-				EventKind: agents.EventToolError,
-				Summary:   agents.TruncateRunes(env.ToolError, 300),
-				Payload:   map[string]any{"turn_number": turnNum},
-			},
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventToolError,
+			Summary:   agents.TruncateRunes(env.ToolError, 300),
+			Payload:   map[string]any{"turn_number": turnNum},
 		})
 	case state == "idle" && digest != nil:
-		d.sendFrame(agents.NodeFrame{
-			Type: "event",
-			Event: &agents.NodeEventPush{
-				Session:   snap,
-				EventKind: agents.EventTurnDigest,
-				Summary:   agents.TruncateRunes(cmp.Or(digest.FinalAssistant, "turn completed"), 200),
-				Payload: map[string]any{
-					"turn_number":    digest.TurnNumber,
-					"stop_reason":    digest.StopReason,
-					"files_modified": digest.FilesModified,
-					"git_diff_stat":  digest.GitDiffStat,
-				},
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventTurnDigest,
+			Summary:   agents.TruncateRunes(cmp.Or(digest.FinalAssistant, "turn completed"), 200),
+			Payload: map[string]any{
+				"turn_number":    digest.TurnNumber,
+				"stop_reason":    digest.StopReason,
+				"files_modified": digest.FilesModified,
+				"git_diff_stat":  digest.GitDiffStat,
 			},
 		})
 	case !exists || prevState != state || agents.IsWaitingState(state):
-		d.sendFrame(agents.NodeFrame{
-			Type: "event",
-			Event: &agents.NodeEventPush{
-				Session:   snap,
-				EventKind: agents.EventStateUpdate,
-				Payload: map[string]any{
-					"old_state":   prevState,
-					"new_state":   state,
-					"stop_reason": env.StopReason,
-				},
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Payload: map[string]any{
+				"old_state":   prevState,
+				"new_state":   state,
+				"stop_reason": env.StopReason,
 			},
 		})
 	}
+	d.mu.Unlock()
 }
 
 func (d *Daemon) probeProviders() []agents.ProviderProfile {
@@ -421,6 +420,11 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		_ = conn.Close()
 	}()
 
+	// All node->hub frames after hello go through the ordered outbox. It opens now, so frames
+	// produced while hello is written are kept, and its stream starts with a full snapshot.
+	gen, wake := d.openOutbox()
+	defer d.closeOutbox(gen)
+
 	hello := agents.NodeHello{
 		Device:         d.device,
 		Version:        version.Version,
@@ -432,13 +436,14 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		return err
 	}
 	d.Reconcile()
-	snap := d.buildFullSnapshot()
-	if err := writeFrame(conn, agents.NodeFrame{Type: "snapshot", Snapshot: &snap}); err != nil {
-		return err
-	}
 
 	pingCtx, cancelPing := context.WithCancel(ctx)
 	defer cancelPing()
+	go func() {
+		if err := d.drainOutbox(pingCtx, conn, gen, wake); err != nil {
+			_ = conn.Close()
+		}
+	}()
 	go func() {
 		t := time.NewTicker(25 * time.Second)
 		hb := time.NewTicker(d.opts.HeartbeatInterval)
@@ -466,7 +471,7 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 			continue
 		}
 		if frame.Type == "rpc_req" && frame.RPCReq != nil {
-			go d.handleRPC(ctx, conn, *frame.RPCReq)
+			go d.handleRPC(ctx, gen, *frame.RPCReq)
 		}
 	}
 }
@@ -479,30 +484,22 @@ func writeFrame(conn *ws.WSConn, frame agents.NodeFrame) error {
 	return conn.WriteText(b)
 }
 
-func (d *Daemon) sendFrame(frame agents.NodeFrame) {
-	d.connMu.Lock()
-	conn := d.conn
-	d.connMu.Unlock()
-	if conn == nil {
-		return
-	}
-	_ = writeFrame(conn, frame)
-}
-
+// sendHeartbeat refreshes the hub's liveness timestamps for every tracked session. It joins the
+// ordered outbox so it never overtakes a close for a session it no longer lists.
 func (d *Daemon) sendHeartbeat() {
 	d.mu.Lock()
 	ids := make([]string, 0, len(d.sessions))
 	for id := range d.sessions {
 		ids = append(ids, id)
 	}
+	d.enqueueLocked(agents.NodeFrame{Type: "heartbeat", Heartbeat: &agents.NodeHeartbeat{RawIDs: ids}})
 	d.mu.Unlock()
-	d.sendFrame(agents.NodeFrame{
-		Type:      "heartbeat",
-		Heartbeat: &agents.NodeHeartbeat{RawIDs: ids},
-	})
 }
 
-func (d *Daemon) handleRPC(ctx context.Context, conn *ws.WSConn, req agents.RPCRequest) {
+// handleRPC runs one hub RPC. The response joins the ordered outbox of the connection that
+// sent the request, so frames the RPC enqueued (for example a spawn's state_update) reach
+// the hub first.
+func (d *Daemon) handleRPC(ctx context.Context, gen uint64, req agents.RPCRequest) {
 	resp := agents.RPCResponse{ID: req.ID}
 	switch req.Method {
 	case agents.RPCNodePing:
@@ -570,7 +567,7 @@ func (d *Daemon) handleRPC(ctx context.Context, conn *ws.WSConn, req agents.RPCR
 	default:
 		resp.Error = "unknown RPC method: " + req.Method
 	}
-	_ = writeFrame(conn, agents.NodeFrame{Type: "rpc_resp", RPCResp: &resp})
+	d.enqueueForGen(gen, agents.NodeFrame{Type: "rpc_resp", RPCResp: &resp})
 }
 
 func expandHome(p string) string {
@@ -659,6 +656,7 @@ func (d *Daemon) execSpawn(p agents.NodeSpawnParams) (agents.NodeSpawnResult, *a
 		}
 		d.sessions[rawID] = ts
 		snap := d.toSnapshot(ts)
+		d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
 		d.mu.Unlock()
 		res.Session = &snap
 	}
@@ -716,20 +714,41 @@ func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
 	return err
 }
 
-// AcquirePIDLock creates an exclusive PID lock file for `fleet node` and returns a release function.
+// AcquirePIDLock takes an exclusive flock(2) on <stateDir>/node.pid for `fleet node` and
+// returns a release function. The kernel drops the lock when the process exits, so a crashed
+// node never blocks the next start, and two concurrent starts cannot both win. The file is
+// never unlinked: removing a locked path would let a third process lock a fresh inode.
 func AcquirePIDLock(stateDir string) (func(), error) {
 	dir := cmp.Or(strings.TrimSpace(stateDir), paths.NodeLocalStateDir())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	lockPath := filepath.Join(dir, "node.pid")
-	if raw, err := os.ReadFile(lockPath); err == nil {
-		if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid != os.Getpid() && pidAlive(pid) {
-			return nil, fmt.Errorf("another fleet node is already running (pid %d)", pid)
-		}
-	}
-	if err := os.WriteFile(lockPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
 		return nil, err
 	}
-	return func() { _ = os.Remove(lockPath) }, nil
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			holder := "unknown"
+			if raw, rErr := os.ReadFile(lockPath); rErr == nil && strings.TrimSpace(string(raw)) != "" {
+				holder = strings.TrimSpace(string(raw))
+			}
+			return nil, fmt.Errorf("another fleet node is already running (pid %s)", holder)
+		}
+		return nil, fmt.Errorf("lock %s: %w", lockPath, err)
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if _, err := f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = f.Truncate(0)
+		_ = f.Close()
+	}, nil
 }

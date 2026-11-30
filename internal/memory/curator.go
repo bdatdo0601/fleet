@@ -876,9 +876,9 @@ func (c *Curator) drainQueue(ctx context.Context, limit int) {
 
 const maxCurateAttempts = 3
 
-func (c *Curator) failJob(jobID int64, attempts int, scope, key, errMsg string) {
-	_ = c.store.FailJob(jobID, errMsg)
-	if attempts >= maxCurateAttempts {
+func (c *Curator) failJob(job *CurationJob, scope, key, errMsg string) {
+	_ = c.store.FailJob(job, errMsg)
+	if job.Attempts >= maxCurateAttempts {
 		c.emitEvent("curator_failed", scope, key, errMsg)
 	}
 }
@@ -898,7 +898,7 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 	var failedOrder []int64
 
 	recordFailure := func(job *CurationJob, scope, key, errMsg string) {
-		c.failJob(job.ID, job.Attempts, scope, key, errMsg)
+		c.failJob(job, scope, key, errMsg)
 		failedByJob[job.ID] = errMsg
 		failedOrder = append(failedOrder, job.ID)
 	}
@@ -921,7 +921,7 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 			continue
 		}
 		if cand == nil || cand.Status != "active" {
-			_ = c.store.CompleteJob(job.ID)
+			_ = c.store.CompleteJob(job)
 			delete(failedByJob, job.ID)
 			continue
 		}
@@ -942,7 +942,7 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 			reports = append(reports, CurateActionReport{MemoryScope: cand.Scope, MemoryKey: cand.Key, Action: "error", Error: err.Error()})
 			continue
 		}
-		_ = c.store.CompleteJob(job.ID)
+		_ = c.store.CompleteJob(job)
 		delete(failedByJob, job.ID)
 		processed++
 		reports = append(reports, rep)

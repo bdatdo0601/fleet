@@ -148,6 +148,9 @@ func parseDigest(raw string) *TurnDigest {
 	return &d
 }
 
+// closeReasonStale marks rows the hub closed because their node stopped refreshing them.
+const closeReasonStale = "stale_timeout"
+
 func isLiveRow(state string, age int) bool {
 	if state == "closed" || state == "exited" {
 		return false
@@ -267,9 +270,10 @@ func (h *Hub) upsertArtifactsLocked(tx *sql.Tx, sessionID string, artifacts []Ar
 	return nil
 }
 
-func (h *Hub) appendEventLocked(tx *sql.Tx, sessionID, kind, summary string, payload map[string]any, nowISO string) error {
+// appendEventLocked inserts a session event and returns its row id (0 when kind is empty).
+func (h *Hub) appendEventLocked(tx *sql.Tx, sessionID, kind, summary string, payload map[string]any, nowISO string) (int64, error) {
 	if kind == "" {
-		return nil
+		return 0, nil
 	}
 	payloadJSON := "{}"
 	if len(payload) > 0 {
@@ -277,19 +281,24 @@ func (h *Hub) appendEventLocked(tx *sql.Tx, sessionID, kind, summary string, pay
 			payloadJSON = string(b)
 		}
 	}
-	if _, err := tx.Exec(
+	res, err := tx.Exec(
 		"INSERT INTO session_events(session_id, kind, summary, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
 		sessionID, kind, TruncateRunes(strings.TrimSpace(summary), 500), payloadJSON, nowISO,
-	); err != nil {
-		return err
+	)
+	if err != nil {
+		return 0, err
 	}
-	_, err := tx.Exec(
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.Exec(
 		`DELETE FROM session_events WHERE session_id = ? AND id NOT IN (
 		   SELECT id FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT ?
 		 )`,
 		sessionID, sessionID, maxEventsPerSession,
 	)
-	return err
+	return id, err
 }
 
 func buildEventSummary(push NodeEventPush, sess Session) string {
@@ -419,6 +428,14 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 	return row, digestUpdated
 }
 
+// snapshotBlockedByClose reports whether a snapshot (eventKind == "") must not reopen a closed
+// row. Rows the hub or node closed on purpose stay closed. A stale-sweep close only means the hub
+// stopped hearing from the node, so the node's next snapshot reopens it.
+func snapshotBlockedByClose(existing *sessionRow, state, eventKind string) bool {
+	return existing != nil && existing.state == "closed" && state != "closed" &&
+		eventKind == "" && existing.closeReason != closeReasonStale
+}
+
 func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKind, eventSummary string, eventPayload map[string]any) (Session, *StateTransition, []watchTrigger, bool, error) {
 	normHarness, ok := NormalizeProvider(snap.Harness)
 	if !ok {
@@ -462,7 +479,7 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 			CloseReason: "subagent",
 		}, nil, nil, false, nil
 	}
-	if existing != nil && existing.state == "closed" && existing.closeReason != "stale_timeout" && state != "closed" && eventKind == "" {
+	if snapshotBlockedByClose(existing, state, eventKind) {
 		return rowToSession(existing, nowUTC), nil, nil, false, nil
 	}
 
@@ -521,13 +538,14 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 	}
 
 	sess := rowToSession(&row, nowUTC)
+	var eventID int64
 	if eventKind != "" {
 		evSum := buildEventSummary(NodeEventPush{EventKind: eventKind, Summary: eventSummary}, sess)
-		if err := h.appendEventLocked(tx, sid, eventKind, evSum, eventPayload, nowISO); err != nil {
+		if eventID, err = h.appendEventLocked(tx, sid, eventKind, evSum, eventPayload, nowISO); err != nil {
 			return Session{}, nil, nil, false, err
 		}
 	} else if stateChanged {
-		if err := h.appendEventLocked(tx, sid, EventStateUpdate, buildEventSummary(NodeEventPush{EventKind: EventStateUpdate}, sess), map[string]any{
+		if eventID, err = h.appendEventLocked(tx, sid, EventStateUpdate, buildEventSummary(NodeEventPush{EventKind: EventStateUpdate}, sess), map[string]any{
 			"old_state": prevState, "new_state": state, "stop_reason": row.stopReason, "close_reason": row.closeReason,
 		}, nowISO); err != nil {
 			return Session{}, nil, nil, false, err
@@ -546,7 +564,7 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 			Name: row.name, Title: row.title, OldState: prevState, NewState: state,
 			CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
 			Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
-			LastAssistant: lastAsst, ChangedAt: row.stateChangedAt,
+			LastAssistant: lastAsst, ChangedAt: row.stateChangedAt, EventID: eventID,
 		}
 		tr = &transition
 		triggers, err = h.dispatchWatchesLocked(tx, transition, nowISO)
@@ -562,10 +580,30 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 
 // ApplyNodeEvent persists one node-pushed session update + ACP-shaped event and fires watchers.
 func (h *Hub) ApplyNodeEvent(device string, push NodeEventPush) (Session, error) {
+	return h.applyNodeEvent(device, push, false)
+}
+
+// ApplySpawnSnapshot records the session snapshot returned by a node spawn RPC. The node
+// enqueues the same state ahead of its RPC response on the ordered node stream, so when the
+// row already exists it is newer than this snapshot and is returned unchanged.
+func (h *Hub) ApplySpawnSnapshot(device string, push NodeEventPush) (Session, error) {
+	return h.applyNodeEvent(device, push, true)
+}
+
+func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bool) (Session, error) {
 	h.mu.Lock()
 	if err := h.checkOpenLocked(); err != nil {
 		h.mu.Unlock()
 		return Session{}, err
+	}
+	if onlyIfMissing {
+		if existing, err := h.existingSnapshotRowLocked(device, push.Session); err != nil || existing != nil {
+			h.mu.Unlock()
+			if err != nil {
+				return Session{}, err
+			}
+			return rowToSession(existing, time.Now().UTC().Truncate(time.Second)), nil
+		}
 	}
 	_ = h.pruneLocked(false)
 	sess, tr, triggers, notifyTurn, err := h.upsertSnapshotLocked(device, push.Session, push.EventKind, push.Summary, push.Payload)
@@ -591,6 +629,18 @@ func (h *Hub) ApplyNodeEvent(device string, push NodeEventPush) (Session, error)
 		}
 	}
 	return sess, nil
+}
+
+func (h *Hub) existingSnapshotRowLocked(device string, snap SessionSnapshot) (*sessionRow, error) {
+	normHarness, ok := NormalizeProvider(snap.Harness)
+	if !ok {
+		return nil, newAgentErr(fmt.Sprintf("unknown provider %q", snap.Harness), 400)
+	}
+	sid, _, err := MakeSessionID(device, normHarness, strings.TrimSpace(snap.RawID))
+	if err != nil {
+		return nil, err
+	}
+	return scanSessionRow(h.db.QueryRow("SELECT "+sessionCols+" FROM sessions WHERE session_id = ?", sid))
 }
 
 // ApplyNodeSnapshot reconciles a full node snapshot, closing any missing previously live sessions on device.
@@ -675,12 +725,16 @@ func (h *Hub) closeRowLocked(r *sessionRow, reason, nowISO string) (*StateTransi
 	); err != nil {
 		return nil, nil, err
 	}
-	_ = h.appendEventLocked(tx, r.sessionID, EventStateUpdate, "state -> closed ("+reason+")", map[string]any{
+	eventID, err := h.appendEventLocked(tx, r.sessionID, EventStateUpdate, "state -> closed ("+reason+")", map[string]any{
 		"old_state":    r.state,
 		"new_state":    "closed",
 		"close_reason": reason,
 	}, nowISO)
+	if err != nil {
+		return nil, nil, err
+	}
 	tr := buildCloseTransition(r, reason, nowISO)
+	tr.EventID = eventID
 	trigs, err := h.dispatchWatchesLocked(tx, tr, nowISO)
 	if err != nil {
 		return nil, nil, err
@@ -1112,10 +1166,13 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		return SessionNote{}, nil, nil, err
 	}
 	id, _ := res.LastInsertId()
-	_ = h.appendEventLocked(tx, row.sessionID, EventNoteUpdate, cleanAuthor+": "+TruncateRunes(text, 200), map[string]any{
+	noteEventID, err := h.appendEventLocked(tx, row.sessionID, EventNoteUpdate, cleanAuthor+": "+TruncateRunes(text, 200), map[string]any{
 		"note_id": id,
 		"author":  cleanAuthor,
 	}, nowISO)
+	if err != nil {
+		return SessionNote{}, nil, nil, err
+	}
 	var triggers []watchTrigger
 	if !strings.HasPrefix(strings.ToLower(cleanAuthor), "assistant:") {
 		tr := StateTransition{
@@ -1131,6 +1188,7 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 			Summary:       cleanAuthor + ": " + TruncateRunes(text, 200),
 			LastAssistant: text,
 			ChangedAt:     nowISO,
+			EventID:       noteEventID,
 		}
 		triggers, err = h.dispatchWatchesLocked(tx, tr, nowISO)
 		if err != nil {
@@ -1269,7 +1327,7 @@ func (h *Hub) SweepStaleSessions(now time.Time) {
 		if isLiveRowForDevice(r.state, age, online[r.device]) {
 			continue
 		}
-		tr, trigs, cErr := h.closeRowLocked(r, "stale_timeout", nowISO)
+		tr, trigs, cErr := h.closeRowLocked(r, closeReasonStale, nowISO)
 		if cErr == nil && tr != nil {
 			tr.StaleSweep = true
 			transitions = append(transitions, *tr)

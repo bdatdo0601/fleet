@@ -1,0 +1,68 @@
+package agents
+
+import (
+	"testing"
+	"time"
+)
+
+// Replays TLA+ counterexamples against the pre-fix Hub (66d6d1d).
+
+func tlaPush(t *testing.T, h *Hub, kind, state string, pa map[string]string) Session {
+	t.Helper()
+	s, err := h.ApplyNodeEvent("laptop", NodeEventPush{EventKind: kind, Session: SessionSnapshot{Harness: "claude", RawID: "tla1", State: state, PendingAction: pa}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func waitSecondStart() {
+	for time.Now().Nanosecond() > 200_000_000 {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// F2: a late artifact_update frame reopens a closed row.
+func TestTLAConfirmZombieReopen(t *testing.T) {
+	h := openTestHub(t)
+	tlaPush(t, h, EventStateUpdate, "working", nil)
+	tlaPush(t, h, EventStateUpdate, "closed", nil)
+	s := tlaPush(t, h, EventArtifactUpdate, "working", nil)
+	t.Logf("after closed + late artifact_update(working): state=%s", s.State)
+}
+
+// F1: a quiet idle session is closed by the sweep, its watch is consumed, and a snapshot cannot repair it.
+func TestTLAConfirmSweepClosesQuietIdle(t *testing.T) {
+	h := openTestHub(t)
+	var fired []string
+	h.SetOnWatchTriggered(func(w Watch, ev StateTransition) { fired = append(fired, ev.NewState+"/"+ev.CloseReason) })
+	tlaPush(t, h, EventTurnDigest, "idle", nil)
+	if _, err := h.CreateWatch(CreateWatchParams{WatcherDevice: "laptop", WatcherSession: "assistant:general", Target: "laptop:claude:tla1"}); err != nil {
+		t.Fatal(err)
+	}
+	h.SweepStaleSessions(time.Now().Add(301 * time.Second))
+	s, _ := h.GetSession("laptop:claude:tla1")
+	ws, _ := h.ListWatches("", "", "")
+	t.Logf("after 301s quiet idle + sweep: state=%s close_reason=%s watches_left=%d fired=%v", s.State, s.CloseReason, len(ws), fired)
+	_ = h.ApplyNodeSnapshot("laptop", NodeSnapshot{Sessions: []SessionSnapshot{{Harness: "claude", RawID: "tla1", State: "idle"}}, FullSync: true})
+	s, _ = h.GetSession("laptop:claude:tla1")
+	t.Logf("after reconnect FullSync snapshot(idle): state=%s", s.State)
+	tlaPush(t, h, EventStateUpdate, "waiting_permission", map[string]string{"kind": "permission", "tool": "Bash"})
+	t.Logf("after user resumes and hits a permission prompt: fired=%v", fired)
+}
+
+// F4: two permission prompts within one second -> one notification.
+func TestTLAConfirmSameSecondDedup(t *testing.T) {
+	h := openTestHub(t)
+	var fired []string
+	h.SetOnWatchTriggered(func(w Watch, ev StateTransition) { fired = append(fired, ev.NewState+"@"+ev.ChangedAt) })
+	tlaPush(t, h, EventStateUpdate, "working", nil)
+	if _, err := h.CreateWatch(CreateWatchParams{WatcherDevice: "laptop", WatcherSession: "assistant:general", Target: "laptop:claude:tla1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitSecondStart()
+	tlaPush(t, h, EventStateUpdate, "waiting_permission", map[string]string{"kind": "permission", "tool": "Bash", "detail": "rm a"})
+	tlaPush(t, h, EventStateUpdate, "working", nil)
+	tlaPush(t, h, EventStateUpdate, "waiting_permission", map[string]string{"kind": "permission", "tool": "Bash", "detail": "rm b"})
+	t.Logf("3 transitions (2 into waiting_permission) in one second: watch fired %d time(s): %v", len(fired), fired)
+}

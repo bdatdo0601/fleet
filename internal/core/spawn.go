@@ -375,7 +375,7 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 
 	var storedSess *agents.Session
 	if rpcRes.Session != nil {
-		if s, aErr := f.Agents.ApplyNodeEvent(targetDevice, agents.NodeEventPush{
+		if s, aErr := f.Agents.ApplySpawnSnapshot(targetDevice, agents.NodeEventPush{
 			Session:   *rpcRes.Session,
 			EventKind: agents.EventStateUpdate,
 			Summary:   "spawned via fleet",
