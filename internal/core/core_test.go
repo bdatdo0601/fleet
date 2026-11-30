@@ -5,11 +5,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -567,5 +571,186 @@ func TestSpawnAgentDefaultsOmittedRepoToDedicatedWorkspaceFolder(t *testing.T) {
 		Prompt:  "typo check",
 	}); err == nil || !strings.Contains(err.Error(), `did you mean "laptop"`) {
 		t.Fatalf("expected fuzzy device suggestion for lapto, got %v", err)
+	}
+}
+
+func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *testing.T) {
+	for _, strat := range []string{agents.StrategyRoundRobin, agents.StrategyLeastAgents} {
+		t.Run(strat, func(t *testing.T) {
+			f, tmp, _ := newTestFleet(t)
+
+			_, lapPub := makeKeypair(t, tmp, "laptop")
+			if _, err := f.Approve(ApproveOpts{
+				Name: "laptop", Pubkey: lapPub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, officePub := makeKeypair(t, tmp, "office")
+			if _, err := f.Approve(ApproveOpts{
+				Name: "office", Pubkey: officePub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := agents.SaveRoutingConfig(f.AgentConfigPath, agents.RoutingConfig{
+				Devices: map[string]agents.DeviceWorkspace{
+					"laptop": {WorkspaceDir: "~/workspace"},
+					"office": {WorkspaceDir: "~/workspace"},
+				},
+				DefaultDevices:  []string{"laptop", "office"},
+				DefaultStrategy: strat,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				mu           sync.Mutex
+				calls        = map[string]int{}
+				delayFirst   = true
+				firstStarted = make(chan struct{})
+			)
+			registerMock := func(dev string) {
+				f.Broker.Register(dev, &fakeCoreNodeConn{
+					broker: f.Broker,
+					handler: func(req agents.RPCRequest) agents.RPCResponse {
+						var p agents.NodeSpawnParams
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						calls[dev]++
+						shouldDelay := delayFirst
+						if shouldDelay {
+							delayFirst = false
+							close(firstStarted)
+						}
+						mu.Unlock()
+						if shouldDelay {
+							time.Sleep(80 * time.Millisecond)
+						}
+						res, _ := json.Marshal(agents.NodeSpawnResult{
+							Backend: p.Backend,
+							RawID:   "raw-" + dev + "-" + p.Name,
+							Name:    p.Name,
+							Session: &agents.SessionSnapshot{
+								Harness: p.Harness, Backend: p.Backend, RawID: "raw-" + dev + "-" + p.Name,
+								CWD: p.RepoPath, Name: p.Name, ExplicitName: true, State: "working",
+							},
+						})
+						return agents.RPCResponse{Result: res}
+					},
+				}, agents.NodeHello{Device: dev, Providers: agents.DefaultProviderProfiles()})
+			}
+			registerMock("laptop")
+			registerMock("office")
+
+			req := SpawnAgentRequest{
+				Source:     "slack",
+				DedupeKey:  "purplefish:EvDup1",
+				MessageKey: "slack:purplefish:C0BR3EQ5800:1796052657.748249",
+				Harness:    "codex",
+				Name:       "slack-purplefish-c0br3eq5800-1796052657-748249",
+				Devices:    []string{"laptop", "office"},
+				Strategy:   strat,
+				RepoPath:   "~/workspace/purplefish",
+				Prompt:     "handle slack task",
+			}
+
+			// Concurrent duplicate with the same DedupeKey must wait on spawnMu, hit spawn_dedup,
+			// and return Deduplicated=true without dispatching to the second machine.
+			var wg sync.WaitGroup
+			results := make([]SpawnAgentResult, 2)
+			errs := make([]error, 2)
+			wg.Go(func() {
+				results[0], errs[0] = f.SpawnAgent(context.Background(), InternalAdminCaller(), req)
+			})
+			<-firstStarted
+			wg.Go(func() {
+				results[1], errs[1] = f.SpawnAgent(context.Background(), InternalAdminCaller(), req)
+			})
+			wg.Wait()
+
+			if errs[0] != nil || errs[1] != nil {
+				t.Fatalf("concurrent SpawnAgent failed: err0=%v err1=%v", errs[0], errs[1])
+			}
+			if results[0].Deduplicated || !results[1].Deduplicated {
+				t.Fatalf("expected results[0] launched and results[1] deduplicated, got r0=%+v r1=%+v", results[0], results[1])
+			}
+			if results[1].TargetDevice != results[0].TargetDevice {
+				t.Fatalf("expected deduplicated result on same device %q, got %q", results[0].TargetDevice, results[1].TargetDevice)
+			}
+
+			// Different DedupeKey with same MessageKey must also deduplicate to the first machine.
+			reqMsgDup := req
+			reqMsgDup.DedupeKey = "purplefish:EvOther"
+			resMsg, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), reqMsgDup)
+			if err != nil {
+				t.Fatalf("message_key dedupe SpawnAgent failed: %v", err)
+			}
+			if !resMsg.Deduplicated || resMsg.TargetDevice != results[0].TargetDevice {
+				t.Fatalf("expected message_key deduplicated on %q, got %+v", results[0].TargetDevice, resMsg)
+			}
+
+			mu.Lock()
+			totalCalls := calls["laptop"] + calls["office"]
+			mu.Unlock()
+			if totalCalls != 1 {
+				t.Fatalf("expected exactly 1 node.spawn RPC across both machines, got %+v", calls)
+			}
+		})
+	}
+
+	// Node already-exists error (both ErrorStatus=409 and legacy ErrorStatus=0) maps to 409 for manual spawns
+	// and deduplicates cleanly when DedupeKey/MessageKey is present.
+	for _, errStatus := range []int{http.StatusConflict, 0} {
+		t.Run(fmt.Sprintf("already_exists_status_%d", errStatus), func(t *testing.T) {
+			f, tmp, _ := newTestFleet(t)
+			_, lapPub := makeKeypair(t, tmp, "laptop")
+			if _, err := f.Approve(ApproveOpts{
+				Name: "laptop", Pubkey: lapPub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.Broker.Register("laptop", &fakeCoreNodeConn{
+				broker: f.Broker,
+				handler: func(req agents.RPCRequest) agents.RPCResponse {
+					var p agents.NodeSpawnParams
+					_ = json.Unmarshal(req.Params, &p)
+					return agents.RPCResponse{
+						Error:       "session '" + p.Name + "' already exists. Attach with: fleet session codex attach " + p.Name,
+						ErrorStatus: errStatus,
+					}
+				},
+			}, agents.NodeHello{Device: "laptop", Providers: agents.DefaultProviderProfiles()})
+
+			// Manual spawn without dedupe keys returns 409 Conflict, not 502.
+			_, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+				Harness:  "codex",
+				Device:   "laptop",
+				Name:     "existing-sess",
+				RepoPath: "~/workspace/existing",
+			})
+			if err == nil {
+				t.Fatal("expected conflict error on manual duplicate spawn")
+			}
+			if fe, ok := errors.AsType[*FleetError](err); !ok || fe.Status != http.StatusConflict {
+				t.Fatalf("expected 409 FleetError, got %T %v", err, err)
+			}
+
+			// Keyed spawn recovers cleanly as Deduplicated=true.
+			res, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+				Source:     "slack",
+				DedupeKey:  "EvAlready",
+				MessageKey: "slack:default:C1:1700.1",
+				Harness:    "codex",
+				Device:     "laptop",
+				Name:       "existing-sess",
+				RepoPath:   "~/workspace/existing",
+			})
+			if err != nil {
+				t.Fatalf("expected keyed already-exists spawn to succeed as deduplicated, got %v", err)
+			}
+			if !res.Deduplicated || res.Status != "deduplicated" || res.TargetDevice != "laptop" {
+				t.Fatalf("unexpected keyed already-exists result: %+v", res)
+			}
+		})
 	}
 }

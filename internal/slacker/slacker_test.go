@@ -926,3 +926,131 @@ func TestSlackSocketModeEventForwardingAndManifest(t *testing.T) {
 		}
 	}
 }
+
+func TestListenerNonBlockingAndSingleflightRetryCoalescing(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := Open(filepath.Join(tmp, "slacker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ms := newMockSlackServer(t)
+	ms.messages["C1:1700.1"] = SlackMessage{Type: "message", User: "U1", Text: "Slow task", TS: "1700.1"}
+	ms.messages["C1:1700.2"] = SlackMessage{Type: "message", User: "U1", Text: "Fast second task", TS: "1700.2"}
+
+	cfg := Config{
+		Enabled:          true,
+		AppToken:         "xapp-test-1234567890",
+		UserToken:        "xoxp-test-1234567890",
+		AuthorizedUserID: "UADMIN",
+		Channels: map[string]ChannelMapping{
+			"C1": {ChannelID: "C1", ChannelName: "fleet", Device: "laptop", RepoPath: "/tmp/repo"},
+		},
+		Emojis: DefaultEmojis(),
+	}
+	cfgPath := filepath.Join(tmp, "slacker.json")
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		spawnCalls  = map[string]int{}
+		slowStarted = make(chan struct{})
+		releaseSlow = make(chan struct{})
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- RunListener(ctx, ListenerOpts{
+			StateDir:   tmp,
+			ConfigPath: cfgPath,
+			Store:      store,
+			Slack:      &SlackClient{BaseURL: ms.srv.URL},
+			SpawnFn: func(_ context.Context, req SpawnRequest) (int, error) {
+				mu.Lock()
+				spawnCalls[req.DedupeKey]++
+				mu.Unlock()
+				if req.DedupeKey == "EvSlow" {
+					close(slowStarted)
+					<-releaseSlow
+				}
+				return http.StatusAccepted, nil
+			},
+			Stderr:      io.Discard,
+			BackoffBase: 50 * time.Millisecond,
+		})
+	}()
+
+	// 1. Send slow event and wait until SpawnFn is in flight.
+	ms.sendEnvelope(t, reactionEnvelope("env-slow-1", "EvSlow", "UADMIN", "codex", "C1", "1700.1"))
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for slow SpawnFn to start")
+	}
+
+	// 2. While EvSlow is still blocked, a DIFFERENT event (EvFast) must still run and ACK immediately.
+	ms.sendEnvelope(t, reactionEnvelope("env-fast", "EvFast", "UADMIN", "claude", "C1", "1700.2"))
+	select {
+	case id := <-ms.ackCh:
+		if id != "env-fast" {
+			t.Fatalf("expected env-fast ack while EvSlow blocked, got %s", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for env-fast ack (socket loop blocked!)")
+	}
+
+	// 3. While EvSlow is still in flight, Slack retries the SAME event_id with a new envelope_id.
+	ms.sendEnvelope(t, reactionEnvelope("env-slow-retry", "EvSlow", "UADMIN", "codex", "C1", "1700.1"))
+	time.Sleep(50 * time.Millisecond)
+
+	// Unblock EvSlow and expect both env-slow-1 and env-slow-retry to ACK.
+	close(releaseSlow)
+	acks := map[string]bool{}
+	for range 2 {
+		select {
+		case id := <-ms.ackCh:
+			acks[id] = true
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for EvSlow acks")
+		}
+	}
+	if !acks["env-slow-1"] || !acks["env-slow-retry"] {
+		t.Fatalf("expected both env-slow-1 and env-slow-retry acked, got %+v", acks)
+	}
+
+	// 4. Post-completion retry of EvSlow with a third envelope_id ACKs immediately without calling SpawnFn again.
+	ms.sendEnvelope(t, reactionEnvelope("env-slow-after", "EvSlow", "UADMIN", "codex", "C1", "1700.1"))
+	select {
+	case id := <-ms.ackCh:
+		if id != "env-slow-after" {
+			t.Fatalf("expected env-slow-after ack, got %s", id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for post-completion retry ack")
+	}
+
+	mu.Lock()
+	slowCount := spawnCalls["EvSlow"]
+	fastCount := spawnCalls["EvFast"]
+	mu.Unlock()
+	if slowCount != 1 || fastCount != 1 {
+		t.Fatalf("expected SpawnFn called once per event_id, got %+v", spawnCalls)
+	}
+
+	rts, err := store.ListRuntimes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range rts {
+		if rt.LastError != "" {
+			t.Fatalf("expected empty last_error, got %+v", rt)
+		}
+	}
+
+	cancel()
+	<-doneCh
+}

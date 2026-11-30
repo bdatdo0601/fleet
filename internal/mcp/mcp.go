@@ -691,30 +691,32 @@ func callAskAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any
 
 func callSpawnAgent(ctx context.Context, api string, rawArgs json.RawMessage) (any, error) {
 	a, err := decodeArgs[struct {
-		Harness  string `json:"harness"`
-		Backend  string `json:"backend"`
-		Device   string `json:"device"`
-		RepoPath string `json:"repo_path"`
-		Name     string `json:"name"`
-		Prompt   string `json:"prompt"`
-		Policy   string `json:"policy"`
-		Model    string `json:"model"`
-		Strategy string `json:"strategy"`
+		Harness   string `json:"harness"`
+		Backend   string `json:"backend"`
+		Device    string `json:"device"`
+		RepoPath  string `json:"repo_path"`
+		Name      string `json:"name"`
+		Prompt    string `json:"prompt"`
+		Policy    string `json:"policy"`
+		Model     string `json:"model"`
+		Strategy  string `json:"strategy"`
+		DedupeKey string `json:"dedupe_key"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
 	}
 	return callJSON(ctx, api, "POST", "/v1/sessions/spawn", map[string]any{
-		"source":    "mcp",
-		"harness":   a.Harness,
-		"backend":   a.Backend,
-		"device":    a.Device,
-		"repo_path": a.RepoPath,
-		"name":      a.Name,
-		"prompt":    a.Prompt,
-		"policy":    a.Policy,
-		"model":     a.Model,
-		"strategy":  a.Strategy,
+		"source":     "mcp",
+		"harness":    a.Harness,
+		"backend":    a.Backend,
+		"device":     a.Device,
+		"repo_path":  a.RepoPath,
+		"name":       a.Name,
+		"prompt":     a.Prompt,
+		"policy":     a.Policy,
+		"model":      a.Model,
+		"strategy":   a.Strategy,
+		"dedupe_key": a.DedupeKey,
 	}, 30*time.Second)
 }
 

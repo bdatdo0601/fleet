@@ -14,6 +14,22 @@ import (
 	"time"
 )
 
+// ErrSessionExists indicates a session with the requested harness and name is already active.
+var ErrSessionExists = errors.New("session already exists")
+
+type sessionExistsError struct {
+	harness string
+	name    string
+}
+
+func (e sessionExistsError) Error() string {
+	return fmt.Sprintf("session '%s' already exists. Attach with: fleet session %s attach %s", e.name, e.harness, e.name)
+}
+
+func (e sessionExistsError) Is(target error) bool {
+	return target == ErrSessionExists
+}
+
 // StartOpts configures Start.
 type StartOpts struct {
 	Harness   string
@@ -128,7 +144,7 @@ func validateStartOpts(opts StartOpts) (Spec, string, error) {
 		}
 	}
 	if exists, _ := SessionExists(spec.Name, opts.Name); exists {
-		return Spec{}, "", fmt.Errorf("session '%s' already exists. Attach with: fleet session %s attach %s", opts.Name, spec.Name, opts.Name)
+		return Spec{}, "", sessionExistsError{harness: spec.Name, name: opts.Name}
 	}
 	return spec, directory, nil
 }

@@ -154,10 +154,11 @@ type RPCRequest struct {
 
 // RPCResponse is a node -> lighthouse RPC reply over `/v1/node/ws`.
 type RPCResponse struct {
-	ID       string           `json:"id"`
-	Result   json.RawMessage  `json:"result,omitempty"`
-	Error    string           `json:"error,omitempty"`
-	CapError *CapabilityError `json:"cap_error,omitempty"`
+	ID          string           `json:"id"`
+	Result      json.RawMessage  `json:"result,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	ErrorStatus int              `json:"error_status,omitempty"`
+	CapError    *CapabilityError `json:"cap_error,omitempty"`
 }
 
 // NodeSpawnParams is the RPC payload for `node.spawn`.

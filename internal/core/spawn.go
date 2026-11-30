@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -21,19 +22,21 @@ const nodeRPCTimeout = 20 * time.Second
 
 // SpawnAgentRequest configures Fleet.SpawnAgent.
 type SpawnAgentRequest struct {
-	Source   string            `json:"source"`
-	Harness  string            `json:"harness"`
-	Backend  string            `json:"backend,omitempty"`
-	Name     string            `json:"name"`
-	Device   string            `json:"device"`
-	Devices  []string          `json:"devices"`
-	Strategy string            `json:"strategy"`
-	Policy   string            `json:"policy"`
-	Model    string            `json:"model"`
-	RepoPath string            `json:"repo_path"`
-	Prompt   string            `json:"prompt"`
-	UseTmux  bool              `json:"use_tmux"`
-	Meta     map[string]string `json:"meta"`
+	Source     string            `json:"source"`
+	DedupeKey  string            `json:"dedupe_key,omitempty"`
+	MessageKey string            `json:"message_key,omitempty"`
+	Harness    string            `json:"harness"`
+	Backend    string            `json:"backend,omitempty"`
+	Name       string            `json:"name"`
+	Device     string            `json:"device"`
+	Devices    []string          `json:"devices"`
+	Strategy   string            `json:"strategy"`
+	Policy     string            `json:"policy"`
+	Model      string            `json:"model"`
+	RepoPath   string            `json:"repo_path"`
+	Prompt     string            `json:"prompt"`
+	UseTmux    bool              `json:"use_tmux"`
+	Meta       map[string]string `json:"meta"`
 }
 
 // SpawnAgentResult reports an immediate WS-dispatched session launch.
@@ -47,6 +50,7 @@ type SpawnAgentResult struct {
 	RawID        string          `json:"raw_id,omitempty"`
 	Status       string          `json:"status"`
 	WorkerOnline bool            `json:"worker_online"`
+	Deduplicated bool            `json:"deduplicated,omitempty"`
 	Session      *agents.Session `json:"session,omitempty"`
 }
 
@@ -323,6 +327,125 @@ func (f *Fleet) validateSpawnParams(req SpawnAgentRequest) (validatedSpawnParams
 	}, nil
 }
 
+func isSessionExistsErr(err error) bool {
+	if errors.Is(err, session.ErrSessionExists) {
+		return true
+	}
+	if ae, ok := errors.AsType[*agents.AgentError](err); ok {
+		return ae.Status == http.StatusConflict || strings.Contains(strings.ToLower(ae.Msg), "already exists")
+	}
+	return false
+}
+
+func (f *Fleet) lookupSpawnDedupResult(caller *registry.Device, dedupeKey, messageKey string) (*SpawnAgentResult, error) {
+	if (dedupeKey == "" && messageKey == "") || f.Agents == nil {
+		return nil, nil
+	}
+	rec, err := f.Agents.LookupSpawnDedup(dedupeKey, messageKey)
+	if err != nil || rec == nil {
+		return nil, err
+	}
+	if !IsAdmin(caller) && rec.TargetDevice != caller.Name {
+		return nil, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, rec.TargetDevice), http.StatusForbidden)
+	}
+	var storedSess *agents.Session
+	if rec.SessionID != "" {
+		if s, gErr := f.Agents.GetSession(rec.SessionID); gErr == nil {
+			storedSess = &s
+		}
+	}
+	return &SpawnAgentResult{
+		SessionID:    rec.SessionID,
+		TargetDevice: rec.TargetDevice,
+		Harness:      rec.Harness,
+		Backend:      rec.Backend,
+		SessionName:  rec.SessionName,
+		RepoPath:     rec.RepoPath,
+		RawID:        rec.RawID,
+		Status:       "deduplicated",
+		WorkerOnline: f.Broker != nil && f.Broker.IsOnline(rec.TargetDevice),
+		Deduplicated: true,
+		Session:      storedSess,
+	}, nil
+}
+
+func (f *Fleet) handleSpawnConflict(err error, dedupeKey, messageKey, targetDevice, harness, backend, sessName, resolvedRepo string) (SpawnAgentResult, error) {
+	if !isSessionExistsErr(err) {
+		return SpawnAgentResult{}, err
+	}
+	if (dedupeKey != "" || messageKey != "") && f.Agents != nil {
+		_ = f.Agents.RecordSpawnDedup(dedupeKey, messageKey, agents.SpawnReceipt{
+			TargetDevice: targetDevice,
+			Harness:      harness,
+			Backend:      backend,
+			SessionName:  sessName,
+			RepoPath:     resolvedRepo,
+		})
+		return SpawnAgentResult{
+			TargetDevice: targetDevice,
+			Harness:      harness,
+			Backend:      backend,
+			SessionName:  sessName,
+			RepoPath:     resolvedRepo,
+			Status:       "deduplicated",
+			WorkerOnline: true,
+			Deduplicated: true,
+		}, nil
+	}
+	return SpawnAgentResult{}, newFleetErr(err.Error(), http.StatusConflict)
+}
+
+func (f *Fleet) finalizeSpawnResult(
+	dedupeKey, messageKey, usedScope, targetDevice, harness, backend, sessName, resolvedRepo string,
+	createRepoDir bool,
+	rpcRes agents.NodeSpawnResult,
+) SpawnAgentResult {
+	_ = f.Agents.SetLastDevice(usedScope, targetDevice)
+	if resolvedRepo != "" && resolvedRepo != "~" && !createRepoDir {
+		_ = f.Agents.RecordPath(targetDevice, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
+	}
+
+	var storedSess *agents.Session
+	if rpcRes.Session != nil {
+		if s, aErr := f.Agents.ApplySpawnSnapshot(targetDevice, agents.NodeEventPush{
+			Session:   *rpcRes.Session,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "spawned via fleet",
+		}); aErr == nil {
+			storedSess = &s
+		}
+	}
+	sid := ""
+	if storedSess != nil {
+		sid = storedSess.SessionID
+	}
+	finalBackend := cmp.Or(rpcRes.Backend, backend)
+	finalName := cmp.Or(rpcRes.Name, sessName)
+	if (dedupeKey != "" || messageKey != "") && f.Agents != nil {
+		_ = f.Agents.RecordSpawnDedup(dedupeKey, messageKey, agents.SpawnReceipt{
+			SessionID:    sid,
+			TargetDevice: targetDevice,
+			Harness:      harness,
+			Backend:      finalBackend,
+			SessionName:  finalName,
+			RepoPath:     resolvedRepo,
+			RawID:        rpcRes.RawID,
+		})
+	}
+	return SpawnAgentResult{
+		SessionID:    sid,
+		TargetDevice: targetDevice,
+		Harness:      harness,
+		Backend:      finalBackend,
+		SessionName:  finalName,
+		RepoPath:     resolvedRepo,
+		RawID:        rpcRes.RawID,
+		Status:       "launched",
+		WorkerOnline: true,
+		Session:      storedSess,
+	}
+}
+
 // SpawnAgent resolves target device/backend capabilities and launches the session immediately via WS RPC.
 // Offline target nodes fail fast with *agents.CapabilityError (device_offline).
 func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
@@ -346,6 +469,14 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 
 	f.spawnMu.Lock()
 	defer f.spawnMu.Unlock()
+
+	dedupeKey := strings.TrimSpace(req.DedupeKey)
+	messageKey := strings.TrimSpace(req.MessageKey)
+	if dupRes, dErr := f.lookupSpawnDedupResult(caller, dedupeKey, messageKey); dErr != nil {
+		return SpawnAgentResult{}, dErr
+	} else if dupRes != nil {
+		return *dupRes, nil
+	}
 
 	var onlineMap map[string]bool
 	if f.Broker != nil {
@@ -388,40 +519,10 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 		Model:         strings.TrimSpace(req.Model),
 		Policy:        cfg.EffectivePolicy(pol),
 	}, &rpcRes); err != nil {
-		return SpawnAgentResult{}, err
+		return f.handleSpawnConflict(err, dedupeKey, messageKey, targetDevice, harness, backend, sessName, resolvedRepo)
 	}
 
-	_ = f.Agents.SetLastDevice(usedScope, targetDevice)
-	if resolvedRepo != "" && resolvedRepo != "~" && !createRepoDir {
-		_ = f.Agents.RecordPath(targetDevice, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
-	}
-
-	var storedSess *agents.Session
-	if rpcRes.Session != nil {
-		if s, aErr := f.Agents.ApplySpawnSnapshot(targetDevice, agents.NodeEventPush{
-			Session:   *rpcRes.Session,
-			EventKind: agents.EventStateUpdate,
-			Summary:   "spawned via fleet",
-		}); aErr == nil {
-			storedSess = &s
-		}
-	}
-	sid := ""
-	if storedSess != nil {
-		sid = storedSess.SessionID
-	}
-	return SpawnAgentResult{
-		SessionID:    sid,
-		TargetDevice: targetDevice,
-		Harness:      harness,
-		Backend:      cmp.Or(rpcRes.Backend, backend),
-		SessionName:  cmp.Or(rpcRes.Name, sessName),
-		RepoPath:     resolvedRepo,
-		RawID:        rpcRes.RawID,
-		Status:       "launched",
-		WorkerOnline: true,
-		Session:      storedSess,
-	}, nil
+	return f.finalizeSpawnResult(dedupeKey, messageKey, usedScope, targetDevice, harness, backend, sessName, resolvedRepo, createRepoDir, rpcRes), nil
 }
 
 // FollowUpSession validates effective capabilities and dispatches a follow-up prompt over WS RPC.

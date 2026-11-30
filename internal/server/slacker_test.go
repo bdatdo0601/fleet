@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -450,5 +451,96 @@ func TestSessionSpawnEndpoint(t *testing.T) {
 	}
 	if spawnRes.TargetDevice != "laptop" || spawnRes.RepoPath != "/tmp/self" {
 		t.Fatalf("expected managed self-spawn on laptop, got %+v", spawnRes)
+	}
+}
+
+func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
+	approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
+		"devices": map[string]any{
+			"laptop": map[string]any{"workspace_dir": "~/workspace"},
+			"office": map[string]any{"workspace_dir": "~/workspace"},
+		},
+		"default_devices":  []string{"laptop", "office"},
+		"default_strategy": "round_robin",
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("config setup failed: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		rpcCount = map[string]int{}
+		seenName = map[string]bool{}
+	)
+	makeHandler := func(dev string) func(agents.RPCRequest) agents.RPCResponse {
+		return func(req agents.RPCRequest) agents.RPCResponse {
+			var p agents.NodeSpawnParams
+			_ = json.Unmarshal(req.Params, &p)
+			mu.Lock()
+			defer mu.Unlock()
+			rpcCount[dev]++
+			if seenName[dev+":"+p.Name] {
+				return agents.RPCResponse{
+					Error:       "session '" + p.Name + "' already exists. Attach with: fleet session codex attach " + p.Name,
+					ErrorStatus: http.StatusConflict,
+				}
+			}
+			seenName[dev+":"+p.Name] = true
+			res, _ := json.Marshal(agents.NodeSpawnResult{
+				Backend: p.Backend,
+				RawID:   "raw-" + dev + "-" + p.Name,
+				Name:    p.Name,
+				Session: &agents.SessionSnapshot{
+					Harness: p.Harness, Backend: p.Backend, RawID: "raw-" + dev + "-" + p.Name,
+					CWD: p.RepoPath, Name: p.Name, ExplicitName: true, State: "working",
+				},
+			})
+			return agents.RPCResponse{Result: res}
+		}
+	}
+	f.Broker.Register("laptop", &fakeServerNodeConn{broker: f.Broker, handler: makeHandler("laptop")}, agents.NodeHello{Device: "laptop", Providers: agents.DefaultProviderProfiles()})
+	f.Broker.Register("office", &fakeServerNodeConn{broker: f.Broker, handler: makeHandler("office")}, agents.NodeHello{Device: "office", Providers: agents.DefaultProviderProfiles()})
+
+	var first, second core.SpawnAgentResult
+	body := map[string]any{
+		"source":      "slack",
+		"dedupe_key":  "purplefish:EvSrv1",
+		"message_key": "slack:purplefish:C0BR3EQ5800:1796052657.748249",
+		"harness":     "codex",
+		"name":        "slack-purplefish-c0br3eq5800-1796052657-748249",
+		"devices":     []string{"laptop", "office"},
+		"strategy":    "round_robin",
+		"repo_path":   "~/workspace/purplefish",
+		"prompt":      "fix bug",
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", body, 5*time.Second, nil, &first); err != nil {
+		t.Fatalf("first POST /v1/sessions/spawn failed: %v", err)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", body, 5*time.Second, nil, &second); err != nil {
+		t.Fatalf("duplicate POST /v1/sessions/spawn failed: %v", err)
+	}
+	if first.Deduplicated || !second.Deduplicated || second.TargetDevice != first.TargetDevice {
+		t.Fatalf("expected deduplication to same device, first=%+v second=%+v", first, second)
+	}
+
+	mu.Lock()
+	totalRPC := rpcCount["laptop"] + rpcCount["office"]
+	mu.Unlock()
+	if totalRPC != 1 {
+		t.Fatalf("expected exactly 1 RPC across both machines, got %+v", rpcCount)
+	}
+
+	// Manual spawn without dedupe_key/message_key onto the same device/name returns HTTP 409 (not 502).
+	err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
+		"harness":   "codex",
+		"device":    first.TargetDevice,
+		"name":      "slack-purplefish-c0br3eq5800-1796052657-748249",
+		"repo_path": "~/workspace/purplefish",
+	}, 5*time.Second, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 409") {
+		t.Fatalf("expected HTTP 409 on manual duplicate session name, got %v", err)
 	}
 }

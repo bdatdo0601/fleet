@@ -193,7 +193,11 @@ func (b *NodeBroker) Call(ctx context.Context, device, method string, params, ou
 			return resp.CapError
 		}
 		if resp.Error != "" {
-			return newAgentErr(resp.Error, http.StatusBadGateway)
+			status := resp.ErrorStatus
+			if status == 0 {
+				status = http.StatusBadGateway
+			}
+			return newAgentErr(resp.Error, status)
 		}
 		if out != nil && len(resp.Result) > 0 {
 			if err := json.Unmarshal(resp.Result, out); err != nil {

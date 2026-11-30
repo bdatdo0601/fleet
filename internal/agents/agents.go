@@ -149,6 +149,22 @@ CREATE TABLE IF NOT EXISTS agent_dispatch_state (
   last_device TEXT NOT NULL DEFAULT '',
   updated_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS spawn_dedup (
+  key           TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  session_id    TEXT NOT NULL DEFAULT '',
+  target_device TEXT NOT NULL,
+  harness       TEXT NOT NULL,
+  backend       TEXT NOT NULL DEFAULT '',
+  session_name  TEXT NOT NULL,
+  repo_path     TEXT NOT NULL DEFAULT '',
+  raw_id        TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spawn_dedup_updated
+  ON spawn_dedup(updated_at);
 `
 
 const (
@@ -362,6 +378,7 @@ func (h *Hub) pruneLocked(force bool) error {
 		"DELETE FROM session_artifacts WHERE session_id NOT IN (SELECT session_id FROM sessions)",
 		"DELETE FROM session_notes WHERE session_id NOT IN (SELECT session_id FROM sessions)",
 		"DELETE FROM session_watches WHERE updated_at < ?",
+		"DELETE FROM spawn_dedup WHERE updated_at < ?",
 	} {
 		var execErr error
 		if strings.Contains(stmt, "?") {

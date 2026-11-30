@@ -519,6 +519,9 @@ func (d *Daemon) handleRPC(ctx context.Context, gen uint64, req agents.RPCReques
 				resp.CapError = capErr
 			case err != nil:
 				resp.Error = err.Error()
+				if errors.Is(err, session.ErrSessionExists) {
+					resp.ErrorStatus = http.StatusConflict
+				}
 			default:
 				resp.Result, _ = json.Marshal(res)
 			}

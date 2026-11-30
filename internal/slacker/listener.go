@@ -148,7 +148,7 @@ func releaseListenerLock(path string) {
 }
 
 func defaultSpawnFunc(apiBase string) SpawnFunc {
-	hc := &http.Client{Timeout: 15 * time.Second}
+	hc := &http.Client{Timeout: 30 * time.Second}
 	base := strings.TrimRight(apiBase, "/")
 	return func(ctx context.Context, reqBody SpawnRequest) (int, error) {
 		raw, err := json.Marshal(reqBody)
@@ -183,6 +183,17 @@ func defaultSpawnFunc(apiBase string) SpawnFunc {
 	}
 }
 
+const (
+	completedEventTTL  = 15 * time.Minute
+	maxEnvelopeWorkers = 16
+)
+
+type eventFlight struct {
+	done      chan struct{}
+	shouldACK bool
+	err       error
+}
+
 type accountRunner struct {
 	id        string
 	appToken  string
@@ -203,6 +214,12 @@ type listenerHub struct {
 
 	mu      sync.Mutex
 	runners map[string]*accountRunner
+
+	evMu      sync.Mutex
+	inFlight  map[string]*eventFlight
+	completed map[string]time.Time
+	sem       chan struct{}
+	wg        sync.WaitGroup
 }
 
 func defaultEventPublishFunc(apiBase string) EventPublishFunc {
@@ -231,7 +248,7 @@ func defaultEventPublishFunc(apiBase string) EventPublishFunc {
 	}
 }
 
-func (h *listenerHub) setConnected(acctID string, connected bool, lastEventAt, lastErr string) {
+func (h *listenerHub) setConnected(acctID string, connected bool, lastErr string) {
 	h.mu.Lock()
 	if r, ok := h.runners[acctID]; ok {
 		r.connected = connected
@@ -244,8 +261,8 @@ func (h *listenerHub) setConnected(acctID string, connected bool, lastEventAt, l
 		}
 	}
 	h.mu.Unlock()
-	_ = h.store.UpsertRuntime("listener:"+acctID, os.Getpid(), connected, lastEventAt, lastErr)
-	_ = h.store.UpsertRuntime("listener", os.Getpid(), anyConn, lastEventAt, lastErr)
+	_ = h.store.UpsertRuntime("listener:"+acctID, os.Getpid(), connected, "", lastErr)
+	_ = h.store.UpsertRuntime("listener", os.Getpid(), anyConn, "", lastErr)
 }
 
 func (h *listenerHub) reconcile(parent context.Context) {
@@ -318,11 +335,12 @@ func (h *listenerHub) stopAll() {
 	for _, r := range list {
 		<-r.done
 	}
+	h.wg.Wait()
 }
 
 func (h *listenerHub) runAccount(ctx context.Context, r *accountRunner, acct AccountConfig) {
 	defer close(r.done)
-	defer h.setConnected(acct.ID, false, "", "")
+	defer h.setConnected(acct.ID, false, "")
 
 	curBackoff := h.backoff
 	for {
@@ -331,7 +349,7 @@ func (h *listenerHub) runAccount(ctx context.Context, r *accountRunner, acct Acc
 		}
 		wsURL, err := h.slack.OpenSocketURL(ctx, acct.AppToken)
 		if err != nil {
-			h.setConnected(acct.ID, false, "", err.Error())
+			h.setConnected(acct.ID, false, err.Error())
 			_, _ = fmt.Fprintf(h.stderr, "slacker[%s] apps.connections.open error: %v\n", acct.ID, err)
 			if !sleepContext(ctx, curBackoff) {
 				return
@@ -341,7 +359,7 @@ func (h *listenerHub) runAccount(ctx context.Context, r *accountRunner, acct Acc
 		}
 		conn, err := DialWS(ctx, wsURL, h.opts.TLSConfig)
 		if err != nil {
-			h.setConnected(acct.ID, false, "", err.Error())
+			h.setConnected(acct.ID, false, err.Error())
 			_, _ = fmt.Fprintf(h.stderr, "slacker[%s] websocket dial error: %v\n", acct.ID, err)
 			if !sleepContext(ctx, curBackoff) {
 				return
@@ -351,12 +369,12 @@ func (h *listenerHub) runAccount(ctx context.Context, r *accountRunner, acct Acc
 		}
 
 		connectedAt := time.Now()
-		h.setConnected(acct.ID, true, "", "")
+		h.setConnected(acct.ID, true, "")
 		_, _ = fmt.Fprintf(h.stderr, "slacker[%s] listener connected\n", acct.ID)
 
 		reason := h.serveAccountSocket(ctx, conn, acct.ID)
 		_ = conn.Close()
-		h.setConnected(acct.ID, false, "", reason)
+		h.setConnected(acct.ID, false, reason)
 		if ctx.Err() != nil || reason == "account disabled" {
 			return
 		}
@@ -371,19 +389,108 @@ func (h *listenerHub) runAccount(ctx context.Context, r *accountRunner, acct Acc
 	}
 }
 
+func envelopeEventKey(acctID string, env socketEnvelope) string {
+	if env.Type != "events_api" || len(env.Payload) == 0 {
+		return ""
+	}
+	var p struct {
+		EventID string `json:"event_id"`
+	}
+	if json.Unmarshal(env.Payload, &p) != nil || strings.TrimSpace(p.EventID) == "" {
+		return ""
+	}
+	return cmp.Or(acctID, DefaultAccountID) + ":" + strings.TrimSpace(p.EventID)
+}
+
+func (h *listenerHub) processAccountEnvelope(ctx context.Context, acct AccountConfig, cfg Config, env socketEnvelope) (bool, error) {
+	eventKey := envelopeEventKey(acct.ID, env)
+	if eventKey == "" {
+		return handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn)
+	}
+
+	h.evMu.Lock()
+	if ts, ok := h.completed[eventKey]; ok && time.Since(ts) < completedEventTTL {
+		h.evMu.Unlock()
+		return true, nil
+	}
+	if fl, ok := h.inFlight[eventKey]; ok {
+		h.evMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.shouldACK, fl.err
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	fl := &eventFlight{done: make(chan struct{})}
+	h.inFlight[eventKey] = fl
+	h.evMu.Unlock()
+
+	shouldACK, err := handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn)
+
+	h.evMu.Lock()
+	fl.shouldACK = shouldACK
+	fl.err = err
+	delete(h.inFlight, eventKey)
+	if shouldACK {
+		now := time.Now()
+		h.completed[eventKey] = now
+		if len(h.completed) > 1000 {
+			for k, ts := range h.completed {
+				if now.Sub(ts) >= completedEventTTL {
+					delete(h.completed, k)
+				}
+			}
+		}
+	}
+	close(fl.done)
+	h.evMu.Unlock()
+
+	return shouldACK, err
+}
+
+func (h *listenerHub) recordEnvelopeOutcome(acctID string, procErr error) {
+	h.mu.Lock()
+	r := h.runners[acctID]
+	connected := r != nil && r.connected
+	anyConn := false
+	for _, runner := range h.runners {
+		if runner.connected {
+			anyConn = true
+			break
+		}
+	}
+	h.mu.Unlock()
+	if !connected {
+		return
+	}
+	lastErr := ""
+	lastEventAt := ""
+	if procErr != nil {
+		lastErr = procErr.Error()
+	} else {
+		lastEventAt = registry.NowISO()
+	}
+	_ = h.store.UpsertRuntime("listener:"+acctID, os.Getpid(), connected, lastEventAt, lastErr)
+	_ = h.store.UpsertRuntime("listener", os.Getpid(), anyConn, lastEventAt, lastErr)
+}
+
 func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acctID string) string {
+	sockCtx, sockCancel := context.WithCancel(ctx)
+	defer sockCancel()
+
 	doneCh := make(chan struct{})
 	defer close(doneCh)
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-sockCtx.Done():
 			_ = conn.Close()
 		case <-doneCh:
 		}
 	}()
 
 	for {
-		raw, err := conn.ReadText(ctx)
+		raw, err := conn.ReadText(sockCtx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "stopped"
@@ -404,7 +511,7 @@ func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acct
 
 		cfg, err := LoadConfig(h.cfgPath)
 		if err != nil {
-			h.setConnected(acctID, true, "", err.Error())
+			h.setConnected(acctID, true, err.Error())
 			continue
 		}
 		acct, ok := cfg.Accounts[acctID]
@@ -412,19 +519,33 @@ func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acct
 			return "account disabled"
 		}
 
-		shouldACK, procErr := handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn)
-		if procErr != nil {
-			h.setConnected(acctID, true, "", procErr.Error())
-			_, _ = fmt.Fprintf(h.stderr, "slacker[%s] envelope error: %v\n", acctID, procErr)
-		} else {
-			h.setConnected(acctID, true, registry.NowISO(), "")
-		}
-		if shouldACK && env.EnvelopeID != "" {
-			ackBytes, _ := json.Marshal(map[string]string{"envelope_id": env.EnvelopeID})
-			if wErr := conn.WriteText(ackBytes); wErr != nil {
-				return wErr.Error()
+		select {
+		case h.sem <- struct{}{}:
+		case <-sockCtx.Done():
+			if ctx.Err() != nil {
+				return "stopped"
 			}
+			return "disconnected"
 		}
+		h.wg.Add(1)
+		go func(acct AccountConfig, cfg Config, env socketEnvelope) {
+			defer func() {
+				<-h.sem
+				h.wg.Done()
+			}()
+			shouldACK, procErr := h.processAccountEnvelope(ctx, acct, cfg, env)
+			h.recordEnvelopeOutcome(acctID, procErr)
+			if procErr != nil {
+				_, _ = fmt.Fprintf(h.stderr, "slacker[%s] envelope error: %v\n", acctID, procErr)
+			}
+			if shouldACK && env.EnvelopeID != "" && sockCtx.Err() == nil {
+				ackBytes, _ := json.Marshal(map[string]string{"envelope_id": env.EnvelopeID})
+				if wErr := conn.WriteText(ackBytes); wErr != nil {
+					sockCancel()
+					_ = conn.Close()
+				}
+			}
+		}(acct, cfg, env)
 	}
 }
 
@@ -473,6 +594,9 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 		stderr:         stderr,
 		backoff:        cmp.Or(opts.BackoffBase, 2*time.Second),
 		runners:        map[string]*accountRunner{},
+		inFlight:       map[string]*eventFlight{},
+		completed:      map[string]time.Time{},
+		sem:            make(chan struct{}, maxEnvelopeWorkers),
 	}
 	defer func() {
 		hub.stopAll()

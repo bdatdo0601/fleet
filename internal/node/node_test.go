@@ -471,3 +471,55 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonHandleRPCSpawnAlreadyExistsReturns409Status(t *testing.T) {
+	d, err := New(Opts{
+		Device:           "laptop",
+		APIURL:           "http://127.0.0.1:0",
+		ProbeProvidersFn: agents.DefaultProviderProfiles,
+		StartSessionFn: func(_ session.StartOpts) (string, error) {
+			return "", &wrappedSessionExistsErr{inner: session.ErrSessionExists}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gen, _ := d.openOutbox()
+	params, _ := json.Marshal(agents.NodeSpawnParams{
+		Harness:  "codex",
+		Backend:  agents.BackendRex,
+		Name:     "dup-sess",
+		RepoPath: t.TempDir(),
+	})
+	d.handleRPC(t.Context(), gen, agents.RPCRequest{
+		ID:     "rpc-dup-1",
+		Method: agents.RPCNodeSpawn,
+		Params: params,
+	})
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var resp *agents.RPCResponse
+	for _, f := range d.out {
+		if f.Type == "rpc_resp" && f.RPCResp != nil {
+			resp = f.RPCResp
+		}
+	}
+	if resp == nil {
+		t.Fatalf("expected rpc_resp frame in outbox, got %+v", d.out)
+	}
+	if resp.ErrorStatus != http.StatusConflict || resp.Error == "" {
+		t.Fatalf("expected ErrorStatus=409 and non-empty Error, got %+v", resp)
+	}
+}
+
+type wrappedSessionExistsErr struct {
+	inner error
+}
+
+func (e *wrappedSessionExistsErr) Error() string {
+	return "session 'dup-sess' already exists. Attach with: fleet session codex attach dup-sess"
+}
+
+func (e *wrappedSessionExistsErr) Unwrap() error { return e.inner }
