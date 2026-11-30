@@ -155,6 +155,9 @@ func NewOPReader(tokenPath string) OPReaderFunc {
 		if _, err := exec.LookPath("op"); err != nil {
 			return "", errors.New("1Password CLI (`op`) not found: install with `brew install 1password-cli`")
 		}
+		if ResolveOPToken(tokenPath) == "" {
+			return "", errors.New("OP_SERVICE_ACCOUNT_TOKEN not configured")
+		}
 		out, err := opCommand(ctx, tokenPath, nil, "read", "--", cleanRef).Output()
 		if err != nil {
 			var exitErr *exec.ExitError
@@ -226,6 +229,9 @@ func runOPJSON(ctx context.Context, tokenPath string, args ...string) ([]byte, e
 func runOPJSONWithStdin(ctx context.Context, tokenPath string, stdin []byte, args ...string) ([]byte, error) {
 	if _, err := exec.LookPath("op"); err != nil {
 		return nil, errors.New("1Password CLI (`op`) not found on lighthouse")
+	}
+	if ResolveOPToken(tokenPath) == "" {
+		return nil, errors.New("OP_SERVICE_ACCOUNT_TOKEN not configured")
 	}
 	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

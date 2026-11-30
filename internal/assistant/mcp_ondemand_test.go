@@ -539,6 +539,12 @@ func TestMCPConfigurePartialUpdatePreservesExistingFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = eng.Close() }()
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		if ref == "op://Vault/Stripe/key" {
+			return "Bearer test-stripe-key", nil
+		}
+		return "", fmt.Errorf("unexpected op ref: %s", ref)
+	})
 
 	cfg := DefaultConfig()
 	cfg.MCPServers = []MCPServerConfig{{

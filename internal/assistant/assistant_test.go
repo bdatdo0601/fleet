@@ -2332,6 +2332,7 @@ func TestOPCLIValidationAndStdinTemplate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_test_token")
 
 	meta, err := StoreOPItem(t.Context(), "", "AgentVault", "MyAPI", "API Credential", "https://api.example.com", map[string]string{
 		"credential": "super-secret-value-xyz",
@@ -2349,6 +2350,57 @@ func TestOPCLIValidationAndStdinTemplate(t *testing.T) {
 	rawStdin, _ := os.ReadFile(stdinLog)
 	if !strings.Contains(string(rawStdin), "super-secret-value-xyz") {
 		t.Fatalf("expected secret passed via stdin JSON template, got: %s", string(rawStdin))
+	}
+}
+
+func TestOPHelpersFailClosedWithoutServiceAccountToken(t *testing.T) {
+	binDir := t.TempDir()
+	calledMarker := filepath.Join(binDir, "op-called")
+	fakeOP := filepath.Join(binDir, "op")
+	script := fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 99\n", calledMarker)
+	if err := os.WriteFile(fakeOP, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "")
+
+	checks := []struct {
+		name string
+		fn   func() error
+	}{
+		{"NewOPReader", func() error {
+			_, err := NewOPReader("")(t.Context(), "op://Vault/Item/field")
+			return err
+		}},
+		{"ListOPVaults", func() error {
+			_, err := ListOPVaults(t.Context(), "")
+			return err
+		}},
+		{"ListOPItems", func() error {
+			_, err := ListOPItems(t.Context(), "", "Vault")
+			return err
+		}},
+		{"GetOPItemMeta", func() error {
+			_, err := GetOPItemMeta(t.Context(), "", "Item", "Vault")
+			return err
+		}},
+		{"StoreOPItem", func() error {
+			_, err := StoreOPItem(t.Context(), "", "Vault", "Title", "API Credential", "", map[string]string{"credential": "secret"})
+			return err
+		}},
+		{"CheckOPHealth", func() error {
+			_, _, _, err := CheckOPHealth(t.Context(), "")
+			return err
+		}},
+	}
+	for _, tc := range checks {
+		err := tc.fn()
+		if err == nil || !strings.Contains(err.Error(), "OP_SERVICE_ACCOUNT_TOKEN not configured") {
+			t.Fatalf("%s expected OP_SERVICE_ACCOUNT_TOKEN not configured error, got %v", tc.name, err)
+		}
+	}
+	if _, err := os.Stat(calledMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected op binary not to be invoked when OP_SERVICE_ACCOUNT_TOKEN is unset")
 	}
 }
 

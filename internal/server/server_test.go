@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/node"
@@ -56,6 +59,20 @@ func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
+	if f.Assistant != nil {
+		f.Assistant.Probes.CheckOP = func(_ context.Context, tokenPath string) (string, bool, string, error) {
+			if assistant.ResolveOPToken(tokenPath) == "" {
+				return "/usr/bin/op", false, "", errors.New("OP_SERVICE_ACCOUNT_TOKEN not configured")
+			}
+			return "/usr/bin/op", true, "test-service-account", nil
+		}
+		f.Assistant.Probes.ListVaults = func(_ context.Context, _ string) ([]assistant.OPVaultMeta, error) {
+			return nil, nil
+		}
+		f.Assistant.SetOPReader(func(_ context.Context, ref string) (string, error) {
+			return "", fmt.Errorf("mock op reader: unexpected ref %s", ref)
+		})
+	}
 
 	srv := httptest.NewServer(NewHandler(f, true))
 	t.Cleanup(srv.Close)
