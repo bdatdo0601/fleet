@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"math"
 	"os"
@@ -99,15 +100,18 @@ func CreateCA(keyPath, crtPath, passphrase, name string) error {
 	if name == "" {
 		name = "fleet"
 	}
-	_, err := Run(
-		&passphrase,
+	args := []string{
 		"ca", "-name", name,
 		"-duration", fmt.Sprintf("%dh", paths.CAHours),
 		"-encrypt",
 		"-networks", paths.MeshCIDR,
 		"-out-key", keyPath,
 		"-out-crt", crtPath,
-	)
+	}
+	if flag.Lookup("test.v") != nil {
+		args = append(args, "-argon-memory", "1024", "-argon-parallelism", "1")
+	}
+	_, err := Run(&passphrase, args...)
 	return err
 }
 
