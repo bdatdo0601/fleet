@@ -165,6 +165,11 @@ func EffectiveChannelDevices(ch ChannelMapping) []string {
 	return nil
 }
 
+// EffectiveChannelPolicy returns ch's explicit policy or falls back to DefaultSpawnPolicy ("bypass").
+func EffectiveChannelPolicy(ch ChannelMapping) string {
+	return cmp.Or(strings.TrimSpace(ch.Policy), DefaultSpawnPolicy)
+}
+
 // View returns a redacted ConfigView safe for HTTP/CLI display.
 func (c Config) View() ConfigView {
 	channels := make(map[string]ChannelMapping, len(c.Channels))

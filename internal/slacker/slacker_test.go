@@ -397,10 +397,10 @@ func TestListenerPersistBeforeAckThreadRepliesAuthAndDedupe(t *testing.T) {
 		t.Fatalf("expected 3 SpawnRequests, got %+v", reqs)
 	}
 	if reqs[0].Source != "slack" || reqs[0].DedupeKey != "Ev1" || reqs[0].MessageKey != "slack:default:C1:1700.1" ||
-		reqs[0].Name != "slack-c1-1700-1" || reqs[0].Meta["channel_id"] != "C1" || !strings.Contains(reqs[0].Prompt, "Top-level task\nwith two lines") {
+		reqs[0].Name != "slack-c1-1700-1" || reqs[0].Policy != DefaultSpawnPolicy || reqs[0].Meta["channel_id"] != "C1" || !strings.Contains(reqs[0].Prompt, "Top-level task\nwith two lines") {
 		t.Fatalf("unexpected top-level SpawnRequest: %+v", reqs[0])
 	}
-	if reqs[2].Harness != "agy" || reqs[2].Meta["thread_ts"] != "1700.0" ||
+	if reqs[2].Harness != "agy" || reqs[2].Policy != DefaultSpawnPolicy || reqs[2].Meta["thread_ts"] != "1700.0" ||
 		!strings.Contains(reqs[2].Prompt, "Parent context message") || !strings.Contains(reqs[2].Prompt, "Specific reply task") {
 		t.Fatalf("unexpected thread SpawnRequest: %+v", reqs[2])
 	}
@@ -702,6 +702,73 @@ func TestSlackerChannelConfigValidationAndImmutability(t *testing.T) {
 	}
 	if cfg.Channels["C2"].Policy != "safe" || cfg.Channels["C2"].Strategy != agents.StrategyRoundRobin || !cfg.Channels["C2"].UseTmux {
 		t.Fatalf("unexpected channel overrides: %+v", cfg.Channels["C2"])
+	}
+}
+
+func TestEffectiveChannelPolicyAndReactionOverride(t *testing.T) {
+	cases := []struct {
+		name   string
+		policy string
+		want   string
+	}{
+		{name: "empty defaults to bypass", policy: "", want: DefaultSpawnPolicy},
+		{name: "whitespace defaults to bypass", policy: "  ", want: DefaultSpawnPolicy},
+		{name: "explicit auto preserved", policy: "auto", want: "auto"},
+		{name: "explicit bypass preserved", policy: "bypass", want: "bypass"},
+		{name: "explicit safe preserved", policy: "safe", want: "safe"},
+	}
+	for _, tc := range cases {
+		if got := EffectiveChannelPolicy(ChannelMapping{Policy: tc.policy}); got != tc.want {
+			t.Fatalf("%s: EffectiveChannelPolicy(%q) = %q, want %q", tc.name, tc.policy, got, tc.want)
+		}
+	}
+
+	ms := newMockSlackServer(t)
+	ms.messages["CDEF:100.1"] = SlackMessage{Type: "message", User: "U1", Text: "Default bypass task", TS: "100.1"}
+	ms.messages["CSAFE:100.2"] = SlackMessage{Type: "message", User: "U1", Text: "Safe override task", TS: "100.2"}
+	ms.messages["CAUTO:100.3"] = SlackMessage{Type: "message", User: "U1", Text: "Auto override task", TS: "100.3"}
+
+	acct := AccountConfig{ID: DefaultAccountID, UserToken: "xoxp-test", AuthorizedUserID: "UADMIN"}
+	cfg := Config{
+		Channels: map[string]ChannelMapping{
+			"CDEF":  {ChannelID: "CDEF", Device: "laptop", RepoPath: "/tmp/def"},
+			"CSAFE": {ChannelID: "CSAFE", Device: "laptop", RepoPath: "/tmp/safe", Policy: "safe"},
+			"CAUTO": {ChannelID: "CAUTO", Device: "laptop", RepoPath: "/tmp/auto", Policy: "auto"},
+		},
+		Emojis: DefaultEmojis(),
+	}
+	sc := &SlackClient{BaseURL: ms.srv.URL}
+
+	var got []SpawnRequest
+	spawnFn := func(_ context.Context, req SpawnRequest) (int, error) {
+		got = append(got, req)
+		return http.StatusAccepted, nil
+	}
+	for _, tc := range []struct {
+		evID string
+		ch   string
+		ts   string
+		want string
+	}{
+		{evID: "EvDef", ch: "CDEF", ts: "100.1", want: "bypass"},
+		{evID: "EvSafe", ch: "CSAFE", ts: "100.2", want: "safe"},
+		{evID: "EvAuto", ch: "CAUTO", ts: "100.3", want: "auto"},
+	} {
+		raw, _ := json.Marshal(reactionEnvelope("env-"+tc.evID, tc.evID, "UADMIN", "agy", tc.ch, tc.ts)["payload"])
+		ack, err := handleAccountEnvelope(t.Context(), acct, cfg, socketEnvelope{
+			EnvelopeID: "env-" + tc.evID,
+			Type:       "events_api",
+			Payload:    raw,
+		}, sc, spawnFn, nil)
+		if !ack || err != nil {
+			t.Fatalf("%s: handleAccountEnvelope failed: ack=%v err=%v", tc.ch, ack, err)
+		}
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 spawn requests, got %d", len(got))
+	}
+	if got[0].Policy != "bypass" || got[1].Policy != "safe" || got[2].Policy != "auto" {
+		t.Fatalf("unexpected policies from handleReactionSpawn: got=%q, %q, %q", got[0].Policy, got[1].Policy, got[2].Policy)
 	}
 }
 

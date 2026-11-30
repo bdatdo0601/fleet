@@ -787,3 +787,80 @@ func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *tes
 		})
 	}
 }
+
+func TestSpawnAgentSlackDefaultPolicyBypass(t *testing.T) {
+	f, tmp, _ := newTestFleet(t)
+	_, lapPub := makeKeypair(t, tmp, "laptop")
+	if _, err := f.Approve(ApproveOpts{
+		Name: "laptop", Pubkey: lapPub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.SaveRoutingConfig(f.AgentConfigPath, agents.RoutingConfig{
+		Devices:        map[string]agents.DeviceWorkspace{"laptop": {WorkspaceDir: "~/workspace"}},
+		DefaultDevices: []string{"laptop"},
+		DefaultPolicy:  "auto",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		policies []string
+	)
+	f.Broker.Register("laptop", &fakeCoreNodeConn{
+		broker: f.Broker,
+		handler: func(req agents.RPCRequest) agents.RPCResponse {
+			var p agents.NodeSpawnParams
+			_ = json.Unmarshal(req.Params, &p)
+			mu.Lock()
+			policies = append(policies, p.Policy)
+			mu.Unlock()
+			res, _ := json.Marshal(agents.NodeSpawnResult{
+				Backend: p.Backend,
+				RawID:   "raw-" + p.Name,
+				Name:    p.Name,
+			})
+			return agents.RPCResponse{Result: res}
+		},
+	}, agents.NodeHello{Device: "laptop", Providers: agents.DefaultProviderProfiles()})
+
+	cases := []struct {
+		name   string
+		source string
+		policy string
+		want   string
+	}{
+		{name: "slack_default_bypass", source: "slack", policy: "", want: "bypass"},
+		{name: "slack_explicit_safe", source: "slack", policy: "safe", want: "safe"},
+		{name: "slack_explicit_auto", source: "slack", policy: "auto", want: "auto"},
+		{name: "ui_default_auto", source: "ui", policy: "", want: "auto"},
+		{name: "empty_source_default_auto", source: "", policy: "", want: "auto"},
+	}
+	for i, tc := range cases {
+		_, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
+			Source:   tc.source,
+			Harness:  "agy",
+			Device:   "laptop",
+			Name:     fmt.Sprintf("sess-%d-%s", i, tc.name),
+			Policy:   tc.policy,
+			RepoPath: "~/workspace/proj",
+			Prompt:   "test task",
+		})
+		if err != nil {
+			t.Fatalf("%s: SpawnAgent failed: %v", tc.name, err)
+		}
+	}
+
+	mu.Lock()
+	got := append([]string(nil), policies...)
+	mu.Unlock()
+	if len(got) != len(cases) {
+		t.Fatalf("expected %d dispatched policies, got %d", len(cases), len(got))
+	}
+	for i, tc := range cases {
+		if got[i] != tc.want {
+			t.Fatalf("%s: dispatched policy = %q, want %q", tc.name, got[i], tc.want)
+		}
+	}
+}

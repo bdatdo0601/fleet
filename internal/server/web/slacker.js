@@ -237,7 +237,6 @@ function renderMappingsCard(cfg, agentCfg, devices, pathsCatalog, ctx) {
   const routing = agentCfg || {};
   const defaultDevices = Array.isArray(routing.default_devices) ? routing.default_devices : [];
   const globalStrategyLabel = (routing.default_strategy || "least_agents") === "round_robin" ? "round-robin" : "least agents";
-  const globalPolicyLabel = routing.default_policy || "auto";
   const workspaceMap = routing.devices || {};
 
   const channels = Object.values(cfg.channels || {}).map((c) => {
@@ -315,7 +314,7 @@ function renderMappingsCard(cfg, agentCfg, devices, pathsCatalog, ctx) {
       const polSel = el(
         "select",
         { onchange: (e) => { ch.policy = e.target.value; } },
-        el("option", { value: "", text: `Default (${globalPolicyLabel})`, selected: !ch.policy }),
+        el("option", { value: "", text: "Default (bypass)", selected: !ch.policy }),
         el("option", { value: "auto", text: "Auto", selected: ch.policy === "auto" }),
         el("option", { value: "bypass", text: "Bypass", selected: ch.policy === "bypass" }),
         el("option", { value: "safe", text: "Safe", selected: ch.policy === "safe" }),

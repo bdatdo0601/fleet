@@ -11,6 +11,9 @@ import (
 // DefaultAccountID is the implicit Slack account identifier used when none is specified.
 const DefaultAccountID = "default"
 
+// DefaultSpawnPolicy is the default permission policy for Slack-triggered spawns when a channel omits policy.
+const DefaultSpawnPolicy = string(session.PolicyBypass)
+
 // SlackerError represents a caller-level error carrying an HTTP status code.
 type SlackerError struct {
 	Msg    string

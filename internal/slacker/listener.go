@@ -795,7 +795,7 @@ func handleReactionSpawn(
 		Name:       DeterministicSessionNameForAccount(acctID, ev.ChannelID, ev.MessageTS),
 		Devices:    EffectiveChannelDevices(chMap),
 		Strategy:   chMap.Strategy,
-		Policy:     chMap.Policy,
+		Policy:     EffectiveChannelPolicy(chMap),
 		RepoPath:   chMap.RepoPath,
 		UseTmux:    chMap.UseTmux,
 		Prompt:     FormatTaskPrompt(acctID, ev, msg, chMap),

@@ -425,7 +425,7 @@ func applySlackerMapChannel(args []string, cfg *slacker.ConfigView, payload map[
 	accountFlag := fs.String("account", slacker.DefaultAccountID, "Slack account ID")
 	devicesFlag := fs.String("devices", "", "comma-separated target devices (defaults to global agent default_devices when omitted)")
 	strategyFlag := fs.String("strategy", "", "routing strategy override (least_agents|round_robin)")
-	policyFlag := fs.String("policy", "", "permission policy override (auto|bypass|safe)")
+	policyFlag := fs.String("policy", "", "permission policy override (auto|bypass|safe; default bypass)")
 	repoFlag := fs.String("repo", "", "repo path or subpath relative to machine workspace_dir")
 	chName := fs.String("name", "", "optional Slack channel name label")
 	useTmux := fs.Bool("tmux", false, "force tmux for this channel")

@@ -471,9 +471,10 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 	}
 
 	var (
-		mu       sync.Mutex
-		rpcCount = map[string]int{}
-		seenName = map[string]bool{}
+		mu         sync.Mutex
+		rpcCount   = map[string]int{}
+		seenName   = map[string]bool{}
+		seenPolicy []string
 	)
 	makeHandler := func(dev string) func(agents.RPCRequest) agents.RPCResponse {
 		return func(req agents.RPCRequest) agents.RPCResponse {
@@ -482,6 +483,7 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 			mu.Lock()
 			defer mu.Unlock()
 			rpcCount[dev]++
+			seenPolicy = append(seenPolicy, p.Policy)
 			if seenName[dev+":"+p.Name] {
 				return agents.RPCResponse{
 					Error:       "session '" + p.Name + "' already exists. Attach with: fleet session codex attach " + p.Name,
@@ -528,9 +530,13 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 
 	mu.Lock()
 	totalRPC := rpcCount["laptop"] + rpcCount["office"]
+	gotPolicies := append([]string(nil), seenPolicy...)
 	mu.Unlock()
 	if totalRPC != 1 {
 		t.Fatalf("expected exactly 1 RPC across both machines, got %+v", rpcCount)
+	}
+	if len(gotPolicies) != 1 || gotPolicies[0] != "bypass" {
+		t.Fatalf("expected slack spawn to default to bypass policy, got %+v", gotPolicies)
 	}
 
 	// Manual spawn without dedupe_key/message_key onto the same device/name returns HTTP 409 (not 502).

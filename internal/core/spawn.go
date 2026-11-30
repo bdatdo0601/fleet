@@ -446,6 +446,14 @@ func (f *Fleet) finalizeSpawnResult(
 	}
 }
 
+// effectiveSpawnPolicy returns explicit if set, defaults Slack-triggered spawns to bypass, and otherwise falls back to cfg.
+func effectiveSpawnPolicy(cfg agents.RoutingConfig, source, explicit string) string {
+	if explicit == "" && strings.EqualFold(strings.TrimSpace(source), "slack") {
+		return string(session.PolicyBypass)
+	}
+	return cfg.EffectivePolicy(explicit)
+}
+
 // SpawnAgent resolves target device/backend capabilities and launches the session immediately via WS RPC.
 // Offline target nodes fail fast with *agents.CapabilityError (device_offline).
 func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
@@ -517,7 +525,7 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 		CreateRepoDir: createRepoDir,
 		Prompt:        strings.TrimSpace(req.Prompt),
 		Model:         strings.TrimSpace(req.Model),
-		Policy:        cfg.EffectivePolicy(pol),
+		Policy:        effectiveSpawnPolicy(cfg, req.Source, pol),
 	}, &rpcRes); err != nil {
 		return f.handleSpawnConflict(err, dedupeKey, messageKey, targetDevice, harness, backend, sessName, resolvedRepo)
 	}
