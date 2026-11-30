@@ -889,7 +889,35 @@ func TestSlackSocketModeEventForwardingAndManifest(t *testing.T) {
 		t.Fatalf("expected shouldACK=false on 503, got ack=%v err=%v", ackFail, fErr)
 	}
 
-	// 6. Manifest includes message.* user events for Socket Mode inbox streaming.
+	// 6. When AllowSelfEvents=true, self-DMs and self-messages in mapped channels emit slack.self,
+	// while unmentioned self-chatter in unmapped channels stays ignored.
+	selfAcct := acct
+	selfAcct.AllowSelfEvents = true
+	var selfPub []events.Event
+	selfPubFn := func(_ context.Context, ev events.Event) (int, error) {
+		selfPub = append(selfPub, ev)
+		return 200, nil
+	}
+	_, _ = handleAccountEnvelope(t.Context(), selfAcct, cfg, makeEnv("s1", map[string]any{
+		"type": "message", "channel": "DSELF", "channel_type": "im", "user": "UADMIN", "text": "note to self: check staging", "ts": "200.1",
+	}), nil, nil, selfPubFn)
+	_, _ = handleAccountEnvelope(t.Context(), selfAcct, cfg, makeEnv("s2", map[string]any{
+		"type": "message", "channel": "CMAPPED", "channel_type": "channel", "user": "UADMIN", "text": "shipping PR now", "ts": "200.2",
+	}), nil, nil, selfPubFn)
+	_, _ = handleAccountEnvelope(t.Context(), selfAcct, cfg, makeEnv("s3", map[string]any{
+		"type": "message", "channel": "COTHER", "channel_type": "channel", "user": "UADMIN", "text": "random unmapped chatter", "ts": "200.3",
+	}), nil, nil, selfPubFn)
+	if len(selfPub) != 2 {
+		t.Fatalf("expected 2 self events (DM + mapped channel), got %d: %+v", len(selfPub), selfPub)
+	}
+	if selfPub[0].Type != "slack.self" || selfPub[0].Severity != "info" || selfPub[0].Payload["self"] != true {
+		t.Fatalf("unexpected self DM event: %+v", selfPub[0])
+	}
+	if selfPub[1].Type != "slack.self" || selfPub[1].Title != "Slack self-message in eng-ops (work)" {
+		t.Fatalf("unexpected self mapped-channel event: %+v", selfPub[1])
+	}
+
+	// 7. Manifest includes message.* user events for Socket Mode inbox streaming.
 	yamlOut := ManifestYAML()
 	jsonOut := ManifestJSON()
 	for _, evName := range []string{"reaction_added", "message.im", "message.mpim", "message.channels", "message.groups"} {

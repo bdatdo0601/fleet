@@ -289,6 +289,7 @@ func cmdSlackerSetup(args []string, cio *IO) error {
 	noVerify := fs.Bool("no-verify", false, "skip Slack API auth.test / apps.connections.open verification")
 	printManifest := fs.Bool("print-manifest", false, "print the Slack App Manifest YAML before setup")
 	allowUnmapped := fs.Bool("allow-unmapped-send", false, "allow agents to post to unmapped channels on this account")
+	allowSelfEvents := fs.Bool("allow-self-events", false, "stream your own Slack messages (DMs, mapped channels) into Fleet Event Inbox")
 	disable := fs.Bool("disable", false, "save account with enabled=false")
 	var chanSpecs, emojiSpecs multiStringFlag
 	fs.Var(&chanSpecs, "channel", "channel mapping CHANNEL_ID=DEVICE:REPO_PATH (repeatable)")
@@ -357,6 +358,11 @@ func cmdSlackerSetup(args []string, cio *IO) error {
 	if *allowUnmapped {
 		payload["allow_unmapped_send"] = true
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "allow-self-events" {
+			payload["allow_self_events"] = *allowSelfEvents
+		}
+	})
 	if toks.appTok != "" {
 		payload["app_token"] = toks.appTok
 	}
@@ -382,9 +388,9 @@ func printSlackerConfig(cio *IO, cfg slacker.ConfigView) {
 	cio.printf("accounts:        %d\n", len(cfg.Accounts))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Accounts)) {
 		a := cfg.Accounts[id]
-		cio.printf("  [%s] enabled=%v configured=%v user=%s (%s) app=%s user_tok=%s bot=%s unmapped_send=%v\n",
+		cio.printf("  [%s] enabled=%v configured=%v user=%s (%s) app=%s user_tok=%s bot=%s unmapped_send=%v self_events=%v\n",
 			id, a.Enabled, a.Configured, cmp.Or(a.AuthorizedUserID, "-"), cmp.Or(a.AuthorizedUser, a.TeamName, "-"),
-			cmp.Or(a.AppTokenHint, "-"), cmp.Or(a.UserTokenHint, "-"), cmp.Or(a.BotTokenHint, "-"), a.AllowUnmappedSend)
+			cmp.Or(a.AppTokenHint, "-"), cmp.Or(a.UserTokenHint, "-"), cmp.Or(a.BotTokenHint, "-"), a.AllowUnmappedSend, a.AllowSelfEvents)
 	}
 	cio.printf("channels:        %d\n", len(cfg.Channels))
 	for _, k := range slices.Sorted(maps.Keys(cfg.Channels)) {
@@ -819,7 +825,7 @@ func cmdSlackerAccounts(args []string, cio *IO) error {
 	if err := client.Call(api, http.MethodGet, "/v1/slacker/config", nil, 15*time.Second, nil, &resp); err != nil {
 		return err
 	}
-	rows := [][]string{{"ACCOUNT", "ENABLED", "CONFIGURED", "USER", "TEAM", "BOT", "UNMAPPED SEND"}}
+	rows := [][]string{{"ACCOUNT", "ENABLED", "CONFIGURED", "USER", "TEAM", "BOT", "UNMAPPED SEND", "SELF EVENTS"}}
 	for _, id := range slices.Sorted(maps.Keys(resp.Config.Accounts)) {
 		a := resp.Config.Accounts[id]
 		rows = append(rows, []string{
@@ -830,6 +836,7 @@ func cmdSlackerAccounts(args []string, cio *IO) error {
 			cmp.Or(a.TeamName, a.TeamID, "-"),
 			cmp.Or(a.BotTokenHint, "-"),
 			strconv.FormatBool(a.AllowUnmappedSend),
+			strconv.FormatBool(a.AllowSelfEvents),
 		})
 	}
 	printTable(cio.Stdout, rows)

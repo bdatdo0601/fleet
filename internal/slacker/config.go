@@ -210,6 +210,7 @@ func (c Config) View() ConfigView {
 		view.TeamID = pv.TeamID
 		view.TeamName = pv.TeamName
 		view.AllowUnmappedSend = pv.AllowUnmappedSend
+		view.AllowSelfEvents = pv.AllowSelfEvents
 	}
 	return view
 }

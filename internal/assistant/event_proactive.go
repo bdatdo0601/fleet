@@ -35,6 +35,7 @@ var defaultSalienceWeights = map[string]float64{
 	"github.pr.changes_requested": 3.0,
 	"slack.mention":               3.0,
 	"slack.dm":                    3.0,
+	"slack.self":                  2.0,
 	"github.pr.comment":           2.0,
 	"github.issue.comment":        2.0,
 	"github.pr.review_submitted":  2.0,

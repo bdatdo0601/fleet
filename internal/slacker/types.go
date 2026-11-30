@@ -44,6 +44,7 @@ type AccountConfig struct {
 	TeamID            string `json:"team_id,omitempty"`
 	TeamName          string `json:"team_name,omitempty"`
 	AllowUnmappedSend bool   `json:"allow_unmapped_send,omitempty"`
+	AllowSelfEvents   bool   `json:"allow_self_events,omitempty"`
 }
 
 // AccountView is the redacted view of AccountConfig returned over HTTP APIs.
@@ -65,6 +66,7 @@ type AccountView struct {
 	TeamID            string `json:"team_id,omitempty"`
 	TeamName          string `json:"team_name,omitempty"`
 	AllowUnmappedSend bool   `json:"allow_unmapped_send"`
+	AllowSelfEvents   bool   `json:"allow_self_events"`
 }
 
 // AccountUpdate describes partial updates for a single Slack account.
@@ -81,6 +83,7 @@ type AccountUpdate struct {
 	TeamID            *string `json:"team_id"`
 	TeamName          *string `json:"team_name"`
 	AllowUnmappedSend *bool   `json:"allow_unmapped_send"`
+	AllowSelfEvents   *bool   `json:"allow_self_events"`
 }
 
 // ChannelMapping maps a Slack (account, channel_id) pair to Fleet device(s), strategy, policy, and local repo path.
@@ -135,6 +138,7 @@ type ConfigView struct {
 	TeamID            string                    `json:"team_id,omitempty"`
 	TeamName          string                    `json:"team_name,omitempty"`
 	AllowUnmappedSend bool                      `json:"allow_unmapped_send"`
+	AllowSelfEvents   bool                      `json:"allow_self_events"`
 	Channels          map[string]ChannelMapping `json:"channels"`
 	Emojis            map[string]string         `json:"emojis"`
 	UpdatedAt         string                    `json:"updated_at,omitempty"`
@@ -157,6 +161,7 @@ type ConfigUpdate struct {
 	TeamID            *string                   `json:"team_id"`
 	TeamName          *string                   `json:"team_name"`
 	AllowUnmappedSend *bool                     `json:"allow_unmapped_send"`
+	AllowSelfEvents   *bool                     `json:"allow_self_events"`
 	Channels          map[string]ChannelMapping `json:"channels"`
 	Emojis            map[string]string         `json:"emojis"`
 	Verify            bool                      `json:"verify"`
@@ -279,5 +284,6 @@ func (a AccountConfig) View() AccountView {
 		TeamID:            a.TeamID,
 		TeamName:          a.TeamName,
 		AllowUnmappedSend: a.AllowUnmappedSend,
+		AllowSelfEvents:   a.AllowSelfEvents,
 	}
 }

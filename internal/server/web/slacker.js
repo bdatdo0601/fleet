@@ -71,6 +71,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
   const idIn = el("input", { type: "text", value: accounts.length === 0 ? "default" : "", placeholder: "account id (e.g. default, work, personal)" });
   const enabledChk = el("input", { type: "checkbox", checked: true });
   const unmappedChk = el("input", { type: "checkbox" });
+  const selfEventsChk = el("input", { type: "checkbox" });
   const authUserIn = el("input", { type: "text", placeholder: "U0123456789 (or verify)" });
   const appTokIn = el("input", { type: "password", autocomplete: "off", placeholder: "xapp-..." });
   const userTokIn = el("input", { type: "password", autocomplete: "off", placeholder: "xoxp-..." });
@@ -96,7 +97,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
           cell("Account", { className: "mono cell-primary", text: a.id }),
           cell("Workspace / User", { className: "small", text: `${a.team_name || a.team_id || "-"} · ${a.authorized_user || a.authorized_user_id || "-"}` }),
           cell("Tokens", { className: "mono small", text: `app:${a.app_token_hint || "-"} · user:${a.user_token_hint || "-"}${a.bot_token_hint ? ` · bot:${a.bot_token_hint}` : ""}` }),
-          cell("Status", null, stBadge, a.allow_unmapped_send ? " unmapped-send" : ""),
+          cell("Status", null, stBadge, a.allow_unmapped_send ? " unmapped-send" : "", a.allow_self_events ? " self-events" : ""),
           cell(
             "Actions",
             { className: "cell-actions" },
@@ -111,6 +112,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
                   idIn.value = a.id;
                   enabledChk.checked = Boolean(a.enabled);
                   unmappedChk.checked = Boolean(a.allow_unmapped_send);
+                  selfEventsChk.checked = Boolean(a.allow_self_events);
                   authUserIn.value = a.authorized_user_id || "";
                   appTokIn.value = "";
                   appTokIn.placeholder = a.has_app_token ? `Keep (${a.app_token_hint})` : "xapp-...";
@@ -174,6 +176,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
               account: acctID,
               enabled: enabledChk.checked,
               allow_unmapped_send: unmappedChk.checked,
+              allow_self_events: selfEventsChk.checked,
               authorized_user_id: authUserIn.value.trim(),
               verify: verifyChk.checked,
             };
@@ -216,7 +219,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
           "div",
           { className: "field" },
           el("span", { className: "field-label", text: "Options" }),
-          el("div", { className: "actions-row" }, el("label", { className: "checkbox-row" }, enabledChk, "Enabled"), el("label", { className: "checkbox-row" }, unmappedChk, "Allow unmapped send"), el("label", { className: "checkbox-row" }, verifyChk, "Verify")),
+          el("div", { className: "actions-row" }, el("label", { className: "checkbox-row" }, enabledChk, "Enabled"), el("label", { className: "checkbox-row" }, unmappedChk, "Allow unmapped send"), el("label", { className: "checkbox-row" }, selfEventsChk, "Allow self-messages"), el("label", { className: "checkbox-row" }, verifyChk, "Verify")),
         ),
       ),
       el("div", { className: "actions-row flex-end" }, saveAcctBtn),

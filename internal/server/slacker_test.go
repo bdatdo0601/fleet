@@ -236,12 +236,15 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 		t.Fatalf("expected personal user_token fallback, got %+v auth=%q", postRes, lastPostAuth)
 	}
 
-	// Admin enables allow_unmapped_send on personal -> unmapped send now succeeds; deleting work cleans its mappings.
+	// Admin enables allow_unmapped_send + allow_self_events on personal -> unmapped send now succeeds; deleting work cleans its mappings.
 	f.IdentifyOverride = nil
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
-		"account": "personal", "allow_unmapped_send": true,
+		"account": "personal", "allow_unmapped_send": true, "allow_self_events": true,
 	}, 5*time.Second, nil, &cfgRes); err != nil {
-		t.Fatalf("enable allow_unmapped_send failed: %v", err)
+		t.Fatalf("enable allow_unmapped_send/allow_self_events failed: %v", err)
+	}
+	if !cfgRes.Config.Accounts["personal"].AllowSelfEvents {
+		t.Fatalf("expected personal allow_self_events=true, got %+v", cfgRes.Config.Accounts["personal"])
 	}
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/send", map[string]any{

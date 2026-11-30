@@ -63,6 +63,9 @@ func applyAccountUpdate(prev AccountConfig, upd AccountUpdate) (AccountConfig, e
 	if upd.AllowUnmappedSend != nil {
 		next.AllowUnmappedSend = *upd.AllowUnmappedSend
 	}
+	if upd.AllowSelfEvents != nil {
+		next.AllowSelfEvents = *upd.AllowSelfEvents
+	}
 	if err := applyAccountTokens(&next, upd); err != nil {
 		return next, err
 	}
@@ -102,7 +105,7 @@ func hasInlineAccountFields(upd ConfigUpdate) bool {
 	return upd.Enabled != nil || upd.AppToken != nil || upd.UserToken != nil || upd.BotToken != nil ||
 		upd.AppTokenOPRef != nil || upd.UserTokenOPRef != nil || upd.BotTokenOPRef != nil ||
 		upd.AuthorizedUserID != nil || upd.AuthorizedUser != nil || upd.TeamID != nil || upd.TeamName != nil ||
-		upd.AllowUnmappedSend != nil
+		upd.AllowUnmappedSend != nil || upd.AllowSelfEvents != nil
 }
 
 func applyChannelUpdates(rawChannels map[string]ChannelMapping, activeDevices map[string]bool) (map[string]ChannelMapping, error) {
@@ -219,6 +222,7 @@ func applyAccountsUpdate(next *Config, upd ConfigUpdate) error {
 			TeamID:            upd.TeamID,
 			TeamName:          upd.TeamName,
 			AllowUnmappedSend: upd.AllowUnmappedSend,
+			AllowSelfEvents:   upd.AllowSelfEvents,
 		})
 		if err != nil {
 			return err

@@ -550,7 +550,8 @@ func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (
 	if p.Event.BotID != "" {
 		return events.Event{}, false
 	}
-	if acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID {
+	isSelf := acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID
+	if isSelf && !acct.AllowSelfEvents {
 		return events.Event{}, false
 	}
 	text := strings.TrimSpace(p.Event.Text)
@@ -566,6 +567,8 @@ func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (
 
 	var evType, sev, kindLabel string
 	switch {
+	case isSelf && (isMention || isDM || isMapped):
+		evType, sev, kindLabel = "slack.self", "info", "self-message"
 	case isMention:
 		evType, sev, kindLabel = "slack.mention", "warn", "mention"
 	case isDM:
@@ -597,6 +600,7 @@ func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (
 			"channel_name": chMap.ChannelName,
 			"channel_type": p.Event.ChannelType,
 			"user_id":      p.Event.User,
+			"self":         isSelf,
 			"ts":           p.Event.TS,
 			"thread_ts":    p.Event.ThreadTS,
 			"event_type":   p.Event.Type,
