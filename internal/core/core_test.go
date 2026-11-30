@@ -83,32 +83,32 @@ func newTestFleet(t *testing.T) (*Fleet, string, string) {
 	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
 	t.Setenv("FLEET_API_PORT", "7443")
 
-	miniKey, miniPub := makeKeypair(t, tmp, "mini")
+	lhKey, lhPub := makeKeypair(t, tmp, "lighthouse")
 	f, err := Initialize(InitOpts{
 		Root:             filepath.Join(tmp, "state"),
 		Host:             "home.example.com",
 		Port:             443,
 		LanIP:            "192.168.1.50",
 		Passphrase:       testPassphrase,
-		LighthousePubkey: miniPub,
+		LighthousePubkey: lhPub,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
-	return f, tmp, miniKey
+	return f, tmp, lhKey
 }
 
 func TestInitializeAndRefuseTwice(t *testing.T) {
 	haveNebula(t)
-	f, tmp, miniKey := newTestFleet(t)
+	f, tmp, lhKey := newTestFleet(t)
 
-	mini, err := f.Registry.Lighthouse()
-	if err != nil || mini == nil {
+	lh, err := f.Registry.Lighthouse()
+	if err != nil || lh == nil {
 		t.Fatalf("missing lighthouse: %v", err)
 	}
-	if mini.Name != "mini" || mini.IP != "10.213.0.1" || mini.Grp != "lighthouse" {
-		t.Fatalf("unexpected lighthouse: %+v", mini)
+	if lh.Name != "lighthouse" || lh.IP != "10.213.0.1" || lh.Grp != "lighthouse" {
+		t.Fatalf("unexpected lighthouse: %+v", lh)
 	}
 	st, err := os.Stat(filepath.Join(tmp, "state"))
 	if err != nil || st.Mode().Perm() != 0o700 {
@@ -128,19 +128,52 @@ func TestInitializeAndRefuseTwice(t *testing.T) {
 		Host:             "x",
 		Port:             1,
 		Passphrase:       testPassphrase,
-		LighthousePubkey: mini.Pubkey,
+		LighthousePubkey: lh.Pubkey,
 	}); err == nil {
 		t.Fatal("expected Initialize to refuse twice")
 	}
 
-	cfg, err := f.ConfigFor(mini)
+	cfg, err := f.ConfigFor(lh)
 	if err != nil || cfg == nil {
 		t.Fatal(err)
 	}
 	caPEM, _ := f.CAPem()
-	runNebulaTest(t, *cfg, filepath.Join(tmp, "etc"), caPEM, mini.Cert, miniKey)
+	runNebulaTest(t, *cfg, filepath.Join(tmp, "etc"), caPEM, lh.Cert, lhKey)
 	if !strings.Contains(*cfg, "port: 7443") {
 		t.Fatalf("expected port: 7443 in lighthouse config")
+	}
+}
+
+func TestInitializeCustomNameAndValidation(t *testing.T) {
+	haveNebula(t)
+	tmp := t.TempDir()
+	_, pub := makeKeypair(t, tmp, "home-hub")
+	if _, err := Initialize(InitOpts{
+		Root:             filepath.Join(tmp, "bad"),
+		Name:             "Bad Name!",
+		Host:             "home.example.com",
+		Port:             443,
+		Passphrase:       testPassphrase,
+		LighthousePubkey: pub,
+	}); err == nil || !strings.Contains(err.Error(), "invalid lighthouse name") {
+		t.Fatalf("expected invalid lighthouse name error, got %v", err)
+	}
+
+	f, err := Initialize(InitOpts{
+		Root:             filepath.Join(tmp, "state"),
+		Name:             "home-hub",
+		Host:             "home.example.com",
+		Port:             443,
+		Passphrase:       testPassphrase,
+		LighthousePubkey: pub,
+	})
+	if err != nil {
+		t.Fatalf("Initialize custom name failed: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	lh, err := f.Registry.Lighthouse()
+	if err != nil || lh == nil || lh.Name != "home-hub" {
+		t.Fatalf("expected lighthouse named home-hub, got %+v (%v)", lh, err)
 	}
 }
 
@@ -222,8 +255,8 @@ func TestApproveRevokeSetGroupIdentifyAndNumericIPSort(t *testing.T) {
 	}
 
 	// Identify
-	if d, _ := f.Identify("127.0.0.1"); d == nil || d.Name != "mini" {
-		t.Fatalf("expected mini on loopback")
+	if d, _ := f.Identify("127.0.0.1"); d == nil || d.Name != "lighthouse" {
+		t.Fatalf("expected lighthouse on loopback")
 	}
 	if d, _ := f.Identify("10.213.0.2"); d == nil || d.Name != "laptop" || !IsAdmin(d) {
 		t.Fatalf("expected admin laptop")
@@ -276,7 +309,7 @@ func TestLegacyFleetDBMigrationAndNumericSort(t *testing.T) {
 			fingerprint TEXT PRIMARY KEY, name TEXT NOT NULL, revoked_at TEXT NOT NULL, reason TEXT NOT NULL
 		);
 		INSERT INTO devices(name, ip, kind, grp, pubkey, cert, fingerprint, not_after, created_at)
-		VALUES ('mini', '10.213.0.1', 'lighthouse', 'lighthouse', 'p', 'c', 'f', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+		VALUES ('lighthouse', '10.213.0.1', 'lighthouse', 'lighthouse', 'p', 'c', 'f', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
 		       ('ten', '10.213.0.10', 'mac', 'admin', 'p', 'c', 'f2', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
 		       ('two', '10.213.0.2', 'mac', 'admin', 'p', 'c', 'f3', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
 	`)
@@ -298,8 +331,8 @@ func TestLegacyFleetDBMigrationAndNumericSort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(devs) != 3 || devs[0].Name != "mini" || devs[1].Name != "two" || devs[2].Name != "ten" {
-		t.Fatalf("expected numeric IP sort [mini, two, ten], got %+v", devs)
+	if len(devs) != 3 || devs[0].Name != "lighthouse" || devs[1].Name != "two" || devs[2].Name != "ten" {
+		t.Fatalf("expected numeric IP sort [lighthouse, two, ten], got %+v", devs)
 	}
 	if devs[1].ClientVersion == nil || *devs[1].ClientVersion != "go/abc1234" {
 		t.Fatalf("expected client_version go/abc1234, got %+v", devs[1].ClientVersion)
@@ -330,7 +363,7 @@ func TestSpawnAgentLighthouseDefaultsRepoToHomeAndFailsFastOffline(t *testing.T)
 
 	// Offline target fails fast with device_offline.
 	if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
-		Device: "mini",
+		Device: "lighthouse",
 		Prompt: "install uv",
 	}); err == nil {
 		t.Fatal("expected device_offline error when node disconnected")
@@ -339,7 +372,7 @@ func TestSpawnAgentLighthouseDefaultsRepoToHomeAndFailsFastOffline(t *testing.T)
 	}
 
 	// Register mock connected lighthouse node and verify default harness=agy, backend=app, repo=~.
-	f.Broker.Register("mini", &fakeCoreNodeConn{
+	f.Broker.Register("lighthouse", &fakeCoreNodeConn{
 		broker: f.Broker,
 		handler: func(req agents.RPCRequest) agents.RPCResponse {
 			var p agents.NodeSpawnParams
@@ -355,19 +388,19 @@ func TestSpawnAgentLighthouseDefaultsRepoToHomeAndFailsFastOffline(t *testing.T)
 			})
 			return agents.RPCResponse{Result: res}
 		},
-	}, agents.NodeHello{Device: "mini", Providers: agents.DefaultProviderProfiles()})
+	}, agents.NodeHello{Device: "lighthouse", Providers: agents.DefaultProviderProfiles()})
 
 	res, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
-		Device: "mini",
+		Device: "lighthouse",
 		Prompt: "install uv",
 	})
 	if err != nil {
 		t.Fatalf("SpawnAgent on lighthouse failed: %v", err)
 	}
-	if res.TargetDevice != "mini" || res.Harness != "agy" || res.Backend != "app" || res.RepoPath != "~" {
-		t.Fatalf("expected TargetDevice=mini Harness=agy Backend=app RepoPath=~, got %+v", res)
+	if res.TargetDevice != "lighthouse" || res.Harness != "agy" || res.Backend != "app" || res.RepoPath != "~" {
+		t.Fatalf("expected TargetDevice=lighthouse Harness=agy Backend=app RepoPath=~, got %+v", res)
 	}
-	if list, err := f.Agents.ListPaths("mini", ""); err != nil || len(list) != 0 {
+	if list, err := f.Agents.ListPaths("lighthouse", ""); err != nil || len(list) != 0 {
 		t.Fatalf("expected ~ not recorded as project repo path, got %+v (err=%v)", list, err)
 	}
 	if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), SpawnAgentRequest{
@@ -396,7 +429,7 @@ func TestSpawnAndKillAgentAuthBoundaries(t *testing.T) {
 
 	// nil caller must fail closed for both SpawnAgent and KillAgent.
 	if _, err := f.SpawnAgent(context.Background(), nil, SpawnAgentRequest{
-		Harness: "claude", Device: "mini", Prompt: "hi",
+		Harness: "claude", Device: "lighthouse", Prompt: "hi",
 	}); err == nil {
 		t.Fatal("expected SpawnAgent with nil caller to fail")
 	} else if fe, ok := errors.AsType[*FleetError](err); !ok || fe.Status != 401 {
@@ -436,8 +469,8 @@ func TestSpawnAndKillAgentAuthBoundaries(t *testing.T) {
 	}
 
 	// IPv4-mapped IPv6 addresses should unmap and identify properly.
-	if d, err := f.Identify("::ffff:127.0.0.1"); err != nil || d == nil || d.Name != "mini" {
-		t.Fatalf("expected loopback v4-mapped IPv6 to identify mini, got %+v err=%v", d, err)
+	if d, err := f.Identify("::ffff:127.0.0.1"); err != nil || d == nil || d.Name != "lighthouse" {
+		t.Fatalf("expected loopback v4-mapped IPv6 to identify lighthouse, got %+v err=%v", d, err)
 	}
 	if d, err := f.Identify("::ffff:10.213.0.2"); err != nil || d == nil || d.Name != "laptop" {
 		t.Fatalf("expected mesh v4-mapped IPv6 to identify laptop, got %+v err=%v", d, err)

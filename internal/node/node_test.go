@@ -51,7 +51,7 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 			}
 			switch f.Type {
 			case "hello":
-				broker.Register("mini", conn, *f.Hello)
+				broker.Register("lighthouse", conn, *f.Hello)
 			case "event":
 				if f.Event != nil {
 					mu.Lock()
@@ -70,7 +70,7 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 	sockPath := filepath.Join(os.TempDir(), "fn-test-"+t.Name()[:12]+".sock")
 	t.Cleanup(func() { _ = os.Remove(sockPath) })
 	d, err := New(Opts{
-		Device:            "mini",
+		Device:            "lighthouse",
 		APIURL:            srv.URL,
 		SocketPath:        sockPath,
 		ReconcileInterval: 50 * time.Millisecond,
@@ -98,16 +98,16 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 	go func() { _ = d.Run(ctx) }()
 
 	deadline := time.Now().Add(3 * time.Second)
-	for !broker.IsOnline("mini") && time.Now().Before(deadline) {
+	for !broker.IsOnline("lighthouse") && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !broker.IsOnline("mini") {
+	if !broker.IsOnline("lighthouse") {
 		t.Fatal("node did not connect to broker")
 	}
 
 	// Read artifact over WS RPC.
 	var artRes agents.NodeReadArtifactResult
-	if err := broker.Call(ctx, "mini", agents.RPCNodeReadArtifact, agents.NodeReadArtifactParams{
+	if err := broker.Call(ctx, "lighthouse", agents.RPCNodeReadArtifact, agents.NodeReadArtifactParams{
 		Harness:   "antigravity",
 		FullRawID: convID,
 		Kind:      "artifact",
@@ -120,7 +120,7 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 	}
 
 	// Path traversal rejected.
-	if err := broker.Call(ctx, "mini", agents.RPCNodeReadArtifact, agents.NodeReadArtifactParams{
+	if err := broker.Call(ctx, "lighthouse", agents.RPCNodeReadArtifact, agents.NodeReadArtifactParams{
 		Harness:   "antigravity",
 		FullRawID: convID,
 		Kind:      "artifact",

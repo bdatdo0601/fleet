@@ -225,7 +225,7 @@ func (f *fakeDeps) UnsubscribeEvents(ch chan events.Event) {
 }
 
 func (f *fakeDeps) ListPaths(device, query string, _ int) (any, error) {
-	return []map[string]any{{"device": cmp.Or(device, "laptop"), "repo": "fleet", "path": "/Users/datdo/workspace/fleet", "query": query}}, nil
+	return []map[string]any{{"device": cmp.Or(device, "laptop"), "repo": "fleet", "path": "/Users/alice/workspace/fleet", "query": query}}, nil
 }
 
 func (f *fakeDeps) SpawnAgent(_ context.Context, req SpawnAgentRequest) (SpawnAgentResult, error) {
@@ -235,7 +235,7 @@ func (f *fakeDeps) SpawnAgent(_ context.Context, req SpawnAgentRequest) (SpawnAg
 		TargetDevice: cmp.Or(req.Device, "laptop"),
 		Harness:      req.Harness,
 		SessionName:  cmp.Or(req.Name, "task-1"),
-		RepoPath:     cmp.Or(req.RepoPath, "/Users/datdo/workspace/fleet"),
+		RepoPath:     cmp.Or(req.RepoPath, "/Users/alice/workspace/fleet"),
 		Status:       "queued",
 		WorkerOnline: true,
 	}, nil
@@ -1280,7 +1280,7 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 	// Phase 3: fleet_list_paths, fleet_spawn_agent (approval -> watch), agent.watch event wakeup, fleet_kill_agent.
 	tctx := &toolExecContext{ChannelID: "fleet-ops", Source: "chat", Config: eng.Config()}
 	pathsOut, err := eng.executeTool(t.Context(), ToolCall{ID: "p1", Type: "function", Function: ToolCallFunction{Name: "fleet_list_paths", Arguments: `{"device":"laptop"}`}}, tctx)
-	if err != nil || !strings.Contains(pathsOut, "/Users/datdo/workspace/fleet") {
+	if err != nil || !strings.Contains(pathsOut, "/Users/alice/workspace/fleet") {
 		t.Fatalf("fleet_list_paths failed: %v (%s)", err, pathsOut)
 	}
 	spawnArgs := `{"harness":"claude","device":"laptop","name":"fix-auth","repo_path":"~/workspace/fleet","prompt":"Fix auth bug"}`
@@ -2086,7 +2086,7 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 
 func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 	tmp := t.TempDir()
-	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}}
+	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "home-hub", WorkerOnline: true}}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
 	if err != nil {
 		t.Fatal(err)
@@ -2095,14 +2095,14 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AutoApprove = true
-	lhArgsDefault := `{"device":"mini","prompt":"install uv"}`
-	lhArgsExplicit := `{"harness":"claude","device":"mini","prompt":"install uv"}`
+	lhArgsDefault := `{"device":"home-hub","prompt":"install uv"}`
+	lhArgsExplicit := `{"harness":"claude","device":"home-hub","prompt":"install uv"}`
 
 	// 1. AutoApprove / BypassHITL must NOT bypass HITL for lighthouse spawns, and omitting harness defaults to agy.
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: cfg, BypassHITL: true}
 	_, chatErr := eng.executeTool(t.Context(), ToolCall{ID: "lh-1", Type: "function", Function: ToolCallFunction{Name: "fleet_spawn_agent", Arguments: lhArgsDefault}}, chatCtx)
 	aprErr, isApr := errors.AsType[*approvalRequiredError](chatErr)
-	if !isApr || aprErr.RiskLevel != "lighthouse_spawn" || !strings.Contains(aprErr.Summary, "Spawn agy worker on lighthouse mini") {
+	if !isApr || aprErr.RiskLevel != "lighthouse_spawn" || !strings.Contains(aprErr.Summary, "Spawn agy worker on lighthouse home-hub") {
 		t.Fatalf("expected mandatory lighthouse_spawn approvalRequiredError with agy default, got %v", chatErr)
 	}
 
@@ -2142,19 +2142,19 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 	ch, _ := eng.Store().GetChannel("general")
 	msgsOnline := eng.buildPromptMessages(t.Context(), *ch, nil, DefaultAliases())
 	sysOnline := fmt.Sprint(msgsOnline[0].Content)
-	if !strings.Contains(sysOnline, "lighthouse-self-config") || !strings.Contains(sysOnline, "Lighthouse Host Worker (mini, online)") {
+	if !strings.Contains(sysOnline, "lighthouse-self-config") || !strings.Contains(sysOnline, "Lighthouse Host Worker (home-hub, online)") {
 		t.Fatalf("expected lighthouse skill and online worker section in prompt, got: %s", sysOnline)
 	}
 
 	deps.lhWorker.WorkerOnline = false
 	msgsOffline := eng.buildPromptMessages(t.Context(), *ch, nil, DefaultAliases())
 	sysOffline := fmt.Sprint(msgsOffline[0].Content)
-	if !strings.Contains(sysOffline, "Lighthouse Host Worker (mini, offline)") || !strings.Contains(sysOffline, "fleet node install") {
+	if !strings.Contains(sysOffline, "Lighthouse Host Worker (home-hub, offline)") || !strings.Contains(sysOffline, "fleet node install") {
 		t.Fatalf("expected offline worker guidance in prompt, got: %s", sysOffline)
 	}
 
 	// 5. Doctor lighthouse_worker check across all 4 states.
-	deps.lhWorker = LighthouseWorkerStatus{Device: "mini", WorkerOnline: true, LastPollAt: "2026-11-28T08:00:00Z"}
+	deps.lhWorker = LighthouseWorkerStatus{Device: "home-hub", WorkerOnline: true, LastPollAt: "2026-11-28T08:00:00Z"}
 	if dc := eng.checkLighthouseWorkerDoctor(t.Context()); dc.Status != "ok" {
 		t.Fatalf("expected ok, got %+v", dc)
 	}
@@ -2162,11 +2162,11 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 	if dc := eng.checkLighthouseWorkerDoctor(t.Context()); dc.Status != "warn" || !strings.Contains(dc.Detail, "default_devices") {
 		t.Fatalf("expected warn for default_devices, got %+v", dc)
 	}
-	deps.lhWorker = LighthouseWorkerStatus{Device: "mini", WorkerOnline: false, LastPollAt: "2026-11-28T08:00:00Z"}
+	deps.lhWorker = LighthouseWorkerStatus{Device: "home-hub", WorkerOnline: false, LastPollAt: "2026-11-28T08:00:00Z"}
 	if dc := eng.checkLighthouseWorkerDoctor(t.Context()); dc.Status != "warn" || !strings.Contains(dc.Detail, "offline") {
 		t.Fatalf("expected warn for offline worker with last_poll_at, got %+v", dc)
 	}
-	deps.lhWorker = LighthouseWorkerStatus{Device: "mini"}
+	deps.lhWorker = LighthouseWorkerStatus{Device: "home-hub"}
 	if dc := eng.checkLighthouseWorkerDoctor(t.Context()); dc.Status != "skip" {
 		t.Fatalf("expected skip when never enabled, got %+v", dc)
 	}
@@ -3074,7 +3074,7 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 
 func TestFleetSpawnAgentApprovalSummaryAndSchemaForOmittedRepoPath(t *testing.T) {
 	tmp := t.TempDir()
-	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}}
+	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "lighthouse", WorkerOnline: true}}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
 	if err != nil {
 		t.Fatal(err)

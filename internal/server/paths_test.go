@@ -18,11 +18,11 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
 	// 1. Node event records cwd & repo.
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "claude",
 			RawID:   "hb1",
-			CWD:     "/Users/datmini/workspace/fleet",
+			CWD:     "/Users/alice/workspace/fleet",
 			Repo:    "fleet",
 			State:   "working",
 		},
@@ -33,10 +33,10 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	// 2. Agent routing config records workspace_dir and slacker config records channel-mapped repo paths.
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
-			"mini":   map[string]any{"workspace_dir": "~/workspace"},
-			"office": map[string]any{"workspace_dir": "/Users/dat/src"},
+			"lighthouse": map[string]any{"workspace_dir": "~/workspace"},
+			"office":     map[string]any{"workspace_dir": "/Users/alice/src"},
 		},
-		"default_devices": []string{"mini", "office"},
+		"default_devices": []string{"lighthouse", "office"},
 	}, 5*time.Second, nil, nil); err != nil {
 		t.Fatalf("POST /v1/agents/config failed: %v", err)
 	}
@@ -49,10 +49,10 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	}
 
 	// 3. RecordPath records spawned/tracked repos.
-	if err := f.Agents.RecordPath("office", "/Users/dat/src/beta", "beta", "spawn", true); err != nil {
+	if err := f.Agents.RecordPath("office", "/Users/alice/src/beta", "beta", "spawn", true); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Agents.RecordPath("office", "/Users/dat/src/gamma", "gamma", "spawn", true); err != nil {
+	if err := f.Agents.RecordPath("office", "/Users/alice/src/gamma", "gamma", "spawn", true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,37 +70,37 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	for _, p := range cat.Paths {
 		byKey[p.Device+"|"+p.Path] = p
 	}
-	miniFleet, ok := byKey["mini|/Users/datmini/workspace/fleet"]
-	if !ok || miniFleet.Subpath != "fleet" || miniFleet.TildePath != "~/workspace/fleet" || miniFleet.Repo != "fleet" {
-		t.Fatalf("unexpected mini fleet tracked path: %+v (all=%+v)", miniFleet, cat.Paths)
+	lhFleet, ok := byKey["lighthouse|/Users/alice/workspace/fleet"]
+	if !ok || lhFleet.Subpath != "fleet" || lhFleet.TildePath != "~/workspace/fleet" || lhFleet.Repo != "fleet" {
+		t.Fatalf("unexpected lighthouse fleet tracked path: %+v (all=%+v)", lhFleet, cat.Paths)
 	}
-	officeBeta, ok := byKey["office|/Users/dat/src/beta"]
+	officeBeta, ok := byKey["office|/Users/alice/src/beta"]
 	if !ok || officeBeta.Subpath != "beta" || officeBeta.Source != "spawn" {
 		t.Fatalf("unexpected office beta tracked path: %+v", officeBeta)
 	}
-	if _, ok := byKey["office|/Users/dat/src/alpha"]; !ok {
-		t.Fatalf("expected channel mapping office|/Users/dat/src/alpha in %+v", cat.Paths)
+	if _, ok := byKey["office|/Users/alice/src/alpha"]; !ok {
+		t.Fatalf("expected channel mapping office|/Users/alice/src/alpha in %+v", cat.Paths)
 	}
-	if _, ok := byKey["office|/Users/dat/src/gamma"]; !ok {
-		t.Fatalf("expected slacker job office|/Users/dat/src/gamma in %+v", cat.Paths)
+	if _, ok := byKey["office|/Users/alice/src/gamma"]; !ok {
+		t.Fatalf("expected slacker job office|/Users/alice/src/gamma in %+v", cat.Paths)
 	}
 	for _, wantRepo := range []string{"alpha", "beta", "fleet", "gamma"} {
 		if !slices.Contains(cat.Repos, wantRepo) {
 			t.Fatalf("expected repo %q in %v", wantRepo, cat.Repos)
 		}
 	}
-	if !slices.Contains(cat.Workspaces["mini"], "~/workspace") || !slices.Contains(cat.Workspaces["office"], "/Users/dat/src") {
+	if !slices.Contains(cat.Workspaces["lighthouse"], "~/workspace") || !slices.Contains(cat.Workspaces["office"], "/Users/alice/src") {
 		t.Fatalf("unexpected workspace suggestions: %+v", cat.Workspaces)
 	}
 
 	// Managed device cannot add or delete paths on another device (403), but CAN on itself (200).
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/paths", map[string]string{
-		"device": "mini", "path": "/tmp/hijack",
+		"device": "lighthouse", "path": "/tmp/hijack",
 	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for cross-device POST /v1/agents/paths, got %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/paths?device=mini&path=/Users/datmini/workspace/fleet", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/paths?device=mini&path=/Users/alice/workspace/fleet", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for cross-device DELETE /v1/agents/paths, got %v", err)
 	}
 
@@ -109,7 +109,7 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	}, 5*time.Second, nil, nil); err != nil {
 		t.Fatalf("managed self POST /v1/agents/paths failed: %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/paths?path=/Users/dat/src/delta", nil, 5*time.Second, nil, nil); err != nil {
+	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/paths?path=/Users/alice/src/delta", nil, 5*time.Second, nil, nil); err != nil {
 		t.Fatalf("managed self DELETE /v1/agents/paths failed: %v", err)
 	}
 

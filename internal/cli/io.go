@@ -24,6 +24,7 @@ type IO struct {
 	Stderr        io.Writer
 	AskPassphrase func(newPass bool) (string, error)
 	AskSecret     func(prompt string) (string, error)
+	AskLine       func(prompt string) (string, error)
 	ReadOPRef     func(ref string) (string, error)
 	ConfirmFn     func(question string) error
 	br            *bufio.Reader
@@ -52,6 +53,23 @@ func (cio *IO) printf(format string, args ...any) {
 
 func (cio *IO) info(msg string) {
 	cio.printf("==> %s\n", msg)
+}
+
+func (cio *IO) isInteractive() bool {
+	f, ok := cio.Stdin.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+func (cio *IO) askLine(prompt string) (string, error) {
+	if cio.AskLine != nil {
+		return cio.AskLine(prompt)
+	}
+	_, _ = fmt.Fprint(cio.Stdout, prompt)
+	ln, err := cio.stdinReader().ReadString('\n')
+	if err != nil && len(ln) == 0 {
+		return "", err
+	}
+	return strings.TrimSpace(ln), nil
 }
 
 func (cio *IO) confirm(question string) error {

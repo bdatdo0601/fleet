@@ -190,7 +190,7 @@ func TestObserverIdlePass(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"content": "- 🟡 Switched primary build machine to Mac mini."}}},
+			"choices": []map[string]any{{"message": map[string]any{"content": "- 🟡 Switched primary build machine to build-host."}}},
 		})
 	})
 
@@ -201,13 +201,13 @@ func TestObserverIdlePass(t *testing.T) {
 	// #general has an idle conversation (45m old) -> should be observed.
 	if _, err := eng.Store().AppendMessage(Message{
 		ChannelID: "general", ContextEpoch: 1, Role: "user",
-		Content: "Moved our main build pipeline to the Mac mini.", CreatedAt: idleTS,
+		Content: "Moved our main build pipeline to the build-host.", CreatedAt: idleTS,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.Store().AppendMessage(Message{
 		ChannelID: "general", ContextEpoch: 1, Role: "assistant",
-		Content: "Got it, Mac mini is now the primary build host.", CreatedAt: idleTS,
+		Content: "Got it, build-host is now the primary build host.", CreatedAt: idleTS,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestObserverIdlePass(t *testing.T) {
 		t.Fatalf("expected 1 observer LLM call, got %d", got)
 	}
 	obsText, err := v.ReadFile("_agent/memory/OBSERVATIONS.md")
-	if err != nil || !strings.Contains(obsText, "Mac mini") {
+	if err != nil || !strings.Contains(obsText, "build-host") {
 		t.Fatalf("expected idle observation written to OBSERVATIONS.md, got %q (%v)", obsText, err)
 	}
 	if unobs, err := eng.Store().ListUnobservedMessages("general", 50); err != nil || len(unobs) != 0 {

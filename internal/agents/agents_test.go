@@ -81,7 +81,7 @@ func TestCapabilitiesAndTypedErrors(t *testing.T) {
 	if capErr != nil || back != BackendRex {
 		t.Fatalf("claude auto backend: got (%q, %v), want rex", back, capErr)
 	}
-	back, capErr = ResolveSpawnBackend("mini", "agy", BackendAuto, profs)
+	back, capErr = ResolveSpawnBackend("lighthouse", "agy", BackendAuto, profs)
 	if capErr != nil || back != BackendApp {
 		t.Fatalf("agy auto backend: got (%q, %v), want app", back, capErr)
 	}
@@ -126,7 +126,7 @@ func TestSessionLifecycleDigestArtifactsNotesAndAskWait(t *testing.T) {
 	hub := openTestHub(t)
 
 	if err := hub.UpsertNode(NodeHello{
-		Device:    "mini",
+		Device:    "lighthouse",
 		Version:   "0.2.0",
 		Commit:    "abc1234",
 		Providers: DefaultProviderProfiles(),
@@ -134,12 +134,12 @@ func TestSessionLifecycleDigestArtifactsNotesAndAskWait(t *testing.T) {
 		t.Fatalf("UpsertNode: %v", err)
 	}
 
-	sess, err := hub.ApplyNodeEvent("mini", NodeEventPush{
+	sess, err := hub.ApplyNodeEvent("lighthouse", NodeEventPush{
 		Session: SessionSnapshot{
 			Harness:      "agy",
 			Backend:      BackendApp,
 			RawID:        "conv-111122223333",
-			CWD:          "/Users/datdo/fleet",
+			CWD:          "/Users/alice/fleet",
 			Repo:         "fleet",
 			Branch:       "main",
 			Name:         "fleet-work",
@@ -156,11 +156,11 @@ func TestSessionLifecycleDigestArtifactsNotesAndAskWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyNodeEvent: %v", err)
 	}
-	if sess.SessionID != "mini:antigravity:conv-1111222" {
+	if sess.SessionID != "lighthouse:antigravity:conv-1111222" {
 		t.Fatalf("unexpected session_id: %s", sess.SessionID)
 	}
 
-	note, err := hub.AddSessionNote("mini/fleet-work", "assistant:general", "Focus on clean cut-over")
+	note, err := hub.AddSessionNote("lighthouse/fleet-work", "assistant:general", "Focus on clean cut-over")
 	if err != nil || note.SessionID != sess.SessionID {
 		t.Fatalf("AddSessionNote: %+v err=%v", note, err)
 	}
@@ -176,7 +176,7 @@ func TestSessionLifecycleDigestArtifactsNotesAndAskWait(t *testing.T) {
 	}()
 	time.Sleep(30 * time.Millisecond)
 
-	_, err = hub.ApplyNodeEvent("mini", NodeEventPush{
+	_, err = hub.ApplyNodeEvent("lighthouse", NodeEventPush{
 		Session: SessionSnapshot{
 			Harness:    "agy",
 			Backend:    BackendApp,
@@ -221,7 +221,7 @@ func TestSessionLifecycleDigestArtifactsNotesAndAskWait(t *testing.T) {
 	}
 
 	// Archiving in Agy UI closes session cleanly.
-	closed, err := hub.ApplyNodeEvent("mini", NodeEventPush{
+	closed, err := hub.ApplyNodeEvent("lighthouse", NodeEventPush{
 		Session: SessionSnapshot{
 			Harness:     "agy",
 			Backend:     BackendApp,
@@ -252,10 +252,10 @@ func TestNodeBrokerFailFastAndRPC(t *testing.T) {
 			return RPCResponse{Result: res}
 		},
 	}
-	broker.Register("mini", conn, NodeHello{Device: "mini", Providers: DefaultProviderProfiles()})
+	broker.Register("lighthouse", conn, NodeHello{Device: "lighthouse", Providers: DefaultProviderProfiles()})
 
 	var out NodeFollowUpResult
-	if err := broker.Call(context.Background(), "mini", RPCNodeFollowUp, NodeFollowUpParams{Message: "hi"}, &out); err != nil {
+	if err := broker.Call(context.Background(), "lighthouse", RPCNodeFollowUp, NodeFollowUpParams{Message: "hi"}, &out); err != nil {
 		t.Fatalf("Call: %v", err)
 	}
 	if !out.Accepted || out.Via != "agentapi" {

@@ -25,7 +25,7 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 	slackMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"user_id":"U999","user":"datdo","team_id":"T1","team":"Home"}`))
+			_, _ = w.Write([]byte(`{"ok":true,"user_id":"U999","user":"alice","team_id":"T1","team":"Home"}`))
 		case "/apps.connections.open":
 			_, _ = w.Write([]byte(`{"ok":true,"url":"wss://slack.example/ws"}`))
 		default:
@@ -313,7 +313,7 @@ func TestAgentWorkspacesDefaultsAndWorkerStatusCounts(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"laptop": map[string]any{"workspace_dir": "~/workspace"},
-			"office": map[string]any{"workspace_dir": "/Users/dat/src"},
+			"office": map[string]any{"workspace_dir": "/Users/alice/src"},
 		},
 		"default_devices":  []string{"laptop", "office"},
 		"default_strategy": "round_robin",
@@ -328,7 +328,7 @@ func TestAgentWorkspacesDefaultsAndWorkerStatusCounts(t *testing.T) {
 		t.Fatalf("save channel failed: %v", err)
 	}
 	if cfgRes.Config.DefaultStrategy != agents.StrategyRoundRobin || len(cfgRes.Config.DefaultDevices) != 2 ||
-		cfgRes.Config.Devices["laptop"].WorkspaceDir != "~/workspace" || cfgRes.Config.Devices["office"].WorkspaceDir != "/Users/dat/src" {
+		cfgRes.Config.Devices["laptop"].WorkspaceDir != "~/workspace" || cfgRes.Config.Devices["office"].WorkspaceDir != "/Users/alice/src" {
 		t.Fatalf("unexpected routing config: %+v", cfgRes.Config)
 	}
 
@@ -354,7 +354,7 @@ func TestSessionSpawnEndpoint(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"laptop": map[string]any{"workspace_dir": "~/workspace"},
-			"office": map[string]any{"workspace_dir": "/Users/dat/src"},
+			"office": map[string]any{"workspace_dir": "/Users/alice/src"},
 		},
 		"default_devices":  []string{"laptop", "office"},
 		"default_strategy": "least_agents",
@@ -391,7 +391,7 @@ func TestSessionSpawnEndpoint(t *testing.T) {
 	}
 	if !spawnRes.WorkerOnline ||
 		spawnRes.TargetDevice != "office" ||
-		spawnRes.RepoPath != "/Users/dat/src/fleet" ||
+		spawnRes.RepoPath != "/Users/alice/src/fleet" ||
 		spawnRes.Backend != "rex" ||
 		spawnRes.Harness != "claude" ||
 		!strings.HasPrefix(spawnRes.SessionName, "ui-claude-") {

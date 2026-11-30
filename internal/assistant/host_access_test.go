@@ -619,7 +619,7 @@ func TestToolRoutingPromptAndSkillGuidance(t *testing.T) {
 			{Name: "fleet-logs", Path: tmp, Mode: HostPathModeReadOnly},
 		},
 	}
-	lh := LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}
+	lh := LighthouseWorkerStatus{Device: "lighthouse", WorkerOnline: true}
 
 	routing := buildToolRoutingPromptSection(cfg, lh)
 	for _, want := range []string{
@@ -628,7 +628,7 @@ func TestToolRoutingPromptAndSkillGuidance(t *testing.T) {
 		"mcp_configure",
 		"dotfiles (" + mountDir + ")",
 		"CANNOT install/upgrade host packages",
-		"`fleet_spawn_agent` on `mini`",
+		"`fleet_spawn_agent` on `lighthouse`",
 		`skill_read("lighthouse-self-config")`,
 		"sandbox_install_packages",
 	} {

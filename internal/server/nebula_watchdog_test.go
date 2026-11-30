@@ -10,7 +10,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/core"
 )
 
-const sampleRelayErr = `time=2026-11-27T06:51:40.399-05:00 level=INFO msg="Failed to find target host info by ip" vpnAddrs=[10.213.0.4] certName=ipadpro relayTo=10.213.0.2 relayFrom=10.213.0.4 error="unable to find host with relay"` + "\n"
+const sampleRelayErr = `time=2026-11-27T06:51:40.399-05:00 level=INFO msg="Failed to find target host info by ip" vpnAddrs=[10.213.0.4] certName=tablet relayTo=10.213.0.2 relayFrom=10.213.0.4 error="unable to find host with relay"` + "\n"
 
 func appendLogLines(t *testing.T, path, line string, count int) {
 	t.Helper()

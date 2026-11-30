@@ -348,7 +348,7 @@ func callSQSJSON(ctx context.Context, client *http.Client, queueURL, region, acc
 	}
 	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
 	req.Header.Set("X-Amz-Target", target)
-	signAWSV4(req, bodyBytes, accessKey, secretKey, cmp.Or(region, DefaultInboxAWSRegion), "sqs", time.Now().UTC())
+	signAWSV4(req, bodyBytes, accessKey, secretKey, cmp.Or(strings.TrimSpace(region), ParseSQSRegion(queueURL)), "sqs", time.Now().UTC())
 
 	resp, err := client.Do(req)
 	if err != nil {

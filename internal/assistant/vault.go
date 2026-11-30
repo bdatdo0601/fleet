@@ -244,11 +244,11 @@ Know these before calling ` + "`host_exec`" + `:
 ## 3. Lighthouse Worker Playbook (` + "`fleet_spawn_agent`" + ` on Lighthouse)
 
 ### Pre-Flight & Offline Handling
-- Check the ` + "`Lighthouse Host Worker`" + ` section in the system prompt for the lighthouse device name (e.g. ` + "`mini`" + `) and online status.
+- Check the ` + "`Lighthouse Host Worker`" + ` section in the system prompt for the lighthouse device name (e.g. ` + "`lighthouse`" + `) and online status.
 - If the lighthouse node is **offline**, tell the user to run ` + "`fleet node install`" + ` on the lighthouse.
 
 ### Spawn Parameters
-- ` + "`device`" + `: the lighthouse device name shown in ` + "`Lighthouse Host Worker`" + ` (e.g. ` + "`\"mini\"`" + `).
+- ` + "`device`" + `: the lighthouse device name shown in ` + "`Lighthouse Host Worker`" + ` (e.g. ` + "`\"lighthouse\"`" + `).
 - ` + "`harness`" + `: ` + "`\"agy\"`" + ` (default on the lighthouse unless the user explicitly asks for ` + "`\"claude\"`" + ` or ` + "`\"codex\"`" + `).
 - ` + "`repo_path`" + `: ` + "`\"~\"`" + ` (or the specific host directory if appropriate).
 - ` + "`policy`" + `: ` + "`\"auto\"`" + ` unless the user requests another policy.

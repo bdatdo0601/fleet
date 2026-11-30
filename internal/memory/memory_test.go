@@ -52,7 +52,7 @@ func TestStoreCRUDFTS5RevisionsAndRevert(t *testing.T) {
 		Summary: "PyMuPDF C++ insert_pdf partial failure",
 		Body:    "Run op://Server/IronFilletDev/OCR_DATABASE_URL checks before retrying insert_pdf.",
 		Source:  "fleet",
-		Device:  "mini",
+		Device:  "lighthouse",
 	})
 	if err != nil {
 		t.Fatal(err)

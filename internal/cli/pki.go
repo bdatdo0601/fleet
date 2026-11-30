@@ -176,11 +176,11 @@ func activateNodeRuntime(cio *IO, owner, root, syncWorkDir string, serve bool) (
 }
 
 func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int, dnsCfg *ddns.Route53) error {
-	mini, err := fleet.Registry.Lighthouse()
-	if err != nil || mini == nil {
+	lh, err := fleet.Registry.Lighthouse()
+	if err != nil || lh == nil {
 		return fmt.Errorf("lighthouse missing from registry after init")
 	}
-	cfgPtr, err := fleet.ConfigFor(mini)
+	cfgPtr, err := fleet.ConfigFor(lh)
 	if err != nil || cfgPtr == nil {
 		return err
 	}
@@ -190,8 +190,8 @@ func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int,
 	}
 	owner := currentUsername()
 	repo := detectRepoDir()
-	if err := installNodeFiles(&keyStr, caPEM, mini.Cert, *cfgPtr, client.NodeConfig{
-		Name:     mini.Name,
+	if err := installNodeFiles(&keyStr, caPEM, lh.Cert, *cfgPtr, client.NodeConfig{
+		Name:     lh.Name,
 		API:      fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()),
 		Owner:    owner,
 		Repo:     repo,
@@ -225,6 +225,7 @@ Next, register your laptop. On the laptop:   fleet join laptop
 func cmdInit(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	host := fs.String("host", "", "public DDNS name of the home connection")
+	name := fs.String("name", "", "lighthouse device name (default: lighthouse)")
 	port := fs.Int("port", 443, "UDP port forwarded to this Mac (default 443)")
 	lanIP := fs.String("lan-ip", "", "this Mac's reserved LAN IP")
 	zoneID := fs.String("route53-zone", "", "keep --host pointed at this network via Route 53")
@@ -234,10 +235,22 @@ func cmdInit(args []string, cio *IO) error {
 		return err
 	}
 	if len(pos) > 0 || *host == "" {
-		return fmt.Errorf("usage: fleet init --host HOST [--port 443] [--lan-ip IP] [--route53-zone ZONE_ID]")
+		return fmt.Errorf("usage: fleet init --host HOST [--name NAME] [--port 443] [--lan-ip IP] [--route53-zone ZONE_ID]")
 	}
 	if err := requireNotRoot("init"); err != nil {
 		return err
+	}
+	lhName := strings.TrimSpace(*name)
+	if lhName == "" && (cio.AskLine != nil || cio.isInteractive()) {
+		ans, err := cio.askLine("Lighthouse device name [lighthouse]: ")
+		if err != nil {
+			return err
+		}
+		lhName = strings.TrimSpace(ans)
+	}
+	lhName = cmp.Or(lhName, "lighthouse")
+	if !paths.NamePattern.MatchString(lhName) {
+		return fmt.Errorf("invalid device name %q (must match %s)", lhName, paths.NamePattern.String())
 	}
 	root := paths.StateDir()
 	if _, err := os.Stat(filepath.Join(root, "fleet.db")); err == nil {
@@ -266,6 +279,7 @@ func cmdInit(args []string, cio *IO) error {
 	}
 	fleet, err := core.Initialize(core.InitOpts{
 		Root:             root,
+		Name:             lhName,
 		Host:             *host,
 		Port:             *port,
 		LanIP:            *lanIP,

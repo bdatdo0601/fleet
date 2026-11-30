@@ -38,11 +38,11 @@ func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 	_ = os.MkdirAll(pkiDir, 0o755)
 	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
 
-	pubFile := filepath.Join(tmp, "mini.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "mini.key"), pubFile); err != nil {
+	pubFile := filepath.Join(tmp, "lighthouse.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
 		t.Fatal(err)
 	}
-	miniPub, _ := os.ReadFile(pubFile)
+	lhPub, _ := os.ReadFile(pubFile)
 
 	f, err := core.Initialize(core.InitOpts{
 		Root:             filepath.Join(tmp, "state"),
@@ -50,7 +50,7 @@ func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 		Port:             443,
 		LanIP:            "192.168.1.50",
 		Passphrase:       testPass,
-		LighthousePubkey: string(miniPub),
+		LighthousePubkey: string(lhPub),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -71,12 +71,12 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	if syncRes.Name != "mini" || syncRes.IP != "10.213.0.1" || syncRes.BinarySHA256 != "" {
+	if syncRes.Name != "lighthouse" || syncRes.IP != "10.213.0.1" || syncRes.BinarySHA256 != "" {
 		t.Fatalf("unexpected initial sync: %+v", syncRes)
 	}
-	miniDev, _ := f.Registry.Get("mini")
-	if miniDev.ClientVersion == nil || !strings.HasPrefix(*miniDev.ClientVersion, "go/") {
-		t.Fatalf("expected recorded client_version, got %v", miniDev.ClientVersion)
+	lhDev, _ := f.Registry.Get("lighthouse")
+	if lhDev.ClientVersion == nil || !strings.HasPrefix(*lhDev.ClientVersion, "go/") {
+		t.Fatalf("expected recorded client_version, got %v", lhDev.ClientVersion)
 	}
 
 	// 2. Publish a dummy binary manifest and verify /v1/sync + /v1/binary
@@ -168,7 +168,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	t.Cleanup(func() { _ = os.Remove(sockPath) })
 
 	d, err := node.New(node.Opts{
-		Device:            "mini",
+		Device:            "lighthouse",
 		APIURL:            srv.URL,
 		SocketPath:        sockPath,
 		ReconcileInterval: time.Hour,
@@ -192,20 +192,20 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	go func() { _ = d.Run(nCtx) }()
 
 	deadline := time.Now().Add(3 * time.Second)
-	for !f.Broker.IsOnline("mini") && time.Now().Before(deadline) {
+	for !f.Broker.IsOnline("lighthouse") && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !f.Broker.IsOnline("mini") {
-		t.Fatal("mini node did not connect")
+	if !f.Broker.IsOnline("lighthouse") {
+		t.Fatal("lighthouse node did not connect")
 	}
 
-	// Verify /v1/providers lists online mini node.
+	// Verify /v1/providers lists online lighthouse node.
 	var provRes core.ProvidersResult
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
 		t.Fatal(err)
 	}
 	if len(provRes.Nodes) == 0 || !provRes.Nodes[0].Online {
-		t.Fatalf("expected online mini node in /v1/providers, got %+v", provRes.Nodes)
+		t.Fatalf("expected online lighthouse node in /v1/providers, got %+v", provRes.Nodes)
 	}
 
 	// Push initial session working state via local UDS hook / ProcessHook.
@@ -219,7 +219,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	})
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := f.Agents.GetSession("mini/e2e-agy"); err == nil {
+		if _, err := f.Agents.GetSession("lighthouse/e2e-agy"); err == nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -257,7 +257,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	})
 	time.Sleep(80 * time.Millisecond)
 
-	_, _ = f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	_, _ = f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "antigravity",
 			Backend: agents.BackendApp,
@@ -279,8 +279,8 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 		Watch agents.Watch `json:"watch"`
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches", map[string]any{
-		"session_id": "mini:antigravity:other",
-		"target":     "mini/e2e-agy",
+		"session_id": "lighthouse:antigravity:other",
+		"target":     "lighthouse/e2e-agy",
 		"events":     []string{"closed"},
 	}, 5*time.Second, nil, &watchCreate); err != nil || watchCreate.Watch.ID == "" {
 		t.Fatalf("POST /v1/sessions/watches failed: err=%v out=%+v", err, watchCreate)
@@ -291,7 +291,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	var wwWG sync.WaitGroup
 	wwWG.Go(func() {
 		wwErr = client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches/wait", map[string]any{
-			"target": "mini/e2e-agy", "events": []string{"closed"}, "timeout": 3.0,
+			"target": "lighthouse/e2e-agy", "events": []string{"closed"}, "timeout": 3.0,
 		}, 5*time.Second, nil, &wwOut)
 	})
 	time.Sleep(40 * time.Millisecond)
@@ -406,7 +406,7 @@ func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/usage", map[string]any{
 		"harness": "claude",
-		"device":  "mini",
+		"device":  "lighthouse",
 		"status":  "ok",
 	}, 5*time.Second, nil, &usageRes); err != nil {
 		t.Fatalf("managed POST /v1/usage failed: %v", err)
@@ -424,9 +424,9 @@ func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T
 		f.Memory = origMem
 		f.Curator = origCur
 	})
-	miniDev, _ := f.Registry.Get("mini")
+	lhDev, _ := f.Registry.Get("lighthouse")
 	tlsMgr := tlsdns.NewManager(f.Root, f.TLSConfig, tlsdns.ACMEDeps{})
-	payload, err := buildOverviewPayload(f, miniDev, time.Now().UTC(), tlsMgr)
+	payload, err := buildOverviewPayload(f, lhDev, time.Now().UTC(), tlsMgr)
 	if err != nil {
 		t.Fatalf("buildOverviewPayload with nil Memory/Curator failed: %v", err)
 	}

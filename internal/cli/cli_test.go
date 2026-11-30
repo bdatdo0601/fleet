@@ -33,14 +33,14 @@ func setupCLIServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
 	t.Setenv("FLEET_STATE_DIR", filepath.Join(tmp, "state"))
 
-	pubFile := filepath.Join(tmp, "mini.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "mini.key"), pubFile); err != nil {
+	pubFile := filepath.Join(tmp, "lighthouse.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
 		t.Fatal(err)
 	}
-	miniPub, _ := os.ReadFile(pubFile)
+	lhPub, _ := os.ReadFile(pubFile)
 	f, err := core.Initialize(core.InitOpts{
 		Root: filepath.Join(tmp, "state"), Host: "home.example.com", Port: 443,
-		LanIP: "192.168.1.50", Passphrase: testPass, LighthousePubkey: string(miniPub),
+		LanIP: "192.168.1.50", Passphrase: testPass, LighthousePubkey: string(lhPub),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func setupCLIServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 	srv := httptest.NewServer(server.NewHandler(f, true))
 	t.Cleanup(srv.Close)
 
-	nodeBytes, _ := json.Marshal(client.NodeConfig{Name: "mini", API: srv.URL})
+	nodeBytes, _ := json.Marshal(client.NodeConfig{Name: "lighthouse", API: srv.URL})
 	_ = os.WriteFile(filepath.Join(pkiDir, "fleet.json"), nodeBytes, 0o644)
 	return f, srv, tmp
 }
@@ -112,7 +112,7 @@ func TestCLIApproveReasksPassphraseAndLSAndAgents(t *testing.T) {
 	}
 
 	// `fleet agents` & `fleet agents rename`
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness:       "antigravity",
 			Backend:       agents.BackendApp,
@@ -126,7 +126,7 @@ func TestCLIApproveReasksPassphraseAndLSAndAgents(t *testing.T) {
 	}
 	var rnOut bytes.Buffer
 	rc = Run([]string{"agents", "rename", "agy-ss1", "ui-lead"}, &IO{Stdin: strings.NewReader(""), Stdout: &rnOut, Stderr: &lsErr})
-	if rc != 0 || !strings.Contains(rnOut.String(), "mini:antigravity:agy-ss1 -> ui-lead") {
+	if rc != 0 || !strings.Contains(rnOut.String(), "lighthouse:antigravity:agy-ss1 -> ui-lead") {
 		t.Fatalf("rename failed: rc=%d out=%q", rc, rnOut.String())
 	}
 	var agOut bytes.Buffer
@@ -197,7 +197,7 @@ func TestCLIUsageAndStatusLine(t *testing.T) {
 
 	// Verify compact usage footer appears in `fleet agents` output too.
 	out.Reset()
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "claude",
 			Backend: agents.BackendRex,

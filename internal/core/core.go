@@ -141,6 +141,7 @@ type DeviceItem struct {
 // InitOpts configures Fleet.Initialize.
 type InitOpts struct {
 	Root             string
+	Name             string
 	Host             string
 	Port             int
 	LanIP            string
@@ -307,6 +308,10 @@ func (f *Fleet) backfillPathsOnce() {
 
 // Initialize creates the CA, registry, and lighthouse entry in opts.Root.
 func Initialize(opts InitOpts) (*Fleet, error) {
+	lhName := cmp.Or(strings.TrimSpace(opts.Name), "lighthouse")
+	if !paths.NamePattern.MatchString(lhName) {
+		return nil, newFleetErr(fmt.Sprintf("invalid lighthouse name %q (must match %s)", lhName, paths.NamePattern.String()), 400)
+	}
 	root := opts.Root
 	if root == "" {
 		root = paths.StateDir()
@@ -366,7 +371,7 @@ func Initialize(opts InitOpts) (*Fleet, error) {
 			return cleanup(err)
 		}
 	}
-	cert, err := f.sign(opts.LighthousePubkey, "mini", paths.LighthouseIP, "lighthouse", opts.Passphrase, 0)
+	cert, err := f.sign(opts.LighthousePubkey, lhName, paths.LighthouseIP, "lighthouse", opts.Passphrase, 0)
 	if err != nil {
 		return cleanup(err)
 	}
@@ -375,7 +380,7 @@ func Initialize(opts InitOpts) (*Fleet, error) {
 		return cleanup(err)
 	}
 	if err := f.Registry.Add(registry.AddParams{
-		Name:        "mini",
+		Name:        lhName,
 		IP:          paths.LighthouseIP,
 		Kind:        "lighthouse",
 		Grp:         "lighthouse",

@@ -17,7 +17,7 @@ func TestWatchesFireOnTransitionAndArchiveClose(t *testing.T) {
 	w, err := hub.CreateWatch(CreateWatchParams{
 		WatcherDevice:  AssistantDevice,
 		WatcherSession: AssistantSessionID("general"),
-		Target:         "mini/agy-task",
+		Target:         "lighthouse/agy-task",
 		Events:         []string{"idle", "closed"},
 		AllowPending:   true,
 	})
@@ -28,7 +28,7 @@ func TestWatchesFireOnTransitionAndArchiveClose(t *testing.T) {
 		t.Fatalf("unexpected watch target: %+v", w)
 	}
 
-	_, err = hub.ApplyNodeEvent("mini", NodeEventPush{
+	_, err = hub.ApplyNodeEvent("lighthouse", NodeEventPush{
 		Session: SessionSnapshot{
 			Harness:      "agy",
 			Backend:      BackendApp,
@@ -57,7 +57,7 @@ func TestWatchesFireOnTransitionAndArchiveClose(t *testing.T) {
 	waitDone := make(chan WatchWaitResult, 1)
 	go func() {
 		res, _ := hub.WaitForSessionEvent(context.Background(), WatchWaitParams{
-			Target:  "mini/agy-task",
+			Target:  "lighthouse/agy-task",
 			Events:  []string{"closed"},
 			Timeout: 3,
 		})
@@ -65,7 +65,7 @@ func TestWatchesFireOnTransitionAndArchiveClose(t *testing.T) {
 	}()
 	time.Sleep(30 * time.Millisecond)
 
-	if err := hub.MarkSessionClosed("mini:antigravity:conv-watch-1", "archived_in_ui"); err != nil {
+	if err := hub.MarkSessionClosed("lighthouse:antigravity:conv-watch-1", "archived_in_ui"); err != nil {
 		t.Fatalf("MarkSessionClosed: %v", err)
 	}
 

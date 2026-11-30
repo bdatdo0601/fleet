@@ -19,11 +19,51 @@ import (
 )
 
 const (
-	defaultInboxRegion    = "us-east-2"
-	defaultInboxDomain    = "inbox.fleet.datbdo.com"
 	defaultInboxStack     = "fleet-inbox"
 	defaultInboxQueueName = "fleet-inbox-events"
 )
+
+func resolveAWSRegion(explicit, profile string) string {
+	if r := strings.TrimSpace(explicit); r != "" {
+		return r
+	}
+	if r := cmp.Or(strings.TrimSpace(os.Getenv("AWS_REGION")), strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION"))); r != "" {
+		return r
+	}
+	args := appendAWSProfile([]string{"configure", "get", "region"}, profile)
+	if out, err := exec.Command("aws", args...).Output(); err == nil {
+		if r := strings.TrimSpace(string(out)); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
+func resolveInboxDeployTarget(domainFlag, regionFlag, profile string, cio *IO) (string, string, error) {
+	dom := strings.TrimSpace(domainFlag)
+	if dom == "" && (cio.AskLine != nil || cio.isInteractive()) {
+		ans, err := cio.askLine("Public webhook hostname (e.g. inbox.fleet.example.com): ")
+		if err != nil {
+			return "", "", err
+		}
+		dom = strings.TrimSpace(ans)
+	}
+	if dom == "" {
+		return "", "", fmt.Errorf("--domain is required (e.g. --domain inbox.fleet.example.com)")
+	}
+	reg := resolveAWSRegion(regionFlag, profile)
+	if reg == "" && (cio.AskLine != nil || cio.isInteractive()) {
+		ans, err := cio.askLine("AWS region (e.g. us-east-1): ")
+		if err != nil {
+			return "", "", err
+		}
+		reg = strings.TrimSpace(ans)
+	}
+	if reg == "" {
+		return "", "", fmt.Errorf("--region is required (or configure AWS_REGION / aws configure set region)")
+	}
+	return dom, reg, nil
+}
 
 func cmdEventsInboxTemplate(args []string, cio *IO) error {
 	if err := parseFlagsNoPositional("events inbox-template", args); err != nil {
@@ -37,7 +77,7 @@ func cmdEventsInboxPolicy(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("events inbox-policy", flag.ContinueOnError)
 	queueARN := fs.String("queue-arn", "", "SQS queue ARN (auto-resolved from CloudFormation stack if omitted)")
 	stackName := fs.String("stack", defaultInboxStack, "CloudFormation stack name")
-	region := fs.String("region", defaultInboxRegion, "AWS region")
+	region := fs.String("region", "", "AWS region (defaults to AWS_REGION or AWS CLI config)")
 	profile := fs.String("profile", "", "optional AWS CLI profile")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
@@ -49,7 +89,11 @@ func cmdEventsInboxPolicy(args []string, cio *IO) error {
 
 	arn := strings.TrimSpace(*queueARN)
 	if arn == "" {
-		outputs, oErr := fetchStackOutputs(*stackName, *region, *profile)
+		reg := resolveAWSRegion(*region, *profile)
+		if reg == "" {
+			return fmt.Errorf("--region is required when resolving QueueArn from CloudFormation stack")
+		}
+		outputs, oErr := fetchStackOutputs(*stackName, reg, *profile)
 		if oErr != nil {
 			return fmt.Errorf("resolve QueueArn from stack %q (pass --queue-arn to override): %w", *stackName, oErr)
 		}
@@ -79,8 +123,8 @@ func cmdEventsInboxPolicy(args []string, cio *IO) error {
 
 func cmdEventsInboxDeploy(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("events inbox-deploy", flag.ContinueOnError)
-	region := fs.String("region", defaultInboxRegion, "AWS region")
-	domain := fs.String("domain", defaultInboxDomain, "public webhook hostname")
+	region := fs.String("region", "", "AWS region (defaults to AWS_REGION or AWS CLI config)")
+	domain := fs.String("domain", "", "public webhook hostname (e.g. inbox.fleet.example.com)")
 	zoneID := fs.String("zone-id", "", "Route 53 hosted zone ID (auto-discovered from domain if omitted)")
 	stackName := fs.String("stack", defaultInboxStack, "CloudFormation stack name")
 	queueName := fs.String("queue-name", defaultInboxQueueName, "SQS queue name")
@@ -97,11 +141,16 @@ func cmdEventsInboxDeploy(args []string, cio *IO) error {
 		return fmt.Errorf("aws CLI not found: brew install awscli")
 	}
 
+	dom, reg, err := resolveInboxDeployTarget(*domain, *region, *profile, cio)
+	if err != nil {
+		return err
+	}
+
 	zid := strings.TrimSpace(*zoneID)
 	if zid == "" {
-		found, zErr := discoverRoute53Zone(*domain, *profile)
+		found, zErr := discoverRoute53Zone(dom, *profile)
 		if zErr != nil {
-			return fmt.Errorf("discover Route 53 hosted zone for %s (pass --zone-id to specify): %w", *domain, zErr)
+			return fmt.Errorf("discover Route 53 hosted zone for %s (pass --zone-id to specify): %w", dom, zErr)
 		}
 		zid = found
 	}
@@ -133,19 +182,19 @@ func cmdEventsInboxDeploy(args []string, cio *IO) error {
 
 	cmdArgs := appendAWSProfile([]string{
 		"cloudformation", "deploy",
-		"--region", *region,
+		"--region", reg,
 		"--stack-name", *stackName,
 		"--template-file", tmpPath,
 		"--capabilities", "CAPABILITY_IAM",
 		"--no-fail-on-empty-changeset",
 		"--parameter-overrides",
-		"DomainName=" + *domain,
+		"DomainName=" + dom,
 		"HostedZoneId=" + zid,
 		"IngestToken=" + ingestToken,
 		"QueueName=" + *queueName,
 	}, *profile)
 
-	cio.printf("Deploying CloudFormation stack %s in %s (%s)...\n", *stackName, *region, *domain)
+	cio.printf("Deploying CloudFormation stack %s in %s (%s)...\n", *stackName, reg, dom)
 	cmd := exec.Command("aws", cmdArgs...)
 	cmd.Stdout = cio.Stdout
 	cmd.Stderr = cio.Stderr
@@ -153,15 +202,20 @@ func cmdEventsInboxDeploy(args []string, cio *IO) error {
 		return fmt.Errorf("aws cloudformation deploy failed: %w", err)
 	}
 
-	outputs, err := fetchStackOutputs(*stackName, *region, *profile)
+	outputs, err := fetchStackOutputs(*stackName, reg, *profile)
 	if err != nil {
 		return err
 	}
+	printInboxDeploySuccess(cio, *stackName, dom, reg, ingestToken, outputs)
+	return nil
+}
+
+func printInboxDeploySuccess(cio *IO, stackName, dom, reg, ingestToken string, outputs map[string]string) {
 	qURL := outputs["QueueUrl"]
 	qARN := outputs["QueueArn"]
-	base := "https://" + strings.TrimSuffix(*domain, ".") + "/in/" + ingestToken
+	base := "https://" + strings.TrimSuffix(dom, ".") + "/in/" + ingestToken
 
-	cio.printf("\nDeployed %s successfully.\n", *stackName)
+	cio.printf("\nDeployed %s successfully.\n", stackName)
 	cio.printf("  Queue URL: %s\n", qURL)
 	cio.printf("  Queue ARN: %s\n", qARN)
 	cio.printf("\nWebhook URLs (keep the secret token path private):\n")
@@ -171,20 +225,19 @@ func cmdEventsInboxDeploy(args []string, cio *IO) error {
 	cio.printf("\nNext steps:\n")
 	cio.printf("  1. Create a least-privilege IAM reader user with policy from:\n")
 	cio.printf("     fleet events inbox-policy --queue-arn %s\n", qARN)
-	cio.printf("  2. Save the IAM Access Key, Secret Key, and GitHub/Slack webhook secrets into 1Password (Fleet-Agent vault).\n")
+	cio.printf("  2. Save the IAM Access Key, Secret Key, and GitHub/Slack webhook secrets into 1Password (e.g. Fleet-Agent vault).\n")
 	cio.printf("  3. Wire the lighthouse assistant:\n")
-	cio.printf("     fleet events inbox-configure --queue-url %s --region %s --enable \\\n", qURL, *region)
+	cio.printf("     fleet events inbox-configure --queue-url %s --region %s --enable \\\n", qURL, reg)
 	cio.printf("       --aws-access-key-op-ref 'op://Fleet-Agent/AWS-Inbox/access_key' \\\n")
 	cio.printf("       --aws-secret-key-op-ref 'op://Fleet-Agent/AWS-Inbox/secret_key' \\\n")
 	cio.printf("       --github-secret-op-ref 'op://Fleet-Agent/GitHub-Webhook/secret'\n")
-	return nil
 }
 
 func cmdEventsInboxConfigure(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("events inbox-configure", flag.ContinueOnError)
 	apiFlag := fs.String("api", "", "assistant API base URL")
 	queueURL := fs.String("queue-url", "", "SQS queue URL")
-	region := fs.String("region", "", "AWS region (default us-east-2)")
+	region := fs.String("region", "", "AWS region (inferred from --queue-url or AWS config if omitted)")
 	akRef := fs.String("aws-access-key-op-ref", "", "1Password op:// ref for AWS access key ID")
 	skRef := fs.String("aws-secret-key-op-ref", "", "1Password op:// ref for AWS secret access key")
 	ghRef := fs.String("github-secret-op-ref", "", "1Password op:// ref for GitHub webhook secret")
@@ -219,6 +272,8 @@ func cmdEventsInboxConfigure(args []string, cio *IO) error {
 	}
 	if strings.TrimSpace(*region) != "" {
 		in.AWSRegion = strings.TrimSpace(*region)
+	} else if strings.TrimSpace(in.AWSRegion) == "" {
+		in.AWSRegion = cmp.Or(assistant.ParseSQSRegion(in.SQSQueueURL), resolveAWSRegion("", ""))
 	}
 	if strings.TrimSpace(*akRef) != "" {
 		in.AWSAccessKeyOPRef = strings.TrimSpace(*akRef)
@@ -285,7 +340,7 @@ func cmdEventsInboxStatus(args []string, cio *IO) error {
 	st := res.Inbox
 	cio.printf("enabled:   %v\n", st.Enabled)
 	cio.printf("running:   %v (connected=%v)\n", st.Running, st.Connected)
-	cio.printf("region:    %s\n", cmp.Or(st.AWSRegion, defaultInboxRegion))
+	cio.printf("region:    %s\n", cmp.Or(st.AWSRegion, "(not configured)"))
 	cio.printf("queue:     %s\n", cmp.Or(st.QueueURL, "(not configured)"))
 	cio.printf("sources:   %s\n", cmp.Or(strings.Join(st.Sources, ", "), "none"))
 	cio.printf("pull:      %s\n", cmp.Or(strings.Join(st.PullSources, ", "), "none"))

@@ -19,7 +19,7 @@ func TestCLISlackerManifestSetupAndSafeCleanup(t *testing.T) {
 	slackMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"user_id":"U123","user":"datdo","team_id":"T1","team":"Home"}`))
+			_, _ = w.Write([]byte(`{"ok":true,"user_id":"U123","user":"alice","team_id":"T1","team":"Home"}`))
 		case "/apps.connections.open":
 			_, _ = w.Write([]byte(`{"ok":true,"url":"wss://slack.example/ws"}`))
 		default:
@@ -39,7 +39,7 @@ func TestCLISlackerManifestSetupAndSafeCleanup(t *testing.T) {
 		"slacker", "setup",
 		"--op-item", "Local/Fleet Slacker",
 		"--slack-api-url", slackMock.URL,
-		"--channel", "C111=mini:" + tmp,
+		"--channel", "C111=lighthouse:" + tmp,
 		"--emoji", "claude=claude",
 		"--emoji", "agy=agy",
 	}, &IO{
@@ -84,7 +84,7 @@ func TestCLISlackerMultiAccountReadSend(t *testing.T) {
 				_, _ = w.Write([]byte(`{"ok":true,"user_id":"BWORK","user":"bot","team_id":"TWORK","team":"Work"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"ok":true,"user_id":"UWORK","user":"datwork","team_id":"TWORK","team":"Work"}`))
+			_, _ = w.Write([]byte(`{"ok":true,"user_id":"UWORK","user":"alicework","team_id":"TWORK","team":"Work"}`))
 		case "/apps.connections.open":
 			_, _ = w.Write([]byte(`{"ok":true,"url":"wss://slack.example/ws"}`))
 		case "/conversations.history":
@@ -121,7 +121,7 @@ func TestCLISlackerMultiAccountReadSend(t *testing.T) {
 		"--op-item", "Work/Slack",
 		"--bot-token-op-ref", "op://Work/Slack/bot_token",
 		"--slack-api-url", slackMock.URL,
-		"--channel", "CWORK=mini:" + tmp,
+		"--channel", "CWORK=lighthouse:" + tmp,
 	}, ioCfg); rc != 0 {
 		t.Fatalf("multi-account setup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
@@ -179,22 +179,22 @@ func TestCLISlackerMapWorkspaceDefaultAndMultiDeviceChannel(t *testing.T) {
 		return rc, out.String(), errBuf.String()
 	}
 
-	if rc, out, errStr := runCLI("agents", "routing", "workspace", "mini", "~/workspace"); rc != 0 || !strings.Contains(out, "mini -> ~/workspace") {
-		t.Fatalf("routing workspace mini failed: rc=%d out=%q err=%q", rc, out, errStr)
+	if rc, out, errStr := runCLI("agents", "routing", "workspace", "lighthouse", "~/workspace"); rc != 0 || !strings.Contains(out, "lighthouse -> ~/workspace") {
+		t.Fatalf("routing workspace lighthouse failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	if rc, out, errStr := runCLI("agents", "routing", "workspace", "laptop", "/Users/dat/src"); rc != 0 || !strings.Contains(out, "laptop -> /Users/dat/src") {
+	if rc, out, errStr := runCLI("agents", "routing", "workspace", "laptop", "/Users/alice/src"); rc != 0 || !strings.Contains(out, "laptop -> /Users/alice/src") {
 		t.Fatalf("routing workspace laptop failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	if rc, out, errStr := runCLI("agents", "routing", "default", "--devices", "mini,laptop", "--strategy", "round_robin", "--policy", "auto"); rc != 0 ||
-		!strings.Contains(out, "strategy=round_robin policy=auto devices=mini,laptop") {
+	if rc, out, errStr := runCLI("agents", "routing", "default", "--devices", "lighthouse,laptop", "--strategy", "round_robin", "--policy", "auto"); rc != 0 ||
+		!strings.Contains(out, "strategy=round_robin policy=auto devices=lighthouse,laptop") {
 		t.Fatalf("routing default failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 	if rc, out, errStr := runCLI("slacker", "map", "channel", "CPOOL", "--repo", "fleet", "--strategy", "least_agents", "--policy", "safe"); rc != 0 ||
 		!strings.Contains(out, "CPOOL -> default:fleet") || !strings.Contains(out, "strategy=least_agents") || !strings.Contains(out, "policy=safe") {
 		t.Fatalf("map channel inheriting defaults failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	if rc, out, errStr := runCLI("slacker", "map", "channel", "CEXPLICIT", "mini,laptop", "api", "--tmux"); rc != 0 ||
-		!strings.Contains(out, "CEXPLICIT -> mini,laptop:api (tmux=true)") {
+	if rc, out, errStr := runCLI("slacker", "map", "channel", "CEXPLICIT", "lighthouse,laptop", "api", "--tmux"); rc != 0 ||
+		!strings.Contains(out, "CEXPLICIT -> lighthouse,laptop:api (tmux=true)") {
 		t.Fatalf("map channel explicit multi-device failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
@@ -206,7 +206,7 @@ func TestCLISlackerMapWorkspaceDefaultAndMultiDeviceChannel(t *testing.T) {
 	if rc, _, errStr := runCLI("slacker", "map", "channel", "rm", "CEXPLICIT"); rc != 0 {
 		t.Fatalf("channel rm CEXPLICIT failed: %s", errStr)
 	}
-	if rc, _, errStr := runCLI("agents", "routing", "default", "--devices", "mini"); rc != 0 {
+	if rc, _, errStr := runCLI("agents", "routing", "default", "--devices", "lighthouse"); rc != 0 {
 		t.Fatalf("routing default update failed: %s", errStr)
 	}
 	if rc, out, errStr := runCLI("agents", "routing", "workspace", "rm", "laptop"); rc != 0 || strings.Contains(out, "laptop ->") {

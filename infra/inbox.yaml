@@ -1,10 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Fleet Always-On Assistant Event Inbox (HTTP API v2 -> SQS, us-east-2)
+Description: Fleet Always-On Assistant Event Inbox (HTTP API v2 -> SQS)
 
 Parameters:
   DomainName:
     Type: String
-    Default: inbox.fleet.datbdo.com
+    MinLength: 1
     Description: Public HTTPS hostname for incoming webhooks.
   HostedZoneId:
     Type: String

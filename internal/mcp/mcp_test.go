@@ -24,8 +24,8 @@ import (
 func setupMCPServer(t *testing.T) (*core.Fleet, *httptest.Server) {
 	t.Helper()
 	tmp := t.TempDir()
-	pubFile := filepath.Join(tmp, "mini.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "mini.key"), pubFile); err != nil {
+	pubFile := filepath.Join(tmp, "lighthouse.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
 		t.Skip("nebula-cert not installed")
 	}
 	miniPub, _ := os.ReadFile(pubFile)
@@ -98,7 +98,7 @@ func runMCPSequential(t *testing.T, opts ServeOpts, reqs []string) []string {
 func TestMCPStdioV2ToolsAndCapabilityError(t *testing.T) {
 	f, srv := setupMCPServer(t)
 
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "antigravity",
 			Backend: agents.BackendApp,
@@ -266,7 +266,7 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 		}
 	}
 
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "antigravity",
 			Backend: agents.BackendApp,
@@ -291,10 +291,10 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 
 	reqs := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_memory_search","arguments":{"session_id":"mini:antigravity:conv-mem-1"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_memory_set","arguments":{"key":"new-conv","body":"use moon","session_id":"mini:antigravity:conv-mem-1"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_memory_delete","arguments":{"key":"new-conv","session_id":"mini:antigravity:conv-mem-1"}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_memory_search","arguments":{"session_id":"mini:antigravity:conv-mem-1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_memory_search","arguments":{"session_id":"lighthouse:antigravity:conv-mem-1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_memory_set","arguments":{"key":"new-conv","body":"use moon","session_id":"lighthouse:antigravity:conv-mem-1"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_memory_delete","arguments":{"key":"new-conv","session_id":"lighthouse:antigravity:conv-mem-1"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_memory_search","arguments":{"session_id":"lighthouse:antigravity:conv-mem-1"}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fleet_memory_search","arguments":{}}}`,
 	}
 
@@ -363,7 +363,7 @@ func TestMCPSetNameAndSpawnValidation(t *testing.T) {
 	f, srv := setupMCPServer(t)
 	ppid := os.Getppid()
 	cwd, _ := os.Getwd()
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "claude",
 			Backend: agents.BackendRex,
@@ -378,7 +378,7 @@ func TestMCPSetNameAndSpawnValidation(t *testing.T) {
 	reqs := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_set_name","arguments":{"name":"mcp-renamed"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_spawn_agent","arguments":{"harness":"codex","backend":"app","device":"mini","repo_path":"/tmp"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_spawn_agent","arguments":{"harness":"codex","backend":"app","device":"lighthouse","repo_path":"/tmp"}}}`,
 	}
 	lines := runMCPSequential(t, ServeOpts{
 		Harness: "claude",
@@ -391,7 +391,7 @@ func TestMCPSetNameAndSpawnValidation(t *testing.T) {
 	if !strings.Contains(lines[1], "mcp-renamed") {
 		t.Fatalf("expected fleet_set_name response, got %s", lines[1])
 	}
-	det, err := f.Agents.GetSession("mini:claude:cl-mcp-1")
+	det, err := f.Agents.GetSession("lighthouse:claude:cl-mcp-1")
 	if err != nil || det.Name != "mcp-renamed" {
 		t.Fatalf("expected renamed session, got %+v err=%v", det, err)
 	}
@@ -427,7 +427,7 @@ func TestMCPSlackTools(t *testing.T) {
 			"work": {ID: "work", Enabled: true, AppToken: "xapp-w", UserToken: "xoxp-w", BotToken: "xoxb-w", AuthorizedUserID: "UW"},
 		},
 		Channels: map[string]slacker.ChannelMapping{
-			slacker.ChannelKey("work", "CWORK"): {Account: "work", ChannelID: "CWORK", Device: "mini", RepoPath: "/tmp/work"},
+			slacker.ChannelKey("work", "CWORK"): {Account: "work", ChannelID: "CWORK", Device: "lighthouse", RepoPath: "/tmp/work"},
 		},
 	}); err != nil {
 		t.Fatal(err)

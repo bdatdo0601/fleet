@@ -10,7 +10,7 @@ import (
 func newOutboxTestDaemon(t *testing.T) *Daemon {
 	t.Helper()
 	d, err := New(Opts{
-		Device:             "mini",
+		Device:             "lighthouse",
 		APIURL:             "http://127.0.0.1:1",
 		CollectArtifactsFn: func(string, string, string) []agents.ArtifactInfo { return nil },
 	})

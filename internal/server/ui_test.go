@@ -223,7 +223,7 @@ func TestBrowserOriginAndDNSRebindingProtection(t *testing.T) {
 	if st != http.StatusForbidden {
 		t.Fatalf("disallowed Host expected 403, got %d", st)
 	}
-	for _, allowed := range []string{"10.213.0.1:7443", "home.example.com:7443", "mini.local:7443"} {
+	for _, allowed := range []string{"10.213.0.1:7443", "home.example.com:7443", "lighthouse.local:7443"} {
 		st, _, _ = doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, allowed)
 		if st != http.StatusOK {
 			t.Fatalf("allowed Host %q expected 200, got %d", allowed, st)
@@ -415,7 +415,7 @@ func TestAdminJoinDecodeConfigRevocationsDDNSAndLogs(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/nebula/restart", map[string]string{"reason": "ui test"}, 5*time.Second, nil, &nebRestartRes); err != nil {
 		t.Fatal(err)
 	}
-	if nebRestartRes.Status != "queued" || nebRestartRes.Request.ID == "" || nebRestartRes.Request.By != "mini" || nebRestartRes.Request.Reason != "ui test" {
+	if nebRestartRes.Status != "queued" || nebRestartRes.Request.ID == "" || nebRestartRes.Request.By != "lighthouse" || nebRestartRes.Request.Reason != "ui test" {
 		t.Fatalf("unexpected nebula restart response: %+v", nebRestartRes)
 	}
 	var nebAfter core.NebulaHealthStatus
@@ -454,9 +454,9 @@ func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
 	seedTestSession(t, f, "office", "claude", "s1", "idle")
-	seedTestSession(t, f, "mini", "codex", "s2", "working")
+	seedTestSession(t, f, "lighthouse", "codex", "s2", "working")
 
-	// Add a shared note as admin mini and verify no phantom session is created.
+	// Add a shared note as admin lighthouse and verify no phantom session is created.
 	var noteRes struct {
 		Note agents.SessionNote `json:"note"`
 	}
@@ -465,7 +465,7 @@ func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 	}, 5*time.Second, nil, &noteRes); err != nil {
 		t.Fatalf("POST /v1/sessions/{id}/notes failed: %v", err)
 	}
-	if noteRes.Note.Author != "mini" || noteRes.Note.Body != "hello from web" {
+	if noteRes.Note.Author != "lighthouse" || noteRes.Note.Body != "hello from web" {
 		t.Fatalf("unexpected note response: %+v", noteRes)
 	}
 
@@ -476,7 +476,7 @@ func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, a := range listRes.Sessions {
-		if a.Device == "mini" && a.Harness != "codex" {
+		if a.Device == "lighthouse" && a.Harness != "codex" {
 			t.Fatalf("operator note created unexpected session: %+v", a)
 		}
 	}
@@ -526,8 +526,8 @@ func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 		path string
 		body map[string]string
 	}{
-		{"/v1/sessions/mini:codex:s2/rename", map[string]string{"name": "hijack"}},
-		{"/v1/sessions/mini:codex:s2/close", map[string]string{}},
+		{"/v1/sessions/lighthouse:codex:s2/rename", map[string]string{"name": "hijack"}},
+		{"/v1/sessions/lighthouse:codex:s2/close", map[string]string{}},
 	} {
 		err := client.Call(srv.URL, http.MethodPost, ep.path, ep.body, 5*time.Second, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
@@ -619,7 +619,7 @@ func TestUsageEndpointsAndOverviewIntegration(t *testing.T) {
 	}, 5*time.Second, nil, &postRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(postRes.Usage) != 1 || postRes.Usage[0].Device != "mini" || postRes.Usage[0].Plan != "pro" {
+	if len(postRes.Usage) != 1 || postRes.Usage[0].Device != "lighthouse" || postRes.Usage[0].Plan != "pro" {
 		t.Fatalf("unexpected POST /v1/usage response: %+v", postRes.Usage)
 	}
 
@@ -651,18 +651,18 @@ func TestAgentKillAndKillAllEndpoints(t *testing.T) {
 	for _, tc := range []struct{ dev, harness, id, state string }{
 		{"office", "claude", "c1", "working"},
 		{"office", "codex", "x1", "working"},
-		{"mini", "codex", "x2", "idle"},
-		{"mini", "antigravity", "a1", "working"},
+		{"lighthouse", "codex", "x2", "idle"},
+		{"lighthouse", "antigravity", "a1", "working"},
 	} {
 		seedTestSession(t, f, tc.dev, tc.harness, tc.id, tc.state)
 	}
 
 	// Managed device cannot close mini's session.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/mini:codex:x2/close", map[string]string{}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/lighthouse:codex:x2/close", map[string]string{}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for managed close on other device, got %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{"harness": "codex", "device": "mini"}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{"harness": "codex", "device": "lighthouse"}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for managed close-all on other device, got %v", err)
 	}
 
@@ -697,8 +697,8 @@ func TestAgentKillAndKillAllEndpoints(t *testing.T) {
 		t.Fatalf("unexpected close-all codex response: %+v", kaCodex)
 	}
 	live, err := f.Agents.ListSessions("", "", "", "", false)
-	if err != nil || len(live) != 1 || live[0].SessionID != "mini:antigravity:a1" {
-		t.Fatalf("expected only mini:antigravity:a1 left live, got %+v err=%v", live, err)
+	if err != nil || len(live) != 1 || live[0].SessionID != "lighthouse:antigravity:a1" {
+		t.Fatalf("expected only lighthouse:antigravity:a1 left live, got %+v err=%v", live, err)
 	}
 
 	// Admin closes all remaining sessions across all harnesses.

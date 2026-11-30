@@ -554,27 +554,27 @@ test("formatBytes, formatMessageTarget, and isWorkerOnline behave consistently",
   assert.equal(formatBytes(2 * 1024 * 1024), "2.00 MB");
 
   assert.equal(formatMessageTarget({ to_session: "s1" }), "s1");
-  assert.equal(formatMessageTarget({ to_device: "mini" }), "device:mini");
+  assert.equal(formatMessageTarget({ to_device: "lighthouse" }), "device:lighthouse");
   assert.equal(formatMessageTarget({ to_repo: "fleet" }), "repo:fleet");
   assert.equal(formatMessageTarget({}), "all");
 
   const now = Date.parse("2026-11-28T12:00:00Z");
   const runtimes = [
-    { role: "worker:mini", connected: true, last_poll_at: "2026-11-28T11:59:10Z" },
+    { role: "worker:lighthouse", connected: true, last_poll_at: "2026-11-28T11:59:10Z" },
     { role: "worker:old", connected: true, last_poll_at: "2026-11-28T11:55:00Z" },
     { role: "worker:off", connected: false, last_poll_at: "2026-11-28T11:59:50Z" },
   ];
-  assert.equal(isWorkerOnline(runtimes, "mini", now), true);
+  assert.equal(isWorkerOnline(runtimes, "lighthouse", now), true);
   assert.equal(isWorkerOnline(runtimes, "old", now), false);
   assert.equal(isWorkerOnline(runtimes, "off", now), false);
   assert.equal(isWorkerOnline(runtimes, "missing", now), false);
 
   const workers = [
     { device: "laptop", online: true, connected: true, last_poll_at: "2026-11-28T11:59:20Z" },
-    { device: "mbpppf2", online: false, connected: false, last_poll_at: "2026-11-28T11:50:00Z" },
+    { device: "workstation2", online: false, connected: false, last_poll_at: "2026-11-28T11:50:00Z" },
   ];
   assert.equal(isWorkerOnline(workers, "laptop", now), true);
-  assert.equal(isWorkerOnline(workers, "mbpppf2", now), false);
+  assert.equal(isWorkerOnline(workers, "workstation2", now), false);
 });
 
 test("parseMCPOAuthPaste and buildMCPOAuthRedirectURI handle URLs, errors, and codes", () => {
@@ -1367,10 +1367,10 @@ test("formatMessageTime formats empty, same-day, and prior-day timestamps", () =
   assert.equal(formatMessageTime(prevDay.toISOString(), now), prevExpected);
 });
 
-test("app.css applies datbdo.com theme palette and 1-row chat header/composer rules", () => {
+test("app.css applies Fleet console theme palette and 1-row chat header/composer rules", () => {
   const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
   for (const token of ["#292029", "#bd527b", "#c5cdde", "#e65239", "#8b2962"]) {
-    assert.ok(css.includes(token), `expected datbdo.com theme token ${token} in app.css`);
+    assert.ok(css.includes(token), `expected Fleet console theme token ${token} in app.css`);
   }
   const topbarMatch = css.match(/\.chat-topbar\s*\{[^}]+\}/);
   assert.ok(topbarMatch && topbarMatch[0].includes("flex-wrap: nowrap"), "expected .chat-topbar to enforce flex-wrap: nowrap");

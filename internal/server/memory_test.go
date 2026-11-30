@@ -90,7 +90,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 		"key":    "spoof-check",
 		"kind":   "preference",
 		"body":   "Check device attribution.",
-		"device": "mini",
+		"device": "lighthouse",
 	}, 5*time.Second, nil, &spoofRes); err != nil {
 		t.Fatalf("managed POST /v1/memory failed: %v", err)
 	}

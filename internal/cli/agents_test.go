@@ -23,7 +23,7 @@ func runAgentCLI(args ...string) (int, string, string) {
 
 func TestCLIAgentsProvidersInspectNotesEventsRenameAndClose(t *testing.T) {
 	f, _, tmp := setupCLIServer(t)
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "claude",
 			Backend: agents.BackendRex,
@@ -45,7 +45,7 @@ func TestCLIAgentsProvidersInspectNotesEventsRenameAndClose(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "codex",
 			Backend: agents.BackendRex,
@@ -68,7 +68,7 @@ func TestCLIAgentsProvidersInspectNotesEventsRenameAndClose(t *testing.T) {
 
 	// ls --harness --json
 	rc, out, errStr = runAgentCLI("agents", "ls", "--harness", "codex", "--json")
-	if rc != 0 || !strings.Contains(out, "mini:codex:worker-1") || strings.Contains(out, "coord-1") {
+	if rc != 0 || !strings.Contains(out, "lighthouse:codex:worker-1") || strings.Contains(out, "coord-1") {
 		t.Fatalf("agents ls --json failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
@@ -99,7 +99,7 @@ func TestCLIAgentsProvidersInspectNotesEventsRenameAndClose(t *testing.T) {
 	}
 
 	// rename & follow-up offline error
-	rc, out, errStr = runAgentCLI("agents", "rename", "mini:claude:coord-1", "lead-agent", "--json")
+	rc, out, errStr = runAgentCLI("agents", "rename", "lighthouse:claude:coord-1", "lead-agent", "--json")
 	if rc != 0 || !strings.Contains(out, `"name": "lead-agent"`) {
 		t.Fatalf("agents rename failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
@@ -109,14 +109,14 @@ func TestCLIAgentsProvidersInspectNotesEventsRenameAndClose(t *testing.T) {
 	}
 
 	// close & close-all
-	rc, out, errStr = runAgentCLI("agents", "close", "mini:codex:worker-1", "--json")
+	rc, out, errStr = runAgentCLI("agents", "close", "lighthouse:codex:worker-1", "--json")
 	if rc != 0 || !strings.Contains(out, `"ok": true`) {
 		t.Fatalf("agents close failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 	if rc, _, errStr = runAgentCLI("agents", "close-all"); rc == 0 || !strings.Contains(errStr, "--yes") {
 		t.Fatalf("expected close-all without --yes to fail, got rc=%d err=%q", rc, errStr)
 	}
-	rc, out, errStr = runAgentCLI("agents", "close-all", "--yes", "--device", "mini", "--json")
+	rc, out, errStr = runAgentCLI("agents", "close-all", "--yes", "--device", "lighthouse", "--json")
 	if rc != 0 || !strings.Contains(out, `"closed": 1`) {
 		t.Fatalf("agents close-all failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
@@ -139,12 +139,12 @@ func TestCLINodeHelpAndValidation(t *testing.T) {
 
 func TestCLIAgentsPaths(t *testing.T) {
 	f, _, _ := setupCLIServer(t)
-	if _, err := f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "claude",
 			Backend: agents.BackendRex,
 			RawID:   "p1",
-			CWD:     "/Users/dat/workspace/fleet",
+			CWD:     "/Users/alice/workspace/fleet",
 			Repo:    "fleet",
 			State:   "working",
 		},
@@ -153,21 +153,21 @@ func TestCLIAgentsPaths(t *testing.T) {
 	}
 
 	rc, out, errStr := runAgentCLI("agents", "paths", "--json")
-	if rc != 0 || !strings.Contains(out, "/Users/dat/workspace/fleet") || !strings.Contains(out, `"fleet"`) {
+	if rc != 0 || !strings.Contains(out, "/Users/alice/workspace/fleet") || !strings.Contains(out, `"fleet"`) {
 		t.Fatalf("agents paths --json failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
-	rc, out, errStr = runAgentCLI("agents", "paths", "add", "~/workspace/other", "--device", "mini", "--repo", "other", "--json")
+	rc, out, errStr = runAgentCLI("agents", "paths", "add", "~/workspace/other", "--device", "lighthouse", "--repo", "other", "--json")
 	if rc != 0 || !strings.Contains(out, "~/workspace/other") {
 		t.Fatalf("agents paths add failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
-	rc, out, errStr = runAgentCLI("agents", "paths", "add", "~", "--device", "mini")
+	rc, out, errStr = runAgentCLI("agents", "paths", "add", "~", "--device", "lighthouse")
 	if rc != 0 || !strings.Contains(out, "(repo=-)") || strings.Contains(out, "<nil>") {
 		t.Fatalf("agents paths add without repo failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
 
-	rc, out, errStr = runAgentCLI("agents", "paths", "rm", "~/workspace/other", "--device", "mini", "--json")
+	rc, out, errStr = runAgentCLI("agents", "paths", "rm", "~/workspace/other", "--device", "lighthouse", "--json")
 	if rc != 0 || !strings.Contains(out, `"deleted": true`) {
 		t.Fatalf("agents paths rm failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
@@ -176,13 +176,13 @@ func TestCLIAgentsPaths(t *testing.T) {
 func TestCLIAgentsWatchAndWait(t *testing.T) {
 	f, _, tmp := setupCLIServer(t)
 
-	_, _ = f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	_, _ = f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "claude", Backend: agents.BackendRex, RawID: "coord-1", CWD: tmp,
 			Name: "coord", ExplicitName: true, State: "working",
 		},
 	})
-	_, _ = f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+	_, _ = f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 		Session: agents.SessionSnapshot{
 			Harness: "codex", Backend: agents.BackendRex, RawID: "wrk-1", CWD: tmp,
 			Name: "wrk", ExplicitName: true, State: "working",
@@ -190,15 +190,15 @@ func TestCLIAgentsWatchAndWait(t *testing.T) {
 	})
 
 	// 1. Push watch create, ls, rm
-	rc, out, errStr := runAgentCLI("agents", "watch", "wrk", "--session", "mini:claude:coord-1", "--on", "idle,waiting", "--once", "--json")
-	if rc != 0 || !strings.Contains(out, `"target_session": "mini:codex:wrk-1"`) {
+	rc, out, errStr := runAgentCLI("agents", "watch", "wrk", "--session", "lighthouse:claude:coord-1", "--on", "idle,waiting", "--once", "--json")
+	if rc != 0 || !strings.Contains(out, `"target_session": "lighthouse:codex:wrk-1"`) {
 		t.Fatalf("agents watch create failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	rc, out, errStr = runAgentCLI("agents", "watch", "ls", "--session", "mini:claude:coord-1", "--json")
-	if rc != 0 || !strings.Contains(out, "mini:codex:wrk-1") {
+	rc, out, errStr = runAgentCLI("agents", "watch", "ls", "--session", "lighthouse:claude:coord-1", "--json")
+	if rc != 0 || !strings.Contains(out, "lighthouse:codex:wrk-1") {
 		t.Fatalf("agents watch ls failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
-	rc, out, errStr = runAgentCLI("agents", "watch", "rm", "wrk", "--session", "mini:claude:coord-1", "--json")
+	rc, out, errStr = runAgentCLI("agents", "watch", "rm", "wrk", "--session", "lighthouse:claude:coord-1", "--json")
 	if rc != 0 || !strings.Contains(out, `"deleted": 1`) {
 		t.Fatalf("agents watch rm failed: rc=%d out=%q err=%q", rc, out, errStr)
 	}
@@ -206,7 +206,7 @@ func TestCLIAgentsWatchAndWait(t *testing.T) {
 	// 2. Blocking watch --wait
 	go func() {
 		time.Sleep(40 * time.Millisecond)
-		_, _ = f.Agents.ApplyNodeEvent("mini", agents.NodeEventPush{
+		_, _ = f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
 			Session: agents.SessionSnapshot{
 				Harness: "codex", Backend: agents.BackendRex, RawID: "wrk-1", CWD: tmp, State: "idle",
 				LastDigest: &agents.TurnDigest{TurnNumber: 1, FinalAssistant: "Build succeeded"},

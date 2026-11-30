@@ -1,4 +1,4 @@
-# Lighthouse + relay (the always-on home Mac mini). Rendered by `fleet serve` from the registry.
+# Lighthouse + relay (the always-on lighthouse Mac). Rendered by `fleet serve` from the registry.
 
 pki:
   ca: @NEBULA_ETC@/ca.crt
@@ -14,7 +14,7 @@ lighthouse:
 
 listen:
   host: "::"
-  port: @LIGHTHOUSE_PORT@ # router forwards this UDP port to the mini
+  port: @LIGHTHOUSE_PORT@ # router forwards this UDP port to the lighthouse
 
 punchy:
   punch: true

@@ -42,7 +42,7 @@ func newMockSlackServer(t *testing.T) *mockSlackServer {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth.test", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"ok":true,"user_id":"UADMIN","user":"datdo","team_id":"T1","team":"Dat"}`)
+		_, _ = io.WriteString(w, `{"ok":true,"user_id":"UADMIN","user":"alice","team_id":"T1","team":"Acme"}`)
 	})
 	mux.HandleFunc("/apps.connections.open", func(w http.ResponseWriter, _ *http.Request) {
 		wsURL := "ws" + strings.TrimPrefix(ms.srv.URL, "http") + "/ws"
@@ -653,10 +653,10 @@ func TestMultiAccountListenerAndReadWriteAPI(t *testing.T) {
 }
 
 func TestSlackerChannelConfigValidationAndImmutability(t *testing.T) {
-	active := map[string]bool{"mini": true, "laptop": true}
+	active := map[string]bool{"lighthouse": true, "laptop": true}
 	routing := agents.RoutingConfig{
-		Devices:        map[string]agents.DeviceWorkspace{"mini": {WorkspaceDir: "~/workspace"}},
-		DefaultDevices: []string{"mini", "laptop"},
+		Devices:        map[string]agents.DeviceWorkspace{"lighthouse": {WorkspaceDir: "~/workspace"}},
+		DefaultDevices: []string{"lighthouse", "laptop"},
 	}
 
 	// Relative repo_path rejected when laptop lacks workspace_dir.
@@ -674,13 +674,13 @@ func TestSlackerChannelConfigValidationAndImmutability(t *testing.T) {
 			"default": {ID: "default", Enabled: true, AppToken: "xapp-1", UserToken: "xoxp-1", AuthorizedUserID: "U1"},
 		},
 		Channels: map[string]ChannelMapping{
-			"C1": {Account: "default", ChannelID: "C1", Devices: []string{"mini"}, Device: "mini", RepoPath: "fleet"},
+			"C1": {Account: "default", ChannelID: "C1", Devices: []string{"lighthouse"}, Device: "lighthouse", RepoPath: "fleet"},
 		},
 		Emojis: map[string]string{"claude": "claude"},
 	}
 	_, err := ApplyUpdate(prev, ConfigUpdate{
 		DeleteAccount: "default",
-		Channels:      map[string]ChannelMapping{"C2": {ChannelID: "C2", Device: "mini", RepoPath: "/tmp"}},
+		Channels:      map[string]ChannelMapping{"C2": {ChannelID: "C2", Device: "lighthouse", RepoPath: "/tmp"}},
 		Emojis:        map[string]string{"bad": "not-a-harness"},
 	}, active, routing)
 	if err == nil {
@@ -693,8 +693,8 @@ func TestSlackerChannelConfigValidationAndImmutability(t *testing.T) {
 	// Valid channel update preserves per-channel policy and strategy overrides.
 	cfg, err := ApplyUpdate(prev, ConfigUpdate{
 		Channels: map[string]ChannelMapping{
-			"C1": {ChannelID: "C1", Device: "mini", RepoPath: "fleet"},
-			"C2": {ChannelID: "C2", Devices: []string{"mini", "laptop"}, RepoPath: "/tmp/r2", Policy: "safe", Strategy: "round_robin", UseTmux: true},
+			"C1": {ChannelID: "C1", Device: "lighthouse", RepoPath: "fleet"},
+			"C2": {ChannelID: "C2", Devices: []string{"lighthouse", "laptop"}, RepoPath: "/tmp/r2", Policy: "safe", Strategy: "round_robin", UseTmux: true},
 		},
 	}, active, routing)
 	if err != nil {

@@ -90,7 +90,6 @@ const (
 	DefaultProactiveImmediateDebounce = 45
 	DefaultProactiveMaxWakesPerHour   = 4
 	DefaultProactiveMaxGeneralPingsHr = 2
-	DefaultInboxAWSRegion             = "us-east-2"
 	DefaultInboxPollWaitSeconds       = 20
 	DefaultPullSourceIntervalMinutes  = 15
 
@@ -545,10 +544,34 @@ func DefaultEventProactiveConfig() EventProactiveConfig {
 	}
 }
 
+// ParseSQSRegion extracts the AWS region from an SQS queue URL host (e.g. sqs.us-east-2.amazonaws.com).
+func ParseSQSRegion(queueURL string) string {
+	u, err := url.Parse(strings.TrimSpace(queueURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if !strings.HasPrefix(host, "sqs.") {
+		return ""
+	}
+	if strings.HasSuffix(host, ".amazonaws.com") {
+		reg := strings.TrimSuffix(strings.TrimPrefix(host, "sqs."), ".amazonaws.com")
+		if reg != "" && !strings.Contains(reg, ".") {
+			return reg
+		}
+	}
+	if strings.HasSuffix(host, ".amazonaws.com.cn") {
+		reg := strings.TrimSuffix(strings.TrimPrefix(host, "sqs."), ".amazonaws.com.cn")
+		if reg != "" && !strings.Contains(reg, ".") {
+			return reg
+		}
+	}
+	return ""
+}
+
 // DefaultEventInboxConfig returns default settings for the SQS webhook inbox and scheduled pullers.
 func DefaultEventInboxConfig() EventInboxConfig {
 	return EventInboxConfig{
-		AWSRegion:       DefaultInboxAWSRegion,
 		PollWaitSeconds: DefaultInboxPollWaitSeconds,
 	}
 }
@@ -622,7 +645,7 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 
 func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 	in.SQSQueueURL = strings.TrimSpace(in.SQSQueueURL)
-	in.AWSRegion = cmp.Or(strings.TrimSpace(in.AWSRegion), DefaultInboxAWSRegion)
+	in.AWSRegion = cmp.Or(strings.TrimSpace(in.AWSRegion), ParseSQSRegion(in.SQSQueueURL))
 	in.AWSAccessKeyOPRef = strings.TrimSpace(in.AWSAccessKeyOPRef)
 	in.AWSSecretKeyOPRef = strings.TrimSpace(in.AWSSecretKeyOPRef)
 	if in.PollWaitSeconds <= 0 {

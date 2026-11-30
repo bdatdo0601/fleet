@@ -15,14 +15,14 @@ func TestPathHelpers(t *testing.T) {
 		{"~/../escape", ""},
 		{"~", "~"},
 		{"~/workspace/fleet/", "~/workspace/fleet"},
-		{"/Users/datdo/workspace/fleet/", "/Users/datdo/workspace/fleet"},
+		{"/Users/alice/workspace/fleet/", "/Users/alice/workspace/fleet"},
 	} {
 		if got := NormalizeTrackedPath(tc.in); got != tc.want {
 			t.Errorf("NormalizeTrackedPath(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
-	if got := ToTildePath("/Users/datdo/workspace/fleet"); got != "~/workspace/fleet" {
+	if got := ToTildePath("/Users/alice/workspace/fleet"); got != "~/workspace/fleet" {
 		t.Errorf("ToTildePath(/Users/...) = %q", got)
 	}
 	if got := ToTildePath("/home/dat/src/app"); got != "~/src/app" {
@@ -32,13 +32,13 @@ func TestPathHelpers(t *testing.T) {
 		t.Errorf("ToTildePath(/opt/app) = %q, want empty", got)
 	}
 
-	if got := WorkspaceSubpath("~/workspace", "/Users/datdo/workspace/fleet"); got != "fleet" {
+	if got := WorkspaceSubpath("~/workspace", "/Users/alice/workspace/fleet"); got != "fleet" {
 		t.Errorf("WorkspaceSubpath tilde->abs = %q", got)
 	}
-	if got := WorkspaceSubpath("/Users/dat/src", "~/src/api"); got != "api" {
+	if got := WorkspaceSubpath("/Users/alice/src", "~/src/api"); got != "api" {
 		t.Errorf("WorkspaceSubpath abs->tilde = %q", got)
 	}
-	if got := WorkspaceSubpath("~/workspace", "/Users/datdo/other/fleet"); got != "" {
+	if got := WorkspaceSubpath("~/workspace", "/Users/alice/other/fleet"); got != "" {
 		t.Errorf("WorkspaceSubpath outside = %q, want empty", got)
 	}
 	if got := RepoNameFromPath("~/workspace/my-app/"); got != "my-app" {
@@ -54,12 +54,12 @@ func TestTrackedPathsHeartbeatAndTildeDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Node event from laptop arrives with resolved /Users/datdo/workspace/fleet -> upgrades row without duplicating.
+	// 2. Node event from laptop arrives with resolved /Users/alice/workspace/fleet -> upgrades row without duplicating.
 	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
 		Session: SessionSnapshot{
 			Harness: "claude",
 			RawID:   "sess-1",
-			CWD:     "/Users/datdo/workspace/fleet/",
+			CWD:     "/Users/alice/workspace/fleet/",
 			Repo:    "fleet",
 			State:   "working",
 		},
@@ -71,7 +71,7 @@ func TestTrackedPathsHeartbeatAndTildeDedup(t *testing.T) {
 		Session: SessionSnapshot{
 			Harness: "claude",
 			RawID:   "sess-1",
-			CWD:     "/Users/datdo/workspace/fleet",
+			CWD:     "/Users/alice/workspace/fleet",
 			Repo:    "fleet",
 			State:   "idle",
 		},
@@ -91,7 +91,7 @@ func TestTrackedPathsHeartbeatAndTildeDedup(t *testing.T) {
 	if len(paths) != 1 {
 		t.Fatalf("expected 1 unified path row, got %+v", paths)
 	}
-	if paths[0].Path != "/Users/datdo/workspace/fleet" || paths[0].TildePath != "~/workspace/fleet" || paths[0].Repo != "fleet" || paths[0].UseCount != 2 {
+	if paths[0].Path != "/Users/alice/workspace/fleet" || paths[0].TildePath != "~/workspace/fleet" || paths[0].Repo != "fleet" || paths[0].UseCount != 2 {
 		t.Fatalf("unexpected tracked path row: %+v", paths[0])
 	}
 
