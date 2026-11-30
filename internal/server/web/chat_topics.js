@@ -272,6 +272,7 @@ export function createTopicsDrawer({
       role: "dialog",
       "aria-label": "Channel topics",
       "aria-hidden": "true",
+      inert: true,
     },
     el(
       "div",
@@ -602,6 +603,11 @@ export function createTopicsDrawer({
     isOpen = Boolean(next);
     drawer.classList.toggle("open", isOpen);
     drawer.setAttribute("aria-hidden", isOpen ? "false" : "true");
+    if (isOpen) {
+      drawer.removeAttribute("inert");
+    } else {
+      drawer.setAttribute("inert", "");
+    }
     backdrop.classList.toggle("hidden", !isOpen);
     if (isOpen) {
       render();

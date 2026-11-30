@@ -24,6 +24,7 @@ import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, start
 import {
   classifyChatComposerKey,
   classifyWidgetAction,
+  computeCenteredScrollTop,
   computeComposerHeight,
   formatActivityHeadline,
   formatElapsedSince,
@@ -36,9 +37,11 @@ import {
   renderSandboxRunCard,
   renderToolStepsDisclosure,
   resolveInitialFocusedTopic,
+  scrollMessageIntoContainer,
 } from "./web/chat.js";
 import {
   canMergeTopics,
+  createTopicsDrawer,
   filterTopicsForAutocomplete,
   findTopicTrigger,
   formatTopicStatusText,
@@ -209,6 +212,12 @@ function createMockDOM() {
     }
     getAttribute(k) {
       return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    hasAttribute(k) {
+      return this.attributes.has(k);
     }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -1573,4 +1582,100 @@ test("renderSandboxRunCard builds collapsible execution card with code, stdout, 
     assert.ok(body.textContent.includes("print(1+1)"));
     assert.ok(body.textContent.includes("out/chart.png"));
   });
+});
+
+test("computeCenteredScrollTop and scrollMessageIntoContainer scroll only the message container", () => {
+  const makeRectTarget = (topInDoc, height) => ({
+    offsetTop: topInDoc,
+    offsetHeight: height,
+    getBoundingClientRect: () => ({ top: topInDoc, height }),
+    scrollIntoView: () => {
+      throw new Error("scrollIntoView must not be called");
+    },
+  });
+
+  // Mid-stream message centers inside container using getBoundingClientRect().
+  const midContainer = {
+    scrollTop: 500,
+    clientHeight: 600,
+    scrollHeight: 3000,
+    getBoundingClientRect: () => ({ top: 100, height: 600 }),
+  };
+  // Relative top = 500 + (900 - 100) = 1300; desired = 1300 - (600 - 80) / 2 = 1040.
+  const midTarget = makeRectTarget(900, 80);
+  assert.equal(computeCenteredScrollTop(midContainer, midTarget), 1040);
+
+  // Bottom message (e.g. fresh Discord deep link) clamps to maxScroll without overflowing ancestors.
+  const bottomContainer = {
+    scrollTop: 0,
+    clientHeight: 600,
+    scrollHeight: 2000,
+    getBoundingClientRect: () => ({ top: 0, height: 600 }),
+  };
+  const bottomTarget = makeRectTarget(1900, 80);
+  assert.equal(computeCenteredScrollTop(bottomContainer, bottomTarget), 1400);
+  scrollMessageIntoContainer(bottomContainer, bottomTarget, { behavior: "auto" });
+  assert.equal(bottomContainer.scrollTop, 1400);
+
+  // Top message clamps to 0.
+  const topContainer = {
+    scrollTop: 0,
+    clientHeight: 600,
+    scrollHeight: 2000,
+    getBoundingClientRect: () => ({ top: 0, height: 600 }),
+  };
+  const topTarget = makeRectTarget(10, 60);
+  assert.equal(computeCenteredScrollTop(topContainer, topTarget), 0);
+
+  // Message taller than clientHeight aligns to its top edge.
+  const tallTarget = makeRectTarget(750, 900);
+  assert.equal(computeCenteredScrollTop(topContainer, tallTarget), 750);
+
+  // Smooth scrolling uses container.scrollTo when available; auto sets scrollTop directly.
+  const scrollToCalls = [];
+  const smoothContainer = {
+    scrollTop: 0,
+    clientHeight: 600,
+    scrollHeight: 2000,
+    getBoundingClientRect: () => ({ top: 0, height: 600 }),
+    scrollTo: (opts) => scrollToCalls.push(opts),
+  };
+  scrollMessageIntoContainer(smoothContainer, makeRectTarget(1000, 100), { behavior: "smooth" });
+  assert.deepEqual(scrollToCalls, [{ top: 750, behavior: "smooth" }]);
+  assert.equal(smoothContainer.scrollTop, 0);
+});
+
+test("createTopicsDrawer starts closed and inert and toggles aria-hidden/inert cleanly", async () => {
+  await withMockDOM(() => {
+    const drawerApi = createTopicsDrawer({});
+    const el = drawerApi.drawerEl;
+    assert.equal(drawerApi.isOpen(), false);
+    assert.equal(el.classList.contains("open"), false);
+    assert.equal(el.getAttribute("aria-hidden"), "true");
+    assert.equal(el.hasAttribute("inert"), true);
+
+    drawerApi.setOpen(true);
+    assert.equal(drawerApi.isOpen(), true);
+    assert.equal(el.classList.contains("open"), true);
+    assert.equal(el.getAttribute("aria-hidden"), "false");
+    assert.equal(el.hasAttribute("inert"), false);
+
+    drawerApi.setOpen(false);
+    assert.equal(drawerApi.isOpen(), false);
+    assert.equal(el.classList.contains("open"), false);
+    assert.equal(el.getAttribute("aria-hidden"), "true");
+    assert.equal(el.hasAttribute("inert"), true);
+  });
+});
+
+test("chat.js avoids scrollIntoView and app.css clips chat containers and hides closed drawer", () => {
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  assert.equal(chatJS.includes("scrollIntoView("), false, "chat.js must not call scrollIntoView()");
+
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  assert.match(css, /html\.view-chat\s+\.app-shell\s*\{[^}]*overflow:\s*clip;/s);
+  assert.match(css, /html\.view-chat\s+\.main-content\s*\{[^}]*overflow:\s*clip;/s);
+  assert.match(css, /\.chat-shell\s*\{[^}]*overflow:\s*clip;/s);
+  assert.match(css, /\.topics-drawer\s*\{[^}]*visibility:\s*hidden;/s);
+  assert.match(css, /\.topics-drawer\.open\s*\{[^}]*visibility:\s*visible;/s);
 });

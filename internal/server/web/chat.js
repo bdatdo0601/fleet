@@ -104,6 +104,45 @@ export function resolveInitialFocusedTopic({ isEventsFeed = false, parsedSub = n
 }
 
 /**
+ * Compute clamped scrollTop to center targetEl within container without scrolling ancestors.
+ */
+export function computeCenteredScrollTop(container, targetEl) {
+  if (!container || !targetEl) {
+    return null;
+  }
+  let targetTop;
+  let targetHeight;
+  if (typeof container.getBoundingClientRect === "function" && typeof targetEl.getBoundingClientRect === "function") {
+    const cRect = container.getBoundingClientRect();
+    const tRect = targetEl.getBoundingClientRect();
+    targetTop = (container.scrollTop || 0) + (tRect.top - cRect.top);
+    targetHeight = tRect.height || targetEl.offsetHeight || 0;
+  } else {
+    targetTop = targetEl.offsetTop || 0;
+    targetHeight = targetEl.offsetHeight || 0;
+  }
+  const viewHeight = container.clientHeight || 0;
+  const maxScroll = Math.max(0, (container.scrollHeight || 0) - viewHeight);
+  const desired = targetTop - Math.max(0, (viewHeight - targetHeight) / 2);
+  return Math.max(0, Math.min(maxScroll, Math.round(desired)));
+}
+
+/**
+ * Scroll targetEl into view inside container without scrolling outer layout containers.
+ */
+export function scrollMessageIntoContainer(container, targetEl, { behavior = "auto" } = {}) {
+  const top = computeCenteredScrollTop(container, targetEl);
+  if (top === null) {
+    return;
+  }
+  if (behavior === "smooth" && typeof container.scrollTo === "function") {
+    container.scrollTo({ top, behavior: "smooth" });
+    return;
+  }
+  container.scrollTop = top;
+}
+
+/**
  * Reconcile message DOM nodes in exact array order while preserving unchanged nodes.
  */
 export function reconcileMessageNodes(container, renderedMap, items, getId, getKey, buildNode) {
@@ -2899,7 +2938,7 @@ export async function renderChat(main, ctx, sub) {
             onclick: () => {
               const targetEl = msgItemsEl.querySelector(`[data-msg-id="${m.reply_to_id}"]`);
               if (targetEl) {
-                targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                scrollMessageIntoContainer(msgListEl, targetEl, { behavior: "smooth" });
                 targetEl.classList.add("chat-msg-highlight");
                 setTimeout(() => targetEl.classList.remove("chat-msg-highlight"), 1400);
               }
@@ -3253,7 +3292,7 @@ export async function renderChat(main, ctx, sub) {
     const targetEl = msgItemsEl.querySelector(`[data-msg-id="${safeID}"]`);
     if (targetEl) {
       jumpedToMsg = true;
-      targetEl.scrollIntoView({ behavior: "auto", block: "center" });
+      scrollMessageIntoContainer(msgListEl, targetEl, { behavior: "auto" });
       targetEl.classList.add("chat-msg-highlight");
       setTimeout(() => targetEl.classList.remove("chat-msg-highlight"), 2000);
     } else {

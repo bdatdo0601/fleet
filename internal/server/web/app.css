@@ -1688,6 +1688,7 @@ html.view-chat .app-shell {
   height: var(--vvh, 100dvh);
   min-height: 0;
   overflow: hidden;
+  overflow: clip;
 }
 
 html.view-chat .topbar,
@@ -1704,6 +1705,7 @@ html.view-chat .main-content {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overflow: clip;
 }
 
 .chat-shell {
@@ -1714,6 +1716,8 @@ html.view-chat .main-content {
   width: 100%;
   height: 100%;
   background: var(--bg);
+  overflow: hidden;
+  overflow: clip;
 }
 
 .chat-topbar {
@@ -3430,13 +3434,16 @@ html.view-chat .toast-container {
   z-index: 60;
   display: flex;
   flex-direction: column;
+  visibility: hidden;
   transform: translateX(100%);
-  transition: transform 0.18s ease-out;
+  transition: transform 0.18s ease-out, visibility 0s linear 0.18s;
   pointer-events: none;
 }
 
 .topics-drawer.open {
+  visibility: visible;
   transform: translateX(0);
+  transition: transform 0.18s ease-out, visibility 0s linear 0s;
   pointer-events: auto;
 }
 
