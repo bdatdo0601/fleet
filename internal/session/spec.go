@@ -334,6 +334,8 @@ func buildClaudeArgs(name, directory, selfBin, resumeID, prompt string, pol Poli
 	return args, nil
 }
 
+const agyAutoSettingsJSON = `{"enableTerminalSandbox":true,"toolPermission":"proceed-in-sandbox"}`
+
 func buildAgyArgs(resumeID, prompt string, pol Policy) []string {
 	var args []string
 	switch pol {
@@ -342,7 +344,9 @@ func buildAgyArgs(resumeID, prompt string, pol Policy) []string {
 	case PolicyBypass:
 		args = append(args, "--dangerously-skip-permissions")
 	default:
-		args = append(args, "--mode", "auto")
+		// --mode auto is unavailable on business/enterprise Google accounts and silently downgrades to manual default mode.
+		// Use accept-edits + sandboxed tool execution instead, which works across personal and work accounts.
+		args = append(args, "--mode", "accept-edits", "--sandbox", "--settings", agyAutoSettingsJSON)
 	}
 	args = append(args, "--remote-control")
 	if resumeID != "" {

@@ -437,7 +437,7 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	}
 	se.waitTmuxReady("agy", "beta")
 	agyRec := se.readRecord("agy", "beta")
-	if !slices.Equal(agyRec.Args, []string{"--mode", "auto", "--remote-control"}) {
+	if !slices.Equal(agyRec.Args, []string{"--mode", "accept-edits", "--sandbox", "--settings", agyAutoSettingsJSON, "--remote-control"}) {
 		t.Fatalf("unexpected agy args: %v", agyRec.Args)
 	}
 
@@ -947,7 +947,7 @@ func TestAutoAndBypassPoliciesAcrossHarnesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(aAuto, []string{"--mode", "auto", "--remote-control", "--prompt-interactive", "fix"}) {
+	if !slices.Equal(aAuto, []string{"--mode", "accept-edits", "--sandbox", "--settings", agyAutoSettingsJSON, "--remote-control", "--prompt-interactive", "fix"}) {
 		t.Fatalf("unexpected agy default auto args: %v", aAuto)
 	}
 	aBypass, err := BuildHarnessArgs(aSpec, "s2", "/bin/fleet", "", "fix", PolicyBypass)
