@@ -33,7 +33,7 @@ func TestOutboxKeepsCriticalSectionOrder(t *testing.T) {
 	d := newOutboxTestDaemon(t)
 	cwd := t.TempDir()
 
-	d.ProcessHook(HookEnvelope{Harness: "claude", RawID: "r1", CWD: cwd, State: "working"})
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "claude", RawID: "r1", CWD: cwd, State: "working"})
 	d.mu.Lock()
 	queuedOffline := len(d.out)
 	d.mu.Unlock()
@@ -42,13 +42,13 @@ func TestOutboxKeepsCriticalSectionOrder(t *testing.T) {
 	}
 
 	gen, _ := d.openOutbox()
-	d.ProcessHook(HookEnvelope{
+	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "claude", RawID: "r1", CWD: cwd, State: "waiting_permission",
 		PendingAction: map[string]string{"kind": "permission", "tool": "Bash"},
 	})
-	d.Reconcile()
+	d.Reconcile(t.Context())
 	d.closeTrackedSession("r1", "session_end_hook")
-	d.reconcileOne("r1") // after close: must not emit
+	d.reconcileOne(t.Context(), "r1") // after close: must not emit
 	d.enqueueForGen(gen+1, agents.NodeFrame{Type: "rpc_resp"})
 
 	d.mu.Lock()
@@ -63,7 +63,7 @@ func TestOutboxKeepsCriticalSectionOrder(t *testing.T) {
 	}
 
 	d.closeOutbox(gen)
-	d.ProcessHook(HookEnvelope{Harness: "claude", RawID: "r2", CWD: cwd, State: "working"})
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "claude", RawID: "r2", CWD: cwd, State: "working"})
 	d.mu.Lock()
 	n := len(d.out)
 	d.mu.Unlock()

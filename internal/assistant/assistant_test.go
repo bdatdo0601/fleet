@@ -3278,7 +3278,7 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 	if len(activeRunsAtDone) != 0 {
 		t.Fatalf("expected activeRuns to already be empty on message_done, got %+v", activeRunsAtDone)
 	}
-	if gotDoneMsg == nil || gotDoneMsg.Content != "Found it." {
+	if gotDoneMsg.Content != "Found it." {
 		t.Fatalf("unexpected message_done payload: %+v", gotDoneMsg)
 	}
 	var foundStepsWidget bool

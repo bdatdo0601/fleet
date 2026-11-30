@@ -367,11 +367,10 @@ func ParseSkillFrontmatter(slug, content string) Skill {
 	rest := strings.TrimPrefix(trimmed, "---")
 	rest = strings.TrimPrefix(rest, "\r\n")
 	rest = strings.TrimPrefix(rest, "\n")
-	end := strings.Index(rest, "\n---")
-	if end < 0 {
+	fm, _, ok := strings.Cut(rest, "\n---")
+	if !ok {
 		return sk
 	}
-	fm := rest[:end]
 	listField := ""
 	for line := range strings.SplitSeq(fm, "\n") {
 		raw := strings.TrimSpace(line)
@@ -379,15 +378,7 @@ func ParseSkillFrontmatter(slug, content string) Skill {
 			continue
 		}
 		if listField != "" && strings.HasPrefix(raw, "- ") {
-			item := strings.Trim(strings.TrimSpace(raw[2:]), `"'`)
-			switch listField {
-			case "tags":
-				if item != "" {
-					sk.Tags = append(sk.Tags, item)
-				}
-			case "mcp_servers":
-				sk.MCPServers = appendUniqueString(sk.MCPServers, strings.ToLower(item))
-			}
+			appendFrontmatterListItem(&sk, listField, strings.Trim(strings.TrimSpace(raw[2:]), `"'`))
 			continue
 		}
 		listField = ""
@@ -397,43 +388,63 @@ func ParseSkillFrontmatter(slug, content string) Skill {
 		}
 		k = strings.ToLower(strings.TrimSpace(k))
 		val = strings.Trim(strings.TrimSpace(val), `"'`)
-		switch k {
-		case "name":
-			if val != "" {
-				sk.Name = val
-			}
-		case "description":
-			sk.Description = val
-		case "model":
-			sk.Model = val
-		case "approval":
-			sk.Approval = val
-		case "sync_to_fleet":
-			sk.SyncToFleet = strings.EqualFold(val, "true")
-		case "tags":
-			if val == "" {
-				listField = "tags"
-			} else {
-				val = strings.Trim(val, "[]")
-				for t := range strings.SplitSeq(val, ",") {
-					if clean := strings.Trim(strings.TrimSpace(t), `"'`); clean != "" {
-						sk.Tags = append(sk.Tags, clean)
-					}
-				}
-			}
-		case "mcp_servers":
-			if val == "" {
-				listField = "mcp_servers"
-			} else {
-				val = strings.Trim(val, "[]")
-				for s := range strings.SplitSeq(val, ",") {
-					clean := strings.ToLower(strings.Trim(strings.TrimSpace(s), `"'`))
-					sk.MCPServers = appendUniqueString(sk.MCPServers, clean)
-				}
-			}
-		}
+		listField = applyFrontmatterField(&sk, k, val)
 	}
 	return sk
+}
+
+func appendFrontmatterListItem(sk *Skill, field, item string) {
+	switch field {
+	case "tags":
+		if item != "" {
+			sk.Tags = append(sk.Tags, item)
+		}
+	case "mcp_servers":
+		sk.MCPServers = appendUniqueString(sk.MCPServers, strings.ToLower(item))
+	}
+}
+
+func parseFrontmatterList(val string, lower bool) []string {
+	val = strings.Trim(val, "[]")
+	var out []string
+	for s := range strings.SplitSeq(val, ",") {
+		clean := strings.Trim(strings.TrimSpace(s), `"'`)
+		if lower {
+			clean = strings.ToLower(clean)
+		}
+		out = appendUniqueString(out, clean)
+	}
+	return out
+}
+
+func applyFrontmatterField(sk *Skill, k, val string) string {
+	switch k {
+	case "name":
+		if val != "" {
+			sk.Name = val
+		}
+	case "description":
+		sk.Description = val
+	case "model":
+		sk.Model = val
+	case "approval":
+		sk.Approval = val
+	case "sync_to_fleet":
+		sk.SyncToFleet = strings.EqualFold(val, "true")
+	case "tags":
+		if val == "" {
+			return "tags"
+		}
+		sk.Tags = append(sk.Tags, parseFrontmatterList(val, false)...)
+	case "mcp_servers":
+		if val == "" {
+			return "mcp_servers"
+		}
+		for _, srv := range parseFrontmatterList(val, true) {
+			sk.MCPServers = appendUniqueString(sk.MCPServers, srv)
+		}
+	}
+	return ""
 }
 
 // ListSkills returns metadata for all _skills/*/SKILL.md files.

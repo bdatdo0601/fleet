@@ -54,14 +54,6 @@ func FindSessionTranscript(harness, fullRawID, cwd string) string {
 	return transcript.FindSession(harness, fullRawID, cwd)
 }
 
-func fmtTool(name string, args any) string {
-	return transcript.FmtTool(name, args)
-}
-
-func normalizeTailLengths(tail []agents.TailItem) {
-	transcript.NormalizeTailLengths(tail)
-}
-
 // ReadTranscriptTail reads up to the last maxItems normalized events from a harness transcript JSONL.
 func ReadTranscriptTail(harness, transcriptPath, cwd string, maxItems int) (string, []agents.TailItem) {
 	return transcript.ReadTail(harness, transcriptPath, cwd, maxItems)

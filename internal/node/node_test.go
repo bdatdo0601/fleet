@@ -84,7 +84,7 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 			}
 			return []session.AgyAppSessionInfo{{Name: "agy-one", ConversationID: convID, Directory: t.TempDir()}}
 		},
-		CheckAgyStatusFn: func(id string) (session.AgyConversationStatus, error) {
+		CheckAgyStatusFn: func(_ string) (session.AgyConversationStatus, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			return session.AgyConversationStatus{Archived: archived, Title: "Redesign Chat"}, nil
@@ -179,7 +179,7 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 	}
 
 	// Hook registers Claude session with UDS socket path.
-	d.ProcessHook(HookEnvelope{
+	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness:      "claude",
 		Event:        "SessionStart",
 		RawID:        "claude-1234",
@@ -221,7 +221,7 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 	}
 
 	// Spawn with explicit tmux backend succeeds; claude:app fails fast with capability_unsupported.
-	spRes, spCapErr, spErr := d.execSpawn(agents.NodeSpawnParams{
+	spRes, spCapErr, spErr := d.execSpawn(t.Context(), agents.NodeSpawnParams{
 		Harness:  "claude",
 		Backend:  agents.BackendTmux,
 		Name:     "worker-1",
@@ -230,7 +230,7 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 	if spErr != nil || spCapErr != nil || spRes.Backend != agents.BackendTmux {
 		t.Fatalf("expected tmux spawn, got res=%+v capErr=%v err=%v", spRes, spCapErr, spErr)
 	}
-	_, spCapErr, _ = d.execSpawn(agents.NodeSpawnParams{
+	_, spCapErr, _ = d.execSpawn(t.Context(), agents.NodeSpawnParams{
 		Harness:  "claude",
 		Backend:  agents.BackendApp,
 		Name:     "worker-2",
@@ -286,7 +286,7 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 		APIURL:            srv.URL,
 		ProbeProvidersFn:  agents.DefaultProviderProfiles,
 		ReconcileInterval: time.Hour,
-		CheckAgyStatusFn: func(id string) (session.AgyConversationStatus, error) {
+		CheckAgyStatusFn: func(_ string) (session.AgyConversationStatus, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			return session.AgyConversationStatus{IsSubagent: isSub, ParentID: "parent-1"}, nil
@@ -304,7 +304,7 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	mu.Lock()
 	isSub = true
 	mu.Unlock()
-	d.ProcessHook(HookEnvelope{
+	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "antigravity",
 		Event:   "PreToolUse",
 		RawID:   "sub-direct",
@@ -322,7 +322,7 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	mu.Lock()
 	isSub = false
 	mu.Unlock()
-	d.ProcessHook(HookEnvelope{
+	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "antigravity",
 		Event:   "PreToolUse",
 		RawID:   "sub-late",
@@ -338,7 +338,7 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	mu.Lock()
 	isSub = true
 	mu.Unlock()
-	d.Reconcile()
+	d.Reconcile(t.Context())
 	time.Sleep(50 * time.Millisecond)
 
 	allAfter, _ := hub.ListSessions("", "", "", "", true)
@@ -438,7 +438,7 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 	go func() { _ = d.Run(t.Context()) }()
 
 	cwd := t.TempDir()
-	d.ProcessHook(HookEnvelope{
+	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness:   "claude",
 		Event:     "PostToolUseFailure",
 		RawID:     "cl-err-1",

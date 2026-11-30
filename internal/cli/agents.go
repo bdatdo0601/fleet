@@ -681,6 +681,55 @@ func registerAgentWatch(api, callerSID, target, targetDev, targetName string, ev
 	return &resp.Watch, nil
 }
 
+func readSpawnPrompt(cio *IO, promptFlag, promptFile string, useStdin bool) (string, error) {
+	if promptFile != "" {
+		b, err := os.ReadFile(promptFile)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	if useStdin {
+		stdinR := cio.Stdin
+		if stdinR == nil {
+			stdinR = os.Stdin
+		}
+		b, err := io.ReadAll(io.LimitReader(stdinR, 512*1024))
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
+	return promptFlag, nil
+}
+
+func printSpawnResult(cio *IO, jsonOut bool, res core.SpawnAgentResult, watch *agents.Watch) error {
+	if jsonOut {
+		if watch != nil {
+			return writeJSONOut(cio.Stdout, map[string]any{
+				"session_id":    res.SessionID,
+				"target_device": res.TargetDevice,
+				"harness":       res.Harness,
+				"backend":       res.Backend,
+				"session_name":  res.SessionName,
+				"repo_path":     res.RepoPath,
+				"raw_id":        res.RawID,
+				"status":        res.Status,
+				"worker_online": res.WorkerOnline,
+				"session":       res.Session,
+				"watch":         watch,
+			})
+		}
+		return writeJSONOut(cio.Stdout, res)
+	}
+	cio.printf("spawned %s (harness=%s backend=%s device=%s repo=%s)\n",
+		cmp.Or(res.SessionID, res.SessionName), res.Harness, res.Backend, res.TargetDevice, res.RepoPath)
+	if watch != nil {
+		cio.printf("watching %s -> %s (id=%s)\n", watch.TargetName, watch.WatcherSession, watch.ID)
+	}
+	return nil
+}
+
 func cmdAgentsSpawn(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("agents spawn", flag.ContinueOnError)
 	harness := fs.String("harness", "", "provider/harness (claude|agy|codex)")
@@ -724,23 +773,9 @@ func cmdAgentsSpawn(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
-	promptText := *promptFlag
-	if *promptFile != "" {
-		b, rErr := os.ReadFile(*promptFile)
-		if rErr != nil {
-			return rErr
-		}
-		promptText = string(b)
-	} else if *useStdin {
-		stdinR := cio.Stdin
-		if stdinR == nil {
-			stdinR = os.Stdin
-		}
-		b, rErr := io.ReadAll(io.LimitReader(stdinR, 512*1024))
-		if rErr != nil {
-			return rErr
-		}
-		promptText = strings.TrimRight(string(b), "\r\n")
+	promptText, err := readSpawnPrompt(cio, *promptFlag, *promptFile, *useStdin)
+	if err != nil {
+		return err
 	}
 	var watchEvents []string
 	if *watchOn != "" {
@@ -781,30 +816,7 @@ func cmdAgentsSpawn(args []string, cio *IO) error {
 			watch = w
 		}
 	}
-	if *jsonOut {
-		if watch != nil {
-			return writeJSONOut(cio.Stdout, map[string]any{
-				"session_id":    res.SessionID,
-				"target_device": res.TargetDevice,
-				"harness":       res.Harness,
-				"backend":       res.Backend,
-				"session_name":  res.SessionName,
-				"repo_path":     res.RepoPath,
-				"raw_id":        res.RawID,
-				"status":        res.Status,
-				"worker_online": res.WorkerOnline,
-				"session":       res.Session,
-				"watch":         watch,
-			})
-		}
-		return writeJSONOut(cio.Stdout, res)
-	}
-	cio.printf("spawned %s (harness=%s backend=%s device=%s repo=%s)\n",
-		cmp.Or(res.SessionID, res.SessionName), res.Harness, res.Backend, res.TargetDevice, res.RepoPath)
-	if watch != nil {
-		cio.printf("watching %s -> %s (id=%s)\n", watch.TargetName, watch.WatcherSession, watch.ID)
-	}
-	return nil
+	return printSpawnResult(cio, *jsonOut, res, watch)
 }
 
 func cmdAgentsClose(args []string, cio *IO) error {
@@ -1182,6 +1194,73 @@ func printRoutingConfig(cfg agents.RoutingConfig, cio *IO) {
 	}
 }
 
+func cmdAgentsRoutingWorkspace(api string, sub []string, cio *IO) error {
+	var cur struct {
+		Config agents.RoutingConfig `json:"config"`
+	}
+	if err := client.Call(api, http.MethodGet, "/v1/agents/config", nil, 15*time.Second, nil, &cur); err != nil {
+		return err
+	}
+	devs := map[string]agents.DeviceWorkspace{}
+	maps.Copy(devs, cur.Config.Devices)
+	switch {
+	case len(sub) == 2 && sub[0] == "rm":
+		delete(devs, sub[1])
+	case len(sub) == 2:
+		devs[sub[0]] = agents.DeviceWorkspace{WorkspaceDir: sub[1]}
+	default:
+		return fmt.Errorf("usage: fleet agents routing workspace DEVICE DIR | workspace rm DEVICE")
+	}
+	var resp struct {
+		Config agents.RoutingConfig `json:"config"`
+	}
+	if err := client.Call(api, http.MethodPost, "/v1/agents/config", agents.RoutingConfigUpdate{
+		Devices: devs,
+	}, 15*time.Second, nil, &resp); err != nil {
+		return err
+	}
+	printRoutingConfig(resp.Config, cio)
+	return nil
+}
+
+func cmdAgentsRoutingDefault(api string, args []string, cio *IO) error {
+	fs := flag.NewFlagSet("agents routing default", flag.ContinueOnError)
+	devicesFlag := fs.String("devices", "", "comma-separated default devices")
+	strategyFlag := fs.String("strategy", "", "routing strategy (least_agents|round_robin)")
+	policyFlag := fs.String("policy", "", "default permission policy (auto|bypass|safe)")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("usage: fleet agents routing default [--devices D1,D2] [--strategy S] [--policy P]")
+	}
+	upd := agents.RoutingConfigUpdate{}
+	if *devicesFlag != "" {
+		var list []string
+		for d := range strings.SplitSeq(*devicesFlag, ",") {
+			if trim := strings.TrimSpace(d); trim != "" {
+				list = append(list, trim)
+			}
+		}
+		upd.DefaultDevices = &list
+	}
+	if *strategyFlag != "" {
+		upd.DefaultStrategy = strategyFlag
+	}
+	if *policyFlag != "" {
+		upd.DefaultPolicy = policyFlag
+	}
+	var resp struct {
+		Config agents.RoutingConfig `json:"config"`
+	}
+	if err := client.Call(api, http.MethodPost, "/v1/agents/config", upd, 15*time.Second, nil, &resp); err != nil {
+		return err
+	}
+	printRoutingConfig(resp.Config, cio)
+	return nil
+}
+
 func cmdAgentsRouting(args []string, cio *IO) error {
 	api, err := client.ResolveAPI("")
 	if err != nil {
@@ -1199,68 +1278,9 @@ func cmdAgentsRouting(args []string, cio *IO) error {
 	}
 	switch args[0] {
 	case "workspace":
-		sub := args[1:]
-		var cur struct {
-			Config agents.RoutingConfig `json:"config"`
-		}
-		if err := client.Call(api, http.MethodGet, "/v1/agents/config", nil, 15*time.Second, nil, &cur); err != nil {
-			return err
-		}
-		devs := map[string]agents.DeviceWorkspace{}
-		maps.Copy(devs, cur.Config.Devices)
-		if len(sub) == 2 && sub[0] == "rm" {
-			delete(devs, sub[1])
-		} else if len(sub) == 2 {
-			devs[sub[0]] = agents.DeviceWorkspace{WorkspaceDir: sub[1]}
-		} else {
-			return fmt.Errorf("usage: fleet agents routing workspace DEVICE DIR | workspace rm DEVICE")
-		}
-		var resp struct {
-			Config agents.RoutingConfig `json:"config"`
-		}
-		if err := client.Call(api, http.MethodPost, "/v1/agents/config", agents.RoutingConfigUpdate{
-			Devices: devs,
-		}, 15*time.Second, nil, &resp); err != nil {
-			return err
-		}
-		printRoutingConfig(resp.Config, cio)
-		return nil
+		return cmdAgentsRoutingWorkspace(api, args[1:], cio)
 	case "default":
-		fs := flag.NewFlagSet("agents routing default", flag.ContinueOnError)
-		devicesFlag := fs.String("devices", "", "comma-separated default devices")
-		strategyFlag := fs.String("strategy", "", "routing strategy (least_agents|round_robin)")
-		policyFlag := fs.String("policy", "", "default permission policy (auto|bypass|safe)")
-		pos, err := parseFlagsInterspersed(fs, args[1:])
-		if err != nil {
-			return err
-		}
-		if len(pos) > 0 {
-			return fmt.Errorf("usage: fleet agents routing default [--devices D1,D2] [--strategy S] [--policy P]")
-		}
-		upd := agents.RoutingConfigUpdate{}
-		if *devicesFlag != "" {
-			var list []string
-			for d := range strings.SplitSeq(*devicesFlag, ",") {
-				if trim := strings.TrimSpace(d); trim != "" {
-					list = append(list, trim)
-				}
-			}
-			upd.DefaultDevices = &list
-		}
-		if *strategyFlag != "" {
-			upd.DefaultStrategy = strategyFlag
-		}
-		if *policyFlag != "" {
-			upd.DefaultPolicy = policyFlag
-		}
-		var resp struct {
-			Config agents.RoutingConfig `json:"config"`
-		}
-		if err := client.Call(api, http.MethodPost, "/v1/agents/config", upd, 15*time.Second, nil, &resp); err != nil {
-			return err
-		}
-		printRoutingConfig(resp.Config, cio)
-		return nil
+		return cmdAgentsRoutingDefault(api, args[1:], cio)
 	default:
 		return fmt.Errorf("usage: fleet agents routing ls | workspace DEVICE DIR | workspace rm DEVICE | default [--devices D1,D2]")
 	}

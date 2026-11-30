@@ -1020,7 +1020,7 @@ func TestCuratorOllamaReasoningEffortFallbackAndRetryEvents(t *testing.T) {
 	var decisionCalls int
 	var emitted []string
 
-	cur.SetOnEvent(func(kind, scope, key, detail string) {
+	cur.SetOnEvent(func(kind, scope, key, _ string) {
 		mu.Lock()
 		emitted = append(emitted, kind+":"+scope+"/"+key)
 		mu.Unlock()

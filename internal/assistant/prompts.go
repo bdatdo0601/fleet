@@ -242,32 +242,8 @@ func readSoulAndStyle(v *Vault) string {
 	return soul
 }
 
-func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
-	v, _ := e.vault()
-	var reflections, observations, fleetCtx string
-	var skills []Skill
-	if v != nil {
-		reflections, _ = v.ReadFile("_agent/memory/REFLECTIONS.md")
-		observations, _ = v.ReadFile("_agent/memory/OBSERVATIONS.md")
-		skills, _ = v.ListSkills()
-	}
-	if e.deps != nil {
-		fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
-	}
-	var sysStatic strings.Builder
-	sysStatic.WriteString(readSoulAndStyle(v))
-	sysStatic.WriteString("\nCurrent UTC time: " + time.Now().UTC().Format(time.RFC3339) + "\n")
-	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
-	sysStatic.WriteString("\n## Channel & Alerting Discipline\n")
-	sysStatic.WriteString("- `#general` is the user's calm chat and high-signal alert space: avoid noisy agent churn or speculative pings here.\n")
-	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant. If a spawned session says it is waiting on \"the lighthouse session\" or \"the assistant\", it means you.\n")
-	sysStatic.WriteString("- On `[agent_watch]` wakeups where a session went `idle` only while waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` (suppressed from chat) and NEVER send a status-check `fleet_follow_up`.\n")
-	sysStatic.WriteString("- Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.\n")
-	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
-	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
-	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
-	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, `fleet_events_mute` to snooze/mute noisy patterns, and `fleet_memory_proposals` for memory updates.\n" + buildBiasToActionPromptSection())
-	sysStatic.WriteString("\n## Skills Catalog\n")
+func writeSkillsCatalogSection(b *strings.Builder, cfg Config, skills []Skill) {
+	b.WriteString("\n## Skills Catalog\n")
 	if len(skills) > 0 {
 		for _, sk := range skills {
 			var tags []string
@@ -281,21 +257,49 @@ func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel,
 			if len(tags) > 0 {
 				extra = " (" + strings.Join(tags, "; ") + ")"
 			}
-			fmt.Fprintf(&sysStatic, "- %s%s: %s\n", sk.Name, extra, cmp.Or(sk.Description, "(no description)"))
+			fmt.Fprintf(b, "- %s%s: %s\n", sk.Name, extra, cmp.Or(sk.Description, "(no description)"))
 		}
 	} else {
-		sysStatic.WriteString("- (no installed skills yet)\n")
+		b.WriteString("- (no installed skills yet)\n")
 	}
-	sysStatic.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files — reading a skill automatically activates any `on_demand` MCP servers listed in its `mcp_servers` frontmatter for the rest of the turn and topic. Use `skill_search` + `skill_fetch` to discover/preview `skills.sh` or GitHub (`owner/repo@skill`) playbooks, `skill_install` (approval-gated, direct chat only) to install bundles, `skill_write` to author or adapt skills to Fleet tools, and `skill_remove` to uninstall. Bundled skill scripts are non-executable on the host and must only be inspected or run inside `sandbox_exec` if needed.\n")
-	sysStatic.WriteString("When asked to audit or reorganize skills and MCPs to reduce context bloat, inspect `mcp_list` (which includes `load_mode` and `skill_bindings`) and `skill_list`: keep everyday core MCPs on `load_mode: \"default\"`, move specialized MCPs to `load_mode: \"on_demand\"` via partial `mcp_configure(name, load_mode=\"on_demand\")`, and bind them in focused `SKILL.md` frontmatter (`mcp_servers: [...]`) with `skill_write`.\n")
-	sysStatic.WriteString("Use `mcp_restart` to restart a configured stdio or HTTP MCP server and re-discover its tools immediately (e.g., after updating an MCP binary/package or enabling a new server-side capability) without restarting `fleet serve`.\n")
-	if onDemandSection := buildOnDemandMCPPromptSection(e.Config(), skills); onDemandSection != "" {
-		sysStatic.WriteString(onDemandSection)
+	b.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files — reading a skill automatically activates any `on_demand` MCP servers listed in its `mcp_servers` frontmatter for the rest of the turn and topic. Use `skill_search` + `skill_fetch` to discover/preview `skills.sh` or GitHub (`owner/repo@skill`) playbooks, `skill_install` (approval-gated, direct chat only) to install bundles, `skill_write` to author or adapt skills to Fleet tools, and `skill_remove` to uninstall. Bundled skill scripts are non-executable on the host and must only be inspected or run inside `sandbox_exec` if needed.\n")
+	b.WriteString("When asked to audit or reorganize skills and MCPs to reduce context bloat, inspect `mcp_list` (which includes `load_mode` and `skill_bindings`) and `skill_list`: keep everyday core MCPs on `load_mode: \"default\"`, move specialized MCPs to `load_mode: \"on_demand\"` via partial `mcp_configure(name, load_mode=\"on_demand\")`, and bind them in focused `SKILL.md` frontmatter (`mcp_servers: [...]`) with `skill_write`.\n")
+	b.WriteString("Use `mcp_restart` to restart a configured stdio or HTTP MCP server and re-discover its tools immediately (e.g., after updating an MCP binary/package or enabling a new server-side capability) without restarting `fleet serve`.\n")
+	if onDemandSection := buildOnDemandMCPPromptSection(cfg, skills); onDemandSection != "" {
+		b.WriteString(onDemandSection)
 	}
+}
+
+func (e *Engine) buildPromptMessagesWithContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
+	v, _ := e.vault()
+	var reflections, observations, fleetCtx string
+	var skills []Skill
+	if v != nil {
+		reflections, _ = v.ReadFile("_agent/memory/REFLECTIONS.md")
+		observations, _ = v.ReadFile("_agent/memory/OBSERVATIONS.md")
+		skills, _ = v.ListSkills()
+	}
+	if e.deps != nil {
+		fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
+	}
+	cfg := e.Config()
+	var sysStatic strings.Builder
+	sysStatic.WriteString(readSoulAndStyle(v))
+	sysStatic.WriteString("\nCurrent UTC time: " + time.Now().UTC().Format(time.RFC3339) + "\n")
+	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
+	sysStatic.WriteString("\n## Channel & Alerting Discipline\n")
+	sysStatic.WriteString("- `#general` is the user's calm chat and high-signal alert space: avoid noisy agent churn or speculative pings here.\n")
+	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant. If a spawned session says it is waiting on \"the lighthouse session\" or \"the assistant\", it means you.\n")
+	sysStatic.WriteString("- On `[agent_watch]` wakeups where a session went `idle` only while waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` (suppressed from chat) and NEVER send a status-check `fleet_follow_up`.\n")
+	sysStatic.WriteString("- Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.\n")
+	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
+	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
+	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
+	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, `fleet_events_mute` to snooze/mute noisy patterns, and `fleet_memory_proposals` for memory updates.\n" + buildBiasToActionPromptSection())
+	writeSkillsCatalogSection(&sysStatic, cfg, skills)
 	if fleetCtx != "" {
 		sysStatic.WriteString("\n## Fleet Standing Memory\n" + fleetCtx + "\n")
 	}
-	cfg := e.Config()
 	var lh LighthouseWorkerStatus
 	if e.deps != nil {
 		lh = e.deps.LighthouseWorkerStatus()

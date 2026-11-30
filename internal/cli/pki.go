@@ -166,7 +166,7 @@ func activateNodeRuntime(cio *IO, owner, root, syncWorkDir string, serve bool) (
 		cio.info(fmt.Sprintf("configured agent skills & hooks (%d file(s))", len(mcpUpdated)))
 	}
 	if os.Geteuid() != 0 {
-		if _, _, nErr := installNodeLaunchAgent("auto", "", "setup", cio); nErr != nil {
+		if _, _, nErr := installNodeLaunchAgent("auto", "", "setup"); nErr != nil {
 			cio.printf("warning: fleet node LaunchAgent: %v\n", nErr)
 		}
 	} else {

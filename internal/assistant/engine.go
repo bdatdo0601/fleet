@@ -1948,23 +1948,17 @@ func (e *Engine) buildRunStartData(chID, model string, route turnRoute, opts tur
 	return startData
 }
 
-func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, source, userText, explicitModel string, opts turnOptions) error {
-	var skills []Skill
-	if v, err := e.vault(); err == nil && v != nil {
-		skills, _ = v.ListSkills()
-	}
-	tail, err := e.loadTurnTail(ch, opts)
-	if err != nil {
-		return err
-	}
-	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
-	if route.Escalate != nil {
-		return e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
-	}
-	model := route.Model
+func (e *Engine) prepareTurnMessages(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	tail []Message,
+	source, userText string,
+	opts turnOptions,
+) []ChatMessage {
 	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
 	clientCtxLine := e.buildTurnClientContextLine(source, opts)
-	if opts.TopicID != "" {
+	if opts.TopicID != "" && e.store != nil {
 		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
 			sessLine := "[Active Fleet sessions bound to this topic: " + strings.Join(top.ActiveSessions, ", ") + "]"
 			if clientCtxLine != "" {
@@ -2005,6 +1999,77 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			},
 		)
 	}
+	return msgs
+}
+
+func (e *Engine) streamTurnRound(
+	ctx context.Context,
+	cfg Config,
+	chID, topicID, activeKey, model string,
+	roundNum int,
+	msgs []ChatMessage,
+	tools []ToolSpec,
+	canBeSilent bool,
+) (ChatTurnResult, error) {
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Round = roundNum
+		r.Phase = "thinking"
+		r.ToolName = ""
+		r.ActiveTools = nil
+	})
+	streamed := false
+	streamingOpen := !canBeSilent
+	var deltaBuf strings.Builder
+	return e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
+		if delta == "" {
+			return
+		}
+		if !streamingOpen {
+			deltaBuf.WriteString(delta)
+			cur := deltaBuf.String()
+			if len(cur) <= 24 && couldMatchSilentPrefix(cur) {
+				return
+			}
+			streamingOpen = true
+			delta = cur
+			deltaBuf.Reset()
+		}
+		if !streamed {
+			streamed = true
+			e.updateActiveRun(activeKey, func(r *ActiveRun) {
+				r.Phase = "streaming"
+			})
+		}
+		e.publishEvent(StreamEvent{Type: "delta", ChannelID: chID, TopicID: topicID, Data: map[string]string{"delta": delta, "topic_id": topicID}})
+	})
+}
+
+func (e *Engine) finishSilentTurn(cfg Config, chID string, totalUsage StreamUsage, route turnRoute, opts turnOptions) {
+	e.recordTurnGrantUsage(cfg, chID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
+	e.publishEvent(StreamEvent{Type: "run_silent", ChannelID: chID, TopicID: opts.TopicID})
+	if opts.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: opts.TopicID})
+	}
+}
+
+func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, source, userText, explicitModel string, opts turnOptions) error {
+	var skills []Skill
+	if v, err := e.vault(); err == nil && v != nil {
+		skills, _ = v.ListSkills()
+	}
+	tail, err := e.loadTurnTail(ch, opts)
+	if err != nil {
+		return err
+	}
+	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
+	if route.Escalate != nil {
+		return e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
+	}
+	model := route.Model
+	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
 	tools := e.buildToolSpecs(ctx, ch.ID, opts.TopicID)
 	activeKey := runKey(ch.ID, opts.TopicID)
 
@@ -2030,37 +2095,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			return err
 		}
 		roundNum := round + 1
-		e.updateActiveRun(activeKey, func(r *ActiveRun) {
-			r.Round = roundNum
-			r.Phase = "thinking"
-			r.ToolName = ""
-			r.ActiveTools = nil
-		})
-		streamed := false
-		streamingOpen := !canBeSilent
-		var deltaBuf strings.Builder
-		turn, err := e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
-			if delta == "" {
-				return
-			}
-			if !streamingOpen {
-				deltaBuf.WriteString(delta)
-				cur := deltaBuf.String()
-				if len(cur) <= 24 && couldMatchSilentPrefix(cur) {
-					return
-				}
-				streamingOpen = true
-				delta = cur
-				deltaBuf.Reset()
-			}
-			if !streamed {
-				streamed = true
-				e.updateActiveRun(activeKey, func(r *ActiveRun) {
-					r.Phase = "streaming"
-				})
-			}
-			e.publishEvent(StreamEvent{Type: "delta", ChannelID: ch.ID, TopicID: opts.TopicID, Data: map[string]string{"delta": delta, "topic_id": opts.TopicID}})
-		})
+		turn, err := e.streamTurnRound(ctx, cfg, ch.ID, opts.TopicID, activeKey, model, roundNum, msgs, tools, canBeSilent)
 		if err != nil {
 			return err
 		}
@@ -2071,14 +2106,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 
 		if len(turn.ToolCalls) == 0 {
 			if isSilentTurnContent(source, turn.Content) {
-				e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
-				if opts.EventID > 0 {
-					e.clearActiveRunByEvent(opts.EventID)
-				}
-				e.publishEvent(StreamEvent{Type: "run_silent", ChannelID: ch.ID, TopicID: opts.TopicID})
-				if opts.TopicID != "" {
-					e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
-				}
+				e.finishSilentTurn(cfg, ch.ID, totalUsage, route, opts)
 				return nil
 			}
 			if route.BorderlineProb > 0 {
@@ -2152,55 +2180,49 @@ func scalarArgString(v any) (string, bool) {
 	}
 }
 
-func summarizeToolCallArgs(toolName, argsJSON string) string {
-	raw := strings.TrimSpace(argsJSON)
-	if raw == "" || raw == "{}" {
-		return ""
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
-		return ""
-	}
-	clean := func(s string) string {
-		return truncateText(strings.Join(strings.Fields(s), " "), 80)
-	}
+func cleanToolArgSummary(s string) string {
+	return truncateText(strings.Join(strings.Fields(s), " "), 80)
+}
 
-	switch toolName {
-	case "host_exec", "sandbox_exec", "exec":
-		var cmd string
-		if rawArgv, ok := parsed["argv"].([]any); ok && len(rawArgv) > 0 {
-			parts := make([]string, 0, len(rawArgv))
-			for _, it := range rawArgv {
-				if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
-					parts = append(parts, s)
-				}
+func summarizeExecToolArgs(parsed map[string]any) string {
+	var cmd string
+	if rawArgv, ok := parsed["argv"].([]any); ok && len(rawArgv) > 0 {
+		parts := make([]string, 0, len(rawArgv))
+		for _, it := range rawArgv {
+			if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+				parts = append(parts, s)
 			}
-			cmd = strings.Join(parts, " ")
 		}
-		if cmd == "" {
-			cmd = cmp.Or(strArg(parsed, "command"), strArg(parsed, "cmd"))
-		}
-		if cmd == "" {
-			return ""
-		}
-		if mount := strArg(parsed, "mount"); mount != "" {
-			return clean(mount + ": " + cmd)
-		}
-		return clean(cmd)
-	case "host_read_file", "host_write_file", "host_edit_file", "read_file", "write_file", "list_files":
-		p := cmp.Or(strArg(parsed, "path"), strArg(parsed, "file_path"))
-		mount := strArg(parsed, "mount")
-		if mount != "" && p != "" {
-			return clean(mount + ":" + p)
-		}
-		if p != "" {
-			return clean(p)
-		}
-		if mount != "" {
-			return clean(mount)
-		}
+		cmd = strings.Join(parts, " ")
 	}
+	if cmd == "" {
+		cmd = cmp.Or(strArg(parsed, "command"), strArg(parsed, "cmd"))
+	}
+	if cmd == "" {
+		return ""
+	}
+	if mount := strArg(parsed, "mount"); mount != "" {
+		return cleanToolArgSummary(mount + ": " + cmd)
+	}
+	return cleanToolArgSummary(cmd)
+}
 
+func summarizeFileToolArgs(parsed map[string]any) (string, bool) {
+	p := cmp.Or(strArg(parsed, "path"), strArg(parsed, "file_path"))
+	mount := strArg(parsed, "mount")
+	switch {
+	case mount != "" && p != "":
+		return cleanToolArgSummary(mount + ":" + p), true
+	case p != "":
+		return cleanToolArgSummary(p), true
+	case mount != "":
+		return cleanToolArgSummary(mount), true
+	default:
+		return "", false
+	}
+}
+
+func summarizeGenericToolArgs(parsed map[string]any) string {
 	priorityKeys := []string{
 		"query", "q", "term", "search", "url", "uri", "restaurant",
 		"name", "title", "location", "city", "channel", "topic",
@@ -2213,18 +2235,16 @@ func summarizeToolCallArgs(toolName, argsJSON string) string {
 		if isSensitiveArgKey(k) {
 			continue
 		}
-		if v, ok := parsed[k]; ok {
-			if s, ok := scalarArgString(v); ok {
-				seen[k] = struct{}{}
-				vals = append(vals, s)
-				if len(vals) >= 2 {
-					return clean(strings.Join(vals, ", "))
-				}
+		if s, ok := scalarArgString(parsed[k]); ok {
+			seen[k] = struct{}{}
+			vals = append(vals, s)
+			if len(vals) >= 2 {
+				return cleanToolArgSummary(strings.Join(vals, ", "))
 			}
 		}
 	}
 	if len(vals) > 0 {
-		return clean(strings.Join(vals, ", "))
+		return cleanToolArgSummary(strings.Join(vals, ", "))
 	}
 
 	keys := make([]string, 0, len(parsed))
@@ -2243,7 +2263,27 @@ func summarizeToolCallArgs(toolName, argsJSON string) string {
 			}
 		}
 	}
-	return clean(strings.Join(vals, ", "))
+	return cleanToolArgSummary(strings.Join(vals, ", "))
+}
+
+func summarizeToolCallArgs(toolName, argsJSON string) string {
+	raw := strings.TrimSpace(argsJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return ""
+	}
+	switch toolName {
+	case "host_exec", "sandbox_exec", "exec":
+		return summarizeExecToolArgs(parsed)
+	case "host_read_file", "host_write_file", "host_edit_file", "read_file", "write_file", "list_files":
+		if s, ok := summarizeFileToolArgs(parsed); ok {
+			return s
+		}
+	}
+	return summarizeGenericToolArgs(parsed)
 }
 
 func buildToolStepsWidget(steps []ToolStep) WidgetPayload {
@@ -2264,6 +2304,111 @@ func buildToolStepsWidget(steps []ToolStep) WidgetPayload {
 	}
 }
 
+func (e *Engine) executeSingleToolCall(
+	ctx context.Context,
+	channelID, topicID, model string,
+	roundNum, batchSize, idx int,
+	tc ToolCall,
+	tctx *toolExecContext,
+) toolBatchOutcome {
+	activeKey := runKey(channelID, topicID)
+	startedAt := time.Now()
+	startedISO := startedAt.UTC().Format(time.RFC3339)
+	callID := cmp.Or(strings.TrimSpace(tc.ID), fmt.Sprintf("r%d-%d", roundNum, idx))
+	summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
+	var toolCount int
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Phase = "tool"
+		r.ToolName = tc.Function.Name
+		r.Round = roundNum
+		r.ToolCalls++
+		toolCount = r.ToolCalls
+		r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
+			CallID:    callID,
+			Name:      tc.Function.Name,
+			Summary:   summary,
+			StartedAt: startedISO,
+		})
+	})
+	e.publishEvent(StreamEvent{
+		Type:      "tool_start",
+		ChannelID: channelID,
+		TopicID:   topicID,
+		Data: map[string]any{
+			"topic_id":   topicID,
+			"call_id":    callID,
+			"name":       tc.Function.Name,
+			"summary":    summary,
+			"model":      model,
+			"round":      roundNum,
+			"max_rounds": maxToolRounds,
+			"tool_calls": toolCount,
+			"batch_size": batchSize,
+			"started_at": startedISO,
+		},
+	})
+	var localWidgets []WidgetPayload
+	localCtx := *tctx
+	localCtx.Widgets = &localWidgets
+	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
+	durMs := time.Since(startedAt).Milliseconds()
+	status := "ok"
+	errPreview := ""
+	if _, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
+		status = "approval"
+	} else if execErr != nil {
+		status = "error"
+		errPreview = truncateText(strings.Join(strings.Fields(execErr.Error()), " "), 120)
+	}
+	step := ToolStep{
+		CallID:     callID,
+		Name:       tc.Function.Name,
+		Summary:    summary,
+		Status:     status,
+		DurationMs: durMs,
+		Error:      errPreview,
+		Round:      roundNum,
+	}
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
+		for _, at := range r.ActiveTools {
+			if at.CallID != callID {
+				nextActive = append(nextActive, at)
+			}
+		}
+		r.ActiveTools = nextActive
+		if len(nextActive) > 0 {
+			r.Phase = "tool"
+			r.ToolName = nextActive[0].Name
+		} else {
+			r.Phase = "thinking"
+			r.ToolName = ""
+		}
+		r.Steps = append(r.Steps, step)
+		if len(r.Steps) > maxRunStepsTracked {
+			r.Steps = r.Steps[len(r.Steps)-maxRunStepsTracked:]
+		}
+	})
+	e.publishEvent(StreamEvent{
+		Type:      "tool_done",
+		ChannelID: channelID,
+		TopicID:   topicID,
+		Data: map[string]any{
+			"topic_id":    topicID,
+			"call_id":     callID,
+			"name":        tc.Function.Name,
+			"summary":     summary,
+			"status":      status,
+			"duration_ms": durMs,
+			"error":       errPreview,
+			"round":       roundNum,
+			"max_rounds":  maxToolRounds,
+			"tool_calls":  toolCount,
+		},
+	})
+	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, step: step}
+}
+
 func (e *Engine) executeToolBatch(
 	ctx context.Context,
 	channelID, topicID, model string,
@@ -2272,107 +2417,8 @@ func (e *Engine) executeToolBatch(
 	tctx *toolExecContext,
 ) ([]ChatMessage, []ToolStep, *approvalRequiredError, error) {
 	outcomes := make([]toolBatchOutcome, len(calls))
-	activeKey := runKey(channelID, topicID)
-	runOne := func(idx int, tc ToolCall) {
-		startedAt := time.Now()
-		startedISO := startedAt.UTC().Format(time.RFC3339)
-		callID := cmp.Or(strings.TrimSpace(tc.ID), fmt.Sprintf("r%d-%d", roundNum, idx))
-		summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
-		var toolCount int
-		e.updateActiveRun(activeKey, func(r *ActiveRun) {
-			r.Phase = "tool"
-			r.ToolName = tc.Function.Name
-			r.Round = roundNum
-			r.ToolCalls++
-			toolCount = r.ToolCalls
-			r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
-				CallID:    callID,
-				Name:      tc.Function.Name,
-				Summary:   summary,
-				StartedAt: startedISO,
-			})
-		})
-		e.publishEvent(StreamEvent{
-			Type:      "tool_start",
-			ChannelID: channelID,
-			TopicID:   topicID,
-			Data: map[string]any{
-				"topic_id":   topicID,
-				"call_id":    callID,
-				"name":       tc.Function.Name,
-				"summary":    summary,
-				"model":      model,
-				"round":      roundNum,
-				"max_rounds": maxToolRounds,
-				"tool_calls": toolCount,
-				"batch_size": len(calls),
-				"started_at": startedISO,
-			},
-		})
-		var localWidgets []WidgetPayload
-		localCtx := *tctx
-		localCtx.Widgets = &localWidgets
-		outStr, execErr := e.executeTool(ctx, tc, &localCtx)
-		durMs := time.Since(startedAt).Milliseconds()
-		status := "ok"
-		errPreview := ""
-		if _, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
-			status = "approval"
-		} else if execErr != nil {
-			status = "error"
-			errPreview = truncateText(strings.Join(strings.Fields(execErr.Error()), " "), 120)
-		}
-		step := ToolStep{
-			CallID:     callID,
-			Name:       tc.Function.Name,
-			Summary:    summary,
-			Status:     status,
-			DurationMs: durMs,
-			Error:      errPreview,
-			Round:      roundNum,
-		}
-		outcomes[idx] = toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, step: step}
-		e.updateActiveRun(activeKey, func(r *ActiveRun) {
-			nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
-			for _, at := range r.ActiveTools {
-				if at.CallID != callID {
-					nextActive = append(nextActive, at)
-				}
-			}
-			r.ActiveTools = nextActive
-			if len(nextActive) > 0 {
-				r.Phase = "tool"
-				r.ToolName = nextActive[0].Name
-			} else {
-				r.Phase = "thinking"
-				r.ToolName = ""
-			}
-			r.Steps = append(r.Steps, step)
-			if len(r.Steps) > maxRunStepsTracked {
-				r.Steps = r.Steps[len(r.Steps)-maxRunStepsTracked:]
-			}
-		})
-		e.publishEvent(StreamEvent{
-			Type:      "tool_done",
-			ChannelID: channelID,
-			TopicID:   topicID,
-			Data: map[string]any{
-				"topic_id":    topicID,
-				"call_id":     callID,
-				"name":        tc.Function.Name,
-				"summary":     summary,
-				"status":      status,
-				"duration_ms": durMs,
-				"error":       errPreview,
-				"round":       roundNum,
-				"max_rounds":  maxToolRounds,
-				"tool_calls":  toolCount,
-			},
-		})
-	}
-
 	if len(calls) == 1 {
-		runOne(0, calls[0])
+		outcomes[0] = e.executeSingleToolCall(ctx, channelID, topicID, model, roundNum, 1, 0, calls[0], tctx)
 	} else {
 		sem := make(chan struct{}, min(maxParallelToolCalls, len(calls)))
 		var wg sync.WaitGroup
@@ -2385,7 +2431,7 @@ func (e *Engine) executeToolBatch(
 			go func(idx int, call ToolCall) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				runOne(idx, call)
+				outcomes[idx] = e.executeSingleToolCall(ctx, channelID, topicID, model, roundNum, len(calls), idx, call, tctx)
 			}(i, tc)
 		}
 		wg.Wait()
@@ -2683,9 +2729,9 @@ func (e *Engine) activeMCPServerSet(channelID, topicID string) map[string]bool {
 	return out
 }
 
-func (e *Engine) activateMCPServers(channelID, topicID string, names []string) []string {
+func (e *Engine) activateMCPServers(channelID, topicID string, names []string) {
 	if len(names) == 0 {
-		return nil
+		return
 	}
 	enabled := make(map[string]bool)
 	for _, raw := range e.Config().MCPServers {
@@ -2705,7 +2751,7 @@ func (e *Engine) activateMCPServers(channelID, topicID string, names []string) [
 		valid = append(valid, clean)
 	}
 	if len(valid) == 0 {
-		return nil
+		return
 	}
 
 	// Ensure existing persisted topic state is hydrated before unioning.
@@ -2742,7 +2788,6 @@ func (e *Engine) activateMCPServers(channelID, topicID string, names []string) [
 			_, _ = e.store.UpdateTopic(cleanTop, TopicPatch{ActiveMCPServers: &all})
 		}
 	}
-	return valid
 }
 
 func (e *Engine) clearActiveMCPServers(channelID, topicID string) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -238,14 +239,15 @@ func TestSessionLifecycleDigestArtifactsNotesAndAskWait(t *testing.T) {
 func TestNodeBrokerFailFastAndRPC(t *testing.T) {
 	broker := NewNodeBroker()
 	err := broker.Call(context.Background(), "laptop", RPCNodeSpawn, nil, nil)
-	capErr, ok := err.(*CapabilityError)
+	var capErr *CapabilityError
+	ok := errors.As(err, &capErr)
 	if !ok || capErr.Code != ErrCodeDeviceOffline {
 		t.Fatalf("expected device_offline CapabilityError, got %T %v", err, err)
 	}
 
 	conn := &mockNodeConn{
 		broker: broker,
-		handler: func(req RPCRequest) RPCResponse {
+		handler: func(_ RPCRequest) RPCResponse {
 			res, _ := json.Marshal(NodeFollowUpResult{Accepted: true, Via: "agentapi", Mode: FollowUpWakeIdle})
 			return RPCResponse{Result: res}
 		},

@@ -95,7 +95,7 @@ func TestRunHookSuppressesClaudeAndAgySubagents(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, _ *http.Request) {
 		forwarded++
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
@@ -159,7 +159,7 @@ func TestRunHookSuppressesNestedChildInLiveRexSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, _ *http.Request) {
 		forwarded++
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})

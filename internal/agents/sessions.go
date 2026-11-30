@@ -318,6 +318,73 @@ func buildEventSummary(push NodeEventPush, sess Session) string {
 	}
 }
 
+func applyExistingSessionRow(row *sessionRow, existing *sessionRow, state string) (prevState, prevPending, prevChangedAt string) {
+	if existing == nil {
+		return "", "", row.stateChangedAt
+	}
+	row.cwd = cmp.Or(row.cwd, existing.cwd)
+	row.repo = cmp.Or(row.repo, existing.repo)
+	row.branch = cmp.Or(row.branch, existing.branch)
+	row.backend = cmp.Or(row.backend, existing.backend)
+	row.transcriptPath = cmp.Or(row.transcriptPath, existing.transcriptPath)
+	row.gitStatus = cmp.Or(row.gitStatus, existing.gitStatus)
+	row.gitDiffStat = cmp.Or(row.gitDiffStat, existing.gitDiffStat)
+	row.stopReason = cmp.Or(row.stopReason, existing.stopReason)
+	if state == "closed" {
+		row.closeReason = cmp.Or(row.closeReason, existing.closeReason)
+	} else {
+		row.closeReason = ""
+	}
+	if row.pid == nil {
+		row.pid = existing.pid
+	}
+	row.startedAt = existing.startedAt
+	row.summary = existing.summary
+	row.lastDigestJSON = existing.lastDigestJSON
+	row.turnCount = existing.turnCount
+	return existing.state, existing.pendingActionJSON, existing.stateChangedAt
+}
+
+func resolveSnapshotCapabilities(snap SessionSnapshot, existing *sessionRow, normHarness, backend string) string {
+	caps := snap.Capabilities
+	if caps.RemoteUI == "" && !caps.ReadArtifacts.OK && caps.FollowUpIdle.Code == "" && !caps.FollowUpIdle.OK {
+		if existing != nil && existing.capabilitiesJSON != "" {
+			caps = parseCapabilities(existing.capabilitiesJSON, normHarness, backend)
+		} else {
+			caps = ComputeEffectiveCapabilities(ProfileFor(normHarness, backend), false, "")
+		}
+	}
+	capsBytes, _ := json.Marshal(caps)
+	return string(capsBytes)
+}
+
+func mergeSnapshotDigest(row *sessionRow, digest *TurnDigest, nowISO string) bool {
+	if digest == nil {
+		return false
+	}
+	d := *digest
+	if d.TurnNumber <= 0 {
+		d.TurnNumber = row.turnCount + 1
+	}
+	if d.CompletedAt == "" {
+		d.CompletedAt = nowISO
+	}
+	digestUpdated := false
+	if b, mErr := json.Marshal(d); mErr == nil && string(b) != row.lastDigestJSON {
+		digestUpdated = true
+		row.lastDigestJSON = string(b)
+		if d.TurnNumber > row.turnCount {
+			row.turnCount = d.TurnNumber
+		} else {
+			row.turnCount++
+		}
+	}
+	if sum := summarizeDigest(&d); sum != "" {
+		row.summary = sum
+	}
+	return digestUpdated
+}
+
 func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowISO string, snap SessionSnapshot, existing *sessionRow) (row sessionRow, digestUpdated bool) {
 	row = sessionRow{
 		sessionID:      sid,
@@ -340,41 +407,16 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 		updatedAt:      nowISO,
 		stateChangedAt: nowISO,
 	}
-	prevState, prevPending, prevChangedAt := "", "", nowISO
-	if existing != nil {
-		row.cwd = cmp.Or(row.cwd, existing.cwd)
-		row.repo = cmp.Or(row.repo, existing.repo)
-		row.branch = cmp.Or(row.branch, existing.branch)
-		row.backend = cmp.Or(row.backend, existing.backend)
-		row.transcriptPath = cmp.Or(row.transcriptPath, existing.transcriptPath)
-		row.gitStatus = cmp.Or(row.gitStatus, existing.gitStatus)
-		row.gitDiffStat = cmp.Or(row.gitDiffStat, existing.gitDiffStat)
-		row.stopReason = cmp.Or(row.stopReason, existing.stopReason)
-		if state == "closed" {
-			row.closeReason = cmp.Or(row.closeReason, existing.closeReason)
-		} else {
-			row.closeReason = ""
-		}
-		if row.pid == nil {
-			row.pid = existing.pid
-		}
-		row.startedAt = existing.startedAt
-		row.summary = existing.summary
-		row.lastDigestJSON = existing.lastDigestJSON
-		row.turnCount = existing.turnCount
-		prevState, prevPending, prevChangedAt = existing.state, existing.pendingActionJSON, existing.stateChangedAt
-	}
+	prevState, prevPending, prevChangedAt := applyExistingSessionRow(&row, existing, state)
 	if row.backend == "" {
+		row.backend = BackendRex
 		if normHarness == "antigravity" {
 			row.backend = BackendApp
-		} else {
-			row.backend = BackendRex
 		}
 	}
 	if row.repo == "" && row.cwd != "" {
 		row.repo = RepoNameFromPath(row.cwd)
 	}
-
 	if IsWaitingState(state) {
 		if normPA := normalizePendingAction(snap.PendingAction); len(normPA) > 0 {
 			if b, mErr := json.Marshal(normPA); mErr == nil {
@@ -384,39 +426,8 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 			row.pendingActionJSON = existing.pendingActionJSON
 		}
 	}
-
-	caps := snap.Capabilities
-	if caps.RemoteUI == "" && !caps.ReadArtifacts.OK && caps.FollowUpIdle.Code == "" && !caps.FollowUpIdle.OK {
-		if existing != nil && existing.capabilitiesJSON != "" {
-			caps = parseCapabilities(existing.capabilitiesJSON, normHarness, row.backend)
-		} else {
-			caps = ComputeEffectiveCapabilities(ProfileFor(normHarness, row.backend), false, "")
-		}
-	}
-	capsBytes, _ := json.Marshal(caps)
-	row.capabilitiesJSON = string(capsBytes)
-
-	if snap.LastDigest != nil {
-		d := *snap.LastDigest
-		if d.TurnNumber <= 0 {
-			d.TurnNumber = row.turnCount + 1
-		}
-		if d.CompletedAt == "" {
-			d.CompletedAt = nowISO
-		}
-		if b, mErr := json.Marshal(d); mErr == nil && string(b) != row.lastDigestJSON {
-			digestUpdated = true
-			row.lastDigestJSON = string(b)
-			if d.TurnNumber > row.turnCount {
-				row.turnCount = d.TurnNumber
-			} else {
-				row.turnCount++
-			}
-		}
-		if sum := summarizeDigest(&d); sum != "" {
-			row.summary = sum
-		}
-	}
+	row.capabilitiesJSON = resolveSnapshotCapabilities(snap, existing, normHarness, row.backend)
+	digestUpdated = mergeSnapshotDigest(&row, snap.LastDigest, nowISO)
 	row.summary = TruncateRunes(row.summary, 160)
 	row.gitStatus = TruncateRunes(row.gitStatus, 1500)
 	row.gitDiffStat = TruncateRunes(row.gitDiffStat, 1500)
@@ -434,6 +445,105 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 func snapshotBlockedByClose(existing *sessionRow, state, eventKind string) bool {
 	return existing != nil && existing.state == "closed" && state != "closed" &&
 		eventKind == "" && existing.closeReason != closeReasonStale
+}
+
+func purgeSubagentSessionLocked(tx *sql.Tx, sid, device, normHarness, fullRaw, backend string) (Session, error) {
+	_, _ = tx.Exec("DELETE FROM session_events WHERE session_id = ?", sid)
+	_, _ = tx.Exec("DELETE FROM session_artifacts WHERE session_id = ?", sid)
+	_, _ = tx.Exec("DELETE FROM session_notes WHERE session_id = ?", sid)
+	_, _ = tx.Exec("DELETE FROM session_watches WHERE target_session = ? OR watcher_session = ?", sid, sid)
+	_, _ = tx.Exec("DELETE FROM sessions WHERE session_id = ?", sid)
+	if err := tx.Commit(); err != nil {
+		return Session{}, err
+	}
+	return Session{
+		SessionID:   sid,
+		Device:      device,
+		Harness:     normHarness,
+		Backend:     cmp.Or(strings.TrimSpace(backend), BackendApp),
+		FullRawID:   fullRaw,
+		State:       "closed",
+		CloseReason: "subagent",
+	}, nil
+}
+
+func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
+	_, err := tx.Exec(
+		`INSERT INTO sessions(
+		   session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch,
+		   state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json,
+		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, last_digest_json,
+		   turn_count, started_at, updated_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET
+		   backend = excluded.backend, full_raw_id = excluded.full_raw_id, pid = excluded.pid,
+		   cwd = excluded.cwd, repo = excluded.repo, branch = excluded.branch,
+		   state = excluded.state, stop_reason = excluded.stop_reason, close_reason = excluded.close_reason,
+		   state_changed_at = excluded.state_changed_at, pending_action_json = excluded.pending_action_json,
+		   capabilities_json = excluded.capabilities_json, title = excluded.title, name = excluded.name,
+		   custom_name = excluded.custom_name, summary = excluded.summary, git_status = excluded.git_status,
+		   git_diff_stat = excluded.git_diff_stat, transcript_path = excluded.transcript_path,
+		   last_digest_json = excluded.last_digest_json, turn_count = excluded.turn_count, updated_at = excluded.updated_at`,
+		row.sessionID, row.device, row.harness, row.backend, row.rawID, row.fullRawID, row.pid,
+		row.cwd, row.repo, row.branch, row.state, row.stopReason, row.closeReason, row.stateChangedAt,
+		row.pendingActionJSON, row.capabilitiesJSON, row.title, row.name, row.customName, row.summary,
+		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.lastDigestJSON, row.turnCount,
+		row.startedAt, row.updatedAt,
+	)
+	return err
+}
+
+func (h *Hub) recordSessionEventAndWatchesLocked(
+	tx *sql.Tx,
+	sess Session,
+	row sessionRow,
+	prevState string,
+	stateChanged bool,
+	eventKind, eventSummary string,
+	eventPayload map[string]any,
+	nowISO string,
+) (*StateTransition, []watchTrigger, error) {
+	var eventID int64
+	var err error
+	switch {
+	case eventKind != "":
+		evSum := buildEventSummary(NodeEventPush{EventKind: eventKind, Summary: eventSummary}, sess)
+		if eventID, err = h.appendEventLocked(tx, row.sessionID, eventKind, evSum, eventPayload, nowISO); err != nil {
+			return nil, nil, err
+		}
+	case stateChanged:
+		if eventID, err = h.appendEventLocked(tx, row.sessionID, EventStateUpdate, buildEventSummary(NodeEventPush{EventKind: EventStateUpdate}, sess), map[string]any{
+			"old_state": prevState, "new_state": row.state, "stop_reason": row.stopReason, "close_reason": row.closeReason,
+		}, nowISO); err != nil {
+			return nil, nil, err
+		}
+	}
+	if !stateChanged {
+		return nil, nil, nil
+	}
+	lastAsst := ""
+	if sess.LastDigest != nil {
+		lastAsst = sess.LastDigest.FinalAssistant
+	}
+	tr := StateTransition{
+		SessionID: row.sessionID, Device: row.device, Harness: row.harness, Backend: row.backend,
+		Name: row.name, Title: row.title, OldState: prevState, NewState: row.state,
+		CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
+		Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
+		LastAssistant: lastAsst, ChangedAt: row.stateChangedAt, EventID: eventID,
+	}
+	triggers, err := h.dispatchWatchesLocked(tx, tr, nowISO)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &tr, triggers, nil
+}
+
+func nonEmptyStringPtr(s string) *string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return &s
 }
 
 func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKind, eventSummary string, eventPayload map[string]any) (Session, *StateTransition, []watchTrigger, bool, error) {
@@ -461,73 +571,30 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 		return Session{}, nil, nil, false, err
 	}
 	if state == "closed" && strings.TrimSpace(snap.CloseReason) == "subagent" {
-		_, _ = tx.Exec("DELETE FROM session_events WHERE session_id = ?", sid)
-		_, _ = tx.Exec("DELETE FROM session_artifacts WHERE session_id = ?", sid)
-		_, _ = tx.Exec("DELETE FROM session_notes WHERE session_id = ?", sid)
-		_, _ = tx.Exec("DELETE FROM session_watches WHERE target_session = ? OR watcher_session = ?", sid, sid)
-		_, _ = tx.Exec("DELETE FROM sessions WHERE session_id = ?", sid)
-		if err := tx.Commit(); err != nil {
-			return Session{}, nil, nil, false, err
-		}
-		return Session{
-			SessionID:   sid,
-			Device:      device,
-			Harness:     normHarness,
-			Backend:     cmp.Or(strings.TrimSpace(snap.Backend), BackendApp),
-			FullRawID:   fullRaw,
-			State:       "closed",
-			CloseReason: "subagent",
-		}, nil, nil, false, nil
+		purged, pErr := purgeSubagentSessionLocked(tx, sid, device, normHarness, fullRaw, snap.Backend)
+		return purged, nil, nil, false, pErr
 	}
 	if snapshotBlockedByClose(existing, state, eventKind) {
 		return rowToSession(existing, nowUTC), nil, nil, false, nil
 	}
 
 	row, digestUpdated := mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowISO, snap, existing)
-	var baseTitle, baseName string
+	var baseTitle, baseName, prevState, prevPending string
 	var baseCustom int
-	var prevState, prevPending string
 	if existing != nil {
 		baseTitle, baseName, baseCustom = existing.title, existing.name, existing.customName
 		prevState, prevPending = existing.state, existing.pendingActionJSON
 	}
-	var titlePtr, namePtr *string
-	if strings.TrimSpace(snap.Title) != "" {
-		t := snap.Title
-		titlePtr = &t
-	}
-	if strings.TrimSpace(snap.Name) != "" {
-		n := snap.Name
-		namePtr = &n
-	}
-	row.title, row.name, row.customName, err = h.resolveTitleAndNameLocked(tx, device, sid, row.repo, titlePtr, namePtr, snap.ExplicitName, baseTitle, baseName, baseCustom)
+	row.title, row.name, row.customName, err = h.resolveTitleAndNameLocked(
+		tx, device, sid, row.repo, nonEmptyStringPtr(snap.Title), nonEmptyStringPtr(snap.Name),
+		snap.ExplicitName, baseTitle, baseName, baseCustom,
+	)
 	if err != nil {
 		return Session{}, nil, nil, false, err
 	}
 	stateChanged := existing == nil || prevState != state || (IsWaitingState(state) && row.pendingActionJSON != prevPending)
 
-	if _, err := tx.Exec(
-		`INSERT INTO sessions(
-		   session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch,
-		   state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json,
-		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, last_digest_json,
-		   turn_count, started_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(session_id) DO UPDATE SET
-		   backend = excluded.backend, full_raw_id = excluded.full_raw_id, pid = excluded.pid,
-		   cwd = excluded.cwd, repo = excluded.repo, branch = excluded.branch,
-		   state = excluded.state, stop_reason = excluded.stop_reason, close_reason = excluded.close_reason,
-		   state_changed_at = excluded.state_changed_at, pending_action_json = excluded.pending_action_json,
-		   capabilities_json = excluded.capabilities_json, title = excluded.title, name = excluded.name,
-		   custom_name = excluded.custom_name, summary = excluded.summary, git_status = excluded.git_status,
-		   git_diff_stat = excluded.git_diff_stat, transcript_path = excluded.transcript_path,
-		   last_digest_json = excluded.last_digest_json, turn_count = excluded.turn_count, updated_at = excluded.updated_at`,
-		row.sessionID, row.device, row.harness, row.backend, row.rawID, row.fullRawID, row.pid,
-		row.cwd, row.repo, row.branch, row.state, row.stopReason, row.closeReason, row.stateChangedAt,
-		row.pendingActionJSON, row.capabilitiesJSON, row.title, row.name, row.customName, row.summary,
-		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.lastDigestJSON, row.turnCount,
-		row.startedAt, row.updatedAt,
-	); err != nil {
+	if err := upsertSessionRowLocked(tx, row); err != nil {
 		return Session{}, nil, nil, false, err
 	}
 	if err := h.upsertArtifactsLocked(tx, sid, snap.Artifacts); err != nil {
@@ -538,39 +605,9 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 	}
 
 	sess := rowToSession(&row, nowUTC)
-	var eventID int64
-	if eventKind != "" {
-		evSum := buildEventSummary(NodeEventPush{EventKind: eventKind, Summary: eventSummary}, sess)
-		if eventID, err = h.appendEventLocked(tx, sid, eventKind, evSum, eventPayload, nowISO); err != nil {
-			return Session{}, nil, nil, false, err
-		}
-	} else if stateChanged {
-		if eventID, err = h.appendEventLocked(tx, sid, EventStateUpdate, buildEventSummary(NodeEventPush{EventKind: EventStateUpdate}, sess), map[string]any{
-			"old_state": prevState, "new_state": state, "stop_reason": row.stopReason, "close_reason": row.closeReason,
-		}, nowISO); err != nil {
-			return Session{}, nil, nil, false, err
-		}
-	}
-
-	var tr *StateTransition
-	var triggers []watchTrigger
-	if stateChanged {
-		lastAsst := ""
-		if sess.LastDigest != nil {
-			lastAsst = sess.LastDigest.FinalAssistant
-		}
-		transition := StateTransition{
-			SessionID: sid, Device: device, Harness: normHarness, Backend: row.backend,
-			Name: row.name, Title: row.title, OldState: prevState, NewState: state,
-			CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
-			Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
-			LastAssistant: lastAsst, ChangedAt: row.stateChangedAt, EventID: eventID,
-		}
-		tr = &transition
-		triggers, err = h.dispatchWatchesLocked(tx, transition, nowISO)
-		if err != nil {
-			return Session{}, nil, nil, false, err
-		}
+	tr, triggers, err := h.recordSessionEventAndWatchesLocked(tx, sess, row, prevState, stateChanged, eventKind, eventSummary, eventPayload, nowISO)
+	if err != nil {
+		return Session{}, nil, nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Session{}, nil, nil, false, err
@@ -826,6 +863,25 @@ func (h *Hub) MarkSessionClosed(sessionID, reason string) error {
 	return nil
 }
 
+func matchesSessionFilters(s Session, device, repo, harness, state string, includeClosed bool) bool {
+	if !includeClosed && state != "closed" && !s.Live {
+		return false
+	}
+	if device != "" && s.Device != device {
+		return false
+	}
+	if repo != "" && s.Repo != repo {
+		return false
+	}
+	if harness != "" && s.Harness != harness {
+		return false
+	}
+	if state == "waiting" {
+		return IsWaitingState(s.State)
+	}
+	return state == "" || s.State == state
+}
+
 // ListSessions returns sessions matching optional filters, sorted by waiting/working/idle/closed then updated_at desc.
 func (h *Hub) ListSessions(device, repo, harness, state string, includeClosed bool) ([]Session, error) {
 	if harness != "" {
@@ -857,24 +913,9 @@ func (h *Hub) ListSessions(device, repo, harness, state string, includeClosed bo
 	out := []Session{}
 	for i := range allRows {
 		s := rowToSession(&allRows[i], nowUTC)
-		if !includeClosed && state != "closed" && !s.Live {
-			continue
+		if matchesSessionFilters(s, device, repo, harness, state, includeClosed) {
+			out = append(out, s)
 		}
-		if device != "" && s.Device != device {
-			continue
-		}
-		if repo != "" && s.Repo != repo {
-			continue
-		}
-		if harness != "" && s.Harness != harness {
-			continue
-		}
-		if state == "waiting" && !IsWaitingState(s.State) {
-			continue
-		} else if state != "" && state != "waiting" && s.State != state {
-			continue
-		}
-		out = append(out, s)
 	}
 	return out, nil
 }

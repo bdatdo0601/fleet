@@ -417,13 +417,14 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 		}
 		totalTools += st.ToolCount
 		srv := byName[st.Name]
-		if st.OAuthEnabled && !st.OAuthAuthorized && (srv.OAuth == nil || srv.OAuth.RefreshTokenOPRef == "") {
+		switch {
+		case st.OAuthEnabled && !st.OAuthAuthorized && (srv.OAuth == nil || srv.OAuth.RefreshTokenOPRef == ""):
 			needAuth = append(needAuth, st.Name)
-		} else if st.Error != "" {
+		case st.Error != "":
 			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", st.Name, st.Error))
-		} else if st.LoadMode == MCPLoadModeOnDemand && !st.Connected {
+		case st.LoadMode == MCPLoadModeOnDemand && !st.Connected:
 			dormantOnDemand++
-		} else {
+		default:
 			defaultEnabled++
 		}
 	}

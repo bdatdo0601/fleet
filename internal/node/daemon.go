@@ -154,7 +154,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		_ = udsSrv.Shutdown(shutCtx)
 		cancel()
 		_ = os.Remove(sockPath)
@@ -198,7 +198,7 @@ func (d *Daemon) runReconcileLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.Reconcile()
+			d.Reconcile(ctx)
 		}
 	}
 }
@@ -249,13 +249,13 @@ func (d *Daemon) handleLocalHook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid hook payload", http.StatusBadRequest)
 		return
 	}
-	d.ProcessHook(env)
+	d.ProcessHook(r.Context(), env)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"ok":true}`)
 }
 
 // ProcessHook ingests a local lifecycle hook, applies edge filtering, updates local state, and emits normalized events.
-func (d *Daemon) ProcessHook(env HookEnvelope) {
+func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	normHarness, ok := agents.NormalizeProvider(env.Harness)
 	if !ok || strings.TrimSpace(env.RawID) == "" {
 		return
@@ -265,7 +265,6 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 	if state == "exited" {
 		state = "closed"
 	}
-
 	if state == "closed" {
 		d.closeTrackedSession(rawID, "session_end_hook")
 		return
@@ -296,46 +295,15 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 		d.sessions[rawID] = ts
 	}
 	prevState := ts.state
-	if env.PID != nil && *env.PID > 0 {
-		ts.pid = env.PID
-	}
-	if strings.TrimSpace(env.CWD) != "" {
-		ts.cwd = strings.TrimSpace(env.CWD)
-	}
-	if strings.TrimSpace(env.Transcript) != "" {
-		ts.transcriptPath = strings.TrimSpace(env.Transcript)
-	}
-	if strings.TrimSpace(env.Name) != "" {
-		ts.name = strings.TrimSpace(env.Name)
-		ts.explicitName = true
-	}
-	if strings.TrimSpace(env.Title) != "" {
-		ts.title = strings.TrimSpace(env.Title)
-	}
-	if strings.TrimSpace(env.ClaudeSocket) != "" {
-		ts.claudeSocket = strings.TrimSpace(env.ClaudeSocket)
-		ts.claudeToken = env.ClaudeToken
-	}
-	if state != "" {
-		ts.state = state
-	}
-	if env.StopReason != "" {
-		ts.stopReason = env.StopReason
-	}
-	if agents.IsWaitingState(ts.state) {
-		ts.pendingAction = env.PendingAction
-	} else {
-		ts.pendingAction = nil
-	}
-
+	applyHookEnvelopeLocked(ts, env, state)
 	cwd, tp, turnNum := ts.cwd, ts.transcriptPath, ts.turnCount+1
 	d.mu.Unlock()
 
 	var digest *agents.TurnDigest
 	if state == "idle" {
-		digest = BuildTurnDigest(normHarness, rawID, tp, cwd, env.StopReason, turnNum)
+		digest = BuildTurnDigest(ctx, normHarness, rawID, tp, cwd, env.StopReason, turnNum)
 	}
-	repo, branch, gitStatus, diffStat := CollectGitInfo(cwd)
+	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, cwd)
 	freshArts := d.collectArtifacts(normHarness, rawID, cwd)
 
 	d.mu.Lock()
@@ -357,11 +325,48 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 		cur.turnCount = digest.TurnNumber
 	}
 	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
-	snap := d.toSnapshot(cur)
+	d.enqueueHookEventLocked(cur, env, state, prevState, exists, turnNum, digest)
+	d.mu.Unlock()
+}
 
-	// Edge filter: emit state_update on state transitions, turn_digest on idle, tool_error on tool failures;
-	// suppress noisy intermediate working->working PostToolUse chatter. Enqueue while still holding d.mu so
-	// a slower handler can never deliver its older snapshot after a newer one.
+func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string) {
+	if env.PID != nil && *env.PID > 0 {
+		ts.pid = env.PID
+	}
+	if v := strings.TrimSpace(env.CWD); v != "" {
+		ts.cwd = v
+	}
+	if v := strings.TrimSpace(env.Transcript); v != "" {
+		ts.transcriptPath = v
+	}
+	if v := strings.TrimSpace(env.Name); v != "" {
+		ts.name = v
+		ts.explicitName = true
+	}
+	if v := strings.TrimSpace(env.Title); v != "" {
+		ts.title = v
+	}
+	if v := strings.TrimSpace(env.ClaudeSocket); v != "" {
+		ts.claudeSocket = v
+		ts.claudeToken = env.ClaudeToken
+	}
+	if state != "" {
+		ts.state = state
+	}
+	if env.StopReason != "" {
+		ts.stopReason = env.StopReason
+	}
+	if agents.IsWaitingState(ts.state) {
+		ts.pendingAction = env.PendingAction
+	} else {
+		ts.pendingAction = nil
+	}
+}
+
+// enqueueHookEventLocked performs edge filtering and enqueues while d.mu is held so
+// a slower handler can never deliver an older snapshot after a newer one.
+func (d *Daemon) enqueueHookEventLocked(cur *trackedSession, env HookEnvelope, state, prevState string, exists bool, turnNum int, digest *agents.TurnDigest) {
+	snap := d.toSnapshot(cur)
 	switch {
 	case env.ToolError != "":
 		d.enqueueEventLocked(agents.NodeEventPush{
@@ -393,7 +398,6 @@ func (d *Daemon) ProcessHook(env HookEnvelope) {
 			},
 		})
 	}
-	d.mu.Unlock()
 }
 
 func (d *Daemon) probeProviders() []agents.ProviderProfile {
@@ -435,7 +439,7 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	if err := writeFrame(conn, agents.NodeFrame{Type: "hello", Hello: &hello}); err != nil {
 		return err
 	}
-	d.Reconcile()
+	d.Reconcile(ctx)
 
 	pingCtx, cancelPing := context.WithCancel(ctx)
 	defer cancelPing()
@@ -509,12 +513,13 @@ func (d *Daemon) handleRPC(ctx context.Context, gen uint64, req agents.RPCReques
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			resp.Error = "invalid spawn params: " + err.Error()
 		} else {
-			res, capErr, err := d.execSpawn(p)
-			if capErr != nil {
+			res, capErr, err := d.execSpawn(ctx, p)
+			switch {
+			case capErr != nil:
 				resp.CapError = capErr
-			} else if err != nil {
+			case err != nil:
 				resp.Error = err.Error()
-			} else {
+			default:
 				resp.Result, _ = json.Marshal(res)
 			}
 		}
@@ -594,7 +599,7 @@ func prepareSpawnDir(p agents.NodeSpawnParams) (string, error) {
 	return dir, nil
 }
 
-func (d *Daemon) execSpawn(p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
+func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
 	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
 	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
 	if capErr != nil {
@@ -638,7 +643,7 @@ func (d *Daemon) execSpawn(p agents.NodeSpawnParams) (agents.NodeSpawnResult, *a
 		Name:    p.Name,
 	}
 	if rawID != "" {
-		repo, branch, status, diffStat := CollectGitInfo(dir)
+		repo, branch, status, diffStat := CollectGitInfo(ctx, dir)
 		d.mu.Lock()
 		ts := &trackedSession{
 			harness:      normProv,

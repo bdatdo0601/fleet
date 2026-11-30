@@ -1517,24 +1517,23 @@ func looksLikeSecretKey(k string) bool {
 	return false
 }
 
-// ValidateMCPServerConfig checks MCPServerConfig fields and enforces self-setup safety rules when selfSetup is true.
-func ValidateMCPServerConfig(srv MCPServerConfig, selfSetup bool) error {
-	srv = NormalizeMCPServerConfig(srv)
-	if !vaultNameRE.MatchString(srv.Name) {
-		return newErr(fmt.Sprintf("invalid MCP server name %q (must match [a-z0-9][a-z0-9_-]*)", srv.Name), http.StatusBadRequest)
-	}
+func validateMCPTransport(srv MCPServerConfig, selfSetup bool) error {
 	if srv.Transport == "http" {
 		if srv.URL == "" || (!strings.HasPrefix(srv.URL, "http://") && !strings.HasPrefix(srv.URL, "https://")) {
 			return newErr(fmt.Sprintf("MCP server %q requires an http:// or https:// url", srv.Name), http.StatusBadRequest)
 		}
-	} else {
-		if srv.Command == "" {
-			return newErr(fmt.Sprintf("MCP server %q requires a command", srv.Name), http.StatusBadRequest)
-		}
-		if selfSetup && blockedSelfSetupShells[strings.ToLower(filepath.Base(srv.Command))] {
-			return newErr(fmt.Sprintf("MCP server %q cannot invoke shell %q directly during self-setup", srv.Name, srv.Command), http.StatusBadRequest)
-		}
+		return nil
 	}
+	if srv.Command == "" {
+		return newErr(fmt.Sprintf("MCP server %q requires a command", srv.Name), http.StatusBadRequest)
+	}
+	if selfSetup && blockedSelfSetupShells[strings.ToLower(filepath.Base(srv.Command))] {
+		return newErr(fmt.Sprintf("MCP server %q cannot invoke shell %q directly during self-setup", srv.Name, srv.Command), http.StatusBadRequest)
+	}
+	return nil
+}
+
+func validateMCPRefsAndSecrets(srv MCPServerConfig, selfSetup bool) error {
 	for k, ref := range srv.EnvRefs {
 		if !strings.HasPrefix(strings.TrimSpace(ref), "op://") {
 			return newErr(fmt.Sprintf("MCP %q env_refs[%q] must be an op:// reference", srv.Name, k), http.StatusBadRequest)
@@ -1545,17 +1544,33 @@ func ValidateMCPServerConfig(srv MCPServerConfig, selfSetup bool) error {
 			return newErr(fmt.Sprintf("MCP %q header_refs[%q] must be an op:// reference", srv.Name, k), http.StatusBadRequest)
 		}
 	}
-	if selfSetup {
-		for k := range srv.Env {
-			if looksLikeSecretKey(k) {
-				return newErr(fmt.Sprintf("plain env[%q] rejected during self-setup: store secret in 1Password and use env_refs", k), http.StatusBadRequest)
-			}
+	if !selfSetup {
+		return nil
+	}
+	for k := range srv.Env {
+		if looksLikeSecretKey(k) {
+			return newErr(fmt.Sprintf("plain env[%q] rejected during self-setup: store secret in 1Password and use env_refs", k), http.StatusBadRequest)
 		}
-		for k := range srv.Headers {
-			if looksLikeSecretKey(k) {
-				return newErr(fmt.Sprintf("plain headers[%q] rejected during self-setup: store secret in 1Password and use header_refs", k), http.StatusBadRequest)
-			}
+	}
+	for k := range srv.Headers {
+		if looksLikeSecretKey(k) {
+			return newErr(fmt.Sprintf("plain headers[%q] rejected during self-setup: store secret in 1Password and use header_refs", k), http.StatusBadRequest)
 		}
+	}
+	return nil
+}
+
+// ValidateMCPServerConfig checks MCPServerConfig fields and enforces self-setup safety rules when selfSetup is true.
+func ValidateMCPServerConfig(srv MCPServerConfig, selfSetup bool) error {
+	srv = NormalizeMCPServerConfig(srv)
+	if !vaultNameRE.MatchString(srv.Name) {
+		return newErr(fmt.Sprintf("invalid MCP server name %q (must match [a-z0-9][a-z0-9_-]*)", srv.Name), http.StatusBadRequest)
+	}
+	if err := validateMCPTransport(srv, selfSetup); err != nil {
+		return err
+	}
+	if err := validateMCPRefsAndSecrets(srv, selfSetup); err != nil {
+		return err
 	}
 	switch srv.LoadMode {
 	case "", MCPLoadModeDefault, MCPLoadModeOnDemand:

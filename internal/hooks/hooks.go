@@ -146,65 +146,84 @@ type hookInput struct {
 	IsSubagent          bool   `json:"isSubagent"`
 }
 
-func classifyHookEvent(harness, event string, in *hookInput) (state, stopReason, toolErr string, pending map[string]string) {
-	if harness == "antigravity" {
-		switch event {
-		case "Stop":
-			return "idle", cmp.Or(in.TerminationReason, "end_turn"), "", nil
-		case "PreToolUse":
-			if in.ToolCall != nil {
-				switch in.ToolCall.Name {
-				case "ask_question":
-					return "waiting_question", "", "", pendingActionMap("question", in.ToolCall.Name, summarizeQuestions(in.ToolCall.Name, in.ToolCall.Args), event)
-				case "ask_permission":
-					return "waiting_permission", "", "", pendingActionMap("permission", in.ToolCall.Name, summarizeToolDetail(in.ToolCall.Name, in.ToolCall.Args), event)
-				}
+func classifyAntigravityHook(event string, in *hookInput) (state, stopReason, toolErr string, pending map[string]string) {
+	switch event {
+	case "Stop":
+		return "idle", cmp.Or(in.TerminationReason, "end_turn"), "", nil
+	case "PreToolUse":
+		if in.ToolCall != nil {
+			switch in.ToolCall.Name {
+			case "ask_question":
+				return "waiting_question", "", "", pendingActionMap("question", in.ToolCall.Name, summarizeQuestions(in.ToolCall.Name, in.ToolCall.Args), event)
+			case "ask_permission":
+				return "waiting_permission", "", "", pendingActionMap("permission", in.ToolCall.Name, summarizeToolDetail(in.ToolCall.Name, in.ToolCall.Args), event)
 			}
-			return "working", "", "", nil
+		}
+		return "working", "", "", nil
+	default:
+		return "working", "", "", nil
+	}
+}
+
+func classifyClaudeHook(event string, in *hookInput) (state, stopReason, toolErr string, pending map[string]string, handled bool) {
+	switch event {
+	case "PermissionRequest", "PreToolUse":
+		switch in.ToolName {
+		case "AskUserQuestion":
+			return "waiting_question", "", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event), true
+		case "ExitPlanMode":
+			return "waiting_question", "", "", pendingActionMap("question", in.ToolName, "Waiting for plan approval", event), true
+		}
+		if event == "PermissionRequest" {
+			return "waiting_permission", "", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event), true
+		}
+		return "working", "", "", nil, true
+	case "PostToolUseFailure", "PermissionDenied":
+		return "working", "", cmp.Or(strings.TrimSpace(in.Error), in.ToolName+" failed"), nil, true
+	case "Notification":
+		msg := agents.TruncateRunes(strings.TrimSpace(cmp.Or(in.Message, in.Title)), 400)
+		switch in.NotificationType {
+		case "permission_prompt":
+			return "waiting_permission", "", "", pendingActionMap("permission", "", cmp.Or(msg, "Waiting for permission approval"), "Notification:"+in.NotificationType), true
+		case "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input":
+			return "waiting_question", "", "", pendingActionMap("question", "", cmp.Or(msg, "Waiting for user input"), "Notification:"+in.NotificationType), true
+		case "idle_prompt":
+			return "idle", "end_turn", "", nil, true
 		default:
-			return "working", "", "", nil
+			return "", "", "", nil, true
 		}
+	default:
+		return "", "", "", nil, false
 	}
-	if harness == "claude" {
-		switch event {
-		case "PermissionRequest", "PreToolUse":
-			switch in.ToolName {
-			case "AskUserQuestion":
-				return "waiting_question", "", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event)
-			case "ExitPlanMode":
-				return "waiting_question", "", "", pendingActionMap("question", in.ToolName, "Waiting for plan approval", event)
-			}
-			if event == "PermissionRequest" {
-				return "waiting_permission", "", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event)
-			}
-			return "working", "", "", nil
-		case "PostToolUseFailure", "PermissionDenied":
-			return "working", "", cmp.Or(strings.TrimSpace(in.Error), in.ToolName+" failed"), nil
-		case "Notification":
-			msg := agents.TruncateRunes(strings.TrimSpace(cmp.Or(in.Message, in.Title)), 400)
-			switch in.NotificationType {
-			case "permission_prompt":
-				return "waiting_permission", "", "", pendingActionMap("permission", "", cmp.Or(msg, "Waiting for permission approval"), "Notification:"+in.NotificationType)
-			case "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input":
-				return "waiting_question", "", "", pendingActionMap("question", "", cmp.Or(msg, "Waiting for user input"), "Notification:"+in.NotificationType)
-			case "idle_prompt":
-				return "idle", "end_turn", "", nil
-			default:
-				return "", "", "", nil
-			}
+}
+
+func classifyCodexHook(event string, in *hookInput) (state, stopReason string, pending map[string]string, handled bool) {
+	switch event {
+	case "PermissionRequest":
+		return "waiting_permission", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event), true
+	case "PreToolUse":
+		if in.ToolName == "request_user_input" {
+			return "waiting_question", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event), true
 		}
+		return "working", "", nil, true
+	case "Interrupt":
+		return "idle", "interrupted", nil, true
+	default:
+		return "", "", nil, false
 	}
-	if harness == "codex" {
-		switch event {
-		case "PermissionRequest":
-			return "waiting_permission", "", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event)
-		case "PreToolUse":
-			if in.ToolName == "request_user_input" {
-				return "waiting_question", "", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event)
-			}
-			return "working", "", "", nil
-		case "Interrupt":
-			return "idle", "interrupted", "", nil
+}
+
+func classifyHookEvent(harness, event string, in *hookInput) (state, stopReason, toolErr string, pending map[string]string) {
+	switch harness {
+	case "antigravity":
+		return classifyAntigravityHook(event, in)
+	case "claude":
+		if s, sr, te, p, ok := classifyClaudeHook(event, in); ok {
+			return s, sr, te, p
+		}
+	case "codex":
+		if s, sr, p, ok := classifyCodexHook(event, in); ok {
+			return s, sr, "", p
 		}
 	}
 	switch event {
@@ -322,6 +341,27 @@ func formatHookOutput(harness, event, sessionID, sessionName, memoryContext stri
 	return map[string]any{}
 }
 
+func resolveHookPID(harness string) (int, *int) {
+	var pidVal int
+	switch harness {
+	case "claude":
+		pidVal = ClaudeProcessPID()
+		return pidVal, &pidVal
+	case "codex":
+		pidVal = os.Getppid()
+		return pidVal, &pidVal
+	default:
+		return 0, nil
+	}
+}
+
+func isSuppressedHookSession(harness, rawID string, pidVal int, in *hookInput) bool {
+	if isSubagentHook(in) || session.IsNestedSessionChild(harness, rawID, pidVal) {
+		return true
+	}
+	return harness == "antigravity" && rawID != "" && rawID != "agy" && session.IsAgySubagentConversation(rawID)
+}
+
 // RunHook processes a single lifecycle hook payload from stdin, forwards it to local `fleet node`, and writes harness JSON to stdout.
 func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (int, error) {
 	if !paths.ValidHarness(harness) {
@@ -334,17 +374,8 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		stdout = os.Stdout
 	}
 	in, event, rawID, cwd, transcriptPath := parseHookInput(harness, stdin)
-	var pidPtr *int
-	var pidVal int
-	switch harness {
-	case "claude":
-		pidVal = ClaudeProcessPID()
-		pidPtr = &pidVal
-	case "codex":
-		pidVal = os.Getppid()
-		pidPtr = &pidVal
-	}
-	if isSubagentHook(&in) || (harness == "antigravity" && rawID != "" && rawID != "agy" && session.IsAgySubagentConversation(rawID)) || session.IsNestedSessionChild(harness, rawID, pidVal) {
+	pidVal, pidPtr := resolveHookPID(harness)
+	if isSuppressedHookSession(harness, rawID, pidVal, &in) {
 		output := formatHookOutput(harness, event, "", "", "")
 		b, _ := json.Marshal(output)
 		_, _ = stdout.Write(append(b, '\n'))

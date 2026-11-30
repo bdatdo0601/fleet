@@ -847,29 +847,35 @@ func splitDiscordContent(text string, maxLen int) []string {
 	return chunks
 }
 
-func widgetToDiscordEmbed(w WidgetPayload) (map[string]any, bool) {
-	if w.Kind == "html" {
-		return nil, true
+func formatWidgetListLines(raw any, format func(map[string]any) string) string {
+	items, ok := raw.([]any)
+	if !ok {
+		return ""
 	}
-	if w.Kind == "tool_steps" {
-		return nil, false
+	var rows []string
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok {
+			rows = append(rows, format(m))
+		}
 	}
-	title := truncateText(cmp.Or(strings.TrimSpace(w.Title), strings.ToUpper(w.Kind)), 120)
-	dataMap, _ := w.Data.(map[string]any)
-	var desc string
+	return strings.Join(rows, "\n")
+}
+
+func formatWidgetEmbedDescription(w WidgetPayload, dataMap map[string]any) string {
 	switch w.Kind {
 	case "markdown":
 		if s, ok := w.Data.(string); ok {
-			desc = s
-		} else if dataMap != nil {
-			desc = fmt.Sprint(cmp.Or(dataMap["markdown"], dataMap["content"], dataMap["text"]))
+			return s
+		}
+		if dataMap != nil {
+			return fmt.Sprint(cmp.Or(dataMap["markdown"], dataMap["content"], dataMap["text"]))
 		}
 	case "key_value":
 		var lines []string
 		for k, v := range dataMap {
 			lines = append(lines, fmt.Sprintf("**%s:** %v", k, v))
 		}
-		desc = strings.Join(lines, "\n")
+		return strings.Join(lines, "\n")
 	case "choices":
 		if raw, ok := dataMap["choices"].([]any); ok {
 			var opts []string
@@ -880,38 +886,40 @@ func widgetToDiscordEmbed(w WidgetPayload) (map[string]any, bool) {
 					opts = append(opts, fmt.Sprint(it))
 				}
 			}
-			desc = "Choices: " + strings.Join(opts, " · ")
+			return "Choices: " + strings.Join(opts, " · ")
 		}
 	case "agents":
-		if raw, ok := dataMap["agents"].([]any); ok {
-			var rows []string
-			for _, it := range raw {
-				if m, ok := it.(map[string]any); ok {
-					rows = append(rows, fmt.Sprintf("`%v` (%v) — %v", m["name"], m["device"], m["state"]))
-				}
-			}
-			desc = strings.Join(rows, "\n")
-		}
+		return formatWidgetListLines(dataMap["agents"], func(m map[string]any) string {
+			return fmt.Sprintf("`%v` (%v) — %v", m["name"], m["device"], m["state"])
+		})
 	case "agenda":
-		if raw, ok := dataMap["items"].([]any); ok {
-			var rows []string
-			for _, it := range raw {
-				if m, ok := it.(map[string]any); ok {
-					rows = append(rows, fmt.Sprintf("`%v` %v", m["time"], m["title"]))
-				}
-			}
-			desc = strings.Join(rows, "\n")
-		}
-	case "mcp_oauth":
+		return formatWidgetListLines(dataMap["items"], func(m map[string]any) string {
+			return fmt.Sprintf("`%v` %v", m["time"], m["title"])
+		})
+	case "location_opt_in":
+		reason := cmp.Or(strArg(dataMap, "reason"), "Enable approximate location sharing for maps, local search, and flights.")
+		return reason + "\n\nReply with `/loc <city or neighborhood>` to set an approximate location from Discord, or tap 📍 in Fleet Console."
+	}
+	return ""
+}
+
+func widgetToDiscordEmbed(w WidgetPayload) (map[string]any, bool) {
+	if w.Kind == "html" {
+		return nil, true
+	}
+	if w.Kind == "tool_steps" {
+		return nil, false
+	}
+	title := truncateText(cmp.Or(strings.TrimSpace(w.Title), strings.ToUpper(w.Kind)), 120)
+	dataMap, _ := w.Data.(map[string]any)
+	if w.Kind == "mcp_oauth" {
 		return map[string]any{
 			"title":       title,
 			"description": truncateText(mcpOAuthEmbedDesc(dataMap), 1500),
 			"color":       0x0284c7,
 		}, true
-	case "location_opt_in":
-		reason := cmp.Or(strArg(dataMap, "reason"), "Enable approximate location sharing for maps, local search, and flights.")
-		desc = reason + "\n\nReply with `/loc <city or neighborhood>` to set an approximate location from Discord, or tap 📍 in Fleet Console."
 	}
+	desc := formatWidgetEmbedDescription(w, dataMap)
 	if strings.TrimSpace(desc) == "" {
 		return nil, false
 	}

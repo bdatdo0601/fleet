@@ -180,7 +180,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 			mu.Unlock()
 			return 0, ""
 		},
-		StartSessionFn: func(o session.StartOpts) (string, error) {
+		StartSessionFn: func(_ session.StartOpts) (string, error) {
 			return agents.BackendApp, nil
 		},
 	})
@@ -209,7 +209,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	}
 
 	// Push initial session working state via local UDS hook / ProcessHook.
-	d.ProcessHook(node.HookEnvelope{
+	d.ProcessHook(t.Context(), node.HookEnvelope{
 		Harness: "antigravity",
 		Event:   "SessionStart",
 		RawID:   "conv-e2e-1",

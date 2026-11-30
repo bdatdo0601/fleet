@@ -135,31 +135,46 @@ func ProbeSocketLive(socketPath string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+func findBinaryInPath(name, pathEnv string) bool {
+	if _, err := exec.LookPath(name); err == nil {
+		return true
+	}
+	for dir := range strings.SplitSeq(pathEnv, string(os.PathListSeparator)) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func cliBackendAvailability(backend, cliName string, hasCLI, hasRex, hasTmux bool) (bool, string) {
+	switch {
+	case !hasCLI:
+		return false, cliName + " CLI not installed"
+	case backend == agents.BackendRex && !hasRex:
+		return false, "rex not installed"
+	case backend == agents.BackendTmux && !hasTmux:
+		return false, "tmux not installed"
+	case backend == agents.BackendRex || backend == agents.BackendTmux:
+		return true, ""
+	default:
+		return false, ""
+	}
+}
+
 // ProbeLocalProviders inspects local binaries and apps to produce this node's advertised provider profiles.
 func ProbeLocalProviders() []agents.ProviderProfile {
 	home, _ := os.UserHomeDir()
 	pathEnv := session.AugmentedPath(os.Getenv("PATH"), home)
-	hasBin := func(name string) bool {
-		if _, err := exec.LookPath(name); err == nil {
-			return true
-		}
-		for dir := range strings.SplitSeq(pathEnv, string(os.PathListSeparator)) {
-			if dir == "" {
-				continue
-			}
-			cand := filepath.Join(dir, name)
-			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-				return true
-			}
-		}
-		return false
-	}
-
-	hasRex := hasBin("rex")
-	hasTmux := hasBin("tmux")
-	hasClaude := hasBin("claude")
-	hasCodex := hasBin("codex")
-	hasAgy := hasBin("agy")
+	hasRex := findBinaryInPath("rex", pathEnv)
+	hasTmux := findBinaryInPath("tmux", pathEnv)
+	hasClaude := findBinaryInPath("claude", pathEnv)
+	hasCodex := findBinaryInPath("codex", pathEnv)
+	hasAgy := findBinaryInPath("agy", pathEnv)
 	agyAppOK, agyAppWhy := session.AgyAppAvailable()
 	hasAgentAPI := FindAgentAPIBinary() != ""
 
@@ -172,37 +187,16 @@ func ProbeLocalProviders() []agents.ProviderProfile {
 				p.Available = agyAppOK
 				p.UnavailableWhy = agyAppWhy
 			} else {
-				p.Available = hasAgy && ((p.Backend == agents.BackendRex && hasRex) || (p.Backend == agents.BackendTmux && hasTmux))
-				if !hasAgy {
-					p.UnavailableWhy = "agy CLI not installed"
-				} else if p.Backend == agents.BackendRex && !hasRex {
-					p.UnavailableWhy = "rex not installed"
-				} else if p.Backend == agents.BackendTmux && !hasTmux {
-					p.UnavailableWhy = "tmux not installed"
-				}
+				p.Available, p.UnavailableWhy = cliBackendAvailability(p.Backend, "agy", hasAgy, hasRex, hasTmux)
 			}
 			if !hasAgentAPI {
 				p.FollowUpIdle.RequiresRuntimeCheck = true
 				p.QueueWhileBusy.RequiresRuntimeCheck = true
 			}
 		case "codex":
-			p.Available = hasCodex && ((p.Backend == agents.BackendRex && hasRex) || (p.Backend == agents.BackendTmux && hasTmux))
-			if !hasCodex {
-				p.UnavailableWhy = "codex CLI not installed"
-			} else if p.Backend == agents.BackendRex && !hasRex {
-				p.UnavailableWhy = "rex not installed"
-			} else if p.Backend == agents.BackendTmux && !hasTmux {
-				p.UnavailableWhy = "tmux not installed"
-			}
+			p.Available, p.UnavailableWhy = cliBackendAvailability(p.Backend, "codex", hasCodex, hasRex, hasTmux)
 		case "claude":
-			p.Available = hasClaude && ((p.Backend == agents.BackendRex && hasRex) || (p.Backend == agents.BackendTmux && hasTmux))
-			if !hasClaude {
-				p.UnavailableWhy = "claude CLI not installed"
-			} else if p.Backend == agents.BackendRex && !hasRex {
-				p.UnavailableWhy = "rex not installed"
-			} else if p.Backend == agents.BackendTmux && !hasTmux {
-				p.UnavailableWhy = "tmux not installed"
-			}
+			p.Available, p.UnavailableWhy = cliBackendAvailability(p.Backend, "claude", hasClaude, hasRex, hasTmux)
 		}
 	}
 	return profiles
@@ -245,105 +239,85 @@ func (d *Daemon) deliverFollowUp(ctx context.Context, p agents.NodeFollowUpParam
 	text := formatFollowUpMessage(p.From, p.Message)
 	switch normProv {
 	case "antigravity":
-		bin := cmp.Or(d.opts.AgentAPIBin, FindAgentAPIBinary())
-		if bin == "" {
-			return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-				Code:       agents.ErrCodeCapabilityUnavailable,
-				Provider:   normProv,
-				Backend:    p.Backend,
-				Device:     d.device,
-				SessionID:  p.SessionID,
-				Capability: "follow_up_idle",
-				Reason:     "agentapi binary not found on node",
-			}
-		}
-		title := agents.TruncateRunes("Fleet follow-up", 80)
-		if p.From != "" {
-			title = agents.TruncateRunes("Fleet follow-up from "+p.From, 80)
-		}
-		cmd := []string{bin, "send-message", "--title=" + title, p.FullRawID, text}
-		rc, detail := d.runDeliveryCmd(ctx, cmd)
-		if rc != 0 {
-			return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-				Code:       agents.ErrCodeCapabilityUnavailable,
-				Provider:   normProv,
-				Backend:    p.Backend,
-				Device:     d.device,
-				SessionID:  p.SessionID,
-				Capability: "follow_up_idle",
-				Reason:     cmp.Or(detail, fmt.Sprintf("agentapi exited %d", rc)),
-			}
-		}
-		return agents.NodeFollowUpResult{Accepted: true, Via: "agentapi", Mode: p.Mode}, nil
-
+		return d.deliverAntigravityFollowUp(ctx, p, text)
 	case "codex":
-		bin := cmp.Or(d.opts.CodexBin, FindCodexBinary())
-		if bin == "" {
-			return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-				Code:       agents.ErrCodeCapabilityUnavailable,
-				Provider:   normProv,
-				Backend:    p.Backend,
-				Device:     d.device,
-				SessionID:  p.SessionID,
-				Capability: "follow_up_idle",
-				Reason:     "codex binary not found on node",
-			}
-		}
-		cmd := []string{bin, "queue", "--thread", p.FullRawID, "--message", text, "--resume"}
-		rc, detail := d.runDeliveryCmd(ctx, cmd)
-		if rc != 0 {
-			return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-				Code:       agents.ErrCodeCapabilityUnavailable,
-				Provider:   normProv,
-				Backend:    p.Backend,
-				Device:     d.device,
-				SessionID:  p.SessionID,
-				Capability: "follow_up_idle",
-				Reason:     cmp.Or(detail, fmt.Sprintf("codex queue exited %d", rc)),
-			}
-		}
-		return agents.NodeFollowUpResult{Accepted: true, Via: "codex_queue_resume", Mode: p.Mode}, nil
-
+		return d.deliverCodexFollowUp(ctx, p, text)
 	case "claude":
-		sock, token, live := d.lookupClaudeSocket(p.FullRawID, p.PID)
-		if !live {
-			return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-				Code:                  agents.ErrCodeCapabilityUnavailable,
-				Provider:              normProv,
-				Backend:               p.Backend,
-				Device:                d.device,
-				SessionID:             p.SessionID,
-				Capability:            "follow_up_idle",
-				Reason:                "Claude UDS messaging socket is not active for this session; use Claude Remote Control or leave a session note.",
-				SupportedAlternatives: []string{"fleet_session_note", "fleet_session_inspect"},
-			}
+		return d.deliverClaudeFollowUp(p, text)
+	default:
+		return agents.NodeFollowUpResult{}, &agents.CapabilityError{
+			Code:       agents.ErrCodeCapabilityUnsupported,
+			Provider:   normProv,
+			Device:     d.device,
+			SessionID:  p.SessionID,
+			Capability: "follow_up",
+			Reason:     "unsupported provider",
 		}
-		sendFn := d.opts.SendClaudeFn
-		if sendFn == nil {
-			sendFn = SendClaudeSocketMessage
-		}
-		if err := sendFn(sock, token, text); err != nil {
-			return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-				Code:                  agents.ErrCodeCapabilityUnavailable,
-				Provider:              normProv,
-				Backend:               p.Backend,
-				Device:                d.device,
-				SessionID:             p.SessionID,
-				Capability:            "follow_up_idle",
-				Reason:                fmt.Sprintf("Claude UDS delivery failed: %v", err),
-				SupportedAlternatives: []string{"fleet_session_note", "fleet_session_inspect"},
-			}
-		}
-		return agents.NodeFollowUpResult{Accepted: true, Via: "claude_uds", Mode: p.Mode}, nil
 	}
-	return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-		Code:       agents.ErrCodeCapabilityUnsupported,
-		Provider:   normProv,
-		Device:     d.device,
-		SessionID:  p.SessionID,
-		Capability: "follow_up",
-		Reason:     "unsupported provider",
+}
+
+func (d *Daemon) followUpUnavailable(provider string, p agents.NodeFollowUpParams, reason string, alts ...string) *agents.CapabilityError {
+	return &agents.CapabilityError{
+		Code:                  agents.ErrCodeCapabilityUnavailable,
+		Provider:              provider,
+		Backend:               p.Backend,
+		Device:                d.device,
+		SessionID:             p.SessionID,
+		Capability:            "follow_up_idle",
+		Reason:                reason,
+		SupportedAlternatives: alts,
 	}
+}
+
+func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
+	bin := cmp.Or(d.opts.AgentAPIBin, FindAgentAPIBinary())
+	if bin == "" {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, "agentapi binary not found on node")
+	}
+	title := agents.TruncateRunes("Fleet follow-up", 80)
+	if p.From != "" {
+		title = agents.TruncateRunes("Fleet follow-up from "+p.From, 80)
+	}
+	cmd := []string{bin, "send-message", "--title=" + title, p.FullRawID, text}
+	if rc, detail := d.runDeliveryCmd(ctx, cmd); rc != 0 {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, cmp.Or(detail, fmt.Sprintf("agentapi exited %d", rc)))
+	}
+	return agents.NodeFollowUpResult{Accepted: true, Via: "agentapi", Mode: p.Mode}, nil
+}
+
+func (d *Daemon) deliverCodexFollowUp(ctx context.Context, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
+	bin := cmp.Or(d.opts.CodexBin, FindCodexBinary())
+	if bin == "" {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable("codex", p, "codex binary not found on node")
+	}
+	cmd := []string{bin, "queue", "--thread", p.FullRawID, "--message", text, "--resume"}
+	if rc, detail := d.runDeliveryCmd(ctx, cmd); rc != 0 {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable("codex", p, cmp.Or(detail, fmt.Sprintf("codex queue exited %d", rc)))
+	}
+	return agents.NodeFollowUpResult{Accepted: true, Via: "codex_queue_resume", Mode: p.Mode}, nil
+}
+
+func (d *Daemon) deliverClaudeFollowUp(p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
+	sock, token, live := d.lookupClaudeSocket(p.FullRawID, p.PID)
+	if !live {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable(
+			"claude", p,
+			"Claude UDS messaging socket is not active for this session; use Claude Remote Control or leave a session note.",
+			"fleet_session_note", "fleet_session_inspect",
+		)
+	}
+	sendFn := d.opts.SendClaudeFn
+	if sendFn == nil {
+		sendFn = SendClaudeSocketMessage
+	}
+	if err := sendFn(sock, token, text); err != nil {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable(
+			"claude", p,
+			fmt.Sprintf("Claude UDS delivery failed: %v", err),
+			"fleet_session_note", "fleet_session_inspect",
+		)
+	}
+	return agents.NodeFollowUpResult{Accepted: true, Via: "claude_uds", Mode: p.Mode}, nil
 }
 
 func (d *Daemon) runDeliveryCmd(ctx context.Context, cmd []string) (int, string) {

@@ -280,16 +280,19 @@ func (f *Fleet) ListProviders() (ProvidersResult, error) {
 	}, nil
 }
 
-// SpawnAgent resolves target device/backend capabilities and launches the session immediately via WS RPC.
-// Offline target nodes fail fast with *agents.CapabilityError (device_offline).
-func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
-	if caller == nil {
-		return SpawnAgentResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
-	}
-	req.Harness = f.defaultSpawnHarness(req)
-	harness, ok := session.NormalizeHarness(req.Harness)
+type validatedSpawnParams struct {
+	harness  string
+	backend  string
+	sessName string
+	strat    string
+	pol      string
+}
+
+func (f *Fleet) validateSpawnParams(req SpawnAgentRequest) (validatedSpawnParams, error) {
+	harnessInput := f.defaultSpawnHarness(req)
+	harness, ok := session.NormalizeHarness(harnessInput)
 	if !ok {
-		return SpawnAgentResult{}, newFleetErr(fmt.Sprintf("unknown harness %q (expected claude, agy, or codex)", req.Harness), http.StatusBadRequest)
+		return validatedSpawnParams{}, newFleetErr(fmt.Sprintf("unknown harness %q (expected claude, agy, or codex)", harnessInput), http.StatusBadRequest)
 	}
 	rawBackend := req.Backend
 	if rawBackend == "" && req.UseTmux {
@@ -297,20 +300,40 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 	}
 	backend, err := agents.NormalizeBackend(rawBackend)
 	if err != nil {
-		return SpawnAgentResult{}, err
+		return validatedSpawnParams{}, err
 	}
 	sessName, err := resolveSpawnSessionName(harness, req.Name)
 	if err != nil {
-		return SpawnAgentResult{}, err
+		return validatedSpawnParams{}, err
 	}
 	strat, err := agents.NormalizeStrategy(req.Strategy)
 	if err != nil {
-		return SpawnAgentResult{}, err
+		return validatedSpawnParams{}, err
 	}
 	pol, err := agents.NormalizePolicy(req.Policy)
 	if err != nil {
+		return validatedSpawnParams{}, err
+	}
+	return validatedSpawnParams{
+		harness:  harness,
+		backend:  backend,
+		sessName: sessName,
+		strat:    strat,
+		pol:      pol,
+	}, nil
+}
+
+// SpawnAgent resolves target device/backend capabilities and launches the session immediately via WS RPC.
+// Offline target nodes fail fast with *agents.CapabilityError (device_offline).
+func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
+	if caller == nil {
+		return SpawnAgentResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
+	}
+	params, err := f.validateSpawnParams(req)
+	if err != nil {
 		return SpawnAgentResult{}, err
 	}
+	harness, backend, sessName, strat, pol := params.harness, params.backend, params.sessName, params.strat, params.pol
 	cfg, err := agents.LoadRoutingConfig(f.AgentConfigPath)
 	if err != nil {
 		return SpawnAgentResult{}, err

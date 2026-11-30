@@ -200,6 +200,37 @@ func applyDiscordSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) err
 	return applyDiscordChannelPairs(cfg, opts.discordChPairs)
 }
 
+func applyModelSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) error {
+	if opts.model != "" {
+		cfg.Models.DefaultChat = opts.model
+	}
+	if opts.fastModel != "" {
+		cfg.Models.Fast = opts.fastModel
+		if opts.heartbeatModel == "" {
+			cfg.Models.Heartbeat = opts.fastModel
+		}
+	}
+	if opts.heartbeatModel != "" {
+		cfg.Models.Heartbeat = opts.heartbeatModel
+	}
+	if opts.frontierModel != "" {
+		cfg.Models.Frontier = opts.frontierModel
+	}
+	if opts.routingMode != "" {
+		m := strings.ToLower(strings.TrimSpace(opts.routingMode))
+		switch m {
+		case assistant.RoutingModeHybrid, assistant.RoutingModeGate, assistant.RoutingModeAuto, assistant.RoutingModeOff:
+			cfg.Routing.Mode = m
+		default:
+			return fmt.Errorf("invalid --routing-mode %q (expected hybrid, gate, auto, or off)", opts.routingMode)
+		}
+	}
+	if opts.decisionModel != "" {
+		cfg.Models.Decision = opts.decisionModel
+	}
+	return nil
+}
+
 func applyAssistantSetupFlags(cfg *assistant.Config, opts assistantSetupFlags, cio *IO) error {
 	if opts.enableSet {
 		cfg.Enabled = opts.enable
@@ -231,32 +262,8 @@ func applyAssistantSetupFlags(cfg *assistant.Config, opts assistantSetupFlags, c
 	if opts.vaultPath != "" {
 		cfg.VaultPath = opts.vaultPath
 	}
-	if opts.model != "" {
-		cfg.Models.DefaultChat = opts.model
-	}
-	if opts.fastModel != "" {
-		cfg.Models.Fast = opts.fastModel
-		if opts.heartbeatModel == "" {
-			cfg.Models.Heartbeat = opts.fastModel
-		}
-	}
-	if opts.heartbeatModel != "" {
-		cfg.Models.Heartbeat = opts.heartbeatModel
-	}
-	if opts.frontierModel != "" {
-		cfg.Models.Frontier = opts.frontierModel
-	}
-	if opts.routingMode != "" {
-		m := strings.ToLower(strings.TrimSpace(opts.routingMode))
-		switch m {
-		case assistant.RoutingModeHybrid, assistant.RoutingModeGate, assistant.RoutingModeAuto, assistant.RoutingModeOff:
-			cfg.Routing.Mode = m
-		default:
-			return fmt.Errorf("invalid --routing-mode %q (expected hybrid, gate, auto, or off)", opts.routingMode)
-		}
-	}
-	if opts.decisionModel != "" {
-		cfg.Models.Decision = opts.decisionModel
+	if err := applyModelSetupFlags(cfg, opts); err != nil {
+		return err
 	}
 	applyObserverSetupFlags(cfg, opts)
 	if err := applyDiscordSetupFlags(cfg, opts); err != nil {
@@ -1239,7 +1246,7 @@ func cmdAssistantNodeInstall(args []string, cio *IO) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("usage: fleet assistant node-install [--backend auto|rex|tmux] [--policy auto|bypass|safe]")
 	}
-	backendDesc, pathEnv, err := installNodeLaunchAgent(*backendFlag, *policyFlag, "assistant node-install", cio)
+	backendDesc, pathEnv, err := installNodeLaunchAgent(*backendFlag, *policyFlag, "assistant node-install")
 	if err != nil {
 		return err
 	}

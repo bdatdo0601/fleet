@@ -736,6 +736,27 @@ func (e *Engine) execAssistantConfigGetTool(tctx *toolExecContext) map[string]an
 	return out
 }
 
+func hasGlobalConfigPatch(args map[string]any) bool {
+	for k := range args {
+		if k != "verify_models" && k != "channel_model" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) applyChannelModelUpdate(ctx context.Context, channelID string, model *string) error {
+	if channelID == "" || e.store == nil {
+		return newErr("channel_model requires an active channel", http.StatusBadRequest)
+	}
+	ch, err := e.store.GetChannel(channelID)
+	if err != nil {
+		return err
+	}
+	_, err = e.UpsertChannel(ctx, ch.ID, ch.Title, ch.Description, *model)
+	return err
+}
+
 func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("assistant_config_update is only allowed during direct user chat", http.StatusForbidden)
@@ -757,16 +778,8 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 		}
 	}
 
-	hasGlobalPatch := false
-	for k := range args {
-		if k != "verify_models" && k != "channel_model" {
-			hasGlobalPatch = true
-			break
-		}
-	}
-
 	var view ConfigView
-	if hasGlobalPatch {
+	if hasGlobalConfigPatch(args) {
 		var changes []string
 		view, changes, err = e.PatchConfig(ctx, args, verifyModels)
 		if err != nil {
@@ -784,15 +797,8 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 
 	var updatedChannelModel *string
 	if prep.channelModel != nil {
-		if tctx.ChannelID == "" || e.store == nil {
-			return nil, newErr("channel_model requires an active channel", http.StatusBadRequest)
-		}
-		ch, cErr := e.store.GetChannel(tctx.ChannelID)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if _, uErr := e.UpsertChannel(ctx, ch.ID, ch.Title, ch.Description, *prep.channelModel); uErr != nil {
-			return nil, uErr
+		if err := e.applyChannelModelUpdate(ctx, tctx.ChannelID, prep.channelModel); err != nil {
+			return nil, err
 		}
 		updatedChannelModel = prep.channelModel
 	}

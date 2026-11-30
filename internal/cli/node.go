@@ -172,7 +172,7 @@ func reportNodeReadiness(cio *IO, backendDesc, pathEnv string) {
 	cio.info(fmt.Sprintf("readiness: backend=%s · harnesses=%s", backendDesc, harnessSummary))
 }
 
-func installNodeLaunchAgent(backendFlag, policyFlag, callerName string, cio *IO) (string, string, error) {
+func installNodeLaunchAgent(backendFlag, policyFlag, callerName string) (string, string, error) {
 	backend, err := normalizeNodeBackend(backendFlag)
 	if err != nil {
 		return "", "", err
@@ -222,7 +222,7 @@ func cmdNodeInstall(args []string, cio *IO) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("usage: fleet node install [--backend auto|rex|tmux] [--policy auto|bypass|safe]")
 	}
-	backendDesc, pathEnv, err := installNodeLaunchAgent(*backendFlag, *policyFlag, "node install", cio)
+	backendDesc, pathEnv, err := installNodeLaunchAgent(*backendFlag, *policyFlag, "node install")
 	if err != nil {
 		return err
 	}

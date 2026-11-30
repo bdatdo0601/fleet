@@ -2,6 +2,7 @@ package node
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"strings"
 	"syscall"
@@ -48,15 +49,16 @@ func (d *Daemon) computeCapabilities(ts *trackedSession) agents.EffectiveCapabil
 	runtimeWhy := ""
 	switch ts.harness {
 	case "claude":
-		if ts.claudeSocket == "" {
+		switch {
+		case ts.claudeSocket == "":
 			runtimeOK = false
 			runtimeWhy = "Claude UDS messaging socket not advertised by this session"
-		} else if d.opts.ProbeSocketFn != nil {
+		case d.opts.ProbeSocketFn != nil:
 			runtimeOK = d.opts.ProbeSocketFn(ts.claudeSocket)
 			if !runtimeOK {
 				runtimeWhy = "Claude UDS messaging socket is not active"
 			}
-		} else if !ProbeSocketLive(ts.claudeSocket) {
+		case !ProbeSocketLive(ts.claudeSocket):
 			runtimeOK = false
 			runtimeWhy = "Claude UDS messaging socket is not active"
 		}
@@ -168,12 +170,12 @@ func diffArtifacts(prev map[string]agents.ArtifactInfo, fresh []agents.ArtifactI
 }
 
 // Reconcile runs one authoritative reconciliation pass across Agy conversations, OS PIDs, Claude UDS sockets, and artifacts.
-func (d *Daemon) Reconcile() {
+func (d *Daemon) Reconcile(ctx context.Context) {
 	// 1. Seed any locally tracked Agy app sessions not yet in memory.
 	for _, info := range d.listAgyAppSessions() {
 		d.mu.Lock()
 		if _, ok := d.sessions[info.ConversationID]; !ok {
-			repo, branch, status, diffStat := CollectGitInfo(info.Directory)
+			repo, branch, status, diffStat := CollectGitInfo(ctx, info.Directory)
 			d.sessions[info.ConversationID] = &trackedSession{
 				harness:      "antigravity",
 				backend:      agents.BackendApp,
@@ -200,11 +202,47 @@ func (d *Daemon) Reconcile() {
 	d.mu.Unlock()
 
 	for _, id := range ids {
-		d.reconcileOne(id)
+		d.reconcileOne(ctx, id)
 	}
 }
 
-func (d *Daemon) reconcileOne(rawID string) {
+func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *int) bool {
+	if harness == "antigravity" && backend == agents.BackendApp {
+		st, err := d.checkAgyStatus(rawID)
+		if err != nil {
+			return false
+		}
+		if st.IsSubagent {
+			session.ForgetAgyAppSessionByID(rawID)
+			d.closeTrackedSession(rawID, "subagent")
+			return true
+		}
+		if st.Archived || st.NotFound {
+			reason := "archived_in_ui"
+			if st.NotFound {
+				reason = "deleted_in_ui"
+			}
+			session.ForgetAgyAppSessionByID(rawID)
+			d.closeTrackedSession(rawID, reason)
+			return true
+		}
+		if st.Title != "" {
+			d.mu.Lock()
+			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
+				cur.title = st.Title
+			}
+			d.mu.Unlock()
+		}
+		return false
+	}
+	if pid != nil && *pid > 1 && !d.isPIDAlive(*pid) {
+		d.closeTrackedSession(rawID, "process_exited")
+		return true
+	}
+	return false
+}
+
+func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	d.mu.Lock()
 	ts, ok := d.sessions[rawID]
 	if !ok {
@@ -214,38 +252,13 @@ func (d *Daemon) reconcileOne(rawID string) {
 	harness, backend, cwd, pid := ts.harness, ts.backend, ts.cwd, ts.pid
 	d.mu.Unlock()
 
-	// Authoritative Agy UI archive / deletion / subagent check.
-	if harness == "antigravity" && backend == agents.BackendApp {
-		st, err := d.checkAgyStatus(rawID)
-		if err == nil && st.IsSubagent {
-			session.ForgetAgyAppSessionByID(rawID)
-			d.closeTrackedSession(rawID, "subagent")
-			return
-		}
-		if err == nil && (st.Archived || st.NotFound) {
-			reason := "archived_in_ui"
-			if st.NotFound {
-				reason = "deleted_in_ui"
-			}
-			session.ForgetAgyAppSessionByID(rawID)
-			d.closeTrackedSession(rawID, reason)
-			return
-		}
-		if err == nil && st.Title != "" {
-			d.mu.Lock()
-			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
-				cur.title = st.Title
-			}
-			d.mu.Unlock()
-		}
-	} else if pid != nil && *pid > 1 && !d.isPIDAlive(*pid) {
-		d.closeTrackedSession(rawID, "process_exited")
+	if d.reconcileSessionLiveness(rawID, harness, backend, pid) {
 		return
 	}
 
 	// Refresh artifacts & git diff stat and emit filtered updates on changes.
 	freshArts := d.collectArtifacts(harness, rawID, cwd)
-	_, branch, status, diffStat := CollectGitInfo(cwd)
+	_, branch, status, diffStat := CollectGitInfo(ctx, cwd)
 
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]

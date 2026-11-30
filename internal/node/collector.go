@@ -146,15 +146,15 @@ func resolveArtifactFilePath(harness, rawID, relPath string) (string, error) {
 }
 
 // CollectGitInfo returns (repo, branch, shortStatus, diffStat) for cwd.
-func CollectGitInfo(cwd string) (repo, branch, status, diffStat string) {
+func CollectGitInfo(ctx context.Context, cwd string) (repo, branch, status, diffStat string) {
 	dir := strings.TrimSpace(cwd)
 	if dir == "" {
 		return "", "", "", ""
 	}
 	runGit := func(args ...string) string {
-		ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+		gCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).Output()
+		out, err := exec.CommandContext(gCtx, "git", append([]string{"-C", dir}, args...)...).Output()
 		if err != nil {
 			return ""
 		}
@@ -272,7 +272,7 @@ func ReadArtifact(p agents.NodeReadArtifactParams) (agents.NodeReadArtifactResul
 
 // BuildTurnDigest extracts a filtered ACP v2-style turn summary from a session's transcript and git worktree.
 // Noisy read/search tool calls are filtered out at the edge; edits, commands, errors, and final output are retained.
-func BuildTurnDigest(harness, rawID, transcriptPath, cwd, stopReason string, turnNum int) *agents.TurnDigest {
+func BuildTurnDigest(ctx context.Context, harness, rawID, transcriptPath, cwd, stopReason string, turnNum int) *agents.TurnDigest {
 	tp := strings.TrimSpace(transcriptPath)
 	if tp == "" {
 		tp = transcript.FindSession(harness, rawID, cwd)
@@ -284,22 +284,40 @@ func BuildTurnDigest(harness, rawID, transcriptPath, cwd, stopReason string, tur
 	if len(tail) == 0 && cwd == "" {
 		return nil
 	}
+	finalAssistant, userPrompt := extractTurnMessages(tail)
 	d := &agents.TurnDigest{
-		TurnNumber:  turnNum,
-		StopReason:  cmp.Or(stopReason, "end_turn"),
-		CompletedAt: time.Now().UTC().Format(time.RFC3339),
+		TurnNumber:     turnNum,
+		StopReason:     cmp.Or(stopReason, "end_turn"),
+		CompletedAt:    time.Now().UTC().Format(time.RFC3339),
+		FinalAssistant: finalAssistant,
+		UserPrompt:     userPrompt,
 	}
+	collectTurnToolActivity(tail, d)
+	_, branch, _, diffStat := CollectGitInfo(ctx, cwd)
+	d.GitBranch = branch
+	d.GitDiffStat = diffStat
+	if d.FinalAssistant == "" && d.UserPrompt == "" && d.GitDiffStat == "" && len(d.ToolErrors) == 0 {
+		return nil
+	}
+	return d
+}
+
+func extractTurnMessages(tail []agents.TailItem) (finalAssistant, userPrompt string) {
 	for _, it := range slices.Backward(tail) {
-		if d.FinalAssistant == "" && it.Role == "assistant" && strings.TrimSpace(it.Text) != "" {
-			d.FinalAssistant = agents.TruncateRunes(strings.TrimSpace(it.Text), 12000)
+		if finalAssistant == "" && it.Role == "assistant" && strings.TrimSpace(it.Text) != "" {
+			finalAssistant = agents.TruncateRunes(strings.TrimSpace(it.Text), 12000)
 		}
-		if d.UserPrompt == "" && it.Role == "user" && strings.TrimSpace(it.Text) != "" {
-			d.UserPrompt = agents.TruncateRunes(strings.TrimSpace(it.Text), 400)
+		if userPrompt == "" && it.Role == "user" && strings.TrimSpace(it.Text) != "" {
+			userPrompt = agents.TruncateRunes(strings.TrimSpace(it.Text), 400)
 		}
-		if d.FinalAssistant != "" && d.UserPrompt != "" {
+		if finalAssistant != "" && userPrompt != "" {
 			break
 		}
 	}
+	return finalAssistant, userPrompt
+}
+
+func collectTurnToolActivity(tail []agents.TailItem, d *agents.TurnDigest) {
 	seenFiles := map[string]bool{}
 	seenCmds := map[string]bool{}
 	for _, it := range tail {
@@ -325,11 +343,4 @@ func BuildTurnDigest(harness, rawID, transcriptPath, cwd, stopReason string, tur
 			}
 		}
 	}
-	_, branch, _, diffStat := CollectGitInfo(cwd)
-	d.GitBranch = branch
-	d.GitDiffStat = diffStat
-	if d.FinalAssistant == "" && d.UserPrompt == "" && d.GitDiffStat == "" && len(d.ToolErrors) == 0 {
-		return nil
-	}
-	return d
 }

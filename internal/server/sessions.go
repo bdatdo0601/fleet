@@ -31,6 +31,7 @@ func registerSessionRoutes(
 	registerAgentConfigRoutes(mux, fleet, route)
 	registerAgentPathRoutes(mux, fleet, route)
 	registerSessionWatchRoutes(mux, fleet, route)
+	registerSessionInteractionRoutes(mux, fleet, route)
 
 	mux.HandleFunc("GET /v1/providers", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		res, err := fleet.ListProviders()
@@ -117,7 +118,13 @@ func registerSessionRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"session_id": sess.SessionID, "events": evts})
 		return nil
 	}))
+}
 
+func registerSessionInteractionRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/sessions/{id}/artifacts", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		sess, arts, err := fleet.Agents.ListSessionArtifacts(decodedSessionPathParam(r))
 		if err != nil {
