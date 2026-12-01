@@ -83,7 +83,7 @@ func splitToolNamespace(name string) (ns, method, callPath string) {
 	switch name {
 	case "credential_list_aliases", "http_request_with_credential":
 		return "creds", name, "creds." + name
-	case "render_card", "render_widget":
+	case "render_card", "render_a2ui", "render_widget":
 		return "ui", name, "ui." + name
 	default:
 		return "util", name, "util." + name

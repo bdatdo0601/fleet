@@ -1046,7 +1046,7 @@ func TestGenerativeUIPromptAndValidation(t *testing.T) {
 	msgs := eng.buildPromptMessages(t.Context(), Channel{ID: "general"}, nil, DefaultAliases())
 	rawPrompt, _ := json.Marshal(msgs[0])
 	prompt := string(rawPrompt)
-	for _, want := range []string{"render_card", "render_widget", "data-fleet-action", "--accent"} {
+	for _, want := range []string{"render_a2ui", "render_card", "render_widget", "data-fleet-action", "--accent"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("expected %q in system prompt, got %s", want, prompt)
 		}

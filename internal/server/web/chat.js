@@ -11,6 +11,7 @@ import {
   saveLocationOptIn,
 } from "./chat_location.js";
 import { renderMarkdownDOM } from "./chat_markdown.js";
+import { renderA2UISurface } from "./chat_a2ui.js";
 import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
 import {
@@ -603,6 +604,9 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
       }
     }
   }
+  if (kind === "a2ui" && data && typeof data === "object") {
+    return renderA2UISurface(data, w.title || "", sendPromptFn);
+  }
   if (kind === "tool_steps") {
     const steps = Array.isArray(data.steps) ? data.steps : [];
     return renderToolStepsDisclosure(steps, w.title || "");
@@ -646,11 +650,20 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
   }
   if (kind === "agents" && Array.isArray(data.agents)) {
     for (const ag of data.agents) {
+      const labelText = ag.repo
+        ? `${ag.name || ag.session_id || "agent"} (${ag.device || "?"} · ${ag.repo})`
+        : `${ag.name || ag.session_id || "agent"} (${ag.device || "?"})`;
+      const left = el(
+        "div",
+        { className: "gen-mini-agent-info" },
+        el("span", { className: "mono", text: labelText }),
+        ag.summary ? el("div", { className: "small muted", text: ag.summary }) : null,
+      );
       card.appendChild(
         el(
           "div",
           { className: "gen-mini-row" },
-          el("span", { className: "mono", text: `${ag.name || ag.session_id || "agent"} (${ag.device || "?"})` }),
+          left,
           badge(ag.state || "unknown", ag.state && ag.state.startsWith("waiting") ? "warn" : "info"),
         ),
       );
@@ -2917,7 +2930,7 @@ export async function renderChat(main, ctx, sub) {
   const renderedMsgs = new Map();
   const buildMessageBubble = (m) => {
     const isUser = m.role === "user";
-    const hasHTMLWidget = Array.isArray(m.widgets) && m.widgets.some((w) => w && w.kind === "html");
+    const hasHTMLWidget = Array.isArray(m.widgets) && m.widgets.some((w) => w && (w.kind === "html" || w.kind === "a2ui"));
     const bubble = el("div", {
       className: `chat-msg ${isUser ? "chat-msg-user" : "chat-msg-assistant"}${hasHTMLWidget ? " chat-msg-has-widget" : ""}`,
       dataset: { msgId: String(m.id || "") },

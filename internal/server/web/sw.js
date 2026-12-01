@@ -1,4 +1,4 @@
-const CACHE_NAME = "fleet-console-v28";
+const CACHE_NAME = "fleet-console-v29";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -15,6 +15,7 @@ const APP_SHELL = [
   "/assets/system.js",
   "/assets/usage.js",
   "/assets/chat.js",
+  "/assets/chat_a2ui.js",
   "/assets/chat_location.js",
   "/assets/chat_markdown.js",
   "/assets/chat_oauth.js",

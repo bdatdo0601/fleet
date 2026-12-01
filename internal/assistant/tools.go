@@ -417,19 +417,40 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"path": strProp("Relative path inside vault"), "content": strProp("Full Markdown content"),
 			"vault": strProp("Optional vault name (default \"agent\")"),
 		}, "path", "content")),
-		makeToolSpec("render_card", "Attach a typed native UI card to this reply. Prefer this over render_widget for structured mobile cards.", schemaObj(map[string]any{
-			"kind":  strProp("choices | key_value | agents | agenda | markdown | mcp_oauth | location_opt_in"),
+		makeToolSpec("render_a2ui", "Attach a standardized A2UI v0.9 native UI surface to this reply (flat components + optional dataModel bindings). Prefer this for multi-section dashboards, ops triage, tables, tabs, forms, and interactive views.", schemaObj(map[string]any{
+			"title":      strProp("Surface title"),
+			"summary":    strProp("1-2 sentence plain-text takeaway shown in Discord and notifications"),
+			"root":       strProp("Root component ID (defaults to \"root\" or the first component)"),
+			"surface_id": strProp("Optional A2UI surfaceId (default \"surface-1\")"),
+			"catalog_id": strProp("Optional catalog URI (default Fleet A2UI v0.9 catalog)"),
+			"components": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "object"},
+				"description": "Flat list of A2UI v0.9 components: [{id, component, ...props}] (Column, Row, Card, List, Tabs, Divider, Modal, Text, Badge, Metric, Table, KeyValue, Icon, Image, Button, TextField, CheckBox, ChoicePicker, Slider, DateTimeInput)",
+			},
+			"data_model": map[string]any{
+				"type":        "object",
+				"description": "Optional reactive JSON dataModel referenced by JSON Pointer paths ({\"path\":\"/x\"} or \"@ /x\")",
+			},
+			"messages": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "object"},
+				"description": "Optional standard A2UI v0.9 message list (createSurface, updateComponents, updateDataModel)",
+			},
+		}, "title", "summary")),
+		makeToolSpec("render_card", "Attach a typed native UI card to this reply. Prefer render_a2ui for multi-section/interactive UI; use render_card for quick 1-tap choices, key_value, agents, agenda, markdown, mcp_oauth, or location_opt_in.", schemaObj(map[string]any{
+			"kind":  strProp("choices | a2ui | key_value | agents | agenda | markdown | mcp_oauth | location_opt_in"),
 			"title": strProp("Card title"),
 			"data": map[string]any{
 				"type":        "object",
-				"description": "Payload matching kind: choices={choices:[{label,value}]}, key_value={key:val}, agents={agents:[{name,device,state}]}, agenda={items:[{time,title}]}, markdown={markdown}, mcp_oauth={server,provider,url,scopes,authorized,cli_command}, location_opt_in={reason,follow_up}",
+				"description": "Payload matching kind: choices={choices:[{label,value}]}, a2ui={root,components,dataModel}, key_value={key:val}, agents={agents:[{name,device,state}]}, agenda={items:[{time,title}]}, markdown={markdown}, mcp_oauth={server,provider,url,scopes,authorized,cli_command}, location_opt_in={reason,follow_up}",
 			},
 		}, "kind", "data")),
 		makeToolSpec("render_widget", "Attach an interactive sandboxed HTML/CSS/SVG Generative UI widget to this reply (no external URLs; use CSS vars --text/--muted/--border/--accent/--surface and data-fleet-action=\"...\" for clickable prompts).", schemaObj(map[string]any{
 			"title":   strProp("Widget title"),
 			"summary": strProp("1-2 sentence plain-text takeaway shown in Discord and notifications where interactive HTML cannot render"),
 			"html":    strProp("Self-contained HTML snippet (inline <style>/<script>/<svg> only; no external URLs)"),
-		}, "title", "html")),
+		}, "title", "summary", "html")),
 		makeToolSpec("tool_output_read", "Read a slice of a truncated tool output saved earlier in this channel by output_id.", schemaObj(map[string]any{
 			"output_id": strProp("Saved output ID (e.g. out-a1b2c3d4e5f6) from a truncation notice"),
 			"offset":    intProp("Starting byte offset (default 0)"),
@@ -634,7 +655,7 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if strings.HasPrefix(name, "timer_") || name == "outbox_notify" {
 		return e.dispatchAutomationTool(ctx, name, args, tctx)
 	}
-	if name == "render_card" || name == "render_widget" {
+	if name == "render_card" || name == "render_a2ui" || name == "render_widget" {
 		return e.dispatchUITool(name, args, tctx)
 	}
 	if name == "tool_output_read" {
@@ -1255,90 +1276,254 @@ func appendWidget(widgets *[]WidgetPayload, wp WidgetPayload) {
 	*widgets = append(*widgets, wp)
 }
 
+func normalizeCardObjectSlice(raw any, wrapperKeys ...string) ([]any, bool) {
+	var items []any
+	switch v := raw.(type) {
+	case []any:
+		items = v
+	case map[string]any:
+		for _, k := range wrapperKeys {
+			if arr, ok := v[k].([]any); ok {
+				items = arr
+				break
+			}
+		}
+	default:
+		return nil, false
+	}
+	if len(items) == 0 {
+		return nil, false
+	}
+	out := make([]any, 0, len(items))
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, m)
+	}
+	return out, len(out) > 0
+}
+
+func normalizeChoicesCardData(raw any) (map[string]any, error) {
+	var items []any
+	switch v := raw.(type) {
+	case []any:
+		items = v
+	case map[string]any:
+		for _, k := range []string{"choices", "options", "items"} {
+			if arr, ok := v[k].([]any); ok {
+				items = arr
+				break
+			}
+		}
+	}
+	if len(items) == 0 {
+		return nil, newErr("render_card kind=\"choices\" requires data={\"choices\":[{\"label\":\"...\",\"value\":\"...\"}]}", http.StatusBadRequest)
+	}
+	out := make([]any, 0, len(items))
+	for _, it := range items {
+		switch c := it.(type) {
+		case string:
+			s := strings.TrimSpace(c)
+			if s != "" {
+				out = append(out, map[string]any{"label": s, "value": s})
+			}
+		case map[string]any:
+			lbl := firstNonEmptyString(c, "label", "title", "text")
+			val := firstNonEmptyString(c, "value", "prompt")
+			lbl = cmp.Or(lbl, val)
+			val = cmp.Or(val, lbl)
+			if lbl != "" && val != "" {
+				out = append(out, map[string]any{"label": lbl, "value": val})
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, newErr("render_card kind=\"choices\" requires at least one non-empty choice with label and value", http.StatusBadRequest)
+	}
+	return map[string]any{"choices": out}, nil
+}
+
+func normalizeKeyValueCardData(raw any) (map[string]any, error) {
+	switch v := raw.(type) {
+	case map[string]any:
+		if len(v) == 0 {
+			return nil, newErr("render_card kind=\"key_value\" requires a non-empty data object", http.StatusBadRequest)
+		}
+		return v, nil
+	case []any:
+		out := make(map[string]any, len(v))
+		for _, it := range v {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			k := firstNonEmptyString(m, "key", "label", "name")
+			if k == "" {
+				continue
+			}
+			if val, has := m["value"]; has {
+				out[k] = val
+			}
+		}
+		if len(out) == 0 {
+			return nil, newErr("render_card kind=\"key_value\" requires a non-empty data object", http.StatusBadRequest)
+		}
+		return out, nil
+	default:
+		return nil, newErr("render_card kind=\"key_value\" requires data={\"Field\":\"Value\"}", http.StatusBadRequest)
+	}
+}
+
+func buildRenderWidgetPayload(args map[string]any) (WidgetPayload, error) {
+	html := stripHTMLCodeFence(strArg(args, "html"))
+	if html == "" {
+		return WidgetPayload{}, newErr("widget html is required", http.StatusBadRequest)
+	}
+	if err := validateWidgetHTML(html); err != nil {
+		return WidgetPayload{}, err
+	}
+	title := strArg(args, "title")
+	summary := cmp.Or(strArg(args, "summary"), title)
+	return WidgetPayload{
+		Kind:    "html",
+		Title:   title,
+		Summary: summary,
+		HTML:    html,
+	}, nil
+}
+
+func normalizeMarkdownCardData(raw any) (map[string]any, error) {
+	var md string
+	switch v := raw.(type) {
+	case string:
+		md = strings.TrimSpace(v)
+	case map[string]any:
+		md = firstNonEmptyString(v, "markdown", "content", "text")
+	}
+	if md == "" {
+		return nil, newErr("render_card kind=\"markdown\" requires non-empty markdown text", http.StatusBadRequest)
+	}
+	return map[string]any{"markdown": md}, nil
+}
+
+func (e *Engine) buildMCPOAuthCardPayload(title string, data any) (WidgetPayload, error) {
+	srvName := ""
+	switch v := data.(type) {
+	case string:
+		srvName = strings.TrimSpace(v)
+	case map[string]any:
+		srvName = cmp.Or(strArg(v, "server"), strArg(v, "name"), strArg(v, "server_name"))
+	}
+	srv, err := e.findMCPServer(srvName)
+	if err != nil {
+		return WidgetPayload{}, err
+	}
+	if srv.OAuth == nil || !srv.OAuth.Enabled {
+		return WidgetPayload{}, newErr(fmt.Sprintf("MCP server %q is configured as %s without Fleet HTTP OAuth; reconfigure it with transport=\"http\" and oauth.enabled=true before attaching an mcp_oauth card", srv.Name, srv.Transport), http.StatusBadRequest)
+	}
+	var st MCPOAuthStatus
+	if e.mcp != nil && e.mcp.OAuth() != nil {
+		st = e.mcp.OAuth().TokenStatus(srv.Name)
+	}
+	wp := buildMCPOAuthWidget(srv, st)
+	if title != "" {
+		wp.Title = title
+	}
+	return wp, nil
+}
+
+func (e *Engine) buildLocationOptInCardPayload(title string, data any) WidgetPayload {
+	dataMap, _ := data.(map[string]any)
+	reason := cmp.Or(strArg(dataMap, "reason"), "Enable approximate (~1 km) location sharing for maps, local search, and flights.")
+	followUp := strArg(dataMap, "follow_up")
+	resolved := e.ResolveUserLocation(nil)
+	cardData := map[string]any{
+		"reason":    reason,
+		"precision": resolved.Precision,
+		"status":    resolved.Status,
+	}
+	if followUp != "" {
+		cardData["follow_up"] = followUp
+	}
+	return WidgetPayload{
+		Kind:  "location_opt_in",
+		Title: cmp.Or(title, "Share approximate location?"),
+		Data:  cardData,
+	}
+}
+
 func (e *Engine) buildRenderCardPayload(args map[string]any) (WidgetPayload, error) {
 	kind := strings.ToLower(cmp.Or(strArg(args, "kind"), "markdown"))
 	title := strArg(args, "title")
 	data := args["data"]
 	switch kind {
-	case "agents", "agenda", "choices", "key_value":
-		return WidgetPayload{Kind: kind, Title: title, Data: data}, nil
-	case "markdown":
-		if s, ok := data.(string); ok {
-			data = map[string]any{"markdown": s}
-		}
-		return WidgetPayload{Kind: kind, Title: title, Data: data}, nil
-	case "mcp_oauth":
-		srvName := ""
-		switch v := data.(type) {
-		case string:
-			srvName = strings.TrimSpace(v)
-		case map[string]any:
-			srvName = cmp.Or(strArg(v, "server"), strArg(v, "name"), strArg(v, "server_name"))
-		}
-		srv, err := e.findMCPServer(srvName)
+	case "a2ui":
+		return buildRenderA2UIPayload(args)
+	case "choices":
+		norm, err := normalizeChoicesCardData(data)
 		if err != nil {
 			return WidgetPayload{}, err
 		}
-		if srv.OAuth == nil || !srv.OAuth.Enabled {
-			return WidgetPayload{}, newErr(fmt.Sprintf("MCP server %q is configured as %s without Fleet HTTP OAuth; reconfigure it with transport=\"http\" and oauth.enabled=true before attaching an mcp_oauth card", srv.Name, srv.Transport), http.StatusBadRequest)
+		return WidgetPayload{Kind: kind, Title: title, Data: norm}, nil
+	case "agents":
+		items, ok := normalizeCardObjectSlice(data, "agents", "items")
+		if !ok {
+			return WidgetPayload{}, newErr("render_card kind=\"agents\" requires data={\"agents\":[{\"name\":\"...\",\"device\":\"...\",\"state\":\"...\"}]}", http.StatusBadRequest)
 		}
-		var st MCPOAuthStatus
-		if e.mcp != nil && e.mcp.OAuth() != nil {
-			st = e.mcp.OAuth().TokenStatus(srv.Name)
+		return WidgetPayload{Kind: kind, Title: title, Data: map[string]any{"agents": items}}, nil
+	case "agenda":
+		items, ok := normalizeCardObjectSlice(data, "items", "events", "agenda")
+		if !ok {
+			return WidgetPayload{}, newErr("render_card kind=\"agenda\" requires data={\"items\":[{\"time\":\"...\",\"title\":\"...\"}]}", http.StatusBadRequest)
 		}
-		wp := buildMCPOAuthWidget(srv, st)
-		if title != "" {
-			wp.Title = title
+		return WidgetPayload{Kind: kind, Title: title, Data: map[string]any{"items": items}}, nil
+	case "key_value":
+		norm, err := normalizeKeyValueCardData(data)
+		if err != nil {
+			return WidgetPayload{}, err
 		}
-		return wp, nil
+		return WidgetPayload{Kind: kind, Title: title, Data: norm}, nil
+	case "markdown":
+		norm, err := normalizeMarkdownCardData(data)
+		if err != nil {
+			return WidgetPayload{}, err
+		}
+		return WidgetPayload{Kind: kind, Title: title, Data: norm}, nil
+	case "mcp_oauth":
+		return e.buildMCPOAuthCardPayload(title, data)
 	case "location_opt_in":
-		dataMap, _ := data.(map[string]any)
-		reason := cmp.Or(strArg(dataMap, "reason"), "Enable approximate (~1 km) location sharing for maps, local search, and flights.")
-		followUp := strArg(dataMap, "follow_up")
-		resolved := e.ResolveUserLocation(nil)
-		cardData := map[string]any{
-			"reason":    reason,
-			"precision": resolved.Precision,
-			"status":    resolved.Status,
-		}
-		if followUp != "" {
-			cardData["follow_up"] = followUp
-		}
-		return WidgetPayload{
-			Kind:  "location_opt_in",
-			Title: cmp.Or(title, "Share approximate location?"),
-			Data:  cardData,
-		}, nil
+		return e.buildLocationOptInCardPayload(title, data), nil
 	default:
 		return WidgetPayload{}, newErr(fmt.Sprintf("unsupported render_card kind %q", kind), http.StatusBadRequest)
 	}
 }
 
 func (e *Engine) dispatchUITool(name string, args map[string]any, tctx *toolExecContext) (any, error) {
-	var wp WidgetPayload
-	if name == "render_card" {
-		var err error
+	var (
+		wp  WidgetPayload
+		err error
+	)
+	switch name {
+	case "render_card":
 		wp, err = e.buildRenderCardPayload(args)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		html := stripHTMLCodeFence(strArg(args, "html"))
-		if html == "" {
-			return nil, newErr("widget html is required", http.StatusBadRequest)
-		}
-		if err := validateWidgetHTML(html); err != nil {
-			return nil, err
-		}
-		wp = WidgetPayload{
-			Kind:    "html",
-			Title:   strArg(args, "title"),
-			Summary: strArg(args, "summary"),
-			HTML:    html,
-		}
+	case "render_a2ui":
+		wp, err = buildRenderA2UIPayload(args)
+	default:
+		wp, err = buildRenderWidgetPayload(args)
+	}
+	if err != nil {
+		return nil, err
 	}
 	appendWidget(tctx.Widgets, wp)
-	return map[string]any{"attached": true, "kind": wp.Kind, "title": wp.Title}, nil
+	return map[string]any{
+		"attached":  true,
+		"kind":      wp.Kind,
+		"title":     wp.Title,
+		"placement": "below_text",
+		"note":      "Attached below your reply. Now write your concise user-facing reply text.",
+	}, nil
 }
 
 func (e *Engine) dispatchCredentialTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

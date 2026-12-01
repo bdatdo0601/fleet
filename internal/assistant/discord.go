@@ -890,7 +890,18 @@ func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string,
 }
 
 func lookupWidgetChoice(w WidgetPayload, idx int) (label, value string, ok bool) {
-	if w.Kind != "choices" || idx < 0 {
+	if idx < 0 {
+		return "", "", false
+	}
+	if w.Kind == "a2ui" {
+		dataMap, _ := w.Data.(map[string]any)
+		btns, hasInputs := extractA2UIActionButtons(dataMap)
+		if hasInputs || len(btns) > 4 || idx >= len(btns) {
+			return "", "", false
+		}
+		return btns[idx].Label, btns[idx].Prompt, btns[idx].Prompt != ""
+	}
+	if w.Kind != "choices" {
 		return "", "", false
 	}
 	dataMap, _ := w.Data.(map[string]any)
@@ -1063,6 +1074,29 @@ func widgetToDiscordEmbed(w WidgetPayload, hasChoiceButtons bool) (map[string]an
 			"description": desc,
 			"color":       0x0284c7,
 		}, true
+	case "a2ui":
+		title := truncateText(cmp.Or(strings.TrimSpace(w.Title), "Interactive View"), 120)
+		dataMap, _ := w.Data.(map[string]any)
+		_, hasInputs := extractA2UIActionButtons(dataMap)
+		desc := strings.TrimSpace(w.Summary)
+		if desc == "" {
+			desc = summarizeA2UISurface(dataMap)
+		}
+		if hasInputs {
+			note := "Interactive view — open in Fleet Console to view and interact."
+			if desc != "" {
+				desc += "\n\n" + note
+			} else {
+				desc = note
+			}
+		} else if desc == "" {
+			desc = "Interactive view — open in Fleet Console to view and interact."
+		}
+		return map[string]any{
+			"title":       title,
+			"description": truncateText(desc, 1500),
+			"color":       0x0284c7,
+		}, true
 	case "choices":
 		if hasChoiceButtons {
 			return nil, true
@@ -1144,25 +1178,42 @@ func extractDiscordChoiceButtons(msgID int64, widgets []WidgetPayload) []map[str
 	}
 	var buttons []map[string]any
 	for wIdx, w := range widgets {
-		if w.Kind != "choices" {
-			continue
-		}
-		dataMap, _ := w.Data.(map[string]any)
-		raw, _ := dataMap["choices"].([]any)
-		for cIdx := range raw {
-			if len(buttons) >= 4 {
-				return buttons
+		switch w.Kind {
+		case "choices":
+			dataMap, _ := w.Data.(map[string]any)
+			raw, _ := dataMap["choices"].([]any)
+			for cIdx := range raw {
+				if len(buttons) >= 4 {
+					return buttons
+				}
+				label, _, ok := lookupWidgetChoice(w, cIdx)
+				if !ok {
+					continue
+				}
+				buttons = append(buttons, map[string]any{
+					"type":      2,
+					"style":     1,
+					"label":     truncateText(label, 80),
+					"custom_id": fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
+				})
 			}
-			label, _, ok := lookupWidgetChoice(w, cIdx)
-			if !ok {
+		case "a2ui":
+			dataMap, _ := w.Data.(map[string]any)
+			btns, hasInputs := extractA2UIActionButtons(dataMap)
+			if hasInputs || len(btns) == 0 || len(btns) > 4 {
 				continue
 			}
-			buttons = append(buttons, map[string]any{
-				"type":      2,
-				"style":     1,
-				"label":     truncateText(label, 80),
-				"custom_id": fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
-			})
+			for cIdx, b := range btns {
+				if len(buttons) >= 4 {
+					return buttons
+				}
+				buttons = append(buttons, map[string]any{
+					"type":      2,
+					"style":     1,
+					"label":     truncateText(b.Label, 80),
+					"custom_id": fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
+				})
+			}
 		}
 	}
 	return buttons
