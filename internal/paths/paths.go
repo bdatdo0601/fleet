@@ -48,8 +48,6 @@ const (
 	DefaultReleaseDir = "/usr/local/libexec/fleet/release"
 	// DefaultNebulaEtc is the root-owned directory holding Nebula config, PKI, and fleet.json.
 	DefaultNebulaEtc = "/etc/fleet/nebula"
-	// LegacyNebulaEtc is the Homebrew-prefix directory used before the root-owned cutover (migration only).
-	LegacyNebulaEtc = "/opt/homebrew/etc/nebula"
 	// NebulaLogPath is where the fleet-managed Nebula LaunchDaemon writes its log.
 	NebulaLogPath       = "/var/log/fleet-nebula.log"
 	DefaultBrewSymlink  = "/opt/homebrew/bin/fleet"
@@ -65,8 +63,6 @@ var (
 	Profiles    = []string{"personal", "work"}
 	Harnesses   = []string{"claude", "codex", "antigravity"}
 	NamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-	// LegacyNebulaLabels are the Homebrew nebula LaunchDaemon labels replaced by NebulaLabel (migration only).
-	LegacyNebulaLabels = []string{"sh.brew.nebula", "homebrew.mxcl.nebula"}
 )
 
 func envPort(key string, def int) int {

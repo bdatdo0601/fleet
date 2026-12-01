@@ -19,9 +19,11 @@ import (
 )
 
 // LaunchdLoaded reports whether system/<label> is currently loaded in launchd.
+// `launchctl print` of a system job needs no privileges, so it runs directly (a non-interactive sudo
+// would fail for normal users and make `fleet status` report running services as not loaded).
 func LaunchdLoaded(label string) bool {
-	_, _, rc, _ := Sudo(false, "launchctl", "print", "system/"+label)
-	return rc == 0
+	_, err := runCmdTimeout(nil, "launchctl", "print", "system/"+label)
+	return err == nil
 }
 
 // RestartService kickstarts a launchd system service and returns any error.
@@ -625,28 +627,50 @@ func userAgentNeedsRestart(owner, label, binPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	target := fmt.Sprintf("gui/%d/%s", uid, label)
+	return target, launchdJobOlderThan(target, binPath)
+}
+
+// launchdJobOlderThan reports whether the running process of launchd job target started before binPath
+// was last modified, i.e. it still runs a binary that has since been replaced.
+func launchdJobOlderThan(target, binPath string) bool {
 	fi, err := os.Stat(binPath)
 	if err != nil {
-		return "", false
+		return false
 	}
-	target := fmt.Sprintf("gui/%d/%s", uid, label)
 	out, err := runCmdTimeout(nil, "launchctl", "print", target)
 	if err != nil {
-		return "", false
+		return false
 	}
 	pid := parseLaunchctlPID(string(out))
 	if pid <= 0 {
-		return "", false
+		return false
 	}
 	psOut, err := runCmdTimeout(append(os.Environ(), "LC_ALL=C"), "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
 	if err != nil {
-		return "", false
+		return false
 	}
 	procStart, err := parseProcessStartTime(string(psOut))
-	if err != nil || !procStart.Before(fi.ModTime()) {
-		return "", false
+	return err == nil && procStart.Before(fi.ModTime())
+}
+
+// RestartStaleDaemons kickstarts each loaded system LaunchDaemon whose process started before binPath was
+// replaced. It covers the case where the binary changed without the updater restarting the daemons
+// (for example a manual install), so long-running daemons never keep serving an old binary.
+func RestartStaleDaemons(binPath string, labels ...string) ([]string, error) {
+	var restarted []string
+	var errs []error
+	for _, label := range labels {
+		if !launchdJobOlderThan("system/"+label, binPath) {
+			continue
+		}
+		if err := RestartService(label); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		restarted = append(restarted, label)
 	}
-	return target, true
+	return restarted, errors.Join(errs...)
 }
 
 // RestartStaleUserAgent kickstarts gui/<uid>/<label> if it is running a process started before binPath's modtime.
