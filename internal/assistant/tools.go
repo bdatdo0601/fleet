@@ -119,7 +119,7 @@ type FleetDeps interface {
 	ListMemoryProposals(status string, limit int) (any, error)
 	DecideMemoryProposal(id int64, approve bool) (any, error)
 	SlackChannels(ctx context.Context, account string, includeAll bool, limit int) (any, error)
-	SlackRead(ctx context.Context, account, channel, threadTS, query string, limit int) (any, error)
+	SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error)
 	SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error)
 	ListEvents(f events.Filter) ([]events.Event, error)
 	PublishEvent(ev events.Event) (events.Event, bool, error)
@@ -150,20 +150,21 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 }
 
 type toolExecContext struct {
-	ChannelID    string
-	TopicID      string
-	Source       string
-	Model        string
-	Round        int
-	Config       Config
-	BypassHITL   bool
-	SandboxMode  string
-	Widgets      *[]WidgetPayload
-	PendingMedia *[]ContentPart
-	Steps        *[]ToolStep
-	StepsMu      *sync.Mutex
-	Published    *publishedPathTracker
-	ToolsDirty   *atomic.Bool
+	ChannelID     string
+	TopicID       string
+	Source        string
+	Model         string
+	Round         int
+	Config        Config
+	BypassHITL    bool
+	SandboxMode   string
+	Widgets       *[]WidgetPayload
+	PendingMedia  *[]ContentPart
+	Steps         *[]ToolStep
+	StepsMu       *sync.Mutex
+	Published     *publishedPathTracker
+	ToolsDirty    *atomic.Bool
+	TopicResolved *bool
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -396,11 +397,17 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 		})),
 		makeToolSpec("fleet_slack_read", "Read messages or threads from a Slack channel.", schemaObj(map[string]any{
 			"account": strProp("Optional account"), "channel": strProp("Channel ID"), "thread_ts": strProp("Thread timestamp"),
-			"query": strProp("Search query"), "limit": intProp("Max messages"),
+			"query": strProp("Search query"), "oldest": strProp("Optional oldest Slack message timestamp to read after"), "limit": intProp("Max messages"),
 		})),
 		makeToolSpec("fleet_slack_send", "Post a Slack message or thread reply (requires human approval).", schemaObj(map[string]any{
 			"account": strProp("Optional account"), "channel": strProp("Channel ID"), "text": strProp("Message text"), "thread_ts": strProp("Optional thread_ts"),
 		}, "channel", "text")),
+		makeToolSpec("topic_resolve", "Mark the current (or specified) topic done or clear its needs_user attention badge when an issue is resolved or waiting on someone else.", schemaObj(map[string]any{
+			"status":     strProp("done (default) or ongoing"),
+			"needs_user": boolProp("When status=ongoing, whether the topic still needs user action (default false)"),
+			"reason":     strProp("Short explanation of why the topic is resolved or cleared"),
+			"topic_id":   strProp("Optional topic ID (defaults to active topic)"),
+		}, "reason")),
 		makeToolSpec("vault_search", "Search Markdown notes across the primary agent vault and any mounted Obsidian vaults.", schemaObj(map[string]any{
 			"query": strProp("Search query terms"), "limit": intProp("Max results"),
 			"vault": strProp("Optional vault name (\"all\" searches agent + mounted vaults, or specify \"agent\" / mounted vault name)"),
@@ -636,12 +643,31 @@ func isMCPManageTool(name string) bool {
 	}
 }
 
+func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args map[string]any, tctx *toolExecContext) (any, bool, error) {
+	switch name {
+	case "escalate_to_general":
+		res, err := e.execEscalateToGeneralTool(ctx, args)
+		return res, true, err
+	case "topic_resolve":
+		res, err := e.execTopicResolveTool(ctx, args, tctx)
+		return res, true, err
+	case "tool_output_read":
+		res, err := e.execToolOutputRead(tctx.ChannelID, args)
+		return res, true, err
+	case "transcribe_audio":
+		res, err := e.execTranscribeAudioTool(ctx, args, tctx)
+		return res, true, err
+	default:
+		return nil, false, nil
+	}
+}
+
 func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if name == "tools_search" || name == "tools_info" || name == "code_exec" {
 		return e.dispatchCodeModeTool(ctx, name, args, rawArgs, tctx)
 	}
-	if name == "escalate_to_general" {
-		return e.execEscalateToGeneralTool(ctx, args)
+	if res, handled, err := e.dispatchStandaloneTool(ctx, name, args, tctx); handled {
+		return res, err
 	}
 	if strings.HasPrefix(name, "fleet_") {
 		return e.dispatchFleetTool(ctx, name, args, rawArgs, tctx)
@@ -658,9 +684,6 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if name == "render_card" || name == "render_a2ui" || name == "render_widget" {
 		return e.dispatchUITool(name, args, tctx)
 	}
-	if name == "tool_output_read" {
-		return e.execToolOutputRead(tctx.ChannelID, args)
-	}
 	if isCredentialTool(name) {
 		return e.dispatchCredentialTool(ctx, name, args, rawArgs, tctx)
 	}
@@ -675,9 +698,6 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	}
 	if strings.HasPrefix(name, "host_") {
 		return e.dispatchHostTool(ctx, name, args, rawArgs, tctx)
-	}
-	if name == "transcribe_audio" {
-		return e.execTranscribeAudioTool(ctx, args, tctx)
 	}
 	if strings.HasPrefix(name, "mcp__") && e.mcp != nil {
 		return e.dispatchExternalMCPTool(ctx, name, args, rawArgs, tctx)
@@ -849,7 +869,7 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 	case "fleet_slack_channels":
 		return e.deps.SlackChannels(ctx, strArg(args, "account"), boolArg(args, "include_all"), intArg(args, "limit", 50))
 	case "fleet_slack_read":
-		return e.deps.SlackRead(ctx, strArg(args, "account"), strArg(args, "channel"), strArg(args, "thread_ts"), strArg(args, "query"), intArg(args, "limit", 20))
+		return e.deps.SlackRead(ctx, strArg(args, "account"), strArg(args, "channel"), strArg(args, "thread_ts"), strArg(args, "query"), strArg(args, "oldest"), intArg(args, "limit", 20))
 	case "fleet_slack_send":
 		if !tctx.BypassHITL {
 			return nil, &approvalRequiredError{

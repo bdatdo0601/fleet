@@ -89,6 +89,15 @@ type AccountUpdate struct {
 	AllowSelfEvents   *bool   `json:"allow_self_events"`
 }
 
+// TrackedContext identifies a Slack conversation currently bound to an open assistant topic.
+type TrackedContext struct {
+	Account     string `json:"account"`
+	ChannelID   string `json:"channel_id"`
+	ChannelType string `json:"channel_type,omitempty"`
+	ThreadTS    string `json:"thread_ts,omitempty"`
+	RootTS      string `json:"root_ts,omitempty"`
+}
+
 // ChannelMapping maps a Slack (account, channel_id) pair to Fleet device(s), strategy, policy, and local repo path.
 type ChannelMapping struct {
 	Account     string   `json:"account,omitempty"`

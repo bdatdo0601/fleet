@@ -1167,3 +1167,132 @@ func TestSlackSocketDropsExternalConnectTeam(t *testing.T) {
 		t.Fatalf("expected external Connect team reaction to be ignored cleanly: ack=%v err=%v spawned=%v", ack, err, spawned)
 	}
 }
+
+func TestReadMessagesDecodesReactionsAndReplyCounts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/conversations.info":
+			_, _ = w.Write([]byte(`{"ok":true,"channel":{"id":"C1","name":"eng-ops"}}`))
+		case "/users.info":
+			_, _ = w.Write([]byte(`{"ok":true,"user":{"name":"alice","profile":{"display_name":"Alice"}}}`))
+		case "/conversations.replies":
+			_, _ = w.Write([]byte(`{
+				"ok":true,
+				"messages":[
+					{
+						"type":"message",
+						"user":"U1",
+						"text":"Can you check staging?",
+						"ts":"1700.1",
+						"thread_ts":"1700.1",
+						"reply_count":2,
+						"latest_reply":"1700.3",
+						"reactions":[{"name":"white_check_mark","count":1,"users":["UADMIN"]}]
+					},
+					{
+						"type":"message",
+						"user":"UADMIN",
+						"text":"All good now",
+						"ts":"1700.3",
+						"thread_ts":"1700.1"
+					}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := &SlackClient{BaseURL: srv.URL}
+	res, err := sc.ReadMessages(t.Context(), "xoxp-test", ReadMessagesOpts{
+		ChannelID: "C1",
+		ThreadTS:  "1700.1",
+		Limit:     10,
+	})
+	if err != nil {
+		t.Fatalf("ReadMessages failed: %v", err)
+	}
+	if len(res.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(res.Messages))
+	}
+	root := res.Messages[0]
+	if root.ReplyCount != 2 || root.LatestReply != "1700.3" {
+		t.Fatalf("expected reply_count=2 and latest_reply=1700.3, got %+v", root)
+	}
+	if len(root.Reactions) != 1 || root.Reactions[0].Name != "white_check_mark" || root.Reactions[0].Count != 1 {
+		t.Fatalf("expected white_check_mark reaction, got %+v", root.Reactions)
+	}
+}
+
+func TestHandleAccountEnvelopeWithTrackedFollowUpsReactionsAndDeletes(t *testing.T) {
+	acct := AccountConfig{ID: "work", TeamID: "T1", AuthorizedUserID: "UADMIN", AllowSelfEvents: false}
+	cfg := Config{
+		Channels: map[string]ChannelMapping{
+			"work:CMAPPED": {Account: "work", ChannelID: "CMAPPED", ChannelName: "eng-ops"},
+		},
+	}
+	tracked := newTrackedContextSet()
+	tracked.SetRemote([]TrackedContext{
+		{Account: "work", ChannelID: "CUNMAPPED", ChannelType: "channel", ThreadTS: "200.0", RootTS: "200.0"},
+	})
+
+	var published []events.Event
+	pubFn := func(_ context.Context, ev events.Event) (int, error) {
+		published = append(published, ev)
+		return 200, nil
+	}
+	makeEnv := func(evID string, ev map[string]any) socketEnvelope {
+		raw, _ := json.Marshal(map[string]any{"event_id": evID, "team_id": "T1", "event": ev})
+		return socketEnvelope{EnvelopeID: "env-" + evID, Type: "events_api", Payload: raw}
+	}
+
+	// 1. DM arrives -> slack.dm published and optimistically tracked locally.
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("e1", map[string]any{
+		"type": "message", "channel": "D1", "channel_type": "im", "user": "UALICE", "text": "Need deploy check", "ts": "100.1",
+	}), nil, nil, pubFn, tracked)
+
+	// 2. Self reply in that DM emits slack.self even though AllowSelfEvents=false.
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("e2", map[string]any{
+		"type": "message", "channel": "D1", "channel_type": "im", "user": "UADMIN", "text": "Done, deployed!", "ts": "100.2",
+	}), nil, nil, pubFn, tracked)
+
+	// 3. Untracked self message in another channel still drops when AllowSelfEvents=false.
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("e3", map[string]any{
+		"type": "message", "channel": "COTHER", "channel_type": "channel", "user": "UADMIN", "text": "untracked self", "ts": "100.3",
+	}), nil, nil, pubFn, tracked)
+
+	// 4. Teammate reply in tracked unmapped thread emits slack.reply.
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("e4", map[string]any{
+		"type": "message", "channel": "CUNMAPPED", "channel_type": "channel", "user": "UBOB", "text": "Actually nvm, fixed it", "ts": "200.2", "thread_ts": "200.0",
+	}), nil, nil, pubFn, tracked)
+
+	// 5. Resolution reaction on tracked DM emits slack.reaction with is_resolution=true.
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("e5", map[string]any{
+		"type": "reaction_added", "user": "UADMIN", "reaction": "white_check_mark",
+		"item": map[string]any{"type": "message", "channel": "D1", "ts": "100.1"},
+	}), nil, nil, pubFn, tracked)
+
+	// 6. message_deleted on tracked thread emits slack.message_deleted with deleted_ts.
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("e6", map[string]any{
+		"type": "message", "subtype": "message_deleted", "channel": "CUNMAPPED", "channel_type": "channel",
+		"deleted_ts":       "200.0",
+		"previous_message": map[string]any{"ts": "200.0", "thread_ts": "200.0", "user": "UBOB", "text": "old question"},
+	}), nil, nil, pubFn, tracked)
+
+	if len(published) != 5 {
+		t.Fatalf("expected 5 published events, got %d: %+v", len(published), published)
+	}
+	if published[0].Type != "slack.dm" || published[1].Type != "slack.self" || published[1].Payload["self"] != true || published[1].Payload["tracked"] != true {
+		t.Fatalf("unexpected DM/self sequence: %+v %+v", published[0], published[1])
+	}
+	if published[2].Type != "slack.reply" || published[2].Subject != "slack:work:CUNMAPPED:200.0" {
+		t.Fatalf("unexpected slack.reply event: %+v", published[2])
+	}
+	if published[3].Type != "slack.reaction" || published[3].Payload["is_resolution"] != true || published[3].Payload["self"] != true {
+		t.Fatalf("unexpected slack.reaction event: %+v", published[3])
+	}
+	if published[4].Type != "slack.message_deleted" || published[4].Payload["deleted_ts"] != "200.0" {
+		t.Fatalf("unexpected slack.message_deleted event: %+v", published[4])
+	}
+}

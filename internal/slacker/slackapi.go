@@ -33,15 +33,25 @@ type AuthTestResult struct {
 	URL    string `json:"url"`
 }
 
+// SlackReaction represents an emoji reaction summary attached to a Slack message.
+type SlackReaction struct {
+	Name  string   `json:"name"`
+	Count int      `json:"count"`
+	Users []string `json:"users,omitempty"`
+}
+
 // SlackMessage represents one message from conversations.history or conversations.replies.
 type SlackMessage struct {
-	Type     string `json:"type"`
-	User     string `json:"user"`
-	Username string `json:"username,omitempty"`
-	BotID    string `json:"bot_id,omitempty"`
-	Text     string `json:"text"`
-	TS       string `json:"ts"`
-	ThreadTS string `json:"thread_ts,omitempty"`
+	Type        string          `json:"type"`
+	User        string          `json:"user"`
+	Username    string          `json:"username,omitempty"`
+	BotID       string          `json:"bot_id,omitempty"`
+	Text        string          `json:"text"`
+	TS          string          `json:"ts"`
+	ThreadTS    string          `json:"thread_ts,omitempty"`
+	Reactions   []SlackReaction `json:"reactions,omitempty"`
+	ReplyCount  int             `json:"reply_count,omitempty"`
+	LatestReply string          `json:"latest_reply,omitempty"`
 }
 
 // FetchedMessage holds the exact reacted Slack message along with optional thread parent context.
@@ -72,14 +82,17 @@ type SlackChannelInfo struct {
 
 // EnrichedMessage represents a Slack message returned to agents for context gathering.
 type EnrichedMessage struct {
-	ChannelID   string `json:"channel_id,omitempty"`
-	ChannelName string `json:"channel_name,omitempty"`
-	User        string `json:"user,omitempty"`
-	AuthorName  string `json:"author_name,omitempty"`
-	TS          string `json:"ts"`
-	ThreadTS    string `json:"thread_ts,omitempty"`
-	Text        string `json:"text"`
-	Permalink   string `json:"permalink,omitempty"`
+	ChannelID   string          `json:"channel_id,omitempty"`
+	ChannelName string          `json:"channel_name,omitempty"`
+	User        string          `json:"user,omitempty"`
+	AuthorName  string          `json:"author_name,omitempty"`
+	TS          string          `json:"ts"`
+	ThreadTS    string          `json:"thread_ts,omitempty"`
+	Text        string          `json:"text"`
+	Permalink   string          `json:"permalink,omitempty"`
+	Reactions   []SlackReaction `json:"reactions,omitempty"`
+	ReplyCount  int             `json:"reply_count,omitempty"`
+	LatestReply string          `json:"latest_reply,omitempty"`
 }
 
 // ReadMessagesOpts configures SlackClient.ReadMessages.
@@ -334,6 +347,9 @@ func (c *SlackClient) ReadMessages(ctx context.Context, userToken string, opts R
 			TS:          m.TS,
 			ThreadTS:    m.ThreadTS,
 			Text:        m.Text,
+			Reactions:   m.Reactions,
+			ReplyCount:  m.ReplyCount,
+			LatestReply: m.LatestReply,
 		})
 	}
 	if res.Messages == nil {

@@ -1439,6 +1439,15 @@ func (e *Engine) runTopicAutoArchivePass(ctx context.Context, cfg Config, now ti
 		if ctx.Err() != nil {
 			return
 		}
+		if t.NeedsUser && e.hasSlackBinding(t.ID) {
+			remaining := e.reconcileOpenSlackTopics(ctx, []Topic{t})
+			if len(remaining) == 0 {
+				continue
+			}
+			idx := min(t.ArchiveCheckCount, len(archiveBackoffs)-1)
+			e.scheduleArchiveRetry(remaining[0], nowUTC, archiveBackoffs[idx], true)
+			continue
+		}
 		if e.isTopicBlockedForArchive(t) {
 			continue
 		}

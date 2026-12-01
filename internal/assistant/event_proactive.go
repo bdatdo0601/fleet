@@ -39,6 +39,9 @@ var defaultSalienceWeights = map[string]float64{
 	"slack.mention":                   5.0,
 	"slack.dm":                        5.0,
 	"slack.self":                      0.0,
+	"slack.reply":                     0.0,
+	"slack.reaction":                  0.0,
+	"slack.message_deleted":           0.0,
 	"github.pr.comment":               1.5,
 	"github.issue.comment":            1.5,
 	"github.pr.review_submitted":      1.5,
@@ -334,14 +337,27 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 
 	summaries := make([]map[string]any, 0, min(len(batch), 25))
 	for _, ev := range batch[:min(len(batch), 25)] {
-		summaries = append(summaries, map[string]any{
+		item := map[string]any{
 			"type":     ev.Type,
 			"severity": ev.Severity,
 			"source":   ev.Source,
 			"subject":  ev.Subject,
 			"title":    ev.Title,
 			"summary":  truncateText(ev.Summary, 160),
-		})
+		}
+		if ev.Actor != "" {
+			item["actor"] = ev.Actor
+		}
+		if boolVal(ev.Payload["self"]) {
+			item["self"] = true
+		}
+		if r := strVal(ev.Payload["reaction"]); r != "" {
+			item["reaction"] = r
+		}
+		if ct := strVal(ev.Payload["channel_type"]); ct != "" {
+			item["channel_type"] = ct
+		}
+		summaries = append(summaries, item)
 	}
 	state := map[string]any{
 		"event_count":       len(batch),
@@ -356,9 +372,9 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 			"sleep (ignore until scheduled briefing), quiet_prep (run read-only investigation silently in #fleet-ops with no alert), " +
 			"suggest (do safe read-only prep then propose 1-tap next actions), or escalate (urgent human attention needed in #general).",
 		Criteria: map[string]string{
-			"sleep":      "Low-signal routine noise (pushes, passing CI, informational chatter) best left for the periodic digest",
+			"sleep":      "Low-signal routine noise (pushes, passing CI, informational chatter) or Slack DMs/mentions already answered or resolved by a slack.self reply or resolution reaction in the same batch",
 			"quiet_prep": "Worth silently inspecting logs/diffs/PR context into #fleet-ops so findings are ready if the user asks",
-			"suggest":    "Actionable item for the user (review request, changes requested, Slack mention, failed CI on active PR)",
+			"suggest":    "Actionable item for the user (review request, changes requested, unresolved Slack mention/DM, failed CI on active PR)",
 			"escalate":   "Urgent incident, repeated failures, or time-sensitive blocker requiring an immediate #general/Discord ping",
 		},
 	}}
@@ -420,12 +436,19 @@ func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, sa
 			}
 		}
 	}
+	bindings := extractSlackBindingsFromEvents(batch)
+	if topicID != "" && len(bindings) > 0 {
+		e.bindTopicSlackContexts(topicID, bindings)
+	}
 	prompt := buildBatchInboxPrompt(batch, salience, decision, chID)
 	dedupe := fmt.Sprintf("evbatch:%d:%d", maxEventID(batch), now.UTC().UnixNano())
 	payload := map[string]any{
 		"event_count": len(batch),
 		"decision":    decision,
 		"prompt":      prompt,
+	}
+	if len(bindings) > 0 {
+		payload["slack_bindings"] = bindings
 	}
 	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
 		ids := make([]int64, 0, len(batch))
@@ -455,7 +478,7 @@ func buildBatchInboxPrompt(batch []events.Event, salience float64, decision, cha
 	case "escalate":
 		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Call `render_a2ui` (for structured incident/status triage + action buttons) or `render_card` (`choices`) as a tool (never fenced JSON in text) for follow-up actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	default:
-		fmt.Fprintf(&b, "\nComplete safe read-only checks first without asking. Present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
+		fmt.Fprintf(&b, "\nComplete safe read-only checks first without asking (use `fleet_slack_read` for Slack events). If the item is already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and give a 1-line summary. Otherwise present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	}
 	return b.String()
 }
@@ -588,7 +611,7 @@ func (e *Engine) buildHeartbeatChecklistPrompt() (string, bool) {
 	return strings.TrimSpace(raw), true
 }
 
-func (e *Engine) buildScheduledDigestPrompt(cfg Config, now time.Time) (string, int64, string, bool) {
+func (e *Engine) buildScheduledDigestPrompt(ctx context.Context, cfg Config, now time.Time) (string, int64, string, bool) {
 	if e == nil || e.store == nil {
 		return "", 0, "", false
 	}
@@ -600,7 +623,7 @@ func (e *Engine) buildScheduledDigestPrompt(cfg Config, now time.Time) (string, 
 	if !due {
 		return "", 0, "", false
 	}
-	prompt, maxID, ok := e.buildBriefingDigestPrompt(cfg, now)
+	prompt, maxID, ok := e.buildBriefingDigestPromptWithContext(ctx, cfg, now)
 	if !ok {
 		if maxID > 0 {
 			_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxID))
@@ -612,6 +635,10 @@ func (e *Engine) buildScheduledDigestPrompt(cfg Config, now time.Time) (string, 
 }
 
 func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, int64, bool) {
+	return e.buildBriefingDigestPromptWithContext(context.Background(), cfg, now)
+}
+
+func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg Config, now time.Time) (string, int64, bool) {
 	if e == nil || e.deps == nil {
 		return "", 0, false
 	}
@@ -621,6 +648,7 @@ func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, i
 	var openOpsTopics []Topic
 	if e.store != nil {
 		openOpsTopics, _ = e.store.ListNeedsUserTopics("fleet-ops", 8)
+		openOpsTopics = e.reconcileOpenSlackTopics(ctx, openOpsTopics)
 	}
 	var sinceID int64
 	if e.store != nil {
@@ -641,7 +669,7 @@ func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, i
 			continue
 		}
 		evType := strings.ToLower(strings.TrimSpace(ev.Type))
-		if evType == "slack.self" {
+		if evType == "slack.self" || evType == "slack.reply" || evType == "slack.reaction" || evType == "slack.message_deleted" {
 			continue
 		}
 		filtered = append(filtered, ev)

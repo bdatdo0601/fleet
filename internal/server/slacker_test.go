@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -625,5 +626,65 @@ func TestManagedSlackerChannelAndRedactionBoundaries(t *testing.T) {
 	}
 	if strings.Contains(string(officeBody), "4321") || strings.Contains(string(officeBody), "1234") || strings.Contains(string(officeBody), "_op_ref") {
 		t.Fatalf("expected managed /v1/slacker/channels to redact token hints and *_op_ref, got %s", string(officeBody))
+	}
+}
+
+func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	ch, err := f.Assistant.Store().GetChannel("fleet-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	openTop, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Open Slack Thread",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneTop, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Closed Slack Thread",
+		Status:       assistant.TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+		TopicID:     openTop.ID,
+		Provider:    "slack",
+		Account:     "work",
+		ChannelID:   "C99",
+		ChannelType: "channel",
+		ThreadTS:    "1700.1",
+		RootTS:      "1700.1",
+		LastTS:      "1700.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+		TopicID:   doneTop.ID,
+		Provider:  "slack",
+		Account:   "work",
+		ChannelID: "C100",
+		RootTS:    "1700.2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var res struct {
+		Contexts []slacker.TrackedContext `json:"contexts"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/tracked", nil, 5*time.Second, nil, &res); err != nil {
+		t.Fatalf("GET /v1/slacker/tracked failed: %v", err)
+	}
+	if len(res.Contexts) != 1 {
+		t.Fatalf("expected 1 active tracked context, got %+v", res.Contexts)
+	}
+	if res.Contexts[0].Account != "work" || res.Contexts[0].ChannelID != "C99" || res.Contexts[0].ThreadTS != "1700.1" {
+		t.Fatalf("unexpected tracked context payload: %+v", res.Contexts[0])
 	}
 }

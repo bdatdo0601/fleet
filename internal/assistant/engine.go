@@ -92,6 +92,7 @@ type turnOptions struct {
 	EphemeralToolResult     *ephemeralToolResult
 	InitialWidgets          []WidgetPayload
 	ClientContext           *ClientContext
+	TopicResolvedInTurn     bool
 }
 
 type turnRoute struct {
@@ -1501,10 +1502,10 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	if tickCount%4 == 0 {
 		e.maybeScheduleTopicAutoArchive(ctx, cfg, now)
 	}
-	e.maybeScheduleHeartbeatAndDigest(cfg, now, lastHeartbeat)
+	e.maybeScheduleHeartbeatAndDigest(ctx, cfg, now, lastHeartbeat)
 }
 
-func (e *Engine) maybeScheduleHeartbeatAndDigest(cfg Config, now time.Time, lastHeartbeat *time.Time) {
+func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config, now time.Time, lastHeartbeat *time.Time) {
 	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
 		*lastHeartbeat = now
 		if prompt, ok := e.buildHeartbeatChecklistPrompt(); ok {
@@ -1514,7 +1515,7 @@ func (e *Engine) maybeScheduleHeartbeatAndDigest(cfg Config, now time.Time, last
 			}
 		}
 	}
-	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(cfg, now); ok {
+	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
 		dedupe := "digest:" + slotKey
 		if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
 			if maxDigestID > 0 {
@@ -1723,6 +1724,9 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	topicID, autoRefs, precomputedFrontierProb, err := e.resolveTurnTopicAndLock(ctx, cfg, *ch, ev, payload, userText, msgID)
 	if err != nil {
 		return err
+	}
+	if topicID != "" {
+		e.bindTopicSlackContextsFromPayload(topicID, payload)
 	}
 	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
 	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
@@ -2300,16 +2304,18 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
 	var turnSteps []ToolStep
 	var toolsDirty atomic.Bool
+	var topicResolved bool
 	tctx := &toolExecContext{
-		ChannelID:   ch.ID,
-		TopicID:     opts.TopicID,
-		Source:      source,
-		Config:      cfg,
-		BypassHITL:  route.BypassHITL,
-		SandboxMode: opts.SandboxMode,
-		Widgets:     &widgets,
-		Published:   &publishedPathTracker{},
-		ToolsDirty:  &toolsDirty,
+		ChannelID:     ch.ID,
+		TopicID:       opts.TopicID,
+		Source:        source,
+		Config:        cfg,
+		BypassHITL:    route.BypassHITL,
+		SandboxMode:   opts.SandboxMode,
+		Widgets:       &widgets,
+		Published:     &publishedPathTracker{},
+		ToolsDirty:    &toolsDirty,
+		TopicResolved: &topicResolved,
 	}
 
 	canBeSilent := isSilentTurnSource(source)
@@ -2342,6 +2348,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 				widgets = append(widgets, buildToolStepsWidget(turnSteps))
 			}
 			e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+			opts.TopicResolvedInTurn = topicResolved
 			return e.finishTurnSuccess(ctx, cfg, ch, model, finalContent, totalUsage, widgets, opts)
 		}
 		lastUIToolRoundText = nextUIToolRoundText(turn, lastUIToolRoundText)
@@ -2366,6 +2373,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		widgets = append(widgets, buildToolStepsWidget(turnSteps))
 	}
 	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+	opts.TopicResolvedInTurn = topicResolved
 	return e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts)
 }
 
@@ -2885,7 +2893,9 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	}
 	if opts.TopicID != "" {
 		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
-		if turnRequiresUserAttention(ch, opts, widgets) {
+		top, topErr := e.store.GetTopic(opts.TopicID)
+		isClosed := topErr == nil && top != nil && top.Status != TopicStatusOngoing
+		if !opts.TopicResolvedInTurn && !isClosed && turnRequiresUserAttention(ch, opts, widgets) {
 			needsUser := true
 			_, _ = e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
 		}
@@ -2935,7 +2945,7 @@ func hasActionableChoiceWidgets(widgets []WidgetPayload) bool {
 }
 
 func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPayload) bool {
-	if ch.ID == "events" || strings.TrimSpace(opts.TopicID) == "" || opts.ProactiveDecision == "quiet_prep" {
+	if opts.TopicResolvedInTurn || ch.ID == "events" || strings.TrimSpace(opts.TopicID) == "" || opts.ProactiveDecision == "quiet_prep" {
 		return false
 	}
 	if opts.TriggerSource == "event_batch" {

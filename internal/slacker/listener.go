@@ -56,6 +56,7 @@ type ListenerOpts struct {
 	APIBaseURL     string
 	SpawnFn        SpawnFunc
 	PublishEventFn EventPublishFunc
+	FetchTrackedFn func(ctx context.Context) ([]TrackedContext, error)
 	Stderr         io.Writer
 	BackoffBase    time.Duration
 }
@@ -70,20 +71,27 @@ type eventsAPIPayload struct {
 	EventID string `json:"event_id"`
 	TeamID  string `json:"team_id"`
 	Event   struct {
-		Type        string `json:"type"`
-		Subtype     string `json:"subtype"`
-		User        string `json:"user"`
-		BotID       string `json:"bot_id"`
-		Team        string `json:"team"`
-		SourceTeam  string `json:"source_team"`
-		UserTeam    string `json:"user_team"`
-		Channel     string `json:"channel"`
-		ChannelType string `json:"channel_type"`
-		Text        string `json:"text"`
-		TS          string `json:"ts"`
-		ThreadTS    string `json:"thread_ts"`
-		Reaction    string `json:"reaction"`
-		Item        struct {
+		Type            string `json:"type"`
+		Subtype         string `json:"subtype"`
+		User            string `json:"user"`
+		BotID           string `json:"bot_id"`
+		Team            string `json:"team"`
+		SourceTeam      string `json:"source_team"`
+		UserTeam        string `json:"user_team"`
+		Channel         string `json:"channel"`
+		ChannelType     string `json:"channel_type"`
+		Text            string `json:"text"`
+		TS              string `json:"ts"`
+		ThreadTS        string `json:"thread_ts"`
+		DeletedTS       string `json:"deleted_ts"`
+		Reaction        string `json:"reaction"`
+		PreviousMessage struct {
+			TS       string `json:"ts"`
+			ThreadTS string `json:"thread_ts"`
+			User     string `json:"user"`
+			Text     string `json:"text"`
+		} `json:"previous_message"`
+		Item struct {
 			Type    string `json:"type"`
 			Channel string `json:"channel"`
 			TS      string `json:"ts"`
@@ -189,8 +197,92 @@ func defaultSpawnFunc(apiBase string) SpawnFunc {
 
 const (
 	completedEventTTL  = 15 * time.Minute
+	localTrackedTTL    = 15 * time.Minute
 	maxEnvelopeWorkers = 16
 )
+
+type localTrackedEntry struct {
+	ctx       TrackedContext
+	expiresAt time.Time
+}
+
+type trackedContextSet struct {
+	mu     sync.RWMutex
+	remote []TrackedContext
+	local  map[string]localTrackedEntry
+}
+
+func newTrackedContextSet() *trackedContextSet {
+	return &trackedContextSet{local: make(map[string]localTrackedEntry)}
+}
+
+func (s *trackedContextSet) SetRemote(list []TrackedContext) {
+	if s == nil {
+		return
+	}
+	cp := make([]TrackedContext, len(list))
+	copy(cp, list)
+	s.mu.Lock()
+	s.remote = cp
+	s.mu.Unlock()
+}
+
+func (s *trackedContextSet) AddLocal(tc TrackedContext) {
+	if s == nil || strings.TrimSpace(tc.ChannelID) == "" {
+		return
+	}
+	tc.Account = cmp.Or(strings.TrimSpace(tc.Account), DefaultAccountID)
+	key := fmt.Sprintf("%s:%s:%s:%s", tc.Account, tc.ChannelID, tc.ThreadTS, tc.RootTS)
+	now := time.Now()
+	s.mu.Lock()
+	if s.local == nil {
+		s.local = make(map[string]localTrackedEntry)
+	}
+	for k, e := range s.local {
+		if now.After(e.expiresAt) {
+			delete(s.local, k)
+		}
+	}
+	s.local[key] = localTrackedEntry{ctx: tc, expiresAt: now.Add(localTrackedTTL)}
+	s.mu.Unlock()
+}
+
+func matchTrackedEntry(e TrackedContext, acctID, channelID, threadTS, msgTS string) bool {
+	if cmp.Or(strings.TrimSpace(e.Account), DefaultAccountID) != acctID || e.ChannelID != channelID {
+		return false
+	}
+	if threadTS != "" && (e.ThreadTS == threadTS || e.RootTS == threadTS) {
+		return true
+	}
+	if msgTS != "" && (e.RootTS == msgTS || e.ThreadTS == msgTS) {
+		return true
+	}
+	if e.ChannelType == "im" || e.ChannelType == "mpim" {
+		return true
+	}
+	return e.ThreadTS == ""
+}
+
+func (s *trackedContextSet) Matches(acctID, channelID, threadTS, msgTS string) bool {
+	if s == nil || strings.TrimSpace(channelID) == "" {
+		return false
+	}
+	normAcct := cmp.Or(strings.TrimSpace(acctID), DefaultAccountID)
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.remote {
+		if matchTrackedEntry(e, normAcct, channelID, threadTS, msgTS) {
+			return true
+		}
+	}
+	for _, le := range s.local {
+		if !now.After(le.expiresAt) && matchTrackedEntry(le.ctx, normAcct, channelID, threadTS, msgTS) {
+			return true
+		}
+	}
+	return false
+}
 
 type eventFlight struct {
 	done      chan struct{}
@@ -213,8 +305,11 @@ type listenerHub struct {
 	slack          *SlackClient
 	spawnFn        SpawnFunc
 	publishEventFn EventPublishFunc
+	fetchTrackedFn func(ctx context.Context) ([]TrackedContext, error)
+	tracked        *trackedContextSet
 	stderr         io.Writer
 	backoff        time.Duration
+	reconcileTick  int
 
 	mu      sync.Mutex
 	runners map[string]*accountRunner
@@ -224,6 +319,33 @@ type listenerHub struct {
 	completed map[string]time.Time
 	sem       chan struct{}
 	wg        sync.WaitGroup
+}
+
+func defaultFetchTrackedFunc(apiBase string) func(ctx context.Context) ([]TrackedContext, error) {
+	hc := &http.Client{Timeout: 5 * time.Second}
+	base := strings.TrimRight(apiBase, "/")
+	return func(ctx context.Context) ([]TrackedContext, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/slacker/tracked", nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			return nil, fmt.Errorf("fetch tracked contexts (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var out struct {
+			Contexts []TrackedContext `json:"contexts"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&out); err != nil {
+			return nil, err
+		}
+		return out.Contexts, nil
+	}
 }
 
 func defaultEventPublishFunc(apiBase string) EventPublishFunc {
@@ -269,7 +391,23 @@ func (h *listenerHub) setConnected(acctID string, connected bool, lastErr string
 	_ = h.store.UpsertRuntime("listener", os.Getpid(), anyConn, "", lastErr)
 }
 
+func (h *listenerHub) refreshTracked(ctx context.Context) {
+	if h.fetchTrackedFn == nil || h.tracked == nil {
+		return
+	}
+	fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if list, err := h.fetchTrackedFn(fCtx); err == nil {
+		h.tracked.SetRemote(list)
+	}
+}
+
 func (h *listenerHub) reconcile(parent context.Context) {
+	if h.reconcileTick%5 == 0 {
+		h.refreshTracked(parent)
+	}
+	h.reconcileTick++
+
 	cfg, err := LoadConfig(h.cfgPath)
 	if err != nil {
 		_ = h.store.UpsertRuntime("listener", os.Getpid(), false, "", err.Error())
@@ -409,7 +547,7 @@ func envelopeEventKey(acctID string, env socketEnvelope) string {
 func (h *listenerHub) processAccountEnvelope(ctx context.Context, acct AccountConfig, cfg Config, env socketEnvelope) (bool, error) {
 	eventKey := envelopeEventKey(acct.ID, env)
 	if eventKey == "" {
-		return handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn)
+		return handleAccountEnvelopeWithTracked(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn, h.tracked)
 	}
 
 	h.evMu.Lock()
@@ -430,7 +568,7 @@ func (h *listenerHub) processAccountEnvelope(ctx context.Context, acct AccountCo
 	h.inFlight[eventKey] = fl
 	h.evMu.Unlock()
 
-	shouldACK, err := handleAccountEnvelope(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn)
+	shouldACK, err := handleAccountEnvelopeWithTracked(ctx, acct, cfg, env, h.slack, h.spawnFn, h.publishEventFn, h.tracked)
 
 	h.evMu.Lock()
 	fl.shouldACK = shouldACK
@@ -571,6 +709,10 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	if publishEventFn == nil {
 		publishEventFn = defaultEventPublishFunc(apiBase)
 	}
+	fetchTrackedFn := opts.FetchTrackedFn
+	if fetchTrackedFn == nil {
+		fetchTrackedFn = defaultFetchTrackedFunc(apiBase)
+	}
 
 	store := opts.Store
 	if store == nil {
@@ -595,6 +737,8 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 		slack:          slack,
 		spawnFn:        spawnFn,
 		publishEventFn: publishEventFn,
+		fetchTrackedFn: fetchTrackedFn,
+		tracked:        newTrackedContextSet(),
 		stderr:         stderr,
 		backoff:        cmp.Or(opts.BackoffBase, 2*time.Second),
 		runners:        map[string]*accountRunner{},
@@ -621,6 +765,15 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 	}
 }
 
+func isResolutionEmoji(raw string) bool {
+	switch NormalizeEmoji(raw) {
+	case "white_check_mark", "heavy_check_mark", "ballot_box_with_check", "done", "check":
+		return true
+	default:
+		return false
+	}
+}
+
 func handleAccountEnvelope(
 	ctx context.Context,
 	acct AccountConfig,
@@ -629,6 +782,19 @@ func handleAccountEnvelope(
 	slack *SlackClient,
 	spawnFn SpawnFunc,
 	publishEventFn EventPublishFunc,
+) (shouldACK bool, err error) {
+	return handleAccountEnvelopeWithTracked(ctx, acct, cfg, env, slack, spawnFn, publishEventFn, nil)
+}
+
+func handleAccountEnvelopeWithTracked(
+	ctx context.Context,
+	acct AccountConfig,
+	cfg Config,
+	env socketEnvelope,
+	slack *SlackClient,
+	spawnFn SpawnFunc,
+	publishEventFn EventPublishFunc,
+	tracked *trackedContextSet,
 ) (shouldACK bool, err error) {
 	if env.Type != "events_api" || len(env.Payload) == 0 {
 		return true, nil
@@ -642,25 +808,90 @@ func handleAccountEnvelope(
 	}
 	switch p.Event.Type {
 	case "reaction_added":
-		return handleReactionSpawn(ctx, acct, cfg, p, slack, spawnFn)
+		ack, spawnErr := handleReactionSpawn(ctx, acct, cfg, p, slack, spawnFn)
+		if spawnErr != nil || !ack {
+			return ack, spawnErr
+		}
+		return handleResolutionReactionEvent(ctx, acct, cfg, p, publishEventFn, tracked)
 	case "app_mention", "message":
-		return handleSlackMessageEvent(ctx, acct, cfg, p, publishEventFn)
+		return handleSlackMessageEventWithTracked(ctx, acct, cfg, p, publishEventFn, tracked)
 	default:
 		return true, nil
 	}
 }
 
-func handleSlackMessageEvent(
+func handleResolutionReactionEvent(
 	ctx context.Context,
 	acct AccountConfig,
 	cfg Config,
 	p eventsAPIPayload,
 	publishEventFn EventPublishFunc,
+	tracked *trackedContextSet,
+) (shouldACK bool, err error) {
+	if publishEventFn == nil || p.Event.Item.Type != "message" || !isResolutionEmoji(p.Event.Reaction) {
+		return true, nil
+	}
+	itemCh := strings.TrimSpace(p.Event.Item.Channel)
+	itemTS := strings.TrimSpace(p.Event.Item.TS)
+	if itemCh == "" || itemTS == "" {
+		return true, nil
+	}
+	acctID := cmp.Or(acct.ID, DefaultAccountID)
+	isTracked := tracked.Matches(acctID, itemCh, "", itemTS)
+	chMap, isMapped := cfg.FindChannel(acctID, itemCh)
+	if !isTracked && !isMapped {
+		return true, nil
+	}
+	emoji := NormalizeEmoji(p.Event.Reaction)
+	isSelf := acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID
+	dedupeID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, itemCh, itemTS, emoji))
+	chLabel := cmp.Or(chMap.ChannelName, itemCh)
+
+	ev := events.Event{
+		Type:      "slack.reaction",
+		Severity:  "info",
+		Source:    "slack:socket:" + acctID,
+		Actor:     p.Event.User,
+		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, itemCh, itemTS),
+		DedupeKey: fmt.Sprintf("slack-sm:%s:react:%s", acctID, dedupeID),
+		Title:     fmt.Sprintf("Slack reaction :%s: in %s (%s)", emoji, chLabel, acctID),
+		Summary:   fmt.Sprintf("Added :%s: reaction on %s:%s", emoji, chLabel, itemTS),
+		Payload: map[string]any{
+			"account":       acctID,
+			"team_id":       acct.TeamID,
+			"team_name":     acct.TeamName,
+			"channel_id":    itemCh,
+			"channel_name":  chMap.ChannelName,
+			"ts":            itemTS,
+			"reaction":      emoji,
+			"user_id":       p.Event.User,
+			"self":          isSelf,
+			"is_resolution": true,
+			"tracked":       isTracked,
+		},
+	}
+	statusCode, pubErr := publishEventFn(ctx, ev)
+	if pubErr != nil {
+		if statusCode >= 400 && statusCode < 500 {
+			return true, pubErr
+		}
+		return false, pubErr
+	}
+	return true, nil
+}
+
+func handleSlackMessageEventWithTracked(
+	ctx context.Context,
+	acct AccountConfig,
+	cfg Config,
+	p eventsAPIPayload,
+	publishEventFn EventPublishFunc,
+	tracked *trackedContextSet,
 ) (shouldACK bool, err error) {
 	if publishEventFn == nil {
 		return true, nil
 	}
-	ev, ok := buildSlackSocketEvent(acct, cfg, p)
+	ev, ok := buildSlackSocketEventWithTracked(acct, cfg, p, tracked)
 	if !ok {
 		return true, nil
 	}
@@ -670,6 +901,15 @@ func handleSlackMessageEvent(
 			return true, pubErr
 		}
 		return false, pubErr
+	}
+	if tracked != nil && (ev.Type == "slack.dm" || ev.Type == "slack.mention" || ev.Type == "slack.message") {
+		tracked.AddLocal(TrackedContext{
+			Account:     cmp.Or(acct.ID, DefaultAccountID),
+			ChannelID:   p.Event.Channel,
+			ChannelType: p.Event.ChannelType,
+			ThreadTS:    p.Event.ThreadTS,
+			RootTS:      p.Event.TS,
+		})
 	}
 	return true, nil
 }
@@ -687,41 +927,100 @@ func isExternalSlackTeam(acct AccountConfig, p eventsAPIPayload) bool {
 }
 
 func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (events.Event, bool) {
+	return buildSlackSocketEventWithTracked(acct, cfg, p, nil)
+}
+
+func buildSlackDeletedEventWithTracked(
+	acct AccountConfig,
+	chMap ChannelMapping,
+	isMapped, isDM bool,
+	p eventsAPIPayload,
+	tracked *trackedContextSet,
+) (events.Event, bool) {
+	acctID := cmp.Or(acct.ID, DefaultAccountID)
+	deletedTS := cmp.Or(strings.TrimSpace(p.Event.DeletedTS), strings.TrimSpace(p.Event.PreviousMessage.TS))
+	threadTS := strings.TrimSpace(p.Event.PreviousMessage.ThreadTS)
+	if deletedTS == "" || p.Event.Channel == "" {
+		return events.Event{}, false
+	}
+	isTracked := tracked.Matches(acctID, p.Event.Channel, threadTS, deletedTS)
+	if !isTracked && !isDM && !isMapped {
+		return events.Event{}, false
+	}
+	threadOrTS := cmp.Or(threadTS, deletedTS)
+	dedupeID := cmp.Or(p.EventID, p.Event.Channel+":"+deletedTS)
+	chLabel := cmp.Or(chMap.ChannelName, p.Event.Channel)
+	return events.Event{
+		Type:      "slack.message_deleted",
+		Severity:  "info",
+		Source:    "slack:socket:" + acctID,
+		Actor:     cmp.Or(p.Event.User, p.Event.PreviousMessage.User),
+		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
+		DedupeKey: fmt.Sprintf("slack-sm:%s:del:%s", acctID, dedupeID),
+		Title:     fmt.Sprintf("Slack message deleted in %s (%s)", chLabel, acctID),
+		Summary:   truncateSlackSummary(p.Event.PreviousMessage.Text, 280),
+		Payload: map[string]any{
+			"account":      acctID,
+			"team_id":      acct.TeamID,
+			"team_name":    acct.TeamName,
+			"channel_id":   p.Event.Channel,
+			"channel_name": chMap.ChannelName,
+			"channel_type": p.Event.ChannelType,
+			"deleted_ts":   deletedTS,
+			"ts":           deletedTS,
+			"thread_ts":    threadTS,
+			"tracked":      isTracked,
+		},
+	}, true
+}
+
+func classifySlackSocketMessage(isSelf, isMention, isDM, isMapped, isTracked bool) (evType, sev, kindLabel string, ok bool) {
+	switch {
+	case isSelf && (isMention || isDM || isMapped || isTracked):
+		return "slack.self", "info", "self-message", true
+	case isMention:
+		return "slack.mention", "warn", "mention", true
+	case isDM:
+		return "slack.dm", "warn", "DM", true
+	case isMapped:
+		return "slack.message", "info", "message", true
+	case isTracked:
+		return "slack.reply", "info", "reply", true
+	default:
+		return "", "", "", false
+	}
+}
+
+func buildSlackSocketEventWithTracked(acct AccountConfig, cfg Config, p eventsAPIPayload, tracked *trackedContextSet) (events.Event, bool) {
 	if isExternalSlackTeam(acct, p) {
 		return events.Event{}, false
 	}
-	if p.Event.Subtype != "" && p.Event.Subtype != "file_share" {
+	acctID := cmp.Or(acct.ID, DefaultAccountID)
+	chMap, isMapped := cfg.FindChannel(acctID, p.Event.Channel)
+	isDM := p.Event.ChannelType == "im" || p.Event.ChannelType == "mpim"
+
+	if p.Event.Subtype == "message_deleted" {
+		return buildSlackDeletedEventWithTracked(acct, chMap, isMapped, isDM, p, tracked)
+	}
+
+	if (p.Event.Subtype != "" && p.Event.Subtype != "file_share") || p.Event.BotID != "" {
 		return events.Event{}, false
 	}
-	if p.Event.BotID != "" {
-		return events.Event{}, false
-	}
+	isTracked := tracked.Matches(acctID, p.Event.Channel, p.Event.ThreadTS, p.Event.TS)
 	isSelf := acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID
-	if isSelf && !acct.AllowSelfEvents {
+	if isSelf && !acct.AllowSelfEvents && !isTracked {
 		return events.Event{}, false
 	}
 	text := strings.TrimSpace(p.Event.Text)
 	if text == "" || p.Event.Channel == "" {
 		return events.Event{}, false
 	}
-	acctID := cmp.Or(acct.ID, DefaultAccountID)
-	chMap, isMapped := cfg.FindChannel(acctID, p.Event.Channel)
 
 	isMention := p.Event.Type == "app_mention" ||
 		(acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">"))
-	isDM := p.Event.ChannelType == "im" || p.Event.ChannelType == "mpim"
 
-	var evType, sev, kindLabel string
-	switch {
-	case isSelf && (isMention || isDM || isMapped):
-		evType, sev, kindLabel = "slack.self", "info", "self-message"
-	case isMention:
-		evType, sev, kindLabel = "slack.mention", "warn", "mention"
-	case isDM:
-		evType, sev, kindLabel = "slack.dm", "warn", "DM"
-	case isMapped:
-		evType, sev, kindLabel = "slack.message", "info", "message"
-	default:
+	evType, sev, kindLabel, ok := classifySlackSocketMessage(isSelf, isMention, isDM, isMapped, isTracked)
+	if !ok {
 		return events.Event{}, false
 	}
 
@@ -750,6 +1049,7 @@ func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (
 			"ts":           p.Event.TS,
 			"thread_ts":    p.Event.ThreadTS,
 			"event_type":   p.Event.Type,
+			"tracked":      isTracked,
 		},
 	}, true
 }

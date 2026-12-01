@@ -37,6 +37,7 @@ type fakeDeps struct {
 	eventSubs    map[chan events.Event]struct{}
 	lhWorker     LighthouseWorkerStatus
 	systemHealth map[string]any
+	slackReadFn  func(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error)
 }
 
 func (f *fakeDeps) LighthouseWorkerStatus() LighthouseWorkerStatus {
@@ -266,7 +267,10 @@ func (f *fakeDeps) SlackChannels(_ context.Context, _ string, _ bool, _ int) (an
 	return map[string]any{"mapped_channels": []string{"C123"}}, nil
 }
 
-func (f *fakeDeps) SlackRead(_ context.Context, _, channel, _, _ string, _ int) (any, error) {
+func (f *fakeDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
+	if f.slackReadFn != nil {
+		return f.slackReadFn(ctx, account, channel, threadTS, query, oldest, limit)
+	}
 	return map[string]any{"channel": channel, "messages": []string{"hello"}}, nil
 }
 
