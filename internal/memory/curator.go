@@ -219,6 +219,23 @@ type Curator struct {
 	wg       sync.WaitGroup
 	running  bool
 	onEvent  func(kind, scope, key, detail string)
+
+	trustedDevice func(device string) bool
+}
+
+// SetTrustedDeviceFunc registers the predicate deciding whether a device may have its memory
+// candidates auto-promoted. A nil predicate or an unknown device is untrusted (fail closed).
+func (c *Curator) SetTrustedDeviceFunc(fn func(device string) bool) {
+	c.mu.Lock()
+	c.trustedDevice = fn
+	c.mu.Unlock()
+}
+
+func (c *Curator) isTrustedDevice(device string) bool {
+	c.mu.Lock()
+	fn := c.trustedDevice
+	c.mu.Unlock()
+	return fn != nil && strings.TrimSpace(device) != "" && fn(device)
 }
 
 // SetOnEvent registers an optional callback invoked when the curator creates a proposal or fails a job.
@@ -736,6 +753,9 @@ func (c *Curator) applyPromoteGlobal(cand Item, cfg CuratorConfig, dec CuratorDe
 	if cfg.ReviewGlobal {
 		return c.queueProposal(cand, "promote_global", "global", targetKey, kind, "always", summary, body, cmp.Or(dec.Reason, "cross-fleet preference candidate"), cfg.Model)
 	}
+	if !c.isTrustedDevice(cand.Device) {
+		return c.queueProposal(cand, "promote_global", "global", targetKey, kind, "always", summary, body, cmp.Or(dec.Reason, "candidate from non-admin device requires human review"), cfg.Model)
+	}
 	res, err := c.store.ApplyCuratorPromoteGlobal(cand.ID, cand.Revision, targetKey, kind, summary, body, dec.Reason)
 	if err != nil {
 		return CurateActionReport{}, err
@@ -842,6 +862,10 @@ func (c *Curator) applyDecision(cand Item, cfg CuratorConfig, dec CuratorDecisio
 
 	if dec.Action == "promote_global" || (targetScope == "global" && cand.Scope != "global") {
 		return c.applyPromoteGlobal(cand, cfg, dec, targetKey, kind, summary, body)
+	}
+
+	if tier == "always" && cand.Tier != "always" && !c.isTrustedDevice(cand.Device) {
+		return c.queueProposal(cand, dec.Action, cand.Scope, cand.Key, kind, tier, summary, body, "tier=always from non-admin device requires human review", cfg.Model)
 	}
 
 	switch dec.Action {

@@ -11,12 +11,9 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -150,21 +147,6 @@ func WriteRootFile(path, content string, mode os.FileMode) (bool, error) {
 	return true, nil
 }
 
-// EnsureNebula ensures nebula and nebula-cert are installed via Homebrew.
-func EnsureNebula() error {
-	if _, err := exec.LookPath("nebula"); err == nil {
-		if _, err2 := exec.LookPath("nebula-cert"); err2 == nil {
-			return nil
-		}
-	}
-	fmt.Println("==> installing nebula (brew)")
-	cmd := exec.Command("brew", "install", "nebula")
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
-
 // FirewallAllow permits binaries through the macOS Application Firewall when enabled.
 // Removes any stale rule first so updated ad-hoc code signatures are refreshed.
 func FirewallAllow(binaries ...string) {
@@ -193,25 +175,14 @@ func FirewallAllow(binaries ...string) {
 	}
 }
 
-// PathOwner returns the username that owns path on disk.
-func PathOwner(p string) (string, error) {
-	fi, err := os.Stat(p)
-	if err != nil {
-		return "", err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "", fmt.Errorf("cannot inspect owner of %s", p)
-	}
-	u, err := user.LookupId(strconv.Itoa(int(st.Uid)))
-	if err != nil {
-		return "", err
-	}
-	return u.Username, nil
+// RunAsOwner runs name args... as owner (via `/usr/bin/sudo -u owner -H` when root), preserving StandardPathEnv.
+func RunAsOwner(owner, workDir string, envOverrides map[string]string, timeout time.Duration, name string, args ...string) (string, string, error) {
+	return RunAsOwnerInput(owner, workDir, envOverrides, timeout, nil, name, args...)
 }
 
-// RunAsOwner runs name args... as owner (via `sudo -u owner -H` when root), preserving StandardPathEnv.
-func RunAsOwner(owner, workDir string, envOverrides map[string]string, timeout time.Duration, name string, args ...string) (string, string, error) {
+// RunAsOwnerInput is RunAsOwner with stdin. As root it never runs name as root: owner must be a real,
+// non-root user, and sudo/env are invoked by absolute path so no PATH lookup happens in the root process.
+func RunAsOwnerInput(owner, workDir string, envOverrides map[string]string, timeout time.Duration, stdin []byte, name string, args ...string) (string, string, error) {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -219,19 +190,23 @@ func RunAsOwner(owner, workDir string, envOverrides map[string]string, timeout t
 		defer cancel()
 	}
 	envMap := map[string]string{
-		"PATH":        StandardPathEnv,
-		"GOTOOLCHAIN": "auto",
+		"PATH": StandardPathEnv,
 	}
 	if owner != "" && owner != "root" {
 		if h := paths.HomeForUser(owner); h != "" {
 			envMap["HOME"] = h
 		}
+		envMap["USER"] = owner
+		envMap["LOGNAME"] = owner
 	}
 	maps.Copy(envMap, envOverrides)
 
 	var cmd *exec.Cmd
-	if IsRoot() && owner != "" && owner != "root" {
-		sudoArgs := []string{"-u", owner, "-H", "env"}
+	if IsRoot() {
+		if owner == "" || owner == "root" {
+			return "", "", fmt.Errorf("refusing to run %s as root: no non-root owner configured", name)
+		}
+		sudoArgs := []string{"-n", "-u", owner, "-H", "/usr/bin/env", "-i"}
 		keys := make([]string, 0, len(envMap))
 		for k := range envMap {
 			keys = append(keys, k)
@@ -242,7 +217,7 @@ func RunAsOwner(owner, workDir string, envOverrides map[string]string, timeout t
 		}
 		sudoArgs = append(sudoArgs, name)
 		sudoArgs = append(sudoArgs, args...)
-		cmd = exec.CommandContext(ctx, "sudo", sudoArgs...)
+		cmd = exec.CommandContext(ctx, "/usr/bin/sudo", sudoArgs...)
 	} else {
 		cmd = exec.CommandContext(ctx, name, args...)
 		envSlice := os.Environ()
@@ -254,22 +229,12 @@ func RunAsOwner(owner, workDir string, envOverrides map[string]string, timeout t
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
-}
-
-// FindGoBinary locates go across StandardPathEnv.
-func FindGoBinary() string {
-	for _, cand := range []string{"/opt/homebrew/bin/go", "/usr/local/bin/go"} {
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			return cand
-		}
-	}
-	if p, err := exec.LookPath("go"); err == nil {
-		return p
-	}
-	return ""
 }

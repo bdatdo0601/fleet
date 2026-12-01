@@ -50,12 +50,21 @@ type SignOpts struct {
 	Hours      int
 }
 
+// binPath prefers the pinned, root-owned nebula-cert that fleet installs beside nebula.
 func binPath() (string, error) {
+	if p := paths.InstalledNebulaCertPath(); fileIsExecutable(p) {
+		return p, nil
+	}
 	p, err := exec.LookPath("nebula-cert")
 	if err != nil {
-		return "", errors.New("nebula-cert not found (brew install nebula)")
+		return "", errors.New("nebula-cert not found (run `fleet join` or `fleet init`, which install the pinned nebula)")
 	}
 	return p, nil
+}
+
+func fileIsExecutable(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
 }
 
 // Run executes nebula-cert with the given arguments and optional CA passphrase.

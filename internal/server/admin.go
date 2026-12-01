@@ -17,6 +17,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 	"github.com/bdatdo0601/fleet/internal/version"
 )
@@ -60,7 +61,7 @@ func buildAgentSummary(fleet *core.Fleet) (map[string]int, error) {
 	return summary, nil
 }
 
-func buildDeviceSummary(fleet *core.Fleet, manifest *core.BinaryManifest) (map[string]int, error) {
+func buildDeviceSummary(fleet *core.Fleet, manifest *release.Manifest) (map[string]int, error) {
 	devs, err := fleet.List()
 	if err != nil {
 		return nil, err
@@ -182,10 +183,8 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 		return payload, nil
 	}
 
-	var manifest *core.BinaryManifest
-	if m, mErr := fleet.ReadBinaryManifest(); mErr == nil {
-		manifest = m
-	} else if !errors.Is(mErr, os.ErrNotExist) {
+	manifest, _, _, mErr := fleet.ReadRelease()
+	if mErr != nil {
 		return nil, mErr
 	}
 	devSummary, err := buildDeviceSummary(fleet, manifest)
@@ -244,7 +243,7 @@ func resolveLogPath(fleet *core.Fleet, name string) (string, string, error) {
 	case "sync":
 		return n, "/var/log/fleet-sync.log", nil
 	case "nebula":
-		return n, "/opt/homebrew/var/log/nebula.log", nil
+		return n, paths.NebulaLogPath, nil
 	default:
 		return "", "", &core.FleetError{Msg: "unknown log name (expected serve, edge, ddns, slacker, sync, or nebula)", Status: http.StatusBadRequest}
 	}

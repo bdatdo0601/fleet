@@ -189,11 +189,14 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 		Channels []slacker.SlackChannelInfo `json:"channels"`
 		Mapped   []slacker.ChannelMapping   `json:"mapped_channels"`
 	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/channels?account=work&include_all=true", nil, 5*time.Second, nil, &chRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/channels?account=work", nil, 5*time.Second, nil, &chRes); err != nil {
 		t.Fatalf("GET /v1/slacker/channels failed: %v", err)
 	}
-	if len(chRes.Mapped) != 1 || chRes.Mapped[0].ChannelID != "CWORK" || len(chRes.Channels) != 1 {
+	if len(chRes.Mapped) != 1 || chRes.Mapped[0].ChannelID != "CWORK" || len(chRes.Channels) != 0 {
 		t.Fatalf("unexpected channels response: %+v", chRes)
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/channels?account=work&include_all=true", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("managed include_all expected 403, got %v", err)
 	}
 
 	var readRes slacker.ReadMessagesResult
@@ -203,12 +206,28 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 	if readRes.Account != "work" || readRes.Mode != "thread" || len(readRes.Messages) != 2 {
 		t.Fatalf("unexpected thread read response: %+v", readRes)
 	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/messages?account=work&query=deploy", nil, 5*time.Second, nil, &readRes); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("managed search without channel expected 403, got %v", err)
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/messages?account=work&channel=CUNMAPPED&query=deploy", nil, 5*time.Second, nil, &readRes); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("managed read of unauthorized channel expected 403, got %v", err)
+	}
+
+	// Admin keeps workspace-wide search and include_all.
+	f.IdentifyOverride = nil
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/messages?account=work&query=deploy", nil, 5*time.Second, nil, &readRes); err != nil {
-		t.Fatalf("GET search failed: %v", err)
+		t.Fatalf("admin GET search failed: %v", err)
 	}
 	if readRes.Mode != "search" || len(readRes.Messages) != 1 {
 		t.Fatalf("unexpected search read response: %+v", readRes)
 	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/slacker/channels?account=work&include_all=true", nil, 5*time.Second, nil, &chRes); err != nil {
+		t.Fatalf("admin include_all failed: %v", err)
+	}
+	if len(chRes.Channels) != 1 {
+		t.Fatalf("expected admin include_all channels, got %+v", chRes)
+	}
+	f.IdentifyOverride = func(string) *registry.Device { return office }
 
 	// Unmapped channel blocked by default with 403.
 	err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/send", map[string]any{

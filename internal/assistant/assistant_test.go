@@ -1304,6 +1304,7 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 		Title:       "Watched agent fix-auth: waiting_permission",
 		Summary:     "Watched claude session fix-auth transitioned to waiting_permission.",
 		Payload: map[string]any{
+			"origin_trusted": true,
 			"watch_id":       deps.watches[0].ID,
 			"session_id":     "laptop:claude:abc1",
 			"device":         "laptop",
@@ -3037,12 +3038,13 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 		Subject:     "laptop:antigravity:abc123456789",
 		ChannelHint: "general",
 		Payload: map[string]any{
-			"topic_id":   origTopic.ID,
-			"session_id": "laptop:antigravity:abc123456789",
-			"device":     "laptop",
-			"harness":    "antigravity",
-			"name":       "weekly-brag-scan",
-			"new_state":  "idle",
+			"origin_trusted": true,
+			"topic_id":       origTopic.ID,
+			"session_id":     "laptop:antigravity:abc123456789",
+			"device":         "laptop",
+			"harness":        "antigravity",
+			"name":           "weekly-brag-scan",
+			"new_state":      "idle",
 		},
 	}, "general")
 
@@ -3403,6 +3405,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 	built := buildEventInboxPrompt(events.Event{
 		Type: "agent.watch",
 		Payload: map[string]any{
+			"origin_trusted": true,
 			"session_id":     "laptop:claude:abc1",
 			"device":         "laptop",
 			"harness":        "claude",
@@ -3427,6 +3430,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 		Subject:     "laptop:claude:abc1",
 		ChannelHint: "general",
 		Payload: map[string]any{
+			"origin_trusted": true,
 			"topic_id":       top.ID,
 			"session_id":     "laptop:claude:abc1",
 			"device":         "laptop",
@@ -3511,13 +3515,14 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 		Title:       "Handoff from fix-worker (ready)",
 		Summary:     "Patch verified",
 		Payload: map[string]any{
-			"session_id": sid,
-			"device":     "office",
-			"harness":    "claude",
-			"name":       "fix-worker",
-			"status":     "ready",
-			"message":    "Patch verified and tests pass.",
-			"next_step":  "Deploy to staging.",
+			"origin_trusted": true,
+			"session_id":     sid,
+			"device":         "office",
+			"harness":        "claude",
+			"name":           "fix-worker",
+			"status":         "ready",
+			"message":        "Patch verified and tests pass.",
+			"next_step":      "Deploy to staging.",
 		},
 	})
 
@@ -3561,8 +3566,9 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 		Subject:     sid,
 		ChannelHint: "general",
 		Payload: map[string]any{
-			"session_id": sid,
-			"new_state":  "waiting_question",
+			"origin_trusted": true,
+			"session_id":     sid,
+			"new_state":      "waiting_question",
 		},
 	})
 	inbox, _ = eng.Store().ListInbox("queued", 20)

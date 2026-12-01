@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -536,6 +537,7 @@ func TestCuratorLengthRetryAndFailedJobReset(t *testing.T) {
 func TestCuratorOptOutDefaultAndPermanentDelete(t *testing.T) {
 	st := openTestStore(t)
 	cur := NewCurator(st, filepath.Join(t.TempDir(), "curator.json"))
+	cur.SetTrustedDeviceFunc(func(device string) bool { return device == "laptop" })
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
@@ -569,7 +571,7 @@ func TestCuratorOptOutDefaultAndPermanentDelete(t *testing.T) {
 
 	if _, err := st.Upsert(UpsertParams{
 		Scope: "repo:iron-fillet", Key: "prefer-few-prs", Kind: "feedback",
-		Body: "Plan fewest PRs possible.", Source: "fleet",
+		Body: "Plan fewest PRs possible.", Source: "fleet", Device: "laptop",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1167,5 +1169,111 @@ func TestHarvestAndSyncSecurityBoundaries(t *testing.T) {
 	}
 	if detail.Item.Device != "office" {
 		t.Fatalf("expected SyncBatch to force caller device 'office', got %q", detail.Item.Device)
+	}
+}
+
+func TestCuratorQueuesPromoteGlobalFromUntrustedDevice(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		userMsg := req["messages"].([]any)[1].(map[string]any)["content"].(string)
+		content := `{"ok":true}`
+		if strings.Contains(userMsg, "CANDIDATE:") {
+			content = `{"action":"promote_global","target_key":"prefer-few-prs","scope":"global","kind":"feedback","tier":"always","summary":"Prefer minimal PRs","body":"Plan fewest PRs possible.","reason":"Cross-fleet rule"}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": content}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	cases := []struct {
+		name        string
+		device      string
+		trustedFunc func(string) bool
+		wantApplied bool
+	}{
+		{"managed device queues proposal", "office", func(d string) bool { return d == "laptop" }, false},
+		{"unknown device fails closed", "ghost", func(d string) bool { return d == "laptop" }, false},
+		{"empty device fails closed", "", func(string) bool { return true }, false},
+		{"nil predicate fails closed", "laptop", nil, false},
+		{"admin device auto-applies", "laptop", func(d string) bool { return d == "laptop" }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTestStore(t)
+			cur := NewCurator(st, filepath.Join(t.TempDir(), "curator.json"))
+			if tc.trustedFunc != nil {
+				cur.SetTrustedDeviceFunc(tc.trustedFunc)
+			}
+			if _, err := cur.Configure(context.Background(), CuratorConfig{
+				Enabled: true, Provider: "openrouter", BaseURL: llmSrv.URL,
+				Model: DefaultOpenRouterModel, APIKey: "sk-or-v1-secretkey12345678",
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Upsert(UpsertParams{
+				Scope: "repo:iron-fillet", Key: "prefer-few-prs", Kind: "feedback",
+				Body: "Plan fewest PRs possible.", Source: "fleet", Device: tc.device,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reps, err := cur.RunPending(context.Background(), 10, false, false)
+			if err != nil || len(reps) != 1 {
+				t.Fatalf("expected 1 report, got %+v err=%v", reps, err)
+			}
+			if reps[0].Applied != tc.wantApplied || (reps[0].QueuedProposalID != 0) == tc.wantApplied {
+				t.Fatalf("applied=%v queued=%d, want applied=%v", reps[0].Applied, reps[0].QueuedProposalID, tc.wantApplied)
+			}
+			_, getErr := st.Get("global", "prefer-few-prs", false)
+			if tc.wantApplied && getErr != nil {
+				t.Fatalf("expected global item after auto-apply: %v", getErr)
+			}
+			if !tc.wantApplied && getErr == nil {
+				t.Fatal("expected no global item before human review")
+			}
+		})
+	}
+}
+
+func TestUpsertGuardProtectedRefusesLockedHumanAlways(t *testing.T) {
+	st := openTestStore(t)
+	lock := true
+	seeds := []UpsertParams{
+		{Scope: "global", Key: "locked-rule", Kind: "feedback", Tier: "searchable", Body: "locked body", Source: "fleet", Locked: &lock},
+		{Scope: "global", Key: "human-rule", Kind: "feedback", Tier: "searchable", Body: "human body", Source: "human"},
+		{Scope: "global", Key: "always-rule", Kind: "feedback", Tier: "always", Body: "always body", Source: "fleet"},
+		{Scope: "global", Key: "plain-rule", Kind: "feedback", Tier: "searchable", Body: "plain body", Source: "fleet"},
+	}
+	for _, sd := range seeds {
+		if _, err := st.Upsert(sd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"locked-rule", "human-rule", "always-rule"} {
+		_, err := st.Upsert(UpsertParams{Scope: "global", Key: key, Kind: "feedback", Body: "tampered", Source: "fleet", GuardProtected: true})
+		me, ok := errors.AsType[*MemoryError](err)
+		if !ok || me.Status != 403 {
+			t.Fatalf("%s: expected 403 MemoryError, got %v", key, err)
+		}
+		det, gErr := st.Get("global", key, false)
+		if gErr != nil || det.Item.Body == "tampered" {
+			t.Fatalf("%s: body must stay unchanged, got %+v err=%v", key, det.Item, gErr)
+		}
+	}
+	// Backup syncs skip protected items instead of failing the whole batch.
+	res, err := st.SyncBatch("office", []UpsertParams{
+		{Scope: "global", Key: "always-rule", Kind: "feedback", Body: "backup overwrite", Source: "claude_backup", GuardProtected: true},
+	})
+	if err != nil || res.Protected != 1 {
+		t.Fatalf("expected protected backup skip, got %+v err=%v", res, err)
+	}
+	// Unprotected items and new keys remain writable; unguarded (admin) writes still work.
+	if res, err := st.Upsert(UpsertParams{Scope: "global", Key: "plain-rule", Kind: "feedback", Tier: "searchable", Body: "edited", Source: "fleet", GuardProtected: true}); err != nil || res.Action != "updated" {
+		t.Fatalf("expected plain item update, got %+v err=%v", res, err)
+	}
+	if res, err := st.Upsert(UpsertParams{Scope: "global", Key: "always-rule", Kind: "feedback", Tier: "always", Body: "admin edit", Source: "fleet"}); err != nil || res.Action != "updated" {
+		t.Fatalf("expected admin update of always item, got %+v err=%v", res, err)
 	}
 }

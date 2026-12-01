@@ -16,6 +16,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/server"
 )
@@ -425,5 +426,43 @@ func TestCLIAssistant16GBAndMemoryEmbedCommands(t *testing.T) {
 	rc = Run([]string{"memory", "embed", "disable"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
 	if rc != 0 || !strings.Contains(out.String(), "disabled") {
 		t.Fatalf("memory embed disable failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+}
+
+func TestFinishJoinRejectsNonMeshAPI(t *testing.T) {
+	f, _, tmp := setupCLIServer(t)
+	keyPath := filepath.Join(tmp, "join.key")
+	pubPath := filepath.Join(tmp, "join.pub")
+	if err := pki.Keygen(keyPath, pubPath); err != nil {
+		t.Fatal(err)
+	}
+	pubRaw, _ := os.ReadFile(pubPath)
+	pubkey, err := pki.NormalizePubkey(string(pubRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.Approve(core.ApproveOpts{Name: "joiner", Pubkey: pubkey, Kind: "mac", Group: "managed", Passphrase: testPass})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ""
+	if res.Config != nil {
+		cfg = *res.Config
+	}
+	block, err := codes.Encode(codes.Response, map[string]any{
+		"name": res.Name, "ip": res.IP, "kind": "mac", "ca": res.CA, "cert": res.Cert,
+		"config": cfg, "api": "http://203.0.113.9:7443", "ca_id": "0000-0000-0000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cio := &IO{Stdin: strings.NewReader(block + "\n"), Stdout: &out, Stderr: &out}
+	err = finishJoin(cio, keyPath, pubPath, pubkey)
+	if err == nil || !strings.Contains(err.Error(), paths.MeshAPIURL()) {
+		t.Fatalf("expected non-mesh API to be rejected, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(paths.NebulaEtc(), "host.key")); !os.IsNotExist(statErr) {
+		t.Fatal("rejected join must not install node files")
 	}
 }

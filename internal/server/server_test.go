@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,8 +25,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/node"
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
@@ -40,6 +44,7 @@ func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 	pkiDir := filepath.Join(tmp, "etc")
 	_ = os.MkdirAll(pkiDir, 0o755)
 	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
+	t.Setenv("FLEET_RELEASE_DIR", filepath.Join(tmp, "release"))
 
 	pubFile := filepath.Join(tmp, "lighthouse.pub")
 	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
@@ -96,28 +101,42 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 		t.Fatalf("expected recorded client_version, got %v", lhDev.ClientVersion)
 	}
 
-	// 2. Publish a dummy binary manifest and verify /v1/sync + /v1/binary
-	binDir := f.BinDir()
-	_ = os.MkdirAll(binDir, 0o755)
+	// 2. Publish a signed release and verify /v1/sync relays it and /v1/binary serves the artifact.
+	relDir := paths.ReleaseDir()
+	_ = os.MkdirAll(relDir, 0o755)
 	payload := []byte("fake-macho-binary-content")
 	sum := sha256.Sum256(payload)
 	shaHex := hex.EncodeToString(sum[:])
-	_ = os.WriteFile(filepath.Join(binDir, "fleet-darwin-arm64"), payload, 0o755)
-	manifestBytes, _ := json.Marshal(core.BinaryManifest{
+	_ = os.WriteFile(filepath.Join(relDir, "fleet-darwin-arm64"), payload, 0o755)
+	relPub, relPriv, _ := ed25519.GenerateKey(rand.Reader)
+	manifestBytes, _ := json.Marshal(release.Manifest{
+		Schema:  release.SchemaVersion,
 		Version: "0.1.0",
 		Commit:  "1234567890abcdef",
-		Binaries: map[string]core.BinaryEntry{
-			"darwin/arm64": {File: "fleet-darwin-arm64", SHA256: shaHex, Size: int64(len(payload))},
+		Seq:     100,
+		BuiltAt: "2026-12-01T00:00:00Z",
+		Artifacts: map[string]release.Artifact{
+			release.FleetArtifactKey("darwin", "arm64"): {File: "fleet-darwin-arm64", SHA256: shaHex, Size: int64(len(payload))},
 		},
 	})
-	_ = os.WriteFile(filepath.Join(binDir, "manifest.json"), manifestBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(relDir, release.ManifestFile), manifestBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(relDir, release.SignatureFile), []byte(release.Sign(manifestBytes, relPriv)), 0o644)
+
+	// An untrusted signature means nothing is served.
+	if _, _, _, err := f.BinaryForPlatform("darwin", "arm64"); err == nil {
+		t.Fatal("expected BinaryForPlatform to refuse a release signed by an untrusted key")
+	}
+	f.ReleaseKeys = []ed25519.PublicKey{relPub}
 
 	var syncWithBin core.SyncResult
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/sync?os=darwin&arch=arm64", nil, 5*time.Second, nil, &syncWithBin); err != nil {
 		t.Fatal(err)
 	}
-	if syncWithBin.BinarySHA256 != shaHex || syncWithBin.BinaryVersion != "go/1234567" {
-		t.Fatalf("expected binary metadata in sync, got %+v", syncWithBin)
+	if syncWithBin.BinarySHA256 != shaHex || syncWithBin.BinaryVersion != "go/1234567" || syncWithBin.ReleaseManifest != string(manifestBytes) || syncWithBin.ReleaseSignature == "" {
+		t.Fatalf("expected signed release metadata in sync, got %+v", syncWithBin)
+	}
+	if _, err := release.VerifyWithKeys([]byte(syncWithBin.ReleaseManifest), syncWithBin.ReleaseSignature, f.ReleaseKeys); err != nil {
+		t.Fatalf("relayed release does not verify: %v", err)
 	}
 	dlPath := filepath.Join(tmp, "downloaded-fleet")
 	gotSHA, gotSize, err := client.Download(srv.URL, "/v1/binary?os=darwin&arch=arm64", dlPath, 5*time.Second)

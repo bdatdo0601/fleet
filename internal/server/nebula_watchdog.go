@@ -14,11 +14,12 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
 const (
-	defaultNebulaLogPath     = "/opt/homebrew/var/log/nebula.log"
+	defaultNebulaLogPath     = paths.NebulaLogPath
 	defaultWatchdogInterval  = 15 * time.Second
 	defaultBurstWindow       = 60 * time.Second
 	defaultBurstThreshold    = 5

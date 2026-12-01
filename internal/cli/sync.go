@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
 	"github.com/bdatdo0601/fleet/internal/skills"
 	"github.com/bdatdo0601/fleet/internal/system"
@@ -46,18 +48,6 @@ func ensureInstalledSelf() (string, error) {
 	return target, err
 }
 
-func detectRepoDir() string {
-	if v := os.Getenv("FLEET_REPO"); v != "" {
-		return v
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		if _, err := os.Stat(filepath.Join(cwd, "go.mod")); err == nil {
-			return cwd
-		}
-	}
-	return ""
-}
-
 func persistUpdatedNodeIfNeeded(node client.NodeConfig) {
 	b, err := json.MarshalIndent(node, "", "  ")
 	if err != nil {
@@ -68,18 +58,6 @@ func persistUpdatedNodeIfNeeded(node client.NodeConfig) {
 
 func backfillSyncNode(node client.NodeConfig, isLighthouse bool) client.NodeConfig {
 	dirty := false
-	if node.Repo == "" && isLighthouse {
-		if r := detectRepoDir(); r != "" {
-			node.Repo = r
-			dirty = true
-		}
-	}
-	if node.Owner == "" && node.Repo != "" {
-		if o, err := system.PathOwner(node.Repo); err == nil && o != "root" {
-			node.Owner = o
-			dirty = true
-		}
-	}
 	if node.StateDir == "" && isLighthouse && node.Owner != "" {
 		node.StateDir = paths.StateDirForOwner(node.Owner)
 		dirty = true
@@ -152,11 +130,8 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 			}
 		}
 	}
-	if neb, err := exec.LookPath("nebula"); err == nil {
-		system.FirewallAllow(neb) // brew upgrades move Cellar path
-	}
 	actionNote := ""
-	if label := system.NebulaLabel(""); len(changed) > 0 && label != "" && system.LaunchdLoaded(label) {
+	if label := paths.NebulaLabel; len(changed) > 0 && system.LaunchdLoaded(label) {
 		needRestart := cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent)
 		if !needRestart {
 			if err := system.Reload(label); err == nil {
@@ -192,9 +167,9 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 	if req == nil {
 		return false
 	}
-	label := system.NebulaLabel("")
+	label := paths.NebulaLabel
 	var rErr error
-	if label == "" || !system.LaunchdLoaded(label) {
+	if !system.LaunchdLoaded(label) {
 		rErr = fmt.Errorf("nebula launchd service is not loaded")
 	} else {
 		rErr = system.RestartService(label)
@@ -219,15 +194,9 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 	return true
 }
 
-func harvestSyncedOwnerMemories(cio *IO, stamp string, node client.NodeConfig) {
-	if node.Owner == "" {
-		return
-	}
-	if hRep, hErr := memory.HarvestForOwner(node.Owner, node.API); hErr != nil {
-		cio.printf("%s memory harvest warning: %v\n", stamp, hErr)
-	} else if hRep.Created+hRep.Updated > 0 {
-		cio.printf("%s harvested memories: +%d created, ~%d updated\n", stamp, hRep.Created, hRep.Updated)
-	}
+// ownerPhaseInput is passed on stdin from the root sync to `fleet sync-owner`.
+type ownerPhaseInput struct {
+	SyncedSkills []core.SyncedSkill `json:"synced_skills,omitempty"`
 }
 
 func warnStaleMCPServers(cio *IO, prefix, binPath string) {
@@ -236,40 +205,70 @@ func warnStaleMCPServers(cio *IO, prefix, binPath string) {
 	}
 }
 
-func syncOwnerPre(cio *IO, stamp string, node client.NodeConfig) {
-	if node.Owner == "" {
+// runOwnerPhase hands every task that touches the owner's home directory to `fleet sync-owner`,
+// which runs as the owner. Root never reads, writes, or executes anything the owner controls.
+func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, payload core.SyncResult) {
+	if node.Owner == "" || node.Owner == "root" {
 		return
 	}
-	if mcpUpdated, err := mcpinstall.SyncOwnerConfigs(node.Owner); err == nil && len(mcpUpdated) > 0 {
+	in, err := json.Marshal(ownerPhaseInput{SyncedSkills: payload.SyncedSkills})
+	if err != nil {
+		return
+	}
+	out, errOut, err := system.RunAsOwnerInput(node.Owner, "", nil, 5*time.Minute, in, paths.InstalledBinaryPath(), "sync-owner")
+	if txt := strings.TrimRight(out, "\n"); txt != "" {
+		cio.printf("%s\n", txt)
+	}
+	if err != nil {
+		cio.printf("%s owner sync warning: %v (%s)\n", stamp, err, strings.TrimSpace(errOut))
+	}
+}
+
+// cmdSyncOwner runs the owner half of `fleet sync`: agent configs, synced skills, memory harvest,
+// LaunchAgent restarts, and usage reporting. It must not run as root.
+func cmdSyncOwner(args []string, cio *IO) error {
+	if err := parseFlagsNoPositional("sync-owner", args); err != nil {
+		return err
+	}
+	if system.IsRoot() {
+		return fmt.Errorf("fleet sync-owner runs as the machine owner, not root")
+	}
+	var in ownerPhaseInput
+	if raw, err := io.ReadAll(io.LimitReader(cio.Stdin, 16<<20)); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return fmt.Errorf("decode owner sync input: %w", err)
+		}
+	}
+	node, err := client.LoadNode()
+	if err != nil {
+		return err
+	}
+	owner := currentUsername()
+	stamp := time.Now().Format("2006-01-02T15:04:05")
+
+	if mcpUpdated, err := mcpinstall.SyncOwnerConfigs(owner); err == nil && len(mcpUpdated) > 0 {
 		names := make([]string, len(mcpUpdated))
 		for i, p := range mcpUpdated {
 			names[i] = filepath.Base(p)
 		}
 		cio.printf("%s updated MCP/hook configs: %s\n", stamp, strings.Join(names, ", "))
 	}
-}
-
-func syncOwnerDynamicSkills(cio *IO, stamp string, node client.NodeConfig, synced []core.SyncedSkill) {
-	if node.Owner == "" {
-		return
-	}
-	dyn := make([]skills.Skill, 0, len(synced))
-	for _, s := range synced {
+	dyn := make([]skills.Skill, 0, len(in.SyncedSkills))
+	for _, s := range in.SyncedSkills {
 		dyn = append(dyn, skills.Skill{Name: s.Name, Content: []byte(s.Content)})
 	}
-	if changed, err := mcpinstall.SyncDynamicSkills(node.Owner, dyn); err != nil {
+	if changed, err := mcpinstall.SyncDynamicSkills(owner, dyn); err != nil {
 		cio.printf("%s synced skills warning: %v\n", stamp, err)
 	} else if len(changed) > 0 {
 		cio.printf("%s synced %d vault skill update(s)\n", stamp, len(changed))
 	}
-}
-
-func syncOwnerPost(cio *IO, stamp string, node client.NodeConfig) {
-	if node.Owner == "" {
-		return
+	if hRep, hErr := memory.HarvestForOwner(owner, node.API); hErr != nil {
+		cio.printf("%s memory harvest warning: %v\n", stamp, hErr)
+	} else if hRep.Created+hRep.Updated > 0 {
+		cio.printf("%s harvested memories: +%d created, ~%d updated\n", stamp, hRep.Created, hRep.Updated)
 	}
 	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel} {
-		if removed, uErr := system.UninstallUserAgentForOwner(node.Owner, legacyLabel); uErr != nil {
+		if removed, uErr := system.UninstallUserAgentForOwner(owner, legacyLabel); uErr != nil {
 			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, legacyLabel, uErr)
 		} else if removed {
 			cio.printf("%s uninstalled legacy %s\n", stamp, legacyLabel)
@@ -283,20 +282,22 @@ func syncOwnerPost(cio *IO, stamp string, node client.NodeConfig) {
 		{paths.SlackerWorkerLabel, "slacker-worker"},
 		{paths.SandboxAgentLabel, "sandbox-agent"},
 	} {
-		if restarted, rErr := system.RestartStaleUserAgent(node.Owner, item.label, paths.InstalledBinaryPath()); rErr != nil {
+		if restarted, rErr := system.RestartStaleUserAgent(owner, item.label, paths.InstalledBinaryPath()); rErr != nil {
 			cio.printf("%s %s restart warning: %v\n", stamp, item.name, rErr)
 		} else if restarted {
 			cio.printf("%s restarted %s (binary updated)\n", stamp, item.label)
 		}
 	}
-	if ownerHome := paths.HomeForUser(node.Owner); ownerHome != "" {
-		syncItems := usage.CollectAll(context.Background(), usage.CollectOpts{
-			Home:      ownerHome,
+	if home := paths.HomeForUser(owner); home != "" {
+		items := usage.CollectAll(context.Background(), usage.CollectOpts{
+			Home:      home,
 			Device:    node.Name,
 			SkipCodex: true,
 		})
-		_ = usage.ReportToLighthouse(node.API, syncItems)
+		_ = usage.ReportToLighthouse(node.API, items)
 	}
+	warnStaleMCPServers(cio, stamp+" warning", paths.InstalledBinaryPath())
+	return nil
 }
 
 func syncMacResolverForPayload(cio *IO, stamp string, payload core.SyncResult) {
@@ -309,9 +310,9 @@ func syncMacResolverForPayload(cio *IO, stamp string, payload core.SyncResult) {
 
 func cmdSync(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
-	noUpdate := fs.Bool("no-update", false, "skip binary/git self-update")
+	noUpdate := fs.Bool("no-update", false, "skip binary self-update")
 	waitSec := fs.Int("wait", 0, "retry until the lighthouse answers")
-	rebuild := fs.Bool("rebuild", false, "(lighthouse) force rebuild & republish binaries")
+	force := fs.Bool("force-update", false, "(lighthouse) re-download, reinstall, and republish the latest signed release")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -339,37 +340,35 @@ func cmdSync(args []string, cio *IO) error {
 		lhWatch = append(lhWatch, filepath.Join(node.StateDir, core.NebulaRestartReqFile))
 	}
 
-	if !*noUpdate && isLighthouse && node.Repo != "" {
-		updated, err := system.SelfUpdateLighthouse(system.LighthouseUpdateOpts{
-			RepoDir:     node.Repo,
+	if !*noUpdate && isLighthouse {
+		updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
 			StateDir:    node.StateDir,
 			Owner:       node.Owner,
 			TargetBin:   paths.InstalledBinaryPath(),
 			SymlinkPath: paths.SymlinkPath(),
 			LocalAPI:    node.API,
-			Rebuild:     *rebuild,
+			Force:       *force,
 		})
 		if err != nil {
-			cio.printf("%s lighthouse build/update warning: %v\n", stamp, err)
+			cio.printf("%s lighthouse release update warning: %v\n", stamp, err)
 		} else if updated {
-			cio.printf("%s code updated and binaries published\n", stamp)
-			reexecSyncUpdated(cio, stamp, node.Repo, lhWatch...)
+			cio.printf("%s installed and published signed release\n", stamp)
+			reexecSyncUpdated(cio, stamp, "", lhWatch...)
 		}
 	}
-
-	syncOwnerPre(cio, stamp, node)
 
 	payload, ok, err := waitSyncPayload(cio, node.API, stamp, *waitSec)
 	if err != nil || !ok {
 		return err
 	}
 
-	if !*noUpdate && !isLighthouse && payload.BinarySHA256 != "" {
-		updated, err := system.SelfUpdateClient(system.ClientUpdateOpts{
-			APIURL:      node.API,
-			ExpectedSHA: payload.BinarySHA256,
-			TargetBin:   paths.InstalledBinaryPath(),
-			SymlinkPath: paths.SymlinkPath(),
+	if !*noUpdate && !isLighthouse && payload.ReleaseManifest != "" {
+		updated, err := system.UpdateClientFromRelease(system.ClientUpdateOpts{
+			APIURL:        node.API,
+			ManifestBytes: []byte(payload.ReleaseManifest),
+			Signature:     payload.ReleaseSignature,
+			TargetBin:     paths.InstalledBinaryPath(),
+			SymlinkPath:   paths.SymlinkPath(),
 		})
 		if err != nil {
 			cio.printf("%s binary update warning: %v\n", stamp, err)
@@ -379,15 +378,46 @@ func cmdSync(args []string, cio *IO) error {
 		}
 	}
 
+	if err := syncNebulaRuntime(cio, stamp); err != nil {
+		cio.printf("%s nebula warning: %v\n", stamp, err)
+	}
 	if err := applySyncedFiles(cio, stamp, payload); err != nil {
 		return err
 	}
-	syncOwnerDynamicSkills(cio, stamp, node, payload.SyncedSkills)
 	syncMacResolverForPayload(cio, stamp, payload)
-	harvestSyncedOwnerMemories(cio, stamp, node)
-	syncOwnerPost(cio, stamp, node)
-	warnStaleMCPServers(cio, stamp+" warning", paths.InstalledBinaryPath())
+	runOwnerPhase(cio, stamp, node, payload)
 	return nil
+}
+
+// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and migrates a Mac
+// still running the Homebrew nebula service.
+func syncNebulaRuntime(cio *IO, stamp string) error {
+	if system.NeedsNebulaMigration() {
+		if system.NebulaMigrationBackoffActive() {
+			return fmt.Errorf("nebula still runs from Homebrew; the last migration rolled back (see %s/.migration-failed)", paths.NebulaEtc())
+		}
+		logf := func(format string, a ...any) { cio.printf("%s "+format+"\n", append([]any{stamp}, a...)...) }
+		return system.MigrateLegacyNebula(logf, meshReachable)
+	}
+	changed, err := system.EnsureNebula()
+	if err != nil {
+		return err
+	}
+	if changed {
+		cio.printf("%s installed nebula %s\n", stamp, release.Nebula.Version)
+		if system.NebulaLoaded() {
+			return system.RestartService(paths.NebulaLabel)
+		}
+	}
+	if !system.NebulaLoaded() {
+		return system.InstallDaemon(system.NebulaDaemonOpts())
+	}
+	return nil
+}
+
+// meshReachable reports whether the lighthouse answers a ping through the tunnel.
+func meshReachable() bool {
+	return exec.Command("/sbin/ping", "-c", "1", "-t", "2", paths.LighthouseIP).Run() == nil
 }
 
 func cmdStatus(args []string, cio *IO) error {
@@ -401,10 +431,7 @@ func cmdStatus(args []string, cio *IO) error {
 	cio.printf("device:      %s\n", node.Name)
 	cio.printf("api:         %s\n", node.API)
 	cio.printf("version:     %s\n", version.String())
-	nebLabel := system.NebulaLabel("")
-	if nebLabel == "" {
-		nebLabel = "nebula (not installed)"
-	}
+	nebLabel := paths.NebulaLabel
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	for _, label := range []string{nebLabel, paths.SyncLabel, paths.ServeLabel, paths.DDNSLabel} {
 		if (label == paths.ServeLabel || label == paths.DDNSLabel) && !isLighthouse {

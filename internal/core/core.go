@@ -3,7 +3,7 @@ package core
 
 import (
 	"cmp"
-	"encoding/json"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -22,6 +22,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
 	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
@@ -48,21 +49,6 @@ func newFleetErr(msg string, status int) *FleetError {
 	return &FleetError{Msg: msg, Status: status}
 }
 
-// BinaryEntry describes one compiled platform artifact published in manifest.json.
-type BinaryEntry struct {
-	File   string `json:"file"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-}
-
-// BinaryManifest describes compiled binaries published by the lighthouse in <state_dir>/bin/manifest.json.
-type BinaryManifest struct {
-	Version  string                 `json:"version"`
-	Commit   string                 `json:"commit"`
-	BuiltAt  string                 `json:"built_at,omitempty"`
-	Binaries map[string]BinaryEntry `json:"binaries"`
-}
-
 // SyncedSkill represents a vault SKILL.md marked sync_to_fleet: true distributed via `fleet sync`.
 type SyncedSkill struct {
 	Name    string `json:"name"`
@@ -71,16 +57,22 @@ type SyncedSkill struct {
 
 // SyncResult is returned by GET /v1/sync.
 type SyncResult struct {
-	Name          string        `json:"name"`
-	IP            string        `json:"ip"`
-	Kind          string        `json:"kind"`
-	CA            string        `json:"ca"`
-	Cert          string        `json:"cert"`
-	Config        *string       `json:"config"`
-	DNSDomain     string        `json:"dns_domain,omitempty"`
-	BinarySHA256  string        `json:"binary_sha256,omitempty"`
-	BinaryVersion string        `json:"binary_version,omitempty"`
-	SyncedSkills  []SyncedSkill `json:"synced_skills,omitempty"`
+	Name      string  `json:"name"`
+	IP        string  `json:"ip"`
+	Kind      string  `json:"kind"`
+	CA        string  `json:"ca"`
+	Cert      string  `json:"cert"`
+	Config    *string `json:"config"`
+	DNSDomain string  `json:"dns_domain,omitempty"`
+	// ReleaseManifest and ReleaseSignature relay the CI-signed release verbatim. Clients verify the
+	// signature themselves against their compiled-in trust anchor; the lighthouse is only a mirror.
+	ReleaseManifest  string `json:"release_manifest,omitempty"`
+	ReleaseSignature string `json:"release_signature,omitempty"`
+	BinaryVersion    string `json:"binary_version,omitempty"`
+	// BinarySHA256 lets binaries built before signed releases install the first signed release.
+	// Signed-release clients ignore it. Remove once every Mac reports a signed-release client version.
+	BinarySHA256 string        `json:"binary_sha256,omitempty"`
+	SyncedSkills []SyncedSkill `json:"synced_skills,omitempty"`
 }
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
@@ -178,9 +170,11 @@ type Fleet struct {
 	Events            *events.Bus
 	Assistant         *assistant.Engine
 	EdgeToken         string
-	approveMu         sync.Mutex
-	spawnMu           sync.Mutex
-	IdentifyOverride  func(peerIP string) *registry.Device // optional hook for tests
+	// ReleaseKeys overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedKeys().
+	ReleaseKeys      []ed25519.PublicKey
+	approveMu        sync.Mutex
+	spawnMu          sync.Mutex
+	IdentifyOverride func(peerIP string) *registry.Device // optional hook for tests
 }
 
 // OpenRegistryOnly opens only fleet.db (without agents, memory, slacker, events, or assistant DBs).
@@ -242,6 +236,7 @@ func Open(root string) (*Fleet, error) {
 	}
 	curator := memory.NewCurator(mem, filepath.Join(root, "curator.json"))
 	embedder := memory.NewEmbedder(mem, filepath.Join(root, "embed.json"))
+	curator.SetTrustedDeviceFunc(func(device string) bool { return isTrustedAdminDevice(reg, device) })
 	mem.SetQueryEmbedder(embedder.QueryEmbedFunc())
 	f := &Fleet{
 		Root:              root,
@@ -735,65 +730,52 @@ func IsAdmin(dev *registry.Device) bool {
 	return dev != nil && (dev.Grp == "admin" || dev.Grp == "lighthouse")
 }
 
+// isTrustedAdminDevice reports whether name is an active admin or lighthouse device in reg.
+// Unknown devices, lookup errors, and a nil registry are untrusted (fail closed).
+func isTrustedAdminDevice(reg *registry.Registry, name string) bool {
+	if reg == nil || strings.TrimSpace(name) == "" {
+		return false
+	}
+	dev, err := reg.Get(name)
+	return err == nil && dev != nil && dev.Active() && IsAdmin(dev)
+}
+
 // IsPersonalDevice reports whether dev is active and holds a personal trust profile.
 func IsPersonalDevice(dev *registry.Device) bool {
 	return dev != nil && dev.Active() && (dev.Kind == "lighthouse" || dev.Profile == "personal")
 }
 
-// BinDir returns <Root>/bin where compiled platform binaries and manifest.json are published.
-func (f *Fleet) BinDir() string {
-	return filepath.Join(f.Root, "bin")
-}
-
-// ReadBinaryManifest loads <Root>/bin/manifest.json if present.
-func (f *Fleet) ReadBinaryManifest() (*BinaryManifest, error) {
-	data, err := os.ReadFile(filepath.Join(f.BinDir(), "manifest.json"))
-	if err != nil {
-		return nil, err
-	}
-	var m BinaryManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	return &m, nil
+// ReadRelease loads and re-verifies the signed release published in paths.ReleaseDir().
+// It returns a nil manifest when nothing is published yet.
+func (f *Fleet) ReadRelease() (*release.Manifest, []byte, string, error) {
+	return release.ReadPublished(paths.ReleaseDir(), f.ReleaseKeys)
 }
 
 // BinaryForPlatform returns the path, SHA-256 hex, and version for osName/archName if published.
 func (f *Fleet) BinaryForPlatform(osName, archName string) (string, string, string, error) {
-	if osName != "darwin" && osName != "linux" {
+	if osName != "darwin" {
 		return "", "", "", newFleetErr(fmt.Sprintf("unsupported os %q", osName), 400)
 	}
 	if archName != "arm64" && archName != "amd64" {
 		return "", "", "", newFleetErr(fmt.Sprintf("unsupported arch %q", archName), 400)
 	}
-	m, err := f.ReadBinaryManifest()
+	m, _, _, err := f.ReadRelease()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", "", "", newFleetErr("no published binary manifest on lighthouse", 404)
-		}
 		return "", "", "", err
 	}
-	key := osName + "/" + archName
-	entry, ok := m.Binaries[key]
-	if !ok || entry.File == "" || entry.SHA256 == "" {
+	if m == nil {
+		return "", "", "", newFleetErr("no signed release published on lighthouse", 404)
+	}
+	key := release.FleetArtifactKey(osName, archName)
+	entry, ok := m.Artifact(key)
+	if !ok {
 		return "", "", "", newFleetErr(fmt.Sprintf("no published binary for %s", key), 404)
 	}
-	if filepath.Base(entry.File) != entry.File || strings.Contains(entry.File, "..") {
-		return "", "", "", newFleetErr("invalid manifest binary path", 500)
-	}
-	binPath := filepath.Join(f.BinDir(), entry.File)
+	binPath := filepath.Join(paths.ReleaseDir(), entry.File)
 	if info, err := os.Stat(binPath); err != nil || info.IsDir() {
 		return "", "", "", newFleetErr(fmt.Sprintf("binary artifact missing for %s", key), 404)
 	}
-	ver := m.Version
-	if m.Commit != "" {
-		short := m.Commit
-		if len(short) > 7 {
-			short = short[:7]
-		}
-		ver = "go/" + short
-	}
-	return binPath, entry.SHA256, ver, nil
+	return binPath, entry.SHA256, "go/" + m.ShortCommit(), nil
 }
 
 // Sync records device check-in and returns its CA, cert, rendered config, and optional binary metadata.
@@ -824,6 +806,10 @@ func (f *Fleet) Sync(dev *registry.Device, clientVersion, osName, archName strin
 		if _, sha, ver, err := f.BinaryForPlatform(osName, archName); err == nil {
 			res.BinarySHA256 = sha
 			res.BinaryVersion = ver
+			if _, mBytes, sig, rErr := f.ReadRelease(); rErr == nil && len(mBytes) > 0 {
+				res.ReleaseManifest = string(mBytes)
+				res.ReleaseSignature = sig
+			}
 		}
 	}
 	if f.Assistant != nil {
@@ -886,7 +872,7 @@ func (f *Fleet) buildApproveResult(opts ApproveOpts, dev *registry.Device, ip, c
 			return ApproveResult{}, err
 		}
 		res.Config = cfg
-		res.API = fmt.Sprintf("http://%s:%d", paths.LighthouseIP, paths.APIPort())
+		res.API = paths.MeshAPIURL()
 		block, err := codes.Encode(codes.Response, map[string]any{
 			"name":   res.Name,
 			"ip":     res.IP,

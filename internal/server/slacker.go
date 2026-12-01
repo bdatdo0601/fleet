@@ -269,15 +269,12 @@ func handleSlackerChannels(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 			"mapped_channels": mapped,
 		}
 		if queryBool(r, "include_all") {
+			if !isAdmin {
+				return &core.FleetError{Msg: "include_all is only available to admin devices", Status: http.StatusForbidden}
+			}
 			acct, rErr := cfg.ResolveAccount(acctFilter, "")
 			if rErr != nil {
 				return rErr
-			}
-			if !isAdmin && !deviceAuthorizedForSlackerAccount(cfg, c.Name, acct.ID) {
-				return &core.FleetError{
-					Msg:    fmt.Sprintf("%s is not authorized for Slack account %q", c.Name, acct.ID),
-					Status: http.StatusForbidden,
-				}
 			}
 			if acct.UserToken == "" {
 				return &core.FleetError{Msg: fmt.Sprintf("account %q has no user_token configured", acct.ID), Status: http.StatusBadRequest}
@@ -302,6 +299,9 @@ func handleSlackerMessages(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 		}
 		q := r.URL.Query()
 		channelID := strings.TrimSpace(q.Get("channel"))
+		if !core.IsAdmin(c) && channelID == "" {
+			return &core.FleetError{Msg: "channel is required: managed devices cannot search or read Slack without a channel", Status: http.StatusForbidden}
+		}
 		acct, err := cfg.ResolveAccount(q.Get("account"), channelID)
 		if err != nil {
 			return err
@@ -313,7 +313,7 @@ func handleSlackerMessages(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 					Status: http.StatusForbidden,
 				}
 			}
-			if channelID != "" && !deviceAuthorizedForSlackerChannel(cfg, c.Name, acct.ID, channelID) {
+			if !deviceAuthorizedForSlackerChannel(cfg, c.Name, acct.ID, channelID) {
 				return &core.FleetError{
 					Msg:    fmt.Sprintf("%s is not authorized for Slack channel %q", c.Name, channelID),
 					Status: http.StatusForbidden,

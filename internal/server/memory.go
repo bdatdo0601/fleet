@@ -173,6 +173,7 @@ func handleMemoryUpsert(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			}
 			req.Device = c.Name
 			req.EnqueueCurate = nil
+			req.GuardProtected = true
 		} else {
 			req.Device = cmp.Or(req.Device, c.Name)
 		}
@@ -227,6 +228,7 @@ func handleMemorySync(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 				}
 				it.Device = c.Name
 				it.EnqueueCurate = nil
+				it.GuardProtected = true
 			}
 		}
 		res, err := fleet.Memory.SyncBatch(c.Name, req.Items)
@@ -275,8 +277,8 @@ func handleMemoryDelete(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			if err := checkManagedMemoryScope(c, scope, false); err != nil {
 				return err
 			}
-			if detail, gErr := fleet.Memory.Get(scope, key, false); gErr == nil && (detail.Item.Locked || detail.Item.Source == "human") {
-				return &memory.MemoryError{Msg: "only admin devices can delete locked or human-authored memories", Status: http.StatusForbidden}
+			if detail, gErr := fleet.Memory.Get(scope, key, false); gErr == nil && detail.Item.IsProtectedFromUntrusted() {
+				return &memory.MemoryError{Msg: "only admin devices can delete locked, human-authored, or tier=always memories", Status: http.StatusForbidden}
 			}
 		}
 		if err := fleet.Memory.Delete(scope, key, hard, c.Name, harness, sessionID, reason); err != nil {

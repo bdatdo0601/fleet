@@ -2,8 +2,6 @@ package system
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -14,21 +12,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
-
-// FileSHA256 computes lowercase SHA-256 hex digest and size of path.
-func FileSHA256(path string) (string, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", 0, err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return "", 0, err
-	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
-}
 
 // SmokeTestBinary verifies binPath executes `<binPath> version` and exits 0.
 func SmokeTestBinary(binPath string) error {
@@ -90,10 +73,9 @@ func EnsureSymlink(target, linkPath string) error {
 	return err
 }
 
-func copyFileAtomic(src, dst string, mode os.FileMode) error {
-	if mode == 0 {
-		mode = 0o644
-	}
+// copyFileAtomic atomically copies src to dst as an executable (0755, root:wheel when root).
+func copyFileAtomic(src, dst string) error {
+	const mode os.FileMode = 0o755
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -161,7 +143,7 @@ func InstallBinaryAtomicForOwner(srcPath, targetPath, symlinkPath, smokeOwner st
 	prevPath := ""
 	if _, err := os.Stat(targetPath); err == nil {
 		prevCandidate := targetPath + ".prev"
-		if copyFileAtomic(targetPath, prevCandidate, 0o755) == nil {
+		if copyFileAtomic(targetPath, prevCandidate) == nil {
 			prevPath = prevCandidate
 		} else if !IsRoot() {
 			_, _, rc, _ := Sudo(false, "install", "-m", "755", "-o", "root", "-g", "wheel", targetPath, prevCandidate)
@@ -170,7 +152,7 @@ func InstallBinaryAtomicForOwner(srcPath, targetPath, symlinkPath, smokeOwner st
 			}
 		}
 	}
-	if err := copyFileAtomic(srcPath, targetPath, 0o755); err != nil {
+	if err := copyFileAtomic(srcPath, targetPath); err != nil {
 		if IsRoot() {
 			return prevPath, err
 		}

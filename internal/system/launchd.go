@@ -18,19 +18,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
-// NebulaLabel returns the launchd label Homebrew gave the nebula service, or empty if absent.
-func NebulaLabel(daemonsDir string) string {
-	if daemonsDir == "" {
-		daemonsDir = LaunchDaemonsDir
-	}
-	for _, label := range paths.NebulaLabels {
-		if _, err := os.Stat(filepath.Join(daemonsDir, label+".plist")); err == nil {
-			return label
-		}
-	}
-	return ""
-}
-
 // LaunchdLoaded reports whether system/<label> is currently loaded in launchd.
 func LaunchdLoaded(label string) bool {
 	_, _, rc, _ := Sudo(false, "launchctl", "print", "system/"+label)
@@ -53,18 +40,6 @@ func Reload(label string) error {
 		return fmt.Errorf("launchctl kill HUP system/%s failed: %w (%s)", label, err, strings.TrimSpace(stderrStr))
 	}
 	return nil
-}
-
-// StartNebula loads or restarts the Homebrew nebula service.
-func StartNebula() error {
-	if neb, err := exec.LookPath("nebula"); err == nil {
-		FirewallAllow(neb)
-	}
-	if label := NebulaLabel(""); label != "" && LaunchdLoaded(label) {
-		return RestartService(label)
-	}
-	_, _, _, err := Sudo(true, "brew", "services", "start", "nebula")
-	return err
 }
 
 // DaemonOpts configures a launchd LaunchDaemon plist.
@@ -171,8 +146,9 @@ func buildPlistXML(spec plistSpec) string {
 
 // BuildDaemonPlist renders a valid Apple XML plist for a LaunchDaemon.
 func BuildDaemonPlist(opts DaemonOpts) (string, error) {
+	// Root daemons get only root-owned PATH entries; a user-writable directory must never supply a root binary.
 	env := map[string]string{
-		"PATH": StandardPathEnv,
+		"PATH": paths.RootPathEnv,
 	}
 	if opts.User != "" {
 		if h := paths.HomeForUser(opts.User); h != "" {
@@ -335,7 +311,7 @@ func InstallSyncDaemon(binPath, workDir string, reloadDetached bool, watchPaths 
 	if binPath == "" {
 		binPath = paths.InstalledBinaryPath()
 	}
-	if workDir == "" {
+	if workDir == "" || !RootTrustedPath(workDir) {
 		workDir = filepath.Dir(binPath)
 	}
 	return InstallDaemon(DaemonOpts{

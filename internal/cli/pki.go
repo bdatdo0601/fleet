@@ -71,7 +71,7 @@ func (cio *IO) checkLighthouse() {
 	if err == nil {
 		cio.printf("    reachable\n")
 	} else {
-		cio.printf("    not reachable yet; see `fleet status` and /opt/homebrew/var/log/nebula.log\n")
+		cio.printf("    not reachable yet; see `fleet status` and %s\n", paths.NebulaLogPath)
 	}
 }
 
@@ -189,17 +189,15 @@ func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int,
 		return err
 	}
 	owner := currentUsername()
-	repo := detectRepoDir()
 	if err := installNodeFiles(&keyStr, caPEM, lh.Cert, *cfgPtr, client.NodeConfig{
 		Name:     lh.Name,
 		API:      fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()),
 		Owner:    owner,
-		Repo:     repo,
 		StateDir: root,
 	}); err != nil {
 		return err
 	}
-	workDir := cmp.Or(repo, root)
+	workDir := root
 	instBin, err := activateNodeRuntime(cio, owner, root, workDir, true)
 	if err != nil {
 		return err
@@ -256,7 +254,7 @@ func cmdInit(args []string, cio *IO) error {
 	if _, err := os.Stat(filepath.Join(root, "fleet.db")); err == nil {
 		return fmt.Errorf("%s/fleet.db exists: this machine is already the lighthouse", root)
 	}
-	if err := system.EnsureNebula(); err != nil {
+	if _, err := system.EnsureNebula(); err != nil {
 		return err
 	}
 	var dnsCfg *ddns.Route53
@@ -362,6 +360,11 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	if err := pki.Verify(resp.CA, resp.Cert); err != nil {
 		return err
 	}
+	// The response is pasted through an untrusted channel. Root `fleet sync` later talks to this URL,
+	// so a forged block must not be able to point this Mac at an attacker-controlled API.
+	if want := paths.MeshAPIURL(); resp.API != want {
+		return fmt.Errorf("that response names API %q; a fleet join response must use %s (the block may have been tampered with)", resp.API, want)
+	}
 	cio.info(fmt.Sprintf("approved as %s (%s), CA id %s", resp.Name, resp.IP, resp.CAID))
 
 	keyBytes, err := os.ReadFile(keyPath)
@@ -409,7 +412,7 @@ func cmdJoin(args []string, cio *IO) error {
 		}
 		return fmt.Errorf("already joined (use --force to re-join)")
 	}
-	if err := system.EnsureNebula(); err != nil {
+	if _, err := system.EnsureNebula(); err != nil {
 		return err
 	}
 	keyPath, pubPath, pubkey, err := writePendingJoinRequest(name, cio)
