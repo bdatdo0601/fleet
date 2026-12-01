@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -241,6 +242,17 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 	}
 }
 
+func testNodeSocketPath(t *testing.T) string {
+	t.Helper()
+	// Keep path short enough for macOS 104-byte sun_path limits.
+	dir, err := os.MkdirTemp("", "fn-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "node.sock")
+}
+
 func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	hub, err := agents.Open(filepath.Join(t.TempDir(), "agents.db"))
 	if err != nil {
@@ -284,6 +296,7 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	d, err := New(Opts{
 		Device:            "laptop",
 		APIURL:            srv.URL,
+		SocketPath:        testNodeSocketPath(t),
 		ProbeProvidersFn:  agents.DefaultProviderProfiles,
 		ReconcileInterval: time.Hour,
 		CheckAgyStatusFn: func(_ string) (session.AgyConversationStatus, error) {
@@ -428,6 +441,7 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 	d, err := New(Opts{
 		Device:            "laptop",
 		APIURL:            srv.URL,
+		SocketPath:        testNodeSocketPath(t),
 		ProbeProvidersFn:  agents.DefaultProviderProfiles,
 		ReconcileInterval: time.Hour,
 		HeartbeatInterval: 40 * time.Millisecond,
@@ -567,5 +581,80 @@ func TestArtifactTraversalAndDeliveryIDValidation(t *testing.T) {
 	}
 	if _, capErr := d.deliverCodexFollowUp(t.Context(), agents.NodeFollowUpParams{FullRawID: "--bad-flag"}, "hi"); capErr == nil {
 		t.Fatalf("expected deliverCodexFollowUp to reject leading '-' FullRawID")
+	}
+}
+
+func TestDaemonDoesNotClobberActiveSocket(t *testing.T) {
+	sockPath := testNodeSocketPath(t)
+	d1, err := New(Opts{
+		Device:            "laptop",
+		APIURL:            "http://127.0.0.1:0",
+		SocketPath:        sockPath,
+		ReconcileInterval: time.Hour,
+		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	done1 := make(chan error, 1)
+	go func() { done1 <- d1.Run(ctx1) }()
+
+	udsClient := &http.Client{
+		Timeout: time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, rErr := udsClient.Get("http://node/status"); rErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Second daemon on the same live socket must fail without unlinking daemon 1's socket.
+	d2, err := New(Opts{
+		Device:            "laptop",
+		APIURL:            "http://127.0.0.1:0",
+		SocketPath:        sockPath,
+		ReconcileInterval: time.Hour,
+		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runErr := d2.Run(t.Context())
+	if runErr == nil || !strings.Contains(runErr.Error(), "already active") {
+		t.Fatalf("expected already active error, got %v", runErr)
+	}
+	resp, err := udsClient.Get("http://node/status")
+	if err != nil {
+		t.Fatalf("daemon 1 /status failed after second daemon attempt: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("daemon 1 /status status = %d, want 200", resp.StatusCode)
+	}
+
+	// If sockPath is replaced by another inode before d1 exits, d1's defer must not delete it.
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sockPath, []byte("newer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancel1()
+	<-done1
+	raw, err := os.ReadFile(sockPath)
+	if err != nil || string(raw) != "newer" {
+		t.Fatalf("expected replacement inode to survive d1 shutdown, got raw=%q err=%v", string(raw), err)
 	}
 }

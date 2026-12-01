@@ -246,7 +246,10 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	owner := currentUsername()
 	stamp := time.Now().Format("2006-01-02T15:04:05")
 
-	if mcpUpdated, err := mcpinstall.SyncOwnerConfigs(owner); err == nil && len(mcpUpdated) > 0 {
+	mcpUpdated, mcpSyncErr := mcpinstall.SyncOwnerConfigs(owner)
+	if mcpSyncErr != nil {
+		cio.printf("%s MCP/hook config sync warning: %v\n", stamp, mcpSyncErr)
+	} else if len(mcpUpdated) > 0 {
 		names := make([]string, len(mcpUpdated))
 		for i, p := range mcpUpdated {
 			names[i] = filepath.Base(p)
@@ -274,6 +277,22 @@ func cmdSyncOwner(args []string, cio *IO) error {
 			cio.printf("%s uninstalled legacy %s\n", stamp, legacyLabel)
 		}
 	}
+	nodeJustRestarted := restartStaleOwnerAgents(cio, stamp, owner)
+	if home := paths.HomeForUser(owner); home != "" {
+		items := usage.CollectAll(context.Background(), usage.CollectOpts{
+			Home:      home,
+			Device:    node.Name,
+			SkipCodex: true,
+		})
+		_ = usage.ReportToLighthouse(node.API, items)
+	}
+	warnStaleMCPServers(cio, stamp+" warning", paths.InstalledBinaryPath())
+	runOwnerHealthCheck(cio, stamp, node, nodeJustRestarted, mcpSyncErr)
+	return nil
+}
+
+func restartStaleOwnerAgents(cio *IO, stamp, owner string) bool {
+	nodeJustRestarted := false
 	for _, item := range []struct {
 		label string
 		name  string
@@ -286,18 +305,33 @@ func cmdSyncOwner(args []string, cio *IO) error {
 			cio.printf("%s %s restart warning: %v\n", stamp, item.name, rErr)
 		} else if restarted {
 			cio.printf("%s restarted %s (binary updated)\n", stamp, item.label)
+			if item.label == paths.NodeLabel {
+				nodeJustRestarted = true
+			}
 		}
 	}
-	if home := paths.HomeForUser(owner); home != "" {
-		items := usage.CollectAll(context.Background(), usage.CollectOpts{
-			Home:      home,
-			Device:    node.Name,
-			SkipCodex: true,
-		})
-		_ = usage.ReportToLighthouse(node.API, items)
+	return nodeJustRestarted
+}
+
+func runOwnerHealthCheck(cio *IO, stamp string, node client.NodeConfig, nodeJustRestarted bool, mcpSyncErr error) {
+	healthReport := checkLocalDeviceHealth(deviceHealthOpts{
+		Device:            node.Name,
+		SocketPath:        paths.NodeSocketPath(),
+		BinPath:           paths.InstalledBinaryPath(),
+		AutoRepair:        true,
+		NodeJustRestarted: nodeJustRestarted,
+		MCPConfigErr:      mcpSyncErr,
+	}, defaultDeviceHealthDeps())
+	for _, issue := range healthReport.Issues {
+		if issue.AutoRepaired {
+			cio.printf("%s repaired (%s): %s\n", stamp, issue.Code, issue.Summary)
+		} else {
+			cio.printf("%s degraded (%s/%s): %s\n", stamp, issue.Severity, issue.Code, issue.Summary)
+		}
 	}
-	warnStaleMCPServers(cio, stamp+" warning", paths.InstalledBinaryPath())
-	return nil
+	if err := reportDeviceHealth(node.API, healthReport); err != nil {
+		cio.printf("%s device health report warning: %v\n", stamp, err)
+	}
 }
 
 func syncMacResolverForPayload(cio *IO, stamp string, payload core.SyncResult) {
@@ -462,6 +496,15 @@ func cmdStatus(args []string, cio *IO) error {
 			}
 			cio.printf("%-44s %s\n", label+":", st)
 		}
+	}
+	if system.UserAgentLoaded(paths.NodeLabel) {
+		sockStatus := "ok (connected)"
+		if connected, sErr := probeNodeSocketStatus(paths.NodeSocketPath()); sErr != nil {
+			sockStatus = fmt.Sprintf("DEGRADED (%v)", sErr)
+		} else if !connected {
+			sockStatus = "degraded (disconnected)"
+		}
+		cio.printf("%-44s %s\n", "node.sock:", sockStatus)
 	}
 	var syncRes core.SyncResult
 	if err := client.Call(node.API, "GET", "/v1/sync", nil, 10*time.Second, nil, &syncRes); err != nil {
