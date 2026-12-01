@@ -535,6 +535,7 @@ func TestMCPManagerStdioLifecycle(t *testing.T) {
 }
 
 func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
+	var seenModelsMu sync.Mutex
 	var seenModels []string
 	var sawCacheControl atomic.Bool
 	var callStep atomic.Int32
@@ -551,7 +552,9 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 				Messages []json.RawMessage `json:"messages"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			seenModelsMu.Lock()
 			seenModels = append(seenModels, req.Model)
+			seenModelsMu.Unlock()
 			if len(req.Messages) > 0 && strings.Contains(string(req.Messages[0]), `"cache_control"`) {
 				sawCacheControl.Store(true)
 			}
@@ -616,8 +619,11 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 			t.Fatalf("timed out waiting for approval SSE event")
 		}
 	}
-	if len(seenModels) == 0 || seenModels[0] != "openai/gpt-6.2-astra" {
-		t.Fatalf("expected /astra override model openai/gpt-6.2-astra, got %v", seenModels)
+	seenModelsMu.Lock()
+	gotModels := append([]string(nil), seenModels...)
+	seenModelsMu.Unlock()
+	if len(gotModels) == 0 || gotModels[0] != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected /astra override model openai/gpt-6.2-astra, got %v", gotModels)
 	}
 	if !sawCacheControl.Load() {
 		t.Fatalf("expected cache_control breakpoint in system prompt")
