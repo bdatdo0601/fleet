@@ -11,6 +11,9 @@ permissions:
 jobs:
   check:
     runs-on: macos-latest
+    concurrency:
+      group: check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -25,6 +28,19 @@ jobs:
           brew install golangci-lint shellcheck nebula
       - name: Run checks
         run: make check
+      - name: Verify release builds
+        run: |
+          set -euo pipefail
+          SEQ="$(git show -s --format=%ct HEAD)"
+          BUILT_AT="$(git show -s --format=%cI HEAD)"
+          PKG=github.com/bdatdo0601/fleet/internal/version
+          LDFLAGS="-s -w -X ${PKG}.Commit=${GITHUB_SHA} -X ${PKG}.BuiltAt=${BUILT_AT} -X ${PKG}.ReleaseSeq=${SEQ}"
+          OUT="${RUNNER_TEMP}/release-check"
+          mkdir -p "$OUT"
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/fleet-darwin-$arch" ./cmd/fleet
+          done
+          "$OUT/fleet-darwin-arm64" version
 
   # Builds, signs, and publishes the release every Mac installs as root. The signing key exists only
   # as the FLEET_RELEASE_SIGNING_KEY secret and is exposed to the single "Sign" step below.
