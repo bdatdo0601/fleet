@@ -263,3 +263,17 @@ func TestRestartStaleDaemonsSkipsJobsThatAreNotLoaded(t *testing.T) {
 		t.Fatal("expected false for a missing binary")
 	}
 }
+
+func TestStartedBeforeBinaryIgnoresSubsecondInstallTime(t *testing.T) {
+	installed := time.Date(2026, 12, 1, 12, 0, 52, 400_000_000, time.Local)
+	sameSecond := time.Date(2026, 12, 1, 12, 0, 52, 0, time.Local) // ps lstart has whole seconds
+	if startedBeforeBinary(sameSecond, installed) {
+		t.Fatal("a process started in the install's second must not count as stale")
+	}
+	if !startedBeforeBinary(installed.Add(-2*time.Second).Truncate(time.Second), installed) {
+		t.Fatal("a process started before the install must count as stale")
+	}
+	if startedBeforeBinary(installed.Add(3*time.Second).Truncate(time.Second), installed) {
+		t.Fatal("a process started after the install must not count as stale")
+	}
+}

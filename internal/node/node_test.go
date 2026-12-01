@@ -156,6 +156,7 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 }
 
 func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	sockLive := false
 	deliveredText := ""
 
@@ -254,6 +255,9 @@ func testNodeSocketPath(t *testing.T) string {
 }
 
 func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
+	// Keep the daemon away from this machine's real Antigravity data; a live session there would be
+	// discovered and break the exact session-count assertions below.
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	hub, err := agents.Open(filepath.Join(t.TempDir(), "agents.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -402,6 +406,7 @@ func TestPrepareSpawnDirCreatesOnlyWhenFlagged(t *testing.T) {
 }
 
 func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	hbCh := make(chan agents.NodeHeartbeat, 4)
 	errCh := make(chan agents.NodeEventPush, 4)
 
@@ -426,8 +431,13 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 			}
 			switch f.Type {
 			case "heartbeat":
+				// Drop heartbeats when the buffer is full: a blocked send here would stop this read loop
+				// and starve the tool_error frame the test waits for first.
 				if f.Heartbeat != nil {
-					hbCh <- *f.Heartbeat
+					select {
+					case hbCh <- *f.Heartbeat:
+					default:
+					}
 				}
 			case "event":
 				if f.Event != nil && f.Event.EventKind == agents.EventToolError {
@@ -487,6 +497,7 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 }
 
 func TestDaemonHandleRPCSpawnAlreadyExistsReturns409Status(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	d, err := New(Opts{
 		Device:           "laptop",
 		APIURL:           "http://127.0.0.1:0",

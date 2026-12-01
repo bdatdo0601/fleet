@@ -466,7 +466,7 @@ Not yet. `fleet join` / `sync` assume macOS (Homebrew and launchd). Phones work 
 ## Development
 
 ```bash
-go test -race ./...                                     # uses nebula-cert from PATH (brew install nebula)
+make check                                              # uses nebula-cert from PATH, else /usr/local/libexec/fleet
 go vet ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/fleet
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/fleet

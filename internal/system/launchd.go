@@ -651,7 +651,14 @@ func launchdJobOlderThan(target, binPath string) bool {
 		return false
 	}
 	procStart, err := parseProcessStartTime(string(psOut))
-	return err == nil && procStart.Before(fi.ModTime())
+	return err == nil && startedBeforeBinary(procStart, fi.ModTime())
+}
+
+// startedBeforeBinary reports whether a process that started at procStart predates a binary modified at
+// modTime. ps reports start times truncated to the second, so modTime is truncated the same way: a process
+// (re)started within the same second as the install counts as current, not stale.
+func startedBeforeBinary(procStart, modTime time.Time) bool {
+	return procStart.Before(modTime.Truncate(time.Second))
 }
 
 // RestartStaleDaemons kickstarts each loaded system LaunchDaemon whose process started before binPath was
