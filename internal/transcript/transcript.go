@@ -204,6 +204,53 @@ func FindSession(harness, fullRawID, cwd string) string {
 	}
 }
 
+func allowedTranscriptRoot(harness string) string {
+	switch harness {
+	case "claude":
+		claudeHome := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+		if claudeHome == "" {
+			h, _ := os.UserHomeDir()
+			claudeHome = filepath.Join(h, ".claude")
+		}
+		return filepath.Join(claudeHome, "projects")
+	case "codex":
+		codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+		if codexHome == "" {
+			h, _ := os.UserHomeDir()
+			codexHome = filepath.Join(h, ".codex")
+		}
+		return filepath.Join(codexHome, "sessions")
+	case "antigravity":
+		agyDataDir := strings.TrimSpace(os.Getenv("FLEET_AGY_APP_DATA_DIR"))
+		if agyDataDir == "" {
+			h, _ := os.UserHomeDir()
+			agyDataDir = filepath.Join(h, ".gemini", "antigravity")
+		}
+		return filepath.Join(agyDataDir, "brain")
+	default:
+		return ""
+	}
+}
+
+func isContainedTranscriptPath(harness, path string) bool {
+	if !strings.HasSuffix(strings.ToLower(path), ".jsonl") {
+		return false
+	}
+	root := allowedTranscriptRoot(harness)
+	if root == "" {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(realPath, realRoot+string(filepath.Separator))
+}
+
 // ResolvePath resolves the best local transcript path for full reading.
 func ResolvePath(harness, transcriptPath, fullRawID, cwd string) string {
 	clean := strings.TrimSpace(transcriptPath)
@@ -211,10 +258,13 @@ func ResolvePath(harness, transcriptPath, fullRawID, cwd string) string {
 	if h == "agy" {
 		h = "antigravity"
 	}
-	if clean != "" && isRegularFile(clean) {
+	if clean != "" {
+		if !isRegularFile(clean) || !isContainedTranscriptPath(h, clean) {
+			return ""
+		}
 		if h == "antigravity" && filepath.Base(clean) == "transcript.jsonl" {
 			fullSibling := filepath.Join(filepath.Dir(clean), "transcript_full.jsonl")
-			if isRegularFile(fullSibling) {
+			if isRegularFile(fullSibling) && isContainedTranscriptPath(h, fullSibling) {
 				return fullSibling
 			}
 		}

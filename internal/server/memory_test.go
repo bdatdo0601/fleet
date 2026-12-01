@@ -54,12 +54,12 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 		t.Fatalf("unexpected curator status: %+v", st)
 	}
 
-	// Managed device can read/write memories and fetch context.
+	// Managed device can read/write repo-scoped memories and fetch context.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 
 	var upRes memory.UpsertResult
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope": "global",
+		"scope": "repo:iron-fillet",
 		"key":   "prefer-few-prs",
 		"kind":  "preference",
 		"body":  "Keep PR count minimal and changes focused.",
@@ -86,7 +86,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 	// Managed device POST /v1/memory forces req.Device = caller.Name even if spoofing another device.
 	var spoofRes memory.UpsertResult
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope":  "global",
+		"scope":  "repo:iron-fillet",
 		"key":    "spoof-check",
 		"kind":   "preference",
 		"body":   "Check device attribution.",
@@ -96,6 +96,25 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 	}
 	if spoofRes.Item.Device != "office" {
 		t.Fatalf("expected Item.Device forced to office, got %q", spoofRes.Item.Device)
+	}
+
+	// Managed device is forbidden from writing global/always/locked/human memories, promoting, reverting, or hard-deleting.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   map[string]any
+	}{
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "global", "key": "bad-global", "kind": "preference", "body": "no"}},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:iron-fillet", "key": "bad-always", "kind": "preference", "tier": "always", "body": "no"}},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:iron-fillet", "key": "bad-lock", "kind": "preference", "locked": true, "body": "no"}},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:iron-fillet", "key": "bad-human", "kind": "preference", "source": "human", "body": "no"}},
+		{http.MethodPost, "/v1/memory/promote", map[string]any{"from_scope": "repo:iron-fillet", "from_key": "prefer-few-prs", "to_scope": "global", "to_key": "promoted", "tier": "always"}},
+		{http.MethodPost, "/v1/memory/revert", map[string]any{"scope": "repo:iron-fillet", "key": "prefer-few-prs", "revision": 1}},
+		{http.MethodDelete, "/v1/memory/item?scope=repo:iron-fillet&key=prefer-few-prs&hard=true", nil},
+	} {
+		if err := client.Call(srv.URL, tc.method, tc.path, tc.body, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected 403 for managed %s %s (%+v), got %v", tc.method, tc.path, tc.body, err)
+		}
 	}
 
 	// Managed device is forbidden from resolving or batch-resolving proposals (route(true)).

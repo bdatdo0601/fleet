@@ -446,10 +446,10 @@ func (f *Fleet) finalizeSpawnResult(
 	}
 }
 
-// effectiveSpawnPolicy returns explicit if set, defaults Slack-triggered spawns to bypass, and otherwise falls back to cfg.
+// effectiveSpawnPolicy returns explicit if set, defaults Slack-triggered spawns to auto, and otherwise falls back to cfg.
 func effectiveSpawnPolicy(cfg agents.RoutingConfig, source, explicit string) string {
 	if explicit == "" && strings.EqualFold(strings.TrimSpace(source), "slack") {
-		return string(session.PolicyBypass)
+		return string(session.PolicyAuto)
 	}
 	return cfg.EffectivePolicy(explicit)
 }

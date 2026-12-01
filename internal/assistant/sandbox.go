@@ -592,14 +592,21 @@ func (m *SandboxManager) WorkDir(channelID string) (string, error) {
 	return workDir, nil
 }
 
-// ResolveWorkPath resolves a relative or /work-prefixed path safely inside the channel sandbox workspace.
-func (m *SandboxManager) ResolveWorkPath(channelID, rawPath string) (abs, cleanRel string, err error) {
+// openWorkRoot returns a symlink-jailed *os.Root for channelID's /work directory.
+func (m *SandboxManager) openWorkRoot(channelID string) (*os.Root, error) {
 	workDir, err := m.WorkDir(channelID)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
+	if realWork, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+		workDir = realWork
+	}
+	return os.OpenRoot(workDir)
+}
+
+func cleanWorkRelPath(rawPath string) (string, error) {
 	if strings.ContainsRune(rawPath, 0) {
-		return "", "", newErr("invalid sandbox path", http.StatusBadRequest)
+		return "", newErr("invalid sandbox path", http.StatusBadRequest)
 	}
 	trimmed := strings.TrimSpace(rawPath)
 	trimmed = strings.TrimPrefix(trimmed, "/work/")
@@ -607,11 +614,65 @@ func (m *SandboxManager) ResolveWorkPath(channelID, rawPath string) (abs, cleanR
 		trimmed = "."
 	}
 	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, `\`) {
-		return "", "", newErr("sandbox path must stay inside /work", http.StatusBadRequest)
+		return "", newErr("sandbox path must stay inside /work", http.StatusBadRequest)
 	}
 	clean := filepath.Clean(trimmed)
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", "", newErr("sandbox path traversal rejected", http.StatusBadRequest)
+		return "", newErr("sandbox path traversal rejected", http.StatusBadRequest)
+	}
+	return clean, nil
+}
+
+func mkdirAllInRoot(root *os.Root, relDir string) error {
+	clean := filepath.Clean(relDir)
+	if clean == "" || clean == "." {
+		return nil
+	}
+	parts := strings.Split(clean, string(filepath.Separator))
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = filepath.Join(cur, p)
+		}
+		if err := root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeFileInRoot(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
+	if dir := filepath.Dir(relPath); dir != "." && dir != "" {
+		if err := mkdirAllInRoot(root, dir); err != nil {
+			return err
+		}
+	}
+	f, err := root.OpenFile(relPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(data)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
+}
+
+// ResolveWorkPath resolves a relative or /work-prefixed path safely inside the channel sandbox workspace.
+func (m *SandboxManager) ResolveWorkPath(channelID, rawPath string) (abs, cleanRel string, err error) {
+	workDir, err := m.WorkDir(channelID)
+	if err != nil {
+		return "", "", err
+	}
+	clean, err := cleanWorkRelPath(rawPath)
+	if err != nil {
+		return "", "", err
 	}
 	full, err := resolveJailedPath(workDir, clean, "symlink escapes sandbox /work")
 	if err != nil {
@@ -662,28 +723,33 @@ func (m *SandboxManager) ListFiles(channelID, relDir string) ([]SandboxFileInfo,
 
 // ReadTextFile reads UTF-8 text from a file inside /work up to maxBytes.
 func (m *SandboxManager) ReadTextFile(channelID, relPath string, maxBytes int) (string, int64, bool, error) {
-	abs, _, err := m.ResolveWorkPath(channelID, relPath)
+	clean, err := cleanWorkRelPath(relPath)
 	if err != nil {
 		return "", 0, false, err
 	}
 	if maxBytes <= 0 || maxBytes > 256*1024 {
 		maxBytes = 64 * 1024
 	}
-	info, err := os.Stat(abs)
+	root, err := m.openWorkRoot(channelID)
+	if err != nil {
+		return "", 0, false, err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(clean)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", 0, false, newErr(fmt.Sprintf("sandbox file %q not found", relPath), http.StatusNotFound)
 		}
 		return "", 0, false, err
 	}
-	if info.IsDir() {
-		return "", 0, false, newErr(fmt.Sprintf("%q is a directory", relPath), http.StatusBadRequest)
-	}
-	f, err := os.Open(abs)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil {
 		return "", 0, false, err
 	}
-	defer func() { _ = f.Close() }()
+	if info.IsDir() {
+		return "", 0, false, newErr(fmt.Sprintf("%q is a directory", relPath), http.StatusBadRequest)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
 	if err != nil {
 		return "", 0, false, err
@@ -697,17 +763,20 @@ func (m *SandboxManager) ReadTextFile(channelID, relPath string, maxBytes int) (
 
 // WriteTextFile writes UTF-8 content inside /work.
 func (m *SandboxManager) WriteTextFile(channelID, relPath, content string) (string, error) {
-	abs, cleanRel, err := m.ResolveWorkPath(channelID, relPath)
+	clean, err := cleanWorkRelPath(relPath)
 	if err != nil {
 		return "", err
 	}
+	cleanRel := filepath.ToSlash(clean)
 	if cleanRel == "." {
 		return "", newErr("file path is required", http.StatusBadRequest)
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	root, err := m.openWorkRoot(channelID)
+	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+	defer func() { _ = root.Close() }()
+	if err := writeFileInRoot(root, clean, []byte(content), 0o644); err != nil {
 		return "", err
 	}
 	return cleanRel, nil

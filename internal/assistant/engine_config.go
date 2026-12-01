@@ -255,6 +255,9 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 			return ConfigView{}, err
 		}
 	}
+	if err := validateVaultMountPath(next.VaultPath, "vault_path"); err != nil {
+		return ConfigView{}, err
+	}
 	if err := validateExtraVaults(next.ExtraVaults); err != nil {
 		return ConfigView{}, err
 	}

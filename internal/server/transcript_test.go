@@ -19,7 +19,12 @@ func TestSessionArtifactsAndTranscriptOverNodeWS(t *testing.T) {
 	f, srv, tmp := setupTestServer(t)
 	_, laptopDev := approveTestDevice(t, f, tmp, "laptop", "mac", "admin")
 
-	remoteLog := filepath.Join(tmp, "remote-agy.jsonl")
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", tmp)
+	remoteDir := filepath.Join(tmp, "brain", "remote-tr-2")
+	if err := os.MkdirAll(remoteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	remoteLog := filepath.Join(remoteDir, "remote-agy.jsonl")
 	bigRemoteBody := "REMOTE_START " + strings.Repeat("R", 100_000) + " REMOTE_END"
 	if err := os.WriteFile(remoteLog, []byte(
 		`{"type":"USER_INPUT","content":"<USER_REQUEST>\nscan repos\n</USER_REQUEST>"}`+"\n"+

@@ -30,15 +30,10 @@ type ModelUpdate struct {
 
 var allowedConfigPatchKeys = map[string]bool{
 	"enabled":                    true,
-	"base_url":                   true,
-	"api_key_op_ref":             true,
 	"zdr":                        true,
-	"auto_approve":               true,
 	"data_collection":            true,
-	"vault_path":                 true,
 	"vault_exposure":             true,
 	"auto_write_dirs":            true,
-	"extra_vaults":               true,
 	"git_auto_commit":            true,
 	"heartbeat_interval_minutes": true,
 	"observer_threshold_tokens":  true,
@@ -54,7 +49,6 @@ var allowedConfigPatchKeys = map[string]bool{
 	"notifications":              true,
 	"discord":                    true,
 	"sandbox":                    true,
-	"host_access":                true,
 }
 
 type preparedConfigPatch struct {
@@ -126,6 +120,8 @@ func validateTopLevelPatchKeys(patch map[string]any) error {
 		switch k {
 		case "api_key":
 			return newErr("plaintext api_key cannot be set via assistant_config_update; store the key in 1Password and use api_key_op_ref", http.StatusForbidden)
+		case "auto_approve", "base_url", "api_key_op_ref", "vault_path", "extra_vaults", "host_access":
+			return newErr(fmt.Sprintf("%s cannot be modified via assistant_config_update; change it in Assistant Settings or CLI", k), http.StatusForbidden)
 		case "mcp_servers":
 			return newErr("mcp_servers must be managed via mcp_configure and mcp_remove", http.StatusBadRequest)
 		case "credentials":
@@ -141,37 +137,54 @@ func validateTopLevelPatchKeys(patch map[string]any) error {
 	return nil
 }
 
+var forbiddenNestedConfigKeys = []struct {
+	section string
+	keys    []string
+}{
+	{section: "embeddings", keys: []string{"api_key"}},
+	{section: "discord", keys: []string{"authorized_user_id", "auto_approve", "bot_token_op_ref", "guild_id"}},
+	{section: "transcribe", keys: []string{"command"}},
+	{section: "events", keys: []string{"inbox"}},
+	{section: "sandbox", keys: []string{"image"}},
+}
+
 func validateNestedForbiddenKeys(patch map[string]any) error {
-	if emb, ok := patch["embeddings"].(map[string]any); ok {
-		if _, hasKey := emb["api_key"]; hasKey {
-			return newErr("plaintext embeddings.api_key cannot be set via assistant_config_update", http.StatusForbidden)
+	for _, spec := range forbiddenNestedConfigKeys {
+		sub, ok := patch[spec.section].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, k := range spec.keys {
+			if _, has := sub[k]; has {
+				return newErr(spec.section+"."+k+" cannot be changed via assistant_config_update", http.StatusForbidden)
+			}
 		}
 	}
-	if disc, ok := patch["discord"].(map[string]any); ok {
-		if _, hasAuth := disc["authorized_user_id"]; hasAuth {
-			return newErr("discord.authorized_user_id cannot be changed via assistant_config_update", http.StatusForbidden)
-		}
-	}
-	if ref, ok := patch["api_key_op_ref"].(string); ok {
-		if clean := strings.TrimSpace(ref); clean != "" && !strings.HasPrefix(clean, "op://") {
-			return newErr("api_key_op_ref must be an op:// 1Password reference", http.StatusBadRequest)
-		}
+	if err := validateOptionalOPRefValue(patch["api_key_op_ref"], "api_key_op_ref"); err != nil {
+		return err
 	}
 	if notif, ok := patch["notifications"].(map[string]any); ok {
-		if ref, ok := notif["discord_webhook_op_ref"].(string); ok {
-			if clean := strings.TrimSpace(ref); clean != "" && !strings.HasPrefix(clean, "op://") {
-				return newErr("notifications.discord_webhook_op_ref must be an op:// 1Password reference", http.StatusBadRequest)
-			}
+		if err := validateOptionalOPRefValue(notif["discord_webhook_op_ref"], "notifications.discord_webhook_op_ref"); err != nil {
+			return err
 		}
 		if refs, ok := notif["discord_channel_op_refs"].(map[string]any); ok {
 			for ch, raw := range refs {
-				if raw == nil {
-					continue
-				}
-				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" && !strings.HasPrefix(strings.TrimSpace(s), "op://") {
-					return newErr(fmt.Sprintf("notifications.discord_channel_op_refs[%q] must be an op:// 1Password reference", ch), http.StatusBadRequest)
+				if err := validateOptionalOPRefValue(raw, fmt.Sprintf("notifications.discord_channel_op_refs[%q]", ch)); err != nil {
+					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func validateOptionalOPRefValue(raw any, label string) error {
+	if raw == nil {
+		return nil
+	}
+	if s, ok := raw.(string); ok {
+		if clean := strings.TrimSpace(s); clean != "" && !strings.HasPrefix(clean, "op://") {
+			return newErr(label+" must be an op:// 1Password reference", http.StatusBadRequest)
 		}
 	}
 	return nil

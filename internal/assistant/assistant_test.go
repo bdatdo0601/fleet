@@ -3570,3 +3570,66 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 		t.Fatalf("expected waiting_question NOT suppressed, got %+v", inbox)
 	}
 }
+
+func TestSecurityResolveTurnRouteAndUntrustedEventTurn(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	ch := Channel{ID: "general"}
+
+	// 1. /yolo and /autoapprove are ignored on non-chat sources (events/timers) but work on chat.
+	if !containsAutoApproveSlashDirective("/autoapprove do it") ||
+		!containsAutoApproveSlashDirective("/auto-approve do it") ||
+		!containsAutoApproveSlashDirective("/sol /yolo do it") ||
+		containsAutoApproveSlashDirective("please do not /yolo") {
+		t.Fatalf("unexpected containsAutoApproveSlashDirective behavior")
+	}
+	evRoute := eng.resolveTurnRoute(t.Context(), cfg, ch, "event", "/yolo /autoapprove run", "", nil, nil, turnOptions{})
+	if evRoute.BypassHITL {
+		t.Fatalf("expected event source to ignore /yolo and /autoapprove")
+	}
+	timerRoute := eng.resolveTurnRoute(t.Context(), cfg, ch, "timer", "/yolo run", "", nil, nil, turnOptions{})
+	if timerRoute.BypassHITL {
+		t.Fatalf("expected timer source to ignore /yolo")
+	}
+	chatRoute := eng.resolveTurnRoute(t.Context(), cfg, ch, "chat", "/yolo check", "", nil, nil, turnOptions{})
+	if !chatRoute.BypassHITL {
+		t.Fatalf("expected chat source /yolo to enable BypassHITL")
+	}
+
+	// 2. Untrusted event turns block privilege-escalating tools and _agent/_skills vault writes.
+	evCtx := &toolExecContext{ChannelID: "general", Source: "event", Config: cfg}
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{name: "timer_schedule", args: `{"kind":"one_shot","delay":"1m","prompt":"x"}`},
+		{name: "fleet_follow_up", args: `{"session_id":"mac:claude:s1","message":"hi"}`},
+		{name: "fleet_memory_set", args: `{"scope":"global","key":"k","body":"b"}`},
+		{name: "vault_write", args: `{"path":"_agent/soul.md","content":"pwn"}`},
+		{name: "vault_write", args: `{"path":"_skills/evil/SKILL.md","content":"pwn"}`},
+	} {
+		if _, err := eng.executeTool(t.Context(), ToolCall{
+			ID:       "ev-" + tc.name,
+			Type:     "function",
+			Function: ToolCallFunction{Name: tc.name, Arguments: tc.args},
+		}, evCtx); err == nil || !strings.Contains(err.Error(), "event") {
+			t.Fatalf("expected %s (%s) to be blocked in untrusted event turn, got err=%v", tc.name, tc.args, err)
+		}
+	}
+
+	// 3. Normal chat turns can still write Inbox notes without friction.
+	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: cfg}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "chat-vw",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_write", Arguments: `{"path":"Inbox/note.md","content":"# Note\nok\n"}`},
+	}, chatCtx); err != nil {
+		t.Fatalf("expected chat vault_write to Inbox/note.md to succeed, got %v", err)
+	}
+}

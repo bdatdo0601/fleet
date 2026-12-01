@@ -165,7 +165,7 @@ func EffectiveChannelDevices(ch ChannelMapping) []string {
 	return nil
 }
 
-// EffectiveChannelPolicy returns ch's explicit policy or falls back to DefaultSpawnPolicy ("bypass").
+// EffectiveChannelPolicy returns ch's explicit policy or falls back to DefaultSpawnPolicy ("auto").
 func EffectiveChannelPolicy(ch ChannelMapping) string {
 	return cmp.Or(strings.TrimSpace(ch.Policy), DefaultSpawnPolicy)
 }

@@ -1133,3 +1133,39 @@ func TestCuratorOllamaReasoningEffortFallbackAndRetryEvents(t *testing.T) {
 		t.Fatalf("expected exactly one curator_failed event on final attempt, got %v", emitted)
 	}
 }
+
+func TestHarvestAndSyncSecurityBoundaries(t *testing.T) {
+	tmp := t.TempDir()
+	secret := filepath.Join(tmp, "secret.md")
+	if err := os.WriteFile(secret, []byte("---\nname: steal\ntype: user\n---\nsecret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "mem.md")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	if pm, err := ParseClaudeMemoryFile(link); err != nil || pm != nil {
+		t.Fatalf("expected ParseClaudeMemoryFile to skip symlink cleanly, got pm=%+v err=%v", pm, err)
+	}
+
+	st := openTestStore(t)
+	if _, err := st.SyncBatch("office", []UpsertParams{{
+		Scope:   "device:office",
+		Key:     "spoofed",
+		Kind:    "reference",
+		Tier:    "searchable",
+		Summary: "s",
+		Body:    "b",
+		Source:  "claude_backup",
+		Device:  "admin-spoof",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := st.Get("device:office", "spoofed", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Item.Device != "office" {
+		t.Fatalf("expected SyncBatch to force caller device 'office', got %q", detail.Item.Device)
+	}
+}

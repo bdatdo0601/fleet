@@ -832,8 +832,8 @@ func cleanGitEnv() []string {
 }
 
 func vaultGitCmd(ctx context.Context, root string, args ...string) *exec.Cmd {
-	cmdArgs := make([]string, 0, len(args)+2)
-	cmdArgs = append(cmdArgs, "-C", root)
+	cmdArgs := make([]string, 0, len(args)+6)
+	cmdArgs = append(cmdArgs, "-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 	cmdArgs = append(cmdArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
 	cmd.Env = cleanGitEnv()

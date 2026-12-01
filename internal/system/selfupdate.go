@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -57,12 +58,6 @@ func waitHealthy(apiURL string, timeout time.Duration, checkFn func(string) bool
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-}
-
-func writeOwnerFile(path string, data []byte, mode os.FileMode, owner string) error {
-	uid, gid := OwnerIDs(owner)
-	_, err := paths.WriteFileAtomic(path, data, mode, uid, gid)
-	return err
 }
 
 func fileExists(p string) bool {
@@ -211,18 +206,25 @@ func restartAndVerifyLighthouse(opts LighthouseUpdateOpts, targetBin, prevBin, o
 	return nil
 }
 
-func publishManifest(binDir, owner, headSHA, builtAt string, tmpBins map[string]string) error {
+func publishManifest(binDir, owner, headSHA, builtAt string, stageBins map[string]string) error {
 	uid, gid := OwnerIDs(owner)
+	if IsRoot() {
+		uid, gid = rootIDs()
+	}
+	if err := paths.EnsureDir(binDir, 0o755, uid, gid); err != nil {
+		return err
+	}
 	manifest := core.BinaryManifest{Version: version.Version, Commit: headSHA, BuiltAt: builtAt, Binaries: map[string]core.BinaryEntry{}}
 	for _, arch := range []string{"arm64", "amd64"} {
 		finalName := "fleet-darwin-" + arch
 		finalPath := filepath.Join(binDir, finalName)
-		if err := os.Rename(tmpBins[arch], finalPath); err != nil {
+		if err := copyFileAtomic(stageBins[arch], finalPath, 0o755); err != nil {
 			return err
 		}
-		_ = os.Chmod(finalPath, 0o755)
 		if uid != nil && gid != nil {
-			_ = os.Chown(finalPath, *uid, *gid)
+			if fi, lErr := os.Lstat(finalPath); lErr == nil && fi.Mode()&os.ModeSymlink == 0 {
+				_ = os.Chown(finalPath, *uid, *gid)
+			}
 		}
 		sha, sz, err := FileSHA256(finalPath)
 		if err != nil {
@@ -234,7 +236,44 @@ func publishManifest(binDir, owner, headSHA, builtAt string, tmpBins map[string]
 	if err != nil {
 		return err
 	}
-	return writeOwnerFile(filepath.Join(binDir, "manifest.json"), append(manifestBytes, '\n'), 0o644, owner)
+	_, err = paths.WriteFileAtomic(filepath.Join(binDir, "manifest.json"), append(manifestBytes, '\n'), 0o644, uid, gid)
+	return err
+}
+
+func stageBuiltBinaries(tmpBins map[string]string) (string, map[string]string, error) {
+	stageDir, err := os.MkdirTemp("", "fleet-stage-*")
+	if err != nil {
+		return "", nil, err
+	}
+	_ = os.Chmod(stageDir, 0o755)
+	stageBins := make(map[string]string, len(tmpBins))
+	for arch, src := range tmpBins {
+		dst := filepath.Join(stageDir, "fleet-darwin-"+arch)
+		in, oErr := os.Open(src)
+		if oErr != nil {
+			_ = os.RemoveAll(stageDir)
+			return "", nil, oErr
+		}
+		out, cErr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if cErr != nil {
+			_ = in.Close()
+			_ = os.RemoveAll(stageDir)
+			return "", nil, cErr
+		}
+		_, cpErr := io.Copy(out, in)
+		_ = in.Close()
+		clErr := out.Close()
+		if cpErr != nil {
+			_ = os.RemoveAll(stageDir)
+			return "", nil, cpErr
+		}
+		if clErr != nil {
+			_ = os.RemoveAll(stageDir)
+			return "", nil, clErr
+		}
+		stageBins[arch] = dst
+	}
+	return stageDir, stageBins, nil
 }
 
 // SelfUpdateLighthouse pulls git, builds darwin/arm64 & darwin/amd64 when needed,
@@ -275,22 +314,24 @@ func SelfUpdateLighthouse(opts LighthouseUpdateOpts) (bool, error) {
 			_ = os.Remove(p)
 		}
 	}
-	hostTmp, ok := tmpBins[runtime.GOARCH]
+	stageDir, stageBins, err := stageBuiltBinaries(tmpBins)
+	cleanupTmp()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+	hostStage, ok := stageBins[runtime.GOARCH]
 	if !ok {
-		cleanupTmp()
 		return false, fmt.Errorf("unsupported host arch %s", runtime.GOARCH)
 	}
-	prevBin, err := InstallBinaryAtomic(hostTmp, targetBin, symlinkPath)
+	prevBin, err := InstallBinaryAtomicForOwner(hostStage, targetBin, symlinkPath, owner)
 	if err != nil {
-		cleanupTmp()
 		return false, err
 	}
 	if err := restartAndVerifyLighthouse(opts, targetBin, prevBin, owner, stateDir); err != nil {
-		cleanupTmp()
 		return false, err
 	}
-	if err := publishManifest(binDir, owner, headSHA, builtAt, tmpBins); err != nil {
-		cleanupTmp()
+	if err := publishManifest(binDir, owner, headSHA, builtAt, stageBins); err != nil {
 		return false, err
 	}
 	return true, nil

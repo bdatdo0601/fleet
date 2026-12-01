@@ -34,17 +34,69 @@ func splitNonEmptyCSV(raw string) []string {
 	return out
 }
 
+func checkManagedMemoryScope(c *registry.Device, rawScope string, allowGlobal bool) error {
+	if core.IsAdmin(c) {
+		return nil
+	}
+	trimmed := strings.TrimSpace(rawScope)
+	if trimmed == "" {
+		return nil
+	}
+	norm, err := memory.NormalizeScope(trimmed)
+	if err != nil {
+		return err
+	}
+	if !allowGlobal && norm == "global" {
+		return &memory.MemoryError{Msg: "only admin devices can modify global memories", Status: http.StatusForbidden}
+	}
+	if strings.HasPrefix(norm, "device:") && norm != "device:"+c.Name {
+		return &memory.MemoryError{Msg: "cannot access another device's memory scope", Status: http.StatusForbidden}
+	}
+	return nil
+}
+
 func registerMemoryRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/memory", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/memory", route(false, handleMemorySearch(fleet)))
+	mux.HandleFunc("GET /v1/memory/context", route(false, handleMemoryContext(fleet)))
+	mux.HandleFunc("GET /v1/memory/item", route(false, handleMemoryGetItem(fleet)))
+	mux.HandleFunc("POST /v1/memory", route(false, handleMemoryUpsert(fleet)))
+	mux.HandleFunc("DELETE /v1/memory/item", route(false, handleMemoryDelete(fleet)))
+	mux.HandleFunc("POST /v1/memory/sync", route(false, handleMemorySync(fleet)))
+	mux.HandleFunc("GET /v1/memory/scopes", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		scopes, err := fleet.Memory.ListScopes()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"scopes": scopes})
+		return nil
+	}))
+
+	registerMemoryHistoryRoutes(mux, fleet, route)
+	registerMemoryProposalRoutes(mux, fleet, route)
+	registerMemoryCuratorRoutes(mux, fleet, route)
+	registerMemoryEmbedRoutes(mux, fleet, route)
+}
+
+func handleMemorySearch(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
+		if err := checkManagedMemoryScope(c, q.Get("scope"), true); err != nil {
+			return err
+		}
+		scopes := splitNonEmptyCSV(q.Get("scopes"))
+		for _, sc := range scopes {
+			if err := checkManagedMemoryScope(c, sc, true); err != nil {
+				return err
+			}
+		}
 		items, err := fleet.Memory.Search(memory.SearchFilter{
 			Query:           q.Get("q"),
 			Scope:           q.Get("scope"),
-			Scopes:          splitNonEmptyCSV(q.Get("scopes")),
+			Scopes:          scopes,
 			Kind:            q.Get("kind"),
 			Tier:            q.Get("tier"),
 			Status:          q.Get("status"),
@@ -54,37 +106,73 @@ func registerMemoryRoutes(
 		if err != nil {
 			return err
 		}
+		if !core.IsAdmin(c) {
+			filtered := make([]memory.Item, 0, len(items))
+			for _, it := range items {
+				if strings.HasPrefix(it.Scope, "device:") && it.Scope != "device:"+c.Name {
+					continue
+				}
+				filtered = append(filtered, it)
+			}
+			items = filtered
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"memories": items})
 		return nil
-	}))
+	}
+}
 
-	mux.HandleFunc("GET /v1/memory/context", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+func handleMemoryContext(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
-		ctxRes, err := fleet.Memory.RenderContext(q.Get("repo"), cmp.Or(q.Get("device"), c.Name))
+		dev := c.Name
+		if core.IsAdmin(c) {
+			dev = cmp.Or(q.Get("device"), c.Name)
+		}
+		ctxRes, err := fleet.Memory.RenderContext(q.Get("repo"), dev)
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, ctxRes)
 		return nil
-	}))
+	}
+}
 
-	mux.HandleFunc("GET /v1/memory/item", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+func handleMemoryGetItem(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
+		if err := checkManagedMemoryScope(c, q.Get("scope"), true); err != nil {
+			return err
+		}
 		detail, err := fleet.Memory.Get(q.Get("scope"), q.Get("key"), queryBool(r, "history"))
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, detail)
 		return nil
-	}))
+	}
+}
 
-	mux.HandleFunc("POST /v1/memory", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+func handleMemoryUpsert(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req memory.UpsertParams
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
 		if !core.IsAdmin(c) {
+			if err := checkManagedMemoryScope(c, req.Scope, false); err != nil {
+				return err
+			}
+			if strings.EqualFold(strings.TrimSpace(req.Tier), "always") {
+				return &memory.MemoryError{Msg: "only admin devices can set tier=always", Status: http.StatusForbidden}
+			}
+			if req.Locked != nil {
+				return &memory.MemoryError{Msg: "only admin devices can change memory lock state", Status: http.StatusForbidden}
+			}
+			if strings.EqualFold(strings.TrimSpace(req.Source), "human") {
+				return &memory.MemoryError{Msg: "only admin devices can set source=human", Status: http.StatusForbidden}
+			}
 			req.Device = c.Name
+			req.EnqueueCurate = nil
 		} else {
 			req.Device = cmp.Or(req.Device, c.Name)
 		}
@@ -100,16 +188,41 @@ func registerMemoryRoutes(
 		}
 		writeJSON(w, http.StatusOK, res)
 		return nil
-	}))
+	}
+}
 
-	mux.HandleFunc("DELETE /v1/memory/item", route(false, handleMemoryDelete(fleet)))
-
-	mux.HandleFunc("POST /v1/memory/sync", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+func handleMemorySync(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
 			Items []memory.UpsertParams `json:"items"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			return err
+		}
+		if !core.IsAdmin(c) {
+			for i := range req.Items {
+				it := &req.Items[i]
+				if err := checkManagedMemoryScope(c, it.Scope, false); err != nil {
+					return err
+				}
+				if strings.EqualFold(strings.TrimSpace(it.Tier), "always") {
+					return &memory.MemoryError{Msg: "only admin devices can sync tier=always", Status: http.StatusForbidden}
+				}
+				if it.Locked != nil {
+					return &memory.MemoryError{Msg: "only admin devices can set locked in sync", Status: http.StatusForbidden}
+				}
+				src := strings.ToLower(strings.TrimSpace(it.Source))
+				switch src {
+				case "", "claude_backup":
+					it.Source = "claude_backup"
+				case "codex_backup":
+					it.Source = "codex_backup"
+				default:
+					return &memory.MemoryError{Msg: "managed sync only accepts claude_backup or codex_backup sources", Status: http.StatusForbidden}
+				}
+				it.Device = c.Name
+				it.EnqueueCurate = nil
+			}
 		}
 		res, err := fleet.Memory.SyncBatch(c.Name, req.Items)
 		if err != nil {
@@ -123,21 +236,7 @@ func registerMemoryRoutes(
 		}
 		writeJSON(w, http.StatusOK, res)
 		return nil
-	}))
-
-	mux.HandleFunc("GET /v1/memory/scopes", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		scopes, err := fleet.Memory.ListScopes()
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"scopes": scopes})
-		return nil
-	}))
-
-	registerMemoryHistoryRoutes(mux, fleet, route)
-	registerMemoryProposalRoutes(mux, fleet, route)
-	registerMemoryCuratorRoutes(mux, fleet, route)
-	registerMemoryEmbedRoutes(mux, fleet, route)
+	}
 }
 
 func handleMemoryDelete(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
@@ -164,6 +263,17 @@ func handleMemoryDelete(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			scope, key, hard = body.Scope, body.Key, body.Hard
 			harness, sessionID, reason = body.Harness, body.SessionID, body.Reason
 		}
+		if !core.IsAdmin(c) {
+			if hard {
+				return &memory.MemoryError{Msg: "only admin devices can hard-delete memories", Status: http.StatusForbidden}
+			}
+			if err := checkManagedMemoryScope(c, scope, false); err != nil {
+				return err
+			}
+			if detail, gErr := fleet.Memory.Get(scope, key, false); gErr == nil && (detail.Item.Locked || detail.Item.Source == "human") {
+				return &memory.MemoryError{Msg: "only admin devices can delete locked or human-authored memories", Status: http.StatusForbidden}
+			}
+		}
 		if err := fleet.Memory.Delete(scope, key, hard, c.Name, harness, sessionID, reason); err != nil {
 			return err
 		}
@@ -189,17 +299,30 @@ func registerMemoryHistoryRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/memory/history", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/memory/history", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
+		if err := checkManagedMemoryScope(c, q.Get("scope"), true); err != nil {
+			return err
+		}
 		revs, err := fleet.Memory.History(q.Get("scope"), q.Get("key"), queryInt(r, "limit"))
 		if err != nil {
 			return err
+		}
+		if !core.IsAdmin(c) {
+			filtered := make([]memory.Revision, 0, len(revs))
+			for _, rv := range revs {
+				if strings.HasPrefix(rv.Scope, "device:") && rv.Scope != "device:"+c.Name {
+					continue
+				}
+				filtered = append(filtered, rv)
+			}
+			revs = filtered
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revisions": revs})
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/memory/revert", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+	mux.HandleFunc("POST /v1/memory/revert", route(true, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
 			Scope    string `json:"scope"`
 			Key      string `json:"key"`
@@ -216,7 +339,7 @@ func registerMemoryHistoryRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/memory/promote", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+	mux.HandleFunc("POST /v1/memory/promote", route(true, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
 			FromScope string `json:"from_scope"`
 			FromKey   string `json:"from_key"`

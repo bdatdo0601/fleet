@@ -260,6 +260,7 @@ func TestGitHubNotificationsPullETag(t *testing.T) {
 		w.WriteHeader(http.StatusNotModified)
 	}))
 	defer srv.Close()
+	eng.inboxHTTP = srv.Client()
 
 	inCfg := EventInboxConfig{
 		PullSources: []PullSourceConfig{{

@@ -307,7 +307,7 @@ func (s *Store) SyncBatch(device string, items []UpsertParams) (SyncBatchResult,
 
 	var res SyncBatchResult
 	for _, it := range items {
-		if it.Device == "" {
+		if device != "" {
 			it.Device = device
 		}
 		if it.Source == "" {

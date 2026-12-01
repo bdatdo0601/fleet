@@ -353,7 +353,7 @@ func buildAgyArgs(resumeID, prompt string, pol Policy) []string {
 		args = append(args, "--conversation", resumeID)
 	}
 	if prompt != "" {
-		args = append(args, "--prompt-interactive", prompt)
+		args = append(args, "--prompt-interactive="+prompt)
 	}
 	return args
 }
@@ -372,16 +372,30 @@ func buildCodexArgs(resumeID, prompt string, pol Policy) []string {
 		args = append(args, "--approve-for-me")
 	}
 	if resumeID != "" {
-		args = append(args, resumeID)
-	}
-	if prompt != "" {
-		if resumeID != "" {
-			args = append(args, prompt)
+		if prompt != "" {
+			args = append(args, "--", resumeID, prompt)
 		} else {
-			args = append(args, "--", prompt)
+			args = append(args, "--", resumeID)
 		}
+	} else if prompt != "" {
+		args = append(args, "--", prompt)
 	}
 	return args
+}
+
+// ValidateRawSessionID verifies a harness session or conversation ID cannot inject CLI flags or path traversals.
+func ValidateRawSessionID(id string) error {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" || trimmed != id || strings.HasPrefix(trimmed, "-") || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("invalid session id %q", id)
+	}
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == ':' {
+			continue
+		}
+		return fmt.Errorf("invalid character %q in session id %q", r, id)
+	}
+	return nil
 }
 
 // BuildHarnessArgs constructs exact CLI arguments for launching or resuming a harness process.
@@ -391,6 +405,11 @@ func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy 
 
 // BuildHarnessArgsForDir constructs exact CLI arguments for launching or resuming a harness process in directory.
 func BuildHarnessArgsForDir(spec Spec, name, directory, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
+	if resumeID != "" {
+		if err := ValidateRawSessionID(resumeID); err != nil {
+			return nil, err
+		}
+	}
 	pol := cmp.Or(policy, PolicyAuto)
 	switch spec.Name {
 	case HarnessClaude:

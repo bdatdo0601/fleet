@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ type HostExecRequest struct {
 	Argv          []string `json:"argv,omitempty"`
 	WritablePaths []string `json:"writable_paths,omitempty"`
 	DeniedPaths   []string `json:"denied_paths,omitempty"`
+	DeniedSockets []string `json:"denied_sockets,omitempty"`
 	AllowNetwork  bool     `json:"allow_network,omitempty"`
 	TimeoutSec    int      `json:"timeout_sec,omitempty"`
 }
@@ -148,6 +150,29 @@ func BuildSeatbeltProfile(req HostExecRequest) (string, error) {
 	}
 	if !req.AllowNetwork {
 		b.WriteString("(deny network*)\n")
+	} else {
+		sockList := append([]string(nil), req.DeniedSockets...)
+		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+			sockList = append(sockList, filepath.Join(home, ".fleet", "sandbox.sock"))
+		}
+		if cacheDir := strings.TrimSpace(paths.CacheDir()); cacheDir != "" {
+			sockList = append(sockList, filepath.Join(cacheDir, "node.sock"))
+		}
+		sockSeen := make(map[string]struct{}, len(sockList)*2)
+		var sockForms []string
+		for _, sp := range sockList {
+			if strings.TrimSpace(sp) == "" || validateSBPLPath(sp) != nil {
+				continue
+			}
+			sockForms = appendCanonicalPathForms(sockForms, sockSeen, sp)
+		}
+		b.WriteString("(deny network-outbound\n")
+		b.WriteString("  (remote ip \"localhost:*\")\n")
+		fmt.Fprintf(&b, "  (remote tcp %s)\n", sbplQuote("*:"+strconv.Itoa(paths.APIPort())))
+		for _, sf := range sockForms {
+			fmt.Fprintf(&b, "  (remote unix-socket (literal %s))\n", sbplQuote(sf))
+		}
+		b.WriteString(")\n")
 	}
 	return b.String(), nil
 }
@@ -236,7 +261,7 @@ func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest)
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	args := []string{"-p", profile}
+	args := []string{"-p", profile, "--"}
 	if len(req.Argv) > 0 {
 		args = append(args, req.Argv...)
 	} else {
@@ -412,6 +437,26 @@ func (e *Engine) getHostExecRunner() HostExecRunner {
 	return NewLocalHostExecRunner()
 }
 
+func applyHostGitSafetyFlags(argv []string, tier0 bool) []string {
+	if !tier0 || len(argv) == 0 || filepath.Base(argv[0]) != "git" {
+		return argv
+	}
+	out := make([]string, 0, len(argv)+8)
+	out = append(out, argv[0], "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=", "-c", "core.pager=cat")
+	return append(out, argv[1:]...)
+}
+
+func defaultHostDeniedSockets(stateRoot string) []string {
+	var sockets []string
+	if stateRoot != "" {
+		sockets = append(sockets, filepath.Join(stateRoot, "sandbox.sock"))
+	}
+	if cacheDir := strings.TrimSpace(paths.CacheDir()); cacheDir != "" {
+		sockets = append(sockets, filepath.Join(cacheDir, "node.sock"))
+	}
+	return sockets
+}
+
 func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if !tctx.Config.HostAccess.AllowExec {
 		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings", http.StatusForbidden)
@@ -452,14 +497,18 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 		}
 	}
 
+	execArgv := applyHostGitSafetyFlags(argv, tier0)
+	deniedSockets := defaultHostDeniedSockets(e.stateRoot)
+
 	timeoutSec := intArg(args, "timeout_sec", tctx.Config.HostAccess.ExecTimeoutSec)
 	timeoutSec = min(max(cmp.Or(timeoutSec, DefaultHostExecTimeoutSec), 1), MaxHostExecTimeoutSec)
 	res, err := e.getHostExecRunner().ExecHost(ctx, HostExecRequest{
 		WorkDir:       workDir,
 		Command:       command,
-		Argv:          argv,
+		Argv:          execArgv,
 		WritablePaths: writablePaths,
 		DeniedPaths:   hostDeniedPaths(e.stateRoot),
+		DeniedSockets: deniedSockets,
 		AllowNetwork:  network,
 		TimeoutSec:    timeoutSec,
 	})

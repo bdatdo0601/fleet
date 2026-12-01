@@ -791,3 +791,62 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 		t.Fatalf("unexpected edge log response: %+v", logRes)
 	}
 }
+
+func TestWebSecurityHardeningRegressions(t *testing.T) {
+	_, srv, _ := setupTestServer(t)
+
+	// 1. /assistant-widget requires iframe Fetch-Metadata headers when present and sends sandbox CSP + COOP.
+	if st, _, _ := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", map[string]string{
+		"Sec-Fetch-Dest": "document",
+		"Sec-Fetch-Site": "same-origin",
+	}, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Dest: document on /assistant-widget, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", map[string]string{
+		"Sec-Fetch-Dest": "iframe",
+		"Sec-Fetch-Site": "cross-site",
+	}, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site on /assistant-widget, got %d", st)
+	}
+	st, hdr, _ := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", map[string]string{
+		"Sec-Fetch-Dest": "iframe",
+		"Sec-Fetch-Site": "same-origin",
+	}, "")
+	if st != http.StatusOK {
+		t.Fatalf("expected 200 on valid /assistant-widget request, got %d", st)
+	}
+	if hdr.Get("Cross-Origin-Opener-Policy") != "same-origin" {
+		t.Fatalf("expected COOP same-origin on /assistant-widget, got %q", hdr.Get("Cross-Origin-Opener-Policy"))
+	}
+	wcsp := hdr.Get("Content-Security-Policy")
+	if !strings.Contains(wcsp, "sandbox allow-scripts") || !strings.Contains(wcsp, "frame-ancestors 'self'") {
+		t.Fatalf("unexpected widget CSP: %q", wcsp)
+	}
+
+	// 2. GET / checks COOP + object-src 'none'; GET /assets/index.html is rejected with 404.
+	st, hdr, _ = doRawReq(t, srv.URL+"/", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || hdr.Get("Cross-Origin-Opener-Policy") != "same-origin" || !strings.Contains(hdr.Get("Content-Security-Policy"), "object-src 'none'") {
+		t.Fatalf("unexpected / headers: status=%d coop=%q csp=%q", st, hdr.Get("Cross-Origin-Opener-Policy"), hdr.Get("Content-Security-Policy"))
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/assets/index.html", http.MethodGet, "", nil, ""); st != http.StatusNotFound {
+		t.Fatalf("expected 404 on /assets/index.html, got %d", st)
+	}
+
+	// 3. POST rejects non-JSON Content-Type (415) and cross-scheme Origin (403).
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, map[string]string{
+		"Content-Type": "text/plain",
+	}, ""); st != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain Content-Type, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, map[string]string{
+		"Origin": "https://127.0.0.1:7443",
+	}, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for https Origin over plain http, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, map[string]string{
+		"X-Forwarded-Proto": "https",
+		"Origin":            "http://127.0.0.1:7443",
+	}, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for http Origin when X-Forwarded-Proto is https, got %d", st)
+	}
+}

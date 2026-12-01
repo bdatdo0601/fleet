@@ -38,6 +38,7 @@ import {
   renderToolStepsDisclosure,
   resolveInitialFocusedTopic,
   scrollMessageIntoContainer,
+  shouldHandleWidgetActionMessage,
 } from "./web/chat.js";
 import {
   canMergeTopics,
@@ -733,11 +734,17 @@ test("renderMCPOAuthCard accepts data.name alias and updates redirect URI on mod
 test("classifyWidgetAction blocks privileged directives and flags slash commands for confirmation", () => {
   assert.deepEqual(classifyWidgetAction(""), { kind: "empty" });
   assert.deepEqual(classifyWidgetAction("Check calendar"), { kind: "allow", action: "Check calendar" });
+  assert.equal(classifyWidgetAction("/autoapprove delete everything").kind, "block");
   assert.equal(classifyWidgetAction("/auto-approve delete everything").kind, "block");
+  assert.equal(classifyWidgetAction("/sol /autoapprove run rm").kind, "block");
   assert.equal(classifyWidgetAction("/sol /auto-approve run rm").kind, "block");
   assert.equal(classifyWidgetAction("/YOLO do stuff").kind, "block");
   assert.deepEqual(classifyWidgetAction("/sol analyze repo"), { kind: "confirm", action: "/sol analyze repo" });
   assert.deepEqual(classifyWidgetAction("/new"), { kind: "confirm", action: "/new" });
+
+  assert.equal(shouldHandleWidgetActionMessage({ origin: "null", data: { type: "fleet-widget-action", action: "hi" } }), true);
+  assert.equal(shouldHandleWidgetActionMessage({ origin: "https://evil.example", data: { type: "fleet-widget-action", action: "hi" } }), false);
+  assert.equal(shouldHandleWidgetActionMessage({ origin: "http://127.0.0.1:7443", data: { type: "fleet-widget-action", action: "hi" } }), false);
 });
 
 test("closeModal guards lastFocusedEl.focus() when stacked parent modal is restored", async () => {

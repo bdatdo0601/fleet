@@ -68,6 +68,7 @@ window.addEventListener("unhandledrejection", (ev) => {
   showWidgetError(r && r.message ? r.message : r || "unhandled rejection");
 });
 window.addEventListener("message", (ev) => {
+  if (window.self === window.top || ev.source !== window.parent) return;
   if (!ev.data) return;
   if (ev.data.type === "theme") {
     applyTheme(ev.data.theme);
@@ -279,11 +280,18 @@ func registerAssistantAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
 		return nil
 	}))
-	mux.HandleFunc("GET /assistant-widget", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /assistant-widget", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if sfd := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))); sfd != "" && sfd != "iframe" {
+			return &core.FleetError{Msg: "widget must be loaded in an iframe", Status: http.StatusForbidden}
+		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" {
+			return &core.FleetError{Msg: "cross-site widget load blocked", Status: http.StatusForbidden}
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Del("X-Frame-Options")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'")
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(assistantWidgetHTML))
 		return nil

@@ -108,3 +108,33 @@ func TestEnvPortBounds(t *testing.T) {
 		t.Fatalf("DNSPort(-1) = %d, want 53", got)
 	}
 }
+
+func TestWriteFileAtomicAndEnsureDirRejectSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	victim := filepath.Join(tmp, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(tmp, "link.txt")
+	if err := os.Symlink(victim, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteFileAtomic(linkFile, []byte("keep"), 0o600, nil, nil); err == nil {
+		t.Fatalf("expected WriteFileAtomic to reject existing symlink target")
+	}
+
+	victimDir := filepath.Join(tmp, "victim-dir")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "link-dir")
+	if err := os.Symlink(victimDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(linkDir, 0o700, nil, nil); err != nil {
+		t.Fatalf("EnsureDir(linkDir) unexpected error: %v", err)
+	}
+	if vfi, err := os.Stat(victimDir); err != nil || vfi.Mode().Perm() != 0o755 {
+		t.Fatalf("expected EnsureDir not to chmod symlink target victimDir, got perm=%o err=%v", vfi.Mode().Perm(), err)
+	}
+}

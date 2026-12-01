@@ -726,9 +726,38 @@ func isValidDynamicSkillSlug(slug string) bool {
 	return !slices.Contains(skills.Names, slug)
 }
 
+func resolvePathWithSymlinks(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if r, err := filepath.EvalSymlinks(clean); err == nil {
+		return r
+	}
+	cur := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, r)
+			for _, t := range slices.Backward(tail) {
+				parts = append(parts, t)
+			}
+			return filepath.Join(parts...)
+		}
+	}
+	return clean
+}
+
 func isStrictlyInside(base, target string) bool {
-	cleanBase := filepath.Clean(base)
-	cleanTarget := filepath.Clean(target)
+	cleanBase := resolvePathWithSymlinks(base)
+	cleanTarget := resolvePathWithSymlinks(target)
 	rel, err := filepath.Rel(cleanBase, cleanTarget)
 	if err != nil {
 		return false

@@ -655,8 +655,8 @@ func ExecuteCredentialHTTPBytes(
 		return CredentialHTTPBinaryResult{}, nil, err
 	}
 	u, err := url.Parse(strings.TrimSpace(reqSpec.URL))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
-		return CredentialHTTPBinaryResult{}, secrets, newErr("valid http/https url is required", http.StatusBadRequest)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && (u.Scheme != "http" || httpClient == nil || !isLoopbackURL(u.String()))) {
+		return CredentialHTTPBinaryResult{}, secrets, newErr("valid https url is required", http.StatusBadRequest)
 	}
 	if !hostAllowed(u.Hostname(), allowedHosts) {
 		return CredentialHTTPBinaryResult{}, secrets, newErr(fmt.Sprintf("host %q is not allowlisted for credential %q", u.Hostname(), label), http.StatusForbidden)

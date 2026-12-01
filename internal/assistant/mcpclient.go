@@ -12,7 +12,10 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -434,12 +437,104 @@ func (c *mcpClientConn) useStatelessMeta() bool {
 
 // MCPManager lazily spawns/connects and calls configured stdio or HTTP/SSE MCP servers.
 type MCPManager struct {
-	mu         sync.Mutex
-	conns      map[string]*mcpClientConn
-	configs    map[string]MCPServerConfig
-	reader     OPReaderFunc
-	httpClient *http.Client
-	oauth      *MCPOAuthManager
+	mu               sync.Mutex
+	conns            map[string]*mcpClientConn
+	configs          map[string]MCPServerConfig
+	reader           OPReaderFunc
+	httpClient       *http.Client
+	customHTTPClient bool
+	oauth            *MCPOAuthManager
+}
+
+func safeMCPDialContext(allowedLoopbackPort string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid target address %q", addr)
+		}
+		cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+		ips, err := resolveHostIPs(ctx, cleanHost)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			uip := ip.Unmap()
+			if uip.IsLoopback() {
+				if allowedLoopbackPort != "" && port == allowedLoopbackPort && !isFleetControlPort(port) {
+					continue
+				}
+				return nil, newErr(fmt.Sprintf("MCP egress to loopback %s:%s blocked", cleanHost, port), http.StatusForbidden)
+			}
+			if IsBlockedEgressAddr(uip) {
+				return nil, newErr(fmt.Sprintf("MCP egress to %q (%s) blocked: private/internal/mesh IP", cleanHost, uip), http.StatusForbidden)
+			}
+		}
+		return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+	}
+}
+
+func resolveHostIPs(ctx context.Context, cleanHost string) ([]netip.Addr, error) {
+	if literal, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		return []netip.Addr{literal}, nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", cleanHost)
+	if err != nil {
+		return nil, fmt.Errorf("dns lookup failed for %q: %w", cleanHost, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %q", cleanHost)
+	}
+	return ips, nil
+}
+
+func safeMCPCheckRedirect(initialHost, initialScheme string) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
+			return newErr("MCP redirect to non-http/https scheme blocked", http.StatusForbidden)
+		}
+		if req.URL.Scheme != "https" && (initialScheme == "https" || (len(via) > 0 && via[len(via)-1].URL.Scheme == "https")) {
+			return newErr("MCP redirect HTTPS to HTTP downgrade blocked", http.StatusForbidden)
+		}
+		if initialHost != "" && !strings.EqualFold(req.URL.Hostname(), initialHost) {
+			return newErr(fmt.Sprintf("MCP cross-host redirect from %q to %q blocked", initialHost, req.URL.Hostname()), http.StatusForbidden)
+		}
+		return nil
+	}
+}
+
+func newSafeMCPHTTPClient(srvURL string) *http.Client {
+	parsed, _ := url.Parse(strings.TrimSpace(srvURL))
+	var allowedLoopbackPort, initialHost, initialScheme string
+	if parsed != nil {
+		initialHost = parsed.Hostname()
+		initialScheme = parsed.Scheme
+		if isLoopbackURL(srvURL) && !isFleetControlTargetURL(parsed) {
+			allowedLoopbackPort = urlEffectivePort(parsed)
+		}
+	}
+	dialFn := safeMCPDialContext(allowedLoopbackPort)
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+		tr.DialContext = dialFn
+	} else {
+		tr = &http.Transport{DialContext: dialFn}
+	}
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     tr,
+		CheckRedirect: safeMCPCheckRedirect(initialHost, initialScheme),
+	}
+}
+
+func (m *MCPManager) httpClientForServerLocked(srvURL string) *http.Client {
+	if m.customHTTPClient && m.httpClient != nil {
+		return m.httpClient
+	}
+	return newSafeMCPHTTPClient(srvURL)
 }
 
 // NewMCPManager creates an MCPManager configured from cfg.MCPServers.
@@ -477,6 +572,7 @@ func (m *MCPManager) SetHTTPClient(cli *http.Client) {
 	}
 	m.mu.Lock()
 	m.httpClient = cli
+	m.customHTTPClient = true
 	for _, conn := range m.conns {
 		conn.mu.Lock()
 		conn.httpClient = cli
@@ -527,7 +623,7 @@ func (m *MCPManager) RestartServer(ctx context.Context, name string) (MCPRestart
 	}
 	oldConn := m.conns[clean]
 	reader := m.reader
-	newConn := &mcpClientConn{cfg: cfg, httpClient: m.httpClient, oauth: m.oauth}
+	newConn := &mcpClientConn{cfg: cfg, httpClient: m.httpClientForServerLocked(cfg.URL), oauth: m.oauth}
 	// Acquire newConn.mu before publishing in m.conns (lock order: m.mu -> conn.mu).
 	newConn.mu.Lock()
 	m.conns[clean] = newConn
@@ -670,7 +766,7 @@ func (m *MCPManager) ensureConn(ctx context.Context, name string) (*mcpClientCon
 	}
 	conn, exists := m.conns[name]
 	if !exists {
-		conn = &mcpClientConn{cfg: cfg, httpClient: m.httpClient, oauth: m.oauth}
+		conn = &mcpClientConn{cfg: cfg, httpClient: m.httpClientForServerLocked(cfg.URL), oauth: m.oauth}
 		m.conns[name] = conn
 	}
 	reader := m.reader
@@ -690,7 +786,7 @@ func (m *MCPManager) TestServer(ctx context.Context, srv MCPServerConfig) ([]Ext
 	}
 	m.mu.Lock()
 	reader := m.reader
-	httpCli := m.httpClient
+	httpCli := m.httpClientForServerLocked(norm.URL)
 	oauthMgr := m.oauth
 	m.mu.Unlock()
 	conn := &mcpClientConn{cfg: norm, httpClient: httpCli, oauth: oauthMgr}
@@ -958,7 +1054,7 @@ func (c *mcpClientConn) ensureStartedLocked(ctx context.Context, opReader OPRead
 			return errors.New("MCP http url is empty")
 		}
 		if c.httpClient == nil {
-			c.httpClient = &http.Client{Timeout: 30 * time.Second}
+			c.httpClient = newSafeMCPHTTPClient(c.cfg.URL)
 		}
 		c.started = true
 		if err := c.handshakeLocked(ctx, opReader); err != nil {

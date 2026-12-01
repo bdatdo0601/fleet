@@ -159,16 +159,7 @@ func canonicalWalkDir(dir string) string {
 }
 
 func collectClaudeSettingsDecisions(dir, walkDir, home string, decided map[string]bool) bool {
-	settingsPaths := []string{
-		filepath.Join(walkDir, ".claude", "settings.local.json"),
-		filepath.Join(walkDir, ".claude", "settings.json"),
-	}
-	if dir != "" && filepath.Clean(dir) != walkDir {
-		settingsPaths = append(settingsPaths,
-			filepath.Join(dir, ".claude", "settings.local.json"),
-			filepath.Join(dir, ".claude", "settings.json"),
-		)
-	}
+	var settingsPaths []string
 	if cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); cfgDir != "" {
 		settingsPaths = append(settingsPaths,
 			filepath.Join(cfgDir, "settings.local.json"),

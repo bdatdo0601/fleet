@@ -19,7 +19,7 @@ func registerEventRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/events", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/events", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
@@ -30,10 +30,14 @@ func registerEventRoutes(
 				afterID = n
 			}
 		}
+		srcFilter := strings.TrimSpace(q.Get("source"))
+		if !core.IsAdmin(c) {
+			srcFilter = "device:" + c.Name
+		}
 		list, err := fleet.Events.List(events.Filter{
 			TypePrefix: strings.TrimSpace(q.Get("type")),
 			Severity:   strings.TrimSpace(q.Get("severity")),
-			Source:     strings.TrimSpace(q.Get("source")),
+			Source:     srcFilter,
 			Subject:    strings.TrimSpace(q.Get("subject")),
 			SinceID:    afterID,
 			Limit:      queryInt(r, "limit"),
@@ -72,13 +76,30 @@ func registerEventRoutes(
 		if title == "" && summary == "" {
 			return &core.FleetError{Msg: "title or summary is required", Status: http.StatusBadRequest}
 		}
+		evType := cmp.Or(strings.TrimSpace(req.Type), "external.event")
+		sev := events.NormalizeSeverity(req.Severity)
+		src := cmp.Or(strings.TrimSpace(req.Source), "device:"+c.Name)
+		actor := cmp.Or(strings.TrimSpace(req.Actor), c.Name)
+		chHint := strings.TrimSpace(req.ChannelHint)
+		if !core.IsAdmin(c) {
+			if !strings.HasPrefix(strings.ToLower(evType), "external.") {
+				return &core.FleetError{Msg: "managed devices may only publish external.* events", Status: http.StatusForbidden}
+			}
+			if sev == "critical" {
+				return &core.FleetError{Msg: "managed devices cannot publish critical events", Status: http.StatusForbidden}
+			}
+			evType = strings.ToLower(evType)
+			src = "device:" + c.Name
+			actor = c.Name
+			chHint = ""
+		}
 		ev, created, err := fleet.Events.Publish(events.Event{
-			Type:        cmp.Or(strings.TrimSpace(req.Type), "external.event"),
-			Severity:    events.NormalizeSeverity(req.Severity),
-			Source:      cmp.Or(strings.TrimSpace(req.Source), "device:"+c.Name),
-			Actor:       cmp.Or(strings.TrimSpace(req.Actor), c.Name),
+			Type:        evType,
+			Severity:    sev,
+			Source:      src,
+			Actor:       actor,
 			Subject:     strings.TrimSpace(req.Subject),
-			ChannelHint: strings.TrimSpace(req.ChannelHint),
+			ChannelHint: chHint,
 			DedupeKey:   strings.TrimSpace(req.DedupeKey),
 			Title:       cmp.Or(title, summary),
 			Summary:     summary,
@@ -95,7 +116,7 @@ func registerEventRoutes(
 }
 
 func handleEventSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
@@ -127,6 +148,9 @@ func handleEventSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, 
 			case ev, open := <-sub:
 				if !open {
 					return nil
+				}
+				if !core.IsAdmin(c) && ev.Source != "device:"+c.Name {
+					continue
 				}
 				b, err := json.Marshal(ev)
 				if err != nil {

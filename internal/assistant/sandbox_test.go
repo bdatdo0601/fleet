@@ -887,3 +887,54 @@ func TestSandboxAutoPublishRunWidgetAndMode(t *testing.T) {
 		t.Fatal("expected invalid sandbox_mode to be rejected")
 	}
 }
+
+func TestSandboxWorkRootRejectsSymlinkEscapes(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	outside := filepath.Join(tmp, "outside-secret.txt")
+	if err := os.WriteFile(outside, []byte("SECRET_DATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workDir, err := eng.sandbox.WorkDir("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkIn := filepath.Join(workDir, "in", "leak.txt")
+	if err := os.Symlink(outside, linkIn); err != nil {
+		t.Fatal(err)
+	}
+	linkOut := filepath.Join(workDir, "out", "leak.txt")
+	if err := os.Symlink(outside, linkOut); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := eng.sandbox.ReadTextFile("general", "in/leak.txt", 4096); err == nil {
+		t.Fatalf("expected ReadTextFile to reject symlink escaping /work")
+	}
+	if _, err := eng.sandbox.WriteTextFile("general", "in/leak.txt", "overwrite"); err == nil {
+		t.Fatalf("expected WriteTextFile to reject symlink escaping /work")
+	}
+	if _, _, err := eng.PublishSandboxFile("general", "out/leak.txt", "leak"); err == nil {
+		t.Fatalf("expected PublishSandboxFile to reject symlink escaping /work")
+	}
+
+	srcOutside := filepath.Join(tmp, "vault-src.txt")
+	if err := os.WriteFile(srcOutside, []byte("vault"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.stageFileToSandboxIn("general", srcOutside, "leak.txt"); err == nil {
+		t.Fatalf("expected stageFileToSandboxIn to reject symlink escaping /work/in")
+	}
+}

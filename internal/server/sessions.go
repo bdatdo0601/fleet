@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -166,7 +167,19 @@ func registerSessionInteractionRoutes(
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
-		note, err := fleet.Agents.AddSessionNote(decodedSessionPathParam(r), cmp.Or(req.Author, c.Name), req.Body)
+		target := decodedSessionPathParam(r)
+		author := cmp.Or(req.Author, c.Name)
+		if !core.IsAdmin(c) {
+			detail, dErr := fleet.Agents.GetSessionDetail(target, 0)
+			if dErr != nil {
+				return dErr
+			}
+			if detail.Device != c.Name {
+				return &core.FleetError{Msg: fmt.Sprintf("%s cannot add notes to %s session", c.Name, detail.Device), Status: http.StatusForbidden}
+			}
+			author = c.Name
+		}
+		note, err := fleet.Agents.AddSessionNote(target, author, req.Body)
 		if err != nil {
 			return err
 		}
@@ -333,20 +346,17 @@ func registerAgentConfigRoutes(
 	}))
 }
 
-func registerSessionWatchRoutes(
-	mux *http.ServeMux,
-	fleet *core.Fleet,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("GET /v1/sessions/watches", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+func handleListSessionWatches(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
 		watcherDev := strings.TrimSpace(q.Get("watcher_device"))
 		watcherSess := strings.TrimSpace(q.Get("watcher"))
-		if watcherSess == "assistant" {
+		switch {
+		case !core.IsAdmin(c):
+			watcherDev = c.Name
+		case watcherSess == "assistant":
 			watcherDev = agents.AssistantDevice
 			watcherSess = ""
-		} else if watcherDev == "" && !core.IsAdmin(c) {
-			watcherDev = c.Name
 		}
 		watches, err := fleet.Agents.ListWatches(watcherDev, watcherSess, strings.TrimSpace(q.Get("target")))
 		if err != nil {
@@ -357,9 +367,30 @@ func registerSessionWatchRoutes(
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"watches": watches})
 		return nil
-	}))
+	}
+}
 
-	mux.HandleFunc("POST /v1/sessions/watches", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+func validateManagedWatcherSession(fleet *core.Fleet, callerName, watcherSess string) error {
+	if strings.HasPrefix(strings.ToLower(watcherSess), "assistant:") {
+		return &core.FleetError{Msg: "only admin devices can register assistant watches", Status: http.StatusForbidden}
+	}
+	if watcherSess == "" {
+		return nil
+	}
+	if detail, dErr := fleet.Agents.GetSessionDetail(watcherSess, 0); dErr == nil {
+		if detail.Device != callerName {
+			return &core.FleetError{Msg: fmt.Sprintf("%s cannot register watches for %s", callerName, detail.Device), Status: http.StatusForbidden}
+		}
+		return nil
+	}
+	if devPart, _, hasColon := strings.Cut(watcherSess, ":"); hasColon && devPart != "" && devPart != callerName {
+		return &core.FleetError{Msg: fmt.Sprintf("%s cannot register watches for %s", callerName, devPart), Status: http.StatusForbidden}
+	}
+	return nil
+}
+
+func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var raw struct {
 			Harness      string   `json:"harness"`
 			CWD          string   `json:"cwd"`
@@ -379,6 +410,11 @@ func registerSessionWatchRoutes(
 		watcherSess := ""
 		if raw.SessionID != nil {
 			watcherSess = strings.TrimSpace(*raw.SessionID)
+		}
+		if !core.IsAdmin(c) {
+			if err := validateManagedWatcherSession(fleet, c.Name, watcherSess); err != nil {
+				return err
+			}
 		}
 		if raw.Channel != "" && core.IsAdmin(c) {
 			watcherDev = agents.AssistantDevice
@@ -405,7 +441,16 @@ func registerSessionWatchRoutes(
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"watch": watch})
 		return nil
-	}))
+	}
+}
+
+func registerSessionWatchRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/sessions/watches", route(false, handleListSessionWatches(fleet)))
+	mux.HandleFunc("POST /v1/sessions/watches", route(false, handleCreateSessionWatch(fleet)))
 
 	mux.HandleFunc("DELETE /v1/sessions/watches/{id}", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		id := strings.TrimSpace(r.PathValue("id"))

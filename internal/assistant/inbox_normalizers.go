@@ -368,14 +368,14 @@ func normalizeSlackWebhook(rawBody []byte, headers map[string]string, defaultCha
 	if ts != "" {
 		subj += ":" + ts
 	}
-	sev := events.NormalizeSeverity(cmp.Or(strVal(body["severity"]), "info"))
+	sev := capExternalSeverity(cmp.Or(strVal(body["severity"]), "info"))
 	return events.Event{
-		Type:        cmp.Or(strVal(body["type"]), "slack.webhook"),
+		Type:        sanitizeExternalEventType(strVal(body["type"]), "slack.workflow", "slack.workflow"),
 		Severity:    sev,
 		Source:      "slack:webhook",
 		Actor:       user,
 		Subject:     subj,
-		ChannelHint: cmp.Or(strVal(body["channel_hint"]), defaultChannel),
+		ChannelHint: defaultChannel,
 		DedupeKey:   "slack:" + cmp.Or(strVal(body["dedupe_key"]), sha256Hex(rawBody)[:24]),
 		Title:       truncateText(title, 180),
 		Summary:     truncateText(text, 280),
@@ -387,12 +387,39 @@ func normalizeSlackWebhook(rawBody []byte, headers map[string]string, defaultCha
 	}, true, nil
 }
 
+func sanitizeExternalEventType(raw, requiredPrefix, fallback string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == "" {
+		return fallback
+	}
+	if requiredPrefix != "" {
+		if clean == requiredPrefix || strings.HasPrefix(clean, requiredPrefix+".") {
+			return clean
+		}
+		return requiredPrefix + "." + strings.TrimPrefix(clean, ".")
+	}
+	for _, reserved := range []string{"agent", "infra", "memory", "usage", "github", "slack"} {
+		if clean == reserved || strings.HasPrefix(clean, reserved+".") {
+			return "external." + clean
+		}
+	}
+	return clean
+}
+
+func capExternalSeverity(raw string) string {
+	sev := events.NormalizeSeverity(raw)
+	if sev == "critical" {
+		return "warn"
+	}
+	return sev
+}
+
 func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultChannel string) (events.Event, bool, error) {
 	var body map[string]any
 	if err := json.Unmarshal(rawBody, &body); err != nil {
 		return events.Event{}, false, fmt.Errorf("decode generic webhook payload: %w", err)
 	}
-	evType := cmp.Or(headers["x-fleet-event"], strVal(body["type"]), strVal(body["event"]), "external.event")
+	evType := sanitizeExternalEventType(cmp.Or(headers["x-fleet-event"], strVal(body["type"]), strVal(body["event"])), "", "external.event")
 	rawSrc := strings.ToLower(cmp.Or(headers["x-fleet-source"], strVal(body["source"])))
 	src := "generic:webhook"
 	if rawSrc != "" && rawSrc != "generic" {
@@ -403,7 +430,7 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 		}
 	}
 	delivery := cmp.Or(headers["x-fleet-delivery"], strVal(body["dedupe_key"]), strVal(body["id"]))
-	sev := events.NormalizeSeverity(strVal(body["severity"]))
+	sev := capExternalSeverity(strVal(body["severity"]))
 	subj := cmp.Or(strVal(body["subject"]), strVal(body["entity"]), strVal(body["repo"]), src)
 	title := cmp.Or(strVal(body["title"]), strVal(body["name"]), evType)
 	summary := cmp.Or(strVal(body["summary"]), strVal(body["message"]), strVal(body["text"]))
@@ -424,7 +451,7 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 		Source:      src,
 		Actor:       strVal(body["actor"]),
 		Subject:     subj,
-		ChannelHint: cmp.Or(strVal(body["channel_hint"]), defaultChannel),
+		ChannelHint: defaultChannel,
 		DedupeKey:   dedupe,
 		Title:       truncateText(title, 180),
 		Summary:     truncateText(summary, 300),

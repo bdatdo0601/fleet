@@ -14,7 +14,7 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 func assetContentType(ext string) string {
 	switch strings.ToLower(ext) {
@@ -63,7 +63,8 @@ func registerWebRoutes(
 ) {
 	mux.HandleFunc("GET /{$}", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		return serveEmbeddedAsset(w, "web/index.html", "text/html; charset=utf-8", map[string]string{
-			"Content-Security-Policy": webCSP,
+			"Content-Security-Policy":    webCSP,
+			"Cross-Origin-Opener-Policy": "same-origin",
 		})
 	}))
 
@@ -87,7 +88,7 @@ func registerWebRoutes(
 
 	mux.HandleFunc("GET /assets/{file...}", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		file := r.PathValue("file")
-		if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
+		if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || strings.EqualFold(filepath.Ext(file), ".html") {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 			return nil
 		}

@@ -22,6 +22,16 @@ import {
   topicDotClass,
 } from "./chat_topics.js";
 
+export function shouldHandleWidgetActionMessage(ev) {
+  return Boolean(
+    ev &&
+      ev.data &&
+      ev.data.type === "fleet-widget-action" &&
+      ev.data.action &&
+      ev.origin === "null"
+  );
+}
+
 const MODEL_CHOICES = [
   { value: "", label: "Channel / Default" },
   { value: "auto", label: "Auto (Decision Router)" },
@@ -41,7 +51,7 @@ const MODEL_CHOICES = [
   { value: "openai/gpt-6.2-astra", label: "GPT-6.2 Astra (Peak)" },
 ];
 
-const PRIVILEGED_WIDGET_DIRECTIVES = new Set(["auto-approve", "yolo"]);
+const PRIVILEGED_WIDGET_DIRECTIVES = new Set(["auto-approve", "autoapprove", "yolo"]);
 
 /**
  * Classify an action string sent from an interactive widget iframe.
@@ -53,7 +63,7 @@ export function classifyWidgetAction(action) {
     return { kind: "empty" };
   }
   const tokens = trimmed.split(/\s+/);
-  for (let i = 0; i < Math.min(2, tokens.length); i++) {
+  for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (!tok.startsWith("/")) {
       break;
@@ -611,11 +621,13 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
     for (const c of data.choices) {
       const label = typeof c === "string" ? c : c.label || c.value || "Option";
       const val = typeof c === "string" ? c : c.value || c.label || label;
+      const showVal = typeof c === "object" && c && val !== label;
       row.appendChild(
         el("button", {
           type: "button",
           className: "btn btn-sm",
           text: label,
+          title: showVal ? val : undefined,
           onclick: () => sendPromptFn(val),
         }),
       );
@@ -2968,7 +2980,7 @@ export async function renderChat(main, ctx, sub) {
         }
       };
       for (const w of m.widgets) {
-        const wNode = renderWidgetNode(w, (act) => sendMessage(act), retryWithFrontier, m.id, onTopicWidgetAction, (followUp) => openLocationModal(followUp));
+        const wNode = renderWidgetNode(w, (act) => void handleWidgetAction(act), retryWithFrontier, m.id, onTopicWidgetAction, (followUp) => openLocationModal(followUp));
         if (wNode) {
           bubble.appendChild(wNode);
         }
@@ -3646,6 +3658,9 @@ export async function renderChat(main, ctx, sub) {
         scrollMessagesToBottom();
       }
     } else if (ev.data.type === "fleet-widget-action" && ev.data.action) {
+      if (!shouldHandleWidgetActionMessage(ev)) {
+        return;
+      }
       void handleWidgetAction(ev.data.action);
     }
   };

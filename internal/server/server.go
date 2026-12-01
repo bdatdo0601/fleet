@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -58,6 +59,12 @@ func readJSONBody(r *http.Request, dst any) error {
 }
 
 func readJSONBodyLimit(r *http.Request, dst any, maxBytes int64) error {
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || !strings.EqualFold(mediaType, "application/json") {
+			return &core.FleetError{Msg: "Content-Type must be application/json", Status: http.StatusUnsupportedMediaType}
+		}
+	}
 	if r.ContentLength > maxBytes {
 		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
 	}
@@ -160,7 +167,11 @@ func checkBrowserOrigin(r *http.Request, fleet *core.Fleet) error {
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+		wantScheme := "http"
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			wantScheme = "https"
+		}
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, wantScheme) || !strings.EqualFold(u.Host, r.Host) {
 			return &core.FleetError{Msg: "cross-origin request blocked", Status: http.StatusForbidden}
 		}
 	}

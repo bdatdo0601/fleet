@@ -39,6 +39,28 @@ func hostDeniedPaths(stateRoot string) []string {
 			"edge.token",
 			"agents.json",
 			"slacker.json",
+			"ca.key",
+			"fleet.db",
+			"fleet.db-wal",
+			"fleet.db-shm",
+			"fleet.db-journal",
+			"slacker.db",
+			"slacker.db-wal",
+			"slacker.db-shm",
+			"slacker.db-journal",
+			"agents.db",
+			"agents.db-wal",
+			"agents.db-shm",
+			"agents.db-journal",
+			"memory.db",
+			"memory.db-wal",
+			"memory.db-shm",
+			"memory.db-journal",
+			"events.db",
+			"events.db-wal",
+			"events.db-shm",
+			"events.db-journal",
+			"sandbox.sock",
 			"tls",
 			"pki",
 		} {
@@ -55,6 +77,14 @@ func hostDeniedPaths(stateRoot string) []string {
 			".aws",
 			".kube",
 			".netrc",
+			".git-credentials",
+			".npmrc",
+			".pypirc",
+			".docker",
+			filepath.Join(".config", "gh"),
+			".zsh_history",
+			".bash_history",
+			filepath.Join(".fleet-cache", "node.sock"),
 			filepath.Join("Library", "Keychains"),
 			filepath.Join("Library", "Cookies"),
 			filepath.Join("Library", "Application Support", "1Password"),
@@ -163,12 +193,15 @@ func hasAllowedReadBinaryPrefix(bin string) bool {
 	if !strings.ContainsRune(bin, '/') {
 		return true
 	}
-	for _, pfx := range []string{"/usr/bin/", "/bin/", "/opt/homebrew/bin/", "/usr/local/bin/"} {
-		if strings.HasPrefix(bin, pfx) {
-			return true
-		}
+	if filepath.Clean(bin) != bin || strings.Contains(bin, "..") {
+		return false
 	}
-	return false
+	switch filepath.Dir(bin) {
+	case "/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin":
+		return true
+	default:
+		return false
+	}
 }
 
 func isSafeReadOnlyArgv(argv, configuredAllowed []string) bool {
@@ -213,6 +246,7 @@ func isForbiddenGitFlag(a string) bool {
 	for _, bad := range []string{
 		"-c", "--config-env", "--exec-path", "--git-dir",
 		"--work-tree", "--upload-pack", "--ext-diff", "--output",
+		"--no-index",
 	} {
 		if a == bad || strings.HasPrefix(a, bad+"=") {
 			return true
@@ -221,16 +255,36 @@ func isForbiddenGitFlag(a string) bool {
 	return false
 }
 
+var (
+	gitBranchValueFlags = map[string]bool{
+		"--contains": true, "--no-contains": true, "--merged": true,
+		"--no-merged": true, "--points-at": true, "--sort": true, "--format": true,
+	}
+	gitBranchBoolFlags = map[string]bool{
+		"-a": true, "--all": true, "-r": true, "--remotes": true,
+		"-v": true, "-vv": true, "--verbose": true, "-l": true, "--list": true, "--show-current": true,
+	}
+)
+
 func isSafeGitBranchSubArgs(subArgs []string) bool {
+	skipNext := false
 	for _, a := range subArgs {
-		switch {
-		case a == "-d" || a == "-D" || a == "-m" || a == "-M" || a == "-c" || a == "-C":
-			return false
-		case strings.HasPrefix(a, "--delete") || strings.HasPrefix(a, "--move") ||
-			strings.HasPrefix(a, "--copy") || strings.HasPrefix(a, "--edit-description") ||
-			strings.HasPrefix(a, "--set-upstream-to") || strings.HasPrefix(a, "--unset-upstream"):
-			return false
+		if skipNext {
+			skipNext = false
+			continue
 		}
+		if gitBranchValueFlags[a] {
+			skipNext = true
+			continue
+		}
+		if gitBranchBoolFlags[a] {
+			continue
+		}
+		flag, _, hasEq := strings.Cut(a, "=")
+		if hasEq && gitBranchValueFlags[flag] {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -280,6 +334,11 @@ func isSafeReadOnlyGitArgs(args []string) bool {
 func isSafeReadOnlyBrewArgs(args []string) bool {
 	if len(args) == 0 {
 		return false
+	}
+	for _, a := range args[1:] {
+		if strings.ContainsAny(a, `/\`) || strings.Contains(a, "..") || strings.HasSuffix(strings.ToLower(a), ".rb") {
+			return false
+		}
 	}
 	switch args[0] {
 	case "list", "ls", "info", "outdated", "--version", "--prefix", "config", "doctor":

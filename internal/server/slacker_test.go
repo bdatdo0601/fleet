@@ -535,8 +535,8 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 	if totalRPC != 1 {
 		t.Fatalf("expected exactly 1 RPC across both machines, got %+v", rpcCount)
 	}
-	if len(gotPolicies) != 1 || gotPolicies[0] != "bypass" {
-		t.Fatalf("expected slack spawn to default to bypass policy, got %+v", gotPolicies)
+	if len(gotPolicies) != 1 || gotPolicies[0] != "auto" {
+		t.Fatalf("expected slack spawn to default to auto policy, got %+v", gotPolicies)
 	}
 
 	// Manual spawn without dedupe_key/message_key onto the same device/name returns HTTP 409 (not 502).
@@ -548,5 +548,63 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 	}, 5*time.Second, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "HTTP 409") {
 		t.Fatalf("expected HTTP 409 on manual duplicate session name, got %v", err)
+	}
+}
+
+func TestManagedSlackerChannelAndRedactionBoundaries(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, laptop := approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	_ = laptop
+
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+		"account":   "work",
+		"bot_token": "xoxb-work-4321",
+		"channels": map[string]any{
+			slacker.ChannelKey("work", "CWORKONLY"): map[string]any{
+				"account":      "work",
+				"channel_id":   "CWORKONLY",
+				"channel_name": "work-only",
+				"device":       "office",
+				"repo_path":    "/tmp/work",
+			},
+		},
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("config work channel failed: %v", err)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
+		"account":            "personal",
+		"bot_token":          "xoxb-secret-1234",
+		"app_token":          "xapp-secret-5678",
+		"user_token":         "xoxp-secret-9999",
+		"authorized_user_id": "UADMIN",
+		"team_id":            "TSECRET",
+		"enabled":            true,
+		"team_name":          "Personal",
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("config personal account failed: %v", err)
+	}
+
+	// Laptop is NOT assigned any channel -> empty accounts/mapped_channels, 403 on read/send.
+	f.IdentifyOverride = func(string) *registry.Device { return laptop }
+	st, _, chBody := doRawReq(t, srv.URL+"/v1/slacker/channels", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || strings.Contains(string(chBody), "CWORKONLY") || strings.Contains(string(chBody), `"personal"`) {
+		t.Fatalf("expected laptop GET /v1/slacker/channels scoped cleanly, got %d (%s)", st, string(chBody))
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/slacker/messages?account=work&channel=CWORKONLY", http.MethodGet, "", nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 reading unauthorized Slack channel, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/slacker/send", http.MethodPost, `{"account":"work","channel":"CWORKONLY","text":"spoof"}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 sending to unauthorized Slack channel, got %d", st)
+	}
+
+	// Office IS assigned CWORKONLY -> sees work/CWORKONLY, does not see personal, and token hints/op_ref are redacted.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	st, _, officeBody := doRawReq(t, srv.URL+"/v1/slacker/channels", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(officeBody), "CWORKONLY") || strings.Contains(string(officeBody), `"personal"`) {
+		t.Fatalf("expected office GET /v1/slacker/channels to include only authorized channel, got %d (%s)", st, string(officeBody))
+	}
+	if strings.Contains(string(officeBody), "4321") || strings.Contains(string(officeBody), "1234") || strings.Contains(string(officeBody), "_op_ref") {
+		t.Fatalf("expected managed /v1/slacker/channels to redact token hints and *_op_ref, got %s", string(officeBody))
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -201,12 +202,44 @@ func registerSlackerAgentRoutes(
 	mux.HandleFunc("POST /v1/slacker/send", route(false, handleSlackerSend(fleet)))
 }
 
+func deviceAuthorizedForSlackerAccount(cfg slacker.Config, device, acctID string) bool {
+	targetAcct := cmp.Or(strings.ToLower(strings.TrimSpace(acctID)), slacker.DefaultAccountID)
+	for _, ch := range cfg.Channels {
+		if cmp.Or(ch.Account, slacker.DefaultAccountID) != targetAcct {
+			continue
+		}
+		if slices.Contains(slacker.EffectiveChannelDevices(ch), device) {
+			return true
+		}
+	}
+	return false
+}
+
+func deviceAuthorizedForSlackerChannel(cfg slacker.Config, device, acctID, channelID string) bool {
+	ch, ok := cfg.FindChannel(acctID, channelID)
+	if !ok {
+		return false
+	}
+	return slices.Contains(slacker.EffectiveChannelDevices(ch), device)
+}
+
+func redactManagedSlackerAccountView(v slacker.AccountView) slacker.AccountView {
+	v.AppTokenHint = ""
+	v.UserTokenHint = ""
+	v.BotTokenHint = ""
+	v.AppTokenOPRef = ""
+	v.UserTokenOPRef = ""
+	v.BotTokenOPRef = ""
+	return v
+}
+
 func handleSlackerChannels(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		cfg, err := slacker.LoadConfig(fleet.SlackerConfigPath)
 		if err != nil {
 			return err
 		}
+		isAdmin := core.IsAdmin(c)
 		q := r.URL.Query()
 		acctFilter := strings.ToLower(strings.TrimSpace(q.Get("account")))
 		mapped := make([]slacker.ChannelMapping, 0, len(cfg.Channels))
@@ -214,12 +247,22 @@ func handleSlackerChannels(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 			if acctFilter != "" && cmp.Or(ch.Account, slacker.DefaultAccountID) != acctFilter {
 				continue
 			}
+			if !isAdmin && !slices.Contains(slacker.EffectiveChannelDevices(ch), c.Name) {
+				continue
+			}
 			mapped = append(mapped, ch)
 		}
 		view := cfg.View()
 		accounts := make([]slacker.AccountView, 0, len(view.Accounts))
 		for _, a := range cfg.SortedAccounts() {
-			accounts = append(accounts, view.Accounts[a.ID])
+			if !isAdmin && !deviceAuthorizedForSlackerAccount(cfg, c.Name, a.ID) {
+				continue
+			}
+			av := view.Accounts[a.ID]
+			if !isAdmin {
+				av = redactManagedSlackerAccountView(av)
+			}
+			accounts = append(accounts, av)
 		}
 		resp := map[string]any{
 			"accounts":        accounts,
@@ -229,6 +272,12 @@ func handleSlackerChannels(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 			acct, rErr := cfg.ResolveAccount(acctFilter, "")
 			if rErr != nil {
 				return rErr
+			}
+			if !isAdmin && !deviceAuthorizedForSlackerAccount(cfg, c.Name, acct.ID) {
+				return &core.FleetError{
+					Msg:    fmt.Sprintf("%s is not authorized for Slack account %q", c.Name, acct.ID),
+					Status: http.StatusForbidden,
+				}
 			}
 			if acct.UserToken == "" {
 				return &core.FleetError{Msg: fmt.Sprintf("account %q has no user_token configured", acct.ID), Status: http.StatusBadRequest}
@@ -246,7 +295,7 @@ func handleSlackerChannels(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 }
 
 func handleSlackerMessages(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		cfg, err := slacker.LoadConfig(fleet.SlackerConfigPath)
 		if err != nil {
 			return err
@@ -256,6 +305,20 @@ func handleSlackerMessages(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 		acct, err := cfg.ResolveAccount(q.Get("account"), channelID)
 		if err != nil {
 			return err
+		}
+		if !core.IsAdmin(c) {
+			if !deviceAuthorizedForSlackerAccount(cfg, c.Name, acct.ID) {
+				return &core.FleetError{
+					Msg:    fmt.Sprintf("%s is not authorized for Slack account %q", c.Name, acct.ID),
+					Status: http.StatusForbidden,
+				}
+			}
+			if channelID != "" && !deviceAuthorizedForSlackerChannel(cfg, c.Name, acct.ID, channelID) {
+				return &core.FleetError{
+					Msg:    fmt.Sprintf("%s is not authorized for Slack channel %q", c.Name, channelID),
+					Status: http.StatusForbidden,
+				}
+			}
 		}
 		if acct.UserToken == "" {
 			return &core.FleetError{Msg: fmt.Sprintf("account %q has no user_token configured", acct.ID), Status: http.StatusBadRequest}
@@ -281,7 +344,7 @@ func handleSlackerMessages(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 }
 
 func handleSlackerSend(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
 			Account  string `json:"account"`
 			Channel  string `json:"channel"`
@@ -302,6 +365,20 @@ func handleSlackerSend(fleet *core.Fleet) func(http.ResponseWriter, *http.Reques
 		acct, err := cfg.ResolveAccount(req.Account, channelID)
 		if err != nil {
 			return err
+		}
+		if !core.IsAdmin(c) {
+			if !deviceAuthorizedForSlackerAccount(cfg, c.Name, acct.ID) {
+				return &core.FleetError{
+					Msg:    fmt.Sprintf("%s is not authorized for Slack account %q", c.Name, acct.ID),
+					Status: http.StatusForbidden,
+				}
+			}
+			if !deviceAuthorizedForSlackerChannel(cfg, c.Name, acct.ID, channelID) && !acct.AllowUnmappedSend {
+				return &core.FleetError{
+					Msg:    fmt.Sprintf("%s is not authorized for Slack channel %q", c.Name, channelID),
+					Status: http.StatusForbidden,
+				}
+			}
 		}
 		if !cfg.CanSendToChannel(acct.ID, channelID) {
 			return &core.FleetError{

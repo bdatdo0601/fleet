@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/memory"
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -1275,6 +1277,25 @@ func normalizeVaultMounts(mounts []VaultMount) []VaultMount {
 	return out
 }
 
+func validateVaultMountPath(rawPath, label string) error {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return nil
+	}
+	resolved := ResolveVaultRoot(trimmed, "")
+	if resolved == "" {
+		return newErr(fmt.Sprintf("%s path is invalid", label), http.StatusBadRequest)
+	}
+	clean, realPath := canonicalizeHostPath(resolved)
+	if clean == "/" || realPath == "/" {
+		return newErr(fmt.Sprintf("%s cannot mount /", label), http.StatusForbidden)
+	}
+	if isDeniedHostPath(resolved, hostDeniedPaths("")) {
+		return newErr(fmt.Sprintf("%s path is blocked by secret policy", label), http.StatusForbidden)
+	}
+	return nil
+}
+
 func validateExtraVaults(mounts []VaultMount) error {
 	seen := make(map[string]struct{}, len(mounts))
 	for _, m := range mounts {
@@ -1287,6 +1308,9 @@ func validateExtraVaults(mounts []VaultMount) error {
 		seen[m.Name] = struct{}{}
 		if strings.TrimSpace(m.Path) == "" {
 			return newErr(fmt.Sprintf("extra vault %q path is required", m.Name), http.StatusBadRequest)
+		}
+		if err := validateVaultMountPath(m.Path, fmt.Sprintf("extra vault %q", m.Name)); err != nil {
+			return err
 		}
 		if err := ValidateExposure(m.Exposure, fmt.Sprintf("extra vault %q", m.Name)); err != nil {
 			return err
@@ -1620,6 +1644,9 @@ func ValidateDiscordConfig(d DiscordConfig) error {
 var blockedSelfSetupShells = map[string]bool{
 	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
 	"csh": true, "tcsh": true, "ksh": true, "osascript": true,
+	"python": true, "python3": true, "node": true, "ruby": true,
+	"perl": true, "php": true, "lua": true, "env": true,
+	"awk": true, "open": true, "curl": true, "wget": true,
 }
 
 func looksLikeSecretKey(k string) bool {
@@ -1632,10 +1659,54 @@ func looksLikeSecretKey(k string) bool {
 	return false
 }
 
+func urlEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func isFleetControlPort(port string) bool {
+	return port == strconv.Itoa(paths.APIPort()) || port == strconv.Itoa(paths.HTTPSPort())
+}
+
+func isFleetControlTargetURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	if !isFleetControlPort(urlEffectivePort(u)) {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "[]"))
+	if host == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		return ip.IsLoopback() || meshPrefix.Contains(ip)
+	}
+	return false
+}
+
 func validateMCPTransport(srv MCPServerConfig, selfSetup bool) error {
 	if srv.Transport == "http" {
-		if srv.URL == "" || (!strings.HasPrefix(srv.URL, "http://") && !strings.HasPrefix(srv.URL, "https://")) {
+		u, err := url.Parse(srv.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return newErr(fmt.Sprintf("MCP server %q requires an http:// or https:// url", srv.Name), http.StatusBadRequest)
+		}
+		if isFleetControlTargetURL(u) {
+			return newErr(fmt.Sprintf("MCP server %q cannot target Fleet API or HTTPS ports", srv.Name), http.StatusForbidden)
+		}
+		if selfSetup {
+			if ip, pErr := netip.ParseAddr(strings.Trim(u.Hostname(), "[]")); pErr == nil && !ip.IsLoopback() && IsBlockedEgressAddr(ip) {
+				return newErr(fmt.Sprintf("MCP server %q cannot target private/mesh IP %q during self-setup", srv.Name, u.Hostname()), http.StatusForbidden)
+			}
 		}
 		return nil
 	}

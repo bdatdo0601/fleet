@@ -155,3 +155,59 @@ func TestCredentialHTTPWithOAuthAndSandboxStaging(t *testing.T) {
 		t.Fatalf("expected host allowlist rejection, got %v", err)
 	}
 }
+
+func TestCredentialSecurityOPRefMismatchAndPlainHTTP(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeOP := filepath.Join(binDir, "op")
+	script := `#!/bin/sh
+cat <<'EOF'
+{
+  "id": "item-1",
+  "title": "GitHub",
+  "vault": {"id": "v1", "name": "Personal"},
+  "urls": [{"href": "https://api.github.com", "primary": true}],
+  "fields": [{"label": "token", "reference": "op://Personal/GitHub/token"}]
+}
+EOF
+`
+	if err := os.WriteFile(fakeOP, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_test_fake")
+
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// 1. op_ref pointing to another 1Password item than meta.Fields[].Reference must fail with 403.
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", BypassHITL: true, Config: eng.Config()}
+	_, err = eng.prepareOPRefCredentialRequest(
+		t.Context(),
+		"op://Private/OtherItem/secret",
+		map[string]any{"item": "GitHub"},
+		`{}`,
+		CredentialHTTPRequest{Method: http.MethodGet, URL: "https://api.github.com/user"},
+		tctx,
+	)
+	if err == nil || !strings.Contains(err.Error(), "does not belong to the specified 1Password item") {
+		t.Fatalf("expected op_ref mismatch 403 error, got %v", err)
+	}
+
+	// 2. Plain HTTP for non-loopback target is rejected in ExecuteCredentialHTTPBytes.
+	_, _, err = ExecuteCredentialHTTPBytes(t.Context(), eng.Config(), NewOPReader(eng.opTokenPath), nil, CredentialHTTPRequest{
+		Method:       http.MethodGet,
+		URL:          "http://api.github.com/user",
+		OPRef:        "op://Personal/GitHub/token",
+		AllowedHosts: []string{"api.github.com"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("expected HTTPS requirement error on plain http URL, got %v", err)
+	}
+}

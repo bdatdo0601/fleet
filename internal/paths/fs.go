@@ -2,6 +2,8 @@ package paths
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -47,6 +49,10 @@ func EnsureDir(dir string, mode os.FileMode, uid, gid *int) error {
 	}
 	isRoot := os.Geteuid() == 0
 	for _, d := range slices.Backward(missing) {
+		fi, lErr := os.Lstat(d)
+		if lErr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
 		_ = os.Chmod(d, mode)
 		if isRoot && uid != nil && gid != nil {
 			_ = os.Chown(d, *uid, *gid)
@@ -55,20 +61,20 @@ func EnsureDir(dir string, mode os.FileMode, uid, gid *int) error {
 	return nil
 }
 
-func ensureFilePerms(path string, mode os.FileMode, uid, gid *int) error {
-	fi, err := os.Stat(path)
+func ensureOpenFilePerms(f *os.File, mode os.FileMode, uid, gid *int) error {
+	fi, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	if fi.Mode().Perm() != mode.Perm() {
-		if err := os.Chmod(path, mode); err != nil {
+		if err := f.Chmod(mode); err != nil {
 			return err
 		}
 	}
 	if os.Geteuid() == 0 && uid != nil && gid != nil {
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok || int(st.Uid) != *uid || int(st.Gid) != *gid {
-			if err := os.Chown(path, *uid, *gid); err != nil {
+			if err := f.Chown(*uid, *gid); err != nil {
 				return err
 			}
 		}
@@ -82,11 +88,20 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode, uid, gid *int) 
 	if mode == 0 {
 		mode = 0o644
 	}
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
-		if err := ensureFilePerms(path, mode, uid, gid); err != nil {
-			return false, err
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing to overwrite symlink %s", path)
+	}
+	if f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+		existing, rErr := io.ReadAll(f)
+		if rErr == nil && bytes.Equal(existing, data) {
+			pErr := ensureOpenFilePerms(f, mode, uid, gid)
+			_ = f.Close()
+			if pErr != nil {
+				return false, pErr
+			}
+			return false, nil
 		}
-		return false, nil
+		_ = f.Close()
 	}
 	dir := filepath.Dir(path)
 	if err := EnsureDir(dir, 0o755, uid, gid); err != nil {

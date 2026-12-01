@@ -161,20 +161,43 @@ func (e *Engine) stageFileToSandboxIn(channelID, srcPath, fileName string) error
 	if e.sandbox == nil {
 		return nil
 	}
-	workDir, err := e.sandbox.WorkDir(channelID)
+	root, err := e.sandbox.openWorkRoot(channelID)
 	if err != nil {
 		return err
 	}
-	dst := filepath.Join(workDir, "in", fileName)
-	return copyFileLimited(srcPath, dst, e.maxSandboxFileBytes(), 0o644)
-}
-
-func copyFileLimited(src, dst string, maxBytes int64, mode os.FileMode) error {
-	in, err := os.Open(src)
+	defer func() { _ = root.Close() }()
+	if err := mkdirAllInRoot(root, "in"); err != nil {
+		return err
+	}
+	in, err := os.Open(srcPath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	dstRel := filepath.Join("in", SanitizeFileName(fileName))
+	out, err := root.OpenFile(dstRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	maxBytes := e.maxSandboxFileBytes()
+	n, cpErr := io.Copy(out, io.LimitReader(in, maxBytes+1))
+	closeErr := out.Close()
+	if cpErr != nil {
+		_ = root.Remove(dstRel)
+		return cpErr
+	}
+	if closeErr != nil {
+		_ = root.Remove(dstRel)
+		return closeErr
+	}
+	if maxBytes > 0 && n > maxBytes {
+		_ = root.Remove(dstRel)
+		return newErr(fmt.Sprintf("file exceeds %d MB limit", maxBytes/(1024*1024)), http.StatusRequestEntityTooLarge)
+	}
+	return nil
+}
+
+func copyFileReaderLimited(in io.Reader, dst string, maxBytes int64, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -297,15 +320,25 @@ func (e *Engine) PublishSandboxFile(channelID, sandboxRelPath, title string) (As
 		return AssistantFile{}, WidgetPayload{}, newErr("sandbox unavailable", http.StatusServiceUnavailable)
 	}
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
-	absSrc, _, err := e.sandbox.ResolveWorkPath(channelID, sandboxRelPath)
+	cleanRel, err := cleanWorkRelPath(sandboxRelPath)
 	if err != nil {
 		return AssistantFile{}, WidgetPayload{}, err
 	}
-	info, err := os.Stat(absSrc)
+	root, err := e.sandbox.openWorkRoot(channelID)
+	if err != nil {
+		return AssistantFile{}, WidgetPayload{}, err
+	}
+	defer func() { _ = root.Close() }()
+	srcFile, err := root.Open(cleanRel)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return AssistantFile{}, WidgetPayload{}, newErr(fmt.Sprintf("sandbox file %q not found", sandboxRelPath), http.StatusNotFound)
 		}
+		return AssistantFile{}, WidgetPayload{}, err
+	}
+	defer func() { _ = srcFile.Close() }()
+	info, err := srcFile.Stat()
+	if err != nil {
 		return AssistantFile{}, WidgetPayload{}, err
 	}
 	if info.IsDir() {
@@ -313,16 +346,16 @@ func (e *Engine) PublishSandboxFile(channelID, sandboxRelPath, title string) (As
 	}
 	maxBytes := e.maxSandboxFileBytes()
 	if info.Size() > maxBytes {
-		return AssistantFile{}, WidgetPayload{}, newErr(fmt.Sprintf("file %q exceeds %d MB limit", filepath.Base(absSrc), e.Config().Sandbox.MaxFileMB), http.StatusRequestEntityTooLarge)
+		return AssistantFile{}, WidgetPayload{}, newErr(fmt.Sprintf("file %q exceeds %d MB limit", filepath.Base(cleanRel), e.Config().Sandbox.MaxFileMB), http.StatusRequestEntityTooLarge)
 	}
-	safeName := SanitizeFileName(filepath.Base(absSrc))
+	safeName := SanitizeFileName(filepath.Base(cleanRel))
 	id := randomHexID("file")
 	chDir := filepath.Join(e.filesDir, SanitizeFileName(channelID))
 	if err := os.MkdirAll(chDir, 0o700); err != nil {
 		return AssistantFile{}, WidgetPayload{}, err
 	}
 	dstPath := filepath.Join(chDir, id+"_"+safeName)
-	if err := copyFileLimited(absSrc, dstPath, maxBytes, 0o600); err != nil {
+	if err := copyFileReaderLimited(srcFile, dstPath, maxBytes, 0o600); err != nil {
 		return AssistantFile{}, WidgetPayload{}, err
 	}
 	sample := readHeadSample(dstPath, 512)

@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -105,8 +107,54 @@ type ghNotification struct {
 	} `json:"subject"`
 }
 
+func (e *Engine) pullHTTPClient() *http.Client {
+	if e != nil && e.inboxHTTP != nil {
+		return e.inboxHTTP
+	}
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+		tr.DialContext = safeCredentialDialContext
+	} else {
+		tr = &http.Transport{DialContext: safeCredentialDialContext}
+	}
+	return &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.Scheme != "https" {
+				return newErr("pull source redirect to non-https scheme blocked", http.StatusForbidden)
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+				return newErr("pull source cross-domain redirect blocked", http.StatusForbidden)
+			}
+			return nil
+		},
+	}
+}
+
+func (e *Engine) validatePullURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return newErr("invalid pull source URL", http.StatusBadRequest)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" && e != nil && e.inboxHTTP != nil && isLoopbackURL(rawURL) {
+		return nil
+	}
+	return newErr("pull source requires https:// URL", http.StatusForbidden)
+}
+
 func (e *Engine) pollGitHubNotifications(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {
 	endpoint := cmp.Or(strings.TrimSpace(ps.URL), defaultGitHubNotificationsURL)
+	if err := e.validatePullURL(endpoint); err != nil {
+		return err
+	}
 	cur := e.loadPullCursor(ps.Name)
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -124,7 +172,7 @@ func (e *Engine) pollGitHubNotifications(ctx context.Context, ps PullSourceConfi
 		req.Header.Set("If-None-Match", cur.ETag)
 	}
 
-	resp, err := e.sqsHTTPClient().Do(req)
+	resp, err := e.pullHTTPClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -201,6 +249,9 @@ func githubNotificationSubject(repo, apiURL string) string {
 }
 
 func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {
+	if err := e.validatePullURL(ps.URL); err != nil {
+		return err
+	}
 	cur := e.loadPullCursor(ps.Name)
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -216,7 +267,7 @@ func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token st
 	if cur.ETag != "" {
 		req.Header.Set("If-None-Match", cur.ETag)
 	}
-	resp, err := e.sqsHTTPClient().Do(req)
+	resp, err := e.pullHTTPClient().Do(req)
 	if err != nil {
 		return err
 	}

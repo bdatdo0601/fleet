@@ -68,11 +68,15 @@ type socketEnvelope struct {
 
 type eventsAPIPayload struct {
 	EventID string `json:"event_id"`
+	TeamID  string `json:"team_id"`
 	Event   struct {
 		Type        string `json:"type"`
 		Subtype     string `json:"subtype"`
 		User        string `json:"user"`
 		BotID       string `json:"bot_id"`
+		Team        string `json:"team"`
+		SourceTeam  string `json:"source_team"`
+		UserTeam    string `json:"user_team"`
 		Channel     string `json:"channel"`
 		ChannelType string `json:"channel_type"`
 		Text        string `json:"text"`
@@ -633,6 +637,9 @@ func handleAccountEnvelope(
 	if err := json.Unmarshal(env.Payload, &p); err != nil {
 		return true, fmt.Errorf("decode events_api payload: %w", err)
 	}
+	if isExternalSlackTeam(acct, p) {
+		return true, nil
+	}
 	switch p.Event.Type {
 	case "reaction_added":
 		return handleReactionSpawn(ctx, acct, cfg, p, slack, spawnFn)
@@ -667,7 +674,22 @@ func handleSlackMessageEvent(
 	return true, nil
 }
 
+func isExternalSlackTeam(acct AccountConfig, p eventsAPIPayload) bool {
+	if acct.TeamID == "" {
+		return false
+	}
+	for _, tid := range []string{p.TeamID, p.Event.Team, p.Event.SourceTeam, p.Event.UserTeam} {
+		if tid != "" && tid != acct.TeamID {
+			return true
+		}
+	}
+	return false
+}
+
 func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (events.Event, bool) {
+	if isExternalSlackTeam(acct, p) {
+		return events.Event{}, false
+	}
 	if p.Event.Subtype != "" && p.Event.Subtype != "file_share" {
 		return events.Event{}, false
 	}

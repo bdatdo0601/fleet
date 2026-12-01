@@ -35,11 +35,44 @@ func writeAgentErr(w http.ResponseWriter, status int, err error) {
 	writeAgentJSON(w, status, map[string]string{"error": err.Error()})
 }
 
-func buildSandboxAgentHandler(runner SandboxRunner) http.Handler {
-	return buildSandboxAgentHandlerWithHost(runner, NewLocalHostExecRunner())
+func sanitizeAgentHostExecRequest(req HostExecRequest, stateRoot string) (HostExecRequest, error) {
+	denied := hostDeniedPaths(stateRoot)
+	for _, wp := range req.WritablePaths {
+		clean, realPath := canonicalizeHostPath(wp)
+		if clean == "/" || realPath == "/" {
+			return HostExecRequest{}, newErr("writable path / is forbidden", http.StatusForbidden)
+		}
+		if isDeniedHostPath(wp, denied) {
+			return HostExecRequest{}, newErr("writable path is blocked by secret policy", http.StatusForbidden)
+		}
+	}
+	seen := make(map[string]struct{}, len(req.DeniedPaths)+len(denied))
+	merged := make([]string, 0, len(req.DeniedPaths)+len(denied))
+	for _, d := range append(append([]string(nil), req.DeniedPaths...), denied...) {
+		if _, ok := seen[d]; ok {
+			continue
+		}
+		seen[d] = struct{}{}
+		merged = append(merged, d)
+	}
+	req.DeniedPaths = merged
+	return req, nil
 }
 
-func registerSandboxAgentHostRoutes(mux *http.ServeMux, hostRunner HostExecRunner) {
+func validateAgentContainerWorkDir(workDir, stateRoot string) error {
+	if stateRoot == "" || strings.TrimSpace(workDir) == "" {
+		return nil
+	}
+	sandboxBase := filepath.Join(stateRoot, "sandbox")
+	_, baseResolved := canonicalizeHostPath(sandboxBase)
+	_, workResolved := canonicalizeHostPath(workDir)
+	if workResolved == baseResolved || !isPathEqualOrUnder(workResolved, baseResolved) {
+		return newErr("container work_dir must stay inside state sandbox directory", http.StatusForbidden)
+	}
+	return nil
+}
+
+func registerSandboxAgentHostRoutes(mux *http.ServeMux, hostRunner HostExecRunner, stateRoot string) {
 	if hostRunner == nil {
 		hostRunner = NewLocalHostExecRunner()
 	}
@@ -56,7 +89,12 @@ func registerSandboxAgentHostRoutes(mux *http.ServeMux, hostRunner HostExecRunne
 			writeAgentErr(w, http.StatusBadRequest, err)
 			return
 		}
-		res, err := hostRunner.ExecHost(r.Context(), req)
+		safeReq, err := sanitizeAgentHostExecRequest(req, stateRoot)
+		if err != nil {
+			writeAgentErr(w, http.StatusForbidden, err)
+			return
+		}
+		res, err := hostRunner.ExecHost(r.Context(), safeReq)
 		if err != nil {
 			writeAgentErr(w, http.StatusInternalServerError, err)
 			return
@@ -65,12 +103,12 @@ func registerSandboxAgentHostRoutes(mux *http.ServeMux, hostRunner HostExecRunne
 	})
 }
 
-func buildSandboxAgentHandlerWithHost(runner SandboxRunner, hostRunner HostExecRunner) http.Handler {
+func buildSandboxAgentHandlerWithHost(runner SandboxRunner, hostRunner HostExecRunner, stateRoot string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true, "bin": runner.FindBinary()})
 	})
-	registerSandboxAgentHostRoutes(mux, hostRunner)
+	registerSandboxAgentHostRoutes(mux, hostRunner, stateRoot)
 	mux.HandleFunc("POST /system-status", func(w http.ResponseWriter, r *http.Request) {
 		if err := runner.SystemStatus(r.Context()); err != nil {
 			writeAgentErr(w, http.StatusServiceUnavailable, err)
@@ -140,6 +178,10 @@ func buildSandboxAgentHandlerWithHost(runner SandboxRunner, hostRunner HostExecR
 			writeAgentErr(w, http.StatusBadRequest, err)
 			return
 		}
+		if err := validateAgentContainerWorkDir(req.WorkDir, stateRoot); err != nil {
+			writeAgentErr(w, http.StatusForbidden, err)
+			return
+		}
 		if err := runner.StartContainer(r.Context(), req); err != nil {
 			writeAgentErr(w, http.StatusInternalServerError, err)
 			return
@@ -198,7 +240,7 @@ func RunSandboxAgent(ctx context.Context, sockPath string, runner SandboxRunner)
 		return err
 	}
 	srv := &http.Server{
-		Handler:           buildSandboxAgentHandler(runner),
+		Handler:           buildSandboxAgentHandlerWithHost(runner, NewLocalHostExecRunner(), filepath.Dir(sockPath)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

@@ -523,3 +523,49 @@ func (e *wrappedSessionExistsErr) Error() string {
 }
 
 func (e *wrappedSessionExistsErr) Unwrap() error { return e.inner }
+
+func TestArtifactTraversalAndDeliveryIDValidation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", tmp)
+	convID := "conv-safe-1"
+	brainDir := filepath.Join(tmp, "brain", convID)
+	if err := os.MkdirAll(brainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(tmp, "outside.md")
+	if err := os.WriteFile(outside, []byte("# Secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(brainDir, "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := resolveArtifactFilePath("antigravity", "../../etc", "passwd"); err == nil {
+		t.Fatalf("expected resolveArtifactFilePath to reject '..' in rawID")
+	}
+	if _, err := resolveArtifactFilePath("antigravity", convID, "../outside.md"); err == nil {
+		t.Fatalf("expected resolveArtifactFilePath to reject '..' in relPath")
+	}
+	if _, err := resolveArtifactFilePath("antigravity", convID, "leak.md"); err == nil {
+		t.Fatalf("expected resolveArtifactFilePath to reject symlink escaping baseDir")
+	}
+	if items := CollectSessionArtifacts("antigravity", convID, ""); len(items) != 0 {
+		t.Fatalf("expected CollectSessionArtifacts to skip symlinked markdown files, got %+v", items)
+	}
+
+	d, err := New(Opts{
+		Device:      "laptop",
+		APIURL:      "http://127.0.0.1:0",
+		AgentAPIBin: "/bin/echo",
+		CodexBin:    "/bin/echo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, capErr := d.deliverAntigravityFollowUp(t.Context(), agents.NodeFollowUpParams{FullRawID: "--bad-flag"}, "hi"); capErr == nil {
+		t.Fatalf("expected deliverAntigravityFollowUp to reject leading '-' FullRawID")
+	}
+	if _, capErr := d.deliverCodexFollowUp(t.Context(), agents.NodeFollowUpParams{FullRawID: "--bad-flag"}, "hi"); capErr == nil {
+		t.Fatalf("expected deliverCodexFollowUp to reject leading '-' FullRawID")
+	}
+}

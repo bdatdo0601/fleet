@@ -711,8 +711,8 @@ func TestEffectiveChannelPolicyAndReactionOverride(t *testing.T) {
 		policy string
 		want   string
 	}{
-		{name: "empty defaults to bypass", policy: "", want: DefaultSpawnPolicy},
-		{name: "whitespace defaults to bypass", policy: "  ", want: DefaultSpawnPolicy},
+		{name: "empty defaults to auto", policy: "", want: DefaultSpawnPolicy},
+		{name: "whitespace defaults to auto", policy: "  ", want: DefaultSpawnPolicy},
 		{name: "explicit auto preserved", policy: "auto", want: "auto"},
 		{name: "explicit bypass preserved", policy: "bypass", want: "bypass"},
 		{name: "explicit safe preserved", policy: "safe", want: "safe"},
@@ -750,7 +750,7 @@ func TestEffectiveChannelPolicyAndReactionOverride(t *testing.T) {
 		ts   string
 		want string
 	}{
-		{evID: "EvDef", ch: "CDEF", ts: "100.1", want: "bypass"},
+		{evID: "EvDef", ch: "CDEF", ts: "100.1", want: "auto"},
 		{evID: "EvSafe", ch: "CSAFE", ts: "100.2", want: "safe"},
 		{evID: "EvAuto", ch: "CAUTO", ts: "100.3", want: "auto"},
 	} {
@@ -767,7 +767,7 @@ func TestEffectiveChannelPolicyAndReactionOverride(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("expected 3 spawn requests, got %d", len(got))
 	}
-	if got[0].Policy != "bypass" || got[1].Policy != "safe" || got[2].Policy != "auto" {
+	if got[0].Policy != "auto" || got[1].Policy != "safe" || got[2].Policy != "auto" {
 		t.Fatalf("unexpected policies from handleReactionSpawn: got=%q, %q, %q", got[0].Policy, got[1].Policy, got[2].Policy)
 	}
 }
@@ -1120,4 +1120,50 @@ func TestListenerNonBlockingAndSingleflightRetryCoalescing(t *testing.T) {
 
 	cancel()
 	<-doneCh
+}
+
+func TestSlackSocketDropsExternalConnectTeam(t *testing.T) {
+	acct := AccountConfig{ID: "work", TeamID: "TMAIN", AuthorizedUserID: "UADMIN"}
+	cfg := Config{
+		Channels: map[string]ChannelMapping{
+			"work:C1": {ChannelID: "C1", Device: "laptop", RepoPath: "/tmp/repo"},
+		},
+	}
+
+	var extPayload eventsAPIPayload
+	extPayload.EventID = "EvExt1"
+	extPayload.TeamID = "TEXTERNAL"
+	extPayload.Event.Type = "message"
+	extPayload.Event.User = "UEXT"
+	extPayload.Event.Team = "TEXTERNAL"
+	extPayload.Event.Channel = "C1"
+	extPayload.Event.Text = "hello from external workspace"
+	extPayload.Event.TS = "100.1"
+	if _, ok := buildSlackSocketEvent(acct, cfg, extPayload); ok {
+		t.Fatalf("expected buildSlackSocketEvent to drop event from external Slack Connect team")
+	}
+
+	rawExt, _ := json.Marshal(map[string]any{
+		"event_id": "EvExtReact",
+		"team_id":  "TMAIN",
+		"event": map[string]any{
+			"type":      "reaction_added",
+			"user":      "UADMIN",
+			"user_team": "TEXTERNAL",
+			"reaction":  "claude",
+			"item":      map[string]any{"type": "message", "channel": "C1", "ts": "100.1"},
+		},
+	})
+	spawned := false
+	ack, err := handleAccountEnvelope(t.Context(), acct, cfg, socketEnvelope{
+		EnvelopeID: "env-ext-1",
+		Type:       "events_api",
+		Payload:    rawExt,
+	}, &SlackClient{}, func(context.Context, SpawnRequest) (int, error) {
+		spawned = true
+		return http.StatusAccepted, nil
+	}, nil)
+	if !ack || err != nil || spawned {
+		t.Fatalf("expected external Connect team reaction to be ignored cleanly: ack=%v err=%v spawned=%v", ack, err, spawned)
+	}
 }

@@ -415,12 +415,26 @@ func (e *Engine) attachRenderedViewPNGs(
 	var matched []int
 	attached := 0
 	maxBytes := e.maxSandboxFileBytes()
+	resolvedWork := workDir
+	if r, err := filepath.EvalSymlinks(workDir); err == nil {
+		resolvedWork = r
+	}
+	root, err := os.OpenRoot(resolvedWork)
+	if err != nil {
+		return nil, 0
+	}
+	defer func() { _ = root.Close() }()
 	for i := range count {
-		pngPath := filepath.Join(workDir, filenameAt(i))
-		if _, sErr := os.Stat(pngPath); sErr != nil {
+		relName := filepath.Clean(strings.TrimSpace(filenameAt(i)))
+		if relName == "" || relName == "." || filepath.IsAbs(relName) || strings.HasPrefix(relName, "..") {
 			continue
 		}
-		dataURI, _, _, encErr := encodeImageFileDataURI(pngPath, "image/png", maxBytes)
+		f, oErr := root.Open(relName)
+		if oErr != nil {
+			continue
+		}
+		dataURI, _, _, encErr := encodeImageFromReader(f, relName, "image/png", maxBytes)
+		_ = f.Close()
 		if encErr != nil {
 			continue
 		}
@@ -529,21 +543,26 @@ func (e *Engine) execSandboxVaultBridgeTool(ctx context.Context, args map[string
 		if sandboxPath == "" {
 			sandboxPath = "in/" + SanitizeFileName(filepath.Base(vaultPath))
 		}
-		absDst, cleanRel, err := e.sandbox.ResolveWorkPath(tctx.ChannelID, sandboxPath)
+		cleanRel, err := cleanWorkRelPath(sandboxPath)
 		if err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(absDst), 0o755); err != nil {
+		if cleanRel == "." {
+			return nil, newErr("sandbox_path is required", http.StatusBadRequest)
+		}
+		root, err := e.sandbox.openWorkRoot(tctx.ChannelID)
+		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(absDst, data, 0o644); err != nil {
+		defer func() { _ = root.Close() }()
+		if err := writeFileInRoot(root, cleanRel, data, 0o644); err != nil {
 			return nil, err
 		}
 		return map[string]any{
 			"status":       "imported",
 			"vault":        mount.Name,
 			"vault_path":   vaultPath,
-			"sandbox_path": cleanRel,
+			"sandbox_path": filepath.ToSlash(cleanRel),
 			"size_bytes":   len(data),
 		}, nil
 	case "export":
@@ -570,7 +589,7 @@ func (e *Engine) execSandboxVaultBridgeTool(ctx context.Context, args map[string
 }
 
 func (e *Engine) execSandboxInstallPackagesTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
+	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("sandbox_install_packages is only allowed during direct user chat", http.StatusForbidden)
 	}
 	aptPkgs := normalizeStringList(strSliceArg(args, "apt_packages"))

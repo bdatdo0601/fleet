@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -287,9 +288,13 @@ func ExecWithPrompt(harness, harnessBin, promptFile string, baseArgs []string) e
 	argv = append(argv, baseArgs...)
 	switch {
 	case spec.Name == HarnessAgy:
-		argv = append(argv, "--prompt-interactive", prompt)
+		argv = append(argv, "--prompt-interactive="+prompt)
 	case spec.Name == HarnessCodex && len(baseArgs) > 0 && baseArgs[0] == "resume":
-		argv = append(argv, prompt)
+		if slices.Contains(baseArgs, "--") {
+			argv = append(argv, prompt)
+		} else {
+			argv = append(argv, "--", prompt)
+		}
 	default:
 		argv = append(argv, "--", prompt)
 	}

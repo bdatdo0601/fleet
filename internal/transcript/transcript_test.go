@@ -72,7 +72,12 @@ func TestReadFullTranscriptAntigravityPrefersFullAndUncapped(t *testing.T) {
 
 func TestReadFullTranscriptClaudePaginationAndBudget(t *testing.T) {
 	tmp := t.TempDir()
-	logPath := filepath.Join(tmp, "claude.jsonl")
+	t.Setenv("CLAUDE_CONFIG_DIR", tmp)
+	projDir := filepath.Join(tmp, "projects", "test")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(projDir, "claude.jsonl")
 	lines := []string{
 		`{"type":"user","message":{"role":"user","content":"first question"}}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file":"a.go"}},{"type":"text","text":"answer one"}]}}`,
@@ -107,5 +112,39 @@ func TestReadFullTranscriptClaudePaginationAndBudget(t *testing.T) {
 	}
 	if !budgetRes.Truncated || budgetRes.ReturnedItems != 1 || len(budgetRes.Items[0].Text) != 1200 {
 		t.Fatalf("unexpected budget result: truncated=%v items=%d len=%d", budgetRes.Truncated, budgetRes.ReturnedItems, len(budgetRes.Items[0].Text))
+	}
+}
+
+func TestResolvePathRejectsOutsideTranscriptRoots(t *testing.T) {
+	tmp := t.TempDir()
+	claudeCfg := filepath.Join(tmp, "claude")
+	projectsDir := filepath.Join(claudeCfg, "projects", "p1")
+	if err := os.MkdirAll(projectsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeCfg)
+
+	outside := filepath.Join(tmp, "outside.jsonl")
+	if err := os.WriteFile(outside, []byte(`{"type":"user","message":{"content":"secret"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolvePath("claude", outside, "", ""); got != "" {
+		t.Fatalf("expected ResolvePath to reject file outside CLAUDE_CONFIG_DIR/projects, got %q", got)
+	}
+
+	linkInside := filepath.Join(projectsDir, "link.jsonl")
+	if err := os.Symlink(outside, linkInside); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolvePath("claude", linkInside, "", ""); got != "" {
+		t.Fatalf("expected ResolvePath to reject symlink escaping projects root, got %q", got)
+	}
+
+	nonJSONL := filepath.Join(projectsDir, "secret.txt")
+	if err := os.WriteFile(nonJSONL, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolvePath("claude", nonJSONL, "", ""); got != "" {
+		t.Fatalf("expected ResolvePath to reject non-.jsonl file, got %q", got)
 	}
 }

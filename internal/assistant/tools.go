@@ -714,6 +714,10 @@ func (e *Engine) dispatchExternalMCPTool(ctx context.Context, name string, args 
 	return e.callExternalMCPWithElicitation(ctx, name, args, tctx.BypassHITL)
 }
 
+func isUntrustedEventTurn(tctx *toolExecContext) bool {
+	return tctx != nil && (tctx.Source == "event" || tctx.Source == "event_batch")
+}
+
 func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if e.deps == nil {
 		return nil, newErr("fleet dependencies unavailable", http.StatusServiceUnavailable)
@@ -739,22 +743,9 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 		res, err := e.deps.ListSessionEvents(strArg(args, "agent_id"), strSliceArg(args, "kinds"), intArg(args, "limit", 30))
 		return res, true, err
 	case "fleet_session_artifacts":
-		kind := strArg(args, "kind")
-		if kind == "" && strArg(args, "path") == "" && !boolArg(args, "final_only") && intArg(args, "last_n", 0) == 0 {
-			res, err := e.deps.ListSessionArtifacts(strArg(args, "agent_id"))
-			return res, true, err
-		}
-		res, err := e.deps.ReadSessionArtifact(ctx, strArg(args, "agent_id"), cmp.Or(kind, "artifact"), strArg(args, "path"), boolArg(args, "final_only"), intArg(args, "last_n", 0), intArg(args, "max_chars", 0))
-		return res, true, err
+		return e.execFleetSessionArtifactsTool(ctx, args)
 	case "fleet_session_note":
-		body := strArg(args, "body")
-		action := strings.ToLower(cmp.Or(strArg(args, "action"), ""))
-		if action == "add" || (action == "" && body != "") {
-			res, err := e.deps.AddSessionNote(strArg(args, "agent_id"), "assistant:"+cmp.Or(tctx.ChannelID, "general"), body)
-			return res, true, err
-		}
-		res, err := e.deps.ListSessionNotes(strArg(args, "agent_id"), intArg(args, "limit", 30))
-		return res, true, err
+		return e.execFleetSessionNoteTool(args, tctx)
 	case "fleet_agent_transcript":
 		res, err := e.deps.FetchAgentTranscript(ctx, AgentTranscriptRequest{
 			Target:    strArg(args, "agent_id"),
@@ -767,9 +758,15 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 		})
 		return res, true, err
 	case "fleet_follow_up":
+		if isUntrustedEventTurn(tctx) {
+			return nil, true, newErr("fleet_follow_up is forbidden during event-triggered turns", http.StatusForbidden)
+		}
 		res, err := e.deps.FollowUpAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "message"), strArg(args, "mode"))
 		return res, true, err
 	case "fleet_ask_agent":
+		if isUntrustedEventTurn(tctx) {
+			return nil, true, newErr("fleet_ask_agent is forbidden during event-triggered turns", http.StatusForbidden)
+		}
 		res, err := e.deps.AskAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "question"), float64(intArg(args, "timeout_sec", 30)))
 		return res, true, err
 	case "fleet_watch_agent":
@@ -786,6 +783,27 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 	}
 }
 
+func (e *Engine) execFleetSessionArtifactsTool(ctx context.Context, args map[string]any) (any, bool, error) {
+	kind := strArg(args, "kind")
+	if kind == "" && strArg(args, "path") == "" && !boolArg(args, "final_only") && intArg(args, "last_n", 0) == 0 {
+		res, err := e.deps.ListSessionArtifacts(strArg(args, "agent_id"))
+		return res, true, err
+	}
+	res, err := e.deps.ReadSessionArtifact(ctx, strArg(args, "agent_id"), cmp.Or(kind, "artifact"), strArg(args, "path"), boolArg(args, "final_only"), intArg(args, "last_n", 0), intArg(args, "max_chars", 0))
+	return res, true, err
+}
+
+func (e *Engine) execFleetSessionNoteTool(args map[string]any, tctx *toolExecContext) (any, bool, error) {
+	body := strArg(args, "body")
+	action := strings.ToLower(cmp.Or(strArg(args, "action"), ""))
+	if action == "add" || (action == "" && body != "") {
+		res, err := e.deps.AddSessionNote(strArg(args, "agent_id"), "assistant:"+cmp.Or(tctx.ChannelID, "general"), body)
+		return res, true, err
+	}
+	res, err := e.deps.ListSessionNotes(strArg(args, "agent_id"), intArg(args, "limit", 30))
+	return res, true, err
+}
+
 func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	switch name {
 	case "fleet_events_list":
@@ -795,7 +813,7 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 	case "fleet_system_health":
 		return e.deps.SystemHealth()
 	case "fleet_memory_proposals":
-		return e.execFleetMemoryProposalsTool(args)
+		return e.execFleetMemoryProposalsTool(args, tctx)
 	case "fleet_list_paths":
 		return e.deps.ListPaths(strArg(args, "device"), strArg(args, "query"), intArg(args, "limit", 30))
 	case "fleet_memory_search":
@@ -803,6 +821,9 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 	case "fleet_memory_get":
 		return e.deps.MemoryGet(strArg(args, "scope"), strArg(args, "key"))
 	case "fleet_memory_set":
+		if isUntrustedEventTurn(tctx) {
+			return nil, newErr("fleet_memory_set is forbidden during event-triggered turns", http.StatusForbidden)
+		}
 		return e.deps.MemorySet(strArg(args, "scope"), strArg(args, "key"), strArg(args, "kind"), strArg(args, "tier"), strArg(args, "summary"), strArg(args, "body"))
 	case "fleet_slack_channels":
 		return e.deps.SlackChannels(ctx, strArg(args, "account"), boolArg(args, "include_all"), intArg(args, "limit", 50))
@@ -954,7 +975,7 @@ func (e *Engine) dispatchSkillTool(ctx context.Context, name string, args map[st
 		}
 		return e.execSkillReadTool(ctx, v, args, tctx)
 	case "skill_write":
-		if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
+		if tctx.Source != "chat" && tctx.Source != "approval" {
 			return nil, newErr("skill_write is only allowed during direct user chat", http.StatusForbidden)
 		}
 		v, err := e.vault()
@@ -1041,6 +1062,10 @@ func (e *Engine) execVaultWriteTool(ctx context.Context, name string, args map[s
 		return nil, newErr(fmt.Sprintf("vault %q is read-only", mount.Name), http.StatusForbidden)
 	}
 	rel := strArg(args, "path")
+	cleanRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel))), "/")
+	if isUntrustedEventTurn(tctx) && (cleanRel == "_agent" || strings.HasPrefix(cleanRel, "_agent/") || cleanRel == "_skills" || strings.HasPrefix(cleanRel, "_skills/")) {
+		return nil, newErr("modifying _agent/ or _skills/ is forbidden during event-triggered turns", http.StatusForbidden)
+	}
 	if !tctx.BypassHITL && !IsAutoWritable(rel, mount.AutoWriteDirs) {
 		return nil, &approvalRequiredError{
 			ToolName:  name,
@@ -1139,6 +1164,9 @@ func (e *Engine) execTranscribeAudioTool(ctx context.Context, args map[string]an
 func (e *Engine) dispatchAutomationTool(ctx context.Context, name string, args map[string]any, tctx *toolExecContext) (any, error) {
 	switch name {
 	case "timer_schedule":
+		if isUntrustedEventTurn(tctx) {
+			return nil, newErr("timer_schedule is forbidden during event-triggered turns", http.StatusForbidden)
+		}
 		return e.store.UpsertTimer(Timer{
 			ChannelID:       cmp.Or(strArg(args, "channel_id"), "briefing"),
 			Name:            strArg(args, "name"),
@@ -1420,6 +1448,16 @@ func (e *Engine) prepareOPRefCredentialRequest(ctx context.Context, opRef string
 	if err != nil {
 		return CredentialHTTPRequest{}, err
 	}
+	matchedRef := false
+	for _, f := range meta.Fields {
+		if strings.TrimSpace(f.Reference) == strings.TrimSpace(opRef) {
+			matchedRef = true
+			break
+		}
+	}
+	if !matchedRef {
+		return CredentialHTTPRequest{}, newErr("op_ref does not belong to the specified 1Password item", http.StatusForbidden)
+	}
 	var allowed []string
 	for _, rawURL := range meta.URLs {
 		if u, uErr := url.Parse(rawURL); uErr == nil && u.Hostname() != "" {
@@ -1481,7 +1519,7 @@ func (e *Engine) prepareCredentialHTTPRequest(ctx context.Context, args map[stri
 	return out, nil, err
 }
 
-func (e *Engine) writeCredentialResponseToSandbox(res CredentialHTTPBinaryResult, secrets []string, absDst, cleanRel, decodeField string, maxBytes int64) (any, error) {
+func (e *Engine) writeCredentialResponseToSandbox(channelID string, res CredentialHTTPBinaryResult, secrets []string, cleanRel, decodeField string, maxBytes int64) (any, error) {
 	if res.Status >= 400 {
 		return nil, newErr(fmt.Sprintf("HTTP %d saving to sandbox: %s", res.Status, truncateText(scrubAllSecrets(string(res.Body), secrets), 400)), http.StatusBadGateway)
 	}
@@ -1507,10 +1545,12 @@ func (e *Engine) writeCredentialResponseToSandbox(res CredentialHTTPBinaryResult
 	if int64(len(outBytes)) > maxBytes {
 		return nil, newErr(fmt.Sprintf("decoded file exceeds %d MB sandbox file limit", e.Config().Sandbox.MaxFileMB), http.StatusRequestEntityTooLarge)
 	}
-	if err := os.MkdirAll(filepath.Dir(absDst), 0o755); err != nil {
+	root, err := e.sandbox.openWorkRoot(channelID)
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(absDst, outBytes, 0o644); err != nil {
+	defer func() { _ = root.Close() }()
+	if err := writeFileInRoot(root, filepath.FromSlash(cleanRel), outBytes, 0o644); err != nil {
 		return nil, err
 	}
 	mimeType := detectFileMIME(cleanRel, res.ContentType, outBytes[:min(512, len(outBytes))])
@@ -1531,7 +1571,7 @@ func (e *Engine) execCredentialHTTPTool(ctx context.Context, args map[string]any
 	if decodeField != "" && saveTo == "" {
 		return nil, newErr("decode_json_base64_field requires save_to_sandbox", http.StatusBadRequest)
 	}
-	absDst, cleanRel, err := e.resolveSandboxSaveTarget(tctx, saveTo)
+	_, cleanRel, err := e.resolveSandboxSaveTarget(tctx, saveTo)
 	if err != nil {
 		return nil, err
 	}
@@ -1565,7 +1605,7 @@ func (e *Engine) execCredentialHTTPTool(ctx context.Context, args map[string]any
 			"body":         scrubAllSecrets(string(res.Body), secrets),
 		}, nil
 	}
-	return e.writeCredentialResponseToSandbox(res, secrets, absDst, cleanRel, decodeField, maxBytes)
+	return e.writeCredentialResponseToSandbox(tctx.ChannelID, res, secrets, cleanRel, decodeField, maxBytes)
 }
 
 func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
@@ -1720,12 +1760,15 @@ func (e *Engine) execFleetEventsListTool(args map[string]any) (any, error) {
 	})
 }
 
-func (e *Engine) execFleetMemoryProposalsTool(args map[string]any) (any, error) {
+func (e *Engine) execFleetMemoryProposalsTool(args map[string]any, tctx *toolExecContext) (any, error) {
 	action := strings.ToLower(cmp.Or(strArg(args, "action"), "list"))
 	switch action {
 	case "list":
 		return e.deps.ListMemoryProposals(strArg(args, "status"), intArg(args, "limit", 30))
 	case "approve":
+		if isUntrustedEventTurn(tctx) {
+			return nil, newErr("approving memory proposals is forbidden during event-triggered turns", http.StatusForbidden)
+		}
 		id := int64(intArg(args, "proposal_id", 0))
 		if id <= 0 {
 			return nil, newErr("proposal_id is required", http.StatusBadRequest)
@@ -2130,7 +2173,7 @@ func (e *Engine) execMCPOAuthConnectTool(args map[string]any, tctx *toolExecCont
 }
 
 func (e *Engine) execMCPConfigureTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
+	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("mcp_configure is only allowed during direct user chat", http.StatusForbidden)
 	}
 	cur := e.Config()
@@ -2217,7 +2260,7 @@ func (e *Engine) populateConfiguredMCPResult(ctx context.Context, srv MCPServerC
 }
 
 func (e *Engine) execMCPRemoveTool(args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
+	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("mcp_remove is only allowed during direct user chat", http.StatusForbidden)
 	}
 	name := strings.ToLower(strArg(args, "name"))
@@ -2255,7 +2298,7 @@ func (e *Engine) execMCPRemoveTool(args map[string]any, rawArgs string, tctx *to
 }
 
 func (e *Engine) execSkillInstallTool(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
+	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("skill_install is only allowed during direct user chat", http.StatusForbidden)
 	}
 	source := strArg(args, "source")
@@ -2333,7 +2376,7 @@ func (e *Engine) execSkillInstallTool(ctx context.Context, args map[string]any, 
 }
 
 func (e *Engine) execSkillRemoveTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" && !tctx.BypassHITL {
+	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("skill_remove is only allowed during direct user chat", http.StatusForbidden)
 	}
 	name := strings.TrimSpace(strArg(args, "name"))

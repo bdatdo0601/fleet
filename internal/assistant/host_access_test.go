@@ -680,3 +680,36 @@ func TestToolRoutingPromptAndSkillGuidance(t *testing.T) {
 		t.Fatalf("expected fleet_spawn_agent description to clarify boundaries, got: %s", spawnDesc)
 	}
 }
+
+func TestHostExecSecurityHardening(t *testing.T) {
+	for _, argv := range [][]string{
+		{"/usr/bin/../sbin/chown"},
+		{"git", "diff", "--no-index", "/etc/passwd", "/etc/hosts"},
+		{"git", "branch", "-D", "main"},
+		{"brew", "info", "/tmp/evil.rb"},
+	} {
+		if isSafeReadOnlyArgv(argv, nil) {
+			t.Fatalf("expected isSafeReadOnlyArgv to reject %v", argv)
+		}
+	}
+
+	prof, err := BuildSeatbeltProfile(HostExecRequest{
+		AllowNetwork: true,
+		DeniedSockets: []string{
+			"/tmp/sandbox.sock",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(AllowNetwork) failed: %v", err)
+	}
+	for _, want := range []string{
+		"(deny network-outbound",
+		`(remote ip "localhost:*")`,
+		`(remote tcp "*:`,
+		`(literal "/tmp/sandbox.sock")`,
+	} {
+		if !strings.Contains(prof, want) {
+			t.Fatalf("expected Seatbelt profile to contain %q, got:\n%s", want, prof)
+		}
+	}
+}

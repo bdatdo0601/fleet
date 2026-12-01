@@ -861,6 +861,13 @@ func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string,
 		})
 		return
 	}
+	if containsAutoApproveSlashDirective(value) {
+		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+			"type": 4,
+			"data": map[string]any{"content": "Blocked privileged directive in choice.", "flags": 64},
+		})
+		return
+	}
 	_, _, inserted, qErr := e.EnqueueExternalMessageReply(msg.ChannelID, value, "discord", "choice:"+inter.ID, nil, msg.ID)
 	if qErr != nil {
 		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{

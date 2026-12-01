@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,14 +240,19 @@ func ParseClaudeMemoryFile(path string) (*ParsedMemory, error) {
 	if strings.EqualFold(filepath.Base(path), "MEMORY.md") {
 		return nil, nil
 	}
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if fi.IsDir() {
+	if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return nil, nil
 	}
-	rawBytes, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	rawBytes, err := io.ReadAll(io.LimitReader(f, MaxBodyBytes*4))
 	if err != nil {
 		return nil, err
 	}
@@ -643,13 +649,13 @@ func SaveContextCache(cacheDir, repo, rendered string, uid, gid *int) error {
 	defer contextCacheMu.Unlock()
 
 	lockPath := filepath.Join(cacheDir, "memory-context.lock")
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = lockFile.Close() }()
 	if os.Geteuid() == 0 && uid != nil && gid != nil {
-		_ = os.Chown(lockPath, *uid, *gid)
+		_ = lockFile.Chown(*uid, *gid)
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
 		return err

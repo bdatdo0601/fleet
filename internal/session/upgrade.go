@@ -205,6 +205,9 @@ func collectTmuxUpgradeTargets(spec Spec) ([]*tmuxUpgradeTarget, error) {
 			if !ok || st.ID == "" {
 				return nil, fmt.Errorf("missing conversation ID in %s", sess)
 			}
+			if err := ValidateRawSessionID(st.ID); err != nil {
+				return nil, fmt.Errorf("invalid conversation ID in %s: %w", sess, err)
+			}
 			if st.Directory == "" {
 				return nil, fmt.Errorf("missing directory in %s", sess)
 			}

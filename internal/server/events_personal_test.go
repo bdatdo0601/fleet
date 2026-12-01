@@ -222,3 +222,58 @@ func TestSessionHandoffRoutesAndAuth(t *testing.T) {
 		t.Fatalf("POST /v1/sessions/handoff failed: %d (%s)", st, string(b))
 	}
 }
+
+func TestManagedEventWatchAndNotesBoundaries(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// Admin publishes an infra event and devices publish sessions.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{
+		"type":"infra.alert","severity":"critical","source":"core","actor":"lighthouse","title":"admin-only secret event"
+	}`, nil, ""); st != http.StatusAccepted && st != http.StatusOK {
+		t.Fatalf("admin POST /v1/events failed: %d", st)
+	}
+	if _, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{Harness: "claude", RawID: "off-1", State: "working", CWD: "/tmp/o"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Agents.ApplyNodeEvent("laptop", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{Harness: "claude", RawID: "lap-1", State: "working", CWD: "/tmp/l"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+
+	// 1. Managed device cannot emit non-external.* or severity=critical events.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{"type":"infra.alert","title":"spoof"}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-external event from managed device, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{"type":"external.alert","severity":"critical","title":"page"}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for critical severity from managed device, got %d", st)
+	}
+
+	// 2. Managed device GET /v1/events does not see admin/core or other-device events.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/events", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), "admin-only secret event") {
+		t.Fatalf("expected managed GET /v1/events scoped away from admin events, got %d (%s)", st, string(b))
+	}
+
+	// 3. Managed device cannot create assistant:* watches or cross-device watches.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodPost, `{
+		"watcher_device":"assistant","session_id":"assistant:general","target":"office:claude:off-1"
+	}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 creating assistant watch from managed device, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodPost, `{
+		"watcher_device":"laptop","session_id":"laptop:claude:lap-1","target":"office:claude:off-1"
+	}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 creating cross-device watch from managed device, got %d", st)
+	}
+
+	// 4. Managed device cannot post notes onto another device's session.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/laptop:claude:lap-1/notes", http.MethodPost, `{"note":"tamper"}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 posting note on cross-device session, got %d", st)
+	}
+}

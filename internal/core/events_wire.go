@@ -70,7 +70,7 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 }
 
 func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition) {
-	if f.Events == nil {
+	if f.Events == nil || w.WatcherDevice != agents.AssistantDevice {
 		return
 	}
 	channelID, ok := agents.ParseAssistantTarget(w.WatcherSession)

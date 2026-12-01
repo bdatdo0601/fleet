@@ -34,22 +34,26 @@ func normalizeMIMEType(raw string) string {
 }
 
 func encodeImageFileDataURI(absPath, mimeHint string, maxFileBytes int64) (dataURI, outMIME string, sizeBytes int64, err error) {
-	if maxFileBytes <= 0 {
-		maxFileBytes = DefaultSandboxMaxFileMB * 1024 * 1024
-	}
 	f, err := os.Open(absPath)
 	if err != nil {
 		return "", "", 0, err
 	}
 	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	return encodeImageFromReader(f, absPath, mimeHint, maxFileBytes)
+}
+
+func encodeImageFromReader(r io.Reader, nameHint, mimeHint string, maxFileBytes int64) (dataURI, outMIME string, sizeBytes int64, err error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = DefaultSandboxMaxFileMB * 1024 * 1024
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxFileBytes+1))
 	if err != nil {
 		return "", "", 0, err
 	}
 	if int64(len(raw)) > maxFileBytes {
 		return "", "", 0, newErr(fmt.Sprintf("image exceeds %d MB read limit", maxFileBytes/(1024*1024)), http.StatusRequestEntityTooLarge)
 	}
-	dataURI, outMIME, err = encodeImageBytesDataURI(raw, cmpMIMEType(mimeHint, absPath, raw))
+	dataURI, outMIME, err = encodeImageBytesDataURI(raw, cmpMIMEType(mimeHint, nameHint, raw))
 	if err != nil {
 		return "", "", int64(len(raw)), err
 	}

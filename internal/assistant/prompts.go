@@ -68,16 +68,35 @@ func parseTurnDirectivesFull(text string, aliases map[string]string) turnDirecti
 	return res
 }
 
+func containsAutoApproveSlashDirective(text string) bool {
+	for tok := range strings.FieldsSeq(strings.TrimSpace(text)) {
+		if !strings.HasPrefix(tok, "/") {
+			break
+		}
+		if isAutoApproveDirective(strings.ToLower(strings.TrimPrefix(tok, "/"))) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseTurnDirectives(text string, aliases map[string]string) (model string, autoApprove bool, cleaned string) {
 	d := parseTurnDirectivesFull(text, aliases)
 	return d.Model, d.AutoApprove, d.Cleaned
 }
 
 func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, source, userText, explicit string, tail []Message, skills []Skill, opts turnOptions) turnRoute {
-	dirs := parseTurnDirectivesFull(userText, cfg.Models.Aliases)
-	slashModel, slashAutoApprove, cleanText := dirs.Model, dirs.AutoApprove, dirs.Cleaned
+	var slashModel string
+	var slashAutoApprove bool
+	var notifyOnDone bool
+	cleanText := userText
+	if source == "chat" {
+		dirs := parseTurnDirectivesFull(userText, cfg.Models.Aliases)
+		slashModel, slashAutoApprove, cleanText = dirs.Model, dirs.AutoApprove, dirs.Cleaned
+		notifyOnDone = dirs.NotifyOnDone
+	}
 	bypassHITL := cfg.AutoApprove || opts.AutoApprove || slashAutoApprove || (opts.TriggerSource == "discord" && cfg.Discord.AutoApprove)
-	notifyOnDone := opts.NotifyOnDone || dirs.NotifyOnDone
+	notifyOnDone = opts.NotifyOnDone || notifyOnDone
 	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit))
 	if chosen == "" {
 		for _, sk := range skills {

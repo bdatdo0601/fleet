@@ -270,6 +270,9 @@ func (d *Daemon) followUpUnavailable(provider string, p agents.NodeFollowUpParam
 }
 
 func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
+	if err := session.ValidateRawSessionID(p.FullRawID); err != nil {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, err.Error())
+	}
 	bin := cmp.Or(d.opts.AgentAPIBin, FindAgentAPIBinary())
 	if bin == "" {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, "agentapi binary not found on node")
@@ -278,7 +281,7 @@ func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFo
 	if p.From != "" {
 		title = agents.TruncateRunes("Fleet follow-up from "+p.From, 80)
 	}
-	cmd := []string{bin, "send-message", "--title=" + title, p.FullRawID, text}
+	cmd := []string{bin, "send-message", "--title=" + title, "--", p.FullRawID, text}
 	if rc, detail := d.runDeliveryCmd(ctx, cmd); rc != 0 {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, cmp.Or(detail, fmt.Sprintf("agentapi exited %d", rc)))
 	}
@@ -286,11 +289,14 @@ func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFo
 }
 
 func (d *Daemon) deliverCodexFollowUp(ctx context.Context, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
+	if err := session.ValidateRawSessionID(p.FullRawID); err != nil {
+		return agents.NodeFollowUpResult{}, d.followUpUnavailable("codex", p, err.Error())
+	}
 	bin := cmp.Or(d.opts.CodexBin, FindCodexBinary())
 	if bin == "" {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("codex", p, "codex binary not found on node")
 	}
-	cmd := []string{bin, "queue", "--thread", p.FullRawID, "--message", text, "--resume"}
+	cmd := []string{bin, "queue", "--thread=" + p.FullRawID, "--message=" + text, "--resume"}
 	if rc, detail := d.runDeliveryCmd(ctx, cmd); rc != 0 {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("codex", p, cmp.Or(detail, fmt.Sprintf("codex queue exited %d", rc)))
 	}

@@ -32,6 +32,22 @@ func FileSHA256(path string) (string, int64, error) {
 
 // SmokeTestBinary verifies binPath executes `<binPath> version` and exits 0.
 func SmokeTestBinary(binPath string) error {
+	return SmokeTestBinaryAsOwner(binPath, "")
+}
+
+// SmokeTestBinaryAsOwner verifies binPath executes `<binPath> version` as owner (when running as root) and exits 0.
+func SmokeTestBinaryAsOwner(binPath, owner string) error {
+	if IsRoot() && strings.TrimSpace(owner) != "" {
+		out, errOut, err := RunAsOwner(owner, "", nil, 10*time.Second, binPath, "version")
+		combined := strings.TrimSpace(out + "\n" + errOut)
+		if err != nil {
+			return fmt.Errorf("smoke test `%s version` failed: %w (%s)", binPath, err, combined)
+		}
+		if !strings.Contains(out, "fleet ") {
+			return fmt.Errorf("smoke test `%s version` returned unexpected output: %q", binPath, combined)
+		}
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, binPath, "version").CombinedOutput()
@@ -127,10 +143,15 @@ func copyFileAtomic(src, dst string, mode os.FileMode) error {
 // InstallBinaryAtomic smoke-tests srcPath, saves a .prev backup if targetPath exists,
 // atomically replaces targetPath, updates symlinkPath, and allowlists the binary in macOS ALF.
 func InstallBinaryAtomic(srcPath, targetPath, symlinkPath string) (string, error) {
+	return InstallBinaryAtomicForOwner(srcPath, targetPath, symlinkPath, "")
+}
+
+// InstallBinaryAtomicForOwner is like InstallBinaryAtomic, running the smoke test as owner when running as root.
+func InstallBinaryAtomicForOwner(srcPath, targetPath, symlinkPath, smokeOwner string) (string, error) {
 	if targetPath == "" {
 		targetPath = paths.InstalledBinaryPath()
 	}
-	if err := SmokeTestBinary(srcPath); err != nil {
+	if err := SmokeTestBinaryAsOwner(srcPath, smokeOwner); err != nil {
 		return "", err
 	}
 	prevPath := ""

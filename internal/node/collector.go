@@ -56,7 +56,7 @@ func scanMarkdownDir(dir, prefix string, limit int) []agents.ArtifactInfo {
 	}
 	var out []agents.ArtifactInfo
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
 			continue
 		}
 		full := filepath.Join(dir, ent.Name())
@@ -96,6 +96,9 @@ func CollectSessionArtifacts(harness, rawID, _ string) []agents.ArtifactInfo {
 	}
 	switch norm {
 	case "antigravity":
+		if session.ValidateRawSessionID(rawID) != nil {
+			return nil
+		}
 		brainDir := filepath.Join(session.AgyAppDataDir(), "brain", rawID)
 		return scanMarkdownDir(brainDir, "", 32)
 	case "claude":
@@ -128,6 +131,9 @@ func resolveArtifactFilePath(harness, rawID, relPath string) (string, error) {
 	var baseDir string
 	switch norm {
 	case "antigravity":
+		if err := session.ValidateRawSessionID(rawID); err != nil {
+			return "", err
+		}
 		baseDir = filepath.Join(session.AgyAppDataDir(), "brain", rawID)
 	case "claude":
 		home, _ := os.UserHomeDir()
@@ -142,7 +148,15 @@ func resolveArtifactFilePath(harness, rawID, relPath string) (string, error) {
 	if err1 != nil || err2 != nil || !strings.HasPrefix(absFull, absBase+string(filepath.Separator)) {
 		return "", fmt.Errorf("artifact path escapes base directory")
 	}
-	return absFull, nil
+	realBase, err1 := filepath.EvalSymlinks(absBase)
+	realFull, err2 := filepath.EvalSymlinks(absFull)
+	if err1 != nil || err2 != nil {
+		return "", fmt.Errorf("resolve artifact path: %w", cmp.Or(err1, err2))
+	}
+	if !strings.HasPrefix(realFull, realBase+string(filepath.Separator)) {
+		return "", fmt.Errorf("artifact symlink escapes base directory")
+	}
+	return realFull, nil
 }
 
 // CollectGitInfo returns (repo, branch, shortStatus, diffStat) for cwd.

@@ -788,7 +788,7 @@ func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *tes
 	}
 }
 
-func TestSpawnAgentSlackDefaultPolicyBypass(t *testing.T) {
+func TestSpawnAgentSlackDefaultPolicyAuto(t *testing.T) {
 	f, tmp, _ := newTestFleet(t)
 	_, lapPub := makeKeypair(t, tmp, "laptop")
 	if _, err := f.Approve(ApproveOpts{
@@ -831,7 +831,7 @@ func TestSpawnAgentSlackDefaultPolicyBypass(t *testing.T) {
 		policy string
 		want   string
 	}{
-		{name: "slack_default_bypass", source: "slack", policy: "", want: "bypass"},
+		{name: "slack_default_auto", source: "slack", policy: "", want: "auto"},
 		{name: "slack_explicit_safe", source: "slack", policy: "safe", want: "safe"},
 		{name: "slack_explicit_auto", source: "slack", policy: "auto", want: "auto"},
 		{name: "ui_default_auto", source: "ui", policy: "", want: "auto"},
