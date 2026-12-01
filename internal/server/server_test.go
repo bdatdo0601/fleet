@@ -93,7 +93,7 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	if syncRes.Name != "lighthouse" || syncRes.IP != "10.213.0.1" || syncRes.BinarySHA256 != "" {
+	if syncRes.Name != "lighthouse" || syncRes.IP != "10.213.0.1" || syncRes.ReleaseManifest != "" {
 		t.Fatalf("unexpected initial sync: %+v", syncRes)
 	}
 	lhDev, _ := f.Registry.Get("lighthouse")
@@ -132,7 +132,7 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/sync?os=darwin&arch=arm64", nil, 5*time.Second, nil, &syncWithBin); err != nil {
 		t.Fatal(err)
 	}
-	if syncWithBin.BinarySHA256 != shaHex || syncWithBin.BinaryVersion != "go/1234567" || syncWithBin.ReleaseManifest != string(manifestBytes) || syncWithBin.ReleaseSignature == "" {
+	if syncWithBin.BinaryVersion != "go/1234567" || syncWithBin.ReleaseManifest != string(manifestBytes) || syncWithBin.ReleaseSignature == "" {
 		t.Fatalf("expected signed release metadata in sync, got %+v", syncWithBin)
 	}
 	if _, err := release.VerifyWithKeys([]byte(syncWithBin.ReleaseManifest), syncWithBin.ReleaseSignature, f.ReleaseKeys); err != nil {

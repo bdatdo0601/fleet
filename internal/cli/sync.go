@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -137,14 +135,6 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 			}
 		}
 	}
-	if system.LegacyNebulaActive() {
-		// Homebrew nebula still runs and reads its own directory: keep it fed with the same config.
-		if mirrored, err := system.MirrorConfigToLegacy(); err != nil {
-			return err
-		} else if mirrored && !slices.Contains(changed, "config.yml") {
-			changed = append(changed, "config.yml")
-		}
-	}
 	actionNote := ""
 	if len(changed) > 0 {
 		actionNote = reloadNebulaForChange(cio, stamp, cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent))
@@ -160,7 +150,7 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 // reloadNebulaForChange reloads (SIGHUP) the active nebula service after a file change, or restarts it when
 // the change touches a section nebula cannot reload. It returns a note for the sync log.
 func reloadNebulaForChange(cio *IO, stamp string, needRestart bool) string {
-	label := system.ActiveNebulaLabel()
+	label := paths.NebulaLabel
 	if !system.LaunchdLoaded(label) {
 		return ""
 	}
@@ -210,7 +200,7 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 	if req == nil {
 		return false
 	}
-	label := system.ActiveNebulaLabel()
+	label := paths.NebulaLabel
 	var rErr error
 	if !system.LaunchdLoaded(label) {
 		rErr = fmt.Errorf("nebula launchd service is not loaded")
@@ -366,7 +356,6 @@ func cmdSync(args []string, cio *IO) error {
 	if !system.IsRoot() {
 		return fmt.Errorf("fleet sync runs as root (launchd does this every 5 minutes; or: sudo fleet sync)")
 	}
-	copyLegacyNodeFiles(cio)
 	node, err := client.LoadNode()
 	if err != nil {
 		return err
@@ -386,6 +375,9 @@ func cmdSync(args []string, cio *IO) error {
 
 	if !*noUpdate && isLighthouse {
 		updateLighthouseRelease(cio, stamp, node, *force, lhWatch)
+	}
+	if isLighthouse {
+		restartStaleLighthouseDaemons(cio, stamp)
 	}
 
 	payload, ok, err := waitSyncPayload(cio, node.API, stamp, *waitSec)
@@ -420,18 +412,6 @@ func cmdSync(args []string, cio *IO) error {
 	return nil
 }
 
-// copyLegacyNodeFiles copies fleet.json (and the rest of the nebula config) out of the Homebrew prefix
-// before sync reads it, so the first run of this binary on a Mac still using the Homebrew layout can load
-// its node identity even if the later nebula download or service swap fails.
-func copyLegacyNodeFiles(cio *IO) {
-	if !system.NeedsNebulaMigration() {
-		return
-	}
-	if err := system.CopyLegacyNebulaFiles(); err != nil {
-		cio.printf("%s nebula config copy warning: %v\n", time.Now().Format("2006-01-02T15:04:05"), err)
-	}
-}
-
 // updateLighthouseRelease installs and mirrors the latest signed release, then re-execs the new binary.
 func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, force bool, lhWatch []string) {
 	updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
@@ -450,20 +430,24 @@ func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, forc
 	}
 }
 
-// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin. On a Mac that still runs the
-// Homebrew nebula service it only moves config into the root-owned directory: sync never stops or replaces a
-// running nebula, because a failed swap on an unattended Mac would cut it off the mesh. `fleet nebula switch`
-// does the swap explicitly.
+// restartStaleLighthouseDaemons restarts lighthouse daemons that still run a replaced fleet binary.
+func restartStaleLighthouseDaemons(cio *IO, stamp string) {
+	restarted, err := system.RestartStaleDaemons(paths.InstalledBinaryPath(),
+		paths.ServeLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel)
+	if len(restarted) > 0 {
+		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
+	}
+	if err != nil {
+		cio.printf("%s daemon restart warning: %v\n", stamp, err)
+	}
+}
+
+// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and the fleet nebula
+// LaunchDaemon installed.
 func syncNebulaRuntime(cio *IO, stamp string) error {
 	changed, err := system.EnsureNebula()
 	if err != nil {
 		return err
-	}
-	if system.LegacyNebulaActive() {
-		if changed {
-			cio.printf("%s nebula still runs from Homebrew; run `sudo fleet nebula switch` to move it to %s\n", stamp, paths.InstalledNebulaPath())
-		}
-		return system.CopyLegacyNebulaFiles()
 	}
 	if changed {
 		cio.printf("%s installed nebula %s\n", stamp, release.Nebula.Version)
@@ -477,11 +461,6 @@ func syncNebulaRuntime(cio *IO, stamp string) error {
 	return nil
 }
 
-// meshReachable reports whether the lighthouse answers a ping through the tunnel.
-func meshReachable() bool {
-	return exec.Command("/sbin/ping", "-c", "1", "-t", "2", paths.LighthouseIP).Run() == nil
-}
-
 func cmdStatus(args []string, cio *IO) error {
 	if err := parseFlagsNoPositional("status", args); err != nil {
 		return err
@@ -493,7 +472,7 @@ func cmdStatus(args []string, cio *IO) error {
 	cio.printf("device:      %s\n", node.Name)
 	cio.printf("api:         %s\n", node.API)
 	cio.printf("version:     %s\n", version.String())
-	nebLabel := system.ActiveNebulaLabel()
+	nebLabel := paths.NebulaLabel
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	for _, label := range []string{nebLabel, paths.SyncLabel, paths.ServeLabel, paths.DDNSLabel} {
 		if (label == paths.ServeLabel || label == paths.DDNSLabel) && !isLighthouse {

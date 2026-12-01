@@ -166,7 +166,7 @@ func refreshLighthouseConfigAndNebula(cio *IO, fleet *core.Fleet) {
 		return
 	}
 	if wrote {
-		if label := system.ActiveNebulaLabel(); system.LaunchdLoaded(label) {
+		if label := paths.NebulaLabel; system.LaunchdLoaded(label) {
 			if rErr := system.Reload(label); rErr != nil {
 				if rsErr := system.RestartService(label); rsErr != nil {
 					cio.printf("warning: restart %s: %v\n", label, rsErr)

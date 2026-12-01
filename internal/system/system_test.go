@@ -19,17 +19,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/release"
 )
 
-func TestNebulaLabelAndPlistValidation(t *testing.T) {
-	daemons := t.TempDir()
-	if got := legacyNebulaLabelsPresent(daemons); len(got) != 0 {
-		t.Fatalf("expected no legacy labels, got %v", got)
-	}
-	_ = os.WriteFile(filepath.Join(daemons, "homebrew.mxcl.nebula.plist"), nil, 0o644)
-	_ = os.WriteFile(filepath.Join(daemons, "sh.brew.nebula.plist"), nil, 0o644)
-	if got := legacyNebulaLabelsPresent(daemons); len(got) != 2 {
-		t.Fatalf("expected both legacy labels, got %v", got)
-	}
-
+func TestDaemonPlistValidation(t *testing.T) {
 	plist, err := BuildDaemonPlist(DaemonOpts{
 		Label:      paths.SyncLabel,
 		Args:       []string{"/usr/local/libexec/fleet/fleet", "sync"},

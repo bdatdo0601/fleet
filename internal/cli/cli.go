@@ -28,7 +28,6 @@ Commands:
   sync            (root, launchd) pull config/certs/revocations and signed binary updates
   sync-owner      (internal) owner half of sync, run by root sync as the machine owner
   release         create the release signing key (keygen) or sign a CI build (sign)
-  nebula          (root) switch from Homebrew nebula to the root-owned fleet nebula service
   serve           (lighthouse, launchd) run the API
   edge            (lighthouse, root launchd) run HTTPS :443 proxy & private mesh DNS :53
   ddns            (lighthouse) keep the public DNS name pointed at home
@@ -75,7 +74,6 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"sync":           cmdSync,
 		"sync-owner":     cmdSyncOwner,
 		"release":        cmdRelease,
-		"nebula":         cmdNebula,
 		"status":         cmdStatus,
 		"node":           cmdNode,
 		"ddns":           cmdDDNS,
