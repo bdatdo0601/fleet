@@ -251,3 +251,15 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 		t.Fatalf("staged binary perm = %v err=%v, want 0755", fi.Mode().Perm(), err)
 	}
 }
+
+func TestRestartStaleDaemonsSkipsJobsThatAreNotLoaded(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "fleet")
+	writeScript(t, bin, "true")
+	restarted, err := RestartStaleDaemons(bin, "io.github.bdatdo0601.fleet.test-not-loaded-"+strings.ReplaceAll(t.Name(), "/", "-"))
+	if err != nil || len(restarted) != 0 {
+		t.Fatalf("RestartStaleDaemons on an unloaded job = %v, %v; want nothing restarted", restarted, err)
+	}
+	if launchdJobOlderThan("system/io.github.bdatdo0601.fleet.test-not-loaded", filepath.Join(t.TempDir(), "missing")) {
+		t.Fatal("expected false for a missing binary")
+	}
+}

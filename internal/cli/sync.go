@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -119,6 +118,12 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 		if f.content == "" && f.name == "config.yml" {
 			continue
 		}
+		if f.name == "config.yml" && f.content != oldCfg {
+			if vErr := validateNebulaConfigContent(etc, f.content); vErr != nil {
+				cio.printf("%s warning: keeping the current nebula config; the new one failed validation: %v\n", stamp, vErr)
+				continue
+			}
+		}
 		wrote, err := system.WriteRootFile(filepath.Join(etc, f.name), f.content, 0o644)
 		if err != nil {
 			return err
@@ -131,21 +136,8 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 		}
 	}
 	actionNote := ""
-	if label := paths.NebulaLabel; len(changed) > 0 && system.LaunchdLoaded(label) {
-		needRestart := cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent)
-		if !needRestart {
-			if err := system.Reload(label); err == nil {
-				actionNote = " (reloaded nebula)"
-			} else if rErr := system.RestartService(label); rErr != nil {
-				cio.printf("%s warning: restart %s: %v\n", stamp, label, rErr)
-			} else {
-				actionNote = " (restarted nebula)"
-			}
-		} else if rErr := system.RestartService(label); rErr != nil {
-			cio.printf("%s warning: restart %s: %v\n", stamp, label, rErr)
-		} else {
-			actionNote = " (restarted nebula)"
-		}
+	if len(changed) > 0 {
+		actionNote = reloadNebulaForChange(cio, stamp, cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent))
 	}
 	if len(changed) > 0 {
 		cio.printf("%s synced %s: updated %s%s\n", stamp, payload.Name, strings.Join(changed, ", "), actionNote)
@@ -153,6 +145,47 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 		cio.printf("%s synced %s: no changes\n", stamp, payload.Name)
 	}
 	return nil
+}
+
+// reloadNebulaForChange reloads (SIGHUP) the active nebula service after a file change, or restarts it when
+// the change touches a section nebula cannot reload. It returns a note for the sync log.
+func reloadNebulaForChange(cio *IO, stamp string, needRestart bool) string {
+	label := paths.NebulaLabel
+	if !system.LaunchdLoaded(label) {
+		return ""
+	}
+	if !needRestart {
+		if err := system.Reload(label); err == nil {
+			return " (reloaded nebula)"
+		}
+	}
+	if err := system.RestartService(label); err != nil {
+		cio.printf("%s warning: restart %s: %v\n", stamp, label, err)
+		return ""
+	}
+	return " (restarted nebula)"
+}
+
+// validateNebulaConfigContent tests content with the pinned nebula before sync applies it, so a bad config
+// push can never take a running (possibly unattended) nebula down. Validation is skipped only when the pinned
+// binary is not installed yet.
+func validateNebulaConfigContent(etc, content string) error {
+	if _, err := os.Stat(paths.InstalledNebulaPath()); err != nil {
+		return nil
+	}
+	tmp, err := os.CreateTemp(etc, ".config-test-*.yml")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return system.ValidateNebulaConfigFile(tmp.Name())
 }
 
 func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) bool {
@@ -375,20 +408,10 @@ func cmdSync(args []string, cio *IO) error {
 	}
 
 	if !*noUpdate && isLighthouse {
-		updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
-			StateDir:    node.StateDir,
-			Owner:       node.Owner,
-			TargetBin:   paths.InstalledBinaryPath(),
-			SymlinkPath: paths.SymlinkPath(),
-			LocalAPI:    node.API,
-			Force:       *force,
-		})
-		if err != nil {
-			cio.printf("%s lighthouse release update warning: %v\n", stamp, err)
-		} else if updated {
-			cio.printf("%s installed and published signed release\n", stamp)
-			reexecSyncUpdated(cio, stamp, "", lhWatch...)
-		}
+		updateLighthouseRelease(cio, stamp, node, *force, lhWatch)
+	}
+	if isLighthouse {
+		restartStaleLighthouseDaemons(cio, stamp)
 	}
 
 	payload, ok, err := waitSyncPayload(cio, node.API, stamp, *waitSec)
@@ -423,16 +446,39 @@ func cmdSync(args []string, cio *IO) error {
 	return nil
 }
 
-// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and migrates a Mac
-// still running the Homebrew nebula service.
-func syncNebulaRuntime(cio *IO, stamp string) error {
-	if system.NeedsNebulaMigration() {
-		if system.NebulaMigrationBackoffActive() {
-			return fmt.Errorf("nebula still runs from Homebrew; the last migration rolled back (see %s/.migration-failed)", paths.NebulaEtc())
-		}
-		logf := func(format string, a ...any) { cio.printf("%s "+format+"\n", append([]any{stamp}, a...)...) }
-		return system.MigrateLegacyNebula(logf, meshReachable)
+// updateLighthouseRelease installs and mirrors the latest signed release, then re-execs the new binary.
+func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, force bool, lhWatch []string) {
+	updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
+		StateDir:    node.StateDir,
+		Owner:       node.Owner,
+		TargetBin:   paths.InstalledBinaryPath(),
+		SymlinkPath: paths.SymlinkPath(),
+		LocalAPI:    node.API,
+		Force:       force,
+	})
+	if err != nil {
+		cio.printf("%s lighthouse release update warning: %v\n", stamp, err)
+	} else if updated {
+		cio.printf("%s installed and published signed release\n", stamp)
+		reexecSyncUpdated(cio, stamp, "", lhWatch...)
 	}
+}
+
+// restartStaleLighthouseDaemons restarts lighthouse daemons that still run a replaced fleet binary.
+func restartStaleLighthouseDaemons(cio *IO, stamp string) {
+	restarted, err := system.RestartStaleDaemons(paths.InstalledBinaryPath(),
+		paths.ServeLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel)
+	if len(restarted) > 0 {
+		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
+	}
+	if err != nil {
+		cio.printf("%s daemon restart warning: %v\n", stamp, err)
+	}
+}
+
+// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and the fleet nebula
+// LaunchDaemon installed.
+func syncNebulaRuntime(cio *IO, stamp string) error {
 	changed, err := system.EnsureNebula()
 	if err != nil {
 		return err
@@ -447,11 +493,6 @@ func syncNebulaRuntime(cio *IO, stamp string) error {
 		return system.InstallDaemon(system.NebulaDaemonOpts())
 	}
 	return nil
-}
-
-// meshReachable reports whether the lighthouse answers a ping through the tunnel.
-func meshReachable() bool {
-	return exec.Command("/sbin/ping", "-c", "1", "-t", "2", paths.LighthouseIP).Run() == nil
 }
 
 func cmdStatus(args []string, cio *IO) error {

@@ -66,13 +66,10 @@ type SyncResult struct {
 	DNSDomain string  `json:"dns_domain,omitempty"`
 	// ReleaseManifest and ReleaseSignature relay the CI-signed release verbatim. Clients verify the
 	// signature themselves against their compiled-in trust anchor; the lighthouse is only a mirror.
-	ReleaseManifest  string `json:"release_manifest,omitempty"`
-	ReleaseSignature string `json:"release_signature,omitempty"`
-	BinaryVersion    string `json:"binary_version,omitempty"`
-	// BinarySHA256 lets binaries built before signed releases install the first signed release.
-	// Signed-release clients ignore it. Remove once every Mac reports a signed-release client version.
-	BinarySHA256 string        `json:"binary_sha256,omitempty"`
-	SyncedSkills []SyncedSkill `json:"synced_skills,omitempty"`
+	ReleaseManifest  string        `json:"release_manifest,omitempty"`
+	ReleaseSignature string        `json:"release_signature,omitempty"`
+	BinaryVersion    string        `json:"binary_version,omitempty"`
+	SyncedSkills     []SyncedSkill `json:"synced_skills,omitempty"`
 }
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
@@ -803,8 +800,7 @@ func (f *Fleet) Sync(dev *registry.Device, clientVersion, osName, archName strin
 		res.DNSDomain = tlsCfg.Domain
 	}
 	if osName != "" && archName != "" {
-		if _, sha, ver, err := f.BinaryForPlatform(osName, archName); err == nil {
-			res.BinarySHA256 = sha
+		if _, _, ver, err := f.BinaryForPlatform(osName, archName); err == nil {
 			res.BinaryVersion = ver
 			if _, mBytes, sig, rErr := f.ReadRelease(); rErr == nil && len(mBytes) > 0 {
 				res.ReleaseManifest = string(mBytes)

@@ -2,9 +2,9 @@ package system
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -140,137 +140,11 @@ func NebulaLoaded() bool {
 	return LaunchdLoaded(paths.NebulaLabel)
 }
 
-// legacyNebulaLabelsPresent returns Homebrew nebula LaunchDaemon labels that still have a plist installed.
-func legacyNebulaLabelsPresent(daemonsDir string) []string {
-	if daemonsDir == "" {
-		daemonsDir = LaunchDaemonsDir
+// ValidateNebulaConfigFile runs the pinned nebula against cfg in test mode (no tunnel is created).
+func ValidateNebulaConfigFile(cfg string) error {
+	out, err := exec.Command(paths.InstalledNebulaPath(), "-test", "-config", cfg).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nebula -test -config %s failed: %w (%s)", cfg, err, strings.TrimSpace(string(out)))
 	}
-	var out []string
-	for _, label := range paths.LegacyNebulaLabels {
-		if _, err := os.Stat(filepath.Join(daemonsDir, label+".plist")); err == nil {
-			out = append(out, label)
-		}
-	}
-	return out
-}
-
-var nebulaMigrationFiles = []struct {
-	name string
-	mode os.FileMode
-}{
-	{"ca.crt", 0o644},
-	{"host.crt", 0o644},
-	{"host.key", 0o600},
-	{"config.yml", 0o644},
-	{"fleet.json", 0o644},
-}
-
-// nebulaMigrationBackoff spaces out retries after a rolled-back migration (each attempt drops the tunnel briefly).
-const nebulaMigrationBackoff = time.Hour
-
-func nebulaMigrationFailedMarker() string {
-	return filepath.Join(paths.NebulaEtc(), ".migration-failed")
-}
-
-// NebulaMigrationBackoffActive reports whether a recent migration attempt failed and the retry should wait.
-func NebulaMigrationBackoffActive() bool {
-	fi, err := os.Stat(nebulaMigrationFailedMarker())
-	return err == nil && time.Since(fi.ModTime()) < nebulaMigrationBackoff
-}
-
-// NeedsNebulaMigration reports whether this Mac still runs nebula from the Homebrew prefix.
-func NeedsNebulaMigration() bool {
-	if len(legacyNebulaLabelsPresent("")) > 0 {
-		return true
-	}
-	_, legacyErr := os.Stat(filepath.Join(paths.LegacyNebulaEtc, "config.yml"))
-	_, newErr := os.Stat(filepath.Join(paths.NebulaEtc(), "config.yml"))
-	return legacyErr == nil && errors.Is(newErr, os.ErrNotExist)
-}
-
-// MigrateLegacyNebula moves this Mac from the Homebrew nebula service (user-writable prefix) to the
-// root-owned fleet nebula LaunchDaemon. It copies config and PKI into paths.NebulaEtc(), installs the
-// pinned nebula, swaps the services, and rolls back to Homebrew nebula if the new tunnel does not come up.
-// It must run as root. healthy reports whether the mesh is up (nil: wait for the daemon to be running).
-func MigrateLegacyNebula(logf func(string, ...any), healthy func() bool) error {
-	if !IsRoot() {
-		return errors.New("nebula migration must run as root")
-	}
-	if _, err := EnsureNebula(); err != nil {
-		return err
-	}
-	newEtc := paths.NebulaEtc()
-	uid, gid := rootIDs()
-	if err := paths.EnsureDir(newEtc, 0o755, uid, gid); err != nil {
-		return err
-	}
-	for _, f := range nebulaMigrationFiles {
-		dst := filepath.Join(newEtc, f.name)
-		if _, err := os.Stat(dst); err == nil {
-			continue
-		}
-		src := filepath.Join(paths.LegacyNebulaEtc, f.name)
-		fi, err := os.Lstat(src)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("refusing to migrate %s: not a regular file", src)
-		}
-		raw, err := os.ReadFile(src)
-		if err != nil {
-			return err
-		}
-		content := string(raw)
-		if f.name == "config.yml" {
-			content = strings.ReplaceAll(content, paths.LegacyNebulaEtc, newEtc)
-		}
-		if _, err := WriteRootFile(dst, content, f.mode); err != nil {
-			return err
-		}
-	}
-	if _, err := os.Stat(filepath.Join(newEtc, "config.yml")); err != nil {
-		return fmt.Errorf("no nebula config to migrate: %w", err)
-	}
-
-	legacy := legacyNebulaLabelsPresent("")
-	for _, label := range legacy {
-		_, _, _, _ = Sudo(false, "launchctl", "bootout", "system/"+label)
-	}
-	if err := InstallDaemon(NebulaDaemonOpts()); err != nil {
-		return rollbackNebulaMigration(logf, legacy, err)
-	}
-	if healthy == nil {
-		healthy = NebulaLoaded
-	}
-	deadline := time.Now().Add(45 * time.Second)
-	for !healthy() {
-		if time.Now().After(deadline) {
-			return rollbackNebulaMigration(logf, legacy, errors.New("fleet nebula did not bring the mesh up within 45s"))
-		}
-		time.Sleep(2 * time.Second)
-	}
-	for _, label := range legacy {
-		_ = os.Remove(filepath.Join(LaunchDaemonsDir, label+".plist"))
-	}
-	for _, f := range nebulaMigrationFiles {
-		_ = os.Remove(filepath.Join(paths.LegacyNebulaEtc, f.name))
-	}
-	_ = os.Remove(nebulaMigrationFailedMarker())
-	logf("migrated nebula to %s (root-owned) and removed the Homebrew nebula service", newEtc)
 	return nil
-}
-
-func rollbackNebulaMigration(logf func(string, ...any), legacy []string, cause error) error {
-	_, _, _, _ = Sudo(false, "launchctl", "bootout", "system/"+paths.NebulaLabel)
-	_ = os.Remove(filepath.Join(LaunchDaemonsDir, paths.NebulaLabel+".plist"))
-	for _, label := range legacy {
-		_, _, _, _ = Sudo(false, "launchctl", "bootstrap", "system", filepath.Join(LaunchDaemonsDir, label+".plist"))
-	}
-	_, _ = WriteRootFile(nebulaMigrationFailedMarker(), cause.Error()+"\n", 0o644)
-	logf("nebula migration rolled back to the Homebrew service (retry in %s): %v", nebulaMigrationBackoff, cause)
-	return fmt.Errorf("nebula migration rolled back: %w", cause)
 }

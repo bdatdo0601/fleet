@@ -10,7 +10,10 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    concurrency:
+      group: check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -21,8 +24,25 @@ jobs:
           node-version: "22"
       - name: Install lint and test dependencies
         run: |
+          set -euo pipefail
+          BIN_DIR="$(go env GOPATH)/bin"
+          mkdir -p "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
           go install golang.org/x/tools/cmd/deadcode@latest
-          brew install golangci-lint shellcheck nebula
+
+          curl -sSfL -o /tmp/golangci-lint.tar.gz \
+            https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-linux-amd64.tar.gz
+          echo "9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea  /tmp/golangci-lint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/golangci-lint.tar.gz --strip-components=1 -C "$BIN_DIR" golangci-lint-2.15.0-linux-amd64/golangci-lint
+
+          curl -sSfL -o /tmp/nebula.tar.gz \
+            https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
+          echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nebula.tar.gz -C "$BIN_DIR" nebula nebula-cert
+
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
       - name: Run checks
         run: make check
 
@@ -31,7 +51,7 @@ jobs:
   release:
     needs: check
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     concurrency:
@@ -56,6 +76,7 @@ jobs:
           for arch in arm64 amd64; do
             CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-$arch" ./cmd/fleet
           done
+          CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "${RUNNER_TEMP}/fleet-host" ./cmd/fleet
           {
             echo "SEQ=$SEQ"
             echo "BUILT_AT=$BUILT_AT"
@@ -63,13 +84,14 @@ jobs:
       - name: Sign
         env:
           FLEET_RELEASE_SIGNING_KEY: ${{ secrets.FLEET_RELEASE_SIGNING_KEY }}
-        run: ./dist/fleet-darwin-arm64 release sign --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
+        run: |
+          "${RUNNER_TEMP}/fleet-host" release sign --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="main-$(date -u -r "$SEQ" +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
+          TAG="main-$(date -u -d "@$SEQ" +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TAG" --notes "Signed build of ${GITHUB_SHA}." --latest
           # Keep the 20 newest signed builds.
