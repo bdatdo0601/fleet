@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -119,6 +120,12 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 		if f.content == "" && f.name == "config.yml" {
 			continue
 		}
+		if f.name == "config.yml" && f.content != oldCfg {
+			if vErr := validateNebulaConfigContent(etc, f.content); vErr != nil {
+				cio.printf("%s warning: keeping the current nebula config; the new one failed validation: %v\n", stamp, vErr)
+				continue
+			}
+		}
 		wrote, err := system.WriteRootFile(filepath.Join(etc, f.name), f.content, 0o644)
 		if err != nil {
 			return err
@@ -130,22 +137,17 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 			}
 		}
 	}
-	actionNote := ""
-	if label := paths.NebulaLabel; len(changed) > 0 && system.LaunchdLoaded(label) {
-		needRestart := cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent)
-		if !needRestart {
-			if err := system.Reload(label); err == nil {
-				actionNote = " (reloaded nebula)"
-			} else if rErr := system.RestartService(label); rErr != nil {
-				cio.printf("%s warning: restart %s: %v\n", stamp, label, rErr)
-			} else {
-				actionNote = " (restarted nebula)"
-			}
-		} else if rErr := system.RestartService(label); rErr != nil {
-			cio.printf("%s warning: restart %s: %v\n", stamp, label, rErr)
-		} else {
-			actionNote = " (restarted nebula)"
+	if system.LegacyNebulaActive() {
+		// Homebrew nebula still runs and reads its own directory: keep it fed with the same config.
+		if mirrored, err := system.MirrorConfigToLegacy(); err != nil {
+			return err
+		} else if mirrored && !slices.Contains(changed, "config.yml") {
+			changed = append(changed, "config.yml")
 		}
+	}
+	actionNote := ""
+	if len(changed) > 0 {
+		actionNote = reloadNebulaForChange(cio, stamp, cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent))
 	}
 	if len(changed) > 0 {
 		cio.printf("%s synced %s: updated %s%s\n", stamp, payload.Name, strings.Join(changed, ", "), actionNote)
@@ -153,6 +155,47 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 		cio.printf("%s synced %s: no changes\n", stamp, payload.Name)
 	}
 	return nil
+}
+
+// reloadNebulaForChange reloads (SIGHUP) the active nebula service after a file change, or restarts it when
+// the change touches a section nebula cannot reload. It returns a note for the sync log.
+func reloadNebulaForChange(cio *IO, stamp string, needRestart bool) string {
+	label := system.ActiveNebulaLabel()
+	if !system.LaunchdLoaded(label) {
+		return ""
+	}
+	if !needRestart {
+		if err := system.Reload(label); err == nil {
+			return " (reloaded nebula)"
+		}
+	}
+	if err := system.RestartService(label); err != nil {
+		cio.printf("%s warning: restart %s: %v\n", stamp, label, err)
+		return ""
+	}
+	return " (restarted nebula)"
+}
+
+// validateNebulaConfigContent tests content with the pinned nebula before sync applies it, so a bad config
+// push can never take a running (possibly unattended) nebula down. Validation is skipped only when the pinned
+// binary is not installed yet.
+func validateNebulaConfigContent(etc, content string) error {
+	if _, err := os.Stat(paths.InstalledNebulaPath()); err != nil {
+		return nil
+	}
+	tmp, err := os.CreateTemp(etc, ".config-test-*.yml")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return system.ValidateNebulaConfigFile(tmp.Name())
 }
 
 func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) bool {
@@ -167,7 +210,7 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 	if req == nil {
 		return false
 	}
-	label := paths.NebulaLabel
+	label := system.ActiveNebulaLabel()
 	var rErr error
 	if !system.LaunchdLoaded(label) {
 		rErr = fmt.Errorf("nebula launchd service is not loaded")
@@ -407,19 +450,20 @@ func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, forc
 	}
 }
 
-// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and migrates a Mac
-// still running the Homebrew nebula service.
+// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin. On a Mac that still runs the
+// Homebrew nebula service it only moves config into the root-owned directory: sync never stops or replaces a
+// running nebula, because a failed swap on an unattended Mac would cut it off the mesh. `fleet nebula switch`
+// does the swap explicitly.
 func syncNebulaRuntime(cio *IO, stamp string) error {
-	if system.NeedsNebulaMigration() {
-		if system.NebulaMigrationBackoffActive() {
-			return fmt.Errorf("nebula still runs from Homebrew; the last migration rolled back (see %s/.migration-failed)", paths.NebulaEtc())
-		}
-		logf := func(format string, a ...any) { cio.printf("%s "+format+"\n", append([]any{stamp}, a...)...) }
-		return system.MigrateLegacyNebula(logf, meshReachable)
-	}
 	changed, err := system.EnsureNebula()
 	if err != nil {
 		return err
+	}
+	if system.LegacyNebulaActive() {
+		if changed {
+			cio.printf("%s nebula still runs from Homebrew; run `sudo fleet nebula switch` to move it to %s\n", stamp, paths.InstalledNebulaPath())
+		}
+		return system.CopyLegacyNebulaFiles()
 	}
 	if changed {
 		cio.printf("%s installed nebula %s\n", stamp, release.Nebula.Version)
@@ -449,7 +493,7 @@ func cmdStatus(args []string, cio *IO) error {
 	cio.printf("device:      %s\n", node.Name)
 	cio.printf("api:         %s\n", node.API)
 	cio.printf("version:     %s\n", version.String())
-	nebLabel := paths.NebulaLabel
+	nebLabel := system.ActiveNebulaLabel()
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	for _, label := range []string{nebLabel, paths.SyncLabel, paths.ServeLabel, paths.DDNSLabel} {
 		if (label == paths.ServeLabel || label == paths.DDNSLabel) && !isLighthouse {

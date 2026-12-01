@@ -466,3 +466,26 @@ func TestFinishJoinRejectsNonMeshAPI(t *testing.T) {
 		t.Fatal("rejected join must not install node files")
 	}
 }
+
+func TestValidateNebulaConfigContentRejectsBrokenConfig(t *testing.T) {
+	neb, err := exec.LookPath("nebula")
+	if err != nil {
+		t.Skip("nebula not installed")
+	}
+	libexec := t.TempDir()
+	t.Setenv("FLEET_INSTALL_BIN", filepath.Join(libexec, "fleet"))
+	if err := os.Symlink(neb, filepath.Join(libexec, "nebula")); err != nil {
+		t.Fatal(err)
+	}
+	etc := t.TempDir()
+	if err := validateNebulaConfigContent(etc, "listen:\n  port: [oops\n"); err == nil {
+		t.Fatal("expected malformed nebula config to fail validation")
+	}
+	if err := validateNebulaConfigContent(etc, "pki:\n  ca: /nonexistent/ca.crt\n  cert: /nonexistent/host.crt\n  key: /nonexistent/host.key\n"); err == nil {
+		t.Fatal("expected config with missing PKI files to fail validation")
+	}
+	entries, _ := os.ReadDir(etc)
+	if len(entries) != 0 {
+		t.Fatalf("validation left temp files behind: %v", entries)
+	}
+}
