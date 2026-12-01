@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -834,6 +835,25 @@ func TestMCPElicitationManualApprovalAndAutoApprove(t *testing.T) {
 	if _, err := eng.DecideApprovalWithScope(denyApr.ID, false, "DENY_ONCE", "user denied"); err != nil {
 		t.Fatal(err)
 	}
+	// The decision is queued for the engine loop, which replays DENY_ONCE to the server asynchronously.
+	// Wait for it, so step 3's synchronous ALLOW_ONCE replay cannot overtake it.
+	waitForReplay := func(choice string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			replayMu.Lock()
+			seen := slices.Contains(replayChoices, choice)
+			replayMu.Unlock()
+			if seen {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s replay to reach the MCP server", choice)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForReplay("DENY_ONCE")
 
 	// 3. Auto-Approve on (BypassHITL=true): server elicitation is answered with ALLOW_ONCE automatically.
 	tctxAuto := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: true}
@@ -851,8 +871,8 @@ func TestMCPElicitationManualApprovalAndAutoApprove(t *testing.T) {
 	}
 	replayMu.Lock()
 	defer replayMu.Unlock()
-	if len(replayChoices) < 2 || replayChoices[0] != "ALLOW_TOOL_ALWAYS" || replayChoices[len(replayChoices)-1] != "ALLOW_ONCE" {
-		t.Fatalf("unexpected replay choices: %+v", replayChoices)
+	if want := []string{"ALLOW_TOOL_ALWAYS", "DENY_ONCE", "ALLOW_ONCE"}; !slices.Equal(replayChoices, want) {
+		t.Fatalf("replay choices = %+v, want %+v", replayChoices, want)
 	}
 }
 
