@@ -251,3 +251,56 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 		t.Fatalf("staged binary perm = %v err=%v, want 0755", fi.Mode().Perm(), err)
 	}
 }
+
+func TestCopyNebulaFilesMovesNodeIdentityAndRewritesPKIPaths(t *testing.T) {
+	tmp := t.TempDir()
+	legacy := filepath.Join(tmp, "homebrew", "etc", "nebula")
+	newEtc := filepath.Join(tmp, "etc", "fleet", "nebula")
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"fleet.json": `{"name":"laptop","api":"http://10.213.0.1:7443","owner":"me"}`,
+		"ca.crt":     "CA",
+		"host.crt":   "CERT",
+		"host.key":   "KEY",
+		"config.yml": "pki:\n  ca: " + legacy + "/ca.crt\n  key: " + legacy + "/host.key\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(legacy, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file already at the new location is kept, not overwritten.
+	if err := os.MkdirAll(newEtc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newEtc, "host.crt"), []byte("NEWER"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := copyNebulaFiles(legacy, newEtc, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(newEtc, "fleet.json")); err != nil || string(b) != files["fleet.json"] {
+		t.Fatalf("fleet.json not copied: %q err=%v", b, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(newEtc, "host.crt")); string(b) != "NEWER" {
+		t.Fatalf("existing host.crt overwritten: %q", b)
+	}
+	cfg, _ := os.ReadFile(filepath.Join(newEtc, "config.yml"))
+	if strings.Contains(string(cfg), legacy) || !strings.Contains(string(cfg), newEtc+"/ca.crt") {
+		t.Fatalf("config.yml PKI paths not rewritten:\n%s", cfg)
+	}
+	if fi, err := os.Stat(filepath.Join(newEtc, "host.key")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("host.key mode = %v err=%v, want 0600", fi.Mode().Perm(), err)
+	}
+
+	// Symlinks in the user-writable legacy directory are refused.
+	legacy2 := filepath.Join(tmp, "legacy2")
+	_ = os.MkdirAll(legacy2, 0o755)
+	_ = os.Symlink("/etc/hosts", filepath.Join(legacy2, "ca.crt"))
+	if err := copyNebulaFiles(legacy2, filepath.Join(tmp, "new2"), nil, nil); err == nil {
+		t.Fatal("expected symlinked legacy file to be refused")
+	}
+}

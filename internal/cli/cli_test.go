@@ -174,10 +174,9 @@ func TestCLIUsageAndStatusLine(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	wrapScript := filepath.Join(home, "wrap.sh")
-	if err := os.WriteFile(wrapScript, []byte("#!/bin/sh\ncat >/dev/null\necho 'ok-status'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// An inline command, not a freshly written executable: macOS assesses new executables on first exec,
+	// which under full-suite load can exceed the 3s wrap timeout and make this test flaky.
+	wrapScript := "cat >/dev/null; echo 'ok-status'"
 	payload := `{"model":{"display_name":"Claude Opus"},"rate_limits":{"five_hour":{"used_percentage":18.0,"resets_at":1796000000}}}`
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{"statusline", "claude", "--wrap", wrapScript}, &IO{
@@ -464,5 +463,28 @@ func TestFinishJoinRejectsNonMeshAPI(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(paths.NebulaEtc(), "host.key")); !os.IsNotExist(statErr) {
 		t.Fatal("rejected join must not install node files")
+	}
+}
+
+func TestValidateNebulaConfigContentRejectsBrokenConfig(t *testing.T) {
+	neb, err := exec.LookPath("nebula")
+	if err != nil {
+		t.Skip("nebula not installed")
+	}
+	libexec := t.TempDir()
+	t.Setenv("FLEET_INSTALL_BIN", filepath.Join(libexec, "fleet"))
+	if err := os.Symlink(neb, filepath.Join(libexec, "nebula")); err != nil {
+		t.Fatal(err)
+	}
+	etc := t.TempDir()
+	if err := validateNebulaConfigContent(etc, "listen:\n  port: [oops\n"); err == nil {
+		t.Fatal("expected malformed nebula config to fail validation")
+	}
+	if err := validateNebulaConfigContent(etc, "pki:\n  ca: /nonexistent/ca.crt\n  cert: /nonexistent/host.crt\n  key: /nonexistent/host.key\n"); err == nil {
+		t.Fatal("expected config with missing PKI files to fail validation")
+	}
+	entries, _ := os.ReadDir(etc)
+	if len(entries) != 0 {
+		t.Fatalf("validation left temp files behind: %v", entries)
 	}
 }
