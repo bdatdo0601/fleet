@@ -87,8 +87,19 @@ func rexSessionExistsByID(sessionID string) (exists, known bool) {
 	return false, true
 }
 
+func rexSupportsIdleStart(spec Spec) bool {
+	return spec.Name == HarnessAgy || spec.Name == HarnessCodex
+}
+
 func rexExpectsImmediateSessionStart(spec Spec, prompt, resumeID string) bool {
-	return spec.Name != HarnessAgy || prompt != "" || resumeID != ""
+	switch spec.Name {
+	case HarnessAgy:
+		return prompt != "" || resumeID != ""
+	case HarnessCodex:
+		return prompt != ""
+	default:
+		return true
+	}
 }
 
 func rexReadyFilePath(spec Spec, name string) string {
@@ -123,7 +134,28 @@ func rexSessionReady(spec Spec, name string) bool {
 	if st, ok := readTrackedStateFile(stateFile); ok && st.ID != "" {
 		return true
 	}
-	return spec.Name == HarnessAgy && hasRexReadyFile(rexReadyFilePath(spec, name))
+	return rexSupportsIdleStart(spec) && hasRexReadyFile(rexReadyFilePath(spec, name))
+}
+
+func seedIdleRexResumeState(spec Spec, name, resumeID, directory string, pol Policy) {
+	if resumeID == "" || spec.Name != HarnessCodex {
+		return
+	}
+	stateFile := filepath.Join(rexStateDir(spec.Name), name+".json")
+	if st, ok := readTrackedStateFile(stateFile); ok && st.ID != "" {
+		return
+	}
+	pidStr := ""
+	if pid, ok := rexChildPID(spec, name); ok && pid > 0 {
+		pidStr = strconv.Itoa(pid)
+	}
+	_ = writeTrackedStateFile(stateFile, trackedState{
+		ID:        resumeID,
+		Directory: directory,
+		PID:       pidStr,
+		Policy:    string(pol),
+		Started:   float64(time.Now().UnixNano()) / 1e9,
+	})
 }
 
 func killRexSessionsByLabel(spec Spec, label string) {

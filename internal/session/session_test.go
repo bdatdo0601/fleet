@@ -218,11 +218,12 @@ if is_resume:
             session_id = a
             break
 transcript = base / (session_id + ".jsonl")
-transcript.touch()
 name = os.environ.get("FLEET_SESSION_NAME") or "unnamed"
-subprocess.run([%q, "session", "codex", "__hook"], check=True, text=True, input=json.dumps({
-    "session_id": session_id, "cwd": os.getcwd(), "transcript_path": str(transcript)
-}))
+if not os.environ.get("FAKE_SKIP_SESSION_START"):
+    transcript.touch()
+    subprocess.run([%q, "session", "codex", "__hook"], check=True, text=True, input=json.dumps({
+        "session_id": session_id, "cwd": os.getcwd(), "transcript_path": str(transcript)
+    }))
 record = {"cwd": os.getcwd(), "args": args, "tty": os.isatty(0), "id": session_id, "pid": os.getpid()}
 (base / f"codex-{name}.json").write_text(json.dumps(record))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -1711,5 +1712,116 @@ func TestLookupAgySummaryStateAndConversationStatus(t *testing.T) {
 
 	if _, notIdle, found := LookupAgySummaryState("conv-legacy"); found || notIdle {
 		t.Fatalf("expected legacy schema to return found=false, notIdle=false, got found=%v notIdle=%v", found, notIdle)
+	}
+}
+
+func TestStartRexCodexIdleWithoutSessionStart(t *testing.T) {
+	se := newSessionEnv(t)
+	_ = se.installFakeRex()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "2000")
+	t.Setenv("FAKE_SKIP_SESSION_START", "1")
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Idle interactive Codex Rex start does not fire SessionStart until first message, so Start must succeed.
+	var out, errBuf bytes.Buffer
+	backend, err := Start(StartOpts{
+		Harness: "codex", Name: "idle-test", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("expected idle codex Rex Start to succeed, got backend=%q err=%v", backend, err)
+	}
+	if exists, gotBackend := SessionExists("codex", "idle-test"); !exists || gotBackend != "rex" {
+		t.Fatalf("expected idle codex Rex session to report SessionExists=(true, rex), got (%v, %q)", exists, gotBackend)
+	}
+	if _, err := Start(StartOpts{
+		Harness: "codex", Name: "idle-test", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	}); !errors.Is(err, ErrSessionExists) {
+		t.Fatalf("expected duplicate idle codex Rex Start to fail with ErrSessionExists, got %v", err)
+	}
+	var listOut bytes.Buffer
+	if err := List("codex", &listOut); err != nil {
+		t.Fatalf("List(codex) failed: %v", err)
+	}
+	if !strings.Contains(listOut.String(), "idle-test (rex)") {
+		t.Fatalf("expected List(codex) to contain idle-test (rex), got %q", listOut.String())
+	}
+	if err := Kill("codex", "idle-test", &out); err != nil {
+		t.Fatalf("Kill(codex, idle-test) failed: %v", err)
+	}
+	cSpec, _ := GetSpec(HarnessCodex)
+	if hasRexReadyFile(rexReadyFilePath(cSpec, "idle-test")) {
+		t.Fatal("expected Kill to remove .ready file")
+	}
+	if exists, gotBackend := SessionExists("codex", "idle-test"); exists {
+		t.Fatalf("expected killed idle codex Rex session to report SessionExists=false, got (%v, %q)", exists, gotBackend)
+	}
+
+	// 2. Idle Codex Rex resume also skips SessionStart until first message, succeeds, and seeds resume state.
+	const resumeID = "01a23351-22a6-7a43-9ad0-69a519c9ece0"
+	out.Reset()
+	errBuf.Reset()
+	backend, err = Start(StartOpts{
+		Harness: "codex", Name: "idle-resume", Directory: repo, UseRex: true,
+		ResumeID: resumeID, Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("expected idle codex Rex resume Start to succeed, got backend=%q err=%v", backend, err)
+	}
+	if exists, gotBackend := SessionExists("codex", "idle-resume"); !exists || gotBackend != "rex" {
+		t.Fatalf("expected idle codex Rex resume session to report SessionExists=(true, rex), got (%v, %q)", exists, gotBackend)
+	}
+	st, ok := readTrackedStateFile(filepath.Join(rexStateDir(cSpec.Name), "idle-resume.json"))
+	if !ok || st.ID != resumeID || st.Directory != repo {
+		t.Fatalf("expected seeded resume state ID=%q Directory=%q, got ok=%v st=%+v", resumeID, repo, ok, st)
+	}
+	if err := Kill("codex", "idle-resume", &out); err != nil {
+		t.Fatalf("Kill(codex, idle-resume) failed: %v", err)
+	}
+
+	// 3. Immediate exit on idle Codex Rex start must fail with captured stderr and leave no Rex session.
+	se.writeExec("codex", `#!/bin/sh
+if [ "$1" = "remote-control" ]; then exit 0; fi
+echo "codex startup auth failed" >&2
+exit 1
+`)
+	out.Reset()
+	errBuf.Reset()
+	backend, err = Start(StartOpts{
+		Harness: "codex", Name: "idle-test", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	})
+	if err == nil || backend != "" {
+		t.Fatalf("expected immediate-exit idle codex Start to fail, got backend=%q err=%v", backend, err)
+	}
+	if !strings.Contains(err.Error(), "exited before SessionStart") || !strings.Contains(err.Error(), "codex startup auth failed") {
+		t.Fatalf("expected immediate-exit error with captured stderr, got: %v", err)
+	}
+	if id := rexSessionID(cSpec, cSpec.Prefix+"idle-test"); id != "" {
+		t.Fatalf("expected no lingering Rex session after immediate exit, got %s", id)
+	}
+
+	// 4. Prompted Codex Rex start must still require SessionStart and fail if stuck before the hook.
+	se.installFakeCodex()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "350")
+	out.Reset()
+	errBuf.Reset()
+	backend, err = Start(StartOpts{
+		Harness: "codex", Name: "prompted-stuck", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Prompt: "do work", Stdout: &out, Stderr: &errBuf,
+	})
+	if err == nil || backend != "" {
+		t.Fatalf("expected prompted codex Start without SessionStart to fail, got backend=%q err=%v", backend, err)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error for prompted codex Start without SessionStart, got: %v", err)
+	}
+	if id := rexSessionID(cSpec, cSpec.Prefix+"prompted-stuck"); id != "" {
+		t.Fatalf("expected stuck prompted codex Rex session to be killed on timeout, still found %s", id)
 	}
 }
