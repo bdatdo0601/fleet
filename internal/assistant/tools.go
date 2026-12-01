@@ -1724,7 +1724,7 @@ func (e *Engine) prepareCredentialHTTPRequest(ctx context.Context, args map[stri
 	return out, nil, err
 }
 
-func (e *Engine) writeCredentialResponseToSandbox(channelID string, res CredentialHTTPBinaryResult, secrets []string, cleanRel, decodeField string, maxBytes int64) (any, error) {
+func (e *Engine) writeCredentialResponseToSandbox(channelID, topicID, sourceLabel string, res CredentialHTTPBinaryResult, secrets []string, cleanRel, decodeField string, maxBytes int64) (any, error) {
 	if res.Status >= 400 {
 		return nil, newErr(fmt.Sprintf("HTTP %d saving to sandbox: %s", res.Status, truncateText(scrubAllSecrets(string(res.Body), secrets), 400)), http.StatusBadGateway)
 	}
@@ -1758,6 +1758,7 @@ func (e *Engine) writeCredentialResponseToSandbox(channelID string, res Credenti
 	if err := writeFileInRoot(root, filepath.FromSlash(cleanRel), outBytes, 0o644); err != nil {
 		return nil, err
 	}
+	_ = e.store.UpsertSandboxFileMeta(channelID, cleanRel, topicID, "http", "", sourceLabel)
 	mimeType := detectFileMIME(cleanRel, res.ContentType, outBytes[:min(512, len(outBytes))])
 	return map[string]any{
 		"status":       res.Status,
@@ -1810,7 +1811,11 @@ func (e *Engine) execCredentialHTTPTool(ctx context.Context, args map[string]any
 			"body":         scrubAllSecrets(string(res.Body), secrets),
 		}, nil
 	}
-	return e.writeCredentialResponseToSandbox(tctx.ChannelID, res, secrets, cleanRel, decodeField, maxBytes)
+	sourceLabel := ""
+	if parsedURL, uErr := url.Parse(req.URL); uErr == nil {
+		sourceLabel = parsedURL.Hostname()
+	}
+	return e.writeCredentialResponseToSandbox(tctx.ChannelID, tctx.TopicID, sourceLabel, res, secrets, cleanRel, decodeField, maxBytes)
 }
 
 func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

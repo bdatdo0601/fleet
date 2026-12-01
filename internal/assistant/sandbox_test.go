@@ -938,3 +938,288 @@ func TestSandboxWorkRootRejectsSymlinkEscapes(t *testing.T) {
 		t.Fatalf("expected stageFileToSandboxIn to reject symlink escaping /work/in")
 	}
 }
+
+func TestSandboxRetentionConfigNormalization(t *testing.T) {
+	normDefault := normalizeSandboxConfig(SandboxConfig{})
+	if normDefault.RetentionDays == nil || *normDefault.RetentionDays != DefaultSandboxRetentionDays {
+		t.Fatalf("expected default RetentionDays=%d, got %v", DefaultSandboxRetentionDays, normDefault.RetentionDays)
+	}
+
+	zero := 0
+	normZero := normalizeSandboxConfig(SandboxConfig{RetentionDays: &zero})
+	if normZero.RetentionDays == nil || *normZero.RetentionDays != 0 {
+		t.Fatalf("expected explicit RetentionDays=0 preserved, got %v", normZero.RetentionDays)
+	}
+
+	neg := -5
+	normNeg := normalizeSandboxConfig(SandboxConfig{RetentionDays: &neg})
+	if normNeg.RetentionDays == nil || *normNeg.RetentionDays != 0 {
+		t.Fatalf("expected negative RetentionDays clamped to 0, got %v", normNeg.RetentionDays)
+	}
+
+	tooBig := 999
+	normBig := normalizeSandboxConfig(SandboxConfig{RetentionDays: &tooBig})
+	if normBig.RetentionDays == nil || *normBig.RetentionDays != MaxSandboxRetentionDays {
+		t.Fatalf("expected RetentionDays clamped to %d, got %v", MaxSandboxRetentionDays, normBig.RetentionDays)
+	}
+
+	cp := copySandboxConfig(normBig)
+	*cp.RetentionDays = 14
+	if *normBig.RetentionDays != MaxSandboxRetentionDays {
+		t.Fatalf("expected copySandboxConfig to deep-copy RetentionDays pointer")
+	}
+}
+
+func TestSandboxPruneOldFilesAndEmptyDirs(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir, err := eng.sandbox.WorkDir("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-8 * 24 * time.Hour)
+	freshTime := time.Now().Add(-2 * time.Hour)
+
+	oldIn := filepath.Join(workDir, "in", "stale-input.csv")
+	freshIn := filepath.Join(workDir, "in", "fresh-input.csv")
+	oldOutNested := filepath.Join(workDir, "out", "nested", "old", "stale.pdf")
+	freshOut := filepath.Join(workDir, "out", "fresh.txt")
+	rootFile := filepath.Join(workDir, "keep-root.txt")
+	scriptFile := filepath.Join(workDir, "in", ".fleet_run_keep.py")
+
+	for _, p := range []string{oldIn, freshIn, oldOutNested, freshOut, rootFile, scriptFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{oldIn, oldOutNested, rootFile, scriptFile} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{freshIn, freshOut} {
+		if err := os.Chtimes(p, freshTime, freshTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_ = eng.store.UpsertSandboxFileMeta("general", "in/stale-input.csv", "", "upload", "", "")
+	_ = eng.store.UpsertSandboxFileMeta("general", "in/fresh-input.csv", "", "upload", "", "")
+	_ = eng.store.UpsertSandboxFileMeta("general", "out/nested/old/stale.pdf", "", "sandbox", "", "")
+
+	stats := eng.PruneSandboxWorkspaces(time.Now())
+	if stats.RemovedFiles != 2 {
+		t.Fatalf("expected 2 expired files removed, got %+v", stats)
+	}
+	if stats.RemovedDirs != 2 {
+		t.Fatalf("expected 2 empty nested dirs removed, got %+v", stats)
+	}
+
+	for _, gone := range []string{oldIn, oldOutNested, filepath.Join(workDir, "out", "nested")} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s to be removed", gone)
+		}
+	}
+	for _, kept := range []string{freshIn, freshOut, rootFile, scriptFile, filepath.Join(workDir, "in"), filepath.Join(workDir, "out")} {
+		if _, statErr := os.Stat(kept); statErr != nil {
+			t.Fatalf("expected %s to remain: %v", kept, statErr)
+		}
+	}
+
+	metaMap, err := eng.store.ListSandboxFileMeta("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := metaMap["in/stale-input.csv"]; ok {
+		t.Fatalf("expected stale metadata pruned")
+	}
+	if _, ok := metaMap["in/fresh-input.csv"]; !ok {
+		t.Fatalf("expected fresh metadata preserved")
+	}
+}
+
+func TestSandboxTopicLinkageAndLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	runner := newMockSandboxRunner()
+	eng.SetSandboxRunner(runner)
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	topicA, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Q1 Taxes", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topicB, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Budget Review", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topicC, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Old Expenses", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upload without topic, attach to message, then assign topic via SetMessageTopic and MoveMessageToTopic.
+	recA, err := eng.SaveUploadedFileWithTopic("general", "", "tax_2025.csv", "text/csv", strings.NewReader("a,b\n1,2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "check tax csv"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.AttachFilesToMessage("general", msg.ID, []string{recA.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.SetMessageTopic(msg.ID, topicA.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	listA, err := eng.ListSandboxWorkspace("general", topicA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listA.In) != 1 || listA.In[0].Path != "in/tax_2025.csv" || listA.In[0].TopicSlug != topicA.Slug {
+		t.Fatalf("expected tax_2025.csv tied to topicA, got %+v", listA.In)
+	}
+
+	if err := eng.store.MoveMessageToTopic(msg.ID, topicB.ID); err != nil {
+		t.Fatal(err)
+	}
+	listA, err = eng.ListSandboxWorkspace("general", topicA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listA.In) != 0 {
+		t.Fatalf("expected topicA empty after MoveMessageToTopic, got %+v", listA.In)
+	}
+
+	// Upload directly with topicC, then merge topicC into topicB.
+	if _, err := eng.SaveUploadedFileWithTopic("general", topicC.ID, "receipts.csv", "text/csv", strings.NewReader("x\n1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.MergeTopics(topicC.ID, topicB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nested output file created during sandbox_exec for topicB + tool output spill + unassigned file.
+	workDir, err := eng.sandbox.WorkDir("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := makeTestPNGBytes(t, 12, 12)
+	runner.execFn = func(_ SandboxExecOpts) (SandboxRawResult, error) {
+		subDir := filepath.Join(workDir, "out", "charts")
+		if mkErr := os.MkdirAll(subDir, 0o755); mkErr != nil {
+			return SandboxRawResult{}, mkErr
+		}
+		if wErr := os.WriteFile(filepath.Join(subDir, "summary.png"), pngBytes, 0o644); wErr != nil {
+			return SandboxRawResult{}, wErr
+		}
+		return SandboxRawResult{ExitCode: 0, Stdout: "ok"}, nil
+	}
+	var widgets []WidgetPayload
+	tctx := &toolExecContext{
+		ChannelID: "general",
+		TopicID:   topicB.ID,
+		Source:    "chat",
+		Config:    eng.Config(),
+		Widgets:   &widgets,
+		Published: &publishedPathTracker{},
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "s-topic", Type: "function",
+		Function: ToolCallFunction{Name: "sandbox_exec", Arguments: `{"script":"print('ok')","lang":"python"}`},
+	}, tctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := eng.spillToolOutput("general", topicB.ID, "mcp__gmail__search", strings.Repeat("row\n", 100)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SaveUploadedFileWithTopic("general", "", "unassigned.txt", "text/plain", strings.NewReader("orphan")); err != nil {
+		t.Fatal(err)
+	}
+
+	listB, err := eng.ListSandboxWorkspace("general", topicB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listB.Out) != 1 || listB.Out[0].Path != "out/charts/summary.png" || listB.Out[0].TopicID != topicB.ID {
+		t.Fatalf("expected nested out/charts/summary.png tied to topicB, got %+v", listB.Out)
+	}
+	if len(listB.In) != 3 {
+		t.Fatalf("expected 3 topicB inputs (moved, merged, spill), got %d (%+v)", len(listB.In), listB.In)
+	}
+	foundSpill := false
+	for _, it := range listB.In {
+		if it.Source == "tool_output" && it.Label == "mcp__gmail__search" {
+			foundSpill = true
+		}
+	}
+	if !foundSpill {
+		t.Fatalf("expected tool_output spill with tool label in %+v", listB.In)
+	}
+
+	unassignedList, err := eng.ListSandboxWorkspace("general", "__unassigned__")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unassignedList.In) != 1 || unassignedList.In[0].Path != "in/unassigned.txt" {
+		t.Fatalf("expected 1 unassigned input, got %+v", unassignedList.In)
+	}
+
+	// Cleanup by topic removes topicB files + empty out/charts dir, leaving unassigned.txt.
+	topicStats, err := eng.CleanupSandboxWorkspace("general", "topic", topicB.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topicStats.RemovedFiles != 4 {
+		t.Fatalf("expected 4 topicB files removed, got %+v", topicStats)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "out", "charts")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty out/charts dir pruned")
+	}
+	allAfter, err := eng.ListSandboxWorkspace("general", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allAfter.In) != 1 || allAfter.In[0].Path != "in/unassigned.txt" || len(allAfter.Out) != 0 {
+		t.Fatalf("expected only unassigned.txt remaining after topic cleanup, got %+v", allAfter)
+	}
+
+	// Cleanup scope=in clears remaining inputs.
+	inStats, err := eng.CleanupSandboxWorkspace("general", "in", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inStats.RemovedFiles != 1 {
+		t.Fatalf("expected 1 input file removed by scope=in, got %+v", inStats)
+	}
+}

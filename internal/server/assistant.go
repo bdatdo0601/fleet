@@ -1043,12 +1043,13 @@ func registerAssistantSandboxRoutes(
 			}
 		}()
 		ch := cmp.Or(strings.TrimSpace(r.FormValue("channel")), "general")
+		topicID := strings.TrimSpace(r.FormValue("topic_id"))
 		fh, header, err := r.FormFile("file")
 		if err != nil {
 			return &core.FleetError{Msg: "multipart field 'file' is required", Status: http.StatusBadRequest}
 		}
 		defer func() { _ = fh.Close() }()
-		rec, err := fleet.Assistant.SaveUploadedFile(ch, header.Filename, header.Header.Get("Content-Type"), fh)
+		rec, err := fleet.Assistant.SaveUploadedFileWithTopic(ch, topicID, header.Filename, header.Header.Get("Content-Type"), fh)
 		if err != nil {
 			return err
 		}
@@ -1120,7 +1121,8 @@ func registerAssistantSandboxWorkspaceRoutes(
 ) {
 	mux.HandleFunc("GET /v1/assistant/sandbox/files", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
-		listing, err := fleet.Assistant.ListSandboxWorkspace(ch)
+		topicID := strings.TrimSpace(r.URL.Query().Get("topic_id"))
+		listing, err := fleet.Assistant.ListSandboxWorkspace(ch, topicID)
 		if err != nil {
 			return err
 		}
@@ -1158,6 +1160,7 @@ func registerAssistantSandboxWorkspaceRoutes(
 	mux.HandleFunc("POST /v1/assistant/sandbox/vault-import", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Channel   string `json:"channel"`
+			TopicID   string `json:"topic_id"`
 			Vault     string `json:"vault"`
 			VaultPath string `json:"vault_path"`
 		}
@@ -1165,11 +1168,37 @@ func registerAssistantSandboxWorkspaceRoutes(
 			return err
 		}
 		ch := cmp.Or(strings.TrimSpace(req.Channel), "general")
-		rec, err := fleet.Assistant.ImportVaultFileToSandbox(ch, req.Vault, req.VaultPath)
+		rec, err := fleet.Assistant.ImportVaultFileToSandbox(ch, req.TopicID, req.Vault, req.VaultPath)
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"file": rec})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/sandbox/cleanup", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Channel       string `json:"channel"`
+			Scope         string `json:"scope"`
+			TopicID       string `json:"topic_id"`
+			OlderThanDays int    `json:"older_than_days"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		ch := cmp.Or(strings.TrimSpace(req.Channel), "general")
+		scope := cmp.Or(strings.TrimSpace(req.Scope), "stale")
+		stats, err := fleet.Assistant.CleanupSandboxWorkspace(ch, scope, req.TopicID, req.OlderThanDays)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"channel":       ch,
+			"scope":         scope,
+			"removed_files": stats.RemovedFiles,
+			"removed_bytes": stats.RemovedBytes,
+			"removed_dirs":  stats.RemovedDirs,
+		})
 		return nil
 	}))
 }

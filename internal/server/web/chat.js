@@ -14,6 +14,7 @@ import { renderMarkdownDOM } from "./chat_markdown.js";
 import { renderA2UISurface } from "./chat_a2ui.js";
 import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
+import { openSandboxWorkspaceModal } from "./chat_workspace.js";
 import {
   createTopicsDrawer,
   filterTopicsForAutocomplete,
@@ -2124,6 +2125,9 @@ export async function renderChat(main, ctx, sub) {
       for (const file of files) {
         const fd = new FormData();
         fd.append("channel", activeChannel);
+        if (focusedTopicID) {
+          fd.append("topic_id", focusedTopicID);
+        }
         fd.append("file", file);
         const resp = await fetch("/v1/assistant/files", { method: "POST", body: fd, credentials: "same-origin", signal });
         const data = await resp.json().catch(() => null);
@@ -2197,6 +2201,7 @@ export async function renderChat(main, ctx, sub) {
                   try {
                     const imp = await api("POST", "/v1/assistant/sandbox/vault-import", {
                       channel: activeChannel,
+                      topic_id: focusedTopicID || "",
                       vault: vf.vault || "agent",
                       vault_path: vf.path,
                     });
@@ -2354,101 +2359,19 @@ export async function renderChat(main, ctx, sub) {
     }
   };
 
-  const openWorkspaceModal = async () => {
-    const body = el("div", { className: "stack" }, el("div", { className: "muted small", text: "Loading /work workspace…" }));
-    const loadWorkspace = async () => {
-      try {
-        const res = await api("GET", `/v1/assistant/sandbox/files?channel=${encodeURIComponent(activeChannel)}`, undefined, { signal });
-        clear(body);
-        const actions = el(
-          "div",
-          { className: "actions-row" },
-          el("button", {
-            type: "button",
-            className: "btn btn-sm btn-primary",
-            text: "Upload to /work/in/",
-            onclick: () => fileInput.click(),
-          }),
-          el("button", {
-            type: "button",
-            className: "btn btn-sm",
-            text: "Reset Sandbox",
-            onclick: async () => {
-              const ok = await confirmDialog("Reset Sandbox", `Stop & reset sandbox micro-VM for #${activeChannel}? (Clears /work/out/)`, "Reset", true);
-              if (!ok) {
-                return;
-              }
-              await api("POST", "/v1/assistant/sandbox/reset", { channel: activeChannel, clear_output: true });
-              toast("Sandbox reset", "ok");
-              await loadWorkspace();
-              void refreshWorkspaceCount();
-            },
-          }),
-        );
-        body.appendChild(actions);
-
-        const renderSection = (heading, items, deletable) => {
-          body.appendChild(el("div", { className: "small muted", text: `${heading} (${items.length})` }));
-          if (items.length === 0) {
-            body.appendChild(el("div", { className: "muted small", text: "(empty)" }));
-            return;
-          }
-          const list = el("div", { className: "file-card-list" });
-          for (const item of items) {
-            const fileURL = `/v1/assistant/sandbox/file?channel=${encodeURIComponent(activeChannel)}&path=${encodeURIComponent(item.path)}`;
-            const isImg = Boolean(item.mime_type && String(item.mime_type).startsWith("image/"));
-            const isPreview = isImg || item.mime_type === "application/pdf";
-            list.appendChild(
-              el(
-                "div",
-                { className: "file-card-row" },
-                isImg ? el("img", { className: "file-thumb", src: `${fileURL}&inline=1`, alt: item.path }) : null,
-                el(
-                  "div",
-                  { className: "file-card-meta" },
-                  el("div", { className: "mono small", text: `/work/${item.path}` }),
-                  el("div", { className: "muted small", text: item.is_dir ? "directory" : `${formatBytes(item.size_bytes)} · ${item.mime_type || "file"}` }),
-                ),
-                !item.is_dir
-                  ? el(
-                      "div",
-                      { className: "actions-row" },
-                      isPreview ? el("a", { className: "btn btn-sm", href: `${fileURL}&inline=1`, target: "_blank", rel: "noopener noreferrer", text: "View" }) : null,
-                      el("a", { className: "btn btn-sm", href: fileURL, download: item.path.split("/").pop() || "file", text: "Download" }),
-                      deletable
-                        ? el("button", {
-                            type: "button",
-                            className: "btn btn-sm",
-                            text: "×",
-                            "aria-label": `Delete ${item.path}`,
-                            onclick: async () => {
-                              await api("DELETE", fileURL);
-                              await loadWorkspace();
-                              void refreshWorkspaceCount();
-                            },
-                          })
-                        : null,
-                    )
-                  : null,
-              ),
-            );
-          }
-          body.appendChild(list);
-        };
-
-        renderSection("/work/in/ (Inputs)", Array.isArray(res.in) ? res.in : [], true);
-        renderSection("/work/out/ (Outputs)", Array.isArray(res.out) ? res.out : [], true);
-        if (Array.isArray(res.root) && res.root.length > 0) {
-          renderSection("/work/ (Workspace)", res.root, false);
-        }
-      } catch (err) {
-        clear(body);
-        body.appendChild(el("div", { className: "muted small", text: err.message }));
-      }
-    };
-    openModal(`Sandbox Workspace (#${activeChannel})`, body);
-    await loadWorkspace();
-  };
+  const openWorkspaceModal = () =>
+    openSandboxWorkspaceModal({
+      activeChannel,
+      focusedTopicID,
+      channelTopics,
+      fileInput,
+      signal,
+      onMutated: () => void refreshWorkspaceCount(),
+      onFocusTopic: (tid) => {
+        closeModal();
+        void setFocusedTopic(tid);
+      },
+    });
 
   workBtn.addEventListener("click", () => void openWorkspaceModal());
 

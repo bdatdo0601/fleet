@@ -56,8 +56,8 @@ func isZeroDiscordConfig(d DiscordConfig) bool {
 func isZeroSandboxConfig(s SandboxConfig) bool {
 	return !s.Enabled && s.CodeMode == "" && s.CodeApprovalTimeoutSec == 0 &&
 		s.Image == "" && s.BaseImage == "" && s.Network == "" &&
-		s.CPUs == 0 && s.MemoryMB == 0 && s.IdleMinutes == 0 && s.MaxFileMB == 0 &&
-		s.MaxActive == 0 && len(s.Profiles) == 0 &&
+		s.CPUs == 0 && s.MemoryMB == 0 && s.IdleMinutes == 0 && s.RetentionDays == nil &&
+		s.MaxFileMB == 0 && s.MaxActive == 0 && len(s.Profiles) == 0 &&
 		len(s.ExtraAptPackages) == 0 && len(s.ExtraPipPackages) == 0
 }
 
@@ -692,5 +692,11 @@ func (e *Engine) ResetSandbox(ctx context.Context, channelID string, clearOutput
 	if e.sandbox == nil {
 		return newErr("sandbox unavailable", http.StatusServiceUnavailable)
 	}
-	return e.sandbox.Reset(ctx, channelID, clearOutput)
+	if err := e.sandbox.Reset(ctx, channelID, clearOutput); err != nil {
+		return err
+	}
+	if clearOutput {
+		_ = e.store.DeleteSandboxFileMetaByPrefix(channelID, "out/")
+	}
+	return nil
 }

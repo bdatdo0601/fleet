@@ -865,7 +865,7 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	if err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
-	if err := e.store.AttachFilesToMessage(channelID, msg.ID, cleanIDs); err != nil {
+	if err := e.attachMessageFiles(channelID, topicID, msg.ID, cleanIDs); err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
 	if topicID != "" {
@@ -916,6 +916,16 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	}
 	e.notify()
 	return msg, ev, true, nil
+}
+
+func (e *Engine) attachMessageFiles(channelID, topicID string, msgID int64, fileIDs []string) error {
+	if err := e.store.AttachFilesToMessage(channelID, msgID, fileIDs); err != nil {
+		return err
+	}
+	if topicID != "" && len(fileIDs) > 0 {
+		_ = e.store.AssignSandboxFilesTopicByFileIDs(channelID, fileIDs, topicID)
+	}
+	return nil
 }
 
 func normalizeStringListOrdered(items []string) []string {
@@ -1468,10 +1478,29 @@ func (e *Engine) runScheduler(ctx context.Context) {
 	}
 }
 
+// PruneSandboxWorkspaces removes sandbox /work/in and /work/out files older than the configured retention period.
+func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
+	if e.sandbox == nil {
+		return SandboxCleanupStats{}
+	}
+	days := effectiveSandboxRetentionDays(e.Config().Sandbox)
+	if days <= 0 {
+		return SandboxCleanupStats{}
+	}
+	stats, removed := e.sandbox.PruneOldFiles(now, time.Duration(days)*24*time.Hour, "")
+	for ch, rels := range removed {
+		_ = e.store.DeleteSandboxFileMeta(ch, rels...)
+	}
+	return stats
+}
+
 func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastHeartbeat, lastObserverCheck *time.Time) {
 	cfg := e.Config()
 	if e.sandbox != nil {
 		e.sandbox.ReapIdle(ctx, cfg.Sandbox.IdleMinutes)
+		if tickCount%120 == 2 {
+			e.PruneSandboxWorkspaces(now)
+		}
 	}
 	if tickCount%10 == 1 {
 		e.SyncAllVaultIndexes(ctx)
@@ -1915,7 +1944,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 			toolSummary = fmt.Sprintf("Approved action `%s` failed: %s", apr.ToolName, truncateText(execErr.Error(), 600))
 		} else {
 			_ = e.store.SetApprovalResult(apr.ID, "executed", res)
-			shaped := e.formatToolResultForLLM(ch.ID, apr.ToolName, res)
+			shaped := e.formatToolResultForLLM(ch.ID, apr.TopicID, apr.ToolName, res)
 			toolSummary = fmt.Sprintf("Approved action `%s` executed (%s; approval %s).", apr.ToolName, formatByteSize(int64(len(res))), apr.ID)
 			ephemeral = &ephemeralToolResult{
 				CallID:   apr.ID,
@@ -2012,7 +2041,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 				resJSON, _ := json.Marshal(res)
 				resStr := string(resJSON)
 				_ = e.store.SetApprovalResult(apr.ID, "executed", resStr)
-				shaped := e.formatToolResultForLLM(ch.ID, challenge.FullToolName, resStr)
+				shaped := e.formatToolResultForLLM(ch.ID, apr.TopicID, challenge.FullToolName, resStr)
 				toolSummary = fmt.Sprintf("Confirmed action `%s` executed (%s; approval %s).", cmp.Or(challenge.FullToolName, apr.ToolName), formatByteSize(int64(len(resStr))), apr.ID)
 				argsJSON, _ := json.Marshal(cmp.Or[any](challenge.Arguments, map[string]any{}))
 				ephemeral = &ephemeralToolResult{
@@ -2721,7 +2750,7 @@ func (e *Engine) executeToolBatch(
 		if res.execErr != nil {
 			outStr = fmt.Sprintf(`{"error":%q}`, res.execErr.Error())
 		} else {
-			outStr = e.formatToolResultForLLMWithMedia(channelID, tc.Function.Name, outStr, &batchMedia)
+			outStr = e.formatToolResultForLLMWithMedia(channelID, topicID, tc.Function.Name, outStr, &batchMedia)
 		}
 		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: outStr})
 	}

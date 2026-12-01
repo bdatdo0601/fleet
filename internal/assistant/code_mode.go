@@ -216,6 +216,9 @@ func (e *Engine) buildCodeExecResult(
 		appendVisionMediaParts(tctx.PendingMedia, bridgeMedia)
 	}
 
+	for _, rel := range res.NewFiles {
+		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, rel, tctx.TopicID, "code_exec", "", "")
+	}
 	e.recordCodeRunWidget(tctx, lang, code, res, durMs, toolsUsed, toolCalls)
 	autoPublished := e.autoPublishSandboxImages(tctx, res.NewFiles)
 

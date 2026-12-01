@@ -151,7 +151,7 @@ func (e *Engine) toolOutputsDir(channelID string) string {
 	return filepath.Join(e.filesDir, SanitizeFileName(cmp.Or(strings.TrimSpace(channelID), "general")), "tool-outputs")
 }
 
-func (e *Engine) spillToolOutput(channelID, content string) (string, string, error) {
+func (e *Engine) spillToolOutput(channelID, topicID, toolName, content string) (string, string, error) {
 	if strings.TrimSpace(e.filesDir) == "" {
 		return "", "", fmt.Errorf("tool output directory unavailable")
 	}
@@ -172,8 +172,10 @@ func (e *Engine) spillToolOutput(channelID, content string) (string, string, err
 
 	var stagedSandboxPath string
 	if e.Config().Sandbox.Enabled && e.sandbox != nil {
-		if err := e.stageFileToSandboxIn(cmp.Or(strings.TrimSpace(channelID), "general"), spillPath, outputID+".txt"); err == nil {
+		ch := cmp.Or(strings.TrimSpace(channelID), "general")
+		if err := e.stageFileToSandboxIn(ch, spillPath, outputID+".txt"); err == nil {
 			stagedSandboxPath = "/work/in/" + outputID + ".txt"
+			_ = e.store.UpsertSandboxFileMeta(ch, "in/"+outputID+".txt", topicID, "tool_output", "", strings.TrimSpace(toolName))
 		}
 	}
 	return outputID, stagedSandboxPath, nil
@@ -213,7 +215,7 @@ func pruneToolOutputs(dir string, keep int) {
 	}
 }
 
-func (e *Engine) stageMCPBinaryContent(channelID, kind, uri, mimeType, b64 string, pendingMedia *[]ContentPart) string {
+func (e *Engine) stageMCPBinaryContent(channelID, topicID, toolName, kind, uri, mimeType, b64 string, pendingMedia *[]ContentPart) string {
 	data, err := decodeBase64Payload(b64)
 	if err != nil {
 		return ""
@@ -232,11 +234,13 @@ func (e *Engine) stageMCPBinaryContent(channelID, kind, uri, mimeType, b64 strin
 		}
 	}
 	if e != nil && e.Config().Sandbox.Enabled && e.sandbox != nil {
+		ch := cmp.Or(strings.TrimSpace(channelID), "general")
 		safeName := mcpStagedFilename(kind, uri, effMIME)
-		absDst, cleanRel, pathErr := e.sandbox.ResolveWorkPath(cmp.Or(strings.TrimSpace(channelID), "general"), "in/"+safeName)
+		absDst, cleanRel, pathErr := e.sandbox.ResolveWorkPath(ch, "in/"+safeName)
 		if pathErr == nil {
 			if mkErr := os.MkdirAll(filepath.Dir(absDst), 0o755); mkErr == nil {
 				if wErr := os.WriteFile(absDst, data, 0o644); wErr == nil {
+					_ = e.store.UpsertSandboxFileMeta(ch, cleanRel, topicID, "mcp", "", cmp.Or(strings.TrimSpace(uri), strings.TrimSpace(toolName)))
 					return fmt.Sprintf("[MCP %s staged at /work/%s (%s, %s)]", kind, cleanRel, formatByteSize(int64(len(data))), effMIME)
 				}
 			}
@@ -245,29 +249,29 @@ func (e *Engine) stageMCPBinaryContent(channelID, kind, uri, mimeType, b64 strin
 	return fmt.Sprintf("[%s content: %s (%s)]", kind, effMIME, formatByteSize(int64(len(data))))
 }
 
-func (e *Engine) formatToolResultForLLM(channelID, toolName, raw string) string {
-	return e.formatToolResultForLLMWithMedia(channelID, toolName, raw, nil)
+func (e *Engine) formatToolResultForLLM(channelID, topicID, toolName, raw string) string {
+	return e.formatToolResultForLLMWithMedia(channelID, topicID, toolName, raw, nil)
 }
 
-func (e *Engine) unwrapToolOutputForCode(channelID, toolName, raw string, pendingMedia *[]ContentPart) string {
+func (e *Engine) unwrapToolOutputForCode(channelID, topicID, toolName, raw string, pendingMedia *[]ContentPart) string {
 	if !strings.HasPrefix(toolName, "mcp__") {
 		return raw
 	}
 	return unwrapMCPToolResultWithMedia(raw, func(kind, uri, mimeType, b64 string) string {
-		return e.stageMCPBinaryContent(channelID, kind, uri, mimeType, b64, pendingMedia)
+		return e.stageMCPBinaryContent(channelID, topicID, toolName, kind, uri, mimeType, b64, pendingMedia)
 	})
 }
 
-func (e *Engine) formatToolResultForLLMWithMedia(channelID, toolName, raw string, pendingMedia *[]ContentPart) string {
+func (e *Engine) formatToolResultForLLMWithMedia(channelID, topicID, toolName, raw string, pendingMedia *[]ContentPart) string {
 	if toolName == "tool_output_read" {
 		return raw
 	}
-	shaped := e.unwrapToolOutputForCode(channelID, toolName, raw, pendingMedia)
+	shaped := e.unwrapToolOutputForCode(channelID, topicID, toolName, raw, pendingMedia)
 	if len(shaped) <= defaultToolResultMaxBytes {
 		return shaped
 	}
 	head := truncateUTF8Bytes(shaped, defaultToolResultMaxBytes)
-	outID, stagedPath, err := e.spillToolOutput(channelID, shaped)
+	outID, stagedPath, err := e.spillToolOutput(channelID, topicID, toolName, shaped)
 	if err != nil {
 		return head + fmt.Sprintf("\n\n... [truncated: showing %d of %d bytes]", len(head), len(shaped))
 	}

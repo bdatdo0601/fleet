@@ -1142,6 +1142,52 @@ func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
 	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi","sandbox_mode":"bad"}`, nil, ""); st != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid sandbox_mode, got %d", st)
 	}
+
+	// Topic-linked upload, topic filtering, and POST /v1/assistant/sandbox/cleanup.
+	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Invoice Audit",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upBuf bytes.Buffer
+	mw := multipart.NewWriter(&upBuf)
+	_ = mw.WriteField("channel", "general")
+	_ = mw.WriteField("topic_id", top.ID)
+	fw, err := mw.CreateFormFile("file", "invoice.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write([]byte("id,amount\n1,50\n"))
+	_ = mw.Close()
+	upReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/assistant/files", &upBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upRes, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upRes.Body.Close()
+	if upRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/files with topic_id expected 201, got %d", upRes.StatusCode)
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/files?channel=general&topic_id="+top.ID, http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"in/invoice.csv"`) || !strings.Contains(string(body), `"retention_days":7`) {
+		t.Fatalf("GET /v1/assistant/sandbox/files topic filter unexpected: %d %s", st, string(body))
+	}
+
+	// Invalid cleanup scope -> 400.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/cleanup", http.MethodPost, `{"channel":"general","scope":"bogus"}`, nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid cleanup scope, got %d", st)
+	}
+	// Cleanup by topic removes invoice.csv.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/cleanup", http.MethodPost, `{"channel":"general","scope":"topic","topic_id":"`+top.ID+`"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"removed_files":1`) {
+		t.Fatalf("POST /v1/assistant/sandbox/cleanup topic unexpected: %d %s", st, string(body))
+	}
 }
 
 func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
