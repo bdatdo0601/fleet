@@ -197,8 +197,14 @@ func (c *codexRPCClient) writeRPC(obj any) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.stdin.Write(append(b, '\n'))
-	return err
+	if _, err := c.stdin.Write(append(b, '\n')); err != nil {
+		c.wait()
+		if detail := strings.TrimSpace(c.stderrBuf.String()); detail != "" {
+			return fmt.Errorf("app-server closed pipe: %s", detail)
+		}
+		return err
+	}
+	return nil
 }
 
 func (c *codexRPCClient) awaitID(ctx context.Context, want int) (codexRPCEnvelope, error) {
