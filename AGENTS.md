@@ -12,3 +12,9 @@
   - `make fmt` (apply `gofumpt` formatting)
   - `go fix ./...` (apply Go modernization fixes)
   - `make check` (run full lint and test suite)
+
+## Pull Requests & Auto-Merge
+
+- For non-breaking fixes and routine improvements in this repo, proactively open a PR on a feature branch, wait for CI (`check`) to pass, and merge it automatically (`gh pr merge --squash --delete-branch`) so `main` builds a new signed release for the next `fleet sync`.
+- Do **not** auto-merge breaking changes (schema/protocol incompatibilities, destructive migrations, auth/security boundary changes, or behavior changes that require user sign-off): open the PR, wait for CI, and ask the user before merging.
+- Keep `AGENTS.md` and `CLAUDE.md` identical when updating repo instructions.
