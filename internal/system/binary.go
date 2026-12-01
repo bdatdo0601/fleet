@@ -38,7 +38,11 @@ func SmokeTestBinary(binPath string) error {
 // SmokeTestBinaryAsOwner verifies binPath executes `<binPath> version` as owner (when running as root) and exits 0.
 func SmokeTestBinaryAsOwner(binPath, owner string) error {
 	if IsRoot() && strings.TrimSpace(owner) != "" {
-		out, errOut, err := RunAsOwner(owner, "", nil, 10*time.Second, binPath, "version")
+		workDir := ""
+		if filepath.IsAbs(binPath) {
+			workDir = filepath.Dir(binPath)
+		}
+		out, errOut, err := RunAsOwner(owner, workDir, nil, 10*time.Second, binPath, "version")
 		combined := strings.TrimSpace(out + "\n" + errOut)
 		if err != nil {
 			return fmt.Errorf("smoke test `%s version` failed: %w (%s)", binPath, err, combined)

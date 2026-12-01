@@ -232,3 +232,71 @@ func TestMemoryEmbedHTTPEndpointsAndPermissions(t *testing.T) {
 		t.Fatalf("disable POST /v1/memory/embed failed: st=%+v err=%v", gotSt, err)
 	}
 }
+
+func TestManagedMemorySyncRemapsGlobalAndEnforcesBoundaries(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+
+	offPubFile := filepath.Join(tmp, "off.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "off.key"), offPubFile); err != nil {
+		t.Fatal(err)
+	}
+	offPub, err := os.ReadFile(offPubFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Approve(core.ApproveOpts{Name: "office", Pubkey: string(offPub), Kind: "mac", Group: "managed", Passphrase: testPass}); err != nil {
+		t.Fatal(err)
+	}
+	office, _ := f.Registry.Get("office")
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+
+	var syncRes memory.SyncBatchResult
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
+		"items": []map[string]any{
+			{
+				"scope":  "repo:iron-fillet",
+				"key":    "repo-note",
+				"kind":   "preference",
+				"body":   "Repo memory from managed harvest.",
+				"source": "claude_backup",
+			},
+			{
+				"scope":  "global",
+				"key":    "codex-note",
+				"kind":   "reference",
+				"body":   "Fallback global memory from managed harvest.",
+				"source": "codex_backup",
+			},
+		},
+	}, 5*time.Second, nil, &syncRes); err != nil {
+		t.Fatalf("managed POST /v1/memory/sync failed: %v", err)
+	}
+	if syncRes.Created != 2 {
+		t.Fatalf("expected 2 created items, got %+v", syncRes)
+	}
+
+	repoItem, err := f.Memory.Get("repo:iron-fillet", "repo-note", false)
+	if err != nil || repoItem.Item.Device != "office" {
+		t.Fatalf("expected repo:iron-fillet item owned by office, got %+v err=%v", repoItem, err)
+	}
+	devItem, err := f.Memory.Get("device:office", "codex-note", false)
+	if err != nil || devItem.Item.Device != "office" || devItem.Item.Source != "codex_backup" {
+		t.Fatalf("expected remapped device:office item, got %+v err=%v", devItem, err)
+	}
+	if _, err := f.Memory.Get("global", "codex-note", false); err == nil {
+		t.Fatal("expected global/codex-note not to exist after managed sync remap")
+	}
+
+	for _, badItem := range []map[string]any{
+		{"scope": "device:other", "key": "k1", "kind": "reference", "body": "b", "source": "claude_backup"},
+		{"scope": "repo:iron-fillet", "key": "k2", "kind": "reference", "tier": "always", "body": "b", "source": "claude_backup"},
+		{"scope": "repo:iron-fillet", "key": "k3", "kind": "reference", "locked": true, "body": "b", "source": "claude_backup"},
+		{"scope": "repo:iron-fillet", "key": "k4", "kind": "reference", "body": "b", "source": "human"},
+	} {
+		if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
+			"items": []map[string]any{badItem},
+		}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected 403 for managed sync item %+v, got %v", badItem, err)
+		}
+	}
+}
