@@ -88,6 +88,21 @@ the running binary, installs it, checks `fleet serve` health (rolling back on fa
 other Macs (`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies the signature again before it installs anything.
 `sudo fleet sync --force-update` re-downloads and republishes the latest release.
 
+#### Moving an existing Mac off Homebrew nebula
+
+Macs that joined before the root-owned layout keep running the Homebrew `nebula` service. `fleet sync` never stops
+or replaces a running nebula: it moves config and PKI to `/etc/fleet/nebula/`, keeps the Homebrew service's config in
+step, and tests every new config with the pinned `nebula -test` before it applies it. To finish the move, run once
+per Mac:
+
+```bash
+sudo fleet nebula switch               # add --lighthouse on the lighthouse; do that one on site if you can
+```
+
+It checks the new config first, then swaps the services in a detached process (an SSH session over the mesh can
+drop without interrupting it). If the mesh is not back within 45 s, it restores the Homebrew service. The result is
+in `/var/log/fleet-nebula-switch.log`. Until a Mac switches, it still runs the Homebrew binary as root.
+
 #### Release signing (once per fork)
 
 1. `fleet release keygen --out ~/fleet-release.key` prints the public key.
@@ -409,7 +424,7 @@ Cleanup removes slacker services, local receipts/locks, and terminal DB job reco
   push to `main` still gets root on every Mac, so protect the repo with 2FA and branch protection.
 - **Root never trusts user-writable paths.** Root `fleet` processes use `PATH=/usr/bin:/bin:/usr/sbin:/sbin`.
   Nebula runs from root-owned `/usr/local/libexec/fleet/nebula` with config in `/etc/fleet/nebula/`, not from the
-  Homebrew prefix. Work in the owner's home directory (agent configs, skills, memory harvest, usage) runs in a
+  Homebrew prefix (Macs that joined earlier move over with `sudo fleet nebula switch`). Work in the owner's home directory (agent configs, skills, memory harvest, usage) runs in a
   separate `fleet sync-owner` process as the owner, never as root.
 
 ## FAQ
