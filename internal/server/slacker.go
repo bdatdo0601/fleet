@@ -190,6 +190,23 @@ func registerSlackerAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"config": next.View()})
 		return nil
 	}))
+
+	mux.HandleFunc("GET /v1/slacker/tracked", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		contexts := []slacker.TrackedContext{}
+		if fleet.Assistant != nil {
+			for _, b := range fleet.Assistant.ActiveSlackBindings() {
+				contexts = append(contexts, slacker.TrackedContext{
+					Account:     b.Account,
+					ChannelID:   b.ChannelID,
+					ChannelType: b.ChannelType,
+					ThreadTS:    b.ThreadTS,
+					RootTS:      b.RootTS,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"contexts": contexts})
+		return nil
+	}))
 }
 
 func registerSlackerAgentRoutes(

@@ -354,7 +354,7 @@ func (d *assistantDeps) SlackChannels(ctx context.Context, account string, inclu
 	return res, nil
 }
 
-func (d *assistantDeps) SlackRead(ctx context.Context, account, channel, threadTS, query string, limit int) (any, error) {
+func (d *assistantDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
 	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
 	if err != nil {
 		return nil, err
@@ -370,6 +370,7 @@ func (d *assistantDeps) SlackRead(ctx context.Context, account, channel, threadT
 		ChannelID: channel,
 		ThreadTS:  threadTS,
 		Query:     query,
+		Oldest:    oldest,
 		Limit:     limit,
 	})
 }

@@ -1702,7 +1702,7 @@ func shouldSendDiscordPing(cfg DiscordConfig, proactive EventProactiveConfig, op
 }
 
 func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
-	if cfg.PingChannelID == "" || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
+	if opts.TopicResolvedInTurn || cfg.PingChannelID == "" || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
 		return false
 	}
 	if opts.NotifyOnDone {
@@ -1820,7 +1820,7 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 }
 
 func shouldIncludeDiscordDismiss(opts turnOptions) bool {
-	if strings.TrimSpace(opts.TopicID) == "" {
+	if opts.TopicResolvedInTurn || strings.TrimSpace(opts.TopicID) == "" {
 		return false
 	}
 	switch opts.TriggerSource {

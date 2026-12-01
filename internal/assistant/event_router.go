@@ -65,8 +65,12 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 		return
 	}
 
-	action, targetChannel := decideStage0Route(cfg.Events, ev)
 	now := time.Now()
+	if e.handleIncomingSlackContextEvent(ctx, ev, now) {
+		return
+	}
+
+	action, targetChannel := decideStage0Route(cfg.Events, ev)
 	if ev.Type == "agent.watch" && strings.EqualFold(strVal(ev.Payload["new_state"]), "idle") {
 		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 		if e.isRecentSessionHandoff(sid, now) {
@@ -367,7 +371,13 @@ func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 		}
 	}
 	if subj := strings.TrimSpace(ev.Subject); len(subj) >= 4 {
+		if tid := e.resolveSlackEventTopicID(ch, ev); tid != "" {
+			return tid
+		}
 		return e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj))
+	}
+	if tid := e.resolveSlackEventTopicID(ch, ev); tid != "" {
+		return tid
 	}
 	return ""
 }
@@ -407,6 +417,10 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 			}
 		}
 	}
+	bindings := extractSlackBindingsFromEvents([]events.Event{ev})
+	if topicID != "" && len(bindings) > 0 {
+		e.bindTopicSlackContexts(topicID, bindings)
+	}
 	prompt := buildEventInboxPrompt(ev, chID, topicID != "")
 	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
 	payload := map[string]any{
@@ -417,6 +431,9 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	}
 	if triggerSource != "" {
 		payload["source"] = triggerSource
+	}
+	if len(bindings) > 0 {
+		payload["slack_bindings"] = bindings
 	}
 	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
 		if ev.Type == "agent.handoff" {
@@ -531,7 +548,7 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 				body += "\nPayload: " + truncateText(string(b), 600)
 			}
 		}
-		return wrapUntrustedEventData(body) + fmt.Sprintf("\nInvestigate briefly if needed and summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID)
+		return wrapUntrustedEventData(body) + fmt.Sprintf("\nInvestigate briefly if needed (use `fleet_slack_read` for Slack events). If already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and summarize in 1 short line in #%s. Otherwise summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID, channelID)
 	}
 }
 

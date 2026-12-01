@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +71,21 @@ type TopicPatch struct {
 	ActiveMCPServers   *[]string `json:"active_mcp_servers,omitempty"`
 	ActiveSessions     *[]string `json:"active_sessions,omitempty"`
 	ClosedAt           *string   `json:"closed_at,omitempty"`
+}
+
+// TopicBinding links an assistant topic to an external conversation thread or channel (e.g., Slack).
+type TopicBinding struct {
+	TopicID     string `json:"topic_id"`
+	Provider    string `json:"provider"`
+	Account     string `json:"account"`
+	ChannelID   string `json:"channel_id"`
+	ChannelType string `json:"channel_type,omitempty"`
+	ThreadTS    string `json:"thread_ts,omitempty"`
+	RootTS      string `json:"root_ts,omitempty"`
+	LastTS      string `json:"last_ts,omitempty"`
+	Subject     string `json:"subject,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
 }
 
 func runKey(channelID, topicID string) string {
@@ -194,10 +210,25 @@ func migrateTopicsSchema(db *sql.DB) error {
 			created_at  TEXT NOT NULL,
 			PRIMARY KEY (source, external_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS assistant_topic_bindings (
+			topic_id     TEXT NOT NULL,
+			provider     TEXT NOT NULL,
+			account      TEXT NOT NULL,
+			channel_id   TEXT NOT NULL,
+			channel_type TEXT NOT NULL DEFAULT '',
+			thread_ts    TEXT NOT NULL DEFAULT '',
+			root_ts      TEXT NOT NULL DEFAULT '',
+			last_ts      TEXT NOT NULL DEFAULT '',
+			subject      TEXT NOT NULL DEFAULT '',
+			created_at   TEXT NOT NULL,
+			updated_at   TEXT NOT NULL,
+			PRIMARY KEY (topic_id, provider, account, channel_id, thread_ts)
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_messages_topic ON assistant_messages(channel_id, context_epoch, topic_id, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_inbox_topic ON assistant_inbox(channel_id, topic_id, status, id ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_approvals_topic ON assistant_approvals(channel_id, topic_id, status)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_aliases_topic ON assistant_topic_aliases(topic_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_bindings_lookup ON assistant_topic_bindings(provider, account, channel_id, thread_ts)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -1442,6 +1473,9 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	if err := mergeFrontierGrantsTx(tx, dst.ChannelID, src.ID, dst.ID); err != nil {
 		return Topic{}, err
 	}
+	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {
+		return Topic{}, err
+	}
 
 	now := registry.NowISO()
 	if src.Slug != "" && src.Slug != dst.Slug {
@@ -1621,4 +1655,272 @@ func rewriteSplitWidgetPayload(rawJSON, srcID string, dst Topic) (string, bool) 
 		return rawJSON, false
 	}
 	return string(enc), true
+}
+
+func compareSlackTS(a, b string) int {
+	ca := strings.TrimSpace(a)
+	cb := strings.TrimSpace(b)
+	if ca == cb {
+		return 0
+	}
+	if ca == "" {
+		return -1
+	}
+	if cb == "" {
+		return 1
+	}
+	secStrA, fracA, _ := strings.Cut(ca, ".")
+	secStrB, fracB, _ := strings.Cut(cb, ".")
+	secA, errA := strconv.ParseInt(secStrA, 10, 64)
+	secB, errB := strconv.ParseInt(secStrB, 10, 64)
+	if errA == nil && errB == nil {
+		if secA != secB {
+			return cmp.Compare(secA, secB)
+		}
+		maxFrac := max(len(fracA), len(fracB))
+		if maxFrac > 0 {
+			pa := fracA + strings.Repeat("0", maxFrac-len(fracA))
+			pb := fracB + strings.Repeat("0", maxFrac-len(fracB))
+			return cmp.Compare(pa, pb)
+		}
+		return 0
+	}
+	return cmp.Compare(ca, cb)
+}
+
+func normalizeTopicBinding(b TopicBinding) TopicBinding {
+	b.TopicID = strings.TrimSpace(b.TopicID)
+	b.Provider = cmp.Or(strings.ToLower(strings.TrimSpace(b.Provider)), "slack")
+	b.Account = cmp.Or(strings.ToLower(strings.TrimSpace(b.Account)), "default")
+	b.ChannelID = strings.TrimSpace(b.ChannelID)
+	b.ChannelType = strings.ToLower(strings.TrimSpace(b.ChannelType))
+	b.ThreadTS = strings.TrimSpace(b.ThreadTS)
+	b.RootTS = cmp.Or(strings.TrimSpace(b.RootTS), b.ThreadTS)
+	b.LastTS = cmp.Or(strings.TrimSpace(b.LastTS), b.RootTS)
+	b.Subject = strings.TrimSpace(b.Subject)
+	return b
+}
+
+func upsertTopicBindingSQL(execer interface {
+	QueryRow(string, ...any) *sql.Row
+	Exec(string, ...any) (sql.Result, error)
+}, b TopicBinding, now string,
+) error {
+	b = normalizeTopicBinding(b)
+	if b.TopicID == "" || b.ChannelID == "" {
+		return nil
+	}
+	var curType, curRoot, curLast, curSubj string
+	err := execer.QueryRow(
+		`SELECT channel_type, root_ts, last_ts, subject
+		 FROM assistant_topic_bindings
+		 WHERE topic_id = ? AND provider = ? AND account = ? AND channel_id = ? AND thread_ts = ?`,
+		b.TopicID, b.Provider, b.Account, b.ChannelID, b.ThreadTS,
+	).Scan(&curType, &curRoot, &curLast, &curSubj)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		createdAt := cmp.Or(b.CreatedAt, now)
+		updatedAt := cmp.Or(b.UpdatedAt, now)
+		_, execErr := execer.Exec(
+			`INSERT INTO assistant_topic_bindings(
+				topic_id, provider, account, channel_id, channel_type, thread_ts, root_ts, last_ts, subject, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			b.TopicID, b.Provider, b.Account, b.ChannelID, b.ChannelType, b.ThreadTS, b.RootTS, b.LastTS, b.Subject, createdAt, updatedAt,
+		)
+		return execErr
+	}
+	nextType := cmp.Or(curType, b.ChannelType)
+	nextRoot := cmp.Or(curRoot, b.RootTS)
+	nextLast := curLast
+	if compareSlackTS(b.LastTS, curLast) > 0 {
+		nextLast = b.LastTS
+	}
+	nextSubj := cmp.Or(curSubj, b.Subject)
+	_, execErr := execer.Exec(
+		`UPDATE assistant_topic_bindings
+		 SET channel_type = ?, root_ts = ?, last_ts = ?, subject = ?, updated_at = ?
+		 WHERE topic_id = ? AND provider = ? AND account = ? AND channel_id = ? AND thread_ts = ?`,
+		nextType, nextRoot, nextLast, nextSubj, now,
+		b.TopicID, b.Provider, b.Account, b.ChannelID, b.ThreadTS,
+	)
+	return execErr
+}
+
+func readTopicBindingsForMergeTx(tx *sql.Tx, srcID, dstID string) ([]TopicBinding, error) {
+	rows, err := tx.Query(
+		`SELECT provider, account, channel_id, channel_type, thread_ts, root_ts, last_ts, subject, created_at, updated_at
+		 FROM assistant_topic_bindings WHERE topic_id = ?`,
+		srcID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []TopicBinding
+	for rows.Next() {
+		var b TopicBinding
+		b.TopicID = dstID
+		if sErr := rows.Scan(&b.Provider, &b.Account, &b.ChannelID, &b.ChannelType, &b.ThreadTS, &b.RootTS, &b.LastTS, &b.Subject, &b.CreatedAt, &b.UpdatedAt); sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func mergeTopicBindingsTx(tx *sql.Tx, srcID, dstID string) error {
+	srcBindings, err := readTopicBindingsForMergeTx(tx, srcID, dstID)
+	if err != nil {
+		return err
+	}
+	now := registry.NowISO()
+	for _, b := range srcBindings {
+		if err := upsertTopicBindingSQL(tx, b, now); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`DELETE FROM assistant_topic_bindings WHERE topic_id = ?`, srcID)
+	return err
+}
+
+func scanTopicBindings(rows *sql.Rows) ([]TopicBinding, error) {
+	var out []TopicBinding
+	for rows.Next() {
+		var b TopicBinding
+		if err := rows.Scan(
+			&b.TopicID, &b.Provider, &b.Account, &b.ChannelID, &b.ChannelType,
+			&b.ThreadTS, &b.RootTS, &b.LastTS, &b.Subject, &b.CreatedAt, &b.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// UpsertTopicBinding inserts or updates an external conversation binding for a topic.
+func (s *Store) UpsertTopicBinding(b TopicBinding) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return upsertTopicBindingSQL(s.db, b, registry.NowISO())
+}
+
+// ListTopicBindings returns all external conversation bindings for topicID.
+func (s *Store) ListTopicBindings(topicID string) ([]TopicBinding, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	clean := strings.TrimSpace(topicID)
+	if clean == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT topic_id, provider, account, channel_id, channel_type, thread_ts, root_ts, last_ts, subject, created_at, updated_at
+		 FROM assistant_topic_bindings
+		 WHERE topic_id = ?
+		 ORDER BY updated_at DESC`,
+		clean,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanTopicBindings(rows)
+}
+
+// ListActiveSlackBindings returns Slack bindings attached to ongoing topics in active channel epochs.
+func (s *Store) ListActiveSlackBindings() ([]TopicBinding, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.created_at, b.updated_at
+		 FROM assistant_topic_bindings b
+		 JOIN assistant_topics t ON t.id = b.topic_id
+		 WHERE b.provider = 'slack'
+		   AND t.status = 'ongoing'
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		 ORDER BY b.updated_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanTopicBindings(rows)
+}
+
+func (s *Store) listSlackChannelBindingsLocked(acct, cleanCh string) ([]TopicBinding, error) {
+	rows, err := s.db.Query(
+		`SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.created_at, b.updated_at
+		 FROM assistant_topic_bindings b
+		 JOIN assistant_topics t ON t.id = b.topic_id
+		 WHERE b.provider = 'slack'
+		   AND b.account = ?
+		   AND b.channel_id = ?
+		   AND t.status = 'ongoing'
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		 ORDER BY b.updated_at DESC`,
+		acct, cleanCh,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanTopicBindings(rows)
+}
+
+// FindOngoingTopicsBySlackBinding finds ongoing topic bindings matching a Slack message/thread/DM/channel.
+func (s *Store) FindOngoingTopicsBySlackBinding(account, channelID, threadTS, msgTS string) ([]TopicBinding, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	cleanCh := strings.TrimSpace(channelID)
+	if cleanCh == "" {
+		return nil, nil
+	}
+	acct := cmp.Or(strings.ToLower(strings.TrimSpace(account)), "default")
+	cleanThread := strings.TrimSpace(threadTS)
+	cleanMsg := strings.TrimSpace(msgTS)
+
+	s.mu.Lock()
+	all, err := s.listSlackChannelBindingsLocked(acct, cleanCh)
+	s.mu.Unlock()
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+
+	var exact []TopicBinding
+	var fallback []TopicBinding
+	for _, b := range all {
+		isExact := false
+		if cleanThread != "" && (b.ThreadTS == cleanThread || b.RootTS == cleanThread) {
+			isExact = true
+		}
+		if cleanMsg != "" && (b.RootTS == cleanMsg || (b.ThreadTS != "" && b.ThreadTS == cleanMsg)) {
+			isExact = true
+		}
+		if isExact {
+			exact = append(exact, b)
+			continue
+		}
+		if b.ChannelType == "im" || b.ChannelType == "mpim" || b.ThreadTS == "" {
+			fallback = append(fallback, b)
+		}
+	}
+	if len(exact) > 0 {
+		return exact, nil
+	}
+	if len(fallback) > 5 {
+		fallback = fallback[:5]
+	}
+	return fallback, nil
 }
