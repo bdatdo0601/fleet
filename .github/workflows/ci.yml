@@ -84,7 +84,8 @@ jobs:
       - name: Sign
         env:
           FLEET_RELEASE_SIGNING_KEY: ${{ secrets.FLEET_RELEASE_SIGNING_KEY }}
-        run: "${RUNNER_TEMP}/fleet-host" release sign --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
+        run: |
+          "${RUNNER_TEMP}/fleet-host" release sign --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
