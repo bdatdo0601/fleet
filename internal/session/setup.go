@@ -92,7 +92,6 @@ func buildDepChecks(targetHarness, pathEnv string) []depCheck {
 	checks := []depCheck{
 		checkDep("tmux", true, pathEnv, "brew install tmux"),
 		checkDep("rex", false, pathEnv, "Install Rex app / CLI (optional; tmux is used when absent or --tmux)"),
-		checkDep("lazygit", false, pathEnv, "brew install lazygit (optional diff split in Rex git sessions)"),
 	}
 	if targetHarness == "" || targetHarness == HarnessClaude {
 		checks = append(checks, checkDep("claude", false, pathEnv, "brew install --cask claude-code@latest"))
@@ -147,7 +146,7 @@ func applySetupInstalls(checks []depCheck, targetHarness, pathEnv, home, self st
 		if c.Installed || !hasBrew {
 			continue
 		}
-		if c.Name == "tmux" || (c.Name == "lazygit" && !opts.TmuxOnly) {
+		if c.Name == "tmux" {
 			if opts.Install || askConfirm(stdin, stdout, fmt.Sprintf("Install %s via Homebrew (`brew install %s`)?", c.Name, c.Name), opts.Yes) {
 				if err := installBrewFormula(c.Name, stdout, stderr); err != nil {
 					return fmt.Errorf("brew install %s: %w", c.Name, err)
@@ -175,7 +174,7 @@ func applySetupInstalls(checks []depCheck, targetHarness, pathEnv, home, self st
 	return nil
 }
 
-// Setup checks (and optionally installs/configures) tmux, rex, lazygit, and harness prerequisites for `fleet session`.
+// Setup checks (and optionally installs/configures) tmux, rex, and harness prerequisites for `fleet session`.
 func Setup(opts SetupOpts) error {
 	stdout := cmp.Or(opts.Stdout, io.Writer(os.Stdout))
 	stderr := cmp.Or(opts.Stderr, io.Writer(os.Stderr))

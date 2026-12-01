@@ -286,10 +286,10 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
 
 - **Prerequisite check & setup:**
   ```bash
-  fleet session setup --check    # inspect tmux, rex, lazygit, CLIs, tmux extended-keys, and hooks
-  fleet session setup            # install missing tmux/lazygit via brew and configure hooks
+  fleet session setup --check    # inspect tmux, rex, CLIs, tmux extended-keys, and hooks
+  fleet session setup            # install missing tmux via brew and configure hooks
   ```
-- **Interactive sessions (`agy` defaults to the Antigravity desktop app so sessions sync to desktop & phone, with `--rex` / `--tmux` optional; `claude` and `codex` default to Rex with `lazygit` pane in git repos, or `--tmux`):**
+- **Interactive sessions (`agy` defaults to the Antigravity desktop app so sessions sync to desktop & phone, with `--rex` / `--tmux` optional; `claude` and `codex` default to Rex with a split terminal pane in the same directory, or `--tmux`):**
   ```bash
   fleet session agy start my-task ~/workspace/repo       # Antigravity app (syncs to desktop & phone)
   fleet session agy start --rex my-task ~/workspace/repo # Rex CLI session (optional)
@@ -330,8 +330,8 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
    Run `fleet sync` on the **lighthouse**, then run `fleet sync` on **every other Mac** (`laptop`, `office`, etc.). This builds/installs the updated binary and refreshes each harness's MCP config with `fleet_slack_channels`, `fleet_slack_read`, and `fleet_slack_send`.
 2. **Install session prerequisites (each Mac that runs sessions):**
    ```bash
-   fleet session setup --check    # inspect tmux, rex, lazygit, claude/agy/codex CLIs, and hooks
-   fleet session setup            # installs missing tmux/lazygit via Homebrew & updates hooks
+   fleet session setup --check    # inspect tmux, rex, claude/agy/codex CLIs, and hooks
+   fleet session setup            # installs missing tmux via Homebrew & updates hooks
    ```
 3. **Create Slack app(s) and save tokens in 1Password (browser + 1Password):**
    Print the Slack App Manifest YAML from **any Mac**:

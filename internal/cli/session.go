@@ -39,7 +39,7 @@ func runSessionSetup(harness string, args []string, cio *IO) error {
 	checkOnly := fs.Bool("check", false, "check prerequisites without installing")
 	install := fs.Bool("install", false, "install missing prerequisites without prompting")
 	yes := fs.Bool("yes", false, "accept confirmation prompts")
-	tmuxOnly := fs.Bool("tmux-only", false, "skip optional Rex/lazygit checks")
+	tmuxOnly := fs.Bool("tmux-only", false, "skip optional Rex checks")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err

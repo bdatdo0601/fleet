@@ -481,10 +481,44 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	}
 }
 
+func assertRexTerminalSplit(t *testing.T, rexDir, wantDir string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(rexDir, "actions.json"))
+	if err != nil {
+		t.Fatalf("read actions.json: %v", err)
+	}
+	var actions []struct {
+		Split []string `json:"split"`
+	}
+	if err := json.Unmarshal(raw, &actions); err != nil {
+		t.Fatalf("unmarshal actions.json: %v", err)
+	}
+	for _, a := range actions {
+		if len(a.Split) == 0 {
+			continue
+		}
+		if slices.Contains(a.Split, "lazygit") || slices.Contains(a.Split, "--") {
+			t.Fatalf("unexpected lazygit command in Rex split: %v", a.Split)
+		}
+		if !slices.Contains(a.Split, "--split=right") {
+			t.Fatalf("expected --split=right in Rex split: %v", a.Split)
+		}
+		labelIdx := slices.Index(a.Split, "--label")
+		if labelIdx < 0 || labelIdx+1 >= len(a.Split) || a.Split[labelIdx+1] != "terminal" {
+			t.Fatalf("expected --label terminal in Rex split: %v", a.Split)
+		}
+		cwdIdx := slices.Index(a.Split, "-c")
+		if cwdIdx < 0 || cwdIdx+1 >= len(a.Split) || a.Split[cwdIdx+1] != wantDir {
+			t.Fatalf("expected -c %q in Rex split: %v", wantDir, a.Split)
+		}
+		return
+	}
+	t.Fatalf("expected rex split action in actions.json: %s", string(raw))
+}
+
 func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) {
 	se := newSessionEnv(t)
 	rexDir := se.installFakeRex()
-	se.writeExec("lazygit", "#!/bin/sh\nexit 0\n")
 
 	repo := filepath.Join(se.base, "repo")
 	_ = os.MkdirAll(repo, 0o755)
@@ -522,7 +556,7 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 		t.Fatalf("claude upgrade escalated policy from safe: %v", cAfter.Args)
 	}
 
-	// 2. Agy start-task in Rex (--rex) -> --sandbox --mode plan --prompt-interactive <prompt>, lazygit split
+	// 2. Agy start-task in Rex (--rex) -> --sandbox --mode plan --prompt-interactive <prompt>, terminal split
 	backend, err = Start(StartOpts{
 		Harness: "agy", Name: "slack-c1-2", Directory: repo, UseRex: true,
 		Policy: PolicySafe, Prompt: prompt, Stdout: &out, Stderr: &errBuf,
@@ -538,10 +572,7 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 	if !slices.Equal(aRec.Args, []string{"--sandbox", "--mode", "plan", "--remote-control", "--prompt-interactive=" + prompt}) {
 		t.Fatalf("unexpected agy safe args: %v", aRec.Args)
 	}
-	actBytes, _ := os.ReadFile(filepath.Join(rexDir, "actions.json"))
-	if !strings.Contains(string(actBytes), "lazygit") {
-		t.Fatalf("expected lazygit split in Rex actions: %s", string(actBytes))
-	}
+	assertRexTerminalSplit(t, rexDir, repo)
 
 	if err := Upgrade("agy", "", &out, &errBuf); err != nil {
 		t.Fatalf("agy safe Rex upgrade failed: %v", err)
@@ -585,6 +616,9 @@ func TestSessionSetupCheckAndHookPreservation(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "tmux") || !strings.Contains(out.String(), "claude") {
 		t.Fatalf("unexpected setup check output:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "lazygit") {
+		t.Fatalf("unexpected lazygit in setup check output:\n%s", out.String())
 	}
 
 	out.Reset()
@@ -653,6 +687,7 @@ func TestStartResolvesRelativeDotDirectoryForRex(t *testing.T) {
 	if len(sessions) != 1 || sessions[0].Label != "claude-ethan" || sessions[0].CWD != repo {
 		t.Fatalf("expected rex -c to receive absolute %q, got %+v", repo, sessions)
 	}
+	assertRexTerminalSplit(t, rexDir, repo)
 }
 
 func TestAgyDefaultAppBackendLifecycle(t *testing.T) {
