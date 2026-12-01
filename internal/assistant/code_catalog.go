@@ -21,10 +21,11 @@ type codeCatalogEntry struct {
 }
 
 type inactiveMCPServerHint struct {
-	Name       string   `json:"name"`
-	Transport  string   `json:"transport,omitempty"`
-	Skills     []string `json:"skills,omitempty"`
-	ActivateBy string   `json:"activate_by"`
+	Name        string   `json:"name"`
+	Transport   string   `json:"transport,omitempty"`
+	Skills      []string `json:"skills,omitempty"`
+	Description string   `json:"description,omitempty"`
+	ActivateBy  string   `json:"activate_by"`
 }
 
 func sanitizeCodeIdent(raw string) string {
@@ -147,9 +148,13 @@ func resolveCatalogEntry(entries []codeCatalogEntry, ref string) (codeCatalogEnt
 
 func collectInactiveMCPHints(cfg Config, activeServers map[string]bool, skills []Skill, queryTokens []string) []inactiveMCPServerHint {
 	bindings := make(map[string][]string)
+	descByServer := make(map[string][]string)
 	for _, sk := range skills {
 		for _, srvName := range sk.MCPServers {
 			bindings[srvName] = appendUniqueString(bindings[srvName], sk.Name)
+			if desc := strings.TrimSpace(sk.Description); desc != "" {
+				descByServer[srvName] = appendUniqueString(descByServer[srvName], desc)
+			}
 		}
 	}
 	var out []inactiveMCPServerHint
@@ -162,8 +167,9 @@ func collectInactiveMCPHints(cfg Config, activeServers map[string]bool, skills [
 			continue
 		}
 		bound := bindings[srv.Name]
+		descs := descByServer[srv.Name]
 		if len(queryTokens) > 0 {
-			hay := strings.ToLower(srv.Name + " " + srv.Transport + " " + strings.Join(bound, " ") + " mcp")
+			hay := strings.ToLower(srv.Name + " " + srv.Transport + " " + strings.Join(bound, " ") + " " + strings.Join(descs, " ") + " mcp")
 			matched := false
 			for _, tok := range queryTokens {
 				if strings.Contains(hay, tok) {
@@ -176,10 +182,11 @@ func collectInactiveMCPHints(cfg Config, activeServers map[string]bool, skills [
 			}
 		}
 		out = append(out, inactiveMCPServerHint{
-			Name:       srv.Name,
-			Transport:  srv.Transport,
-			Skills:     bound,
-			ActivateBy: fmt.Sprintf("mcp_admin.activate(name=%q)", srv.Name),
+			Name:        srv.Name,
+			Transport:   srv.Transport,
+			Skills:      bound,
+			Description: truncateText(strings.Join(descs, "; "), 160),
+			ActivateBy:  fmt.Sprintf("mcp_admin.activate(name=%q)", srv.Name),
 		})
 	}
 	return out

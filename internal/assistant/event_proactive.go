@@ -437,8 +437,12 @@ func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, sa
 		}
 	}
 	bindings := extractSlackBindingsFromEvents(batch)
+	opsBindings := extractOpsBindingsFromEvents(batch)
 	if topicID != "" && len(bindings) > 0 {
 		e.bindTopicSlackContexts(topicID, bindings)
+	}
+	if topicID != "" && len(opsBindings) > 0 {
+		e.bindTopicOpsContexts(topicID, opsBindings)
 	}
 	prompt := buildBatchInboxPrompt(batch, salience, decision, chID)
 	dedupe := fmt.Sprintf("evbatch:%d:%d", maxEventID(batch), now.UTC().UnixNano())
@@ -449,6 +453,9 @@ func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, sa
 	}
 	if len(bindings) > 0 {
 		payload["slack_bindings"] = bindings
+	}
+	if len(opsBindings) > 0 {
+		payload["ops_bindings"] = opsBindings
 	}
 	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
 		ids := make([]int64, 0, len(batch))
@@ -648,7 +655,7 @@ func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg C
 	var openOpsTopics []Topic
 	if e.store != nil {
 		openOpsTopics, _ = e.store.ListNeedsUserTopics("fleet-ops", 8)
-		openOpsTopics = e.reconcileOpenSlackTopics(ctx, openOpsTopics)
+		openOpsTopics = e.reconcileOpenOpsTopics(ctx, openOpsTopics)
 	}
 	var sinceID int64
 	if e.store != nil {

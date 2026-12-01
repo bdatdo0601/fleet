@@ -498,3 +498,76 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 		t.Fatal("expected resolved turn not to include Discord Dismiss button")
 	}
 }
+
+func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
+	var nextValue string
+	var nextProbs map[string]float64
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"resolution": map[string]any{
+						"type":          "choice",
+						"choice":        nextValue,
+						"probabilities": nextProbs,
+					},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{
+		slackReadFn: func(_ context.Context, _, _, _, _, _ string, _ int) (any, error) {
+			return map[string]any{"messages": []map[string]any{{"ts": "10.2", "text": "Done!"}}}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := eng.store.GetChannel("fleet-ops")
+
+	// 1. Split probability mass (resolved=0.47, waiting_other=0.30, still=0.13, ambig=0.10) resolves without escalating.
+	topSplit, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Split Prob", Status: TopicStatusOngoing, NeedsUser: true})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{TopicID: topSplit.ID, Provider: "slack", Account: "work", ChannelID: "C91", ChannelType: "channel", ThreadTS: "10.1", RootTS: "10.1", LastTS: "10.1"})
+	nextValue = "resolved"
+	nextProbs = map[string]float64{"resolved": 0.47, "waiting_other": 0.30, "still_needs_user": 0.13, "ambiguous": 0.10}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 201, Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+		Subject: "slack:work:C91:10.1", Summary: "Done",
+		Payload: map[string]any{"account": "work", "channel_id": "C91", "thread_ts": "10.1", "ts": "10.2"},
+	})
+	gotSplit, _ := eng.store.GetTopic(topSplit.ID)
+	if gotSplit.Status != TopicStatusDone || gotSplit.NeedsUser {
+		t.Fatalf("expected split resolved+waiting_other probability to mark topic done, got %+v", gotSplit)
+	}
+
+	// 2. Rapid-fire ambiguous replies on same topic with distinct TS respect 5m cooldown.
+	topCool, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Ambig Cooldown", Status: TopicStatusOngoing, NeedsUser: true})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{TopicID: topCool.ID, Provider: "slack", Account: "work", ChannelID: "C92", ChannelType: "channel", ThreadTS: "20.1", RootTS: "20.1", LastTS: "20.1"})
+	nextValue = "ambiguous"
+	nextProbs = map[string]float64{"resolved": 0.35, "waiting_other": 0.10, "still_needs_user": 0.20, "ambiguous": 0.35}
+	for i, ts := range []string{"20.2", "20.3", "20.4"} {
+		eng.HandleBusEvent(t.Context(), events.Event{
+			ID: int64(210 + i), Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+			Subject: "slack:work:C92:20.1", Summary: "Checking",
+			Payload: map[string]any{"account": "work", "channel_id": "C92", "thread_ts": "20.1", "ts": ts},
+		})
+	}
+	queued, _ := eng.store.ListInbox("queued", 30)
+	coolCount := 0
+	for _, q := range queued {
+		if q.TopicID == topCool.ID && q.Source == "event" {
+			coolCount++
+		}
+	}
+	if coolCount != 1 {
+		t.Fatalf("expected 5m ambiguity escalation cooldown to enqueue 1 turn across 3 rapid replies, got %d", coolCount)
+	}
+}

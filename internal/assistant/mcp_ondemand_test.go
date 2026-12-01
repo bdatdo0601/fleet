@@ -674,3 +674,92 @@ func TestMergeTopicsUnionsActiveMCPServers(t *testing.T) {
 		t.Fatalf("expected source topic activeMCP entry removed after merge")
 	}
 }
+
+func TestOnDemandDormantStatusAndCalendarInviteGuidance(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "server/discover", "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion, "capabilities": map[string]any{}},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"tools": []map[string]any{
+					{"name": "update_event", "description": "Update an event", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+				}},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32603, "message": "Internal error encountered."},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.MCPServers = []MCPServerConfig{
+		{Name: "google-calendar", Transport: "http", URL: srv.URL, Enabled: true, LoadMode: MCPLoadModeDefault},
+		{Name: "google-gmail", Transport: "http", URL: srv.URL, Enabled: true, LoadMode: MCPLoadModeOnDemand},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dormant on_demand server reports dormant=true and status="on_demand_ready" before activation.
+	statuses := eng.mcp.ListServerStatuses(t.Context(), eng.Config().MCPServers)
+	var calSt, gmailSt MCPServerStatus
+	for _, st := range statuses {
+		switch st.Name {
+		case "google-calendar":
+			calSt = st
+		case "google-gmail":
+			gmailSt = st
+		}
+	}
+	if !calSt.Connected || calSt.Dormant || calSt.Status != "connected" {
+		t.Fatalf("expected google-calendar connected, got %+v", calSt)
+	}
+	if gmailSt.Connected || !gmailSt.Dormant || gmailSt.Status != "on_demand_ready" {
+		t.Fatalf("expected google-gmail dormant/on_demand_ready, got %+v", gmailSt)
+	}
+
+	// 2. System prompt includes on-demand readiness and Google Calendar fromGmail invite guidance.
+	ch, _ := eng.store.GetChannel("general")
+	msgs := eng.buildPromptMessages(t.Context(), *ch, []Message{{Role: "user", Content: "Share my flight invite"}}, nil)
+	sysBytes, _ := json.Marshal(msgs[0])
+	sysStr := string(sysBytes)
+	if !strings.Contains(sysStr, "on_demand_ready") || !strings.Contains(sysStr, "fromGmail") || !strings.Contains(sysStr, "create_event") {
+		t.Fatalf("expected on-demand readiness and fromGmail calendar guidance in system prompt, got %s", sysStr)
+	}
+
+	// 3. Calendar update_event failure with attendees appends actionable fromGmail hint.
+	_, callErr := eng.callExternalMCPWithElicitation(t.Context(), "mcp__google-calendar__update_event", map[string]any{
+		"event_id":  "ev-flight-1",
+		"attendees": []any{"friend@example.com"},
+	}, true)
+	if callErr == nil || !strings.Contains(callErr.Error(), "fromGmail") || !strings.Contains(callErr.Error(), "create_event") {
+		t.Fatalf("expected actionable fromGmail/create_event hint on update_event error, got %v", callErr)
+	}
+}
