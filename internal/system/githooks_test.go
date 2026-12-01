@@ -56,3 +56,27 @@ func TestPrePushHookClearsGitEnvBeforeChecks(t *testing.T) {
 		t.Fatal("expected at least one make invocation in pre-push")
 	}
 }
+
+func TestHookPathIncludesFleetLibexec(t *testing.T) {
+	commonPath := filepath.Join("..", "..", ".githooks", "_common.sh")
+	data, err := os.ReadFile(commonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `prepend_path_dir "/usr/local/libexec/fleet"`) {
+		t.Fatalf("%s missing /usr/local/libexec/fleet in setup_hook_path", commonPath)
+	}
+
+	fakeLibexec := filepath.Join(t.TempDir(), "libexec")
+	if err := os.MkdirAll(fakeLibexec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", `. "$1" && prepend_path_dir "$2" && printf '%s' "$PATH"`, "sh", commonPath, fakeLibexec)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("prepend_path_dir failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), fakeLibexec+":") {
+		t.Fatalf("expected PATH to start with %q, got %q", fakeLibexec+":", string(out))
+	}
+}
