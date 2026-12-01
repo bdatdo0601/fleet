@@ -1143,3 +1143,85 @@ func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 on invalid sandbox_mode, got %d", st)
 	}
 }
+
+func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    "fleet-ops",
+		ContextEpoch: 1,
+		Title:        "CI triage item",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PATCH needs_user=true updates topic, /v1/overview, and /v1/assistant/channels attention_count.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/topics/"+top.ID, http.MethodPatch, `{"needs_user":true}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"needs_user":true`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} needs_user=true unexpected: %d %s", st, string(body))
+	}
+
+	st, _, ovBody := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/overview unexpected: %d", st)
+	}
+	var ov struct {
+		Assistant struct {
+			NeedsUserTopics  int            `json:"needs_user_topics"`
+			ChannelAttention map[string]int `json:"channel_attention"`
+		} `json:"assistant"`
+	}
+	if err := json.Unmarshal(ovBody, &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.Assistant.NeedsUserTopics != 1 || ov.Assistant.ChannelAttention["fleet-ops"] != 1 {
+		t.Fatalf("expected needs_user_topics=1 and fleet-ops attention=1, got %+v", ov.Assistant)
+	}
+
+	st, _, chBody := doRawReq(t, srv.URL+"/v1/assistant/channels", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/channels unexpected: %d", st)
+	}
+	var chRes struct {
+		Channels []assistant.Channel `json:"channels"`
+	}
+	if err := json.Unmarshal(chBody, &chRes); err != nil {
+		t.Fatal(err)
+	}
+	var opsCount int
+	for _, ch := range chRes.Channels {
+		if ch.ID == "fleet-ops" {
+			opsCount = ch.AttentionCount
+		}
+	}
+	if opsCount != 1 {
+		t.Fatalf("expected fleet-ops attention_count=1, got %d (%+v)", opsCount, chRes.Channels)
+	}
+
+	// PATCH status=done clears needs_user and drops attention counts back to 0.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics/"+top.ID, http.MethodPatch, `{"status":"done"}`, nil, "")
+	if st != http.StatusOK || strings.Contains(string(body), `"needs_user":true`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} status=done unexpected: %d %s", st, string(body))
+	}
+	st, _, ovBody2 := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatal(st)
+	}
+	var ov2 struct {
+		Assistant struct {
+			NeedsUserTopics int `json:"needs_user_topics"`
+		} `json:"assistant"`
+	}
+	_ = json.Unmarshal(ovBody2, &ov2)
+	if ov2.Assistant.NeedsUserTopics != 0 {
+		t.Fatalf("expected needs_user_topics=0 after done, got %+v", ov2.Assistant)
+	}
+}

@@ -2106,3 +2106,175 @@ func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
 		t.Fatalf("expected only Open in Fleet link button when A2UI has inputs, got %+v", btns2)
 	}
 }
+
+func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
+	discCfg := DiscordConfig{PingChannelID: "999"}
+	eventsCfg := EventsConfig{
+		Timezone:        "UTC",
+		QuietHoursStart: "23:00",
+		QuietHoursEnd:   "07:00",
+	}
+	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	nighttime := time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC)
+
+	if !shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}, "Item needs check", nil, false, daytime) {
+		t.Fatal("expected suggest turn outside quiet hours to ping #pings")
+	}
+	if shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}, "Item needs check", nil, false, nighttime) {
+		t.Fatal("expected suggest turn during quiet hours not to ping #pings")
+	}
+	if shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "quiet_prep"}, "Checked logs", nil, false, daytime) {
+		t.Fatal("expected quiet_prep never to ping #pings")
+	}
+	if shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Digest: main CI passed, no action needed.", nil, false, daytime) {
+		t.Fatal("expected FYI-only heartbeat digest not to ping #pings")
+	}
+	if !shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Action needed: review PR #42", nil, false, daytime) {
+		t.Fatal("expected affirmative 'Action needed' heartbeat digest to ping #pings")
+	}
+	if !shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Morning briefing\n\nNeeds your attention\n- Reply to Martin", nil, false, daytime) {
+		t.Fatal("expected actionable heartbeat digest to ping #pings")
+	}
+	if shouldSendDiscordPingForTurn(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Morning briefing\n\nNeeds your attention", nil, false, nighttime) {
+		t.Fatal("expected actionable heartbeat digest suppressed during quiet hours")
+	}
+
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}, disc)
+
+	cfg := eng.Config()
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.MaxGeneralPingsHour = 1
+	cfg.Discord.PingChannelID = "777777777777777777"
+	cfg.Discord.Channels["fleet-ops"] = "666666666666666666"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	eng.Start(t.Context())
+	select {
+	case <-disc.identified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Discord Gateway Identify")
+	}
+
+	opsCh, err := eng.store.GetChannel("fleet-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Martin Kess DM",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	widgets := []WidgetPayload{{
+		Kind: "choices",
+		Data: map[string]any{"choices": []any{
+			map[string]any{"label": "Draft reply", "value": "Draft a reply"},
+			map[string]any{"label": "Snooze 4h", "value": "Snooze for 4h"},
+		}},
+	}}
+	msg, err := eng.store.AppendMessage(Message{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		TopicID:      top.ID,
+		Role:         "assistant",
+		Content:      "Martin Kess DM needs your reply.",
+		Widgets:      widgets,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	needsUser := true
+	if _, err := eng.store.UpdateTopic(top.ID, TopicPatch{NeedsUser: &needsUser}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First suggest turn mirrors quietly to #fleet-ops AND pings #pings with choices + Dismiss + Open in Fleet.
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+		TopicID:           top.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "suggest",
+	}, msg.ID, msg.Content, widgets)
+
+	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		return p.ChannelID == cfg.Discord.PingChannelID
+	})
+	comps, _ := pingPost.Payload["components"].([]any)
+	if len(comps) != 2 {
+		t.Fatalf("expected 2 component rows on #pings card (choices + dismiss/link), got %+v", pingPost.Payload["components"])
+	}
+	row2Btns := comps[1].(map[string]any)["components"].([]any)
+	if len(row2Btns) != 2 || row2Btns[0].(map[string]any)["label"] != "Dismiss" {
+		t.Fatalf("expected [Dismiss, Open in Fleet] in row 2, got %+v", row2Btns)
+	}
+	dismissID, _ := row2Btns[0].(map[string]any)["custom_id"].(string)
+	if dismissID != "fleet_dismiss:"+top.ID {
+		t.Fatalf("expected fleet_dismiss:%s custom_id, got %q", top.ID, dismissID)
+	}
+
+	// Second suggest turn within same hour hits MaxGeneralPingsHour=1: mirrors to #fleet-ops, skips #pings.
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+		TopicID:           top.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "suggest",
+	}, msg.ID, "Second suggest item.", widgets)
+	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return p.ChannelID == "666666666666666666" && strings.Contains(c, "Second suggest item.")
+	})
+	select {
+	case extra := <-disc.postCh:
+		if extra.ChannelID == cfg.Discord.PingChannelID {
+			t.Fatalf("expected second suggest ping suppressed by hourly budget, got %+v", extra)
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Clicking Dismiss marks topic done, clears needs_user, and updates Discord message (type 7).
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "INTERACTION_CREATE", "s": 2,
+		"d": map[string]any{
+			"id": "inter-dismiss-1", "type": 3, "token": "tok-dismiss",
+			"channel_id": cfg.Discord.PingChannelID,
+			"message": map[string]any{
+				"content": "Martin Kess DM needs your reply.",
+				"embeds":  []any{map[string]any{"description": "Martin asks about MTO"}},
+			},
+			"user": map[string]any{"id": "222222222222222222"},
+			"data": map[string]any{"custom_id": dismissID},
+		},
+	})
+	var cb recordedDiscordInteractionResp
+	select {
+	case cb = <-disc.interCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dismiss interaction callback")
+	}
+	if int(cb.Payload["type"].(float64)) != 7 {
+		t.Fatalf("expected type 7 UPDATE_MESSAGE on dismiss, got %+v", cb.Payload)
+	}
+	dataMap, _ := cb.Payload["data"].(map[string]any)
+	updComps, _ := dataMap["components"].([]any)
+	if len(updComps) != 1 {
+		t.Fatalf("expected single link-only row after dismiss, got %+v", updComps)
+	}
+	updBtns := updComps[0].(map[string]any)["components"].([]any)
+	if len(updBtns) != 1 || updBtns[0].(map[string]any)["label"] != "Open in Fleet" {
+		t.Fatalf("expected only Open in Fleet button after dismiss, got %+v", updBtns)
+	}
+	gotTop, err := eng.store.GetTopic(top.ID)
+	if err != nil || gotTop.Status != TopicStatusDone || gotTop.NeedsUser {
+		t.Fatalf("expected topic marked done with NeedsUser=false after dismiss, got %+v (err=%v)", gotTop, err)
+	}
+}

@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS assistant_topics (
   summary               TEXT NOT NULL DEFAULT '',
   pinned                INTEGER NOT NULL DEFAULT 0,
   title_refined         INTEGER NOT NULL DEFAULT 0,
+  needs_user            INTEGER NOT NULL DEFAULT 0,
   archive_check_count   INTEGER NOT NULL DEFAULT 0,
   next_archive_check_at TEXT NOT NULL DEFAULT '',
   active_mcp_servers    TEXT NOT NULL DEFAULT '[]',
@@ -238,13 +239,14 @@ END;
 
 // Channel represents one persistent assistant conversation stream.
 type Channel struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	Description  string `json:"description"`
-	Model        string `json:"model"`
-	ContextEpoch int    `json:"context_epoch"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Description    string `json:"description"`
+	Model          string `json:"model"`
+	ContextEpoch   int    `json:"context_epoch"`
+	AttentionCount int    `json:"attention_count,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 // WidgetPayload represents either a typed native UI card or a sandboxed generative HTML widget.
@@ -359,11 +361,13 @@ type FrontierGrant struct {
 
 // SummaryCounts reports live assistant queue/approval counts for overview UI.
 type SummaryCounts struct {
-	Channels         int `json:"channels"`
-	PendingApprovals int `json:"pending_approvals"`
-	EnabledTimers    int `json:"enabled_timers"`
-	QueuedInbox      int `json:"queued_inbox"`
-	OutboxPending    int `json:"outbox_pending"`
+	Channels         int            `json:"channels"`
+	PendingApprovals int            `json:"pending_approvals"`
+	NeedsUserTopics  int            `json:"needs_user_topics"`
+	ChannelAttention map[string]int `json:"channel_attention,omitempty"`
+	EnabledTimers    int            `json:"enabled_timers"`
+	QueuedInbox      int            `json:"queued_inbox"`
+	OutboxPending    int            `json:"outbox_pending"`
 }
 
 // AssistantFile represents an uploaded or sandbox-generated file attached to a channel.
@@ -1442,6 +1446,11 @@ func (s *Store) Summary() SummaryCounts {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)
+	needsCount, byChannel := s.channelAttentionCountsLocked()
+	sc.NeedsUserTopics = needsCount
+	if len(byChannel) > 0 {
+		sc.ChannelAttention = byChannel
+	}
 	return sc
 }
 

@@ -35,6 +35,7 @@ import {
   computeCenteredScrollTop,
   computeComposerHeight,
   formatActivityHeadline,
+  formatChannelOptionLabel,
   formatElapsedSince,
   formatMessageTime,
   formatSandboxModeLabel,
@@ -44,6 +45,7 @@ import {
   reconcileMessageNodes,
   renderSandboxRunCard,
   renderToolStepsDisclosure,
+  renderWidgetNode,
   resolveInitialFocusedTopic,
   scrollMessageIntoContainer,
   shouldHandleWidgetActionMessage,
@@ -1820,4 +1822,57 @@ test("renderA2UISurface renders layout, metrics, tabs, dynamic lists, reactive i
     assert.equal(sent.length, 1);
     assert.equal(sent[0], "[A2UI: filter] repo=iron-fillet, sev=warn, strict=true");
   });
+});
+
+test("needs_user badges, channel option labels, and one-tap Dismiss choice button", async () => {
+  assert.equal(formatChannelOptionLabel({ id: "fleet-ops", title: "#fleet-ops", attention_count: 2 }), "#fleet-ops (2)");
+  assert.equal(formatChannelOptionLabel({ id: "general", title: "#general", attention_count: 0 }), "#general");
+
+  assert.equal(formatTopicStatusText({ attention_state: "needs_user", pending_approvals: 0 }), "Needs action");
+  assert.equal(formatTopicStatusText({ attention_state: "needs_user", pending_approvals: 1 }), "Needs approval");
+  assert.equal(formatTopicStatusText({ attention_state: "needs_user", pending_approvals: 3 }), "Needs approval (3)");
+
+  await withMockDOM(() => {
+    const sent = [];
+    let dismissed = 0;
+    const cardWithDismiss = renderWidgetNode(
+      { kind: "choices", data: { choices: [{ label: "Draft reply", value: "Draft a reply" }] } },
+      (p) => sent.push(p),
+      null,
+      42,
+      null,
+      null,
+      () => {
+        dismissed += 1;
+      },
+    );
+    const findButtons = (rootNode, acc = []) => {
+      if (rootNode.tagName === "BUTTON") acc.push(rootNode);
+      for (const c of rootNode.children || []) findButtons(c, acc);
+      return acc;
+    };
+    const btns = findButtons(cardWithDismiss);
+    assert.deepEqual(
+      btns.map((b) => b.textContent),
+      ["Draft reply", "✓ Dismiss"],
+    );
+    btns[1].click();
+    assert.equal(dismissed, 1);
+    assert.equal(sent.length, 0);
+
+    const cardNoDismiss = renderWidgetNode(
+      { kind: "choices", data: { choices: [{ label: "Continue", value: "Continue" }] } },
+      (p) => sent.push(p),
+    );
+    assert.deepEqual(
+      findButtons(cardNoDismiss).map((b) => b.textContent),
+      ["Continue"],
+    );
+  });
+
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appJS.includes("needs_user_topics"), "expected app.js badge count to include needs_user_topics");
+  assert.ok(appJS.includes("scheduleOverviewBadgeRefresh"), "expected app.js to refresh badges on topics_updated");
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  assert.ok(chatJS.includes("chat-attention-strip") && chatJS.includes("chat-attention-pill"), "expected chat.js to render attention pill strip");
 });

@@ -33,6 +33,7 @@ type Topic struct {
 	TitleRefined       bool     `json:"title_refined,omitempty"`
 	TitleMsgCount      int      `json:"title_msg_count,omitempty"`
 	TitleLocked        bool     `json:"title_locked,omitempty"`
+	NeedsUser          bool     `json:"needs_user,omitempty"`
 	ArchiveCheckCount  int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   []string `json:"active_mcp_servers,omitempty"`
@@ -63,6 +64,7 @@ type TopicPatch struct {
 	TitleRefined       *bool     `json:"title_refined,omitempty"`
 	TitleMsgCount      *int      `json:"title_msg_count,omitempty"`
 	TitleLocked        *bool     `json:"title_locked,omitempty"`
+	NeedsUser          *bool     `json:"needs_user,omitempty"`
 	ArchiveCheckCount  *int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   *[]string `json:"active_mcp_servers,omitempty"`
@@ -120,6 +122,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_approvals", "topic_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
 		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
 	} {
@@ -205,7 +208,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 }
 
 const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, summary,
-	pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
+	pinned, title_refined, title_msg_count, title_locked, needs_user, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
 	if len(items) == 0 {
@@ -278,17 +281,18 @@ func marshalSessionRefsJSON(items []string) string {
 
 func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var t Topic
-	var pinned, refined, locked int
+	var pinned, refined, locked, needsUser int
 	var activeMCPJSON, activeSessionsJSON string
 	if err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Summary,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
 	t.Pinned = pinned != 0
 	t.TitleRefined = refined != 0
 	t.TitleLocked = locked != 0
+	t.NeedsUser = needsUser != 0
 	if strings.TrimSpace(activeMCPJSON) != "" && activeMCPJSON != "[]" {
 		var list []string
 		if json.Unmarshal([]byte(activeMCPJSON), &list) == nil {
@@ -331,6 +335,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if t.TitleLocked {
 		locked = 1
 	}
+	needsUser := 0
+	if t.NeedsUser && t.Status == TopicStatusOngoing {
+		needsUser = 1
+	}
 
 	slug := baseSlug
 	for suffix := 2; suffix <= 99; suffix++ {
@@ -354,10 +362,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
 			id, channel_id, context_epoch, slug, title, status, summary,
-			pinned, title_refined, title_msg_count, title_locked, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pinned, title_refined, title_msg_count, title_locked, needs_user, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.Summary,
-		pinned, refined, t.TitleMsgCount, locked, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+		pinned, refined, t.TitleMsgCount, locked, needsUser, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -470,6 +478,13 @@ func (s *Store) applyTopicSlugPatchLocked(cur *Topic, requestedSlug, now string)
 	}
 }
 
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	if patch.Title != nil {
 		if clean := strings.TrimSpace(*patch.Title); clean != "" {
@@ -483,8 +498,11 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 			cur.ClosedAt = ""
 			cur.ArchiveCheckCount = 0
 			cur.NextArchiveCheckAt = ""
-		} else if cur.ClosedAt == "" {
-			cur.ClosedAt = now
+		} else {
+			cur.NeedsUser = false
+			if cur.ClosedAt == "" {
+				cur.ClosedAt = now
+			}
 		}
 	}
 	if patch.Summary != nil {
@@ -493,6 +511,16 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	if patch.Pinned != nil {
 		cur.Pinned = *patch.Pinned
 	}
+	if patch.NeedsUser != nil {
+		cur.NeedsUser = *patch.NeedsUser && cur.Status == TopicStatusOngoing
+	}
+	applyTopicMetaPatchFields(cur, patch)
+	if patch.Title != nil || patch.Slug != nil || patch.Status != nil || patch.Summary != nil || patch.Pinned != nil || patch.ClosedAt != nil {
+		cur.UpdatedAt = now
+	}
+}
+
+func applyTopicMetaPatchFields(cur *Topic, patch TopicPatch) {
 	if patch.TitleRefined != nil {
 		cur.TitleRefined = *patch.TitleRefined
 	}
@@ -516,9 +544,6 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	}
 	if patch.ClosedAt != nil {
 		cur.ClosedAt = strings.TrimSpace(*patch.ClosedAt)
-	}
-	if patch.Title != nil || patch.Slug != nil || patch.Status != nil || patch.Summary != nil || patch.Pinned != nil || patch.ClosedAt != nil {
-		cur.UpdatedAt = now
 	}
 }
 
@@ -552,15 +577,19 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if cur.TitleLocked {
 		locked = 1
 	}
+	needsUser := 0
+	if cur.NeedsUser && cur.Status == TopicStatusOngoing {
+		needsUser = 1
+	}
 	if _, err := s.db.Exec(
 		`UPDATE assistant_topics SET
 			slug = ?, title = ?, status = ?, summary = ?,
-			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?,
+			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?,
 			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?, active_sessions = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
 		cur.Slug, cur.Title, cur.Status, cur.Summary,
-		pinned, refined, cur.TitleMsgCount, locked,
+		pinned, refined, cur.TitleMsgCount, locked, needsUser,
 		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers), marshalSessionRefsJSON(cur.ActiveSessions),
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {
@@ -653,6 +682,88 @@ func (s *Store) FindAutoArchiveCandidates(nowISO, idleCutoffISO string, limit in
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ListNeedsUserTopics returns ongoing topics marked needs_user=1 inside active channel epochs.
+func (s *Store) ListNeedsUserTopics(channelID string, limit int) ([]Topic, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	query := `SELECT ` + topicSelectCols + `
+		 FROM assistant_topics t
+		 WHERE EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		   AND t.channel_id != 'events'
+		   AND t.status = 'ongoing'
+		   AND t.needs_user = 1`
+	var args []any
+	if cleanCh := strings.TrimSpace(channelID); cleanCh != "" {
+		query += ` AND t.channel_id = ?`
+		args = append(args, cleanCh)
+	}
+	query += ` ORDER BY t.updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Topic
+	for rows.Next() {
+		t, err := scanTopic(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ChannelAttentionCounts returns pending approvals plus ongoing needs_user topics per channel.
+func (s *Store) ChannelAttentionCounts() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, byChannel := s.channelAttentionCountsLocked()
+	return byChannel
+}
+
+func (s *Store) scanChannelCountsLocked(query string) (int, map[string]int) {
+	counts := make(map[string]int)
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return 0, counts
+	}
+	defer func() { _ = rows.Close() }()
+	total := 0
+	for rows.Next() {
+		var chID string
+		var cnt int
+		if rows.Scan(&chID, &cnt) == nil && chID != "" && cnt > 0 {
+			counts[chID] += cnt
+			total += cnt
+		}
+	}
+	_ = rows.Err()
+	return total, counts
+}
+
+func (s *Store) channelAttentionCountsLocked() (int, map[string]int) {
+	_, byChannel := s.scanChannelCountsLocked(`SELECT channel_id, COUNT(*) FROM assistant_approvals WHERE status = 'pending' AND channel_id != 'events' GROUP BY channel_id`)
+	totalNeeds, needsByCh := s.scanChannelCountsLocked(
+		`SELECT t.channel_id, COUNT(*)
+		 FROM assistant_topics t
+		 WHERE EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		   AND t.channel_id != 'events'
+		   AND t.status = 'ongoing'
+		   AND t.needs_user = 1
+		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
+		 GROUP BY t.channel_id`,
+	)
+	for chID, cnt := range needsByCh {
+		byChannel[chID] += cnt
+	}
+	return totalNeeds, byChannel
 }
 
 // ListMessagesByTopic returns chronological messages for a channel, optionally filtered to topicID.
@@ -1348,20 +1459,17 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		dst.Status = TopicStatusOngoing
 		dst.ClosedAt = ""
 	}
+	dst.NeedsUser = (dst.NeedsUser || src.NeedsUser) && dst.Status == TopicStatusOngoing
 	dst.UpdatedAt = max(dst.UpdatedAt, src.UpdatedAt, now)
 	dst.ArchiveCheckCount = 0
 	dst.NextArchiveCheckAt = ""
 	dst.ActiveMCPServers = normalizeStringSlice(append(append([]string(nil), dst.ActiveMCPServers...), src.ActiveMCPServers...))
 	dst.ActiveSessions = normalizeSessionRefs(append(append([]string(nil), dst.ActiveSessions...), src.ActiveSessions...))
-	pinnedInt := 0
-	if dst.Pinned {
-		pinnedInt = 1
-	}
 	if _, err := tx.Exec(
 		`UPDATE assistant_topics
-		 SET status = ?, pinned = ?, archive_check_count = 0, next_archive_check_at = '', active_mcp_servers = ?, active_sessions = ?, updated_at = ?, closed_at = ?
+		 SET status = ?, pinned = ?, needs_user = ?, archive_check_count = 0, next_archive_check_at = '', active_mcp_servers = ?, active_sessions = ?, updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
-		dst.Status, pinnedInt, marshalStringSliceJSON(dst.ActiveMCPServers), marshalSessionRefsJSON(dst.ActiveSessions), dst.UpdatedAt, dst.ClosedAt, dst.ID,
+		dst.Status, boolToInt(dst.Pinned), boolToInt(dst.NeedsUser), marshalStringSliceJSON(dst.ActiveMCPServers), marshalSessionRefsJSON(dst.ActiveSessions), dst.UpdatedAt, dst.ClosedAt, dst.ID,
 	); err != nil {
 		return Topic{}, err
 	}

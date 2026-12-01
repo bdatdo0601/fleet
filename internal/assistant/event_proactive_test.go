@@ -303,3 +303,214 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
+	var decisionCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			decisionCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "suggest", "prob": 0.9},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 30
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-terminal GitHub CI events and repo-less advisories carry 0.0 weight and stay out of batch/digest.
+	noisy := []events.Event{
+		{Type: "github.workflow_job", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Job queued"},
+		{Type: "github.workflow_run.in_progress", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Run in progress"},
+		{Type: "github.check_run.created", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Check created"},
+		{Type: "github.check_suite.requested", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Suite requested"},
+		{Type: "github.security_advisory", Severity: "warn", Source: "github:webhook", Title: "Advisory missing repo", Payload: map[string]any{"repo": ""}},
+	}
+	for _, ev := range noisy {
+		stored, _, _ := deps.PublishEvent(ev)
+		eng.HandleBusEvent(t.Context(), stored)
+	}
+	eng.routerMu.Lock()
+	if len(eng.pendingBatch) != 0 {
+		t.Fatalf("expected noisy GitHub events skipped from pendingBatch, got %d", len(eng.pendingBatch))
+	}
+	eng.routerMu.Unlock()
+	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
+		t.Fatalf("expected noisy GitHub events excluded from briefing digest, got %q", prompt)
+	}
+
+	// Repo-bearing security advisory IS retained for briefing digest.
+	advStored, _, _ := deps.PublishEvent(events.Event{
+		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
+		Subject: "github:org/repo", Title: "Dependabot alert", Payload: map[string]any{"repo": "org/repo"},
+	})
+	eng.markEventsHandled(advStored.ID)
+	// Unhandled copy triggers digest:
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
+		Subject: "github:org/repo", Title: "Advisory for org/repo", Payload: map[string]any{"repo": "org/repo"},
+	})
+	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); !ok || !strings.Contains(prompt, "Advisory for org/repo") {
+		t.Fatalf("expected repo-bearing advisory in digest, got ok=%v prompt=%q", ok, prompt)
+	}
+
+	// Solo slack.dm clears salience_threshold=5.0 on its own and triggers triage after debounce.
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 91, Type: "slack.dm", Severity: "warn", Subject: "slack:D1:1", Title: "Slack DM from teammate",
+	}, t0)
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false) {
+		t.Fatal("expected solo slack.dm to flush after debounce")
+	}
+	if decisionCalls != 1 {
+		t.Fatalf("expected 1 System-1 call for solo slack.dm, got %d", decisionCalls)
+	}
+
+	// Solo github.ci.failed clears salience_threshold=5.0 on its own as well.
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 92, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed on main",
+	}, t0.Add(2*time.Minute))
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false) {
+		t.Fatal("expected solo github.ci.failed to flush after debounce")
+	}
+	if decisionCalls != 2 {
+		t.Fatalf("expected 2nd System-1 call for solo github.ci.failed, got %d", decisionCalls)
+	}
+}
+
+func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	opsCh, err := eng.store.GetChannel("fleet-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	suggestTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Martin Kess DM",
+		Summary:      "Martin asked about MTO review time",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quietTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Quiet Log Check",
+		Summary:      "Silent inspection",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// suggest turn marks needs_user=true; quiet_prep never sets needs_user.
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *opsCh, "model", "DM needs your reply.", StreamUsage{}, []WidgetPayload{{
+		Kind: "choices",
+		Data: map[string]any{"choices": []any{map[string]any{"label": "Draft reply", "value": "Draft reply"}}},
+	}}, turnOptions{
+		TopicID:           suggestTop.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "suggest",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *opsCh, "model", "Checked logs.", StreamUsage{}, nil, turnOptions{
+		TopicID:           quietTop.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "quiet_prep",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotSuggest, _ := eng.store.GetTopic(suggestTop.ID)
+	gotQuiet, _ := eng.store.GetTopic(quietTop.ID)
+	if !gotSuggest.NeedsUser {
+		t.Fatalf("expected suggest topic to have NeedsUser=true")
+	}
+	if gotQuiet.NeedsUser {
+		t.Fatalf("expected quiet_prep topic to have NeedsUser=false")
+	}
+
+	views, err := eng.ListChannelTopics("fleet-ops", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawNeedsUser bool
+	for _, tv := range views {
+		if tv.ID == suggestTop.ID {
+			if tv.AttentionState != "needs_user" {
+				t.Fatalf("expected AttentionState=needs_user, got %q", tv.AttentionState)
+			}
+			sawNeedsUser = true
+		}
+	}
+	if !sawNeedsUser {
+		t.Fatalf("missing suggestTop in ListChannelTopics")
+	}
+
+	sc := eng.store.Summary()
+	if sc.NeedsUserTopics != 1 || sc.ChannelAttention["fleet-ops"] != 1 {
+		t.Fatalf("unexpected Summary attention counts: %+v", sc)
+	}
+
+	// Fresh needs_user topic is protected from 60m auto-archive; >24h old topic is not.
+	if !eng.isTopicBlockedForArchive(*gotSuggest) {
+		t.Fatal("expected fresh needs_user topic blocked from auto-archive")
+	}
+	staleTopic := *gotSuggest
+	staleTopic.UpdatedAt = time.Now().UTC().Add(-25 * time.Hour).Format(time.RFC3339)
+	if eng.isTopicBlockedForArchive(staleTopic) {
+		t.Fatal("expected >24h needs_user topic not blocked from auto-archive")
+	}
+
+	// #briefing rolls up open unacted #fleet-ops topics even when 0 unhandled events exist.
+	prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
+	if !ok || !strings.Contains(prompt, "Open Unacted #fleet-ops Items") || !strings.Contains(prompt, "Martin Kess DM") {
+		t.Fatalf("expected open #fleet-ops rollup in briefing prompt, got ok=%v prompt=%q", ok, prompt)
+	}
+
+	// User reply clears needs_user=false.
+	if _, _, err := eng.EnqueueUserMessageWithTopic("fleet-ops", "Handle this now", UserMessageOptions{TopicID: suggestTop.ID}); err != nil {
+		t.Fatal(err)
+	}
+	afterReply, _ := eng.store.GetTopic(suggestTop.ID)
+	if afterReply.NeedsUser {
+		t.Fatal("expected user reply to clear NeedsUser")
+	}
+	if sc2 := eng.store.Summary(); sc2.NeedsUserTopics != 0 {
+		t.Fatalf("expected NeedsUserTopics=0 after reply, got %+v", sc2)
+	}
+
+	// Marking status=done also clears needs_user=false.
+	tr := true
+	if _, err := eng.UpdateChannelTopic(t.Context(), suggestTop.ID, TopicPatch{NeedsUser: &tr}); err != nil {
+		t.Fatal(err)
+	}
+	done := TopicStatusDone
+	updatedDone, err := eng.UpdateChannelTopic(t.Context(), suggestTop.ID, TopicPatch{Status: &done})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedDone.NeedsUser {
+		t.Fatal("expected status=done to clear NeedsUser")
+	}
+}

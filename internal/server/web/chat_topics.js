@@ -152,8 +152,11 @@ export function formatTopicStatusText(t) {
     return "";
   }
   if (t.attention_state === "needs_user") {
-    const n = t.pending_approvals || 1;
-    return n > 1 ? `Needs approval (${n})` : "Needs approval";
+    const n = t.pending_approvals || 0;
+    if (n > 0) {
+      return n > 1 ? `Needs approval (${n})` : "Needs approval";
+    }
+    return "Needs action";
   }
   if (t.attention_state === "running" && t.active_run) {
     const run = t.active_run;

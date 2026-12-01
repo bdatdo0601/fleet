@@ -406,7 +406,7 @@ func formatTopicSnapshot(t Topic, msgs []Message, pendingCount int, now time.Tim
 		"idle_seconds":             idleSecs,
 		"is_most_recent":           idx == 0,
 		"assistant_asked_question": askedQuestion,
-		"needs_user_reply":         pendingCount > 0 || askedQuestion,
+		"needs_user_reply":         pendingCount > 0 || t.NeedsUser || askedQuestion,
 		"summary":                  truncateText(cmp.Or(t.Summary, t.Title), 180),
 		"recent_turns":             recentTurns,
 	}
@@ -919,7 +919,7 @@ func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]To
 		switch {
 		case t.Status == TopicStatusArchived || t.Status == TopicStatusDone:
 			tv.AttentionState = t.Status
-		case tv.PendingApprovals > 0:
+		case tv.PendingApprovals > 0 || t.NeedsUser:
 			tv.AttentionState = "needs_user"
 		case tv.ActiveRun != nil:
 			tv.AttentionState = "running"
@@ -1391,6 +1391,11 @@ func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
 	}
 	if pending := e.store.PendingApprovalsByTopic(t.ChannelID); pending[t.ID] > 0 {
 		return true
+	}
+	if t.NeedsUser {
+		if ts, ok := parseMessageTime(t.UpdatedAt); ok && time.Since(ts) < 24*time.Hour {
+			return true
+		}
 	}
 	if e.deps != nil {
 		if watches, wErr := e.deps.ListWatches(t.ChannelID); wErr == nil {

@@ -2942,11 +2942,23 @@ html.view-chat .toast-container {
 }
 
 .grant-pill,
-.auto-approve-pill {
+.auto-approve-pill,
+.chat-attention-pill {
   cursor: pointer;
   border: 0;
   font-family: inherit;
   white-space: nowrap;
+}
+
+.chat-attention-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-dismiss-btn {
+  margin-left: auto;
+  color: var(--text-muted);
 }
 
 .grant-pill {
