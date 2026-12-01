@@ -10,6 +10,7 @@ prepend_path_dir() {
 }
 
 setup_hook_path() {
+	prepend_path_dir "/usr/local/libexec/fleet"
 	prepend_path_dir "/usr/local/bin"
 	prepend_path_dir "/opt/homebrew/bin"
 	prepend_path_dir "$HOME/.local/share/proto/shims"
@@ -36,7 +37,7 @@ check_ci_tools() {
 	require_tool deadcode "go install golang.org/x/tools/cmd/deadcode@latest"
 	require_tool node "install Node 22"
 	require_tool shellcheck "brew install shellcheck"
-	require_tool nebula-cert "brew install nebula"
+	require_tool nebula-cert "brew install nebula (or fleet join/init for /usr/local/libexec/fleet)"
 }
 
 run_without_git_env() {

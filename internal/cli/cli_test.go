@@ -174,12 +174,11 @@ func TestCLIUsageAndStatusLine(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	// An inline command, not a freshly written executable: macOS assesses new executables on first exec,
-	// which under full-suite load can exceed the 3s wrap timeout and make this test flaky.
-	wrapScript := "cat >/dev/null; echo 'ok-status'"
+	// Use shell builtins so macOS executable scanning and extra forks cannot stall under suite load.
+	wrapCmd := `IFS= read -r line || [ -n "$line" ]; case "$line" in *Claude*) printf 'ok-status\n' ;; esac`
 	payload := `{"model":{"display_name":"Claude Opus"},"rate_limits":{"five_hour":{"used_percentage":18.0,"resets_at":1796000000}}}`
 	var out, errBuf bytes.Buffer
-	rc := Run([]string{"statusline", "claude", "--wrap", wrapScript}, &IO{
+	rc := Run([]string{"statusline", "claude", "--wrap", wrapCmd}, &IO{
 		Stdin: strings.NewReader(payload), Stdout: &out, Stderr: &errBuf,
 	})
 	if rc != 0 || strings.TrimSpace(out.String()) != "ok-status" {
