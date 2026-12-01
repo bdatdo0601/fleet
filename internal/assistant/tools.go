@@ -705,11 +705,37 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	return nil, newErr(fmt.Sprintf("unknown tool %q", name), http.StatusBadRequest)
 }
 
+func hasNonEmptyAttendeesArg(args map[string]any) bool {
+	if len(args) == 0 {
+		return false
+	}
+	raw, ok := args["attendees"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case []any:
+		return len(v) > 0
+	case []string:
+		return len(v) > 0
+	case string:
+		return strings.TrimSpace(v) != ""
+	default:
+		return true
+	}
+}
+
 func (e *Engine) callExternalMCPWithElicitation(ctx context.Context, name string, args map[string]any, bypassHITL bool) (any, error) {
 	res, err := e.mcp.CallTool(ctx, name, args)
 	for range maxMCPElicitationAutoRound {
 		eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err)
 		if !ok {
+			if err != nil {
+				lowName := strings.ToLower(name)
+				if strings.Contains(lowName, "calendar") && strings.HasSuffix(lowName, "__update_event") && hasNonEmptyAttendeesArg(args) {
+					return res, fmt.Errorf("%w (hint: Google Calendar auto-imported fromGmail events like flights/hotels cannot add attendees via update_event; create a shareable invite via create_event with the event details and attendees instead)", err)
+				}
+			}
 			return res, err
 		}
 		ch := eligErr.Challenge
@@ -734,6 +760,12 @@ func (e *Engine) callExternalMCPWithElicitation(ctx context.Context, name string
 	}
 	if _, ok := errors.AsType[*MCPElicitationRequiredError](err); ok {
 		return nil, newErr(fmt.Sprintf("MCP server requested too many chained confirmations for %s", name), http.StatusBadGateway)
+	}
+	if err != nil {
+		lowName := strings.ToLower(name)
+		if strings.Contains(lowName, "calendar") && strings.HasSuffix(lowName, "__update_event") && hasNonEmptyAttendeesArg(args) {
+			return res, fmt.Errorf("%w (hint: Google Calendar auto-imported fromGmail events like flights/hotels cannot add attendees via update_event; create a shareable invite via create_event with the event details and attendees instead)", err)
+		}
 	}
 	return res, err
 }

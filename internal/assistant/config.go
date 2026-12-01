@@ -74,8 +74,8 @@ const (
 	MinCodeApprovalTimeoutSec     = 15
 	MaxCodeApprovalTimeoutSec     = 600
 
-	DefaultTopicAutoArchiveMinutes = 60
-	DefaultTopicAutoArchiveProb    = 0.70
+	DefaultTopicAutoArchiveMinutes = 30
+	DefaultTopicAutoArchiveProb    = 0.60
 	DefaultTopicSmartContinueProb  = 0.55
 
 	DefaultLocalLLMURL       = "http://127.0.0.1:11434/v1"

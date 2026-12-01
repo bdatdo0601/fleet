@@ -29,7 +29,10 @@ func (f *Fleet) wireEvents() {
 }
 
 func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
-	if f.Events == nil || !ev.StateChanged || ev.NewState == "working" {
+	if f.Events == nil || !ev.StateChanged {
+		return
+	}
+	if ev.NewState == "working" && !agents.IsWaitingState(ev.OldState) {
 		return
 	}
 	sev := "info"

@@ -69,6 +69,9 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	if e.handleIncomingSlackContextEvent(ctx, ev, now) {
 		return
 	}
+	if e.handleIncomingOpsResolutionEvent(ctx, ev, now) {
+		return
+	}
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
 	if ev.Type == "agent.watch" && strings.EqualFold(strVal(ev.Payload["new_state"]), "idle") {
@@ -376,6 +379,11 @@ func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 		if tid := e.resolveSlackEventTopicID(ch, ev); tid != "" {
 			return tid
 		}
+		if shouldReuseOpsTopic(ev) {
+			if tid := e.findOngoingTopicByOpsSubject(ch, ev); tid != "" {
+				return tid
+			}
+		}
 		return e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj))
 	}
 	if tid := e.resolveSlackEventTopicID(ch, ev); tid != "" {
@@ -413,30 +421,23 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	var topicID string
 	if ch != nil {
 		topicID = e.resolveEventTopicID(*ch, ev)
-		if topicID != "" && (ev.Type == "agent.watch" || ev.Type == "agent.handoff") {
+		if topicID != "" && (ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "agent.transition") {
 			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
 				e.bindTopicSession(topicID, sid)
 			}
 		}
 	}
-	bindings := extractSlackBindingsFromEvents([]events.Event{ev})
-	if topicID != "" && len(bindings) > 0 {
-		e.bindTopicSlackContexts(topicID, bindings)
-	}
-	prompt := buildEventInboxPrompt(ev, chID, topicID != "")
-	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
 	payload := map[string]any{
 		"event_id":   ev.ID,
 		"event_type": ev.Type,
 		"subject":    ev.Subject,
-		"prompt":     prompt,
+		"prompt":     buildEventInboxPrompt(ev, chID, topicID != ""),
 	}
 	if triggerSource != "" {
 		payload["source"] = triggerSource
 	}
-	if len(bindings) > 0 {
-		payload["slack_bindings"] = bindings
-	}
+	e.attachEventBindings(topicID, ev, payload)
+	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
 	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
 		if ev.Type == "agent.handoff" {
 			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {

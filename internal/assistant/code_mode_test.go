@@ -746,3 +746,36 @@ res
 		}
 	})
 }
+
+func TestCodeModeToolsSearchMatchesBoundSkillDescriptions(t *testing.T) {
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+	v, err := eng.vault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.SaveSkill("gmail", "---\nname: gmail\ndescription: Read, search, draft, and triage email threads. Use for any email task.\nmcp_servers: [google-gmail]\n---\nUse search_threads."); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := eng.Config()
+	cfg.MCPServers = []MCPServerConfig{{
+		Name:      "google-gmail",
+		Transport: "http",
+		URL:       "https://gmailmcp.googleapis.com/mcp/v1",
+		Enabled:   true,
+		LoadMode:  MCPLoadModeOnDemand,
+	}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
+	searchRes, err := eng.execToolsSearch(t.Context(), map[string]any{"query": "email"}, tctx)
+	if err != nil {
+		t.Fatalf("tools_search email failed: %v", err)
+	}
+	searchJSON, _ := json.Marshal(searchRes)
+	if !strings.Contains(string(searchJSON), `"google-gmail"`) || !strings.Contains(string(searchJSON), "Use for any email task") {
+		t.Fatalf("expected tools_search(email) to surface dormant google-gmail via skill description, got %s", searchJSON)
+	}
+}

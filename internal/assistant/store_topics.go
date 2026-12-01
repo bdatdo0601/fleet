@@ -1943,3 +1943,85 @@ func (s *Store) FindOngoingTopicsBySlackBinding(account, channelID, threadTS, ms
 	}
 	return fallback, nil
 }
+
+// FindOngoingTopicsByBinding returns ongoing topics in active channel epochs bound to (provider, subject).
+func (s *Store) FindOngoingTopicsByBinding(provider, subject string) ([]Topic, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	cleanProv := strings.ToLower(strings.TrimSpace(provider))
+	cleanSubj := strings.ToLower(strings.TrimSpace(subject))
+	if cleanProv == "" || cleanSubj == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT DISTINCT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
+		 FROM assistant_topics t
+		 JOIN assistant_topic_bindings b ON b.topic_id = t.id
+		 WHERE t.status = 'ongoing'
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		   AND LOWER(TRIM(b.provider)) = ?
+		   AND (LOWER(TRIM(b.subject)) = ? OR LOWER(TRIM(b.channel_id)) = ?)
+		 ORDER BY t.updated_at DESC, t.rowid DESC`,
+		cleanProv, cleanSubj, cleanSubj,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Topic
+	for rows.Next() {
+		t, sErr := scanTopic(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// FindOngoingTopicsBySession returns ongoing topics in active channel epochs linked to sessionRef
+// via active_sessions or an agent binding.
+func (s *Store) FindOngoingTopicsBySession(sessionRef string) ([]Topic, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	cleanRef := strings.ToLower(strings.TrimSpace(sessionRef))
+	if cleanRef == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT DISTINCT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
+		 FROM assistant_topics t
+		 LEFT JOIN assistant_topic_bindings b ON b.topic_id = t.id AND LOWER(TRIM(b.provider)) = 'agent'
+		 WHERE t.status = 'ongoing'
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		   AND (
+		     LOWER(TRIM(b.subject)) = ?
+		     OR LOWER(TRIM(b.channel_id)) = ?
+		     OR EXISTS (
+		       SELECT 1 FROM json_each(t.active_sessions) je
+		       WHERE LOWER(TRIM(CAST(je.value AS TEXT))) = ?
+		     )
+		   )
+		 ORDER BY t.updated_at DESC, t.rowid DESC`,
+		cleanRef, cleanRef, cleanRef,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Topic
+	for rows.Next() {
+		t, sErr := scanTopic(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

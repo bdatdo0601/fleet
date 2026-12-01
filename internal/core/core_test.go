@@ -18,6 +18,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -862,5 +863,55 @@ func TestSpawnAgentSlackDefaultPolicyAuto(t *testing.T) {
 		if got[i] != tc.want {
 			t.Fatalf("%s: dispatched policy = %q, want %q", tc.name, got[i], tc.want)
 		}
+	}
+}
+
+func TestPublishAgentTransitionRecoveryFromWaiting(t *testing.T) {
+	f, _, _ := newTestFleet(t)
+
+	// idle -> working is suppressed.
+	f.publishAgentTransition(agents.StateTransition{
+		SessionID:    "laptop:claude:s1",
+		Device:       "laptop",
+		Harness:      "claude",
+		Name:         "s1",
+		OldState:     "idle",
+		NewState:     "working",
+		StateChanged: true,
+		ChangedAt:    "2026-12-01T20:00:00Z",
+	})
+	// waiting_permission -> working is published as info.
+	f.publishAgentTransition(agents.StateTransition{
+		SessionID:    "laptop:claude:s2",
+		Device:       "laptop",
+		Harness:      "claude",
+		Name:         "s2",
+		OldState:     "waiting_permission",
+		NewState:     "working",
+		StateChanged: true,
+		ChangedAt:    "2026-12-01T20:01:00Z",
+	})
+
+	evs, err := f.Events.List(events.Filter{TypePrefix: "agent.transition", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawS1, sawS2 bool
+	for _, ev := range evs {
+		switch ev.Subject {
+		case "laptop:claude:s1":
+			sawS1 = true
+		case "laptop:claude:s2":
+			sawS2 = true
+			if ev.Severity != "info" {
+				t.Fatalf("expected waiting_permission->working severity=info, got %q", ev.Severity)
+			}
+		}
+	}
+	if sawS1 {
+		t.Fatal("expected idle->working transition to remain suppressed")
+	}
+	if !sawS2 {
+		t.Fatal("expected waiting_permission->working transition to be published")
 	}
 }

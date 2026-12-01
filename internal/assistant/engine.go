@@ -210,6 +210,8 @@ type Engine struct {
 
 	routerMu              sync.Mutex
 	lastEscalate          map[string]time.Time
+	lastSlackEscalate     map[string]time.Time
+	lastOpsReconcileAt    time.Time
 	waitingAlerted        map[string]string
 	certAlerted           map[string]string
 	lastImmediateBySub    map[string]time.Time
@@ -1756,6 +1758,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	}
 	if topicID != "" {
 		e.bindTopicSlackContextsFromPayload(topicID, payload)
+		e.bindTopicOpsContextsFromPayload(topicID, payload)
 	}
 	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
 	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
