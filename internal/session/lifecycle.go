@@ -69,12 +69,6 @@ func ensureCodexRemoteControl(codexBin string, stderr io.Writer) {
 	}
 }
 
-func isGitRepo(dir string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
-	defer cancel()
-	return exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-dir").Run() == nil
-}
-
 func writePromptTempFile(harness, name, prompt string) (string, error) {
 	dir := filepath.Join(stateRootFor(harness), "prompts")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -307,11 +301,9 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 		return err
 	}
 	if blockID != "" {
-		if _, err := lookPathWithEnv("lazygit", pathEnv); err == nil && isGitRepo(directory) {
-			if _, sErr := runCmdCapture("rex", "split", "-s", created.SessionID, "-b", blockID,
-				"--split=right", "--ratio", "35", "--focus=false", "--label", "files", "-c", directory, "--", "lazygit"); sErr != nil {
-				_, _ = fmt.Fprintf(opts.Stderr, "fleet session %s: could not open the lazygit pane; %s is running.\n", spec.Name, spec.DisplayName)
-			}
+		if _, sErr := runCmdCapture("rex", "split", "-s", created.SessionID, "-b", blockID,
+			"--split=right", "--ratio", "35", "--focus=false", "--label", "terminal", "-c", directory); sErr != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "fleet session %s: could not open the terminal pane; %s is running.\n", spec.Name, spec.DisplayName)
 		}
 	}
 	_, _ = fmt.Fprintf(opts.Stdout, "Started Rex session %s in %s\n", opts.Name, directory)
