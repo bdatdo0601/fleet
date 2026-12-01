@@ -2,10 +2,10 @@ package system
 
 import (
 	"cmp"
-	"encoding/json"
+	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,20 +14,20 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/client"
-	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
-	"github.com/bdatdo0601/fleet/internal/version"
+	"github.com/bdatdo0601/fleet/internal/release"
 )
 
-// LighthouseUpdateOpts configures SelfUpdateLighthouse.
+// LighthouseUpdateOpts configures UpdateLighthouseFromRelease.
 type LighthouseUpdateOpts struct {
-	RepoDir            string
 	StateDir           string
 	Owner              string
 	TargetBin          string
 	SymlinkPath        string
+	ReleaseDir         string
 	LocalAPI           string
-	Rebuild            bool
+	Force              bool
+	Fetcher            *release.Fetcher
 	HealthcheckTimeout time.Duration
 	SkipDaemonControl  bool // for unit tests without launchd
 	HealthcheckFn      func(apiURL string) bool
@@ -58,97 +58,6 @@ func waitHealthy(apiURL string, timeout time.Duration, checkFn func(string) bool
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-}
-
-func fileExists(p string) bool {
-	_, err := os.Stat(p)
-	return err == nil
-}
-
-func resolveLighthousePullTarget(repoDir, owner string, gitEnv map[string]string) (string, string) {
-	branchOut, _, err := RunAsOwner(owner, repoDir, gitEnv, 15*time.Second, "git", "-C", repoDir, "symbolic-ref", "--short", "HEAD")
-	branch := strings.TrimSpace(branchOut)
-	if err != nil || branch == "" {
-		return "", ""
-	}
-	remote := "origin"
-	if remoteOut, _, err := RunAsOwner(owner, repoDir, gitEnv, 15*time.Second, "git", "-C", repoDir, "config", "--get", "branch."+branch+".remote"); err == nil {
-		if r := strings.TrimSpace(remoteOut); r != "" {
-			remote = r
-		}
-	}
-	mergeRef := branch
-	if mergeOut, _, err := RunAsOwner(owner, repoDir, gitEnv, 15*time.Second, "git", "-C", repoDir, "config", "--get-all", "branch."+branch+".merge"); err == nil {
-		var unique []string
-		seen := make(map[string]struct{})
-		for line := range strings.SplitSeq(mergeOut, "\n") {
-			ref := strings.TrimSpace(line)
-			if ref == "" {
-				continue
-			}
-			if _, ok := seen[ref]; !ok {
-				seen[ref] = struct{}{}
-				unique = append(unique, ref)
-			}
-		}
-		if len(unique) == 1 {
-			mergeRef = unique[0]
-		}
-	}
-	return remote, mergeRef
-}
-
-func pullLighthouseRepo(repoDir, owner string) (string, error) {
-	gitEnv := map[string]string{"GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
-	if !fileExists(filepath.Join(repoDir, ".git")) {
-		return "", nil
-	}
-	args := []string{"-C", repoDir, "-c", "pull.rebase=false", "pull", "--no-rebase", "--ff-only", "-q"}
-	if remote, mergeRef := resolveLighthousePullTarget(repoDir, owner, gitEnv); remote != "" && mergeRef != "" {
-		args = append(args, remote, mergeRef)
-	}
-	var pullErr error
-	if _, pullErrOut, err := RunAsOwner(owner, repoDir, gitEnv, 60*time.Second, "git", args...); err != nil {
-		detail := cmp.Or(strings.TrimSpace(pullErrOut), err.Error())
-		pullErr = fmt.Errorf("git pull failed: %s", detail)
-	}
-	out, revErrOut, err := RunAsOwner(owner, repoDir, gitEnv, 15*time.Second, "git", "-C", repoDir, "rev-parse", "HEAD")
-	if err != nil {
-		if pullErr != nil {
-			return "", pullErr
-		}
-		detail := cmp.Or(strings.TrimSpace(revErrOut), err.Error())
-		return "", fmt.Errorf("git rev-parse HEAD failed: %s", detail)
-	}
-	return strings.TrimSpace(out), pullErr
-}
-
-func buildDarwinBinaries(repoDir, binDir, owner, headSHA, builtAt string) (map[string]string, error) {
-	goBin := FindGoBinary()
-	if goBin == "" {
-		return nil, fmt.Errorf("go not found on lighthouse (install with: brew install go)")
-	}
-	uid, gid := OwnerIDs(owner)
-	if err := paths.EnsureDir(binDir, 0o755, uid, gid); err != nil {
-		return nil, err
-	}
-	ldflags := fmt.Sprintf(
-		"-s -w -X github.com/bdatdo0601/fleet/internal/version.Commit=%s -X github.com/bdatdo0601/fleet/internal/version.BuiltAt=%s",
-		cmp.Or(headSHA, "dev"), builtAt,
-	)
-	tmpBins := map[string]string{}
-	for _, arch := range []string{"arm64", "amd64"} {
-		tmpOut := filepath.Join(binDir, fmt.Sprintf(".fleet-darwin-%s.%s.tmp", arch, randomSuffix()))
-		tmpBins[arch] = tmpOut
-		buildEnv := map[string]string{"CGO_ENABLED": "0", "GOOS": "darwin", "GOARCH": arch, "GOTOOLCHAIN": "auto"}
-		if _, stderrStr, err := RunAsOwner(owner, repoDir, buildEnv, 240*time.Second, goBin, "build", "-ldflags", ldflags, "-o", tmpOut, "./cmd/fleet"); err != nil {
-			for _, p := range tmpBins {
-				_ = os.Remove(p)
-			}
-			return nil, fmt.Errorf("go build darwin/%s failed: %w (%s)", arch, err, strings.TrimSpace(stderrStr))
-		}
-	}
-	return tmpBins, nil
 }
 
 func restartAndVerifyLighthouse(opts LighthouseUpdateOpts, targetBin, prevBin, owner, stateDir string) error {
@@ -206,180 +115,202 @@ func restartAndVerifyLighthouse(opts LighthouseUpdateOpts, targetBin, prevBin, o
 	return nil
 }
 
-func publishManifest(binDir, owner, headSHA, builtAt string, stageBins map[string]string) error {
-	uid, gid := OwnerIDs(owner)
-	if IsRoot() {
-		uid, gid = rootIDs()
-	}
-	if err := paths.EnsureDir(binDir, 0o755, uid, gid); err != nil {
-		return err
-	}
-	manifest := core.BinaryManifest{Version: version.Version, Commit: headSHA, BuiltAt: builtAt, Binaries: map[string]core.BinaryEntry{}}
-	for _, arch := range []string{"arm64", "amd64"} {
-		finalName := "fleet-darwin-" + arch
-		finalPath := filepath.Join(binDir, finalName)
-		if err := copyFileAtomic(stageBins[arch], finalPath, 0o755); err != nil {
-			return err
+func fleetArtifactKeys(m *release.Manifest) []string {
+	var keys []string
+	for k := range m.Artifacts {
+		if strings.HasPrefix(k, "fleet/") {
+			keys = append(keys, k)
 		}
-		if uid != nil && gid != nil {
-			if fi, lErr := os.Lstat(finalPath); lErr == nil && fi.Mode()&os.ModeSymlink == 0 {
-				_ = os.Chown(finalPath, *uid, *gid)
-			}
-		}
-		sha, sz, err := FileSHA256(finalPath)
-		if err != nil {
-			return err
-		}
-		manifest.Binaries["darwin/"+arch] = core.BinaryEntry{File: finalName, SHA256: sha, Size: sz}
 	}
-	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	return keys
+}
+
+func publishedArtifactsMatch(dir string, m *release.Manifest) bool {
+	for _, k := range fleetArtifactKeys(m) {
+		a := m.Artifacts[k]
+		if !release.FileMatches(filepath.Join(dir, a.File), a) {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchNewerRelease fetches and verifies the latest GitHub release and refuses it when it is older than the
+// running binary or the release already published locally. It also returns the published manifest (or nil).
+func fetchNewerRelease(ctx context.Context, fetcher *release.Fetcher, releaseDir string) (*release.Latest, *release.Manifest, error) {
+	latest, err := fetcher.FetchLatest(ctx)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	_, err = paths.WriteFileAtomic(filepath.Join(binDir, "manifest.json"), append(manifestBytes, '\n'), 0o644, uid, gid)
-	return err
+	if err := latest.Manifest.CheckNotOlder(release.CurrentSeq()); err != nil {
+		return nil, nil, err
+	}
+	// A local copy that no longer verifies (e.g. after a key rotation) is treated as absent and replaced.
+	published, _, _, _ := release.ReadPublished(releaseDir, fetcher.Keys)
+	if published != nil {
+		if err := latest.Manifest.CheckNotOlder(published.Seq); err != nil {
+			return nil, nil, err
+		}
+	}
+	return latest, published, nil
 }
 
-func stageParentDir() string {
-	if IsRoot() && fileExists("/tmp") {
-		return "/tmp"
+// stageReleaseArtifacts downloads and verifies every fleet artifact into a root-owned staging directory
+// beside releaseDir. The caller removes the returned directory.
+func stageReleaseArtifacts(ctx context.Context, fetcher *release.Fetcher, latest *release.Latest, releaseDir string) (string, error) {
+	m := latest.Manifest
+	uid, gid := rootIDs()
+	parent := filepath.Dir(releaseDir)
+	if err := paths.EnsureDir(parent, 0o755, uid, gid); err != nil {
+		return "", err
 	}
-	return ""
-}
-
-func stageBuiltBinaries(tmpBins map[string]string) (string, map[string]string, error) {
-	stageDir, err := os.MkdirTemp(stageParentDir(), "fleet-stage-*")
+	stage, err := os.MkdirTemp(parent, ".release-stage-*")
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-	if err := os.Chmod(stageDir, 0o755); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", nil, err
+	// The host binary is smoke-tested as the owner (not root), so the owner must be able to read it.
+	if err := os.Chmod(stage, 0o755); err != nil {
+		_ = os.RemoveAll(stage)
+		return "", err
 	}
-	stageBins := make(map[string]string, len(tmpBins))
-	for arch, src := range tmpBins {
-		dst := filepath.Join(stageDir, "fleet-darwin-"+arch)
-		in, oErr := os.Open(src)
-		if oErr != nil {
-			_ = os.RemoveAll(stageDir)
-			return "", nil, oErr
+	for _, k := range fleetArtifactKeys(m) {
+		a := m.Artifacts[k]
+		u, ok := latest.AssetURL(a.File)
+		if !ok {
+			_ = os.RemoveAll(stage)
+			return "", fmt.Errorf("release %s lists %s but has no %s asset", m.ShortCommit(), k, a.File)
 		}
-		out, cErr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-		if cErr != nil {
-			_ = in.Close()
-			_ = os.RemoveAll(stageDir)
-			return "", nil, cErr
+		if err := fetcher.DownloadArtifact(ctx, u, a, filepath.Join(stage, a.File)); err != nil {
+			_ = os.RemoveAll(stage)
+			return "", err
 		}
-		_, cpErr := io.Copy(out, in)
-		_ = in.Close()
-		var chErr error
-		if cpErr == nil {
-			chErr = out.Chmod(0o755)
-		}
-		clErr := out.Close()
-		if cpErr != nil {
-			_ = os.RemoveAll(stageDir)
-			return "", nil, cpErr
-		}
-		if chErr != nil {
-			_ = os.RemoveAll(stageDir)
-			return "", nil, chErr
-		}
-		if clErr != nil {
-			_ = os.RemoveAll(stageDir)
-			return "", nil, clErr
-		}
-		stageBins[arch] = dst
 	}
-	return stageDir, stageBins, nil
+	return stage, nil
 }
 
-// SelfUpdateLighthouse pulls git, builds darwin/arm64 & darwin/amd64 when needed,
-// installs and healthchecks `fleet serve` (rolling back on failure), and publishes manifest.json only when healthy.
-func SelfUpdateLighthouse(opts LighthouseUpdateOpts) (bool, error) {
-	if opts.RepoDir == "" {
-		return false, nil
-	}
-	if !fileExists(filepath.Join(opts.RepoDir, "go.mod")) {
-		return false, fmt.Errorf("lighthouse repo %s is missing go.mod", opts.RepoDir)
+// UpdateLighthouseFromRelease installs and republishes the latest CI-signed release on the lighthouse.
+// It verifies the GitHub release manifest against the compiled-in trust anchor, downloads every fleet
+// artifact into a root-owned staging directory, installs the host binary (rolling back if `fleet serve`
+// fails its health check), and only then publishes the manifest, signature, and artifacts to the
+// root-owned release directory that `fleet serve` hands to the other Macs. Nothing is built locally.
+func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
+	if !IsRoot() && !opts.SkipDaemonControl {
+		return false, errors.New("lighthouse release update must run as root")
 	}
 	owner := opts.Owner
-	if owner == "" {
-		owner, _ = PathOwner(opts.RepoDir)
-	}
 	stateDir := cmp.Or(opts.StateDir, paths.StateDirForOwner(owner))
 	targetBin := cmp.Or(opts.TargetBin, paths.InstalledBinaryPath())
 	symlinkPath := cmp.Or(opts.SymlinkPath, paths.SymlinkPath())
+	releaseDir := cmp.Or(opts.ReleaseDir, paths.ReleaseDir())
+	fetcher := opts.Fetcher
+	if fetcher == nil {
+		fetcher = &release.Fetcher{}
+	}
 
-	headSHA, pullErr := pullLighthouseRepo(opts.RepoDir, owner)
-	if pullErr != nil {
-		return false, pullErr
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	latest, published, err := fetchNewerRelease(ctx, fetcher, releaseDir)
+	if err != nil {
+		return false, err
 	}
-	binDir := filepath.Join(stateDir, "bin")
-	var existing core.BinaryManifest
-	manifestOK := false
-	if raw, err := os.ReadFile(filepath.Join(binDir, "manifest.json")); err == nil {
-		manifestOK = json.Unmarshal(raw, &existing) == nil && len(existing.Binaries) > 0
+	m := latest.Manifest
+	hostKey := release.FleetArtifactKey("darwin", runtime.GOARCH)
+	hostArt, ok := m.Artifact(hostKey)
+	if !ok {
+		return false, fmt.Errorf("release %s has no %s artifact", m.ShortCommit(), hostKey)
 	}
-	if !opts.Rebuild && fileExists(targetBin) && manifestOK && (headSHA == "" || existing.Commit == headSHA) {
+	upToDate := published != nil && published.Commit == m.Commit &&
+		publishedArtifactsMatch(releaseDir, m) && release.FileMatches(targetBin, hostArt)
+	if upToDate && !opts.Force {
 		return false, nil
 	}
 
-	builtAt := time.Now().UTC().Format(time.RFC3339)
-	tmpBins, err := buildDarwinBinaries(opts.RepoDir, binDir, owner, headSHA, builtAt)
+	stage, err := stageReleaseArtifacts(ctx, fetcher, latest, releaseDir)
 	if err != nil {
 		return false, err
 	}
-	cleanupTmp := func() {
-		for _, p := range tmpBins {
-			_ = os.Remove(p)
+	defer func() { _ = os.RemoveAll(stage) }()
+
+	if !release.FileMatches(targetBin, hostArt) {
+		prevBin, err := InstallBinaryAtomicForOwner(filepath.Join(stage, hostArt.File), targetBin, symlinkPath, owner)
+		if err != nil {
+			return false, err
+		}
+		if err := restartAndVerifyLighthouse(opts, targetBin, prevBin, owner, stateDir); err != nil {
+			return false, err
 		}
 	}
-	stageDir, stageBins, err := stageBuiltBinaries(tmpBins)
-	cleanupTmp()
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = os.RemoveAll(stageDir) }()
-	hostStage, ok := stageBins[runtime.GOARCH]
-	if !ok {
-		return false, fmt.Errorf("unsupported host arch %s", runtime.GOARCH)
-	}
-	prevBin, err := InstallBinaryAtomicForOwner(hostStage, targetBin, symlinkPath, owner)
-	if err != nil {
-		return false, err
-	}
-	if err := restartAndVerifyLighthouse(opts, targetBin, prevBin, owner, stateDir); err != nil {
-		return false, err
-	}
-	if err := publishManifest(binDir, owner, headSHA, builtAt, stageBins); err != nil {
+	if err := publishRelease(releaseDir, stage, m, latest.ManifestBytes, latest.Signature); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// ClientUpdateOpts configures SelfUpdateClient.
-type ClientUpdateOpts struct {
-	APIURL      string
-	ExpectedSHA string
-	TargetBin   string
-	SymlinkPath string
+// publishRelease atomically replaces the contents of releaseDir with the verified staged release.
+// Artifacts are written before the manifest, so a reader never sees a manifest without its files.
+func publishRelease(releaseDir, stage string, m *release.Manifest, manifestBytes []byte, sig string) error {
+	uid, gid := rootIDs()
+	if err := paths.EnsureDir(releaseDir, 0o755, uid, gid); err != nil {
+		return err
+	}
+	keep := map[string]bool{release.ManifestFile: true, release.SignatureFile: true}
+	for _, k := range fleetArtifactKeys(m) {
+		a := m.Artifacts[k]
+		keep[a.File] = true
+		if err := copyFileAtomic(filepath.Join(stage, a.File), filepath.Join(releaseDir, a.File)); err != nil {
+			return err
+		}
+	}
+	if _, err := paths.WriteFileAtomic(filepath.Join(releaseDir, release.SignatureFile), []byte(sig+"\n"), 0o644, uid, gid); err != nil {
+		return err
+	}
+	if _, err := paths.WriteFileAtomic(filepath.Join(releaseDir, release.ManifestFile), manifestBytes, 0o644, uid, gid); err != nil {
+		return err
+	}
+	if entries, err := os.ReadDir(releaseDir); err == nil {
+		for _, e := range entries {
+			if !keep[e.Name()] {
+				_ = os.RemoveAll(filepath.Join(releaseDir, e.Name()))
+			}
+		}
+	}
+	return nil
 }
 
-// SelfUpdateClient downloads and atomically installs a new binary from the lighthouse when ExpectedSHA differs.
-func SelfUpdateClient(opts ClientUpdateOpts) (bool, error) {
-	if opts.ExpectedSHA == "" {
-		return false, nil
+// ClientUpdateOpts configures UpdateClientFromRelease.
+type ClientUpdateOpts struct {
+	APIURL        string
+	ManifestBytes []byte
+	Signature     string
+	TargetBin     string
+	SymlinkPath   string
+	// Keys overrides the compiled-in trust anchor (tests only).
+	Keys []ed25519.PublicKey
+}
+
+// UpdateClientFromRelease installs the fleet binary named by a signed release manifest that the
+// lighthouse relays. The lighthouse is only a mirror: the manifest must verify against this binary's
+// compiled-in trust anchor, must not be older than the running release, and the downloaded binary
+// must match the manifest's size and SHA-256 before it is installed.
+func UpdateClientFromRelease(opts ClientUpdateOpts) (bool, error) {
+	if len(opts.ManifestBytes) == 0 {
+		return false, errors.New("the lighthouse has not published a signed release yet")
 	}
-	targetBin := opts.TargetBin
-	if targetBin == "" {
-		targetBin = paths.InstalledBinaryPath()
+	m, err := release.VerifyWithKeys(opts.ManifestBytes, opts.Signature, opts.Keys)
+	if err != nil {
+		return false, err
 	}
-	symlinkPath := opts.SymlinkPath
-	if symlinkPath == "" {
-		symlinkPath = paths.SymlinkPath()
+	if err := m.CheckNotOlder(release.CurrentSeq()); err != nil {
+		return false, err
 	}
-	if curSHA, _, err := FileSHA256(targetBin); err == nil && strings.EqualFold(curSHA, opts.ExpectedSHA) {
+	key := release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH)
+	want, ok := m.Artifact(key)
+	if !ok {
+		return false, fmt.Errorf("release %s has no %s artifact", m.ShortCommit(), key)
+	}
+	targetBin := cmp.Or(opts.TargetBin, paths.InstalledBinaryPath())
+	symlinkPath := cmp.Or(opts.SymlinkPath, paths.SymlinkPath())
+	if release.FileMatches(targetBin, want) {
 		_ = EnsureSymlink(targetBin, symlinkPath)
 		return false, nil
 	}
@@ -391,12 +322,11 @@ func SelfUpdateClient(opts ClientUpdateOpts) (bool, error) {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	dlPath := filepath.Join(tmpDir, "fleet.new")
 	dlQuery := fmt.Sprintf("/v1/binary?os=%s&arch=%s", runtime.GOOS, runtime.GOARCH)
-	gotSHA, _, err := client.Download(opts.APIURL, dlQuery, dlPath, 60*time.Second)
-	if err != nil {
+	if _, _, err := client.Download(opts.APIURL, dlQuery, dlPath, 60*time.Second); err != nil {
 		return false, err
 	}
-	if !strings.EqualFold(gotSHA, opts.ExpectedSHA) {
-		return false, fmt.Errorf("downloaded binary SHA mismatch: expected %s, got %s", opts.ExpectedSHA, gotSHA)
+	if !release.FileMatches(dlPath, want) {
+		return false, fmt.Errorf("downloaded binary does not match signed release %s (%s)", m.ShortCommit(), key)
 	}
 	if err := os.Chmod(dlPath, 0o755); err != nil {
 		return false, err

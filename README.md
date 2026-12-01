@@ -11,12 +11,13 @@ into it from anywhere. No third-party servers are involved.
  laptop   (admin)   ─┐                   ▼
  office   (managed) ─┼── Nebula ──► home Mac (lighthouse) 10.213.0.1   relay + CA
  phone    (admin)   ─┘   tunnels   ├─ ~/.fleet/fleet.db  registry (SQLite): devices, IPs, certs, revocations
-                                   ├─ ~/.fleet/bin/      cross-compiled Go binaries + manifest.json
+                                   ├─ /usr/local/libexec/fleet/release/  signed release mirror (root-owned)
                                    └─ fleet serve :7443  API reachable only from inside the mesh
- lighthouse: `fleet sync` pulls git, cross-compiles darwin/arm64 + darwin/amd64, verifies `fleet serve` health,
-             and publishes binaries to ~/.fleet/bin/
- every Mac:  `fleet sync` (launchd, every 5 min) pulls its config, cert, revocations, and updated `fleet` binary
-             over Nebula, and restarts nebula only if something changed
+ GitHub CI:  every push to main builds darwin/arm64 + darwin/amd64 and signs manifest.json (ed25519)
+ lighthouse: `fleet sync` downloads the latest signed release, verifies it, checks `fleet serve` health,
+             and mirrors it to the other Macs
+ every Mac:  `fleet sync` (launchd, every 5 min) pulls its config, cert, revocations, and the signed `fleet`
+             release over Nebula, verifies the signature itself, and restarts nebula only if something changed
 ```
 
 - **No IPs to choose and no device files.** The registry assigns the next free IP in `10.213.0.0/16`,
@@ -27,8 +28,9 @@ into it from anywhere. No third-party servers are involved.
   needs the CA passphrase, which you type each time; it is never stored.
 - **Central policy.** Firewall rules and revocations live on the lighthouse, and every Mac picks up
   changes within about 5 minutes.
-- **Single Go binary.** Compiled with `CGO_ENABLED=0` (pure-Go SQLite, embedded templates) plus `nebula` / `nebula-cert`
-  from Homebrew. Only the lighthouse builds from git (`brew install go`); other Macs self-update over the mesh.
+- **Single Go binary.** Compiled with `CGO_ENABLED=0` (pure-Go SQLite, embedded templates). `fleet` installs a pinned,
+  SHA-256-verified upstream `nebula` / `nebula-cert` into `/usr/local/libexec/fleet/`. No Mac builds code; every Mac
+  installs only CI-signed releases.
 
 ## Contents
 
@@ -62,7 +64,7 @@ into it from anywhere. No third-party servers are involved.
 
 ### 1. Prerequisites (lighthouse)
 
-- **An always-on Mac** with Homebrew, `git`, and Go (`brew install go`).
+- **An always-on Mac** with Homebrew and the GitHub CLI (`brew install gh`).
   In Energy settings, turn on "Prevent automatic sleeping" and "Start up automatically after a power failure".
 - **Router:** reserve the Mac's LAN IP and forward **UDP 443** to it. Check for CGNAT: the router's WAN IP must equal
   `curl ifconfig.me`. If they differ, port forwarding can't work, and the lighthouse has to run somewhere with a public IP.
@@ -71,20 +73,29 @@ into it from anywhere. No third-party servers are involved.
 
 ### 2. Install
 
-On the lighthouse:
+On the lighthouse (and on any new Mac before `fleet join`):
 ```bash
-git clone https://github.com/bdatdo0601/fleet.git ~/fleet
-cd ~/fleet
-CGO_ENABLED=0 go build -o /tmp/fleet ./cmd/fleet
+arch=$(uname -m | sed 's/x86_64/amd64/')
+gh release download --repo bdatdo0601/fleet --pattern "fleet-darwin-$arch" --dir /tmp
 sudo install -d -m 755 /usr/local/libexec/fleet
-sudo install -m 755 /tmp/fleet /usr/local/libexec/fleet/fleet
-rm /tmp/fleet
+sudo install -m 755 "/tmp/fleet-darwin-$arch" /usr/local/libexec/fleet/fleet
+rm "/tmp/fleet-darwin-$arch"
 ln -s /usr/local/libexec/fleet/fleet /opt/homebrew/bin/fleet
 ```
-`fleet sync` on the lighthouse updates its clone with `git pull --ff-only`, builds `darwin/arm64` and `darwin/amd64`
-into `~/.fleet/bin/` (use `sudo fleet sync --rebuild` to force a rebuild), verifies `fleet serve` health, and serves
-verified binaries to other Macs over Nebula (`GET /v1/binary`). To bootstrap a new Mac without Go installed, copy
-`~/.fleet/bin/fleet-darwin-<arch>` from the lighthouse to `/usr/local/libexec/fleet/fleet` and symlink `/opt/homebrew/bin/fleet`.
+`fleet init` / `fleet join` download the pinned Nebula release and install it root-owned. After that, `fleet sync`
+on the lighthouse fetches the latest GitHub release, verifies `manifest.json.sig` against the public key compiled into
+the running binary, installs it, checks `fleet serve` health (rolling back on failure), and mirrors the release to the
+other Macs (`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies the signature again before it installs anything.
+`sudo fleet sync --force-update` re-downloads and republishes the latest release.
+
+#### Release signing (once per fork)
+
+1. `fleet release keygen --out ~/fleet-release.key` prints the public key.
+2. Put the public key in `internal/release/trust.json` (`"keys"`), and set `"repo"` to your fork.
+3. `gh secret set FLEET_RELEASE_SIGNING_KEY < ~/fleet-release.key`, store the key in your password manager, and delete the file.
+
+CI signs every push to `main` (`.github/workflows/ci.yml`, job `release`). To rotate, add the new public key next to the
+old one, let one signed release roll out, then switch the secret and remove the old key.
 
 ### 3. DNS updates (Route 53, optional)
 
@@ -186,7 +197,7 @@ Each certificate carries one group. The CA signs it into the certificate, so a d
 - **Lost a device:** run `fleet revoke NAME`, and remove its SSH key from `authorized_keys` wherever you added it.
 - **Reinstalled a Mac:** run `fleet join NAME --force` on it, then `fleet approve --replace`. It keeps its IP.
 - **Logs:** `/var/log/fleet-sync.log` (every Mac), `~/.fleet/serve.log` and `~/.fleet/ddns.log` (lighthouse),
-  `/opt/homebrew/var/log/nebula.log`.
+  `/var/log/fleet-nebula.log`.
 
 ## Web UI
 
@@ -390,11 +401,16 @@ Cleanup removes slacker services, local receipts/locks, and terminal DB job reco
 - **CA key:** lives only on the lighthouse, encrypted. The passphrase travels inside the tunnel for
   each approval and is used only in memory.
 - **Paste channels:** both ends show a **request id** and a **CA id**. Compare them to detect a block
-  that was swapped in transit.
-- **Code updates run as root.** `fleet sync` on the lighthouse builds from this repo (and managed Macs
-  download SHA-256-verified binaries from the lighthouse and apply them as root), so anyone who can push
-  to the repo can get root on every Mac that follows it. If you fork this repo, protect your account with 2FA,
-  and review anything before merging.
+  that was swapped in transit. `fleet join` also refuses a response whose API is not the lighthouse mesh address.
+- **Code updates run as root, and only signed code.** CI signs each release with a key held only as a GitHub
+  Actions secret. Every Mac (the lighthouse included) installs a `fleet` binary only when the manifest verifies
+  against the public key compiled into the binary it already runs, and never installs an older release than it
+  runs. The lighthouse is a mirror: a compromised lighthouse user cannot push code to other Macs. Anyone who can
+  push to `main` still gets root on every Mac, so protect the repo with 2FA and branch protection.
+- **Root never trusts user-writable paths.** Root `fleet` processes use `PATH=/usr/bin:/bin:/usr/sbin:/sbin`.
+  Nebula runs from root-owned `/usr/local/libexec/fleet/nebula` with config in `/etc/fleet/nebula/`, not from the
+  Homebrew prefix. Work in the owner's home directory (agent configs, skills, memory harvest, usage) runs in a
+  separate `fleet sync-owner` process as the owner, never as root.
 
 ## FAQ
 
@@ -450,7 +466,7 @@ Not yet. `fleet join` / `sync` assume macOS (Homebrew and launchd). Phones work 
 ## Development
 
 ```bash
-go test -race ./...                                     # uses the real nebula/nebula-cert binaries
+go test -race ./...                                     # uses nebula-cert from PATH (brew install nebula)
 go vet ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/fleet
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/fleet

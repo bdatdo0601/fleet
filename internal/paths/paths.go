@@ -2,6 +2,7 @@
 package paths
 
 import (
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -36,23 +37,36 @@ const (
 	ObsidianSyncLabel  = LabelPrefix + ".obsidian-sync"
 	SandboxAgentLabel  = LabelPrefix + ".sandbox-agent"
 	EdgeLabel          = LabelPrefix + ".edge"
+	NebulaLabel        = LabelPrefix + ".nebula"
 
 	SyncIntervalSeconds = 300
 
 	ResolverDir = "/etc/resolver"
 
 	DefaultInstalledBinary = "/usr/local/libexec/fleet/fleet"
-	DefaultBrewSymlink     = "/opt/homebrew/bin/fleet"
-	DefaultLocalSymlink    = "/usr/local/bin/fleet"
-	StandardPathEnv        = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	// DefaultReleaseDir holds the verified release (manifest, signature, artifacts) the lighthouse serves.
+	DefaultReleaseDir = "/usr/local/libexec/fleet/release"
+	// DefaultNebulaEtc is the root-owned directory holding Nebula config, PKI, and fleet.json.
+	DefaultNebulaEtc = "/etc/fleet/nebula"
+	// LegacyNebulaEtc is the Homebrew-prefix directory used before the root-owned cutover (migration only).
+	LegacyNebulaEtc = "/opt/homebrew/etc/nebula"
+	// NebulaLogPath is where the fleet-managed Nebula LaunchDaemon writes its log.
+	NebulaLogPath       = "/var/log/fleet-nebula.log"
+	DefaultBrewSymlink  = "/opt/homebrew/bin/fleet"
+	DefaultLocalSymlink = "/usr/local/bin/fleet"
+	StandardPathEnv     = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	// RootPathEnv is the only PATH a root fleet process uses. Every directory is root-owned and
+	// SIP-protected, so a user-writable directory (e.g. /opt/homebrew/bin) can never supply a binary root runs.
+	RootPathEnv = "/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
 var (
-	Groups       = []string{"admin", "managed"}
-	Profiles     = []string{"personal", "work"}
-	Harnesses    = []string{"claude", "codex", "antigravity"}
-	NamePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-	NebulaLabels = []string{"sh.brew.nebula", "homebrew.mxcl.nebula"}
+	Groups      = []string{"admin", "managed"}
+	Profiles    = []string{"personal", "work"}
+	Harnesses   = []string{"claude", "codex", "antigravity"}
+	NamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	// LegacyNebulaLabels are the Homebrew nebula LaunchDaemon labels replaced by NebulaLabel (migration only).
+	LegacyNebulaLabels = []string{"sh.brew.nebula", "homebrew.mxcl.nebula"}
 )
 
 func envPort(key string, def int) int {
@@ -65,6 +79,11 @@ func envPort(key string, def int) int {
 }
 
 // APIPort returns the HTTP API port (FLEET_API_PORT or 7443).
+// MeshAPIURL returns the only lighthouse API URL a joined Mac may use: the lighthouse mesh IP.
+func MeshAPIURL() string {
+	return fmt.Sprintf("http://%s:%d", LighthouseIP, APIPort())
+}
+
 func APIPort() int {
 	return envPort("FLEET_API_PORT", 7443)
 }
@@ -151,12 +170,30 @@ func CacheDirForOwner(owner string) string {
 	return CacheDir()
 }
 
-// NebulaEtc returns the directory the Homebrew nebula service loads configs and PKI from.
+// NebulaEtc returns the root-owned directory the fleet nebula service loads config and PKI from.
 func NebulaEtc() string {
 	if v := os.Getenv("FLEET_NEBULA_ETC"); v != "" {
 		return v
 	}
-	return "/opt/homebrew/etc/nebula"
+	return DefaultNebulaEtc
+}
+
+// ReleaseDir returns the root-owned directory holding the verified release the lighthouse serves.
+func ReleaseDir() string {
+	if v := os.Getenv("FLEET_RELEASE_DIR"); v != "" {
+		return v
+	}
+	return DefaultReleaseDir
+}
+
+// InstalledNebulaPath returns the root-owned nebula binary run by the fleet nebula LaunchDaemon.
+func InstalledNebulaPath() string {
+	return filepath.Join(filepath.Dir(InstalledBinaryPath()), "nebula")
+}
+
+// InstalledNebulaCertPath returns the root-owned nebula-cert binary installed beside nebula.
+func InstalledNebulaCertPath() string {
+	return filepath.Join(filepath.Dir(InstalledBinaryPath()), "nebula-cert")
 }
 
 // NodeFile returns the per-machine fleet identity file path.

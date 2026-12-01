@@ -5,12 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@v4
@@ -22,3 +25,56 @@ jobs:
           brew install golangci-lint shellcheck nebula
       - name: Run checks
         run: make check
+
+  # Builds, signs, and publishes the release every Mac installs as root. The signing key exists only
+  # as the FLEET_RELEASE_SIGNING_KEY secret and is exposed to the single "Sign" step below.
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build
+        run: |
+          set -euo pipefail
+          SEQ="$(git show -s --format=%ct HEAD)"
+          BUILT_AT="$(git show -s --format=%cI HEAD)"
+          PKG=github.com/bdatdo0601/fleet/internal/version
+          LDFLAGS="-s -w -X ${PKG}.Commit=${GITHUB_SHA} -X ${PKG}.BuiltAt=${BUILT_AT} -X ${PKG}.ReleaseSeq=${SEQ}"
+          mkdir -p dist
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-$arch" ./cmd/fleet
+          done
+          {
+            echo "SEQ=$SEQ"
+            echo "BUILT_AT=$BUILT_AT"
+          } >> "$GITHUB_ENV"
+      - name: Sign
+        env:
+          FLEET_RELEASE_SIGNING_KEY: ${{ secrets.FLEET_RELEASE_SIGNING_KEY }}
+        run: ./dist/fleet-darwin-arm64 release sign --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="main-$(date -u -r "$SEQ" +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes "Signed build of ${GITHUB_SHA}." --latest
+          # Keep the 20 newest signed builds.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
+            --jq 'map(select(.tagName | startswith("main-"))) | sort_by(.createdAt) | reverse | .[20:][] | .tagName' |
+            while read -r old; do
+              gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            done

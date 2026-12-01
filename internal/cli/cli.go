@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/server"
@@ -24,7 +25,9 @@ Commands:
   revoke          (admin) revoke a device
   set             (admin) change a device's group (re-signs its cert)
   set-profile     (admin) change a device's trust profile (personal|work)
-  sync            (root, launchd) pull config/certs/revocations and binary updates
+  sync            (root, launchd) pull config/certs/revocations and signed binary updates
+  sync-owner      (internal) owner half of sync, run by root sync as the machine owner
+  release         create the release signing key (keygen) or sign a CI build (sign)
   serve           (lighthouse, launchd) run the API
   edge            (lighthouse, root launchd) run HTTPS :443 proxy & private mesh DNS :53
   ddns            (lighthouse) keep the public DNS name pointed at home
@@ -69,6 +72,8 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"set":            cmdSet,
 		"set-profile":    cmdSetProfile,
 		"sync":           cmdSync,
+		"sync-owner":     cmdSyncOwner,
+		"release":        cmdRelease,
 		"status":         cmdStatus,
 		"node":           cmdNode,
 		"ddns":           cmdDDNS,
@@ -127,5 +132,10 @@ func Run(args []string, cio *IO) int {
 
 // Main is the binary entry point returning the process exit code.
 func Main(args []string) int {
+	if os.Geteuid() == 0 {
+		// A root fleet process must never resolve a command from a user-writable directory
+		// (sudo on macOS keeps the caller's PATH, which usually starts with /opt/homebrew/bin).
+		_ = os.Setenv("PATH", paths.RootPathEnv)
+	}
 	return Run(args, defaultIO())
 }

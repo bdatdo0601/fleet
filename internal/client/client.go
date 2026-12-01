@@ -22,12 +22,11 @@ import (
 
 const maxCallResponseBytes = 16 << 20 // 16 MiB
 
-// NodeConfig mirrors /opt/homebrew/etc/nebula/fleet.json.
+// NodeConfig mirrors the root-owned <NebulaEtc>/fleet.json.
 type NodeConfig struct {
 	Name     string `json:"name"`
 	API      string `json:"api"`
 	Owner    string `json:"owner,omitempty"`
-	Repo     string `json:"repo,omitempty"`
 	StateDir string `json:"state_dir,omitempty"`
 }
 

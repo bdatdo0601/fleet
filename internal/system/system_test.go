@@ -1,9 +1,8 @@
 package system
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,26 +12,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
-	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/release"
 )
 
 func TestNebulaLabelAndPlistValidation(t *testing.T) {
 	daemons := t.TempDir()
-	if got := NebulaLabel(daemons); got != "" {
-		t.Fatalf("expected empty label, got %q", got)
+	if got := legacyNebulaLabelsPresent(daemons); len(got) != 0 {
+		t.Fatalf("expected no legacy labels, got %v", got)
 	}
 	_ = os.WriteFile(filepath.Join(daemons, "homebrew.mxcl.nebula.plist"), nil, 0o644)
-	if got := NebulaLabel(daemons); got != "homebrew.mxcl.nebula" {
-		t.Fatalf("expected legacy label, got %q", got)
-	}
 	_ = os.WriteFile(filepath.Join(daemons, "sh.brew.nebula.plist"), nil, 0o644)
-	if got := NebulaLabel(daemons); got != "sh.brew.nebula" {
-		t.Fatalf("expected sh.brew.nebula, got %q", got)
+	if got := legacyNebulaLabelsPresent(daemons); len(got) != 2 {
+		t.Fatalf("expected both legacy labels, got %v", got)
 	}
 
 	plist, err := BuildDaemonPlist(DaemonOpts{
@@ -103,8 +98,8 @@ func TestNebulaLabelAndPlistValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildDaemonPlist root failed: %v", err)
 	}
-	if !strings.Contains(rootDaemonPlist, "<string>"+StandardPathEnv+"</string>") {
-		t.Fatalf("expected StandardPathEnv when User is empty:\n%s", rootDaemonPlist)
+	if !strings.Contains(rootDaemonPlist, "<string>"+paths.RootPathEnv+"</string>") || strings.Contains(rootDaemonPlist, "/opt/homebrew") {
+		t.Fatalf("expected root-only PATH when User is empty:\n%s", rootDaemonPlist)
 	}
 }
 
@@ -135,14 +130,10 @@ func TestInstallBinaryAtomicAndRollbackAndClientUpdate(t *testing.T) {
 		t.Fatalf("expected v1 preserved after bad smoke test, got %q", string(out))
 	}
 
-	// Install v2 via SelfUpdateClient over mock HTTP server
+	// Install v2 via a signed release relayed by a mock lighthouse.
 	goodBytes, _ := os.ReadFile(goodBin)
-	sum := sha256.Sum256(goodBytes)
-	goodSHA := hex.EncodeToString(sum[:])
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/binary" && r.URL.Query().Get("os") == runtime.GOOS && r.URL.Query().Get("arch") == runtime.GOARCH {
-			w.Header().Set("X-Fleet-SHA256", goodSHA)
 			_, _ = w.Write(goodBytes)
 			return
 		}
@@ -150,29 +141,38 @@ func TestInstallBinaryAtomicAndRollbackAndClientUpdate(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	updated, err := SelfUpdateClient(ClientUpdateOpts{
-		APIURL:      srv.URL,
-		ExpectedSHA: goodSHA,
-		TargetBin:   target,
-		SymlinkPath: symlink,
-	})
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	keys := []ed25519.PublicKey{pub}
+	mBytes, sig := signTestRelease(t, priv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): goodBin})
+	opts := ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: mBytes, Signature: sig, TargetBin: target, SymlinkPath: symlink, Keys: keys}
+
+	// A manifest signed by an untrusted key is refused.
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	badBytes, badSig := signTestRelease(t, otherPriv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): goodBin})
+	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: badBytes, Signature: badSig, TargetBin: target, SymlinkPath: symlink, Keys: keys}); err == nil || updated {
+		t.Fatalf("expected untrusted signature to be refused, got updated=%v err=%v", updated, err)
+	}
+	// A manifest that names a different binary than the lighthouse serves is refused.
+	v3Bin := filepath.Join(tmp, "v3-fleet")
+	_ = os.WriteFile(v3Bin, []byte("#!/bin/sh\necho 'fleet 0.1.0 (v3)'\n"), 0o755)
+	wrongBytes, wrongSig := signTestRelease(t, priv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): v3Bin})
+	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: wrongBytes, Signature: wrongSig, TargetBin: target, SymlinkPath: symlink, Keys: keys}); err == nil || updated {
+		t.Fatalf("expected served binary mismatch to be refused, got updated=%v err=%v", updated, err)
+	}
+
+	updated, err := UpdateClientFromRelease(opts)
 	if err != nil || !updated {
-		t.Fatalf("SelfUpdateClient failed: updated=%v err=%v", updated, err)
+		t.Fatalf("UpdateClientFromRelease failed: updated=%v err=%v", updated, err)
 	}
 	out2, _ := exec.Command(symlink, "version").CombinedOutput()
 	if !strings.Contains(string(out2), "(v2)") {
 		t.Fatalf("expected v2 via symlink, got %q", string(out2))
 	}
 
-	// Second call with matching SHA is a no-op
-	updated2, err := SelfUpdateClient(ClientUpdateOpts{
-		APIURL:      srv.URL,
-		ExpectedSHA: goodSHA,
-		TargetBin:   target,
-		SymlinkPath: symlink,
-	})
+	// Second call with the installed binary already matching is a no-op.
+	updated2, err := UpdateClientFromRelease(opts)
 	if err != nil || updated2 {
-		t.Fatalf("expected no-op when SHA matches: updated=%v err=%v", updated2, err)
+		t.Fatalf("expected no-op when installed binary matches: updated=%v err=%v", updated2, err)
 	}
 
 	// Rollback restores v1
@@ -182,96 +182,6 @@ func TestInstallBinaryAtomicAndRollbackAndClientUpdate(t *testing.T) {
 	out3, _ := exec.Command(symlink, "version").CombinedOutput()
 	if !strings.Contains(string(out3), "(v1)") {
 		t.Fatalf("expected v1 after rollback, got %q", string(out3))
-	}
-}
-
-func TestSelfUpdateLighthouseRollbackAndManifestPublish(t *testing.T) {
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go toolchain not installed")
-	}
-
-	tmp := t.TempDir()
-	repoDir := filepath.Join(tmp, "repo")
-	if err := os.MkdirAll(filepath.Join(repoDir, "cmd", "fleet"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/fleettest\n\ngo 1.26.0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mainSrc := `package main
-
-import "fmt"
-
-func main() {
-	fmt.Println("fleet 0.1.0 (test-v2)")
-}
-`
-	if err := os.WriteFile(filepath.Join(repoDir, "cmd", "fleet", "main.go"), []byte(mainSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	stateDir := filepath.Join(tmp, "state")
-	binDir := filepath.Join(stateDir, "bin")
-	targetBin := filepath.Join(tmp, "libexec", "fleet")
-	symlinkPath := filepath.Join(tmp, "bin", "fleet")
-	v1Src := filepath.Join(tmp, "v1-fleet")
-	if err := os.WriteFile(v1Src, []byte("#!/bin/sh\necho 'fleet 0.1.0 (v1)'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := InstallBinaryAtomic(v1Src, targetBin, symlinkPath); err != nil {
-		t.Fatalf("install v1 failed: %v", err)
-	}
-
-	// Failing healthcheck must trigger rollback to v1 and skip manifest.json publication.
-	updated, err := SelfUpdateLighthouse(LighthouseUpdateOpts{
-		RepoDir:            repoDir,
-		StateDir:           stateDir,
-		TargetBin:          targetBin,
-		SymlinkPath:        symlinkPath,
-		Rebuild:            true,
-		HealthcheckTimeout: 50 * time.Millisecond,
-		SkipDaemonControl:  true,
-		HealthcheckFn:      func(string) bool { return false },
-	})
-	if err == nil || updated {
-		t.Fatalf("expected rollback error on failing healthcheck, got updated=%v err=%v", updated, err)
-	}
-	out, _ := exec.Command(targetBin, "version").CombinedOutput()
-	if !strings.Contains(string(out), "(v1)") {
-		t.Fatalf("expected targetBin rolled back to v1, got %q", string(out))
-	}
-	if _, statErr := os.Stat(filepath.Join(binDir, "manifest.json")); !os.IsNotExist(statErr) {
-		t.Fatalf("expected manifest.json not published on failed healthcheck, got err=%v", statErr)
-	}
-
-	// Healthy update must install v2 and publish manifest.json.
-	updated, err = SelfUpdateLighthouse(LighthouseUpdateOpts{
-		RepoDir:            repoDir,
-		StateDir:           stateDir,
-		TargetBin:          targetBin,
-		SymlinkPath:        symlinkPath,
-		Rebuild:            true,
-		HealthcheckTimeout: 50 * time.Millisecond,
-		SkipDaemonControl:  true,
-		HealthcheckFn:      func(string) bool { return true },
-	})
-	if err != nil || !updated {
-		t.Fatalf("expected healthy SelfUpdateLighthouse to succeed, got updated=%v err=%v", updated, err)
-	}
-	out2, _ := exec.Command(targetBin, "version").CombinedOutput()
-	if !strings.Contains(string(out2), "(test-v2)") {
-		t.Fatalf("expected v2 installed, got %q", string(out2))
-	}
-	rawManifest, err := os.ReadFile(filepath.Join(binDir, "manifest.json"))
-	if err != nil {
-		t.Fatalf("expected manifest.json published: %v", err)
-	}
-	var manifest core.BinaryManifest
-	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	if len(manifest.Binaries["darwin/arm64"].SHA256) == 0 || len(manifest.Binaries["darwin/amd64"].SHA256) == 0 {
-		t.Fatalf("expected darwin/arm64 and darwin/amd64 entries in manifest, got %+v", manifest.Binaries)
 	}
 }
 
@@ -359,85 +269,6 @@ func TestBuildAgentPlistWithPathEnvAndShell(t *testing.T) {
 	}
 }
 
-func TestPullLighthouseRepoIgnoresPullRebaseAndMultipleMergeRefs(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	runGit := func(dir string, args ...string) string {
-		t.Helper()
-		cmdArgs := args
-		if dir != "" {
-			cmdArgs = append([]string{"-C", dir}, args...)
-		}
-		cmd := exec.Command("git", cmdArgs...)
-		var cleanEnv []string
-		for _, env := range os.Environ() {
-			if !strings.HasPrefix(env, "GIT_") {
-				cleanEnv = append(cleanEnv, env)
-			}
-		}
-		cmd.Env = cleanEnv
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", cmdArgs, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-
-	tmp := t.TempDir()
-	originDir := filepath.Join(tmp, "origin.git")
-	cloneDir := filepath.Join(tmp, "clone")
-	pusherDir := filepath.Join(tmp, "pusher")
-
-	runGit("", "init", "--bare", "-b", "main", originDir)
-	runGit("", "clone", originDir, cloneDir)
-	runGit(cloneDir, "checkout", "-B", "main")
-	runGit(cloneDir, "config", "user.name", "Test")
-	runGit(cloneDir, "config", "user.email", "test@example.com")
-
-	if err := os.WriteFile(filepath.Join(cloneDir, "README.md"), []byte("v1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(cloneDir, "add", "README.md")
-	runGit(cloneDir, "commit", "-m", "initial")
-	runGit(cloneDir, "push", "-u", "origin", "main")
-
-	// Create and push a second branch so branch.main.merge can reference two heads.
-	runGit(cloneDir, "checkout", "-b", "other")
-	if err := os.WriteFile(filepath.Join(cloneDir, "OTHER.md"), []byte("other\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(cloneDir, "add", "OTHER.md")
-	runGit(cloneDir, "commit", "-m", "other branch commit")
-	runGit(cloneDir, "push", "origin", "other")
-	runGit(cloneDir, "checkout", "main")
-
-	// Advance origin/main from a separate clone.
-	runGit("", "clone", "-b", "main", originDir, pusherDir)
-	runGit(pusherDir, "config", "user.name", "Pusher")
-	runGit(pusherDir, "config", "user.email", "pusher@example.com")
-	if err := os.WriteFile(filepath.Join(pusherDir, "README.md"), []byte("v2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(pusherDir, "add", "README.md")
-	runGit(pusherDir, "commit", "-m", "update main")
-	runGit(pusherDir, "push", "origin", "main")
-	wantSHA := runGit(pusherDir, "rev-parse", "HEAD")
-
-	// Reproduce the failing config on the local repo: pull.rebase=true + multiple merge refs.
-	runGit(cloneDir, "config", "pull.rebase", "true")
-	runGit(cloneDir, "config", "--add", "branch.main.merge", "refs/heads/other")
-
-	out, err := exec.Command("git", "-C", cloneDir, "pull", "--ff-only", "-q").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "Cannot rebase onto multiple branches") {
-		t.Fatalf("expected raw git pull to fail with multiple branches error, got err=%v out=%q", err, string(out))
-	}
-
-	if got, err := pullLighthouseRepo(cloneDir, ""); err != nil || got != wantSHA {
-		t.Fatalf("pullLighthouseRepo() HEAD = %q err=%v, want %q", got, err, wantSHA)
-	}
-}
-
 func TestReloadLaunchdServiceWaitsPastSlowShutdownAndRetriesBootstrap(t *testing.T) {
 	bootoutCalls := 0
 	loadedChecks := 0
@@ -477,79 +308,5 @@ func TestReloadLaunchdServiceWaitsPastSlowShutdownAndRetriesBootstrap(t *testing
 	wantSleep := 40*launchdUnloadPollInterval + 3*launchdBootstrapInterval
 	if slept != wantSleep {
 		t.Fatalf("slept = %v, want %v", slept, wantSleep)
-	}
-}
-
-func TestReloadLaunchdServiceReturnsErrorWhenBootstrapNeverSucceeds(t *testing.T) {
-	bootstrapCalls := 0
-	err := reloadLaunchdService(
-		"/Library/LaunchDaemons/test.plist",
-		func() {},
-		func() bool { return false },
-		func() (string, error) {
-			bootstrapCalls++
-			return "Bootstrap failed: 5: Input/output error\n", errors.New("exit status 5")
-		},
-		func(time.Duration) {},
-	)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if bootstrapCalls != launchdBootstrapAttempts {
-		t.Fatalf("bootstrapCalls = %d, want %d", bootstrapCalls, launchdBootstrapAttempts)
-	}
-	if !strings.Contains(err.Error(), "Bootstrap failed: 5: Input/output error") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestStageBuiltBinariesIgnoresRestrictiveUmask(t *testing.T) {
-	srcDir := t.TempDir()
-	tmpBins := map[string]string{}
-	for _, arch := range []string{"arm64", "amd64"} {
-		p := filepath.Join(srcDir, "fleet-"+arch)
-		if err := os.WriteFile(p, []byte("#!/bin/sh\necho 'fleet 0.1.0'\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		tmpBins[arch] = p
-	}
-
-	oldUmask := syscall.Umask(0o077)
-	defer syscall.Umask(oldUmask)
-
-	stageDir, stageBins, err := stageBuiltBinaries(tmpBins)
-	if err != nil {
-		t.Fatalf("stageBuiltBinaries failed: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(stageDir) }()
-
-	dirInfo, err := os.Stat(stageDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dirInfo.Mode().Perm() != 0o755 {
-		t.Fatalf("stageDir perm = %o, want 0755", dirInfo.Mode().Perm())
-	}
-	for arch, dst := range stageBins {
-		fi, err := os.Stat(dst)
-		if err != nil {
-			t.Fatalf("stat %s: %v", arch, err)
-		}
-		if fi.Mode().Perm() != 0o755 {
-			t.Fatalf("staged %s perm = %o, want 0755", arch, fi.Mode().Perm())
-		}
-	}
-}
-
-func TestSelfUpdateLighthouseMissingRepoChecks(t *testing.T) {
-	updated, err := SelfUpdateLighthouse(LighthouseUpdateOpts{})
-	if err != nil || updated {
-		t.Fatalf("empty RepoDir = (%v, %v), want (false, nil)", updated, err)
-	}
-
-	emptyDir := t.TempDir()
-	updated, err = SelfUpdateLighthouse(LighthouseUpdateOpts{RepoDir: emptyDir})
-	if err == nil || updated || !strings.Contains(err.Error(), "missing go.mod") {
-		t.Fatalf("missing go.mod = (%v, %v), want (false, missing go.mod error)", updated, err)
 	}
 }
