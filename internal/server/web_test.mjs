@@ -22,6 +22,14 @@ import {
 } from "./web/chat_markdown.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
 import {
+  formatA2UIActionPrompt,
+  isSafeA2UIImageURL,
+  renderA2UISurface,
+  resolveA2UIPointer,
+  resolveA2UIValue,
+  setA2UIPointer,
+} from "./web/chat_a2ui.js";
+import {
   classifyChatComposerKey,
   classifyWidgetAction,
   computeCenteredScrollTop,
@@ -1707,4 +1715,109 @@ test("chat.js avoids scrollIntoView and app.css clips chat containers and hides 
   assert.match(css, /\.chat-shell\s*\{[^}]*overflow:\s*clip;/s);
   assert.match(css, /\.topics-drawer\s*\{[^}]*visibility:\s*hidden;/s);
   assert.match(css, /\.topics-drawer\.open\s*\{[^}]*visibility:\s*visible;/s);
+});
+
+test("A2UI pointer resolution, action formatting, and image URL safety", () => {
+  const dm = { user: { name: "Dat" }, items: [{ title: "First" }, { title: "Second" }] };
+  assert.equal(resolveA2UIPointer(dm, "/user/name"), "Dat");
+  assert.equal(resolveA2UIPointer(dm, "@/items/1/title"), "Second");
+  assert.equal(resolveA2UIPointer(dm, "title", dm.items[0]), "First");
+  assert.equal(setA2UIPointer(dm, "/filters/repo", "fleet"), true);
+  assert.equal(resolveA2UIPointer(dm, "/filters/repo"), "fleet");
+  assert.equal(resolveA2UIValue("Hello {{ /user/name }}!", dm), "Hello Dat!");
+  assert.equal(resolveA2UIValue({ path: "/filters/repo" }, dm), "fleet");
+
+  assert.equal(
+    formatA2UIActionPrompt({ event: { name: "apply", context: { repo: { path: "/filters/repo" }, limit: 10 } } }, dm),
+    "[A2UI: apply] limit=10, repo=fleet",
+  );
+  assert.equal(
+    formatA2UIActionPrompt({ event: { name: "go", context: { prompt: "Inspect {{ /filters/repo }}" } } }, dm),
+    "Inspect fleet",
+  );
+
+  assert.equal(isSafeA2UIImageURL("data:image/png;base64,AAA"), true);
+  assert.equal(isSafeA2UIImageURL("/v1/assistant/files/f-123"), true);
+  assert.equal(isSafeA2UIImageURL("https://example.com/a.png"), false);
+  assert.equal(isSafeA2UIImageURL("/v1/assistant/files/../secret"), false);
+});
+
+test("renderA2UISurface renders layout, metrics, tabs, dynamic lists, reactive inputs, and guards cycles", async () => {
+  await withMockDOM(() => {
+    const sent = [];
+    const surface = {
+      version: "v0.9",
+      root: "root",
+      dataModel: {
+        repo: "fleet",
+        strict: true,
+        severity: "error",
+        rows: [
+          { name: "ci-main", status: "fail" },
+          { name: "lint", status: "ok" },
+        ],
+      },
+      components: [
+        { id: "root", component: "Column", children: ["metrics", "tabs", "list", "form", "cycA"] },
+        { id: "metrics", component: "Row", children: ["m1", "b1", "kv"] },
+        { id: "m1", component: "Metric", label: "Target", value: "@ /repo", tone: "info" },
+        { id: "b1", component: "Badge", text: "@ /severity", tone: "danger" },
+        { id: "kv", component: "KeyValue", items: [{ key: "Mode", value: "v0.9" }] },
+        {
+          id: "tabs",
+          component: "Tabs",
+          tabItems: [
+            { title: "Summary", child: "tab1" },
+            { title: "Table", child: "tab2" },
+          ],
+        },
+        { id: "tab1", component: "Text", text: "Repo: {{ /repo }}" },
+        { id: "tab2", component: "Table", columns: ["name", "status"], rows: { path: "/rows" } },
+        { id: "list", component: "List", children: { componentId: "listRow", path: "/rows" } },
+        { id: "listRow", component: "Text", text: "Check {{ name }} -> {{ status }}" },
+        { id: "form", component: "Column", children: ["tf", "cb", "cp", "submit"] },
+        { id: "tf", component: "TextField", label: "Repo Filter", value: { path: "/repo" } },
+        { id: "cb", component: "CheckBox", label: "Strict", value: { path: "/strict" } },
+        { id: "cp", component: "ChoicePicker", label: "Severity", options: ["error", "warn"], value: { path: "/severity" } },
+        { id: "submit", component: "Button", label: "Run Filter", variant: "primary", action: { event: { name: "filter", context: { repo: { path: "/repo" }, strict: { path: "/strict" }, sev: { path: "/severity" } } } } },
+        { id: "cycA", component: "Column", children: ["cycB"] },
+        { id: "cycB", component: "Column", children: ["cycA"] },
+      ],
+    };
+
+    const node = renderA2UISurface(surface, "Fleet Ops Surface", (p) => sent.push(p));
+    const txt = node.textContent;
+    assert.match(txt, /Fleet Ops Surface/);
+    assert.match(txt, /Repo: fleet/);
+    assert.match(txt, /Check ci-main -> fail/);
+    assert.match(txt, /\[cycle cycA\]/);
+
+    // Find tab buttons and switch to Table tab.
+    const findAll = (rootNode, pred, acc = []) => {
+      if (pred(rootNode)) acc.push(rootNode);
+      for (const c of rootNode.children || []) findAll(c, pred, acc);
+      return acc;
+    };
+    const tabBtns = findAll(node, (n) => n.classList && n.classList.contains("a2ui-tab-btn"));
+    assert.equal(tabBtns.length, 2);
+    tabBtns[1].click();
+    assert.match(node.textContent, /ci-main/);
+
+    // Update TextField input and ChoicePicker, then click submit Button.
+    const inputs = findAll(node, (n) => n.tagName === "INPUT" && n.classList.contains("a2ui-input"));
+    assert.equal(inputs.length, 1);
+    inputs[0].value = "iron-fillet";
+    for (const fn of inputs[0].listeners.get("input") || []) {
+      fn({ target: inputs[0] });
+    }
+    assert.match(node.textContent, /iron-fillet/);
+
+    const warnBtn = findAll(node, (n) => n.tagName === "BUTTON" && n.textContent === "warn")[0];
+    warnBtn.click();
+
+    const submitBtn = findAll(node, (n) => n.tagName === "BUTTON" && n.textContent === "Run Filter")[0];
+    submitBtn.click();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0], "[A2UI: filter] repo=iron-fillet, sev=warn, strict=true");
+  });
 });

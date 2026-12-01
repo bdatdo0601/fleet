@@ -2404,6 +2404,275 @@ html.view-chat .main-content {
   max-width: 180px;
 }
 
+.a2ui-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.a2ui-col,
+.a2ui-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.a2ui-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.a2ui-justify-between {
+  justify-content: space-between;
+}
+
+.a2ui-justify-end {
+  justify-content: flex-end;
+}
+
+.a2ui-justify-center {
+  justify-content: center;
+}
+
+.a2ui-align-start {
+  align-items: flex-start;
+}
+
+.a2ui-align-end {
+  align-items: flex-end;
+}
+
+.a2ui-align-stretch {
+  align-items: stretch;
+}
+
+.a2ui-card {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  min-width: 0;
+}
+
+.a2ui-card-ok {
+  border-left: 3px solid var(--ok);
+}
+
+.a2ui-card-warn {
+  border-left: 3px solid var(--warn);
+}
+
+.a2ui-card-danger {
+  border-left: 3px solid var(--danger);
+}
+
+.a2ui-card-info {
+  border-left: 3px solid var(--accent);
+}
+
+.a2ui-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.a2ui-tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+}
+
+.a2ui-tab-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.a2ui-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.a2ui-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  min-width: 100px;
+  flex: 1 1 110px;
+}
+
+.a2ui-metric-ok {
+  border-left: 3px solid var(--ok);
+}
+
+.a2ui-metric-warn {
+  border-left: 3px solid var(--warn);
+}
+
+.a2ui-metric-danger {
+  border-left: 3px solid var(--danger);
+}
+
+.a2ui-metric-info {
+  border-left: 3px solid var(--accent);
+}
+
+.a2ui-metric-label {
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.a2ui-metric-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.a2ui-metric-delta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.a2ui-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.a2ui-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.a2ui-table th,
+.a2ui-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.a2ui-table th {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.a2ui-table-row-clickable {
+  cursor: pointer;
+}
+
+.a2ui-table-row-clickable:hover {
+  background: var(--surface-alt);
+}
+
+.a2ui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.a2ui-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.a2ui-input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.a2ui-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.a2ui-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.a2ui-slider {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.a2ui-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 2px 0;
+}
+
+.a2ui-text-h1,
+.a2ui-text-h2,
+.a2ui-text-h3,
+.a2ui-text-h4,
+.a2ui-text-h5 {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.a2ui-text-h1 { font-size: 17px; }
+.a2ui-text-h2 { font-size: 15px; }
+.a2ui-text-h3 { font-size: 14px; }
+.a2ui-text-h4,
+.a2ui-text-h5 { font-size: 13px; }
+
+.a2ui-text-caption {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.a2ui-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+}
+
+.a2ui-image {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.gen-mini-agent-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .chat-composer {
   flex: 0 0 auto;
   background: var(--surface);

@@ -527,6 +527,12 @@ func (e *Engine) buildChatTurnMessages(tail []Message, slashAliases map[string]s
 				imgParts = e.loadUserImageParts(m.Widgets, remainingImgs)
 				remainingImgs -= len(imgParts)
 			}
+		} else if hint := formatAssistantWidgetsHistoryHint(m.Widgets); hint != "" {
+			if strings.TrimSpace(txt) != "" {
+				txt += "\n" + hint
+			} else {
+				txt = hint
+			}
 		}
 		if len(imgParts) > 0 {
 			parts := make([]ContentPart, 0, 1+len(imgParts))
@@ -538,6 +544,46 @@ func (e *Engine) buildChatTurnMessages(tail []Message, slashAliases map[string]s
 		out = append(out, ChatMessage{Role: m.Role, Content: txt})
 	}
 	return out
+}
+
+func formatAssistantWidgetsHistoryHint(widgets []WidgetPayload) string {
+	var parts []string
+	for _, w := range widgets {
+		switch w.Kind {
+		case "tool_steps", "topic_refs", "topic_split", "frontier_retry", "sandbox_run", "files":
+			continue
+		case "a2ui":
+			dataMap, _ := w.Data.(map[string]any)
+			sum := cmp.Or(strings.TrimSpace(w.Summary), summarizeA2UISurface(dataMap))
+			title := cmp.Or(strings.TrimSpace(w.Title), "A2UI surface")
+			if sum != "" {
+				parts = append(parts, fmt.Sprintf("[Attached UI: a2ui %q — %s]", title, truncateText(sum, 140)))
+			} else {
+				parts = append(parts, fmt.Sprintf("[Attached UI: a2ui %q]", title))
+			}
+		case "choices":
+			dataMap, _ := w.Data.(map[string]any)
+			count := 0
+			if raw, ok := dataMap["choices"].([]any); ok {
+				count = len(raw)
+			} else if raw, ok := dataMap["choices"].([]map[string]any); ok {
+				count = len(raw)
+			}
+			title := cmp.Or(strings.TrimSpace(w.Title), "Choices")
+			parts = append(parts, fmt.Sprintf("[Attached UI: choices %q (%d options)]", title, count))
+		case "html":
+			title := cmp.Or(strings.TrimSpace(w.Title), "Widget")
+			if sum := strings.TrimSpace(w.Summary); sum != "" {
+				parts = append(parts, fmt.Sprintf("[Attached UI: widget %q — %s]", title, truncateText(sum, 140)))
+			} else {
+				parts = append(parts, fmt.Sprintf("[Attached UI: widget %q]", title))
+			}
+		default:
+			title := cmp.Or(strings.TrimSpace(w.Title), w.Kind)
+			parts = append(parts, fmt.Sprintf("[Attached UI: %s %q]", w.Kind, title))
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func formatAttachedFilesHint(widgets []WidgetPayload) string {
@@ -666,7 +712,7 @@ func buildBiasToActionPromptSection() string {
 	return "\n## Bias to Action (Stop Double-Asking)\n" +
 		"- Always run read-only inspection and prep first without asking permission (`fleet_list_agents`, `fleet_session_events`, `fleet_events_list`, `vault_search`, `host_read_file`, Tier-0 `host_exec`, read-only MCPs).\n" +
 		"- Never ask in prose before invoking an approval-gated tool (`fleet_spawn_agent`, `fleet_slack_send`, protected `vault_write`, `mcp_configure`) when it is the clear next step — call the tool directly so the native Approve/Deny card is the prompt.\n" +
-		"- Avoid passive sign-offs like \"Let me know if you want me to...\"; deliver completed findings and, when multiple next actions exist, attach 1-tap `render_card` (`choices`) buttons (including `Snooze 4h` / `Mute similar` on proactive event briefs).\n"
+		"- Avoid passive sign-offs like \"Let me know if you want me to...\"; deliver completed findings and, when multiple next actions exist, attach `render_a2ui` (status/triage + action buttons) or 1-tap `render_card` (`choices`) buttons (including `Snooze 4h` / `Mute similar` on proactive event briefs).\n"
 }
 
 func buildAssistantConfigPromptSection(cfg Config) string {
@@ -755,16 +801,20 @@ func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
 
 func buildGenerativeUIPromptSection() string {
 	return strings.ReplaceAll(`
-## Generative UI (~render_card~ & ~render_widget~)
-- Prefer ~render_card~ for structured mobile-friendly UI and quick follow-ups; use ~render_widget~ for interactive or Generative UI charts, graphs, diagrams, and custom visualizations (call ~render_widget~ directly — do NOT paste raw HTML/SVG into Markdown text, and do NOT use ~sandbox_exec~ unless the user asked for a downloadable PNG/PDF file).
-- ~render_card~ ~data~ schemas by ~kind~:
-  - ~choices~: ~{"choices":[{"label":"Button label","value":"Prompt sent on tap"}]}~
-  - ~key_value~: ~{"Field":"Value"}~
-  - ~agents~: ~{"agents":[{"name":"...","device":"...","state":"..."}]}~
-  - ~agenda~: ~{"items":[{"time":"09:00","title":"..."}]}~
-  - ~markdown~: ~{"markdown":"..."}~
-  - ~mcp_oauth~: ~{"server":"..."}~ (prefer calling ~mcp_oauth_connect~ so server metadata and scopes are populated automatically)
-  - ~location_opt_in~: ~{"reason":"Why location helps","follow_up":"Optional prompt to retry once enabled"}~
+## Generative UI (~render_a2ui~, ~render_card~ & ~render_widget~)
+- **Strict Tool-Call & Placement Rules:**
+  - ALWAYS call ~render_a2ui~, ~render_card~, or ~render_widget~ as tools — NEVER paste ~~~~render_card~~~~, ~~~~a2ui~~~~, raw JSON, or raw HTML/SVG blocks into Markdown text.
+  - Attached UI always renders **BELOW** your message text (never write "above" or "brief is above").
+  - Write your concise user-facing reply **after** UI tool calls complete so the saved message includes both the text summary and the attached UI.
+- **When to pick which tool:**
+  - **~render_a2ui~ (primary native UI, A2UI v0.9):** Use for ops triage, CI/agent status dashboards, multi-section briefs, tables, comparisons, tabbed views, and interactive forms/filters. Always pass ~title~ and a 1-2 sentence plain-text ~summary~ (used for Discord & notifications; surfaces with inputs/tabs show an "Open in Fleet" link in Discord).
+  - **~render_card~:** Use for simple standalone ~choices~ (~{"choices":[{"label":"...","value":"..."}]}~), ~mcp_oauth~ (prefer ~mcp_oauth_connect~), ~location_opt_in~, or single-purpose ~key_value~ / ~agents~ / ~agenda~ / ~markdown~.
+  - **~render_widget~:** Use ONLY for custom interactive ~<svg>~ or ~<canvas>~ charts/diagrams that native A2UI components cannot express. Do NOT use ~sandbox_exec~ unless the user asked for a downloadable file.
+- **~render_a2ui~ Catalog (A2UI v0.9 flat ~components~ array + optional ~data_model~ with ~{"path":"/x"}~ or ~"@ /x"~ bindings):**
+  - Layout: ~Column~ (~children~), ~Row~ (~children~), ~Card~ (~child~, ~tone~: ~ok|warn|danger|info~), ~List~ (~children~ array or ~{"componentId":"row","path":"/items"}~ template), ~Tabs~ (~tabItems:[{"title":"...","child":"..."}]~), ~Divider~, ~Modal~ (~entryPointChild~, ~contentChild~).
+  - Display: ~Text~ (~text~, ~variant~: ~h1..h5|body|caption|code~, ~markdown~), ~Badge~ (~text~, ~tone~), ~Metric~ (~label~, ~value~, ~delta~, ~tone~), ~Table~ (~columns~, ~rows~, ~rowAction~), ~KeyValue~ (~items:[{"key":"...","value":"..."}]~), ~Icon~ (~name~), ~Image~ (~url~ using ~data:image/...~ or ~/v1/assistant/files/...~ only).
+  - Interactive: ~Button~ (~label~ or ~child~, ~variant~: ~primary|secondary|danger|ghost~, ~action~: ~{"event":{"name":"...","context":{"prompt":"..."}}}~ or ~{"prompt":"..."}~), ~TextField~ (~label~, ~value~ path, ~variant~), ~CheckBox~ (~label~, ~value~ path), ~ChoicePicker~ (~label~, ~options~, ~value~ path, ~variant~), ~Slider~ (~label~, ~value~ path, ~min~, ~max~), ~DateTimeInput~ (~label~, ~value~ path).
+  - Compact example: ~{"title":"CI Status","summary":"main failed on check; 1 session active.","root":"root","data_model":{"ci":{"status":"Failing"}},"components":[{"id":"root","component":"Column","children":["hdr","act"]},{"id":"hdr","component":"Row","children":["m1","b1"]},{"id":"m1","component":"Metric","label":"Branch","value":"main","tone":"danger"},{"id":"b1","component":"Badge","text":"@ /ci/status","tone":"danger"},{"id":"act","component":"Button","label":"Snooze 4h","action":{"prompt":"Snooze github.ci.failed for 4h"}}]}~
 - NEVER build OAuth sign-in buttons, login forms, or external links with ~render_widget~ (its sandboxed iframe blocks popups, external navigation, and ~fetch~); always call ~mcp_oauth_connect~ for MCP OAuth sign-in cards.
 - ~render_widget~ rules (sandboxed iframe, strict CSP ~default-src 'none'~):
   - Always pass ~summary~ (1-2 plain-text sentences) so Discord and notifications show a clear takeaway with an Open in Fleet link.

@@ -2310,6 +2310,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 
 	canBeSilent := isSilentTurnSource(source)
 	var totalUsage StreamUsage
+	var lastUIToolRoundText string
 	for round := range maxToolRounds {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2325,7 +2326,8 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		totalUsage.CostUSD += turn.Usage.CostUSD
 
 		if len(turn.ToolCalls) == 0 {
-			if isSilentTurnContent(source, turn.Content) {
+			finalContent := resolveFinalTurnContent(turn.Content, lastUIToolRoundText)
+			if isSilentTurnContent(source, finalContent) {
 				e.finishSilentTurn(cfg, ch.ID, totalUsage, route, opts)
 				return nil
 			}
@@ -2336,8 +2338,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 				widgets = append(widgets, buildToolStepsWidget(turnSteps))
 			}
 			e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
-			return e.finishTurnSuccess(ctx, cfg, ch, model, turn.Content, totalUsage, widgets, opts)
+			return e.finishTurnSuccess(ctx, cfg, ch, model, finalContent, totalUsage, widgets, opts)
 		}
+		lastUIToolRoundText = nextUIToolRoundText(turn, lastUIToolRoundText)
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
 		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
 		turnSteps = append(turnSteps, batchSteps...)
@@ -2795,8 +2798,70 @@ func couldMatchSilentPrefix(raw string) bool {
 	return strings.HasPrefix(tok, low) || low == tok
 }
 
+func resolveFinalTurnContent(content, lastUIToolRoundText string) string {
+	finalContent := strings.TrimSpace(content)
+	if lastUIToolRoundText != "" && (finalContent == "" || isUIToolStubReply(finalContent)) {
+		return lastUIToolRoundText
+	}
+	return finalContent
+}
+
+func nextUIToolRoundText(turn ChatTurnResult, prev string) string {
+	if !allUIToolCalls(turn.ToolCalls) {
+		return ""
+	}
+	if txt := strings.TrimSpace(turn.Content); txt != "" {
+		return txt
+	}
+	return prev
+}
+
+func isUIToolName(name string) bool {
+	return name == "render_card" || name == "render_a2ui" || name == "render_widget"
+}
+
+func allUIToolCalls(calls []ToolCall) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	for _, tc := range calls {
+		if !isUIToolName(tc.Function.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func isUIToolStubReply(text string) bool {
+	clean := strings.TrimSpace(text)
+	if len(clean) > 220 {
+		return false
+	}
+	low := strings.ToLower(clean)
+	for _, marker := range []string{
+		"brief is above",
+		"brief sent",
+		"card attached",
+		"card is attached",
+		"on the card above",
+		"buttons are attached above",
+		"choose an action on the card",
+		"choose a card button",
+		"pick a next action on the card",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, model, content string, usage StreamUsage, widgets []WidgetPayload, opts turnOptions) error {
-	trimmed := strings.TrimSpace(content)
+	cleaned, rescued := extractFencedUIWidgets(e, content)
+	for _, w := range rescued {
+		appendWidget(&widgets, w)
+	}
+	trimmed := strings.TrimSpace(cleaned)
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,

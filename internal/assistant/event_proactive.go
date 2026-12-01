@@ -423,9 +423,9 @@ func buildBatchInboxPrompt(batch []events.Event, salience float64, decision, cha
 	case "quiet_prep":
 		fmt.Fprintf(&b, "\nRun read-only investigation tools now to gather context and root cause without asking permission. Summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply `NO_REPLY` if nothing needs follow-up. Do NOT call `escalate_to_general` unless you uncover an urgent blocker.", channelID)
 	case "escalate":
-		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Attach 1-tap `render_card` (`choices`) for follow-up actions (plus `Snooze 4h` / `Mute similar` via `fleet_events_mute`).", channelID)
+		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Call `render_a2ui` (for structured incident/status triage + action buttons) or `render_card` (`choices`) as a tool (never fenced JSON in text) for follow-up actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	default:
-		fmt.Fprintf(&b, "\nComplete safe read-only checks first without asking. Present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and attach a `render_card` (`choices`) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
+		fmt.Fprintf(&b, "\nComplete safe read-only checks first without asking. Present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	}
 	return b.String()
 }

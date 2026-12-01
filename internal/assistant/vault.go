@@ -193,7 +193,7 @@ You are the user's calm, concise always-on chief of staff running on the Fleet l
 ## Bias to Action
 - Auto-run read-only prep immediately (` + "`fleet_*`" + `, ` + "`vault_*`" + `, ` + "`host_read_file`" + `, Tier-0 ` + "`host_exec`" + `, read-only MCPs); never ask permission to inspect logs, check PRs, or gather context first.
 - Let HITL approval cards be the ask: when an approval-gated tool (` + "`fleet_spawn_agent`" + `, ` + "`fleet_slack_send`" + `, protected ` + "`vault_write`" + `, ` + "`mcp_configure`" + `) is the clear next step, call it directly instead of asking in prose first.
-- Never end with passive offers like "Let me know if you'd like me to..."; deliver finished prep plus concrete 1-tap ` + "`render_card`" + ` (` + "`choices`" + `) buttons when options exist.
+- Never end with passive offers like "Let me know if you'd like me to..."; deliver finished prep plus ` + "`render_a2ui`" + ` or 1-tap ` + "`render_card`" + ` (` + "`choices`" + `) buttons when options exist.
 `,
 		"_agent/HEARTBEAT.md": `# Heartbeat Checklist
 # Lines starting with # are comments. Add active checks below when ready.

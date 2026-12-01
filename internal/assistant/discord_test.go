@@ -1986,3 +1986,123 @@ func TestBuildFleetMessageDeepLink(t *testing.T) {
 		t.Fatalf("expected plain channel deep link, got %q", got)
 	}
 }
+
+func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	var step atomic.Int32
+	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""}}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch step.Add(1) {
+		case 1:
+			// Simple A2UI surface with 2 action buttons and no form inputs -> Discord buttons + Open in Fleet.
+			argsJSON, _ := json.Marshal(map[string]any{
+				"title":   "Ops Triage",
+				"summary": "2 CI runs failed; 1 session idle.",
+				"root":    "r",
+				"components": []any{
+					map[string]any{"id": "r", "component": "Column", "children": []any{"b1", "b2"}},
+					map[string]any{"id": "b1", "component": "Button", "label": "Inspect Logs", "action": map[string]any{"prompt": "inspect ci logs now"}},
+					map[string]any{"id": "b2", "component": "Button", "label": "Snooze 4h", "action": map[string]any{"prompt": "snooze ci alerts 4h"}},
+				},
+			})
+			delta, _ := json.Marshal(map[string]any{
+				"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{
+					map[string]any{"index": 0, "id": "tc_a2ui_btn", "type": "function", "function": map[string]any{"name": "render_a2ui", "arguments": string(argsJSON)}},
+				}}}},
+			})
+			_, _ = io.WriteString(w, "data: "+string(delta)+"\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case 2:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Ops triage ready.\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case 3:
+			// Complex A2UI surface with TextField input -> embed summary + Open in Fleet prompt only.
+			argsJSON, _ := json.Marshal(map[string]any{
+				"title":   "Filter Incidents",
+				"summary": "Filter active fleet alerts.",
+				"root":    "r",
+				"components": []any{
+					map[string]any{"id": "r", "component": "Column", "children": []any{"tf", "b1"}},
+					map[string]any{"id": "tf", "component": "TextField", "label": "Repo", "value": map[string]any{"path": "/repo"}},
+					map[string]any{"id": "b1", "component": "Button", "label": "Apply", "action": map[string]any{"event": map[string]any{"name": "filter", "context": map[string]any{"repo": map[string]any{"path": "/repo"}}}}},
+				},
+			})
+			delta, _ := json.Marshal(map[string]any{
+				"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{
+					map[string]any{"index": 0, "id": "tc_a2ui_form", "type": "function", "function": map[string]any{"name": "render_a2ui", "arguments": string(argsJSON)}},
+				}}}},
+			})
+			_, _ = io.WriteString(w, "data: "+string(delta)+"\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Interactive filter ready.\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}
+	}, disc)
+
+	eng.Start(t.Context())
+	select {
+	case <-disc.identified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Discord Gateway Identify")
+	}
+
+	if _, _, err := eng.EnqueueUserMessage("general", "check ops triage", ""); err != nil {
+		t.Fatal(err)
+	}
+	post1 := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return strings.Contains(c, "Ops triage ready.")
+	})
+	comps1, _ := post1.Payload["components"].([]any)
+	if len(comps1) != 1 {
+		t.Fatalf("expected 1 action row for simple A2UI buttons, got %+v", post1.Payload["components"])
+	}
+	btns1 := comps1[0].(map[string]any)["components"].([]any)
+	if len(btns1) != 3 {
+		t.Fatalf("expected 2 A2UI buttons + Open in Fleet link button, got %+v", btns1)
+	}
+	cid1, _ := btns1[0].(map[string]any)["custom_id"].(string)
+	if !strings.HasPrefix(cid1, "fleet_choice:") {
+		t.Fatalf("expected fleet_choice custom_id on A2UI button, got %q", cid1)
+	}
+
+	if _, _, err := eng.EnqueueUserMessage("general", "show incident filter", ""); err != nil {
+		t.Fatal(err)
+	}
+	post2 := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return strings.Contains(c, "Interactive filter ready.")
+	})
+	embeds2, _ := post2.Payload["embeds"].([]any)
+	if len(embeds2) != 1 || !strings.Contains(fmt.Sprint(embeds2[0]), "open in Fleet Console") {
+		t.Fatalf("expected Open in Fleet prompt inside embed for form A2UI surface, got %+v", embeds2)
+	}
+	comps2, _ := post2.Payload["components"].([]any)
+	if len(comps2) != 1 {
+		t.Fatalf("expected 1 link button row for form A2UI surface, got %+v", post2.Payload["components"])
+	}
+	btns2 := comps2[0].(map[string]any)["components"].([]any)
+	if len(btns2) != 1 || btns2[0].(map[string]any)["label"] != "Open in Fleet" {
+		t.Fatalf("expected only Open in Fleet link button when A2UI has inputs, got %+v", btns2)
+	}
+}
