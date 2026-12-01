@@ -69,6 +69,9 @@ type CreateWatchParams struct {
 	Once           bool
 	AllowPending   bool
 	PendingOnly    bool
+	// RestrictDevice, when set, confines the watch target to that device. A resolved session on
+	// another device is reported as not found; a pending target is pinned to this device.
+	RestrictDevice string
 }
 
 // WatchWaitParams configures WaitForSessionEvent.
@@ -80,6 +83,8 @@ type WatchWaitParams struct {
 	Timeout        float64
 	IncludeCurrent bool
 	AllowPending   bool
+	// RestrictDevice, when set, confines the wait target to that device (see CreateWatchParams).
+	RestrictDevice string
 }
 
 // WatchWaitResult is returned by WaitForSessionEvent.
@@ -376,6 +381,32 @@ func splitPendingTarget(target, targetDevice, targetName string) (dev, name stri
 	return dev, name
 }
 
+// ErrSessionNotFound builds the 404 error returned for unknown sessions. Callers also use it to
+// hide sessions on other devices without leaking their existence.
+func ErrSessionNotFound(target string) error {
+	return newAgentErr(fmt.Sprintf("session %q not found", strings.TrimSpace(target)), 404)
+}
+
+// confineWatchTarget enforces a RestrictDevice scope on a resolved target row and pending target.
+func confineWatchTarget(restrict, target string, row *sessionRow, pendingDev string) (string, error) {
+	if restrict == "" {
+		return pendingDev, nil
+	}
+	if row != nil {
+		if !strings.EqualFold(row.device, restrict) {
+			return "", ErrSessionNotFound(target)
+		}
+		return pendingDev, nil
+	}
+	if pendingDev == "" {
+		return restrict, nil
+	}
+	if !strings.EqualFold(pendingDev, restrict) {
+		return "", ErrSessionNotFound(target)
+	}
+	return pendingDev, nil
+}
+
 func mergeWatchEvents(existing, added []string) []string {
 	seen := make(map[string]bool, len(existing)+len(added))
 	out := make([]string, 0, len(existing)+len(added))
@@ -431,8 +462,10 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 	}
 
 	var targetSID, targetDev, targetName string
+	var resolved *sessionRow
 	if !p.PendingOnly && strings.TrimSpace(p.Target) != "" {
 		if row, rErr := h.resolveSessionRowLocked(p.Target); rErr == nil && row != nil {
+			resolved = row
 			targetSID = row.sessionID
 			targetDev = row.device
 			targetName = row.name
@@ -446,6 +479,11 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 			return Watch{}, newAgentErr("watch target is required", 400)
 		}
 	}
+	pinnedDev, err := confineWatchTarget(p.RestrictDevice, p.Target, resolved, targetDev)
+	if err != nil {
+		return Watch{}, err
+	}
+	targetDev = pinnedDev
 
 	watcherSession := strings.TrimSpace(p.WatcherSession)
 	watcherDevice := strings.TrimSpace(p.WatcherDevice)
@@ -607,6 +645,10 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 	var targetSID, targetDev, targetName string
 	if strings.TrimSpace(p.Target) != "" {
 		if row, rErr := h.resolveSessionRowLocked(p.Target); rErr == nil && row != nil {
+			if _, cErr := confineWatchTarget(p.RestrictDevice, p.Target, row, row.device); cErr != nil {
+				h.mu.Unlock()
+				return WatchWaitResult{}, cErr
+			}
 			targetSID = row.sessionID
 			targetDev = row.device
 			targetName = row.name
@@ -635,6 +677,12 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 	}
 	if targetSID == "" {
 		targetDev, targetName = splitPendingTarget(p.Target, p.TargetDevice, p.TargetName)
+		pinnedDev, cErr := confineWatchTarget(p.RestrictDevice, p.Target, nil, targetDev)
+		if cErr != nil {
+			h.mu.Unlock()
+			return WatchWaitResult{}, cErr
+		}
+		targetDev = pinnedDev
 	}
 	ch := make(chan StateTransition, 16)
 	h.watchSubs[ch] = struct{}{}

@@ -278,6 +278,15 @@ type UpsertParams struct {
 	SourceMtime   string `json:"source_mtime,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 	EnqueueCurate *bool  `json:"enqueue_curate,omitempty"`
+
+	// GuardProtected makes the upsert refuse to modify an existing item that is locked,
+	// human-authored, or tier=always. The server sets it for non-admin callers.
+	GuardProtected bool `json:"-"`
+}
+
+// IsProtectedFromUntrusted reports whether non-admin callers must not modify or archive the item.
+func (it Item) IsProtectedFromUntrusted() bool {
+	return it.Locked || it.Source == "human" || it.Tier == "always"
 }
 
 // UpsertResult reports the stored item and action taken.

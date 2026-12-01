@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -22,6 +23,27 @@ func decodedSessionPathParam(r *http.Request) string {
 		return unesc
 	}
 	return raw
+}
+
+// visibleSession resolves target and hides sessions that live on another device from non-admin
+// callers. It answers 404 (not 403) so a managed device cannot probe which sessions exist.
+func visibleSession(fleet *core.Fleet, c *registry.Device, target string) (agents.Session, error) {
+	sess, err := fleet.Agents.GetSession(target)
+	if err != nil {
+		return agents.Session{}, err
+	}
+	if !core.IsAdmin(c) && sess.Device != c.Name {
+		return agents.Session{}, agents.ErrSessionNotFound(target)
+	}
+	return sess, nil
+}
+
+// watchRestrictDevice returns the device a watch target must live on for caller c ("" for admins).
+func watchRestrictDevice(c *registry.Device) string {
+	if core.IsAdmin(c) {
+		return ""
+	}
+	return c.Name
 }
 
 func registerSessionRoutes(
@@ -44,10 +66,18 @@ func registerSessionRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("GET /v1/sessions", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/sessions", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
 		inc := strings.ToLower(cmp.Or(q.Get("include_closed"), q.Get("include_stale")))
-		list, err := fleet.Agents.ListSessions(q.Get("device"), q.Get("repo"), q.Get("harness"), q.Get("state"), inc == "1" || inc == "true")
+		deviceFilter := q.Get("device")
+		if !core.IsAdmin(c) {
+			if d := strings.TrimSpace(deviceFilter); d != "" && d != c.Name {
+				writeJSON(w, http.StatusOK, map[string]any{"sessions": []agents.Session{}})
+				return nil
+			}
+			deviceFilter = c.Name
+		}
+		list, err := fleet.Agents.ListSessions(deviceFilter, q.Get("repo"), q.Get("harness"), q.Get("state"), inc == "1" || inc == "true")
 		if err != nil {
 			return err
 		}
@@ -84,8 +114,12 @@ func registerSessionRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("GET /v1/sessions/{id}", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		detail, err := fleet.Agents.GetSessionDetail(decodedSessionPathParam(r), queryInt(r, "event_limit"))
+	mux.HandleFunc("GET /v1/sessions/{id}", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		sess, err := visibleSession(fleet, c, decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		detail, err := fleet.Agents.GetSessionDetail(sess.SessionID, queryInt(r, "event_limit"))
 		if err != nil {
 			return err
 		}
@@ -108,12 +142,16 @@ func registerSessionRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("GET /v1/sessions/{id}/events", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/sessions/{id}/events", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var kinds []string
 		if raw := strings.TrimSpace(r.URL.Query().Get("kinds")); raw != "" {
 			kinds = strings.Split(raw, ",")
 		}
-		sess, evts, err := fleet.Agents.ListSessionEvents(decodedSessionPathParam(r), kinds, queryInt(r, "limit"))
+		visible, err := visibleSession(fleet, c, decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		sess, evts, err := fleet.Agents.ListSessionEvents(visible.SessionID, kinds, queryInt(r, "limit"))
 		if err != nil {
 			return err
 		}
@@ -127,8 +165,12 @@ func registerSessionInteractionRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/sessions/{id}/artifacts", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		sess, arts, err := fleet.Agents.ListSessionArtifacts(decodedSessionPathParam(r))
+	mux.HandleFunc("GET /v1/sessions/{id}/artifacts", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		visible, err := visibleSession(fleet, c, decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		sess, arts, err := fleet.Agents.ListSessionArtifacts(visible.SessionID)
 		if err != nil {
 			return err
 		}
@@ -150,8 +192,12 @@ func registerSessionInteractionRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("GET /v1/sessions/{id}/notes", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		sess, notes, err := fleet.Agents.ListSessionNotes(decodedSessionPathParam(r), queryInt(r, "limit"))
+	mux.HandleFunc("GET /v1/sessions/{id}/notes", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		visible, err := visibleSession(fleet, c, decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		sess, notes, err := fleet.Agents.ListSessionNotes(visible.SessionID, queryInt(r, "limit"))
 		if err != nil {
 			return err
 		}
@@ -230,6 +276,14 @@ func registerSessionInteractionRoutes(
 		return nil
 	}))
 
+	registerUsageRoutes(mux, fleet, route)
+}
+
+func registerUsageRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/usage", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		list, err := fleet.Agents.ListUsage()
 		if err != nil {
@@ -362,6 +416,11 @@ func handleListSessionWatches(fleet *core.Fleet) func(http.ResponseWriter, *http
 		if err != nil {
 			return err
 		}
+		if !core.IsAdmin(c) {
+			watches = slices.DeleteFunc(watches, func(wt agents.Watch) bool {
+				return !strings.EqualFold(wt.TargetDevice, c.Name)
+			})
+		}
 		if watches == nil {
 			watches = []agents.Watch{}
 		}
@@ -435,6 +494,7 @@ func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http
 			Events:         raw.Events,
 			Once:           raw.Once,
 			AllowPending:   raw.AllowPending,
+			RestrictDevice: watchRestrictDevice(c),
 		})
 		if err != nil {
 			return err
@@ -465,7 +525,7 @@ func registerSessionWatchRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/sessions/watches/wait", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("POST /v1/sessions/watches/wait", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
 			Target         string   `json:"target"`
 			TargetDevice   string   `json:"target_device"`
@@ -486,6 +546,7 @@ func registerSessionWatchRoutes(
 			Timeout:        optFloat(req.Timeout, 55.0),
 			IncludeCurrent: req.IncludeCurrent,
 			AllowPending:   req.AllowPending,
+			RestrictDevice: watchRestrictDevice(c),
 		})
 		if err != nil {
 			return err

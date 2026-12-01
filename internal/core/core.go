@@ -236,6 +236,7 @@ func Open(root string) (*Fleet, error) {
 	}
 	curator := memory.NewCurator(mem, filepath.Join(root, "curator.json"))
 	embedder := memory.NewEmbedder(mem, filepath.Join(root, "embed.json"))
+	curator.SetTrustedDeviceFunc(func(device string) bool { return isTrustedAdminDevice(reg, device) })
 	mem.SetQueryEmbedder(embedder.QueryEmbedFunc())
 	f := &Fleet{
 		Root:              root,
@@ -727,6 +728,16 @@ func (f *Fleet) Identify(peerIP string) (*registry.Device, error) {
 // IsAdmin reports whether dev is authorized to perform admin actions.
 func IsAdmin(dev *registry.Device) bool {
 	return dev != nil && (dev.Grp == "admin" || dev.Grp == "lighthouse")
+}
+
+// isTrustedAdminDevice reports whether name is an active admin or lighthouse device in reg.
+// Unknown devices, lookup errors, and a nil registry are untrusted (fail closed).
+func isTrustedAdminDevice(reg *registry.Registry, name string) bool {
+	if reg == nil || strings.TrimSpace(name) == "" {
+		return false
+	}
+	dev, err := reg.Get(name)
+	return err == nil && dev != nil && dev.Active() && IsAdmin(dev)
 }
 
 // IsPersonalDevice reports whether dev is active and holds a personal trust profile.

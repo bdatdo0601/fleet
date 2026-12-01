@@ -92,6 +92,21 @@ func checkBackupProtection(p UpsertParams, existing *Item, incomingHash string) 
 	return "", false
 }
 
+// guardProtected enforces UpsertParams.GuardProtected. It reports guarded=true when the upsert
+// must stop: backup sources skip the item ("protected"), every other source gets a 403.
+func guardProtected(p UpsertParams, existing *Item) (res UpsertResult, guarded bool, err error) {
+	if !p.GuardProtected || existing == nil || !existing.IsProtectedFromUntrusted() {
+		return UpsertResult{}, false, nil
+	}
+	if isBackupSource(p.Source) {
+		return UpsertResult{Item: *existing, Action: "protected"}, true, nil
+	}
+	return UpsertResult{}, true, newMemoryErr(
+		fmt.Sprintf("memory %s/%s is locked, human-authored, or tier=always; only admin devices can modify it", existing.Scope, existing.Key),
+		403,
+	)
+}
+
 func shouldQueueCuration(p UpsertParams, kind string) bool {
 	if p.EnqueueCurate != nil {
 		return *p.EnqueueCurate
@@ -231,6 +246,10 @@ func upsertTx(tx *sql.Tx, p UpsertParams) (UpsertResult, error) {
 	hash := ContentHash(p.Summary, p.Body)
 	if action, skip := checkBackupProtection(p, existing, hash); skip {
 		return UpsertResult{Item: *existing, Action: action}, nil
+	}
+
+	if res, guarded, gErr := guardProtected(p, existing); guarded {
+		return res, gErr
 	}
 
 	locked := existing != nil && existing.Locked

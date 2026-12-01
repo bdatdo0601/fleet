@@ -83,6 +83,7 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 	}
 	label := cmp.Or(ev.Name, ev.SessionID)
 	payload := map[string]any{
+		"origin_trusted": isTrustedAdminDevice(f.Registry, ev.Device),
 		"watch_id":       w.ID,
 		"session_id":     ev.SessionID,
 		"device":         ev.Device,
@@ -145,6 +146,10 @@ func (f *Fleet) publishUsageThreshold(prev *agents.HarnessUsage, cur agents.Harn
 		}
 		if bucket == 0 {
 			continue
+		}
+		if sev == "critical" && !isTrustedAdminDevice(f.Registry, cur.Device) {
+			// Usage values are self-reported; a non-admin device must not raise critical alerts.
+			sev = "warn"
 		}
 		if prev != nil && maxWindowBucket(prev.Windows, w.Label) >= bucket {
 			continue
