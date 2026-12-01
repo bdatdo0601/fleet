@@ -188,19 +188,22 @@ func NeedsNebulaMigration() bool {
 	return legacyErr == nil && errors.Is(newErr, os.ErrNotExist)
 }
 
-// MigrateLegacyNebula moves this Mac from the Homebrew nebula service (user-writable prefix) to the
-// root-owned fleet nebula LaunchDaemon. It copies config and PKI into paths.NebulaEtc(), installs the
-// pinned nebula, swaps the services, and rolls back to Homebrew nebula if the new tunnel does not come up.
-// It must run as root. healthy reports whether the mesh is up (nil: wait for the daemon to be running).
-func MigrateLegacyNebula(logf func(string, ...any), healthy func() bool) error {
+// CopyLegacyNebulaFiles copies config, PKI, and fleet.json from the Homebrew prefix into the root-owned
+// paths.NebulaEtc(), skipping files that already exist there. It is idempotent and does not touch services,
+// so root sync runs it before reading fleet.json: a Mac that just installed this binary must find its node
+// file at the new location even if the nebula download or service swap fails afterwards.
+func CopyLegacyNebulaFiles() error {
 	if !IsRoot() {
 		return errors.New("nebula migration must run as root")
 	}
-	if _, err := EnsureNebula(); err != nil {
-		return err
-	}
-	newEtc := paths.NebulaEtc()
 	uid, gid := rootIDs()
+	return copyNebulaFiles(paths.LegacyNebulaEtc, paths.NebulaEtc(), uid, gid)
+}
+
+// copyNebulaFiles copies each migration file from legacyDir to newEtc (owned by uid/gid when set),
+// skipping files already present in newEtc and refusing anything that is not a regular file.
+// PKI paths inside config.yml are rewritten from legacyDir to newEtc.
+func copyNebulaFiles(legacyDir, newEtc string, uid, gid *int) error {
 	if err := paths.EnsureDir(newEtc, 0o755, uid, gid); err != nil {
 		return err
 	}
@@ -209,7 +212,7 @@ func MigrateLegacyNebula(logf func(string, ...any), healthy func() bool) error {
 		if _, err := os.Stat(dst); err == nil {
 			continue
 		}
-		src := filepath.Join(paths.LegacyNebulaEtc, f.name)
+		src := filepath.Join(legacyDir, f.name)
 		fi, err := os.Lstat(src)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -226,12 +229,27 @@ func MigrateLegacyNebula(logf func(string, ...any), healthy func() bool) error {
 		}
 		content := string(raw)
 		if f.name == "config.yml" {
-			content = strings.ReplaceAll(content, paths.LegacyNebulaEtc, newEtc)
+			content = strings.ReplaceAll(content, legacyDir, newEtc)
 		}
-		if _, err := WriteRootFile(dst, content, f.mode); err != nil {
+		if _, err := paths.WriteFileAtomic(dst, []byte(content), f.mode, uid, gid); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// MigrateLegacyNebula moves this Mac from the Homebrew nebula service (user-writable prefix) to the
+// root-owned fleet nebula LaunchDaemon. It copies config and PKI into paths.NebulaEtc(), installs the
+// pinned nebula, swaps the services, and rolls back to Homebrew nebula if the new tunnel does not come up.
+// It must run as root. healthy reports whether the mesh is up (nil: wait for the daemon to be running).
+func MigrateLegacyNebula(logf func(string, ...any), healthy func() bool) error {
+	if err := CopyLegacyNebulaFiles(); err != nil {
+		return err
+	}
+	if _, err := EnsureNebula(); err != nil {
+		return err
+	}
+	newEtc := paths.NebulaEtc()
 	if _, err := os.Stat(filepath.Join(newEtc, "config.yml")); err != nil {
 		return fmt.Errorf("no nebula config to migrate: %w", err)
 	}

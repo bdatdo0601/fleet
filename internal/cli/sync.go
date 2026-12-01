@@ -323,6 +323,7 @@ func cmdSync(args []string, cio *IO) error {
 	if !system.IsRoot() {
 		return fmt.Errorf("fleet sync runs as root (launchd does this every 5 minutes; or: sudo fleet sync)")
 	}
+	copyLegacyNodeFiles(cio)
 	node, err := client.LoadNode()
 	if err != nil {
 		return err
@@ -341,20 +342,7 @@ func cmdSync(args []string, cio *IO) error {
 	}
 
 	if !*noUpdate && isLighthouse {
-		updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
-			StateDir:    node.StateDir,
-			Owner:       node.Owner,
-			TargetBin:   paths.InstalledBinaryPath(),
-			SymlinkPath: paths.SymlinkPath(),
-			LocalAPI:    node.API,
-			Force:       *force,
-		})
-		if err != nil {
-			cio.printf("%s lighthouse release update warning: %v\n", stamp, err)
-		} else if updated {
-			cio.printf("%s installed and published signed release\n", stamp)
-			reexecSyncUpdated(cio, stamp, "", lhWatch...)
-		}
+		updateLighthouseRelease(cio, stamp, node, *force, lhWatch)
 	}
 
 	payload, ok, err := waitSyncPayload(cio, node.API, stamp, *waitSec)
@@ -387,6 +375,36 @@ func cmdSync(args []string, cio *IO) error {
 	syncMacResolverForPayload(cio, stamp, payload)
 	runOwnerPhase(cio, stamp, node, payload)
 	return nil
+}
+
+// copyLegacyNodeFiles copies fleet.json (and the rest of the nebula config) out of the Homebrew prefix
+// before sync reads it, so the first run of this binary on a Mac still using the Homebrew layout can load
+// its node identity even if the later nebula download or service swap fails.
+func copyLegacyNodeFiles(cio *IO) {
+	if !system.NeedsNebulaMigration() {
+		return
+	}
+	if err := system.CopyLegacyNebulaFiles(); err != nil {
+		cio.printf("%s nebula config copy warning: %v\n", time.Now().Format("2006-01-02T15:04:05"), err)
+	}
+}
+
+// updateLighthouseRelease installs and mirrors the latest signed release, then re-execs the new binary.
+func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, force bool, lhWatch []string) {
+	updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
+		StateDir:    node.StateDir,
+		Owner:       node.Owner,
+		TargetBin:   paths.InstalledBinaryPath(),
+		SymlinkPath: paths.SymlinkPath(),
+		LocalAPI:    node.API,
+		Force:       force,
+	})
+	if err != nil {
+		cio.printf("%s lighthouse release update warning: %v\n", stamp, err)
+	} else if updated {
+		cio.printf("%s installed and published signed release\n", stamp)
+		reexecSyncUpdated(cio, stamp, "", lhWatch...)
+	}
 }
 
 // syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and migrates a Mac
