@@ -225,18 +225,23 @@ func Start(opts StartOpts) (string, error) {
 	return "tmux", nil
 }
 
-func awaitRexSessionStart(spec Spec, opts StartOpts, sessionID, blockID string) error {
+func awaitRexSessionStart(spec Spec, opts StartOpts, directory string, pol Policy, sessionID, blockID string) error {
 	expectsHook := rexExpectsImmediateSessionStart(spec, opts.Prompt, opts.ResumeID)
 	if opts.Attach {
 		if !expectsHook {
 			writeRexReadyFile(rexReadyFilePath(spec, opts.Name))
+			seedIdleRexResumeState(spec, opts.Name, opts.ResumeID, directory, pol)
 		}
 		return nil
 	}
 	if expectsHook {
 		return waitForRexSessionStart(spec, opts.Name, sessionID, blockID, rexStartTimeout())
 	}
-	return waitForRexIdleStart(spec, opts.Name, sessionID, blockID, rexStartTimeout())
+	if err := waitForRexIdleStart(spec, opts.Name, sessionID, blockID, rexStartTimeout()); err != nil {
+		return err
+	}
+	seedIdleRexResumeState(spec, opts.Name, opts.ResumeID, directory, pol)
+	return nil
 }
 
 func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string, pol Policy) error {
@@ -294,7 +299,7 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 	if len(created.InitialWindows) > 0 && len(created.InitialWindows[0].BlockIDs) > 0 {
 		blockID = created.InitialWindows[0].BlockIDs[0]
 	}
-	if err := awaitRexSessionStart(spec, opts, created.SessionID, blockID); err != nil {
+	if err := awaitRexSessionStart(spec, opts, directory, pol, created.SessionID, blockID); err != nil {
 		if promptFile != "" {
 			_ = os.Remove(promptFile)
 		}
@@ -354,7 +359,7 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 		return fmt.Errorf("tmux session %s exited immediately after start", opts.Name)
 	}
 	_ = tmuxSetPaneOption(target+":", spec.ManagedOption, "1")
-	if opts.ResumeID != "" && spec.Name == HarnessAgy && tmuxShowPaneOption(target+":", spec.PaneOption) == "" {
+	if opts.ResumeID != "" && (spec.Name == HarnessAgy || spec.Name == HarnessCodex) && tmuxShowPaneOption(target+":", spec.PaneOption) == "" {
 		if panePID, pErr := tmuxDisplay(target+":", "#{pane_pid}"); pErr == nil && panePID != "" {
 			if seedBytes, mErr := json.Marshal(trackedState{
 				ID:        opts.ResumeID,
