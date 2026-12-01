@@ -67,18 +67,38 @@ type SessionNote struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// HealthIssue describes one degraded or auto-repaired capability detected on a node.
+type HealthIssue struct {
+	Code         string `json:"code"`
+	Severity     string `json:"severity"` // warn | error
+	Feature      string `json:"feature"`
+	Summary      string `json:"summary"`
+	AutoRepaired bool   `json:"auto_repaired,omitempty"`
+}
+
+// DeviceHealthReport summarizes the latest local health check from a device's `fleet sync-owner`.
+type DeviceHealthReport struct {
+	Device    string        `json:"device"`
+	Status    string        `json:"status"` // ok | degraded
+	Issues    []HealthIssue `json:"issues"`
+	CheckedAt string        `json:"checked_at"`
+}
+
 // NodeInfo describes a connected or known `fleet node` daemon.
 type NodeInfo struct {
-	Device       string            `json:"device"`
-	Version      string            `json:"version"`
-	Commit       string            `json:"commit,omitempty"`
-	Online       bool              `json:"online"`
-	WorkspaceDir string            `json:"workspace_dir,omitempty"`
-	DefaultBack  string            `json:"default_backend,omitempty"`
-	Providers    []ProviderProfile `json:"providers"`
-	ConnectedAt  string            `json:"connected_at,omitempty"`
-	LastSeenAt   string            `json:"last_seen_at,omitempty"`
-	LiveSessions int               `json:"live_sessions"`
+	Device          string            `json:"device"`
+	Version         string            `json:"version"`
+	Commit          string            `json:"commit,omitempty"`
+	Online          bool              `json:"online"`
+	WorkspaceDir    string            `json:"workspace_dir,omitempty"`
+	DefaultBack     string            `json:"default_backend,omitempty"`
+	Providers       []ProviderProfile `json:"providers"`
+	ConnectedAt     string            `json:"connected_at,omitempty"`
+	LastSeenAt      string            `json:"last_seen_at,omitempty"`
+	LiveSessions    int               `json:"live_sessions"`
+	HealthStatus    string            `json:"health_status,omitempty"`
+	HealthIssues    []HealthIssue     `json:"health_issues,omitempty"`
+	HealthCheckedAt string            `json:"health_checked_at,omitempty"`
 }
 
 // NodeHeartbeat refreshes liveness timestamps on the lighthouse for active sessions on a connected node.

@@ -64,6 +64,16 @@ function buildAlerts(ov, navigate) {
       "#devices",
     );
   }
+  if (ov.degraded_devices && ov.degraded_devices.length > 0) {
+    const names = ov.degraded_devices.map((d) => d.device).filter(Boolean).join(", ");
+    pushAlert(
+      "warn",
+      "Health",
+      `${ov.degraded_devices.length} device(s) reporting degraded features${names ? ` (${names})` : ""}.`,
+      "View Nodes",
+      "#agents/nodes",
+    );
+  }
   if (ov.curator && ov.curator.last_error) {
     pushAlert("danger", "Curator", `Curator last error: ${ov.curator.last_error}`, "Open Curator", "#memory/curator");
   } else if (ov.curator && ov.curator.failed_jobs > 0) {

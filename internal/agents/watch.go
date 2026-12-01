@@ -120,6 +120,13 @@ func (h *Hub) SetOnUsage(fn func(prev *HarnessUsage, cur HarnessUsage)) {
 	h.mu.Unlock()
 }
 
+// SetOnHealth registers an optional callback invoked outside Hub's lock when device health updates.
+func (h *Hub) SetOnHealth(fn func(prev *DeviceHealthReport, cur DeviceHealthReport)) {
+	h.mu.Lock()
+	h.onHealth = fn
+	h.mu.Unlock()
+}
+
 // ParseWatchEvents validates and normalizes watch event names, expanding "waiting" and aliasing "exited" -> "closed".
 func ParseWatchEvents(raw []string) ([]string, error) {
 	if len(raw) == 0 {

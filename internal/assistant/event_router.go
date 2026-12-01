@@ -130,14 +130,16 @@ func defaultEventTargetChannel(ev events.Event) string {
 }
 
 var staticStage0Routes = map[string]string{
-	"infra.nebula_restart":  routeEscalateGeneral,
-	"infra.tls_error":       routeEscalateGeneral,
-	"infra.cert_expiring":   routeEscalateGeneral,
-	"memory.curator_failed": routeOpsNotify,
-	"memory.proposal":       routeEventsOnly,
-	"infra.tls_renewed":     routeEventsOnly,
-	"mcp.oauth":             routeEventsOnly,
-	"mcp.restarted":         routeEventsOnly,
+	"infra.nebula_restart":   routeEscalateGeneral,
+	"infra.tls_error":        routeEscalateGeneral,
+	"infra.cert_expiring":    routeEscalateGeneral,
+	"infra.device_degraded":  routeOpsNotify,
+	"infra.device_recovered": routeEventsOnly,
+	"memory.curator_failed":  routeOpsNotify,
+	"memory.proposal":        routeEventsOnly,
+	"infra.tls_renewed":      routeEventsOnly,
+	"mcp.oauth":              routeEventsOnly,
+	"mcp.restarted":          routeEventsOnly,
 }
 
 func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel string) {

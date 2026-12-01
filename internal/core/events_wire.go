@@ -21,6 +21,7 @@ func (f *Fleet) wireEvents() {
 		f.Agents.SetOnTransition(f.publishAgentTransition)
 		f.Agents.SetOnWatchTriggered(f.publishAssistantWatch)
 		f.Agents.SetOnUsage(f.publishUsageThreshold)
+		f.Agents.SetOnHealth(f.publishDeviceHealth)
 	}
 	if f.Curator != nil {
 		f.Curator.SetOnEvent(f.publishCuratorEvent)
@@ -199,4 +200,83 @@ func (f *Fleet) publishCuratorEvent(kind, scope, key, detail string) {
 			"detail": detail,
 		},
 	})
+}
+
+func (f *Fleet) publishDeviceHealth(prev *agents.DeviceHealthReport, cur agents.DeviceHealthReport) {
+	if f.Events == nil {
+		return
+	}
+	prevCodes := map[string]bool{}
+	if prev != nil {
+		for _, it := range prev.Issues {
+			prevCodes[it.Code] = true
+		}
+	}
+	var alertIssues []agents.HealthIssue
+	var codes []string
+	var summaries []string
+	allRepaired := true
+	hasError := false
+	for _, it := range cur.Issues {
+		if !it.AutoRepaired && prevCodes[it.Code] {
+			continue
+		}
+		alertIssues = append(alertIssues, it)
+		codes = append(codes, it.Code)
+		if !it.AutoRepaired {
+			allRepaired = false
+		}
+		if it.Severity == "error" {
+			hasError = true
+		}
+		if it.Summary != "" {
+			summaries = append(summaries, it.Code+": "+it.Summary)
+		} else {
+			summaries = append(summaries, it.Code)
+		}
+	}
+	bucket := time.Now().UTC().Unix() / 300
+	if len(alertIssues) > 0 {
+		sev := "warn"
+		if hasError && isTrustedAdminDevice(f.Registry, cur.Device) {
+			sev = "error"
+		}
+		title := fmt.Sprintf("%s degraded: %s", cur.Device, strings.Join(codes, ", "))
+		if allRepaired {
+			title = fmt.Sprintf("%s auto-repaired: %s", cur.Device, strings.Join(codes, ", "))
+		}
+		_, _, _ = f.Events.Publish(events.Event{
+			Type:      "infra.device_degraded",
+			Severity:  sev,
+			Source:    "sync",
+			Actor:     cur.Device,
+			Subject:   "device:" + cur.Device,
+			DedupeKey: fmt.Sprintf("devhealth:%s:%s:%d", cur.Device, strings.Join(codes, ","), bucket),
+			Title:     title,
+			Summary:   strings.Join(summaries, "; "),
+			Payload: map[string]any{
+				"device":     cur.Device,
+				"status":     cur.Status,
+				"issues":     alertIssues,
+				"checked_at": cur.CheckedAt,
+			},
+		})
+		return
+	}
+	if prev != nil && prev.Status == "degraded" && cur.Status == "ok" {
+		_, _, _ = f.Events.Publish(events.Event{
+			Type:      "infra.device_recovered",
+			Severity:  "info",
+			Source:    "sync",
+			Actor:     cur.Device,
+			Subject:   "device:" + cur.Device,
+			DedupeKey: fmt.Sprintf("devhealth-ok:%s:%d", cur.Device, bucket),
+			Title:     fmt.Sprintf("%s health recovered", cur.Device),
+			Summary:   fmt.Sprintf("All previously degraded features on %s are now healthy.", cur.Device),
+			Payload: map[string]any{
+				"device":     cur.Device,
+				"checked_at": cur.CheckedAt,
+			},
+		})
+	}
 }

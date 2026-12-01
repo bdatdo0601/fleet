@@ -308,10 +308,20 @@ func cmdNodeStatus(args []string, cio *IO) error {
 		return err
 	}
 	st := "NOT loaded"
-	if system.UserAgentLoaded(paths.NodeLabel) {
+	loaded := system.UserAgentLoaded(paths.NodeLabel)
+	if loaded {
 		st = "loaded"
 	}
 	cio.printf("%-44s %s\n", paths.NodeLabel+":", st)
+	if loaded {
+		sockStatus := "ok (connected)"
+		if connected, sErr := probeNodeSocketStatus(paths.NodeSocketPath()); sErr != nil {
+			sockStatus = fmt.Sprintf("DEGRADED (%v)", sErr)
+		} else if !connected {
+			sockStatus = "degraded (disconnected)"
+		}
+		cio.printf("%-44s %s\n", "node.sock:", sockStatus)
+	}
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		cio.printf("lighthouse: %v\n", err)
@@ -326,15 +336,26 @@ func cmdNodeStatus(args []string, cio *IO) error {
 		cio.printf("no fleet nodes connected\n")
 		return nil
 	}
-	rows := [][]string{{"DEVICE", "ONLINE", "BACKEND", "SESSIONS", "VERSION", "LAST SEEN"}}
+	rows := [][]string{{"DEVICE", "ONLINE", "HEALTH", "BACKEND", "SESSIONS", "VERSION", "LAST SEEN"}}
 	for _, n := range res.Nodes {
 		ls := n.LastSeenAt
+		health := cmp.Or(n.HealthStatus, "-")
+		if n.HealthStatus == "degraded" && len(n.HealthIssues) > 0 {
+			health = fmt.Sprintf("DEGRADED (%d)", len(n.HealthIssues))
+		}
 		rows = append(rows, []string{
-			n.Device, fmt.Sprintf("%v", n.Online), cmp.Or(n.DefaultBack, "-"),
+			n.Device, fmt.Sprintf("%v", n.Online), health, cmp.Or(n.DefaultBack, "-"),
 			fmt.Sprintf("%d", n.LiveSessions), cmp.Or(n.Version, "-"), ago(&ls),
 		})
 	}
 	printTable(cio.Stdout, rows)
+	for _, n := range res.Nodes {
+		if n.HealthStatus == "degraded" && len(n.HealthIssues) > 0 {
+			for _, issue := range n.HealthIssues {
+				cio.printf("  %s [%s/%s]: %s\n", n.Device, issue.Severity, issue.Code, issue.Summary)
+			}
+		}
+	}
 	return nil
 }
 

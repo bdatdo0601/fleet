@@ -223,8 +223,16 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 			onlineNodes++
 		}
 	}
+	healthList, _ := fleet.Agents.ListDeviceHealth()
+	degraded := []agents.DeviceHealthReport{}
+	for _, h := range healthList {
+		if h.Status == "degraded" {
+			degraded = append(degraded, h)
+		}
+	}
 	payload["slacker"] = slkSummary
-	payload["nodes"] = map[string]any{"online": onlineNodes, "total": len(nodes)}
+	payload["nodes"] = map[string]any{"online": onlineNodes, "total": len(nodes), "degraded": len(degraded)}
+	payload["degraded_devices"] = degraded
 	payload["assistant"] = buildAssistantSummary(fleet)
 	return payload, nil
 }

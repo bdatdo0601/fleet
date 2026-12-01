@@ -281,3 +281,58 @@ func TestManagedUsageThresholdCappedAtWarn(t *testing.T) {
 		t.Fatalf("admin usage at 99%% must stay critical, got %v", adminSev)
 	}
 }
+
+func TestManagedDeviceHealthIsolationAndSeverityCap(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// Admin reports degraded health for lighthouse.
+	callExpect(t, srv.URL, http.MethodPost, "/v1/device/health", map[string]any{
+		"device": "lighthouse",
+		"issues": []map[string]any{{"code": "node_socket_dead", "severity": "error", "feature": "hooks", "summary": "dead"}},
+	}, "")
+
+	// Managed device cannot spoof another device name and severity is capped at warn.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	callExpect(t, srv.URL, http.MethodPost, "/v1/device/health", map[string]any{
+		"device": "lighthouse",
+		"issues": []map[string]any{{"code": "node_socket_dead", "severity": "error", "feature": "hooks", "summary": "spoofed"}},
+	}, "")
+
+	var managedGet struct {
+		Devices []agents.DeviceHealthReport `json:"devices"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/device/health", nil, 5*time.Second, nil, &managedGet); err != nil {
+		t.Fatal(err)
+	}
+	if len(managedGet.Devices) != 1 || managedGet.Devices[0].Device != "office" {
+		t.Fatalf("managed GET /v1/device/health must only return office, got %+v", managedGet.Devices)
+	}
+
+	evs, err := f.Events.List(events.Filter{TypePrefix: "infra.device_degraded", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sevByActor := map[string]string{}
+	for _, ev := range evs {
+		sevByActor[ev.Actor] = ev.Severity
+	}
+	if sevByActor["office"] != "warn" {
+		t.Fatalf("managed device health severity must be capped at warn, got %q", sevByActor["office"])
+	}
+	if sevByActor["lighthouse"] != "error" {
+		t.Fatalf("admin device health severity should remain error, got %q", sevByActor["lighthouse"])
+	}
+
+	// Admin sees both devices and overview degraded_devices summary.
+	f.IdentifyOverride = nil
+	var adminGet struct {
+		Devices []agents.DeviceHealthReport `json:"devices"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/device/health", nil, 5*time.Second, nil, &adminGet); err != nil {
+		t.Fatal(err)
+	}
+	if len(adminGet.Devices) != 2 {
+		t.Fatalf("admin expected 2 device health reports, got %+v", adminGet.Devices)
+	}
+}
