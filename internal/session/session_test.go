@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1526,5 +1527,93 @@ func TestRepoClaudeSettingsIgnoredForTrustAndArgValidation(t *testing.T) {
 	ddIdx := slices.Index(xArgs, "--")
 	if ddIdx < 0 || ddIdx+2 >= len(xArgs) || xArgs[ddIdx+1] != "thread-123" || xArgs[ddIdx+2] != "--dangerous-flag" {
 		t.Fatalf("expected codex resume args to terminate flags with '--' before id and prompt, got %v", xArgs)
+	}
+}
+
+func TestStartRexAgyIdleWithoutSessionStart(t *testing.T) {
+	se := newSessionEnv(t)
+	_ = se.installFakeRex()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "2000")
+	t.Setenv("FAKE_SKIP_SESSION_START", "1")
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Idle interactive agy Rex start does not fire SessionStart until first message, so Start must succeed.
+	var out, errBuf bytes.Buffer
+	backend, err := Start(StartOpts{
+		Harness: "agy", Name: "idle-test", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("expected idle agy Rex Start to succeed, got backend=%q err=%v", backend, err)
+	}
+	if exists, gotBackend := SessionExists("agy", "idle-test"); !exists || gotBackend != "rex" {
+		t.Fatalf("expected idle agy Rex session to report SessionExists=(true, rex), got (%v, %q)", exists, gotBackend)
+	}
+	if _, err := Start(StartOpts{
+		Harness: "agy", Name: "idle-test", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	}); !errors.Is(err, ErrSessionExists) {
+		t.Fatalf("expected duplicate idle agy Rex Start to fail with ErrSessionExists, got %v", err)
+	}
+	var listOut bytes.Buffer
+	if err := List("agy", &listOut); err != nil {
+		t.Fatalf("List(agy) failed: %v", err)
+	}
+	if !strings.Contains(listOut.String(), "idle-test (rex)") {
+		t.Fatalf("expected List(agy) to contain idle-test (rex), got %q", listOut.String())
+	}
+	if err := Kill("agy", "idle-test", &out); err != nil {
+		t.Fatalf("Kill(agy, idle-test) failed: %v", err)
+	}
+	aSpec, _ := GetSpec(HarnessAgy)
+	if hasRexReadyFile(rexReadyFilePath(aSpec, "idle-test")) {
+		t.Fatal("expected Kill to remove .ready file")
+	}
+	if exists, gotBackend := SessionExists("agy", "idle-test"); exists {
+		t.Fatalf("expected killed idle agy Rex session to report SessionExists=false, got (%v, %q)", exists, gotBackend)
+	}
+
+	// 2. Immediate exit on idle agy Rex start must fail with captured stderr and leave no Rex session.
+	se.writeExec("agy", `#!/bin/sh
+echo "agy startup auth failed" >&2
+exit 1
+`)
+	out.Reset()
+	errBuf.Reset()
+	backend, err = Start(StartOpts{
+		Harness: "agy", Name: "idle-test", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
+	})
+	if err == nil || backend != "" {
+		t.Fatalf("expected immediate-exit idle agy Start to fail, got backend=%q err=%v", backend, err)
+	}
+	if !strings.Contains(err.Error(), "exited before SessionStart") || !strings.Contains(err.Error(), "agy startup auth failed") {
+		t.Fatalf("expected immediate-exit error with captured stderr, got: %v", err)
+	}
+	if id := rexSessionID(aSpec, aSpec.Prefix+"idle-test"); id != "" {
+		t.Fatalf("expected no lingering Rex session after immediate exit, got %s", id)
+	}
+
+	// 3. Prompted agy Rex start must still require SessionStart and fail if stuck before the hook.
+	se.installFakeAgy()
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "350")
+	out.Reset()
+	errBuf.Reset()
+	backend, err = Start(StartOpts{
+		Harness: "agy", Name: "prompted-stuck", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Prompt: "do work", Stdout: &out, Stderr: &errBuf,
+	})
+	if err == nil || backend != "" {
+		t.Fatalf("expected prompted agy Start without SessionStart to fail, got backend=%q err=%v", backend, err)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error for prompted agy Start without SessionStart, got: %v", err)
+	}
+	if id := rexSessionID(aSpec, aSpec.Prefix+"prompted-stuck"); id != "" {
+		t.Fatalf("expected stuck prompted agy Rex session to be killed on timeout, still found %s", id)
 	}
 }

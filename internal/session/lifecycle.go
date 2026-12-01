@@ -231,6 +231,20 @@ func Start(opts StartOpts) (string, error) {
 	return "tmux", nil
 }
 
+func awaitRexSessionStart(spec Spec, opts StartOpts, sessionID, blockID string) error {
+	expectsHook := rexExpectsImmediateSessionStart(spec, opts.Prompt, opts.ResumeID)
+	if opts.Attach {
+		if !expectsHook {
+			writeRexReadyFile(rexReadyFilePath(spec, opts.Name))
+		}
+		return nil
+	}
+	if expectsHook {
+		return waitForRexSessionStart(spec, opts.Name, sessionID, blockID, rexStartTimeout())
+	}
+	return waitForRexIdleStart(spec, opts.Name, sessionID, blockID, rexStartTimeout())
+}
+
 func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string, pol Policy) error {
 	session := spec.Prefix + opts.Name
 	// validateStartOpts already confirmed no ready session exists with this name;
@@ -286,13 +300,11 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 	if len(created.InitialWindows) > 0 && len(created.InitialWindows[0].BlockIDs) > 0 {
 		blockID = created.InitialWindows[0].BlockIDs[0]
 	}
-	if !opts.Attach {
-		if err := waitForRexSessionStart(spec, opts.Name, created.SessionID, blockID, rexStartTimeout()); err != nil {
-			if promptFile != "" {
-				_ = os.Remove(promptFile)
-			}
-			return err
+	if err := awaitRexSessionStart(spec, opts, created.SessionID, blockID); err != nil {
+		if promptFile != "" {
+			_ = os.Remove(promptFile)
 		}
+		return err
 	}
 	if blockID != "" {
 		if _, err := lookPathWithEnv("lazygit", pathEnv); err == nil && isGitRepo(directory) {
