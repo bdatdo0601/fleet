@@ -240,12 +240,22 @@ func publishManifest(binDir, owner, headSHA, builtAt string, stageBins map[strin
 	return err
 }
 
+func stageParentDir() string {
+	if IsRoot() && fileExists("/tmp") {
+		return "/tmp"
+	}
+	return ""
+}
+
 func stageBuiltBinaries(tmpBins map[string]string) (string, map[string]string, error) {
-	stageDir, err := os.MkdirTemp("", "fleet-stage-*")
+	stageDir, err := os.MkdirTemp(stageParentDir(), "fleet-stage-*")
 	if err != nil {
 		return "", nil, err
 	}
-	_ = os.Chmod(stageDir, 0o755)
+	if err := os.Chmod(stageDir, 0o755); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", nil, err
+	}
 	stageBins := make(map[string]string, len(tmpBins))
 	for arch, src := range tmpBins {
 		dst := filepath.Join(stageDir, "fleet-darwin-"+arch)
@@ -262,10 +272,18 @@ func stageBuiltBinaries(tmpBins map[string]string) (string, map[string]string, e
 		}
 		_, cpErr := io.Copy(out, in)
 		_ = in.Close()
+		var chErr error
+		if cpErr == nil {
+			chErr = out.Chmod(0o755)
+		}
 		clErr := out.Close()
 		if cpErr != nil {
 			_ = os.RemoveAll(stageDir)
 			return "", nil, cpErr
+		}
+		if chErr != nil {
+			_ = os.RemoveAll(stageDir)
+			return "", nil, chErr
 		}
 		if clErr != nil {
 			_ = os.RemoveAll(stageDir)
@@ -279,8 +297,11 @@ func stageBuiltBinaries(tmpBins map[string]string) (string, map[string]string, e
 // SelfUpdateLighthouse pulls git, builds darwin/arm64 & darwin/amd64 when needed,
 // installs and healthchecks `fleet serve` (rolling back on failure), and publishes manifest.json only when healthy.
 func SelfUpdateLighthouse(opts LighthouseUpdateOpts) (bool, error) {
-	if opts.RepoDir == "" || !fileExists(filepath.Join(opts.RepoDir, "go.mod")) {
+	if opts.RepoDir == "" {
 		return false, nil
+	}
+	if !fileExists(filepath.Join(opts.RepoDir, "go.mod")) {
+		return false, fmt.Errorf("lighthouse repo %s is missing go.mod", opts.RepoDir)
 	}
 	owner := opts.Owner
 	if owner == "" {

@@ -202,8 +202,13 @@ func handleMemorySync(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 		if !core.IsAdmin(c) {
 			for i := range req.Items {
 				it := &req.Items[i]
-				if err := checkManagedMemoryScope(c, it.Scope, false); err != nil {
+				if err := checkManagedMemoryScope(c, it.Scope, true); err != nil {
 					return err
+				}
+				if strings.TrimSpace(it.Scope) != "" {
+					if norm, err := memory.NormalizeScope(it.Scope); err == nil && norm == "global" {
+						it.Scope = "device:" + c.Name
+					}
 				}
 				if strings.EqualFold(strings.TrimSpace(it.Tier), "always") {
 					return &memory.MemoryError{Msg: "only admin devices can sync tier=always", Status: http.StatusForbidden}

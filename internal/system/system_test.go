@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -499,5 +500,56 @@ func TestReloadLaunchdServiceReturnsErrorWhenBootstrapNeverSucceeds(t *testing.T
 	}
 	if !strings.Contains(err.Error(), "Bootstrap failed: 5: Input/output error") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestStageBuiltBinariesIgnoresRestrictiveUmask(t *testing.T) {
+	srcDir := t.TempDir()
+	tmpBins := map[string]string{}
+	for _, arch := range []string{"arm64", "amd64"} {
+		p := filepath.Join(srcDir, "fleet-"+arch)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\necho 'fleet 0.1.0'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmpBins[arch] = p
+	}
+
+	oldUmask := syscall.Umask(0o077)
+	defer syscall.Umask(oldUmask)
+
+	stageDir, stageBins, err := stageBuiltBinaries(tmpBins)
+	if err != nil {
+		t.Fatalf("stageBuiltBinaries failed: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+
+	dirInfo, err := os.Stat(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("stageDir perm = %o, want 0755", dirInfo.Mode().Perm())
+	}
+	for arch, dst := range stageBins {
+		fi, err := os.Stat(dst)
+		if err != nil {
+			t.Fatalf("stat %s: %v", arch, err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("staged %s perm = %o, want 0755", arch, fi.Mode().Perm())
+		}
+	}
+}
+
+func TestSelfUpdateLighthouseMissingRepoChecks(t *testing.T) {
+	updated, err := SelfUpdateLighthouse(LighthouseUpdateOpts{})
+	if err != nil || updated {
+		t.Fatalf("empty RepoDir = (%v, %v), want (false, nil)", updated, err)
+	}
+
+	emptyDir := t.TempDir()
+	updated, err = SelfUpdateLighthouse(LighthouseUpdateOpts{RepoDir: emptyDir})
+	if err == nil || updated || !strings.Contains(err.Error(), "missing go.mod") {
+		t.Fatalf("missing go.mod = (%v, %v), want (false, missing go.mod error)", updated, err)
 	}
 }
