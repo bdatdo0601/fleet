@@ -83,6 +83,7 @@ import {
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions } from "./web/agents.js";
 import { bucketProposals } from "./web/memory.js";
+import { renderSkills, renderVaultFileEditor } from "./web/skills.js";
 
 function createMockDOM() {
   class FakeClassList {
@@ -1975,4 +1976,124 @@ test("sandbox workspace helpers classify, filter, and group files by topic", () 
   );
   assert.equal(groups[0].outputs.length, 1);
   assert.equal(groups[0].inputs.length, 1);
+});
+
+test("renderSkills agent view and renderVaultFileEditor size, track dirty/lines, and save via button or Cmd/Ctrl+S", async () => {
+  await withMockDOM(async () => {
+    const prevFetch = globalThis.fetch;
+    try {
+      const files = new Map([
+        ["_agent/SOUL.md", "Be helpful.\nStay concise."],
+        ["_agent/HEARTBEAT.md", "- Check inbox"],
+        ["_agent/STYLE.md", "Use plain verbs."],
+      ]);
+      const putCalls = [];
+      globalThis.fetch = async (url, opts = {}) => {
+        const method = (opts.method || "GET").toUpperCase();
+        if (url.startsWith("/v1/assistant/vault/file?path=") && method === "GET") {
+          const relPath = decodeURIComponent(url.split("path=")[1]);
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => JSON.stringify({ path: relPath, content: files.get(relPath) ?? "" }),
+          };
+        }
+        if (url === "/v1/assistant/vault/file" && method === "PUT") {
+          const body = JSON.parse(opts.body);
+          putCalls.push(body);
+          files.set(body.path, body.content);
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => JSON.stringify({ ok: true }),
+          };
+        }
+        throw new Error(`unexpected fetch: ${method} ${url}`);
+      };
+
+      const findAll = (rootNode, pred, acc = []) => {
+        if (pred(rootNode)) acc.push(rootNode);
+        for (const c of rootNode.children || []) findAll(c, pred, acc);
+        return acc;
+      };
+
+      const main = el("main");
+      await renderSkills(main, { signal: null, refresh: () => {} }, "agent");
+
+      const slots = findAll(main, (n) => n.classList && n.classList.contains("vault-editor-slot"));
+      assert.equal(slots.length, 3);
+
+      const cards = findAll(main, (n) => n.classList && n.classList.contains("vault-editor-card"));
+      assert.equal(cards.length, 3);
+
+      const textareas = findAll(main, (n) => n.tagName === "TEXTAREA" && n.classList.contains("vault-editor-textarea"));
+      assert.equal(textareas.length, 3);
+      assert.deepEqual(
+        textareas.map((ta) => ta.getAttribute("aria-label")),
+        ["SOUL.md (_agent/SOUL.md)", "HEARTBEAT.md (_agent/HEARTBEAT.md)", "STYLE.md (_agent/STYLE.md)"],
+      );
+
+      // Test renderVaultFileEditor directly for dirty state, line count, Cmd/Ctrl+S, and Save File button.
+      const host = el("div");
+      await renderVaultFileEditor(host, "_agent/HEARTBEAT.md", "HEARTBEAT.md", "Periodic checklist");
+      const ta = host.querySelector(".vault-editor-textarea");
+      const dirty = host.querySelector(".vault-editor-dirty");
+      const meta = host.querySelector(".vault-editor-meta");
+      const saveBtn = findAll(host, (n) => n.tagName === "BUTTON" && n.textContent === "Save File")[0];
+
+      assert.ok(ta);
+      assert.ok(dirty.classList.contains("hidden"), "dirty badge should be hidden initially");
+      assert.match(meta.textContent, /1 line$/);
+
+      ta.value = "- Check inbox\n- Review PRs\n- Check alerts";
+      for (const fn of ta.listeners.get("input") || []) {
+        fn({ target: ta });
+      }
+      assert.equal(dirty.classList.contains("hidden"), false, "dirty badge should appear after edit");
+      assert.match(meta.textContent, /3 lines$/);
+
+      // Save via Cmd/Ctrl+S shortcut.
+      let prevented = false;
+      for (const fn of ta.listeners.get("keydown") || []) {
+        fn({
+          metaKey: true,
+          ctrlKey: false,
+          key: "s",
+          preventDefault() {
+            prevented = true;
+          },
+        });
+      }
+      assert.equal(prevented, true, "Cmd+S should prevent browser save dialog");
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(putCalls.length, 1);
+      assert.deepEqual(putCalls[0], { path: "_agent/HEARTBEAT.md", content: "- Check inbox\n- Review PRs\n- Check alerts" });
+      assert.equal(dirty.classList.contains("hidden"), true, "dirty badge should hide after save");
+
+      // Edit again and save via button click.
+      ta.value = "- Check inbox";
+      for (const fn of ta.listeners.get("input") || []) {
+        fn({ target: ta });
+      }
+      assert.equal(dirty.classList.contains("hidden"), false);
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(putCalls.length, 2);
+      assert.deepEqual(putCalls[1], { path: "_agent/HEARTBEAT.md", content: "- Check inbox" });
+      assert.equal(dirty.classList.contains("hidden"), true);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  const appCSS = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  const baseBlock = appCSS.match(/\.vault-editor-textarea\s*\{[^}]*\}/);
+  assert.ok(baseBlock, "expected .vault-editor-textarea rule in app.css");
+  assert.match(baseBlock[0], /display:\s*block;/);
+  assert.match(baseBlock[0], /width:\s*100%;/);
+  const mediaMatch = appCSS.match(/@media\s*\(max-width:\s*768px\)\s*\{\s*\.vault-editor-textarea\s*\{[^}]*\}\s*\}/);
+  assert.ok(mediaMatch, "expected @media (max-width: 768px) .vault-editor-textarea override in app.css");
+  assert.match(mediaMatch[0], /font-size:\s*16px;/);
 });

@@ -22,7 +22,7 @@ function openSkillEditor(existing, onSaved) {
   });
   const bodyIn = el("textarea", {
     rows: "16",
-    className: "mono",
+    className: "vault-editor-textarea",
     value: existing ? existing.content || "" : DEFAULT_SKILL_TEMPLATE,
   });
 
@@ -176,7 +176,7 @@ function openSkillRegistryModal(onInstalled) {
   );
 }
 
-async function renderVaultFileEditor(container, relPath, title, hint, extraActions = null, signal = null) {
+export async function renderVaultFileEditor(container, relPath, title, hint, extraActions = null, signal = null) {
   let content = "";
   try {
     const res = await api("GET", `/v1/assistant/vault/file?path=${encodeURIComponent(relPath)}`, undefined, { signal });
@@ -191,31 +191,70 @@ async function renderVaultFileEditor(container, relPath, title, hint, extraActio
     container.appendChild(el("div", { className: "alert-banner alert-danger", text: err.message }));
     return;
   }
-  const ta = el("textarea", { rows: "16", className: "mono", value: content });
+  let savedContent = content;
+  let saving = false;
+  const ta = el("textarea", {
+    rows: "18",
+    className: "vault-editor-textarea",
+    "aria-label": `${title} (${relPath})`,
+    placeholder: `Edit ${relPath}…`,
+    value: content,
+  });
+  const dirtyEl = el("span", { className: "vault-editor-dirty hidden", text: "Unsaved changes" });
+  const linesEl = el("span", { className: "mono" });
+  const syncMeta = () => {
+    const lineCount = ta.value ? ta.value.split("\n").length : 0;
+    linesEl.textContent = `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
+    dirtyEl.classList.toggle("hidden", ta.value === savedContent);
+  };
+  syncMeta();
+  ta.addEventListener("input", syncMeta);
+
+  const saveBtn = el("button", {
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: "Save File",
+  });
+  const saveFile = async () => {
+    if (saving) {
+      return;
+    }
+    saving = true;
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving…";
+    try {
+      await api("PUT", "/v1/assistant/vault/file", { path: relPath, content: ta.value });
+      savedContent = ta.value;
+      syncMeta();
+      toast(`Saved ${relPath}`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      saving = false;
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save File";
+    }
+  };
+  saveBtn.addEventListener("click", saveFile);
+  ta.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && String(ev.key || "").toLowerCase() === "s") {
+      ev.preventDefault();
+      void saveFile();
+    }
+  });
+
   container.appendChild(
     el(
       "article",
-      { className: "card" },
+      { className: "card vault-editor-card" },
       el("div", { className: "card-header" }, el("h3", { className: "card-title", text: title }), el("span", { className: "mono small muted", text: relPath })),
-      hint ? el("p", { className: "small muted mb-2", text: hint }) : null,
+      hint ? el("p", { className: "vault-editor-hint", text: hint }) : null,
       ta,
       el(
         "div",
-        { className: "actions-row mt-2" },
-        el("button", {
-          type: "button",
-          className: "btn btn-primary btn-sm",
-          text: "Save File",
-          onclick: async () => {
-            try {
-              await api("PUT", "/v1/assistant/vault/file", { path: relPath, content: ta.value });
-              toast(`Saved ${relPath}`, "ok");
-            } catch (err) {
-              toast(err.message, "error");
-            }
-          },
-        }),
-        extraActions,
+        { className: "vault-editor-footer" },
+        el("div", { className: "actions-row" }, saveBtn, extraActions),
+        el("div", { className: "vault-editor-meta" }, dirtyEl, linesEl),
       ),
     ),
   );
@@ -273,9 +312,9 @@ export async function renderSkills(main, ctx, sub) {
 
   if (tab === "agent") {
     const pair = el("div", { className: "split-grid" });
-    const left = el("div");
-    const right = el("div");
-    const styleBox = el("div");
+    const left = el("div", { className: "vault-editor-slot" });
+    const right = el("div", { className: "vault-editor-slot" });
+    const styleBox = el("div", { className: "vault-editor-slot" });
     pair.append(left, right);
     body.append(pair, styleBox);
     await Promise.all([
@@ -320,8 +359,8 @@ export async function renderSkills(main, ctx, sub) {
       }),
     );
     const pair = el("div", { className: "split-grid" });
-    const left = el("div");
-    const right = el("div");
+    const left = el("div", { className: "vault-editor-slot" });
+    const right = el("div", { className: "vault-editor-slot" });
     pair.append(left, right);
     body.appendChild(pair);
     await Promise.all([
