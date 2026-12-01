@@ -869,6 +869,7 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	}
 	if topicID != "" {
 		_ = e.store.TouchTopic(topicID, truncateText(content, 160), true)
+		e.clearTopicNeedsUser(topicID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
 	}
 	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, TopicID: topicID, Data: msg})
@@ -1623,6 +1624,9 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 	}
 	if resolvedID == "" {
 		return "", refs, pFrontier, nil
+	}
+	if ev.Source == "chat" {
+		e.clearTopicNeedsUser(resolvedID)
 	}
 	if msgID > 0 {
 		_ = e.store.SetMessageTopic(msgID, resolvedID)
@@ -2881,6 +2885,10 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	}
 	if opts.TopicID != "" {
 		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
+		if turnRequiresUserAttention(ch, opts, widgets) {
+			needsUser := true
+			_, _ = e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
+		}
 		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, false)
 	}
 	if opts.EventID > 0 {
@@ -2895,6 +2903,50 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		e.maybeAutoObserve(bgCtx, cfg, ch.ID)
 	})
 	return nil
+}
+
+func (e *Engine) clearTopicNeedsUser(topicID string) {
+	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" {
+		return
+	}
+	top, err := e.store.GetTopic(topicID)
+	if err != nil || top == nil || !top.NeedsUser {
+		return
+	}
+	cleared := false
+	_, _ = e.store.UpdateTopic(top.ID, TopicPatch{NeedsUser: &cleared})
+}
+
+func hasActionableChoiceWidgets(widgets []WidgetPayload) bool {
+	for _, w := range widgets {
+		switch w.Kind {
+		case "choices":
+			if _, _, ok := lookupWidgetChoice(w, 0); ok {
+				return true
+			}
+		case "a2ui":
+			dataMap, _ := w.Data.(map[string]any)
+			if btns, _ := extractA2UIActionButtons(dataMap); len(btns) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPayload) bool {
+	if ch.ID == "events" || strings.TrimSpace(opts.TopicID) == "" || opts.ProactiveDecision == "quiet_prep" {
+		return false
+	}
+	if opts.TriggerSource == "event_batch" {
+		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
+	}
+	switch opts.TriggerSource {
+	case "agent_watch", "agent_handoff", "event", "heartbeat", "timer":
+		return hasActionableChoiceWidgets(widgets)
+	default:
+		return false
+	}
 }
 
 func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {

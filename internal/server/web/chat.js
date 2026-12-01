@@ -530,7 +530,13 @@ function findActiveWidgetFrame(msgListEl, source) {
   return null;
 }
 
-function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction, onLocationOptIn) {
+export function formatChannelOptionLabel(ch) {
+  const base = (ch && (ch.title || `#${ch.id}`)) || "";
+  const count = Number((ch && ch.attention_count) || 0);
+  return count > 0 ? `${base} (${count})` : base;
+}
+
+export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction, onLocationOptIn, onDismissTopic) {
   if (!w) {
     return null;
   }
@@ -633,6 +639,17 @@ function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction
           text: label,
           title: showVal ? val : undefined,
           onclick: () => sendPromptFn(val),
+        }),
+      );
+    }
+    if (typeof onDismissTopic === "function") {
+      row.appendChild(
+        el("button", {
+          type: "button",
+          className: "btn btn-sm btn-ghost chat-dismiss-btn",
+          text: "✓ Dismiss",
+          title: "Mark this item done and clear it from attention and briefing",
+          onclick: () => onDismissTopic(),
         }),
       );
     }
@@ -1182,13 +1199,36 @@ export async function renderChat(main, ctx, sub) {
   );
   const focusBar = el("div", { className: "topic-focus-bar hidden" });
 
-  const channelSelect = el(
-    "select",
-    { className: "chat-channel-select", "aria-label": "Channel" },
-    ...channels.map((ch) => el("option", { value: ch.id, text: ch.title || `#${ch.id}` })),
-    el("option", { value: "__new__", text: "+ New Channel…" }),
-  );
-  channelSelect.value = activeChannel;
+  const channelSelect = el("select", { className: "chat-channel-select", "aria-label": "Channel" });
+  const attentionStripEl = el("div", { className: "chat-attention-strip hidden", "aria-label": "Channels awaiting action" });
+  const renderChannelAttentionUI = (list) => {
+    channels = Array.isArray(list) ? list : [];
+    clear(channelSelect);
+    for (const ch of channels) {
+      channelSelect.appendChild(el("option", { value: ch.id, text: formatChannelOptionLabel(ch) }));
+    }
+    channelSelect.appendChild(el("option", { value: "__new__", text: "+ New Channel…" }));
+    channelSelect.value = activeChannel;
+
+    clear(attentionStripEl);
+    for (const ch of channels) {
+      const count = Number(ch.attention_count || 0);
+      if (ch.id === activeChannel || count <= 0) {
+        continue;
+      }
+      attentionStripEl.appendChild(
+        el("button", {
+          type: "button",
+          className: "badge badge-warn chat-attention-pill",
+          text: `#${ch.id} · ${count}`,
+          title: `Open #${ch.id} (${count} awaiting action)`,
+          onclick: () => ctx.navigate(`#chat/${encodeURIComponent(ch.id)}`),
+        }),
+      );
+    }
+    attentionStripEl.classList.toggle("hidden", attentionStripEl.childNodes.length === 0);
+  };
+  renderChannelAttentionUI(channels);
 
   const openNewChannelModal = () => {
     const idIn = el("input", { type: "text", placeholder: "e.g. research" });
@@ -2985,6 +3025,13 @@ export async function renderChat(main, ctx, sub) {
     }
     bubble.appendChild(renderMarkdownDOM(m.content));
     if (Array.isArray(m.widgets)) {
+      const msgTopic = m.topic_id ? topicByID.get(m.topic_id) : null;
+      const canDismissTopic = Boolean(
+        m.topic_id &&
+          (!msgTopic || msgTopic.status === "ongoing") &&
+          (Boolean(msgTopic && msgTopic.needs_user) || activeChannel === "fleet-ops" || activeChannel === "briefing"),
+      );
+      const onDismissTopic = canDismissTopic ? () => void patchTopic(m.topic_id, { status: "done" }) : null;
       const onTopicWidgetAction = (action, idA, idB) => {
         if (action === "focus") {
           void setFocusedTopic(idA || "");
@@ -2993,7 +3040,7 @@ export async function renderChat(main, ctx, sub) {
         }
       };
       for (const w of m.widgets) {
-        const wNode = renderWidgetNode(w, (act) => void handleWidgetAction(act), retryWithFrontier, m.id, onTopicWidgetAction, (followUp) => openLocationModal(followUp));
+        const wNode = renderWidgetNode(w, (act) => void handleWidgetAction(act), retryWithFrontier, m.id, onTopicWidgetAction, (followUp) => openLocationModal(followUp), onDismissTopic);
         if (wNode) {
           bubble.appendChild(wNode);
         }
@@ -3032,7 +3079,7 @@ export async function renderChat(main, ctx, sub) {
       m.reply_to_id || 0,
       m.source || "",
       m.created_at || "",
-      top ? `${top.title}:${top.attention_state}` : "",
+      top ? `${top.title}:${top.attention_state}:${top.status}:${Boolean(top.needs_user)}` : "",
       m.model || "",
       m.prompt_tokens || 0,
       m.cached_tokens || 0,
@@ -3220,6 +3267,7 @@ export async function renderChat(main, ctx, sub) {
         onclick: () => ctx.openMenu && ctx.openMenu(),
       }),
       channelSelect,
+      attentionStripEl,
       statusPill,
       autoApprovePill,
       grantPill,
@@ -3394,6 +3442,28 @@ export async function renderChat(main, ctx, sub) {
   } else {
     setStatus("connecting", "neutral");
   }
+  let channelAttentionTimer = null;
+  const refreshChannelsNow = async () => {
+    try {
+      const res = await api("GET", "/v1/assistant/channels", undefined, { signal });
+      if (signal && signal.aborted) {
+        return;
+      }
+      renderChannelAttentionUI(res.channels || []);
+    } catch {
+      // non-fatal channel refresh
+    }
+  };
+  const scheduleChannelAttentionRefresh = () => {
+    if (channelAttentionTimer) {
+      return;
+    }
+    channelAttentionTimer = setTimeout(() => {
+      channelAttentionTimer = null;
+      void refreshChannelsNow();
+    }, 400);
+  };
+
   const onFleetSSE = (ev) => {
     const detail = ev.detail || {};
     const type = detail.type;
@@ -3579,29 +3649,26 @@ export async function renderChat(main, ctx, sub) {
       return;
     }
     if (type === "channels_updated") {
-      api("GET", "/v1/assistant/channels", undefined, { signal })
-        .then((res) => {
-          if (signal && signal.aborted) {
-            return;
-          }
-          const list = res.channels || [];
-          clear(channelSelect);
-          for (const ch of list) {
-            channelSelect.appendChild(el("option", { value: ch.id, text: ch.title || `#${ch.id}` }));
-          }
-          channelSelect.appendChild(el("option", { value: "__new__", text: "+ New Channel…" }));
-          channelSelect.value = activeChannel;
-        })
-        .catch(() => {});
+      void refreshChannelsNow();
       return;
     }
-    if (type === "message_created" || type === "message_updated" || type === "messages_updated" || type === "topics_updated") {
+    if (type === "topics_updated") {
+      scheduleChannelAttentionRefresh();
+      if (d.channel_id === activeChannel) {
+        loadChannelData();
+      }
+      return;
+    }
+    if (type === "message_created" || type === "message_updated" || type === "messages_updated") {
       if (d.channel_id === activeChannel) {
         loadChannelData();
       }
       return;
     }
     if (type === "message" || type === "message_done" || type === "approval" || type === "approval_decided" || type === "channel_reset" || type === "grant_updated" || type === "run_cancelled" || type === "run_silent") {
+      if (type === "approval" || type === "approval_decided") {
+        scheduleChannelAttentionRefresh();
+      }
       if (d.channel_id === activeChannel) {
         const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
         if (type === "channel_reset" || (!tid && activeStreams.size === 1)) {
@@ -3708,6 +3775,10 @@ export async function renderChat(main, ctx, sub) {
   window.addEventListener("keydown", onKeyShortcut);
 
   state.routeCleanup = () => {
+    if (channelAttentionTimer) {
+      clearTimeout(channelAttentionTimer);
+      channelAttentionTimer = null;
+    }
     stopActivityTicker();
     stopVoiceRecording();
     clearAllStreams();

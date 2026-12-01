@@ -156,6 +156,13 @@ function updateOfflineBanner(forceOffline = false) {
   banner.classList.toggle("hidden", !show);
 }
 
+function chatBadgeCount(ov) {
+  if (!ov || !ov.assistant) {
+    return 0;
+  }
+  return (ov.assistant.pending_approvals || 0) + (ov.assistant.needs_user_topics || 0);
+}
+
 function renderTopbar(ov, activeSection) {
   const nav = document.getElementById("main-nav");
   const mobileNav = document.getElementById("mobile-nav");
@@ -165,8 +172,8 @@ function renderTopbar(ov, activeSection) {
   const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || state.isAdmin);
   const waitingCount = ov && ov.agents ? ov.agents.waiting || 0 : 0;
   const propCount = ov && ov.memory ? ov.memory.pending_proposals || 0 : 0;
-  const aprCount = ov && ov.assistant ? ov.assistant.pending_approvals || 0 : 0;
-  const badgeFor = (id) => (id === "agents" ? waitingCount : id === "memory" ? propCount : id === "chat" ? aprCount : 0);
+  const chatCount = chatBadgeCount(ov);
+  const badgeFor = (id) => (id === "agents" ? waitingCount : id === "memory" ? propCount : id === "chat" ? chatCount : 0);
 
   if (nav) {
     clear(nav);
@@ -464,8 +471,27 @@ function updateAlertsUI() {
 
 function syncOverviewBadgeCount() {
   const waitingCount = (state.overview && state.overview.agents && state.overview.agents.waiting) || 0;
-  const aprCount = (state.overview && state.overview.assistant && state.overview.assistant.pending_approvals) || 0;
-  updateAppBadgeCount(aprCount + waitingCount);
+  updateAppBadgeCount(chatBadgeCount(state.overview) + waitingCount);
+}
+
+let overviewBadgeRefreshTimer = null;
+function scheduleOverviewBadgeRefresh() {
+  if (overviewBadgeRefreshTimer) {
+    return;
+  }
+  overviewBadgeRefreshTimer = setTimeout(async () => {
+    overviewBadgeRefreshTimer = null;
+    try {
+      const ov = await api("GET", "/v1/overview");
+      if (ov && typeof ov === "object") {
+        state.overview = ov;
+        renderTopbar(ov, state.route);
+        syncOverviewBadgeCount();
+      }
+    } catch {
+      // non-fatal badge refresh
+    }
+  }, 400);
 }
 
 function updateAppBadgeCount(count) {
@@ -629,6 +655,7 @@ function ensureAssistantSSE() {
           state.overview.assistant.pending_approvals = curApr + 1;
         }
         syncOverviewBadgeCount();
+        renderTopbar(state.overview, state.route);
         const viewingChannel = state.route === "chat" && state.activeChatChannel === ch;
         if (ch !== "events") {
           if (apr.tool_name === "frontier_escalation") {
@@ -649,6 +676,9 @@ function ensureAssistantSSE() {
           state.overview.assistant.pending_approvals = Math.max(0, curApr - 1);
         }
         syncOverviewBadgeCount();
+        renderTopbar(state.overview, state.route);
+      } else if (evType === "topics_updated") {
+        scheduleOverviewBadgeRefresh();
       }
       dispatchSSE(evType, payload);
     });

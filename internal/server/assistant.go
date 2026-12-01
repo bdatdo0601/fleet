@@ -154,6 +154,8 @@ func buildAssistantSummary(fleet *core.Fleet) map[string]any {
 		"auto_approve":        view.AutoApprove,
 		"channels":            sc.Channels,
 		"pending_approvals":   sc.PendingApprovals,
+		"needs_user_topics":   sc.NeedsUserTopics,
+		"channel_attention":   sc.ChannelAttention,
 		"enabled_timers":      sc.EnabledTimers,
 		"skills":              skillsCount,
 		"sandbox_enabled":     view.Sandbox.Enabled,
@@ -307,6 +309,10 @@ func registerAssistantChatRoutes(
 		chs, err := fleet.Assistant.Store().ListChannels()
 		if err != nil {
 			return err
+		}
+		counts := fleet.Assistant.Store().ChannelAttentionCounts()
+		for i := range chs {
+			chs[i].AttentionCount = counts[chs[i].ID]
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"channels": chs})
 		return nil
@@ -510,17 +516,19 @@ func registerAssistantTopicRoutes(
 	}))
 	mux.HandleFunc("PATCH /v1/assistant/topics/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			Title  *string `json:"title"`
-			Status *string `json:"status"`
-			Pinned *bool   `json:"pinned"`
+			Title     *string `json:"title"`
+			Status    *string `json:"status"`
+			Pinned    *bool   `json:"pinned"`
+			NeedsUser *bool   `json:"needs_user"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
 		patch := assistant.TopicPatch{
-			Title:  req.Title,
-			Status: req.Status,
-			Pinned: req.Pinned,
+			Title:     req.Title,
+			Status:    req.Status,
+			Pinned:    req.Pinned,
+			NeedsUser: req.NeedsUser,
 		}
 		if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
 			locked := true

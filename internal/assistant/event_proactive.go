@@ -33,24 +33,53 @@ type EventMuteRule struct {
 }
 
 var defaultSalienceWeights = map[string]float64{
-	"github.ci.failed":            3.5,
-	"github.pr.review_requested":  3.0,
-	"github.pr.changes_requested": 3.0,
-	"slack.mention":               3.0,
-	"slack.dm":                    3.0,
-	"slack.self":                  0.0,
-	"github.pr.comment":           1.5,
-	"github.issue.comment":        1.5,
-	"github.pr.review_submitted":  1.5,
-	"github.pr.opened":            1.0,
-	"slack.message":               1.0,
-	"slack.webhook":               1.0,
-	"external.event":              1.0,
-	"github.push":                 0.0,
-	"github.ci.succeeded":         0.0,
-	"github.pr.merged":            0.0,
-	"github.ping":                 0.0,
-	"agent.transition":            0.0,
+	"github.ci.failed":                5.5,
+	"github.pr.review_requested":      5.0,
+	"github.pr.changes_requested":     5.0,
+	"slack.mention":                   5.0,
+	"slack.dm":                        5.0,
+	"slack.self":                      0.0,
+	"github.pr.comment":               1.5,
+	"github.issue.comment":            1.5,
+	"github.pr.review_submitted":      1.5,
+	"github.pr.opened":                1.0,
+	"slack.message":                   1.0,
+	"slack.webhook":                   1.0,
+	"external.event":                  1.0,
+	"github.push":                     0.0,
+	"github.ci.succeeded":             0.0,
+	"github.pr.merged":                0.0,
+	"github.ping":                     0.0,
+	"github.workflow_job":             0.0,
+	"github.workflow_run.requested":   0.0,
+	"github.workflow_run.in_progress": 0.0,
+	"github.workflow_run.queued":      0.0,
+	"github.workflow_run.completed":   0.0,
+	"github.check_run.created":        0.0,
+	"github.check_run.queued":         0.0,
+	"github.check_run.in_progress":    0.0,
+	"github.check_run.completed":      0.0,
+	"github.check_suite.requested":    0.0,
+	"github.check_suite.rerequested":  0.0,
+	"github.check_suite.completed":    0.0,
+	"agent.transition":                0.0,
+}
+
+func isNoisyGitHubEvent(ev events.Event) bool {
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	switch {
+	case evType == "github.ping",
+		evType == "github.workflow_job",
+		strings.HasPrefix(evType, "github.workflow_job."),
+		strings.HasPrefix(evType, "github.workflow_run."),
+		strings.HasPrefix(evType, "github.check_run."),
+		strings.HasPrefix(evType, "github.check_suite."):
+		return true
+	case evType == "github.security_advisory":
+		return strings.TrimSpace(strVal(ev.Payload["repo"])) == ""
+	default:
+		return false
+	}
 }
 
 func proactiveEnabled(cfg EventsConfig) bool {
@@ -69,6 +98,9 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 		if strings.HasSuffix(k, "*") && strings.HasPrefix(evType, strings.TrimSuffix(k, "*")) {
 			return w
 		}
+	}
+	if isNoisyGitHubEvent(ev) {
+		return 0.0
 	}
 	if w, ok := defaultSalienceWeights[evType]; ok {
 		return w
@@ -588,6 +620,10 @@ func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, i
 	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
 		return "", 0, false
 	}
+	var openOpsTopics []Topic
+	if e.store != nil {
+		openOpsTopics, _ = e.store.ListNeedsUserTopics("fleet-ops", 8)
+	}
 	var sinceID int64
 	if e.store != nil {
 		if raw, ok, _ := e.store.GetMeta(metaKeyDigestCursor); ok {
@@ -595,34 +631,34 @@ func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, i
 		}
 	}
 	evList, err := e.deps.ListEvents(events.Filter{SinceID: sinceID, Limit: 80})
-	if err != nil || len(evList) == 0 {
-		return "", 0, false
+	if err != nil {
+		evList = nil
 	}
 	maxDigestID := maxEventID(evList)
 	handled := e.loadHandledEventIDs()
 	mutes := e.loadEventMutes(now)
 	filtered := make([]events.Event, 0, len(evList))
 	for _, ev := range evList {
-		if handled[ev.ID] || eventMatchesMutes(ev, mutes) {
+		if handled[ev.ID] || eventMatchesMutes(ev, mutes) || isNoisyGitHubEvent(ev) {
 			continue
 		}
 		evType := strings.ToLower(strings.TrimSpace(ev.Type))
-		if evType == "slack.self" || evType == "github.ping" {
+		if evType == "slack.self" {
 			continue
 		}
 		filtered = append(filtered, ev)
 	}
-	if len(filtered) == 0 {
+	if len(filtered) == 0 && len(openOpsTopics) == 0 {
 		return "", maxDigestID, false
 	}
-	prompt := formatEventDigestPrompt(filtered)
+	prompt := formatEventDigestPrompt(filtered, openOpsTopics)
 	if prompt == "" {
 		return "", maxDigestID, false
 	}
 	return prompt, maxDigestID, true
 }
 
-func formatEventDigestPrompt(evList []events.Event) string {
+func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) string {
 	counts := make(map[string]int)
 	var noteworthy []events.Event
 	for _, ev := range evList {
@@ -631,28 +667,72 @@ func formatEventDigestPrompt(evList []events.Event) string {
 			noteworthy = append(noteworthy, ev)
 		}
 	}
-	if len(noteworthy) == 0 {
+	if len(noteworthy) == 0 && len(openOpsTopics) == 0 {
 		return ""
 	}
-	var types []string
-	for k := range counts {
-		types = append(types, k)
-	}
-	sort.Strings(types)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Unread Event Digest (%d unhandled events since last briefing)\nCounts: ", len(evList))
-	parts := make([]string, 0, len(types))
-	for _, t := range types[:min(len(types), 10)] {
-		parts = append(parts, fmt.Sprintf("%s=%d", t, counts[t]))
+	if len(openOpsTopics) > 0 {
+		fmt.Fprintf(&b, "## Open Unacted #fleet-ops Items (%d awaiting your action)\n", len(openOpsTopics))
+		for _, t := range openOpsTopics {
+			summary := truncateText(cmp.Or(t.Summary, t.Title), 140)
+			fmt.Fprintf(&b, "- $%s (%s, updated %s): %s\n", t.Slug, t.Title, t.UpdatedAt, summary)
+		}
 	}
-	b.WriteString(strings.Join(parts, ", ") + "\n")
-	b.WriteString("Highlights:\n")
-	for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
-		fmt.Fprintf(&b, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
+	if len(noteworthy) > 0 {
+		var types []string
+		for k := range counts {
+			types = append(types, k)
+		}
+		sort.Strings(types)
+		fmt.Fprintf(&b, "## Unread Event Digest (%d unhandled events since last briefing)\nCounts: ", len(evList))
+		parts := make([]string, 0, len(types))
+		for _, t := range types[:min(len(types), 10)] {
+			parts = append(parts, fmt.Sprintf("%s=%d", t, counts[t]))
+		}
+		b.WriteString(strings.Join(parts, ", ") + "\n")
+		b.WriteString("Highlights:\n")
+		for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
+			fmt.Fprintf(&b, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
+		}
 	}
-	b.WriteString("Produce a `#briefing` digest (1-line summary + max 8 single-line bullets, omit empty sections) if any items deserve awareness or follow-up; reply exact `NO_REPLY` if everything is routine.")
+	b.WriteString("Produce a `#briefing` digest (1-line summary + max 8 single-line bullets, omit empty sections). ")
+	b.WriteString("If open unacted `#fleet-ops` items or new actionable events need user action, group them under `Needs your attention` and attach `render_card` (`choices`) with concrete next steps. ")
+	b.WriteString("For purely FYI digests with no user action needed, omit choice cards and `Needs your attention` (or reply exact `NO_REPLY` if everything is routine).")
 	return b.String()
+}
+
+func containsAffirmativePhrase(low, phrase string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(low[offset:], phrase)
+		if idx < 0 {
+			return false
+		}
+		abs := offset + idx
+		prefix := low[:abs]
+		negated := false
+		for _, neg := range []string{"no ", "no user ", "not ", "without "} {
+			if strings.HasSuffix(prefix, neg) {
+				negated = true
+				break
+			}
+		}
+		if !negated {
+			return true
+		}
+		offset = abs + len(phrase)
+	}
+}
+
+func isBriefingTurnActionable(content string, widgets []WidgetPayload) bool {
+	if hasActionableChoiceWidgets(widgets) {
+		return true
+	}
+	low := strings.ToLower(content)
+	return containsAffirmativePhrase(low, "needs your attention") ||
+		containsAffirmativePhrase(low, "needs your reply") ||
+		containsAffirmativePhrase(low, "action needed")
 }
 
 func (e *Engine) execEventsMuteTool(args map[string]any) (any, error) {
