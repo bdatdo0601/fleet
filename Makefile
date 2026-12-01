@@ -1,4 +1,9 @@
 SHELL := /bin/sh
+# Tests that sign certificates need nebula-cert and skip without it. Fall back to the pinned copy that
+# `fleet init` / `fleet join` install, appended so a nebula-cert already on PATH still wins.
+ifneq ($(wildcard /usr/local/libexec/fleet/nebula-cert),)
+export PATH := $(PATH):/usr/local/libexec/fleet
+endif
 DEADCODE := $(or $(shell command -v deadcode 2>/dev/null),$(shell go env GOPATH)/bin/deadcode)
 COMMIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 BUILT_AT := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
