@@ -273,3 +273,96 @@ func TestRecordSessionHandoffAndPendingWatchBinding(t *testing.T) {
 		t.Fatalf("expected EventHandoff persisted, got %+v err=%v", evts, err)
 	}
 }
+
+func TestWatchesIgnoreWaitingProcessByDefaultAndFireOnExplicitOrIdle(t *testing.T) {
+	hub := openTestHub(t)
+
+	defaultFired := make(chan StateTransition, 4)
+	hub.SetOnWatchTriggered(func(w Watch, ev StateTransition) {
+		if w.WatcherSession == AssistantSessionID("general") {
+			defaultFired <- ev
+		}
+	})
+
+	// Default watch (events omitted -> idle, waiting_permission, waiting_question, closed).
+	if _, err := hub.CreateWatch(CreateWatchParams{
+		WatcherDevice:  AssistantDevice,
+		WatcherSession: AssistantSessionID("general"),
+		Target:         "laptop/bg-worker",
+		AllowPending:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit watch for waiting_process.
+	explicitFired := make(chan StateTransition, 4)
+	hub.SetOnWatchTriggered(func(w Watch, ev StateTransition) {
+		switch w.WatcherSession {
+		case AssistantSessionID("general"):
+			defaultFired <- ev
+		case AssistantSessionID("ops"):
+			explicitFired <- ev
+		}
+	})
+	if _, err := hub.CreateWatch(CreateWatchParams{
+		WatcherDevice:  AssistantDevice,
+		WatcherSession: AssistantSessionID("ops"),
+		Target:         "laptop/bg-worker",
+		Events:         []string{"waiting_process"},
+		AllowPending:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:       "claude",
+			Backend:       BackendRex,
+			RawID:         "raw-bg-1",
+			Name:          "bg-worker",
+			ExplicitName:  true,
+			State:         "waiting_process",
+			PendingAction: map[string]string{"kind": "process", "detail": "1 background subagent"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev := <-explicitFired:
+		if ev.NewState != "waiting_process" {
+			t.Fatalf("expected explicit watch waiting_process, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("explicit waiting_process watch did not fire")
+	}
+	select {
+	case ev := <-defaultFired:
+		t.Fatalf("default watch must not fire on waiting_process, got %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Transitioning waiting_process -> idle fires the default watch.
+	if _, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:      "claude",
+			Backend:      BackendRex,
+			RawID:        "raw-bg-1",
+			Name:         "bg-worker",
+			ExplicitName: true,
+			State:        "idle",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-defaultFired:
+		if ev.OldState != "waiting_process" || ev.NewState != "idle" {
+			t.Fatalf("expected waiting_process -> idle watch event, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("default watch did not fire on waiting_process -> idle")
+	}
+}

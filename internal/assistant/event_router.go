@@ -157,7 +157,7 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 	case "agent.watch":
 		newState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
 		closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
-		if newState == "note" || (newState == "closed" && closeReason == "stale_timeout") {
+		if newState == "note" || newState == "waiting_process" || (newState == "closed" && closeReason == "stale_timeout") {
 			return routeEventsOnly, "events"
 		}
 		return routeWakeOps, targetChannel

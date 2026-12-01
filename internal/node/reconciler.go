@@ -12,27 +12,28 @@ import (
 )
 
 type trackedSession struct {
-	harness        string
-	backend        string
-	rawID          string
-	pid            *int
-	cwd            string
-	repo           string
-	branch         string
-	name           string
-	explicitName   bool
-	title          string
-	state          string
-	stopReason     string
-	pendingAction  map[string]string
-	gitStatus      string
-	gitDiffStat    string
-	transcriptPath string
-	claudeSocket   string
-	claudeToken    string
-	lastDigest     *agents.TurnDigest
-	turnCount      int
-	artifacts      map[string]agents.ArtifactInfo
+	harness         string
+	backend         string
+	rawID           string
+	pid             *int
+	cwd             string
+	repo            string
+	branch          string
+	name            string
+	explicitName    bool
+	title           string
+	state           string
+	stopReason      string
+	pendingAction   map[string]string
+	activeSubagents map[string]string
+	gitStatus       string
+	gitDiffStat     string
+	transcriptPath  string
+	claudeSocket    string
+	claudeToken     string
+	lastDigest      *agents.TurnDigest
+	turnCount       int
+	artifacts       map[string]agents.ArtifactInfo
 }
 
 func pidAlive(pid int) bool {
@@ -206,16 +207,16 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *int) bool {
+func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *int) (bool, *session.AgyConversationStatus) {
 	if harness == "antigravity" && backend == agents.BackendApp {
 		st, err := d.checkAgyStatus(rawID)
 		if err != nil {
-			return false
+			return false, nil
 		}
 		if st.IsSubagent {
 			session.ForgetAgyAppSessionByID(rawID)
 			d.closeTrackedSession(rawID, "subagent")
-			return true
+			return true, nil
 		}
 		if st.Archived || st.NotFound {
 			reason := "archived_in_ui"
@@ -224,7 +225,7 @@ func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *i
 			}
 			session.ForgetAgyAppSessionByID(rawID)
 			d.closeTrackedSession(rawID, reason)
-			return true
+			return true, nil
 		}
 		if st.Title != "" {
 			d.mu.Lock()
@@ -233,13 +234,101 @@ func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *i
 			}
 			d.mu.Unlock()
 		}
-		return false
+		return false, &st
 	}
 	if pid != nil && *pid > 1 && !d.isPIDAlive(*pid) {
 		d.closeTrackedSession(rawID, "process_exited")
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
+}
+
+func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, state string, pid *int, agyStatus *session.AgyConversationStatus) {
+	switch harness {
+	case "antigravity":
+		if state != "waiting_process" && state != "idle" {
+			return
+		}
+		st := agyStatus
+		if st == nil {
+			fetched, err := d.checkAgyStatus(rawID)
+			if err != nil {
+				return
+			}
+			st = &fetched
+		}
+		if !st.IdleKnown {
+			return
+		}
+		running := st.RunState == "RUN_STATE_RUNNING" || st.RunState == "CASCADE_RUN_STATUS_RUNNING"
+		if running {
+			return
+		}
+		d.mu.Lock()
+		cur, ok := d.sessions[rawID]
+		if !ok {
+			d.mu.Unlock()
+			return
+		}
+		switch {
+		case cur.state == "waiting_process" && !st.NotFullyIdle:
+			cur.state = "idle"
+			cur.pendingAction = nil
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(cur),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state":   "waiting_process",
+					"new_state":   "idle",
+					"stop_reason": cur.stopReason,
+				},
+			})
+		case cur.state == "idle" && st.NotFullyIdle:
+			cur.state = "waiting_process"
+			cur.pendingAction = map[string]string{
+				"kind":   "process",
+				"detail": "Waiting on background task",
+				"event":  "reconcile",
+			}
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(cur),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state": "idle",
+					"new_state": "waiting_process",
+				},
+			})
+		}
+		d.mu.Unlock()
+
+	case "claude", "codex":
+		if state != "waiting_process" {
+			return
+		}
+		bgProcs := d.checkBackgroundProcesses(ctx, harness, pid)
+		d.mu.Lock()
+		cur, ok := d.sessions[rawID]
+		if !ok || cur.state != "waiting_process" {
+			d.mu.Unlock()
+			return
+		}
+		if len(cur.activeSubagents) == 0 && len(bgProcs) == 0 {
+			cur.state = "idle"
+			cur.pendingAction = nil
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(cur),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state":   "waiting_process",
+					"new_state":   "idle",
+					"stop_reason": cur.stopReason,
+				},
+			})
+		} else {
+			cur.pendingAction = buildWaitingProcessAction(cur.activeSubagents, bgProcs, "reconcile")
+		}
+		d.mu.Unlock()
+	}
 }
 
 func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
@@ -249,12 +338,14 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 		d.mu.Unlock()
 		return
 	}
-	harness, backend, cwd, pid := ts.harness, ts.backend, ts.cwd, ts.pid
+	harness, backend, cwd, pid, state := ts.harness, ts.backend, ts.cwd, ts.pid, ts.state
 	d.mu.Unlock()
 
-	if d.reconcileSessionLiveness(rawID, harness, backend, pid) {
+	closed, agyStatus := d.reconcileSessionLiveness(rawID, harness, backend, pid)
+	if closed {
 		return
 	}
+	d.reconcileBackgroundState(ctx, rawID, harness, state, pid, agyStatus)
 
 	// Refresh artifacts & git diff stat and emit filtered updates on changes.
 	freshArts := d.collectArtifacts(harness, rawID, cwd)

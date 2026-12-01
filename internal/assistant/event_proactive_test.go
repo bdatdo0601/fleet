@@ -232,9 +232,10 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. agent.watch note & stale_timeout go to #events only (no LLM wake).
+	// 1. agent.watch note, waiting_process & stale_timeout go to #events only (no LLM wake).
 	for _, tc := range []map[string]any{
 		{"session_id": "s1", "new_state": "note", "summary": "Working"},
+		{"session_id": "s1b", "new_state": "waiting_process", "summary": "Waiting on background task"},
 		{"session_id": "s2", "new_state": "closed", "close_reason": "stale_timeout"},
 	} {
 		action, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: tc})

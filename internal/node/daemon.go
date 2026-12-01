@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,6 +43,9 @@ type HookEnvelope struct {
 	ClaudeSocket  string            `json:"claude_socket,omitempty"`
 	ClaudeToken   string            `json:"claude_token,omitempty"`
 	ToolError     string            `json:"tool_error,omitempty"`
+	FullyIdle     *bool             `json:"fully_idle,omitempty"`
+	SubagentID    string            `json:"subagent_id,omitempty"`
+	SubagentType  string            `json:"subagent_type,omitempty"`
 }
 
 // Opts configures the `fleet node` daemon.
@@ -67,6 +71,7 @@ type Opts struct {
 	ProbeSocketFn      func(string) bool
 	PIDAliveFn         func(int) bool
 	CheckAgyStatusFn   func(string) (session.AgyConversationStatus, error)
+	CheckBgProcsFn     func(harness string, pid int) []string
 	ListAgyAppFn       func() []session.AgyAppSessionInfo
 	CollectArtifactsFn func(harness, rawID, cwd string) []agents.ArtifactInfo
 	ReadArtifactFn     func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
@@ -285,6 +290,10 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		return
 	}
 	rawID := strings.TrimSpace(env.RawID)
+	if env.Event == "SubagentStart" || env.Event == "SubagentStop" {
+		d.processSubagentHook(ctx, normHarness, rawID, env)
+		return
+	}
 	state := strings.ToLower(strings.TrimSpace(env.State))
 	if state == "exited" {
 		state = "closed"
@@ -301,6 +310,10 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		if st, err := d.checkAgyStatus(rawID); err == nil && st.IsSubagent {
 			return
 		}
+	}
+
+	if state == "idle" {
+		state, env.PendingAction = d.resolveIdleOrWaitingProcess(ctx, normHarness, rawID, env)
 	}
 
 	d.mu.Lock()
@@ -324,7 +337,7 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	d.mu.Unlock()
 
 	var digest *agents.TurnDigest
-	if state == "idle" {
+	if state == "idle" || state == "waiting_process" {
 		digest = BuildTurnDigest(ctx, normHarness, rawID, tp, cwd, env.StopReason, turnNum)
 	}
 	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, cwd)
@@ -380,11 +393,144 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string)
 	if env.StopReason != "" {
 		ts.stopReason = env.StopReason
 	}
-	if agents.IsWaitingState(ts.state) {
+	if env.Event == "SessionStart" {
+		ts.activeSubagents = nil
+	}
+	if agents.IsWaitingState(ts.state) || ts.state == "waiting_process" {
 		ts.pendingAction = env.PendingAction
 	} else {
 		ts.pendingAction = nil
 	}
+}
+
+func (d *Daemon) resolveIdleOrWaitingProcess(ctx context.Context, normHarness, rawID string, env HookEnvelope) (string, map[string]string) {
+	if normHarness == "antigravity" {
+		if env.FullyIdle == nil {
+			if st, err := d.checkAgyStatus(rawID); err == nil && st.NotFullyIdle {
+				return "waiting_process", map[string]string{
+					"kind":   "process",
+					"detail": "Waiting on background task",
+					"event":  env.Event,
+				}
+			}
+		}
+		return "idle", nil
+	}
+	if normHarness != "claude" && normHarness != "codex" {
+		return "idle", nil
+	}
+	d.mu.Lock()
+	var subCopy map[string]string
+	effPID := env.PID
+	if ts, ok := d.sessions[rawID]; ok {
+		if effPID == nil || *effPID <= 0 {
+			effPID = ts.pid
+		}
+		if len(ts.activeSubagents) > 0 {
+			subCopy = make(map[string]string, len(ts.activeSubagents))
+			maps.Copy(subCopy, ts.activeSubagents)
+		}
+	}
+	d.mu.Unlock()
+
+	bgProcs := d.checkBackgroundProcesses(ctx, normHarness, effPID)
+	if len(subCopy) > 0 || len(bgProcs) > 0 {
+		return "waiting_process", buildWaitingProcessAction(subCopy, bgProcs, env.Event)
+	}
+	return "idle", nil
+}
+
+func (d *Daemon) processSubagentHook(ctx context.Context, normHarness, rawID string, env HookEnvelope) {
+	subID := cmp.Or(strings.TrimSpace(env.SubagentID), "subagent")
+	subType := strings.TrimSpace(env.SubagentType)
+
+	if env.Event == "SubagentStart" {
+		d.mu.Lock()
+		ts, exists := d.sessions[rawID]
+		if !exists {
+			backend := agents.BackendRex
+			if normHarness == "antigravity" {
+				backend = agents.BackendApp
+			}
+			ts = &trackedSession{
+				harness:   normHarness,
+				backend:   backend,
+				rawID:     rawID,
+				state:     "working",
+				artifacts: map[string]agents.ArtifactInfo{},
+			}
+			d.sessions[rawID] = ts
+		}
+		if env.PID != nil && *env.PID > 0 && ts.pid == nil {
+			ts.pid = env.PID
+		}
+		if v := strings.TrimSpace(env.CWD); v != "" && ts.cwd == "" {
+			ts.cwd = v
+		}
+		if ts.activeSubagents == nil {
+			ts.activeSubagents = map[string]string{}
+		}
+		ts.activeSubagents[subID] = subType
+		switch ts.state {
+		case "idle":
+			ts.state = "waiting_process"
+			ts.pendingAction = buildWaitingProcessAction(ts.activeSubagents, nil, env.Event)
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(ts),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state": "idle",
+					"new_state": "waiting_process",
+				},
+			})
+		case "waiting_process":
+			ts.pendingAction = buildWaitingProcessAction(ts.activeSubagents, nil, env.Event)
+		}
+		d.mu.Unlock()
+		return
+	}
+
+	d.mu.Lock()
+	ts, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	delete(ts.activeSubagents, subID)
+	if ts.state != "waiting_process" || len(ts.activeSubagents) > 0 {
+		if ts.state == "waiting_process" && len(ts.activeSubagents) > 0 {
+			ts.pendingAction = buildWaitingProcessAction(ts.activeSubagents, nil, env.Event)
+		}
+		d.mu.Unlock()
+		return
+	}
+	harness, pid := ts.harness, ts.pid
+	d.mu.Unlock()
+
+	bgProcs := d.checkBackgroundProcesses(ctx, harness, pid)
+
+	d.mu.Lock()
+	cur, ok := d.sessions[rawID]
+	if !ok || cur.state != "waiting_process" || len(cur.activeSubagents) > 0 {
+		d.mu.Unlock()
+		return
+	}
+	if len(bgProcs) == 0 {
+		cur.state = "idle"
+		cur.pendingAction = nil
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   d.toSnapshot(cur),
+			EventKind: agents.EventStateUpdate,
+			Payload: map[string]any{
+				"old_state":   "waiting_process",
+				"new_state":   "idle",
+				"stop_reason": cur.stopReason,
+			},
+		})
+	} else {
+		cur.pendingAction = buildWaitingProcessAction(cur.activeSubagents, bgProcs, env.Event)
+	}
+	d.mu.Unlock()
 }
 
 // enqueueHookEventLocked performs edge filtering and enqueues while d.mu is held so

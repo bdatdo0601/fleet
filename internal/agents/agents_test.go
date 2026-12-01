@@ -385,3 +385,46 @@ func TestTouchDeviceSessionsOnlineSweepAndRecoveredErrors(t *testing.T) {
 		t.Fatalf("expected stale_timeout session to revive with cleared close_reason, got %+v", revived)
 	}
 }
+
+func TestWaitingProcessStateModelAndLiveness(t *testing.T) {
+	if !IsValidState("waiting_process") {
+		t.Fatal("expected IsValidState(\"waiting_process\") == true")
+	}
+	if IsWaitingState("waiting_process") {
+		t.Fatal("expected IsWaitingState(\"waiting_process\") == false")
+	}
+	if !IsValidStateFilter("waiting_process") {
+		t.Fatal("expected IsValidStateFilter(\"waiting_process\") == true")
+	}
+
+	hub := openTestHub(t)
+	sess, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:       "antigravity",
+			Backend:       BackendApp,
+			RawID:         "raw-wp-1",
+			State:         "waiting_process",
+			PendingAction: map[string]string{"kind": "process", "detail": "Waiting on background task"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.State != "waiting_process" || sess.PendingAction["kind"] != "process" || sess.WaitingSeconds == nil {
+		t.Fatalf("unexpected waiting_process session: %+v", sess)
+	}
+
+	// waiting_process stays live for 3600s (same TTL as waiting/idle), even past 900s working TTL.
+	oldTS := time.Now().UTC().Add(-20 * time.Minute).Format("2006-01-02T15:04:05+00:00")
+	if _, err := hub.db.Exec("UPDATE sessions SET updated_at = ? WHERE session_id = ?", oldTS, sess.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := hub.ListSessions("", "", "", "waiting_process", false)
+	if err != nil || len(listed) != 1 || !listed[0].Live {
+		t.Fatalf("expected waiting_process session live at 20m, got %+v err=%v", listed, err)
+	}
+	if waitingList, err := hub.ListSessions("", "", "", "waiting", false); err != nil || len(waitingList) != 0 {
+		t.Fatalf("expected --state waiting not to match waiting_process, got %+v err=%v", waitingList, err)
+	}
+}

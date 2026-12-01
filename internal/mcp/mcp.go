@@ -67,14 +67,14 @@ var Tools = []ToolDef{
 	{
 		Name: "fleet_list_agents",
 		Description: "List AI agent sessions (claude, codex, antigravity) across the Fleet, including backend (`app`, `rex`, `tmux`), " +
-			"state (`working`, `waiting_permission`, `waiting_question`, `idle`, `closed`), live capabilities, last TurnDigest summary, and pending actions.",
+			"state (`working`, `waiting_permission`, `waiting_question`, `waiting_process`, `idle`, `closed`), live capabilities, last TurnDigest summary, and pending actions.",
 		InputSchema: toolInputSchema{
 			Type: "object",
 			Properties: map[string]toolSchemaProp{
 				"device":         {Type: "string", Description: "Optional fleet device name filter (e.g. mini, laptop)."},
 				"repo":           {Type: "string", Description: "Optional repository name filter."},
 				"harness":        {Type: "string", Enum: paths.Harnesses, Description: "Optional provider/harness filter."},
-				"state":          {Type: "string", Enum: []string{"working", "waiting", "waiting_permission", "waiting_question", "idle", "closed"}, Description: "Optional state filter ('waiting' matches waiting_permission and waiting_question)."},
+				"state":          {Type: "string", Enum: []string{"working", "waiting", "waiting_permission", "waiting_question", "waiting_process", "idle", "closed"}, Description: "Optional state filter ('waiting' matches waiting_permission and waiting_question)."},
 				"include_closed": {Type: "boolean", Description: "Include recently closed or archived sessions."},
 			},
 		},

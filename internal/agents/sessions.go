@@ -157,7 +157,7 @@ func isLiveRow(state string, age int) bool {
 	}
 	limit := paths.AgentActiveSeconds
 	switch {
-	case IsWaitingState(state):
+	case IsWaitingState(state) || state == "waiting_process":
 		limit = paths.AgentWaitingActiveSeconds
 	case state == "idle":
 		limit = paths.AgentIdleActiveSeconds
@@ -183,7 +183,7 @@ func rowToSession(r *sessionRow, now time.Time) Session {
 	stateAge := max(int(now.Sub(parseTS(stateChangedAt)).Seconds()), 0)
 	var pendingAction map[string]string
 	var waitingSecs *int
-	if IsWaitingState(r.state) {
+	if IsWaitingState(r.state) || r.state == "waiting_process" {
 		pendingAction = parsePendingAction(r.pendingActionJSON)
 		ws := stateAge
 		waitingSecs = &ws
@@ -417,7 +417,7 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 	if row.repo == "" && row.cwd != "" {
 		row.repo = RepoNameFromPath(row.cwd)
 	}
-	if IsWaitingState(state) {
+	if IsWaitingState(state) || state == "waiting_process" {
 		if normPA := normalizePendingAction(snap.PendingAction); len(normPA) > 0 {
 			if b, mErr := json.Marshal(normPA); mErr == nil {
 				row.pendingActionJSON = string(b)

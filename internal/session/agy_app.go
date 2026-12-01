@@ -56,11 +56,14 @@ type agyConversation struct {
 
 // AgyConversationStatus describes the Antigravity UI & subagent status of a conversation.
 type AgyConversationStatus struct {
-	Archived   bool
-	NotFound   bool
-	IsSubagent bool
-	ParentID   string
-	Title      string
+	Archived     bool
+	NotFound     bool
+	IsSubagent   bool
+	ParentID     string
+	Title        string
+	RunState     string
+	NotFullyIdle bool
+	IdleKnown    bool
 }
 
 type connectError struct {
@@ -420,16 +423,10 @@ func ListAgyAppSessions() []AgyAppSessionInfo {
 	return out
 }
 
-// LookupAgySubagentParent checks Antigravity's local SQLite summary DB to determine
-// whether conversationID is a child/subagent conversation and returns its parent ID if recorded.
-func LookupAgySubagentParent(conversationID string) (string, bool) {
-	cid := strings.TrimSpace(conversationID)
-	if cid == "" {
-		return "", false
-	}
+func openAgySummaryDB() (*sql.DB, bool) {
 	dbPath := filepath.Join(agyAppDataDir(), "conversation_summaries.db")
 	if _, err := os.Stat(dbPath); err != nil {
-		return "", false
+		return nil, false
 	}
 	dsn := (&url.URL{
 		Scheme:   "file",
@@ -438,6 +435,43 @@ func LookupAgySubagentParent(conversationID string) (string, bool) {
 	}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		return nil, false
+	}
+	return db, true
+}
+
+// LookupAgySummaryState reads status and not_fully_idle from Antigravity's local SQLite summary DB.
+func LookupAgySummaryState(conversationID string) (status string, notFullyIdle, found bool) {
+	cid := strings.TrimSpace(conversationID)
+	if cid == "" {
+		return "", false, false
+	}
+	db, ok := openAgySummaryDB()
+	if !ok {
+		return "", false, false
+	}
+	defer func() { _ = db.Close() }()
+
+	var rawStatus string
+	var notIdle bool
+	if err := db.QueryRow(
+		`SELECT status, COALESCE(not_fully_idle, 0) != 0 FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`,
+		cid,
+	).Scan(&rawStatus, &notIdle); err != nil {
+		return "", false, false
+	}
+	return strings.TrimSpace(rawStatus), notIdle, true
+}
+
+// LookupAgySubagentParent checks Antigravity's local SQLite summary DB to determine
+// whether conversationID is a child/subagent conversation and returns its parent ID if recorded.
+func LookupAgySubagentParent(conversationID string) (string, bool) {
+	cid := strings.TrimSpace(conversationID)
+	if cid == "" {
+		return "", false
+	}
+	db, ok := openAgySummaryDB()
+	if !ok {
 		return "", false
 	}
 	defer func() { _ = db.Close() }()
@@ -470,10 +504,17 @@ func IsAgySubagentConversation(conversationID string) bool {
 // CheckAgyConversationStatus queries Antigravity's local Hub and summary DB for archived/missing/subagent state and title.
 func CheckAgyConversationStatus(conversationID string) (AgyConversationStatus, error) {
 	parentID, isSub := LookupAgySubagentParent(conversationID)
+	summaryStatus, notFullyIdle, idleKnown := LookupAgySummaryState(conversationID)
 	hub, hErr := discoverAgyHub()
 	if hErr != nil {
-		if isSub {
-			return AgyConversationStatus{IsSubagent: true, ParentID: parentID}, nil
+		if isSub || idleKnown {
+			return AgyConversationStatus{
+				IsSubagent:   isSub,
+				ParentID:     parentID,
+				RunState:     summaryStatus,
+				NotFullyIdle: notFullyIdle,
+				IdleKnown:    idleKnown,
+			}, nil
 		}
 		return AgyConversationStatus{}, hErr
 	}
@@ -482,8 +523,14 @@ func CheckAgyConversationStatus(conversationID string) (AgyConversationStatus, e
 		if isConnectNotFound(gErr) {
 			return AgyConversationStatus{NotFound: true, IsSubagent: isSub, ParentID: parentID}, nil
 		}
-		if isSub {
-			return AgyConversationStatus{IsSubagent: true, ParentID: parentID}, nil
+		if isSub || idleKnown {
+			return AgyConversationStatus{
+				IsSubagent:   isSub,
+				ParentID:     parentID,
+				RunState:     summaryStatus,
+				NotFullyIdle: notFullyIdle,
+				IdleKnown:    idleKnown,
+			}, nil
 		}
 		return AgyConversationStatus{}, gErr
 	}
@@ -497,10 +544,13 @@ func CheckAgyConversationStatus(conversationID string) (AgyConversationStatus, e
 		parentID = cmp.Or(parentID, metaRoot)
 	}
 	return AgyConversationStatus{
-		Archived:   conv.Annotations.Archived,
-		IsSubagent: isSub,
-		ParentID:   parentID,
-		Title:      strings.TrimSpace(conv.Annotations.Title),
+		Archived:     conv.Annotations.Archived,
+		IsSubagent:   isSub,
+		ParentID:     parentID,
+		Title:        strings.TrimSpace(conv.Annotations.Title),
+		RunState:     cmp.Or(strings.TrimSpace(conv.State.RunState), summaryStatus),
+		NotFullyIdle: notFullyIdle,
+		IdleKnown:    idleKnown,
 	}, nil
 }
 
