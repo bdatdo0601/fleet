@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	slackResolveMinProb    = 0.70
-	slackStillNeedsMinProb = 0.65
-	slackAmbiguousProb     = 0.30
-	slackMinTopProb        = 0.65
+	slackResolveMinProb              = 0.70
+	slackStillNeedsMinProb           = 0.65
+	slackAmbiguousProb               = 0.30
+	slackMinTopProb                  = 0.65
+	slackAmbiguityEscalationCooldown = 5 * time.Minute
 )
 
 type slackReadReaction struct {
@@ -181,23 +182,32 @@ func (e *Engine) bindTopicSlackContexts(topicID string, bindings []TopicBinding)
 	}
 }
 
-func (e *Engine) bindTopicSlackContextsFromPayload(topicID string, payload map[string]any) {
-	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" || len(payload) == 0 {
-		return
+func decodeTopicBindingsFromPayload(payload map[string]any, key string) []TopicBinding {
+	if len(payload) == 0 {
+		return nil
 	}
-	raw, ok := payload["slack_bindings"]
+	raw, ok := payload[key]
 	if !ok || raw == nil {
-		return
+		return nil
 	}
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return
+		return nil
 	}
 	var bindings []TopicBinding
 	if json.Unmarshal(b, &bindings) != nil || len(bindings) == 0 {
+		return nil
+	}
+	return bindings
+}
+
+func (e *Engine) bindTopicSlackContextsFromPayload(topicID string, payload map[string]any) {
+	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" {
 		return
 	}
-	e.bindTopicSlackContexts(topicID, bindings)
+	if bindings := decodeTopicBindingsFromPayload(payload, "slack_bindings"); len(bindings) > 0 {
+		e.bindTopicSlackContexts(topicID, bindings)
+	}
 }
 
 func (e *Engine) resolveSlackEventTopicID(ch Channel, ev events.Event) string {
@@ -395,7 +405,7 @@ func (e *Engine) fetchSlackContextMessages(ctx context.Context, binding TopicBin
 	return snap
 }
 
-func (e *Engine) appendSilentTopicResolutionNote(top Topic, content string) {
+func (e *Engine) appendSilentTopicNote(top Topic, source, content string) {
 	if e == nil || e.store == nil || strings.TrimSpace(content) == "" {
 		return
 	}
@@ -405,12 +415,16 @@ func (e *Engine) appendSilentTopicResolutionNote(top Topic, content string) {
 		TopicID:      top.ID,
 		Role:         "assistant",
 		Content:      content,
-		Source:       "slack_resolution",
+		Source:       cmp.Or(strings.TrimSpace(source), "slack_resolution"),
 		Observed:     true,
 	})
 	if err == nil {
 		e.publishEvent(StreamEvent{Type: "message", ChannelID: top.ChannelID, TopicID: top.ID, Data: msg})
 	}
+}
+
+func (e *Engine) appendSilentTopicResolutionNote(top Topic, content string) {
+	e.appendSilentTopicNote(top, "slack_resolution", content)
 }
 
 func (e *Engine) updateSlackBindingLastTS(binding TopicBinding, latestTS string) {
@@ -454,6 +468,13 @@ func (e *Engine) tryDeterministicSlackClose(ctx context.Context, top Topic, bind
 	return true
 }
 
+func slackSplitMatch(val, target string, pTarget, pNoUser, pStill, pAmbig float64) bool {
+	if val != target || pAmbig >= slackAmbiguousProb {
+		return false
+	}
+	return pTarget >= slackResolveMinProb || (pTarget >= 0.45 && pNoUser >= 0.72 && pStill < 0.20)
+}
+
 func (e *Engine) applySlackSystem1Decision(
 	ctx context.Context,
 	top Topic,
@@ -467,17 +488,18 @@ func (e *Engine) applySlackSystem1Decision(
 	pWaiting := ans.Prob("waiting_other")
 	pStill := ans.Prob("still_needs_user")
 	pAmbig := ans.Prob("ambiguous")
+	pNoUser := pResolved + pWaiting
 	topProb := max(pResolved, pWaiting, pStill, pAmbig)
 
 	switch {
-	case val == "resolved" && pResolved >= slackResolveMinProb && pAmbig < slackAmbiguousProb:
+	case slackSplitMatch(val, "resolved", pResolved, pNoUser, pStill, pAmbig):
 		done := TopicStatusDone
 		if _, err := e.UpdateChannelTopic(ctx, top.ID, TopicPatch{Status: &done}); err == nil {
 			e.appendSilentTopicResolutionNote(top, fmt.Sprintf("Auto-resolved from Slack (%s).", cmp.Or(truncateText(ev.Summary, 140), "thread activity")))
 		}
 		return "resolved"
 
-	case val == "waiting_other" && pWaiting >= slackResolveMinProb && pAmbig < slackAmbiguousProb:
+	case slackSplitMatch(val, "waiting_other", pWaiting, pNoUser, pStill, pAmbig):
 		cleared := false
 		if top.NeedsUser {
 			if _, err := e.UpdateChannelTopic(ctx, top.ID, TopicPatch{NeedsUser: &cleared}); err == nil {
@@ -626,6 +648,13 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 	if e == nil || e.store == nil || top.ID == "" {
 		return
 	}
+	now := time.Now().UTC()
+	e.routerMu.Lock()
+	last := e.lastSlackEscalate[top.ID]
+	e.routerMu.Unlock()
+	if !last.IsZero() && now.Sub(last) < slackAmbiguityEscalationCooldown {
+		return
+	}
 	latestTS := strings.TrimSpace(cmp.Or(strVal(ev.Payload["ts"]), strVal(ev.Payload["deleted_ts"]), binding.LastTS))
 	for _, m := range snap.Messages {
 		if compareSlackTS(m.TS, latestTS) > 0 {
@@ -662,6 +691,12 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 		"slack_bindings": []TopicBinding{binding},
 	}
 	if _, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
+		e.routerMu.Lock()
+		if e.lastSlackEscalate == nil {
+			e.lastSlackEscalate = make(map[string]time.Time)
+		}
+		e.lastSlackEscalate[top.ID] = now
+		e.routerMu.Unlock()
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
 		e.notify()
 	}

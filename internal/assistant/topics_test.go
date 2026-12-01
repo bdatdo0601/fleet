@@ -1069,3 +1069,72 @@ func TestTopicBindsSpawnedSessionsAndMatchesWatches(t *testing.T) {
 		t.Fatalf("expected active_sessions in formatTopicSnapshot stateObj: %+v", stateObj)
 	}
 }
+
+func TestTopicAutoArchiveResolvesOPRefKeyAndClosesBriefingTopics(t *testing.T) {
+	var decisionHits atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			if r.Header.Get("Authorization") != "Bearer sk-op-resolved" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			decisionHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"should_archive":{"type":"noul","noul":0.85}}}`))
+		case "/chat/completions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": "- 🟢 Observed"}}},
+			})
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		if ref == "op://FleetAgent/OpenRouter/credential" {
+			return "sk-op-resolved", nil
+		}
+		return "", fmt.Errorf("unexpected ref: %s", ref)
+	})
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = ""
+	cfg.APIKeyOPRef = "op://FleetAgent/OpenRouter/credential"
+	cfg.BaseURL = mockLLM.URL
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	oldISO := time.Now().UTC().Add(-45 * time.Minute).Format(time.RFC3339)
+	genTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Chart usage", Slug: "chart-usage"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: genTop.ID, Role: "user", Content: "Chart my usage"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: genTop.ID, Role: "assistant", Content: "Here is your chart."})
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, genTop.ID)
+
+	briefTop, _ := eng.store.CreateTopic(Topic{ChannelID: "briefing", ContextEpoch: 1, Title: "Morning Digest", Slug: "morning-digest"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "briefing", ContextEpoch: 1, TopicID: briefTop.ID, Role: "assistant", Content: "All CI green."})
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, briefTop.ID)
+
+	// Pass raw e.Config() (APIKey=="", APIKeyOPRef set) just like runTick does in production.
+	eng.runTopicAutoArchivePass(t.Context(), eng.Config(), time.Now().UTC())
+
+	if decisionHits.Load() == 0 {
+		t.Fatal("expected runTopicAutoArchivePass to resolve APIKeyOPRef and call Decisions API")
+	}
+	gotGen, _ := eng.store.GetTopic(genTop.ID)
+	gotBrief, _ := eng.store.GetTopic(briefTop.ID)
+	if gotGen.Status != TopicStatusArchived {
+		t.Fatalf("expected general topic archived via resolved OP key, got %+v", gotGen)
+	}
+	if gotBrief.Status != TopicStatusDone {
+		t.Fatalf("expected non-needs_user briefing topic deterministically marked done, got %+v", gotBrief)
+	}
+}

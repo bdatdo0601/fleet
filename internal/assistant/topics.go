@@ -17,7 +17,7 @@ var (
 	fencedCodeRE    = regexp.MustCompile("(?s)```.*?```")
 	inlineCodeRE    = regexp.MustCompile("`[^`]*`")
 	topicStopWords  = map[string]bool{"a": true, "an": true, "the": true, "to": true, "for": true, "of": true, "in": true, "on": true, "at": true, "is": true, "are": true, "please": true, "can": true, "you": true, "me": true, "my": true, "this": true, "that": true, "it": true, "with": true, "and": true, "or": true, "hi": true, "hey": true}
-	archiveBackoffs = []time.Duration{4 * time.Hour, 12 * time.Hour, 24 * time.Hour}
+	archiveBackoffs = []time.Duration{1 * time.Hour, 4 * time.Hour, 12 * time.Hour}
 )
 
 func sanitizeSlug(raw string) string {
@@ -1421,15 +1421,30 @@ func (e *Engine) scheduleArchiveRetry(t Topic, nowUTC time.Time, delay time.Dura
 	})
 }
 
+func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowISO string) {
+	empty := []string{}
+	if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &status, ClosedAt: &nowISO, ActiveMCPServers: &empty}); uErr == nil {
+		_ = e.store.DeleteTopicFrontierGrant(t.ChannelID, t.ID)
+		e.clearActiveMCPServers(t.ChannelID, t.ID)
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
+		e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
+	}
+}
+
 func (e *Engine) runTopicAutoArchivePass(ctx context.Context, cfg Config, now time.Time) {
+	if rtCfg, rErr := e.resolveRuntimeConfig(ctx); rErr == nil {
+		cfg = rtCfg
+	}
+	nowUTC := now.UTC()
+	e.maybeReconcileOpenOpsTopics(ctx, nowUTC)
+
 	tcfg := normalizeTopicsConfig(cfg.Topics)
 	if tcfg.AutoArchiveMinutes == nil || *tcfg.AutoArchiveMinutes <= 0 {
 		return
 	}
-	nowUTC := now.UTC()
 	nowISO := nowUTC.Format(time.RFC3339)
 	idleCutoffISO := nowUTC.Add(-time.Duration(*tcfg.AutoArchiveMinutes) * time.Minute).Format(time.RFC3339)
-	cands, err := e.store.FindAutoArchiveCandidates(nowISO, idleCutoffISO, 5)
+	cands, err := e.store.FindAutoArchiveCandidates(nowISO, idleCutoffISO, 10)
 	if err != nil || len(cands) == 0 {
 		return
 	}
@@ -1449,6 +1464,10 @@ func (e *Engine) runTopicAutoArchivePass(ctx context.Context, cfg Config, now ti
 			continue
 		}
 		if e.isTopicBlockedForArchive(t) {
+			continue
+		}
+		if t.ChannelID == "briefing" && !t.NeedsUser {
+			e.closeTopicOnAutoPass(ctx, t, TopicStatusDone, nowISO)
 			continue
 		}
 		if !canDecide {
@@ -1481,7 +1500,7 @@ func (e *Engine) evaluateTopicArchiveCandidate(ctx context.Context, cfg Config, 
 		Type:         "noul",
 		Instructions: "Has this conversation topic reached a natural stopping point or conclusion so it can be cleanly archived out of the active topics list?",
 		Criteria: map[string]string{
-			"true":  "Concluded Q&A, finished task, or user acknowledged completion",
+			"true":  "Concluded Q&A, completed chart/lookup/config edit, resolved ops check, or user acknowledged completion",
 			"false": "Ongoing multi-step project, open thread, or waiting on user follow-up",
 		},
 	}})
@@ -1490,15 +1509,7 @@ func (e *Engine) evaluateTopicArchiveCandidate(ctx context.Context, cfg Config, 
 		return
 	}
 	if ans["should_archive"].Prob("true") >= tcfg.AutoArchiveProb {
-		archived := TopicStatusArchived
-		closed := nowISO
-		empty := []string{}
-		if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &archived, ClosedAt: &closed, ActiveMCPServers: &empty}); uErr == nil {
-			_ = e.store.DeleteTopicFrontierGrant(t.ChannelID, t.ID)
-			e.clearActiveMCPServers(t.ChannelID, t.ID)
-			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
-			e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
-		}
+		e.closeTopicOnAutoPass(ctx, t, TopicStatusArchived, nowISO)
 		return
 	}
 	idx := min(t.ArchiveCheckCount, len(archiveBackoffs)-1)

@@ -372,6 +372,8 @@ type MCPServerStatus struct {
 	LoadMode        string   `json:"load_mode,omitempty"`
 	Enabled         bool     `json:"enabled"`
 	Connected       bool     `json:"connected,omitempty"`
+	Dormant         bool     `json:"dormant,omitempty"`
+	Status          string   `json:"status,omitempty"`
 	ToolCount       int      `json:"tool_count"`
 	Tools           []string `json:"tools,omitempty"`
 	Error           string   `json:"error,omitempty"`
@@ -818,11 +820,13 @@ func (m *MCPManager) ListServerStatuses(ctx context.Context, servers []MCPServer
 			}
 		}
 		if !srv.Enabled {
+			st.Status = "disabled"
 			out = append(out, st)
 			continue
 		}
 		if st.OAuthEnabled && !st.OAuthAuthorized && srv.OAuth.RefreshTokenOPRef == "" {
 			st.Error = fmt.Sprintf("OAuth authorization required: run 'fleet assistant mcp-auth %s' or connect in Settings", srv.Name)
+			st.Status = "error"
 			out = append(out, st)
 			continue
 		}
@@ -833,10 +837,14 @@ func (m *MCPManager) ListServerStatuses(ctx context.Context, servers []MCPServer
 			if conn != nil && conn.isStarted() {
 				tools := conn.snapshotTools()
 				st.Connected = true
+				st.Status = "connected"
 				st.ToolCount = len(tools)
 				for _, t := range tools {
 					st.Tools = append(st.Tools, t.RemoteName)
 				}
+			} else {
+				st.Dormant = true
+				st.Status = "on_demand_ready"
 			}
 			out = append(out, st)
 			continue
@@ -844,11 +852,13 @@ func (m *MCPManager) ListServerStatuses(ctx context.Context, servers []MCPServer
 		conn, err := m.ensureConn(ctx, srv.Name)
 		if err != nil {
 			st.Error = err.Error()
+			st.Status = "error"
 			out = append(out, st)
 			continue
 		}
 		tools := conn.snapshotTools()
 		st.Connected = true
+		st.Status = "connected"
 		st.ToolCount = len(tools)
 		for _, t := range tools {
 			st.Tools = append(st.Tools, t.RemoteName)

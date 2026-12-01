@@ -370,9 +370,12 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
 	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
 	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
-	sysStatic.WriteString("- When investigating a Slack or external event turn and discovering the request/issue is already resolved or answered in Slack, call `topic_resolve(status=\"done\", reason=\"...\")` (or `status=\"ongoing\", needs_user=false` if waiting on someone else) instead of leaving the item open.\n")
+	sysStatic.WriteString("- **Proactive topic completion (`topic_resolve`):** Call `topic_resolve(status=\"done\", reason=\"...\")` (`util.topic_resolve(...)` in Code Mode) in the same turn whenever: (1) a self-contained user question, lookup, chart, or config request is completely answered with no pending follow-up; (2) a `#briefing` digest is purely informational (no user action needed); or (3) a `#fleet-ops` or Slack event investigation confirms the issue is already resolved. Use `topic_resolve(status=\"ongoing\", needs_user=false, reason=\"...\")` when waiting on someone else. Leave a topic `ongoing` only when multi-step work, an active watched session, or a pending user decision/approval remains.\n")
 	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, `fleet_events_mute` to snooze/mute noisy patterns, and `fleet_memory_proposals` for memory updates.\n" + buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
+	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
+		sysStatic.WriteString(calSection)
+	}
 	if fleetCtx != "" {
 		sysStatic.WriteString("\n## Fleet Standing Memory\n" + fleetCtx + "\n")
 	}
@@ -769,6 +772,7 @@ func buildOnDemandMCPPromptSection(cfg Config, skills []Skill) string {
 	}
 	var b strings.Builder
 	b.WriteString("\n## On-Demand MCP Servers (Load via Skill or mcp_activate)\n")
+	b.WriteString("- All servers listed below are **enabled and ready** (`status=\"on_demand_ready\"`, `dormant=true`, `connected=false` in `mcp_list` means sleeping, NOT off/disabled). Never tell the user an on-demand server is off — activate it immediately with `skill_read(...)` or `mcp_activate(...)` (`mcp_admin.activate(...)` in Code Mode).\n")
 	for _, srv := range onDemand {
 		bound := bindings[srv.Name]
 		if len(bound) > 0 {
@@ -782,6 +786,26 @@ func buildOnDemandMCPPromptSection(cfg Config, skills []Skill) string {
 		}
 	}
 	return b.String()
+}
+
+func buildGoogleCalendarGuidanceSection(cfg Config) string {
+	hasCalendar := false
+	for _, raw := range cfg.MCPServers {
+		srv := NormalizeMCPServerConfig(raw)
+		if !srv.Enabled {
+			continue
+		}
+		if strings.Contains(strings.ToLower(srv.Name), "calendar") || strings.Contains(strings.ToLower(srv.URL), "calendarmcp.googleapis.com") {
+			hasCalendar = true
+			break
+		}
+	}
+	if !hasCalendar {
+		return ""
+	}
+	return "\n## Google Calendar Invite Sharing (`fromGmail` Reservations)\n" +
+		"- Google Calendar auto-imported Gmail reservation events (`eventType: \"fromGmail\"`, such as flights and hotels) reject adding external attendees via `update_event` (Google returns an internal error).\n" +
+		"- When asked to share or send calendar invites for travel/reservation events (or when `update_event` fails adding attendees), inspect `eventType` or create shareable calendar invites via `create_event` carrying the original title, start/end times, location, confirmation details, and requested `attendees` (skipping events where the recipient is already organizer or attendee), or email the itinerary via `google-gmail` after activating it.\n"
 }
 
 func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
