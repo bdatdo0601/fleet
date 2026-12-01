@@ -129,6 +129,7 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 		if err != nil {
 			return nil, err
 		}
+		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, rel, tctx.TopicID, "sandbox", "", "")
 		return map[string]any{"path": rel, "status": "written"}, nil
 	case "sandbox_publish_file":
 		relPath := strArg(args, "path")
@@ -136,6 +137,7 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 		if err != nil {
 			return nil, err
 		}
+		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, relPath, tctx.TopicID, "published", f.ID, strArg(args, "title"))
 		if tctx.Widgets != nil && (tctx.Published == nil || tctx.Published.markPublished(relPath)) {
 			*tctx.Widgets = append(*tctx.Widgets, w)
 		}
@@ -145,10 +147,11 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 	case "sandbox_install_packages":
 		return e.execSandboxInstallPackagesTool(ctx, args, rawArgs, tctx)
 	case "sandbox_reset":
-		if err := e.sandbox.Reset(ctx, tctx.ChannelID, boolArg(args, "clear_output")); err != nil {
+		clearOutput := boolArg(args, "clear_output")
+		if err := e.ResetSandbox(ctx, tctx.ChannelID, clearOutput); err != nil {
 			return nil, err
 		}
-		return map[string]any{"reset": true, "clear_output": boolArg(args, "clear_output")}, nil
+		return map[string]any{"reset": true, "clear_output": clearOutput}, nil
 	default:
 		return nil, newErr("unknown sandbox tool "+name, http.StatusBadRequest)
 	}
@@ -200,6 +203,9 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 		return nil, err
 	}
 	durMs := time.Since(started).Milliseconds()
+	for _, rel := range res.NewFiles {
+		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, rel, tctx.TopicID, "sandbox", "", "")
+	}
 	e.recordSandboxRunWidget(tctx, req, res, durMs)
 	autoPublished := e.autoPublishSandboxImages(tctx, res.NewFiles)
 	return map[string]any{
@@ -558,6 +564,7 @@ func (e *Engine) execSandboxVaultBridgeTool(ctx context.Context, args map[string
 		if err := writeFileInRoot(root, cleanRel, data, 0o644); err != nil {
 			return nil, err
 		}
+		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, filepath.ToSlash(cleanRel), tctx.TopicID, "vault", "", mount.Name+":"+vaultPath)
 		return map[string]any{
 			"status":       "imported",
 			"vault":        mount.Name,

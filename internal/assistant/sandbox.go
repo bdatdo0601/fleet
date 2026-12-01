@@ -197,10 +197,25 @@ type SandboxExecResult struct {
 
 // SandboxFileInfo describes one file inside /work.
 type SandboxFileInfo struct {
-	Path      string `json:"path"`
-	SizeBytes int64  `json:"size_bytes"`
-	IsDir     bool   `json:"is_dir,omitempty"`
-	MimeType  string `json:"mime_type,omitempty"`
+	Path        string `json:"path"`
+	SizeBytes   int64  `json:"size_bytes"`
+	IsDir       bool   `json:"is_dir,omitempty"`
+	MimeType    string `json:"mime_type,omitempty"`
+	ModifiedAt  string `json:"modified_at,omitempty"`
+	TopicID     string `json:"topic_id,omitempty"`
+	TopicSlug   string `json:"topic_slug,omitempty"`
+	TopicTitle  string `json:"topic_title,omitempty"`
+	TopicStatus string `json:"topic_status,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Label       string `json:"label,omitempty"`
+}
+
+// SandboxCleanupStats reports deleted files, freed bytes, and removed directories from sandbox cleanup.
+type SandboxCleanupStats struct {
+	RemovedFiles    int   `json:"removed_files"`
+	RemovedBytes    int64 `json:"removed_bytes"`
+	RemovedDirs     int   `json:"removed_dirs"`
+	ChannelsScanned int   `json:"channels_scanned,omitempty"`
 }
 
 // SandboxBuildResult reports built sandbox images and installed custom packages.
@@ -708,9 +723,10 @@ func (m *SandboxManager) ListFiles(channelID, relDir string) ([]SandboxFileInfo,
 			rel = cleanRel + "/" + ent.Name()
 		}
 		item := SandboxFileInfo{
-			Path:      rel,
-			SizeBytes: info.Size(),
-			IsDir:     ent.IsDir(),
+			Path:       rel,
+			SizeBytes:  info.Size(),
+			IsDir:      ent.IsDir(),
+			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
 		}
 		if !ent.IsDir() {
 			item.MimeType = detectFileMIME(ent.Name(), "", readHeadSample(filepath.Join(absDir, ent.Name()), 256))
@@ -718,6 +734,72 @@ func (m *SandboxManager) ListFiles(channelID, relDir string) ([]SandboxFileInfo,
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// ListWorkSubdirFiles recursively lists regular files inside /work/<subdir> sorted newest-first.
+func (m *SandboxManager) ListWorkSubdirFiles(channelID, subdir string) ([]SandboxFileInfo, error) {
+	absSub, cleanSub, err := m.ResolveWorkPath(channelID, cmp.Or(strings.TrimSpace(subdir), "."))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(absSub); err != nil {
+		if os.IsNotExist(err) {
+			return []SandboxFileInfo{}, nil
+		}
+		return nil, err
+	}
+	type timedFile struct {
+		info    SandboxFileInfo
+		modUnix int64
+	}
+	var items []timedFile
+	walkErr := filepath.WalkDir(absSub, func(path string, d os.DirEntry, wErr error) error {
+		if wErr != nil && !os.IsNotExist(wErr) {
+			return wErr
+		}
+		if wErr == nil && d != nil {
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.IsDir() && !strings.HasPrefix(d.Name(), ".fleet_run_") {
+				if fi, iErr := d.Info(); iErr == nil && fi.Mode().IsRegular() {
+					if rel, rErr := filepath.Rel(absSub, path); rErr == nil {
+						relSlash := filepath.ToSlash(rel)
+						if cleanSub != "." {
+							relSlash = cleanSub + "/" + relSlash
+						}
+						items = append(items, timedFile{
+							info: SandboxFileInfo{
+								Path:       relSlash,
+								SizeBytes:  fi.Size(),
+								MimeType:   detectFileMIME(d.Name(), "", readHeadSample(path, 256)),
+								ModifiedAt: fi.ModTime().UTC().Format(time.RFC3339),
+							},
+							modUnix: fi.ModTime().UnixNano(),
+						})
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].modUnix != items[j].modUnix {
+			return items[i].modUnix > items[j].modUnix
+		}
+		return items[i].info.Path < items[j].info.Path
+	})
+	out := make([]SandboxFileInfo, len(items))
+	for i := range items {
+		out[i] = items[i].info
+	}
 	return out, nil
 }
 
@@ -1200,4 +1282,184 @@ func (m *SandboxManager) Close(ctx context.Context) {
 	for _, cName := range toStop {
 		_ = m.runner.StopRemoveContainer(ctx, cName)
 	}
+}
+
+type pruneChannelTarget struct {
+	metaKey string
+	dirName string
+}
+
+func listPruneChannelTargets(rootDir, onlyChannel string) []pruneChannelTarget {
+	if cleanOnly := strings.TrimSpace(onlyChannel); cleanOnly != "" {
+		return []pruneChannelTarget{{metaKey: cleanOnly, dirName: SanitizeFileName(cleanOnly)}}
+	}
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return nil
+	}
+	out := make([]pruneChannelTarget, 0, len(entries))
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		out = append(out, pruneChannelTarget{metaKey: ent.Name(), dirName: ent.Name()})
+	}
+	return out
+}
+
+func pruneOldFilesInSubdir(workDir, sub string, cutoff time.Time, stats *SandboxCleanupStats) []string {
+	subDir := filepath.Join(workDir, sub)
+	subFI, sErr := os.Stat(subDir)
+	if sErr != nil || !subFI.IsDir() {
+		return nil
+	}
+	var subdirs []string
+	var removed []string
+	_ = filepath.WalkDir(subDir, func(path string, d os.DirEntry, wErr error) error {
+		if wErr == nil && d != nil {
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if path != subDir {
+					subdirs = append(subdirs, path)
+				}
+				return nil
+			}
+			if !strings.HasPrefix(d.Name(), ".fleet_run_") {
+				if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+					if os.Remove(path) == nil {
+						stats.RemovedFiles++
+						stats.RemovedBytes += info.Size()
+						if rel, rErr := filepath.Rel(workDir, path); rErr == nil {
+							removed = append(removed, filepath.ToSlash(rel))
+						}
+					}
+				}
+			}
+		}
+		return nil
+	})
+	sort.Slice(subdirs, func(i, j int) bool { return len(subdirs[i]) > len(subdirs[j]) })
+	for _, d := range subdirs {
+		if os.Remove(d) == nil {
+			stats.RemovedDirs++
+		}
+	}
+	return removed
+}
+
+// PruneOldFiles removes regular files older than maxAge inside /work/in and /work/out across all or one channel.
+func (m *SandboxManager) PruneOldFiles(now time.Time, maxAge time.Duration, onlyChannel string) (SandboxCleanupStats, map[string][]string) {
+	var stats SandboxCleanupStats
+	if maxAge <= 0 {
+		return stats, nil
+	}
+	cutoff := now.Add(-maxAge)
+	channels := listPruneChannelTargets(m.rootDir, onlyChannel)
+	removedByChannel := make(map[string][]string)
+	for _, ch := range channels {
+		workDir := filepath.Join(m.rootDir, ch.dirName, "work")
+		fi, err := os.Stat(workDir)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		stats.ChannelsScanned++
+		for _, sub := range []string{"in", "out"} {
+			if rels := pruneOldFilesInSubdir(workDir, sub, cutoff, &stats); len(rels) > 0 {
+				removedByChannel[ch.metaKey] = append(removedByChannel[ch.metaKey], rels...)
+			}
+		}
+	}
+	return stats, removedByChannel
+}
+
+// ClearWorkSubdirs empties /work/in and/or /work/out for channelID while preserving both directories.
+func (m *SandboxManager) ClearWorkSubdirs(channelID string, clearIn, clearOut bool) (SandboxCleanupStats, error) {
+	var stats SandboxCleanupStats
+	if !clearIn && !clearOut {
+		return stats, nil
+	}
+	workDir, err := m.WorkDir(channelID)
+	if err != nil {
+		return stats, err
+	}
+	targets := make([]string, 0, 2)
+	if clearIn {
+		targets = append(targets, "in")
+	}
+	if clearOut {
+		targets = append(targets, "out")
+	}
+	for _, sub := range targets {
+		subDir := filepath.Join(workDir, sub)
+		if err := removeDirContents(subDir, &stats); err != nil {
+			return stats, err
+		}
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			return stats, err
+		}
+	}
+	stats.ChannelsScanned = 1
+	return stats, nil
+}
+
+func removeDirContents(dir string, stats *SandboxCleanupStats) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, ent := range entries {
+		p := filepath.Join(dir, ent.Name())
+		if ent.Type()&os.ModeSymlink != 0 {
+			if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+				return rmErr
+			}
+			continue
+		}
+		if ent.IsDir() {
+			if err := removeDirContents(p, stats); err != nil {
+				return err
+			}
+			if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+				return rmErr
+			}
+			stats.RemovedDirs++
+			continue
+		}
+		var sz int64
+		if info, iErr := ent.Info(); iErr == nil && info.Mode().IsRegular() {
+			sz = info.Size()
+		}
+		if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+			return rmErr
+		}
+		stats.RemovedFiles++
+		stats.RemovedBytes += sz
+	}
+	return nil
+}
+
+func pruneEmptyParentDirs(stopDir, startDir string) int {
+	stopClean := filepath.Clean(stopDir)
+	cur := filepath.Clean(startDir)
+	removed := 0
+	for cur != stopClean && strings.HasPrefix(cur, stopClean+string(filepath.Separator)) {
+		if os.Remove(cur) != nil {
+			break
+		}
+		removed++
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return removed
 }

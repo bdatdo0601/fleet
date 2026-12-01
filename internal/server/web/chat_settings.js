@@ -311,6 +311,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const sbCPUsIn = el("input", { type: "number", min: "1", max: "8", value: String(sbCfg.cpus ?? 4) });
   const sbMemIn = el("input", { type: "number", min: "256", max: "8192", step: "128", value: String(sbCfg.memory_mb ?? 4096) });
   const sbIdleIn = el("input", { type: "number", min: "1", max: "120", value: String(sbCfg.idle_minutes ?? 20) });
+  const sbRetentionIn = el("input", { type: "number", min: "0", max: "365", value: String(sbCfg.retention_days ?? 7) });
   const sbMaxFileIn = el("input", { type: "number", min: "1", max: "100", value: String(sbCfg.max_file_mb ?? 50) });
   const sbMaxActiveIn = el("input", { type: "number", min: "1", max: "3", value: String(sbCfg.max_active ?? 3) });
   const sbProfiles = new Set(sbCfg.profiles || []);
@@ -630,6 +631,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         field("CPUs (1-8)", sbCPUsIn),
         field("Memory MB (256-8192)", sbMemIn),
         field("Idle Auto-Stop (mins)", sbIdleIn),
+        field("Workspace Auto-Cleanup (days, 0 = off)", sbRetentionIn),
         field("Max File Size (MB)", sbMaxFileIn),
         field("Max Active VMs (1-3)", sbMaxActiveIn),
       ),
@@ -1167,6 +1169,10 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           cpus: Number.parseInt(sbCPUsIn.value || "4", 10) || 4,
           memory_mb: Number.parseInt(sbMemIn.value || "4096", 10) || 4096,
           idle_minutes: Number.parseInt(sbIdleIn.value || "20", 10) || 20,
+          retention_days: (() => {
+            const parsed = Number.parseInt(sbRetentionIn.value, 10);
+            return Number.isNaN(parsed) ? 7 : Math.min(365, Math.max(0, parsed));
+          })(),
           max_file_mb: Number.parseInt(sbMaxFileIn.value || "50", 10) || 50,
           max_active: Number.parseInt(sbMaxActiveIn.value || "3", 10) || 3,
           profiles: Object.entries(sbProfileChks)

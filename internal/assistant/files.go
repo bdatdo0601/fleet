@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func resolveJailedPath(root, cleanRel, escapeMsg string) (string, error) {
@@ -224,6 +225,11 @@ func copyFileReaderLimited(in io.Reader, dst string, maxBytes int64, mode os.Fil
 
 // SaveUploadedFile persists an uploaded channel file, enforces MaxFileMB, and stages a copy into /work/in/.
 func (e *Engine) SaveUploadedFile(channelID, origName, headerMIME string, r io.Reader) (AssistantFile, error) {
+	return e.SaveUploadedFileWithTopic(channelID, "", origName, headerMIME, r)
+}
+
+// SaveUploadedFileWithTopic persists an uploaded channel file, stages it in /work/in/, and records optional topic metadata.
+func (e *Engine) SaveUploadedFileWithTopic(channelID, topicID, origName, headerMIME string, r io.Reader) (AssistantFile, error) {
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
 	if _, err := e.store.GetChannel(channelID); err != nil {
 		return AssistantFile{}, err
@@ -272,6 +278,12 @@ func (e *Engine) SaveUploadedFile(channelID, origName, headerMIME string, r io.R
 	if sErr := e.stageFileToSandboxIn(channelID, dstPath, safeName); sErr != nil {
 		return AssistantFile{}, sErr
 	}
+	label := ""
+	origBase := filepath.Base(strings.ReplaceAll(strings.TrimSpace(origName), `\`, "/"))
+	if origBase != "" && origBase != "." && origBase != "/" && origBase != safeName {
+		label = origBase
+	}
+	_ = e.store.UpsertSandboxFileMeta(channelID, "in/"+safeName, topicID, "upload", rec.ID, label)
 	return rec, nil
 }
 
@@ -383,19 +395,22 @@ func (e *Engine) PublishSandboxFile(channelID, sandboxRelPath, title string) (As
 
 // SandboxWorkspaceListing reports files currently staged inside a channel's /work workspace.
 type SandboxWorkspaceListing struct {
-	Channel string            `json:"channel"`
-	Enabled bool              `json:"enabled"`
-	In      []SandboxFileInfo `json:"in"`
-	Out     []SandboxFileInfo `json:"out"`
-	Root    []SandboxFileInfo `json:"root"`
+	Channel       string            `json:"channel"`
+	TopicID       string            `json:"topic_id,omitempty"`
+	Enabled       bool              `json:"enabled"`
+	RetentionDays int               `json:"retention_days"`
+	TotalBytes    int64             `json:"total_bytes"`
+	In            []SandboxFileInfo `json:"in"`
+	Out           []SandboxFileInfo `json:"out"`
+	Root          []SandboxFileInfo `json:"root"`
 }
 
 // ImportVaultFileToSandbox copies a vault file into channel persistent storage and stages it in /work/in/.
-func (e *Engine) ImportVaultFileToSandbox(channelID, vaultName, vaultPath string) (AssistantFile, error) {
+func (e *Engine) ImportVaultFileToSandbox(channelID, topicID, vaultName, vaultPath string) (AssistantFile, error) {
 	if strings.TrimSpace(vaultPath) == "" {
 		return AssistantFile{}, newErr("vault_path is required", http.StatusBadRequest)
 	}
-	v, _, err := e.ResolveVault(vaultName)
+	v, mount, err := e.ResolveVault(vaultName)
 	if err != nil {
 		return AssistantFile{}, err
 	}
@@ -403,42 +418,118 @@ func (e *Engine) ImportVaultFileToSandbox(channelID, vaultName, vaultPath string
 	if err != nil {
 		return AssistantFile{}, err
 	}
-	return e.SaveUploadedFile(channelID, filepath.Base(vaultPath), "", bytes.NewReader(data))
+	rec, err := e.SaveUploadedFileWithTopic(channelID, topicID, filepath.Base(vaultPath), "", bytes.NewReader(data))
+	if err != nil {
+		return AssistantFile{}, err
+	}
+	vaultLabel := cmp.Or(mount.Name, strings.TrimSpace(vaultName), "agent") + ":" + strings.TrimSpace(vaultPath)
+	_ = e.store.UpsertSandboxFileMeta(channelID, "in/"+rec.Name, topicID, "vault", rec.ID, vaultLabel)
+	return rec, nil
 }
 
-// ListSandboxWorkspace returns files inside /work/in, /work/out, and /work root for channelID.
-func (e *Engine) ListSandboxWorkspace(channelID string) (SandboxWorkspaceListing, error) {
+func enrichWorkspaceItems(items []SandboxFileInfo, metaMap map[string]SandboxFileMeta) {
+	for i := range items {
+		m, ok := metaMap[items[i].Path]
+		if !ok {
+			continue
+		}
+		items[i].TopicID = m.TopicID
+		items[i].TopicSlug = m.TopicSlug
+		items[i].TopicTitle = m.TopicTitle
+		items[i].TopicStatus = m.TopicStatus
+		items[i].Source = m.Source
+		items[i].Label = m.Label
+	}
+}
+
+func filterWorkspaceItemsByTopic(items []SandboxFileInfo, topicFilter string) []SandboxFileInfo {
+	if topicFilter == "" {
+		return items
+	}
+	out := make([]SandboxFileInfo, 0, len(items))
+	for _, it := range items {
+		if topicFilter == "__unassigned__" {
+			if it.TopicID == "" {
+				out = append(out, it)
+			}
+			continue
+		}
+		if it.TopicID == topicFilter {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// ListSandboxWorkspace returns files inside /work/in, /work/out, and /work root for channelID, optionally filtered by topicFilter.
+func (e *Engine) ListSandboxWorkspace(channelID, topicFilter string) (SandboxWorkspaceListing, error) {
 	ch := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanFilter := strings.TrimSpace(topicFilter)
 	cfg := e.Config()
 	res := SandboxWorkspaceListing{
-		Channel: ch,
-		Enabled: cfg.Sandbox.Enabled && e.sandbox != nil,
-		In:      []SandboxFileInfo{},
-		Out:     []SandboxFileInfo{},
-		Root:    []SandboxFileInfo{},
+		Channel:       ch,
+		TopicID:       cleanFilter,
+		Enabled:       cfg.Sandbox.Enabled && e.sandbox != nil,
+		RetentionDays: effectiveSandboxRetentionDays(cfg.Sandbox),
+		In:            []SandboxFileInfo{},
+		Out:           []SandboxFileInfo{},
+		Root:          []SandboxFileInfo{},
 	}
 	if e.sandbox == nil {
 		return res, nil
 	}
-	if inFiles, err := e.sandbox.ListFiles(ch, "in"); err == nil {
-		res.In = inFiles
-	} else {
+	inFiles, err := e.sandbox.ListWorkSubdirFiles(ch, "in")
+	if err != nil {
 		return res, err
 	}
-	if outFiles, err := e.sandbox.ListFiles(ch, "out"); err == nil {
-		res.Out = outFiles
-	} else {
+	outFiles, err := e.sandbox.ListWorkSubdirFiles(ch, "out")
+	if err != nil {
 		return res, err
 	}
-	if rootFiles, err := e.sandbox.ListFiles(ch, "."); err == nil {
-		for _, item := range rootFiles {
-			if item.IsDir && (item.Path == "in" || item.Path == "out") {
-				continue
-			}
-			res.Root = append(res.Root, item)
+	rootFiles, err := e.sandbox.ListFiles(ch, ".")
+	if err != nil {
+		return res, err
+	}
+	var filteredRoot []SandboxFileInfo
+	for _, item := range rootFiles {
+		if item.IsDir && (item.Path == "in" || item.Path == "out") {
+			continue
 		}
-	} else {
-		return res, err
+		filteredRoot = append(filteredRoot, item)
+	}
+
+	metaMap, _ := e.store.ListSandboxFileMeta(ch)
+	enrichWorkspaceItems(inFiles, metaMap)
+	enrichWorkspaceItems(outFiles, metaMap)
+	enrichWorkspaceItems(filteredRoot, metaMap)
+
+	existingPaths := make(map[string]struct{}, len(inFiles)+len(outFiles)+len(filteredRoot))
+	for _, item := range inFiles {
+		existingPaths[item.Path] = struct{}{}
+	}
+	for _, item := range outFiles {
+		existingPaths[item.Path] = struct{}{}
+	}
+	for _, item := range filteredRoot {
+		existingPaths[item.Path] = struct{}{}
+	}
+	_ = e.store.PruneSandboxFileMetaMissing(ch, existingPaths)
+
+	res.In = filterWorkspaceItemsByTopic(inFiles, cleanFilter)
+	res.Out = filterWorkspaceItemsByTopic(outFiles, cleanFilter)
+	if filteredRoot != nil {
+		res.Root = filterWorkspaceItemsByTopic(filteredRoot, cleanFilter)
+	}
+	for _, item := range res.In {
+		res.TotalBytes += item.SizeBytes
+	}
+	for _, item := range res.Out {
+		res.TotalBytes += item.SizeBytes
+	}
+	for _, item := range res.Root {
+		if !item.IsDir {
+			res.TotalBytes += item.SizeBytes
+		}
 	}
 	return res, nil
 }
@@ -495,5 +586,117 @@ func (e *Engine) DeleteSandboxFile(channelID, relPath string) error {
 	if info.IsDir() {
 		return newErr("cannot delete a directory", http.StatusBadRequest)
 	}
-	return os.Remove(absPath)
+	if err := os.Remove(absPath); err != nil {
+		return err
+	}
+	if workDir, wErr := e.sandbox.WorkDir(ch); wErr == nil {
+		sub := "in"
+		if strings.HasPrefix(cleanRel, "out/") {
+			sub = "out"
+		}
+		pruneEmptyParentDirs(filepath.Join(workDir, sub), filepath.Dir(absPath))
+	}
+	_ = e.store.DeleteSandboxFileMeta(ch, cleanRel)
+	return nil
+}
+
+// CleanupSandboxWorkspace removes stale, input, output, or topic-scoped files from a channel's /work workspace.
+func (e *Engine) CleanupSandboxWorkspace(channelID, scope, topicID string, olderThanDays int) (SandboxCleanupStats, error) {
+	if e.sandbox == nil {
+		return SandboxCleanupStats{}, newErr("sandbox unavailable", http.StatusServiceUnavailable)
+	}
+	ch := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanScope := strings.ToLower(cmp.Or(strings.TrimSpace(scope), "stale"))
+	switch cleanScope {
+	case "stale":
+		days := olderThanDays
+		if days <= 0 {
+			days = effectiveSandboxRetentionDays(e.Config().Sandbox)
+		}
+		if days <= 0 {
+			days = DefaultSandboxRetentionDays
+		}
+		stats, removed := e.sandbox.PruneOldFiles(time.Now(), time.Duration(days)*24*time.Hour, ch)
+		for rmCh, rels := range removed {
+			_ = e.store.DeleteSandboxFileMeta(rmCh, rels...)
+		}
+		return stats, nil
+	case "in":
+		stats, err := e.sandbox.ClearWorkSubdirs(ch, true, false)
+		if err != nil {
+			return stats, err
+		}
+		_ = e.store.DeleteSandboxFileMetaByPrefix(ch, "in/")
+		return stats, nil
+	case "out":
+		stats, err := e.sandbox.ClearWorkSubdirs(ch, false, true)
+		if err != nil {
+			return stats, err
+		}
+		_ = e.store.DeleteSandboxFileMetaByPrefix(ch, "out/")
+		return stats, nil
+	case "all":
+		stats, err := e.sandbox.ClearWorkSubdirs(ch, true, true)
+		if err != nil {
+			return stats, err
+		}
+		_ = e.store.DeleteSandboxFileMetaByPrefix(ch, "in/")
+		_ = e.store.DeleteSandboxFileMetaByPrefix(ch, "out/")
+		return stats, nil
+	case "topic":
+		return e.cleanupSandboxTopicFiles(ch, topicID)
+	default:
+		return SandboxCleanupStats{}, newErr(fmt.Sprintf("invalid cleanup scope %q (expected stale, in, out, all, or topic)", scope), http.StatusBadRequest)
+	}
+}
+
+func (e *Engine) cleanupSandboxTopicFiles(ch, topicID string) (SandboxCleanupStats, error) {
+	cleanTopic := strings.TrimSpace(topicID)
+	if cleanTopic == "" {
+		return SandboxCleanupStats{}, newErr("topic_id is required when scope=topic", http.StatusBadRequest)
+	}
+	metaMap, err := e.store.ListSandboxFileMeta(ch)
+	if err != nil {
+		return SandboxCleanupStats{}, err
+	}
+	workDir, wErr := e.sandbox.WorkDir(ch)
+	var stats SandboxCleanupStats
+	stats.ChannelsScanned = 1
+	var removedRels []string
+	for rel, m := range metaMap {
+		if m.TopicID != cleanTopic || (!strings.HasPrefix(rel, "in/") && !strings.HasPrefix(rel, "out/")) {
+			continue
+		}
+		absPath, cleanRel, rErr := e.sandbox.ResolveWorkPath(ch, rel)
+		if rErr != nil {
+			continue
+		}
+		info, sErr := os.Stat(absPath)
+		if sErr != nil {
+			if os.IsNotExist(sErr) {
+				removedRels = append(removedRels, cleanRel)
+			}
+			continue
+		}
+		if info.IsDir() {
+			continue
+		}
+		if rmErr := os.Remove(absPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return stats, rmErr
+		}
+		stats.RemovedFiles++
+		stats.RemovedBytes += info.Size()
+		removedRels = append(removedRels, cleanRel)
+		if wErr == nil {
+			sub := "in"
+			if strings.HasPrefix(cleanRel, "out/") {
+				sub = "out"
+			}
+			stats.RemovedDirs += pruneEmptyParentDirs(filepath.Join(workDir, sub), filepath.Dir(absPath))
+		}
+	}
+	if len(removedRels) > 0 {
+		_ = e.store.DeleteSandboxFileMeta(ch, removedRels...)
+	}
+	return stats, nil
 }

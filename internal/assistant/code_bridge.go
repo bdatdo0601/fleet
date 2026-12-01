@@ -429,7 +429,7 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 		return nil, bErr
 	}
 	var unwrappedMedia []ContentPart
-	shaped := b.eng.unwrapToolOutputForCode(b.tctx.ChannelID, canonicalName, outStr, &unwrappedMedia)
+	shaped := b.eng.unwrapToolOutputForCode(b.tctx.ChannelID, b.tctx.TopicID, canonicalName, outStr, &unwrappedMedia)
 	if len(unwrappedMedia) > 0 {
 		appendVisionMediaParts(&b.media, unwrappedMedia)
 	}

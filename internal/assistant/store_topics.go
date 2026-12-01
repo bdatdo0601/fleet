@@ -937,7 +937,15 @@ func (s *Store) SetMessageTopic(msgID int64, topicID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`UPDATE assistant_messages SET topic_id = ? WHERE id = ?`, strings.TrimSpace(topicID), msgID)
+	cleanTopic := strings.TrimSpace(topicID)
+	if _, err := s.db.Exec(`UPDATE assistant_messages SET topic_id = ? WHERE id = ?`, cleanTopic, msgID); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(
+		`UPDATE assistant_sandbox_files SET topic_id = ?
+		 WHERE file_id != '' AND file_id IN (SELECT id FROM assistant_files WHERE message_id = ?)`,
+		cleanTopic, msgID,
+	)
 	return err
 }
 
@@ -960,6 +968,16 @@ func (s *Store) MoveMessageToTopic(msgID int64, newTopicID string) error {
 	if _, err := tx.Exec(
 		`UPDATE assistant_approvals SET topic_id = ?
 		 WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)`,
+		cleanTopic, msgID, msgID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_sandbox_files SET topic_id = ?
+		 WHERE file_id != '' AND file_id IN (
+		   SELECT id FROM assistant_files
+		   WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)
+		 )`,
 		cleanTopic, msgID, msgID,
 	); err != nil {
 		return err
@@ -1465,6 +1483,7 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		`UPDATE assistant_approvals SET topic_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_external_message_refs SET topic_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_topic_aliases SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_sandbox_files SET topic_id = ? WHERE topic_id = ?`,
 	} {
 		if _, err := tx.Exec(q, dst.ID, src.ID); err != nil {
 			return Topic{}, err

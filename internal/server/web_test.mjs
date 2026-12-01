@@ -60,6 +60,14 @@ import {
   sortTopicsForDrawer,
 } from "./web/chat_topics.js";
 import {
+  classifyWorkspaceFile,
+  collectWorkspaceTopics,
+  filterWorkspaceItems,
+  formatWorkspaceSourceLabel,
+  groupWorkspaceByTopic,
+  isTextPreviewableFile,
+} from "./web/chat_workspace.js";
+import {
   buildClientContextPayload,
   clearCachedLocation,
   formatLocationButtonState,
@@ -1875,4 +1883,93 @@ test("needs_user badges, channel option labels, and one-tap Dismiss choice butto
   assert.ok(appJS.includes("scheduleOverviewBadgeRefresh"), "expected app.js to refresh badges on topics_updated");
   const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
   assert.ok(chatJS.includes("chat-attention-strip") && chatJS.includes("chat-attention-pill"), "expected chat.js to render attention pill strip");
+});
+
+test("sandbox workspace helpers classify, filter, and group files by topic", () => {
+  const outPdf = {
+    path: "out/reports/q4-summary.pdf",
+    size_bytes: 20480,
+    mime_type: "application/pdf",
+    modified_at: "2026-12-01T14:00:00Z",
+    topic_id: "top-1",
+    topic_slug: "q4-audit",
+    topic_title: "Q4 Audit",
+    source: "published",
+  };
+  const inCsv = {
+    path: "in/ledger.csv",
+    size_bytes: 4096,
+    mime_type: "text/csv; charset=utf-8",
+    modified_at: "2026-12-01T13:00:00Z",
+    topic_id: "top-1",
+    topic_slug: "q4-audit",
+    topic_title: "Q4 Audit",
+    source: "upload",
+  };
+  const spillTxt = {
+    path: "in/out-abcdef123456.txt",
+    size_bytes: 12000,
+    mime_type: "text/plain",
+    modified_at: "2026-12-01T15:00:00Z",
+    topic_id: "top-2",
+    topic_slug: "inbox",
+    topic_title: "Inbox Triage",
+    source: "tool_output",
+    label: "mcp__gmail__search",
+  };
+  const orphanTxt = {
+    path: "in/notes.md",
+    size_bytes: 512,
+    mime_type: "text/markdown",
+    modified_at: "2026-12-01T12:00:00Z",
+  };
+
+  const pdfCls = classifyWorkspaceFile(outPdf);
+  assert.equal(pdfCls.direction, "out");
+  assert.equal(pdfCls.filename, "q4-summary.pdf");
+  assert.equal(pdfCls.folder, "reports/");
+  assert.equal(pdfCls.kind, "pdf");
+  assert.equal(pdfCls.kindLabel, "PDF");
+  assert.equal(pdfCls.isPDF, true);
+  assert.equal(pdfCls.isSpill, false);
+
+  const spillCls = classifyWorkspaceFile(spillTxt);
+  assert.equal(spillCls.isSpill, true);
+  assert.equal(spillCls.kind, "spill");
+  assert.equal(isTextPreviewableFile(inCsv), true);
+  assert.equal(isTextPreviewableFile(outPdf), false);
+  assert.equal(formatWorkspaceSourceLabel("tool_output"), "Tool spill");
+
+  const { topics, unassignedCount } = collectWorkspaceTopics({ out: [outPdf], in: [inCsv, spillTxt, orphanTxt], root: [] });
+  assert.equal(unassignedCount, 1);
+  assert.equal(topics.length, 2);
+  assert.equal(topics[0].id, "top-2");
+  assert.equal(topics[1].outCount, 1);
+  assert.equal(topics[1].inCount, 1);
+
+  const all = [outPdf, inCsv, spillTxt, orphanTxt];
+  // Spills hidden by default.
+  assert.deepEqual(
+    filterWorkspaceItems(all).map((x) => x.path),
+    ["out/reports/q4-summary.pdf", "in/ledger.csv", "in/notes.md"],
+  );
+  // Spills shown when includeSpills=true and searchable by label.
+  assert.deepEqual(
+    filterWorkspaceItems(all, { includeSpills: true, query: "gmail" }).map((x) => x.path),
+    ["in/out-abcdef123456.txt"],
+  );
+  // Unassigned filter.
+  assert.deepEqual(
+    filterWorkspaceItems(all, { topicFilter: "__unassigned__" }).map((x) => x.path),
+    ["in/notes.md"],
+  );
+
+  // Grouping puts focused topic first, Unassigned last, and outputs before inputs inside each group.
+  const groups = groupWorkspaceByTopic(all, { focusedTopicID: "top-1" });
+  assert.deepEqual(
+    groups.map((g) => g.key),
+    ["top-1", "top-2", "__unassigned__"],
+  );
+  assert.equal(groups[0].outputs.length, 1);
+  assert.equal(groups[0].inputs.length, 1);
 });

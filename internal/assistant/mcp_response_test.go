@@ -226,7 +226,7 @@ func TestToolOutputSpillAndPaginatedReadUTF8Safe(t *testing.T) {
 		},
 	})
 
-	shaped := eng.formatToolResultForLLM("general", "mcp__brave__brave_llm_context", string(wrapped))
+	shaped := eng.formatToolResultForLLM("general", "", "mcp__brave__brave_llm_context", string(wrapped))
 	if !utf8.ValidString(shaped) {
 		t.Fatalf("truncated output split a UTF-8 rune")
 	}
@@ -516,7 +516,7 @@ func TestMCPBinaryAndResourceStagingToSandbox(t *testing.T) {
 	})
 
 	var media []ContentPart
-	out := eng.formatToolResultForLLMWithMedia("general", "mcp__gmail__download", string(rawEnvelope), &media)
+	out := eng.formatToolResultForLLMWithMedia("general", "", "mcp__gmail__download", string(rawEnvelope), &media)
 	if !strings.Contains(out, "Downloaded attachments:") {
 		t.Fatalf("expected text part preserved, got %q", out)
 	}

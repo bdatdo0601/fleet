@@ -61,6 +61,8 @@ const (
 	DefaultSandboxCPUs            = 4
 	DefaultSandboxMemoryMB        = 4096
 	DefaultSandboxIdleMinutes     = 20
+	DefaultSandboxRetentionDays   = 7
+	MaxSandboxRetentionDays       = 365
 	DefaultSandboxMaxFileMB       = 50
 	DefaultSandboxMaxActive       = 3
 	DefaultSandboxMaxTimeoutSec   = 300
@@ -346,6 +348,7 @@ type SandboxConfig struct {
 	CPUs                   int      `json:"cpus,omitempty"`
 	MemoryMB               int      `json:"memory_mb,omitempty"`
 	IdleMinutes            int      `json:"idle_minutes,omitempty"`
+	RetentionDays          *int     `json:"retention_days,omitempty"`
 	MaxFileMB              int      `json:"max_file_mb,omitempty"`
 	MaxActive              int      `json:"max_active,omitempty"`
 	Profiles               []string `json:"profiles,omitempty"`
@@ -1143,6 +1146,13 @@ func ValidateCodeMode(mode string) error {
 	}
 }
 
+func effectiveSandboxRetentionDays(s SandboxConfig) int {
+	if s.RetentionDays == nil {
+		return DefaultSandboxRetentionDays
+	}
+	return min(max(*s.RetentionDays, 0), MaxSandboxRetentionDays)
+}
+
 func normalizeSandboxConfig(s SandboxConfig) SandboxConfig {
 	cleanMode := strings.ToLower(strings.TrimSpace(s.CodeMode))
 	if cleanMode == "" {
@@ -1173,6 +1183,8 @@ func normalizeSandboxConfig(s SandboxConfig) SandboxConfig {
 	} else {
 		s.IdleMinutes = min(max(s.IdleMinutes, 1), 120)
 	}
+	days := effectiveSandboxRetentionDays(s)
+	s.RetentionDays = &days
 	if s.MaxFileMB <= 0 {
 		s.MaxFileMB = DefaultSandboxMaxFileMB
 	} else {
@@ -1197,6 +1209,10 @@ func normalizeSandboxConfig(s SandboxConfig) SandboxConfig {
 
 func copySandboxConfig(s SandboxConfig) SandboxConfig {
 	cp := normalizeSandboxConfig(s)
+	if cp.RetentionDays != nil {
+		days := *cp.RetentionDays
+		cp.RetentionDays = &days
+	}
 	if len(cp.Profiles) > 0 {
 		cp.Profiles = append([]string(nil), cp.Profiles...)
 	}
