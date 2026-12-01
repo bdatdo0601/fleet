@@ -300,6 +300,14 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
 
   const sbCfg = cfg.sandbox || {};
   const sbEnabledChk = el("input", { type: "checkbox", checked: Boolean(sbCfg.enabled) });
+  const sbCodeModeSel = el(
+    "select",
+    {},
+    el("option", { value: "code_only", text: "Code Only (Default)", selected: (sbCfg.code_mode || "code_only") === "code_only" }),
+    el("option", { value: "hybrid", text: "Hybrid (Direct + Code)", selected: sbCfg.code_mode === "hybrid" }),
+    el("option", { value: "off", text: "Off (Direct Tools Only)", selected: sbCfg.code_mode === "off" }),
+  );
+  const sbCodeAprTimeoutIn = el("input", { type: "number", min: "15", max: "600", value: String(sbCfg.code_approval_timeout_sec ?? 120) });
   const sbCPUsIn = el("input", { type: "number", min: "1", max: "8", value: String(sbCfg.cpus ?? 4) });
   const sbMemIn = el("input", { type: "number", min: "256", max: "8192", step: "128", value: String(sbCfg.memory_mb ?? 4096) });
   const sbIdleIn = el("input", { type: "number", min: "1", max: "120", value: String(sbCfg.idle_minutes ?? 20) });
@@ -617,6 +625,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
       el(
         "div",
         { className: "grid-2" },
+        field("Tool Calling Mode", sbCodeModeSel),
+        field("Live Approval Wait Timeout (s, 15-600)", sbCodeAprTimeoutIn),
         field("CPUs (1-8)", sbCPUsIn),
         field("Memory MB (256-8192)", sbMemIn),
         field("Idle Auto-Stop (mins)", sbIdleIn),
@@ -1152,6 +1162,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         sandbox: {
           ...sbCfg,
           enabled: sbEnabledChk.checked,
+          code_mode: sbCodeModeSel.value || "code_only",
+          code_approval_timeout_sec: Number.parseInt(sbCodeAprTimeoutIn.value || "120", 10) || 120,
           cpus: Number.parseInt(sbCPUsIn.value || "4", 10) || 4,
           memory_mb: Number.parseInt(sbMemIn.value || "4096", 10) || 4096,
           idle_minutes: Number.parseInt(sbIdleIn.value || "20", 10) || 20,

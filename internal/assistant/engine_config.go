@@ -54,7 +54,8 @@ func isZeroDiscordConfig(d DiscordConfig) bool {
 }
 
 func isZeroSandboxConfig(s SandboxConfig) bool {
-	return !s.Enabled && s.Image == "" && s.BaseImage == "" && s.Network == "" &&
+	return !s.Enabled && s.CodeMode == "" && s.CodeApprovalTimeoutSec == 0 &&
+		s.Image == "" && s.BaseImage == "" && s.Network == "" &&
 		s.CPUs == 0 && s.MemoryMB == 0 && s.IdleMinutes == 0 && s.MaxFileMB == 0 &&
 		s.MaxActive == 0 && len(s.Profiles) == 0 &&
 		len(s.ExtraAptPackages) == 0 && len(s.ExtraPipPackages) == 0
@@ -229,6 +230,9 @@ func (e *Engine) UpdateConfig(next Config, clearAPIKey bool) (ConfigView, error)
 
 func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, error) {
 	next = mergePreservedConfig(e.Config(), next, clearAPIKey)
+	if err := ValidateCodeMode(next.Sandbox.CodeMode); err != nil {
+		return ConfigView{}, err
+	}
 	if err := validateSandboxPackages(next.Sandbox); err != nil {
 		return ConfigView{}, err
 	}

@@ -153,13 +153,28 @@ type toolExecContext struct {
 	ChannelID    string
 	TopicID      string
 	Source       string
+	Model        string
+	Round        int
 	Config       Config
 	BypassHITL   bool
 	SandboxMode  string
 	Widgets      *[]WidgetPayload
 	PendingMedia *[]ContentPart
+	Steps        *[]ToolStep
+	StepsMu      *sync.Mutex
 	Published    *publishedPathTracker
 	ToolsDirty   *atomic.Bool
+}
+
+func (t *toolExecContext) appendStep(step ToolStep) {
+	if t == nil || t.Steps == nil {
+		return
+	}
+	if t.StepsMu != nil {
+		t.StepsMu.Lock()
+		defer t.StepsMu.Unlock()
+	}
+	*t.Steps = append(*t.Steps, step)
 }
 
 type approvalRequiredError struct {
@@ -204,6 +219,21 @@ func (e *Engine) buildToolSpecs(ctx context.Context, channelID, topicID string) 
 }
 
 func (e *Engine) buildToolSpecsForMode(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
+	cfg := e.Config()
+	mode := effectiveCodeMode(cfg, sandboxMode)
+	switch mode {
+	case CodeModeOnly:
+		specs := codeModeToolSpecs()
+		return append(specs, sandboxLifecycleToolSpecs()...)
+	case CodeModeHybrid:
+		specs := e.buildDirectToolSpecs(ctx, channelID, topicID, sandboxMode)
+		return append(specs, codeModeToolSpecs()...)
+	default:
+		return e.buildDirectToolSpecs(ctx, channelID, topicID, sandboxMode)
+	}
+}
+
+func (e *Engine) buildDirectToolSpecs(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
 	cfg := e.Config()
 	specs := fleetToolSpecs()
 	specs = append(specs, configToolSpecs()...)
@@ -586,6 +616,9 @@ func isMCPManageTool(name string) bool {
 }
 
 func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+	if name == "tools_search" || name == "tools_info" || name == "code_exec" {
+		return e.dispatchCodeModeTool(ctx, name, args, rawArgs, tctx)
+	}
 	if name == "escalate_to_general" {
 		return e.execEscalateToGeneralTool(ctx, args)
 	}
@@ -1710,17 +1743,26 @@ func (e *Engine) execFleetMemoryProposalsTool(args map[string]any) (any, error) 
 }
 
 func strSliceArg(m map[string]any, key string) []string {
-	raw, ok := m[key].([]any)
-	if !ok {
+	switch raw := m[key].(type) {
+	case []string:
+		out := make([]string, 0, len(raw))
+		for _, s := range raw {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, it := range raw {
+			if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	default:
 		return nil
 	}
-	out := make([]string, 0, len(raw))
-	for _, it := range raw {
-		if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
-			out = append(out, strings.TrimSpace(s))
-		}
-	}
-	return out
 }
 
 func strMapArg(m map[string]any, key string) map[string]string {

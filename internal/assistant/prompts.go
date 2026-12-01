@@ -372,6 +372,9 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 		if sbSection := buildSandboxPromptSection(cfg); sbSection != "" {
 			sysStatic.WriteString(sbSection)
 		}
+		if cmSection := buildCodeModePromptSection(cfg, effectiveCodeMode(cfg, sandboxMode)); cmSection != "" {
+			sysStatic.WriteString(cmSection)
+		}
 	}
 	if hostSection := buildHostAccessPromptSection(cfg); hostSection != "" {
 		sysStatic.WriteString(hostSection)

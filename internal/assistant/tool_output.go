@@ -249,16 +249,20 @@ func (e *Engine) formatToolResultForLLM(channelID, toolName, raw string) string 
 	return e.formatToolResultForLLMWithMedia(channelID, toolName, raw, nil)
 }
 
+func (e *Engine) unwrapToolOutputForCode(channelID, toolName, raw string, pendingMedia *[]ContentPart) string {
+	if !strings.HasPrefix(toolName, "mcp__") {
+		return raw
+	}
+	return unwrapMCPToolResultWithMedia(raw, func(kind, uri, mimeType, b64 string) string {
+		return e.stageMCPBinaryContent(channelID, kind, uri, mimeType, b64, pendingMedia)
+	})
+}
+
 func (e *Engine) formatToolResultForLLMWithMedia(channelID, toolName, raw string, pendingMedia *[]ContentPart) string {
 	if toolName == "tool_output_read" {
 		return raw
 	}
-	shaped := raw
-	if strings.HasPrefix(toolName, "mcp__") {
-		shaped = unwrapMCPToolResultWithMedia(raw, func(kind, uri, mimeType, b64 string) string {
-			return e.stageMCPBinaryContent(channelID, kind, uri, mimeType, b64, pendingMedia)
-		})
-	}
+	shaped := e.unwrapToolOutputForCode(channelID, toolName, raw, pendingMedia)
 	if len(shaped) <= defaultToolResultMaxBytes {
 		return shaped
 	}

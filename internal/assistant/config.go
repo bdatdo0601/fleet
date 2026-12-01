@@ -52,16 +52,23 @@ const (
 	DefaultFrontierGrantIdleMinutes = 25
 	DefaultDecisionTimeoutMS        = 2000
 
-	DefaultSandboxImage         = "fleet-sandbox:latest"
-	DefaultSandboxBaseImage     = "fleet-sandbox:base"
-	DefaultSandboxNetwork       = "fleet-sandbox-offline"
-	DefaultSandboxSubnet        = "192.168.127.0/24"
-	DefaultSandboxCPUs          = 4
-	DefaultSandboxMemoryMB      = 4096
-	DefaultSandboxIdleMinutes   = 20
-	DefaultSandboxMaxFileMB     = 50
-	DefaultSandboxMaxActive     = 3
-	DefaultSandboxMaxTimeoutSec = 300
+	DefaultSandboxImage           = "fleet-sandbox:latest"
+	DefaultSandboxBaseImage       = "fleet-sandbox:base"
+	DefaultSandboxNetwork         = "fleet-sandbox-offline"
+	DefaultSandboxSubnet          = "192.168.127.0/24"
+	DefaultSandboxCPUs            = 4
+	DefaultSandboxMemoryMB        = 4096
+	DefaultSandboxIdleMinutes     = 20
+	DefaultSandboxMaxFileMB       = 50
+	DefaultSandboxMaxActive       = 3
+	DefaultSandboxMaxTimeoutSec   = 300
+	CodeModeOff                   = "off"
+	CodeModeHybrid                = "hybrid"
+	CodeModeOnly                  = "code_only"
+	DefaultCodeMode               = CodeModeOnly
+	DefaultCodeApprovalTimeoutSec = 120
+	MinCodeApprovalTimeoutSec     = 15
+	MaxCodeApprovalTimeoutSec     = 600
 
 	DefaultTopicAutoArchiveMinutes = 60
 	DefaultTopicAutoArchiveProb    = 0.70
@@ -328,18 +335,20 @@ type TranscribeConfig struct {
 
 // SandboxConfig configures the assistant's disposable Apple container micro-VM sandbox.
 type SandboxConfig struct {
-	Enabled          bool     `json:"enabled"`
-	Image            string   `json:"image,omitempty"`
-	BaseImage        string   `json:"base_image,omitempty"`
-	Network          string   `json:"network,omitempty"`
-	CPUs             int      `json:"cpus,omitempty"`
-	MemoryMB         int      `json:"memory_mb,omitempty"`
-	IdleMinutes      int      `json:"idle_minutes,omitempty"`
-	MaxFileMB        int      `json:"max_file_mb,omitempty"`
-	MaxActive        int      `json:"max_active,omitempty"`
-	Profiles         []string `json:"profiles,omitempty"`
-	ExtraAptPackages []string `json:"extra_apt_packages,omitempty"`
-	ExtraPipPackages []string `json:"extra_pip_packages,omitempty"`
+	Enabled                bool     `json:"enabled"`
+	CodeMode               string   `json:"code_mode,omitempty"`
+	CodeApprovalTimeoutSec int      `json:"code_approval_timeout_sec,omitempty"`
+	Image                  string   `json:"image,omitempty"`
+	BaseImage              string   `json:"base_image,omitempty"`
+	Network                string   `json:"network,omitempty"`
+	CPUs                   int      `json:"cpus,omitempty"`
+	MemoryMB               int      `json:"memory_mb,omitempty"`
+	IdleMinutes            int      `json:"idle_minutes,omitempty"`
+	MaxFileMB              int      `json:"max_file_mb,omitempty"`
+	MaxActive              int      `json:"max_active,omitempty"`
+	Profiles               []string `json:"profiles,omitempty"`
+	ExtraAptPackages       []string `json:"extra_apt_packages,omitempty"`
+	ExtraPipPackages       []string `json:"extra_pip_packages,omitempty"`
 }
 
 // HostPathMount configures one explicitly allowlisted host directory for scoped file/exec tools.
@@ -1107,7 +1116,43 @@ func normalizeStringList(items []string) []string {
 	return out
 }
 
+// NormalizeCodeMode normalizes an assistant tool calling code mode string, defaulting empty or unknown values to code_only.
+func NormalizeCodeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case CodeModeOff:
+		return CodeModeOff
+	case CodeModeHybrid:
+		return CodeModeHybrid
+	case "", CodeModeOnly:
+		return CodeModeOnly
+	default:
+		return DefaultCodeMode
+	}
+}
+
+// ValidateCodeMode checks whether mode is an accepted SandboxConfig.CodeMode value.
+func ValidateCodeMode(mode string) error {
+	clean := strings.ToLower(strings.TrimSpace(mode))
+	switch clean {
+	case "", CodeModeOff, CodeModeHybrid, CodeModeOnly:
+		return nil
+	default:
+		return newErr(fmt.Sprintf("invalid sandbox.code_mode %q (valid: code_only, hybrid, off)", mode), http.StatusBadRequest)
+	}
+}
+
 func normalizeSandboxConfig(s SandboxConfig) SandboxConfig {
+	cleanMode := strings.ToLower(strings.TrimSpace(s.CodeMode))
+	if cleanMode == "" {
+		s.CodeMode = DefaultCodeMode
+	} else {
+		s.CodeMode = cleanMode
+	}
+	if s.CodeApprovalTimeoutSec <= 0 {
+		s.CodeApprovalTimeoutSec = DefaultCodeApprovalTimeoutSec
+	} else {
+		s.CodeApprovalTimeoutSec = min(max(s.CodeApprovalTimeoutSec, MinCodeApprovalTimeoutSec), MaxCodeApprovalTimeoutSec)
+	}
 	s.Image = cmp.Or(strings.TrimSpace(s.Image), DefaultSandboxImage)
 	s.BaseImage = cmp.Or(strings.TrimSpace(s.BaseImage), DefaultSandboxBaseImage)
 	s.Network = cmp.Or(strings.TrimSpace(s.Network), DefaultSandboxNetwork)

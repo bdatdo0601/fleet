@@ -238,20 +238,30 @@ type Engine struct {
 	discordMaxUploadBytes int64
 	discordReloadCh       chan struct{}
 
-	notifyCh       chan struct{}
-	localSem       chan struct{}
-	archiveMu      sync.Mutex
-	archiveRun     bool
-	titleMu        sync.Mutex
-	titleRefining  map[string]bool
-	geoMu          sync.Mutex
-	geoCache       map[string]geoCacheEntry
-	runMu          sync.Mutex
-	activeRuns     map[string]*activeRunEntry
-	activeMCPMu    sync.RWMutex
-	activeMCP      map[string]map[string]bool
-	credHTTPClient *http.Client
-	wg             sync.WaitGroup
+	notifyCh                    chan struct{}
+	localSem                    chan struct{}
+	archiveMu                   sync.Mutex
+	archiveRun                  bool
+	titleMu                     sync.Mutex
+	titleRefining               map[string]bool
+	geoMu                       sync.Mutex
+	geoCache                    map[string]geoCacheEntry
+	runMu                       sync.Mutex
+	activeRuns                  map[string]*activeRunEntry
+	activeMCPMu                 sync.RWMutex
+	activeMCP                   map[string]map[string]bool
+	codeAprMu                   sync.Mutex
+	codeAprWaiters              map[string]chan codeApprovalDecision
+	codeApprovalTimeoutOverride time.Duration
+	credHTTPClient              *http.Client
+	wg                          sync.WaitGroup
+}
+
+type codeApprovalDecision struct {
+	Approved bool
+	Scope    string
+	Choice   string
+	Note     string
 }
 
 // Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
@@ -311,6 +321,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		titleRefining:      make(map[string]bool),
 		activeRuns:         make(map[string]*activeRunEntry),
 		activeMCP:          make(map[string]map[string]bool),
+		codeAprWaiters:     make(map[string]chan codeApprovalDecision),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
@@ -925,6 +936,40 @@ func normalizeStringListOrdered(items []string) []string {
 	return out
 }
 
+func (e *Engine) registerCodeApprovalWaiter(approvalID string) <-chan codeApprovalDecision {
+	ch := make(chan codeApprovalDecision, 1)
+	e.codeAprMu.Lock()
+	if e.codeAprWaiters == nil {
+		e.codeAprWaiters = make(map[string]chan codeApprovalDecision)
+	}
+	e.codeAprWaiters[approvalID] = ch
+	e.codeAprMu.Unlock()
+	return ch
+}
+
+func (e *Engine) unregisterCodeApprovalWaiter(approvalID string) {
+	e.codeAprMu.Lock()
+	delete(e.codeAprWaiters, approvalID)
+	e.codeAprMu.Unlock()
+}
+
+func (e *Engine) deliverCodeApprovalDecision(approvalID string, dec codeApprovalDecision) bool {
+	e.codeAprMu.Lock()
+	ch, ok := e.codeAprWaiters[approvalID]
+	if ok {
+		delete(e.codeAprWaiters, approvalID)
+	}
+	e.codeAprMu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- dec:
+	default:
+	}
+	return true
+}
+
 // DecideApproval resolves a pending HITL approval and queues worker resumption.
 func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval, error) {
 	return e.DecideApprovalWithScope(id, approve, "", note)
@@ -951,6 +996,14 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	}
 	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
+		Approved: approve,
+		Scope:    cleanScope,
+		Choice:   rawChoice,
+		Note:     storedNote,
+	}) {
+		return apr, nil
+	}
 	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, map[string]any{
 		"approval_id": apr.ID,
 		"approved":    approve,
@@ -2310,11 +2363,12 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 }
 
 type toolBatchOutcome struct {
-	outStr  string
-	execErr error
-	widgets []WidgetPayload
-	media   []ContentPart
-	step    ToolStep
+	outStr       string
+	execErr      error
+	widgets      []WidgetPayload
+	media        []ContentPart
+	bridgedSteps []ToolStep
+	step         ToolStep
 }
 
 func isSensitiveArgKey(key string) bool {
@@ -2446,6 +2500,20 @@ func summarizeToolCallArgs(toolName, argsJSON string) string {
 	switch toolName {
 	case "host_exec", "sandbox_exec", "exec":
 		return summarizeExecToolArgs(parsed)
+	case "code_exec":
+		lang := normalizeCodeLang(strArg(parsed, "lang"))
+		firstLine := ""
+		for line := range strings.SplitSeq(strings.ReplaceAll(strArg(parsed, "code"), "\r\n", "\n"), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				firstLine = trimmed
+				break
+			}
+		}
+		if firstLine == "" {
+			return lang
+		}
+		return cleanToolArgSummary(lang + ": " + firstLine)
 	case "host_read_file", "host_write_file", "host_edit_file", "read_file", "write_file", "list_files":
 		if s, ok := summarizeFileToolArgs(parsed); ok {
 			return s
@@ -2517,9 +2585,15 @@ func (e *Engine) executeSingleToolCall(
 	})
 	var localWidgets []WidgetPayload
 	var localMedia []ContentPart
+	var localSteps []ToolStep
+	var localStepsMu sync.Mutex
 	localCtx := *tctx
+	localCtx.Model = model
+	localCtx.Round = roundNum
 	localCtx.Widgets = &localWidgets
 	localCtx.PendingMedia = &localMedia
+	localCtx.Steps = &localSteps
+	localCtx.StepsMu = &localStepsMu
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
 	durMs := time.Since(startedAt).Milliseconds()
 	status := "ok"
@@ -2576,7 +2650,7 @@ func (e *Engine) executeSingleToolCall(
 			"tool_calls":  toolCount,
 		},
 	})
-	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, media: localMedia, step: step}
+	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, media: localMedia, bridgedSteps: localSteps, step: step}
 }
 
 func (e *Engine) executeToolBatch(
@@ -2615,6 +2689,9 @@ func (e *Engine) executeToolBatch(
 	var batchMedia []ContentPart
 	for i, tc := range calls {
 		res := outcomes[i]
+		if len(res.bridgedSteps) > 0 {
+			batchSteps = append(batchSteps, res.bridgedSteps...)
+		}
 		batchSteps = append(batchSteps, res.step)
 		if len(res.widgets) > 0 && tctx.Widgets != nil {
 			*tctx.Widgets = append(*tctx.Widgets, res.widgets...)

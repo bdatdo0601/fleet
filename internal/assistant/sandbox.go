@@ -63,6 +63,9 @@ RUN UV_COMPILE_BYTECODE=0 UV_LINK_MODE=copy uv pip install --system --no-cache \
     matplotlib \
     pillow \
     tabulate
+
+RUN BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash \
+    && chmod 755 /usr/local/bin/bun
 `
 
 	sandboxFooter = `
@@ -71,7 +74,7 @@ RUN groupadd -g 1000 sandbox && useradd -m -u 1000 -g 1000 -s /bin/sh sandbox \
 
 USER sandbox
 WORKDIR /work
-ENV HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib
+ENV HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib BUN_INSTALL_CACHE_DIR=/tmp/bun-cache TMPDIR=/tmp
 `
 
 	// DefaultSandboxContainerfile defines the pre-baked document, data, OCR, and chart toolkit for the assistant sandbox.
@@ -170,14 +173,16 @@ type SandboxRawResult struct {
 
 // SandboxExecRequest describes an assistant-requested script or shell execution.
 type SandboxExecRequest struct {
-	Script       string
-	Command      string
-	Lang         string
-	Workdir      string
-	TimeoutSec   int
-	Internet     bool
-	AllowedHosts []string
-	Reason       string
+	Script          string
+	Command         string
+	Lang            string
+	Workdir         string
+	TimeoutSec      int
+	Internet        bool
+	AllowedHosts    []string
+	Reason          string
+	ExtraEnv        []string
+	ExternalTimeout bool
 }
 
 // SandboxExecResult reports execution output, new files under /work/out, and contacted hosts.
@@ -813,8 +818,16 @@ func randomScriptTag() string {
 	return hex.EncodeToString(b[:])
 }
 
+// SandboxBridgeReadyFunc prepares host-side bridge resources once the sandbox container and gateway IP are active.
+type SandboxBridgeReadyFunc func(ctx context.Context, gatewayIP, workDir string) (extraEnv []string, cleanup func(), err error)
+
 // Exec runs an inline script or shell command inside the channel sandbox micro-VM.
 func (m *SandboxManager) Exec(ctx context.Context, cfg SandboxConfig, channelID string, req SandboxExecRequest) (SandboxExecResult, error) {
+	return m.ExecWithBridge(ctx, cfg, channelID, req, nil)
+}
+
+// ExecWithBridge runs a script inside the channel sandbox micro-VM with an optional host-side bridge setup callback.
+func (m *SandboxManager) ExecWithBridge(ctx context.Context, cfg SandboxConfig, channelID string, req SandboxExecRequest, onReady SandboxBridgeReadyFunc) (SandboxExecResult, error) {
 	if !cfg.Enabled {
 		return SandboxExecResult{}, newErr("sandbox is disabled; enable it in Assistant Settings", http.StatusBadRequest)
 	}
@@ -837,35 +850,19 @@ func (m *SandboxManager) Exec(ctx context.Context, cfg SandboxConfig, channelID 
 		m.mu.Unlock()
 	}()
 
-	workDir, err := m.WorkDir(channelID)
+	workDir, execWorkdir, err := m.resolveExecWorkdir(channelID, req.Workdir)
 	if err != nil {
 		return SandboxExecResult{}, err
 	}
-	execWorkdir := "/work"
-	if wd := strings.TrimSpace(req.Workdir); wd != "" {
-		_, cleanWD, wdErr := m.ResolveWorkPath(channelID, wd)
-		if wdErr != nil {
-			return SandboxExecResult{}, wdErr
-		}
-		if cleanWD != "." {
-			execWorkdir = "/work/" + cleanWD
-		}
+	envVars, proxy, envCleanup, err := prepareSandboxExecEnv(ctx, gatewayIP, workDir, req, onReady)
+	if err != nil {
+		return SandboxExecResult{}, err
 	}
-
-	var envVars []string
-	var proxy *EgressProxy
-	if req.Internet {
-		proxy, err = StartEgressProxy(net.JoinHostPort(gatewayIP, "0"), req.AllowedHosts, nil)
-		if err != nil {
-			return SandboxExecResult{}, fmt.Errorf("start sandbox egress proxy: %w", err)
-		}
+	if proxy != nil {
 		defer func() { _ = proxy.Close() }()
-		pURL := proxy.ProxyURL()
-		envVars = append(envVars,
-			"HTTP_PROXY="+pURL, "HTTPS_PROXY="+pURL,
-			"http_proxy="+pURL, "https_proxy="+pURL,
-			"NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1",
-		)
+	}
+	if envCleanup != nil {
+		defer envCleanup()
 	}
 
 	cmdArgs, cleanup, err := prepareSandboxCommand(workDir, req)
@@ -876,16 +873,76 @@ func (m *SandboxManager) Exec(ctx context.Context, cfg SandboxConfig, channelID 
 		defer cleanup()
 	}
 
+	return m.runContainerCommand(ctx, containerName, execWorkdir, workDir, cmdArgs, envVars, req, proxy)
+}
+
+func (m *SandboxManager) resolveExecWorkdir(channelID, workdir string) (workDir, execWorkdir string, err error) {
+	workDir, err = m.WorkDir(channelID)
+	if err != nil {
+		return "", "", err
+	}
+	execWorkdir = "/work"
+	if wd := strings.TrimSpace(workdir); wd != "" {
+		_, cleanWD, wdErr := m.ResolveWorkPath(channelID, wd)
+		if wdErr != nil {
+			return "", "", wdErr
+		}
+		if cleanWD != "." {
+			execWorkdir = "/work/" + cleanWD
+		}
+	}
+	return workDir, execWorkdir, nil
+}
+
+func prepareSandboxExecEnv(ctx context.Context, gatewayIP, workDir string, req SandboxExecRequest, onReady SandboxBridgeReadyFunc) (envVars []string, proxy *EgressProxy, cleanup func(), err error) {
+	envVars = append(envVars, req.ExtraEnv...)
+	if req.Internet {
+		proxy, err = StartEgressProxy(net.JoinHostPort(gatewayIP, "0"), req.AllowedHosts, nil)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("start sandbox egress proxy: %w", err)
+		}
+		pURL := proxy.ProxyURL()
+		envVars = append(envVars,
+			"HTTP_PROXY="+pURL, "HTTPS_PROXY="+pURL,
+			"http_proxy="+pURL, "https_proxy="+pURL,
+			"NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1",
+		)
+	}
+	if onReady != nil {
+		bridgeEnv, bridgeCleanup, bErr := onReady(ctx, gatewayIP, workDir)
+		if bErr != nil {
+			if proxy != nil {
+				_ = proxy.Close()
+			}
+			return nil, nil, nil, bErr
+		}
+		envVars = append(envVars, bridgeEnv...)
+		cleanup = bridgeCleanup
+	}
+	return envVars, proxy, cleanup, nil
+}
+
+func (m *SandboxManager) runContainerCommand(
+	ctx context.Context,
+	containerName, execWorkdir, workDir string,
+	cmdArgs, envVars []string,
+	req SandboxExecRequest,
+	proxy *EgressProxy,
+) (SandboxExecResult, error) {
 	outDir := filepath.Join(workDir, "out")
 	before := snapshotDirMtimes(outDir)
 
-	timeoutSec := req.TimeoutSec
-	if timeoutSec <= 0 {
-		timeoutSec = 30
+	runCtx := ctx
+	if !req.ExternalTimeout {
+		timeoutSec := req.TimeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = 30
+		}
+		timeoutSec = min(timeoutSec, DefaultSandboxMaxTimeoutSec)
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+		defer cancel()
 	}
-	timeoutSec = min(timeoutSec, DefaultSandboxMaxTimeoutSec)
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
 
 	raw, execErr := m.runner.ExecContainer(runCtx, SandboxExecOpts{
 		Name:    containerName,
@@ -922,18 +979,24 @@ func (m *SandboxManager) Exec(ctx context.Context, cfg SandboxConfig, channelID 
 func prepareSandboxCommand(workDir string, req SandboxExecRequest) (cmdArgs []string, cleanup func(), err error) {
 	if script := strings.TrimSpace(req.Script); script != "" {
 		lang := strings.ToLower(cmp.Or(strings.TrimSpace(req.Lang), "python"))
-		ext := ".py"
-		interp := "python3"
-		if lang == "sh" || lang == "bash" {
-			ext = ".sh"
-			interp = "sh"
-		} else if lang != "python" && lang != "python3" {
-			return nil, nil, newErr(fmt.Sprintf("unsupported script lang %q (use python or sh)", req.Lang), http.StatusBadRequest)
+		var ext, interp, subcmd string
+		switch lang {
+		case "python", "python3":
+			ext, interp = ".py", "python3"
+		case "sh", "bash":
+			ext, interp = ".sh", "sh"
+		case "ts", "typescript", "js", "javascript":
+			ext, interp, subcmd = ".ts", "bun", "run"
+		default:
+			return nil, nil, newErr(fmt.Sprintf("unsupported script lang %q (use python, ts, or sh)", req.Lang), http.StatusBadRequest)
 		}
 		name := ".fleet_run_" + randomScriptTag() + ext
 		hostScript := filepath.Join(workDir, name)
 		if wErr := os.WriteFile(hostScript, []byte(req.Script), 0o644); wErr != nil {
 			return nil, nil, wErr
+		}
+		if subcmd != "" {
+			return []string{interp, subcmd, "/work/" + name}, func() { _ = os.Remove(hostScript) }, nil
 		}
 		return []string{interp, "/work/" + name}, func() { _ = os.Remove(hostScript) }, nil
 	}

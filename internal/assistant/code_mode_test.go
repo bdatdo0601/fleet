@@ -1,0 +1,748 @@
+package assistant
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type localProcessSandboxRunner struct {
+	*mockSandboxRunner
+	workDirByContainer map[string]string
+	mu                 sync.Mutex
+}
+
+func newLocalProcessSandboxRunner() *localProcessSandboxRunner {
+	return &localProcessSandboxRunner{
+		mockSandboxRunner:  newMockSandboxRunner(),
+		workDirByContainer: make(map[string]string),
+	}
+}
+
+func (r *localProcessSandboxRunner) StartContainer(ctx context.Context, opts SandboxStartOpts) error {
+	r.mu.Lock()
+	r.workDirByContainer[opts.Name] = opts.WorkDir
+	r.mu.Unlock()
+	return r.mockSandboxRunner.StartContainer(ctx, opts)
+}
+
+func (r *localProcessSandboxRunner) ExecContainer(ctx context.Context, opts SandboxExecOpts) (SandboxRawResult, error) {
+	r.mu.Lock()
+	workDir := r.workDirByContainer[opts.Name]
+	r.mu.Unlock()
+	if workDir == "" {
+		return SandboxRawResult{}, newErr("missing container workDir for "+opts.Name, http.StatusInternalServerError)
+	}
+
+	rewrite := func(s string) string {
+		return strings.ReplaceAll(s, "/work/", workDir+"/")
+	}
+
+	args := make([]string, len(opts.Command))
+	for i, a := range opts.Command {
+		args[i] = rewrite(a)
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = workDir
+	env := append([]string{}, os.Environ()...)
+	for _, kv := range opts.Env {
+		env = append(env, rewrite(kv))
+	}
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			return SandboxRawResult{}, err
+		}
+	}
+	return SandboxRawResult{
+		ExitCode: exitCode,
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
+	}, nil
+}
+
+func setupCodeModeTestEngine(t *testing.T, autoApprove bool) (*Engine, *localProcessSandboxRunner, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), vaultDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	runner := newLocalProcessSandboxRunner()
+	eng.SetSandboxRunner(runner)
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.AutoApprove = autoApprove
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	return eng, runner, vaultDir
+}
+
+func TestCodeModeConfigDefaultsValidationAndFallback(t *testing.T) {
+	def := DefaultConfig()
+	if def.Sandbox.CodeMode != CodeModeOnly {
+		t.Fatalf("expected default CodeMode=%q, got %q", CodeModeOnly, def.Sandbox.CodeMode)
+	}
+	if def.Sandbox.CodeApprovalTimeoutSec != DefaultCodeApprovalTimeoutSec {
+		t.Fatalf("expected default CodeApprovalTimeoutSec=%d, got %d", DefaultCodeApprovalTimeoutSec, def.Sandbox.CodeApprovalTimeoutSec)
+	}
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	if got := effectiveCodeMode(eng.Config(), ""); got != CodeModeOff {
+		t.Fatalf("expected fallback to off when sandbox disabled, got %q", got)
+	}
+
+	cfg := eng.Config()
+	cfg.Sandbox.Enabled = true
+	cfg.Sandbox.CodeMode = "bogus"
+	if _, err := eng.UpdateConfig(cfg, false); err == nil {
+		t.Fatal("expected invalid code_mode to fail in UpdateConfig")
+	}
+
+	if _, _, err := eng.PatchConfig(t.Context(), map[string]any{
+		"sandbox": map[string]any{"code_mode": "invalid-mode"},
+	}, false); err == nil {
+		t.Fatal("expected invalid code_mode to fail in PatchConfig")
+	}
+
+	cfg.Sandbox.CodeMode = CodeModeHybrid
+	cfg.Sandbox.CodeApprovalTimeoutSec = 180
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatalf("UpdateConfig hybrid failed: %v", err)
+	}
+
+	if got := effectiveCodeMode(eng.Config(), ""); got != CodeModeHybrid {
+		t.Fatalf("expected CodeModeHybrid, got %q", got)
+	}
+	if got := effectiveCodeMode(eng.Config(), "off"); got != CodeModeOff {
+		t.Fatalf("expected CodeModeOff when turn sandbox_mode=off, got %q", got)
+	}
+
+	// Unrelated config update preserves sandbox.code_mode and timeout.
+	next := eng.Config()
+	next.GitAutoCommit = false
+	next.Sandbox = SandboxConfig{}
+	if _, err := eng.UpdateConfig(next, false); err != nil {
+		t.Fatalf("unrelated UpdateConfig failed: %v", err)
+	}
+	if got := eng.Config().Sandbox; got.CodeMode != CodeModeHybrid || got.CodeApprovalTimeoutSec != 180 {
+		t.Fatalf("expected sandbox code mode preserved, got %+v", got)
+	}
+
+	if !strings.Contains(DefaultSandboxContainerfile, "BUN_INSTALL=/usr/local") {
+		t.Fatalf("expected Bun installation in DefaultSandboxContainerfile")
+	}
+}
+
+func TestCodeModeCatalogSearchAndInfo(t *testing.T) {
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+
+	var mcpCalls atomic.Int32
+	srv := newMockHTTPMCPServer(t, "search_messages", `{"messages":["hello"]}`, &mcpCalls)
+	defer srv.Close()
+
+	cfg := eng.Config()
+	cfg.MCPServers = []MCPServerConfig{
+		{
+			Name:      "gmail",
+			Transport: "http",
+			URL:       srv.URL,
+			Enabled:   true,
+			LoadMode:  MCPLoadModeDefault,
+		},
+		{
+			Name:      "calendar",
+			Transport: "http",
+			URL:       srv.URL,
+			Enabled:   true,
+			LoadMode:  MCPLoadModeOnDemand,
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// code_only exposes exact 5 tools.
+	onlySpecs := eng.buildToolSpecsForMode(t.Context(), "general", "", "")
+	var onlyNames []string
+	for _, s := range onlySpecs {
+		onlyNames = append(onlyNames, s.Function.Name)
+	}
+	wantOnly := []string{"tools_search", "tools_info", "code_exec", "sandbox_install_packages", "sandbox_reset"}
+	if !slices.Equal(onlyNames, wantOnly) {
+		t.Fatalf("code_only tool names mismatch:\ngot:  %v\nwant: %v", onlyNames, wantOnly)
+	}
+
+	// hybrid exposes direct tools + code mode tools.
+	cfg = eng.Config()
+	cfg.Sandbox.CodeMode = CodeModeHybrid
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	hybridSpecs := eng.buildToolSpecsForMode(t.Context(), "general", "", "")
+	hasDirect := false
+	hasCodeExec := false
+	for _, s := range hybridSpecs {
+		if s.Function.Name == "vault_read" {
+			hasDirect = true
+		}
+		if s.Function.Name == "code_exec" {
+			hasCodeExec = true
+		}
+	}
+	if !hasDirect || !hasCodeExec {
+		t.Fatalf("hybrid mode missing direct (%v) or code_exec (%v)", hasDirect, hasCodeExec)
+	}
+
+	// tools_search discovers built-in self-config, active MCP, and inactive on_demand hints.
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
+	searchRes, err := eng.execToolsSearch(t.Context(), map[string]any{"query": "calendar", "lang": "ts"}, tctx)
+	if err != nil {
+		t.Fatalf("tools_search calendar failed: %v", err)
+	}
+	searchJSON, _ := json.Marshal(searchRes)
+	if !strings.Contains(string(searchJSON), `"inactive_mcp_servers"`) || !strings.Contains(string(searchJSON), `"calendar"`) {
+		t.Fatalf("expected inactive_mcp_servers hint for calendar, got %s", searchJSON)
+	}
+
+	cfgSearch, err := eng.execToolsSearch(t.Context(), map[string]any{"query": "mcp_configure"}, tctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgSearchJSON, _ := json.Marshal(cfgSearch)
+	if !strings.Contains(string(cfgSearchJSON), `"mcp_admin.configure"`) {
+		t.Fatalf("expected mcp_admin.configure in search results, got %s", cfgSearchJSON)
+	}
+
+	// tools_info produces Python TypedDict and TS interface.
+	pyInfo, err := eng.execToolsInfo(t.Context(), map[string]any{"names": []string{"vault.write", "mcp.gmail.search_messages"}, "lang": "python"}, tctx)
+	if err != nil {
+		t.Fatalf("tools_info python failed: %v", err)
+	}
+	pyJSON, _ := json.Marshal(pyInfo)
+	if !strings.Contains(string(pyJSON), "TypedDict") || !strings.Contains(string(pyJSON), "mcp.gmail.search_messages") {
+		t.Fatalf("expected TypedDict and mcp.gmail.search_messages in python info, got %s", pyJSON)
+	}
+
+	tsInfo, err := eng.execToolsInfo(t.Context(), map[string]any{"names": []string{"config.update"}, "lang": "ts"}, tctx)
+	if err != nil {
+		t.Fatalf("tools_info ts failed: %v", err)
+	}
+	tsJSON, _ := json.Marshal(tsInfo)
+	if !strings.Contains(string(tsJSON), "interface AssistantConfigUpdateInput") || !strings.Contains(string(tsJSON), "declare function config.update") {
+		t.Fatalf("expected TS interface in ts info, got %s", tsJSON)
+	}
+}
+
+func TestCodeBridgeAuthGuard(t *testing.T) {
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+	timerCtx, pt := newPausableTimer(t.Context(), 5*time.Second)
+	defer pt.Close()
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
+	bridge, err := startCodeToolBridge(timerCtx, eng, "127.0.0.1", pt, tctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, bridge.URL()+"/v1/call", strings.NewReader(`{"tool":"config.get","args":{}}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	reqWrong, _ := http.NewRequest(http.MethodPost, bridge.URL()+"/v1/call", strings.NewReader(`{"tool":"config.get","args":{}}`))
+	reqWrong.Header.Set("Content-Type", "application/json")
+	reqWrong.Header.Set("Authorization", "Bearer wrong-token")
+	respWrong, err := http.DefaultClient.Do(reqWrong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respWrong.Body.Close()
+	if respWrong.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got %d", respWrong.StatusCode)
+	}
+}
+
+func TestCodeModePythonExecutionMCPActivationAndGuards(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+	var mcpCalls atomic.Int32
+	srv := newMockHTTPMCPServer(t, "ping", `{"pong":true}`, &mcpCalls)
+	defer srv.Close()
+
+	cfg := eng.Config()
+	cfg.MCPServers = []MCPServerConfig{{
+		Name:      "ondemand_echo",
+		Transport: "http",
+		URL:       srv.URL,
+		Enabled:   true,
+		LoadMode:  MCPLoadModeOnDemand,
+	}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	var widgets []WidgetPayload
+	var steps []ToolStep
+	var stepsMu sync.Mutex
+	var toolsDirty atomic.Bool
+	tctx := &toolExecContext{
+		ChannelID:  "general",
+		Source:     "chat",
+		Model:      DefaultChatModel,
+		Round:      1,
+		Config:     eng.Config(),
+		BypassHITL: true,
+		Widgets:    &widgets,
+		Steps:      &steps,
+		StepsMu:    &stepsMu,
+		Published:  &publishedPathTracker{},
+		ToolsDirty: &toolsDirty,
+	}
+
+	script := `
+cfg_info = config.get()
+mcp_admin.activate(name="ondemand_echo")
+ping_res = mcp.ondemand_echo.ping()
+par = tools.parallel(
+    ("vault_write", {"path": "_agent/notes/a.md", "content": "alpha"}),
+    ("vault_write", {"path": "_agent/notes/b.md", "content": "beta"}),
+)
+ui.render_card(kind="key_value", title="Summary", data={"status": "ok"})
+
+errors_seen = {}
+for bad_name in ("code_exec", "sandbox_exec", "sandbox_install_packages", "sandbox_reset"):
+    try:
+        tools.call(bad_name, {})
+    except ToolError as exc:
+        errors_seen[bad_name] = exc.code
+
+print("done-from-py")
+{"has_models": "models" in cfg_info.get("config", {}), "ping": ping_res, "par_len": len(par), "errors": errors_seen}
+`
+	argsJSON, _ := json.Marshal(map[string]any{"code": script, "lang": "python"})
+	rawOut, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "cm-py-1",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+	}, tctx)
+	if err != nil {
+		t.Fatalf("code_exec python failed: %v", err)
+	}
+
+	var out struct {
+		ExitCode  int            `json:"exit_code"`
+		Stdout    string         `json:"stdout"`
+		Stderr    string         `json:"stderr"`
+		ToolsUsed []string       `json:"tools_used"`
+		ToolCalls int            `json:"tool_calls"`
+		Result    map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(rawOut), &out); err != nil {
+		t.Fatalf("decode code_exec output failed: %v (%s)", err, rawOut)
+	}
+	if out.ExitCode != 0 {
+		t.Fatalf("expected exit_code 0, got %d stderr=%s", out.ExitCode, out.Stderr)
+	}
+	if !strings.Contains(out.Stdout, "done-from-py") {
+		t.Fatalf("expected stdout done-from-py, got %q", out.Stdout)
+	}
+	if out.Result["has_models"] != true || out.Result["par_len"] != float64(2) {
+		t.Fatalf("unexpected python result: %+v", out.Result)
+	}
+	errMap, _ := out.Result["errors"].(map[string]any)
+	if errMap["code_exec"] != "forbidden_tool" || errMap["sandbox_install_packages"] != "direct_only_tool" {
+		t.Fatalf("expected guard errors, got %+v", errMap)
+	}
+	if !slices.Contains(out.ToolsUsed, "mcp__ondemand_echo__ping") || !slices.Contains(out.ToolsUsed, "assistant_config_get") {
+		t.Fatalf("unexpected tools_used: %v", out.ToolsUsed)
+	}
+	if len(steps) < 5 {
+		t.Fatalf("expected bridged ToolSteps recorded, got %d", len(steps))
+	}
+	hasCard := false
+	hasRunWidget := false
+	for _, w := range widgets {
+		if w.Kind == "key_value" {
+			hasCard = true
+		}
+		if w.Kind == "sandbox_run" {
+			hasRunWidget = true
+		}
+	}
+	if !hasCard || !hasRunWidget {
+		t.Fatalf("expected both key_value and sandbox_run widgets, got %+v", widgets)
+	}
+
+	// Verify tool_start and tool_done SSE events were emitted for bridged calls.
+	waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+		return ev.Type == "tool_start"
+	})
+	waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+		return ev.Type == "tool_done"
+	})
+
+	// Call budget enforcement (> 50 calls).
+	limitScript := `
+caught = ""
+for i in range(55):
+    try:
+        config.get()
+    except ToolError as exc:
+        caught = exc.code
+        break
+{"caught": caught}
+`
+	limitArgs, _ := json.Marshal(map[string]any{"code": limitScript, "lang": "python"})
+	limitRaw, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "cm-py-limit",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "code_exec", Arguments: string(limitArgs)},
+	}, tctx)
+	if err != nil {
+		t.Fatalf("limit test code_exec failed: %v", err)
+	}
+	if !strings.Contains(limitRaw, `"caught":"call_limit_exceeded"`) {
+		t.Fatalf("expected call_limit_exceeded, got %s", limitRaw)
+	}
+}
+
+func TestCodeModeTypeScriptCommandAndBunExecution(t *testing.T) {
+	// Unconditional test of TS command preparation and import hoisting.
+	workDir := t.TempDir()
+	wrapped := buildTypeScriptRunnerScript("./.fleet_code_shim_abc.ts", "import path from \"node:path\";\nconst x = await fleet.list_agents();\nreturn { ok: true, sep: path.sep, x };")
+	if !strings.Contains(wrapped, `import path from "node:path";`) || strings.Index(wrapped, `import path from "node:path";`) > strings.Index(wrapped, "const __fleet_main") {
+		t.Fatalf("expected leading import hoisted above __fleet_main:\n%s", wrapped)
+	}
+	cmdArgs, cleanup, err := prepareSandboxCommand(workDir, SandboxExecRequest{Script: wrapped, Lang: "ts"})
+	if err != nil {
+		t.Fatalf("prepareSandboxCommand ts failed: %v", err)
+	}
+	defer cleanup()
+	if len(cmdArgs) != 3 || cmdArgs[0] != "bun" || cmdArgs[1] != "run" {
+		t.Fatalf("expected [bun run ...], got %v", cmdArgs)
+	}
+
+	if _, err := exec.LookPath("bun"); err != nil {
+		t.Skip("bun not available in PATH")
+	}
+
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+	var mcpCalls atomic.Int32
+	srv := newMockHTTPMCPServer(t, "hello_ts", `{"greeting":"hi-from-ts"}`, &mcpCalls)
+	defer srv.Close()
+
+	cfg := eng.Config()
+	cfg.MCPServers = []MCPServerConfig{{
+		Name:      "ts_srv",
+		Transport: "http",
+		URL:       srv.URL,
+		Enabled:   true,
+		LoadMode:  MCPLoadModeDefault,
+	}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var widgets []WidgetPayload
+	tctx := &toolExecContext{
+		ChannelID:  "general",
+		Source:     "chat",
+		Config:     eng.Config(),
+		BypassHITL: true,
+		Widgets:    &widgets,
+		Published:  &publishedPathTracker{},
+	}
+	tsCode := `
+const [cfgRes, mcpRes] = await Promise.all([
+  config.get(),
+  mcp.ts_srv.hello_ts(),
+]);
+await vault.write({ path: "_agent/notes/ts.md", content: "written-by-bun" });
+const readBack = await vault.read({ path: "_agent/notes/ts.md" });
+return { has_models: Boolean(cfgRes?.config?.models), mcp: mcpRes, read: readBack };
+`
+	argsJSON, _ := json.Marshal(map[string]any{"code": tsCode, "lang": "ts"})
+	rawOut, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "cm-ts-1",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+	}, tctx)
+	if err != nil {
+		t.Fatalf("code_exec ts failed: %v", err)
+	}
+	if !strings.Contains(rawOut, `"exit_code":0`) || !strings.Contains(rawOut, `"hi-from-ts"`) || !strings.Contains(rawOut, "written-by-bun") {
+		t.Fatalf("unexpected TS code_exec output: %s", rawOut)
+	}
+}
+
+func TestCodeModeLiveBlockingApprovals(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+
+	t.Run("approve_in_place_without_inbox_enqueue", func(t *testing.T) {
+		eng, _, _ := setupCodeModeTestEngine(t, false)
+		sub := eng.Subscribe()
+		defer eng.Unsubscribe(sub)
+
+		var widgets []WidgetPayload
+		tctx := &toolExecContext{
+			ChannelID: "general",
+			Source:    "chat",
+			Config:    eng.Config(),
+			Widgets:   &widgets,
+			Published: &publishedPathTracker{},
+		}
+
+		script := `
+vault.write(path="Projects/LiveApproved.md", content="# Approved In Place")
+doc = vault.read(path="Projects/LiveApproved.md")
+{"content": doc.get("content", "")}
+`
+		argsJSON, _ := json.Marshal(map[string]any{"code": script, "lang": "python"})
+
+		doneCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			out, err := eng.executeTool(t.Context(), ToolCall{
+				ID:       "cm-apr-ok",
+				Type:     "function",
+				Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+			}, tctx)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			doneCh <- out
+		}()
+
+		ev := waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
+			return ev.Type == "approval"
+		})
+		apr, ok := ev.Data.(Approval)
+		if !ok || apr.ID == "" {
+			t.Fatalf("expected Approval payload, got %#v", ev.Data)
+		}
+		waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+			return ev.Type == "code_approval_wait"
+		})
+
+		if _, err := eng.DecideApproval(apr.ID, true, "ok"); err != nil {
+			t.Fatalf("DecideApproval failed: %v", err)
+		}
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("code_exec failed after approval: %v", err)
+		case out := <-doneCh:
+			if !strings.Contains(out, "# Approved In Place") {
+				t.Fatalf("expected approved write readback in output, got %s", out)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for approved code_exec to finish")
+		}
+
+		// Confirm DecideApprovalWithScope woke the waiter directly without enqueuing an approval inbox item.
+		pending := eng.store.CountQueuedInbox("general")
+		if pending != 0 {
+			t.Fatalf("expected 0 pending inbox items after in-place live approval, got %d", pending)
+		}
+	})
+
+	t.Run("deny_in_place", func(t *testing.T) {
+		eng, _, _ := setupCodeModeTestEngine(t, false)
+		sub := eng.Subscribe()
+		defer eng.Unsubscribe(sub)
+
+		tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), Published: &publishedPathTracker{}}
+		script := `
+try:
+    vault.write(path="Projects/Denied.md", content="nope")
+    res = {"status": "unexpected_ok"}
+except ToolError as exc:
+    res = {"status": "caught", "code": exc.code}
+res
+`
+		argsJSON, _ := json.Marshal(map[string]any{"code": script, "lang": "python"})
+		doneCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			out, err := eng.executeTool(t.Context(), ToolCall{
+				ID:       "cm-apr-deny",
+				Type:     "function",
+				Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+			}, tctx)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			doneCh <- out
+		}()
+
+		ev := waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
+			return ev.Type == "approval"
+		})
+		apr := ev.Data.(Approval)
+		if _, err := eng.DecideApproval(apr.ID, false, "not now"); err != nil {
+			t.Fatalf("DecideApproval deny failed: %v", err)
+		}
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("code_exec failed on deny: %v", err)
+		case out := <-doneCh:
+			if !strings.Contains(out, `"code":"approval_denied"`) {
+				t.Fatalf("expected approval_denied in output, got %s", out)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for denied code_exec")
+		}
+	})
+
+	t.Run("timeout_and_pausable_timer", func(t *testing.T) {
+		eng, _, _ := setupCodeModeTestEngine(t, false)
+		eng.codeApprovalTimeoutOverride = 200 * time.Millisecond
+		sub := eng.Subscribe()
+		defer eng.Unsubscribe(sub)
+
+		tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), Published: &publishedPathTracker{}}
+		script := `
+try:
+    vault.write(path="Projects/Timeout.md", content="x")
+    res = {"code": "unexpected_ok"}
+except ToolError as exc:
+    res = {"code": exc.code, "apr_id": exc.approval_id}
+res
+`
+		argsJSON, _ := json.Marshal(map[string]any{"code": script, "lang": "python"})
+		rawOut, err := eng.executeTool(t.Context(), ToolCall{
+			ID:       "cm-apr-timeout",
+			Type:     "function",
+			Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+		}, tctx)
+		if err != nil {
+			t.Fatalf("timeout code_exec failed: %v", err)
+		}
+		if !strings.Contains(rawOut, `"code":"approval_timeout"`) {
+			t.Fatalf("expected approval_timeout, got %s", rawOut)
+		}
+
+		// Approval row should be denied and late DecideApproval must fail with conflict.
+		ev := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+			return ev.Type == "approval_decided"
+		})
+		decApr := ev.Data.(Approval)
+		if decApr.Status != "denied" {
+			t.Fatalf("expected timed-out approval status=denied, got %q", decApr.Status)
+		}
+		if _, err := eng.DecideApproval(decApr.ID, true, "too late"); err == nil {
+			t.Fatal("expected late DecideApproval after timeout to fail")
+		}
+
+		// Verify pausableTimer pauses during approval wait (200ms budget survives 350ms pause).
+		ptCtx, pt := newPausableTimer(t.Context(), 200*time.Millisecond)
+		defer pt.Close()
+		time.Sleep(50 * time.Millisecond)
+		pt.Pause()
+		time.Sleep(350 * time.Millisecond)
+		if ptCtx.Err() != nil {
+			t.Fatalf("expected pausableTimer not to fire while paused, got %v", ptCtx.Err())
+		}
+		pt.Resume()
+		if ptCtx.Err() != nil {
+			t.Fatalf("expected remaining ~150ms after resume, got %v", ptCtx.Err())
+		}
+		time.Sleep(220 * time.Millisecond)
+		if ptCtx.Err() == nil {
+			t.Fatal("expected pausableTimer to expire after resume")
+		}
+	})
+
+	t.Run("context_cancellation_unblocks_approval", func(t *testing.T) {
+		eng, _, _ := setupCodeModeTestEngine(t, false)
+		sub := eng.Subscribe()
+		defer eng.Unsubscribe(sub)
+
+		tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), Published: &publishedPathTracker{}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		argsJSON, _ := json.Marshal(map[string]any{
+			"code": `vault.write(path="Projects/Cancel.md", content="x")`,
+			"lang": "python",
+		})
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := eng.executeTool(ctx, ToolCall{
+				ID:       "cm-apr-cancel",
+				Type:     "function",
+				Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+			}, tctx)
+			errCh <- err
+		}()
+
+		ev := waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
+			return ev.Type == "approval"
+		})
+		apr := ev.Data.(Approval)
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("expected error on context cancellation")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for cancelled code_exec")
+		}
+
+		stored, gErr := eng.store.GetApproval(apr.ID)
+		if gErr != nil || stored.Status != "denied" {
+			t.Fatalf("expected cancelled approval marked denied, got %+v (err=%v)", stored, gErr)
+		}
+	})
+}

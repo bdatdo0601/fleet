@@ -293,7 +293,10 @@ export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now())
   const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : "";
 
   let base = "";
-  if (activeTools.length > 1) {
+  if (run.phase === "approval") {
+    const elapsed = formatElapsedSince(run.started_at, nowMs);
+    base = `Waiting for approval (${run.tool_name || "action"})${elapsed ? ` · ${elapsed}` : ""}…`;
+  } else if (activeTools.length > 1) {
     const names = activeTools
       .slice(0, 2)
       .map((t) => t && t.name)
@@ -431,11 +434,13 @@ export function renderSandboxRunCard(data, title = "") {
     return null;
   }
   const lang = String(data.lang || "python").toLowerCase();
-  const langLabel = lang === "sh" || lang === "bash" ? "Shell" : "Python";
+  const langLabel = lang === "sh" || lang === "bash" ? "Shell" : lang === "ts" || lang === "typescript" || lang === "js" || lang === "javascript" ? "TypeScript" : "Python";
   const exitCode = Number(data.exit_code || 0);
   const durMs = Number(data.duration_ms || 0);
   const durLabel = durMs > 0 ? formatToolDuration(durMs) : "";
   const newFiles = Array.isArray(data.new_files) ? data.new_files : [];
+  const toolsUsed = Array.isArray(data.tools_used) ? data.tools_used : [];
+  const toolCalls = Number(data.tool_calls || toolsUsed.length || 0);
   const hosts = Array.isArray(data.contacted_hosts) ? data.contacted_hosts : [];
   const code = String(data.code || "").trim();
   const stdout = String(data.stdout || "").trim();
@@ -447,6 +452,9 @@ export function renderSandboxRunCard(data, title = "") {
     el("span", { className: "sandbox-lang-pill mono", text: langLabel }),
     badge(exitCode === 0 ? "ok" : `exit ${exitCode}`, exitCode === 0 ? "ok" : "danger"),
     durLabel ? el("span", { className: "muted mono small", text: durLabel }) : null,
+    toolCalls > 0
+      ? el("span", { className: "muted small", text: `· ${toolCalls} tool call${toolCalls === 1 ? "" : "s"}` })
+      : null,
     newFiles.length > 0
       ? el("span", { className: "muted small", text: `· ${newFiles.length} file${newFiles.length === 1 ? "" : "s"}` })
       : null,
@@ -470,8 +478,11 @@ export function renderSandboxRunCard(data, title = "") {
       el("div", { className: "sandbox-run-section" }, el("div", { className: "sandbox-run-label small muted", text: "Stderr" }), el("pre", { className: "sandbox-run-pre sandbox-run-stderr mono", text: stderr })),
     );
   }
-  if (newFiles.length > 0 || hosts.length > 0) {
+  if (toolsUsed.length > 0 || newFiles.length > 0 || hosts.length > 0) {
     const chips = el("div", { className: "sandbox-run-chips" });
+    for (const toolName of toolsUsed) {
+      chips.appendChild(el("span", { className: "sandbox-file-chip mono small", text: String(toolName) }));
+    }
     for (const f of newFiles) {
       chips.appendChild(el("span", { className: "sandbox-file-chip mono small", text: String(f) }));
     }
@@ -3478,6 +3489,22 @@ export async function renderChat(main, ctx, sub) {
             tool_calls: td.tool_calls || entry.run.tool_calls,
             active_tools: nextActive,
             steps: nextSteps,
+          };
+          refreshStreamEntry(entry);
+        }
+      }
+      return;
+    }
+    if (type === "code_approval_wait") {
+      if (d.channel_id === activeChannel) {
+        const td = d.data || {};
+        const tid = streamKeyOf(d.topic_id || td.topic_id);
+        const entry = activeStreams.get(tid);
+        if (entry) {
+          entry.run = {
+            ...entry.run,
+            phase: "approval",
+            tool_name: td.tool_name || entry.run.tool_name || "action",
           };
           refreshStreamEntry(entry);
         }

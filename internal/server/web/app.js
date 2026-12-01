@@ -432,6 +432,7 @@ const SSE_EVENT_TYPES = [
   "topics_updated",
   "approval",
   "approval_decided",
+  "code_approval_wait",
   "channel_reset",
   "channels_updated",
   "config_updated",

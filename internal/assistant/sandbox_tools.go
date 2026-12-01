@@ -21,7 +21,7 @@ func buildSandboxPromptSection(cfg Config) string {
 	b.WriteString("\n## Sandboxed Computer (/work)\n")
 	b.WriteString("- Use `sandbox_*` tools for reading, analyzing, converting, or generating files (PDF, DOCX, XLSX, PPTX, CSV, static chart image files, OCR, archives); use `render_widget` for inline interactive Generative UI charts in `#chat`. Do NOT use `fleet_spawn_agent` for document/file tasks.\n")
 	b.WriteString("- Uploaded chat attachments are staged in `/work/in/`. Write generated deliverables to `/work/out/` and call `sandbox_publish_file` so the user receives a downloadable card/preview in `#chat`.\n")
-	b.WriteString("- Pre-installed offline tools: Python 3 (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), `pandoc`, `poppler-utils` (`pdftotext`, `pdftoppm`), `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv`.\n")
+	b.WriteString("- Pre-installed offline tools: Python 3 (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), Bun TypeScript (`bun`), `pandoc`, `poppler-utils` (`pdftotext`, `pdftoppm`), `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv`.\n")
 	b.WriteString("- Visual media inspection: use `sandbox_view_media` to visually inspect PNG/JPEG/WebP/GIF images, render PDF pages (e.g. scanned receipts, charts, tables), or extract video keyframes into your vision context.\n")
 	if len(cfg.Sandbox.Profiles) > 0 {
 		fmt.Fprintf(&b, "- Enabled sandbox profiles: [%s]\n", strings.Join(cfg.Sandbox.Profiles, ", "))
@@ -45,8 +45,21 @@ func buildSandboxPromptSection(cfg Config) string {
 	return b.String()
 }
 
-func sandboxToolSpecs() []ToolSpec {
+func sandboxLifecycleToolSpecs() []ToolSpec {
 	return []ToolSpec{
+		makeToolSpec("sandbox_install_packages", "Request one-time human approval to permanently add Debian apt or Python pip packages to the isolated Linux sandbox micro-VM image and rebuild it (for sandbox_exec/code_exec tasks only — NOT for macOS host CLI/package installs, which require fleet_spawn_agent on the lighthouse).", schemaObj(map[string]any{
+			"apt_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Debian apt package names"},
+			"pip_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "PyPI package specifiers"},
+			"reason":       strProp("Why these packages are needed"),
+		})),
+		makeToolSpec("sandbox_reset", "Destroy and reset the channel sandbox micro-VM back to a clean state.", schemaObj(map[string]any{
+			"clear_output": boolProp("Also clear /work/out/"),
+		})),
+	}
+}
+
+func sandboxToolSpecs() []ToolSpec {
+	specs := []ToolSpec{
 		makeToolSpec("sandbox_exec", "Run a Python or shell script/command inside the channel's isolated sandbox micro-VM (/work). Offline by default; internet=true triggers human approval.", schemaObj(map[string]any{
 			"script":        strProp("Inline script body to execute (preferred for multi-line Python/sh)"),
 			"command":       strProp("Shell command to execute via sh -c (alternative to script)"),
@@ -84,15 +97,8 @@ func sandboxToolSpecs() []ToolSpec {
 			"vault_path":   strProp("Relative path inside the Obsidian vault"),
 			"sandbox_path": strProp("Path inside sandbox /work (required for export; optional for import)"),
 		}, "action", "vault_path")),
-		makeToolSpec("sandbox_install_packages", "Request one-time human approval to permanently add Debian apt or Python pip packages to the isolated Linux sandbox micro-VM image and rebuild it (for sandbox_exec tasks only — NOT for macOS host CLI/package installs, which require fleet_spawn_agent on the lighthouse).", schemaObj(map[string]any{
-			"apt_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Debian apt package names"},
-			"pip_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "PyPI package specifiers"},
-			"reason":       strProp("Why these packages are needed"),
-		})),
-		makeToolSpec("sandbox_reset", "Destroy and reset the channel sandbox micro-VM back to a clean state.", schemaObj(map[string]any{
-			"clear_output": boolProp("Also clear /work/out/"),
-		})),
 	}
+	return append(specs, sandboxLifecycleToolSpecs()...)
 }
 
 func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

@@ -1584,6 +1584,28 @@ test("renderSandboxRunCard builds collapsible execution card with code, stdout, 
   });
 });
 
+test("renderSandboxRunCard renders TypeScript label and bridged tool chips", async () => {
+  await withMockDOM(() => {
+    const card = renderSandboxRunCard({
+      lang: "ts",
+      code: "return await fleet.list_agents();",
+      exit_code: 0,
+      duration_ms: 150,
+      stdout: "",
+      stderr: "",
+      tools_used: ["fleet_list_agents", "vault_search"],
+      tool_calls: 2,
+      new_files: [],
+    });
+    const summary = card.children[0];
+    assert.ok(summary.textContent.includes("TypeScript"));
+    assert.ok(summary.textContent.includes("2 tool calls"));
+    const body = card.children[1];
+    assert.ok(body.textContent.includes("fleet_list_agents"));
+    assert.ok(body.textContent.includes("vault_search"));
+  });
+});
+
 test("computeCenteredScrollTop and scrollMessageIntoContainer scroll only the message container", () => {
   const makeRectTarget = (topInDoc, height) => ({
     offsetTop: topInDoc,
