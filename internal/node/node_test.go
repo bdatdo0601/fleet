@@ -669,3 +669,129 @@ func TestDaemonDoesNotClobberActiveSocket(t *testing.T) {
 		t.Fatalf("expected replacement inode to survive d1 shutdown, got raw=%q err=%v", string(raw), err)
 	}
 }
+
+func TestWaitingProcessTransitionsAcrossHarnesses(t *testing.T) {
+	var mu sync.Mutex
+	agyStatus := session.AgyConversationStatus{IdleKnown: true, NotFullyIdle: true, RunState: "CASCADE_RUN_STATUS_IDLE"}
+	bgProcs := []string{}
+	pid := 4242
+
+	d, err := New(Opts{
+		Device:            "laptop",
+		APIURL:            "http://127.0.0.1:0",
+		ReconcileInterval: time.Hour,
+		PIDAliveFn:        func(int) bool { return true },
+		CheckAgyStatusFn: func(string) (session.AgyConversationStatus, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return agyStatus, nil
+		},
+		CheckBgProcsFn: func(string, int) []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), bgProcs...)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Antigravity: Stop without fullyIdle promotes via CheckAgyStatusFn -> waiting_process,
+	//    then Reconcile transitions waiting_process -> idle once NotFullyIdle becomes false.
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "antigravity", Event: "Stop", RawID: "agy-1", State: "idle"})
+	d.mu.Lock()
+	if got := d.sessions["agy-1"].state; got != "waiting_process" {
+		d.mu.Unlock()
+		t.Fatalf("expected agy-1 waiting_process, got %q", got)
+	}
+	d.mu.Unlock()
+
+	mu.Lock()
+	agyStatus.NotFullyIdle = false
+	mu.Unlock()
+	d.Reconcile(t.Context())
+	d.mu.Lock()
+	if got := d.sessions["agy-1"].state; got != "idle" {
+		d.mu.Unlock()
+		t.Fatalf("expected agy-1 idle after reconcile, got %q", got)
+	}
+	d.mu.Unlock()
+
+	// 2. Antigravity: explicit fullyIdle: false directly sets waiting_process.
+	fFalse := false
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:       "antigravity",
+		Event:         "Stop",
+		RawID:         "agy-2",
+		State:         "waiting_process",
+		FullyIdle:     &fFalse,
+		PendingAction: map[string]string{"kind": "process", "detail": "Waiting on background task"},
+	})
+	d.mu.Lock()
+	if got := d.sessions["agy-2"].state; got != "waiting_process" {
+		d.mu.Unlock()
+		t.Fatalf("expected agy-2 waiting_process, got %q", got)
+	}
+	d.mu.Unlock()
+
+	// 3. Claude: SubagentStart -> Stop -> waiting_process -> SubagentStop -> idle.
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "claude", Event: "SessionStart", RawID: "cl-1", PID: &pid, State: "working"})
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "claude", Event: "SubagentStart", RawID: "cl-1", PID: &pid, SubagentID: "sub-1", SubagentType: "code-review"})
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "claude", Event: "Stop", RawID: "cl-1", PID: &pid, State: "idle"})
+	d.mu.Lock()
+	clTS := d.sessions["cl-1"]
+	if clTS.state != "waiting_process" || !strings.Contains(clTS.pendingAction["detail"], "code-review") {
+		d.mu.Unlock()
+		t.Fatalf("expected cl-1 waiting_process with code-review detail, got state=%q pending=%+v", clTS.state, clTS.pendingAction)
+	}
+	d.mu.Unlock()
+
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "claude", Event: "SubagentStop", RawID: "cl-1", PID: &pid, SubagentID: "sub-1"})
+	d.mu.Lock()
+	if got := d.sessions["cl-1"].state; got != "idle" {
+		d.mu.Unlock()
+		t.Fatalf("expected cl-1 idle after SubagentStop, got %q", got)
+	}
+	d.mu.Unlock()
+
+	// 4. Codex: Stop with active background child process -> waiting_process -> Reconcile after exit -> idle.
+	mu.Lock()
+	bgProcs = []string{"pytest -q"}
+	mu.Unlock()
+	d.ProcessHook(t.Context(), HookEnvelope{Harness: "codex", Event: "Stop", RawID: "cx-1", PID: &pid, State: "idle"})
+	d.mu.Lock()
+	if got := d.sessions["cx-1"].state; got != "waiting_process" {
+		d.mu.Unlock()
+		t.Fatalf("expected cx-1 waiting_process with bg proc, got %q", got)
+	}
+	d.mu.Unlock()
+
+	mu.Lock()
+	bgProcs = nil
+	mu.Unlock()
+	d.Reconcile(t.Context())
+	d.mu.Lock()
+	if got := d.sessions["cx-1"].state; got != "idle" {
+		d.mu.Unlock()
+		t.Fatalf("expected cx-1 idle after bg proc exit, got %q", got)
+	}
+	d.mu.Unlock()
+}
+
+func TestParseBackgroundChildren(t *testing.T) {
+	psOutput := strings.Join([]string{
+		"51776 51756 51756 S+   /Users/datdo/.local/bin/claude --permission-mode auto",
+		"52247 51776 51756 SN+  npm exec chrome-devtools-mcp@latest --browserUrl http://127.0.0.1:9222",
+		"52249 51776 51756 S+   /Users/datdo/.local/bin/uv tool uvx blender-mcp",
+		"40827 51776 51756 S+   caffeinate -i -t 300",
+		"53000 51776 53000 S    /opt/homebrew/bin/fleet agent-hook --harness claude",
+		"53001 51776 53001 Z    /bin/zsh -c sleep 10",
+		" 7497 51776  7497 Ss   /bin/zsh -c source ~/.claude/shell-snapshots/snap.sh && eval 'while pgrep -f run_packet.py; do sleep 15; done' < /dev/null && pwd -P >| /tmp/cwd",
+		" 9028 99999  9025 SN   moon run extractor-engine:run-packet",
+	}, "\n")
+
+	got := parseBackgroundChildren(psOutput, 51776)
+	if len(got) != 1 || got[0] != "while pgrep -f run_packet.py; do sleep 15; done" {
+		t.Fatalf("unexpected parsed background children: %+v", got)
+	}
+}

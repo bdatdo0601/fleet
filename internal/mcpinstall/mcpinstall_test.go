@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -94,9 +95,24 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 
 	// Verify order preservation and crossSessionInbound default
 	clSet, _ := loadJSON(filepath.Join(home, ".claude", "settings.json"))
-	clSS := clSet["hooks"].(map[string]any)["SessionStart"].([]any)
+	clHooks := clSet["hooks"].(map[string]any)
+	clSS := clHooks["SessionStart"].([]any)
 	if clSS[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"] != "existing.sh" {
 		t.Fatalf("existing claude hook not preserved at index 0")
+	}
+	for _, ev := range []string{"SubagentStart", "SubagentStop"} {
+		entries, _ := clHooks[ev].([]any)
+		if !slices.ContainsFunc(entries, func(g any) bool { return isFleetHookGroup(g, "claude") }) {
+			t.Fatalf("expected claude %s hook installed, got %+v", ev, entries)
+		}
+	}
+	cxHooksFile, _ := loadJSON(filepath.Join(home, ".codex", "hooks.json"))
+	cxHooks := subMap(cxHooksFile, "hooks", false)
+	for _, ev := range []string{"SubagentStart", "SubagentStop"} {
+		entries, _ := cxHooks[ev].([]any)
+		if !slices.ContainsFunc(entries, func(g any) bool { return isFleetHookGroup(g, "codex") }) {
+			t.Fatalf("expected codex %s hook installed, got %+v", ev, entries)
+		}
 	}
 	if clSet["crossSessionInbound"] != "accept" {
 		t.Fatalf("expected crossSessionInbound=accept default, got %v", clSet["crossSessionInbound"])
@@ -131,6 +147,19 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 		}
 	}
 	clAfterSet, _ := loadJSON(filepath.Join(home, ".claude", "settings.json"))
+	clAfterHooks := subMap(clAfterSet, "hooks", false)
+	for _, ev := range []string{"SubagentStart", "SubagentStop"} {
+		if clAfterHooks[ev] != nil {
+			t.Fatalf("expected claude %s hook removed on uninstall, got %+v", ev, clAfterHooks[ev])
+		}
+	}
+	cxAfterHooksFile, _ := loadJSON(filepath.Join(home, ".codex", "hooks.json"))
+	cxAfterHooks := subMap(cxAfterHooksFile, "hooks", false)
+	for _, ev := range []string{"SubagentStart", "SubagentStop"} {
+		if cxAfterHooks[ev] != nil {
+			t.Fatalf("expected codex %s hook removed on uninstall, got %+v", ev, cxAfterHooks[ev])
+		}
+	}
 	clAfterSL, _ := clAfterSet["statusLine"].(map[string]any)
 	if clAfterSL["command"] != `node "/Users/x/.claude/hooks/gsd-statusline.js"` {
 		t.Fatalf("expected original statusLine command restored on uninstall, got %+v", clAfterSL)

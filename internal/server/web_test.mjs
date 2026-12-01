@@ -885,12 +885,15 @@ test("bucketAgentSessions and bucketProposals group items accurately", () => {
     { session_id: "s1", live: true, state: "waiting_permission", waiting_seconds: 12 },
     { session_id: "s2", live: true, state: "waiting_question", waiting_seconds: 90 },
     { session_id: "s3", live: true, state: "working" },
+    { session_id: "s3b", live: true, state: "waiting_process", waiting_seconds: 15 },
+    { session_id: "s3c", live: true, state: "waiting_process", waiting_seconds: 60 },
     { session_id: "s4", live: true, state: "idle" },
     { session_id: "s5", live: false, state: "idle" },
     { session_id: "s6", live: true, state: "closed" },
   ]);
   assert.deepEqual(sessions.waiting.map((s) => s.session_id), ["s2", "s1"]);
   assert.deepEqual(sessions.working.map((s) => s.session_id), ["s3"]);
+  assert.deepEqual(sessions.waitingProcess.map((s) => s.session_id), ["s3c", "s3b"]);
   assert.deepEqual(sessions.idle.map((s) => s.session_id), ["s4"]);
   assert.deepEqual(sessions.stale.map((s) => s.session_id), ["s5", "s6"]);
 

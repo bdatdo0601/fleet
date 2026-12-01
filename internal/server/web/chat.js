@@ -682,7 +682,7 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
           "div",
           { className: "gen-mini-row" },
           left,
-          badge(ag.state || "unknown", ag.state && ag.state.startsWith("waiting") ? "warn" : "info"),
+          badge(ag.state || "unknown", ag.state === "waiting_permission" || ag.state === "waiting_question" ? "warn" : ag.state === "idle" ? "neutral" : "info"),
         ),
       );
     }

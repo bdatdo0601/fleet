@@ -18,7 +18,7 @@ MCP tools use the same capability-checked v2 API (`fleet_providers`, `fleet_list
 - **Check connected nodes, providers, and backend capabilities upfront:**
   `fleet agents providers [--device D] [--json]` (or MCP `fleet_providers`)
 - **List active or closed sessions:**
-  `fleet agents ls [--device D] [--repo R] [--harness claude|codex|antigravity] [--state working|waiting|waiting_permission|waiting_question|idle|closed] [--waiting] [--all] [--json]`
+  `fleet agents ls [--device D] [--repo R] [--harness claude|codex|antigravity] [--state working|waiting|waiting_permission|waiting_question|waiting_process|idle|closed] [--waiting] [--all] [--json]`
 - **Inspect one session (backend, effective capabilities, pending prompt, last TurnDigest, events, artifacts, notes):**
   `fleet agents inspect TARGET [--event-limit N] [--json]`
   (`TARGET` accepts friendly name, `device/name`, title, short ID, or full `session_id`.)

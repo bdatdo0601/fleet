@@ -868,7 +868,7 @@ export function renderKanbanBoard(columns, opts = {}) {
   const cols = Array.isArray(columns) ? columns : [];
   const boardCls = [
     "kanban-board",
-    cols.length >= 4 ? "kanban-board-4" : "",
+    cols.length >= 5 ? "kanban-board-5" : cols.length === 4 ? "kanban-board-4" : "",
     opts.className || "",
   ]
     .filter(Boolean)

@@ -208,3 +208,85 @@ func TestRunHookSuppressesNestedChildInLiveRexSession(t *testing.T) {
 		t.Fatalf("expected post-exit session forwarded, got forwarded=%d", forwarded)
 	}
 }
+
+func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-wp-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+
+	gotCh := make(chan node.HookEnvelope, 8)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		var env node.HookEnvelope
+		if json.NewDecoder(r.Body).Decode(&env) == nil {
+			gotCh <- env
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	// 1. Antigravity Stop with fullyIdle: false -> waiting_process.
+	var out bytes.Buffer
+	rc, err := RunHook("antigravity", strings.NewReader(`{"hookEventName":"Stop","conversationId":"agy-bg-1","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"workspacePaths":["/tmp"]}`), &out, "")
+	if err != nil || rc != 0 || !strings.Contains(out.String(), `"decision":"allow"`) {
+		t.Fatalf("agy Stop fullyIdle=false failed: rc=%d err=%v out=%q", rc, err, out.String())
+	}
+	env := <-gotCh
+	if env.State != "waiting_process" || env.FullyIdle == nil || *env.FullyIdle || env.PendingAction["kind"] != "process" {
+		t.Fatalf("expected waiting_process HookEnvelope, got %+v", env)
+	}
+
+	// 2. Antigravity Stop with fullyIdle: true -> idle.
+	out.Reset()
+	rc, err = RunHook("antigravity", strings.NewReader(`{"hookEventName":"Stop","conversationId":"agy-bg-1","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"workspacePaths":["/tmp"]}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("agy Stop fullyIdle=true failed: rc=%d err=%v", rc, err)
+	}
+	env = <-gotCh
+	if env.State != "idle" || env.FullyIdle == nil || !*env.FullyIdle {
+		t.Fatalf("expected idle HookEnvelope, got %+v", env)
+	}
+
+	// 3. Claude SubagentStart & SubagentStop are forwarded (NOT suppressed despite agent_id).
+	for _, evName := range []string{"SubagentStart", "SubagentStop"} {
+		out.Reset()
+		payload := fmt.Sprintf(`{"hook_event_name":%q,"session_id":"cl-parent-1","agent_id":"ag-42","agent_type":"code-review","cwd":"/tmp"}`, evName)
+		rc, err = RunHook("claude", strings.NewReader(payload), &out, "")
+		if err != nil || rc != 0 || strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("claude %s failed: rc=%d err=%v out=%q", evName, rc, err, out.String())
+		}
+		env = <-gotCh
+		if env.Event != evName || env.RawID != "cl-parent-1" || env.SubagentID != "ag-42" || env.SubagentType != "code-review" {
+			t.Fatalf("unexpected %s HookEnvelope: %+v", evName, env)
+		}
+	}
+
+	// 4. Codex SubagentStart is forwarded too, while PreToolUse with agent_id stays suppressed.
+	out.Reset()
+	rc, err = RunHook("codex", strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"cx-parent-1","agent_id":"cx-sub-1","agent_type":"explore","cwd":"/tmp"}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("codex SubagentStart failed: rc=%d err=%v", rc, err)
+	}
+	env = <-gotCh
+	if env.Harness != "codex" || env.Event != "SubagentStart" || env.SubagentID != "cx-sub-1" {
+		t.Fatalf("unexpected codex SubagentStart envelope: %+v", env)
+	}
+
+	out.Reset()
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"cl-parent-1","agent_id":"ag-42","cwd":"/tmp"}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude subagent PreToolUse failed: rc=%d err=%v", rc, err)
+	}
+	select {
+	case extra := <-gotCh:
+		t.Fatalf("expected subagent PreToolUse suppressed, got %+v", extra)
+	default:
+	}
+}

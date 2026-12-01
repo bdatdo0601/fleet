@@ -241,6 +241,7 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 	}
 
 	seedTestSession(t, f, "office", "claude", "s1", "waiting_permission")
+	seedTestSession(t, f, "office", "antigravity", "s2", "waiting_process")
 	if _, err := f.Memory.Upsert(memory.UpsertParams{
 		Scope: "global", Key: "style", Kind: "preference", Body: "concise", EnqueueCurate: new(false),
 	}); err != nil {
@@ -259,8 +260,8 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 		t.Fatalf("admin overview missing admin sections: %+v", adminOv)
 	}
 	agentsMap := adminOv["agents"].(map[string]any)
-	if agentsMap["waiting"] != float64(1) {
-		t.Fatalf("expected 1 waiting agent, got %+v", agentsMap)
+	if agentsMap["waiting"] != float64(1) || agentsMap["waiting_process"] != float64(1) || agentsMap["idle"] != float64(0) {
+		t.Fatalf("expected waiting=1 waiting_process=1 idle=0, got %+v", agentsMap)
 	}
 
 	f.IdentifyOverride = func(string) *registry.Device { return office }

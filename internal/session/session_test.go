@@ -1652,3 +1652,64 @@ exit 1
 		t.Fatalf("expected stuck prompted agy Rex session to be killed on timeout, still found %s", id)
 	}
 }
+
+func TestLookupAgySummaryStateAndConversationStatus(t *testing.T) {
+	agyDir := t.TempDir()
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", agyDir)
+
+	dbPath := filepath.Join(agyDir, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			status TEXT NOT NULL DEFAULT '',
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			nesting_depth INTEGER NOT NULL DEFAULT 0,
+			not_fully_idle INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE TABLE conversation_parents (
+			conversation_id TEXT PRIMARY KEY,
+			parent_id TEXT NOT NULL
+		);
+		INSERT INTO conversation_summaries(conversation_id, status, not_fully_idle) VALUES
+			('conv-bg', 'CASCADE_RUN_STATUS_IDLE', 1),
+			('conv-idle', 'CASCADE_RUN_STATUS_IDLE', 0);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	stStr, notIdle, found := LookupAgySummaryState("conv-bg")
+	if !found || !notIdle || stStr != "CASCADE_RUN_STATUS_IDLE" {
+		t.Fatalf("unexpected LookupAgySummaryState(conv-bg): status=%q notIdle=%v found=%v", stStr, notIdle, found)
+	}
+	stStr, notIdle, found = LookupAgySummaryState("conv-idle")
+	if !found || notIdle || stStr != "CASCADE_RUN_STATUS_IDLE" {
+		t.Fatalf("unexpected LookupAgySummaryState(conv-idle): status=%q notIdle=%v found=%v", stStr, notIdle, found)
+	}
+
+	// CheckAgyConversationStatus falls back cleanly to summary DB when Hub is not running.
+	convSt, err := CheckAgyConversationStatus("conv-bg")
+	if err != nil || !convSt.IdleKnown || !convSt.NotFullyIdle || convSt.RunState != "CASCADE_RUN_STATUS_IDLE" {
+		t.Fatalf("unexpected CheckAgyConversationStatus(conv-bg): %+v err=%v", convSt, err)
+	}
+
+	// Legacy schema missing status/not_fully_idle degrades gracefully without errors.
+	legacyDir := t.TempDir()
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", legacyDir)
+	legacyDB, err := sql.Open("sqlite", filepath.Join(legacyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyDB.Exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY); INSERT INTO conversation_summaries VALUES ('conv-legacy');`); err != nil {
+		t.Fatal(err)
+	}
+	_ = legacyDB.Close()
+
+	if _, notIdle, found := LookupAgySummaryState("conv-legacy"); found || notIdle {
+		t.Fatalf("expected legacy schema to return found=false, notIdle=false, got found=%v notIdle=%v", found, notIdle)
+	}
+}

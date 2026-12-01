@@ -205,7 +205,7 @@ func cmdAgentsList(args []string, cio *IO) error {
 	device := fs.String("device", "", "filter by device name")
 	repo := fs.String("repo", "", "filter by repo name")
 	harness := fs.String("harness", "", "filter by harness (claude|codex|antigravity)")
-	state := fs.String("state", "", "filter by state (working|waiting|waiting_permission|waiting_question|idle|closed)")
+	state := fs.String("state", "", "filter by state (working|waiting|waiting_permission|waiting_question|waiting_process|idle|closed)")
 	waiting := fs.Bool("waiting", false, "shorthand for --state waiting")
 	all := fs.Bool("all", false, "include closed/archived sessions")
 	jsonOut := fs.Bool("json", false, "output JSON")

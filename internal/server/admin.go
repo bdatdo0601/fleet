@@ -36,6 +36,7 @@ func buildAgentSummary(fleet *core.Fleet) (map[string]int, error) {
 		"waiting":            0,
 		"waiting_permission": 0,
 		"waiting_question":   0,
+		"waiting_process":    0,
 		"idle":               0,
 		"closed":             0,
 	}
@@ -56,6 +57,8 @@ func buildAgentSummary(fleet *core.Fleet) (map[string]int, error) {
 		case "waiting_question":
 			summary["waiting"]++
 			summary["waiting_question"]++
+		case "waiting_process":
+			summary["waiting_process"]++
 		}
 	}
 	return summary, nil

@@ -152,10 +152,10 @@ func ParseWatchEvents(raw []string) ([]string, error) {
 				add("waiting_question")
 			case "exited", "closed":
 				add("closed")
-			case "working", "idle", "waiting_permission", "waiting_question", "note":
+			case "working", "idle", "waiting_permission", "waiting_question", "waiting_process", "note":
 				add(ev)
 			default:
-				return nil, newAgentErr(fmt.Sprintf("unknown watch event %q (expected working, idle, waiting, waiting_permission, waiting_question, note, or closed)", ev), 400)
+				return nil, newAgentErr(fmt.Sprintf("unknown watch event %q (expected working, idle, waiting, waiting_permission, waiting_question, waiting_process, note, or closed)", ev), 400)
 			}
 		}
 	}

@@ -27,7 +27,7 @@ const agentsFilter = {
   tab: "sessions", // sessions | nodes | paths | routing
   viewMode: (typeof localStorage !== "undefined" && localStorage.getItem("fleet_agents_view")) || "board",
   showStale: false,
-  stateChip: "live", // live | waiting | working | idle | all
+  stateChip: "live", // live | waiting | working | waiting_process | idle | all
   device: "",
   harness: "",
   repo: "",
@@ -37,6 +37,7 @@ const agentsFilter = {
 export function bucketAgentSessions(sessions) {
   const waiting = [];
   const working = [];
+  const waitingProcess = [];
   const idle = [];
   const stale = [];
   for (const s of sessions || []) {
@@ -46,19 +47,22 @@ export function bucketAgentSessions(sessions) {
       waiting.push(s);
     } else if (s.state === "working") {
       working.push(s);
+    } else if (s.state === "waiting_process") {
+      waitingProcess.push(s);
     } else {
       idle.push(s);
     }
   }
   waiting.sort((a, b) => (b.waiting_seconds || 0) - (a.waiting_seconds || 0));
-  return { waiting, working, idle, stale };
+  waitingProcess.sort((a, b) => (b.waiting_seconds || 0) - (a.waiting_seconds || 0));
+  return { waiting, working, waitingProcess, idle, stale };
 }
 
 function stateVariant(st, live) {
   if (!live || st === "closed" || st === "exited") {
     return st === "closed" || st === "exited" ? "danger" : "neutral";
   }
-  if (st === "working") {
+  if (st === "working" || st === "waiting_process") {
     return "info";
   }
   if (st === "waiting_permission" || st === "waiting_question") {
@@ -478,10 +482,11 @@ export async function openAgentInspectModal(sessionID, onDone) {
   const root = el("div", { className: "form-grid" });
   const pending = detail.pending_action || null;
   if (pending) {
+    const bannerClass = detail.state === "waiting_process" ? "alert-banner alert-info" : "alert-banner alert-warn";
     root.appendChild(
       el(
         "div",
-        { className: "alert-banner alert-warn" },
+        { className: bannerClass },
         el(
           "div",
           null,
@@ -834,7 +839,7 @@ function renderSessionKanbanCard(ag, ctx) {
       repoLabel ? el("span", { text: `· ${repoLabel}` }) : null,
     ),
     ag.title || ag.summary ? el("div", { className: "kanban-card-summary", text: ag.title || ag.summary }) : null,
-    isWaiting || pendingText
+    isWaiting || (ag.live && ag.state === "waiting_process") || pendingText
       ? el("div", {
           className: "kanban-callout mono",
           text: [waitStr ? `${ag.state} (${waitStr})` : ag.state, pendingText].filter(Boolean).join(" — "),
@@ -1021,6 +1026,7 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog, highlightWaiting 
         ["live", "Live"],
         ["waiting", "Waiting"],
         ["working", "Working"],
+        ["waiting_process", "Waiting on Process"],
         ["idle", "Idle"],
         ["all", "All (incl. closed)"],
       ]) {
@@ -1068,6 +1074,14 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog, highlightWaiting 
           renderCard: (ag) => renderSessionKanbanCard(ag, ctx),
         },
         {
+          id: "waiting_process",
+          title: "Waiting on Process",
+          variant: "info",
+          items: buckets.waitingProcess,
+          emptyText: "No sessions waiting on processes",
+          renderCard: (ag) => renderSessionKanbanCard(ag, ctx),
+        },
+        {
           id: "idle",
           title: "Idle",
           variant: "ok",
@@ -1098,6 +1112,9 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog, highlightWaiting 
         return false;
       }
       if (agentsFilter.stateChip === "working" && (!s.live || s.state !== "working")) {
+        return false;
+      }
+      if (agentsFilter.stateChip === "waiting_process" && (!s.live || s.state !== "waiting_process")) {
         return false;
       }
       if (agentsFilter.stateChip === "idle" && (!s.live || s.state !== "idle")) {

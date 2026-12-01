@@ -142,15 +142,22 @@ type hookInput struct {
 	CWD                 string `json:"cwd"`
 	AgentID             string `json:"agent_id"`
 	AgentIDCamel        string `json:"agentId"`
+	AgentType           string `json:"agent_type"`
+	AgentTypeCamel      string `json:"agentType"`
 	ParentConvID        string `json:"parentConversationId"`
 	ParentConvSnake     string `json:"parent_conversation_id"`
 	IsSubagent          bool   `json:"isSubagent"`
+	FullyIdle           *bool  `json:"fullyIdle,omitempty"`
 }
 
 func classifyAntigravityHook(event string, in *hookInput) (state, stopReason, toolErr string, pending map[string]string) {
 	switch event {
 	case "Stop":
-		return "idle", cmp.Or(in.TerminationReason, "end_turn"), "", nil
+		sr := cmp.Or(in.TerminationReason, "end_turn")
+		if in.FullyIdle != nil && !*in.FullyIdle {
+			return "waiting_process", sr, "", pendingActionMap("process", "", "Waiting on background task", event)
+		}
+		return "idle", sr, "", nil
 	case "PreToolUse":
 		if in.ToolCall != nil {
 			switch in.ToolCall.Name {
@@ -363,6 +370,10 @@ func isSuppressedHookSession(harness, rawID string, pidVal int, in *hookInput) b
 	return harness == "antigravity" && rawID != "" && rawID != "agy" && session.IsAgySubagentConversation(rawID)
 }
 
+func isSubagentLifecycleEvent(harness, event string) bool {
+	return (harness == "claude" || harness == "codex") && (event == "SubagentStart" || event == "SubagentStop")
+}
+
 // RunHook processes a single lifecycle hook payload from stdin, forwards it to local `fleet node`, and writes harness JSON to stdout.
 func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (int, error) {
 	if !paths.ValidHarness(harness) {
@@ -376,7 +387,12 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	}
 	in, event, rawID, cwd, transcriptPath := parseHookInput(harness, stdin)
 	pidVal, pidPtr := resolveHookPID(harness)
-	if isSuppressedHookSession(harness, rawID, pidVal, &in) {
+	subagentLifecycle := isSubagentLifecycleEvent(harness, event)
+	suppressed := session.IsNestedSessionChild(harness, rawID, pidVal)
+	if !subagentLifecycle {
+		suppressed = suppressed || isSuppressedHookSession(harness, rawID, pidVal, &in)
+	}
+	if suppressed {
 		output := formatHookOutput(harness, event, "", "", "")
 		b, _ := json.Marshal(output)
 		_, _ = stdout.Write(append(b, '\n'))
@@ -384,6 +400,20 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	}
 	if os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
 		session.RecordHookStateWithPID(harness, rawID, cwd, transcriptPath, pidVal)
+	}
+	if subagentLifecycle {
+		_ = pushToLocalNode("", node.HookEnvelope{
+			Harness:      harness,
+			Event:        event,
+			RawID:        rawID,
+			PID:          pidPtr,
+			CWD:          cwd,
+			Transcript:   transcriptPath,
+			SubagentID:   cmp.Or(in.AgentID, in.AgentIDCamel),
+			SubagentType: cmp.Or(in.AgentType, in.AgentTypeCamel),
+		})
+		_, _ = io.WriteString(stdout, "{}\n")
+		return 0, nil
 	}
 
 	state, stopReason, toolErr, pending := classifyHookEvent(harness, event, &in)
@@ -413,6 +443,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		ClaudeSocket:  strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
 		ClaudeToken:   os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
 		ToolError:     toolErr,
+		FullyIdle:     in.FullyIdle,
 	})
 
 	devName := "local"

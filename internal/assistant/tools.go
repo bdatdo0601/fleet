@@ -269,9 +269,9 @@ func fleetToolSpecs() []ToolSpec {
 func fleetAgentToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec("fleet_providers", "List connected Fleet node daemons (`fleet node`), their online status, and static/runtime provider capability profiles (`agy:app`, `codex:rex`, `claude:rex`, `tmux`). Use this before spawning or following up to choose the best provider/backend.", schemaObj(map[string]any{})),
-		makeToolSpec("fleet_list_agents", "List active Fleet AI agent sessions across Macs with their state (working, waiting_permission, waiting_question, idle, closed), effective_capabilities, git_diff_stat, and last_digest.", schemaObj(map[string]any{
+		makeToolSpec("fleet_list_agents", "List active Fleet AI agent sessions across Macs with their state (working, waiting_permission, waiting_question, waiting_process, idle, closed), effective_capabilities, git_diff_stat, and last_digest.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "repo": strProp("Optional repo filter"),
-			"harness": strProp("Optional provider filter (agy, claude, codex)"), "state": strProp("Optional state filter (working, waiting, idle, closed)"),
+			"harness": strProp("Optional provider filter (agy, claude, codex)"), "state": strProp("Optional state filter (working, waiting, waiting_process, idle, closed)"),
 			"include_stale": boolProp("Include recently closed sessions"),
 		})),
 		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, effective_capabilities, last_digest, artifact manifest, shared notes, and recent filtered events. Call fleet_session_artifacts or fleet_agent_transcript when you need full plan/diff/transcript bodies.", schemaObj(map[string]any{

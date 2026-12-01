@@ -178,7 +178,7 @@ function renderRecentSessionsCard(sessions, ctx) {
             " · ",
             el("span", { className: "mono", text: `${s.device}/${s.harness}:${s.backend || "rex"}` }),
           ),
-          el("span", null, badge(s.state, s.state === "working" ? "info" : "neutral"), " ", relTime(s.updated_at)),
+          el("span", null, badge(s.state, s.state === "working" || s.state === "waiting_process" ? "info" : s.state === "waiting_permission" || s.state === "waiting_question" ? "warn" : "neutral"), " ", relTime(s.updated_at)),
         ),
         snippet ? el("div", { className: "message-body small", text: snippet }) : null,
       ),

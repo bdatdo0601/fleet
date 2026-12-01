@@ -24,7 +24,7 @@ func IsWaitingState(state string) bool {
 // IsValidState reports whether state is a valid v2 session state.
 func IsValidState(state string) bool {
 	switch state {
-	case "working", "waiting_permission", "waiting_question", "idle", "closed":
+	case "working", "waiting_permission", "waiting_question", "waiting_process", "idle", "closed":
 		return true
 	}
 	return false
