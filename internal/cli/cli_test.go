@@ -174,10 +174,9 @@ func TestCLIUsageAndStatusLine(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	wrapScript := filepath.Join(home, "wrap.sh")
-	if err := os.WriteFile(wrapScript, []byte("#!/bin/sh\ncat >/dev/null\necho 'ok-status'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// An inline command, not a freshly written executable: macOS assesses new executables on first exec,
+	// which under full-suite load can exceed the 3s wrap timeout and make this test flaky.
+	wrapScript := "cat >/dev/null; echo 'ok-status'"
 	payload := `{"model":{"display_name":"Claude Opus"},"rate_limits":{"five_hour":{"used_percentage":18.0,"resets_at":1796000000}}}`
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{"statusline", "claude", "--wrap", wrapScript}, &IO{
