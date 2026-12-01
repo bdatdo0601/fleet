@@ -1226,12 +1226,26 @@ async function renderNodesAndProvidersView(root, ctx) {
     const provBadges = (n.providers || []).map((p) =>
       badge(`${p.provider}:${p.backend}${p.available ? "" : " (off)"}`, p.available ? "ok" : "neutral"),
     );
+    const issues = n.health_issues || [];
+    let healthNode = badge(n.health_status || "unknown", "neutral");
+    if (n.health_status === "ok") {
+      healthNode = badge("ok", "ok");
+    } else if (n.health_status === "degraded") {
+      const detail = issues.map((it) => `${it.code}: ${it.summary}`).join("; ");
+      healthNode = el(
+        "div",
+        { className: "stack-xs" },
+        badge(`degraded (${issues.length || 1})`, "warn"),
+        detail ? el("div", { className: "small muted", text: detail, title: detail }) : null,
+      );
+    }
     nodesBody.appendChild(
       el(
         "tr",
         null,
         cell("Device", { className: "cell-primary mono", text: n.device }),
         cell("Status", null, badge(n.online ? "online" : "offline", n.online ? "ok" : "danger")),
+        cell("Health", null, healthNode),
         cell("Default Backend", { className: "mono small", text: n.default_backend || "auto" }),
         cell("Live Sessions", { className: "mono small", text: String(n.live_sessions || 0) }),
         cell("Version", { className: "mono small", text: n.version || "-" }),
@@ -1251,7 +1265,7 @@ async function renderNodesAndProvidersView(root, ctx) {
             el(
               "table",
               { className: "responsive-table" },
-              el("thead", null, el("tr", null, el("th", { text: "Device" }), el("th", { text: "Status" }), el("th", { text: "Backend" }), el("th", { text: "Sessions" }), el("th", { text: "Version" }), el("th", { text: "Providers" }))),
+              el("thead", null, el("tr", null, el("th", { text: "Device" }), el("th", { text: "Status" }), el("th", { text: "Health" }), el("th", { text: "Backend" }), el("th", { text: "Sessions" }), el("th", { text: "Version" }), el("th", { text: "Providers" }))),
               nodesBody,
             ),
           ),

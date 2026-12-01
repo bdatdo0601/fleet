@@ -149,7 +149,7 @@ func apiToNodeWSURL(rawAPI string) (string, error) {
 // Run starts the local UDS hook receiver, reconciler loop, and persistent Lighthouse WS loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
 	sockPath := cmp.Or(strings.TrimSpace(d.opts.SocketPath), paths.NodeSocketPath())
-	udsSrv, err := d.startLocalUDSServer(sockPath)
+	udsSrv, sockInfo, err := d.startLocalUDSServer(sockPath)
 	if err != nil {
 		return err
 	}
@@ -157,7 +157,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		_ = udsSrv.Shutdown(shutCtx)
 		cancel()
-		_ = os.Remove(sockPath)
+		if sockInfo != nil {
+			if curInfo, statErr := os.Stat(sockPath); statErr == nil && os.SameFile(sockInfo, curInfo) {
+				_ = os.Remove(sockPath)
+			}
+		}
 	}()
 
 	go d.runReconcileLoop(ctx)
@@ -203,16 +207,36 @@ func (d *Daemon) runReconcileLoop(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, error) {
+func probeUDSListening(sockPath string) bool {
+	p := strings.TrimSpace(sockPath)
+	if p == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", p, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, os.FileInfo, error) {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if probeUDSListening(sockPath) {
+		return nil, nil, fmt.Errorf("node socket %s is already active", sockPath)
 	}
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
+		return nil, nil, fmt.Errorf("listen %s: %w", sockPath, err)
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
 	}
 	_ = os.Chmod(sockPath, 0o600)
+	sockInfo, _ := os.Stat(sockPath)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hook", d.handleLocalHook)
@@ -224,7 +248,7 @@ func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, error) {
 			_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node uds error: %v\n", err)
 		}
 	}()
-	return srv, nil
+	return srv, sockInfo, nil
 }
 
 func (d *Daemon) handleLocalStatus(w http.ResponseWriter, _ *http.Request) {

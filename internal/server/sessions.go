@@ -277,6 +277,49 @@ func registerSessionInteractionRoutes(
 	}))
 
 	registerUsageRoutes(mux, fleet, route)
+	registerDeviceHealthRoutes(mux, fleet, route)
+}
+
+func registerDeviceHealthRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/device/health", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
+		if core.IsAdmin(c) {
+			list, err := fleet.Agents.ListDeviceHealth()
+			if err != nil {
+				return err
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"devices": list})
+			return nil
+		}
+		rep, err := fleet.Agents.GetDeviceHealth(c.Name)
+		if err != nil {
+			return err
+		}
+		list := []agents.DeviceHealthReport{}
+		if rep != nil {
+			list = append(list, *rep)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"devices": list})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/device/health", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req agents.DeviceHealthReport
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		if !core.IsAdmin(c) || strings.TrimSpace(req.Device) == "" {
+			req.Device = c.Name
+		}
+		saved, err := fleet.Agents.UpsertDeviceHealth(req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "health": saved})
+		return nil
+	}))
 }
 
 func registerUsageRoutes(

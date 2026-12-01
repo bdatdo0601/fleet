@@ -250,6 +250,14 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	if actionHandoff != routeWakeOps || chHandoff != "general" {
 		t.Fatalf("expected agent.handoff -> wake_ops/general, got %s/%s", actionHandoff, chHandoff)
 	}
+	actionDeg, chDeg := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_degraded", Severity: "warn"})
+	if actionDeg != routeOpsNotify || chDeg != "fleet-ops" {
+		t.Fatalf("expected infra.device_degraded -> ops_notify/fleet-ops, got %s/%s", actionDeg, chDeg)
+	}
+	actionRec, _ := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_recovered", Severity: "info"})
+	if actionRec != routeEventsOnly {
+		t.Fatalf("expected infra.device_recovered -> events_only, got %s", actionRec)
+	}
 	if eng.shouldDebounceImmediate(cfg.Events, routeWakeOps, events.Event{Type: "agent.handoff", Subject: "s4"}, time.Now()) {
 		t.Fatal("expected agent.handoff never debounced")
 	}

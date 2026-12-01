@@ -165,6 +165,13 @@ CREATE TABLE IF NOT EXISTS spawn_dedup (
 );
 CREATE INDEX IF NOT EXISTS idx_spawn_dedup_updated
   ON spawn_dedup(updated_at);
+
+CREATE TABLE IF NOT EXISTS device_health (
+  device      TEXT PRIMARY KEY,
+  status      TEXT NOT NULL DEFAULT 'ok',
+  issues_json TEXT NOT NULL DEFAULT '[]',
+  checked_at  TEXT NOT NULL
+);
 `
 
 const (
@@ -286,6 +293,7 @@ type Hub struct {
 	onTransition     func(StateTransition)
 	onWatchTriggered func(Watch, StateTransition)
 	onUsage          func(*HarnessUsage, HarnessUsage)
+	onHealth         func(*DeviceHealthReport, DeviceHealthReport)
 	onlineDevicesFn  func() map[string]bool
 	closed           bool
 	doneCh           chan struct{}
@@ -475,6 +483,20 @@ func (h *Hub) ListNodes(onlineOverride map[string]bool) ([]NodeInfo, error) {
 		}
 	}
 
+	healthByDev := map[string]DeviceHealthReport{}
+	hRows, hErr := h.db.Query("SELECT device, status, issues_json, checked_at FROM device_health")
+	if hErr == nil {
+		defer func() { _ = hRows.Close() }()
+		for hRows.Next() {
+			if rep, sErr := scanDeviceHealthRow(hRows); sErr == nil {
+				healthByDev[rep.Device] = rep
+			}
+		}
+		if err := hRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	rows, err := h.db.Query(
 		"SELECT device, version, commit_sha, online, workspace_dir, default_backend, providers_json, connected_at, last_seen_at " +
 			"FROM nodes ORDER BY online DESC, device ASC",
@@ -502,6 +524,11 @@ func (h *Hub) ListNodes(onlineOverride map[string]bool) ([]NodeInfo, error) {
 			n.Providers = []ProviderProfile{}
 		}
 		n.LiveSessions = counts[n.Device]
+		if rep, ok := healthByDev[n.Device]; ok {
+			n.HealthStatus = rep.Status
+			n.HealthIssues = rep.Issues
+			n.HealthCheckedAt = rep.CheckedAt
+		}
 		out = append(out, n)
 	}
 	return out, rows.Err()
