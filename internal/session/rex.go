@@ -615,7 +615,16 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		if err != nil {
 			return err
 		}
-		args, err := BuildHarnessArgsForDir(spec, name, currentWorkingDir(), self, curResume, prompt, pol)
+		args, err := buildHarnessArgs(spec, harnessLaunchOpts{
+			Name:       name,
+			Directory:  currentWorkingDir(),
+			HarnessBin: bin,
+			PathEnv:    pathEnv,
+			SelfBin:    self,
+			ResumeID:   curResume,
+			Prompt:     prompt,
+			Policy:     pol,
+		})
 		if err != nil {
 			return err
 		}

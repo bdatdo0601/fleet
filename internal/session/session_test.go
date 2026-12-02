@@ -204,6 +204,9 @@ import json, os, signal, subprocess, sys, uuid
 from pathlib import Path
 args = sys.argv[1:]
 base = Path(%q)
+if args == ["--help"]:
+    print("Usage: codex [OPTIONS]\n  --dangerously-bypass-hook-trust")
+    sys.exit(0)
 if args[:2] == ["remote-control", "start"]:
     (base / "codex-rc.json").write_text(json.dumps({"args": args}))
     sys.exit(0)
@@ -448,7 +451,7 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	}
 	se.waitTmuxReady("codex", "gamma")
 	cdxRec := se.readRecord("codex", "gamma")
-	if !slices.Equal(cdxRec.Args, []string{"--approve-for-me"}) {
+	if !slices.Equal(cdxRec.Args, []string{"--dangerously-bypass-hook-trust", "--approve-for-me"}) {
 		t.Fatalf("unexpected codex args: %v", cdxRec.Args)
 	}
 	if _, err := os.Stat(filepath.Join(se.base, "codex-rc.json")); err != nil {
@@ -459,8 +462,8 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	}
 	se.waitTmuxReady("codex", "gamma")
 	cdxAfter := se.readRecord("codex", "gamma")
-	if cdxAfter.ID != cdxRec.ID || !slices.Contains(cdxAfter.Args, "resume") || !slices.Contains(cdxAfter.Args, cdxRec.ID) {
-		t.Fatalf("codex upgrade did not resume exact ID: %+v", cdxAfter)
+	if cdxAfter.ID != cdxRec.ID || len(cdxAfter.Args) == 0 || cdxAfter.Args[0] != "resume" || !slices.Contains(cdxAfter.Args, "--dangerously-bypass-hook-trust") || !slices.Contains(cdxAfter.Args, cdxRec.ID) {
+		t.Fatalf("codex upgrade did not resume exact ID with bypass hook trust: %+v", cdxAfter)
 	}
 
 	// Kill all claude sessions leaves agy & codex untouched
@@ -596,7 +599,7 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 	if slices.Contains(cdxRec.Args, "--dangerously-bypass-approvals-and-sandbox") {
 		t.Fatalf("codex start-task must NOT bypass approvals: %v", cdxRec.Args)
 	}
-	if !slices.Equal(cdxRec.Args, []string{"-s", "workspace-write", "-a", "on-request", "--", prompt}) {
+	if !slices.Equal(cdxRec.Args, []string{"--dangerously-bypass-hook-trust", "-s", "workspace-write", "-a", "on-request", "--", prompt}) {
 		t.Fatalf("unexpected codex safe args: %v", cdxRec.Args)
 	}
 
@@ -1823,5 +1826,208 @@ exit 1
 	}
 	if id := rexSessionID(cSpec, cSpec.Prefix+"prompted-stuck"); id != "" {
 		t.Fatalf("expected stuck prompted codex Rex session to be killed on timeout, still found %s", id)
+	}
+}
+
+func TestCodexBypassHookTrustFlag(t *testing.T) {
+	// 1. Unit checks for buildCodexArgs across policies, resumeID, prompt, and bypassHookTrust.
+	cases := []struct {
+		name     string
+		resumeID string
+		prompt   string
+		pol      Policy
+		bypass   bool
+		want     []string
+	}{
+		{
+			name:   "auto with bypass",
+			pol:    PolicyAuto,
+			bypass: true,
+			want:   []string{"--dangerously-bypass-hook-trust", "--approve-for-me"},
+		},
+		{
+			name:   "auto without bypass",
+			pol:    PolicyAuto,
+			bypass: false,
+			want:   []string{"--approve-for-me"},
+		},
+		{
+			name:   "bypass policy with hook bypass",
+			pol:    PolicyBypass,
+			bypass: true,
+			want:   []string{"--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox"},
+		},
+		{
+			name:   "safe policy with hook bypass and prompt",
+			prompt: "check code",
+			pol:    PolicySafe,
+			bypass: true,
+			want:   []string{"--dangerously-bypass-hook-trust", "-s", "workspace-write", "-a", "on-request", "--", "check code"},
+		},
+		{
+			name:     "resume auto with hook bypass keeps resume at index 0",
+			resumeID: "01a23351-22a6-7a43-9ad0-69a519c9ece0",
+			pol:      PolicyAuto,
+			bypass:   true,
+			want:     []string{"resume", "--dangerously-bypass-hook-trust", "--approve-for-me", "--", "01a23351-22a6-7a43-9ad0-69a519c9ece0"},
+		},
+		{
+			name:     "resume safe with prompt and without hook bypass",
+			resumeID: "01a23351-22a6-7a43-9ad0-69a519c9ece0",
+			prompt:   "continue",
+			pol:      PolicySafe,
+			bypass:   false,
+			want:     []string{"resume", "-s", "workspace-write", "-a", "on-request", "--", "01a23351-22a6-7a43-9ad0-69a519c9ece0", "continue"},
+		},
+	}
+	for _, tc := range cases {
+		got := buildCodexArgs(tc.resumeID, tc.prompt, tc.pol, tc.bypass)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%s: buildCodexArgs=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Unit checks for codexSupportsBypassHookTrust probe.
+	se := newSessionEnv(t)
+	supportedBin := se.writeExec("codex-supported", "#!/bin/sh\necho 'Options:\n  --dangerously-bypass-hook-trust'\n")
+	if !codexSupportsBypassHookTrust(supportedBin, "") {
+		t.Fatal("expected codexSupportsBypassHookTrust=true when --help lists --dangerously-bypass-hook-trust")
+	}
+	unsupportedBin := se.writeExec("codex-unsupported", "#!/bin/sh\necho 'Options:\n  --approve-for-me'\n")
+	if codexSupportsBypassHookTrust(unsupportedBin, "") {
+		t.Fatal("expected codexSupportsBypassHookTrust=false when --help omits --dangerously-bypass-hook-trust")
+	}
+	failingBin := se.writeExec("codex-failing", "#!/bin/sh\necho '--dangerously-bypass-hook-trust' >&2\nexit 1\n")
+	if codexSupportsBypassHookTrust(failingBin, "") {
+		t.Fatal("expected codexSupportsBypassHookTrust=false when --help exits non-zero")
+	}
+	if codexSupportsBypassHookTrust("", "") {
+		t.Fatal("expected codexSupportsBypassHookTrust=false for empty binary path")
+	}
+
+	// 3. End-to-end Start across Rex and tmux.
+	se.installFakeRex()
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	// 3a. Supported codex passes --dangerously-bypass-hook-trust in Rex and tmux.
+	if backend, err := Start(StartOpts{
+		Harness: "codex", Name: "bypass-rex", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+	}); err != nil || backend != "rex" {
+		t.Fatalf("Rex Start failed: backend=%q err=%v", backend, err)
+	}
+	_ = se.waitRexReady("codex", "bypass-rex", 0)
+	if rec := se.readRecord("codex", "bypass-rex"); !slices.Equal(rec.Args, []string{"--dangerously-bypass-hook-trust", "--approve-for-me", "--", "fix it"}) {
+		t.Fatalf("expected Rex codex args with --dangerously-bypass-hook-trust, got %v", rec.Args)
+	}
+	if err := Kill("codex", "bypass-rex", &out); err != nil {
+		t.Fatalf("Kill(codex, bypass-rex) failed: %v", err)
+	}
+
+	if backend, err := Start(StartOpts{
+		Harness: "codex", Name: "bypass-tmux", Directory: repo, UseTmux: true,
+		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+	}); err != nil || backend != "tmux" {
+		t.Fatalf("tmux Start failed: backend=%q err=%v", backend, err)
+	}
+	se.waitTmuxReady("codex", "bypass-tmux")
+	if rec := se.readRecord("codex", "bypass-tmux"); !slices.Equal(rec.Args, []string{"--dangerously-bypass-hook-trust", "--approve-for-me", "--", "fix it"}) {
+		t.Fatalf("expected tmux codex args with --dangerously-bypass-hook-trust, got %v", rec.Args)
+	}
+	if err := Kill("codex", "bypass-tmux", &out); err != nil {
+		t.Fatalf("Kill(codex, bypass-tmux) failed: %v", err)
+	}
+
+	// 3b. FLEET_SKIP_AUTO_TRUST=1 omits --dangerously-bypass-hook-trust in both Rex and tmux.
+	t.Run("skip_auto_trust", func(t *testing.T) {
+		t.Setenv("FLEET_SKIP_AUTO_TRUST", "1")
+		if backend, err := Start(StartOpts{
+			Harness: "codex", Name: "skip-rex", Directory: repo, UseRex: true,
+			Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+		}); err != nil || backend != "rex" {
+			t.Fatalf("Rex Start with FLEET_SKIP_AUTO_TRUST=1 failed: backend=%q err=%v", backend, err)
+		}
+		_ = se.waitRexReady("codex", "skip-rex", 0)
+		if rec := se.readRecord("codex", "skip-rex"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
+			t.Fatalf("expected Rex codex args without --dangerously-bypass-hook-trust, got %v", rec.Args)
+		}
+		if err := Kill("codex", "skip-rex", &out); err != nil {
+			t.Fatalf("Kill(codex, skip-rex) failed: %v", err)
+		}
+
+		if backend, err := Start(StartOpts{
+			Harness: "codex", Name: "skip-tmux", Directory: repo, UseTmux: true,
+			Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+		}); err != nil || backend != "tmux" {
+			t.Fatalf("tmux Start with FLEET_SKIP_AUTO_TRUST=1 failed: backend=%q err=%v", backend, err)
+		}
+		se.waitTmuxReady("codex", "skip-tmux")
+		if rec := se.readRecord("codex", "skip-tmux"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
+			t.Fatalf("expected tmux codex args without --dangerously-bypass-hook-trust, got %v", rec.Args)
+		}
+		if err := Kill("codex", "skip-tmux", &out); err != nil {
+			t.Fatalf("Kill(codex, skip-tmux) failed: %v", err)
+		}
+	})
+
+	// 3c. Fake older codex without --dangerously-bypass-hook-trust in --help omits the flag in Rex and tmux.
+	se.writeExec("codex", fmt.Sprintf(`#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, uuid
+from pathlib import Path
+args = sys.argv[1:]
+base = Path(%q)
+if args == ["--help"]:
+    print("Usage: codex [OPTIONS]\n  --approve-for-me")
+    sys.exit(0)
+if args[:2] == ["remote-control", "start"]:
+    sys.exit(0)
+session_id = str(uuid.uuid4())
+transcript = base / (session_id + ".jsonl")
+transcript.touch()
+name = os.environ.get("FLEET_SESSION_NAME") or "unnamed"
+subprocess.run([%q, "session", "codex", "__hook"], check=True, text=True, input=json.dumps({
+    "session_id": session_id, "cwd": os.getcwd(), "transcript_path": str(transcript)
+}))
+record = {"cwd": os.getcwd(), "args": args, "tty": os.isatty(0), "id": session_id, "pid": os.getpid()}
+(base / f"codex-{name}.json").write_text(json.dumps(record))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if os.environ.get("FLEET_SESSION_TARGET") == "tmux":
+    subprocess.run(["tmux", "wait-for", "-S", "ready-codex-" + name], check=True)
+else:
+    (base / ("rex-ready-codex-" + name)).write_text(str(os.getpid()))
+while True:
+    signal.pause()
+`, se.base, testFleetBin))
+
+	if backend, err := Start(StartOpts{
+		Harness: "codex", Name: "old-rex", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+	}); err != nil || backend != "rex" {
+		t.Fatalf("old codex Rex Start failed: backend=%q err=%v", backend, err)
+	}
+	_ = se.waitRexReady("codex", "old-rex", 0)
+	if rec := se.readRecord("codex", "old-rex"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
+		t.Fatalf("expected old codex Rex args without --dangerously-bypass-hook-trust, got %v", rec.Args)
+	}
+	if err := Kill("codex", "old-rex", &out); err != nil {
+		t.Fatalf("Kill(codex, old-rex) failed: %v", err)
+	}
+
+	if backend, err := Start(StartOpts{
+		Harness: "codex", Name: "old-tmux", Directory: repo, UseTmux: true,
+		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+	}); err != nil || backend != "tmux" {
+		t.Fatalf("old codex tmux Start failed: backend=%q err=%v", backend, err)
+	}
+	se.waitTmuxReady("codex", "old-tmux")
+	if rec := se.readRecord("codex", "old-tmux"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
+		t.Fatalf("expected old codex tmux args without --dangerously-bypass-hook-trust, got %v", rec.Args)
+	}
+	if err := Kill("codex", "old-tmux", &out); err != nil {
+		t.Fatalf("Kill(codex, old-tmux) failed: %v", err)
 	}
 }
