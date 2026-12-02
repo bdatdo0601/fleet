@@ -3,6 +3,7 @@ package session
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
@@ -358,10 +360,42 @@ func buildAgyArgs(resumeID, prompt string, pol Policy) []string {
 	return args
 }
 
-func buildCodexArgs(resumeID, prompt string, pol Policy) []string {
+const (
+	codexHookTrustFlag = "--dangerously-bypass-hook-trust"
+	codexProbeTimeout  = 3 * time.Second
+)
+
+func codexSupportsBypassHookTrust(codexBin, pathEnv string) bool {
+	if strings.TrimSpace(codexBin) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), codexProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, codexBin, "--help")
+	if pathEnv != "" {
+		cmd.Env = withEnvPath(os.Environ(), pathEnv)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(out), codexHookTrustFlag)
+}
+
+func codexShouldBypassHookTrust(codexBin, pathEnv string) bool {
+	if os.Getenv("FLEET_SKIP_AUTO_TRUST") == "1" {
+		return false
+	}
+	return codexSupportsBypassHookTrust(codexBin, pathEnv)
+}
+
+func buildCodexArgs(resumeID, prompt string, pol Policy, bypassHookTrust bool) []string {
 	var args []string
 	if resumeID != "" {
 		args = append(args, "resume")
+	}
+	if bypassHookTrust {
+		args = append(args, codexHookTrustFlag)
 	}
 	switch pol {
 	case PolicySafe:
@@ -398,6 +432,36 @@ func ValidateRawSessionID(id string) error {
 	return nil
 }
 
+type harnessLaunchOpts struct {
+	Name       string
+	Directory  string
+	HarnessBin string
+	PathEnv    string
+	SelfBin    string
+	ResumeID   string
+	Prompt     string
+	Policy     Policy
+}
+
+func buildHarnessArgs(spec Spec, opts harnessLaunchOpts) ([]string, error) {
+	if opts.ResumeID != "" {
+		if err := ValidateRawSessionID(opts.ResumeID); err != nil {
+			return nil, err
+		}
+	}
+	pol := cmp.Or(opts.Policy, PolicyAuto)
+	switch spec.Name {
+	case HarnessClaude:
+		return buildClaudeArgs(opts.Name, opts.Directory, opts.SelfBin, opts.ResumeID, opts.Prompt, pol)
+	case HarnessAgy:
+		return buildAgyArgs(opts.ResumeID, opts.Prompt, pol), nil
+	case HarnessCodex:
+		return buildCodexArgs(opts.ResumeID, opts.Prompt, pol, codexShouldBypassHookTrust(opts.HarnessBin, opts.PathEnv)), nil
+	default:
+		return nil, fmt.Errorf("unsupported harness %q", spec.Name)
+	}
+}
+
 // BuildHarnessArgs constructs exact CLI arguments for launching or resuming a harness process.
 func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
 	return BuildHarnessArgsForDir(spec, name, "", selfBin, resumeID, prompt, policy)
@@ -405,20 +469,12 @@ func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy 
 
 // BuildHarnessArgsForDir constructs exact CLI arguments for launching or resuming a harness process in directory.
 func BuildHarnessArgsForDir(spec Spec, name, directory, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
-	if resumeID != "" {
-		if err := ValidateRawSessionID(resumeID); err != nil {
-			return nil, err
-		}
-	}
-	pol := cmp.Or(policy, PolicyAuto)
-	switch spec.Name {
-	case HarnessClaude:
-		return buildClaudeArgs(name, directory, selfBin, resumeID, prompt, pol)
-	case HarnessAgy:
-		return buildAgyArgs(resumeID, prompt, pol), nil
-	case HarnessCodex:
-		return buildCodexArgs(resumeID, prompt, pol), nil
-	default:
-		return nil, fmt.Errorf("unsupported harness %q", spec.Name)
-	}
+	return buildHarnessArgs(spec, harnessLaunchOpts{
+		Name:      name,
+		Directory: directory,
+		SelfBin:   selfBin,
+		ResumeID:  resumeID,
+		Prompt:    prompt,
+		Policy:    policy,
+	})
 }

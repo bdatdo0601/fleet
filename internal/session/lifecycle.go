@@ -266,6 +266,9 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 	if shellEnv := os.Getenv("SHELL"); shellEnv != "" {
 		rexArgs = append(rexArgs, "SHELL="+shellEnv)
 	}
+	if os.Getenv("FLEET_SKIP_AUTO_TRUST") == "1" {
+		rexArgs = append(rexArgs, "FLEET_SKIP_AUTO_TRUST=1")
+	}
 	rexArgs = append(rexArgs,
 		self, "session", spec.Name, "__rex-run", opts.Name, "--policy", string(pol),
 	)
@@ -329,8 +332,16 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 			return err
 		}
 	}
-	// When using __exec-prompt, BuildHarnessArgsForDir gets empty prompt because __exec-prompt appends the prompt from promptFile.
-	baseArgs, err := BuildHarnessArgsForDir(spec, opts.Name, directory, self, opts.ResumeID, "", pol)
+	// When using __exec-prompt, buildHarnessArgs gets empty prompt because __exec-prompt appends the prompt from promptFile.
+	baseArgs, err := buildHarnessArgs(spec, harnessLaunchOpts{
+		Name:       opts.Name,
+		Directory:  directory,
+		HarnessBin: harnessBin,
+		PathEnv:    pathEnv,
+		SelfBin:    self,
+		ResumeID:   opts.ResumeID,
+		Policy:     pol,
+	})
 	if err != nil {
 		if promptFile != "" {
 			_ = os.Remove(promptFile)
