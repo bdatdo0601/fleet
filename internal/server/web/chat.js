@@ -244,6 +244,61 @@ function shortModelName(slug) {
 }
 
 /**
+ * Format a compact label for an active model override pill, or empty string for default.
+ */
+export function formatModelOverrideLabel(modelValue) {
+  const v = String(modelValue || "").trim();
+  if (!v) {
+    return "";
+  }
+  if (v === "auto") {
+    return "Auto (Router)";
+  }
+  return shortModelName(v);
+}
+
+/**
+ * Classify SSE stream status into compact indicator dot and optional status-bar banner props.
+ */
+export function classifyStreamStatusDot(statusText) {
+  const s = String(statusText || "connecting").trim().toLowerCase();
+  if (s === "live") {
+    return {
+      dotClass: "chat-status-dot chat-status-dot-live",
+      title: "Connected (live)",
+      ariaLabel: "Stream live",
+      bannerText: "",
+      bannerVariant: "",
+    };
+  }
+  if (s === "reconnecting") {
+    return {
+      dotClass: "chat-status-dot chat-status-dot-reconnecting",
+      title: "Reconnecting…",
+      ariaLabel: "Stream reconnecting",
+      bannerText: "Reconnecting…",
+      bannerVariant: "warn",
+    };
+  }
+  if (s === "offline") {
+    return {
+      dotClass: "chat-status-dot chat-status-dot-offline",
+      title: "Offline",
+      ariaLabel: "Stream offline",
+      bannerText: "Offline",
+      bannerVariant: "danger",
+    };
+  }
+  return {
+    dotClass: "chat-status-dot chat-status-dot-connecting",
+    title: `Stream status: ${s}`,
+    ariaLabel: `Stream status: ${s}`,
+    bannerText: "",
+    bannerVariant: "",
+  };
+}
+
+/**
  * Format a tool duration in milliseconds into a compact human label.
  */
 export function formatToolDuration(ms) {
@@ -1152,7 +1207,13 @@ export async function renderChat(main, ctx, sub) {
   const streamsBox = el("div", { className: "chat-msg-group chat-streams hidden" });
   const msgInnerEl = el("div", { className: "chat-messages-inner" }, emptyBox, msgItemsEl, approvalsBox, streamsBox);
   const msgListEl = el("div", { className: "chat-messages" }, msgInnerEl);
-  const statusPill = badge("connecting", "neutral");
+  const statusDot = el("span", {
+    className: "chat-status-dot chat-status-dot-connecting",
+    role: "status",
+    title: "Stream status: connecting",
+    "aria-label": "Stream status: connecting",
+  });
+  const connectionBannerPill = el("span", { className: "badge hidden" });
   const autoApprovePill = el("button", {
     type: "button",
     className: `badge badge-warn auto-approve-pill${cfgView.auto_approve ? "" : " hidden"}`,
@@ -1165,6 +1226,11 @@ export async function renderChat(main, ctx, sub) {
     className: "badge badge-info grant-pill hidden",
     title: "Active frontier topic grant — click to revoke",
   });
+  const modelOverridePill = el("button", {
+    type: "button",
+    className: "badge badge-info model-override-pill hidden",
+    title: "Active model override — click to reset to default",
+  });
   const isEventsFeed = activeChannel === "events";
   const sandboxEnabled = Boolean(cfgView.sandbox && cfgView.sandbox.enabled);
   const transcribeEnabled = Boolean(cfgView.transcribe && cfgView.transcribe.enabled);
@@ -1173,7 +1239,7 @@ export async function renderChat(main, ctx, sub) {
     "button",
     {
       type: "button",
-      className: `btn btn-sm chat-topbar-btn work-toggle-btn${sandboxEnabled && !isEventsFeed ? "" : " hidden"}`,
+      className: `btn btn-sm btn-ghost chat-topbar-btn work-toggle-btn${sandboxEnabled && !isEventsFeed ? "" : " hidden"}`,
       title: "Inspect /work sandbox files",
       "aria-label": "Sandbox Work Files",
     },
@@ -1189,9 +1255,10 @@ export async function renderChat(main, ctx, sub) {
     "button",
     {
       type: "button",
-      className: `btn btn-sm chat-topbar-btn topics-toggle-btn${isEventsFeed ? " hidden" : ""}`,
+      className: `btn btn-sm btn-ghost chat-topbar-btn topics-toggle-btn${isEventsFeed ? " hidden" : ""}`,
       title: "Toggle topics drawer (⌘J / Ctrl+J)",
       "aria-label": "Topics",
+      "aria-expanded": "false",
     },
     topicsBtnDot,
     topicsBtnIcon,
@@ -1202,6 +1269,21 @@ export async function renderChat(main, ctx, sub) {
 
   const channelSelect = el("select", { className: "chat-channel-select", "aria-label": "Channel" });
   const attentionStripEl = el("div", { className: "chat-attention-strip hidden", "aria-label": "Channels awaiting action" });
+  const statusBar = el(
+    "div",
+    { className: "chat-status-bar hidden", "aria-label": "Chat status" },
+    connectionBannerPill,
+    attentionStripEl,
+    autoApprovePill,
+    grantPill,
+    modelOverridePill,
+  );
+  const syncStatusBarVisibility = () => {
+    const hasVisible = [connectionBannerPill, attentionStripEl, autoApprovePill, grantPill, modelOverridePill].some(
+      (n) => !n.classList.contains("hidden"),
+    );
+    statusBar.classList.toggle("hidden", !hasVisible);
+  };
   const renderChannelAttentionUI = (list) => {
     channels = Array.isArray(list) ? list : [];
     clear(channelSelect);
@@ -1228,6 +1310,7 @@ export async function renderChat(main, ctx, sub) {
       );
     }
     attentionStripEl.classList.toggle("hidden", attentionStripEl.childNodes.length === 0);
+    syncStatusBarVisibility();
   };
   renderChannelAttentionUI(channels);
 
@@ -1284,6 +1367,101 @@ export async function renderChat(main, ctx, sub) {
     { className: "chat-model-select", "aria-label": "Model override" },
     ...MODEL_CHOICES.map((m, idx) => el("option", { value: m.value, text: idx === 0 ? defaultChoiceLabel : m.label })),
   );
+  const moreBtnDot = el("span", { className: "chat-more-dot hidden" });
+  const moreBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-sm btn-ghost chat-topbar-btn chat-more-btn",
+      title: "Model & settings",
+      "aria-label": "More chat options",
+      "aria-haspopup": "menu",
+      "aria-expanded": "false",
+    },
+    svgIcon(["M5 12h.01", "M12 12h.01", "M19 12h.01"], "chat-topbar-icon chat-more-icon"),
+    moreBtnDot,
+  );
+  const workMenuCount = el("span", { className: "work-btn-count hidden" });
+  const closeMoreMenu = () => {
+    moreMenuEl.classList.add("hidden");
+    moreBtn.setAttribute("aria-expanded", "false");
+    moreBtn.classList.remove("active");
+  };
+  const workMenuItem = el(
+    "button",
+    {
+      type: "button",
+      className: `chat-more-item chat-more-mobile-only${sandboxEnabled && !isEventsFeed ? "" : " hidden"}`,
+      role: "menuitem",
+      onclick: () => {
+        closeMoreMenu();
+        void openWorkspaceModal();
+      },
+    },
+    svgIcon(["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"], "chat-topbar-icon"),
+    el("span", { text: "Work Files" }),
+    workMenuCount,
+  );
+  const settingsMenuItem = el(
+    "button",
+    {
+      type: "button",
+      className: "chat-more-item",
+      role: "menuitem",
+      onclick: () => {
+        closeMoreMenu();
+        openAssistantSettingsModal(() => ctx.refresh(), (h) => ctx.navigate(h));
+      },
+    },
+    svgIcon(
+      ["M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1", "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"],
+      "chat-topbar-icon",
+    ),
+    el("span", { text: "Assistant Settings" }),
+  );
+  const moreMenuEl = el(
+    "div",
+    { className: "chat-more-menu hidden", role: "menu", "aria-label": "Chat options" },
+    el(
+      "div",
+      { className: `chat-more-section${isEventsFeed ? " hidden" : ""}` },
+      el("div", { className: "chat-more-label", text: "Model" }),
+      modelSelect,
+    ),
+    el("div", { className: `chat-more-divider${isEventsFeed ? " hidden" : ""}` }),
+    workMenuItem,
+    settingsMenuItem,
+  );
+  const moreWrap = el("div", { className: "chat-more-wrap" }, moreBtn, moreMenuEl);
+  const syncModelOverrideUI = () => {
+    const lbl = !isEventsFeed ? formatModelOverrideLabel(modelSelect.value) : "";
+    if (lbl) {
+      modelOverridePill.textContent = `Model: ${lbl} ×`;
+      modelOverridePill.classList.remove("hidden");
+      moreBtnDot.classList.remove("hidden");
+    } else {
+      modelOverridePill.textContent = "";
+      modelOverridePill.classList.add("hidden");
+      moreBtnDot.classList.add("hidden");
+    }
+    syncStatusBarVisibility();
+  };
+  modelSelect.addEventListener("change", () => {
+    syncModelOverrideUI();
+    closeMoreMenu();
+  });
+  modelOverridePill.addEventListener("click", () => {
+    modelSelect.value = "";
+    syncModelOverrideUI();
+  });
+  moreBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeActionsMenu();
+    const willOpen = moreMenuEl.classList.contains("hidden");
+    moreMenuEl.classList.toggle("hidden", !willOpen);
+    moreBtn.setAttribute("aria-expanded", String(willOpen));
+    moreBtn.classList.toggle("active", willOpen);
+  });
   const inputEl = el("textarea", {
     className: "chat-input",
     rows: "1",
@@ -2109,8 +2287,11 @@ export async function renderChat(main, ctx, sub) {
     try {
       const res = await api("GET", `/v1/assistant/sandbox/files?channel=${encodeURIComponent(activeChannel)}`, undefined, { signal });
       const total = (Array.isArray(res.in) ? res.in.length : 0) + (Array.isArray(res.out) ? res.out.length : 0);
-      workBtnCount.textContent = total > 0 ? String(total) : "";
+      const text = total > 0 ? String(total) : "";
+      workBtnCount.textContent = text;
       workBtnCount.classList.toggle("hidden", total === 0);
+      workMenuCount.textContent = text;
+      workMenuCount.classList.toggle("hidden", total === 0);
     } catch {
       // Non-fatal workspace badge poll
     }
@@ -2377,6 +2558,7 @@ export async function renderChat(main, ctx, sub) {
 
   attachBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    closeMoreMenu();
     const willOpen = actionsMenuEl.classList.contains("hidden");
     if (willOpen) {
       renderActionsMenu();
@@ -2389,6 +2571,9 @@ export async function renderChat(main, ctx, sub) {
   const onDocClickActions = (ev) => {
     if (!actionsMenuEl.classList.contains("hidden") && !actionsMenuEl.contains(ev.target) && ev.target !== attachBtn) {
       closeActionsMenu();
+    }
+    if (!moreMenuEl.classList.contains("hidden") && !moreWrap.contains(ev.target)) {
+      closeMoreMenu();
     }
   };
   document.addEventListener("click", onDocClickActions);
@@ -2544,6 +2729,13 @@ export async function renderChat(main, ctx, sub) {
     return null;
   };
 
+  const syncTopicsToggleUI = () => {
+    const open = topicsDrawer.isOpen();
+    shell.classList.toggle("topics-drawer-open", open);
+    topicsBtn.classList.toggle("active", open);
+    topicsBtn.setAttribute("aria-expanded", String(open));
+  };
+
   const topicsDrawer = createTopicsDrawer({
     onFocusTopic: (tid) => void setFocusedTopic(tid),
     onCreateTopic: openCreateTopicModal,
@@ -2552,7 +2744,7 @@ export async function renderChat(main, ctx, sub) {
     onStopTopic: (tid) => void cancelStreamRun(tid, null),
     onMergeTopic: (src, dst) => void mergeTopics(src.id, dst.id),
     onRenameTopic: (t, title) => void patchTopic(t.id, { title }),
-    onClose: () => shell.classList.remove("topics-drawer-open"),
+    onClose: () => syncTopicsToggleUI(),
   });
 
   const syncFocusAndDrawerUI = () => {
@@ -2613,7 +2805,7 @@ export async function renderChat(main, ctx, sub) {
 
   topicsBtn.addEventListener("click", () => {
     topicsDrawer.toggle();
-    shell.classList.toggle("topics-drawer-open", topicsDrawer.isOpen());
+    syncTopicsToggleUI();
   });
 
   let pendingApprovals = [];
@@ -2622,11 +2814,13 @@ export async function renderChat(main, ctx, sub) {
     if (!grant) {
       grantPill.classList.add("hidden");
       grantPill.textContent = "";
+      syncStatusBarVisibility();
       return;
     }
     const cost = Number(grant.cost_usd || 0).toFixed(2);
     grantPill.textContent = `Frontier topic (${grant.turns_used || 0}/${grant.max_turns || 5} · $${cost}) ×`;
     grantPill.classList.remove("hidden");
+    syncStatusBarVisibility();
   };
   const loadChannelData = async (opts = {}) => {
     const seq = ++channelLoadSeq;
@@ -3182,27 +3376,30 @@ export async function renderChat(main, ctx, sub) {
     el(
       "div",
       { className: "chat-topbar-left" },
-      el("button", {
-        type: "button",
-        className: "btn btn-sm chat-menu-btn",
-        "aria-label": "Open Fleet menu",
-        text: "☰",
-        onclick: () => ctx.openMenu && ctx.openMenu(),
-      }),
-      channelSelect,
-      attentionStripEl,
-      statusPill,
-      autoApprovePill,
-      grantPill,
-    ),
-    el(
-      "div",
-      { className: "chat-topbar-right" },
       el(
         "button",
         {
           type: "button",
-          className: "btn btn-sm chat-topbar-btn",
+          className: "btn btn-sm btn-ghost chat-menu-btn",
+          "aria-label": "Open Fleet menu",
+          title: "Open Fleet menu",
+          onclick: () => ctx.openMenu && ctx.openMenu(),
+        },
+        svgIcon(["M4 6h16", "M4 12h16", "M4 18h16"], "chat-topbar-icon"),
+      ),
+      channelSelect,
+      statusDot,
+    ),
+    el(
+      "div",
+      { className: "chat-topbar-right" },
+      topicsBtn,
+      workBtn,
+      el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-sm btn-ghost chat-topbar-btn chat-new-btn",
           title: "Clear this chat thread & start fresh context (long-term memory stays intact)",
           "aria-label": "New Chat",
           onclick: async () => {
@@ -3221,24 +3418,7 @@ export async function renderChat(main, ctx, sub) {
         svgIcon(["M12 5v14", "M5 12h14"], "chat-topbar-icon"),
         el("span", { className: "chat-btn-label", text: "New Chat" }),
       ),
-      workBtn,
-      topicsBtn,
-      modelSelect,
-      el(
-        "button",
-        {
-          type: "button",
-          className: "btn btn-sm chat-topbar-btn",
-          title: "Assistant Settings",
-          "aria-label": "Settings",
-          onclick: () => openAssistantSettingsModal(() => ctx.refresh(), (h) => ctx.navigate(h)),
-        },
-        svgIcon(
-          ["M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1", "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"],
-          "chat-topbar-icon",
-        ),
-        el("span", { className: "chat-btn-label", text: "Settings" }),
-      ),
+      moreWrap,
     ),
   );
 
@@ -3281,6 +3461,7 @@ export async function renderChat(main, ctx, sub) {
     "div",
     { className: "chat-shell" },
     topbar,
+    statusBar,
     focusBar,
     msgListEl,
     composerBox,
@@ -3345,26 +3526,28 @@ export async function renderChat(main, ctx, sub) {
     window.visualViewport.addEventListener("scroll", syncViewport);
   }
 
-  const setStatus = (txt, variant) => {
-    if (txt === "live") {
-      statusPill.textContent = "●";
-      statusPill.className = "chat-live-dot";
-      statusPill.title = "Connected (live)";
-      statusPill.setAttribute("aria-label", "Stream live");
-      return;
+  const setStatus = (txt) => {
+    const info = classifyStreamStatusDot(txt);
+    statusDot.className = info.dotClass;
+    statusDot.title = info.title;
+    statusDot.setAttribute("aria-label", info.ariaLabel);
+    if (info.bannerText) {
+      connectionBannerPill.textContent = info.bannerText;
+      connectionBannerPill.className = `badge badge-${info.bannerVariant || "warn"}`;
+    } else {
+      connectionBannerPill.textContent = "";
+      connectionBannerPill.className = "badge hidden";
     }
-    statusPill.textContent = txt;
-    statusPill.className = `badge badge-${variant}`;
-    statusPill.title = `Stream status: ${txt}`;
-    statusPill.setAttribute("aria-label", `Stream status: ${txt}`);
+    syncStatusBarVisibility();
   };
   if (state.sseStatus === "live") {
-    setStatus("live", "ok");
+    setStatus("live");
   } else if (state.sseStatus === "reconnecting") {
-    setStatus("reconnecting", "warn");
+    setStatus("reconnecting");
   } else {
-    setStatus("connecting", "neutral");
+    setStatus("connecting");
   }
+  syncStatusBarVisibility();
   let channelAttentionTimer = null;
   const refreshChannelsNow = async () => {
     try {
@@ -3560,6 +3743,7 @@ export async function renderChat(main, ctx, sub) {
     if (type === "config_updated") {
       const enabled = Boolean(d.data && d.data.auto_approve);
       autoApprovePill.classList.toggle("hidden", !enabled);
+      syncStatusBarVisibility();
       void fetchLocationStatus();
       return;
     }
@@ -3689,10 +3873,24 @@ export async function renderChat(main, ctx, sub) {
   window.addEventListener("fleet-theme-change", syncWidgetThemes);
 
   const onKeyShortcut = (ev) => {
+    if (ev.key === "Escape") {
+      if (!moreMenuEl.classList.contains("hidden")) {
+        ev.preventDefault();
+        closeMoreMenu();
+        moreBtn.focus();
+        return;
+      }
+      if (!actionsMenuEl.classList.contains("hidden")) {
+        ev.preventDefault();
+        closeActionsMenu();
+        attachBtn.focus();
+        return;
+      }
+    }
     if (!isEventsFeed && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
       topicsDrawer.toggle();
-      shell.classList.toggle("topics-drawer-open", topicsDrawer.isOpen());
+      syncTopicsToggleUI();
     }
   };
   window.addEventListener("keydown", onKeyShortcut);

@@ -31,6 +31,7 @@ import {
 } from "./web/chat_a2ui.js";
 import {
   classifyChatComposerKey,
+  classifyStreamStatusDot,
   classifyWidgetAction,
   computeCenteredScrollTop,
   computeComposerHeight,
@@ -38,6 +39,7 @@ import {
   formatChannelOptionLabel,
   formatElapsedSince,
   formatMessageTime,
+  formatModelOverrideLabel,
   formatSandboxModeLabel,
   formatToolDuration,
   nextSandboxMode,
@@ -2096,4 +2098,48 @@ test("renderSkills agent view and renderVaultFileEditor size, track dirty/lines,
   const mediaMatch = appCSS.match(/@media\s*\(max-width:\s*768px\)\s*\{\s*\.vault-editor-textarea\s*\{[^}]*\}\s*\}/);
   assert.ok(mediaMatch, "expected @media (max-width: 768px) .vault-editor-textarea override in app.css");
   assert.match(mediaMatch[0], /font-size:\s*16px;/);
+});
+
+test("chat topbar helpers and CSS/JS enforce clean overflow menu, status bar, and mobile layout", () => {
+  assert.equal(formatModelOverrideLabel(""), "");
+  assert.equal(formatModelOverrideLabel("auto"), "Auto (Router)");
+  assert.equal(formatModelOverrideLabel("openai/gpt-6.2-sol"), "gpt-6.2-sol");
+  assert.equal(formatModelOverrideLabel("custom-model"), "custom-model");
+
+  const liveDot = classifyStreamStatusDot("live");
+  assert.equal(liveDot.dotClass, "chat-status-dot chat-status-dot-live");
+  assert.equal(liveDot.bannerText, "");
+
+  const connDot = classifyStreamStatusDot("connecting");
+  assert.equal(connDot.dotClass, "chat-status-dot chat-status-dot-connecting");
+  assert.equal(connDot.bannerText, "");
+
+  const reconnDot = classifyStreamStatusDot("reconnecting");
+  assert.equal(reconnDot.dotClass, "chat-status-dot chat-status-dot-reconnecting");
+  assert.equal(reconnDot.bannerText, "Reconnecting…");
+  assert.equal(reconnDot.bannerVariant, "warn");
+
+  const offDot = classifyStreamStatusDot("offline");
+  assert.equal(offDot.dotClass, "chat-status-dot chat-status-dot-offline");
+  assert.equal(offDot.bannerText, "Offline");
+  assert.equal(offDot.bannerVariant, "danger");
+
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  assert.ok(chatJS.includes("chat-status-bar"), "expected chat.js to render .chat-status-bar");
+  assert.ok(chatJS.includes("chat-more-menu"), "expected chat.js to render .chat-more-menu");
+  assert.ok(chatJS.includes("model-override-pill"), "expected chat.js to render .model-override-pill");
+
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  const topbarMatch = css.match(/\.chat-topbar\s*\{[^}]+\}/);
+  assert.ok(topbarMatch, "expected .chat-topbar rule in app.css");
+  assert.match(topbarMatch[0], /flex-wrap:\s*nowrap;/);
+  assert.match(topbarMatch[0], /overflow:\s*visible;/);
+  assert.equal(topbarMatch[0].includes("overflow-x: auto"), false, ".chat-topbar must not clip overflow menus");
+
+  assert.match(css, /\.chat-status-bar\s*\{[^}]+\}/);
+  assert.match(css, /\.chat-shell\.topics-drawer-open\s+\.chat-status-bar/);
+  assert.match(css, /\.chat-more-menu\s*\{[^}]+\}/);
+  assert.match(css, /@media\s*\(min-width:\s*641px\)\s*\{[^}]*\.chat-more-mobile-only\s*\{\s*display:\s*none;\s*\}/s);
+  assert.match(css, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.chat-topbar\s+\.work-toggle-btn\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.topic-focus-slug\s*\{\s*display:\s*none;\s*\}/);
 });
