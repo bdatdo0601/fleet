@@ -41,7 +41,7 @@ func TestOutboxKeepsCriticalSectionOrder(t *testing.T) {
 		t.Fatalf("offline daemon queued %d frames, want 0", queuedOffline)
 	}
 
-	gen, _ := d.openOutbox()
+	gen := d.openOutbox()
 	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "claude", RawID: "r1", CWD: cwd, State: "waiting_permission",
 		PendingAction: map[string]string{"kind": "permission", "tool": "Bash"},

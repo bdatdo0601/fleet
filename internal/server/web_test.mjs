@@ -2191,6 +2191,10 @@ test("inbox helpers group, filter, and format live attention items", () => {
 
   const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
   assert.ok(swJS.includes('"/assets/inbox.js"'), "expected sw.js APP_SHELL to include /assets/inbox.js");
+
+  const inboxJS = fs.readFileSync(new URL("./web/inbox.js", import.meta.url), "utf8");
+  assert.ok(inboxJS.includes("parsed.slice(0, 4)"), "expected inbox.js to support up to 4 question options");
+  assert.ok(inboxJS.includes('text: "Answer"'), "expected inbox.js to offer Answer button for free-text waiting_question");
 });
 
 test("live_progress and remote_approve capability helpers", () => {

@@ -43,9 +43,42 @@ func (d *Daemon) fullSnapshotFrameLocked() agents.NodeFrame {
 	return agents.NodeFrame{Type: "snapshot", Snapshot: &snap}
 }
 
+// beginOutbox starts a new connection generation without queueing the initial snapshot yet
+// so concurrent hooks arriving during hello and initial Reconcile are buffered until
+// prependFullSnapshot places the reconciled FullSync snapshot at the head of the stream.
+func (d *Daemon) beginOutbox() (uint64, chan struct{}) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.outSeq++
+	d.outGen = d.outSeq
+	d.outWake = make(chan struct{}, 1)
+	d.out = nil
+	return d.outGen, d.outWake
+}
+
+// prependFullSnapshot places the current reconciled FullSync snapshot at the front of gen's
+// outbox and wakes drainOutbox.
+func (d *Daemon) prependFullSnapshot(gen uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.outGen != gen {
+		return
+	}
+	snap := d.fullSnapshotFrameLocked()
+	if len(d.out) > 0 && d.out[0].Type == "snapshot" {
+		d.out[0] = snap
+	} else {
+		d.out = append([]agents.NodeFrame{snap}, d.out...)
+	}
+	select {
+	case d.outWake <- struct{}{}:
+	default:
+	}
+}
+
 // openOutbox starts a new connection generation whose stream begins with a full snapshot.
 // Frames queued for an earlier connection are discarded.
-func (d *Daemon) openOutbox() (uint64, chan struct{}) {
+func (d *Daemon) openOutbox() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.outSeq++
@@ -53,7 +86,7 @@ func (d *Daemon) openOutbox() (uint64, chan struct{}) {
 	d.outWake = make(chan struct{}, 1)
 	d.out = nil
 	d.enqueueLocked(d.fullSnapshotFrameLocked())
-	return d.outGen, d.outWake
+	return d.outGen
 }
 
 func (d *Daemon) closeOutbox(gen uint64) {
