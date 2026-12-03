@@ -84,6 +84,7 @@ type turnOptions struct {
 	SandboxMode             string
 	NotifyOnDone            bool
 	TriggerSource           string
+	EventType               string
 	TriggerUserText         string
 	ProactiveDecision       string
 	TurnStartedAt           time.Time
@@ -1778,6 +1779,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	sandboxMode, _ := normalizeSandboxMode(strArg(payload, "sandbox_mode"))
 	notifyOnDone, _ := payload["notify_on_done"].(bool)
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
+	eventType := strArg(payload, "event_type")
 	proactiveDecision := strArg(payload, "decision")
 	replyToExt := strArg(payload, "external_id")
 	clientCtx := extractClientContextFromPayload(payload)
@@ -1797,6 +1799,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		SandboxMode:             sandboxMode,
 		NotifyOnDone:            notifyOnDone,
 		TriggerSource:           trigSource,
+		EventType:               eventType,
 		TriggerUserText:         userText,
 		ProactiveDecision:       proactiveDecision,
 		TurnStartedAt:           time.Now(),
@@ -2984,7 +2987,12 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
 	}
 	switch opts.TriggerSource {
-	case "agent_watch", "agent_handoff", "event", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "heartbeat", "timer":
+		return hasActionableChoiceWidgets(widgets)
+	case "event":
+		if opts.EventType == "agent.transition" {
+			return true
+		}
 		return hasActionableChoiceWidgets(widgets)
 	default:
 		return false

@@ -523,3 +523,94 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 		t.Fatal("expected status=done to clear NeedsUser")
 	}
 }
+
+func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
+	// 1. formatEventLogLine appends truncated last_assistant excerpt without duplicating summary.
+	line := formatEventLogLine(events.Event{
+		Type:     "agent.transition",
+		Severity: "warn",
+		Source:   "agents",
+		Title:    "Agent codex-1: waiting_permission",
+		Summary:  "codex-1 (codex on laptop) -> waiting_permission",
+		Payload:  map[string]any{"last_assistant": "Need approval to push branch\nwith 2 commits"},
+	})
+	if !strings.Contains(line, "> Need approval to push branch with 2 commits") {
+		t.Fatalf("expected last_assistant excerpt in #events line, got %q", line)
+	}
+
+	// 2. Broadcast-without-direct-mention and bot Slack messages stay below wake threshold (5.0).
+	bcastWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
+		Type:    "slack.mention",
+		Payload: map[string]any{"is_broadcast": true, "direct_mention": false},
+	})
+	if bcastWeight != 1.0 {
+		t.Fatalf("expected broadcast Slack mention weight 1.0, got %v", bcastWeight)
+	}
+	botWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
+		Type:    "slack.dm",
+		Payload: map[string]any{"bot_id": "B123"},
+	})
+	if botWeight != 1.5 {
+		t.Fatalf("expected Slack bot message weight 1.5, got %v", botWeight)
+	}
+
+	// 3. Wildcard subject and actor mute rules.
+	rules := []EventMuteRule{
+		{ID: "m1", Subject: "slack:work:C42*"},
+		{ID: "m2", Pattern: "slack.", Actor: "U_NOISY"},
+	}
+	if !eventMatchesMutes(events.Event{Type: "slack.dm", Subject: "slack:work:C42:100.1"}, rules) {
+		t.Fatal("expected wildcard subject mute to match")
+	}
+	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C99:1.1", Actor: "u_noisy"}, rules) {
+		t.Fatal("expected pattern+actor mute to match case-insensitively")
+	}
+	if eventMatchesMutes(events.Event{Type: "github.pr.opened", Subject: "github:org/repo#1", Actor: "u_noisy"}, rules) {
+		t.Fatal("did not expect slack.+actor rule to match github event")
+	}
+
+	// 4. Default dwell is 2m and sweepWaitingAgents includes last_assistant & pending_action.
+	defCfg := DefaultEventsConfig()
+	if defCfg.WaitingDwellMinutes != 2 {
+		t.Fatalf("expected DefaultEventsWaitingDwellMins=2, got %d", defCfg.WaitingDwellMinutes)
+	}
+	oldStamp := time.Now().UTC().Add(-3 * time.Minute).Format(time.RFC3339)
+	deps := &attentionTestDeps{
+		fakeDeps: &fakeDeps{},
+		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
+			return []attentionAgentSnapshot{{
+				SessionID:      "laptop:codex:dwell1",
+				Device:         "laptop",
+				Harness:        "codex",
+				Name:           "stuck-job",
+				Repo:           "fleet",
+				Branch:         "feat/x",
+				State:          "waiting_question",
+				StateChangedAt: oldStamp,
+				UpdatedAt:      oldStamp,
+				PendingAction:  map[string]string{"kind": "question", "detail": "Pick deploy target"},
+				LastDigest: &struct {
+					FinalAssistant string `json:"final_assistant"`
+				}{FinalAssistant: "Should I deploy to staging or prod?"},
+			}}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	eng.sweepWaitingAgents(defCfg, time.Now().UTC())
+	if len(deps.events) != 1 {
+		t.Fatalf("expected 1 dwell event after 3m with 2m default dwell, got %d", len(deps.events))
+	}
+	if deps.events[0].Payload["last_assistant"] != "Should I deploy to staging or prod?" {
+		t.Fatalf("expected last_assistant in dwell payload, got %+v", deps.events[0].Payload)
+	}
+
+	// 5. fyi batch decision does not set NeedsUser.
+	ch, _ := eng.store.GetChannel("fleet-ops")
+	fyiTop, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "FYI item"})
+	if turnRequiresUserAttention(*ch, turnOptions{TopicID: fyiTop.ID, TriggerSource: "event_batch", ProactiveDecision: "fyi"}, nil) {
+		t.Fatal("expected fyi proactive decision not to require user attention")
+	}
+	if !turnRequiresUserAttention(*ch, turnOptions{TopicID: fyiTop.ID, TriggerSource: "event", EventType: "agent.transition"}, nil) {
+		t.Fatal("expected agent.transition event turn to require user attention")
+	}
+}

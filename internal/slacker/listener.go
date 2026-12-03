@@ -197,7 +197,7 @@ func defaultSpawnFunc(apiBase string) SpawnFunc {
 
 const (
 	completedEventTTL  = 15 * time.Minute
-	localTrackedTTL    = 15 * time.Minute
+	localTrackedTTL    = 4 * time.Hour
 	maxEnvelopeWorkers = 16
 )
 
@@ -767,11 +767,16 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 
 func isResolutionEmoji(raw string) bool {
 	switch NormalizeEmoji(raw) {
-	case "white_check_mark", "heavy_check_mark", "ballot_box_with_check", "done", "check":
+	case "white_check_mark", "heavy_check_mark", "ballot_box_with_check", "done", "check", "+1", "thumbsup", "ok_hand":
 		return true
 	default:
 		return false
 	}
+}
+
+func hasSlackBroadcastMention(text string) bool {
+	low := strings.ToLower(text)
+	return strings.Contains(low, "<!here") || strings.Contains(low, "<!channel") || strings.Contains(low, "<!everyone")
 }
 
 func handleAccountEnvelope(
@@ -1038,18 +1043,20 @@ func buildSlackSocketEventWithTracked(acct AccountConfig, cfg Config, p eventsAP
 		Title:     fmt.Sprintf("Slack %s in %s (%s)", kindLabel, chLabel, acctID),
 		Summary:   truncateSlackSummary(text, 280),
 		Payload: map[string]any{
-			"account":      acctID,
-			"team_id":      acct.TeamID,
-			"team_name":    acct.TeamName,
-			"channel_id":   p.Event.Channel,
-			"channel_name": chMap.ChannelName,
-			"channel_type": p.Event.ChannelType,
-			"user_id":      p.Event.User,
-			"self":         isSelf,
-			"ts":           p.Event.TS,
-			"thread_ts":    p.Event.ThreadTS,
-			"event_type":   p.Event.Type,
-			"tracked":      isTracked,
+			"account":        acctID,
+			"team_id":        acct.TeamID,
+			"team_name":      acct.TeamName,
+			"channel_id":     p.Event.Channel,
+			"channel_name":   chMap.ChannelName,
+			"channel_type":   p.Event.ChannelType,
+			"user_id":        p.Event.User,
+			"self":           isSelf,
+			"ts":             p.Event.TS,
+			"thread_ts":      p.Event.ThreadTS,
+			"event_type":     p.Event.Type,
+			"tracked":        isTracked,
+			"direct_mention": isMention,
+			"is_broadcast":   hasSlackBroadcastMention(text),
 		},
 	}, true
 }

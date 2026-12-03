@@ -346,10 +346,11 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),
 			"source": strProp("Optional source"), "subject": strProp("Optional subject"), "limit": intProp("Max events (default 50)"),
 		})),
-		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns or subjects (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
+		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns, subjects, or actors (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
 			"action":  strProp("list, snooze, mute, or unmute (default list)"),
 			"pattern": strProp("Event type prefix to mute/snooze (e.g. github.push, slack.message)"),
-			"subject": strProp("Exact event subject to mute/snooze (e.g. github:org/repo#42)"),
+			"subject": strProp("Exact event subject or prefix* wildcard to mute/snooze (e.g. github:org/repo#42 or slack:work:C123*)"),
+			"actor":   strProp("Exact actor/sender ID to mute/snooze"),
 			"hours":   intProp("Snooze duration in hours (defaults to 4 for snooze; 0 means permanent mute)"),
 			"reason":  strProp("Optional note for why this was muted/snoozed"),
 			"id":      strProp("Rule ID for unmute"),

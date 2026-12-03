@@ -205,11 +205,15 @@ func (e *Engine) resolveOpsTopic(ctx context.Context, top Topic, closeDone bool,
 
 func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.Event) {
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
-	if ev.Source == "assistant_sweep" || (newState != "working" && newState != "idle" && newState != "closed") {
-		return
-	}
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 	if sid == "" {
+		return
+	}
+	if newState == "waiting_permission" || newState == "waiting_question" {
+		e.clearAttentionSessionAck(sid)
+		return
+	}
+	if ev.Source == "assistant_sweep" || (newState != "working" && newState != "idle" && newState != "closed") {
 		return
 	}
 	e.routerMu.Lock()
@@ -221,6 +225,7 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 		return
 	}
 	label := cmp.Or(strVal(ev.Payload["name"]), sid)
+	changed := false
 	for _, top := range topics {
 		if !top.NeedsUser {
 			continue
@@ -238,7 +243,15 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 		if closeDone {
 			verb = "resolved"
 		}
-		_ = e.resolveOpsTopic(ctx, top, closeDone, fmt.Sprintf("Auto-%s: agent `%s` transitioned to `%s`.", verb, label, newState))
+		if e.resolveOpsTopic(ctx, top, closeDone, fmt.Sprintf("Auto-%s: agent `%s` transitioned to `%s`.", verb, label, newState)) {
+			changed = true
+		}
+	}
+	if changed {
+		e.publishEvent(StreamEvent{
+			Type: "attention_updated",
+			Data: map[string]any{"kind": "agent", "session_id": sid, "state": newState},
+		})
 	}
 }
 

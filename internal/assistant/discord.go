@@ -804,6 +804,14 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 		e.handleDiscordDismissInteraction(ctx, tok, cfg, api, inter, rest)
 		return
 	}
+	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_snooze:"); ok {
+		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, rest, "snooze", 4, "Snoozed 4h")
+		return
+	}
+	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_mute:"); ok {
+		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, rest, "mute", 0, "Muted")
+		return
+	}
 	if cfg.AllowApprovals != nil && !*cfg.AllowApprovals {
 		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
@@ -926,7 +934,37 @@ func (e *Engine) handleDiscordDismissInteraction(ctx context.Context, tok string
 	})
 }
 
+func (e *Engine) handleDiscordTopicActionInteraction(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction, topicID, action string, hours int, label string) {
+	topicID = strings.TrimSpace(topicID)
+	if topicID == "" {
+		return
+	}
+	res, err := e.ActOnAttentionTopic(ctx, topicID, action, hours)
+	if err != nil {
+		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+			"type": 4,
+			"data": map[string]any{"content": "Item not found or action failed: " + err.Error(), "flags": 64},
+		})
+		return
+	}
+	top, _ := res["topic"].(Topic)
+	if top.ID == "" {
+		if fetched, gErr := e.store.GetTopic(topicID); gErr == nil && fetched != nil {
+			top = *fetched
+		}
+	}
+	deepLink := buildFleetMessageDeepLink(cfg.FleetBaseURL, top.ChannelID, cmp.Or(top.ID, topicID), 0)
+	_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		"type": 7,
+		"data": buildClosedTopicDiscordPayload(inter.Message, top, deepLink, label),
+	})
+}
+
 func buildDismissedTopicDiscordPayload(orig *discordInteractionMessage, top Topic, deepLink string) map[string]any {
+	return buildClosedTopicDiscordPayload(orig, top, deepLink, "Dismissed")
+}
+
+func buildClosedTopicDiscordPayload(orig *discordInteractionMessage, top Topic, deepLink, statusLabel string) map[string]any {
 	out := map[string]any{
 		"components": []any{},
 	}
@@ -945,7 +983,7 @@ func buildDismissedTopicDiscordPayload(orig *discordInteractionMessage, top Topi
 					cp = make(map[string]any)
 				}
 				cp["color"] = 0x64748b
-				cp["footer"] = map[string]string{"text": "Dismissed · #" + top.ChannelID}
+				cp["footer"] = map[string]string{"text": statusLabel + " · #" + top.ChannelID}
 				embeds = append(embeds, cp)
 			}
 		}
@@ -960,8 +998,9 @@ func buildDismissedTopicDiscordPayload(orig *discordInteractionMessage, top Topi
 	if content == "" {
 		content = cmp.Or(top.Title, top.Slug, "Item")
 	}
-	if !strings.Contains(content, "_(Dismissed)_") {
-		content += " _(Dismissed)_"
+	suffix := "_(" + statusLabel + ")_"
+	if !strings.Contains(content, suffix) {
+		content += " " + suffix
 	}
 	out["content"] = truncateText(content, 1950)
 	return out
@@ -1315,6 +1354,24 @@ func buildDiscordDismissButton(topicID string) map[string]any {
 	}
 }
 
+func buildDiscordSnoozeButton(topicID string) map[string]any {
+	return map[string]any{
+		"type":      2,
+		"style":     2,
+		"label":     "Snooze 4h",
+		"custom_id": "fleet_snooze:" + topicID,
+	}
+}
+
+func buildDiscordMuteButton(topicID string) map[string]any {
+	return map[string]any{
+		"type":      2,
+		"style":     2,
+		"label":     "Mute",
+		"custom_id": "fleet_mute:" + topicID,
+	}
+}
+
 func buildDiscordActionRow(buttons []map[string]any) []map[string]any {
 	if len(buttons) == 0 {
 		return nil
@@ -1328,7 +1385,7 @@ func buildDiscordActionRow(buttons []map[string]any) []map[string]any {
 	}}
 }
 
-func buildDiscordMessageRows(choiceBtns []map[string]any, topicID string, includeDismiss, includeLink bool, deepLink string) []map[string]any {
+func buildDiscordMessageRows(choiceBtns []map[string]any, topicID string, includeDismiss, includeMuteControls, includeLink bool, deepLink string) []map[string]any {
 	var rows []map[string]any
 	if len(choiceBtns) > 0 {
 		row1 := slices.Clone(choiceBtns)
@@ -1342,8 +1399,12 @@ func buildDiscordMessageRows(choiceBtns []map[string]any, topicID string, includ
 		rows = append(rows, buildDiscordActionRow(row1)...)
 	}
 	var controls []map[string]any
-	if includeDismiss && strings.TrimSpace(topicID) != "" {
-		controls = append(controls, buildDiscordDismissButton(strings.TrimSpace(topicID)))
+	cleanTopicID := strings.TrimSpace(topicID)
+	if includeDismiss && cleanTopicID != "" {
+		controls = append(controls, buildDiscordDismissButton(cleanTopicID))
+		if includeMuteControls {
+			controls = append(controls, buildDiscordSnoozeButton(cleanTopicID), buildDiscordMuteButton(cleanTopicID))
+		}
 	}
 	if includeLink && deepLink != "" {
 		controls = append(controls, buildDiscordLinkButton(deepLink))
@@ -1717,9 +1778,14 @@ func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opt
 		return now.Sub(opts.TurnStartedAt) >= minDur
 	case "agent_watch", "agent_handoff":
 		return true
+	case "event":
+		return opts.EventType == "agent.transition" && !inQuietHours(eventsCfg, now)
 	case "event_batch":
 		if opts.ProactiveDecision == "escalate" {
 			return true
+		}
+		if opts.ProactiveDecision == "fyi" {
+			return false
 		}
 		return opts.ProactiveDecision == "suggest" && !inQuietHours(eventsCfg, now)
 	case "heartbeat":
@@ -1828,6 +1894,8 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
 	case "heartbeat", "agent_watch", "agent_handoff":
 		return true
+	case "event":
+		return opts.EventType == "agent.transition"
 	default:
 		return false
 	}
@@ -1847,7 +1915,7 @@ func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID stri
 	}
 	includeDismiss := shouldIncludeDiscordDismiss(opts)
 	includeLink := (hasRichUI || len(skippedFiles) > 0 || includeDismiss) && deepLink != ""
-	components := buildDiscordMessageRows(choiceBtns, opts.TopicID, includeDismiss, includeLink, deepLink)
+	components := buildDiscordMessageRows(choiceBtns, opts.TopicID, includeDismiss, false, includeLink, deepLink)
 	chunks := splitDiscordContent(out.String(), 1900)
 	if len(chunks) == 0 && (len(embeds) > 0 || len(attachments) > 0 || len(components) > 0) {
 		chunks = []string{""}
@@ -1877,7 +1945,8 @@ func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, o
 	}
 	choiceBtns := extractDiscordChoiceButtons(assistantMsgID, widgets)
 	includeDismiss := strings.TrimSpace(opts.TopicID) != "" && (len(choiceBtns) > 0 || shouldIncludeDiscordDismiss(opts))
-	components := buildDiscordMessageRows(choiceBtns, opts.TopicID, includeDismiss, deepLink != "", deepLink)
+	includeMute := includeDismiss && e.hasTopicMuteSpec(opts.TopicID)
+	components := buildDiscordMessageRows(choiceBtns, opts.TopicID, includeDismiss, includeMute, deepLink != "", deepLink)
 	if len(components) > 0 {
 		payload["components"] = components
 	}

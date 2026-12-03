@@ -22,11 +22,12 @@ const (
 	maxHandledEventIDs     = 500
 )
 
-// EventMuteRule suppresses or snoozes proactive batching for matching event types or subjects.
+// EventMuteRule suppresses or snoozes proactive batching for matching event types, subjects, or actors.
 type EventMuteRule struct {
 	ID        string `json:"id"`
 	Pattern   string `json:"pattern,omitempty"` // event type prefix, e.g. "github.push"
-	Subject   string `json:"subject,omitempty"` // exact subject, e.g. "github:org/repo#42"
+	Subject   string `json:"subject,omitempty"` // exact subject or prefix*, e.g. "slack:work:C123*"
+	Actor     string `json:"actor,omitempty"`   // exact actor match (case-insensitive)
 	Until     string `json:"until,omitempty"`   // RFC3339 expiry; empty means permanent mute
 	Reason    string `json:"reason,omitempty"`
 	CreatedAt string `json:"created_at"`
@@ -105,6 +106,14 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 	if isNoisyGitHubEvent(ev) {
 		return 0.0
 	}
+	if strings.HasPrefix(evType, "slack.") {
+		if boolVal(ev.Payload["is_broadcast"]) && !boolVal(ev.Payload["direct_mention"]) {
+			return 1.0
+		}
+		if strings.TrimSpace(strVal(ev.Payload["bot_id"])) != "" {
+			return 1.5
+		}
+	}
 	if w, ok := defaultSalienceWeights[evType]; ok {
 		return w
 	}
@@ -164,24 +173,34 @@ func (e *Engine) saveEventMutes(rules []EventMuteRule) error {
 	return e.store.SetMeta(metaKeyProactiveMutes, string(b))
 }
 
+func muteSubjectMatches(subj, ruleSubj string) bool {
+	if prefix, hasWildcard := strings.CutSuffix(ruleSubj, "*"); hasWildcard {
+		return strings.HasPrefix(subj, prefix)
+	}
+	return subj == ruleSubj
+}
+
 func eventMatchesMutes(ev events.Event, rules []EventMuteRule) bool {
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))
 	subj := strings.ToLower(strings.TrimSpace(ev.Subject))
+	actor := strings.ToLower(strings.TrimSpace(ev.Actor))
 	for _, r := range rules {
 		p := strings.ToLower(strings.TrimSpace(r.Pattern))
 		s := strings.ToLower(strings.TrimSpace(r.Subject))
-		if p != "" && s != "" {
-			if strings.HasPrefix(evType, p) && subj == s {
-				return true
-			}
+		a := strings.ToLower(strings.TrimSpace(r.Actor))
+		if p == "" && s == "" && a == "" {
 			continue
 		}
-		if p != "" && strings.HasPrefix(evType, p) {
-			return true
+		if p != "" && !strings.HasPrefix(evType, p) {
+			continue
 		}
-		if s != "" && subj == s {
-			return true
+		if s != "" && !muteSubjectMatches(subj, s) {
+			continue
 		}
+		if a != "" && actor != a {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -370,10 +389,12 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 		Type: "choice",
 		Instructions: "Triage this batch of inbound events for the user's proactive assistant. Pick one: " +
 			"sleep (ignore until scheduled briefing), quiet_prep (run read-only investigation silently in #fleet-ops with no alert), " +
+			"fyi (post a 1-line FYI summary in #fleet-ops with no needs_user badge and no Discord ping), " +
 			"suggest (do safe read-only prep then propose 1-tap next actions), or escalate (urgent human attention needed in #general).",
 		Criteria: map[string]string{
 			"sleep":      "Low-signal routine noise (pushes, passing CI, informational chatter) or Slack DMs/mentions already answered or resolved by a slack.self reply or resolution reaction in the same batch",
 			"quiet_prep": "Worth silently inspecting logs/diffs/PR context into #fleet-ops so findings are ready if the user asks",
+			"fyi":        "Informational Slack or external update worth a 1-line summary in #fleet-ops with no needs_user badge and no Discord ping",
 			"suggest":    "Actionable item for the user (review request, changes requested, unresolved Slack mention/DM, failed CI on active PR)",
 			"escalate":   "Urgent incident, repeated failures, or time-sensitive blocker requiring an immediate #general/Discord ping",
 		},
@@ -388,7 +409,7 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 		return "sleep", defaultTarget
 	}
 	switch ans["action"].Value {
-	case "sleep", "quiet_prep", "suggest", "escalate":
+	case "sleep", "quiet_prep", "fyi", "suggest", "escalate":
 		return ans["action"].Value, defaultTarget
 	default:
 		return "quiet_prep", defaultTarget
@@ -482,6 +503,8 @@ func buildBatchInboxPrompt(batch []events.Event, salience float64, decision, cha
 	switch decision {
 	case "quiet_prep":
 		fmt.Fprintf(&b, "\nRun read-only investigation tools now to gather context and root cause without asking permission. Summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply `NO_REPLY` if nothing needs follow-up. Do NOT call `escalate_to_general` unless you uncover an urgent blocker.", channelID)
+	case "fyi":
+		fmt.Fprintf(&b, "\nWrite a concise 1-line FYI summary in #%s (<=120 chars). Do NOT call `render_card`, `render_a2ui`, or `escalate_to_general`.", channelID)
 	case "escalate":
 		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Call `render_a2ui` (for structured incident/status triage + action buttons) or `render_card` (`choices`) as a tool (never fenced JSON in text) for follow-up actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	default:
@@ -768,23 +791,87 @@ func isBriefingTurnActionable(content string, widgets []WidgetPayload) bool {
 		containsAffirmativePhrase(low, "action needed")
 }
 
+// ListEventMutes returns currently active (non-expired) event mute rules.
+func (e *Engine) ListEventMutes(now time.Time) []EventMuteRule {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return e.loadEventMutes(now.UTC())
+}
+
+// AddEventMute validates and stores a new proactive event mute or snooze rule.
+func (e *Engine) AddEventMute(rule EventMuteRule) (EventMuteRule, error) {
+	if e == nil || e.store == nil {
+		return EventMuteRule{}, newErr("assistant store unavailable", 503)
+	}
+	now := time.Now().UTC()
+	rule.Pattern = strings.ToLower(strings.TrimSpace(rule.Pattern))
+	rule.Subject = strings.TrimSpace(rule.Subject)
+	rule.Actor = strings.TrimSpace(rule.Actor)
+	rule.Reason = strings.TrimSpace(rule.Reason)
+	if rule.Pattern == "" && rule.Subject == "" && rule.Actor == "" {
+		return EventMuteRule{}, newErr("pattern, subject, or actor is required to mute or snooze", 400)
+	}
+	if rule.ID == "" {
+		rule.ID = fmt.Sprintf("m-%d", now.UnixNano())
+	}
+	if rule.CreatedAt == "" {
+		rule.CreatedAt = now.Format(time.RFC3339)
+	}
+	rules := e.loadEventMutes(now)
+	rules = append(rules, rule)
+	if err := e.saveEventMutes(rules); err != nil {
+		return EventMuteRule{}, err
+	}
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "mute", "rule": rule}})
+	return rule, nil
+}
+
+// RemoveEventMute removes an active mute rule by ID or matching pattern/subject/actor.
+func (e *Engine) RemoveEventMute(id, pattern, subject, actor string) (int, int, error) {
+	if e == nil || e.store == nil {
+		return 0, 0, newErr("assistant store unavailable", 503)
+	}
+	now := time.Now().UTC()
+	rules := e.loadEventMutes(now)
+	cleanID := strings.TrimSpace(id)
+	cleanPattern := strings.ToLower(strings.TrimSpace(pattern))
+	cleanSubject := strings.TrimSpace(subject)
+	cleanActor := strings.TrimSpace(actor)
+
+	kept := make([]EventMuteRule, 0, len(rules))
+	removed := 0
+	for _, r := range rules {
+		matchID := cleanID != "" && r.ID == cleanID
+		matchRule := cleanID == "" && ((cleanPattern != "" && r.Pattern == cleanPattern) ||
+			(cleanSubject != "" && strings.EqualFold(r.Subject, cleanSubject)) ||
+			(cleanActor != "" && strings.EqualFold(r.Actor, cleanActor)))
+		if matchID || matchRule {
+			removed++
+			continue
+		}
+		kept = append(kept, r)
+	}
+	if err := e.saveEventMutes(kept); err != nil {
+		return 0, 0, err
+	}
+	if removed > 0 {
+		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "mute"}})
+	}
+	return removed, len(kept), nil
+}
+
 func (e *Engine) execEventsMuteTool(args map[string]any) (any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", 503)
 	}
 	action := strings.ToLower(cmp.Or(strArg(args, "action"), "list"))
 	now := time.Now().UTC()
-	rules := e.loadEventMutes(now)
 
 	switch action {
 	case "list":
-		return map[string]any{"mutes": rules}, nil
+		return map[string]any{"mutes": e.ListEventMutes(now)}, nil
 	case "mute", "snooze":
-		pattern := strings.ToLower(strArg(args, "pattern"))
-		subject := strArg(args, "subject")
-		if pattern == "" && subject == "" {
-			return nil, newErr("pattern or subject is required to mute or snooze", 400)
-		}
 		hours := intArg(args, "hours", 0)
 		if action == "snooze" && hours <= 0 {
 			hours = 4
@@ -793,38 +880,24 @@ func (e *Engine) execEventsMuteTool(args map[string]any) (any, error) {
 		if hours > 0 {
 			until = now.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
 		}
-		rule := EventMuteRule{
-			ID:        fmt.Sprintf("m-%d", now.UnixNano()),
-			Pattern:   pattern,
-			Subject:   subject,
-			Until:     until,
-			Reason:    strArg(args, "reason"),
-			CreatedAt: now.Format(time.RFC3339),
-		}
-		rules = append(rules, rule)
-		if err := e.saveEventMutes(rules); err != nil {
+		rule, err := e.AddEventMute(EventMuteRule{
+			Pattern: strArg(args, "pattern"),
+			Subject: strArg(args, "subject"),
+			Actor:   strArg(args, "actor"),
+			Until:   until,
+			Reason:  strArg(args, "reason"),
+		})
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"status": action + "d", "rule": rule, "total": len(rules)}, nil
+		total := len(e.ListEventMutes(now))
+		return map[string]any{"status": action + "d", "rule": rule, "total": total}, nil
 	case "unmute":
-		id := strArg(args, "id")
-		pattern := strings.ToLower(strArg(args, "pattern"))
-		subject := strArg(args, "subject")
-		kept := make([]EventMuteRule, 0, len(rules))
-		removed := 0
-		for _, r := range rules {
-			matchID := id != "" && r.ID == id
-			matchRule := id == "" && ((pattern != "" && r.Pattern == pattern) || (subject != "" && strings.EqualFold(r.Subject, subject)))
-			if matchID || matchRule {
-				removed++
-				continue
-			}
-			kept = append(kept, r)
-		}
-		if err := e.saveEventMutes(kept); err != nil {
+		removed, total, err := e.RemoveEventMute(strArg(args, "id"), strArg(args, "pattern"), strArg(args, "subject"), strArg(args, "actor"))
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"removed": removed, "total": len(kept)}, nil
+		return map[string]any{"removed": removed, "total": total}, nil
 	default:
 		return nil, newErr(fmt.Sprintf("unsupported fleet_events_mute action %q", action), 400)
 	}

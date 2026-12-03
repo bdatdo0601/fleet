@@ -1271,3 +1271,103 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 		t.Fatalf("expected needs_user_topics=0 after done, got %+v", ov2.Assistant)
 	}
 }
+
+func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	seedTestSession(t, f, "laptop", "codex", "att1", "waiting_permission")
+	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    "fleet-ops",
+		ContextEpoch: 1,
+		Title:        "Slack alert",
+		Status:       assistant.TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+		TopicID:   top.ID,
+		Provider:  "slack",
+		Account:   "work",
+		ChannelID: "C700",
+		RootTS:    "10.1",
+		LastTS:    "10.1",
+	})
+
+	// 1. GET /v1/assistant/attention returns waiting agent and needs_user topic.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/attention unexpected: %d %s", st, string(body))
+	}
+	var feed assistant.AttentionFeed
+	if err := json.Unmarshal(body, &feed); err != nil {
+		t.Fatal(err)
+	}
+	if feed.Counts.WaitingAgents != 1 || feed.Counts.Topics != 1 || feed.Counts.Total != 2 {
+		t.Fatalf("unexpected attention counts: %+v", feed.Counts)
+	}
+
+	// 2. POST ack hides waiting session.
+	sid := feed.Agents[0].SessionID
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/attention/sessions/"+url.PathEscape(sid)+"/ack", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST session ack unexpected: %d", st)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatal(st)
+	}
+	_ = json.Unmarshal(body, &feed)
+	if feed.Counts.WaitingAgents != 0 {
+		t.Fatalf("expected acked session hidden, got %+v", feed.Counts)
+	}
+
+	// 3. POST investigate queues a #fleet-ops turn.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention/sessions/"+url.PathEscape(sid)+"/investigate", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"queued":true`) {
+		t.Fatalf("POST session investigate unexpected: %d %s", st, string(body))
+	}
+
+	// 4. POST topic snooze creates a mute rule; DELETE removes it.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention/topics/"+top.ID+"/action", http.MethodPost, `{"action":"snooze","hours":4}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"action":"snooze"`) {
+		t.Fatalf("POST topic snooze unexpected: %d %s", st, string(body))
+	}
+	var actRes struct {
+		Rule assistant.EventMuteRule `json:"rule"`
+	}
+	_ = json.Unmarshal(body, &actRes)
+	if actRes.Rule.ID == "" {
+		t.Fatalf("expected created mute rule ID, got %s", string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/mutes/"+actRes.Rule.ID, http.MethodDelete, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"removed":1`) {
+		t.Fatalf("DELETE /v1/assistant/mutes/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 5. Managed device gets 403 on all new endpoints.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/attention"},
+		{http.MethodPost, "/v1/assistant/attention/sessions/s1/ack"},
+		{http.MethodPost, "/v1/assistant/attention/sessions/s1/investigate"},
+		{http.MethodPost, "/v1/assistant/attention/topics/t1/action"},
+		{http.MethodDelete, "/v1/assistant/mutes/m1"},
+	} {
+		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, `{}`, nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d", tc.method, tc.path, st)
+		}
+	}
+}

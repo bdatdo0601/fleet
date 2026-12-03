@@ -54,6 +54,7 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 		Title:     fmt.Sprintf("Agent %s: %s", label, ev.NewState),
 		Summary:   summary,
 		Payload: map[string]any{
+			"origin_trusted": isTrustedAdminDevice(f.Registry, ev.Device),
 			"session_id":     ev.SessionID,
 			"device":         ev.Device,
 			"harness":        ev.Harness,

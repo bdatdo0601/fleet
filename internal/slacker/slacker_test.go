@@ -1296,3 +1296,62 @@ func TestHandleAccountEnvelopeWithTrackedFollowUpsReactionsAndDeletes(t *testing
 		t.Fatalf("unexpected slack.message_deleted event: %+v", published[4])
 	}
 }
+
+func TestReadMessagesLastReadAndBroadcastAckEmojis(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/conversations.info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      true,
+				"channel": map[string]any{"id": "C10", "name": "eng", "last_read": "200.5"},
+			})
+		case "/conversations.history":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"messages": []map[string]any{{"user": "U1", "ts": "200.1", "text": "hello"}},
+			})
+		case "/users.info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":   true,
+				"user": map[string]any{"name": "alice"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := &SlackClient{BaseURL: srv.URL}
+	res, err := sc.ReadMessages(t.Context(), "xoxp-test", ReadMessagesOpts{ChannelID: "C10", Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ChannelName != "eng" || res.LastRead != "200.5" {
+		t.Fatalf("expected ChannelName=eng LastRead=200.5, got %+v", res)
+	}
+
+	for _, em := range []string{"+1", "thumbsup", "ok_hand", "white_check_mark"} {
+		if !isResolutionEmoji(em) {
+			t.Fatalf("expected %q to count as resolution emoji", em)
+		}
+	}
+
+	acct := AccountConfig{ID: "work", TeamID: "T1", AuthorizedUserID: "UADMIN", Enabled: true}
+	cfg := Config{Enabled: true, Channels: map[string]ChannelMapping{"work:C10": {Account: "work", ChannelID: "C10", ChannelName: "eng"}}}
+	raw, _ := json.Marshal(map[string]any{
+		"event_id": "eb1",
+		"team_id":  "T1",
+		"event":    map[string]any{"type": "message", "channel": "C10", "channel_type": "channel", "user": "UBOB", "text": "<!here> FYI deploy finished", "ts": "300.1"},
+	})
+	ev, ok := buildSlackSocketEvent(acct, cfg, func() eventsAPIPayload {
+		var p eventsAPIPayload
+		_ = json.Unmarshal(raw, &p)
+		return p
+	}())
+	if !ok {
+		t.Fatal("expected broadcast event built")
+	}
+	if ev.Payload["is_broadcast"] != true || ev.Payload["direct_mention"] != false {
+		t.Fatalf("expected is_broadcast=true direct_mention=false, got %+v", ev.Payload)
+	}
+}

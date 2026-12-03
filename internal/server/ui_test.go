@@ -119,6 +119,7 @@ func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
 	}{
 		{"/assets/app.js", "text/javascript"},
 		{"/assets/chat.js", "text/javascript"},
+		{"/assets/inbox.js", "text/javascript"},
 		{"/assets/chat_a2ui.js", "text/javascript"},
 		{"/assets/chat_markdown.js", "text/javascript"},
 		{"/assets/skills.js", "text/javascript"},

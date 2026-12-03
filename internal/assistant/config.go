@@ -93,7 +93,7 @@ const (
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
 
-	DefaultEventsWaitingDwellMins     = 15
+	DefaultEventsWaitingDwellMins     = 2
 	DefaultEventsCooldownMins         = 30
 	DefaultProactiveBatchDebounceSec  = 120
 	DefaultProactiveBatchMaxWaitMins  = 30

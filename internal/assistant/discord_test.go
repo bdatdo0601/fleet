@@ -2278,3 +2278,116 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 		t.Fatalf("expected topic marked done with NeedsUser=false after dismiss, got %+v (err=%v)", gotTop, err)
 	}
 }
+
+func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}, disc)
+	cfg := eng.Config()
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Discord.Enabled = true
+	cfg.Discord.AuthorizedUserID = "222222222222222222"
+	cfg.Discord.PingChannelID = "555555555555555555"
+	cfg.Discord.Channels = map[string]string{"fleet-ops": "666666666666666666"}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+	defer eng.Stop()
+	select {
+	case <-disc.identified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Discord Gateway Identify")
+	}
+
+	// 1. Ping routing rules: agent.transition pings, fyi does not.
+	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	if !shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, turnOptions{TriggerSource: "event", EventType: "agent.transition"}, "Stuck", nil, false, daytime) {
+		t.Fatal("expected agent.transition event turn to trigger Discord ping")
+	}
+	if shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "fyi"}, "FYI", nil, false, daytime) {
+		t.Fatal("expected fyi batch not to trigger Discord ping")
+	}
+
+	// 2. Topic with Slack binding gets Snooze 4h and Mute buttons in Discord ping.
+	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Slack triage",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID:   top.ID,
+		Provider:  "slack",
+		Account:   "work",
+		ChannelID: "C500",
+		RootTS:    "10.1",
+		LastTS:    "10.1",
+	})
+	msg, _ := eng.store.AppendMessage(Message{
+		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, TopicID: top.ID,
+		Role: "assistant", Content: "Needs reply in #eng.",
+	})
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+		TopicID:           top.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "suggest",
+	}, msg.ID, "Needs reply in #eng.", nil)
+
+	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		return p.ChannelID == cfg.Discord.PingChannelID
+	})
+	comps, _ := pingPost.Payload["components"].([]any)
+	if len(comps) == 0 {
+		t.Fatalf("expected action row components on ping post, got %+v", pingPost.Payload)
+	}
+	btns := comps[0].(map[string]any)["components"].([]any)
+	var snoozeID, muteID string
+	for _, rawBtn := range btns {
+		bm := rawBtn.(map[string]any)
+		cid, _ := bm["custom_id"].(string)
+		if strings.HasPrefix(cid, "fleet_snooze:") {
+			snoozeID = cid
+		}
+		if strings.HasPrefix(cid, "fleet_mute:") {
+			muteID = cid
+		}
+	}
+	if snoozeID == "" || muteID == "" {
+		t.Fatalf("expected fleet_snooze and fleet_mute buttons on ping, got %+v", btns)
+	}
+
+	// Clicking Snooze 4h clears needs_user and adds a timed mute rule.
+	_ = disc.SendGatewayJSON(map[string]any{
+		"op": 0, "t": "INTERACTION_CREATE", "s": 2,
+		"d": map[string]any{
+			"id": "inter-snooze-1", "type": 3, "token": "tok-snooze",
+			"channel_id": cfg.Discord.PingChannelID,
+			"message":    map[string]any{"content": "Needs reply in #eng."},
+			"user":       map[string]any{"id": "222222222222222222"},
+			"data":       map[string]any{"custom_id": snoozeID},
+		},
+	})
+	select {
+	case cb := <-disc.interCh:
+		if int(cb.Payload["type"].(float64)) != 7 {
+			t.Fatalf("expected type 7 UPDATE_MESSAGE on snooze, got %+v", cb.Payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for snooze callback")
+	}
+	gotTop, _ := eng.store.GetTopic(top.ID)
+	if gotTop.NeedsUser || len(eng.ListEventMutes(time.Now().UTC())) != 1 {
+		t.Fatalf("expected snooze to clear NeedsUser and add mute rule, got topic=%+v mutes=%+v", gotTop, eng.ListEventMutes(time.Now().UTC()))
+	}
+}
