@@ -87,7 +87,7 @@ type cachedContextEntry struct {
 func runGit(ctx context.Context, cwd string, args ...string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	cmdArgs := append([]string{"-C", cwd}, args...)
+	cmdArgs := append([]string{"--no-optional-locks", "-C", cwd}, args...)
 	out, err := exec.CommandContext(cmdCtx, "git", cmdArgs...).Output()
 	if err != nil {
 		return "", err
