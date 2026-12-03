@@ -248,7 +248,7 @@ func buildAttentionAgentItem(s attentionAgentSnapshot, now time.Time, acks map[s
 		if s.TurnCount <= 0 && lastAsst == "" && strings.TrimSpace(s.GitDiffStat) == "" {
 			return AttentionAgentItem{}, false
 		}
-		ts, ok := parseMessageTime(cmp.Or(s.UpdatedAt, s.StateChangedAt))
+		ts, ok := parseMessageTime(cmp.Or(s.StateChangedAt, s.UpdatedAt))
 		if !ok || now.Sub(ts) > attentionIdleLookback {
 			return AttentionAgentItem{}, false
 		}
@@ -418,7 +418,7 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 	now := time.Now().UTC()
 	agentItems, waitingCount, idleCount := e.buildAttentionAgents(now)
 	topicItems := e.buildAttentionTopics()
-	approvals, err := e.store.ListApprovals("pending", 30)
+	approvals, err := e.store.ListActivePendingApprovals(30)
 	if err != nil || approvals == nil {
 		approvals = []Approval{}
 	}
@@ -439,6 +439,27 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 			Approvals:     len(approvals),
 		},
 	}, nil
+}
+
+// PublishAttentionUpdated broadcasts a zero-token attention_updated SSE event.
+func (e *Engine) PublishAttentionUpdated(kind, sessionID, state string) {
+	if e == nil {
+		return
+	}
+	data := map[string]any{}
+	if cleanKind := strings.TrimSpace(kind); cleanKind != "" {
+		data["kind"] = cleanKind
+	}
+	if cleanSID := strings.TrimSpace(sessionID); cleanSID != "" {
+		data["session_id"] = cleanSID
+	}
+	if cleanState := strings.ToLower(strings.TrimSpace(state)); cleanState != "" {
+		data["state"] = cleanState
+	}
+	e.publishEvent(StreamEvent{
+		Type: "attention_updated",
+		Data: data,
+	})
 }
 
 // AttentionBadgeCount returns the total badge count for the unified Attention Inbox.

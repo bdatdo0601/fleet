@@ -646,6 +646,9 @@ func (c *codexAppServerClient) respondPending(p agents.NodeRespondPendingParams)
 	c.mu.Unlock()
 
 	if !ok {
+		if c.daemon != nil && strings.TrimSpace(p.FullRawID) != "" {
+			c.daemon.clearPendingActionIfMatch(strings.TrimSpace(p.FullRawID), p.ActionID)
+		}
 		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 			Code:       agents.ErrCodeActionResolved,
 			Provider:   "codex",

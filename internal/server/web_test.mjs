@@ -85,6 +85,7 @@ import {
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions, formatLiveProgressSummary, sessionCaps } from "./web/agents.js";
 import {
+  buildApprovalCardActions,
   canRemoteApproveAgent,
   filterAttentionFeed,
   formatAttentionStateBadge,
@@ -2231,4 +2232,50 @@ test("live_progress and remote_approve capability helpers", () => {
 
   const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
   assert.ok(appJS.includes('"session_progress"'), "expected app.js SSE_EVENTS to include session_progress");
+});
+
+test("inbox approval actions, waiting-session buttons, and SSE/badge sync", () => {
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "write_file" }), [
+    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "frontier_escalation" }), [
+    { label: "Approve (topic)", className: "btn btn-sm btn-primary", decision: "approve", scope: "topic" },
+    { label: "Once", className: "btn btn-sm", decision: "approve", scope: "once" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(
+    buildApprovalCardActions({
+      tool_name: "mcp_elicitation",
+      args_json: JSON.stringify({
+        options: [
+          { value: "ALLOW_ONCE", label: "Allow once" },
+          { value: "ALLOW_TOOL_ALWAYS", label: "Always allow" },
+          { value: "DENY_ONCE", label: "Deny" },
+        ],
+      }),
+    }),
+    [
+      { label: "Allow once", className: "btn btn-sm btn-primary", decision: "approve", scope: "ALLOW_ONCE" },
+      { label: "Always allow", className: "btn btn-sm", decision: "approve", scope: "ALLOW_TOOL_ALWAYS" },
+      { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "DENY_ONCE" },
+    ],
+  );
+
+  const inboxJS = fs.readFileSync(new URL("./web/inbox.js", import.meta.url), "utf8");
+  assert.ok(inboxJS.includes("{ decision, scope }"), "expected inbox.js approval decide to send { decision, scope }");
+  assert.ok(!inboxJS.includes("{ approve }"), "expected inbox.js not to send invalid { approve } payload");
+  assert.ok(inboxJS.includes("err.status === 409"), "expected inbox.js approval decide to handle 409 conflict");
+  assert.ok(inboxJS.includes("if (!isWaiting)"), "expected inbox.js to omit Reply follow-up button on waiting sessions");
+  assert.ok(inboxJS.includes('"channel_reset"') && inboxJS.includes("visibilitychange"), "expected inbox.js to refresh on channel_reset and visibilitychange");
+  assert.ok(inboxJS.includes('payload.status === "live"'), "expected inbox.js to refresh on SSE reconnect");
+
+  const agentsJS = fs.readFileSync(new URL("./web/agents.js", import.meta.url), "utf8");
+  assert.ok(agentsJS.includes("ev.detail.payload && ev.detail.payload.data"), "expected agents.js to read session_progress from ev.detail.payload.data");
+
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appJS.includes("fleet-overview-refresh"), "expected app.js to listen for fleet-overview-refresh");
+  assert.ok(appJS.includes('section === "inbox"'), "expected app.js setAutoRefresh to skip tearing down inbox");
 });

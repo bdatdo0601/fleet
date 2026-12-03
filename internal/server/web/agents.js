@@ -546,13 +546,30 @@ export async function openAgentInspectModal(sessionID, onDone) {
           await onDone();
         }
       };
+      let busy = false;
+      const setRowBusy = (v) => {
+        busy = v;
+        for (const node of actionRow.querySelectorAll("button, input")) {
+          node.disabled = v;
+        }
+      };
+      const sendAction = async (payload) => {
+        if (busy) {
+          return;
+        }
+        setRowBusy(true);
+        const ok = await respondToPendingSession(detail.session_id, payload, refreshAll);
+        if (!ok) {
+          setRowBusy(false);
+        }
+      };
       if (remoteApproveOK && detail.state === "waiting_permission") {
         actionRow.appendChild(
           el("button", {
             type: "button",
             className: "btn btn-sm btn-primary",
             text: "Approve",
-            onclick: () => respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "approve" }, refreshAll),
+            onclick: () => sendAction({ action_id: pending.action_id || "", decision: "approve" }),
           }),
         );
         actionRow.appendChild(
@@ -560,7 +577,7 @@ export async function openAgentInspectModal(sessionID, onDone) {
             type: "button",
             className: "btn btn-sm btn-danger",
             text: "Deny",
-            onclick: () => respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "deny" }, refreshAll),
+            onclick: () => sendAction({ action_id: pending.action_id || "", decision: "deny" }),
           }),
         );
       } else if (remoteApproveOK && detail.state === "waiting_question") {
@@ -581,7 +598,7 @@ export async function openAgentInspectModal(sessionID, onDone) {
               type: "button",
               className: "btn btn-sm btn-primary",
               text: String(opt),
-              onclick: () => respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "answer", option_index: idx + 1, answer: String(opt) }, refreshAll),
+              onclick: () => sendAction({ action_id: pending.action_id || "", decision: "answer", option_index: idx + 1, answer: String(opt) }),
             }),
           );
         });
@@ -598,7 +615,7 @@ export async function openAgentInspectModal(sessionID, onDone) {
                 toast("Answer text is required", "warn");
                 return;
               }
-              respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "answer", answer: txt }, refreshAll);
+              sendAction({ action_id: pending.action_id || "", decision: "answer", answer: txt });
             },
           }),
         );
@@ -1768,6 +1785,28 @@ export async function renderAgents(root, ctx, subRoute = "") {
   await draw();
 
   let sseTimer = null;
+  let reloadSeq = 0;
+  let needReload = false;
+  const refreshSessionsAndDraw = async () => {
+    if (needReload) {
+      needReload = false;
+      const seq = ++reloadSeq;
+      try {
+        const res = await api("GET", "/v1/sessions?include_closed=true", undefined, { signal });
+        if (seq !== reloadSeq || (signal && signal.aborted)) {
+          return;
+        }
+        sessions = res.sessions || [];
+      } catch (err) {
+        if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
+          return;
+        }
+      }
+    }
+    if (!state.modalOpen && !state.editing && agentsFilter.tab === "sessions" && !(signal && signal.aborted)) {
+      draw();
+    }
+  };
   const onSSE = (ev) => {
     const t = ev && ev.detail ? ev.detail.type : "";
     if (t !== "session_progress" && t !== "attention_updated") {
@@ -1776,21 +1815,27 @@ export async function renderAgents(root, ctx, subRoute = "") {
     if (agentsFilter.tab !== "sessions" || state.modalOpen || state.editing) {
       return;
     }
-    if (t === "session_progress" && ev.detail.data && ev.detail.data.session_id) {
-      const updated = ev.detail.data;
-      const idx = sessions.findIndex((s) => s.session_id === updated.session_id);
-      if (idx >= 0) {
-        sessions[idx] = { ...sessions[idx], ...updated };
+    if (t === "session_progress") {
+      const updated = ev.detail.payload && ev.detail.payload.data;
+      if (updated && updated.session_id) {
+        const idx = sessions.findIndex((s) => s.session_id === updated.session_id);
+        if (idx >= 0) {
+          sessions[idx] = { ...sessions[idx], ...updated };
+        } else {
+          needReload = true;
+        }
+      } else {
+        needReload = true;
       }
+    } else {
+      needReload = true;
     }
     if (sseTimer) {
       clearTimeout(sseTimer);
     }
     sseTimer = setTimeout(() => {
       sseTimer = null;
-      if (!state.modalOpen && !state.editing && agentsFilter.tab === "sessions") {
-        draw();
-      }
+      refreshSessionsAndDraw();
     }, 350);
   };
   if (typeof window !== "undefined") {

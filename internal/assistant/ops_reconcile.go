@@ -203,6 +203,40 @@ func (e *Engine) resolveOpsTopic(ctx context.Context, top Topic, closeDone bool,
 	return true
 }
 
+func (e *Engine) cancelStaleAgentRespondApprovals(sid, dev, name string) {
+	aprs, err := e.store.ListActivePendingApprovals(50)
+	if err != nil || len(aprs) == 0 {
+		return
+	}
+	devName := ""
+	if dev != "" && name != "" {
+		devName = dev + "/" + name
+	}
+	var cancelIDs []string
+	for _, apr := range aprs {
+		if apr.ToolName != "fleet_respond_agent" {
+			continue
+		}
+		var args map[string]any
+		if json.Unmarshal([]byte(apr.ArgsJSON), &args) != nil {
+			continue
+		}
+		target := cmp.Or(strArg(args, "agent_id"), strArg(args, "to"), strArg(args, "session_id"))
+		if target == "" {
+			continue
+		}
+		if strings.EqualFold(target, sid) || (devName != "" && strings.EqualFold(target, devName)) {
+			cancelIDs = append(cancelIDs, apr.ID)
+		}
+	}
+	if len(cancelIDs) == 0 {
+		return
+	}
+	if cancelled, cErr := e.store.CancelPendingApprovalsByIDs(cancelIDs, "agent session already resolved"); cErr == nil {
+		e.cancelPendingApprovals(cancelled, "agent session already resolved")
+	}
+}
+
 func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.Event) {
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
@@ -219,6 +253,8 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	e.routerMu.Lock()
 	delete(e.waitingAlerted, sid)
 	e.routerMu.Unlock()
+
+	e.cancelStaleAgentRespondApprovals(sid, strings.TrimSpace(strVal(ev.Payload["device"])), strings.TrimSpace(strVal(ev.Payload["name"])))
 
 	topics, err := e.store.FindOngoingTopicsBySession(sid)
 	if err != nil || len(topics) == 0 {

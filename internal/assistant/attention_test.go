@@ -272,3 +272,146 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 		t.Fatalf("expected queued inbox item for investigated topic %s, got %+v", tid, queued)
 	}
 }
+
+func TestAttentionStalenessAndApprovalCancellation(t *testing.T) {
+	now := time.Now().UTC()
+	staleChangedAt := now.Add(-30 * time.Hour).Format(time.RFC3339)
+	freshHeartbeat := now.Add(-1 * time.Minute).Format(time.RFC3339)
+
+	deps := &attentionTestDeps{
+		fakeDeps: &fakeDeps{},
+		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
+			return []attentionAgentSnapshot{{
+				SessionID:      "laptop:codex:heartbeat-idle",
+				Device:         "laptop",
+				Harness:        "codex",
+				Name:           "old-idle",
+				State:          "idle",
+				StateChangedAt: staleChangedAt,
+				UpdatedAt:      freshHeartbeat,
+				TurnCount:      4,
+			}}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+
+	// 1. Idle lookback uses StateChangedAt so heartbeat UpdatedAt refreshes do not resurrect old idle sessions.
+	feed, err := eng.BuildAttentionFeed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feed.Counts.IdleAgents != 0 {
+		t.Fatalf("expected stale StateChangedAt idle session excluded despite fresh UpdatedAt, got %+v", feed.Agents)
+	}
+
+	// 2. Closing a topic cancels its pending approvals and clears feed + Summary() counts.
+	ch, err := eng.store.GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Approval topic",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.CreateApproval(Approval{
+		ID:        "apr-topic-close",
+		ChannelID: ch.ID,
+		TopicID:   top.ID,
+		ToolName:  "write_file",
+		Summary:   "Write file",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	feedBefore, err := eng.BuildAttentionFeed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feedBefore.Counts.Approvals != 1 || eng.store.Summary().PendingApprovals != 1 {
+		t.Fatalf("expected 1 active pending approval before topic close, got feed=%+v summary=%+v", feedBefore.Counts, eng.store.Summary())
+	}
+	doneStatus := TopicStatusDone
+	if _, err := eng.UpdateChannelTopic(t.Context(), top.ID, TopicPatch{Status: &doneStatus}); err != nil {
+		t.Fatal(err)
+	}
+	gotApr, err := eng.store.GetApproval("apr-topic-close")
+	if err != nil || gotApr.Status != "cancelled" {
+		t.Fatalf("expected topic close to cancel approval, got %+v err=%v", gotApr, err)
+	}
+	feedAfterClose, _ := eng.BuildAttentionFeed(t.Context())
+	if feedAfterClose.Counts.Approvals != 0 || eng.store.Summary().PendingApprovals != 0 {
+		t.Fatalf("expected 0 pending approvals after topic close, got feed=%+v summary=%+v", feedAfterClose.Counts, eng.store.Summary())
+	}
+
+	// 3. ResetChannel(id, false) cancels pending approvals even when clearHistory is false.
+	if _, err := eng.store.CreateApproval(Approval{
+		ID:        "apr-reset-preserve",
+		ChannelID: ch.ID,
+		ToolName:  "bash",
+		Summary:   "Run command",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ResetChannel(ch.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	gotResetApr, err := eng.store.GetApproval("apr-reset-preserve")
+	if err != nil || gotResetApr.Status != "cancelled" {
+		t.Fatalf("expected ResetChannel(false) to cancel approval, got %+v err=%v", gotResetApr, err)
+	}
+
+	// 4. Agent transition waiting_permission -> working cancels matching pending fleet_respond_agent approval.
+	if _, err := eng.store.CreateApproval(Approval{
+		ID:        "apr-agent-resp",
+		ChannelID: "fleet-ops",
+		ToolName:  "fleet_respond_agent",
+		ArgsJSON:  `{"agent_id":"laptop:claude:sess1","decision":"approve"}`,
+		Summary:   "Approve Bash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:      90,
+		Type:    "agent.transition",
+		Subject: "laptop:claude:sess1",
+		Payload: map[string]any{
+			"session_id": "laptop:claude:sess1",
+			"device":     "laptop",
+			"name":       "worker",
+			"old_state":  "waiting_permission",
+			"new_state":  "working",
+		},
+	})
+	gotRespApr, err := eng.store.GetApproval("apr-agent-resp")
+	if err != nil || gotRespApr.Status != "cancelled" {
+		t.Fatalf("expected agent transition to cancel fleet_respond_agent approval, got %+v err=%v", gotRespApr, err)
+	}
+
+	// 5. PublishAttentionUpdated emits attention_updated SSE event.
+	eng.PublishAttentionUpdated("agent", "laptop:claude:sess2", "working")
+	foundSSE := false
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && !foundSSE {
+		select {
+		case ev := <-sub:
+			if ev.Type == "attention_updated" {
+				if data, ok := ev.Data.(map[string]any); ok && data["session_id"] == "laptop:claude:sess2" && data["state"] == "working" {
+					foundSSE = true
+				}
+			}
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !foundSSE {
+		t.Fatal("expected PublishAttentionUpdated to emit attention_updated SSE event")
+	}
+}

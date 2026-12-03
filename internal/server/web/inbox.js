@@ -9,6 +9,8 @@ const FILTER_TABS = [
   { id: "mutes", label: "Mutes" },
 ];
 
+let savedInboxTab = "all";
+
 export function formatAttentionStateBadge(st) {
   const s = String(st || "").toLowerCase();
   switch (s) {
@@ -141,22 +143,106 @@ function sourceBadgeVariant(source) {
   }
 }
 
+export function buildApprovalCardActions(apr) {
+  const toolName = apr && apr.tool_name ? String(apr.tool_name) : "";
+  if (toolName === "mcp_elicitation") {
+    let args = {};
+    try {
+      args = JSON.parse((apr && apr.args_json) || "{}");
+    } catch {
+      args = {};
+    }
+    const opts = Array.isArray(args.options) && args.options.length > 0
+      ? args.options
+      : [
+          { value: "ALLOW_ONCE", label: "Allow once" },
+          { value: "DENY_ONCE", label: "Don't allow" },
+        ];
+    let allowPrimaryUsed = false;
+    return opts.map((opt) => {
+      const val = String((opt && opt.value) || "").trim();
+      const label = String((opt && opt.label) || val || "Confirm");
+      const isDeny = /^DENY_/i.test(val);
+      let className = "btn btn-sm";
+      if (isDeny) {
+        className = "btn btn-sm btn-danger";
+      } else if (val === "ALLOW_ONCE" || !allowPrimaryUsed) {
+        className = "btn btn-sm btn-primary";
+        allowPrimaryUsed = true;
+      }
+      return {
+        label,
+        className,
+        decision: isDeny ? "deny" : "approve",
+        scope: val,
+      };
+    });
+  }
+  if (toolName === "frontier_escalation") {
+    return [
+      { label: "Approve (topic)", className: "btn btn-sm btn-primary", decision: "approve", scope: "topic" },
+      { label: "Once", className: "btn btn-sm", decision: "approve", scope: "once" },
+      { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+    ];
+  }
+  return [
+    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ];
+}
+
+function setCardButtonsDisabled(actionsEl, disabled) {
+  if (!actionsEl || typeof actionsEl.querySelectorAll !== "function") {
+    return;
+  }
+  for (const btn of actionsEl.querySelectorAll("button")) {
+    btn.disabled = disabled;
+  }
+}
+
 function renderApprovalCard(apr, onChanged) {
   const busy = { v: false };
-  const decide = async (approve) => {
+  const actionsRow = el("div", { className: "inbox-actions" });
+
+  const decide = async (decision, scope = "") => {
     if (busy.v) {
       return;
     }
     busy.v = true;
+    setCardButtonsDisabled(actionsRow, true);
     try {
-      await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, { approve });
-      toast(approve ? "Approved" : "Denied", approve ? "ok" : "info");
+      await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, { decision, scope });
+      toast(decision === "approve" ? "Approved" : "Denied", decision === "approve" ? "ok" : "info");
       await onChanged();
     } catch (err) {
-      toast(err.message || "Failed to decide approval", "error");
+      if (err && err.status === 409) {
+        toast("Approval already decided", "info");
+        await onChanged();
+        return;
+      }
+      toast((err && err.message) || "Failed to decide approval", "error");
       busy.v = false;
+      setCardButtonsDisabled(actionsRow, false);
     }
   };
+
+  for (const act of buildApprovalCardActions(apr)) {
+    actionsRow.appendChild(
+      el("button", {
+        type: "button",
+        className: act.className,
+        text: act.label,
+        onclick: () => decide(act.decision, act.scope),
+      }),
+    );
+  }
+  actionsRow.appendChild(
+    el("a", {
+      href: `#chat/${encodeURIComponent(apr.channel_id || "general")}${apr.topic_id ? `?topic=${encodeURIComponent(apr.topic_id)}` : ""}`,
+      className: "btn btn-sm",
+      text: "Open Chat",
+    }),
+  );
 
   return el(
     "article",
@@ -168,17 +254,7 @@ function renderApprovalCard(apr, onChanged) {
       el("span", { className: "inbox-meta", text: `#${apr.channel_id || "general"} · ${relTime(apr.created_at)}` }),
     ),
     apr.summary ? el("div", { className: "inbox-excerpt", text: apr.summary }) : null,
-    el(
-      "div",
-      { className: "inbox-actions" },
-      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide(true) }),
-      el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide(false) }),
-      el("a", {
-        href: `#chat/${encodeURIComponent(apr.channel_id || "general")}${apr.topic_id ? `?topic=${encodeURIComponent(apr.topic_id)}` : ""}`,
-        className: "btn btn-sm",
-        text: "Open Chat",
-      }),
-    ),
+    actionsRow,
   );
 }
 
@@ -196,47 +272,67 @@ function renderAgentCard(ag, ctx, onChanged) {
     typeof ageSecs === "number" && ageSecs > 0 ? formatDuration(ageSecs) : relTime(ag.updated_at),
   ].filter(Boolean);
 
-  const ackSession = async () => {
+  const busy = { v: false };
+  const actionsRow = el("div", { className: "inbox-actions" });
+
+  const runCardAction = async (fn) => {
+    if (busy.v) {
+      return;
+    }
+    busy.v = true;
+    setCardButtonsDisabled(actionsRow, true);
     try {
-      await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/ack`, {
-        state_changed_at: ag.state_changed_at || ag.updated_at || "",
-      });
-      await onChanged();
-    } catch (err) {
-      toast(err.message || "Failed to acknowledge session", "error");
+      await fn();
+    } finally {
+      busy.v = false;
+      setCardButtonsDisabled(actionsRow, false);
     }
   };
 
-  const askAssistant = async () => {
-    try {
-      const res = await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/investigate`);
-      toast("Queued inspection in #fleet-ops", "ok");
-      if (res && res.topic_id) {
-        ctx.navigate(`#chat/${encodeURIComponent(res.channel_id || "fleet-ops")}?topic=${encodeURIComponent(res.topic_id)}`);
-      }
-    } catch (err) {
-      toast(err.message || "Failed to start investigation", "error");
-    }
-  };
-
-  const respondSession = async (payload) => {
-    try {
-      const res = await api("POST", `/v1/sessions/${encodeURIComponent(ag.session_id)}/respond`, {
-        action_id: (ag.pending_action && ag.pending_action.action_id) || "",
-        ...payload,
-      });
-      toast(`Sent ${res.decision} via ${res.via}`, "ok");
-      await onChanged();
-    } catch (err) {
-      const code = err && err.data && err.data.error;
-      if (code === "action_already_resolved" || err.status === 409) {
-        toast("Already resolved locally", "info");
+  const ackSession = () =>
+    runCardAction(async () => {
+      try {
+        await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/ack`, {
+          state_changed_at: ag.state_changed_at || ag.updated_at || "",
+        });
         await onChanged();
-        return;
+      } catch (err) {
+        toast((err && err.message) || "Failed to acknowledge session", "error");
       }
-      toast(err.message || "Failed to respond to session", "error");
-    }
-  };
+    });
+
+  const askAssistant = () =>
+    runCardAction(async () => {
+      try {
+        const res = await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/investigate`);
+        toast("Queued inspection in #fleet-ops", "ok");
+        if (res && res.topic_id) {
+          ctx.navigate(`#chat/${encodeURIComponent(res.channel_id || "fleet-ops")}?topic=${encodeURIComponent(res.topic_id)}`);
+        }
+      } catch (err) {
+        toast((err && err.message) || "Failed to start investigation", "error");
+      }
+    });
+
+  const respondSession = (payload) =>
+    runCardAction(async () => {
+      try {
+        const res = await api("POST", `/v1/sessions/${encodeURIComponent(ag.session_id)}/respond`, {
+          action_id: (ag.pending_action && ag.pending_action.action_id) || "",
+          ...payload,
+        });
+        toast(`Sent ${res.decision} via ${res.via}`, "ok");
+        await onChanged();
+      } catch (err) {
+        const code = err && err.data && err.data.error;
+        if (code === "action_already_resolved" || err.status === 409) {
+          toast("Already resolved locally", "info");
+          await onChanged();
+          return;
+        }
+        toast((err && err.message) || "Failed to respond to session", "error");
+      }
+    });
 
   const remoteApproveOK = isWaiting && canRemoteApproveAgent(ag);
   let questionOptions = [];
@@ -251,15 +347,14 @@ function renderAgentCard(ag, ctx, onChanged) {
     }
   }
 
-  const actionNodes = [];
   if (remoteApproveOK && ag.state === "waiting_permission") {
-    actionNodes.push(
+    actionsRow.append(
       el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => respondSession({ decision: "approve" }) }),
       el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => respondSession({ decision: "deny" }) }),
     );
   } else if (remoteApproveOK && ag.state === "waiting_question" && questionOptions.length > 0) {
     questionOptions.forEach((opt, idx) => {
-      actionNodes.push(
+      actionsRow.appendChild(
         el("button", {
           type: "button",
           className: "btn btn-sm btn-primary",
@@ -268,8 +363,16 @@ function renderAgentCard(ag, ctx, onChanged) {
         }),
       );
     });
+    actionsRow.appendChild(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Other…",
+        onclick: () => openAgentInspectModal(ag.session_id, () => onChanged()),
+      }),
+    );
   } else if (remoteApproveOK && ag.state === "waiting_question") {
-    actionNodes.push(
+    actionsRow.appendChild(
       el("button", {
         type: "button",
         className: "btn btn-sm btn-primary",
@@ -279,8 +382,39 @@ function renderAgentCard(ag, ctx, onChanged) {
     );
   } else if (isWaiting && !remoteApproveOK) {
     const uiHint = ((ag.effective_capabilities || ag.capabilities || {}).remote_ui || "provider app").replace(/_/g, " ");
-    actionNodes.push(badge(`Approve in ${uiHint}`, "neutral"));
+    actionsRow.appendChild(badge(`Approve in ${uiHint}`, "neutral"));
   }
+
+  if (!isWaiting) {
+    actionsRow.appendChild(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm btn-primary",
+        text: "Reply",
+        onclick: () => openFollowUpModal(ag, () => onChanged()),
+      }),
+    );
+  }
+  actionsRow.append(
+    el("button", {
+      type: "button",
+      className: isWaiting && !remoteApproveOK ? "btn btn-sm btn-primary" : "btn btn-sm",
+      text: "Inspect",
+      onclick: () => openAgentInspectModal(ag.session_id, () => onChanged()),
+    }),
+    el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      text: "Ask Assistant",
+      onclick: askAssistant,
+    }),
+    el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      text: "Done",
+      onclick: ackSession,
+    }),
+  );
 
   return el(
     "article",
@@ -297,35 +431,7 @@ function renderAgentCard(ag, ctx, onChanged) {
       el("span", { className: "inbox-meta", text: metaParts.join(" · ") }),
     ),
     latestText ? el("div", { className: "inbox-excerpt", text: latestText }) : null,
-    el(
-      "div",
-      { className: "inbox-actions" },
-      ...actionNodes,
-      el("button", {
-        type: "button",
-        className: remoteApproveOK ? "btn btn-sm" : "btn btn-sm btn-primary",
-        text: "Reply",
-        onclick: () => openFollowUpModal(ag, () => onChanged()),
-      }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Inspect",
-        onclick: () => openAgentInspectModal(ag.session_id, () => onChanged()),
-      }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Ask Assistant",
-        onclick: askAssistant,
-      }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Done",
-        onclick: ackSession,
-      }),
-    ),
+    actionsRow,
   );
 }
 
@@ -420,20 +526,36 @@ function renderMuteCard(rule, onChanged) {
 }
 
 export async function renderInbox(container, ctx, sub = "") {
-  let activeTab = FILTER_TABS.some((t) => t.id === sub) ? sub : "all";
+  let activeTab = FILTER_TABS.some((t) => t.id === sub) ? sub : savedInboxTab;
+  savedInboxTab = activeTab;
   let feed = null;
   let refreshTimer = null;
+  let pollTimer = null;
+  let loadSeq = 0;
 
   const loadFeed = async (showErr = true) => {
+    const seq = ++loadSeq;
     try {
-      feed = await api("GET", "/v1/assistant/attention");
+      const nextFeed = await api("GET", "/v1/assistant/attention", undefined, { signal: ctx.signal });
+      if (seq !== loadSeq || (ctx.signal && ctx.signal.aborted)) {
+        return;
+      }
+      feed = nextFeed;
       draw();
     } catch (err) {
+      if ((err && err.name === "AbortError") || (ctx.signal && ctx.signal.aborted) || seq !== loadSeq) {
+        return;
+      }
       if (showErr) {
         clear(container);
         container.appendChild(el("div", { className: "alert-banner alert-danger", text: `Unable to load Attention Inbox: ${err.message}` }));
       }
     }
+  };
+
+  const refreshAfterAction = async () => {
+    await loadFeed(false);
+    window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
   };
 
   const tabCount = (id, counts, mutesCount) => {
@@ -470,6 +592,7 @@ export async function renderInbox(container, ctx, sub = "") {
           className: `chip${activeTab === t.id ? " chip-active" : ""}`,
           onclick: () => {
             activeTab = t.id;
+            savedInboxTab = t.id;
             draw();
           },
         },
@@ -520,7 +643,7 @@ export async function renderInbox(container, ctx, sub = "") {
         section(
           `Approvals (${filtered.approvals.length})`,
           { className: "inbox-section" },
-          el("div", { className: "inbox-list" }, ...filtered.approvals.map((a) => renderApprovalCard(a, () => loadFeed(false)))),
+          el("div", { className: "inbox-list" }, ...filtered.approvals.map((a) => renderApprovalCard(a, refreshAfterAction))),
         ),
       );
     }
@@ -531,7 +654,7 @@ export async function renderInbox(container, ctx, sub = "") {
         section(
           `Live Sessions (${sessions.length})`,
           { className: "inbox-section" },
-          el("div", { className: "inbox-list" }, ...sessions.map((ag) => renderAgentCard(ag, ctx, () => loadFeed(false)))),
+          el("div", { className: "inbox-list" }, ...sessions.map((ag) => renderAgentCard(ag, ctx, refreshAfterAction))),
         ),
       );
     }
@@ -541,7 +664,7 @@ export async function renderInbox(container, ctx, sub = "") {
         section(
           `Action Items (${filtered.topics.length})`,
           { className: "inbox-section" },
-          el("div", { className: "inbox-list" }, ...filtered.topics.map((top) => renderTopicCard(top, ctx, () => loadFeed(false)))),
+          el("div", { className: "inbox-list" }, ...filtered.topics.map((top) => renderTopicCard(top, ctx, refreshAfterAction))),
         ),
       );
     }
@@ -551,7 +674,7 @@ export async function renderInbox(container, ctx, sub = "") {
         section(
           `Active Mutes (${filtered.mutes.length})`,
           { className: "inbox-section" },
-          el("div", { className: "inbox-list" }, ...filtered.mutes.map((r) => renderMuteCard(r, () => loadFeed(false)))),
+          el("div", { className: "inbox-list" }, ...filtered.mutes.map((r) => renderMuteCard(r, refreshAfterAction))),
         ),
       );
     }
@@ -559,7 +682,9 @@ export async function renderInbox(container, ctx, sub = "") {
 
   const onSSE = (ev) => {
     const t = ev && ev.detail ? ev.detail.type : "";
-    if (!["attention_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed"].includes(t)) {
+    const payload = ev && ev.detail ? ev.detail.payload : null;
+    const isReconnect = t === "status" && payload && payload.status === "live";
+    if (!isReconnect && !["attention_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed", "channel_reset"].includes(t)) {
       return;
     }
     if (refreshTimer) {
@@ -571,12 +696,31 @@ export async function renderInbox(container, ctx, sub = "") {
     }, 300);
   };
 
+  const onVisibility = () => {
+    if (!document.hidden) {
+      loadFeed(false);
+    }
+  };
+
+  pollTimer = setInterval(() => {
+    if (document.hidden || state.modalOpen || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+      return;
+    }
+    loadFeed(false);
+  }, 30000);
+
   window.addEventListener("fleet-sse", onSSE);
+  document.addEventListener("visibilitychange", onVisibility);
   const cleanup = () => {
     window.removeEventListener("fleet-sse", onSSE);
+    document.removeEventListener("visibilitychange", onVisibility);
     if (refreshTimer) {
       clearTimeout(refreshTimer);
       refreshTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
     }
   };
   if (ctx.signal) {
