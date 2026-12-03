@@ -10,10 +10,11 @@ import (
 
 // Supported session execution backends.
 const (
-	BackendAuto = "auto"
-	BackendApp  = "app"
-	BackendRex  = "rex"
-	BackendTmux = "tmux"
+	BackendAuto       = "auto"
+	BackendApp        = "app"
+	BackendRex        = "rex"
+	BackendTmux       = "tmux"
+	BackendStandalone = "standalone"
 )
 
 // Supported follow-up delivery modes.
@@ -23,6 +24,15 @@ const (
 	FollowUpSteer     = "steer"
 )
 
+// Supported remote pending-action response decisions.
+const (
+	DecisionApprove        = "approve"
+	DecisionApproveSession = "approve_session"
+	DecisionDeny           = "deny"
+	DecisionCancel         = "cancel"
+	DecisionAnswer         = "answer"
+)
+
 // Structured typed error codes returned for capability/runtime failures.
 const (
 	ErrCodeCapabilityUnsupported = "capability_unsupported"
@@ -30,6 +40,7 @@ const (
 	ErrCodeSessionBlocked        = "session_blocked"
 	ErrCodeDeviceOffline         = "device_offline"
 	ErrCodeSessionClosed         = "session_closed"
+	ErrCodeActionResolved        = "action_already_resolved"
 )
 
 // CapabilityRule declares a provider's static capability behavior.
@@ -37,6 +48,7 @@ type CapabilityRule struct {
 	Supported            bool   `json:"supported"`
 	Mechanism            string `json:"mechanism,omitempty"`
 	RequiresRuntimeCheck bool   `json:"requires_runtime_check,omitempty"`
+	ParallelSafe         bool   `json:"parallel_safe,omitempty"`
 }
 
 // ProviderProfile describes the capabilities of a (provider, backend) pair on a node.
@@ -49,6 +61,8 @@ type ProviderProfile struct {
 	FollowUpIdle     CapabilityRule `json:"follow_up_idle"`
 	QueueWhileBusy   CapabilityRule `json:"queue_while_busy"`
 	SteerMidTurn     CapabilityRule `json:"steer_mid_turn"`
+	LiveStream       CapabilityRule `json:"live_stream"`
+	RemoteApprove    CapabilityRule `json:"remote_approve"`
 	TurnReplyCapture CapabilityRule `json:"turn_reply_capture"`
 	ArchiveReconcile CapabilityRule `json:"archive_reconcile"`
 	Artifacts        []string       `json:"artifacts"`
@@ -57,11 +71,12 @@ type ProviderProfile struct {
 
 // CapabilityStatus represents whether a specific capability is currently usable on a live session.
 type CapabilityStatus struct {
-	OK      bool     `json:"ok"`
-	Code    string   `json:"code,omitempty"`
-	Via     string   `json:"via,omitempty"`
-	Reason  string   `json:"reason,omitempty"`
-	Sources []string `json:"sources,omitempty"`
+	OK           bool     `json:"ok"`
+	Code         string   `json:"code,omitempty"`
+	Via          string   `json:"via,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
+	Sources      []string `json:"sources,omitempty"`
+	ParallelSafe bool     `json:"parallel_safe,omitempty"`
 }
 
 // EffectiveCapabilities describes what actions work right now on a specific live session.
@@ -70,6 +85,8 @@ type EffectiveCapabilities struct {
 	FollowUpIdle   CapabilityStatus `json:"follow_up_idle"`
 	QueueWhileBusy CapabilityStatus `json:"queue_while_busy"`
 	SteerMidTurn   CapabilityStatus `json:"steer_mid_turn"`
+	LiveStream     CapabilityStatus `json:"live_stream"`
+	RemoteApprove  CapabilityStatus `json:"remote_approve"`
 	TurnReply      CapabilityStatus `json:"turn_reply"`
 	ReadArtifacts  CapabilityStatus `json:"read_artifacts"`
 }
@@ -106,7 +123,7 @@ func (e *CapabilityError) HTTPStatus() int {
 		return http.StatusServiceUnavailable
 	case ErrCodeCapabilityUnsupported:
 		return http.StatusUnprocessableEntity
-	case ErrCodeCapabilityUnavailable, ErrCodeSessionBlocked, ErrCodeSessionClosed:
+	case ErrCodeCapabilityUnavailable, ErrCodeSessionBlocked, ErrCodeSessionClosed, ErrCodeActionResolved:
 		return http.StatusConflict
 	default:
 		return http.StatusBadRequest
@@ -188,6 +205,79 @@ func NormalizeFollowUpMode(raw string) (string, error) {
 	}
 }
 
+// NormalizeRespondDecision validates and normalizes a pending-action response decision.
+func NormalizeRespondDecision(raw string) (string, error) {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	switch d {
+	case DecisionApprove, "allow", "accept", "yes":
+		return DecisionApprove, nil
+	case DecisionApproveSession, "allow_session", "accept_for_session", "acceptforsession", "always":
+		return DecisionApproveSession, nil
+	case DecisionDeny, "decline", "reject", "no":
+		return DecisionDeny, nil
+	case DecisionCancel, "abort":
+		return DecisionCancel, nil
+	case DecisionAnswer, "reply":
+		return DecisionAnswer, nil
+	default:
+		return "", newAgentErr(fmt.Sprintf("invalid respond decision %q (expected approve, approve_session, deny, cancel, or answer)", raw), 400)
+	}
+}
+
+func agyCLIProfile(backend, remoteUI, notes string) ProviderProfile {
+	return ProviderProfile{
+		Provider:         "antigravity",
+		Backend:          backend,
+		Available:        true,
+		RemoteUI:         remoteUI,
+		FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "agentapi", ParallelSafe: true},
+		QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "agentapi", ParallelSafe: true},
+		SteerMidTurn:     CapabilityRule{Supported: false},
+		LiveStream:       CapabilityRule{Supported: true, Mechanism: "jsonl_tail", ParallelSafe: true},
+		RemoteApprove:    CapabilityRule{Supported: true, Mechanism: backend + "_pty", RequiresRuntimeCheck: true, ParallelSafe: true},
+		TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
+		ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
+		Artifacts:        []string{"brain_artifacts", "transcript", "git_diff"},
+		Notes:            notes,
+	}
+}
+
+func codexProfile(backend, notes string) ProviderProfile {
+	return ProviderProfile{
+		Provider:         "codex",
+		Backend:          backend,
+		Available:        true,
+		RemoteUI:         "codex_remote_control",
+		FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "codex_queue_resume", ParallelSafe: true},
+		QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "codex_queue", ParallelSafe: true},
+		SteerMidTurn:     CapabilityRule{Supported: true, Mechanism: "codex_app_server", RequiresRuntimeCheck: true, ParallelSafe: true},
+		LiveStream:       CapabilityRule{Supported: true, Mechanism: "codex_app_server", ParallelSafe: true},
+		RemoteApprove:    CapabilityRule{Supported: true, Mechanism: "codex_app_server", RequiresRuntimeCheck: true, ParallelSafe: true},
+		TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
+		ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
+		Artifacts:        []string{"transcript", "git_diff"},
+		Notes:            notes,
+	}
+}
+
+func claudeProfile(backend, notes string) ProviderProfile {
+	return ProviderProfile{
+		Provider:         "claude",
+		Backend:          backend,
+		Available:        true,
+		RemoteUI:         "claude_remote_control",
+		FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true, ParallelSafe: true},
+		QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true, ParallelSafe: true},
+		SteerMidTurn:     CapabilityRule{Supported: false},
+		LiveStream:       CapabilityRule{Supported: true, Mechanism: "jsonl_tail", ParallelSafe: true},
+		RemoteApprove:    CapabilityRule{Supported: true, Mechanism: backend + "_pty", RequiresRuntimeCheck: true, ParallelSafe: true},
+		TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
+		ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
+		Artifacts:        []string{"claude_plans", "transcript", "git_diff"},
+		Notes:            notes,
+	}
+}
+
 // DefaultProviderProfiles returns the built-in static provider capability matrix.
 func DefaultProviderProfiles() []ProviderProfile {
 	return []ProviderProfile{
@@ -196,92 +286,22 @@ func DefaultProviderProfiles() []ProviderProfile {
 			Backend:          BackendApp,
 			Available:        true,
 			RemoteUI:         "antigravity_app_web",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "agentapi"},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "agentapi"},
+			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "agentapi", ParallelSafe: true},
+			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "agentapi", ParallelSafe: true},
 			SteerMidTurn:     CapabilityRule{Supported: false},
+			LiveStream:       CapabilityRule{Supported: true, Mechanism: "jsonl_tail", ParallelSafe: true},
+			RemoteApprove:    CapabilityRule{Supported: false, Mechanism: "antigravity_app_web"},
 			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
 			ArchiveReconcile: CapabilityRule{Supported: true, Mechanism: "hub_conversation_service"},
 			Artifacts:        []string{"brain_artifacts", "transcript", "git_diff"},
-			Notes:            "Best for multi-turn idle follow-ups, UI archive sync, and rich markdown plans/walkthroughs.",
+			Notes:            "Best for multi-turn idle follow-ups, UI archive sync, and rich markdown plans/walkthroughs; approvals happen in Antigravity App/Web.",
 		},
-		{
-			Provider:         "antigravity",
-			Backend:          BackendRex,
-			Available:        true,
-			RemoteUI:         "rex_terminal",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "agentapi"},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "agentapi"},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"brain_artifacts", "transcript", "git_diff"},
-			Notes:            "Antigravity CLI inside Rex terminal.",
-		},
-		{
-			Provider:         "antigravity",
-			Backend:          BackendTmux,
-			Available:        true,
-			RemoteUI:         "none",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "agentapi"},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "agentapi"},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"brain_artifacts", "transcript", "git_diff"},
-			Notes:            "Antigravity CLI inside tmux.",
-		},
-		{
-			Provider:         "codex",
-			Backend:          BackendRex,
-			Available:        true,
-			RemoteUI:         "codex_remote_control",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "codex_queue_resume"},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "codex_queue"},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"transcript", "git_diff"},
-			Notes:            "Rex + Codex Remote Control; supports idle follow-up via codex queue --resume.",
-		},
-		{
-			Provider:         "codex",
-			Backend:          BackendTmux,
-			Available:        true,
-			RemoteUI:         "codex_remote_control",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "codex_queue_resume"},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "codex_queue"},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"transcript", "git_diff"},
-			Notes:            "tmux + Codex Remote Control.",
-		},
-		{
-			Provider:         "claude",
-			Backend:          BackendRex,
-			Available:        true,
-			RemoteUI:         "claude_remote_control",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"claude_plans", "transcript", "git_diff"},
-			Notes:            "Rex + Claude Remote Control; follow-up capability is probed live via Claude's local UDS socket.",
-		},
-		{
-			Provider:         "claude",
-			Backend:          BackendTmux,
-			Available:        true,
-			RemoteUI:         "claude_remote_control",
-			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true},
-			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"claude_plans", "transcript", "git_diff"},
-			Notes:            "tmux + Claude Remote Control; follow-up capability probed live via Claude UDS socket.",
-		},
+		agyCLIProfile(BackendRex, "rex_terminal", "Antigravity CLI inside Rex terminal."),
+		agyCLIProfile(BackendTmux, "none", "Antigravity CLI inside tmux."),
+		codexProfile(BackendRex, "Rex + Codex Remote Control; supports app-server streaming/approvals with JSONL and PTY fallbacks."),
+		codexProfile(BackendTmux, "tmux + Codex Remote Control."),
+		claudeProfile(BackendRex, "Rex + Claude Remote Control; supports UDS or idle Rex PTY follow-ups and verified Rex PTY approvals."),
+		claudeProfile(BackendTmux, "tmux + Claude Remote Control; supports UDS or idle tmux PTY follow-ups and verified tmux PTY approvals."),
 	}
 }
 
@@ -297,6 +317,24 @@ func ProfileFor(provider, backend string) ProviderProfile {
 			normBack = BackendApp
 		} else {
 			normBack = BackendRex
+		}
+	}
+	if normProv == "claude" && normBack == BackendStandalone {
+		return ProviderProfile{
+			Provider:         normProv,
+			Backend:          BackendStandalone,
+			Available:        false,
+			UnavailableWhy:   "standalone Claude sessions without Rex or tmux are not supported",
+			RemoteUI:         "none",
+			FollowUpIdle:     CapabilityRule{Supported: false},
+			QueueWhileBusy:   CapabilityRule{Supported: false},
+			SteerMidTurn:     CapabilityRule{Supported: false},
+			LiveStream:       CapabilityRule{Supported: false},
+			RemoteApprove:    CapabilityRule{Supported: false},
+			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
+			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
+			Artifacts:        []string{"claude_plans", "transcript", "git_diff"},
+			Notes:            "Standalone Claude sessions without Rex or tmux have streaming, follow-up, and remote approval disabled.",
 		}
 	}
 	for _, p := range DefaultProviderProfiles() {
@@ -320,7 +358,7 @@ func ComputeEffectiveCapabilities(prof ProviderProfile, runtimeReady bool, runti
 			return CapabilityStatus{
 				OK:     false,
 				Code:   ErrCodeCapabilityUnsupported,
-				Reason: fmt.Sprintf("%s:%s does not support %s", prof.Provider, prof.Backend, capName),
+				Reason: cmp.Or(prof.UnavailableWhy, fmt.Sprintf("%s:%s does not support %s", prof.Provider, prof.Backend, capName)),
 			}
 		}
 		if r.RequiresRuntimeCheck && !runtimeReady {
@@ -339,13 +377,15 @@ func ComputeEffectiveCapabilities(prof ProviderProfile, runtimeReady bool, runti
 				Reason: cmp.Or(prof.UnavailableWhy, fmt.Sprintf("%s:%s is unavailable on this node", prof.Provider, prof.Backend)),
 			}
 		}
-		return CapabilityStatus{OK: true, Via: r.Mechanism}
+		return CapabilityStatus{OK: true, Via: r.Mechanism, ParallelSafe: r.ParallelSafe}
 	}
 	return EffectiveCapabilities{
 		RemoteUI:       prof.RemoteUI,
 		FollowUpIdle:   evalRule(prof.FollowUpIdle, "follow_up_idle"),
 		QueueWhileBusy: evalRule(prof.QueueWhileBusy, "queue_while_busy"),
 		SteerMidTurn:   evalRule(prof.SteerMidTurn, "steer_mid_turn"),
+		LiveStream:     evalRule(prof.LiveStream, "live_stream"),
+		RemoteApprove:  evalRule(prof.RemoteApprove, "remote_approve"),
 		TurnReply:      evalRule(prof.TurnReplyCapture, "turn_reply"),
 		ReadArtifacts: CapabilityStatus{
 			OK:      true,
@@ -493,5 +533,64 @@ func EvaluateFollowUpCapability(sess Session, mode string) *CapabilityError {
 		SessionState:          sess.State,
 		Reason:                cmp.Or(status.Reason, fmt.Sprintf("%s is not supported or available for %s", capName, sess.SessionID)),
 		SupportedAlternatives: alts,
+	}
+}
+
+// EvaluateRespondPendingCapability checks whether a pending permission or question on sess can be answered remotely.
+func EvaluateRespondPendingCapability(sess Session, actionID string) *CapabilityError {
+	if sess.State == "closed" || sess.State == "exited" {
+		return &CapabilityError{
+			Code:         ErrCodeSessionClosed,
+			Provider:     sess.Harness,
+			Backend:      sess.Backend,
+			Device:       sess.Device,
+			SessionID:    sess.SessionID,
+			Capability:   "remote_approve",
+			SessionState: sess.State,
+			Reason:       fmt.Sprintf("session %s is closed (%s)", cmp.Or(sess.Name, sess.SessionID), cmp.Or(sess.CloseReason, "ended")),
+		}
+	}
+	if !IsWaitingState(sess.State) {
+		return &CapabilityError{
+			Code:                  ErrCodeActionResolved,
+			Provider:              sess.Harness,
+			Backend:               sess.Backend,
+			Device:                sess.Device,
+			SessionID:             sess.SessionID,
+			Capability:            "remote_approve",
+			SessionState:          sess.State,
+			Reason:                fmt.Sprintf("session %s is %s and no longer waiting for approval or input", cmp.Or(sess.Name, sess.SessionID), sess.State),
+			SupportedAlternatives: []string{"fleet_inspect_agent"},
+		}
+	}
+	curActionID := strings.TrimSpace(sess.PendingAction["action_id"])
+	if cleanReq := strings.TrimSpace(actionID); cleanReq != "" && curActionID != "" && cleanReq != curActionID {
+		return &CapabilityError{
+			Code:          ErrCodeActionResolved,
+			Provider:      sess.Harness,
+			Backend:       sess.Backend,
+			Device:        sess.Device,
+			SessionID:     sess.SessionID,
+			Capability:    "remote_approve",
+			SessionState:  sess.State,
+			Reason:        fmt.Sprintf("pending action %q was already resolved or superseded by %q", cleanReq, curActionID),
+			PendingAction: sess.PendingAction,
+		}
+	}
+	if sess.Capabilities.RemoteApprove.OK {
+		return nil
+	}
+	uiHint := cmp.Or(sess.Capabilities.RemoteUI, "provider app")
+	return &CapabilityError{
+		Code:                  cmp.Or(sess.Capabilities.RemoteApprove.Code, ErrCodeCapabilityUnsupported),
+		Provider:              sess.Harness,
+		Backend:               sess.Backend,
+		Device:                sess.Device,
+		SessionID:             sess.SessionID,
+		Capability:            "remote_approve",
+		SessionState:          sess.State,
+		Reason:                cmp.Or(sess.Capabilities.RemoteApprove.Reason, fmt.Sprintf("%s:%s does not support remote_approve; respond in %s", sess.Harness, sess.Backend, uiHint)),
+		SupportedAlternatives: []string{"respond_in_" + uiHint, "fleet_inspect_agent"},
+		PendingAction:         sess.PendingAction,
 	}
 }

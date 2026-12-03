@@ -6,6 +6,7 @@ import "encoding/json"
 const (
 	EventStateUpdate    = "state_update"
 	EventTurnDigest     = "turn_digest"
+	EventProgressUpdate = "progress_update"
 	EventPlanUpdate     = "plan_update"
 	EventArtifactUpdate = "artifact_update"
 	EventDiffSummary    = "diff_summary"
@@ -16,13 +17,32 @@ const (
 
 // Node WS RPC method names.
 const (
-	RPCNodeSpawn        = "node.spawn"
-	RPCNodeFollowUp     = "node.follow_up"
-	RPCNodeClose        = "node.close"
-	RPCNodeCloseAll     = "node.close_all"
-	RPCNodeReadArtifact = "node.read_artifact"
-	RPCNodePing         = "node.ping"
+	RPCNodeSpawn          = "node.spawn"
+	RPCNodeFollowUp       = "node.follow_up"
+	RPCNodeRespondPending = "node.respond_pending"
+	RPCNodeClose          = "node.close"
+	RPCNodeCloseAll       = "node.close_all"
+	RPCNodeReadArtifact   = "node.read_artifact"
+	RPCNodePing           = "node.ping"
 )
+
+// ProgressStep represents one checklist/plan step inside a live mid-turn summary.
+type ProgressStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"` // pending | in_progress | done | skipped | failed
+}
+
+// LiveProgress holds the bounded, edge-filtered rolling JIT summary for an active session turn.
+type LiveProgress struct {
+	Phase        string         `json:"phase,omitempty"`
+	Steps        []ProgressStep `json:"steps,omitempty"`
+	RecentText   string         `json:"recent_text,omitempty"`
+	FilesTouched []string       `json:"files_touched,omitempty"`
+	CommandsRun  []string       `json:"commands_run,omitempty"`
+	Links        []string       `json:"links,omitempty"`
+	LastError    string         `json:"last_error,omitempty"`
+	UpdatedAt    string         `json:"updated_at,omitempty"`
+}
 
 // TurnDigest summarizes one completed agent turn (projected on idle transition).
 type TurnDigest struct {
@@ -148,6 +168,7 @@ type SessionSnapshot struct {
 	GitStatus      string                `json:"git_status,omitempty"`
 	GitDiffStat    string                `json:"git_diff_stat,omitempty"`
 	TranscriptPath string                `json:"transcript_path,omitempty"`
+	LiveProgress   *LiveProgress         `json:"live_progress,omitempty"`
 	LastDigest     *TurnDigest           `json:"last_digest,omitempty"`
 	Artifacts      []ArtifactInfo        `json:"artifacts,omitempty"`
 }
@@ -219,6 +240,28 @@ type NodeFollowUpResult struct {
 	Accepted bool   `json:"accepted"`
 	Via      string `json:"via"`
 	Mode     string `json:"mode"`
+}
+
+// NodeRespondPendingParams is the RPC payload for `node.respond_pending`.
+type NodeRespondPendingParams struct {
+	SessionID   string `json:"session_id"`
+	Harness     string `json:"harness"`
+	Backend     string `json:"backend"`
+	FullRawID   string `json:"full_raw_id"`
+	PID         *int   `json:"pid,omitempty"`
+	ActionID    string `json:"action_id,omitempty"`
+	Decision    string `json:"decision"` // approve | approve_session | deny | cancel | answer
+	Answer      string `json:"answer,omitempty"`
+	OptionIndex int    `json:"option_index,omitempty"`
+	From        string `json:"from,omitempty"`
+}
+
+// NodeRespondPendingResult is returned by `node.respond_pending`.
+type NodeRespondPendingResult struct {
+	Accepted bool   `json:"accepted"`
+	Via      string `json:"via"`
+	ActionID string `json:"action_id,omitempty"`
+	Decision string `json:"decision"`
 }
 
 // NodeCloseParams is the RPC payload for `node.close`.

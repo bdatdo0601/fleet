@@ -94,6 +94,17 @@ func (f *fakeDeps) FollowUpAgent(_ context.Context, fromChannel, to, message, mo
 	return msg, nil
 }
 
+func (f *fakeDeps) RespondPendingAgent(_ context.Context, fromChannel, target string, req AgentRespondRequest) (any, error) {
+	return map[string]any{
+		"from_channel": fromChannel,
+		"session_id":   target,
+		"accepted":     true,
+		"via":          "mock",
+		"action_id":    req.ActionID,
+		"decision":     req.Decision,
+	}, nil
+}
+
 func (f *fakeDeps) AskAgent(_ context.Context, fromChannel, to, question string, _ float64) (any, error) {
 	return map[string]any{"from_channel": fromChannel, "to": to, "question": question, "reply": "ok"}, nil
 }
@@ -437,8 +448,12 @@ func TestVaultSafetySkillsAndSearch(t *testing.T) {
 		t.Fatalf("unexpected parsed frontmatter: %+v", sk)
 	}
 	skills, err := v.ListSkills()
-	if err != nil || len(skills) != 2 {
-		t.Fatalf("expected 2 skills (scaffolded + morning-briefing), got %d (%v)", len(skills), err)
+	if err != nil || len(skills) != 3 {
+		t.Fatalf("expected 3 skills (2 scaffolded + morning-briefing), got %d (%v)", len(skills), err)
+	}
+	supSkill, err := v.GetSkill("fleet-session-supervisor")
+	if err != nil || !strings.Contains(supSkill.Content, "fleet_respond_agent") {
+		t.Fatalf("expected scaffolded fleet-session-supervisor skill, got %+v (%v)", supSkill, err)
 	}
 	lhSkill, err := v.GetSkill("lighthouse-self-config")
 	if err != nil || !strings.Contains(lhSkill.Content, "fleet_spawn_agent") {

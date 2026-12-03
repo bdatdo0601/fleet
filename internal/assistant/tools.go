@@ -90,6 +90,14 @@ type AgentTranscriptRequest struct {
 	FinalOnly bool     `json:"final_only,omitempty"`
 }
 
+// AgentRespondRequest configures FleetDeps.RespondPendingAgent.
+type AgentRespondRequest struct {
+	ActionID    string `json:"action_id,omitempty"`
+	Decision    string `json:"decision"`
+	Answer      string `json:"answer,omitempty"`
+	OptionIndex int    `json:"option_index,omitempty"`
+}
+
 // FleetDeps abstracts Fleet subsystem access so assistant does not import core/slacker/agents directly.
 type FleetDeps interface {
 	ListProviders() (any, error)
@@ -102,6 +110,7 @@ type FleetDeps interface {
 	AddSessionNote(target, author, body string) (any, error)
 	FetchAgentTranscript(ctx context.Context, req AgentTranscriptRequest) (any, error)
 	FollowUpAgent(ctx context.Context, fromChannel, to, message, mode string) (any, error)
+	RespondPendingAgent(ctx context.Context, fromChannel, target string, req AgentRespondRequest) (any, error)
 	AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error)
 	ListPaths(device, query string, limit int) (any, error)
 	SpawnAgent(ctx context.Context, req SpawnAgentRequest) (SpawnAgentResult, error)
@@ -270,12 +279,12 @@ func fleetToolSpecs() []ToolSpec {
 func fleetAgentToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec("fleet_providers", "List connected Fleet node daemons (`fleet node`), their online status, and static/runtime provider capability profiles (`agy:app`, `codex:rex`, `claude:rex`, `tmux`). Use this before spawning or following up to choose the best provider/backend.", schemaObj(map[string]any{})),
-		makeToolSpec("fleet_list_agents", "List active Fleet AI agent sessions across Macs with their state (working, waiting_permission, waiting_question, waiting_process, idle, closed), effective_capabilities, git_diff_stat, and last_digest.", schemaObj(map[string]any{
+		makeToolSpec("fleet_list_agents", "List active Fleet AI agent sessions across Macs with their state (working, waiting_permission, waiting_question, waiting_process, idle, closed), effective_capabilities (including remote_approve and live_stream), live_progress (rolling JIT mid-turn summary), git_diff_stat, and last_digest.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "repo": strProp("Optional repo filter"),
 			"harness": strProp("Optional provider filter (agy, claude, codex)"), "state": strProp("Optional state filter (working, waiting, waiting_process, idle, closed)"),
 			"include_stale": boolProp("Include recently closed sessions"),
 		})),
-		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, effective_capabilities, last_digest, artifact manifest, shared notes, and recent filtered events. Call fleet_session_artifacts or fleet_agent_transcript when you need full plan/diff/transcript bodies.", schemaObj(map[string]any{
+		makeToolSpec("fleet_inspect_agent", "Inspect one Fleet agent session's status, effective_capabilities, live_progress, last_digest, artifact manifest, shared notes, and recent filtered events. Call fleet_session_artifacts or fleet_agent_transcript when you need full plan/diff/transcript bodies.", schemaObj(map[string]any{
 			"agent_id": strProp("Session name, device/name, title, or session_id"),
 		}, "agent_id")),
 		makeToolSpec("fleet_session_events", "Read filtered ACP v2-shaped telemetry events for a session (state_update, turn_digest, plan_update, artifact_update, diff_summary, tool_error, note_update) without raw tool-call noise.", schemaObj(map[string]any{
@@ -306,11 +315,19 @@ func fleetAgentToolSpecs() []ToolSpec {
 			"roles":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional role filter (user, assistant, tool)"},
 			"max_chars":  intProp("Total character budget (default 48000, max 512000)"),
 		}, "agent_id")),
-		makeToolSpec("fleet_follow_up", "Send a capability-checked follow-up prompt to a live Fleet agent session (wakes idle sessions or queues on busy sessions; fails fast with a typed CapabilityError if the session is blocked, closed, or its runtime mechanism is unavailable).", schemaObj(map[string]any{
+		makeToolSpec("fleet_follow_up", "Send a capability-checked follow-up prompt to a live Fleet agent session (wakes idle sessions, queues on busy sessions, or steers active Codex app-server turns; fails fast with a typed CapabilityError if the session is blocked, closed, or its runtime mechanism is unavailable).", schemaObj(map[string]any{
 			"to":      strProp("Target session name, device/name, title, or session_id"),
 			"message": strProp("Follow-up prompt text"),
 			"mode":    strProp("wake_idle (default), queue_next, or steer"),
 		}, "to", "message")),
+		makeToolSpec("fleet_respond_agent", "Approve, deny, cancel, or answer a pending permission or question on a waiting Fleet agent session (capability-checked and parallel-safe). Low-risk read/test/lint/build approvals on trusted Macs execute immediately; higher-risk writes/pushes/session grants/questions require HITL approval.", schemaObj(map[string]any{
+			"agent_id":     strProp("Target session name, device/name, title, or session_id"),
+			"decision":     strProp("approve | approve_session | deny | cancel | answer"),
+			"action_id":    strProp("Optional pending_action.action_id to guard against stale replies"),
+			"answer":       strProp("Answer text when decision=answer"),
+			"option_index": intProp("1-based option index when selecting a numbered choice"),
+			"reason":       strProp("Concise rationale for the decision or escalation"),
+		}, "agent_id", "decision")),
 		makeToolSpec("fleet_ask_agent", "Ask a live Fleet agent session a question (capability-checked) and wait for its next TurnDigest final assistant output.", schemaObj(map[string]any{
 			"to": strProp("Target session name, device/name, or session_id"), "question": strProp("Question text"),
 			"timeout_sec": intProp("Wait timeout in seconds (default 30)"),
@@ -844,6 +861,9 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 			return nil, true, newErr("fleet_follow_up is forbidden during event-triggered turns", http.StatusForbidden)
 		}
 		res, err := e.deps.FollowUpAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "message"), strArg(args, "mode"))
+		return res, true, err
+	case "fleet_respond_agent":
+		res, err := e.execFleetRespondTool(ctx, args, rawArgs, tctx)
 		return res, true, err
 	case "fleet_ask_agent":
 		if isUntrustedEventTurn(tctx) {

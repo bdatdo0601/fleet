@@ -30,6 +30,7 @@ import (
 // HookEnvelope is the fast local UDS payload sent from `fleet agent-hook` to `fleet node`.
 type HookEnvelope struct {
 	Harness       string            `json:"harness"`
+	Backend       string            `json:"backend,omitempty"`
 	Event         string            `json:"event"`
 	RawID         string            `json:"raw_id"`
 	PID           *int              `json:"pid,omitempty"`
@@ -42,6 +43,9 @@ type HookEnvelope struct {
 	Title         string            `json:"title,omitempty"`
 	ClaudeSocket  string            `json:"claude_socket,omitempty"`
 	ClaudeToken   string            `json:"claude_token,omitempty"`
+	RexSession    string            `json:"rex_session,omitempty"`
+	RexBlock      string            `json:"rex_block,omitempty"`
+	TmuxPane      string            `json:"tmux_pane,omitempty"`
 	ToolError     string            `json:"tool_error,omitempty"`
 	FullyIdle     *bool             `json:"fully_idle,omitempty"`
 	SubagentID    string            `json:"subagent_id,omitempty"`
@@ -50,31 +54,36 @@ type HookEnvelope struct {
 
 // Opts configures the `fleet node` daemon.
 type Opts struct {
-	Device             string
-	APIURL             string
-	SocketPath         string
-	StateDir           string
-	DefaultBackend     string
-	DefaultPolicy      session.Policy
-	ReconcileInterval  time.Duration
-	HeartbeatInterval  time.Duration
-	AgentAPIBin        string
-	CodexBin           string
-	Stdout             io.Writer
-	Stderr             io.Writer
-	StartSessionFn     func(session.StartOpts) (string, error)
-	KillAgentFn        func(session.KillTarget, io.Writer, io.Writer) error
-	KillAllAgentsFn    func(string, []session.KillTarget, io.Writer, io.Writer) error
-	RunCmdFn           RunCmdFn
-	SendClaudeFn       SendClaudeUDSFn
-	ProbeProvidersFn   func() []agents.ProviderProfile
-	ProbeSocketFn      func(string) bool
-	PIDAliveFn         func(int) bool
-	CheckAgyStatusFn   func(string) (session.AgyConversationStatus, error)
-	CheckBgProcsFn     func(harness string, pid int) []string
-	ListAgyAppFn       func() []session.AgyAppSessionInfo
-	CollectArtifactsFn func(harness, rawID, cwd string) []agents.ArtifactInfo
-	ReadArtifactFn     func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
+	Device              string
+	APIURL              string
+	SocketPath          string
+	StateDir            string
+	DefaultBackend      string
+	DefaultPolicy       session.Policy
+	ReconcileInterval   time.Duration
+	HeartbeatInterval   time.Duration
+	StreamPollInterval  time.Duration
+	AgentAPIBin         string
+	CodexBin            string
+	CodexAppServerSock  string
+	DisableCodexAppSrv  bool
+	DisableStreamTailer bool
+	Stdout              io.Writer
+	Stderr              io.Writer
+	StartSessionFn      func(session.StartOpts) (string, error)
+	KillAgentFn         func(session.KillTarget, io.Writer, io.Writer) error
+	KillAllAgentsFn     func(string, []session.KillTarget, io.Writer, io.Writer) error
+	RunCmdFn            RunCmdFn
+	RunCaptureCmdFn     RunCaptureCmdFn
+	SendClaudeFn        SendClaudeUDSFn
+	ProbeProvidersFn    func() []agents.ProviderProfile
+	ProbeSocketFn       func(string) bool
+	PIDAliveFn          func(int) bool
+	CheckAgyStatusFn    func(string) (session.AgyConversationStatus, error)
+	CheckBgProcsFn      func(harness string, pid int) []string
+	ListAgyAppFn        func() []session.AgyAppSessionInfo
+	CollectArtifactsFn  func(harness, rawID, cwd string) []agents.ArtifactInfo
+	ReadArtifactFn      func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
 }
 
 // Daemon is the unified per-Mac Fleet node daemon.
@@ -86,6 +95,9 @@ type Daemon struct {
 	sessions map[string]*trackedSession
 	connMu   sync.Mutex
 	conn     *ws.WSConn
+
+	drivers map[string]ProviderDriver
+	codexAS *codexAppServerClient
 
 	// Ordered node->hub frame queue, guarded by mu (see outbox.go).
 	out     []agents.NodeFrame
@@ -103,6 +115,9 @@ func New(opts Opts) (*Daemon, error) {
 	}
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = 60 * time.Second
+	}
+	if opts.StreamPollInterval <= 0 {
+		opts.StreamPollInterval = 1500 * time.Millisecond
 	}
 	dev := strings.TrimSpace(opts.Device)
 	apiURL := strings.TrimSpace(opts.APIURL)
@@ -124,12 +139,14 @@ func New(opts Opts) (*Daemon, error) {
 			dev = strings.ToLower(strings.TrimSuffix(h, ".local"))
 		}
 	}
-	return &Daemon{
+	d := &Daemon{
 		opts:     opts,
 		device:   dev,
 		apiURL:   apiURL,
 		sessions: map[string]*trackedSession{},
-	}, nil
+	}
+	d.initDrivers()
+	return d, nil
 }
 
 func apiToNodeWSURL(rawAPI string) (string, error) {
@@ -170,6 +187,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}()
 
 	go d.runReconcileLoop(ctx)
+	if !d.opts.DisableStreamTailer {
+		go d.runStreamTailLoop(ctx)
+	}
+	if !d.opts.DisableCodexAppSrv && d.codexAS != nil {
+		go d.codexAS.run(ctx)
+	}
 
 	wsURL, err := apiToNodeWSURL(d.apiURL)
 	if err != nil {
@@ -317,22 +340,12 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	}
 
 	d.mu.Lock()
-	ts, exists := d.sessions[rawID]
-	if !exists {
-		backend := agents.BackendRex
-		if normHarness == "antigravity" {
-			backend = agents.BackendApp
-		}
-		ts = &trackedSession{
-			harness:   normHarness,
-			backend:   backend,
-			rawID:     rawID,
-			artifacts: map[string]agents.ArtifactInfo{},
-		}
-		d.sessions[rawID] = ts
-	}
+	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
 	prevState := ts.state
 	applyHookEnvelopeLocked(ts, env, state)
+	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") {
+		ts.resetProgressLocked()
+	}
 	cwd, tp, turnNum := ts.cwd, ts.transcriptPath, ts.turnCount+1
 	d.mu.Unlock()
 
@@ -344,9 +357,9 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	freshArts := d.collectArtifacts(normHarness, rawID, cwd)
 
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	cur, ok := d.sessions[rawID]
 	if !ok {
-		d.mu.Unlock()
 		return
 	}
 	if repo != "" {
@@ -360,10 +373,33 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	if digest != nil {
 		cur.lastDigest = digest
 		cur.turnCount = digest.TurnNumber
+		cur.resetProgressLocked()
 	}
 	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
 	d.enqueueHookEventLocked(cur, env, state, prevState, exists, turnNum, digest)
-	d.mu.Unlock()
+}
+
+func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env HookEnvelope) (*trackedSession, bool) {
+	ts, exists := d.sessions[rawID]
+	if !exists {
+		backend := strings.TrimSpace(env.Backend)
+		if backend == "" {
+			backend = agents.BackendRex
+			if normHarness == "antigravity" {
+				backend = agents.BackendApp
+			}
+		}
+		ts = &trackedSession{
+			harness:   normHarness,
+			backend:   backend,
+			rawID:     rawID,
+			artifacts: map[string]agents.ArtifactInfo{},
+		}
+		d.sessions[rawID] = ts
+	} else if b := strings.TrimSpace(env.Backend); b != "" {
+		ts.backend = b
+	}
+	return ts, exists
 }
 
 func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string) {
@@ -387,6 +423,15 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string)
 		ts.claudeSocket = v
 		ts.claudeToken = env.ClaudeToken
 	}
+	if v := strings.TrimSpace(env.RexSession); v != "" {
+		ts.rexSession = v
+	}
+	if v := strings.TrimSpace(env.RexBlock); v != "" {
+		ts.rexBlock = v
+	}
+	if v := strings.TrimSpace(env.TmuxPane); v != "" {
+		ts.tmuxPane = v
+	}
 	if state != "" {
 		ts.state = state
 	}
@@ -397,7 +442,17 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string)
 		ts.activeSubagents = nil
 	}
 	if agents.IsWaitingState(ts.state) || ts.state == "waiting_process" {
-		ts.pendingAction = env.PendingAction
+		pa := maps.Clone(env.PendingAction)
+		if agents.IsWaitingState(ts.state) {
+			if pa == nil {
+				pa = map[string]string{}
+			}
+			if strings.TrimSpace(pa["action_id"]) == "" {
+				ts.actionSeq++
+				pa["action_id"] = fmt.Sprintf("%s:%d", ts.rawID, ts.actionSeq)
+			}
+		}
+		ts.pendingAction = pa
 	} else {
 		ts.pendingAction = nil
 	}
@@ -674,39 +729,34 @@ func (d *Daemon) sendHeartbeat() {
 // sent the request, so frames the RPC enqueued (for example a spawn's state_update) reach
 // the hub first.
 func (d *Daemon) handleRPC(ctx context.Context, gen uint64, req agents.RPCRequest) {
+	resp := d.dispatchRPC(ctx, req)
+	d.enqueueForGen(gen, agents.NodeFrame{Type: "rpc_resp", RPCResp: &resp})
+}
+
+func (d *Daemon) dispatchRPC(ctx context.Context, req agents.RPCRequest) agents.RPCResponse {
 	resp := agents.RPCResponse{ID: req.ID}
 	switch req.Method {
 	case agents.RPCNodePing:
 		resp.Result = json.RawMessage(`{"ok":true}`)
 	case agents.RPCNodeSpawn:
-		var p agents.NodeSpawnParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			resp.Error = "invalid spawn params: " + err.Error()
-		} else {
-			res, capErr, err := d.execSpawn(ctx, p)
-			switch {
-			case capErr != nil:
-				resp.CapError = capErr
-			case err != nil:
-				resp.Error = err.Error()
-				if errors.Is(err, session.ErrSessionExists) {
-					resp.ErrorStatus = http.StatusConflict
-				}
-			default:
-				resp.Result, _ = json.Marshal(res)
-			}
-		}
+		d.execRPCSpawn(ctx, req.Params, &resp)
 	case agents.RPCNodeFollowUp:
 		var p agents.NodeFollowUpParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			resp.Error = "invalid follow_up params: " + err.Error()
 		} else {
-			res, capErr := d.deliverFollowUp(ctx, p)
-			if capErr != nil {
-				resp.CapError = capErr
-			} else {
-				resp.Result, _ = json.Marshal(res)
-			}
+			setCapRPCResponse(&resp, func() (any, *agents.CapabilityError) {
+				return d.deliverFollowUp(ctx, p)
+			})
+		}
+	case agents.RPCNodeRespondPending:
+		var p agents.NodeRespondPendingParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid respond_pending params: " + err.Error()
+		} else {
+			setCapRPCResponse(&resp, func() (any, *agents.CapabilityError) {
+				return d.deliverRespondPending(ctx, p)
+			})
 		}
 	case agents.RPCNodeClose:
 		var p agents.NodeCloseParams
@@ -727,25 +777,58 @@ func (d *Daemon) handleRPC(ctx context.Context, gen uint64, req agents.RPCReques
 			resp.Result = json.RawMessage(`{"ok":true}`)
 		}
 	case agents.RPCNodeReadArtifact:
-		var p agents.NodeReadArtifactParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			resp.Error = "invalid read_artifact params: " + err.Error()
-		} else {
-			readFn := d.opts.ReadArtifactFn
-			if readFn == nil {
-				readFn = ReadArtifact
-			}
-			res, err := readFn(p)
-			if err != nil {
-				resp.Error = err.Error()
-			} else {
-				resp.Result, _ = json.Marshal(res)
-			}
-		}
+		d.execRPCReadArtifact(req.Params, &resp)
 	default:
 		resp.Error = "unknown RPC method: " + req.Method
 	}
-	d.enqueueForGen(gen, agents.NodeFrame{Type: "rpc_resp", RPCResp: &resp})
+	return resp
+}
+
+func setCapRPCResponse(resp *agents.RPCResponse, fn func() (any, *agents.CapabilityError)) {
+	res, capErr := fn()
+	if capErr != nil {
+		resp.CapError = capErr
+		return
+	}
+	resp.Result, _ = json.Marshal(res)
+}
+
+func (d *Daemon) execRPCSpawn(ctx context.Context, rawParams json.RawMessage, resp *agents.RPCResponse) {
+	var p agents.NodeSpawnParams
+	if err := json.Unmarshal(rawParams, &p); err != nil {
+		resp.Error = "invalid spawn params: " + err.Error()
+		return
+	}
+	res, capErr, err := d.execSpawn(ctx, p)
+	switch {
+	case capErr != nil:
+		resp.CapError = capErr
+	case err != nil:
+		resp.Error = err.Error()
+		if errors.Is(err, session.ErrSessionExists) {
+			resp.ErrorStatus = http.StatusConflict
+		}
+	default:
+		resp.Result, _ = json.Marshal(res)
+	}
+}
+
+func (d *Daemon) execRPCReadArtifact(rawParams json.RawMessage, resp *agents.RPCResponse) {
+	var p agents.NodeReadArtifactParams
+	if err := json.Unmarshal(rawParams, &p); err != nil {
+		resp.Error = "invalid read_artifact params: " + err.Error()
+		return
+	}
+	readFn := d.opts.ReadArtifactFn
+	if readFn == nil {
+		readFn = ReadArtifact
+	}
+	res, err := readFn(p)
+	if err != nil {
+		resp.Error = err.Error()
+		return
+	}
+	resp.Result, _ = json.Marshal(res)
 }
 
 func expandHome(p string) string {

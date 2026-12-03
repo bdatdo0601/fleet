@@ -25,24 +25,58 @@ type attentionSessionAck struct {
 	AckedAt        string `json:"acked_at"`
 }
 
+type attentionProgressStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
+type attentionLiveProgress struct {
+	Phase        string                  `json:"phase,omitempty"`
+	Steps        []attentionProgressStep `json:"steps,omitempty"`
+	RecentText   string                  `json:"recent_text,omitempty"`
+	FilesTouched []string                `json:"files_touched,omitempty"`
+	CommandsRun  []string                `json:"commands_run,omitempty"`
+	Links        []string                `json:"links,omitempty"`
+	LastError    string                  `json:"last_error,omitempty"`
+	UpdatedAt    string                  `json:"updated_at,omitempty"`
+}
+
+type attentionCapabilityStatus struct {
+	OK           bool   `json:"ok"`
+	Code         string `json:"code,omitempty"`
+	Via          string `json:"via,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	ParallelSafe bool   `json:"parallel_safe,omitempty"`
+}
+
+type attentionCapabilities struct {
+	RemoteUI      string                    `json:"remote_ui,omitempty"`
+	FollowUpIdle  attentionCapabilityStatus `json:"follow_up_idle"`
+	SteerMidTurn  attentionCapabilityStatus `json:"steer_mid_turn"`
+	LiveStream    attentionCapabilityStatus `json:"live_stream"`
+	RemoteApprove attentionCapabilityStatus `json:"remote_approve"`
+}
+
 type attentionAgentSnapshot struct {
-	SessionID       string            `json:"session_id"`
-	Device          string            `json:"device"`
-	Harness         string            `json:"harness"`
-	Backend         string            `json:"backend"`
-	Name            string            `json:"name"`
-	Title           string            `json:"title"`
-	Repo            string            `json:"repo"`
-	Branch          string            `json:"branch"`
-	State           string            `json:"state"`
-	StateChangedAt  string            `json:"state_changed_at"`
-	StateAgeSeconds int               `json:"state_age_seconds"`
-	WaitingSeconds  *int              `json:"waiting_seconds,omitempty"`
-	PendingAction   map[string]string `json:"pending_action,omitempty"`
-	Summary         string            `json:"summary"`
-	GitDiffStat     string            `json:"git_diff_stat"`
-	TurnCount       int               `json:"turn_count"`
-	UpdatedAt       string            `json:"updated_at"`
+	SessionID       string                 `json:"session_id"`
+	Device          string                 `json:"device"`
+	Harness         string                 `json:"harness"`
+	Backend         string                 `json:"backend"`
+	Name            string                 `json:"name"`
+	Title           string                 `json:"title"`
+	Repo            string                 `json:"repo"`
+	Branch          string                 `json:"branch"`
+	State           string                 `json:"state"`
+	StateChangedAt  string                 `json:"state_changed_at"`
+	StateAgeSeconds int                    `json:"state_age_seconds"`
+	WaitingSeconds  *int                   `json:"waiting_seconds,omitempty"`
+	PendingAction   map[string]string      `json:"pending_action,omitempty"`
+	Capabilities    *attentionCapabilities `json:"effective_capabilities,omitempty"`
+	LiveProgress    *attentionLiveProgress `json:"live_progress,omitempty"`
+	Summary         string                 `json:"summary"`
+	GitDiffStat     string                 `json:"git_diff_stat"`
+	TurnCount       int                    `json:"turn_count"`
+	UpdatedAt       string                 `json:"updated_at"`
 	LastDigest      *struct {
 		FinalAssistant string `json:"final_assistant"`
 	} `json:"last_digest,omitempty"`
@@ -50,25 +84,27 @@ type attentionAgentSnapshot struct {
 
 // AttentionAgentItem represents one live agent session needing user review or action.
 type AttentionAgentItem struct {
-	SessionID       string            `json:"session_id"`
-	Device          string            `json:"device"`
-	Harness         string            `json:"harness"`
-	Backend         string            `json:"backend"`
-	Name            string            `json:"name"`
-	Title           string            `json:"title"`
-	Repo            string            `json:"repo"`
-	Branch          string            `json:"branch"`
-	State           string            `json:"state"`
-	StateChangedAt  string            `json:"state_changed_at"`
-	StateAgeSeconds int               `json:"state_age_seconds"`
-	WaitingSeconds  *int              `json:"waiting_seconds,omitempty"`
-	PendingAction   map[string]string `json:"pending_action,omitempty"`
-	Summary         string            `json:"summary"`
-	LastAssistant   string            `json:"last_assistant,omitempty"`
-	GitDiffStat     string            `json:"git_diff_stat,omitempty"`
-	TurnCount       int               `json:"turn_count"`
-	UpdatedAt       string            `json:"updated_at"`
-	Reason          string            `json:"reason"`
+	SessionID       string                 `json:"session_id"`
+	Device          string                 `json:"device"`
+	Harness         string                 `json:"harness"`
+	Backend         string                 `json:"backend"`
+	Name            string                 `json:"name"`
+	Title           string                 `json:"title"`
+	Repo            string                 `json:"repo"`
+	Branch          string                 `json:"branch"`
+	State           string                 `json:"state"`
+	StateChangedAt  string                 `json:"state_changed_at"`
+	StateAgeSeconds int                    `json:"state_age_seconds"`
+	WaitingSeconds  *int                   `json:"waiting_seconds,omitempty"`
+	PendingAction   map[string]string      `json:"pending_action,omitempty"`
+	Capabilities    *attentionCapabilities `json:"effective_capabilities,omitempty"`
+	LiveProgress    *attentionLiveProgress `json:"live_progress,omitempty"`
+	Summary         string                 `json:"summary"`
+	LastAssistant   string                 `json:"last_assistant,omitempty"`
+	GitDiffStat     string                 `json:"git_diff_stat,omitempty"`
+	TurnCount       int                    `json:"turn_count"`
+	UpdatedAt       string                 `json:"updated_at"`
+	Reason          string                 `json:"reason"`
 }
 
 // AttentionTopicItem represents one open needs_user topic in the Attention Inbox.
@@ -241,6 +277,8 @@ func buildAttentionAgentItem(s attentionAgentSnapshot, now time.Time, acks map[s
 		StateAgeSeconds: s.StateAgeSeconds,
 		WaitingSeconds:  s.WaitingSeconds,
 		PendingAction:   maps.Clone(s.PendingAction),
+		Capabilities:    s.Capabilities,
+		LiveProgress:    s.LiveProgress,
 		Summary:         s.Summary,
 		LastAssistant:   truncateText(lastAsst, 600),
 		GitDiffStat:     s.GitDiffStat,

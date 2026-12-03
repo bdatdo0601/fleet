@@ -72,6 +72,17 @@ func (d *assistantDeps) FollowUpAgent(ctx context.Context, fromChannel, to, mess
 	return d.fleet.FollowUpSession(ctx, InternalAdminCaller(), from, to, message, mode)
 }
 
+func (d *assistantDeps) RespondPendingAgent(ctx context.Context, fromChannel, target string, req assistant.AgentRespondRequest) (any, error) {
+	from := agents.AssistantSessionID(fromChannel)
+	return d.fleet.RespondPendingSession(ctx, InternalAdminCaller(), from, target, RespondPendingRequest{
+		ActionID:    req.ActionID,
+		Decision:    req.Decision,
+		Answer:      req.Answer,
+		OptionIndex: req.OptionIndex,
+		From:        from,
+	})
+}
+
 func (d *assistantDeps) AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error) {
 	from := agents.AssistantSessionID(fromChannel)
 	return d.fleet.AskSession(ctx, InternalAdminCaller(), from, to, question, timeoutSec)

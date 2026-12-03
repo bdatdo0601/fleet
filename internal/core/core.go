@@ -265,6 +265,7 @@ func Open(root string) (*Fleet, error) {
 		_ = reg.Close()
 		return nil, err
 	}
+	astEngine.SetTrustedDeviceFunc(func(device string) bool { return isTrustedAdminDevice(reg, device) })
 	f.Assistant = astEngine
 	f.backfillPathsOnce()
 	return f, nil

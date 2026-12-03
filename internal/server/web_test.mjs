@@ -83,8 +83,9 @@ import {
   shortLocationLabel,
 } from "./web/chat_location.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
-import { bucketAgentSessions } from "./web/agents.js";
+import { bucketAgentSessions, formatLiveProgressSummary, sessionCaps } from "./web/agents.js";
 import {
+  canRemoteApproveAgent,
   filterAttentionFeed,
   formatAttentionStateBadge,
   formatSessionLatestText,
@@ -2182,4 +2183,40 @@ test("inbox helpers group, filter, and format live attention items", () => {
 
   const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
   assert.ok(swJS.includes('"/assets/inbox.js"'), "expected sw.js APP_SHELL to include /assets/inbox.js");
+});
+
+test("live_progress and remote_approve capability helpers", () => {
+  const agCodex = {
+    session_id: "laptop:codex:t1",
+    state: "waiting_permission",
+    effective_capabilities: {
+      live_stream: { ok: true, via: "codex_app_server" },
+      remote_approve: { ok: true, via: "codex_app_server", parallel_safe: true },
+    },
+    live_progress: {
+      phase: "Running tests",
+      steps: [
+        { title: "Edit handler", status: "done" },
+        { title: "Run suite", status: "in_progress" },
+      ],
+      files_touched: ["internal/node/driver.go", "internal/core/spawn.go"],
+    },
+  };
+  assert.equal(canRemoteApproveAgent(agCodex), true);
+  assert.equal(sessionCaps(agCodex).remote_approve.via, "codex_app_server");
+  assert.equal(formatLiveProgressSummary(agCodex.live_progress), "Running tests · 1/2 steps · 2 files");
+  assert.equal(formatSessionLatestText({ live_progress: { phase: "Applying patch" } }), "Applying patch");
+
+  const agAgyApp = {
+    session_id: "laptop:agy:a1",
+    state: "waiting_permission",
+    effective_capabilities: {
+      remote_ui: "antigravity_app_web",
+      remote_approve: { ok: false, code: "capability_unsupported" },
+    },
+  };
+  assert.equal(canRemoteApproveAgent(agAgyApp), false);
+
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appJS.includes('"session_progress"'), "expected app.js SSE_EVENTS to include session_progress");
 });

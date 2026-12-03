@@ -271,6 +271,7 @@ Know these before calling ` + "`host_exec`" + `:
 - Call ` + "`fleet_list_paths`" + ` when unsure which Mac has a repo or what its path is.
 - Spawn with ` + "`policy: \"auto\"`" + ` unless the user requests another policy, and clean up finished spawned sessions with ` + "`fleet_kill_agent`" + ` (approval-gated).
 `,
+		"_skills/fleet-session-supervisor/SKILL.md": fleetSessionSupervisorSkill,
 	}
 	for rel, content := range seeds {
 		_, full, err := v.ResolveRel(rel)

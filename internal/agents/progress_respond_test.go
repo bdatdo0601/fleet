@@ -1,0 +1,131 @@
+package agents
+
+import (
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/bdatdo0601/fleet/internal/registry"
+)
+
+func TestLiveProgressMigrationZeroEventBloatAndRespondCapability(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agents.db")
+
+	// Simulate a pre-existing v2 SQLite DB without live_progress_json.
+	db, err := registry.OpenSQLite(dbPath, "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		PRAGMA user_version = 2;
+		CREATE TABLE sessions (
+			session_id TEXT PRIMARY KEY,
+			device TEXT NOT NULL,
+			harness TEXT NOT NULL,
+			backend TEXT NOT NULL DEFAULT '',
+			raw_id TEXT NOT NULL,
+			full_raw_id TEXT NOT NULL DEFAULT '',
+			pid INTEGER,
+			cwd TEXT NOT NULL DEFAULT '',
+			repo TEXT NOT NULL DEFAULT '',
+			branch TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL DEFAULT 'working',
+			stop_reason TEXT NOT NULL DEFAULT '',
+			close_reason TEXT NOT NULL DEFAULT '',
+			state_changed_at TEXT NOT NULL DEFAULT '',
+			pending_action_json TEXT NOT NULL DEFAULT '',
+			capabilities_json TEXT NOT NULL DEFAULT '{}',
+			title TEXT NOT NULL DEFAULT '',
+			name TEXT NOT NULL DEFAULT '',
+			custom_name INTEGER NOT NULL DEFAULT 0,
+			summary TEXT NOT NULL DEFAULT '',
+			git_status TEXT NOT NULL DEFAULT '',
+			git_diff_stat TEXT NOT NULL DEFAULT '',
+			transcript_path TEXT NOT NULL DEFAULT '',
+			last_digest_json TEXT NOT NULL DEFAULT '',
+			turn_count INTEGER NOT NULL DEFAULT 0,
+			started_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	h, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open existing v2 DB failed: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	var mu sync.Mutex
+	var progressCallbacks []Session
+	h.SetOnProgress(func(s Session) {
+		mu.Lock()
+		progressCallbacks = append(progressCallbacks, s)
+		mu.Unlock()
+	})
+
+	caps := ComputeEffectiveCapabilities(ProfileFor("codex", BackendRex), true, "")
+	if _, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventProgressUpdate,
+		Summary:   "Editing driver",
+		Session: SessionSnapshot{
+			Harness:      "codex",
+			Backend:      BackendRex,
+			RawID:        "cdx-1",
+			State:        "working",
+			Capabilities: caps,
+			LiveProgress: &LiveProgress{
+				Phase:        "Editing driver",
+				FilesTouched: []string{"driver.go"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeEvent progress_update failed: %v", err)
+	}
+
+	mu.Lock()
+	cbCount := len(progressCallbacks)
+	mu.Unlock()
+	if cbCount != 1 {
+		t.Fatalf("expected 1 SetOnProgress callback, got %d", cbCount)
+	}
+
+	detail, err := h.GetSessionDetail("laptop:codex:cdx-1", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.LiveProgress == nil || detail.LiveProgress.Phase != "Editing driver" {
+		t.Fatalf("expected persisted LiveProgress on session, got %+v", detail.LiveProgress)
+	}
+	if len(detail.Events) != 0 {
+		t.Fatalf("expected progress_update NOT to insert into session_events, got %+v", detail.Events)
+	}
+
+	// EvaluateRespondPendingCapability enforces waiting state & matching action_id.
+	if capErr := EvaluateRespondPendingCapability(detail.Session, ""); capErr == nil || capErr.Code != ErrCodeActionResolved {
+		t.Fatalf("expected action_already_resolved on working session, got %+v", capErr)
+	}
+
+	waitingSess, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:       "codex",
+			Backend:       BackendRex,
+			RawID:         "cdx-1",
+			State:         "waiting_permission",
+			Capabilities:  caps,
+			PendingAction: map[string]string{"kind": "permission", "tool": "commandExecution", "detail": "go test", "action_id": "codex-as:7"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capErr := EvaluateRespondPendingCapability(waitingSess, "codex-as:7"); capErr != nil {
+		t.Fatalf("expected matching action_id allowed, got %+v", capErr)
+	}
+	if capErr := EvaluateRespondPendingCapability(waitingSess, "codex-as:stale"); capErr == nil || capErr.Code != ErrCodeActionResolved {
+		t.Fatalf("expected action_already_resolved for stale action_id, got %+v", capErr)
+	}
+}

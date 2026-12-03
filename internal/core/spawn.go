@@ -63,6 +63,25 @@ type FollowUpResult struct {
 	Mode      string `json:"mode"`
 }
 
+// RespondPendingRequest configures Fleet.RespondPendingSession.
+type RespondPendingRequest struct {
+	ActionID    string `json:"action_id,omitempty"`
+	Decision    string `json:"decision"`
+	Answer      string `json:"answer,omitempty"`
+	OptionIndex int    `json:"option_index,omitempty"`
+	From        string `json:"from,omitempty"`
+}
+
+// RespondPendingResult reports a capability-checked remote approval/question response over WS.
+type RespondPendingResult struct {
+	SessionID string `json:"session_id"`
+	Device    string `json:"device"`
+	Accepted  bool   `json:"accepted"`
+	Via       string `json:"via"`
+	ActionID  string `json:"action_id,omitempty"`
+	Decision  string `json:"decision"`
+}
+
 // AskAgentResult reports a synchronous ask that resolves from the target's next TurnDigest.
 type AskAgentResult struct {
 	SessionID     string   `json:"session_id"`
@@ -590,6 +609,63 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 		Accepted:  rpcRes.Accepted,
 		Via:       rpcRes.Via,
 		Mode:      cmp.Or(rpcRes.Mode, normMode),
+	}, nil
+}
+
+// RespondPendingSession validates effective capabilities and dispatches a pending permission/question response over WS RPC.
+func (f *Fleet) RespondPendingSession(ctx context.Context, caller *registry.Device, from, target string, req RespondPendingRequest) (RespondPendingResult, error) {
+	if caller == nil {
+		return RespondPendingResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
+	}
+	normDec, err := agents.NormalizeRespondDecision(req.Decision)
+	if err != nil {
+		return RespondPendingResult{}, err
+	}
+	sess, err := f.Agents.GetSession(target)
+	if err != nil {
+		return RespondPendingResult{}, err
+	}
+	if !IsAdmin(caller) && sess.Device != caller.Name {
+		return RespondPendingResult{}, newFleetErr(fmt.Sprintf("%s cannot respond to session on %s", caller.Name, sess.Device), http.StatusForbidden)
+	}
+	if capErr := agents.EvaluateRespondPendingCapability(sess, req.ActionID); capErr != nil {
+		return RespondPendingResult{}, capErr
+	}
+	if f.Broker == nil {
+		return RespondPendingResult{}, &agents.CapabilityError{
+			Code:       agents.ErrCodeDeviceOffline,
+			Status:     http.StatusServiceUnavailable,
+			Device:     sess.Device,
+			SessionID:  sess.SessionID,
+			Capability: "remote_approve",
+			Reason:     fmt.Sprintf("node %q is offline", sess.Device),
+		}
+	}
+	actionID := cmp.Or(strings.TrimSpace(req.ActionID), sess.PendingAction["action_id"])
+	rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+	defer cancel()
+	var rpcRes agents.NodeRespondPendingResult
+	if err := f.Broker.Call(rpcCtx, sess.Device, agents.RPCNodeRespondPending, agents.NodeRespondPendingParams{
+		SessionID:   sess.SessionID,
+		Harness:     sess.Harness,
+		Backend:     sess.Backend,
+		FullRawID:   sess.FullRawID,
+		PID:         sess.PID,
+		ActionID:    actionID,
+		Decision:    normDec,
+		Answer:      strings.TrimSpace(req.Answer),
+		OptionIndex: req.OptionIndex,
+		From:        cmp.Or(strings.TrimSpace(from), strings.TrimSpace(req.From), caller.Name),
+	}, &rpcRes); err != nil {
+		return RespondPendingResult{}, err
+	}
+	return RespondPendingResult{
+		SessionID: sess.SessionID,
+		Device:    sess.Device,
+		Accepted:  rpcRes.Accepted,
+		Via:       rpcRes.Via,
+		ActionID:  cmp.Or(rpcRes.ActionID, actionID),
+		Decision:  cmp.Or(rpcRes.Decision, normDec),
 	}, nil
 }
 

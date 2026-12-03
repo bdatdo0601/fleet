@@ -233,6 +233,26 @@ func registerSessionInteractionRoutes(
 		return nil
 	}))
 
+	registerSessionReplyRoutes(mux, fleet, route)
+
+	mux.HandleFunc("POST /v1/sessions/{id}/close", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		res, err := fleet.KillAgentContext(r.Context(), c, decodedSessionPathParam(r))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	registerUsageRoutes(mux, fleet, route)
+	registerDeviceHealthRoutes(mux, fleet, route)
+}
+
+func registerSessionReplyRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("POST /v1/sessions/{id}/follow-up", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
 			Message string `json:"message"`
@@ -243,6 +263,19 @@ func registerSessionInteractionRoutes(
 			return err
 		}
 		res, err := fleet.FollowUpSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req.Message, req.Mode)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+
+	mux.HandleFunc("POST /v1/sessions/{id}/respond", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		var req core.RespondPendingRequest
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.RespondPendingSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req)
 		if err != nil {
 			return err
 		}
@@ -266,18 +299,6 @@ func registerSessionInteractionRoutes(
 		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
-
-	mux.HandleFunc("POST /v1/sessions/{id}/close", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		res, err := fleet.KillAgentContext(r.Context(), c, decodedSessionPathParam(r))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-
-	registerUsageRoutes(mux, fleet, route)
-	registerDeviceHealthRoutes(mux, fleet, route)
 }
 
 func registerDeviceHealthRoutes(

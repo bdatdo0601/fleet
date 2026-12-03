@@ -19,12 +19,19 @@ func (f *Fleet) wireEvents() {
 	}
 	if f.Agents != nil {
 		f.Agents.SetOnTransition(f.publishAgentTransition)
+		f.Agents.SetOnProgress(f.publishAgentProgress)
 		f.Agents.SetOnWatchTriggered(f.publishAssistantWatch)
 		f.Agents.SetOnUsage(f.publishUsageThreshold)
 		f.Agents.SetOnHealth(f.publishDeviceHealth)
 	}
 	if f.Curator != nil {
 		f.Curator.SetOnEvent(f.publishCuratorEvent)
+	}
+}
+
+func (f *Fleet) publishAgentProgress(sess agents.Session) {
+	if f.Assistant != nil {
+		f.Assistant.PublishSessionProgress(sess)
 	}
 }
 
@@ -69,6 +76,7 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 			"git_status":     ev.GitStatus,
 			"git_diff_stat":  ev.GitDiffStat,
 			"last_assistant": ev.LastAssistant,
+			"live_progress":  ev.LiveProgress,
 			"changed_at":     ev.ChangedAt,
 		},
 	})
@@ -103,6 +111,7 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		"git_status":     ev.GitStatus,
 		"git_diff_stat":  ev.GitDiffStat,
 		"last_assistant": ev.LastAssistant,
+		"live_progress":  ev.LiveProgress,
 	}
 	if w.TopicID != "" {
 		payload["topic_id"] = w.TopicID

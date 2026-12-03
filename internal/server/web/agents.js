@@ -100,11 +100,41 @@ function renderCapErrorBox(err) {
   );
 }
 
+export function sessionCaps(ag) {
+  return (ag && (ag.effective_capabilities || ag.capabilities)) || {};
+}
+
+export function formatLiveProgressSummary(lp) {
+  if (!lp || typeof lp !== "object") {
+    return "";
+  }
+  const parts = [];
+  if (lp.phase) {
+    parts.push(lp.phase);
+  }
+  if (Array.isArray(lp.steps) && lp.steps.length > 0) {
+    const done = lp.steps.filter((s) => s.status === "done" || s.status === "completed").length;
+    parts.push(`${done}/${lp.steps.length} steps`);
+  }
+  if (Array.isArray(lp.files_touched) && lp.files_touched.length > 0) {
+    parts.push(`${lp.files_touched.length} file${lp.files_touched.length === 1 ? "" : "s"}`);
+  }
+  if (lp.last_error) {
+    parts.push(`err: ${lp.last_error}`);
+  }
+  if (parts.length === 0 && lp.recent_text) {
+    parts.push(lp.recent_text);
+  }
+  return parts.join(" · ");
+}
+
 function renderCapabilityBadges(caps = {}) {
   const items = [
     ["Idle FU", caps.follow_up_idle],
     ["Queue", caps.queue_while_busy],
     ["Steer", caps.steer_mid_turn],
+    ["Stream", caps.live_stream],
+    ["Approve", caps.remote_approve],
     ["Ask", caps.turn_reply],
     ["Artifacts", caps.read_artifacts],
   ];
@@ -144,8 +174,8 @@ function buildFollowUpForm(target, sessionObj = null, onSent = null) {
     state.editing = Boolean(msgInput.value.trim());
   });
 
-  const caps = (sessionObj && sessionObj.capabilities) || null;
-  const capHint = caps
+  const caps = sessionObj ? sessionCaps(sessionObj) : null;
+  const capHint = caps && Object.keys(caps).length > 0
     ? el("div", { className: "actions-row" }, ...renderCapabilityBadges(caps))
     : null;
 
@@ -464,6 +494,28 @@ async function closeAllAgents(harness, label, deviceFilter, liveCount, onDone) {
   }
 }
 
+async function respondToPendingSession(sid, payload, onDone) {
+  try {
+    const res = await api("POST", `/v1/sessions/${encodeURIComponent(sid)}/respond`, payload);
+    toast(`Sent ${res.decision} via ${res.via}`, "ok");
+    if (onDone) {
+      await onDone(res);
+    }
+    return true;
+  } catch (err) {
+    const code = err && err.data && err.data.error;
+    if (code === "action_already_resolved" || err.status === 409) {
+      toast("Already resolved locally", "info");
+      if (onDone) {
+        await onDone(null);
+      }
+      return false;
+    }
+    toast(err.message || "Failed to send response", "error");
+    return false;
+  }
+}
+
 export async function openAgentInspectModal(sessionID, onDone) {
   let detail;
   let artRes;
@@ -480,9 +532,81 @@ export async function openAgentInspectModal(sessionID, onDone) {
   }
 
   const root = el("div", { className: "form-grid" });
+  const detailCaps = sessionCaps(detail);
   const pending = detail.pending_action || null;
   if (pending) {
+    const isWait = detail.state === "waiting_permission" || detail.state === "waiting_question";
+    const remoteApproveOK = isWait && Boolean(detailCaps.remote_approve && detailCaps.remote_approve.ok);
     const bannerClass = detail.state === "waiting_process" ? "alert-banner alert-info" : "alert-banner alert-warn";
+    const actionRow = el("div", { className: "actions-row mt-2" });
+    if (isWait && canControlSession(detail)) {
+      const refreshAll = async () => {
+        closeModal();
+        if (onDone) {
+          await onDone();
+        }
+      };
+      if (remoteApproveOK && detail.state === "waiting_permission") {
+        actionRow.appendChild(
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-primary",
+            text: "Approve",
+            onclick: () => respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "approve" }, refreshAll),
+          }),
+        );
+        actionRow.appendChild(
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-danger",
+            text: "Deny",
+            onclick: () => respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "deny" }, refreshAll),
+          }),
+        );
+      } else if (remoteApproveOK && detail.state === "waiting_question") {
+        let qOpts = [];
+        if (pending.options) {
+          try {
+            const parsed = JSON.parse(pending.options);
+            if (Array.isArray(parsed)) {
+              qOpts = parsed.slice(0, 4);
+            }
+          } catch {
+            qOpts = [];
+          }
+        }
+        qOpts.forEach((opt, idx) => {
+          actionRow.appendChild(
+            el("button", {
+              type: "button",
+              className: "btn btn-sm btn-primary",
+              text: String(opt),
+              onclick: () => respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "answer", option_index: idx + 1, answer: String(opt) }, refreshAll),
+            }),
+          );
+        });
+        const ansInput = el("input", { type: "text", className: "grow", placeholder: "Reply to question…" });
+        actionRow.appendChild(ansInput);
+        actionRow.appendChild(
+          el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Send Answer",
+            onclick: () => {
+              const txt = ansInput.value.trim();
+              if (!txt) {
+                toast("Answer text is required", "warn");
+                return;
+              }
+              respondToPendingSession(detail.session_id, { action_id: pending.action_id || "", decision: "answer", answer: txt }, refreshAll);
+            },
+          }),
+        );
+      } else {
+        const uiHint = (detailCaps.remote_ui || "provider app").replace(/_/g, " ");
+        actionRow.appendChild(badge(`Approve in ${uiHint}`, "neutral"));
+      }
+    }
     root.appendChild(
       el(
         "div",
@@ -494,6 +618,7 @@ export async function openAgentInspectModal(sessionID, onDone) {
           " · ",
           el("span", { className: "mono", text: [pending.kind, pending.tool, pending.event].filter(Boolean).join(" / ") }),
           pending.detail ? el("div", { className: "mono small mt-1", text: pending.detail }) : null,
+          actionRow.childNodes.length > 0 ? actionRow : null,
         ),
       ),
     );
@@ -531,9 +656,40 @@ export async function openAgentInspectModal(sessionID, onDone) {
         el("dt", { className: "kv-label", text: "Updated" }),
         el("dd", { className: "kv-value", text: `${relTime(detail.updated_at)} (started ${relTime(detail.started_at)})` }),
       ),
-      el("div", { className: "actions-row mt-2" }, ...renderCapabilityBadges(detail.capabilities || {})),
+      el("div", { className: "actions-row mt-2" }, ...renderCapabilityBadges(detailCaps)),
     ),
   );
+
+  if (detail.live_progress) {
+    const lp = detail.live_progress;
+    const lpCard = el(
+      "div",
+      { className: "card" },
+      el("div", { className: "card-header" }, el("h3", { className: "card-title", text: "Live Progress" }), lp.updated_at ? el("span", { className: "small muted", text: relTime(lp.updated_at) }) : null),
+    );
+    if (lp.phase) {
+      lpCard.appendChild(el("div", { className: "small", text: lp.phase }));
+    }
+    if (Array.isArray(lp.steps) && lp.steps.length > 0) {
+      lpCard.appendChild(
+        el(
+          "ul",
+          { className: "small mt-1" },
+          ...lp.steps.map((st) => el("li", { text: `[${st.status || "pending"}] ${st.title}` })),
+        ),
+      );
+    }
+    if (Array.isArray(lp.files_touched) && lp.files_touched.length > 0) {
+      lpCard.appendChild(el("div", { className: "mono small muted mt-1", text: `Files: ${lp.files_touched.join(", ")}` }));
+    }
+    if (lp.last_error) {
+      lpCard.appendChild(el("div", { className: "alert-banner alert-danger mt-1", text: lp.last_error }));
+    }
+    if (lp.recent_text) {
+      lpCard.appendChild(el("pre", { className: "code-block mt-1", text: lp.recent_text }));
+    }
+    root.appendChild(lpCard);
+  }
 
   if (canControlSession(detail)) {
     const renameInput = el("input", { type: "text", className: "grow", "aria-label": "Session handle", value: detail.name || "", placeholder: "session name" });
@@ -791,7 +947,9 @@ function renderSessionKanbanCard(ag, ctx) {
   const repoLabel = ag.repo ? (ag.branch ? `${ag.repo}@${ag.branch}` : ag.repo) : ag.cwd || "";
   const waitStr = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : "";
   const isWaiting = ag.live && (ag.state === "waiting_permission" || ag.state === "waiting_question");
-  const idleFU = ag.capabilities && ag.capabilities.follow_up_idle;
+  const caps = sessionCaps(ag);
+  const idleFU = caps.follow_up_idle;
+  const lpText = formatLiveProgressSummary(ag.live_progress);
 
   const cardActions = el(
     "div",
@@ -838,7 +996,7 @@ function renderSessionKanbanCard(ag, ctx) {
       el("span", { text: ag.device }),
       repoLabel ? el("span", { text: `· ${repoLabel}` }) : null,
     ),
-    ag.title || ag.summary ? el("div", { className: "kanban-card-summary", text: ag.title || ag.summary }) : null,
+    ag.title || ag.summary || lpText ? el("div", { className: "kanban-card-summary", text: lpText || ag.title || ag.summary }) : null,
     isWaiting || (ag.live && ag.state === "waiting_process") || pendingText
       ? el("div", {
           className: "kanban-callout mono",
@@ -1131,7 +1289,7 @@ function renderSessionsView(root, sessions, ctx, pathsCatalog, highlightWaiting 
     const tbody = el("tbody");
     for (const ag of filtered) {
       const repoLabel = ag.repo ? (ag.branch ? `${ag.repo}@${ag.branch}` : ag.repo) : ag.cwd || "-";
-      const idleFU = ag.capabilities && ag.capabilities.follow_up_idle;
+      const idleFU = sessionCaps(ag).follow_up_idle;
       const actions = el(
         "div",
         { className: "actions-row" },
@@ -1608,4 +1766,45 @@ export async function renderAgents(root, ctx, subRoute = "") {
   };
 
   await draw();
+
+  let sseTimer = null;
+  const onSSE = (ev) => {
+    const t = ev && ev.detail ? ev.detail.type : "";
+    if (t !== "session_progress" && t !== "attention_updated") {
+      return;
+    }
+    if (agentsFilter.tab !== "sessions" || state.modalOpen || state.editing) {
+      return;
+    }
+    if (t === "session_progress" && ev.detail.data && ev.detail.data.session_id) {
+      const updated = ev.detail.data;
+      const idx = sessions.findIndex((s) => s.session_id === updated.session_id);
+      if (idx >= 0) {
+        sessions[idx] = { ...sessions[idx], ...updated };
+      }
+    }
+    if (sseTimer) {
+      clearTimeout(sseTimer);
+    }
+    sseTimer = setTimeout(() => {
+      sseTimer = null;
+      if (!state.modalOpen && !state.editing && agentsFilter.tab === "sessions") {
+        draw();
+      }
+    }, 350);
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("fleet-sse", onSSE);
+    const cleanup = () => {
+      window.removeEventListener("fleet-sse", onSSE);
+      if (sseTimer) {
+        clearTimeout(sseTimer);
+        sseTimer = null;
+      }
+    };
+    if (ctx && ctx.signal) {
+      ctx.signal.addEventListener("abort", cleanup, { once: true });
+    }
+    state.routeCleanup = cleanup;
+  }
 }

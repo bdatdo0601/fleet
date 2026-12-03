@@ -581,10 +581,6 @@ func buildAgentTransitionInboxPrompt(ev events.Event, channelID string, resumedT
 	branch := strVal(ev.Payload["branch"])
 	state := cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]), "waiting")
 	since := strVal(ev.Payload["since"])
-	summary := strVal(ev.Payload["summary"])
-	gitStatus := strVal(ev.Payload["git_status"])
-	gitDiffStat := strVal(ev.Payload["git_diff_stat"])
-	lastAssistant := strVal(ev.Payload["last_assistant"])
 
 	trusted := eventOriginTrusted(ev)
 	displayLabel := sessID
@@ -616,28 +612,13 @@ func buildAgentTransitionInboxPrompt(ev events.Event, channelID string, resumedT
 			details = append(details, "Branch: "+truncateText(branch, 200))
 		}
 	}
-	if summary != "" {
-		details = append(details, "Summary: "+truncateText(summary, 500))
-	}
-	if lastAssistant != "" {
-		details = append(details, "Last response: "+truncateText(lastAssistant, 2400))
-	}
-	if gitDiffStat != "" {
-		details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
-	} else if gitStatus != "" {
-		details = append(details, "Git status: "+truncateText(gitStatus, 250))
-	}
-	if rawPA, ok := ev.Payload["pending_action"]; ok && rawPA != nil {
-		if b, err := json.Marshal(rawPA); err == nil && string(b) != "{}" && string(b) != "null" {
-			details = append(details, "Pending action: "+string(b))
-		}
-	}
+	details = appendAgentEventDetails(details, ev.Payload)
 
 	verb := "needs attention"
 	if resumedTopic {
 		verb = "still needs attention"
 	}
-	guidance := fmt.Sprintf("Agent %s %s in %s. Inspect `fleet_inspect_agent` or `fleet_session_events` only if needed (do NOT send status-check `fleet_follow_up` pokes). Summarize the blocker and last response concisely in #%s (1-line headline <=80 chars + <=3 short bullets) and call `render_card` (`choices`) for concrete next actions.",
+	guidance := fmt.Sprintf("Agent %s %s in %s. Inspect `fleet_inspect_agent` or `fleet_session_events` only if needed (do NOT send status-check `fleet_follow_up` pokes). Follow `skill_read(\"fleet-session-supervisor\")` for permission triage: auto-approve strictly low-risk read/test/lint checks via `fleet_respond_agent` on trusted Macs, or summarize the blocker and JIT context concisely in #%s (1-line headline <=80 chars + <=3 short bullets) and call `fleet_respond_agent` (for 1-tap HITL approval) or `render_card` (`choices`) for concrete next actions.",
 		subjectDesc, verb, state, channelID)
 	if trusted {
 		return guidance + "\n" + strings.Join(details, "\n")
@@ -652,30 +633,11 @@ func buildWatchInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 	name, _ := ev.Payload["name"].(string)
 	newState, _ := ev.Payload["new_state"].(string)
 	closeReason, _ := ev.Payload["close_reason"].(string)
-	summary, _ := ev.Payload["summary"].(string)
-	gitStatus, _ := ev.Payload["git_status"].(string)
-	gitDiffStat, _ := ev.Payload["git_diff_stat"].(string)
-	lastAssistant, _ := ev.Payload["last_assistant"].(string)
 	var details []string
 	if closeReason != "" {
 		details = append(details, "Close reason: "+closeReason)
 	}
-	if summary != "" {
-		details = append(details, "Summary: "+truncateText(summary, 500))
-	}
-	if lastAssistant != "" {
-		details = append(details, "Last response: "+truncateText(lastAssistant, 2400))
-	}
-	if gitDiffStat != "" {
-		details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
-	} else if gitStatus != "" {
-		details = append(details, "Git status: "+truncateText(gitStatus, 250))
-	}
-	if rawPA, ok := ev.Payload["pending_action"]; ok && rawPA != nil {
-		if b, err := json.Marshal(rawPA); err == nil && string(b) != "{}" && string(b) != "null" {
-			details = append(details, "Pending action: "+string(b))
-		}
-	}
+	details = appendAgentEventDetails(details, ev.Payload)
 	trusted := eventOriginTrusted(ev)
 	if !trusted {
 		name = ""
@@ -698,7 +660,7 @@ func buildWatchInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
 			harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 	default:
-		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Call `fleet_session_artifacts`, `fleet_session_events`, or `fleet_inspect_agent` if you need full output/blocker details, then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Follow `skill_read(\"fleet-session-supervisor\")` if waiting on permission/question (auto-approve strictly low-risk read/test/lint checks via `fleet_respond_agent`, or escalate higher-risk blockers with JIT context and 1-tap `fleet_respond_agent` / `render_card`), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
 			harness, cmp.Or(name, sessID), sessID, device, newState, channelID)
 	}
 	if len(details) > 0 {
@@ -709,6 +671,31 @@ func buildWatchInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 		}
 	}
 	return guidance
+}
+
+func appendAgentEventDetails(details []string, payload map[string]any) []string {
+	if summary := strVal(payload["summary"]); summary != "" {
+		details = append(details, "Summary: "+truncateText(summary, 500))
+	}
+	if lastAssistant := strVal(payload["last_assistant"]); lastAssistant != "" {
+		details = append(details, "Last response: "+truncateText(lastAssistant, 2400))
+	}
+	if gitDiffStat := strVal(payload["git_diff_stat"]); gitDiffStat != "" {
+		details = append(details, "Diff stat: "+truncateText(gitDiffStat, 250))
+	} else if gitStatus := strVal(payload["git_status"]); gitStatus != "" {
+		details = append(details, "Git status: "+truncateText(gitStatus, 250))
+	}
+	if rawPA, ok := payload["pending_action"]; ok && rawPA != nil {
+		if b, err := json.Marshal(rawPA); err == nil && string(b) != "{}" && string(b) != "null" {
+			details = append(details, "Pending action: "+string(b))
+		}
+	}
+	if rawLP, ok := payload["live_progress"]; ok && rawLP != nil {
+		if b, err := json.Marshal(rawLP); err == nil && string(b) != "{}" && string(b) != "null" {
+			details = append(details, "Live progress: "+truncateText(string(b), 900))
+		}
+	}
+	return details
 }
 
 func inQuietHours(cfg EventsConfig, now time.Time) bool {

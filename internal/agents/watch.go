@@ -35,6 +35,7 @@ type StateTransition struct {
 	GitStatus     string            `json:"git_status,omitempty"`
 	GitDiffStat   string            `json:"git_diff_stat,omitempty"`
 	LastAssistant string            `json:"last_assistant,omitempty"`
+	LiveProgress  *LiveProgress     `json:"live_progress,omitempty"`
 	ChangedAt     string            `json:"changed_at"`
 	StaleSweep    bool              `json:"-"`
 	// EventID is the session_events row written in the same transaction; it identifies
@@ -103,6 +104,13 @@ type watchTrigger struct {
 func (h *Hub) SetOnTransition(fn func(StateTransition)) {
 	h.mu.Lock()
 	h.onTransition = fn
+	h.mu.Unlock()
+}
+
+// SetOnProgress registers an optional callback invoked outside Hub's lock when live mid-turn progress updates.
+func (h *Hub) SetOnProgress(fn func(Session)) {
+	h.mu.Lock()
+	h.onProgress = fn
 	h.mu.Unlock()
 }
 
