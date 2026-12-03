@@ -464,6 +464,7 @@ const SSE_EVENT_TYPES = [
   "outbox",
   "event_routed",
   "attention_updated",
+  "session_progress",
   "watch_created",
   "run_silent",
   "error",

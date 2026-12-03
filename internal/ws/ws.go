@@ -192,6 +192,22 @@ func DialWS(ctx context.Context, rawURL string, tlsCfg *tls.Config) (*WSConn, er
 	return &WSConn{conn: conn, br: br}, nil
 }
 
+// DialUnixWS connects to a local RFC 6455 WebSocket server over a Unix domain socket.
+func DialUnixWS(ctx context.Context, socketPath string) (*WSConn, error) {
+	dialer := &net.Dialer{Timeout: handshakeTimeout}
+	conn, err := dialer.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return nil, err
+	}
+	u := &url.URL{Scheme: "ws", Host: "localhost", Path: "/"}
+	br, err := performHandshake(ctx, conn, u)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &WSConn{conn: conn, br: br}, nil
+}
+
 // AcceptHash computes the RFC 6455 Sec-WebSocket-Accept value for a client key.
 func AcceptHash(key string) string {
 	h := sha1.Sum([]byte(key + wsMagicGUID))

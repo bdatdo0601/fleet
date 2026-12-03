@@ -98,6 +98,47 @@ func summarizeQuestions(toolName string, args any) string {
 	return agents.TruncateRunes(transcript.FmtTool(toolName, args), 400)
 }
 
+func extractQuestionOptions(args any) string {
+	m, ok := args.(map[string]any)
+	if !ok {
+		return ""
+	}
+	var labels []string
+	collectOpts := func(rawOpts any) {
+		arr, ok := rawOpts.([]any)
+		if !ok {
+			return
+		}
+		for _, item := range arr {
+			switch v := item.(type) {
+			case string:
+				if s := strings.TrimSpace(v); s != "" {
+					labels = append(labels, s)
+				}
+			case map[string]any:
+				if s := strings.TrimSpace(cmp.Or(strVal(v["label"]), strVal(v["title"]), strVal(v["value"]))); s != "" {
+					labels = append(labels, s)
+				}
+			}
+		}
+	}
+	if qs, ok := m["questions"].([]any); ok && len(qs) > 0 {
+		if q, ok := qs[0].(map[string]any); ok {
+			collectOpts(q["options"])
+		}
+	} else {
+		collectOpts(m["options"])
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(labels)
+	if err != nil {
+		return ""
+	}
+	return agents.TruncateRunes(string(b), 800)
+}
+
 func summarizeToolDetail(toolName string, toolInput any) string {
 	m, ok := toolInput.(map[string]any)
 	if !ok {
@@ -111,12 +152,33 @@ func summarizeToolDetail(toolName string, toolInput any) string {
 	return agents.TruncateRunes(transcript.FmtTool(toolName, m), 400)
 }
 
-func pendingActionMap(kind, tool, detail, event string) map[string]string {
-	m := map[string]string{"kind": kind, "detail": detail, "event": event}
+func pendingActionMap(kind, tool, detail, event, options string) map[string]string {
+	m := map[string]string{"kind": kind, "detail": detail, "event": event, "source": "hook"}
 	if tool != "" {
 		m["tool"] = tool
 	}
+	if options != "" {
+		m["options"] = options
+	}
 	return m
+}
+
+func detectHookBackend(harness string) (backend, rexSession, rexBlock, tmuxPane string) {
+	rexSession = strings.TrimSpace(os.Getenv("REX_SESSION"))
+	rexBlock = strings.TrimSpace(os.Getenv("REX_BLOCK"))
+	tmuxPane = strings.TrimSpace(os.Getenv("TMUX_PANE"))
+	target := strings.ToLower(strings.TrimSpace(cmp.Or(os.Getenv("FLEET_SESSION_TARGET"), os.Getenv("AGY_SESSION_TARGET"))))
+	switch {
+	case target == "rex" || rexBlock != "" || rexSession != "":
+		backend = agents.BackendRex
+	case target == "tmux" || tmuxPane != "":
+		backend = agents.BackendTmux
+	case harness == "antigravity":
+		backend = agents.BackendApp
+	default:
+		backend = agents.BackendStandalone
+	}
+	return backend, rexSession, rexBlock, tmuxPane
 }
 
 type hookInput struct {
@@ -155,16 +217,16 @@ func classifyAntigravityHook(event string, in *hookInput) (state, stopReason, to
 	case "Stop":
 		sr := cmp.Or(in.TerminationReason, "end_turn")
 		if in.FullyIdle != nil && !*in.FullyIdle {
-			return "waiting_process", sr, "", pendingActionMap("process", "", "Waiting on background task", event)
+			return "waiting_process", sr, "", pendingActionMap("process", "", "Waiting on background task", event, "")
 		}
 		return "idle", sr, "", nil
 	case "PreToolUse":
 		if in.ToolCall != nil {
 			switch in.ToolCall.Name {
 			case "ask_question":
-				return "waiting_question", "", "", pendingActionMap("question", in.ToolCall.Name, summarizeQuestions(in.ToolCall.Name, in.ToolCall.Args), event)
+				return "waiting_question", "", "", pendingActionMap("question", in.ToolCall.Name, summarizeQuestions(in.ToolCall.Name, in.ToolCall.Args), event, extractQuestionOptions(in.ToolCall.Args))
 			case "ask_permission":
-				return "waiting_permission", "", "", pendingActionMap("permission", in.ToolCall.Name, summarizeToolDetail(in.ToolCall.Name, in.ToolCall.Args), event)
+				return "waiting_permission", "", "", pendingActionMap("permission", in.ToolCall.Name, summarizeToolDetail(in.ToolCall.Name, in.ToolCall.Args), event, "")
 			}
 		}
 		return "working", "", "", nil
@@ -178,12 +240,12 @@ func classifyClaudeHook(event string, in *hookInput) (state, stopReason, toolErr
 	case "PermissionRequest", "PreToolUse":
 		switch in.ToolName {
 		case "AskUserQuestion":
-			return "waiting_question", "", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event), true
+			return "waiting_question", "", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event, extractQuestionOptions(in.ToolInput)), true
 		case "ExitPlanMode":
-			return "waiting_question", "", "", pendingActionMap("question", in.ToolName, "Waiting for plan approval", event), true
+			return "waiting_question", "", "", pendingActionMap("question", in.ToolName, "Waiting for plan approval", event, ""), true
 		}
 		if event == "PermissionRequest" {
-			return "waiting_permission", "", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event), true
+			return "waiting_permission", "", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event, ""), true
 		}
 		return "working", "", "", nil, true
 	case "PostToolUseFailure", "PermissionDenied":
@@ -192,9 +254,9 @@ func classifyClaudeHook(event string, in *hookInput) (state, stopReason, toolErr
 		msg := agents.TruncateRunes(strings.TrimSpace(cmp.Or(in.Message, in.Title)), 400)
 		switch in.NotificationType {
 		case "permission_prompt":
-			return "waiting_permission", "", "", pendingActionMap("permission", "", cmp.Or(msg, "Waiting for permission approval"), "Notification:"+in.NotificationType), true
+			return "waiting_permission", "", "", pendingActionMap("permission", "", cmp.Or(msg, "Waiting for permission approval"), "Notification:"+in.NotificationType, ""), true
 		case "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input":
-			return "waiting_question", "", "", pendingActionMap("question", "", cmp.Or(msg, "Waiting for user input"), "Notification:"+in.NotificationType), true
+			return "waiting_question", "", "", pendingActionMap("question", "", cmp.Or(msg, "Waiting for user input"), "Notification:"+in.NotificationType, ""), true
 		case "idle_prompt":
 			return "idle", "end_turn", "", nil, true
 		default:
@@ -208,10 +270,10 @@ func classifyClaudeHook(event string, in *hookInput) (state, stopReason, toolErr
 func classifyCodexHook(event string, in *hookInput) (state, stopReason string, pending map[string]string, handled bool) {
 	switch event {
 	case "PermissionRequest":
-		return "waiting_permission", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event), true
+		return "waiting_permission", "", pendingActionMap("permission", in.ToolName, summarizeToolDetail(in.ToolName, in.ToolInput), event, ""), true
 	case "PreToolUse":
 		if in.ToolName == "request_user_input" {
-			return "waiting_question", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event), true
+			return "waiting_question", "", pendingActionMap("question", in.ToolName, summarizeQuestions(in.ToolName, in.ToolInput), event, extractQuestionOptions(in.ToolInput)), true
 		}
 		return "working", "", nil, true
 	case "Interrupt":
@@ -428,8 +490,10 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	}
 	title, _ := ReadSessionTitle(harness, rawID, transcriptPath, "", "")
 
+	backend, rexSess, rexBlk, tmuxPane := detectHookBackend(harness)
 	_ = pushToLocalNode("", node.HookEnvelope{
 		Harness:       harness,
+		Backend:       backend,
 		Event:         event,
 		RawID:         rawID,
 		PID:           pidPtr,
@@ -442,6 +506,9 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		Title:         title,
 		ClaudeSocket:  strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
 		ClaudeToken:   os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
+		RexSession:    rexSess,
+		RexBlock:      rexBlk,
+		TmuxPane:      tmuxPane,
 		ToolError:     toolErr,
 		FullyIdle:     in.FullyIdle,
 	})

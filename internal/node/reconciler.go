@@ -1,9 +1,9 @@
 package node
 
 import (
-	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"syscall"
 
@@ -31,9 +31,30 @@ type trackedSession struct {
 	transcriptPath  string
 	claudeSocket    string
 	claudeToken     string
+	rexSession      string
+	rexBlock        string
+	tmuxPane        string
+	actionSeq       uint64
+	progress        *progressTracker
 	lastDigest      *agents.TurnDigest
 	turnCount       int
 	artifacts       map[string]agents.ArtifactInfo
+}
+
+func cloneTrackedSession(ts *trackedSession) *trackedSession {
+	if ts == nil {
+		return nil
+	}
+	cp := *ts
+	if ts.pid != nil {
+		pid := *ts.pid
+		cp.pid = &pid
+	}
+	if len(ts.pendingAction) > 0 {
+		cp.pendingAction = make(map[string]string, len(ts.pendingAction))
+		maps.Copy(cp.pendingAction, ts.pendingAction)
+	}
+	return &cp
 }
 
 func pidAlive(pid int) bool {
@@ -45,36 +66,7 @@ func pidAlive(pid int) bool {
 }
 
 func (d *Daemon) computeCapabilities(ts *trackedSession) agents.EffectiveCapabilities {
-	prof := agents.ProfileFor(ts.harness, ts.backend)
-	runtimeOK := true
-	runtimeWhy := ""
-	switch ts.harness {
-	case "claude":
-		switch {
-		case ts.claudeSocket == "":
-			runtimeOK = false
-			runtimeWhy = "Claude UDS messaging socket not advertised by this session"
-		case d.opts.ProbeSocketFn != nil:
-			runtimeOK = d.opts.ProbeSocketFn(ts.claudeSocket)
-			if !runtimeOK {
-				runtimeWhy = "Claude UDS messaging socket is not active"
-			}
-		case !ProbeSocketLive(ts.claudeSocket):
-			runtimeOK = false
-			runtimeWhy = "Claude UDS messaging socket is not active"
-		}
-	case "antigravity":
-		if cmp.Or(d.opts.AgentAPIBin, FindAgentAPIBinary()) == "" {
-			runtimeOK = false
-			runtimeWhy = "agentapi binary not found on node"
-		}
-	case "codex":
-		if cmp.Or(d.opts.CodexBin, FindCodexBinary()) == "" {
-			runtimeOK = false
-			runtimeWhy = "codex binary not found on node"
-		}
-	}
-	return agents.ComputeEffectiveCapabilities(prof, runtimeOK, runtimeWhy)
+	return d.driverFor(ts.harness).Capabilities(ts)
 }
 
 func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
@@ -100,6 +92,7 @@ func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
 		GitStatus:      ts.gitStatus,
 		GitDiffStat:    ts.gitDiffStat,
 		TranscriptPath: ts.transcriptPath,
+		LiveProgress:   ts.snapshotLiveProgressLocked(),
 		LastDigest:     ts.lastDigest,
 		Artifacts:      arts,
 	}

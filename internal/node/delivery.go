@@ -223,37 +223,80 @@ func (d *Daemon) deliverFollowUp(ctx context.Context, p agents.NodeFollowUpParam
 			Reason:     fmt.Sprintf("unknown provider %q", p.Harness),
 		}
 	}
-	if p.Mode == agents.FollowUpSteer {
-		return agents.NodeFollowUpResult{}, &agents.CapabilityError{
-			Code:                  agents.ErrCodeCapabilityUnsupported,
-			Provider:              normProv,
-			Backend:               p.Backend,
-			Device:                d.device,
-			SessionID:             p.SessionID,
-			Capability:            "steer_mid_turn",
-			Reason:                fmt.Sprintf("%s:%s does not support mid-turn steering", normProv, p.Backend),
-			SupportedAlternatives: []string{"mode:wake_idle", "mode:queue_next"},
-		}
-	}
-
+	ts := d.snapshotTrackedForAction(normProv, p.Backend, p.FullRawID, p.PID)
 	text := formatFollowUpMessage(p.From, p.Message)
-	switch normProv {
-	case "antigravity":
-		return d.deliverAntigravityFollowUp(ctx, p, text)
-	case "codex":
-		return d.deliverCodexFollowUp(ctx, p, text)
-	case "claude":
-		return d.deliverClaudeFollowUp(p, text)
-	default:
-		return agents.NodeFollowUpResult{}, &agents.CapabilityError{
+	return d.driverFor(normProv).FollowUp(ctx, ts, p, text)
+}
+
+func (d *Daemon) deliverRespondPending(ctx context.Context, p agents.NodeRespondPendingParams) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
+	normProv, ok := agents.NormalizeProvider(p.Harness)
+	if !ok {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 			Code:       agents.ErrCodeCapabilityUnsupported,
-			Provider:   normProv,
+			Provider:   p.Harness,
+			Backend:    p.Backend,
 			Device:     d.device,
 			SessionID:  p.SessionID,
-			Capability: "follow_up",
-			Reason:     "unsupported provider",
+			Capability: "remote_approve",
+			Reason:     fmt.Sprintf("unknown provider %q", p.Harness),
 		}
 	}
+	normDec, err := agents.NormalizeRespondDecision(p.Decision)
+	if err != nil {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:       agents.ErrCodeCapabilityUnsupported,
+			Provider:   normProv,
+			Backend:    p.Backend,
+			Device:     d.device,
+			SessionID:  p.SessionID,
+			Capability: "remote_approve",
+			Reason:     err.Error(),
+		}
+	}
+	p.Decision = normDec
+
+	ts := d.snapshotTrackedForAction(normProv, p.Backend, p.FullRawID, p.PID)
+	if ts.rawID == "" {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:       agents.ErrCodeActionResolved,
+			Provider:   normProv,
+			Backend:    p.Backend,
+			Device:     d.device,
+			SessionID:  p.SessionID,
+			Capability: "remote_approve",
+			Reason:     "session is no longer tracked or active on this node",
+		}
+	}
+	if !agents.IsWaitingState(ts.state) {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:         agents.ErrCodeActionResolved,
+			Provider:     normProv,
+			Backend:      ts.backend,
+			Device:       d.device,
+			SessionID:    p.SessionID,
+			Capability:   "remote_approve",
+			SessionState: ts.state,
+			Reason:       fmt.Sprintf("session is %s and no longer waiting for approval or input", ts.state),
+		}
+	}
+	curActionID := strings.TrimSpace(ts.pendingAction["action_id"])
+	if cleanReq := strings.TrimSpace(p.ActionID); cleanReq != "" && curActionID != "" && cleanReq != curActionID {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:          agents.ErrCodeActionResolved,
+			Provider:      normProv,
+			Backend:       ts.backend,
+			Device:        d.device,
+			SessionID:     p.SessionID,
+			Capability:    "remote_approve",
+			SessionState:  ts.state,
+			Reason:        fmt.Sprintf("pending action %q was already resolved or superseded", cleanReq),
+			PendingAction: ts.pendingAction,
+		}
+	}
+	if p.ActionID == "" {
+		p.ActionID = curActionID
+	}
+	return d.driverFor(normProv).RespondPending(ctx, ts, p)
 }
 
 func (d *Daemon) followUpUnavailable(provider string, p agents.NodeFollowUpParams, reason string, alts ...string) *agents.CapabilityError {

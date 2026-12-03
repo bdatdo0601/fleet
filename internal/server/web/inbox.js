@@ -26,6 +26,11 @@ export function formatAttentionStateBadge(st) {
   }
 }
 
+export function canRemoteApproveAgent(ag) {
+  const caps = (ag && (ag.effective_capabilities || ag.capabilities)) || null;
+  return Boolean(caps && caps.remote_approve && caps.remote_approve.ok);
+}
+
 export function formatSessionLatestText(item) {
   if (!item) {
     return "";
@@ -34,6 +39,10 @@ export function formatSessionLatestText(item) {
   if (pa && (pa.tool || pa.detail)) {
     const tool = pa.tool ? `${pa.tool}: ` : "";
     return `${tool}${pa.detail || ""}`.trim();
+  }
+  const lp = item.live_progress;
+  if (lp && (lp.phase || lp.recent_text || lp.last_error)) {
+    return String(lp.last_error || lp.phase || lp.recent_text).trim();
   }
   if (item.last_assistant) {
     return String(item.last_assistant).trim();
@@ -210,6 +219,60 @@ function renderAgentCard(ag, ctx, onChanged) {
     }
   };
 
+  const respondSession = async (payload) => {
+    try {
+      const res = await api("POST", `/v1/sessions/${encodeURIComponent(ag.session_id)}/respond`, {
+        action_id: (ag.pending_action && ag.pending_action.action_id) || "",
+        ...payload,
+      });
+      toast(`Sent ${res.decision} via ${res.via}`, "ok");
+      await onChanged();
+    } catch (err) {
+      const code = err && err.data && err.data.error;
+      if (code === "action_already_resolved" || err.status === 409) {
+        toast("Already resolved locally", "info");
+        await onChanged();
+        return;
+      }
+      toast(err.message || "Failed to respond to session", "error");
+    }
+  };
+
+  const remoteApproveOK = isWaiting && canRemoteApproveAgent(ag);
+  let questionOptions = [];
+  if (isWaiting && ag.state === "waiting_question" && ag.pending_action && ag.pending_action.options) {
+    try {
+      const parsed = JSON.parse(ag.pending_action.options);
+      if (Array.isArray(parsed)) {
+        questionOptions = parsed.slice(0, 3);
+      }
+    } catch {
+      questionOptions = [];
+    }
+  }
+
+  const actionNodes = [];
+  if (remoteApproveOK && ag.state === "waiting_permission") {
+    actionNodes.push(
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => respondSession({ decision: "approve" }) }),
+      el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => respondSession({ decision: "deny" }) }),
+    );
+  } else if (remoteApproveOK && ag.state === "waiting_question" && questionOptions.length > 0) {
+    questionOptions.forEach((opt, idx) => {
+      actionNodes.push(
+        el("button", {
+          type: "button",
+          className: "btn btn-sm btn-primary",
+          text: String(opt),
+          onclick: () => respondSession({ decision: "answer", option_index: idx + 1, answer: String(opt) }),
+        }),
+      );
+    });
+  } else if (isWaiting && !remoteApproveOK) {
+    const uiHint = ((ag.effective_capabilities || ag.capabilities || {}).remote_ui || "provider app").replace(/_/g, " ");
+    actionNodes.push(badge(`Approve in ${uiHint}`, "neutral"));
+  }
+
   return el(
     "article",
     { className: `card inbox-card ${isWaiting ? "inbox-card-waiting" : "inbox-card-idle"}` },
@@ -228,9 +291,10 @@ function renderAgentCard(ag, ctx, onChanged) {
     el(
       "div",
       { className: "inbox-actions" },
+      ...actionNodes,
       el("button", {
         type: "button",
-        className: "btn btn-sm btn-primary",
+        className: remoteApproveOK ? "btn btn-sm" : "btn btn-sm btn-primary",
         text: "Reply",
         onclick: () => openFollowUpModal(ag, () => onChanged()),
       }),
@@ -486,7 +550,7 @@ export async function renderInbox(container, ctx, sub = "") {
 
   const onSSE = (ev) => {
     const t = ev && ev.detail ? ev.detail.type : "";
-    if (!["attention_updated", "topics_updated", "approval", "approval_decided", "event_routed"].includes(t)) {
+    if (!["attention_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed"].includes(t)) {
       return;
     }
     if (refreshTimer) {

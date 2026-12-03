@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   git_status          TEXT NOT NULL DEFAULT '',
   git_diff_stat       TEXT NOT NULL DEFAULT '',
   transcript_path     TEXT NOT NULL DEFAULT '',
+  live_progress_json  TEXT NOT NULL DEFAULT '',
   last_digest_json    TEXT NOT NULL DEFAULT '',
   turn_count          INTEGER NOT NULL DEFAULT 0,
   started_at          TEXT NOT NULL,
@@ -237,6 +238,7 @@ type Session struct {
 	GitStatus       string                `json:"git_status,omitempty"`
 	GitDiffStat     string                `json:"git_diff_stat,omitempty"`
 	TranscriptPath  string                `json:"transcript_path,omitempty"`
+	LiveProgress    *LiveProgress         `json:"live_progress,omitempty"`
 	LastDigest      *TurnDigest           `json:"last_digest,omitempty"`
 	TurnCount       int                   `json:"turn_count"`
 	StartedAt       string                `json:"started_at"`
@@ -291,6 +293,7 @@ type Hub struct {
 	turnSubs         subMap
 	watchSubs        map[chan StateTransition]struct{}
 	onTransition     func(StateTransition)
+	onProgress       func(Session)
 	onWatchTriggered func(Watch, StateTransition)
 	onUsage          func(*HarnessUsage, HarnessUsage)
 	onHealth         func(*DeviceHealthReport, DeviceHealthReport)
@@ -304,6 +307,32 @@ func (h *Hub) SetOnlineDevicesFn(fn func() map[string]bool) {
 	h.mu.Lock()
 	h.onlineDevicesFn = fn
 	h.mu.Unlock()
+}
+
+func ensureSessionsColumn(db *sql.DB, colName, colDef string) error {
+	rows, err := db.Query("PRAGMA table_info(sessions)")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if sErr := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); sErr != nil {
+			return sErr
+		}
+		if name == colName {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec("ALTER TABLE sessions ADD COLUMN " + colName + " " + colDef)
+	return err
 }
 
 // Open initializes or resets agents.db to the clean v2 schema.
@@ -328,6 +357,10 @@ func Open(path string) (*Hub, error) {
 		}
 	}
 	if _, err := db.Exec(schemaV2); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureSessionsColumn(db, "live_progress_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

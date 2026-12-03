@@ -260,6 +260,9 @@ type Engine struct {
 	codeApprovalTimeoutOverride time.Duration
 	credHTTPClient              *http.Client
 	wg                          sync.WaitGroup
+
+	trustedMu       sync.RWMutex
+	trustedDeviceFn func(string) bool
 }
 
 type codeApprovalDecision struct {
@@ -658,6 +661,40 @@ func (e *Engine) IsWebUserViewing(now time.Time) bool {
 		return true
 	}
 	return !last.IsZero() && now.Sub(last) <= 90*time.Second
+}
+
+// SetTrustedDeviceFunc registers a callback reporting whether device is an active admin/lighthouse node.
+func (e *Engine) SetTrustedDeviceFunc(fn func(string) bool) {
+	if e == nil {
+		return
+	}
+	e.trustedMu.Lock()
+	e.trustedDeviceFn = fn
+	e.trustedMu.Unlock()
+}
+
+func (e *Engine) isTrustedDevice(device string) (known bool, trusted bool) {
+	if e == nil {
+		return false, false
+	}
+	e.trustedMu.RLock()
+	fn := e.trustedDeviceFn
+	e.trustedMu.RUnlock()
+	if fn == nil {
+		return false, false
+	}
+	return true, fn(device)
+}
+
+// PublishSessionProgress broadcasts a zero-token live session progress snapshot to SSE subscribers.
+func (e *Engine) PublishSessionProgress(sess any) {
+	if e == nil || sess == nil {
+		return
+	}
+	e.publishEvent(StreamEvent{
+		Type: "session_progress",
+		Data: sess,
+	})
 }
 
 func (e *Engine) publishEvent(ev StreamEvent) {

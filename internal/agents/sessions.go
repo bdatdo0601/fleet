@@ -39,6 +39,7 @@ type sessionRow struct {
 	gitStatus         string
 	gitDiffStat       string
 	transcriptPath    string
+	liveProgressJSON  string
 	lastDigestJSON    string
 	turnCount         int
 	startedAt         string
@@ -47,7 +48,7 @@ type sessionRow struct {
 
 const sessionCols = "session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch, " +
 	"state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json, " +
-	"title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, last_digest_json, " +
+	"title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json, " +
 	"turn_count, started_at, updated_at"
 
 func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
@@ -57,7 +58,7 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error
 		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state, &r.stopReason, &r.closeReason,
 		&r.stateChangedAt, &r.pendingActionJSON, &r.capabilitiesJSON,
 		&r.title, &r.name, &r.customName, &r.summary, &r.gitStatus, &r.gitDiffStat,
-		&r.transcriptPath, &r.lastDigestJSON, &r.turnCount, &r.startedAt, &r.updatedAt,
+		&r.transcriptPath, &r.liveProgressJSON, &r.lastDigestJSON, &r.turnCount, &r.startedAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -103,6 +104,10 @@ func normalizePendingAction(action map[string]string) map[string]string {
 		{"tool", 120},
 		{"detail", 1000},
 		{"event", 64},
+		{"action_id", 128},
+		{"options", 1000},
+		{"source", 32},
+		{"risk", 16},
 	}
 	cleaned := map[string]string{}
 	for _, spec := range limits {
@@ -146,6 +151,17 @@ func parseDigest(raw string) *TurnDigest {
 		return nil
 	}
 	return &d
+}
+
+func parseLiveProgress(raw string) *LiveProgress {
+	if raw == "" {
+		return nil
+	}
+	var lp LiveProgress
+	if json.Unmarshal([]byte(raw), &lp) != nil {
+		return nil
+	}
+	return &lp
 }
 
 // closeReasonStale marks rows the hub closed because their node stopped refreshing them.
@@ -214,6 +230,7 @@ func rowToSession(r *sessionRow, now time.Time) Session {
 		GitStatus:       r.gitStatus,
 		GitDiffStat:     r.gitDiffStat,
 		TranscriptPath:  r.transcriptPath,
+		LiveProgress:    parseLiveProgress(r.liveProgressJSON),
 		LastDigest:      parseDigest(r.lastDigestJSON),
 		TurnCount:       r.turnCount,
 		StartedAt:       r.startedAt,
@@ -340,6 +357,7 @@ func applyExistingSessionRow(row *sessionRow, existing *sessionRow, state string
 	}
 	row.startedAt = existing.startedAt
 	row.summary = existing.summary
+	row.liveProgressJSON = existing.liveProgressJSON
 	row.lastDigestJSON = existing.lastDigestJSON
 	row.turnCount = existing.turnCount
 	return existing.state, existing.pendingActionJSON, existing.stateChangedAt
@@ -428,6 +446,19 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 	}
 	row.capabilitiesJSON = resolveSnapshotCapabilities(snap, existing, normHarness, row.backend)
 	digestUpdated = mergeSnapshotDigest(&row, snap.LastDigest, nowISO)
+	switch {
+	case state == "closed":
+		row.liveProgressJSON = ""
+	case snap.LiveProgress != nil:
+		if b, mErr := json.Marshal(snap.LiveProgress); mErr == nil {
+			row.liveProgressJSON = string(b)
+		}
+		if row.summary == "" {
+			row.summary = cmp.Or(strings.TrimSpace(snap.LiveProgress.Phase), strings.TrimSpace(snap.LiveProgress.RecentText))
+		}
+	case digestUpdated:
+		row.liveProgressJSON = ""
+	}
 	row.summary = TruncateRunes(row.summary, 160)
 	row.gitStatus = TruncateRunes(row.gitStatus, 1500)
 	row.gitDiffStat = TruncateRunes(row.gitDiffStat, 1500)
@@ -444,7 +475,7 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 // stopped hearing from the node, so the node's next snapshot reopens it.
 func snapshotBlockedByClose(existing *sessionRow, state, eventKind string) bool {
 	return existing != nil && existing.state == "closed" && state != "closed" &&
-		eventKind == "" && existing.closeReason != closeReasonStale
+		(eventKind == "" || eventKind == EventProgressUpdate) && existing.closeReason != closeReasonStale
 }
 
 func purgeSubagentSessionLocked(tx *sql.Tx, sid, device, normHarness, fullRaw, backend string) (Session, error) {
@@ -472,9 +503,9 @@ func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
 		`INSERT INTO sessions(
 		   session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch,
 		   state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json,
-		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, last_digest_json,
+		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json,
 		   turn_count, started_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id) DO UPDATE SET
 		   backend = excluded.backend, full_raw_id = excluded.full_raw_id, pid = excluded.pid,
 		   cwd = excluded.cwd, repo = excluded.repo, branch = excluded.branch,
@@ -483,11 +514,12 @@ func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
 		   capabilities_json = excluded.capabilities_json, title = excluded.title, name = excluded.name,
 		   custom_name = excluded.custom_name, summary = excluded.summary, git_status = excluded.git_status,
 		   git_diff_stat = excluded.git_diff_stat, transcript_path = excluded.transcript_path,
-		   last_digest_json = excluded.last_digest_json, turn_count = excluded.turn_count, updated_at = excluded.updated_at`,
+		   live_progress_json = excluded.live_progress_json, last_digest_json = excluded.last_digest_json,
+		   turn_count = excluded.turn_count, updated_at = excluded.updated_at`,
 		row.sessionID, row.device, row.harness, row.backend, row.rawID, row.fullRawID, row.pid,
 		row.cwd, row.repo, row.branch, row.state, row.stopReason, row.closeReason, row.stateChangedAt,
 		row.pendingActionJSON, row.capabilitiesJSON, row.title, row.name, row.customName, row.summary,
-		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.lastDigestJSON, row.turnCount,
+		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.liveProgressJSON, row.lastDigestJSON, row.turnCount,
 		row.startedAt, row.updatedAt,
 	)
 	return err
@@ -506,6 +538,8 @@ func (h *Hub) recordSessionEventAndWatchesLocked(
 	var eventID int64
 	var err error
 	switch {
+	case eventKind == EventProgressUpdate:
+		// Progress updates stay on sessions.live_progress_json without bloating session_events.
 	case eventKind != "":
 		evSum := buildEventSummary(NodeEventPush{EventKind: eventKind, Summary: eventSummary}, sess)
 		if eventID, err = h.appendEventLocked(tx, row.sessionID, eventKind, evSum, eventPayload, nowISO); err != nil {
@@ -530,7 +564,7 @@ func (h *Hub) recordSessionEventAndWatchesLocked(
 		Name: row.name, Title: row.title, OldState: prevState, NewState: row.state,
 		CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
 		Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
-		LastAssistant: lastAsst, ChangedAt: row.stateChangedAt, EventID: eventID,
+		LastAssistant: lastAsst, LiveProgress: sess.LiveProgress, ChangedAt: row.stateChangedAt, EventID: eventID,
 	}
 	triggers, err := h.dispatchWatchesLocked(tx, tr, nowISO)
 	if err != nil {
@@ -648,6 +682,7 @@ func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bo
 		h.turnSubs.notify(sess.SessionID)
 	}
 	onTr := h.onTransition
+	onProgress := h.onProgress
 	onWatch := h.onWatchTriggered
 	if err == nil && tr != nil {
 		h.broadcastTransitionLocked(*tr)
@@ -656,6 +691,9 @@ func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bo
 
 	if err != nil {
 		return Session{}, err
+	}
+	if (push.EventKind == EventProgressUpdate || push.Session.LiveProgress != nil) && onProgress != nil {
+		onProgress(sess)
 	}
 	if tr != nil && onTr != nil {
 		onTr(*tr)
