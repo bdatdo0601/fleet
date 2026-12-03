@@ -1479,8 +1479,8 @@ func stripHTMLCodeFence(raw string) string {
 	if !ok {
 		return s
 	}
-	if idx := strings.LastIndex(body, "```"); idx >= 0 && strings.TrimSpace(body[idx+3:]) == "" {
-		return strings.TrimSpace(body[:idx])
+	if before, after, ok := strings.CutLast(body, "```"); ok && strings.TrimSpace(after) == "" {
+		return strings.TrimSpace(before)
 	}
 	return s
 }

@@ -3,7 +3,6 @@ package system
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -146,8 +145,10 @@ func fetchNewerRelease(ctx context.Context, fetcher *release.Fetcher, releaseDir
 		return nil, nil, err
 	}
 	// A local copy that no longer verifies (e.g. after a key rotation) is treated as absent and replaced.
-	published, _, _, _ := release.ReadPublished(releaseDir, fetcher.Keys)
-	if published != nil {
+	pub, _ := release.ReadPublished(releaseDir, fetcher.Anchor)
+	var published *release.Manifest
+	if pub != nil && pub.Manifest != nil {
+		published = pub.Manifest
 		if err := latest.Manifest.CheckNotOlder(published.Seq); err != nil {
 			return nil, nil, err
 		}
@@ -240,20 +241,24 @@ func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
 			return false, err
 		}
 	}
-	if err := publishRelease(releaseDir, stage, m, latest.ManifestBytes, latest.Signature); err != nil {
+	if err := publishRelease(releaseDir, stage, m, latest.ManifestBytes, latest.Signature, latest.MLDSASignature); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
 // publishRelease atomically replaces the contents of releaseDir with the verified staged release.
-// Artifacts are written before the manifest, so a reader never sees a manifest without its files.
-func publishRelease(releaseDir, stage string, m *release.Manifest, manifestBytes []byte, sig string) error {
+// Artifacts and signatures are written before the manifest, so a reader never sees a manifest without its files.
+func publishRelease(releaseDir, stage string, m *release.Manifest, manifestBytes []byte, sig, mldsaSig string) error {
 	uid, gid := rootIDs()
 	if err := paths.EnsureDir(releaseDir, 0o755, uid, gid); err != nil {
 		return err
 	}
-	keep := map[string]bool{release.ManifestFile: true, release.SignatureFile: true}
+	keep := map[string]bool{
+		release.ManifestFile:       true,
+		release.SignatureFile:      true,
+		release.MLDSASignatureFile: true,
+	}
 	for _, k := range fleetArtifactKeys(m) {
 		a := m.Artifacts[k]
 		keep[a.File] = true
@@ -262,6 +267,9 @@ func publishRelease(releaseDir, stage string, m *release.Manifest, manifestBytes
 		}
 	}
 	if _, err := paths.WriteFileAtomic(filepath.Join(releaseDir, release.SignatureFile), []byte(sig+"\n"), 0o644, uid, gid); err != nil {
+		return err
+	}
+	if _, err := paths.WriteFileAtomic(filepath.Join(releaseDir, release.MLDSASignatureFile), []byte(mldsaSig+"\n"), 0o644, uid, gid); err != nil {
 		return err
 	}
 	if _, err := paths.WriteFileAtomic(filepath.Join(releaseDir, release.ManifestFile), manifestBytes, 0o644, uid, gid); err != nil {
@@ -279,13 +287,14 @@ func publishRelease(releaseDir, stage string, m *release.Manifest, manifestBytes
 
 // ClientUpdateOpts configures UpdateClientFromRelease.
 type ClientUpdateOpts struct {
-	APIURL        string
-	ManifestBytes []byte
-	Signature     string
-	TargetBin     string
-	SymlinkPath   string
-	// Keys overrides the compiled-in trust anchor (tests only).
-	Keys []ed25519.PublicKey
+	APIURL         string
+	ManifestBytes  []byte
+	Signature      string
+	MLDSASignature string
+	TargetBin      string
+	SymlinkPath    string
+	// Anchor overrides the compiled-in trust anchor (tests only).
+	Anchor *release.TrustAnchor
 }
 
 // UpdateClientFromRelease installs the fleet binary named by a signed release manifest that the
@@ -296,7 +305,7 @@ func UpdateClientFromRelease(opts ClientUpdateOpts) (bool, error) {
 	if len(opts.ManifestBytes) == 0 {
 		return false, errors.New("the lighthouse has not published a signed release yet")
 	}
-	m, err := release.VerifyWithKeys(opts.ManifestBytes, opts.Signature, opts.Keys)
+	m, err := release.VerifyWithKeys(opts.ManifestBytes, opts.Signature, opts.MLDSASignature, opts.Anchor)
 	if err != nil {
 		return false, err
 	}

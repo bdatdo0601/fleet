@@ -2,6 +2,7 @@ package client
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -123,5 +124,71 @@ func TestDownloadContextSHA256MismatchCleanupAndAtomicSuccess(t *testing.T) {
 	entries, err = os.ReadDir(dir)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "fleet-bin" {
 		t.Fatalf("expected only fleet-bin after atomic rename, got %+v err=%v", entries, err)
+	}
+}
+
+func TestPQClientTLSConfigEnforcesPQAndTLS13(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.X25519,
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Classical-only server must be rejected by PQClientTLSConfig.
+	pqCfg := PQClientTLSConfig("")
+	pqCfg.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	cl := &http.Client{Transport: &http.Transport{TLSClientConfig: pqCfg}}
+	if resp, err := cl.Get(srv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected PQClientTLSConfig to reject classical-only TLS 1.3 server")
+	}
+
+	// TLS 1.2 server must also be rejected.
+	srv12 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srv12.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	srv12.StartTLS()
+	defer srv12.Close()
+
+	pqCfg12 := PQClientTLSConfig("")
+	pqCfg12.RootCAs = srv12.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	cl12 := &http.Client{Transport: &http.Transport{TLSClientConfig: pqCfg12}}
+	if resp, err := cl12.Get(srv12.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected PQClientTLSConfig to reject TLS 1.2 server")
+	}
+
+	// PQ TLS 1.3 server must succeed and negotiate X25519MLKEM768.
+	srvPQ := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.TLS.CurveID != tls.X25519MLKEM768 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srvPQ.TLS = &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	}
+	srvPQ.StartTLS()
+	defer srvPQ.Close()
+
+	pqCfgOK := PQClientTLSConfig("")
+	pqCfgOK.RootCAs = srvPQ.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	clOK := &http.Client{Transport: &http.Transport{TLSClientConfig: pqCfgOK}}
+	resp, err := clOK.Get(srvPQ.URL)
+	if err != nil {
+		t.Fatalf("expected PQ TLS 1.3 handshake to succeed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 with X25519MLKEM768, got %d", resp.StatusCode)
 	}
 }

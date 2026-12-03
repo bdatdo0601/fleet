@@ -186,9 +186,13 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 		return payload, nil
 	}
 
-	manifest, _, _, mErr := fleet.ReadRelease()
+	pub, mErr := fleet.ReadRelease()
 	if mErr != nil {
 		return nil, mErr
+	}
+	var manifest *release.Manifest
+	if pub != nil {
+		manifest = pub.Manifest
 	}
 	devSummary, err := buildDeviceSummary(fleet, manifest)
 	if err != nil {

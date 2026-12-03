@@ -2,6 +2,7 @@ package system
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,7 +22,7 @@ import (
 )
 
 // signTestRelease builds and signs a manifest whose artifacts are the given key -> local file paths.
-func signTestRelease(t *testing.T, priv ed25519.PrivateKey, seq int64, files map[string]string) ([]byte, string) {
+func signTestRelease(t *testing.T, priv ed25519.PrivateKey, mlPriv *mldsa.PrivateKey, seq int64, files map[string]string) ([]byte, string, string) {
 	t.Helper()
 	m := release.Manifest{
 		Schema:    release.SchemaVersion,
@@ -44,13 +45,18 @@ func signTestRelease(t *testing.T, priv ed25519.PrivateKey, seq int64, files map
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b, release.Sign(b, priv)
+	mlSig, err := release.SignMLDSA(b, mlPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, release.Sign(b, priv), mlSig
 }
 
 type fakeGitHub struct {
 	srv      *httptest.Server
 	manifest []byte
 	sig      string
+	mldsaSig string
 	assets   map[string][]byte
 }
 
@@ -67,6 +73,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			assets := []asset{
 				{release.ManifestFile, g.srv.URL + "/dl/" + release.ManifestFile},
 				{release.SignatureFile, g.srv.URL + "/dl/" + release.SignatureFile},
+				{release.MLDSASignatureFile, g.srv.URL + "/dl/" + release.MLDSASignatureFile},
 			}
 			for name := range g.assets {
 				assets = append(assets, asset{name, g.srv.URL + "/dl/" + name})
@@ -76,6 +83,8 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			_, _ = w.Write(g.manifest)
 		case r.URL.Path == "/dl/"+release.SignatureFile:
 			_, _ = w.Write([]byte(g.sig))
+		case r.URL.Path == "/dl/"+release.MLDSASignatureFile:
+			_, _ = w.Write([]byte(g.mldsaSig))
 		case strings.HasPrefix(r.URL.Path, "/dl/"):
 			b, ok := g.assets[strings.TrimPrefix(r.URL.Path, "/dl/")]
 			if !ok {
@@ -91,9 +100,9 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	return g
 }
 
-func (g *fakeGitHub) publish(t *testing.T, priv ed25519.PrivateKey, seq int64, files map[string]string) {
+func (g *fakeGitHub) publish(t *testing.T, priv ed25519.PrivateKey, mlPriv *mldsa.PrivateKey, seq int64, files map[string]string) {
 	t.Helper()
-	g.manifest, g.sig = signTestRelease(t, priv, seq, files)
+	g.manifest, g.sig, g.mldsaSig = signTestRelease(t, priv, mlPriv, seq, files)
 	g.assets = map[string][]byte{}
 	for key, p := range files {
 		b, err := os.ReadFile(p)
@@ -135,9 +144,11 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 	files := map[string]string{hostKey: v2, release.FleetArtifactKey("darwin", otherArch): other}
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &release.TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
 	gh := newFakeGitHub(t)
-	gh.publish(t, priv, 200, files)
-	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Keys: []ed25519.PublicKey{pub}}
+	gh.publish(t, priv, mlPriv, 200, files)
+	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
 	base := LighthouseUpdateOpts{
 		StateDir:           filepath.Join(tmp, "state"),
 		TargetBin:          targetBin,
@@ -148,13 +159,18 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 		SkipDaemonControl:  true,
 	}
 
-	// A release signed by an untrusted key is refused before anything is downloaded or installed.
+	// A release signed by an untrusted Ed25519 or ML-DSA key is refused before anything is downloaded or installed.
 	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
-	gh.publish(t, otherPriv, 200, files)
+	gh.publish(t, otherPriv, mlPriv, 200, files)
 	if updated, err := UpdateLighthouseFromRelease(base); err == nil || updated {
-		t.Fatalf("expected untrusted release to be refused, got updated=%v err=%v", updated, err)
+		t.Fatalf("expected untrusted Ed25519 release to be refused, got updated=%v err=%v", updated, err)
 	}
-	gh.publish(t, priv, 200, files)
+	otherMLPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	gh.publish(t, priv, otherMLPriv, 200, files)
+	if updated, err := UpdateLighthouseFromRelease(base); err == nil || updated {
+		t.Fatalf("expected untrusted ML-DSA release to be refused, got updated=%v err=%v", updated, err)
+	}
+	gh.publish(t, priv, mlPriv, 200, files)
 
 	// A failing health check rolls back and publishes nothing.
 	failing := base
@@ -178,12 +194,12 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 	if out, _ := exec.Command(targetBin, "version").CombinedOutput(); !strings.Contains(string(out), "(v2)") {
 		t.Fatalf("expected v2 installed, got %q", out)
 	}
-	m, _, _, err := release.ReadPublished(releaseDir, []ed25519.PublicKey{pub})
-	if err != nil || m == nil || m.Seq != 200 {
-		t.Fatalf("expected published verified release seq 200, got %+v err=%v", m, err)
+	published, err := release.ReadPublished(releaseDir, anchor)
+	if err != nil || published == nil || published.Manifest == nil || published.Manifest.Seq != 200 {
+		t.Fatalf("expected published verified release seq 200, got %+v err=%v", published, err)
 	}
 	for _, key := range []string{hostKey, release.FleetArtifactKey("darwin", otherArch)} {
-		a := m.Artifacts[key]
+		a := published.Manifest.Artifacts[key]
 		if !release.FileMatches(filepath.Join(releaseDir, a.File), a) {
 			t.Fatalf("published artifact %s does not match manifest", key)
 		}
@@ -195,7 +211,7 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 	}
 
 	// An older signed release is refused (replay/downgrade).
-	gh.publish(t, priv, 150, files)
+	gh.publish(t, priv, mlPriv, 150, files)
 	if updated, err := UpdateLighthouseFromRelease(healthy); err == nil || updated || !strings.Contains(err.Error(), "downgrade") {
 		t.Fatalf("expected downgrade refusal, got updated=%v err=%v", updated, err)
 	}
@@ -228,9 +244,11 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 	bin := filepath.Join(tmp, "v2")
 	writeScript(t, bin, "echo 'fleet 0.1.0 (v2)'")
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &release.TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
 	gh := newFakeGitHub(t)
-	gh.publish(t, priv, 300, map[string]string{release.FleetArtifactKey("darwin", runtime.GOARCH): bin})
-	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Keys: []ed25519.PublicKey{pub}}
+	gh.publish(t, priv, mlPriv, 300, map[string]string{release.FleetArtifactKey("darwin", runtime.GOARCH): bin})
+	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
 	latest, err := fetcher.FetchLatest(t.Context())
 	if err != nil {
 		t.Fatal(err)

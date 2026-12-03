@@ -1,14 +1,22 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -109,6 +117,7 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	shaHex := hex.EncodeToString(sum[:])
 	_ = os.WriteFile(filepath.Join(relDir, "fleet-darwin-arm64"), payload, 0o755)
 	relPub, relPriv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	manifestBytes, _ := json.Marshal(release.Manifest{
 		Schema:  release.SchemaVersion,
 		Version: "0.1.0",
@@ -119,23 +128,31 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 			release.FleetArtifactKey("darwin", "arm64"): {File: "fleet-darwin-arm64", SHA256: shaHex, Size: int64(len(payload))},
 		},
 	})
+	mlSig, err := release.SignMLDSA(manifestBytes, mlPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(filepath.Join(relDir, release.ManifestFile), manifestBytes, 0o644)
 	_ = os.WriteFile(filepath.Join(relDir, release.SignatureFile), []byte(release.Sign(manifestBytes, relPriv)), 0o644)
+	_ = os.WriteFile(filepath.Join(relDir, release.MLDSASignatureFile), []byte(mlSig), 0o644)
 
 	// An untrusted signature means nothing is served.
 	if _, _, _, err := f.BinaryForPlatform("darwin", "arm64"); err == nil {
 		t.Fatal("expected BinaryForPlatform to refuse a release signed by an untrusted key")
 	}
-	f.ReleaseKeys = []ed25519.PublicKey{relPub}
+	f.ReleaseAnchor = &release.TrustAnchor{
+		Ed25519: []ed25519.PublicKey{relPub},
+		MLDSA:   []*mldsa.PublicKey{mlPriv.PublicKey()},
+	}
 
 	var syncWithBin core.SyncResult
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/sync?os=darwin&arch=arm64", nil, 5*time.Second, nil, &syncWithBin); err != nil {
 		t.Fatal(err)
 	}
-	if syncWithBin.BinaryVersion != "go/1234567" || syncWithBin.ReleaseManifest != string(manifestBytes) || syncWithBin.ReleaseSignature == "" {
+	if syncWithBin.BinaryVersion != "go/1234567" || syncWithBin.ReleaseManifest != string(manifestBytes) || syncWithBin.ReleaseSignature == "" || syncWithBin.ReleaseMLDSASignature == "" {
 		t.Fatalf("expected signed release metadata in sync, got %+v", syncWithBin)
 	}
-	if _, err := release.VerifyWithKeys([]byte(syncWithBin.ReleaseManifest), syncWithBin.ReleaseSignature, f.ReleaseKeys); err != nil {
+	if _, err := release.VerifyWithKeys([]byte(syncWithBin.ReleaseManifest), syncWithBin.ReleaseSignature, syncWithBin.ReleaseMLDSASignature, f.ReleaseAnchor); err != nil {
 		t.Fatalf("relayed release does not verify: %v", err)
 	}
 	dlPath := filepath.Join(tmp, "downloaded-fleet")
@@ -469,5 +486,124 @@ func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T
 	tlsSummary, ok := payload["tls"].(map[string]any)
 	if !ok || tlsSummary == nil {
 		t.Fatalf("expected tls summary in admin overview payload, got %#v", payload["tls"])
+	}
+}
+
+func writeSelfSignedP384Cert(t *testing.T, tlsDir, domain string) {
+	t.Helper()
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: domain},
+		DNSNames:     []string{domain},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(60 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var certBuf bytes.Buffer
+	_ = pem.Encode(&certBuf, &pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(filepath.Join(tlsDir, "fullchain.pem"), certBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "privkey.pem"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
+	f, _, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "admin")
+	f.EdgeToken = "edge-secret-token"
+
+	domain := "fleet.example.com"
+	if err := f.SetTLS(tlsdns.Config{
+		Domain:     domain,
+		ZoneID:     "Z123",
+		Profile:    "fleet-ddns",
+		PrivateDNS: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeSelfSignedP384Cert(t, paths.TLSDir(f.Root), domain)
+
+	h := NewHandler(f, true)
+
+	// 1. Direct mesh peer GET /v1/sync and GET /v1/binary remain allowed for bootstrap/updates.
+	reqSync := httptest.NewRequest(http.MethodGet, "/v1/sync", nil)
+	reqSync.RemoteAddr = office.IP + ":54321"
+	reqSync.Host = "10.213.0.1:7443"
+	recSync := httptest.NewRecorder()
+	h.ServeHTTP(recSync, reqSync)
+	if recSync.Code != http.StatusOK {
+		t.Fatalf("expected direct mesh GET /v1/sync to succeed (200), got %d: %s", recSync.Code, recSync.Body.String())
+	}
+
+	reqBin := httptest.NewRequest(http.MethodGet, "/v1/binary?os=darwin&arch=arm64", nil)
+	reqBin.RemoteAddr = office.IP + ":54321"
+	reqBin.Host = "10.213.0.1:7443"
+	recBin := httptest.NewRecorder()
+	h.ServeHTTP(recBin, reqBin)
+	// 404 is expected because no release binary is published in tmp release dir (must not be 426).
+	if recBin.Code == http.StatusUpgradeRequired {
+		t.Fatalf("expected direct mesh GET /v1/binary not to return 426, got %d: %s", recBin.Code, recBin.Body.String())
+	}
+
+	// 2. Other direct mesh HTTP routes are blocked with 426 Upgrade Required.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/overview"},
+		{http.MethodGet, "/v1/devices"},
+		{http.MethodPost, "/v1/sync"},
+		{http.MethodPost, "/v1/usage"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.RemoteAddr = office.IP + ":54321"
+		req.Host = "10.213.0.1:7443"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUpgradeRequired || !strings.Contains(rec.Body.String(), "https://"+domain) {
+			t.Fatalf("expected 426 with https://%s for direct mesh %s %s, got %d: %s", domain, tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Edge-proxied requests (loopback + EdgeToken + ClientIP) are allowed.
+	reqEdge := httptest.NewRequest(http.MethodGet, "/v1/overview", nil)
+	reqEdge.RemoteAddr = "127.0.0.1:54321"
+	reqEdge.Host = domain
+	reqEdge.Header.Set(tlsdns.HeaderEdgeToken, f.EdgeToken)
+	reqEdge.Header.Set(tlsdns.HeaderClientIP, office.IP)
+	reqEdge.Header.Set("X-Forwarded-Proto", "https")
+	recEdge := httptest.NewRecorder()
+	h.ServeHTTP(recEdge, reqEdge)
+	if recEdge.Code != http.StatusOK {
+		t.Fatalf("expected edge-proxied GET /v1/overview to succeed (200), got %d: %s", recEdge.Code, recEdge.Body.String())
+	}
+
+	// 4. Direct loopback requests (on lighthouse itself) are allowed.
+	reqLocal := httptest.NewRequest(http.MethodGet, "/v1/overview", nil)
+	reqLocal.RemoteAddr = "127.0.0.1:54321"
+	reqLocal.Host = "127.0.0.1:7443"
+	recLocal := httptest.NewRecorder()
+	h.ServeHTTP(recLocal, reqLocal)
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("expected direct loopback GET /v1/overview to succeed (200), got %d: %s", recLocal.Code, recLocal.Body.String())
 	}
 }

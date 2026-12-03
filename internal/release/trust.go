@@ -2,6 +2,7 @@ package release
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -14,21 +15,24 @@ import (
 )
 
 // trustJSON is the release trust anchor. Forks replace repo and keys with their own
-// (see `fleet release keygen`), then set the FLEET_RELEASE_SIGNING_KEY Actions secret.
+// (see `fleet release keygen`), then set the FLEET_RELEASE_SIGNING_KEY and
+// FLEET_RELEASE_SIGNING_KEY_MLDSA Actions secrets.
 //
 //go:embed trust.json
 var trustJSON []byte
 
 type trustFile struct {
-	Repo string   `json:"repo"`
-	Keys []string `json:"keys"`
+	Repo      string   `json:"repo"`
+	Keys      []string `json:"keys"`
+	MLDSAKeys []string `json:"mldsa_keys"`
 }
 
 var (
-	trustOnce sync.Once
-	trustRepo string
-	trustKeys []ed25519.PublicKey
-	trustErr  error
+	trustOnce      sync.Once
+	trustRepo      string
+	trustKeys      []ed25519.PublicKey
+	trustMLDSAKeys []*mldsa.PublicKey
+	trustErr       error
 
 	repoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 )
@@ -52,6 +56,14 @@ func loadTrust() {
 		}
 		trustKeys = append(trustKeys, pub)
 	}
+	for _, k := range tf.MLDSAKeys {
+		pub, err := ParseMLDSAPublicKey(k)
+		if err != nil {
+			trustErr = err
+			return
+		}
+		trustMLDSAKeys = append(trustMLDSAKeys, pub)
+	}
 }
 
 // TrustedRepo returns the GitHub owner/name that publishes signed releases.
@@ -67,6 +79,23 @@ func TrustedKeys() []ed25519.PublicKey {
 		return nil
 	}
 	return trustKeys
+}
+
+// TrustedMLDSAKeys returns the ML-DSA-87 public keys allowed to sign releases. It is empty on a malformed trust.json.
+func TrustedMLDSAKeys() []*mldsa.PublicKey {
+	trustOnce.Do(loadTrust)
+	if trustErr != nil {
+		return nil
+	}
+	return trustMLDSAKeys
+}
+
+// TrustedAnchor returns the compiled-in dual Ed25519 + ML-DSA-87 trust anchor.
+func TrustedAnchor() *TrustAnchor {
+	return &TrustAnchor{
+		Ed25519: TrustedKeys(),
+		MLDSA:   TrustedMLDSAKeys(),
+	}
 }
 
 // CurrentSeq returns the release Seq compiled into this binary, or 0 for local/dev builds.

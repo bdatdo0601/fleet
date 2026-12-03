@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -98,9 +99,9 @@ func TestPolicyAndRoute53Helpers(t *testing.T) {
 	}
 }
 
-func generateTestCAAndLeaf(t *testing.T, domain string, notAfter time.Time) (caDER, certDER, keyPEM []byte) {
+func generateTestCAAndLeafCurve(t *testing.T, domain string, notAfter time.Time, curve elliptic.Curve) (caDER, certDER, keyPEM []byte) {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +123,7 @@ func generateTestCAAndLeaf(t *testing.T, domain string, notAfter time.Time) (caD
 		t.Fatal(err)
 	}
 
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,9 +148,13 @@ func generateTestCAAndLeaf(t *testing.T, domain string, notAfter time.Time) (caD
 	return caDER, certDER, keyPEM
 }
 
+func generateTestCAAndLeaf(t *testing.T, domain string, notAfter time.Time) (caDER, certDER, keyPEM []byte) {
+	return generateTestCAAndLeafCurve(t, domain, notAfter, elliptic.P384())
+}
+
 func startFakeACMEServer(t *testing.T, domain string) *httptest.Server {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,5 +869,161 @@ func TestWaitChangeInSyncFailFastAndRenewNowTryLockAndProviderBackoff(t *testing
 	cp := CertPathsForDir("/tmp/custom-tls")
 	if cp.Fullchain != "/tmp/custom-tls/fullchain.pem" || cp.Privkey != "/tmp/custom-tls/privkey.pem" {
 		t.Fatalf("unexpected CertPathsForDir: %+v", cp)
+	}
+}
+
+func TestInspectCertMarksP256ForRenewal(t *testing.T) {
+	domain := "fleet.example.com"
+	tlsDir := t.TempDir()
+	caDER, certDER, keyPEM := generateTestCAAndLeafCurve(t, domain, time.Now().Add(80*24*time.Hour), elliptic.P256())
+	var chainBuf bytes.Buffer
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	if err := os.WriteFile(filepath.Join(tlsDir, "fullchain.pem"), chainBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "privkey.pem"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := InspectCert(tlsDir, domain, time.Now().UTC())
+	if !st.Exists || st.KeyAlgorithm != "ECDSA P-256" || !st.NeedsRenewal {
+		t.Fatalf("expected existing P-256 cert to need renewal with KeyAlgorithm ECDSA P-256, got %+v", st)
+	}
+}
+
+func TestEnsureCertGeneratesP384Keys(t *testing.T) {
+	domain := "fleet.example.com"
+	srv := startFakeACMEServer(t, domain)
+	tlsDir := filepath.Join(t.TempDir(), "tls")
+	var txtVal string
+	deps := ACMEDeps{
+		DirectoryURL: srv.URL + "/directory",
+		HTTPClient:   srv.Client(),
+		AWSBin:       "/opt/homebrew/bin/aws",
+		PollInterval: time.Millisecond,
+		RunCmd: func(_ string, args ...string) (string, string, error) {
+			if len(args) >= 2 && args[1] == "get-change" {
+				return `{"ChangeInfo":{"Id":"/change/C1","Status":"INSYNC"}}`, "", nil
+			}
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--change-batch" {
+					var batch struct {
+						Changes []struct {
+							Action            string `json:"Action"`
+							ResourceRecordSet struct {
+								ResourceRecords []struct {
+									Value string `json:"Value"`
+								} `json:"ResourceRecords"`
+							} `json:"ResourceRecordSet"`
+						} `json:"Changes"`
+					}
+					if err := json.Unmarshal([]byte(args[i+1]), &batch); err == nil && len(batch.Changes) > 0 && batch.Changes[0].Action == "UPSERT" && len(batch.Changes[0].ResourceRecordSet.ResourceRecords) > 0 {
+						txtVal = batch.Changes[0].ResourceRecordSet.ResourceRecords[0].Value
+					}
+				}
+			}
+			return `{"ChangeInfo":{"Id":"/change/C1","Status":"PENDING"}}`, "", nil
+		},
+		Dig: func(...string) ([]string, error) {
+			if txtVal == "" {
+				return nil, nil
+			}
+			return []string{txtVal}, nil
+		},
+	}
+
+	cfg := Config{Domain: domain, ZoneID: "Z0123ABC", Profile: "fleet-ddns", Nameservers: []string{"ns-1.awsdns.com"}}
+	renewed, status, err := EnsureCert(t.Context(), tlsDir, cfg, false, deps)
+	if err != nil {
+		t.Fatalf("EnsureCert failed: %v", err)
+	}
+	if !renewed || status.KeyAlgorithm != "ECDSA P-384" || status.NeedsRenewal {
+		t.Fatalf("expected P-384 issued cert without renewal needed, got renewed=%v status=%+v", renewed, status)
+	}
+
+	cp := CertPathsForDir(tlsDir)
+	for _, keyPath := range []string{cp.ProdAccountKey, cp.Privkey} {
+		raw, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", keyPath, err)
+		}
+		block, _ := pem.Decode(raw)
+		if block == nil {
+			t.Fatalf("invalid PEM in %s", keyPath)
+		}
+		k, err := x509.ParseECPrivateKey(block.Bytes)
+		if err != nil {
+			t.Fatalf("parse EC key %s: %v", keyPath, err)
+		}
+		if k.Curve != elliptic.P384() {
+			t.Fatalf("%s curve = %s, want P-384", keyPath, k.Curve.Params().Name)
+		}
+	}
+}
+
+func TestEdgeTLSConfigEnforcesPQAndTLS13(t *testing.T) {
+	domain := "fleet.example.com"
+	caDER, certDER, keyPEM := generateTestCAAndLeafCurve(t, domain, time.Now().Add(60*24*time.Hour), elliptic.P384())
+	var chainBuf bytes.Buffer
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	pair, err := tls.X509KeyPair(chainBuf.Bytes(), keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = EdgeTLSConfig(func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return &pair, nil
+	})
+	srv.StartTLS()
+	defer srv.Close()
+
+	addr := srv.Listener.Addr().String()
+
+	// TLS 1.2 must be rejected.
+	if c, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName: domain,
+		RootCAs:    roots,
+		MaxVersion: tls.VersionTLS12,
+	}); err == nil {
+		_ = c.Close()
+		t.Fatal("expected TLS 1.2 handshake to fail")
+	}
+
+	// Classical-only TLS 1.3 curves must be rejected.
+	if c, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName:       domain,
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+	}); err == nil {
+		_ = c.Close()
+		t.Fatal("expected classical-only TLS 1.3 handshake to fail")
+	}
+
+	// Post-quantum hybrid TLS 1.3 must succeed.
+	c, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName:       domain,
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+	if err != nil {
+		t.Fatalf("expected PQ TLS 1.3 handshake to succeed: %v", err)
+	}
+	st := c.ConnectionState()
+	_ = c.Close()
+	if st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("unexpected TLS state: version=%x curve=%v", st.Version, st.CurveID)
 	}
 }

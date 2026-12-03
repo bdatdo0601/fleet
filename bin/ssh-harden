@@ -19,6 +19,7 @@ cat >"$tmp" <<EOF
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
+KexAlgorithms mlkem768x25519-sha256,mlkem768nistp256-sha256,sntrup761x25519-sha512
 AllowUsers ${user}@${mesh}
 EOF
 sudo install -m 644 "$tmp" "$conf"

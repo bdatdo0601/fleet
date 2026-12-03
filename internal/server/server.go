@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -187,44 +188,87 @@ func hasEdgeProxyHeaders(r *http.Request) bool {
 		len(r.Header.Values("X-Forwarded-Proto")) > 0
 }
 
-func resolvePeerIP(r *http.Request, edgeToken string) (string, error) {
+func resolvePeerIP(r *http.Request, edgeToken string) (peerIP string, isLocal, viaEdge bool, err error) {
 	raw := clientIP(r.RemoteAddr)
 	addr, err := netip.ParseAddr(raw)
 	if err != nil || !addr.Unmap().IsLoopback() {
 		if err == nil && addr.IsValid() {
-			return addr.Unmap().String(), nil
+			return addr.Unmap().String(), false, false, nil
 		}
-		return raw, nil
+		return raw, false, false, nil
 	}
 	if !hasEdgeProxyHeaders(r) {
-		return addr.Unmap().String(), nil
+		return addr.Unmap().String(), true, false, nil
 	}
 	if edgeToken == "" {
-		return "", &core.FleetError{Msg: "edge proxy token is not configured", Status: http.StatusForbidden}
+		return "", false, false, &core.FleetError{Msg: "edge proxy token is not configured", Status: http.StatusForbidden}
 	}
 	gotTok := r.Header.Get(tlsdns.HeaderEdgeToken)
 	if len(gotTok) != len(edgeToken) || subtle.ConstantTimeCompare([]byte(gotTok), []byte(edgeToken)) != 1 {
-		return "", &core.FleetError{Msg: "invalid edge proxy token", Status: http.StatusForbidden}
+		return "", false, false, &core.FleetError{Msg: "invalid edge proxy token", Status: http.StatusForbidden}
 	}
 	fwd := strings.TrimSpace(r.Header.Get(tlsdns.HeaderClientIP))
 	fwdAddr, fErr := netip.ParseAddr(fwd)
 	if fErr != nil || !fwdAddr.IsValid() {
-		return "", &core.FleetError{Msg: "invalid forwarded client IP", Status: http.StatusForbidden}
+		return "", false, false, &core.FleetError{Msg: "invalid forwarded client IP", Status: http.StatusForbidden}
 	}
-	return fwdAddr.Unmap().String(), nil
+	return fwdAddr.Unmap().String(), false, true, nil
+}
+
+func httpsReadyChecker(fleet *core.Fleet) func() (string, bool) {
+	const ttl = 2 * time.Second
+	var mu sync.Mutex
+	var checkedAt time.Time
+	var cachedDomain string
+	var cachedReady bool
+	return func() (string, bool) {
+		if fleet == nil {
+			return "", false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now().UTC()
+		if !checkedAt.IsZero() && now.Sub(checkedAt) < ttl {
+			return cachedDomain, cachedReady
+		}
+		checkedAt = now
+		cfg, err := fleet.TLSConfig()
+		if err != nil || cfg == nil || strings.TrimSpace(cfg.Domain) == "" {
+			cachedDomain = ""
+			cachedReady = false
+			return "", false
+		}
+		st := tlsdns.InspectCert(paths.TLSDir(fleet.Root), cfg.Domain, now)
+		cachedDomain = cfg.Domain
+		cachedReady = st.Exists && st.Error == ""
+		return cachedDomain, cachedReady
+	}
+}
+
+func isBootstrapMeshRoute(r *http.Request) bool {
+	return r.Method == http.MethodGet && (r.URL.Path == "/v1/sync" || r.URL.Path == "/v1/binary")
 }
 
 func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+	httpsReady := httpsReadyChecker(fleet)
 	return func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("X-Frame-Options", "DENY")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 
-			peerIP, err := resolvePeerIP(r, fleet.EdgeToken)
+			peerIP, isLocal, viaEdge, err := resolvePeerIP(r, fleet.EdgeToken)
 			if err != nil {
 				handleError(w, r, err, quiet)
 				return
+			}
+			if !isLocal && !viaEdge {
+				if domain, ready := httpsReady(); ready && !isBootstrapMeshRoute(r) {
+					writeJSON(w, http.StatusUpgradeRequired, map[string]string{
+						"error": fmt.Sprintf("plaintext mesh HTTP is disabled; use https://%s", domain),
+					})
+					return
+				}
 			}
 			if !quiet {
 				_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", peerIP, r.Method, r.URL.RequestURI())

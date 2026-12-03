@@ -284,6 +284,20 @@ type EdgeOpts struct {
 	Logf        func(string, ...any)
 }
 
+// EdgeTLSConfig returns the post-quantum TLS 1.3 configuration used by `fleet edge`.
+func EdgeTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.SecP256r1MLKEM768,
+			tls.SecP384r1MLKEM1024,
+			tls.MLKEM1024,
+		},
+		GetCertificate: getCert,
+	}
+}
+
 // RunEdge runs the HTTPS reverse proxy and private mesh DNS server until ctx is canceled.
 func RunEdge(ctx context.Context, opts EdgeOpts) error {
 	if opts.UpstreamURL == "" {
@@ -321,10 +335,7 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    64 * 1024,
-		TLSConfig: &tls.Config{
-			MinVersion:     tls.VersionTLS12,
-			GetCertificate: loader.GetCertificate,
-		},
+		TLSConfig:         EdgeTLSConfig(loader.GetCertificate),
 	}
 	logf("fleet edge HTTPS listening on %s -> %s", opts.HTTPSAddr, opts.UpstreamURL)
 

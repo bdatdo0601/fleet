@@ -17,7 +17,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/version"
 )
 
-const releaseSigningKeyEnv = "FLEET_RELEASE_SIGNING_KEY"
+const (
+	releaseSigningKeyEnv      = "FLEET_RELEASE_SIGNING_KEY"
+	releaseMLDSASigningKeyEnv = "FLEET_RELEASE_SIGNING_KEY_MLDSA"
+)
 
 func cmdRelease(args []string, cio *IO) error {
 	if len(args) == 0 {
@@ -36,14 +39,31 @@ func cmdRelease(args []string, cio *IO) error {
 // cmdReleaseKeygen writes a new private signing key to a 0600 file and prints only the public key.
 func cmdReleaseKeygen(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("release keygen", flag.ContinueOnError)
-	out := fs.String("out", "", "write the private key (base64 ed25519 seed) to this new file (mode 0600)")
+	out := fs.String("out", "", "write the private key seed to this new file (mode 0600)")
+	alg := fs.String("alg", "ed25519", "signing algorithm (ed25519 or mldsa87)")
 	if _, err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if *out == "" {
-		return fmt.Errorf("usage: fleet release keygen --out PRIVATE_KEY_FILE")
+		return fmt.Errorf("usage: fleet release keygen [--alg ed25519|mldsa87] --out PRIVATE_KEY_FILE")
 	}
-	pub, priv, err := release.GenerateKey()
+	var (
+		pub, priv          string
+		err                error
+		trustField, envVar string
+	)
+	switch strings.ToLower(strings.TrimSpace(*alg)) {
+	case "ed25519":
+		pub, priv, err = release.GenerateKey()
+		trustField = "keys"
+		envVar = releaseSigningKeyEnv
+	case "mldsa87":
+		pub, priv, err = release.GenerateMLDSAKey()
+		trustField = "mldsa_keys"
+		envVar = releaseMLDSASigningKeyEnv
+	default:
+		return fmt.Errorf("unsupported algorithm %q (expected ed25519 or mldsa87)", *alg)
+	}
 	if err != nil {
 		return err
 	}
@@ -60,12 +80,12 @@ func cmdReleaseKeygen(args []string, cio *IO) error {
 	}
 	cio.printf("public key: %s\n", pub)
 	cio.printf("private key written to %s\n\n", *out)
-	cio.printf("Next:\n  1. Add the public key to internal/release/trust.json \"keys\".\n")
-	cio.printf("  2. gh secret set %s < %s\n  3. Delete %s after storing it in your password manager.\n", releaseSigningKeyEnv, *out, *out)
+	cio.printf("Next:\n  1. Add the public key to internal/release/trust.json %q.\n", trustField)
+	cio.printf("  2. gh secret set %s < %s\n  3. Delete %s after storing it in your password manager.\n", envVar, *out, *out)
 	return nil
 }
 
-// cmdReleaseSign writes manifest.json and manifest.json.sig for the fleet binaries in --dir (CI only).
+// cmdReleaseSign writes manifest.json, manifest.json.sig, and manifest.json.mldsa.sig for --dir (CI only).
 func cmdReleaseSign(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("release sign", flag.ContinueOnError)
 	dir := fs.String("dir", "", "directory holding fleet-darwin-arm64 and fleet-darwin-amd64")
@@ -76,11 +96,15 @@ func cmdReleaseSign(args []string, cio *IO) error {
 		return err
 	}
 	if *dir == "" || *commit == "" || *seq <= 0 || *builtAt == "" {
-		return fmt.Errorf("usage: fleet release sign --dir DIR --commit SHA --seq UNIX_TIME --built-at RFC3339 (key in $%s)", releaseSigningKeyEnv)
+		return fmt.Errorf("usage: fleet release sign --dir DIR --commit SHA --seq UNIX_TIME --built-at RFC3339 (keys in $%s and $%s)", releaseSigningKeyEnv, releaseMLDSASigningKeyEnv)
 	}
 	priv, err := release.ParsePrivateKey(os.Getenv(releaseSigningKeyEnv))
 	if err != nil {
 		return fmt.Errorf("%s: %w", releaseSigningKeyEnv, err)
+	}
+	mldsaPriv, err := release.ParseMLDSAPrivateKey(os.Getenv(releaseMLDSASigningKeyEnv))
+	if err != nil {
+		return fmt.Errorf("%s: %w", releaseMLDSASigningKeyEnv, err)
 	}
 	m := release.Manifest{
 		Schema:    release.SchemaVersion,
@@ -107,14 +131,24 @@ func cmdReleaseSign(args []string, cio *IO) error {
 	}
 	mBytes = append(mBytes, '\n')
 	sig := release.Sign(mBytes, priv)
+	mldsaSig, err := release.SignMLDSA(mBytes, mldsaPriv)
+	if err != nil {
+		return err
+	}
 	pub, _ := priv.Public().(ed25519.PublicKey)
-	if _, err := release.VerifyWithKeys(mBytes, sig, nil); err != nil {
-		return fmt.Errorf("signed manifest does not verify against internal/release/trust.json (is public key %s listed?): %w", base64.StdEncoding.EncodeToString(pub), err)
+	if _, err := release.VerifyWithKeys(mBytes, sig, mldsaSig, nil); err != nil {
+		return fmt.Errorf("signed manifest does not verify against internal/release/trust.json (ed25519=%s mldsa=%s): %w",
+			base64.StdEncoding.EncodeToString(pub),
+			base64.StdEncoding.EncodeToString(mldsaPriv.PublicKey().Bytes()),
+			err)
 	}
 	if err := os.WriteFile(filepath.Join(*dir, release.ManifestFile), mBytes, 0o644); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(*dir, release.SignatureFile), []byte(sig+"\n"), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(*dir, release.MLDSASignatureFile), []byte(mldsaSig+"\n"), 0o644); err != nil {
 		return err
 	}
 	cio.printf("signed release %s (seq %d) in %s\n", m.ShortCommit(), m.Seq, *dir)

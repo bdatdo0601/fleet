@@ -3,8 +3,10 @@ package tlsdns
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -46,6 +48,7 @@ type CertStatus struct {
 	Domain        string   `json:"domain,omitempty"`
 	SANs          []string `json:"sans,omitempty"`
 	Issuer        string   `json:"issuer,omitempty"`
+	KeyAlgorithm  string   `json:"key_algorithm,omitempty"`
 	NotBefore     string   `json:"not_before,omitempty"`
 	NotAfter      string   `json:"not_after,omitempty"`
 	DaysRemaining int      `json:"days_remaining"`
@@ -86,6 +89,31 @@ func (d ACMEDeps) directoryURL(staging bool) string {
 func (d ACMEDeps) logf(format string, args ...any) {
 	if d.Logf != nil {
 		d.Logf(format, args...)
+	}
+}
+
+func leafKeyAlgorithm(pub crypto.PublicKey) string {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		if k.Curve != nil && k.Curve.Params().Name != "" {
+			return "ECDSA " + k.Curve.Params().Name
+		}
+		return "ECDSA"
+	case *mldsa.PublicKey:
+		return "ML-DSA"
+	default:
+		return fmt.Sprintf("%T", pub)
+	}
+}
+
+func isStrongLeafKey(pub crypto.PublicKey) bool {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		return k.Curve == elliptic.P384() || k.Curve == elliptic.P521()
+	case *mldsa.PublicKey:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -135,6 +163,7 @@ func InspectCert(tlsDir, expectedDomain string, now time.Time) CertStatus {
 	if st.Issuer == "" && len(leaf.Issuer.Organization) > 0 {
 		st.Issuer = leaf.Issuer.Organization[0]
 	}
+	st.KeyAlgorithm = leafKeyAlgorithm(leaf.PublicKey)
 	st.NotBefore = leaf.NotBefore.UTC().Format(time.RFC3339)
 	st.NotAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
 	st.DaysRemaining = days
@@ -148,7 +177,7 @@ func InspectCert(tlsDir, expectedDomain string, now time.Time) CertStatus {
 		}
 		st.Domain = expectedDomain
 	}
-	st.NeedsRenewal = rem < RenewBefore || now.Before(leaf.NotBefore)
+	st.NeedsRenewal = rem < RenewBefore || now.Before(leaf.NotBefore) || !isStrongLeafKey(leaf.PublicKey)
 	return st
 }
 
@@ -166,7 +195,7 @@ func loadOrCreateAccountKey(path string) (*ecdsa.PrivateKey, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +339,7 @@ func EnsureCert(ctx context.Context, tlsDir string, cfg Config, force bool, deps
 	if err != nil {
 		return false, cur, fmt.Errorf("wait ACME order: %w", err)
 	}
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return false, cur, err
 	}

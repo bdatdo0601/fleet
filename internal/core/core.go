@@ -3,7 +3,6 @@ package core
 
 import (
 	"cmp"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -64,12 +63,13 @@ type SyncResult struct {
 	Cert      string  `json:"cert"`
 	Config    *string `json:"config"`
 	DNSDomain string  `json:"dns_domain,omitempty"`
-	// ReleaseManifest and ReleaseSignature relay the CI-signed release verbatim. Clients verify the
-	// signature themselves against their compiled-in trust anchor; the lighthouse is only a mirror.
-	ReleaseManifest  string        `json:"release_manifest,omitempty"`
-	ReleaseSignature string        `json:"release_signature,omitempty"`
-	BinaryVersion    string        `json:"binary_version,omitempty"`
-	SyncedSkills     []SyncedSkill `json:"synced_skills,omitempty"`
+	// ReleaseManifest, ReleaseSignature, and ReleaseMLDSASignature relay the CI-signed release verbatim.
+	// Clients verify the signatures themselves against their compiled-in trust anchor; the lighthouse is only a mirror.
+	ReleaseManifest       string        `json:"release_manifest,omitempty"`
+	ReleaseSignature      string        `json:"release_signature,omitempty"`
+	ReleaseMLDSASignature string        `json:"release_mldsa_signature,omitempty"`
+	BinaryVersion         string        `json:"binary_version,omitempty"`
+	SyncedSkills          []SyncedSkill `json:"synced_skills,omitempty"`
 }
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
@@ -167,8 +167,8 @@ type Fleet struct {
 	Events            *events.Bus
 	Assistant         *assistant.Engine
 	EdgeToken         string
-	// ReleaseKeys overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedKeys().
-	ReleaseKeys      []ed25519.PublicKey
+	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
+	ReleaseAnchor    *release.TrustAnchor
 	approveMu        sync.Mutex
 	spawnMu          sync.Mutex
 	IdentifyOverride func(peerIP string) *registry.Device // optional hook for tests
@@ -744,9 +744,9 @@ func IsPersonalDevice(dev *registry.Device) bool {
 }
 
 // ReadRelease loads and re-verifies the signed release published in paths.ReleaseDir().
-// It returns a nil manifest when nothing is published yet.
-func (f *Fleet) ReadRelease() (*release.Manifest, []byte, string, error) {
-	return release.ReadPublished(paths.ReleaseDir(), f.ReleaseKeys)
+// It returns nil when nothing is published yet.
+func (f *Fleet) ReadRelease() (*release.Published, error) {
+	return release.ReadPublished(paths.ReleaseDir(), f.ReleaseAnchor)
 }
 
 // BinaryForPlatform returns the path, SHA-256 hex, and version for osName/archName if published.
@@ -757,13 +757,14 @@ func (f *Fleet) BinaryForPlatform(osName, archName string) (string, string, stri
 	if archName != "arm64" && archName != "amd64" {
 		return "", "", "", newFleetErr(fmt.Sprintf("unsupported arch %q", archName), 400)
 	}
-	m, _, _, err := f.ReadRelease()
+	pub, err := f.ReadRelease()
 	if err != nil {
 		return "", "", "", err
 	}
-	if m == nil {
+	if pub == nil || pub.Manifest == nil {
 		return "", "", "", newFleetErr("no signed release published on lighthouse", 404)
 	}
+	m := pub.Manifest
 	key := release.FleetArtifactKey(osName, archName)
 	entry, ok := m.Artifact(key)
 	if !ok {
@@ -803,9 +804,10 @@ func (f *Fleet) Sync(dev *registry.Device, clientVersion, osName, archName strin
 	if osName != "" && archName != "" {
 		if _, _, ver, err := f.BinaryForPlatform(osName, archName); err == nil {
 			res.BinaryVersion = ver
-			if _, mBytes, sig, rErr := f.ReadRelease(); rErr == nil && len(mBytes) > 0 {
-				res.ReleaseManifest = string(mBytes)
-				res.ReleaseSignature = sig
+			if pub, rErr := f.ReadRelease(); rErr == nil && pub != nil && len(pub.ManifestBytes) > 0 {
+				res.ReleaseManifest = string(pub.ManifestBytes)
+				res.ReleaseSignature = pub.Signature
+				res.ReleaseMLDSASignature = pub.MLDSASignature
 			}
 		}
 	}

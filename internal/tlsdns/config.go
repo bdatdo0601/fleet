@@ -50,8 +50,8 @@ func CertPathsForDir(tlsDir string) Paths {
 		Dir:               tlsDir,
 		Fullchain:         filepath.Join(tlsDir, "fullchain.pem"),
 		Privkey:           filepath.Join(tlsDir, "privkey.pem"),
-		ProdAccountKey:    filepath.Join(tlsDir, "account.key"),
-		StagingAccountKey: filepath.Join(tlsDir, "account-staging.key"),
+		ProdAccountKey:    filepath.Join(tlsDir, "account-p384.key"),
+		StagingAccountKey: filepath.Join(tlsDir, "account-staging-p384.key"),
 	}
 }
 

@@ -2,7 +2,6 @@ package release
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -32,17 +31,26 @@ type Fetcher struct {
 	Repo string
 	// AllowHTTP permits http:// URLs (tests only).
 	AllowHTTP bool
-	// Keys overrides the compiled-in trust anchor (tests only); nil uses TrustedKeys().
-	Keys []ed25519.PublicKey
+	// Anchor overrides the compiled-in trust anchor (tests only); nil uses TrustedAnchor().
+	Anchor *TrustAnchor
 }
 
 // Latest is the verified latest release.
 type Latest struct {
-	Tag           string
-	Manifest      *Manifest
-	ManifestBytes []byte
-	Signature     string
-	assetURLs     map[string]string
+	Tag            string
+	Manifest       *Manifest
+	ManifestBytes  []byte
+	Signature      string
+	MLDSASignature string
+	assetURLs      map[string]string
+}
+
+// Published holds a verified release loaded from a local directory.
+type Published struct {
+	Manifest       *Manifest
+	ManifestBytes  []byte
+	Signature      string
+	MLDSASignature string
 }
 
 // AssetURL returns the download URL for a release asset file name.
@@ -149,8 +157,9 @@ func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
 	}
 	mURL, ok1 := urls[ManifestFile]
 	sURL, ok2 := urls[SignatureFile]
-	if !ok1 || !ok2 {
-		return nil, fmt.Errorf("release %s is missing %s or %s", rel.TagName, ManifestFile, SignatureFile)
+	msURL, ok3 := urls[MLDSASignatureFile]
+	if !ok1 || !ok2 || !ok3 {
+		return nil, fmt.Errorf("release %s is missing %s, %s, or %s", rel.TagName, ManifestFile, SignatureFile, MLDSASignatureFile)
 	}
 	mBytes, err := f.getSmall(ctx, mURL, "application/octet-stream")
 	if err != nil {
@@ -160,11 +169,22 @@ func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := VerifyWithKeys(mBytes, string(sig), f.Keys)
+	mldsaSig, err := f.getSmall(ctx, msURL, "application/octet-stream")
+	if err != nil {
+		return nil, err
+	}
+	m, err := VerifyWithKeys(mBytes, string(sig), string(mldsaSig), f.Anchor)
 	if err != nil {
 		return nil, fmt.Errorf("release %s: %w", rel.TagName, err)
 	}
-	return &Latest{Tag: rel.TagName, Manifest: m, ManifestBytes: mBytes, Signature: strings.TrimSpace(string(sig)), assetURLs: urls}, nil
+	return &Latest{
+		Tag:            rel.TagName,
+		Manifest:       m,
+		ManifestBytes:  mBytes,
+		Signature:      strings.TrimSpace(string(sig)),
+		MLDSASignature: strings.TrimSpace(string(mldsaSig)),
+		assetURLs:      urls,
+	}, nil
 }
 
 // DownloadArtifact streams rawURL into dst (created 0755 in dst's directory) and verifies want's size and SHA-256.
@@ -241,23 +261,32 @@ func FileMatches(path string, want Artifact) bool {
 	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want.SHA256)
 }
 
-// ReadPublished loads and re-verifies the release published in dir against keys (nil: compiled-in).
-// It returns a nil manifest and nil error when nothing is published yet.
-func ReadPublished(dir string, keys []ed25519.PublicKey) (*Manifest, []byte, string, error) {
+// ReadPublished loads and re-verifies the release published in dir against anchor (nil: compiled-in).
+// It returns (nil, nil) when nothing is published yet.
+func ReadPublished(dir string, anchor *TrustAnchor) (*Published, error) {
 	mBytes, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, "", nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, nil, "", err
+		return nil, err
 	}
 	sig, err := os.ReadFile(filepath.Join(dir, SignatureFile))
 	if err != nil {
-		return nil, nil, "", err
+		return nil, err
 	}
-	m, err := VerifyWithKeys(mBytes, string(sig), keys)
+	mldsaSig, err := os.ReadFile(filepath.Join(dir, MLDSASignatureFile))
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("published release in %s: %w", dir, err)
+		return nil, err
 	}
-	return m, mBytes, strings.TrimSpace(string(sig)), nil
+	m, err := VerifyWithKeys(mBytes, string(sig), string(mldsaSig), anchor)
+	if err != nil {
+		return nil, fmt.Errorf("published release in %s: %w", dir, err)
+	}
+	return &Published{
+		Manifest:       m,
+		ManifestBytes:  mBytes,
+		Signature:      strings.TrimSpace(string(sig)),
+		MLDSASignature: strings.TrimSpace(string(mldsaSig)),
+	}, nil
 }
