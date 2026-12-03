@@ -340,3 +340,114 @@ func TestClaudePTYFallbackApprovalAndStandaloneDisabled(t *testing.T) {
 		t.Fatalf("expected capability_unsupported for agy:app remote_approve, got %+v", agyErr)
 	}
 }
+
+func TestClaudePTYTailAndCustomAnswerOption(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	var sentCmds [][]string
+	captureScreen := ""
+
+	d, err := New(Opts{
+		Device:              "mbpppf2",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		ProbeSocketFn:       func(string) bool { return false },
+		RunCmdFn: func(_ context.Context, cmd []string) (int, string) {
+			sentCmds = append(sentCmds, cmd)
+			return 0, ""
+		},
+		RunCaptureCmdFn: func(_ context.Context, _ []string) (string, string, int) {
+			return captureScreen, "", 0
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Stale prompt lines >40 lines up in scrollback must not trigger false-positive prompt detection.
+	var staleLines []string
+	staleLines = append(staleLines, "Allow git push? [y/n]")
+	for range 50 {
+		staleLines = append(staleLines, "building target...")
+	}
+	staleLines = append(staleLines, "done")
+	captureScreen = strings.Join(staleLines, "\n")
+
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "PermissionRequest",
+		RawID:      "cl-tail",
+		CWD:        t.TempDir(),
+		RexSession: "claude-work",
+		RexBlock:   "blk-1",
+		State:      "waiting_permission",
+		PendingAction: map[string]string{
+			"kind":   "permission",
+			"tool":   "Bash",
+			"detail": "git push",
+		},
+	})
+	_, tailErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
+		SessionID: "mbpppf2:claude:cl-tail",
+		Harness:   "claude",
+		Backend:   agents.BackendRex,
+		FullRawID: "cl-tail",
+		Decision:  agents.DecisionApprove,
+	})
+	if tailErr == nil || tailErr.Code != agents.ErrCodeActionResolved {
+		t.Fatalf("expected action_already_resolved when prompt is >40 lines above tail, got %+v", tailErr)
+	}
+
+	// 2. Free-text answer on Claude AskUserQuestion menu selects "Type something." option first, then sends answer + enter.
+	captureScreen = strings.Join([]string{
+		"How should we review the last commit?",
+		"❯ 1. Run local review",
+		"  2. Push with SKIP_REVIEW_PR",
+		"  3. Type something.",
+	}, "\n")
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "PreToolUse",
+		RawID:   "cl-tail",
+		State:   "waiting_question",
+		PendingAction: map[string]string{
+			"kind":    "question",
+			"tool":    "AskUserQuestion",
+			"detail":  "How should we review the last commit?",
+			"options": `["Run local review","Push with SKIP_REVIEW_PR"]`,
+		},
+	})
+	d.mu.Lock()
+	qActionID := d.sessions["cl-tail"].pendingAction["action_id"]
+	d.mu.Unlock()
+
+	sentCmds = nil
+	res, respErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
+		SessionID: "mbpppf2:claude:cl-tail",
+		Harness:   "claude",
+		Backend:   agents.BackendRex,
+		FullRawID: "cl-tail",
+		ActionID:  qActionID,
+		Decision:  agents.DecisionAnswer,
+		Answer:    "Use codex review",
+	})
+	if respErr != nil || !res.Accepted || res.Via != "rex_pty" {
+		t.Fatalf("expected rex_pty answer delivery, got res=%+v err=%+v", res, respErr)
+	}
+	wantCmds := [][]string{
+		{"rex", "send", "-s", "claude-work", "-b", "blk-1", "3"},
+		{"rex", "send", "-s", "claude-work", "-b", "blk-1", "Use codex review"},
+		{"rex", "send-key", "-s", "claude-work", "-b", "blk-1", "enter"},
+	}
+	if len(sentCmds) != len(wantCmds) {
+		t.Fatalf("expected %d rex commands, got %+v", len(wantCmds), sentCmds)
+	}
+	for i := range wantCmds {
+		if strings.Join(sentCmds[i], "\x00") != strings.Join(wantCmds[i], "\x00") {
+			t.Fatalf("cmd[%d] = %+v, want %+v", i, sentCmds[i], wantCmds[i])
+		}
+	}
+}

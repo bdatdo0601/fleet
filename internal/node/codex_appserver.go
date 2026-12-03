@@ -340,6 +340,8 @@ func (c *codexAppServerClient) handleServerRequest(msg codexRPCMsg) {
 	}
 
 	c.daemon.mu.Lock()
+	var persistSeq uint64
+	var persistData []byte
 	ts, ok := c.daemon.sessions[threadID]
 	if ok {
 		prevState := ts.state
@@ -355,8 +357,10 @@ func (c *codexAppServerClient) handleServerRequest(msg codexRPCMsg) {
 				"new_state": state,
 			},
 		})
+		persistSeq, persistData = c.daemon.snapshotPersistLocked()
 	}
 	c.daemon.mu.Unlock()
+	c.daemon.writePersistedSessions(persistSeq, persistData)
 }
 
 func classifyCodexServerRequest(method string, params map[string]any, actionID string) (string, map[string]string) {
@@ -823,6 +827,8 @@ func buildCodexElicitationResponse(p agents.NodeRespondPendingParams) any {
 
 func (d *Daemon) clearPendingActionOptimistic(rawID string) {
 	d.mu.Lock()
+	var persistSeq uint64
+	var persistData []byte
 	if ts, ok := d.sessions[rawID]; ok && agents.IsWaitingState(ts.state) {
 		prev := ts.state
 		ts.state = "working"
@@ -834,12 +840,16 @@ func (d *Daemon) clearPendingActionOptimistic(rawID string) {
 			Summary:   "state -> working",
 			Payload:   map[string]any{"old_state": prev, "new_state": "working"},
 		})
+		persistSeq, persistData = d.snapshotPersistLocked()
 	}
 	d.mu.Unlock()
+	d.writePersistedSessions(persistSeq, persistData)
 }
 
 func (d *Daemon) clearPendingActionIfMatch(rawID, actionID string) {
 	d.mu.Lock()
+	var persistSeq uint64
+	var persistData []byte
 	if ts, ok := d.sessions[rawID]; ok && agents.IsWaitingState(ts.state) {
 		if ts.pendingAction["action_id"] == actionID {
 			prev := ts.state
@@ -852,7 +862,9 @@ func (d *Daemon) clearPendingActionIfMatch(rawID, actionID string) {
 				Summary:   "state -> working (resolved elsewhere)",
 				Payload:   map[string]any{"old_state": prev, "new_state": "working"},
 			})
+			persistSeq, persistData = d.snapshotPersistLocked()
 		}
 	}
 	d.mu.Unlock()
+	d.writePersistedSessions(persistSeq, persistData)
 }

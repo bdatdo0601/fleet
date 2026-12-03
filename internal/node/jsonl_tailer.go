@@ -94,15 +94,18 @@ func (d *Daemon) PollTranscriptStreams(_ context.Context) {
 			d.mu.Unlock()
 			continue
 		}
+		metaChanged := false
 		pt := cur.ensureProgressLocked()
 		pt.tailPath = path
 		pt.tailOffset = nextOffset
 		if cur.transcriptPath == "" {
 			cur.transcriptPath = path
+			metaChanged = true
 		}
 		for _, dl := range deltas {
 			if dl.Title != "" && cur.title == "" {
 				cur.title = dl.Title
+				metaChanged = true
 			}
 			pt.applyDelta(dl, now)
 		}
@@ -119,7 +122,13 @@ func (d *Daemon) PollTranscriptStreams(_ context.Context) {
 				Summary:   sum,
 			})
 		}
+		var persistSeq uint64
+		var persistData []byte
+		if metaChanged {
+			persistSeq, persistData = d.snapshotPersistLocked()
+		}
 		d.mu.Unlock()
+		d.writePersistedSessions(persistSeq, persistData)
 	}
 }
 

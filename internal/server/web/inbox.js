@@ -244,7 +244,7 @@ function renderAgentCard(ag, ctx, onChanged) {
     try {
       const parsed = JSON.parse(ag.pending_action.options);
       if (Array.isArray(parsed)) {
-        questionOptions = parsed.slice(0, 3);
+        questionOptions = parsed.slice(0, 4);
       }
     } catch {
       questionOptions = [];
@@ -268,6 +268,15 @@ function renderAgentCard(ag, ctx, onChanged) {
         }),
       );
     });
+  } else if (remoteApproveOK && ag.state === "waiting_question") {
+    actionNodes.push(
+      el("button", {
+        type: "button",
+        className: "btn btn-sm btn-primary",
+        text: "Answer",
+        onclick: () => openAgentInspectModal(ag.session_id, () => onChanged()),
+      }),
+    );
   } else if (isWaiting && !remoteApproveOK) {
     const uiHint = ((ag.effective_capabilities || ag.capabilities || {}).remote_ui || "provider app").replace(/_/g, " ");
     actionNodes.push(badge(`Approve in ${uiHint}`, "neutral"));

@@ -126,6 +126,7 @@ func cmdNodeRun(args []string, cio *IO) error {
 	defer release()
 
 	d, err := node.New(node.Opts{
+		StateDir:       paths.NodeLocalStateDir(),
 		DefaultBackend: backend,
 		DefaultPolicy:  pol,
 		Stdout:         cio.Stdout,

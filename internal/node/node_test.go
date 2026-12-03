@@ -453,6 +453,7 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 		APIURL:            srv.URL,
 		SocketPath:        testNodeSocketPath(t),
 		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+		ListAgyAppFn:      func() []session.AgyAppSessionInfo { return nil },
 		ReconcileInterval: time.Hour,
 		HeartbeatInterval: 40 * time.Millisecond,
 	})
@@ -510,7 +511,7 @@ func TestDaemonHandleRPCSpawnAlreadyExistsReturns409Status(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gen, _ := d.openOutbox()
+	gen := d.openOutbox()
 	params, _ := json.Marshal(agents.NodeSpawnParams{
 		Harness:  "codex",
 		Backend:  agents.BackendRex,
@@ -793,5 +794,325 @@ func TestParseBackgroundChildren(t *testing.T) {
 	got := parseBackgroundChildren(psOutput, 51776)
 	if len(got) != 1 || got[0] != "while pgrep -f run_packet.py; do sleep 15; done" {
 		t.Fatalf("unexpected parsed background children: %+v", got)
+	}
+}
+
+func TestDaemonPersistsLiveSessionsAcrossRestart(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	stateDir := t.TempDir()
+	livePID := 42424
+	deadPID := 99999
+
+	d1, err := New(Opts{
+		Device:              "mbpppf2",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatalf("New d1: %v", err)
+	}
+
+	d1.ProcessHook(t.Context(), HookEnvelope{
+		Harness:      "claude",
+		Backend:      agents.BackendRex,
+		Event:        "PreToolUse",
+		RawID:        "cl-live",
+		PID:          &livePID,
+		CWD:          t.TempDir(),
+		Name:         "joe",
+		RexSession:   "claude-joe",
+		RexBlock:     "blk-live",
+		ClaudeSocket: "/tmp/claude-joe.sock",
+		ClaudeToken:  "tok-secret",
+		State:        "waiting_question",
+		PendingAction: map[string]string{
+			"kind":    "question",
+			"tool":    "AskUserQuestion",
+			"detail":  "How should we proceed?",
+			"options": `["Option A","Option B"]`,
+		},
+	})
+	d1.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "SessionStart",
+		RawID:   "cl-dead",
+		PID:     &deadPID,
+		CWD:     t.TempDir(),
+		State:   "working",
+	})
+
+	statePath := filepath.Join(stateDir, "sessions.json")
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("expected persisted sessions file at %s: %v", statePath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 permissions on %s, got %o", statePath, perm)
+	}
+
+	var mu sync.Mutex
+	var snapshots []agents.NodeSnapshot
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, upErr := ws.Upgrade(w, r)
+		if upErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			raw, readErr := conn.ReadText(r.Context())
+			if readErr != nil {
+				return
+			}
+			var f agents.NodeFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			if f.Type == "snapshot" && f.Snapshot != nil {
+				mu.Lock()
+				snapshots = append(snapshots, *f.Snapshot)
+				mu.Unlock()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sockPath := filepath.Join(os.TempDir(), "fn-restart-"+t.Name()[:10]+".sock")
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	agyDir := t.TempDir()
+	d2, err := New(Opts{
+		Device:              "mbpppf2",
+		APIURL:              srv.URL,
+		SocketPath:          sockPath,
+		StateDir:            stateDir,
+		ReconcileInterval:   time.Hour,
+		AgentAPIBin:         "/bin/echo",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		ProbeSocketFn:       func(p string) bool { return p == "/tmp/claude-joe.sock" },
+		PIDAliveFn:          func(pid int) bool { return pid == livePID },
+		ListAgyAppFn: func() []session.AgyAppSessionInfo {
+			return []session.AgyAppSessionInfo{{Name: "agy-seed", ConversationID: "agy-conv-1", Directory: agyDir}}
+		},
+		CheckAgyStatusFn: func(_ string) (session.AgyConversationStatus, error) {
+			return session.AgyConversationStatus{Title: "Seeded Agy"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New d2: %v", err)
+	}
+
+	ctx := t.Context()
+	go func() { _ = d2.Run(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var firstSnap agents.NodeSnapshot
+	gotSnap := false
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		if len(snapshots) > 0 {
+			firstSnap = snapshots[0]
+			gotSnap = true
+		}
+		mu.Unlock()
+		if gotSnap {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !gotSnap {
+		t.Fatal("timed out waiting for initial FullSync snapshot after restart")
+	}
+	if !firstSnap.FullSync {
+		t.Fatalf("expected initial snapshot FullSync=true, got %+v", firstSnap)
+	}
+
+	byID := map[string]agents.SessionSnapshot{}
+	for _, s := range firstSnap.Sessions {
+		byID[s.RawID] = s
+	}
+	if _, ok := byID["cl-dead"]; ok {
+		t.Fatalf("expected dead PID session cl-dead to be pruned before FullSync, got %+v", byID)
+	}
+	liveSnap, ok := byID["cl-live"]
+	if !ok {
+		t.Fatalf("expected restored live session cl-live in initial FullSync, got %+v", byID)
+	}
+	if liveSnap.Name != "joe" || liveSnap.State != "waiting_question" || liveSnap.PendingAction["tool"] != "AskUserQuestion" || liveSnap.PendingAction["action_id"] != "cl-live:1" {
+		t.Fatalf("unexpected restored cl-live snapshot: %+v", liveSnap)
+	}
+	if _, ok := byID["agy-conv-1"]; !ok {
+		t.Fatalf("expected seeded antigravity:app session in initial FullSync, got %+v", byID)
+	}
+
+	d2.mu.Lock()
+	restored := d2.sessions["cl-live"]
+	_, stillHasDead := d2.sessions["cl-dead"]
+	d2.mu.Unlock()
+	if stillHasDead {
+		t.Fatal("expected cl-dead removed from d2.sessions")
+	}
+	if restored == nil || restored.rexSession != "claude-joe" || restored.rexBlock != "blk-live" || restored.claudeToken != "tok-secret" || restored.actionSeq != 1 {
+		t.Fatalf("expected restored internal metadata, got %+v", restored)
+	}
+}
+
+func TestDaemonNotificationDoesNotClobberWaitingPrompt(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	d, err := New(Opts{
+		Device:              "mbpppf2",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.openOutbox()
+	d.mu.Lock()
+	d.out = nil
+	d.mu.Unlock()
+
+	// 1. AskUserQuestion (PreToolUse -> duplicate PermissionRequest -> Notification:permission_prompt).
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "PreToolUse",
+		RawID:   "cl-q",
+		CWD:     t.TempDir(),
+		State:   "waiting_question",
+		PendingAction: map[string]string{
+			"kind":    "question",
+			"tool":    "AskUserQuestion",
+			"detail":  "How to review?",
+			"options": `["Option A","Option B"]`,
+		},
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "PermissionRequest",
+		RawID:   "cl-q",
+		State:   "waiting_question",
+		PendingAction: map[string]string{
+			"kind":   "question",
+			"tool":   "AskUserQuestion",
+			"detail": "How to review?",
+		},
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "Notification",
+		RawID:   "cl-q",
+		State:   "waiting_permission",
+		PendingAction: map[string]string{
+			"kind":   "permission",
+			"detail": "Claude needs your permission",
+			"event":  "Notification:permission_prompt",
+		},
+	})
+
+	d.mu.Lock()
+	qTS := d.sessions["cl-q"]
+	qFrames := len(d.out)
+	d.out = nil
+	d.mu.Unlock()
+	if qTS.state != "waiting_question" {
+		t.Fatalf("expected cl-q to remain waiting_question, got %q", qTS.state)
+	}
+	if qTS.pendingAction["tool"] != "AskUserQuestion" || qTS.pendingAction["detail"] != "How to review?" || qTS.pendingAction["action_id"] != "cl-q:1" {
+		t.Fatalf("expected cl-q pendingAction preserved, got %+v", qTS.pendingAction)
+	}
+	if qFrames != 1 {
+		t.Fatalf("expected exactly 1 enqueued event for cl-q, got %d", qFrames)
+	}
+
+	// Notification:idle_prompt must still clear waiting_question to idle.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "Notification",
+		RawID:      "cl-q",
+		State:      "idle",
+		StopReason: "end_turn",
+	})
+	d.mu.Lock()
+	qStateAfterIdle := d.sessions["cl-q"].state
+	qPendingAfterIdle := d.sessions["cl-q"].pendingAction
+	d.out = nil
+	d.mu.Unlock()
+	if qStateAfterIdle != "idle" || qPendingAfterIdle != nil {
+		t.Fatalf("expected Notification:idle_prompt to clear waiting_question, got state=%q pending=%+v", qStateAfterIdle, qPendingAfterIdle)
+	}
+
+	// 2. PermissionRequest(Bash) followed by generic Notification:permission_prompt preserves Bash tool/detail.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "PermissionRequest",
+		RawID:   "cl-p",
+		CWD:     t.TempDir(),
+		State:   "waiting_permission",
+		PendingAction: map[string]string{
+			"kind":   "permission",
+			"tool":   "Bash",
+			"detail": "git push",
+		},
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "Notification",
+		RawID:   "cl-p",
+		State:   "waiting_permission",
+		PendingAction: map[string]string{
+			"kind":   "permission",
+			"detail": "Claude needs your permission",
+			"event":  "Notification:permission_prompt",
+		},
+	})
+	d.mu.Lock()
+	pTS := d.sessions["cl-p"]
+	pFrames := len(d.out)
+	d.out = nil
+	d.mu.Unlock()
+	if pTS.pendingAction["tool"] != "Bash" || pTS.pendingAction["detail"] != "git push" || pTS.pendingAction["action_id"] != "cl-p:1" {
+		t.Fatalf("expected Bash pendingAction preserved, got %+v", pTS.pendingAction)
+	}
+	if pFrames != 1 {
+		t.Fatalf("expected 1 enqueued event for cl-p, got %d", pFrames)
+	}
+
+	// 3. Notification:permission_prompt from working still acts as fallback transition.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "SessionStart",
+		RawID:   "cl-fallback",
+		CWD:     t.TempDir(),
+		State:   "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude",
+		Backend: agents.BackendRex,
+		Event:   "Notification",
+		RawID:   "cl-fallback",
+		State:   "waiting_permission",
+		PendingAction: map[string]string{
+			"kind":   "permission",
+			"detail": "Claude needs your permission",
+		},
+	})
+	d.mu.Lock()
+	fbState := d.sessions["cl-fallback"].state
+	d.mu.Unlock()
+	if fbState != "waiting_permission" {
+		t.Fatalf("expected working -> waiting_permission fallback, got %q", fbState)
 	}
 }

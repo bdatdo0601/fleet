@@ -103,7 +103,7 @@ func (d *Daemon) runCaptureCmd(ctx context.Context, cmd []string) (stdout, stder
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	c := exec.CommandContext(runCtx, cmd[0], cmd[1:]...)
+	c := exec.CommandContext(runCtx, resolveCommandBinary(cmd[0]), cmd[1:]...)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
@@ -128,6 +128,17 @@ func rexScopeFlags(tgt ptyTarget) []string {
 	return flags
 }
 
+func tailLines(s string, maxLines int) string {
+	if maxLines <= 0 || s == "" {
+		return strings.TrimSpace(s)
+	}
+	lines := strings.Split(strings.TrimRight(s, "\r\n"), "\n")
+	if len(lines) <= maxLines {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(strings.Join(lines[len(lines)-maxLines:], "\n"))
+}
+
 func (d *Daemon) capturePTYTail(ctx context.Context, tgt ptyTarget) (string, error) {
 	var cmd []string
 	switch tgt.backend {
@@ -142,55 +153,69 @@ func (d *Daemon) capturePTYTail(ctx context.Context, tgt ptyTarget) (string, err
 	if rc != 0 {
 		return "", fmt.Errorf("%s capture exited %d: %s", tgt.backend, rc, cmp.Or(stderr, "unknown error"))
 	}
-	return stdout, nil
+	return tailLines(stdout, 40), nil
 }
 
-func (d *Daemon) sendPTYTextAndEnter(ctx context.Context, tgt ptyTarget, text string) error {
+func (d *Daemon) sendPTYText(ctx context.Context, tgt ptyTarget, text string) error {
+	if text == "" {
+		return nil
+	}
 	switch tgt.backend {
 	case agents.BackendRex:
-		scope := rexScopeFlags(tgt)
-		if text != "" {
-			sendCmd := append(append([]string{"rex", "send"}, scope...), text)
-			if rc, detail := d.runDeliveryCmd(ctx, sendCmd); rc != 0 {
-				return fmt.Errorf("rex send failed (%d): %s", rc, detail)
-			}
-		}
-		keyCmd := append(append([]string{"rex", "send-key"}, scope...), "enter")
-		if rc, detail := d.runDeliveryCmd(ctx, keyCmd); rc != 0 {
-			return fmt.Errorf("rex send-key enter failed (%d): %s", rc, detail)
+		sendCmd := append(append([]string{"rex", "send"}, rexScopeFlags(tgt)...), text)
+		if rc, detail := d.runDeliveryCmd(ctx, sendCmd); rc != 0 {
+			return fmt.Errorf("rex send failed (%d): %s", rc, detail)
 		}
 		return nil
 	case agents.BackendTmux:
-		if text != "" {
-			if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "-l", text}); rc != 0 {
-				return fmt.Errorf("tmux send-keys failed (%d): %s", rc, detail)
-			}
-		}
-		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "Enter"}); rc != 0 {
-			return fmt.Errorf("tmux send-keys Enter failed (%d): %s", rc, detail)
+		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "-l", text}); rc != 0 {
+			return fmt.Errorf("tmux send-keys failed (%d): %s", rc, detail)
 		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported PTY backend %q", tgt.backend)
+	}
+}
+
+func (d *Daemon) sendPTYKey(ctx context.Context, tgt ptyTarget, rexKey, tmuxKey string) error {
+	switch tgt.backend {
+	case agents.BackendRex:
+		keyCmd := append(append([]string{"rex", "send-key"}, rexScopeFlags(tgt)...), rexKey)
+		if rc, detail := d.runDeliveryCmd(ctx, keyCmd); rc != 0 {
+			return fmt.Errorf("rex send-key %s failed (%d): %s", rexKey, rc, detail)
+		}
+		return nil
+	case agents.BackendTmux:
+		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, tmuxKey}); rc != 0 {
+			return fmt.Errorf("tmux send-keys %s failed (%d): %s", tmuxKey, rc, detail)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported PTY backend %q", tgt.backend)
+	}
+}
+
+func (d *Daemon) sendPTYTextAndEnter(ctx context.Context, tgt ptyTarget, text string) error {
+	if err := d.sendPTYText(ctx, tgt, text); err != nil {
+		return err
+	}
+	return d.sendPTYKey(ctx, tgt, "enter", "Enter")
+}
+
+func (d *Daemon) ptyMenuPause(ctx context.Context) {
+	if d.opts.RunCmdFn != nil {
+		return
+	}
+	t := time.NewTimer(120 * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
 	}
 }
 
 func (d *Daemon) sendPTYEscape(ctx context.Context, tgt ptyTarget) error {
-	switch tgt.backend {
-	case agents.BackendRex:
-		keyCmd := append(append([]string{"rex", "send-key"}, rexScopeFlags(tgt)...), "escape")
-		if rc, detail := d.runDeliveryCmd(ctx, keyCmd); rc != 0 {
-			return fmt.Errorf("rex send-key escape failed (%d): %s", rc, detail)
-		}
-		return nil
-	case agents.BackendTmux:
-		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "Escape"}); rc != 0 {
-			return fmt.Errorf("tmux send-keys Escape failed (%d): %s", rc, detail)
-		}
-		return nil
-	default:
-		return fmt.Errorf("unsupported PTY backend %q", tgt.backend)
-	}
+	return d.sendPTYKey(ctx, tgt, "escape", "Escape")
 }
 
 func looksLikeWaitingPrompt(screen string) bool {
@@ -219,6 +244,46 @@ func looksLikeSessionApproveOption(screen string) bool {
 	return strings.Contains(low, "2.") || strings.Contains(low, "2)") ||
 		strings.Contains(low, "session") || strings.Contains(low, "always") ||
 		strings.Contains(low, "don't ask")
+}
+
+func parseNumberedMenuLine(line string) (int, string, bool) {
+	s := strings.TrimLeft(line, " \t❯>*•")
+	digits := 0
+	for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 || digits >= len(s) {
+		return 0, "", false
+	}
+	if s[digits] != '.' && s[digits] != ')' {
+		return 0, "", false
+	}
+	rest := strings.TrimSpace(s[digits+1:])
+	if rest == "" {
+		return 0, "", false
+	}
+	idx, err := strconv.Atoi(s[:digits])
+	if err != nil || idx <= 0 {
+		return 0, "", false
+	}
+	return idx, strings.ToLower(rest), true
+}
+
+func findCustomAnswerOptionIndex(screen string) int {
+	fallback := 0
+	for line := range strings.SplitSeq(screen, "\n") {
+		idx, rest, ok := parseNumberedMenuLine(line)
+		if !ok {
+			continue
+		}
+		if strings.Contains(rest, "type something") {
+			return idx
+		}
+		if fallback == 0 && (strings.Contains(rest, "other") || strings.Contains(rest, "custom")) {
+			fallback = idx
+		}
+	}
+	return fallback
 }
 
 func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt ptyTarget, p agents.NodeRespondPendingParams) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
@@ -281,7 +346,15 @@ func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt pt
 		case p.OptionIndex > 0:
 			sendErr = d.sendPTYTextAndEnter(ctx, tgt, strconv.Itoa(p.OptionIndex))
 		case strings.TrimSpace(p.Answer) != "":
-			sendErr = d.sendPTYTextAndEnter(ctx, tgt, strings.TrimSpace(p.Answer))
+			ans := strings.TrimSpace(p.Answer)
+			if customIdx := findCustomAnswerOptionIndex(screen); customIdx > 0 {
+				if err := d.sendPTYText(ctx, tgt, strconv.Itoa(customIdx)); err != nil {
+					sendErr = err
+					break
+				}
+				d.ptyMenuPause(ctx)
+			}
+			sendErr = d.sendPTYTextAndEnter(ctx, tgt, ans)
 		default:
 			return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 				Code:       agents.ErrCodeCapabilityUnavailable,

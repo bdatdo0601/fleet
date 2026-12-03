@@ -165,6 +165,7 @@ func diffArtifacts(prev map[string]agents.ArtifactInfo, fresh []agents.ArtifactI
 
 // Reconcile runs one authoritative reconciliation pass across Agy conversations, OS PIDs, Claude UDS sockets, and artifacts.
 func (d *Daemon) Reconcile(ctx context.Context) {
+	seeded := false
 	// 1. Seed any locally tracked Agy app sessions not yet in memory.
 	for _, info := range d.listAgyAppSessions() {
 		d.mu.Lock()
@@ -184,8 +185,12 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 				gitDiffStat:  diffStat,
 				artifacts:    map[string]agents.ArtifactInfo{},
 			}
+			seeded = true
 		}
 		d.mu.Unlock()
+	}
+	if seeded {
+		d.persistSessions()
 	}
 
 	d.mu.Lock()
@@ -221,11 +226,15 @@ func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *i
 			return true, nil
 		}
 		if st.Title != "" {
+			var persistSeq uint64
+			var persistData []byte
 			d.mu.Lock()
 			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
 				cur.title = st.Title
+				persistSeq, persistData = d.snapshotPersistLocked()
 			}
 			d.mu.Unlock()
+			d.writePersistedSessions(persistSeq, persistData)
 		}
 		return false, &st
 	}
@@ -263,10 +272,12 @@ func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, s
 			d.mu.Unlock()
 			return
 		}
+		changed := false
 		switch {
 		case cur.state == "waiting_process" && !st.NotFullyIdle:
 			cur.state = "idle"
 			cur.pendingAction = nil
+			changed = true
 			d.enqueueEventLocked(agents.NodeEventPush{
 				Session:   d.toSnapshot(cur),
 				EventKind: agents.EventStateUpdate,
@@ -283,6 +294,7 @@ func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, s
 				"detail": "Waiting on background task",
 				"event":  "reconcile",
 			}
+			changed = true
 			d.enqueueEventLocked(agents.NodeEventPush{
 				Session:   d.toSnapshot(cur),
 				EventKind: agents.EventStateUpdate,
@@ -292,7 +304,13 @@ func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, s
 				},
 			})
 		}
+		var persistSeq uint64
+		var persistData []byte
+		if changed {
+			persistSeq, persistData = d.snapshotPersistLocked()
+		}
 		d.mu.Unlock()
+		d.writePersistedSessions(persistSeq, persistData)
 
 	case "claude", "codex":
 		if state != "waiting_process" {
@@ -320,7 +338,9 @@ func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, s
 		} else {
 			cur.pendingAction = buildWaitingProcessAction(cur.activeSubagents, bgProcs, "reconcile")
 		}
+		persistSeq, persistData := d.snapshotPersistLocked()
 		d.mu.Unlock()
+		d.writePersistedSessions(persistSeq, persistData)
 	}
 }
 
@@ -400,20 +420,33 @@ func (d *Daemon) closeTrackedSession(rawID, reason string) {
 		Summary:   "state -> closed (" + reason + ")",
 		Payload:   map[string]any{"new_state": "closed", "close_reason": reason},
 	})
+	seq, data := d.snapshotPersistLocked()
 	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
 }
 
 func (d *Daemon) removeTrackedByTarget(rawID, name string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	removed := false
 	if rawID != "" {
-		delete(d.sessions, rawID)
+		if _, ok := d.sessions[rawID]; ok {
+			delete(d.sessions, rawID)
+			removed = true
+		}
 	}
 	if name != "" {
 		for k, ts := range d.sessions {
 			if strings.EqualFold(ts.name, name) {
 				delete(d.sessions, k)
+				removed = true
 			}
 		}
 	}
+	var seq uint64
+	var data []byte
+	if removed {
+		seq, data = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
 }

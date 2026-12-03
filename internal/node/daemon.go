@@ -99,6 +99,10 @@ type Daemon struct {
 	drivers map[string]ProviderDriver
 	codexAS *codexAppServerClient
 
+	persistMu        sync.Mutex
+	persistSeq       uint64
+	lastPersistedSeq uint64
+
 	// Ordered node->hub frame queue, guarded by mu (see outbox.go).
 	out     []agents.NodeFrame
 	outGen  uint64 // current connection generation; 0 while offline
@@ -146,6 +150,7 @@ func New(opts Opts) (*Daemon, error) {
 		sessions: map[string]*trackedSession{},
 	}
 	d.initDrivers()
+	d.loadPersistedSessions()
 	return d, nil
 }
 
@@ -342,7 +347,7 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	d.mu.Lock()
 	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
 	prevState := ts.state
-	applyHookEnvelopeLocked(ts, env, state)
+	effState, suppressWaiting := applyHookEnvelopeLocked(ts, env, state)
 	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") {
 		ts.resetProgressLocked()
 	}
@@ -350,16 +355,16 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	d.mu.Unlock()
 
 	var digest *agents.TurnDigest
-	if state == "idle" || state == "waiting_process" {
+	if effState == "idle" || effState == "waiting_process" {
 		digest = BuildTurnDigest(ctx, normHarness, rawID, tp, cwd, env.StopReason, turnNum)
 	}
 	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, cwd)
 	freshArts := d.collectArtifacts(normHarness, rawID, cwd)
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	cur, ok := d.sessions[rawID]
 	if !ok {
+		d.mu.Unlock()
 		return
 	}
 	if repo != "" {
@@ -376,7 +381,10 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		cur.resetProgressLocked()
 	}
 	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
-	d.enqueueHookEventLocked(cur, env, state, prevState, exists, turnNum, digest)
+	d.enqueueHookEventLocked(cur, env, effState, prevState, exists, suppressWaiting, turnNum, digest)
+	seq, persistData := d.snapshotPersistLocked()
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, persistData)
 }
 
 func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env HookEnvelope) (*trackedSession, bool) {
@@ -402,7 +410,7 @@ func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env H
 	return ts, exists
 }
 
-func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string) {
+func applyHookMetadataLocked(ts *trackedSession, env HookEnvelope) {
 	if env.PID != nil && *env.PID > 0 {
 		ts.pid = env.PID
 	}
@@ -432,6 +440,46 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string)
 	if v := strings.TrimSpace(env.TmuxPane); v != "" {
 		ts.tmuxPane = v
 	}
+}
+
+func isSameWaitingPrompt(existing, incoming map[string]string) bool {
+	if len(existing) == 0 || len(incoming) == 0 {
+		return false
+	}
+	exTool := strings.TrimSpace(existing["tool"])
+	inTool := strings.TrimSpace(incoming["tool"])
+	if exTool == "" || exTool != inTool {
+		return false
+	}
+	exDetail := strings.TrimSpace(existing["detail"])
+	inDetail := strings.TrimSpace(incoming["detail"])
+	return inDetail == "" || exDetail == inDetail
+}
+
+func mergePendingActionMissing(dst, src map[string]string) {
+	for k, v := range src {
+		if k == "action_id" {
+			continue
+		}
+		if strings.TrimSpace(v) != "" && strings.TrimSpace(dst[k]) == "" {
+			dst[k] = v
+		}
+	}
+}
+
+func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string) (effectiveState string, suppressEvent bool) {
+	applyHookMetadataLocked(ts, env)
+	// Generic Notification reminders (e.g., Claude Notification:permission_prompt) must not
+	// overwrite an active waiting_question or specific waiting_permission prompt.
+	if env.Event == "Notification" && agents.IsWaitingState(state) && agents.IsWaitingState(ts.state) {
+		return ts.state, true
+	}
+	// Duplicate waiting hooks for the same prompt (e.g., PreToolUse followed by PermissionRequest)
+	// preserve the existing action_id and merge any newly supplied fields without emitting twice.
+	if agents.IsWaitingState(state) && ts.state == state && isSameWaitingPrompt(ts.pendingAction, env.PendingAction) {
+		mergePendingActionMissing(ts.pendingAction, env.PendingAction)
+		return ts.state, true
+	}
 	if state != "" {
 		ts.state = state
 	}
@@ -456,6 +504,7 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string)
 	} else {
 		ts.pendingAction = nil
 	}
+	return ts.state, false
 }
 
 func (d *Daemon) resolveIdleOrWaitingProcess(ctx context.Context, normHarness, rawID string, env HookEnvelope) (string, map[string]string) {
@@ -541,7 +590,9 @@ func (d *Daemon) processSubagentHook(ctx context.Context, normHarness, rawID str
 		case "waiting_process":
 			ts.pendingAction = buildWaitingProcessAction(ts.activeSubagents, nil, env.Event)
 		}
+		seq, data := d.snapshotPersistLocked()
 		d.mu.Unlock()
+		d.writePersistedSessions(seq, data)
 		return
 	}
 
@@ -556,7 +607,9 @@ func (d *Daemon) processSubagentHook(ctx context.Context, normHarness, rawID str
 		if ts.state == "waiting_process" && len(ts.activeSubagents) > 0 {
 			ts.pendingAction = buildWaitingProcessAction(ts.activeSubagents, nil, env.Event)
 		}
+		seq, data := d.snapshotPersistLocked()
 		d.mu.Unlock()
+		d.writePersistedSessions(seq, data)
 		return
 	}
 	harness, pid := ts.harness, ts.pid
@@ -585,12 +638,14 @@ func (d *Daemon) processSubagentHook(ctx context.Context, normHarness, rawID str
 	} else {
 		cur.pendingAction = buildWaitingProcessAction(cur.activeSubagents, bgProcs, env.Event)
 	}
+	seq, data := d.snapshotPersistLocked()
 	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
 }
 
 // enqueueHookEventLocked performs edge filtering and enqueues while d.mu is held so
 // a slower handler can never deliver an older snapshot after a newer one.
-func (d *Daemon) enqueueHookEventLocked(cur *trackedSession, env HookEnvelope, state, prevState string, exists bool, turnNum int, digest *agents.TurnDigest) {
+func (d *Daemon) enqueueHookEventLocked(cur *trackedSession, env HookEnvelope, state, prevState string, exists, suppressWaiting bool, turnNum int, digest *agents.TurnDigest) {
 	snap := d.toSnapshot(cur)
 	switch {
 	case env.ToolError != "":
@@ -612,7 +667,7 @@ func (d *Daemon) enqueueHookEventLocked(cur *trackedSession, env HookEnvelope, s
 				"git_diff_stat":  digest.GitDiffStat,
 			},
 		})
-	case !exists || prevState != state || agents.IsWaitingState(state):
+	case !exists || prevState != state || (agents.IsWaitingState(state) && !suppressWaiting):
 		d.enqueueEventLocked(agents.NodeEventPush{
 			Session:   snap,
 			EventKind: agents.EventStateUpdate,
@@ -649,9 +704,9 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		_ = conn.Close()
 	}()
 
-	// All node->hub frames after hello go through the ordered outbox. It opens now, so frames
-	// produced while hello is written are kept, and its stream starts with a full snapshot.
-	gen, wake := d.openOutbox()
+	// Open the outbox before hello/Reconcile so concurrent hooks are buffered immediately,
+	// then prepend the reconciled FullSync snapshot before starting drainOutbox.
+	gen, wake := d.beginOutbox()
 	defer d.closeOutbox(gen)
 
 	hello := agents.NodeHello{
@@ -665,6 +720,7 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		return err
 	}
 	d.Reconcile(ctx)
+	d.prependFullSnapshot(gen)
 
 	pingCtx, cancelPing := context.WithCancel(ctx)
 	defer cancelPing()
@@ -918,7 +974,9 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 		d.sessions[rawID] = ts
 		snap := d.toSnapshot(ts)
 		d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
+		seq, data := d.snapshotPersistLocked()
 		d.mu.Unlock()
+		d.writePersistedSessions(seq, data)
 		res.Session = &snap
 	}
 	return res, nil, nil
@@ -971,7 +1029,9 @@ func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
 			delete(d.sessions, id)
 		}
 	}
+	seq, data := d.snapshotPersistLocked()
 	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
 	return err
 }
 

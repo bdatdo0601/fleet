@@ -62,10 +62,31 @@ func FindCodexBinary() string {
 	return findExecutable("codex", []string{".local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"})
 }
 
+func resolveCommandBinary(name string) string {
+	if name == "" || strings.ContainsRune(name, filepath.Separator) {
+		return name
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	pathEnv := session.AugmentedPath(os.Getenv("PATH"), home)
+	for dir := range strings.SplitSeq(pathEnv, string(os.PathListSeparator)) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return name
+}
+
 func runCommandCapture(ctx context.Context, cmd []string, timeout time.Duration) (int, string) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, cmd[0], cmd[1:]...)
+	c := exec.CommandContext(runCtx, resolveCommandBinary(cmd[0]), cmd[1:]...)
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
 	c.Stderr = &stderr
