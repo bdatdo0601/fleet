@@ -688,7 +688,7 @@ func (d *Daemon) probeProviders() []agents.ProviderProfile {
 }
 
 func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
-	conn, err := ws.DialWS(ctx, wsURL, nil)
+	conn, err := ws.DialWS(ctx, wsURL, client.PQClientTLSConfig(""))
 	if err != nil {
 		return err
 	}

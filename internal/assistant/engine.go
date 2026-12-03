@@ -1444,18 +1444,16 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"))), 90)
 	e.runMu.Lock()
 	e.activeRuns[initKey] = &activeRunEntry{
-		ActiveRun: ActiveRun{
-			EventID:        ev.ID,
-			ChannelID:      ev.ChannelID,
-			TopicID:        ev.TopicID,
-			TopicTitle:     topicTitle,
-			Source:         ev.Source,
-			TriggerPreview: triggerPreview,
-			Phase:          "routing",
-			MaxRounds:      maxToolRounds,
-			StartedAt:      registry.NowISO(),
-		},
-		cancel: turnCancel,
+		EventID:        ev.ID,
+		ChannelID:      ev.ChannelID,
+		TopicID:        ev.TopicID,
+		TopicTitle:     topicTitle,
+		Source:         ev.Source,
+		TriggerPreview: triggerPreview,
+		Phase:          "routing",
+		MaxRounds:      maxToolRounds,
+		StartedAt:      registry.NowISO(),
+		cancel:         turnCancel,
 	}
 	e.runMu.Unlock()
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID})

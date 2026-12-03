@@ -111,11 +111,10 @@ func shellProbeArgs(shell string) (interactiveArgs, loginArgs []string) {
 }
 
 func parseShellPathOutput(out string) (string, bool) {
-	startIdx := strings.LastIndex(out, shellPathStartMarker)
-	if startIdx < 0 {
+	_, rest, ok := strings.CutLast(out, shellPathStartMarker)
+	if !ok {
 		return "", false
 	}
-	rest := out[startIdx+len(shellPathStartMarker):]
 	extracted, _, ok := strings.Cut(rest, shellPathEndMarker)
 	if !ok {
 		return "", false

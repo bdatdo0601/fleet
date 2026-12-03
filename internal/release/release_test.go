@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,6 +36,10 @@ func TestEmbeddedTrustAnchorParses(t *testing.T) {
 	if err != nil || repo == "" {
 		t.Fatalf("trust.json must parse: repo=%q err=%v", repo, err)
 	}
+	anchor := TrustedAnchor()
+	if len(anchor.Ed25519) == 0 || len(anchor.MLDSA) == 0 {
+		t.Fatalf("expected embedded Ed25519 and ML-DSA keys in trust.json, got %+v", anchor)
+	}
 }
 
 func TestSignVerifyRejectsTamperUnknownKeyAndUnknownFields(t *testing.T) {
@@ -50,34 +55,67 @@ func TestSignVerifyRejectsTamperUnknownKeyAndUnknownFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys := []ed25519.PublicKey{pub}
+	mlPubB64, mlPrivB64, err := GenerateMLDSAKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlPub, err := ParseMLDSAPublicKey(mlPubB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlPriv, err := ParseMLDSAPrivateKey(mlPrivB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := &TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPub}}
 	m := testManifest(42)
 	b, _ := json.Marshal(m)
 	sig := Sign(b, priv)
+	mlSig, err := SignMLDSA(b, mlPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	got, err := VerifyWithKeys(b, sig, keys)
+	got, err := VerifyWithKeys(b, sig, mlSig, anchor)
 	if err != nil || got.Seq != 42 {
 		t.Fatalf("VerifyWithKeys = %+v, %v", got, err)
 	}
+	// Missing or invalid ML-DSA signature must fail closed even when Ed25519 is valid.
+	if _, err := VerifyWithKeys(b, sig, "", anchor); err == nil {
+		t.Fatal("expected missing ML-DSA signature to fail")
+	}
+	if _, err := VerifyWithKeys(b, sig, "invalid", anchor); err == nil {
+		t.Fatal("expected invalid ML-DSA signature to fail")
+	}
+	// Missing or invalid Ed25519 signature must fail closed even when ML-DSA is valid.
+	if _, err := VerifyWithKeys(b, "", mlSig, anchor); err == nil {
+		t.Fatal("expected missing Ed25519 signature to fail")
+	}
 	tampered := bytes.Replace(b, []byte(`"seq":42`), []byte(`"seq":43`), 1)
-	if _, err := VerifyWithKeys(tampered, sig, keys); err == nil {
+	if _, err := VerifyWithKeys(tampered, sig, mlSig, anchor); err == nil {
 		t.Fatal("expected tampered manifest to fail")
 	}
 	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	if _, err := VerifyWithKeys(b, sig, []ed25519.PublicKey{otherPub}); err == nil {
-		t.Fatal("expected verification with an untrusted key to fail")
+	if _, err := VerifyWithKeys(b, sig, mlSig, &TrustAnchor{Ed25519: []ed25519.PublicKey{otherPub}, MLDSA: anchor.MLDSA}); err == nil {
+		t.Fatal("expected verification with an untrusted Ed25519 key to fail")
 	}
-	if _, err := VerifyWithKeys(b, sig, []ed25519.PublicKey{}); err == nil {
+	otherMLPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	if _, err := VerifyWithKeys(b, sig, mlSig, &TrustAnchor{Ed25519: anchor.Ed25519, MLDSA: []*mldsa.PublicKey{otherMLPriv.PublicKey()}}); err == nil {
+		t.Fatal("expected verification with an untrusted ML-DSA key to fail")
+	}
+	if _, err := VerifyWithKeys(b, sig, mlSig, &TrustAnchor{}); err == nil {
 		t.Fatal("expected an empty trusted key set to fail closed")
 	}
 	withExtra := bytes.Replace(b, []byte(`{`), []byte(`{"extra":1,`), 1)
-	if _, err := VerifyWithKeys(withExtra, Sign(withExtra, priv), keys); err == nil {
+	withExtraML, _ := SignMLDSA(withExtra, mlPriv)
+	if _, err := VerifyWithKeys(withExtra, Sign(withExtra, priv), withExtraML, anchor); err == nil {
 		t.Fatal("expected unknown manifest fields to be rejected")
 	}
 	bad := testManifest(42)
 	bad.Artifacts["x"] = Artifact{File: "../evil", SHA256: strings.Repeat("b", 64), Size: 1}
 	bb, _ := json.Marshal(bad)
-	if _, err := VerifyWithKeys(bb, Sign(bb, priv), keys); err == nil {
+	bbML, _ := SignMLDSA(bb, mlPriv)
+	if _, err := VerifyWithKeys(bb, Sign(bb, priv), bbML, anchor); err == nil {
 		t.Fatal("expected path-like artifact file names to be rejected")
 	}
 }
@@ -168,36 +206,51 @@ func TestPinnedNebulaIsWellFormed(t *testing.T) {
 
 func TestFetchLatestRejectsUnsignedAndNonHTTPS(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
 	m := testManifest(7)
 	b, _ := json.Marshal(m)
 	sig := Sign(b, priv)
+	mlSig, _ := SignMLDSA(b, mlPriv)
+	includeMLDSA := true
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/releases/latest":
-			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "t", "assets": []map[string]string{
+			assets := []map[string]string{
 				{"name": ManifestFile, "browser_download_url": srv.URL + "/m"},
 				{"name": SignatureFile, "browser_download_url": srv.URL + "/s"},
-			}})
+			}
+			if includeMLDSA {
+				assets = append(assets, map[string]string{"name": MLDSASignatureFile, "browser_download_url": srv.URL + "/ms"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "t", "assets": assets})
 		case "/m":
 			_, _ = w.Write(b)
 		case "/s":
 			_, _ = w.Write([]byte(sig))
+		case "/ms":
+			_, _ = w.Write([]byte(mlSig))
 		}
 	}))
 	defer srv.Close()
 
-	f := &Fetcher{APIBase: srv.URL, Repo: "o/r", AllowHTTP: true, Keys: []ed25519.PublicKey{pub}}
+	f := &Fetcher{APIBase: srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
 	latest, err := f.FetchLatest(context.Background())
 	if err != nil || latest.Manifest.Seq != 7 {
 		t.Fatalf("FetchLatest = %+v, %v", latest, err)
 	}
+	includeMLDSA = false
+	if _, err := f.FetchLatest(context.Background()); err == nil {
+		t.Fatal("expected release missing ML-DSA signature asset to fail")
+	}
+	includeMLDSA = true
 	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	f.Keys = []ed25519.PublicKey{otherPub}
+	f.Anchor = &TrustAnchor{Ed25519: []ed25519.PublicKey{otherPub}, MLDSA: anchor.MLDSA}
 	if _, err := f.FetchLatest(context.Background()); err == nil {
 		t.Fatal("expected untrusted release to fail")
 	}
-	strict := &Fetcher{APIBase: srv.URL, Repo: "o/r", Keys: []ed25519.PublicKey{pub}}
+	strict := &Fetcher{APIBase: srv.URL, Repo: "o/r", Anchor: anchor}
 	if _, err := strict.FetchLatest(context.Background()); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected http URL refusal, got %v", err)
 	}

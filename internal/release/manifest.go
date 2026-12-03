@@ -1,13 +1,14 @@
 // Package release defines signed fleet release manifests, their trust anchor, and verified artifact downloads.
 //
-// CI builds every release, writes manifest.json, and signs its exact bytes with an ed25519 key held only
-// as a GitHub Actions secret. Every Mac (lighthouse included) installs a fleet binary only after the
-// manifest verifies against a public key compiled into the binary it is already running (trust.json).
+// CI builds every release, writes manifest.json, and signs its exact bytes with dual Ed25519 + ML-DSA-87
+// keys held only as GitHub Actions secrets. Every Mac (lighthouse included) installs a fleet binary only
+// after both signatures verify against public keys compiled into the binary it is already running (trust.json).
 package release
 
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -20,11 +21,18 @@ import (
 // SchemaVersion is the manifest format version this binary understands.
 const SchemaVersion = 1
 
-// ManifestFile and SignatureFile are the release asset names CI publishes.
+// ManifestFile, SignatureFile, and MLDSASignatureFile are the release asset names CI publishes.
 const (
-	ManifestFile  = "manifest.json"
-	SignatureFile = "manifest.json.sig"
+	ManifestFile       = "manifest.json"
+	SignatureFile      = "manifest.json.sig"
+	MLDSASignatureFile = "manifest.json.mldsa.sig"
 )
+
+// TrustAnchor holds the trusted public keys required to verify a release manifest.
+type TrustAnchor struct {
+	Ed25519 []ed25519.PublicKey
+	MLDSA   []*mldsa.PublicKey
+}
 
 // Artifact describes one file in a release.
 type Artifact struct {
@@ -138,28 +146,83 @@ func Sign(manifestBytes []byte, priv ed25519.PrivateKey) string {
 	return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, manifestBytes))
 }
 
-// VerifyWithKeys checks sigText over manifestBytes against keys (nil: the compiled-in trust anchor),
-// then parses and validates the manifest.
-func VerifyWithKeys(manifestBytes []byte, sigText string, keys []ed25519.PublicKey) (*Manifest, error) {
-	if keys == nil {
-		keys = TrustedKeys()
+// GenerateMLDSAKey returns a new ML-DSA-87 signing key pair encoded for trust.json (public)
+// and the CI secret (32-byte private seed).
+func GenerateMLDSAKey() (publicB64, privateB64 string, err error) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		return "", "", err
 	}
-	if len(keys) == 0 {
-		return nil, errors.New("no release signing keys are trusted by this binary")
+	return base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()), base64.StdEncoding.EncodeToString(priv.Bytes()), nil
+}
+
+// ParseMLDSAPrivateKey decodes a base64 ML-DSA-87 seed produced by GenerateMLDSAKey.
+func ParseMLDSAPrivateKey(text string) (*mldsa.PrivateKey, error) {
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
+	if err != nil || len(seed) != mldsa.PrivateKeySize {
+		return nil, errors.New("invalid release ML-DSA signing key (expected base64 ML-DSA-87 seed)")
 	}
+	return mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+}
+
+// ParseMLDSAPublicKey decodes a base64 ML-DSA-87 public key.
+func ParseMLDSAPublicKey(text string) (*mldsa.PublicKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
+	if err != nil || len(raw) != mldsa.MLDSA87().PublicKeySize() {
+		return nil, errors.New("invalid release ML-DSA public key (expected base64 ML-DSA-87 public key)")
+	}
+	return mldsa.NewPublicKey(mldsa.MLDSA87(), raw)
+}
+
+// SignMLDSA returns the base64 deterministic ML-DSA-87 signature over the exact manifest bytes.
+func SignMLDSA(manifestBytes []byte, priv *mldsa.PrivateKey) (string, error) {
+	sig, err := priv.SignDeterministic(manifestBytes, nil)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+func verifyEd25519Sig(manifestBytes []byte, sigText string, keys []ed25519.PublicKey) bool {
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigText))
 	if err != nil || len(sig) != ed25519.SignatureSize {
-		return nil, errors.New("invalid release signature encoding")
+		return false
 	}
-	verified := false
 	for _, k := range keys {
 		if ed25519.Verify(k, manifestBytes, sig) {
-			verified = true
-			break
+			return true
 		}
 	}
-	if !verified {
-		return nil, errors.New("release manifest signature does not match any trusted key")
+	return false
+}
+
+func verifyMLDSASig(manifestBytes []byte, sigText string, keys []*mldsa.PublicKey) bool {
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigText))
+	if err != nil || len(sig) != mldsa.MLDSA87().SignatureSize() {
+		return false
+	}
+	for _, k := range keys {
+		if k != nil && mldsa.Verify(k, manifestBytes, sig, nil) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyWithKeys checks both edSigText (Ed25519) and mldsaSigText (ML-DSA-87) over manifestBytes
+// against anchor (nil: the compiled-in trust anchor), then parses and validates the manifest.
+func VerifyWithKeys(manifestBytes []byte, edSigText, mldsaSigText string, anchor *TrustAnchor) (*Manifest, error) {
+	if anchor == nil {
+		anchor = TrustedAnchor()
+	}
+	if anchor == nil || len(anchor.Ed25519) == 0 || len(anchor.MLDSA) == 0 {
+		return nil, errors.New("release trust anchor is incomplete (requires Ed25519 and ML-DSA keys)")
+	}
+	if !verifyEd25519Sig(manifestBytes, edSigText, anchor.Ed25519) {
+		return nil, errors.New("release manifest Ed25519 signature failed verification")
+	}
+	if !verifyMLDSASig(manifestBytes, mldsaSigText, anchor.MLDSA) {
+		return nil, errors.New("release manifest ML-DSA-87 signature failed verification")
 	}
 	dec := json.NewDecoder(bytes.NewReader(manifestBytes))
 	dec.DisallowUnknownFields()

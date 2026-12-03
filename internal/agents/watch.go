@@ -710,7 +710,7 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 		h.mu.Unlock()
 	}()
 
-	w := watchRow{Watch: Watch{TargetSession: targetSID, TargetDevice: targetDev, TargetName: targetName, Events: events}}
+	w := watchRow{TargetSession: targetSID, TargetDevice: targetDev, TargetName: targetName, Events: events}
 	timer := time.NewTimer(time.Duration(timeout * float64(time.Second)))
 	defer timer.Stop()
 

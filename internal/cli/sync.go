@@ -230,6 +230,7 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 // ownerPhaseInput is passed on stdin from the root sync to `fleet sync-owner`.
 type ownerPhaseInput struct {
 	SyncedSkills []core.SyncedSkill `json:"synced_skills,omitempty"`
+	RestartNode  bool               `json:"restart_node,omitempty"`
 }
 
 func warnStaleMCPServers(cio *IO, prefix, binPath string) {
@@ -240,11 +241,14 @@ func warnStaleMCPServers(cio *IO, prefix, binPath string) {
 
 // runOwnerPhase hands every task that touches the owner's home directory to `fleet sync-owner`,
 // which runs as the owner. Root never reads, writes, or executes anything the owner controls.
-func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, payload core.SyncResult) {
+func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, payload core.SyncResult, restartNode bool) {
 	if node.Owner == "" || node.Owner == "root" {
 		return
 	}
-	in, err := json.Marshal(ownerPhaseInput{SyncedSkills: payload.SyncedSkills})
+	in, err := json.Marshal(ownerPhaseInput{
+		SyncedSkills: payload.SyncedSkills,
+		RestartNode:  restartNode,
+	})
 	if err != nil {
 		return
 	}
@@ -255,6 +259,28 @@ func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, payload core.S
 	if err != nil {
 		cio.printf("%s owner sync warning: %v (%s)\n", stamp, err, strings.TrimSpace(errOut))
 	}
+}
+
+func uninstallLegacyOwnerAgents(cio *IO, stamp, owner string) {
+	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel} {
+		if removed, uErr := system.UninstallUserAgentForOwner(owner, legacyLabel); uErr != nil {
+			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, legacyLabel, uErr)
+		} else if removed {
+			cio.printf("%s uninstalled legacy %s\n", stamp, legacyLabel)
+		}
+	}
+}
+
+func maybeRestartUpgradedNodeAgent(cio *IO, stamp string, restartNode, alreadyRestarted bool) bool {
+	if !restartNode || alreadyRestarted || !system.UserAgentLoaded(paths.NodeLabel) {
+		return alreadyRestarted
+	}
+	if sErr := system.StartUserAgent(paths.NodeLabel); sErr != nil {
+		cio.printf("%s fleet-node restart warning: %v\n", stamp, sErr)
+		return false
+	}
+	cio.printf("%s restarted %s (API endpoint upgraded)\n", stamp, paths.NodeLabel)
+	return true
 }
 
 // cmdSyncOwner runs the owner half of `fleet sync`: agent configs, synced skills, memory harvest,
@@ -303,14 +329,9 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	} else if hRep.Created+hRep.Updated > 0 {
 		cio.printf("%s harvested memories: +%d created, ~%d updated\n", stamp, hRep.Created, hRep.Updated)
 	}
-	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel} {
-		if removed, uErr := system.UninstallUserAgentForOwner(owner, legacyLabel); uErr != nil {
-			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, legacyLabel, uErr)
-		} else if removed {
-			cio.printf("%s uninstalled legacy %s\n", stamp, legacyLabel)
-		}
-	}
+	uninstallLegacyOwnerAgents(cio, stamp, owner)
 	nodeJustRestarted := restartStaleOwnerAgents(cio, stamp, owner)
+	nodeJustRestarted = maybeRestartUpgradedNodeAgent(cio, stamp, in.RestartNode, nodeJustRestarted)
 	if home := paths.HomeForUser(owner); home != "" {
 		items := usage.CollectAll(context.Background(), usage.CollectOpts{
 			Home:      home,
@@ -375,6 +396,53 @@ func syncMacResolverForPayload(cio *IO, stamp string, payload core.SyncResult) {
 	}
 }
 
+func syncLighthousePhase(cio *IO, stamp string, node client.NodeConfig, noUpdate, force bool) bool {
+	if handlePendingNebulaRestart(cio, stamp, node) {
+		return true
+	}
+	var lhWatch []string
+	if node.StateDir != "" {
+		lhWatch = append(lhWatch, filepath.Join(node.StateDir, core.NebulaRestartReqFile))
+	}
+	if !noUpdate {
+		updateLighthouseRelease(cio, stamp, node, force, lhWatch)
+	} else {
+		ensureLighthousePublishedRelease(cio, stamp, node)
+	}
+	restartStaleLighthouseDaemons(cio, stamp)
+	return false
+}
+
+func updateClientRelease(cio *IO, stamp string, node client.NodeConfig, payload core.SyncResult) {
+	if payload.ReleaseManifest == "" {
+		return
+	}
+	updated, err := system.UpdateClientFromRelease(system.ClientUpdateOpts{
+		APIURL:         node.API,
+		ManifestBytes:  []byte(payload.ReleaseManifest),
+		Signature:      payload.ReleaseSignature,
+		MLDSASignature: payload.ReleaseMLDSASignature,
+		TargetBin:      paths.InstalledBinaryPath(),
+		SymlinkPath:    paths.SymlinkPath(),
+	})
+	if err != nil {
+		cio.printf("%s binary update warning: %v\n", stamp, err)
+		return
+	}
+	if updated {
+		cio.printf("%s updated binary to %s\n", stamp, payload.BinaryVersion)
+		reexecSyncUpdated(cio, stamp, "")
+	}
+}
+
+func syncSSHPQCHardening(cio *IO, stamp string) {
+	if sshChanged, sshKex, sshErr := system.SyncSSHPQC("/etc/ssh/sshd_config.d", "/etc/ssh/ssh_config.d"); sshErr != nil {
+		cio.printf("%s ssh pqc sync warning: %v\n", stamp, sshErr)
+	} else if sshChanged {
+		cio.printf("%s updated SSH PQ KexAlgorithms (%s)\n", stamp, sshKex)
+	}
+}
+
 func cmdSync(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	noUpdate := fs.Bool("no-update", false, "skip binary self-update")
@@ -398,20 +466,8 @@ func cmdSync(args []string, cio *IO) error {
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	node = backfillSyncNode(node, isLighthouse)
 
-	if isLighthouse && handlePendingNebulaRestart(cio, stamp, node) {
+	if isLighthouse && syncLighthousePhase(cio, stamp, node, *noUpdate, *force) {
 		return nil
-	}
-
-	var lhWatch []string
-	if isLighthouse && node.StateDir != "" {
-		lhWatch = append(lhWatch, filepath.Join(node.StateDir, core.NebulaRestartReqFile))
-	}
-
-	if !*noUpdate && isLighthouse {
-		updateLighthouseRelease(cio, stamp, node, *force, lhWatch)
-	}
-	if isLighthouse {
-		restartStaleLighthouseDaemons(cio, stamp)
 	}
 
 	payload, ok, err := waitSyncPayload(cio, node.API, stamp, *waitSec)
@@ -419,22 +475,9 @@ func cmdSync(args []string, cio *IO) error {
 		return err
 	}
 
-	if !*noUpdate && !isLighthouse && payload.ReleaseManifest != "" {
-		updated, err := system.UpdateClientFromRelease(system.ClientUpdateOpts{
-			APIURL:        node.API,
-			ManifestBytes: []byte(payload.ReleaseManifest),
-			Signature:     payload.ReleaseSignature,
-			TargetBin:     paths.InstalledBinaryPath(),
-			SymlinkPath:   paths.SymlinkPath(),
-		})
-		if err != nil {
-			cio.printf("%s binary update warning: %v\n", stamp, err)
-		} else if updated {
-			cio.printf("%s updated binary to %s\n", stamp, payload.BinaryVersion)
-			reexecSyncUpdated(cio, stamp, "")
-		}
+	if !*noUpdate && !isLighthouse {
+		updateClientRelease(cio, stamp, node, payload)
 	}
-
 	if err := syncNebulaRuntime(cio, stamp); err != nil {
 		cio.printf("%s nebula warning: %v\n", stamp, err)
 	}
@@ -442,8 +485,46 @@ func cmdSync(args []string, cio *IO) error {
 		return err
 	}
 	syncMacResolverForPayload(cio, stamp, payload)
-	runOwnerPhase(cio, stamp, node, payload)
+	syncSSHPQCHardening(cio, stamp)
+	upgradedAPI := upgradeMeshAPItoHTTPS(cio, stamp, &node, payload, isLighthouse)
+	runOwnerPhase(cio, stamp, node, payload, upgradedAPI)
 	return nil
+}
+
+func upgradeMeshAPItoHTTPS(cio *IO, stamp string, node *client.NodeConfig, payload core.SyncResult, isLighthouse bool) bool {
+	if isLighthouse || node == nil {
+		return false
+	}
+	domain := strings.TrimSpace(payload.DNSDomain)
+	if domain == "" {
+		return false
+	}
+	targetAPI := "https://" + domain
+	if port := paths.HTTPSPort(); port != 443 {
+		targetAPI = fmt.Sprintf("https://%s:%d", domain, port)
+	}
+	if node.API == targetAPI {
+		return false
+	}
+	var probe core.SyncResult
+	var err error
+	for attempt := range 2 {
+		err = client.Call(targetAPI, "GET", "/v1/sync", nil, 5*time.Second, nil, &probe)
+		if err == nil {
+			break
+		}
+		if attempt == 0 {
+			time.Sleep(1 * time.Second)
+		}
+	}
+	if err != nil {
+		cio.printf("%s HTTPS API probe (%s) skipped: %v\n", stamp, targetAPI, err)
+		return false
+	}
+	node.API = targetAPI
+	persistUpdatedNodeIfNeeded(*node)
+	cio.printf("%s upgraded mesh API to %s\n", stamp, targetAPI)
+	return true
 }
 
 // updateLighthouseRelease installs and mirrors the latest signed release, then re-execs the new binary.
@@ -461,6 +542,27 @@ func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, forc
 	} else if updated {
 		cio.printf("%s installed and published signed release\n", stamp)
 		reexecSyncUpdated(cio, stamp, "", lhWatch...)
+	}
+}
+
+// ensureLighthousePublishedRelease republishes paths.ReleaseDir() once without re-execing when
+// an older lighthouse binary updated this binary and left releaseDir without the ML-DSA signature.
+func ensureLighthousePublishedRelease(cio *IO, stamp string, node client.NodeConfig) {
+	if _, err := release.ReadPublished(paths.ReleaseDir(), nil); err == nil {
+		return
+	}
+	updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
+		StateDir:    node.StateDir,
+		Owner:       node.Owner,
+		TargetBin:   paths.InstalledBinaryPath(),
+		SymlinkPath: paths.SymlinkPath(),
+		LocalAPI:    node.API,
+		Force:       true,
+	})
+	if err != nil {
+		cio.printf("%s lighthouse release republish warning: %v\n", stamp, err)
+	} else if updated {
+		cio.printf("%s republished dual-signed release\n", stamp)
 	}
 }
 

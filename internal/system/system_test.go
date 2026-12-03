@@ -2,6 +2,7 @@ package system
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"errors"
 	"net/http"
@@ -132,21 +133,25 @@ func TestInstallBinaryAtomicAndRollbackAndClientUpdate(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	keys := []ed25519.PublicKey{pub}
-	mBytes, sig := signTestRelease(t, priv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): goodBin})
-	opts := ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: mBytes, Signature: sig, TargetBin: target, SymlinkPath: symlink, Keys: keys}
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &release.TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
+	mBytes, sig, mlSig := signTestRelease(t, priv, mlPriv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): goodBin})
+	opts := ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: mBytes, Signature: sig, MLDSASignature: mlSig, TargetBin: target, SymlinkPath: symlink, Anchor: anchor}
 
-	// A manifest signed by an untrusted key is refused.
+	// A manifest signed by an untrusted key (Ed25519 or ML-DSA) is refused.
 	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
-	badBytes, badSig := signTestRelease(t, otherPriv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): goodBin})
-	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: badBytes, Signature: badSig, TargetBin: target, SymlinkPath: symlink, Keys: keys}); err == nil || updated {
-		t.Fatalf("expected untrusted signature to be refused, got updated=%v err=%v", updated, err)
+	badBytes, badSig, badMLSig := signTestRelease(t, otherPriv, mlPriv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): goodBin})
+	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: badBytes, Signature: badSig, MLDSASignature: badMLSig, TargetBin: target, SymlinkPath: symlink, Anchor: anchor}); err == nil || updated {
+		t.Fatalf("expected untrusted Ed25519 signature to be refused, got updated=%v err=%v", updated, err)
+	}
+	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: mBytes, Signature: sig, MLDSASignature: "", TargetBin: target, SymlinkPath: symlink, Anchor: anchor}); err == nil || updated {
+		t.Fatalf("expected missing ML-DSA signature to be refused, got updated=%v err=%v", updated, err)
 	}
 	// A manifest that names a different binary than the lighthouse serves is refused.
 	v3Bin := filepath.Join(tmp, "v3-fleet")
 	_ = os.WriteFile(v3Bin, []byte("#!/bin/sh\necho 'fleet 0.1.0 (v3)'\n"), 0o755)
-	wrongBytes, wrongSig := signTestRelease(t, priv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): v3Bin})
-	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: wrongBytes, Signature: wrongSig, TargetBin: target, SymlinkPath: symlink, Keys: keys}); err == nil || updated {
+	wrongBytes, wrongSig, wrongMLSig := signTestRelease(t, priv, mlPriv, 100, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): v3Bin})
+	if updated, err := UpdateClientFromRelease(ClientUpdateOpts{APIURL: srv.URL, ManifestBytes: wrongBytes, Signature: wrongSig, MLDSASignature: wrongMLSig, TargetBin: target, SymlinkPath: symlink, Anchor: anchor}); err == nil || updated {
 		t.Fatalf("expected served binary mismatch to be refused, got updated=%v err=%v", updated, err)
 	}
 

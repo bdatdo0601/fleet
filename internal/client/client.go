@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -70,10 +71,25 @@ type APIError struct {
 
 func (e *APIError) Error() string { return e.Msg }
 
+// PQClientTLSConfig returns a TLS 1.3 client configuration enforcing post-quantum key exchange.
+func PQClientTLSConfig(serverName string) *tls.Config {
+	return &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.SecP256r1MLKEM768,
+			tls.SecP384r1MLKEM1024,
+			tls.MLKEM1024,
+		},
+	}
+}
+
 var sharedTransport = &http.Transport{
 	MaxIdleConns:        32,
 	MaxIdleConnsPerHost: 16,
 	IdleConnTimeout:     90 * time.Second,
+	TLSClientConfig:     PQClientTLSConfig(""),
 }
 
 var sharedClient = &http.Client{
