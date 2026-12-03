@@ -50,6 +50,7 @@ type TopicView struct {
 	AttentionState   string     `json:"attention_state"`
 	PendingApprovals int        `json:"pending_approvals,omitempty"`
 	QueuedCount      int        `json:"queued_count,omitempty"`
+	ActiveTimers     int        `json:"active_timers,omitempty"`
 	ActiveRun        *ActiveRun `json:"active_run,omitempty"`
 	MessageCount     int        `json:"message_count,omitempty"`
 	LastPreview      string     `json:"last_preview,omitempty"`
@@ -141,6 +142,10 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
 		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_timers", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_timers", "expires_at", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err
@@ -229,6 +234,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_assistant_approvals_topic ON assistant_approvals(channel_id, topic_id, status)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_aliases_topic ON assistant_topic_aliases(topic_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_bindings_lookup ON assistant_topic_bindings(provider, account, channel_id, thread_ts)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_timers_topic ON assistant_timers(topic_id, enabled)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -1484,6 +1490,7 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		`UPDATE assistant_external_message_refs SET topic_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_topic_aliases SET topic_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_sandbox_files SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_timers SET topic_id = ? WHERE topic_id = ?`,
 	} {
 		if _, err := tx.Exec(q, dst.ID, src.ID); err != nil {
 			return Topic{}, err

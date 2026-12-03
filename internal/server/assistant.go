@@ -708,7 +708,7 @@ func registerAssistantActionRoutes(
 			return &core.FleetError{Msg: "name and prompt are required", Status: http.StatusBadRequest}
 		}
 		req.Enabled = true
-		tmr, err := fleet.Assistant.Store().UpsertTimer(req)
+		tmr, err := fleet.Assistant.UpsertTimer(req)
 		if err != nil {
 			return err
 		}
@@ -716,7 +716,7 @@ func registerAssistantActionRoutes(
 		return nil
 	}))
 	mux.HandleFunc("DELETE /v1/assistant/timers/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if err := fleet.Assistant.Store().DeleteTimer(r.PathValue("id")); err != nil {
+		if err := fleet.Assistant.DeleteTimer(r.PathValue("id")); err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

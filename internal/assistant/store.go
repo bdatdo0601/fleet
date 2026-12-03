@@ -79,6 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_assistant_inbox_status
 CREATE TABLE IF NOT EXISTS assistant_timers (
   id               TEXT PRIMARY KEY,
   channel_id       TEXT NOT NULL,
+  topic_id         TEXT NOT NULL DEFAULT '',
   name             TEXT NOT NULL,
   prompt           TEXT NOT NULL,
   model            TEXT NOT NULL DEFAULT '',
@@ -86,6 +87,9 @@ CREATE TABLE IF NOT EXISTS assistant_timers (
   fire_at          TEXT NOT NULL DEFAULT '',
   interval_seconds INTEGER NOT NULL DEFAULT 0,
   cron_expr        TEXT NOT NULL DEFAULT '',
+  max_runs         INTEGER NOT NULL DEFAULT 0,
+  run_count        INTEGER NOT NULL DEFAULT 0,
+  expires_at       TEXT NOT NULL DEFAULT '',
   enabled          INTEGER NOT NULL DEFAULT 1,
   last_run_at      TEXT NOT NULL DEFAULT '',
   next_run_at      TEXT NOT NULL DEFAULT '',
@@ -316,6 +320,7 @@ type InboxEvent struct {
 type Timer struct {
 	ID              string `json:"id"`
 	ChannelID       string `json:"channel_id"`
+	TopicID         string `json:"topic_id,omitempty"`
 	Name            string `json:"name"`
 	Prompt          string `json:"prompt"`
 	Model           string `json:"model,omitempty"`
@@ -323,6 +328,9 @@ type Timer struct {
 	FireAt          string `json:"fire_at,omitempty"`
 	IntervalSeconds int    `json:"interval_seconds,omitempty"`
 	CronExpr        string `json:"cron_expr,omitempty"`
+	MaxRuns         int    `json:"max_runs,omitempty"`
+	RunCount        int    `json:"run_count,omitempty"`
+	ExpiresAt       string `json:"expires_at,omitempty"`
 	Enabled         bool   `json:"enabled"`
 	LastRunAt       string `json:"last_run_at,omitempty"`
 	NextRunAt       string `json:"next_run_at,omitempty"`
@@ -626,6 +634,9 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 		return Channel{}, newErr(fmt.Sprintf("channel %q not found", id), http.StatusNotFound)
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ?`, cleanID); err != nil {
+		return Channel{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_timers WHERE channel_id = ? AND topic_id != ''`, cleanID); err != nil {
 		return Channel{}, err
 	}
 	if _, err := tx.Exec(
@@ -991,6 +1002,77 @@ func NextCronRun(expr string, after time.Time) (time.Time, error) {
 	return time.Time{}, newErr("cron_expr did not match any date within 366 days", http.StatusBadRequest)
 }
 
+const timerSelectCols = `id, channel_id, topic_id, name, prompt, model, schedule_kind, fire_at,
+	interval_seconds, cron_expr, max_runs, run_count, expires_at, enabled, last_run_at, next_run_at, created_at, updated_at`
+
+func formatTimerUTC(ts time.Time) string {
+	return ts.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
+}
+
+func normalizeTimerTimestamp(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	ts, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, trimmed)
+	}
+	if err != nil {
+		return "", newErr(fmt.Sprintf("invalid RFC3339 timestamp %q", raw), http.StatusBadRequest)
+	}
+	return formatTimerUTC(ts), nil
+}
+
+func scanTimer(scanner interface{ Scan(...any) error }) (Timer, error) {
+	var t Timer
+	var en int
+	if err := scanner.Scan(
+		&t.ID, &t.ChannelID, &t.TopicID, &t.Name, &t.Prompt, &t.Model, &t.ScheduleKind, &t.FireAt,
+		&t.IntervalSeconds, &t.CronExpr, &t.MaxRuns, &t.RunCount, &t.ExpiresAt, &en,
+		&t.LastRunAt, &t.NextRunAt, &t.CreatedAt, &t.UpdatedAt,
+	); err != nil {
+		return Timer{}, err
+	}
+	t.Enabled = en != 0
+	return t, nil
+}
+
+func inferTimerScheduleKind(t Timer) string {
+	if kind := strings.ToLower(strings.TrimSpace(t.ScheduleKind)); kind != "" {
+		return kind
+	}
+	switch {
+	case t.CronExpr != "":
+		return "cron"
+	case t.FireAt != "" && t.IntervalSeconds <= 0:
+		return "once"
+	default:
+		return "interval"
+	}
+}
+
+func computeInitialTimerNextRun(t Timer, nowISO string) (string, error) {
+	if t.ScheduleKind == "cron" {
+		next, err := NextCronRun(t.CronExpr, time.Now())
+		if err != nil {
+			return "", err
+		}
+		return formatTimerUTC(next), nil
+	}
+	if t.NextRunAt != "" {
+		return normalizeTimerTimestamp(t.NextRunAt)
+	}
+	switch {
+	case t.FireAt != "":
+		return t.FireAt, nil
+	case t.IntervalSeconds > 0:
+		return formatTimerUTC(time.Now().UTC().Add(time.Duration(t.IntervalSeconds) * time.Second)), nil
+	default:
+		return nowISO, nil
+	}
+}
+
 // UpsertTimer creates or updates a scheduled timer.
 func (s *Store) UpsertTimer(t Timer) (Timer, error) {
 	now := registry.NowISO()
@@ -998,22 +1080,18 @@ func (s *Store) UpsertTimer(t Timer) (Timer, error) {
 		t.ID = randomHexID("tmr")
 	}
 	t.ChannelID = cmp.Or(strings.TrimSpace(t.ChannelID), "briefing")
-	t.ScheduleKind = cmp.Or(strings.TrimSpace(t.ScheduleKind), "interval")
-	if t.ScheduleKind == "cron" {
-		next, err := NextCronRun(t.CronExpr, time.Now())
-		if err != nil {
-			return Timer{}, err
-		}
-		t.NextRunAt = next.Format("2006-01-02T15:04:05+00:00")
-	} else if t.NextRunAt == "" {
-		switch {
-		case t.ScheduleKind == "once" && t.FireAt != "":
-			t.NextRunAt = t.FireAt
-		case t.IntervalSeconds > 0:
-			t.NextRunAt = time.Now().UTC().Add(time.Duration(t.IntervalSeconds) * time.Second).Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
-		default:
-			t.NextRunAt = now
-		}
+	t.TopicID = strings.TrimSpace(t.TopicID)
+	t.CronExpr = strings.TrimSpace(t.CronExpr)
+	t.ScheduleKind = inferTimerScheduleKind(t)
+	var err error
+	if t.FireAt, err = normalizeTimerTimestamp(t.FireAt); err != nil {
+		return Timer{}, err
+	}
+	if t.ExpiresAt, err = normalizeTimerTimestamp(t.ExpiresAt); err != nil {
+		return Timer{}, err
+	}
+	if t.NextRunAt, err = computeInitialTimerNextRun(t, now); err != nil {
+		return Timer{}, err
 	}
 	en := 0
 	if t.Enabled {
@@ -1026,11 +1104,13 @@ func (s *Store) UpsertTimer(t Timer) (Timer, error) {
 	defer s.mu.Unlock()
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_timers(
-			id, channel_id, name, prompt, model, schedule_kind, fire_at,
-			interval_seconds, cron_expr, enabled, last_run_at, next_run_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, channel_id, topic_id, name, prompt, model, schedule_kind, fire_at,
+			interval_seconds, cron_expr, max_runs, run_count, expires_at, enabled,
+			last_run_at, next_run_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			channel_id = excluded.channel_id,
+			topic_id = excluded.topic_id,
 			name = excluded.name,
 			prompt = excluded.prompt,
 			model = excluded.model,
@@ -1038,99 +1118,141 @@ func (s *Store) UpsertTimer(t Timer) (Timer, error) {
 			fire_at = excluded.fire_at,
 			interval_seconds = excluded.interval_seconds,
 			cron_expr = excluded.cron_expr,
+			max_runs = excluded.max_runs,
+			expires_at = excluded.expires_at,
 			enabled = excluded.enabled,
 			next_run_at = excluded.next_run_at,
 			updated_at = excluded.updated_at`,
-		t.ID, t.ChannelID, t.Name, t.Prompt, t.Model, t.ScheduleKind, t.FireAt,
-		t.IntervalSeconds, t.CronExpr, en, t.LastRunAt, t.NextRunAt, t.CreatedAt, t.UpdatedAt,
+		t.ID, t.ChannelID, t.TopicID, t.Name, t.Prompt, t.Model, t.ScheduleKind, t.FireAt,
+		t.IntervalSeconds, t.CronExpr, t.MaxRuns, t.RunCount, t.ExpiresAt, en,
+		t.LastRunAt, t.NextRunAt, t.CreatedAt, t.UpdatedAt,
 	); err != nil {
 		return Timer{}, err
 	}
 	return t, nil
 }
 
-// ListTimers returns all timers.
-func (s *Store) ListTimers() ([]Timer, error) {
+func (s *Store) queryTimers(query string, args ...any) ([]Timer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.Query(
-		`SELECT id, channel_id, name, prompt, model, schedule_kind, fire_at,
-		        interval_seconds, cron_expr, enabled, last_run_at, next_run_at, created_at, updated_at
-		 FROM assistant_timers ORDER BY created_at DESC`,
-	)
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var out []Timer
 	for rows.Next() {
-		var t Timer
-		var en int
-		if err := rows.Scan(
-			&t.ID, &t.ChannelID, &t.Name, &t.Prompt, &t.Model, &t.ScheduleKind, &t.FireAt,
-			&t.IntervalSeconds, &t.CronExpr, &en, &t.LastRunAt, &t.NextRunAt, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
+		t, err := scanTimer(rows)
+		if err != nil {
 			return nil, err
 		}
-		t.Enabled = en != 0
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// GetTimer returns a timer by ID.
+func (s *Store) GetTimer(id string) (*Timer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.db.QueryRow(`SELECT `+timerSelectCols+` FROM assistant_timers WHERE id = ?`, strings.TrimSpace(id))
+	t, err := scanTimer(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, newErr(fmt.Sprintf("timer %q not found", id), http.StatusNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// ListTimers returns all timers.
+func (s *Store) ListTimers() ([]Timer, error) {
+	return s.queryTimers(`SELECT ` + timerSelectCols + ` FROM assistant_timers ORDER BY created_at DESC`)
 }
 
 // DueTimers returns enabled timers whose next_run_at <= now.
 func (s *Store) DueTimers(nowISO string) ([]Timer, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(
-		`SELECT id, channel_id, name, prompt, model, schedule_kind, fire_at,
-		        interval_seconds, cron_expr, enabled, last_run_at, next_run_at, created_at, updated_at
-		 FROM assistant_timers WHERE enabled = 1 AND next_run_at != '' AND next_run_at <= ?`,
+	return s.queryTimers(
+		`SELECT `+timerSelectCols+` FROM assistant_timers WHERE enabled = 1 AND next_run_at != '' AND next_run_at <= ?`,
 		nowISO,
 	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []Timer
-	for rows.Next() {
-		var t Timer
-		var en int
-		if err := rows.Scan(
-			&t.ID, &t.ChannelID, &t.Name, &t.Prompt, &t.Model, &t.ScheduleKind, &t.FireAt,
-			&t.IntervalSeconds, &t.CronExpr, &en, &t.LastRunAt, &t.NextRunAt, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		t.Enabled = en != 0
-		out = append(out, t)
-	}
-	return out, rows.Err()
 }
 
-// MarkTimerRun updates last_run_at and next_run_at (or disables one-shot timers).
-func (s *Store) MarkTimerRun(t Timer, now time.Time) error {
-	nowISO := now.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
-	enabled := 1
-	nextRun := ""
-	switch {
-	case t.ScheduleKind == "cron":
-		next, err := NextCronRun(t.CronExpr, now.Local())
+// DisableTimer disables a timer and clears its next scheduled run.
+func (s *Store) DisableTimer(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(
+		`UPDATE assistant_timers SET enabled = 0, next_run_at = '', updated_at = ? WHERE id = ?`,
+		registry.NowISO(), strings.TrimSpace(id),
+	)
+	return err
+}
+
+// DeleteTimersForTopic removes all timers bound to a topic.
+func (s *Store) DeleteTimersForTopic(topicID string) error {
+	cleanID := strings.TrimSpace(topicID)
+	if cleanID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM assistant_timers WHERE topic_id = ?`, cleanID)
+	return err
+}
+
+// ActiveTimersByTopic returns counts of enabled timers grouped by topic_id for channelID.
+func (s *Store) ActiveTimersByTopic(channelID string) map[string]int {
+	return s.topicCountsByQuery(
+		`SELECT topic_id, COUNT(*) FROM assistant_timers
+		 WHERE channel_id = ? AND topic_id != '' AND enabled = 1
+		 GROUP BY topic_id`,
+		channelID,
+	)
+}
+
+func nextTimerRunAfter(t Timer, now time.Time) (time.Time, bool) {
+	nextCount := t.RunCount + 1
+	if t.ScheduleKind == "once" || (t.ScheduleKind == "interval" && t.IntervalSeconds <= 0) {
+		return time.Time{}, false
+	}
+	if t.MaxRuns > 0 && nextCount >= t.MaxRuns {
+		return time.Time{}, false
+	}
+	var nextTS time.Time
+	if t.ScheduleKind == "cron" {
+		var err error
+		nextTS, err = NextCronRun(t.CronExpr, now.Local())
 		if err != nil {
-			enabled = 0
-		} else {
-			nextRun = next.Format("2006-01-02T15:04:05+00:00")
+			return time.Time{}, false
 		}
-	case t.ScheduleKind == "once" || t.IntervalSeconds <= 0:
-		enabled = 0
-	default:
-		nextRun = now.UTC().Add(time.Duration(t.IntervalSeconds) * time.Second).Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
+	} else {
+		nextTS = now.UTC().Add(time.Duration(t.IntervalSeconds) * time.Second).Truncate(time.Second)
+	}
+	if t.ExpiresAt != "" {
+		if expTS, err := time.Parse(time.RFC3339, t.ExpiresAt); err == nil && nextTS.After(expTS) {
+			return time.Time{}, false
+		}
+	}
+	return nextTS, true
+}
+
+// MarkTimerRun updates run_count, last_run_at, and next_run_at (or disables exhausted/expired timers).
+func (s *Store) MarkTimerRun(t Timer, now time.Time) error {
+	nowISO := formatTimerUTC(now)
+	nextCount := t.RunCount + 1
+	enabled := 0
+	nextRun := ""
+	if nextTS, keepGoing := nextTimerRunAfter(t, now); keepGoing {
+		enabled = 1
+		nextRun = formatTimerUTC(nextTS)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(
-		`UPDATE assistant_timers SET enabled = ?, last_run_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
-		enabled, nowISO, nextRun, nowISO, t.ID,
+		`UPDATE assistant_timers SET enabled = ?, run_count = ?, last_run_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+		enabled, nextCount, nowISO, nextRun, nowISO, t.ID,
 	)
 	return err
 }
