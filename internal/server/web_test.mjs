@@ -84,6 +84,12 @@ import {
 } from "./web/chat_location.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions } from "./web/agents.js";
+import {
+  filterAttentionFeed,
+  formatAttentionStateBadge,
+  formatSessionLatestText,
+  groupAttentionItems,
+} from "./web/inbox.js";
 import { bucketProposals } from "./web/memory.js";
 import { renderSkills, renderVaultFileEditor } from "./web/skills.js";
 
@@ -2142,4 +2148,38 @@ test("chat topbar helpers and CSS/JS enforce clean overflow menu, status bar, an
   assert.match(css, /@media\s*\(min-width:\s*641px\)\s*\{[^}]*\.chat-more-mobile-only\s*\{\s*display:\s*none;\s*\}/s);
   assert.match(css, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.chat-topbar\s+\.work-toggle-btn\s*\{\s*display:\s*none;\s*\}/);
   assert.match(css, /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.topic-focus-slug\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test("inbox helpers group, filter, and format live attention items", () => {
+  const feed = {
+    agents: [
+      { session_id: "s1", state: "waiting_permission", pending_action: { tool: "bash", detail: "git push" } },
+      { session_id: "s2", state: "idle", last_assistant: "Tests passed." },
+    ],
+    topics: [{ topic_id: "t1", title: "Slack DM", source: "slack" }],
+    approvals: [{ id: "a1", tool_name: "write_file" }],
+    mutes: [{ id: "m1", subject: "slack:work:C1*" }],
+  };
+  const grouped = groupAttentionItems(feed);
+  assert.equal(grouped.waitingAgents.length, 1);
+  assert.equal(grouped.idleAgents.length, 1);
+  assert.equal(grouped.counts.total, 4);
+
+  const sessOnly = filterAttentionFeed(feed, "sessions");
+  assert.equal(sessOnly.waitingAgents.length, 1);
+  assert.equal(sessOnly.idleAgents.length, 1);
+  assert.equal(sessOnly.topics.length, 0);
+  assert.equal(sessOnly.approvals.length, 0);
+
+  const topicsOnly = filterAttentionFeed(feed, "topics");
+  assert.equal(topicsOnly.topics.length, 1);
+  assert.equal(topicsOnly.waitingAgents.length, 0);
+
+  assert.deepEqual(formatAttentionStateBadge("waiting_permission"), { label: "Needs Approval", variant: "warn" });
+  assert.deepEqual(formatAttentionStateBadge("idle"), { label: "Idle · Ready", variant: "info" });
+  assert.equal(formatSessionLatestText(feed.agents[0]), "bash: git push");
+  assert.equal(formatSessionLatestText(feed.agents[1]), "Tests passed.");
+
+  const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
+  assert.ok(swJS.includes('"/assets/inbox.js"'), "expected sw.js APP_SHELL to include /assets/inbox.js");
 });

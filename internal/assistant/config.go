@@ -93,7 +93,7 @@ const (
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
 
-	DefaultEventsWaitingDwellMins     = 15
+	DefaultEventsWaitingDwellMins     = 2
 	DefaultEventsCooldownMins         = 30
 	DefaultProactiveBatchDebounceSec  = 120
 	DefaultProactiveBatchMaxWaitMins  = 30
@@ -246,6 +246,22 @@ type EventInboxConfig struct {
 	PullSources       []PullSourceConfig           `json:"pull_sources,omitempty"`
 }
 
+// ChannelAlertPolicy controls Discord #pings, per-channel notification loudness, and System-1 hints.
+type ChannelAlertPolicy struct {
+	DiscordPing           string `json:"discord_ping,omitempty"`   // smart | always | action_only | urgent_only | never
+	ChannelNotify         string `json:"channel_notify,omitempty"` // smart | silent | loud | off
+	AllowQuietHoursBypass *bool  `json:"allow_quiet_hours_bypass,omitempty"`
+	MentionOnUrgent       *bool  `json:"mention_on_urgent,omitempty"`
+	Notes                 string `json:"notes,omitempty"`
+}
+
+// AlertingConfig configures adaptive per-channel Discord ping and notification gating.
+type AlertingConfig struct {
+	SmartPingGate   *bool                         `json:"smart_ping_gate,omitempty"`
+	DefaultPolicy   ChannelAlertPolicy            `json:"default_policy,omitzero"`
+	ChannelPolicies map[string]ChannelAlertPolicy `json:"channel_policies,omitempty"`
+}
+
 // EventsConfig controls the unified assistant event router, smart System-1 triage, quiet hours, proactive batching, and SQS inbox.
 type EventsConfig struct {
 	Enabled                   *bool                `json:"enabled,omitempty"`
@@ -256,6 +272,7 @@ type EventsConfig struct {
 	EscalationCooldownMinutes int                  `json:"escalation_cooldown_minutes,omitempty"`
 	Routes                    map[string]string    `json:"routes,omitempty"`
 	Proactive                 EventProactiveConfig `json:"proactive,omitzero"`
+	Alerting                  AlertingConfig       `json:"alerting,omitzero"`
 	Inbox                     EventInboxConfig     `json:"inbox,omitzero"`
 }
 
@@ -590,6 +607,21 @@ func DefaultEventInboxConfig() EventInboxConfig {
 	}
 }
 
+// DefaultAlertingConfig returns default smart alerting and per-channel notification settings.
+func DefaultAlertingConfig() AlertingConfig {
+	on := true
+	off := false
+	return AlertingConfig{
+		SmartPingGate: &on,
+		DefaultPolicy: ChannelAlertPolicy{
+			DiscordPing:           "smart",
+			ChannelNotify:         "smart",
+			AllowQuietHoursBypass: &off,
+			MentionOnUrgent:       &on,
+		},
+	}
+}
+
 // DefaultEventsConfig returns default settings for the unified assistant event router.
 func DefaultEventsConfig() EventsConfig {
 	on := true
@@ -601,6 +633,7 @@ func DefaultEventsConfig() EventsConfig {
 		WaitingDwellMinutes:       DefaultEventsWaitingDwellMins,
 		EscalationCooldownMinutes: DefaultEventsCooldownMins,
 		Proactive:                 DefaultEventProactiveConfig(),
+		Alerting:                  DefaultAlertingConfig(),
 		Inbox:                     DefaultEventInboxConfig(),
 	}
 }
@@ -699,6 +732,40 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 	return in
 }
 
+func normalizeChannelAlertPolicy(p ChannelAlertPolicy, isDefault bool, def ChannelAlertPolicy) ChannelAlertPolicy {
+	p.DiscordPing = strings.ToLower(strings.TrimSpace(p.DiscordPing))
+	p.ChannelNotify = strings.ToLower(strings.TrimSpace(p.ChannelNotify))
+	p.Notes = truncateText(strings.TrimSpace(p.Notes), 400)
+	if isDefault {
+		p.DiscordPing = cmp.Or(p.DiscordPing, def.DiscordPing)
+		p.ChannelNotify = cmp.Or(p.ChannelNotify, def.ChannelNotify)
+		p.AllowQuietHoursBypass = cloneBoolPtr(p.AllowQuietHoursBypass, def.AllowQuietHoursBypass)
+		p.MentionOnUrgent = cloneBoolPtr(p.MentionOnUrgent, def.MentionOnUrgent)
+	} else {
+		p.AllowQuietHoursBypass = cloneBoolPtr(p.AllowQuietHoursBypass, nil)
+		p.MentionOnUrgent = cloneBoolPtr(p.MentionOnUrgent, nil)
+	}
+	return p
+}
+
+func normalizeAlertingConfig(a AlertingConfig) AlertingConfig {
+	def := DefaultAlertingConfig()
+	a.SmartPingGate = cloneBoolPtr(a.SmartPingGate, def.SmartPingGate)
+	a.DefaultPolicy = normalizeChannelAlertPolicy(a.DefaultPolicy, true, def.DefaultPolicy)
+	if len(a.ChannelPolicies) > 0 {
+		clean := make(map[string]ChannelAlertPolicy, len(a.ChannelPolicies))
+		for k, pol := range a.ChannelPolicies {
+			ck := strings.ToLower(strings.TrimSpace(k))
+			if ck == "" {
+				continue
+			}
+			clean[ck] = normalizeChannelAlertPolicy(pol, false, def.DefaultPolicy)
+		}
+		a.ChannelPolicies = clean
+	}
+	return a
+}
+
 func normalizeEventsConfig(e EventsConfig) EventsConfig {
 	def := DefaultEventsConfig()
 	e.Enabled = cloneBoolPtr(e.Enabled, def.Enabled)
@@ -723,6 +790,7 @@ func normalizeEventsConfig(e EventsConfig) EventsConfig {
 		e.Routes = clean
 	}
 	e.Proactive = normalizeEventProactiveConfig(e.Proactive)
+	e.Alerting = normalizeAlertingConfig(e.Alerting)
 	e.Inbox = normalizeEventInboxConfig(e.Inbox)
 	return e
 }
@@ -737,6 +805,9 @@ func copyEventsConfig(e EventsConfig) EventsConfig {
 	}
 	if len(cp.Proactive.SalienceWeights) > 0 {
 		cp.Proactive.SalienceWeights = maps.Clone(cp.Proactive.SalienceWeights)
+	}
+	if len(cp.Alerting.ChannelPolicies) > 0 {
+		cp.Alerting.ChannelPolicies = maps.Clone(cp.Alerting.ChannelPolicies)
 	}
 	if len(cp.Inbox.Sources) > 0 {
 		cp.Inbox.Sources = maps.Clone(cp.Inbox.Sources)
@@ -875,7 +946,29 @@ func ValidateEventsConfig(e EventsConfig) error {
 			return newErr(fmt.Sprintf("events.proactive.digest_times entry %q must be HH:MM (00:00-23:59)", slot), http.StatusBadRequest)
 		}
 	}
+	if err := validateChannelAlertPolicy("events.alerting.default_policy", e.Alerting.DefaultPolicy); err != nil {
+		return err
+	}
+	for chID, pol := range e.Alerting.ChannelPolicies {
+		if err := validateChannelAlertPolicy(fmt.Sprintf("events.alerting.channel_policies[%q]", chID), pol); err != nil {
+			return err
+		}
+	}
 	return validateEventInboxConfig(e.Inbox)
+}
+
+func validateChannelAlertPolicy(prefix string, p ChannelAlertPolicy) error {
+	switch p.DiscordPing {
+	case "", "smart", "always", "action_only", "urgent_only", "never":
+	default:
+		return newErr(fmt.Sprintf("%s.discord_ping invalid %q (expected smart, always, action_only, urgent_only, or never)", prefix, p.DiscordPing), http.StatusBadRequest)
+	}
+	switch p.ChannelNotify {
+	case "", "smart", "silent", "loud", "off":
+	default:
+		return newErr(fmt.Sprintf("%s.channel_notify invalid %q (expected smart, silent, loud, or off)", prefix, p.ChannelNotify), http.StatusBadRequest)
+	}
+	return nil
 }
 
 // DefaultConfig returns a baseline assistant configuration with safe defaults.

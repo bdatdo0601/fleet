@@ -17,6 +17,7 @@ const (
 	slackAmbiguousProb               = 0.30
 	slackMinTopProb                  = 0.65
 	slackAmbiguityEscalationCooldown = 5 * time.Minute
+	slackReadClearMinAge             = 30 * time.Minute
 )
 
 type slackReadReaction struct {
@@ -44,6 +45,7 @@ type slackReadSnapshot struct {
 	ChannelID   string             `json:"channel_id,omitempty"`
 	ChannelName string             `json:"channel_name,omitempty"`
 	ThreadTS    string             `json:"thread_ts,omitempty"`
+	LastRead    string             `json:"last_read,omitempty"`
 	Mode        string             `json:"mode"`
 	Messages    []slackReadMessage `json:"messages"`
 }
@@ -76,7 +78,7 @@ func isSlackResolutionFollowUpType(evType string) bool {
 func isSlackResolutionEmojiName(raw string) bool {
 	clean := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ":")
 	switch clean {
-	case "white_check_mark", "heavy_check_mark", "ballot_box_with_check", "done", "check":
+	case "white_check_mark", "heavy_check_mark", "ballot_box_with_check", "done", "check", "+1", "thumbsup", "ok_hand":
 		return true
 	default:
 		return false
@@ -475,6 +477,16 @@ func slackSplitMatch(val, target string, pTarget, pNoUser, pStill, pAmbig float6
 	return pTarget >= slackResolveMinProb || (pTarget >= 0.45 && pNoUser >= 0.72 && pStill < 0.20)
 }
 
+func (e *Engine) clearSlackSelfAttention(ctx context.Context, top Topic, note string) {
+	if top.NeedsUser {
+		cleared := false
+		if _, err := e.UpdateChannelTopic(ctx, top.ID, TopicPatch{NeedsUser: &cleared}); err == nil {
+			e.appendSilentTopicResolutionNote(top, note)
+			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "topic", "topic_id": top.ID}})
+		}
+	}
+}
+
 func (e *Engine) applySlackSystem1Decision(
 	ctx context.Context,
 	top Topic,
@@ -496,16 +508,12 @@ func (e *Engine) applySlackSystem1Decision(
 		done := TopicStatusDone
 		if _, err := e.UpdateChannelTopic(ctx, top.ID, TopicPatch{Status: &done}); err == nil {
 			e.appendSilentTopicResolutionNote(top, fmt.Sprintf("Auto-resolved from Slack (%s).", cmp.Or(truncateText(ev.Summary, 140), "thread activity")))
+			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "topic", "topic_id": top.ID}})
 		}
 		return "resolved"
 
 	case slackSplitMatch(val, "waiting_other", pWaiting, pNoUser, pStill, pAmbig):
-		cleared := false
-		if top.NeedsUser {
-			if _, err := e.UpdateChannelTopic(ctx, top.ID, TopicPatch{NeedsUser: &cleared}); err == nil {
-				e.appendSilentTopicResolutionNote(top, "Auto-cleared attention — waiting on reply in Slack.")
-			}
-		}
+		e.clearSlackSelfAttention(ctx, top, "Auto-cleared attention — waiting on reply in Slack.")
 		return "waiting_other"
 
 	case val == "still_needs_user" && pStill >= slackStillNeedsMinProb && pAmbig < slackAmbiguousProb:
@@ -516,6 +524,10 @@ func (e *Engine) applySlackSystem1Decision(
 		return "still_needs_user"
 
 	default:
+		if boolVal(ev.Payload["self"]) {
+			e.clearSlackSelfAttention(ctx, top, "Auto-cleared attention after your reply in Slack.")
+			return "waiting_other"
+		}
 		if !top.NeedsUser {
 			needsUser := true
 			_, _ = e.UpdateChannelTopic(ctx, top.ID, TopicPatch{NeedsUser: &needsUser})
@@ -538,6 +550,7 @@ func (e *Engine) evaluateSlackTopicResolution(ctx context.Context, binding Topic
 	latestTS := latestSlackMessageTS(snap, evTS)
 	if e.tryDeterministicSlackClose(ctx, *top, binding, ev, evTS) {
 		e.updateSlackBindingLastTS(binding, latestTS)
+		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "topic", "topic_id": top.ID}})
 		return "resolved"
 	}
 
@@ -546,9 +559,14 @@ func (e *Engine) evaluateSlackTopicResolution(ctx context.Context, binding Topic
 		latestTS = latestSlackMessageTS(snap, latestTS)
 	}
 
+	isSelf := boolVal(ev.Payload["self"])
 	rtCfg, rErr := e.resolveRuntimeConfig(ctx)
 	if rErr != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
 		e.updateSlackBindingLastTS(binding, latestTS)
+		if isSelf {
+			e.clearSlackSelfAttention(ctx, *top, "Auto-cleared attention after your reply in Slack.")
+			return "waiting_other"
+		}
 		return "skipped"
 	}
 
@@ -573,6 +591,10 @@ func (e *Engine) evaluateSlackTopicResolution(ctx context.Context, binding Topic
 	ansMap, dErr := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if dErr != nil {
 		e.updateSlackBindingLastTS(binding, latestTS)
+		if isSelf {
+			e.clearSlackSelfAttention(ctx, *top, "Auto-cleared attention after your reply in Slack.")
+			return "waiting_other"
+		}
 		return "skipped"
 	}
 
@@ -737,16 +759,32 @@ func detectSlackSnapshotUpdate(b TopicBinding, snap slackReadSnapshot) (latestTS
 	return latestTS, latestMsg, hasNew, hasResReaction
 }
 
+func (e *Engine) tryClearCaughtUpSlackTopic(ctx context.Context, b TopicBinding, snap slackReadSnapshot) {
+	if e == nil || e.store == nil || snap.LastRead == "" || b.LastTS == "" {
+		return
+	}
+	if compareSlackTS(snap.LastRead, b.LastTS) < 0 {
+		return
+	}
+	top, err := e.store.GetTopic(b.TopicID)
+	if err != nil || top == nil || top.Status != TopicStatusOngoing || !top.NeedsUser {
+		return
+	}
+	ts, ok := parseMessageTime(top.UpdatedAt)
+	if !ok || time.Since(ts) < slackReadClearMinAge {
+		return
+	}
+	e.clearSlackSelfAttention(ctx, *top, "Auto-cleared attention: caught up in Slack.")
+}
+
 func (e *Engine) reconcileSlackTopicBinding(ctx context.Context, b TopicBinding) {
 	if b.Provider != "slack" {
 		return
 	}
 	snap := e.fetchSlackContextMessages(ctx, b)
-	if len(snap.Messages) == 0 {
-		return
-	}
 	latestTS, latestMsg, hasNew, hasResReaction := detectSlackSnapshotUpdate(b, snap)
 	if !hasNew && !hasResReaction {
+		e.tryClearCaughtUpSlackTopic(ctx, b, snap)
 		return
 	}
 	synth := events.Event{

@@ -1393,7 +1393,11 @@ func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
 		return true
 	}
 	if t.NeedsUser {
-		if ts, ok := parseMessageTime(t.UpdatedAt); ok && time.Since(ts) < 24*time.Hour {
+		maxBlock := 24 * time.Hour
+		if e.hasSlackBinding(t.ID) {
+			maxBlock = 12 * time.Hour
+		}
+		if ts, ok := parseMessageTime(t.UpdatedAt); ok && time.Since(ts) < maxBlock {
 			return true
 		}
 	}

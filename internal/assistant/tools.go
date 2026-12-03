@@ -165,6 +165,7 @@ type toolExecContext struct {
 	Published     *publishedPathTracker
 	ToolsDirty    *atomic.Bool
 	TopicResolved *bool
+	TurnAlert     **TurnAlertOverride
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -346,10 +347,11 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),
 			"source": strProp("Optional source"), "subject": strProp("Optional subject"), "limit": intProp("Max events (default 50)"),
 		})),
-		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns or subjects (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
+		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns, subjects, or actors (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
 			"action":  strProp("list, snooze, mute, or unmute (default list)"),
 			"pattern": strProp("Event type prefix to mute/snooze (e.g. github.push, slack.message)"),
-			"subject": strProp("Exact event subject to mute/snooze (e.g. github:org/repo#42)"),
+			"subject": strProp("Exact event subject or prefix* wildcard to mute/snooze (e.g. github:org/repo#42 or slack:work:C123*)"),
+			"actor":   strProp("Exact actor/sender ID to mute/snooze"),
 			"hours":   intProp("Snooze duration in hours (defaults to 4 for snooze; 0 means permanent mute)"),
 			"reason":  strProp("Optional note for why this was muted/snoozed"),
 			"id":      strProp("Rule ID for unmute"),
@@ -408,6 +410,10 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"reason":     strProp("Short explanation of why the topic is resolved or cleared"),
 			"topic_id":   strProp("Optional topic ID (defaults to active topic)"),
 		}, "reason")),
+		makeToolSpec("set_turn_alert", "Explicitly set Discord/channel notification loudness for the current assistant turn (overrides default smart gating for this reply).", schemaObj(map[string]any{
+			"level":  strProp("silent (quiet channel mirror, no ping), channel (audible in channel only, no #pings), ping (post concise alert in #pings), or urgent (red urgent #pings + @mention)"),
+			"reason": strProp("Short reason for choosing this alert level"),
+		}, "level")),
 		makeToolSpec("vault_search", "Search Markdown notes across the primary agent vault and any mounted Obsidian vaults.", schemaObj(map[string]any{
 			"query": strProp("Search query terms"), "limit": intProp("Max results"),
 			"vault": strProp("Optional vault name (\"all\" searches agent + mounted vaults, or specify \"agent\" / mounted vault name)"),
@@ -650,6 +656,9 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 		return res, true, err
 	case "topic_resolve":
 		res, err := e.execTopicResolveTool(ctx, args, tctx)
+		return res, true, err
+	case "set_turn_alert":
+		res, err := e.execSetTurnAlertTool(args, tctx)
 		return res, true, err
 	case "tool_output_read":
 		res, err := e.execToolOutputRead(tctx.ChannelID, args)

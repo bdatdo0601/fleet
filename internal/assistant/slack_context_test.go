@@ -571,3 +571,99 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 		t.Fatalf("expected 5m ambiguity escalation cooldown to enqueue 1 turn across 3 rapid replies, got %d", coolCount)
 	}
 }
+
+func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
+	now := time.Now().UTC()
+	var lastReadResp string
+	deps := &fakeDeps{
+		slackReadFn: func(_ context.Context, _, channel, threadTS, _, _ string, _ int) (any, error) {
+			return map[string]any{
+				"account":    "work",
+				"channel_id": channel,
+				"thread_ts":  threadTS,
+				"last_read":  lastReadResp,
+				"messages": []map[string]any{
+					{"ts": "100.1", "text": "Can you check this?"},
+				},
+			}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	ch, _ := eng.store.GetChannel("fleet-ops")
+
+	// 1. slack.self clears NeedsUser even when System-1 API key is unconfigured.
+	topSelf, _ := eng.store.CreateTopic(Topic{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+		Title: "Self Fallback", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID: topSelf.ID, Provider: "slack", Account: "work",
+		ChannelID: "D77", ChannelType: "im", RootTS: "50.1", LastTS: "50.1",
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 301, Type: "slack.self", Severity: "info", Source: "slack:socket:work",
+		Subject: "slack:work:D77:50.2",
+		Payload: map[string]any{"account": "work", "channel_id": "D77", "channel_type": "im", "ts": "50.2", "self": true},
+	})
+	gotSelf, _ := eng.store.GetTopic(topSelf.ID)
+	if gotSelf.NeedsUser || gotSelf.Status != TopicStatusOngoing {
+		t.Fatalf("expected slack.self without System-1 to clear NeedsUser, got %+v", gotSelf)
+	}
+
+	// 2. Ack emojis (+1, thumbsup, ok_hand) deterministically close bound topics.
+	for i, emoji := range []string{"+1", "thumbsup", "ok_hand"} {
+		topAck, _ := eng.store.CreateTopic(Topic{
+			ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+			Title: "Ack " + emoji, Status: TopicStatusOngoing, NeedsUser: true,
+		})
+		ts := "60." + string(rune('1'+i))
+		_ = eng.store.UpsertTopicBinding(TopicBinding{
+			TopicID: topAck.ID, Provider: "slack", Account: "work",
+			ChannelID: "C77", ChannelType: "channel", RootTS: ts, LastTS: ts,
+		})
+		eng.HandleBusEvent(t.Context(), events.Event{
+			ID: int64(310 + i), Type: "slack.reaction", Severity: "info", Source: "slack:socket:work",
+			Subject: "slack:work:C77:" + ts,
+			Payload: map[string]any{"account": "work", "channel_id": "C77", "ts": ts, "self": true, "is_resolution": true, "reaction": emoji},
+		})
+		gotAck, _ := eng.store.GetTopic(topAck.ID)
+		if gotAck.Status != TopicStatusDone || gotAck.NeedsUser {
+			t.Fatalf("expected %s reaction to close topic, got %+v", emoji, gotAck)
+		}
+	}
+
+	// 3. last_read reconciliation clears NeedsUser when topic is >=30m old and caught up.
+	lastReadResp = "100.5"
+	topOldRead, _ := eng.store.CreateTopic(Topic{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+		Title: "Caught up old", Status: TopicStatusOngoing, NeedsUser: true,
+		UpdatedAt: now.Add(-45 * time.Minute).Format(time.RFC3339),
+	})
+	bOld := TopicBinding{
+		TopicID: topOldRead.ID, Provider: "slack", Account: "work",
+		ChannelID: "C88", ChannelType: "channel", RootTS: "100.1", LastTS: "100.1",
+	}
+	_ = eng.store.UpsertTopicBinding(bOld)
+	eng.reconcileSlackTopicBinding(t.Context(), bOld)
+	gotOldRead, _ := eng.store.GetTopic(topOldRead.ID)
+	if gotOldRead.NeedsUser {
+		t.Fatalf("expected caught-up >=30m topic to clear NeedsUser, got %+v", gotOldRead)
+	}
+
+	// Fresh (<30m) topic must stay NeedsUser=true even if last_read >= LastTS.
+	topFreshRead, _ := eng.store.CreateTopic(Topic{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+		Title: "Caught up fresh", Status: TopicStatusOngoing, NeedsUser: true,
+		UpdatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+	})
+	bFresh := TopicBinding{
+		TopicID: topFreshRead.ID, Provider: "slack", Account: "work",
+		ChannelID: "C89", ChannelType: "channel", RootTS: "100.1", LastTS: "100.1",
+	}
+	_ = eng.store.UpsertTopicBinding(bFresh)
+	eng.reconcileSlackTopicBinding(t.Context(), bFresh)
+	gotFreshRead, _ := eng.store.GetTopic(topFreshRead.ID)
+	if !gotFreshRead.NeedsUser {
+		t.Fatalf("expected fresh <30m topic to keep NeedsUser=true, got %+v", gotFreshRead)
+	}
+}

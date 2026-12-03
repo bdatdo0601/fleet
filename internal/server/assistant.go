@@ -155,6 +155,7 @@ func buildAssistantSummary(fleet *core.Fleet) map[string]any {
 		"channels":            sc.Channels,
 		"pending_approvals":   sc.PendingApprovals,
 		"needs_user_topics":   sc.NeedsUserTopics,
+		"attention_count":     fleet.Assistant.AttentionBadgeCount(),
 		"channel_attention":   sc.ChannelAttention,
 		"enabled_timers":      sc.EnabledTimers,
 		"skills":              skillsCount,
@@ -767,6 +768,46 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/attention", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		feed, err := fleet.Assistant.BuildAttentionFeed(r.Context())
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, feed)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/attention/sessions/{id}/ack", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			StateChangedAt string `json:"state_changed_at"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(r, &req); err != nil {
+				return err
+			}
+		}
+		if err := fleet.Assistant.AckAttentionSession(r.PathValue("id"), req.StateChangedAt); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/attention/sessions/{id}/investigate", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		res, err := fleet.Assistant.InvestigateAttentionSession(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/attention/topics/{id}/action", route(true, handleAttentionTopicAction(fleet)))
+	mux.HandleFunc("DELETE /v1/assistant/mutes/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		removed, total, err := fleet.Assistant.RemoveEventMute(r.PathValue("id"), "", "", "")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed, "total": total})
+		return nil
+	}))
 	mux.HandleFunc("POST /v1/assistant/notifications/test", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if err := fleet.Assistant.TestNotification(r.Context()); err != nil {
 			return err
@@ -774,6 +815,27 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
+}
+
+func handleAttentionTopicAction(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Action string `json:"action"`
+			Hours  int    `json:"hours"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		if strings.TrimSpace(req.Action) == "" {
+			return &core.FleetError{Msg: "action is required", Status: http.StatusBadRequest}
+		}
+		res, err := fleet.Assistant.ActOnAttentionTopic(r.Context(), r.PathValue("id"), req.Action, req.Hours)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}
 }
 
 func registerAssistantSkillRoutes(

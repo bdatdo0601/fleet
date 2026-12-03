@@ -352,11 +352,13 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const embedKeepAliveIn = el("input", { type: "text", value: embedCfg.keep_alive || "", placeholder: "5m" });
 
   const evCfg = cfg.events || {};
+  const evAlertCfg = evCfg.alerting || {};
   const evEnabledChk = el("input", { type: "checkbox", checked: evCfg.enabled !== false });
+  const evSmartPingChk = el("input", { type: "checkbox", checked: evAlertCfg.smart_ping_gate !== false });
   const evQuietStartIn = el("input", { type: "text", value: evCfg.quiet_hours_start || "23:00", placeholder: "23:00" });
   const evQuietEndIn = el("input", { type: "text", value: evCfg.quiet_hours_end || "07:00", placeholder: "07:00" });
   const evTZIn = el("input", { type: "text", value: evCfg.timezone || "Local", placeholder: "Local" });
-  const evDwellIn = el("input", { type: "number", min: "1", value: String(evCfg.waiting_dwell_minutes ?? 15) });
+  const evDwellIn = el("input", { type: "number", min: "1", value: String(evCfg.waiting_dwell_minutes ?? 2) });
   const evCooldownIn = el("input", { type: "number", min: "1", value: String(evCfg.escalation_cooldown_minutes ?? 30) });
 
   const transCfg = cfg.transcribe || {};
@@ -716,6 +718,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
     "Smart event routing from Event Bus (#events log always stays on)",
     evEnabledChk,
     [
+      el("label", { className: "check-row" }, evSmartPingChk, el("span", { text: "Smart Ping Gate (use System-1 LLM to decide silent vs channel vs #pings vs urgent)" })),
       el(
         "div",
         { className: "grid-2" },
@@ -1132,8 +1135,12 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           quiet_hours_start: evQuietStartIn.value.trim() || "23:00",
           quiet_hours_end: evQuietEndIn.value.trim() || "07:00",
           timezone: evTZIn.value.trim() || "Local",
-          waiting_dwell_minutes: Math.max(1, Number.parseInt(evDwellIn.value || "15", 10) || 15),
+          waiting_dwell_minutes: Math.max(1, Number.parseInt(evDwellIn.value || "2", 10) || 2),
           escalation_cooldown_minutes: Math.max(1, Number.parseInt(evCooldownIn.value || "30", 10) || 30),
+          alerting: {
+            ...evAlertCfg,
+            smart_ping_gate: evSmartPingChk.checked,
+          },
         },
         mcp_servers: mcpServers,
         notifications: {
@@ -1145,6 +1152,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           min_priority: notifMinPrioSel.value,
         },
         discord: {
+          ...discCfg,
           enabled: discEnabledChk.checked,
           bot_token_op_ref: discTokenRefIn.value.trim(),
           authorized_user_id: discUserIDIn.value.trim(),

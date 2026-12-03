@@ -6,6 +6,7 @@ import { renderMemory } from "./memory.js";
 import { renderSlacker } from "./slacker.js";
 import { renderSystem } from "./system.js";
 import { renderChat } from "./chat.js";
+import { renderInbox } from "./inbox.js";
 import { renderSkills } from "./skills.js";
 
 const NAV_ITEMS = [
@@ -15,6 +16,16 @@ const NAV_ITEMS = [
     href: "#chat",
     adminOnly: true,
     icon: ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"],
+  },
+  {
+    id: "inbox",
+    label: "Inbox",
+    href: "#inbox",
+    adminOnly: true,
+    icon: [
+      "M22 12h-6l-2 3h-4l-2-3H2",
+      "M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z",
+    ],
   },
   {
     id: "overview",
@@ -173,7 +184,9 @@ function renderTopbar(ov, activeSection) {
   const waitingCount = ov && ov.agents ? ov.agents.waiting || 0 : 0;
   const propCount = ov && ov.memory ? ov.memory.pending_proposals || 0 : 0;
   const chatCount = chatBadgeCount(ov);
-  const badgeFor = (id) => (id === "agents" ? waitingCount : id === "memory" ? propCount : id === "chat" ? chatCount : 0);
+  const inboxCount = (ov && ov.assistant && ov.assistant.attention_count) || 0;
+  const badgeFor = (id) =>
+    id === "agents" ? waitingCount : id === "memory" ? propCount : id === "chat" ? chatCount : id === "inbox" ? inboxCount : 0;
 
   if (nav) {
     clear(nav);
@@ -202,7 +215,7 @@ function renderTopbar(ov, activeSection) {
 
   if (mobileNav) {
     clear(mobileNav);
-    const primaryMobileIDs = new Set(["chat", "overview", "agents", "memory"]);
+    const primaryMobileIDs = new Set(["chat", "inbox", "agents", "overview"]);
     const useOverflow = visibleItems.length > 5;
     const barItems = useOverflow ? visibleItems.filter((item) => primaryMobileIDs.has(item.id)) : visibleItems;
     const overflowItems = useOverflow ? visibleItems.filter((item) => !primaryMobileIDs.has(item.id)) : [];
@@ -364,7 +377,7 @@ async function renderCurrentRoute(seq) {
   if (!section) {
     section = state.isAdmin ? "chat" : "overview";
   }
-  if ((section === "devices" || section === "system" || section === "slacker" || section === "chat" || section === "skills") && !state.isAdmin) {
+  if ((section === "devices" || section === "system" || section === "slacker" || section === "chat" || section === "inbox" || section === "skills") && !state.isAdmin) {
     toast("Admin device required for that view", "warn");
     section = "overview";
     sub = "";
@@ -391,6 +404,9 @@ async function renderCurrentRoute(seq) {
     switch (section) {
       case "chat":
         await renderChat(main, ctx, sub);
+        break;
+      case "inbox":
+        await renderInbox(main, ctx, sub);
         break;
       case "skills":
         await renderSkills(main, ctx, sub);
@@ -447,6 +463,7 @@ const SSE_EVENT_TYPES = [
   "grant_updated",
   "outbox",
   "event_routed",
+  "attention_updated",
   "watch_created",
   "run_silent",
   "error",
@@ -471,7 +488,8 @@ function updateAlertsUI() {
 
 function syncOverviewBadgeCount() {
   const waitingCount = (state.overview && state.overview.agents && state.overview.agents.waiting) || 0;
-  updateAppBadgeCount(chatBadgeCount(state.overview) + waitingCount);
+  const attentionCount = (state.overview && state.overview.assistant && state.overview.assistant.attention_count) || 0;
+  updateAppBadgeCount(Math.max(chatBadgeCount(state.overview) + waitingCount, attentionCount));
 }
 
 let overviewBadgeRefreshTimer = null;
@@ -677,7 +695,7 @@ function ensureAssistantSSE() {
         }
         syncOverviewBadgeCount();
         renderTopbar(state.overview, state.route);
-      } else if (evType === "topics_updated") {
+      } else if (evType === "topics_updated" || evType === "attention_updated") {
         scheduleOverviewBadgeRefresh();
       }
       dispatchSSE(evType, payload);

@@ -1,0 +1,515 @@
+import { api, badge, clear, el, formatDuration, relTime, section, state, toast } from "./lib.js";
+import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
+
+const FILTER_TABS = [
+  { id: "all", label: "All" },
+  { id: "sessions", label: "Sessions" },
+  { id: "topics", label: "Action Items" },
+  { id: "approvals", label: "Approvals" },
+  { id: "mutes", label: "Mutes" },
+];
+
+export function formatAttentionStateBadge(st) {
+  const s = String(st || "").toLowerCase();
+  switch (s) {
+    case "waiting_permission":
+      return { label: "Needs Approval", variant: "warn" };
+    case "waiting_question":
+      return { label: "Needs Answer", variant: "warn" };
+    case "idle":
+    case "idle_finished":
+      return { label: "Idle · Ready", variant: "info" };
+    case "needs_user":
+      return { label: "Needs Action", variant: "warn" };
+    default:
+      return { label: st || "Open", variant: "neutral" };
+  }
+}
+
+export function formatSessionLatestText(item) {
+  if (!item) {
+    return "";
+  }
+  const pa = item.pending_action;
+  if (pa && (pa.tool || pa.detail)) {
+    const tool = pa.tool ? `${pa.tool}: ` : "";
+    return `${tool}${pa.detail || ""}`.trim();
+  }
+  if (item.last_assistant) {
+    return String(item.last_assistant).trim();
+  }
+  return String(item.summary || "").trim();
+}
+
+export function groupAttentionItems(feed) {
+  const src = feed && typeof feed === "object" ? feed : {};
+  const agents = Array.isArray(src.agents) ? src.agents : [];
+  const topics = Array.isArray(src.topics) ? src.topics : [];
+  const approvals = Array.isArray(src.approvals) ? src.approvals : [];
+  const mutes = Array.isArray(src.mutes) ? src.mutes : [];
+
+  const waitingAgents = [];
+  const idleAgents = [];
+  for (const ag of agents) {
+    if (!ag) {
+      continue;
+    }
+    if (ag.state === "waiting_permission" || ag.state === "waiting_question") {
+      waitingAgents.push(ag);
+    } else {
+      idleAgents.push(ag);
+    }
+  }
+
+  const counts = src.counts || {
+    total: waitingAgents.length + idleAgents.length + topics.length + approvals.length,
+    waiting_agents: waitingAgents.length,
+    idle_agents: idleAgents.length,
+    topics: topics.length,
+    approvals: approvals.length,
+  };
+
+  return { approvals, waitingAgents, idleAgents, topics, mutes, counts };
+}
+
+export function filterAttentionFeed(feed, tab = "all") {
+  const grouped = groupAttentionItems(feed);
+  const t = String(tab || "all").toLowerCase();
+  switch (t) {
+    case "sessions":
+      return {
+        approvals: [],
+        waitingAgents: grouped.waitingAgents,
+        idleAgents: grouped.idleAgents,
+        topics: [],
+        mutes: [],
+      };
+    case "topics":
+      return {
+        approvals: [],
+        waitingAgents: [],
+        idleAgents: [],
+        topics: grouped.topics,
+        mutes: [],
+      };
+    case "approvals":
+      return {
+        approvals: grouped.approvals,
+        waitingAgents: [],
+        idleAgents: [],
+        topics: [],
+        mutes: [],
+      };
+    case "mutes":
+      return {
+        approvals: [],
+        waitingAgents: [],
+        idleAgents: [],
+        topics: [],
+        mutes: grouped.mutes,
+      };
+    default:
+      return {
+        approvals: grouped.approvals,
+        waitingAgents: grouped.waitingAgents,
+        idleAgents: grouped.idleAgents,
+        topics: grouped.topics,
+        mutes: grouped.mutes,
+      };
+  }
+}
+
+function sourceBadgeVariant(source) {
+  switch (String(source || "").toLowerCase()) {
+    case "slack":
+      return "info";
+    case "github":
+      return "neutral";
+    case "infra":
+      return "warn";
+    default:
+      return "neutral";
+  }
+}
+
+function renderApprovalCard(apr, onChanged) {
+  const busy = { v: false };
+  const decide = async (approve) => {
+    if (busy.v) {
+      return;
+    }
+    busy.v = true;
+    try {
+      await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, { approve });
+      toast(approve ? "Approved" : "Denied", approve ? "ok" : "info");
+      await onChanged();
+    } catch (err) {
+      toast(err.message || "Failed to decide approval", "error");
+      busy.v = false;
+    }
+  };
+
+  return el(
+    "article",
+    { className: "card inbox-card inbox-card-waiting" },
+    el(
+      "div",
+      { className: "inbox-card-top" },
+      el("div", { className: "inbox-card-title-row" }, badge("Approval", "danger"), el("strong", { text: apr.tool_name || "Tool Approval" })),
+      el("span", { className: "inbox-meta", text: `#${apr.channel_id || "general"} · ${relTime(apr.created_at)}` }),
+    ),
+    apr.summary ? el("div", { className: "inbox-excerpt", text: apr.summary }) : null,
+    el(
+      "div",
+      { className: "inbox-actions" },
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide(true) }),
+      el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide(false) }),
+      el("a", {
+        href: `#chat/${encodeURIComponent(apr.channel_id || "general")}${apr.topic_id ? `?topic=${encodeURIComponent(apr.topic_id)}` : ""}`,
+        className: "btn btn-sm",
+        text: "Open Chat",
+      }),
+    ),
+  );
+}
+
+function renderAgentCard(ag, ctx, onChanged) {
+  const isWaiting = ag.state === "waiting_permission" || ag.state === "waiting_question";
+  const stBadge = formatAttentionStateBadge(ag.state);
+  const latestText = formatSessionLatestText(ag);
+  const repoLabel = ag.repo ? `${ag.repo}${ag.branch ? `@${ag.branch}` : ""}` : "";
+  const ageSecs = isWaiting && typeof ag.waiting_seconds === "number" ? ag.waiting_seconds : ag.state_age_seconds;
+
+  const metaParts = [
+    `${ag.harness || "agent"} · ${ag.device || "unknown"}`,
+    repoLabel,
+    ag.git_diff_stat || "",
+    typeof ageSecs === "number" && ageSecs > 0 ? formatDuration(ageSecs) : relTime(ag.updated_at),
+  ].filter(Boolean);
+
+  const ackSession = async () => {
+    try {
+      await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/ack`, {
+        state_changed_at: ag.state_changed_at || ag.updated_at || "",
+      });
+      await onChanged();
+    } catch (err) {
+      toast(err.message || "Failed to acknowledge session", "error");
+    }
+  };
+
+  const askAssistant = async () => {
+    try {
+      const res = await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/investigate`);
+      toast("Queued inspection in #fleet-ops", "ok");
+      if (res && res.topic_id) {
+        ctx.navigate(`#chat/${encodeURIComponent(res.channel_id || "fleet-ops")}?topic=${encodeURIComponent(res.topic_id)}`);
+      }
+    } catch (err) {
+      toast(err.message || "Failed to start investigation", "error");
+    }
+  };
+
+  return el(
+    "article",
+    { className: `card inbox-card ${isWaiting ? "inbox-card-waiting" : "inbox-card-idle"}` },
+    el(
+      "div",
+      { className: "inbox-card-top" },
+      el(
+        "div",
+        { className: "inbox-card-title-row" },
+        badge(stBadge.label, stBadge.variant),
+        el("strong", { text: ag.name || ag.title || ag.session_id }),
+      ),
+      el("span", { className: "inbox-meta", text: metaParts.join(" · ") }),
+    ),
+    latestText ? el("div", { className: "inbox-excerpt", text: latestText }) : null,
+    el(
+      "div",
+      { className: "inbox-actions" },
+      el("button", {
+        type: "button",
+        className: "btn btn-sm btn-primary",
+        text: "Reply",
+        onclick: () => openFollowUpModal(ag, () => onChanged()),
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Inspect",
+        onclick: () => openAgentInspectModal(ag.session_id, () => onChanged()),
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Ask Assistant",
+        onclick: askAssistant,
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Done",
+        onclick: ackSession,
+      }),
+    ),
+  );
+}
+
+function renderTopicCard(top, ctx, onChanged) {
+  const act = async (action, hours = 0) => {
+    try {
+      await api("POST", `/v1/assistant/attention/topics/${encodeURIComponent(top.topic_id)}/action`, { action, hours });
+      await onChanged();
+    } catch (err) {
+      toast(err.message || "Topic action failed", "error");
+    }
+  };
+
+  const chatHash = `#chat/${encodeURIComponent(top.channel_id || "fleet-ops")}?topic=${encodeURIComponent(top.topic_id)}`;
+  return el(
+    "article",
+    { className: "card inbox-card" },
+    el(
+      "div",
+      { className: "inbox-card-top" },
+      el(
+        "div",
+        { className: "inbox-card-title-row" },
+        badge(top.source || "ops", sourceBadgeVariant(top.source)),
+        el("strong", { text: top.title || top.slug || top.topic_id }),
+      ),
+      el("span", { className: "inbox-meta", text: `#${top.channel_id} · ${relTime(top.updated_at)}` }),
+    ),
+    top.summary ? el("div", { className: "inbox-excerpt", text: top.summary }) : null,
+    el(
+      "div",
+      { className: "inbox-actions" },
+      el("button", {
+        type: "button",
+        className: "btn btn-sm btn-primary",
+        text: "Open",
+        onclick: () => ctx.navigate(chatHash),
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Done",
+        onclick: () => act("done"),
+      }),
+      top.can_mute
+        ? el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Snooze 4h",
+            onclick: () => act("snooze", 4),
+          })
+        : null,
+      top.can_mute
+        ? el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: top.mute_label || "Mute",
+            onclick: () => act("mute"),
+          })
+        : null,
+    ),
+  );
+}
+
+function renderMuteCard(rule, onChanged) {
+  const unmute = async () => {
+    try {
+      await api("DELETE", `/v1/assistant/mutes/${encodeURIComponent(rule.id)}`);
+      toast("Mute removed", "ok");
+      await onChanged();
+    } catch (err) {
+      toast(err.message || "Failed to remove mute", "error");
+    }
+  };
+  const target = [rule.pattern ? `pattern:${rule.pattern}` : "", rule.subject || "", rule.actor ? `actor:${rule.actor}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  const expiryText = rule.until ? `Snoozed until ${relTime(rule.until)}` : "Permanent mute";
+
+  return el(
+    "article",
+    { className: "card inbox-card" },
+    el(
+      "div",
+      { className: "inbox-card-top" },
+      el("div", { className: "inbox-card-title-row" }, badge(rule.until ? "Snooze" : "Muted", "neutral"), el("strong", { text: target || rule.id })),
+      el("span", { className: "inbox-meta", text: expiryText }),
+    ),
+    rule.reason ? el("div", { className: "inbox-excerpt", text: rule.reason }) : null,
+    el("div", { className: "inbox-actions" }, el("button", { type: "button", className: "btn btn-sm", text: "Unmute", onclick: unmute })),
+  );
+}
+
+export async function renderInbox(container, ctx, sub = "") {
+  let activeTab = FILTER_TABS.some((t) => t.id === sub) ? sub : "all";
+  let feed = null;
+  let refreshTimer = null;
+
+  const loadFeed = async (showErr = true) => {
+    try {
+      feed = await api("GET", "/v1/assistant/attention");
+      draw();
+    } catch (err) {
+      if (showErr) {
+        clear(container);
+        container.appendChild(el("div", { className: "alert-banner alert-danger", text: `Unable to load Attention Inbox: ${err.message}` }));
+      }
+    }
+  };
+
+  const tabCount = (id, counts, mutesCount) => {
+    switch (id) {
+      case "all":
+        return counts.total || 0;
+      case "sessions":
+        return (counts.waiting_agents || 0) + (counts.idle_agents || 0);
+      case "topics":
+        return counts.topics || 0;
+      case "approvals":
+        return counts.approvals || 0;
+      case "mutes":
+        return mutesCount;
+      default:
+        return 0;
+    }
+  };
+
+  const draw = () => {
+    if (ctx.signal && ctx.signal.aborted) {
+      return;
+    }
+    const grouped = groupAttentionItems(feed);
+    const filtered = filterAttentionFeed(feed, activeTab);
+    clear(container);
+
+    const filterButtons = FILTER_TABS.map((t) => {
+      const cnt = tabCount(t.id, grouped.counts, grouped.mutes.length);
+      return el(
+        "button",
+        {
+          type: "button",
+          className: `chip${activeTab === t.id ? " chip-active" : ""}`,
+          onclick: () => {
+            activeTab = t.id;
+            draw();
+          },
+        },
+        el("span", { text: t.label }),
+        cnt > 0 ? el("span", { className: "chip-count", text: String(cnt) }) : null,
+      );
+    });
+
+    container.appendChild(
+      el(
+        "div",
+        { className: "inbox-toolbar" },
+        el(
+          "div",
+          { className: "inbox-toolbar-head" },
+          el("h2", { className: "page-title", text: "Attention Inbox" }),
+          el(
+            "div",
+            { className: "inbox-toolbar-actions" },
+            el("a", { href: "#chat/events", className: "btn btn-sm", text: "Audit Log (#events)" }),
+            el("button", { type: "button", className: "btn btn-sm", text: "Refresh", onclick: () => loadFeed(true) }),
+          ),
+        ),
+        el("div", { className: "inbox-filters" }, ...filterButtons),
+      ),
+    );
+
+    const hasAny =
+      filtered.approvals.length > 0 ||
+      filtered.waitingAgents.length > 0 ||
+      filtered.idleAgents.length > 0 ||
+      filtered.topics.length > 0 ||
+      (activeTab === "mutes" && filtered.mutes.length > 0) ||
+      (activeTab === "all" && filtered.mutes.length > 0);
+
+    if (!hasAny) {
+      container.appendChild(
+        el("div", {
+          className: "card empty-state",
+          text: activeTab === "mutes" ? "No active snoozes or mutes." : "Inbox clear — no sessions, action items, or approvals need your attention.",
+        }),
+      );
+      return;
+    }
+
+    if (filtered.approvals.length > 0) {
+      container.appendChild(
+        section(
+          `Approvals (${filtered.approvals.length})`,
+          { className: "inbox-section" },
+          el("div", { className: "inbox-list" }, ...filtered.approvals.map((a) => renderApprovalCard(a, () => loadFeed(false)))),
+        ),
+      );
+    }
+
+    const sessions = [...filtered.waitingAgents, ...filtered.idleAgents];
+    if (sessions.length > 0) {
+      container.appendChild(
+        section(
+          `Live Sessions (${sessions.length})`,
+          { className: "inbox-section" },
+          el("div", { className: "inbox-list" }, ...sessions.map((ag) => renderAgentCard(ag, ctx, () => loadFeed(false)))),
+        ),
+      );
+    }
+
+    if (filtered.topics.length > 0) {
+      container.appendChild(
+        section(
+          `Action Items (${filtered.topics.length})`,
+          { className: "inbox-section" },
+          el("div", { className: "inbox-list" }, ...filtered.topics.map((top) => renderTopicCard(top, ctx, () => loadFeed(false)))),
+        ),
+      );
+    }
+
+    if (filtered.mutes.length > 0 && (activeTab === "mutes" || activeTab === "all")) {
+      container.appendChild(
+        section(
+          `Active Mutes (${filtered.mutes.length})`,
+          { className: "inbox-section" },
+          el("div", { className: "inbox-list" }, ...filtered.mutes.map((r) => renderMuteCard(r, () => loadFeed(false)))),
+        ),
+      );
+    }
+  };
+
+  const onSSE = (ev) => {
+    const t = ev && ev.detail ? ev.detail.type : "";
+    if (!["attention_updated", "topics_updated", "approval", "approval_decided", "event_routed"].includes(t)) {
+      return;
+    }
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+    }
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      loadFeed(false);
+    }, 300);
+  };
+
+  window.addEventListener("fleet-sse", onSSE);
+  const cleanup = () => {
+    window.removeEventListener("fleet-sse", onSSE);
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+  };
+  if (ctx.signal) {
+    ctx.signal.addEventListener("abort", cleanup, { once: true });
+  }
+  state.routeCleanup = cleanup;
+
+  await loadFeed(true);
+}

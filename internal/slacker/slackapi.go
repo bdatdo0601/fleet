@@ -111,6 +111,7 @@ type ReadMessagesResult struct {
 	ChannelID   string            `json:"channel_id,omitempty"`
 	ChannelName string            `json:"channel_name,omitempty"`
 	ThreadTS    string            `json:"thread_ts,omitempty"`
+	LastRead    string            `json:"last_read,omitempty"`
 	Mode        string            `json:"mode"`
 	Messages    []EnrichedMessage `json:"messages"`
 }
@@ -292,10 +293,12 @@ func (c *SlackClient) ReadMessages(ctx context.Context, userToken string, opts R
 		return c.searchMessages(ctx, userToken, query, limit)
 	}
 
+	chName, lastRead := c.fetchChannelInfo(ctx, userToken, chID)
 	res := ReadMessagesResult{
 		ChannelID:   chID,
-		ChannelName: c.fetchChannelName(ctx, userToken, chID),
+		ChannelName: chName,
 		ThreadTS:    threadTS,
+		LastRead:    lastRead,
 	}
 	var rawMsgs []SlackMessage
 	if threadTS != "" {
@@ -480,7 +483,7 @@ func (c *SlackClient) FetchMessage(ctx context.Context, userToken, channelID, me
 
 	out.Message = *found
 	out.Permalink = c.fetchPermalink(ctx, userToken, channelID, messageTS)
-	out.ChannelName = c.fetchChannelName(ctx, userToken, channelID)
+	out.ChannelName, _ = c.fetchChannelInfo(ctx, userToken, channelID)
 	out.AuthorName = c.fetchUserName(ctx, userToken, found.User)
 	return out, nil
 }
@@ -513,17 +516,18 @@ func (c *SlackClient) fetchPermalink(ctx context.Context, userToken, channelID, 
 	return res.Permalink
 }
 
-func (c *SlackClient) fetchChannelName(ctx context.Context, userToken, channelID string) string {
+func (c *SlackClient) fetchChannelInfo(ctx context.Context, userToken, channelID string) (name, lastRead string) {
 	var res struct {
 		Channel struct {
-			Name string `json:"name"`
+			Name     string `json:"name"`
+			LastRead string `json:"last_read"`
 		} `json:"channel"`
 	}
 	q := url.Values{"channel": {channelID}}
 	if err := c.doAPI(ctx, http.MethodGet, "/conversations.info?"+q.Encode(), userToken, &res); err != nil {
-		return ""
+		return "", ""
 	}
-	return res.Channel.Name
+	return res.Channel.Name, res.Channel.LastRead
 }
 
 func (c *SlackClient) fetchUserName(ctx context.Context, userToken, userID string) string {
