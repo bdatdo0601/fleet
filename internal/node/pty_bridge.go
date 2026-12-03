@@ -162,7 +162,11 @@ func (d *Daemon) sendPTYText(ctx context.Context, tgt ptyTarget, text string) er
 	}
 	switch tgt.backend {
 	case agents.BackendRex:
-		sendCmd := append(append([]string{"rex", "send"}, rexScopeFlags(tgt)...), text)
+		sendCmd := append([]string{"rex", "send"}, rexScopeFlags(tgt)...)
+		if strings.HasPrefix(text, "-") {
+			sendCmd = append(sendCmd, "--")
+		}
+		sendCmd = append(sendCmd, text)
 		if rc, detail := d.runDeliveryCmd(ctx, sendCmd); rc != 0 {
 			return fmt.Errorf("rex send failed (%d): %s", rc, detail)
 		}
@@ -301,6 +305,11 @@ func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt pt
 		}
 	}
 	if strings.TrimSpace(screen) == "" || !looksLikeWaitingPrompt(screen) {
+		if p.ActionID != "" {
+			d.clearPendingActionIfMatch(ts.rawID, p.ActionID)
+		} else {
+			d.clearPendingActionOptimistic(ts.rawID)
+		}
 		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 			Code:         agents.ErrCodeActionResolved,
 			Provider:     ts.harness,

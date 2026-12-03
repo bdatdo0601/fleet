@@ -786,7 +786,7 @@ func (s *Store) scanChannelCountsLocked(query string) (int, map[string]int) {
 }
 
 func (s *Store) channelAttentionCountsLocked() (int, map[string]int) {
-	_, byChannel := s.scanChannelCountsLocked(`SELECT channel_id, COUNT(*) FROM assistant_approvals WHERE status = 'pending' AND channel_id != 'events' GROUP BY channel_id`)
+	_, byChannel := s.scanChannelCountsLocked(`SELECT channel_id, COUNT(*) FROM assistant_approvals WHERE ` + activePendingApprovalWhere + ` GROUP BY channel_id`)
 	totalNeeds, needsByCh := s.scanChannelCountsLocked(
 		`SELECT t.channel_id, COUNT(*)
 		 FROM assistant_topics t

@@ -998,6 +998,9 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	if before.Status == TopicStatusOngoing && updated.Status != TopicStatusOngoing {
 		_ = e.store.DeleteTopicFrontierGrant(updated.ChannelID, updated.ID)
 		_ = e.store.DeleteTimersForTopic(updated.ID)
+		if cancelled, cErr := e.store.CancelPendingTopicApprovals(updated.ChannelID, updated.ID, "topic closed"); cErr == nil {
+			e.cancelPendingApprovals(cancelled, "topic closed")
+		}
 		e.clearActiveMCPServers(updated.ChannelID, updated.ID)
 		if len(updated.ActiveMCPServers) > 0 {
 			empty := []string{}

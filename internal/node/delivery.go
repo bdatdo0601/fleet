@@ -278,6 +278,22 @@ func (d *Daemon) deliverRespondPending(ctx context.Context, p agents.NodeRespond
 
 	ts := d.snapshotTrackedForAction(normProv, p.Backend, p.FullRawID, p.PID)
 	if ts.rawID == "" {
+		if rawID := strings.TrimSpace(p.FullRawID); rawID != "" {
+			d.mu.Lock()
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session: agents.SessionSnapshot{
+					Harness:     normProv,
+					Backend:     p.Backend,
+					RawID:       rawID,
+					State:       "closed",
+					CloseReason: "reconciled_missing",
+				},
+				EventKind: agents.EventStateUpdate,
+				Summary:   "state -> closed (reconciled_missing)",
+				Payload:   map[string]any{"new_state": "closed", "close_reason": "reconciled_missing"},
+			})
+			d.mu.Unlock()
+		}
 		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 			Code:       agents.ErrCodeActionResolved,
 			Provider:   normProv,
@@ -289,6 +305,17 @@ func (d *Daemon) deliverRespondPending(ctx context.Context, p agents.NodeRespond
 		}
 	}
 	if !agents.IsWaitingState(ts.state) {
+		d.mu.Lock()
+		snap := d.toSnapshot(ts)
+		if cur, ok := d.sessions[ts.rawID]; ok {
+			snap = d.toSnapshot(cur)
+		}
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "state -> " + snap.State,
+		})
+		d.mu.Unlock()
 		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 			Code:         agents.ErrCodeActionResolved,
 			Provider:     normProv,
@@ -302,6 +329,17 @@ func (d *Daemon) deliverRespondPending(ctx context.Context, p agents.NodeRespond
 	}
 	curActionID := strings.TrimSpace(ts.pendingAction["action_id"])
 	if cleanReq := strings.TrimSpace(p.ActionID); cleanReq != "" && curActionID != "" && cleanReq != curActionID {
+		d.mu.Lock()
+		snap := d.toSnapshot(ts)
+		if cur, ok := d.sessions[ts.rawID]; ok {
+			snap = d.toSnapshot(cur)
+		}
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "pending action updated",
+		})
+		d.mu.Unlock()
 		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
 			Code:          agents.ErrCodeActionResolved,
 			Provider:      normProv,

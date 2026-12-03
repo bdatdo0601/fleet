@@ -674,6 +674,7 @@ func registerAssistantActionRoutes(
 	mux.HandleFunc("POST /v1/assistant/approvals/{id}/decide", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Decision string `json:"decision"`
+			Approve  *bool  `json:"approve"`
 			Scope    string `json:"scope"`
 			Note     string `json:"note"`
 		}
@@ -681,6 +682,13 @@ func registerAssistantActionRoutes(
 			return err
 		}
 		dec := strings.ToLower(strings.TrimSpace(req.Decision))
+		if dec == "" && req.Approve != nil {
+			if *req.Approve {
+				dec = "approve"
+			} else {
+				dec = "deny"
+			}
+		}
 		if dec != "approve" && dec != "deny" && dec != "approved" && dec != "denied" {
 			return &core.FleetError{Msg: "decision must be approve or deny", Status: http.StatusBadRequest}
 		}

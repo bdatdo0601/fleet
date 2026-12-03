@@ -1070,6 +1070,21 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	return apr, nil
 }
 
+func (e *Engine) cancelPendingApprovals(aprs []Approval, note string) {
+	if e == nil || len(aprs) == 0 {
+		return
+	}
+	for _, apr := range aprs {
+		e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
+			Approved: false,
+			Note:     note,
+		})
+		e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	}
+	e.PublishAttentionUpdated("approval", "", "")
+}
+
 // ActiveFrontierGrant returns the currently valid frontier topic grant for channelID, if any.
 func (e *Engine) ActiveFrontierGrant(channelID string) *FrontierGrant {
 	return e.ActiveTopicFrontierGrant(channelID, "")
@@ -1197,6 +1212,11 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 		Type:      "channel_reset",
 		ChannelID: ch.ID,
 		Data:      map[string]any{"channel": ch, "cleared": clearHistory},
+	})
+	e.publishEvent(StreamEvent{
+		Type:      "attention_updated",
+		ChannelID: ch.ID,
+		Data:      map[string]any{"kind": "channel", "channel_id": ch.ID},
 	})
 	e.flushObserverOnReset(ctx, ch.ID, pendingMsgs, clearHistory)
 	e.clearActiveMCPServers(ch.ID, "")

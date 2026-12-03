@@ -451,3 +451,118 @@ func TestClaudePTYTailAndCustomAnswerOption(t *testing.T) {
 		}
 	}
 }
+
+func TestRespondPendingStaleStateReconciliation(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	captureScreen := "all done\n$ "
+
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		ProbeSocketFn:       func(string) bool { return false },
+		RunCaptureCmdFn: func(_ context.Context, _ []string) (string, string, int) {
+			return captureScreen, "", 0
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.openOutbox()
+
+	drainOutboxEvents := func() []agents.NodeEventPush {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		var evs []agents.NodeEventPush
+		for _, f := range d.out {
+			if f.Type == "event" && f.Event != nil {
+				evs = append(evs, *f.Event)
+			}
+		}
+		d.out = nil
+		return evs
+	}
+	_ = drainOutboxEvents()
+
+	// 1. Stale prompt missing from PTY screen clears waiting state and enqueues state_update.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "PermissionRequest",
+		RawID:      "cl-stale",
+		CWD:        t.TempDir(),
+		RexSession: "claude-work",
+		RexBlock:   "blk-1",
+		State:      "waiting_permission",
+		PendingAction: map[string]string{
+			"kind":   "permission",
+			"tool":   "Bash",
+			"detail": "ls",
+		},
+	})
+	_ = drainOutboxEvents()
+
+	d.mu.Lock()
+	actID := d.sessions["cl-stale"].pendingAction["action_id"]
+	d.mu.Unlock()
+
+	_, staleScreenErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
+		SessionID: "laptop:claude:cl-stale",
+		Harness:   "claude",
+		Backend:   agents.BackendRex,
+		FullRawID: "cl-stale",
+		ActionID:  actID,
+		Decision:  agents.DecisionApprove,
+	})
+	if staleScreenErr == nil || staleScreenErr.Code != agents.ErrCodeActionResolved {
+		t.Fatalf("expected action_already_resolved when screen has no prompt, got %+v", staleScreenErr)
+	}
+	d.mu.Lock()
+	curState := d.sessions["cl-stale"].state
+	curPA := d.sessions["cl-stale"].pendingAction
+	d.mu.Unlock()
+	if curState != "working" || len(curPA) != 0 {
+		t.Fatalf("expected stale waiting prompt cleared to working, got state=%q pending=%+v", curState, curPA)
+	}
+	evs := drainOutboxEvents()
+	if len(evs) == 0 || evs[len(evs)-1].EventKind != agents.EventStateUpdate || evs[len(evs)-1].Session.State != "working" {
+		t.Fatalf("expected enqueued working state_update on stale prompt clear, got %+v", evs)
+	}
+
+	// 2. Non-waiting session enqueues state_update reconciliation event.
+	d.mu.Lock()
+	d.sessions["cl-stale"].state = "idle"
+	d.mu.Unlock()
+	_, nonWaitErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
+		SessionID: "laptop:claude:cl-stale",
+		Harness:   "claude",
+		Backend:   agents.BackendRex,
+		FullRawID: "cl-stale",
+		Decision:  agents.DecisionApprove,
+	})
+	if nonWaitErr == nil || nonWaitErr.Code != agents.ErrCodeActionResolved {
+		t.Fatalf("expected action_already_resolved for idle session, got %+v", nonWaitErr)
+	}
+	evs = drainOutboxEvents()
+	if len(evs) == 0 || evs[len(evs)-1].EventKind != agents.EventStateUpdate || evs[len(evs)-1].Session.State != "idle" {
+		t.Fatalf("expected enqueued idle state_update, got %+v", evs)
+	}
+
+	// 3. Untracked session enqueues closed (reconciled_missing) event.
+	_, missingErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
+		SessionID: "laptop:claude:cl-gone",
+		Harness:   "claude",
+		Backend:   agents.BackendRex,
+		FullRawID: "cl-gone",
+		Decision:  agents.DecisionApprove,
+	})
+	if missingErr == nil || missingErr.Code != agents.ErrCodeActionResolved {
+		t.Fatalf("expected action_already_resolved for untracked session, got %+v", missingErr)
+	}
+	evs = drainOutboxEvents()
+	if len(evs) == 0 || evs[len(evs)-1].Session.State != "closed" || evs[len(evs)-1].Session.CloseReason != "reconciled_missing" {
+		t.Fatalf("expected closed/reconciled_missing state_update, got %+v", evs)
+	}
+}

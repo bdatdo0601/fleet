@@ -655,6 +655,7 @@ function ensureAssistantSSE() {
         dispatchSSE("status", { status: "live" });
         startPresenceHeartbeat();
         reportWebPresence(!document.hidden);
+        scheduleOverviewBadgeRefresh();
       } else if (evType === "outbox") {
         const it = payload.data || {};
         const ch = payload.channel_id || it.channel_id || "briefing";
@@ -675,6 +676,7 @@ function ensureAssistantSSE() {
         }
         syncOverviewBadgeCount();
         renderTopbar(state.overview, state.route);
+        scheduleOverviewBadgeRefresh();
         const viewingChannel = state.route === "chat" && state.activeChatChannel === ch;
         if (ch !== "events") {
           if (apr.tool_name === "frontier_escalation") {
@@ -696,7 +698,8 @@ function ensureAssistantSSE() {
         }
         syncOverviewBadgeCount();
         renderTopbar(state.overview, state.route);
-      } else if (evType === "topics_updated" || evType === "attention_updated") {
+        scheduleOverviewBadgeRefresh();
+      } else if (evType === "topics_updated" || evType === "attention_updated" || evType === "channel_reset") {
         scheduleOverviewBadgeRefresh();
       }
       dispatchSSE(evType, payload);
@@ -719,7 +722,7 @@ function setAutoRefresh(ms) {
   if (ms > 0) {
     refreshTimer = setInterval(() => {
       const { section, sub } = parseHash();
-      const skipSection = section === "system" || section === "slacker" || section === "chat" || section === "skills" || (section === "memory" && sub === "curator") || (section === "agents" && (sub === "messages" || sub === "routing"));
+      const skipSection = section === "system" || section === "slacker" || section === "chat" || section === "inbox" || section === "skills" || (section === "memory" && sub === "curator") || (section === "agents" && (sub === "messages" || sub === "routing"));
       const ae = document.activeElement;
       const typing = Boolean(ae && ae.closest("#app-main") && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
       if (document.hidden || state.modalOpen || state.editing || typing || skipSection || navigator.onLine === false) {
@@ -889,6 +892,10 @@ function init() {
   });
   window.addEventListener("offline", () => {
     updateOfflineBanner(true);
+  });
+
+  window.addEventListener("fleet-overview-refresh", () => {
+    scheduleOverviewBadgeRefresh();
   });
 
   window.addEventListener("hashchange", () => {

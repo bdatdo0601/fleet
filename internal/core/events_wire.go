@@ -36,7 +36,13 @@ func (f *Fleet) publishAgentProgress(sess agents.Session) {
 }
 
 func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
-	if f.Events == nil || !ev.StateChanged {
+	if !ev.StateChanged {
+		return
+	}
+	if f.Assistant != nil {
+		f.Assistant.PublishAttentionUpdated("agent", ev.SessionID, ev.NewState)
+	}
+	if f.Events == nil {
 		return
 	}
 	if ev.NewState == "working" && !agents.IsWaitingState(ev.OldState) {

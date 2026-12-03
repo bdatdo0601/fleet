@@ -646,17 +646,17 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 	); err != nil {
 		return Channel{}, err
 	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_approvals SET status = 'cancelled', decided_at = ? WHERE channel_id = ? AND status = 'pending'`,
+		now, cleanID,
+	); err != nil {
+		return Channel{}, err
+	}
 	if clearHistory {
 		if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE channel_id = ?`, cleanID); err != nil {
 			return Channel{}, err
 		}
 		if _, err := tx.Exec(`DELETE FROM assistant_messages WHERE channel_id = ?`, cleanID); err != nil {
-			return Channel{}, err
-		}
-		if _, err := tx.Exec(
-			`UPDATE assistant_approvals SET status = 'cancelled', decided_at = ? WHERE channel_id = ? AND status = 'pending'`,
-			now, cleanID,
-		); err != nil {
 			return Channel{}, err
 		}
 	}
@@ -1295,6 +1295,8 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 const approvalSelectCols = `id, channel_id, topic_id, message_id, tool_name, server_name, args_json, summary,
 	risk_level, status, decision_note, result_json, created_at, decided_at`
 
+const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events' AND (topic_id = '' OR EXISTS (SELECT 1 FROM assistant_topics t JOIN assistant_channels c ON c.id = t.channel_id AND c.context_epoch = t.context_epoch WHERE t.id = assistant_approvals.topic_id AND t.status = 'ongoing'))`
+
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	err := scanner.Scan(
@@ -1333,6 +1335,122 @@ func (s *Store) ListApprovals(status string, limit int) ([]Approval, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// ListActivePendingApprovals returns pending approvals excluding #events and closed/stale-epoch topics.
+func (s *Store) ListActivePendingApprovals(limit int) ([]Approval, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(
+		`SELECT `+approvalSelectCols+` FROM assistant_approvals WHERE `+activePendingApprovalWhere+` ORDER BY created_at DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Approval
+	for rows.Next() {
+		a, err := scanApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// CancelPendingTopicApprovals cancels all pending approvals in (channelID, topicID) and returns the cancelled rows.
+func (s *Store) CancelPendingTopicApprovals(channelID, topicID, note string) ([]Approval, error) {
+	cleanCh := strings.TrimSpace(channelID)
+	cleanTop := strings.TrimSpace(topicID)
+	if cleanCh == "" || cleanTop == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	matched, err := func() ([]Approval, error) {
+		rows, qErr := s.db.Query(
+			`SELECT `+approvalSelectCols+` FROM assistant_approvals WHERE channel_id = ? AND topic_id = ? AND status = 'pending'`,
+			cleanCh, cleanTop,
+		)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer func() { _ = rows.Close() }()
+		var out []Approval
+		for rows.Next() {
+			a, sErr := scanApproval(rows)
+			if sErr != nil {
+				return nil, sErr
+			}
+			out = append(out, a)
+		}
+		return out, rows.Err()
+	}()
+	if err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+	now := registry.NowISO()
+	cleanNote := strings.TrimSpace(note)
+	if _, err := s.db.Exec(
+		`UPDATE assistant_approvals SET status = 'cancelled', decision_note = ?, decided_at = ?
+		 WHERE channel_id = ? AND topic_id = ? AND status = 'pending'`,
+		cleanNote, now, cleanCh, cleanTop,
+	); err != nil {
+		return nil, err
+	}
+	for i := range matched {
+		matched[i].Status = "cancelled"
+		matched[i].DecisionNote = cleanNote
+		matched[i].DecidedAt = now
+	}
+	return matched, nil
+}
+
+// CancelPendingApprovalsByIDs cancels pending approvals matching ids and returns the cancelled rows.
+func (s *Store) CancelPendingApprovalsByIDs(ids []string, note string) ([]Approval, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	cleanIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if c := strings.TrimSpace(id); c != "" {
+			cleanIDs = append(cleanIDs, c)
+		}
+	}
+	if len(cleanIDs) == 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := registry.NowISO()
+	cleanNote := strings.TrimSpace(note)
+	var cancelled []Approval
+	for _, id := range cleanIDs {
+		res, err := s.db.Exec(
+			`UPDATE assistant_approvals SET status = 'cancelled', decision_note = ?, decided_at = ?
+			 WHERE id = ? AND status = 'pending'`,
+			cleanNote, now, id,
+		)
+		if err != nil {
+			return cancelled, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		a, sErr := scanApproval(s.db.QueryRow(`SELECT `+approvalSelectCols+` FROM assistant_approvals WHERE id = ?`, id))
+		if sErr == nil {
+			cancelled = append(cancelled, a)
+		}
+	}
+	return cancelled, nil
 }
 
 // GetApproval fetches one approval by ID.
@@ -1581,7 +1699,7 @@ func (s *Store) Summary() SummaryCounts {
 	defer s.mu.Unlock()
 	var sc SummaryCounts
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_channels`).Scan(&sc.Channels)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_approvals WHERE status = 'pending'`).Scan(&sc.PendingApprovals)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_approvals WHERE ` + activePendingApprovalWhere).Scan(&sc.PendingApprovals)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)

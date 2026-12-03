@@ -1371,3 +1371,54 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalDecidePayloads(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	stStore := f.Assistant.Store()
+
+	mkApr := func(id string) string {
+		apr, err := stStore.CreateApproval(assistant.Approval{
+			ID:        id,
+			ChannelID: "general",
+			ToolName:  "write_file",
+			ArgsJSON:  `{"path":"foo.txt"}`,
+			Summary:   "Write foo.txt",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return apr.ID
+	}
+
+	cases := []struct {
+		name       string
+		payload    string
+		wantStatus int
+		wantState  string
+	}{
+		{name: "decision approve", payload: `{"decision":"approve"}`, wantStatus: http.StatusOK, wantState: "approved"},
+		{name: "decision deny", payload: `{"decision":"deny"}`, wantStatus: http.StatusOK, wantState: "denied"},
+		{name: "legacy approve true", payload: `{"approve":true}`, wantStatus: http.StatusOK, wantState: "approved"},
+		{name: "legacy approve false", payload: `{"approve":false}`, wantStatus: http.StatusOK, wantState: "denied"},
+		{name: "empty body", payload: `{}`, wantStatus: http.StatusBadRequest},
+	}
+
+	for i, tc := range cases {
+		id := mkApr(fmt.Sprintf("apr-decide-%d", i))
+		st, _, body := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+id+"/decide", http.MethodPost, tc.payload, nil, "")
+		if st != tc.wantStatus {
+			t.Fatalf("%s: expected status %d, got %d (%s)", tc.name, tc.wantStatus, st, string(body))
+		}
+		if tc.wantState != "" {
+			var res struct {
+				Approval assistant.Approval `json:"approval"`
+			}
+			if err := json.Unmarshal(body, &res); err != nil {
+				t.Fatalf("%s: decode response: %v", tc.name, err)
+			}
+			if res.Approval.Status != tc.wantState {
+				t.Fatalf("%s: expected approval status %q, got %q", tc.name, tc.wantState, res.Approval.Status)
+			}
+		}
+	}
+}
