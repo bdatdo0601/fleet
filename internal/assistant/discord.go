@@ -1776,7 +1776,7 @@ func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opt
 		}
 		minDur := time.Duration(max(cfg.AsyncPingMinSeconds, 1)) * time.Second
 		return now.Sub(opts.TurnStartedAt) >= minDur
-	case "agent_watch", "agent_handoff":
+	case "agent_watch", "agent_handoff", "timer":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition" && !inQuietHours(eventsCfg, now)
@@ -1893,7 +1893,7 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	switch opts.TriggerSource {
 	case "event_batch":
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
-	case "heartbeat", "agent_watch", "agent_handoff":
+	case "heartbeat", "agent_watch", "agent_handoff", "timer":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition"

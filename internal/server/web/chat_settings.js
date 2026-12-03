@@ -851,17 +851,22 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
       return;
     }
     for (const t of timers) {
+      const meta = [el("strong", { className: "small", text: t.name }), badge(`#${t.channel_id}`, "neutral")];
+      if (t.topic_id) {
+        meta.push(badge("topic", "neutral"));
+      }
+      if (t.max_runs > 0) {
+        meta.push(badge(`${t.run_count || 0}/${t.max_runs}`, "neutral"));
+      }
+      if (t.enabled === false) {
+        meta.push(badge("done", "neutral"));
+      }
+      meta.push(el("span", { className: "small muted", text: `next ${t.next_run_at || "-"}` }));
       timersListEl.appendChild(
         el(
           "div",
           { className: "gen-mini-row" },
-          el(
-            "div",
-            { className: "actions-row" },
-            el("strong", { className: "small", text: t.name }),
-            badge(`#${t.channel_id}`, "neutral"),
-            el("span", { className: "small muted", text: `next ${t.next_run_at || "-"}` }),
-          ),
+          el("div", { className: "actions-row" }, ...meta),
           el("button", {
             type: "button",
             className: "btn btn-sm btn-danger",

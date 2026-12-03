@@ -934,7 +934,10 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       doc._byId.set("modal-body", bodyEl);
       doc._byId.set("modal-close", closeBtn);
 
-      let timers = [{ id: "t1", name: "existing-timer", channel_id: "general", next_run_at: "09:00" }];
+      let timers = [
+        { id: "t1", name: "existing-timer", channel_id: "general", next_run_at: "09:00" },
+        { id: "t3", name: "topic-poll", channel_id: "general", topic_id: "top-1", max_runs: 5, run_count: 1, next_run_at: "09:05", enabled: true },
+      ];
       const postConfigBodies = [];
       globalThis.fetch = async (url, opts = {}) => {
         const method = (opts.method || "GET").toUpperCase();
@@ -1026,6 +1029,9 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       // Switch to Timers & Health and test adding & deleting timers in-place without closing modal.
       navBtns[5].click();
       assert.ok(panels[5].textContent.includes("existing-timer"));
+      assert.ok(panels[5].textContent.includes("topic-poll"));
+      assert.ok(panels[5].textContent.includes("topic"));
+      assert.ok(panels[5].textContent.includes("1/5"));
       const addBriefingBtn = walkNodes(panels[5], (n) => n.tagName === "BUTTON" && n.textContent.includes("Morning Briefing"))[0];
       addBriefingBtn.click();
       await new Promise((r) => setTimeout(r, 0));
@@ -1852,6 +1858,8 @@ test("needs_user badges, channel option labels, and one-tap Dismiss choice butto
   assert.equal(formatTopicStatusText({ attention_state: "needs_user", pending_approvals: 0 }), "Needs action");
   assert.equal(formatTopicStatusText({ attention_state: "needs_user", pending_approvals: 1 }), "Needs approval");
   assert.equal(formatTopicStatusText({ attention_state: "needs_user", pending_approvals: 3 }), "Needs approval (3)");
+  assert.equal(formatTopicStatusText({ attention_state: "open", active_timers: 1 }), "Scheduled check");
+  assert.equal(formatTopicStatusText({ attention_state: "open", active_timers: 2 }), "2 scheduled checks");
 
   await withMockDOM(() => {
     const sent = [];

@@ -194,6 +194,9 @@ export function formatTopicStatusText(t) {
   if (t.status === "done") {
     return "Done";
   }
+  if (t.active_timers > 0) {
+    return t.active_timers > 1 ? `${t.active_timers} scheduled checks` : "Scheduled check";
+  }
   return "Open";
 }
 

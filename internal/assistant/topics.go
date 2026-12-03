@@ -888,6 +888,7 @@ func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]To
 	}
 	pendingMap := e.store.PendingApprovalsByTopic(ch.ID)
 	queuedMap := e.store.CountQueuedInboxByTopic(ch.ID)
+	timerMap := e.store.ActiveTimersByTopic(ch.ID)
 	msgCounts, previews := e.store.TopicMessageStats(ch.ID, ch.ContextEpoch)
 	runs := e.ActiveRunsForChannel(ch.ID)
 	runByTopic := make(map[string]*ActiveRun, len(runs))
@@ -912,6 +913,7 @@ func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]To
 			Topic:            t,
 			PendingApprovals: pendingMap[t.ID],
 			QueuedCount:      queuedMap[t.ID],
+			ActiveTimers:     timerMap[t.ID],
 			ActiveRun:        runByTopic[t.ID],
 			MessageCount:     msgCounts[t.ID],
 			LastPreview:      prev,
@@ -995,6 +997,7 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	}
 	if before.Status == TopicStatusOngoing && updated.Status != TopicStatusOngoing {
 		_ = e.store.DeleteTopicFrontierGrant(updated.ChannelID, updated.ID)
+		_ = e.store.DeleteTimersForTopic(updated.ID)
 		e.clearActiveMCPServers(updated.ChannelID, updated.ID)
 		if len(updated.ActiveMCPServers) > 0 {
 			empty := []string{}
@@ -1392,6 +1395,9 @@ func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
 	if pending := e.store.PendingApprovalsByTopic(t.ChannelID); pending[t.ID] > 0 {
 		return true
 	}
+	if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
+		return true
+	}
 	if t.NeedsUser {
 		maxBlock := 24 * time.Hour
 		if e.hasSlackBinding(t.ID) {
@@ -1429,6 +1435,7 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 	empty := []string{}
 	if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &status, ClosedAt: &nowISO, ActiveMCPServers: &empty}); uErr == nil {
 		_ = e.store.DeleteTopicFrontierGrant(t.ChannelID, t.ID)
+		_ = e.store.DeleteTimersForTopic(t.ID)
 		e.clearActiveMCPServers(t.ChannelID, t.ID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
 		e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)

@@ -1555,16 +1555,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.runEventSweeps(ctx, now, tickCount)
 	e.runPullSources(ctx, cfg.Events.Inbox, now)
 	e.FlushProactiveBatchIfReady(ctx, now, false)
-	nowISO := now.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
-	if due, err := e.store.DueTimers(nowISO); err == nil {
-		for _, t := range due {
-			dedupe := fmt.Sprintf("tmr:%s:%s", t.ID, nowISO)
-			if _, ins, qErr := e.store.EnqueueInbox(t.ChannelID, "timer", dedupe, map[string]any{"timer_id": t.ID, "prompt": t.Prompt}, t.Model); qErr == nil && ins {
-				_ = e.store.MarkTimerRun(t, now)
-				e.notify()
-			}
-		}
-	}
+	e.dispatchDueTimers(now)
 	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
 		*lastObserverCheck = now
 		e.maybeScheduleIdleObserve(ctx, cfg, now)
@@ -1573,6 +1564,122 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 		e.maybeScheduleTopicAutoArchive(ctx, cfg, now)
 	}
 	e.maybeScheduleHeartbeatAndDigest(ctx, cfg, now, lastHeartbeat)
+}
+
+// UpsertTimer validates any topic binding, persists a scheduled timer, and broadcasts topic updates.
+func (e *Engine) UpsertTimer(t Timer) (Timer, error) {
+	if cleanTopic := strings.TrimSpace(t.TopicID); cleanTopic != "" {
+		top, err := e.store.GetTopic(cleanTopic)
+		if err != nil {
+			return Timer{}, err
+		}
+		if cleanCh := strings.TrimSpace(t.ChannelID); cleanCh != "" && cleanCh != top.ChannelID {
+			return Timer{}, newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
+		}
+		t.ChannelID = top.ChannelID
+		t.TopicID = top.ID
+	}
+	saved, err := e.store.UpsertTimer(t)
+	if err != nil {
+		return Timer{}, err
+	}
+	if saved.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: saved.ChannelID, TopicID: saved.TopicID})
+	}
+	return saved, nil
+}
+
+// DeleteTimer removes a scheduled timer by ID and updates any bound topic.
+func (e *Engine) DeleteTimer(id string) error {
+	tmr, _ := e.store.GetTimer(id)
+	if err := e.store.DeleteTimer(id); err != nil {
+		return err
+	}
+	if tmr != nil && tmr.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: tmr.ChannelID, TopicID: tmr.TopicID})
+	}
+	return nil
+}
+
+func (e *Engine) timerTopicValid(t Timer) bool {
+	if t.TopicID == "" {
+		return true
+	}
+	top, tErr := e.store.GetTopic(t.TopicID)
+	ch, cErr := e.store.GetChannel(t.ChannelID)
+	if tErr != nil || cErr != nil || top == nil || ch == nil {
+		return false
+	}
+	return top.ChannelID == ch.ID && top.ContextEpoch == ch.ContextEpoch && top.Status == TopicStatusOngoing
+}
+
+func buildTimerInboxPrompt(t Timer, now time.Time, finalRun bool) string {
+	runNum := t.RunCount + 1
+	runInfo := fmt.Sprintf("run %d", runNum)
+	if t.MaxRuns > 0 {
+		runInfo = fmt.Sprintf("run %d/%d", runNum, t.MaxRuns)
+	}
+	meta := []string{
+		fmt.Sprintf("Scheduled timer %q (id=%s, kind=%s, %s, now=%s)", t.Name, t.ID, t.ScheduleKind, runInfo, now.UTC().Format(time.RFC3339)),
+	}
+	if t.ExpiresAt != "" {
+		meta = append(meta, "expires_at="+t.ExpiresAt)
+	}
+	if finalRun && t.ScheduleKind != "once" {
+		meta = append(meta, "final_run=true (timer will auto-disable after this turn)")
+	}
+	var b strings.Builder
+	b.WriteString(strings.Join(meta, "; "))
+	b.WriteString("\nTask: ")
+	b.WriteString(t.Prompt)
+	b.WriteString("\nInstructions: ")
+	switch {
+	case t.ScheduleKind == "once":
+		b.WriteString("Execute the check/reminder and report concisely. Call `set_turn_alert(level=\"ping\", reason=\"...\")` if user attention is needed.")
+	case finalRun:
+		b.WriteString("This is the final scheduled run (run limit or TTL reached). Execute the check and report concisely; if the condition is still unmet, let the user know the scheduled check ended. Call `set_turn_alert(level=\"ping\", reason=\"...\")` if user attention is needed.")
+	case t.TopicID != "" || t.MaxRuns > 0 || t.ExpiresAt != "" || t.ScheduleKind == "interval":
+		fmt.Fprintf(&b, "If the condition is not yet met and nothing urgent changed, reply exact `%s` (suppressed silently). When the condition is met or needs user action, call `timer_cancel(id=%q)` to stop further checks, report concisely, and call `set_turn_alert(level=\"ping\", reason=\"...\")` if the user should be pinged.", SilentTurnToken, t.ID)
+	default:
+		fmt.Fprintf(&b, "Execute the scheduled task concisely, or reply exact `%s` if everything is routine.", SilentTurnToken)
+	}
+	return b.String()
+}
+
+func (e *Engine) dispatchDueTimers(now time.Time) {
+	nowISO := formatTimerUTC(now)
+	due, err := e.store.DueTimers(nowISO)
+	if err != nil {
+		return
+	}
+	for _, t := range due {
+		if (t.ExpiresAt != "" && nowISO > t.ExpiresAt) || (t.MaxRuns > 0 && t.RunCount >= t.MaxRuns) {
+			_ = e.store.DisableTimer(t.ID)
+			if t.TopicID != "" {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
+			}
+			continue
+		}
+		if !e.timerTopicValid(t) {
+			_ = e.store.DisableTimer(t.ID)
+			continue
+		}
+		_, keepGoing := nextTimerRunAfter(t, now)
+		finalRun := !keepGoing
+		dedupe := fmt.Sprintf("tmr:%s:%s", t.ID, nowISO)
+		payload := map[string]any{
+			"timer_id":   t.ID,
+			"timer_name": t.Name,
+			"prompt":     buildTimerInboxPrompt(t, now, finalRun),
+		}
+		if _, ins, qErr := e.store.EnqueueInboxTopic(t.ChannelID, t.TopicID, "timer", dedupe, payload, t.Model); qErr == nil && ins {
+			_ = e.store.MarkTimerRun(t, now)
+			if t.TopicID != "" && finalRun {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
+			}
+			e.notify()
+		}
+	}
 }
 
 func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config, now time.Time, lastHeartbeat *time.Time) {
@@ -2872,7 +2979,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat"
+	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat" || source == "timer"
 }
 
 func isSilentTurnContent(source, content string) bool {
