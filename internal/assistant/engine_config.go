@@ -91,10 +91,17 @@ func isZeroEventInboxConfig(in EventInboxConfig) bool {
 		in.PollWaitSeconds == 0 && len(in.Sources) == 0 && len(in.PullSources) == 0
 }
 
+func isZeroAlertingConfig(a AlertingConfig) bool {
+	return a.SmartPingGate == nil && len(a.ChannelPolicies) == 0 &&
+		a.DefaultPolicy.DiscordPing == "" && a.DefaultPolicy.ChannelNotify == "" &&
+		a.DefaultPolicy.AllowQuietHoursBypass == nil && a.DefaultPolicy.MentionOnUrgent == nil &&
+		a.DefaultPolicy.Notes == ""
+}
+
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
-		len(ev.Routes) == 0 && isZeroEventProactiveConfig(ev.Proactive) && isZeroEventInboxConfig(ev.Inbox)
+		len(ev.Routes) == 0 && isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
 }
 
 func isZeroTopicsConfig(t TopicsConfig) bool {

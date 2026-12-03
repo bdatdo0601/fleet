@@ -94,6 +94,7 @@ type turnOptions struct {
 	InitialWidgets          []WidgetPayload
 	ClientContext           *ClientContext
 	TopicResolvedInTurn     bool
+	TurnAlert               *TurnAlertOverride
 }
 
 type turnRoute struct {
@@ -2340,6 +2341,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	var turnSteps []ToolStep
 	var toolsDirty atomic.Bool
 	var topicResolved bool
+	var turnAlert *TurnAlertOverride
 	tctx := &toolExecContext{
 		ChannelID:     ch.ID,
 		TopicID:       opts.TopicID,
@@ -2351,6 +2353,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		Published:     &publishedPathTracker{},
 		ToolsDirty:    &toolsDirty,
 		TopicResolved: &topicResolved,
+		TurnAlert:     &turnAlert,
 	}
 
 	canBeSilent := isSilentTurnSource(source)
@@ -2379,12 +2382,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			if route.BorderlineProb > 0 {
 				widgets = append(widgets, buildFrontierRetryWidget(route.CleanText, cfg.Models.Frontier, route.BorderlineProb))
 			}
-			if len(turnSteps) > 0 {
-				widgets = append(widgets, buildToolStepsWidget(turnSteps))
-			}
-			e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
-			opts.TopicResolvedInTurn = topicResolved
-			return e.finishTurnSuccess(ctx, cfg, ch, model, finalContent, totalUsage, widgets, opts)
+			return e.finalizeAgentTurn(ctx, cfg, ch, model, finalContent, totalUsage, widgets, turnSteps, route, opts, topicResolved, turnAlert)
 		}
 		lastUIToolRoundText = nextUIToolRoundText(turn, lastUIToolRoundText)
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
@@ -2404,12 +2402,29 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			tools = e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 		}
 	}
+	return e.finalizeAgentTurn(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, turnSteps, route, opts, topicResolved, turnAlert)
+}
+
+func (e *Engine) finalizeAgentTurn(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	model, content string,
+	totalUsage StreamUsage,
+	widgets []WidgetPayload,
+	turnSteps []ToolStep,
+	route turnRoute,
+	opts turnOptions,
+	topicResolved bool,
+	turnAlert *TurnAlertOverride,
+) error {
 	if len(turnSteps) > 0 {
 		widgets = append(widgets, buildToolStepsWidget(turnSteps))
 	}
 	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
 	opts.TopicResolvedInTurn = topicResolved
-	return e.finishTurnSuccess(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, opts)
+	opts.TurnAlert = turnAlert
+	return e.finishTurnSuccess(ctx, cfg, ch, model, content, totalUsage, widgets, opts)
 }
 
 type toolBatchOutcome struct {

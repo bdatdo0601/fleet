@@ -296,7 +296,7 @@ func mergeJSONMaps(dst, src map[string]any, deleteEmptyMaps bool) {
 			if !exists || dstMap == nil {
 				dstMap = map[string]any{}
 			}
-			isStringMap := k == "aliases" || k == "routes" || k == "channels" || k == "discord_channel_op_refs"
+			isStringMap := k == "aliases" || k == "routes" || k == "channels" || k == "discord_channel_op_refs" || k == "channel_policies" || k == "salience_weights"
 			mergeJSONMaps(dstMap, srcMap, isStringMap)
 			dst[k] = dstMap
 			continue
@@ -710,6 +710,32 @@ func configToolSpecs() []ToolSpec {
 				"verify_models":              boolProp("Probe newly selected models before saving (default true)"),
 			}),
 		),
+		makeToolSpec(
+			"assistant_config_alerts",
+			"Inspect or update smart alerting, per-channel Discord ping/notification policies, quiet hours, dwell/cooldown thresholds, and event routing on the fly (applies immediately without approval in direct user chat).",
+			schemaObj(map[string]any{
+				"action":                      strProp("get, set_channel, remove_channel, set_global, or set_quiet_hours (default get)"),
+				"channel_id":                  strProp("Target Fleet channel ID (e.g. general, fleet-ops, briefing) or \"default\" for default_policy"),
+				"discord_ping":                strProp("Discord #pings mode: smart | always | action_only | urgent_only | never"),
+				"channel_notify":              strProp("Per-channel Discord mirror notification mode: smart | silent | loud | off"),
+				"allow_quiet_hours_bypass":    boolProp("Allow urgent alerts in this channel to bypass quiet hours"),
+				"mention_on_urgent":           boolProp("Tag the user (<@user_id>) when an urgent alert fires in this channel"),
+				"notes":                       strProp("Natural-language hint for System-1 Smart Ping Gate (e.g. \"Only ping if CI fails on main or needs my approval\")"),
+				"smart_ping_gate":             boolProp("Enable/disable System-1 LLM gating on smart discord_ping decisions"),
+				"quiet_hours_start":           strProp("Quiet hours start HH:MM (24h)"),
+				"quiet_hours_end":             strProp("Quiet hours end HH:MM (24h)"),
+				"timezone":                    strProp("IANA timezone, Local, or UTC"),
+				"waiting_dwell_minutes":       intProp("Minutes before stuck waiting_* sessions alert"),
+				"escalation_cooldown_minutes": intProp("Cooldown minutes between repeat escalations"),
+				"salience_threshold":          map[string]any{"type": "number", "description": "Proactive batch salience threshold (0.1-100)"},
+				"max_general_pings_per_hour":  intProp("Max proactive #pings per hour"),
+				"digest_ping":                 boolProp("Always ping on #briefing digests"),
+				"async_ping_min_seconds":      intProp("Minimum turn seconds before web/chat async completion pings Discord"),
+				"silent_web_mirrors":          boolProp("Suppress notifications on web/chat Discord mirrors"),
+				"salience_weights":            map[string]any{"type": "object", "description": "Event type -> salience weight overrides (null removes)"},
+				"routes":                      map[string]any{"type": "object", "description": "Event type -> static stage-0 route overrides (null removes)"},
+			}),
+		),
 	}
 }
 
@@ -719,6 +745,8 @@ func (e *Engine) dispatchConfigTool(ctx context.Context, name string, args map[s
 		return e.execAssistantConfigGetTool(tctx), nil
 	case "assistant_config_update":
 		return e.execAssistantConfigUpdateTool(ctx, args, rawArgs, tctx)
+	case "assistant_config_alerts":
+		return e.execAssistantConfigAlertsTool(ctx, args, tctx)
 	default:
 		return nil, newErr("unknown assistant config tool "+name, http.StatusBadRequest)
 	}

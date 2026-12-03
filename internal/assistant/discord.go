@@ -1746,7 +1746,7 @@ func shouldSilentMirror(cfg DiscordConfig, proactive EventProactiveConfig, opts 
 	if opts.TriggerSource == "discord" {
 		return false
 	}
-	if opts.ProactiveDecision == "quiet_prep" {
+	if opts.ProactiveDecision == "quiet_prep" || opts.ProactiveDecision == "fyi" {
 		return true
 	}
 	if opts.TriggerSource == "heartbeat" {
@@ -1858,9 +1858,10 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 	}
 	now := time.Now()
 	discChannelID := cfg.Discord.Channels[ch.ID]
-	mirrorAllowed := discChannelID != "" && (opts.TriggerSource == "discord" || cfg.Discord.MirrorWebTurns == nil || *cfg.Discord.MirrorWebTurns)
-	sendPing := shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, opts, content, widgets, e.IsWebUserViewing(now), now)
-	if sendPing && opts.TriggerSource == "event_batch" && opts.ProactiveDecision == "suggest" && !opts.NotifyOnDone {
+	dec := e.resolveTurnDiscordDelivery(ctx, cfg, ch, opts, content, widgets, e.IsWebUserViewing(now), now)
+	mirrorAllowed := dec.Mirror && discChannelID != ""
+	sendPing := dec.SendPing
+	if sendPing && opts.TriggerSource == "event_batch" && opts.ProactiveDecision == "suggest" && !opts.NotifyOnDone && !dec.Urgent {
 		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
 		if !e.allowGeneralPing(pCfg.MaxGeneralPingsHour, now) {
 			sendPing = false
@@ -1876,12 +1877,12 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 	topicSlug := e.activeTopicSlug(ch.ID, opts.TopicID)
 	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, ch.ID, opts.TopicID, assistantMsgID)
 	if mirrorAllowed {
-		silent := shouldSilentMirror(cfg.Discord, cfg.Events.Proactive, opts)
-		e.mirrorWebUserPrompt(ctx, tok, ch.ID, discChannelID, opts, silent)
-		e.deliverAssistantMirror(ctx, tok, ch.ID, opts, assistantMsgID, discChannelID, deepLink, topicSlug, content, widgets, silent)
+		e.mirrorWebUserPrompt(ctx, tok, ch.ID, discChannelID, opts, dec.SilentMirror)
+		mirrorMention := dec.MentionUser && !sendPing && !dec.SilentMirror
+		e.deliverAssistantMirror(ctx, tok, ch.ID, opts, assistantMsgID, discChannelID, deepLink, topicSlug, content, widgets, dec.SilentMirror, mirrorMention)
 	}
 	if sendPing {
-		e.sendPingToDiscord(ctx, tok, ch.ID, opts, assistantMsgID, deepLink, topicSlug, content, widgets)
+		e.sendPingToDiscord(ctx, tok, ch.ID, opts, assistantMsgID, deepLink, topicSlug, content, widgets, dec.Urgent, dec.MentionUser)
 	}
 }
 
@@ -1901,11 +1902,16 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	}
 }
 
-func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, discChannelID, deepLink, topicSlug, content string, widgets []WidgetPayload, silent bool) {
+func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, discChannelID, deepLink, topicSlug, content string, widgets []WidgetPayload, silent, mentionUser bool) {
 	choiceBtns := extractDiscordChoiceButtons(assistantMsgID, widgets)
 	bodyText, embeds, hasRichUI := buildMirrorDiscordBody(content, widgets, len(choiceBtns) > 0)
 	attachments, skippedFiles := e.collectDiscordFiles(widgets)
 	var out strings.Builder
+	if mentionUser {
+		if uid := strings.TrimSpace(e.Config().Discord.AuthorizedUserID); uid != "" {
+			out.WriteString("<@" + uid + "> ")
+		}
+	}
 	out.WriteString(bodyText)
 	if len(skippedFiles) > 0 {
 		fmt.Fprintf(&out, "\n\n*File(s) available in Fleet Console (%s)*", strings.Join(skippedFiles, ", "))
@@ -1923,22 +1929,32 @@ func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID stri
 	e.deliverDiscordMirrorChunks(ctx, tok, fleetChID, opts.TopicID, assistantMsgID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, components, attachments, silent)
 }
 
-func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, deepLink, topicSlug, content string, widgets []WidgetPayload) {
-	pingChannelID := strings.TrimSpace(e.Config().Discord.PingChannelID)
+func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, deepLink, topicSlug, content string, widgets []WidgetPayload, urgent, mentionUser bool) {
+	cfg := e.Config()
+	pingChannelID := strings.TrimSpace(cfg.Discord.PingChannelID)
 	if pingChannelID == "" {
 		return
 	}
 	headline := cmp.Or(extractNotificationHeadline(content), "Task update in #"+fleetChID)
+	if mentionUser {
+		if uid := strings.TrimSpace(cfg.Discord.AuthorizedUserID); uid != "" {
+			headline = truncateText("<@"+uid+"> "+headline, 1950)
+		}
+	}
 	full := strings.TrimSpace(content)
 	footer := "#" + fleetChID
 	if topicSlug != "" {
 		footer += " · $" + topicSlug
 	}
+	embedColor := 0x0284c7
+	if urgent {
+		embedColor = 0xef4444
+	}
 	payload := map[string]any{"content": headline}
 	if full != "" && full != headline {
 		payload["embeds"] = []map[string]any{{
 			"description": truncateText(full, 280),
-			"color":       0x0284c7,
+			"color":       embedColor,
 			"footer":      map[string]string{"text": footer},
 			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 		}}

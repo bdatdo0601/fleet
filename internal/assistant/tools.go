@@ -165,6 +165,7 @@ type toolExecContext struct {
 	Published     *publishedPathTracker
 	ToolsDirty    *atomic.Bool
 	TopicResolved *bool
+	TurnAlert     **TurnAlertOverride
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -409,6 +410,10 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"reason":     strProp("Short explanation of why the topic is resolved or cleared"),
 			"topic_id":   strProp("Optional topic ID (defaults to active topic)"),
 		}, "reason")),
+		makeToolSpec("set_turn_alert", "Explicitly set Discord/channel notification loudness for the current assistant turn (overrides default smart gating for this reply).", schemaObj(map[string]any{
+			"level":  strProp("silent (quiet channel mirror, no ping), channel (audible in channel only, no #pings), ping (post concise alert in #pings), or urgent (red urgent #pings + @mention)"),
+			"reason": strProp("Short reason for choosing this alert level"),
+		}, "level")),
 		makeToolSpec("vault_search", "Search Markdown notes across the primary agent vault and any mounted Obsidian vaults.", schemaObj(map[string]any{
 			"query": strProp("Search query terms"), "limit": intProp("Max results"),
 			"vault": strProp("Optional vault name (\"all\" searches agent + mounted vaults, or specify \"agent\" / mounted vault name)"),
@@ -651,6 +656,9 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 		return res, true, err
 	case "topic_resolve":
 		res, err := e.execTopicResolveTool(ctx, args, tctx)
+		return res, true, err
+	case "set_turn_alert":
+		res, err := e.execSetTurnAlertTool(args, tctx)
 		return res, true, err
 	case "tool_output_read":
 		res, err := e.execToolOutputRead(tctx.ChannelID, args)
