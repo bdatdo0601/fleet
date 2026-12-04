@@ -32,19 +32,21 @@ func (e sessionExistsError) Is(target error) bool {
 
 // StartOpts configures Start.
 type StartOpts struct {
-	Harness   string
-	Name      string
-	Directory string
-	UseRex    bool
-	UseTmux   bool
-	Attach    bool
-	ResumeID  string
-	Model     string
-	Policy    Policy
-	Prompt    string
-	SelfBin   string
-	Stdout    io.Writer
-	Stderr    io.Writer
+	Harness    string
+	Name       string
+	Directory  string
+	UseRex     bool
+	UseTmux    bool
+	Worktree   bool
+	NoWorktree bool
+	Attach     bool
+	ResumeID   string
+	Model      string
+	Policy     Policy
+	Prompt     string
+	SelfBin    string
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 func ensureCodexRemoteControl(codexBin string, stderr io.Writer) {
@@ -128,6 +130,9 @@ func validateStartOpts(opts StartOpts) (Spec, string, error) {
 	if opts.UseRex && opts.UseTmux {
 		return Spec{}, "", errors.New("--rex and --tmux cannot be combined")
 	}
+	if opts.Worktree && opts.NoWorktree {
+		return Spec{}, "", errors.New("--worktree and --no-worktree cannot be combined")
+	}
 	directory, err := resolveDirectory(opts.Directory)
 	if err != nil {
 		return Spec{}, "", err
@@ -155,7 +160,7 @@ func prepareStartBackend(spec Spec, opts StartOpts, pathEnv string) (harnessBin 
 	if opts.UseRex && !hasRex {
 		return "", false, errors.New("rex is required when --rex is specified")
 	}
-	useRex = opts.UseRex || (!opts.UseTmux && spec.Name != HarnessAgy && hasRex)
+	useRex = opts.UseRex || (!opts.UseTmux && (spec.Name != HarnessAgy || opts.Worktree) && hasRex)
 	if !useRex {
 		if _, err := lookPathWithEnv("tmux", pathEnv); err != nil {
 			return "", false, ErrTmuxRequired
@@ -182,17 +187,26 @@ func Start(opts StartOpts) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if spec.Name == HarnessAgy && !opts.UseRex && !opts.UseTmux {
+	if spec.Name == HarnessAgy && !opts.UseRex && !opts.UseTmux && !opts.Worktree {
 		if err := startAgyAppSession(opts, directory); err != nil {
 			return "", err
 		}
 		return "app", nil
+	}
+	if spec.Name == HarnessAgy && !opts.UseRex && !opts.UseTmux && opts.Worktree {
+		_, _ = fmt.Fprintln(opts.Stderr, "fleet session agy: --worktree uses CLI backend (Rex/tmux) because Antigravity app sessions bind by project.")
 	}
 
 	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
 	harnessBin, useRex, err := prepareStartBackend(spec, opts, pathEnv)
 	if err != nil {
 		return "", err
+	}
+	if shouldUseWorktree(opts) {
+		directory, err = ensureSessionWorktree(directory, opts.Name, opts.Stderr)
+		if err != nil {
+			return "", err
+		}
 	}
 	self := resolveSelfBin(opts.SelfBin)
 	switch spec.Name {

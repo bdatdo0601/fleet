@@ -168,7 +168,7 @@ func CollectGitInfo(ctx context.Context, cwd string) (repo, branch, status, diff
 	runGit := func(args ...string) string {
 		gCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
 		defer cancel()
-		out, err := exec.CommandContext(gCtx, "git", append([]string{"-C", dir}, args...)...).Output()
+		out, err := exec.CommandContext(gCtx, "git", append([]string{"--no-optional-locks", "-C", dir}, args...)...).Output()
 		if err != nil {
 			return ""
 		}
@@ -198,9 +198,9 @@ func ReadGitDiff(cwd string, maxChars int) (string, bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", cwd, "diff", "HEAD").Output()
+	out, err := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", cwd, "diff", "HEAD").Output()
 	if err != nil {
-		out, err = exec.CommandContext(ctx, "git", "-C", cwd, "diff").Output()
+		out, err = exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", cwd, "diff").Output()
 		if err != nil {
 			return "", false, fmt.Errorf("git diff failed: %w", err)
 		}

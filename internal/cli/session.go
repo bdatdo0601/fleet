@@ -19,9 +19,9 @@ Setup:
   fleet session <claude|agy|codex> setup [--check] [--install] [--tmux-only] [--yes]
 
 Session commands (for <claude|agy|codex>, alias antigravity -> agy):
-  start [--rex|--tmux] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
-  start-attach [--rex|--tmux] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
-  start-task [--rex|--tmux] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY   (reads multiline prompt from stdin)
+  start [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
+  start-attach [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
+  start-task [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY   (reads multiline prompt from stdin)
   resume [--rex|--tmux] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY SESSION_ID
   attach NAME
   list
@@ -29,8 +29,9 @@ Session commands (for <claude|agy|codex>, alias antigravity -> agy):
   kill-all
   upgrade
 
-Defaults: agy submits to the Antigravity desktop app (use --rex or --tmux for CLI sessions);
+Defaults: agy submits to the Antigravity desktop app (use --rex, --tmux, or --worktree for CLI sessions);
 claude and codex default to Rex (with --tmux optional). --model applies to agy app sessions.
+Set FLEET_SESSION_WORKTREE=1 to isolate CLI sessions started from a primary checkout into ~/worktrees/<repo>/<NAME>.
 `
 }
 
@@ -62,56 +63,72 @@ func runSessionSetup(harness string, args []string, cio *IO) error {
 type parsedSessionArgs struct {
 	useRex     bool
 	useTmux    bool
+	worktree   bool
+	noWorktree bool
 	model      string
 	policyRaw  string
 	promptFile string
 	positional []string
 }
 
+func parseValueFlag(args []string, idx int, flagName, errMsg string) (string, int, bool, error) {
+	a := args[idx]
+	if a == flagName {
+		if idx+1 >= len(args) {
+			return "", idx, true, errors.New(errMsg)
+		}
+		return args[idx+1], idx + 1, true, nil
+	}
+	if val, ok := strings.CutPrefix(a, flagName+"="); ok {
+		return val, idx, true, nil
+	}
+	return "", idx, false, nil
+}
+
 func parseSessionActionArgs(args []string) (parsedSessionArgs, error) {
 	var out parsedSessionArgs
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		switch {
-		case a == "--":
+		switch a {
+		case "--":
 			out.positional = append(out.positional, args[i+1:]...)
 			return out, nil
-		case a == "--rex":
+		case "--rex":
 			out.useRex = true
-		case a == "--tmux":
+		case "--tmux":
 			out.useTmux = true
-		case a == "--model":
-			if i+1 >= len(args) {
-				return out, fmt.Errorf("--model requires an argument")
-			}
-			i++
-			out.model = args[i]
-		case strings.HasPrefix(a, "--model="):
-			out.model = strings.TrimPrefix(a, "--model=")
-		case a == "--policy":
-			if i+1 >= len(args) {
-				return out, fmt.Errorf("--policy requires an argument (auto|bypass|safe)")
-			}
-			i++
-			out.policyRaw = args[i]
-		case strings.HasPrefix(a, "--policy="):
-			out.policyRaw = strings.TrimPrefix(a, "--policy=")
-		case a == "--prompt-file":
-			if i+1 >= len(args) {
-				return out, fmt.Errorf("--prompt-file requires a path")
-			}
-			i++
-			out.promptFile = args[i]
-		case strings.HasPrefix(a, "--prompt-file="):
-			out.promptFile = strings.TrimPrefix(a, "--prompt-file=")
-		case a == "-h" || a == "--help" || a == "help":
+		case "--worktree":
+			out.worktree = true
+		case "--no-worktree":
+			out.noWorktree = true
+		case "-h", "--help", "help":
 			return out, flag.ErrHelp
 		default:
-			out.positional = append(out.positional, a)
+			if val, next, ok, err := parseValueFlag(args, i, "--model", "--model requires an argument"); ok {
+				if err != nil {
+					return out, err
+				}
+				out.model, i = val, next
+			} else if val, next, ok, err := parseValueFlag(args, i, "--policy", "--policy requires an argument (auto|bypass|safe)"); ok {
+				if err != nil {
+					return out, err
+				}
+				out.policyRaw, i = val, next
+			} else if val, next, ok, err := parseValueFlag(args, i, "--prompt-file", "--prompt-file requires a path"); ok {
+				if err != nil {
+					return out, err
+				}
+				out.promptFile, i = val, next
+			} else {
+				out.positional = append(out.positional, a)
+			}
 		}
 	}
 	if out.useRex && out.useTmux {
 		return out, fmt.Errorf("--rex and --tmux cannot be combined")
+	}
+	if out.worktree && out.noWorktree {
+		return out, fmt.Errorf("--worktree and --no-worktree cannot be combined")
 	}
 	return out, nil
 }
@@ -150,21 +167,23 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 			return pErr
 		}
 		_, err := session.Start(session.StartOpts{
-			Harness:   harness,
-			Name:      pos[0],
-			Directory: pos[1],
-			UseRex:    parsed.useRex,
-			UseTmux:   parsed.useTmux,
-			Attach:    action == "start-attach",
-			Model:     parsed.model,
-			Policy:    pol,
-			Stdout:    cio.Stdout,
-			Stderr:    cio.Stderr,
+			Harness:    harness,
+			Name:       pos[0],
+			Directory:  pos[1],
+			UseRex:     parsed.useRex,
+			UseTmux:    parsed.useTmux,
+			Worktree:   parsed.worktree,
+			NoWorktree: parsed.noWorktree,
+			Attach:     action == "start-attach",
+			Model:      parsed.model,
+			Policy:     pol,
+			Stdout:     cio.Stdout,
+			Stderr:     cio.Stderr,
 		})
 		return err
 	case "start-task":
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: fleet session %s start-task [--rex|--tmux] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY", harness)
+			return fmt.Errorf("usage: fleet session %s start-task [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY", harness)
 		}
 		pol, pErr := session.ParsePolicy(parsed.policyRaw, session.PolicySafe)
 		if pErr != nil {
@@ -179,16 +198,18 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 			return fmt.Errorf("start-task requires a non-empty prompt on stdin")
 		}
 		_, err := session.Start(session.StartOpts{
-			Harness:   harness,
-			Name:      pos[0],
-			Directory: pos[1],
-			UseRex:    parsed.useRex,
-			UseTmux:   parsed.useTmux,
-			Model:     parsed.model,
-			Policy:    pol,
-			Prompt:    prompt,
-			Stdout:    cio.Stdout,
-			Stderr:    cio.Stderr,
+			Harness:    harness,
+			Name:       pos[0],
+			Directory:  pos[1],
+			UseRex:     parsed.useRex,
+			UseTmux:    parsed.useTmux,
+			Worktree:   parsed.worktree,
+			NoWorktree: parsed.noWorktree,
+			Model:      parsed.model,
+			Policy:     pol,
+			Prompt:     prompt,
+			Stdout:     cio.Stdout,
+			Stderr:     cio.Stderr,
 		})
 		return err
 	case "resume":
@@ -258,6 +279,26 @@ func dispatchSessionAction(harness, action string, pos []string, parsed parsedSe
 	}
 }
 
+func validateSessionActionFlags(action string, parsed parsedSessionArgs) error {
+	switch action {
+	case "start", "start-attach", "start-task":
+		return nil
+	case "resume":
+		if parsed.worktree || parsed.noWorktree {
+			return fmt.Errorf("--worktree and --no-worktree are only valid with start, start-attach, or start-task\n\n%s", sessionUsageText())
+		}
+		return nil
+	default:
+		if parsed.useRex || parsed.useTmux || parsed.model != "" {
+			return fmt.Errorf("--rex, --tmux, and --model are only valid with start, start-attach, start-task, or resume\n\n%s", sessionUsageText())
+		}
+		if parsed.worktree || parsed.noWorktree {
+			return fmt.Errorf("--worktree and --no-worktree are only valid with start, start-attach, or start-task\n\n%s", sessionUsageText())
+		}
+		return nil
+	}
+}
+
 func cmdSession(args []string, cio *IO) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		_, _ = io.WriteString(cio.Stdout, sessionUsageText())
@@ -294,8 +335,8 @@ func cmdSession(args []string, cio *IO) error {
 		pos = pos[1:]
 	}
 
-	if (parsed.useRex || parsed.useTmux || parsed.model != "") && action != "start" && action != "start-attach" && action != "start-task" && action != "resume" {
-		return fmt.Errorf("--rex, --tmux, and --model are only valid with start, start-attach, start-task, or resume\n\n%s", sessionUsageText())
+	if err := validateSessionActionFlags(action, parsed); err != nil {
+		return err
 	}
 	return dispatchSessionAction(harness, action, pos, parsed, cio)
 }

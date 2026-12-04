@@ -25,7 +25,7 @@ func GitContext(cwd string) (string, string, string) {
 
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel1()
-	topOut, err := exec.CommandContext(ctx1, "git", "-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD").Output()
+	topOut, err := exec.CommandContext(ctx1, "git", "--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD").Output()
 	if err != nil {
 		return repo, "", ""
 	}
@@ -43,7 +43,7 @@ func GitContext(cwd string) (string, string, string) {
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel2()
-	if stOut, err := exec.CommandContext(ctx2, "git", "-C", cwd, "status", "--short").Output(); err == nil && strings.TrimSpace(string(stOut)) != "" {
+	if stOut, err := exec.CommandContext(ctx2, "git", "--no-optional-locks", "-C", cwd, "status", "--short").Output(); err == nil && strings.TrimSpace(string(stOut)) != "" {
 		stLines := strings.Split(string(stOut), "\n")
 		if len(stLines) > 25 {
 			stLines = stLines[:25]
