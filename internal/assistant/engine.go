@@ -95,6 +95,8 @@ type turnOptions struct {
 	ClientContext           *ClientContext
 	TopicResolvedInTurn     bool
 	TurnAlert               *TurnAlertOverride
+	MatchedNotifyJobs       []MatchedNotifyJob
+	CriticalSystemAlert     bool
 }
 
 type turnRoute struct {
@@ -218,6 +220,7 @@ type Engine struct {
 	certAlerted           map[string]string
 	lastImmediateBySub    map[string]time.Time
 	lastHandoffAt         map[string]time.Time
+	notifyJobRecentEval   map[string]time.Time
 	pendingBatch          []events.Event
 	batchFirstAt          time.Time
 	batchLastAt           time.Time
@@ -298,38 +301,39 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	mcpMgr := NewMCPManager(cfg.MCPServers, opReader)
 	mcpMgr.SetOAuthStore(store)
 	e := &Engine{
-		store:              store,
-		configPath:         configPath,
-		stateRoot:          stateRoot,
-		opTokenPath:        opTokenPath,
-		vaultDir:           defaultVaultDir,
-		filesDir:           filepath.Join(stateRoot, "assistant-files"),
-		deps:               deps,
-		llm:                newOpenRouterClient(),
-		mcp:                mcpMgr,
-		skills:             NewSkillRegistry(),
-		sandbox:            NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
-		hostExec:           NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
-		transcriber:        NewLocalWhisperTranscriber(),
-		opReader:           opReader,
-		cfg:                cfg,
-		observedMaxID:      make(map[string]int64),
-		subscribers:        make(map[chan StreamEvent]struct{}),
-		lastEscalate:       make(map[string]time.Time),
-		waitingAlerted:     make(map[string]string),
-		certAlerted:        make(map[string]string),
-		lastImmediateBySub: make(map[string]time.Time),
-		lastHandoffAt:      make(map[string]time.Time),
-		opSecretCache:      make(map[string]opSecretCacheEntry),
-		inboxReloadCh:      make(chan struct{}, 1),
-		pullLastRun:        make(map[string]time.Time),
-		discordReloadCh:    make(chan struct{}, 1),
-		notifyCh:           make(chan struct{}, 1),
-		localSem:           make(chan struct{}, maxConcurrentLocalCompute),
-		titleRefining:      make(map[string]bool),
-		activeRuns:         make(map[string]*activeRunEntry),
-		activeMCP:          make(map[string]map[string]bool),
-		codeAprWaiters:     make(map[string]chan codeApprovalDecision),
+		store:               store,
+		configPath:          configPath,
+		stateRoot:           stateRoot,
+		opTokenPath:         opTokenPath,
+		vaultDir:            defaultVaultDir,
+		filesDir:            filepath.Join(stateRoot, "assistant-files"),
+		deps:                deps,
+		llm:                 newOpenRouterClient(),
+		mcp:                 mcpMgr,
+		skills:              NewSkillRegistry(),
+		sandbox:             NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
+		hostExec:            NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
+		transcriber:         NewLocalWhisperTranscriber(),
+		opReader:            opReader,
+		cfg:                 cfg,
+		observedMaxID:       make(map[string]int64),
+		subscribers:         make(map[chan StreamEvent]struct{}),
+		lastEscalate:        make(map[string]time.Time),
+		waitingAlerted:      make(map[string]string),
+		certAlerted:         make(map[string]string),
+		lastImmediateBySub:  make(map[string]time.Time),
+		lastHandoffAt:       make(map[string]time.Time),
+		notifyJobRecentEval: make(map[string]time.Time),
+		opSecretCache:       make(map[string]opSecretCacheEntry),
+		inboxReloadCh:       make(chan struct{}, 1),
+		pullLastRun:         make(map[string]time.Time),
+		discordReloadCh:     make(chan struct{}, 1),
+		notifyCh:            make(chan struct{}, 1),
+		localSem:            make(chan struct{}, maxConcurrentLocalCompute),
+		titleRefining:       make(map[string]bool),
+		activeRuns:          make(map[string]*activeRunEntry),
+		activeMCP:           make(map[string]map[string]bool),
+		codeAprWaiters:      make(map[string]chan codeApprovalDecision),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
@@ -1574,6 +1578,8 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.runPullSources(ctx, cfg.Events.Inbox, now)
 	e.FlushProactiveBatchIfReady(ctx, now, false)
 	e.dispatchDueTimers(now)
+	e.sweepNotifyJobs(ctx, now, tickCount)
+	e.dispatchDueNotifyJobs(now)
 	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
 		*lastObserverCheck = now
 		e.maybeScheduleIdleObserve(ctx, cfg, now)
@@ -1944,6 +1950,8 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
 	eventType := strArg(payload, "event_type")
 	proactiveDecision := strArg(payload, "decision")
+	matchedJobs := extractMatchedNotifyJobs(payload)
+	criticalAlert, _ := payload["critical_system_alert"].(bool)
 	replyToExt := strArg(payload, "external_id")
 	clientCtx := extractClientContextFromPayload(payload)
 	if ev.Source == "chat" {
@@ -1965,6 +1973,8 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		EventType:               eventType,
 		TriggerUserText:         userText,
 		ProactiveDecision:       proactiveDecision,
+		MatchedNotifyJobs:       matchedJobs,
+		CriticalSystemAlert:     criticalAlert,
 		TurnStartedAt:           time.Now(),
 		ReplyToExternalID:       replyToExt,
 		EphemeralUserPrompt:     ephemeralUserPrompt,
@@ -2997,7 +3007,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat" || source == "timer"
+	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat" || source == "timer" || source == "notify_job"
 }
 
 func isSilentTurnContent(source, content string) bool {
@@ -3121,7 +3131,8 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	}
 	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
 	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
-		e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		pingSent := e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		e.finalizeMatchedNotifyJobs(bgCtx, cfg, ch, opts, msg, pingSent)
 		e.maybeAutoObserve(bgCtx, cfg, ch.ID)
 	})
 	return nil

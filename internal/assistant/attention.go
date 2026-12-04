@@ -134,13 +134,15 @@ type AttentionCounts struct {
 	Approvals     int `json:"approvals"`
 }
 
-// AttentionFeed aggregates live agent attention items, action topics, approvals, and active mutes.
+// AttentionFeed aggregates live agent attention items, action topics, approvals, active mutes, and notify jobs.
 type AttentionFeed struct {
-	Agents    []AttentionAgentItem `json:"agents"`
-	Topics    []AttentionTopicItem `json:"topics"`
-	Approvals []Approval           `json:"approvals"`
-	Mutes     []EventMuteRule      `json:"mutes"`
-	Counts    AttentionCounts      `json:"counts"`
+	Agents            []AttentionAgentItem `json:"agents"`
+	Topics            []AttentionTopicItem `json:"topics"`
+	Approvals         []Approval           `json:"approvals"`
+	Mutes             []EventMuteRule      `json:"mutes"`
+	NotifyJobs        []NotifyJob          `json:"notify_jobs"`
+	RetiredNotifyJobs []NotifyJob          `json:"retired_notify_jobs,omitempty"`
+	Counts            AttentionCounts      `json:"counts"`
 }
 
 func (e *Engine) loadAttentionSessionAcksLocked(now time.Time) map[string]attentionSessionAck {
@@ -426,11 +428,23 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 	if mutes == nil {
 		mutes = []EventMuteRule{}
 	}
+	allJobs, _ := e.ListNotifyJobs(true)
+	activeJobs := []NotifyJob{}
+	var retiredJobs []NotifyJob
+	for _, j := range allJobs {
+		if j.Status == NotifyJobStatusActive {
+			activeJobs = append(activeJobs, j)
+		} else if len(retiredJobs) < 10 {
+			retiredJobs = append(retiredJobs, j)
+		}
+	}
 	return AttentionFeed{
-		Agents:    agentItems,
-		Topics:    topicItems,
-		Approvals: approvals,
-		Mutes:     mutes,
+		Agents:            agentItems,
+		Topics:            topicItems,
+		Approvals:         approvals,
+		Mutes:             mutes,
+		NotifyJobs:        activeJobs,
+		RetiredNotifyJobs: retiredJobs,
 		Counts: AttentionCounts{
 			Total:         waitingCount + idleCount + len(topicItems) + len(approvals),
 			WaitingAgents: waitingCount,

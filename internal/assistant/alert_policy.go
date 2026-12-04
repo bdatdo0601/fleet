@@ -168,12 +168,36 @@ func (e *Engine) applyAlertLevelChoice(hasPingCh bool, st *resolvedPingState, le
 	}
 }
 
+func matchedNotifyJobTitles(jobs []MatchedNotifyJob) string {
+	if len(jobs) == 0 {
+		return ""
+	}
+	titles := make([]string, 0, len(jobs))
+	for _, j := range jobs {
+		if t := strings.TrimSpace(j.Title); t != "" {
+			titles = append(titles, t)
+		} else if j.ID != "" {
+			titles = append(titles, j.ID)
+		}
+	}
+	return strings.Join(titles, ", ")
+}
+
+func shouldPingOptIn(opts turnOptions) bool {
+	if len(opts.MatchedNotifyJobs) > 0 || opts.NotifyOnDone || opts.CriticalSystemAlert {
+		return true
+	}
+	return opts.TurnAlert != nil && (opts.TurnAlert.Level == "ping" || opts.TurnAlert.Level == "urgent")
+}
+
 func resolveDiscordPingByPolicy(cfg Config, pol ChannelAlertPolicy, opts turnOptions, st resolvedPingState, quietNow bool) bool {
 	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
 	var sendPing bool
 	switch pol.DiscordPing {
 	case "never":
 		sendPing = false
+	case "opt_in":
+		sendPing = hasPingCh && shouldPingOptIn(opts)
 	case "urgent_only":
 		sendPing = hasPingCh && st.urgent
 	case "action_only":
@@ -211,11 +235,53 @@ func resolveMirrorVisibility(cfg Config, pol ChannelAlertPolicy, opts turnOption
 		if opts.TurnAlert != nil && (opts.TurnAlert.Level == "channel" || opts.TurnAlert.Level == "urgent") {
 			return mirrorAllowed, false
 		}
+		if pol.DiscordPing == "opt_in" {
+			optedIn := len(opts.MatchedNotifyJobs) > 0 || opts.NotifyOnDone || opts.CriticalSystemAlert
+			if optedIn && strings.TrimSpace(cfg.Discord.PingChannelID) == "" {
+				return mirrorAllowed, false
+			}
+			return mirrorAllowed, silent
+		}
 		if st.actionable && strings.TrimSpace(cfg.Discord.PingChannelID) == "" {
 			return mirrorAllowed, false
 		}
 		return mirrorAllowed, silent
 	}
+}
+
+func hasUrgentMatchedJob(jobs []MatchedNotifyJob) bool {
+	for _, mj := range jobs {
+		if strings.EqualFold(strings.TrimSpace(mj.Priority), "urgent") {
+			return true
+		}
+	}
+	return false
+}
+
+func initialResolvedPingState(cfg Config, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) resolvedPingState {
+	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
+	hasMatchedJobs := len(opts.MatchedNotifyJobs) > 0
+	st := resolvedPingState{
+		staticPing: shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now),
+		baseSilent: shouldSilentMirror(cfg.Discord, cfg.Events.Proactive, opts),
+		actionable: hasMatchedJobs ||
+			opts.NotifyOnDone ||
+			opts.CriticalSystemAlert ||
+			opts.ProactiveDecision == "suggest" ||
+			opts.ProactiveDecision == "escalate" ||
+			hasActionableChoiceWidgets(widgets) ||
+			(opts.TriggerSource == "heartbeat" && isBriefingTurnActionable(content, widgets)),
+		urgent: opts.ProactiveDecision == "escalate" || hasUrgentMatchedJob(opts.MatchedNotifyJobs) || opts.CriticalSystemAlert,
+		reason: "default",
+	}
+	if hasMatchedJobs {
+		st.staticPing = hasPingCh
+		st.reason = "notify_job:" + matchedNotifyJobTitles(opts.MatchedNotifyJobs)
+	} else if opts.CriticalSystemAlert {
+		st.staticPing = hasPingCh
+		st.reason = "critical_system_alert"
+	}
+	return st
 }
 
 func (e *Engine) resolveTurnDiscordDelivery(
@@ -233,18 +299,7 @@ func (e *Engine) resolveTurnDiscordDelivery(
 	mirrorAllowed := cfg.Discord.Channels[ch.ID] != "" &&
 		(opts.TriggerSource == "discord" || cfg.Discord.MirrorWebTurns == nil || *cfg.Discord.MirrorWebTurns)
 	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
-
-	st := resolvedPingState{
-		staticPing: shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now),
-		baseSilent: shouldSilentMirror(cfg.Discord, cfg.Events.Proactive, opts),
-		actionable: opts.NotifyOnDone ||
-			opts.ProactiveDecision == "suggest" ||
-			opts.ProactiveDecision == "escalate" ||
-			hasActionableChoiceWidgets(widgets) ||
-			(opts.TriggerSource == "heartbeat" && isBriefingTurnActionable(content, widgets)),
-		urgent: opts.ProactiveDecision == "escalate",
-		reason: "default",
-	}
+	st := initialResolvedPingState(cfg, opts, content, widgets, webViewing, now)
 
 	if opts.TurnAlert != nil {
 		e.applyAlertLevelChoice(hasPingCh, &st, opts.TurnAlert.Level, cmp.Or(opts.TurnAlert.Reason, "turn_alert:"+opts.TurnAlert.Level))
@@ -252,6 +307,8 @@ func (e *Engine) resolveTurnDiscordDelivery(
 		pol.DiscordPing == "smart" &&
 		isProactiveSmartGateSource(opts.TriggerSource) &&
 		!opts.NotifyOnDone &&
+		len(opts.MatchedNotifyJobs) == 0 &&
+		!opts.CriticalSystemAlert &&
 		opts.ProactiveDecision != "escalate" &&
 		st.staticPing {
 		if choice, gateReason := e.evaluateSmartPingWithSystem1(ctx, ch, pol, opts, content, widgets, webViewing, quietNow); choice != "" {
@@ -390,7 +447,8 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 				"silent_web_mirrors":     cfg.Discord.SilentWebMirrors,
 				"async_ping_min_seconds": cfg.Discord.AsyncPingMinSeconds,
 			},
-			"mutes": e.ListEventMutes(time.Now().UTC()),
+			"mutes":       e.ListEventMutes(time.Now().UTC()),
+			"notify_jobs": e.ListActiveNotifyJobs(),
 		}
 		if chID := strings.TrimSpace(strArg(args, "channel_id")); chID != "" {
 			out["effective_policy"] = effectiveChannelAlertPolicy(cfg.Events.Alerting, chID)

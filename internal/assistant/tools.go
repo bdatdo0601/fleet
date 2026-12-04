@@ -373,6 +373,29 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"reason":  strProp("Optional note for why this was muted/snoozed"),
 			"id":      strProp("Rule ID for unmute"),
 		})),
+		makeToolSpec("fleet_notify_job", "Manage opt-in Notification Jobs evaluated by Jev against inbound events and/or periodic checks. Use whenever the user asks to be notified, kept posted, watched, or sent periodic summaries.", schemaObj(map[string]any{
+			"action":           strProp("list, create, update, complete, or remove (default list)"),
+			"id":               strProp("Notify job ID (for update, complete, remove)"),
+			"title":            strProp("Short job title (e.g. 'Slack deploy failures', 'Shaw packets')"),
+			"description":      strProp("Natural-language criteria and monitoring instructions"),
+			"mode":             strProp("event (inbound events only), schedule (periodic check/summary), or hybrid (both)"),
+			"sources":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional event source filters (e.g. slack, github, agent, infra, external); empty matches all"},
+			"channel_id":       strProp("Target Fleet channel (defaults to current channel)"),
+			"topic_id":         strProp("Optional topic ID ('current' binds to active topic)"),
+			"session_id":       strProp("Optional Fleet agent session ID; auto-retires when session closes"),
+			"interval_minutes": map[string]any{"type": "number", "description": "Check cadence in minutes for schedule/hybrid jobs (minimum 1 minute)"},
+			"interval_seconds": intProp("Check cadence in seconds for schedule/hybrid jobs (minimum 60s)"),
+			"always_notify":    boolProp("True for periodic summaries on every tick; false (default) to notify only when criteria match"),
+			"priority":         strProp("normal (default) or urgent"),
+			"cooldown_seconds": intProp("Minimum seconds between repeat event pings for this job (default 60)"),
+			"duration_hours":   map[string]any{"type": "number", "description": "Optional lifetime in hours before auto-expiring (e.g. 3 for 'next 3 hours')"},
+			"duration_minutes": map[string]any{"type": "number", "description": "Optional lifetime in minutes before auto-expiring"},
+			"expires_at":       strProp("Optional RFC3339 expiration timestamp"),
+			"indefinite":       boolProp("True to keep active indefinitely without time expiry or relevance auto-retirement"),
+			"auto_expire":      boolProp("Allow Jev to auto-retire when no longer relevant (default true unless indefinite)"),
+			"reason":           strProp("Completion reason (for action=complete)"),
+			"include_inactive": boolProp("Include recently expired/completed jobs in list"),
+		})),
 		makeToolSpec("fleet_system_health", "Inspect Fleet device cert expirations, Nebula mesh health, TLS cert expiry, Slacker job counts, and harness usage.", schemaObj(map[string]any{})),
 		makeToolSpec("fleet_list_paths", "List known project directories and repositories tracked across Fleet Macs.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "query": strProp("Optional path/repo substring"), "limit": intProp("Max results"),
@@ -689,6 +712,9 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 		return res, true, err
 	case "set_turn_alert":
 		res, err := e.execSetTurnAlertTool(args, tctx)
+		return res, true, err
+	case "fleet_notify_job":
+		res, err := e.execFleetNotifyJobTool(args, tctx)
 		return res, true, err
 	case "tool_output_read":
 		res, err := e.execToolOutputRead(tctx.ChannelID, args)

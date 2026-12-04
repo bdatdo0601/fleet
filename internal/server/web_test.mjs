@@ -92,6 +92,13 @@ import {
   formatSessionLatestText,
   groupAttentionItems,
 } from "./web/inbox.js";
+import {
+  formatNotifyJobLifetime,
+  formatNotifyJobMode,
+  openCreateNotifyJobModal,
+  partitionNotifyJobs,
+  renderNotifyJobsSection,
+} from "./web/notify_jobs.js";
 import { bucketProposals } from "./web/memory.js";
 import { renderSkills, renderVaultFileEditor } from "./web/skills.js";
 
@@ -2278,4 +2285,75 @@ test("inbox approval actions, waiting-session buttons, and SSE/badge sync", () =
   const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
   assert.ok(appJS.includes("fleet-overview-refresh"), "expected app.js to listen for fleet-overview-refresh");
   assert.ok(appJS.includes('section === "inbox"'), "expected app.js setAutoRefresh to skip tearing down inbox");
+});
+
+test("notify jobs helpers, UI rendering, service worker cache, and opt-in settings", async () => {
+  assert.equal(formatNotifyJobMode({ mode: "event" }), "Events");
+  assert.equal(formatNotifyJobMode({ mode: "schedule", interval_seconds: 1800, always_notify: true }), "Every 30m (summary)");
+  assert.equal(formatNotifyJobMode({ mode: "hybrid", interval_seconds: 600 }), "Events + Every 10m");
+
+  const nowMs = Date.UTC(2026, 11, 4, 12, 0, 0);
+  assert.equal(formatNotifyJobLifetime({ status: "active", indefinite: true }, nowMs), "Indefinite");
+  assert.equal(
+    formatNotifyJobLifetime({ status: "active", expires_at: "2026-12-04T14:30:00Z" }, nowMs),
+    "Expires in 2h30m",
+  );
+  assert.equal(formatNotifyJobLifetime({ status: "active", expires_at: "2026-12-04T11:59:00Z" }, nowMs), "Expired");
+  assert.equal(formatNotifyJobLifetime({ status: "active", auto_expire: true }, nowMs), "Auto-retires when done");
+  assert.equal(formatNotifyJobLifetime({ status: "completed" }, nowMs), "Completed");
+
+  const part = partitionNotifyJobs([
+    { id: "nj-1", status: "active" },
+    { id: "nj-2", status: "expired" },
+  ]);
+  assert.equal(part.active.length, 1);
+  assert.equal(part.retired.length, 1);
+
+  const notifyTabFeed = filterAttentionFeed(
+    {
+      agents: [{ session_id: "s1", state: "idle" }],
+      notify_jobs: [{ id: "nj-1", title: "Slack deploy", status: "active" }],
+      retired_notify_jobs: [{ id: "nj-2", title: "Old job", status: "expired" }],
+    },
+    "notify",
+  );
+  assert.equal(notifyTabFeed.notifyJobs.length, 1);
+  assert.equal(notifyTabFeed.retiredNotifyJobs.length, 1);
+  assert.equal(notifyTabFeed.idleAgents.length, 0);
+
+  await withMockDOM((doc) => {
+    state.modalOpen = false;
+    const backdrop = el("div", { id: "modal-backdrop", className: "hidden" });
+    const modalBox = el("div", { className: "modal" });
+    const titleEl = el("h2", { id: "modal-title" });
+    const bodyEl = el("div", { id: "modal-body" });
+    const closeBtn = el("button", { id: "modal-close", type: "button", text: "Close" });
+    modalBox.append(titleEl, bodyEl, closeBtn);
+    backdrop.appendChild(modalBox);
+    doc._byId.set("modal-backdrop", backdrop);
+    doc._byId.set("modal-title", titleEl);
+    doc._byId.set("modal-body", bodyEl);
+    doc._byId.set("modal-close", closeBtn);
+
+    const sec = renderNotifyJobsSection(
+      [{ id: "nj-1", title: "Slack deploy", description: "Notify on failure", mode: "event", sources: ["slack"], indefinite: true, trigger_count: 2 }],
+      [{ id: "nj-2", title: "Old job", status: "expired", status_reason: "Time limit reached", updated_at: "2026-12-04T11:00:00Z" }],
+      () => {},
+    );
+    assert.ok(sec.textContent.includes("Notification Jobs (1)"));
+    assert.ok(sec.textContent.includes("Slack deploy"));
+    assert.ok(sec.textContent.includes("Recently Auto-Retired (1)"));
+
+    openCreateNotifyJobModal(() => {});
+    assert.ok(bodyEl.textContent.includes("Create Notify Job"));
+    assert.ok(bodyEl.textContent.includes("Priority"));
+    closeModal();
+  });
+
+  const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
+  assert.ok(swJS.includes('"/assets/notify_jobs.js"'), "expected sw.js APP_SHELL to include /assets/notify_jobs.js");
+
+  const settingsJS = fs.readFileSync(new URL("./web/chat_settings.js", import.meta.url), "utf8");
+  assert.ok(settingsJS.includes('"opt_in"'), "expected chat_settings.js to expose opt_in policy");
+  assert.ok(settingsJS.includes("#inbox/notify"), "expected chat_settings.js to link to #inbox/notify");
 });

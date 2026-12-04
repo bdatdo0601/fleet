@@ -716,7 +716,7 @@ func configToolSpecs() []ToolSpec {
 			schemaObj(map[string]any{
 				"action":                      strProp("get, set_channel, remove_channel, set_global, or set_quiet_hours (default get)"),
 				"channel_id":                  strProp("Target Fleet channel ID (e.g. general, fleet-ops, briefing) or \"default\" for default_policy"),
-				"discord_ping":                strProp("Discord #pings mode: smart | always | action_only | urgent_only | never"),
+				"discord_ping":                strProp("Discord #pings mode: opt_in (default, sacred) | smart | always | action_only | urgent_only | never"),
 				"channel_notify":              strProp("Per-channel Discord mirror notification mode: smart | silent | loud | off"),
 				"allow_quiet_hours_bypass":    boolProp("Allow urgent alerts in this channel to bypass quiet hours"),
 				"mention_on_urgent":           boolProp("Tag the user (<@user_id>) when an urgent alert fires in this channel"),
