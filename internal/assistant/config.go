@@ -248,7 +248,7 @@ type EventInboxConfig struct {
 
 // ChannelAlertPolicy controls Discord #pings, per-channel notification loudness, and System-1 hints.
 type ChannelAlertPolicy struct {
-	DiscordPing           string `json:"discord_ping,omitempty"`   // smart | always | action_only | urgent_only | never
+	DiscordPing           string `json:"discord_ping,omitempty"`   // opt_in | smart | always | action_only | urgent_only | never
 	ChannelNotify         string `json:"channel_notify,omitempty"` // smart | silent | loud | off
 	AllowQuietHoursBypass *bool  `json:"allow_quiet_hours_bypass,omitempty"`
 	MentionOnUrgent       *bool  `json:"mention_on_urgent,omitempty"`
@@ -614,7 +614,7 @@ func DefaultAlertingConfig() AlertingConfig {
 	return AlertingConfig{
 		SmartPingGate: &on,
 		DefaultPolicy: ChannelAlertPolicy{
-			DiscordPing:           "smart",
+			DiscordPing:           "opt_in",
 			ChannelNotify:         "smart",
 			AllowQuietHoursBypass: &off,
 			MentionOnUrgent:       &on,
@@ -959,9 +959,9 @@ func ValidateEventsConfig(e EventsConfig) error {
 
 func validateChannelAlertPolicy(prefix string, p ChannelAlertPolicy) error {
 	switch p.DiscordPing {
-	case "", "smart", "always", "action_only", "urgent_only", "never":
+	case "", "opt_in", "smart", "always", "action_only", "urgent_only", "never":
 	default:
-		return newErr(fmt.Sprintf("%s.discord_ping invalid %q (expected smart, always, action_only, urgent_only, or never)", prefix, p.DiscordPing), http.StatusBadRequest)
+		return newErr(fmt.Sprintf("%s.discord_ping invalid %q (expected opt_in, smart, always, action_only, urgent_only, or never)", prefix, p.DiscordPing), http.StatusBadRequest)
 	}
 	switch p.ChannelNotify {
 	case "", "smart", "silent", "loud", "off":

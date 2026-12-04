@@ -1422,3 +1422,75 @@ func TestApprovalDecidePayloads(t *testing.T) {
 		}
 	}
 }
+
+func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// 1. Create a NotifyJob via POST.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/notify-jobs", http.MethodPost,
+		`{"title":"Shaw packets","description":"Keep me posted on Shaw packets","mode":"hybrid","sources":["external"],"interval_minutes":10,"duration_hours":3}`,
+		nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/notify-jobs expected 201, got %d (%s)", st, string(body))
+	}
+	var createdResp struct {
+		Job assistant.NotifyJob `json:"job"`
+	}
+	if err := json.Unmarshal(body, &createdResp); err != nil {
+		t.Fatal(err)
+	}
+	if createdResp.Job.ID == "" || createdResp.Job.IntervalSeconds != 600 || createdResp.Job.ExpiresAt == "" {
+		t.Fatalf("unexpected created job: %+v", createdResp.Job)
+	}
+
+	// 2. GET /v1/assistant/notify-jobs and GET /v1/assistant/attention include the job without inflating inbox badge count.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), createdResp.Job.ID) || !strings.Contains(string(body), `"default_ping_policy":"opt_in"`) {
+		t.Fatalf("GET /v1/assistant/notify-jobs unexpected: %d %s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/attention expected 200, got %d", st)
+	}
+	var feed assistant.AttentionFeed
+	if err := json.Unmarshal(body, &feed); err != nil {
+		t.Fatal(err)
+	}
+	if len(feed.NotifyJobs) != 1 || feed.NotifyJobs[0].ID != createdResp.Job.ID {
+		t.Fatalf("expected 1 notify job in AttentionFeed, got %+v", feed.NotifyJobs)
+	}
+	if feed.Counts.Total != 0 {
+		t.Fatalf("expected notify jobs not to inflate AttentionFeed counts.total, got %d", feed.Counts.Total)
+	}
+
+	// 3. PATCH updates job.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs/"+createdResp.Job.ID, http.MethodPatch,
+		`{"priority":"urgent","indefinite":true}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"priority":"urgent"`) || !strings.Contains(string(body), `"indefinite":true`) {
+		t.Fatalf("PATCH /v1/assistant/notify-jobs/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 4. DELETE removes job.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs/"+createdResp.Job.ID, http.MethodDelete, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("DELETE /v1/assistant/notify-jobs/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 5. Managed device gets 403 on all notify-job routes.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/notify-jobs"},
+		{http.MethodPost, "/v1/assistant/notify-jobs"},
+		{http.MethodPatch, "/v1/assistant/notify-jobs/nj-1"},
+		{http.MethodDelete, "/v1/assistant/notify-jobs/nj-1"},
+	} {
+		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, `{}`, nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d", tc.method, tc.path, st)
+		}
+	}
+}

@@ -74,6 +74,9 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	}
 
 	now := time.Now()
+	if e.evaluateAndDispatchNotifyJobsForEvent(ctx, cfg, ev, now) {
+		return
+	}
 	if e.handleIncomingSlackContextEvent(ctx, ev, now) {
 		return
 	}
@@ -150,7 +153,6 @@ func defaultEventTargetChannel(ev events.Event) string {
 var staticStage0Routes = map[string]string{
 	"infra.nebula_restart":   routeEscalateGeneral,
 	"infra.tls_error":        routeEscalateGeneral,
-	"infra.cert_expiring":    routeEscalateGeneral,
 	"infra.device_degraded":  routeOpsNotify,
 	"infra.device_recovered": routeEventsOnly,
 	"memory.curator_failed":  routeOpsNotify,
@@ -158,6 +160,15 @@ var staticStage0Routes = map[string]string{
 	"infra.tls_renewed":      routeEventsOnly,
 	"mcp.oauth":              routeEventsOnly,
 	"mcp.restarted":          routeEventsOnly,
+}
+
+func decideAgentWatchStage0Route(ev events.Event, targetChannel string) (string, string) {
+	newState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
+	closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
+	if newState == "note" || newState == "waiting_process" || (newState == "closed" && closeReason == "stale_timeout") {
+		return routeEventsOnly, "events"
+	}
+	return routeWakeOps, targetChannel
 }
 
 func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel string) {
@@ -172,13 +183,13 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		return staticAction, targetChannel
 	}
 	switch ev.Type {
-	case "agent.watch":
-		newState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
-		closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
-		if newState == "note" || newState == "waiting_process" || (newState == "closed" && closeReason == "stale_timeout") {
-			return routeEventsOnly, "events"
+	case "infra.cert_expiring":
+		if ev.Severity == "critical" {
+			return routeEscalateGeneral, "general"
 		}
-		return routeWakeOps, targetChannel
+		return routeOpsNotify, "fleet-ops"
+	case "agent.watch":
+		return decideAgentWatchStage0Route(ev, targetChannel)
 	case "agent.handoff":
 		return routeWakeOps, targetChannel
 	case "usage.threshold":
@@ -271,6 +282,10 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 	}
 }
 
+func isCriticalSystemEvent(ev events.Event) bool {
+	return ev.Severity == "critical" || staticStage0Routes[ev.Type] == routeEscalateGeneral
+}
+
 func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.Event, action, targetChannel string) {
 	switch action {
 	case routeEventsOnly:
@@ -284,6 +299,10 @@ func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.E
 		e.enqueueEventTurn(ev, targetChannel)
 	case routeEscalateGeneral:
 		e.markEventsHandled(ev.ID)
+		if effectiveChannelAlertPolicy(cfg.Events.Alerting, "general").DiscordPing == "opt_in" && !isCriticalSystemEvent(ev) {
+			e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: opt-in mode)_")
+			return
+		}
 		if reason := e.escalationSuppressionReason(cfg.Events, ev, time.Now()); reason != "" {
 			e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
 			return

@@ -255,6 +255,36 @@ CREATE TRIGGER IF NOT EXISTS vault_chunks_au AFTER UPDATE ON assistant_vault_chu
   INSERT INTO assistant_vault_chunks_fts(rowid, vault_name, rel_path, heading, text)
   VALUES (new.id, new.vault_name, new.rel_path, new.heading, new.text);
 END;
+
+CREATE TABLE IF NOT EXISTS assistant_notify_jobs (
+  id                TEXT PRIMARY KEY,
+  title             TEXT NOT NULL,
+  description       TEXT NOT NULL,
+  mode              TEXT NOT NULL DEFAULT 'event',
+  sources_json      TEXT NOT NULL DEFAULT '[]',
+  channel_id        TEXT NOT NULL DEFAULT 'general',
+  topic_id          TEXT NOT NULL DEFAULT '',
+  session_id        TEXT NOT NULL DEFAULT '',
+  interval_seconds  INTEGER NOT NULL DEFAULT 0,
+  always_notify     INTEGER NOT NULL DEFAULT 0,
+  priority          TEXT NOT NULL DEFAULT 'normal',
+  cooldown_seconds  INTEGER NOT NULL DEFAULT 60,
+  indefinite        INTEGER NOT NULL DEFAULT 0,
+  expires_at        TEXT NOT NULL DEFAULT '',
+  auto_expire       INTEGER NOT NULL DEFAULT 1,
+  status            TEXT NOT NULL DEFAULT 'active',
+  status_reason     TEXT NOT NULL DEFAULT '',
+  trigger_count     INTEGER NOT NULL DEFAULT 0,
+  last_matched_at   TEXT NOT NULL DEFAULT '',
+  last_checked_at   TEXT NOT NULL DEFAULT '',
+  next_check_at     TEXT NOT NULL DEFAULT '',
+  next_relevance_at TEXT NOT NULL DEFAULT '',
+  created_by        TEXT NOT NULL DEFAULT 'chat',
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_notify_jobs_active
+  ON assistant_notify_jobs(status, next_check_at);
 `
 
 // Channel represents one persistent assistant conversation stream.
@@ -1132,7 +1162,7 @@ func (s *Store) UpsertTimer(t Timer) (Timer, error) {
 	return t, nil
 }
 
-func (s *Store) queryTimers(query string, args ...any) ([]Timer, error) {
+func queryStoreRows[T any](s *Store, scan func(interface{ Scan(...any) error }) (T, error), query string, args ...any) ([]T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(query, args...)
@@ -1140,15 +1170,19 @@ func (s *Store) queryTimers(query string, args ...any) ([]Timer, error) {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var out []Timer
+	var out []T
 	for rows.Next() {
-		t, err := scanTimer(rows)
+		item, err := scan(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, t)
+		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) queryTimers(query string, args ...any) ([]Timer, error) {
+	return queryStoreRows(s, scanTimer, query, args...)
 }
 
 // GetTimer returns a timer by ID.

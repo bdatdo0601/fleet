@@ -70,8 +70,8 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 		t.Fatalf("remove_channel failed: %v", err)
 	}
 	effAfterRemove := effectiveChannelAlertPolicy(eng.Config().Events.Alerting, "fleet-ops")
-	if effAfterRemove.DiscordPing != "smart" || effAfterRemove.ChannelNotify != "smart" {
-		t.Fatalf("expected fallback to default smart policy after remove_channel, got %+v", effAfterRemove)
+	if effAfterRemove.DiscordPing != "opt_in" || effAfterRemove.ChannelNotify != "smart" {
+		t.Fatalf("expected fallback to default opt_in policy after remove_channel, got %+v", effAfterRemove)
 	}
 
 	// 5. Invalid enum returns 400.
@@ -107,6 +107,7 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 	cfg.Events.QuietHoursEnd = "06:00"
 	off := false
 	cfg.Events.Alerting.SmartPingGate = &off
+	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.Enabled = true
 	cfg.Discord.PingChannelID = "555"
 	cfg.Discord.AuthorizedUserID = "999"
@@ -198,6 +199,55 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 	if !dAlways.SendPing {
 		t.Fatalf("expected discord_ping=always to ping #pings, got %+v", dAlways)
 	}
+
+	// 5. Sacred opt_in policy: suppresses agent_watch, agent_handoff, event_batch suggest/escalate, and heartbeat;
+	// allows matched NotifyJob, NotifyOnDone, explicit set_turn_alert(ping), and CriticalSystemAlert.
+	cfg.Events.Alerting.ChannelPolicies = nil
+	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "opt_in"
+	for _, tc := range []struct {
+		name string
+		opts turnOptions
+	}{
+		{"agent_watch", turnOptions{TriggerSource: "agent_watch"}},
+		{"agent_handoff", turnOptions{TriggerSource: "agent_handoff"}},
+		{"event_batch_suggest", turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}},
+		{"event_batch_escalate", turnOptions{TriggerSource: "event_batch", ProactiveDecision: "escalate"}},
+		{"heartbeat", turnOptions{TriggerSource: "heartbeat"}},
+		{"agent_transition", turnOptions{TriggerSource: "event", EventType: "agent.transition"}},
+	} {
+		d := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, tc.opts, "Action needed: unrequested item", nil, false, daytime)
+		if d.SendPing || !d.SilentMirror {
+			t.Fatalf("opt_in should suppress %s ping and keep mirror silent, got %+v", tc.name, d)
+		}
+	}
+	dMatched := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+		TriggerSource:     "event",
+		MatchedNotifyJobs: []MatchedNotifyJob{{ID: "nj-1", Title: "Deploy alerts", Priority: "urgent"}},
+	}, "Deploy failed", nil, false, daytime)
+	if !dMatched.SendPing || !dMatched.Urgent || !dMatched.MentionUser {
+		t.Fatalf("opt_in should ping urgently for matched urgent NotifyJob, got %+v", dMatched)
+	}
+	dExplicit := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+		TriggerSource: "timer",
+		TurnAlert:     &TurnAlertOverride{Level: "ping", Reason: "explicit"},
+	}, "Reminder", nil, false, daytime)
+	if !dExplicit.SendPing {
+		t.Fatalf("opt_in should honor explicit TurnAlert ping, got %+v", dExplicit)
+	}
+	dDone := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+		TriggerSource: "web",
+		NotifyOnDone:  true,
+	}, "Finished", nil, true, daytime)
+	if !dDone.SendPing {
+		t.Fatalf("opt_in should honor NotifyOnDone, got %+v", dDone)
+	}
+	dCritical := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+		TriggerSource:       "event",
+		CriticalSystemAlert: true,
+	}, "TLS outage", nil, false, daytime)
+	if !dCritical.SendPing || !dCritical.Urgent {
+		t.Fatalf("opt_in should allow CriticalSystemAlert, got %+v", dCritical)
+	}
 }
 
 func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
@@ -232,6 +282,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.Enabled = true
 	cfg.Discord.AuthorizedUserID = "222222222222222222"
 	cfg.Discord.PingChannelID = "555555555555555555"

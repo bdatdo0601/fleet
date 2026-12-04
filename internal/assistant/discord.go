@@ -1762,13 +1762,7 @@ func shouldSendDiscordPing(cfg DiscordConfig, proactive EventProactiveConfig, op
 	return shouldSendDiscordPingForTurn(cfg, EventsConfig{Proactive: proactive}, opts, "", nil, webViewing, now)
 }
 
-func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
-	if opts.TopicResolvedInTurn || cfg.PingChannelID == "" || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
-		return false
-	}
-	if opts.NotifyOnDone {
-		return true
-	}
+func shouldSendPingByTriggerSource(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
 	switch opts.TriggerSource {
 	case "web", "chat", "":
 		if opts.TurnStartedAt.IsZero() || webViewing {
@@ -1784,9 +1778,6 @@ func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opt
 		if opts.ProactiveDecision == "escalate" {
 			return true
 		}
-		if opts.ProactiveDecision == "fyi" {
-			return false
-		}
 		return opts.ProactiveDecision == "suggest" && !inQuietHours(eventsCfg, now)
 	case "heartbeat":
 		if eventsCfg.Proactive.DigestPing != nil && *eventsCfg.Proactive.DigestPing {
@@ -1796,6 +1787,16 @@ func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opt
 	default:
 		return false
 	}
+}
+
+func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
+	if opts.TopicResolvedInTurn || cfg.PingChannelID == "" || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
+		return false
+	}
+	if opts.NotifyOnDone || len(opts.MatchedNotifyJobs) > 0 || opts.CriticalSystemAlert {
+		return true
+	}
+	return shouldSendPingByTriggerSource(cfg, eventsCfg, opts, content, widgets, webViewing, now)
 }
 
 func (e *Engine) sendDiscordMirrorChunk(ctx context.Context, api *discordAPI, tok, discChannelID, deepLink string, payload map[string]any, attachments []discordUploadFile) (string, error) {
@@ -1852,27 +1853,27 @@ func (e *Engine) mirrorWebUserPrompt(ctx context.Context, tok, fleetChID, discCh
 	}
 }
 
-func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, assistantMsgID int64, content string, widgets []WidgetPayload) {
+func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, assistantMsgID int64, content string, widgets []WidgetPayload) bool {
 	if !cfg.Discord.Enabled || ch.ID == "events" {
-		return
+		return false
 	}
 	now := time.Now()
 	discChannelID := cfg.Discord.Channels[ch.ID]
 	dec := e.resolveTurnDiscordDelivery(ctx, cfg, ch, opts, content, widgets, e.IsWebUserViewing(now), now)
 	mirrorAllowed := dec.Mirror && discChannelID != ""
 	sendPing := dec.SendPing
-	if sendPing && opts.TriggerSource == "event_batch" && opts.ProactiveDecision == "suggest" && !opts.NotifyOnDone && !dec.Urgent {
+	if sendPing && opts.TriggerSource == "event_batch" && opts.ProactiveDecision == "suggest" && !opts.NotifyOnDone && !dec.Urgent && len(opts.MatchedNotifyJobs) == 0 {
 		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
 		if !e.allowGeneralPing(pCfg.MaxGeneralPingsHour, now) {
 			sendPing = false
 		}
 	}
 	if !mirrorAllowed && !sendPing {
-		return
+		return false
 	}
 	tok, err := e.resolveDiscordBotToken(ctx, cfg.Discord)
 	if err != nil {
-		return
+		return false
 	}
 	topicSlug := e.activeTopicSlug(ch.ID, opts.TopicID)
 	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, ch.ID, opts.TopicID, assistantMsgID)
@@ -1881,9 +1882,11 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 		mirrorMention := dec.MentionUser && !sendPing && !dec.SilentMirror
 		e.deliverAssistantMirror(ctx, tok, ch.ID, opts, assistantMsgID, discChannelID, deepLink, topicSlug, content, widgets, dec.SilentMirror, mirrorMention)
 	}
+	pingSent := false
 	if sendPing {
-		e.sendPingToDiscord(ctx, tok, ch.ID, opts, assistantMsgID, deepLink, topicSlug, content, widgets, dec.Urgent, dec.MentionUser)
+		pingSent = e.sendPingToDiscord(ctx, tok, ch.ID, opts, assistantMsgID, deepLink, topicSlug, content, widgets, dec.Urgent, dec.MentionUser)
 	}
+	return pingSent || (mirrorAllowed && !dec.SilentMirror)
 }
 
 func shouldIncludeDiscordDismiss(opts turnOptions) bool {
@@ -1893,7 +1896,7 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	switch opts.TriggerSource {
 	case "event_batch":
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
-	case "heartbeat", "agent_watch", "agent_handoff", "timer":
+	case "heartbeat", "agent_watch", "agent_handoff", "timer", "notify_job":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition"
@@ -1929,11 +1932,11 @@ func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID stri
 	e.deliverDiscordMirrorChunks(ctx, tok, fleetChID, opts.TopicID, assistantMsgID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, components, attachments, silent)
 }
 
-func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, deepLink, topicSlug, content string, widgets []WidgetPayload, urgent, mentionUser bool) {
+func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, deepLink, topicSlug, content string, widgets []WidgetPayload, urgent, mentionUser bool) bool {
 	cfg := e.Config()
 	pingChannelID := strings.TrimSpace(cfg.Discord.PingChannelID)
 	if pingChannelID == "" {
-		return
+		return false
 	}
 	headline := cmp.Or(extractNotificationHeadline(content), "Task update in #"+fleetChID)
 	if mentionUser {
@@ -1946,12 +1949,15 @@ func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, o
 	if topicSlug != "" {
 		footer += " · $" + topicSlug
 	}
+	if titles := matchedNotifyJobTitles(opts.MatchedNotifyJobs); titles != "" {
+		footer += " · Notify: " + truncateText(titles, 64)
+	}
 	embedColor := 0x0284c7
 	if urgent {
 		embedColor = 0xef4444
 	}
 	payload := map[string]any{"content": headline}
-	if full != "" && full != headline {
+	if (full != "" && full != headline) || len(opts.MatchedNotifyJobs) > 0 {
 		payload["embeds"] = []map[string]any{{
 			"description": truncateText(full, 280),
 			"color":       embedColor,
@@ -1966,7 +1972,8 @@ func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, o
 	if len(components) > 0 {
 		payload["components"] = components
 	}
-	_, _ = e.discordClient().CreateMessage(ctx, tok, pingChannelID, payload)
+	_, err := e.discordClient().CreateMessage(ctx, tok, pingChannelID, payload)
+	return err == nil
 }
 
 func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID, topicID string, assistantMsgID int64, discChannelID, deepLink, replyTo string, chunks []string, embeds, components []map[string]any, attachments []discordUploadFile, silent bool) {

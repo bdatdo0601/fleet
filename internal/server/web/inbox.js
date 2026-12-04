@@ -1,11 +1,13 @@
 import { api, badge, clear, el, formatDuration, relTime, section, state, toast } from "./lib.js";
 import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
+import { renderNotifyJobsSection } from "./notify_jobs.js";
 
 const FILTER_TABS = [
   { id: "all", label: "All" },
   { id: "sessions", label: "Sessions" },
   { id: "topics", label: "Action Items" },
   { id: "approvals", label: "Approvals" },
+  { id: "notify", label: "Notify Jobs" },
   { id: "mutes", label: "Mutes" },
 ];
 
@@ -58,6 +60,8 @@ export function groupAttentionItems(feed) {
   const topics = Array.isArray(src.topics) ? src.topics : [];
   const approvals = Array.isArray(src.approvals) ? src.approvals : [];
   const mutes = Array.isArray(src.mutes) ? src.mutes : [];
+  const notifyJobs = Array.isArray(src.notify_jobs) ? src.notify_jobs : [];
+  const retiredNotifyJobs = Array.isArray(src.retired_notify_jobs) ? src.retired_notify_jobs : [];
 
   const waitingAgents = [];
   const idleAgents = [];
@@ -80,7 +84,7 @@ export function groupAttentionItems(feed) {
     approvals: approvals.length,
   };
 
-  return { approvals, waitingAgents, idleAgents, topics, mutes, counts };
+  return { approvals, waitingAgents, idleAgents, topics, mutes, notifyJobs, retiredNotifyJobs, counts };
 }
 
 export function filterAttentionFeed(feed, tab = "all") {
@@ -94,6 +98,8 @@ export function filterAttentionFeed(feed, tab = "all") {
         idleAgents: grouped.idleAgents,
         topics: [],
         mutes: [],
+        notifyJobs: [],
+        retiredNotifyJobs: [],
       };
     case "topics":
       return {
@@ -102,6 +108,8 @@ export function filterAttentionFeed(feed, tab = "all") {
         idleAgents: [],
         topics: grouped.topics,
         mutes: [],
+        notifyJobs: [],
+        retiredNotifyJobs: [],
       };
     case "approvals":
       return {
@@ -110,6 +118,18 @@ export function filterAttentionFeed(feed, tab = "all") {
         idleAgents: [],
         topics: [],
         mutes: [],
+        notifyJobs: [],
+        retiredNotifyJobs: [],
+      };
+    case "notify":
+      return {
+        approvals: [],
+        waitingAgents: [],
+        idleAgents: [],
+        topics: [],
+        mutes: [],
+        notifyJobs: grouped.notifyJobs,
+        retiredNotifyJobs: grouped.retiredNotifyJobs,
       };
     case "mutes":
       return {
@@ -118,6 +138,8 @@ export function filterAttentionFeed(feed, tab = "all") {
         idleAgents: [],
         topics: [],
         mutes: grouped.mutes,
+        notifyJobs: [],
+        retiredNotifyJobs: [],
       };
     default:
       return {
@@ -126,6 +148,8 @@ export function filterAttentionFeed(feed, tab = "all") {
         idleAgents: grouped.idleAgents,
         topics: grouped.topics,
         mutes: grouped.mutes,
+        notifyJobs: grouped.notifyJobs,
+        retiredNotifyJobs: grouped.retiredNotifyJobs,
       };
   }
 }
@@ -558,7 +582,7 @@ export async function renderInbox(container, ctx, sub = "") {
     window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
   };
 
-  const tabCount = (id, counts, mutesCount) => {
+  const tabCount = (id, counts, mutesCount, notifyCount) => {
     switch (id) {
       case "all":
         return counts.total || 0;
@@ -568,6 +592,8 @@ export async function renderInbox(container, ctx, sub = "") {
         return counts.topics || 0;
       case "approvals":
         return counts.approvals || 0;
+      case "notify":
+        return notifyCount;
       case "mutes":
         return mutesCount;
       default:
@@ -584,7 +610,7 @@ export async function renderInbox(container, ctx, sub = "") {
     clear(container);
 
     const filterButtons = FILTER_TABS.map((t) => {
-      const cnt = tabCount(t.id, grouped.counts, grouped.mutes.length);
+      const cnt = tabCount(t.id, grouped.counts, grouped.mutes.length, grouped.notifyJobs.length);
       return el(
         "button",
         {
@@ -619,6 +645,11 @@ export async function renderInbox(container, ctx, sub = "") {
         el("div", { className: "inbox-filters" }, ...filterButtons),
       ),
     );
+
+    if (activeTab === "notify") {
+      container.appendChild(renderNotifyJobsSection(filtered.notifyJobs, filtered.retiredNotifyJobs, refreshAfterAction));
+      return;
+    }
 
     const hasAny =
       filtered.approvals.length > 0 ||
@@ -684,7 +715,7 @@ export async function renderInbox(container, ctx, sub = "") {
     const t = ev && ev.detail ? ev.detail.type : "";
     const payload = ev && ev.detail ? ev.detail.payload : null;
     const isReconnect = t === "status" && payload && payload.status === "live";
-    if (!isReconnect && !["attention_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed", "channel_reset"].includes(t)) {
+    if (!isReconnect && !["attention_updated", "notify_jobs_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed", "channel_reset"].includes(t)) {
       return;
     }
     if (refreshTimer) {

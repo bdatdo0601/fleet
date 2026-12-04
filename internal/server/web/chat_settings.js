@@ -353,7 +353,34 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
 
   const evCfg = cfg.events || {};
   const evAlertCfg = evCfg.alerting || {};
+  const evDefaultPolicy = evAlertCfg.default_policy || {};
   const evEnabledChk = el("input", { type: "checkbox", checked: evCfg.enabled !== false });
+  const evDefaultPingSel = el(
+    "select",
+    null,
+    ...[
+      { value: "opt_in", label: "Opt-in only (Sacred — Notify Jobs & critical only)" },
+      { value: "smart", label: "Smart (System-1 LLM gate)" },
+      { value: "action_only", label: "Actionable items only" },
+      { value: "urgent_only", label: "Urgent alerts only" },
+      { value: "always", label: "Always ping" },
+      { value: "never", label: "Never ping" },
+    ].map((opt) =>
+      el("option", { value: opt.value, text: opt.label, selected: (evDefaultPolicy.discord_ping || "opt_in") === opt.value }),
+    ),
+  );
+  const evDefaultChannelNotifySel = el(
+    "select",
+    null,
+    ...[
+      { value: "smart", label: "Smart (quiet mirrors when #pings fires)" },
+      { value: "silent", label: "Silent mirrors" },
+      { value: "loud", label: "Loud mirrors" },
+      { value: "off", label: "Off (no channel mirror)" },
+    ].map((opt) =>
+      el("option", { value: opt.value, text: opt.label, selected: (evDefaultPolicy.channel_notify || "smart") === opt.value }),
+    ),
+  );
   const evSmartPingChk = el("input", { type: "checkbox", checked: evAlertCfg.smart_ping_gate !== false });
   const evQuietStartIn = el("input", { type: "text", value: evCfg.quiet_hours_start || "23:00", placeholder: "23:00" });
   const evQuietEndIn = el("input", { type: "text", value: evCfg.quiet_hours_end || "07:00", placeholder: "07:00" });
@@ -718,7 +745,13 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
     "Smart event routing from Event Bus (#events log always stays on)",
     evEnabledChk,
     [
-      el("label", { className: "check-row" }, evSmartPingChk, el("span", { text: "Smart Ping Gate (use System-1 LLM to decide silent vs channel vs #pings vs urgent)" })),
+      el(
+        "div",
+        { className: "grid-2" },
+        field("Default Discord Ping Policy", evDefaultPingSel),
+        field("Default Channel Mirrors", evDefaultChannelNotifySel),
+      ),
+      el("label", { className: "check-row" }, evSmartPingChk, el("span", { text: "Smart Ping Gate (use System-1 LLM when policy is Smart)" })),
       el(
         "div",
         { className: "grid-2" },
@@ -727,6 +760,23 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         field("Timezone (Local, UTC, IANA)", evTZIn),
         field("Waiting Dwell Alert (mins)", evDwellIn),
         field("Escalation Cooldown (mins)", evCooldownIn),
+      ),
+      el(
+        "div",
+        { className: "actions-row" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "Manage Notify Jobs →",
+          onclick: () => {
+            closeModal();
+            if (onNavigate) {
+              onNavigate("#inbox/notify");
+            } else {
+              window.location.hash = "#inbox/notify";
+            }
+          },
+        }),
       ),
     ],
   );
@@ -1145,6 +1195,11 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           alerting: {
             ...evAlertCfg,
             smart_ping_gate: evSmartPingChk.checked,
+            default_policy: {
+              ...evDefaultPolicy,
+              discord_ping: evDefaultPingSel.value || "opt_in",
+              channel_notify: evDefaultChannelNotifySel.value || "smart",
+            },
           },
         },
         mcp_servers: mcpServers,
