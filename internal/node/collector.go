@@ -284,32 +284,58 @@ func ReadArtifact(p agents.NodeReadArtifactParams) (agents.NodeReadArtifactResul
 	}
 }
 
+// TurnDigestOpts configures BuildTurnDigest.
+type TurnDigestOpts struct {
+	Harness           string
+	RawID             string
+	TranscriptPath    string
+	CWD               string
+	StopReason        string
+	HookLastAssistant string
+	GitBranch         string
+	GitDiffStat       string
+	TurnNum           int
+	FlushWait         time.Duration
+}
+
 // BuildTurnDigest extracts a filtered ACP v2-style turn summary from a session's transcript and git worktree.
 // Noisy read/search tool calls are filtered out at the edge; edits, commands, errors, and final output are retained.
-func BuildTurnDigest(ctx context.Context, harness, rawID, transcriptPath, cwd, stopReason string, turnNum int) *agents.TurnDigest {
-	tp := strings.TrimSpace(transcriptPath)
+func BuildTurnDigest(ctx context.Context, opts TurnDigestOpts) *agents.TurnDigest {
+	tp := strings.TrimSpace(opts.TranscriptPath)
 	if tp == "" {
-		tp = transcript.FindSession(harness, rawID, cwd)
+		tp = transcript.FindSession(opts.Harness, opts.RawID, opts.CWD)
 	}
 	var tail []agents.TailItem
 	if tp != "" {
-		_, tail = transcript.ReadTail(harness, tp, cwd, 40)
+		_, tail = transcript.ReadTail(opts.Harness, tp, opts.CWD, 40)
 	}
-	if len(tail) == 0 && cwd == "" {
+	hookMsg := strings.TrimSpace(opts.HookLastAssistant)
+	if hookMsg == "" && tp != "" && len(tail) > 0 && tail[len(tail)-1].Role == "tool" && opts.FlushWait > 0 {
+		timer := time.NewTimer(opts.FlushWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+			_, tail = transcript.ReadTail(opts.Harness, tp, opts.CWD, 40)
+		}
+	}
+	if len(tail) == 0 && opts.CWD == "" && hookMsg == "" {
 		return nil
 	}
 	finalAssistant, userPrompt := extractTurnMessages(tail)
+	if hookMsg != "" {
+		finalAssistant = agents.TruncateRunes(hookMsg, transcript.MaxLastAssistantRunes)
+	}
 	d := &agents.TurnDigest{
-		TurnNumber:     turnNum,
-		StopReason:     cmp.Or(stopReason, "end_turn"),
+		TurnNumber:     opts.TurnNum,
+		StopReason:     cmp.Or(opts.StopReason, "end_turn"),
 		CompletedAt:    time.Now().UTC().Format(time.RFC3339),
 		FinalAssistant: finalAssistant,
 		UserPrompt:     userPrompt,
+		GitBranch:      opts.GitBranch,
+		GitDiffStat:    opts.GitDiffStat,
 	}
 	collectTurnToolActivity(tail, d)
-	_, branch, _, diffStat := CollectGitInfo(ctx, cwd)
-	d.GitBranch = branch
-	d.GitDiffStat = diffStat
 	if d.FinalAssistant == "" && d.UserPrompt == "" && d.GitDiffStat == "" && len(d.ToolErrors) == 0 {
 		return nil
 	}

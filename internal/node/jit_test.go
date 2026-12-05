@@ -133,3 +133,125 @@ func TestJSONLTailerAllThreeProvidersAndNoiseFilter(t *testing.T) {
 		t.Fatalf("unexpected codex LiveProgress: %+v", cdxLP)
 	}
 }
+
+func TestClaudeProgressSlidingWindowClearErrorAndMissedStopRecovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+
+	// 1. Implicit Phase updates on newer RecentText while preserving debounce and explicit Phase precedence.
+	pt := newProgressTracker()
+	t0 := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+	pt.applyDelta(progressDelta{RecentText: "Step one narration"}, t0)
+	pt.markFlushed(t0)
+	pt.applyDelta(progressDelta{RecentText: "Step two narration\nmore detail"}, t0.Add(time.Second))
+	if pt.progress.Phase != "Step two narration" || pt.shouldFlush(t0.Add(time.Second)) {
+		t.Fatalf("expected implicit phase update without breaking 3s debounce, got phase=%q shouldFlush=%v", pt.progress.Phase, pt.shouldFlush(t0.Add(time.Second)))
+	}
+	pt.applyDelta(progressDelta{Phase: "Explicit focus"}, t0.Add(2*time.Second))
+	pt.applyDelta(progressDelta{RecentText: "Later narration"}, t0.Add(3*time.Second))
+	if pt.progress.Phase != "Explicit focus" {
+		t.Fatalf("expected explicit Phase not overwritten by RecentText, got %q", pt.progress.Phase)
+	}
+
+	// 2. Sliding window keeps the newest commands_run and files_touched.
+	for i := range maxProgressCommands + 3 {
+		pt.applyDelta(progressDelta{CommandsRun: []string{"cmd-" + string(rune('a'+i))}}, t0.Add(time.Duration(i)*time.Second))
+	}
+	if len(pt.progress.CommandsRun) != maxProgressCommands || pt.progress.CommandsRun[0] == "cmd-a" || pt.progress.CommandsRun[len(pt.progress.CommandsRun)-1] != "cmd-k" {
+		t.Fatalf("expected sliding window to keep newest commands, got %+v", pt.progress.CommandsRun)
+	}
+
+	// 3. Synthetic user messages do not reset turn, LastError clears on OK tool_result, and missed Stop recovers via turn_duration.
+	claudeID := "44444444-4444-4444-4444-444444444444"
+	claudeDir := filepath.Join(home, ".claude", "projects", "-tmp-repo")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeJSONL := filepath.Join(claudeDir, claudeID+".jsonl")
+	oldTS := time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339Nano)
+	if err := os.WriteFile(claudeJSONL, []byte(
+		`{"type":"system","subtype":"turn_duration","timestamp":"`+oldTS+`","durationMs":100}`+"\n"+
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"a.go"}}]}}`+"\n"+
+			`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"boom"}]}}`+"\n"+
+			`{"type":"user","message":{"content":"<task-notification><status>completed</status></task-notification>"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pid := 5151
+	bgProcs := []string{}
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		TurnCompleteGrace:   30 * time.Millisecond,
+		CheckBgProcsFn:      func(string, int) []string { return append([]string(nil), bgProcs...) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "UserPromptSubmit",
+		RawID:      claudeID,
+		PID:        &pid,
+		CWD:        "/tmp/repo",
+		Transcript: claudeJSONL,
+		State:      "working",
+	})
+
+	d.PollTranscriptStreams(t.Context())
+	d.mu.Lock()
+	ts := d.sessions[claudeID]
+	lp1 := ts.snapshotLiveProgressLocked()
+	state1 := ts.state
+	pendingAt1 := ts.pendingTurnCompleteAt
+	d.mu.Unlock()
+	if state1 != "working" || !pendingAt1.IsZero() {
+		t.Fatalf("expected historical turn_duration ignored and state still working, got state=%q pendingAt=%v", state1, pendingAt1)
+	}
+	if lp1 == nil || lp1.LastError != "boom" || !slices.Contains(lp1.FilesTouched, "a.go") {
+		t.Fatalf("expected synthetic task-notification NOT to clear turn progress, got %+v", lp1)
+	}
+
+	// Append OK tool_result + final assistant text + current turn_duration.
+	curTS := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
+	f, err := os.OpenFile(claudeJSONL, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(
+		`{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"ok"}]}}` + "\n" +
+			`{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Codebase review complete."}]}}` + "\n" +
+			`{"type":"system","subtype":"turn_duration","timestamp":"` + curTS + `","durationMs":250}` + "\n",
+	)
+	_ = f.Close()
+
+	// First poll clears LastError and arms pendingTurnCompleteAt.
+	d.PollTranscriptStreams(t.Context())
+	d.mu.Lock()
+	lp2 := d.sessions[claudeID].snapshotLiveProgressLocked()
+	state2 := d.sessions[claudeID].state
+	d.mu.Unlock()
+	if lp2 == nil || lp2.LastError != "" {
+		t.Fatalf("expected LastError cleared after OK tool_result/text, got %+v", lp2)
+	}
+	if state2 != "working" {
+		t.Fatalf("expected session still working during TurnCompleteGrace, got %q", state2)
+	}
+
+	// Second poll after grace period reconciles missed Stop -> idle with final digest and cleared LiveProgress.
+	time.Sleep(45 * time.Millisecond)
+	d.PollTranscriptStreams(t.Context())
+	d.mu.Lock()
+	tsAfter := d.sessions[claudeID]
+	lpAfter := tsAfter.snapshotLiveProgressLocked()
+	d.mu.Unlock()
+	if tsAfter.state != "idle" || lpAfter != nil || tsAfter.lastDigest == nil || tsAfter.lastDigest.FinalAssistant != "Codebase review complete." {
+		t.Fatalf("expected missed-Stop recovery to transition to idle with final digest and nil LiveProgress, got state=%q lp=%+v digest=%+v", tsAfter.state, lpAfter, tsAfter.lastDigest)
+	}
+}

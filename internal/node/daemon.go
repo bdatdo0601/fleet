@@ -29,27 +29,28 @@ import (
 
 // HookEnvelope is the fast local UDS payload sent from `fleet agent-hook` to `fleet node`.
 type HookEnvelope struct {
-	Harness       string            `json:"harness"`
-	Backend       string            `json:"backend,omitempty"`
-	Event         string            `json:"event"`
-	RawID         string            `json:"raw_id"`
-	PID           *int              `json:"pid,omitempty"`
-	CWD           string            `json:"cwd,omitempty"`
-	Transcript    string            `json:"transcript_path,omitempty"`
-	State         string            `json:"state"`
-	StopReason    string            `json:"stop_reason,omitempty"`
-	PendingAction map[string]string `json:"pending_action,omitempty"`
-	Name          string            `json:"name,omitempty"`
-	Title         string            `json:"title,omitempty"`
-	ClaudeSocket  string            `json:"claude_socket,omitempty"`
-	ClaudeToken   string            `json:"claude_token,omitempty"`
-	RexSession    string            `json:"rex_session,omitempty"`
-	RexBlock      string            `json:"rex_block,omitempty"`
-	TmuxPane      string            `json:"tmux_pane,omitempty"`
-	ToolError     string            `json:"tool_error,omitempty"`
-	FullyIdle     *bool             `json:"fully_idle,omitempty"`
-	SubagentID    string            `json:"subagent_id,omitempty"`
-	SubagentType  string            `json:"subagent_type,omitempty"`
+	Harness              string            `json:"harness"`
+	Backend              string            `json:"backend,omitempty"`
+	Event                string            `json:"event"`
+	RawID                string            `json:"raw_id"`
+	PID                  *int              `json:"pid,omitempty"`
+	CWD                  string            `json:"cwd,omitempty"`
+	Transcript           string            `json:"transcript_path,omitempty"`
+	State                string            `json:"state"`
+	StopReason           string            `json:"stop_reason,omitempty"`
+	PendingAction        map[string]string `json:"pending_action,omitempty"`
+	Name                 string            `json:"name,omitempty"`
+	Title                string            `json:"title,omitempty"`
+	ClaudeSocket         string            `json:"claude_socket,omitempty"`
+	ClaudeToken          string            `json:"claude_token,omitempty"`
+	RexSession           string            `json:"rex_session,omitempty"`
+	RexBlock             string            `json:"rex_block,omitempty"`
+	TmuxPane             string            `json:"tmux_pane,omitempty"`
+	ToolError            string            `json:"tool_error,omitempty"`
+	LastAssistantMessage string            `json:"last_assistant_message,omitempty"`
+	FullyIdle            *bool             `json:"fully_idle,omitempty"`
+	SubagentID           string            `json:"subagent_id,omitempty"`
+	SubagentType         string            `json:"subagent_type,omitempty"`
 }
 
 // Opts configures the `fleet node` daemon.
@@ -63,6 +64,8 @@ type Opts struct {
 	ReconcileInterval   time.Duration
 	HeartbeatInterval   time.Duration
 	StreamPollInterval  time.Duration
+	TurnCompleteGrace   time.Duration
+	DigestFlushWait     time.Duration
 	AgentAPIBin         string
 	CodexBin            string
 	CodexAppServerSock  string
@@ -122,6 +125,12 @@ func New(opts Opts) (*Daemon, error) {
 	}
 	if opts.StreamPollInterval <= 0 {
 		opts.StreamPollInterval = 1500 * time.Millisecond
+	}
+	if opts.TurnCompleteGrace <= 0 {
+		opts.TurnCompleteGrace = 3 * time.Second
+	}
+	if opts.DigestFlushWait == 0 {
+		opts.DigestFlushWait = 150 * time.Millisecond
 	}
 	dev := strings.TrimSpace(opts.Device)
 	apiURL := strings.TrimSpace(opts.APIURL)
@@ -306,9 +315,129 @@ func (d *Daemon) handleLocalHook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid hook payload", http.StatusBadRequest)
 		return
 	}
-	d.ProcessHook(r.Context(), env)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 6*time.Second)
+	defer cancel()
+	d.ProcessHook(ctx, env)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"ok":true}`)
+}
+
+type hookPhaseResult struct {
+	exists              bool
+	prevState           string
+	effState            string
+	suppressWaiting     bool
+	redundantIdleNotify bool
+	mySeq               uint64
+	turnNum             int
+	cwd                 string
+	tp                  string
+	fastDone            bool
+}
+
+func (d *Daemon) isUntrackedAgySubagent(normHarness, rawID string) bool {
+	if normHarness != "antigravity" {
+		return false
+	}
+	d.mu.Lock()
+	_, alreadyTracked := d.sessions[rawID]
+	d.mu.Unlock()
+	if alreadyTracked {
+		return false
+	}
+	st, err := d.checkAgyStatus(rawID)
+	return err == nil && st.IsSubagent
+}
+
+func isIntermediateWorkingHook(env HookEnvelope, exists bool, prevState, effState string) bool {
+	return exists && prevState == effState && effState == "working" &&
+		env.ToolError == "" && (env.Event == "PostToolUse" || env.Event == "PreToolUse")
+}
+
+func isRedundantIdleDigest(cur *trackedSession, env HookEnvelope, digest *agents.TurnDigest) bool {
+	if digest == nil {
+		return true
+	}
+	if cur.lastDigest == nil {
+		return false
+	}
+	return strings.TrimSpace(env.LastAssistantMessage) == "" ||
+		strings.TrimSpace(digest.FinalAssistant) == strings.TrimSpace(cur.lastDigest.FinalAssistant)
+}
+
+func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, state string) hookPhaseResult {
+	d.mu.Lock()
+	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
+	prevState := ts.state
+	redundantIdle := exists && prevState == "idle" && state == "idle" && env.Event == "Notification"
+	metaChanged := applyHookMetadataLocked(ts, env)
+	effState, suppressWaiting := applyHookEnvelopeLocked(ts, env, state, prevState)
+	mySeq := ts.hookSeq
+	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") || effState == "idle" {
+		ts.resetProgressLocked()
+	}
+	if isIntermediateWorkingHook(env, exists, prevState, effState) {
+		var seq uint64
+		var persistData []byte
+		if metaChanged {
+			seq, persistData = d.snapshotPersistLocked()
+		}
+		d.mu.Unlock()
+		d.writePersistedSessions(seq, persistData)
+		return hookPhaseResult{fastDone: true}
+	}
+	turnNum := ts.turnCount + 1
+	if redundantIdle {
+		turnNum = max(ts.turnCount, 1)
+	}
+	res := hookPhaseResult{
+		exists:              exists,
+		prevState:           prevState,
+		effState:            effState,
+		suppressWaiting:     suppressWaiting,
+		redundantIdleNotify: redundantIdle,
+		mySeq:               mySeq,
+		turnNum:             turnNum,
+		cwd:                 ts.cwd,
+		tp:                  ts.transcriptPath,
+	}
+	d.mu.Unlock()
+	return res
+}
+
+func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo) {
+	d.mu.Lock()
+	cur, ok := d.sessions[rawID]
+	if !ok || cur.hookSeq != phase.mySeq {
+		d.mu.Unlock()
+		return
+	}
+	if repo != "" {
+		cur.repo = repo
+	}
+	if branch != "" {
+		cur.branch = branch
+	}
+	cur.gitStatus = gitStatus
+	cur.gitDiffStat = diffStat
+	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
+	if phase.redundantIdleNotify && isRedundantIdleDigest(cur, env, digest) {
+		seq, persistData := d.snapshotPersistLocked()
+		d.mu.Unlock()
+		d.writePersistedSessions(seq, persistData)
+		return
+	}
+	if digest != nil {
+		cur.lastDigest = digest
+		cur.turnCount = digest.TurnNumber
+		cur.resetProgressLocked()
+	} else if phase.effState == "idle" {
+		cur.resetProgressLocked()
+	}
+	d.enqueueHookEventLocked(cur, env, phase.effState, phase.prevState, phase.exists, phase.suppressWaiting, phase.turnNum, digest)
+	seq, persistData := d.snapshotPersistLocked()
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, persistData)
 }
 
 // ProcessHook ingests a local lifecycle hook, applies edge filtering, updates local state, and emits normalized events.
@@ -323,68 +452,40 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		return
 	}
 	state := strings.ToLower(strings.TrimSpace(env.State))
-	if state == "exited" {
-		state = "closed"
-	}
-	if state == "closed" {
+	if state == "exited" || state == "closed" {
 		d.closeTrackedSession(rawID, "session_end_hook")
 		return
 	}
-
-	d.mu.Lock()
-	_, alreadyTracked := d.sessions[rawID]
-	d.mu.Unlock()
-	if !alreadyTracked && normHarness == "antigravity" {
-		if st, err := d.checkAgyStatus(rawID); err == nil && st.IsSubagent {
-			return
-		}
+	if d.isUntrackedAgySubagent(normHarness, rawID) {
+		return
 	}
-
-	if state == "idle" {
+	if state == "idle" && env.Event != "StopFailure" {
 		state, env.PendingAction = d.resolveIdleOrWaitingProcess(ctx, normHarness, rawID, env)
 	}
 
-	d.mu.Lock()
-	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
-	prevState := ts.state
-	effState, suppressWaiting := applyHookEnvelopeLocked(ts, env, state)
-	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") {
-		ts.resetProgressLocked()
-	}
-	cwd, tp, turnNum := ts.cwd, ts.transcriptPath, ts.turnCount+1
-	d.mu.Unlock()
-
-	var digest *agents.TurnDigest
-	if effState == "idle" || effState == "waiting_process" {
-		digest = BuildTurnDigest(ctx, normHarness, rawID, tp, cwd, env.StopReason, turnNum)
-	}
-	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, cwd)
-	freshArts := d.collectArtifacts(normHarness, rawID, cwd)
-
-	d.mu.Lock()
-	cur, ok := d.sessions[rawID]
-	if !ok {
-		d.mu.Unlock()
+	phase := d.beginHookUpdate(normHarness, rawID, env, state)
+	if phase.fastDone {
 		return
 	}
-	if repo != "" {
-		cur.repo = repo
+
+	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, phase.cwd)
+	var digest *agents.TurnDigest
+	if phase.effState == "idle" || phase.effState == "waiting_process" {
+		digest = BuildTurnDigest(ctx, TurnDigestOpts{
+			Harness:           normHarness,
+			RawID:             rawID,
+			TranscriptPath:    phase.tp,
+			CWD:               phase.cwd,
+			StopReason:        env.StopReason,
+			HookLastAssistant: env.LastAssistantMessage,
+			GitBranch:         branch,
+			GitDiffStat:       diffStat,
+			TurnNum:           phase.turnNum,
+			FlushWait:         d.opts.DigestFlushWait,
+		})
 	}
-	if branch != "" {
-		cur.branch = branch
-	}
-	cur.gitStatus = gitStatus
-	cur.gitDiffStat = diffStat
-	if digest != nil {
-		cur.lastDigest = digest
-		cur.turnCount = digest.TurnNumber
-		cur.resetProgressLocked()
-	}
-	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
-	d.enqueueHookEventLocked(cur, env, effState, prevState, exists, suppressWaiting, turnNum, digest)
-	seq, persistData := d.snapshotPersistLocked()
-	d.mu.Unlock()
-	d.writePersistedSessions(seq, persistData)
+	freshArts := d.collectArtifacts(normHarness, rawID, phase.cwd)
+	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, digest, freshArts)
 }
 
 func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env HookEnvelope) (*trackedSession, bool) {
@@ -410,36 +511,39 @@ func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env H
 	return ts, exists
 }
 
-func applyHookMetadataLocked(ts *trackedSession, env HookEnvelope) {
-	if env.PID != nil && *env.PID > 0 {
-		ts.pid = env.PID
+func setIfChanged(dst *string, val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" || *dst == v {
+		return false
 	}
-	if v := strings.TrimSpace(env.CWD); v != "" {
-		ts.cwd = v
+	*dst = v
+	return true
+}
+
+func applyHookMetadataLocked(ts *trackedSession, env HookEnvelope) bool {
+	changed := false
+	if env.PID != nil && *env.PID > 0 && (ts.pid == nil || *ts.pid != *env.PID) {
+		p := *env.PID
+		ts.pid = &p
+		changed = true
 	}
-	if v := strings.TrimSpace(env.Transcript); v != "" {
-		ts.transcriptPath = v
-	}
-	if v := strings.TrimSpace(env.Name); v != "" {
+	changed = setIfChanged(&ts.cwd, env.CWD) || changed
+	changed = setIfChanged(&ts.transcriptPath, env.Transcript) || changed
+	if v := strings.TrimSpace(env.Name); v != "" && (ts.name != v || !ts.explicitName) {
 		ts.name = v
 		ts.explicitName = true
+		changed = true
 	}
-	if v := strings.TrimSpace(env.Title); v != "" {
-		ts.title = v
-	}
-	if v := strings.TrimSpace(env.ClaudeSocket); v != "" {
+	changed = setIfChanged(&ts.title, env.Title) || changed
+	if v := strings.TrimSpace(env.ClaudeSocket); v != "" && (ts.claudeSocket != v || ts.claudeToken != env.ClaudeToken) {
 		ts.claudeSocket = v
 		ts.claudeToken = env.ClaudeToken
+		changed = true
 	}
-	if v := strings.TrimSpace(env.RexSession); v != "" {
-		ts.rexSession = v
-	}
-	if v := strings.TrimSpace(env.RexBlock); v != "" {
-		ts.rexBlock = v
-	}
-	if v := strings.TrimSpace(env.TmuxPane); v != "" {
-		ts.tmuxPane = v
-	}
+	changed = setIfChanged(&ts.rexSession, env.RexSession) || changed
+	changed = setIfChanged(&ts.rexBlock, env.RexBlock) || changed
+	changed = setIfChanged(&ts.tmuxPane, env.TmuxPane) || changed
+	return changed
 }
 
 func isSameWaitingPrompt(existing, incoming map[string]string) bool {
@@ -467,8 +571,10 @@ func mergePendingActionMissing(dst, src map[string]string) {
 	}
 }
 
-func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string) (effectiveState string, suppressEvent bool) {
-	applyHookMetadataLocked(ts, env)
+func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state, prevState string) (effectiveState string, suppressEvent bool) {
+	ts.hookSeq++
+	ts.pendingTurnCompleteAt = time.Time{}
+	ts.pendingFinalAssistant = ""
 	// Generic Notification reminders (e.g., Claude Notification:permission_prompt) must not
 	// overwrite an active waiting_question or specific waiting_permission prompt.
 	if env.Event == "Notification" && agents.IsWaitingState(state) && agents.IsWaitingState(ts.state) {
@@ -482,6 +588,9 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state string)
 	}
 	if state != "" {
 		ts.state = state
+	}
+	if env.Event == "UserPromptSubmit" || (ts.harness == "antigravity" && env.Event == "PreInvocation") || (prevState != "working" && ts.state == "working") {
+		ts.turnStartedAt = time.Now()
 	}
 	if env.StopReason != "" {
 		ts.stopReason = env.StopReason

@@ -34,18 +34,23 @@ func (d *Daemon) runStreamTailLoop(ctx context.Context) {
 	}
 }
 
-// PollTranscriptStreams advances incremental JSONL tailers for active sessions and emits debounced progress updates.
-func (d *Daemon) PollTranscriptStreams(_ context.Context) {
-	type tailTarget struct {
-		rawID          string
-		harness        string
-		backend        string
-		cwd            string
-		transcriptPath string
-		tailPath       string
-		tailOffset     int64
-	}
+type tailTarget struct {
+	rawID          string
+	harness        string
+	backend        string
+	cwd            string
+	transcriptPath string
+	tailPath       string
+	tailOffset     int64
+}
 
+type completedTurnTarget struct {
+	rawID        string
+	pendingFinal string
+}
+
+// PollTranscriptStreams advances incremental JSONL tailers for active sessions and emits debounced progress updates.
+func (d *Daemon) PollTranscriptStreams(ctx context.Context) {
 	d.mu.Lock()
 	var targets []tailTarget
 	for rawID, ts := range d.sessions {
@@ -69,67 +74,204 @@ func (d *Daemon) PollTranscriptStreams(_ context.Context) {
 	d.mu.Unlock()
 
 	now := time.Now()
+	var completedTargets []completedTurnTarget
 	for _, tgt := range targets {
-		path := tgt.tailPath
-		if path == "" || path != tgt.transcriptPath {
-			resolved := transcript.ResolvePath(tgt.harness, tgt.transcriptPath, tgt.rawID, tgt.cwd)
-			if resolved != "" {
-				path = resolved
-			}
+		if ct, ok := d.pollOneTranscriptTarget(tgt, now); ok {
+			completedTargets = append(completedTargets, ct)
 		}
-		if path == "" {
-			continue
+	}
+	for _, ct := range completedTargets {
+		d.reconcileTranscriptTurnComplete(ctx, ct.rawID, ct.pendingFinal)
+	}
+}
+
+func (d *Daemon) pollOneTranscriptTarget(tgt tailTarget, now time.Time) (completedTurnTarget, bool) {
+	path := tgt.tailPath
+	if path == "" || path != tgt.transcriptPath {
+		if resolved := transcript.ResolvePath(tgt.harness, tgt.transcriptPath, tgt.rawID, tgt.cwd); resolved != "" {
+			path = resolved
 		}
-		offset := tgt.tailOffset
-		if path != tgt.tailPath {
-			offset = 0
+	}
+	if path == "" {
+		return completedTurnTarget{}, false
+	}
+	offset := tgt.tailOffset
+	if path != tgt.tailPath {
+		offset = 0
+	}
+	initialTail := offset == 0
+	deltas, nextOffset, ok := readTranscriptDeltas(tgt.harness, path, offset)
+	if !ok {
+		return completedTurnTarget{}, false
+	}
+
+	d.mu.Lock()
+	cur, exists := d.sessions[tgt.rawID]
+	if !exists {
+		d.mu.Unlock()
+		return completedTurnTarget{}, false
+	}
+	metaChanged := false
+	pt := cur.ensureProgressLocked()
+	pt.tailPath = path
+	pt.tailOffset = nextOffset
+	if cur.transcriptPath == "" {
+		cur.transcriptPath = path
+		metaChanged = true
+	}
+	if applyTranscriptDeltasLocked(cur, pt, deltas, initialTail, now) {
+		metaChanged = true
+	}
+	if pt.shouldFlush(now) {
+		pt.markFlushed(now)
+		snap := d.toSnapshot(cur)
+		sum := "working"
+		if snap.LiveProgress != nil {
+			sum = agents.TruncateRunes(cmp.Or(snap.LiveProgress.Phase, snap.LiveProgress.RecentText, "working"), 180)
 		}
-		deltas, nextOffset, ok := readTranscriptDeltas(tgt.harness, path, offset)
-		if !ok {
-			continue
-		}
-		d.mu.Lock()
-		cur, exists := d.sessions[tgt.rawID]
-		if !exists {
-			d.mu.Unlock()
-			continue
-		}
-		metaChanged := false
-		pt := cur.ensureProgressLocked()
-		pt.tailPath = path
-		pt.tailOffset = nextOffset
-		if cur.transcriptPath == "" {
-			cur.transcriptPath = path
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventProgressUpdate,
+			Summary:   sum,
+		})
+	}
+	var completed completedTurnTarget
+	ready := false
+	if cur.harness == "claude" && cur.state == "working" && !cur.pendingTurnCompleteAt.IsZero() && now.Sub(cur.pendingTurnCompleteAt) >= d.opts.TurnCompleteGrace {
+		completed = completedTurnTarget{rawID: tgt.rawID, pendingFinal: cur.pendingFinalAssistant}
+		ready = true
+	}
+	var persistSeq uint64
+	var persistData []byte
+	if metaChanged {
+		persistSeq, persistData = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(persistSeq, persistData)
+	return completed, ready
+}
+
+func applyTranscriptDeltasLocked(cur *trackedSession, pt *progressTracker, deltas []progressDelta, initialTail bool, now time.Time) bool {
+	metaChanged := false
+	for _, dl := range deltas {
+		if dl.Title != "" && cur.title == "" {
+			cur.title = dl.Title
 			metaChanged = true
 		}
-		for _, dl := range deltas {
-			if dl.Title != "" && cur.title == "" {
-				cur.title = dl.Title
-				metaChanged = true
+		pt.applyDelta(dl, now)
+		if dl.ResetTurn || len(dl.FilesTouched) > 0 || len(dl.CommandsRun) > 0 || (dl.RecentText != "" && dl.FinalAssistant == "") {
+			cur.pendingTurnCompleteAt = time.Time{}
+			cur.pendingFinalAssistant = ""
+		}
+		if dl.FinalAssistant != "" {
+			cur.pendingFinalAssistant = dl.FinalAssistant
+		}
+		if dl.TurnCompleted && cur.harness == "claude" && cur.state == "working" {
+			if !dl.Timestamp.IsZero() && !cur.turnStartedAt.IsZero() && dl.Timestamp.Before(cur.turnStartedAt.Add(-2*time.Second)) {
+				continue
 			}
-			pt.applyDelta(dl, now)
-		}
-		if pt.shouldFlush(now) {
-			pt.markFlushed(now)
-			snap := d.toSnapshot(cur)
-			sum := "working"
-			if snap.LiveProgress != nil {
-				sum = agents.TruncateRunes(cmp.Or(snap.LiveProgress.Phase, snap.LiveProgress.RecentText, "working"), 180)
+			if dl.Timestamp.IsZero() && initialTail && cur.turnCount > 0 {
+				continue
 			}
-			d.enqueueEventLocked(agents.NodeEventPush{
-				Session:   snap,
-				EventKind: agents.EventProgressUpdate,
-				Summary:   sum,
-			})
+			if cur.pendingTurnCompleteAt.IsZero() {
+				cur.pendingTurnCompleteAt = now
+			}
 		}
-		var persistSeq uint64
-		var persistData []byte
-		if metaChanged {
-			persistSeq, persistData = d.snapshotPersistLocked()
-		}
-		d.mu.Unlock()
-		d.writePersistedSessions(persistSeq, persistData)
 	}
+	return metaChanged
+}
+
+func (d *Daemon) reconcileTranscriptTurnComplete(ctx context.Context, rawID, pendingFinal string) {
+	d.mu.Lock()
+	cur, ok := d.sessions[rawID]
+	if !ok || cur.harness != "claude" || cur.state != "working" || cur.pendingTurnCompleteAt.IsZero() {
+		d.mu.Unlock()
+		return
+	}
+	pid := clonePIDPtr(cur.pid)
+	cwd := cur.cwd
+	tp := cur.transcriptPath
+	turnNum := cur.turnCount + 1
+	mySeq := cur.hookSeq
+	pendingFinal = cmp.Or(pendingFinal, cur.pendingFinalAssistant)
+	d.mu.Unlock()
+
+	effState, pendingAction := d.resolveIdleOrWaitingProcess(ctx, "claude", rawID, HookEnvelope{
+		Harness:    "claude",
+		Event:      "transcript_turn_duration",
+		RawID:      rawID,
+		PID:        pid,
+		State:      "idle",
+		StopReason: "end_turn",
+	})
+	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, cwd)
+	digest := BuildTurnDigest(ctx, TurnDigestOpts{
+		Harness:           "claude",
+		RawID:             rawID,
+		TranscriptPath:    tp,
+		CWD:               cwd,
+		StopReason:        "end_turn",
+		HookLastAssistant: pendingFinal,
+		GitBranch:         branch,
+		GitDiffStat:       diffStat,
+		TurnNum:           turnNum,
+		FlushWait:         0,
+	})
+	freshArts := d.collectArtifacts("claude", rawID, cwd)
+
+	d.mu.Lock()
+	cur, ok = d.sessions[rawID]
+	if !ok || cur.hookSeq != mySeq || cur.state != "working" || cur.pendingTurnCompleteAt.IsZero() {
+		d.mu.Unlock()
+		return
+	}
+	prevState := cur.state
+	cur.state = effState
+	cur.stopReason = "end_turn"
+	cur.pendingAction = pendingAction
+	cur.pendingTurnCompleteAt = time.Time{}
+	cur.pendingFinalAssistant = ""
+	if repo != "" {
+		cur.repo = repo
+	}
+	if branch != "" {
+		cur.branch = branch
+	}
+	cur.gitStatus = gitStatus
+	cur.gitDiffStat = diffStat
+	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
+	if digest != nil {
+		cur.lastDigest = digest
+		cur.turnCount = digest.TurnNumber
+	}
+	cur.resetProgressLocked()
+	snap := d.toSnapshot(cur)
+	if effState == "idle" && digest != nil {
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventTurnDigest,
+			Summary:   agents.TruncateRunes(cmp.Or(digest.FinalAssistant, "turn completed"), 200),
+			Payload: map[string]any{
+				"turn_number":    digest.TurnNumber,
+				"stop_reason":    digest.StopReason,
+				"files_modified": digest.FilesModified,
+				"git_diff_stat":  digest.GitDiffStat,
+			},
+		})
+	} else {
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Payload: map[string]any{
+				"old_state":   prevState,
+				"new_state":   effState,
+				"stop_reason": "end_turn",
+			},
+		})
+	}
+	seq, persistData := d.snapshotPersistLocked()
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, persistData)
 }
 
 func readTranscriptDeltas(harness, path string, offset int64) ([]progressDelta, int64, bool) {
@@ -320,19 +462,45 @@ func parseAgyProgressLine(raw []byte) (progressDelta, bool) {
 	return dl, has
 }
 
+func parseClaudeTimestamp(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+func isSyntheticClaudeUserText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{"<task-notification>", "<local-command-caveat>", "<command-name>", "<system-reminder>"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseClaudeProgressLine(raw []byte) (progressDelta, bool) {
 	var ev struct {
-		Type    string `json:"type"`
-		Subtype string `json:"subtype"`
-		IsMeta  bool   `json:"isMeta"`
-		AITitle string `json:"aiTitle"`
-		Title   string `json:"title"`
-		PRUrl   string `json:"prUrl"`
-		URL     string `json:"url"`
-		Summary string `json:"summary"`
-		Content string `json:"content"`
-		Message *struct {
-			Content json.RawMessage `json:"content"`
+		Type      string `json:"type"`
+		Subtype   string `json:"subtype"`
+		Timestamp string `json:"timestamp"`
+		IsMeta    bool   `json:"isMeta"`
+		AITitle   string `json:"aiTitle"`
+		Title     string `json:"title"`
+		PRUrl     string `json:"prUrl"`
+		URL       string `json:"url"`
+		Summary   string `json:"summary"`
+		Content   string `json:"content"`
+		Message   *struct {
+			StopReason string          `json:"stop_reason"`
+			Content    json.RawMessage `json:"content"`
 		} `json:"message"`
 	}
 	if json.Unmarshal(raw, &ev) != nil {
@@ -350,10 +518,17 @@ func parseClaudeProgressLine(raw []byte) (progressDelta, bool) {
 		}
 		return progressDelta{}, false
 	case "system":
-		if ev.Subtype == "away_summary" {
+		switch ev.Subtype {
+		case "away_summary":
 			if p := strings.TrimSpace(cmp.Or(ev.Summary, ev.Content)); p != "" {
 				return progressDelta{Phase: p, ImmediatePush: true}, true
 			}
+		case "turn_duration":
+			return progressDelta{
+				TurnCompleted:  true,
+				TurnStopReason: "end_turn",
+				Timestamp:      parseClaudeTimestamp(ev.Timestamp),
+			}, true
 		}
 		return progressDelta{}, false
 	case "user":
@@ -365,7 +540,7 @@ func parseClaudeProgressLine(raw []byte) (progressDelta, bool) {
 		if ev.Message == nil {
 			return progressDelta{}, false
 		}
-		return parseClaudeAssistantProgress(ev.Message.Content)
+		return parseClaudeAssistantProgress(ev.Message.Content, ev.Message.StopReason)
 	default:
 		return progressDelta{}, false
 	}
@@ -374,6 +549,10 @@ func parseClaudeProgressLine(raw []byte) (progressDelta, bool) {
 func parseClaudeUserProgress(rawContent json.RawMessage) (progressDelta, bool) {
 	trimmed := bytes.TrimSpace(rawContent)
 	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil && isSyntheticClaudeUserText(s) {
+			return progressDelta{}, false
+		}
 		return progressDelta{ResetTurn: true}, true
 	}
 	var blocks []struct {
@@ -387,13 +566,18 @@ func parseClaudeUserProgress(rawContent json.RawMessage) (progressDelta, bool) {
 	}
 	var dl progressDelta
 	hasText := false
+	hasOKToolResult := false
 	for _, b := range blocks {
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" && !isSyntheticClaudeUserText(b.Text) {
 			hasText = true
 		}
-		if b.Type == "tool_result" && b.IsError {
-			dl.LastError = strings.TrimSpace(fmt.Sprint(b.Content))
-			dl.ImmediatePush = true
+		if b.Type == "tool_result" {
+			if b.IsError {
+				dl.LastError = strings.TrimSpace(fmt.Sprint(b.Content))
+				dl.ImmediatePush = true
+			} else {
+				hasOKToolResult = true
+			}
 		}
 	}
 	if dl.LastError != "" {
@@ -402,15 +586,23 @@ func parseClaudeUserProgress(rawContent json.RawMessage) (progressDelta, bool) {
 	if hasText {
 		return progressDelta{ResetTurn: true}, true
 	}
+	if hasOKToolResult {
+		return progressDelta{ClearError: true}, true
+	}
 	return progressDelta{}, false
 }
 
-func parseClaudeAssistantProgress(rawContent json.RawMessage) (progressDelta, bool) {
+func parseClaudeAssistantProgress(rawContent json.RawMessage, stopReason string) (progressDelta, bool) {
 	trimmed := bytes.TrimSpace(rawContent)
 	if len(trimmed) > 0 && trimmed[0] == '"' {
 		var s string
 		if json.Unmarshal(trimmed, &s) == nil && strings.TrimSpace(s) != "" {
-			return progressDelta{RecentText: strings.TrimSpace(s), Links: extractLinks(s)}, true
+			txt := strings.TrimSpace(s)
+			dl := progressDelta{RecentText: txt, Links: extractLinks(txt), ClearError: true}
+			if stopReason == "end_turn" {
+				dl.FinalAssistant = txt
+			}
+			return dl, true
 		}
 		return progressDelta{}, false
 	}
@@ -430,12 +622,17 @@ func parseClaudeAssistantProgress(rawContent json.RawMessage) (progressDelta, bo
 			if txt := strings.TrimSpace(b.Text); txt != "" {
 				dl.RecentText = txt
 				dl.Links = append(dl.Links, extractLinks(txt)...)
+				dl.ClearError = true
 			}
 		case "tool_use":
 			classifyToolActivity(b.Name, b.Input, &dl)
+			dl.ClearError = true
 		}
 	}
-	return dl, progressDeltaHasContent(dl)
+	if stopReason == "end_turn" && dl.RecentText != "" {
+		dl.FinalAssistant = dl.RecentText
+	}
+	return dl, progressDeltaHasContent(dl) || dl.ClearError
 }
 
 func progressDeltaHasContent(dl progressDelta) bool {

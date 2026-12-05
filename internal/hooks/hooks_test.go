@@ -290,3 +290,71 @@ func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
 	default:
 	}
 }
+
+func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-cl-stop-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+
+	gotCh := make(chan node.HookEnvelope, 8)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		var env node.HookEnvelope
+		if json.NewDecoder(r.Body).Decode(&env) == nil {
+			gotCh <- env
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	// 1. Stop with snake_case last_assistant_message.
+	var out bytes.Buffer
+	rc, err := RunHook("claude", strings.NewReader(`{"hook_event_name":"Stop","session_id":"cl-stop-1","cwd":"/tmp","last_assistant_message":"Final summary complete."}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude Stop failed: rc=%d err=%v", rc, err)
+	}
+	env := <-gotCh
+	if env.State != "idle" || env.StopReason != "end_turn" || env.LastAssistantMessage != "Final summary complete." {
+		t.Fatalf("unexpected Stop envelope: %+v", env)
+	}
+
+	// 2. Stop with kebab-case last-assistant-message and explicit stop_reason.
+	out.Reset()
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"Stop","session_id":"cl-stop-2","cwd":"/tmp","stop_reason":"max_tokens","last-assistant-message":"Partial summary."}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude Stop kebab failed: rc=%d err=%v", rc, err)
+	}
+	env = <-gotCh
+	if env.State != "idle" || env.StopReason != "max_tokens" || env.LastAssistantMessage != "Partial summary." {
+		t.Fatalf("unexpected kebab Stop envelope: %+v", env)
+	}
+
+	// 3. StopFailure transitions to idle with stop_reason="error" and error detail.
+	out.Reset()
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"StopFailure","session_id":"cl-fail-1","cwd":"/tmp","error":"rate_limit_exceeded"}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude StopFailure failed: rc=%d err=%v", rc, err)
+	}
+	env = <-gotCh
+	if env.State != "idle" || env.StopReason != "error" || !strings.Contains(env.LastAssistantMessage, "rate_limit_exceeded") {
+		t.Fatalf("unexpected StopFailure envelope: %+v", env)
+	}
+
+	// 4. Notification:idle_prompt forwards state="idle".
+	out.Reset()
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"Notification","notification_type":"idle_prompt","session_id":"cl-idle-1","cwd":"/tmp"}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude idle_prompt failed: rc=%d err=%v", rc, err)
+	}
+	env = <-gotCh
+	if env.State != "idle" || env.Event != "Notification" {
+		t.Fatalf("unexpected idle_prompt envelope: %+v", env)
+	}
+}

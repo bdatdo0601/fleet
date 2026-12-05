@@ -44,8 +44,9 @@ var claudeHookEvents = []hookEventSpec{
 	{"PermissionDenied", "*", 5},
 	{"SubagentStart", "", 5},
 	{"SubagentStop", "", 5},
-	{"Notification", "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input", 5},
+	{"Notification", "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt", 5},
 	{"Stop", "", 5},
+	{"StopFailure", "", 5},
 	{"SessionEnd", "", 3},
 }
 
