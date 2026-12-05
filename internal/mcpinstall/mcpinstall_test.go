@@ -100,11 +100,19 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 	if clSS[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"] != "existing.sh" {
 		t.Fatalf("existing claude hook not preserved at index 0")
 	}
-	for _, ev := range []string{"SubagentStart", "SubagentStop"} {
+	for _, ev := range []string{"SubagentStart", "SubagentStop", "Stop", "StopFailure"} {
 		entries, _ := clHooks[ev].([]any)
 		if !slices.ContainsFunc(entries, func(g any) bool { return isFleetHookGroup(g, "claude") }) {
 			t.Fatalf("expected claude %s hook installed, got %+v", ev, entries)
 		}
+	}
+	clNotifs, _ := clHooks["Notification"].([]any)
+	if !slices.ContainsFunc(clNotifs, func(g any) bool {
+		m, _ := g.(map[string]any)
+		matcher, _ := m["matcher"].(string)
+		return isFleetHookGroup(g, "claude") && strings.Contains(matcher, "idle_prompt")
+	}) {
+		t.Fatalf("expected claude Notification matcher to include idle_prompt, got %+v", clNotifs)
 	}
 	cxHooksFile, _ := loadJSON(filepath.Join(home, ".codex", "hooks.json"))
 	cxHooks := subMap(cxHooksFile, "hooks", false)

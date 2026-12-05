@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 type respondTestDeps struct {
@@ -237,11 +239,27 @@ func TestPublishSessionProgressAndAttentionFeedFields(t *testing.T) {
 		t.Fatal(vErr)
 	}
 	sk, err := v.GetSkill("fleet-session-supervisor")
-	if err != nil || !strings.Contains(sk.Content, "fleet_list_agents") || !strings.Contains(sk.Content, "fleet_respond_agent") {
+	if err != nil || !strings.Contains(sk.Content, "fleet_list_agents") || !strings.Contains(sk.Content, "fleet_respond_agent") || !strings.Contains(sk.Content, "fleet_agent_transcript") {
 		t.Fatalf("unexpected fleet-session-supervisor skill: %+v (%v)", sk, err)
 	}
 	rawJSON, _ := json.Marshal(feed)
 	if !strings.Contains(string(rawJSON), `"remote_approve"`) {
 		t.Fatalf("expected serialized feed to expose effective_capabilities.remote_approve: %s", string(rawJSON))
+	}
+
+	watchPrompt := buildWatchInboxPrompt(events.Event{
+		Type: "agent.watch",
+		Payload: map[string]any{
+			"session_id":     "laptop:claude:123",
+			"device":         "laptop",
+			"harness":        "claude",
+			"name":           "review",
+			"new_state":      "idle",
+			"last_assistant": "Still collecting evidence...",
+			"origin_trusted": true,
+		},
+	}, "general", false)
+	if !strings.Contains(watchPrompt, "fleet_agent_transcript(final_only=true)") || !strings.Contains(watchPrompt, "turn ended") {
+		t.Fatalf("expected idle watch prompt to instruct transcript verification, got %q", watchPrompt)
 	}
 }

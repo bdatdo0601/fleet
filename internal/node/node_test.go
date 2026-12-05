@@ -1116,3 +1116,185 @@ func TestDaemonNotificationDoesNotClobberWaitingPrompt(t *testing.T) {
 		t.Fatalf("expected working -> waiting_permission fallback, got %q", fbState)
 	}
 }
+
+func TestClaudeStopLastAssistantFlushRetryIdlePromptStopFailureAndHookSeq(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	pid := 4242
+
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		DigestFlushWait:     40 * time.Millisecond,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		PIDAliveFn:          func(int) bool { return true },
+		CheckBgProcsFn:      func(string, int) []string { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.openOutbox()
+	d.mu.Lock()
+	d.out = nil
+	d.mu.Unlock()
+
+	// 1. Stop with HookEnvelope.LastAssistantMessage beats stale JSONL containing mid-turn text.
+	claudeDir := filepath.Join(home, ".claude", "projects", "-tmp-repo")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tp1 := filepath.Join(claudeDir, "cl-msg-1.jsonl")
+	if err := os.WriteFile(tp1, []byte(
+		`{"type":"user","message":{"content":"Rate codebase"}}`+"\n"+
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"Still collecting evidence..."},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "UserPromptSubmit",
+		RawID:      "cl-msg-1",
+		PID:        &pid,
+		CWD:        "/tmp/repo",
+		Transcript: tp1,
+		State:      "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:              "claude",
+		Backend:              agents.BackendRex,
+		Event:                "Stop",
+		RawID:                "cl-msg-1",
+		PID:                  &pid,
+		CWD:                  "/tmp/repo",
+		Transcript:           tp1,
+		State:                "idle",
+		StopReason:           "end_turn",
+		LastAssistantMessage: "Final rating: 8.5/10.",
+	})
+	d.mu.Lock()
+	ts1 := d.sessions["cl-msg-1"]
+	outCount1 := len(d.out)
+	d.out = nil
+	d.mu.Unlock()
+	if ts1.state != "idle" || ts1.lastDigest == nil || ts1.lastDigest.FinalAssistant != "Final rating: 8.5/10." {
+		t.Fatalf("expected HookLastAssistant to beat stale JSONL, got state=%q digest=%+v", ts1.state, ts1.lastDigest)
+	}
+
+	// 2. Redundant Notification:idle_prompt when already idle does NOT emit duplicate EventTurnDigest or bump turnCount.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "Notification",
+		RawID:      "cl-msg-1",
+		PID:        &pid,
+		CWD:        "/tmp/repo",
+		Transcript: tp1,
+		State:      "idle",
+		StopReason: "end_turn",
+	})
+	d.mu.Lock()
+	ts1After := d.sessions["cl-msg-1"]
+	dupOut := len(d.out)
+	d.out = nil
+	d.mu.Unlock()
+	if outCount1 == 0 || dupOut != 0 || ts1After.turnCount != 1 {
+		t.Fatalf("expected no duplicate digest on redundant idle_prompt (outCount1=%d dupOut=%d turnCount=%d)", outCount1, dupOut, ts1After.turnCount)
+	}
+
+	// 3. Stop without LastAssistantMessage retries when transcript ends on tool_use and picks up late flush.
+	tp2 := filepath.Join(claudeDir, "cl-flush-2.jsonl")
+	if err := os.WriteFile(tp2, []byte(
+		`{"type":"user","message":{"content":"Run tests"}}`+"\n"+
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"Running tests..."},{"type":"tool_use","name":"Bash","input":{"command":"go test"}}]}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "UserPromptSubmit",
+		RawID:      "cl-flush-2",
+		PID:        &pid,
+		CWD:        "/tmp/repo",
+		Transcript: tp2,
+		State:      "working",
+	})
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		f, oErr := os.OpenFile(tp2, os.O_APPEND|os.O_WRONLY, 0o644)
+		if oErr == nil {
+			_, _ = f.WriteString(`{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All 42 tests passed."}]}}` + "\n")
+			_ = f.Close()
+		}
+	}()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "Stop",
+		RawID:      "cl-flush-2",
+		PID:        &pid,
+		CWD:        "/tmp/repo",
+		Transcript: tp2,
+		State:      "idle",
+		StopReason: "end_turn",
+	})
+	d.mu.Lock()
+	ts2 := d.sessions["cl-flush-2"]
+	d.out = nil
+	d.mu.Unlock()
+	if ts2.lastDigest == nil || ts2.lastDigest.FinalAssistant != "All 42 tests passed." {
+		t.Fatalf("expected Stop flush retry to capture flushed final assistant, got %+v", ts2.lastDigest)
+	}
+
+	// 4. Notification:idle_prompt recovers stuck working -> idle, and StopFailure transitions working -> idle.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-stuck", PID: &pid, CWD: "/tmp/repo", State: "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "Notification", RawID: "cl-stuck", PID: &pid, CWD: "/tmp/repo", State: "idle", StopReason: "end_turn",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-fail", PID: &pid, CWD: "/tmp/repo", State: "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "StopFailure", RawID: "cl-fail", PID: &pid, CWD: "/tmp/repo", State: "idle", StopReason: "error", LastAssistantMessage: "Turn stopped with error: api_error",
+	})
+	d.mu.Lock()
+	stuckState := d.sessions["cl-stuck"].state
+	failSess := d.sessions["cl-fail"]
+	d.mu.Unlock()
+	if stuckState != "idle" {
+		t.Fatalf("expected Notification:idle_prompt to recover working -> idle, got %q", stuckState)
+	}
+	if failSess.state != "idle" || failSess.stopReason != "error" || failSess.lastDigest == nil || !strings.Contains(failSess.lastDigest.FinalAssistant, "api_error") {
+		t.Fatalf("unexpected StopFailure session state: state=%q stopReason=%q digest=%+v", failSess.state, failSess.stopReason, failSess.lastDigest)
+	}
+
+	// 5. hookSeq prevents a slower earlier Stop hook from clobbering a newer UserPromptSubmit working state.
+	slowDone := make(chan struct{})
+	d.opts.DigestFlushWait = 120 * time.Millisecond
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-race", PID: &pid, CWD: "/tmp/repo", Transcript: tp1, State: "working",
+	})
+	go func() {
+		defer close(slowDone)
+		d.ProcessHook(t.Context(), HookEnvelope{
+			Harness: "claude", Backend: agents.BackendRex, Event: "Stop", RawID: "cl-race", PID: &pid, CWD: "/tmp/repo", Transcript: tp1, State: "idle", StopReason: "end_turn",
+		})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-race", PID: &pid, CWD: "/tmp/repo", Transcript: tp1, State: "working",
+	})
+	<-slowDone
+	d.mu.Lock()
+	raceSess := d.sessions["cl-race"]
+	d.mu.Unlock()
+	if raceSess.state != "working" || raceSess.lastDigest != nil {
+		t.Fatalf("expected newer UserPromptSubmit not to be clobbered by stale Stop digest, got state=%q digest=%+v", raceSess.state, raceSess.lastDigest)
+	}
+}

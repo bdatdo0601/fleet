@@ -17,23 +17,29 @@ const (
 )
 
 type progressDelta struct {
-	ResetTurn     bool
-	Phase         string
-	Steps         []agents.ProgressStep
-	RecentText    string
-	FilesTouched  []string
-	CommandsRun   []string
-	Links         []string
-	LastError     string
-	Title         string
-	ImmediatePush bool
+	ResetTurn      bool
+	Phase          string
+	Steps          []agents.ProgressStep
+	RecentText     string
+	FilesTouched   []string
+	CommandsRun    []string
+	Links          []string
+	LastError      string
+	Title          string
+	ImmediatePush  bool
+	ClearError     bool
+	TurnCompleted  bool
+	TurnStopReason string
+	FinalAssistant string
+	Timestamp      time.Time
 }
 
 type progressTracker struct {
-	progress    agents.LiveProgress
-	dirty       bool
-	immediate   bool
-	lastFlushed time.Time
+	progress      agents.LiveProgress
+	dirty         bool
+	immediate     bool
+	explicitPhase bool
+	lastFlushed   time.Time
 
 	tailPath   string
 	tailOffset int64
@@ -65,6 +71,7 @@ func (ts *trackedSession) resetProgressLocked() {
 	pt.seenLinks = map[string]bool{}
 	pt.dirty = false
 	pt.immediate = false
+	pt.explicitPhase = false
 }
 
 func (ts *trackedSession) snapshotLiveProgressLocked() *agents.LiveProgress {
@@ -88,8 +95,13 @@ func appendBoundedUnique(dst []string, seen map[string]bool, items []string, lim
 	changed := false
 	for _, raw := range items {
 		val := agents.TruncateRunes(strings.TrimSpace(raw), maxRunes)
-		if val == "" || seen[val] || len(dst) >= limit {
+		if val == "" || seen[val] {
 			continue
+		}
+		if limit > 0 && len(dst) >= limit {
+			evicted := dst[0]
+			dst = dst[1:]
+			delete(seen, evicted)
 		}
 		seen[val] = true
 		dst = append(dst, val)
@@ -116,14 +128,18 @@ func (pt *progressTracker) applyDelta(delta progressDelta, now time.Time) {
 		pt.seenFiles = map[string]bool{}
 		pt.seenCmds = map[string]bool{}
 		pt.seenLinks = map[string]bool{}
+		pt.explicitPhase = false
 	}
 	changed := delta.ResetTurn
 	immediate := delta.ImmediatePush
 
-	if phase := agents.TruncateRunes(strings.TrimSpace(delta.Phase), 140); phase != "" && phase != pt.progress.Phase {
-		pt.progress.Phase = phase
-		changed = true
-		immediate = true
+	if phase := agents.TruncateRunes(strings.TrimSpace(delta.Phase), 140); phase != "" {
+		pt.explicitPhase = true
+		if phase != pt.progress.Phase {
+			pt.progress.Phase = phase
+			changed = true
+			immediate = true
+		}
 	}
 	if len(delta.Steps) > 0 {
 		steps := delta.Steps
@@ -138,7 +154,7 @@ func (pt *progressTracker) applyDelta(delta progressDelta, now time.Time) {
 	}
 	if txt := agents.TruncateRunes(strings.TrimSpace(delta.RecentText), 1000); txt != "" && txt != pt.progress.RecentText {
 		pt.progress.RecentText = txt
-		if pt.progress.Phase == "" {
+		if !pt.explicitPhase {
 			firstLine, _, _ := strings.Cut(txt, "\n")
 			pt.progress.Phase = agents.TruncateRunes(strings.TrimSpace(firstLine), 120)
 		}
@@ -154,10 +170,15 @@ func (pt *progressTracker) applyDelta(delta progressDelta, now time.Time) {
 		changed = true
 		immediate = true
 	}
-	if errTxt := agents.TruncateRunes(strings.TrimSpace(delta.LastError), 300); errTxt != "" && errTxt != pt.progress.LastError {
-		pt.progress.LastError = errTxt
+	if errTxt := agents.TruncateRunes(strings.TrimSpace(delta.LastError), 300); errTxt != "" {
+		if errTxt != pt.progress.LastError {
+			pt.progress.LastError = errTxt
+			changed = true
+			immediate = true
+		}
+	} else if delta.ClearError && pt.progress.LastError != "" {
+		pt.progress.LastError = ""
 		changed = true
-		immediate = true
 	}
 	if changed {
 		pt.progress.UpdatedAt = now.UTC().Format(time.RFC3339)

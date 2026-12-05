@@ -447,7 +447,7 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 	row.capabilitiesJSON = resolveSnapshotCapabilities(snap, existing, normHarness, row.backend)
 	digestUpdated = mergeSnapshotDigest(&row, snap.LastDigest, nowISO)
 	switch {
-	case state == "closed":
+	case state == "closed" || state == "idle":
 		row.liveProgressJSON = ""
 	case snap.LiveProgress != nil:
 		if b, mErr := json.Marshal(snap.LiveProgress); mErr == nil {

@@ -192,24 +192,29 @@ type hookInput struct {
 		Args any    `json:"args"`
 	} `json:"toolCall"`
 
-	SnakeEvent          string `json:"hook_event_name"`
-	SessionID           string `json:"session_id"`
-	SnakeTranscriptPath string `json:"transcript_path"`
-	ToolName            string `json:"tool_name"`
-	ToolInput           any    `json:"tool_input"`
-	NotificationType    string `json:"notification_type"`
-	Message             string `json:"message"`
-	Title               string `json:"title"`
-	Error               string `json:"error"`
-	CWD                 string `json:"cwd"`
-	AgentID             string `json:"agent_id"`
-	AgentIDCamel        string `json:"agentId"`
-	AgentType           string `json:"agent_type"`
-	AgentTypeCamel      string `json:"agentType"`
-	ParentConvID        string `json:"parentConversationId"`
-	ParentConvSnake     string `json:"parent_conversation_id"`
-	IsSubagent          bool   `json:"isSubagent"`
-	FullyIdle           *bool  `json:"fullyIdle,omitempty"`
+	SnakeEvent                string `json:"hook_event_name"`
+	SessionID                 string `json:"session_id"`
+	SnakeTranscriptPath       string `json:"transcript_path"`
+	ToolName                  string `json:"tool_name"`
+	ToolInput                 any    `json:"tool_input"`
+	NotificationType          string `json:"notification_type"`
+	Message                   string `json:"message"`
+	Title                     string `json:"title"`
+	Error                     string `json:"error"`
+	CWD                       string `json:"cwd"`
+	AgentID                   string `json:"agent_id"`
+	AgentIDCamel              string `json:"agentId"`
+	AgentType                 string `json:"agent_type"`
+	AgentTypeCamel            string `json:"agentType"`
+	ParentConvID              string `json:"parentConversationId"`
+	ParentConvSnake           string `json:"parent_conversation_id"`
+	IsSubagent                bool   `json:"isSubagent"`
+	FullyIdle                 *bool  `json:"fullyIdle,omitempty"`
+	LastAssistantMessage      string `json:"last_assistant_message"`
+	LastAssistantMessageKebab string `json:"last-assistant-message"`
+	LastAssistantMessageCamel string `json:"lastAssistantMessage"`
+	StopReason                string `json:"stop_reason"`
+	ErrorDetails              string `json:"error_details"`
 }
 
 func classifyAntigravityHook(event string, in *hookInput) (state, stopReason, toolErr string, pending map[string]string) {
@@ -250,6 +255,8 @@ func classifyClaudeHook(event string, in *hookInput) (state, stopReason, toolErr
 		return "working", "", "", nil, true
 	case "PostToolUseFailure", "PermissionDenied":
 		return "working", "", cmp.Or(strings.TrimSpace(in.Error), in.ToolName+" failed"), nil, true
+	case "StopFailure":
+		return "idle", "error", "", nil, true
 	case "Notification":
 		msg := agents.TruncateRunes(strings.TrimSpace(cmp.Or(in.Message, in.Title)), 400)
 		switch in.NotificationType {
@@ -298,7 +305,7 @@ func classifyHookEvent(harness, event string, in *hookInput) (state, stopReason,
 	}
 	switch event {
 	case "Stop":
-		return "idle", "end_turn", "", nil
+		return "idle", cmp.Or(strings.TrimSpace(in.StopReason), "end_turn"), "", nil
 	case "SessionEnd":
 		return "closed", "session_end", "", nil
 	default:
@@ -344,7 +351,7 @@ func pushToLocalNode(sockPath string, env node.HookEnvelope) error {
 		return err
 	}
 	hc := &http.Client{
-		Timeout: 1500 * time.Millisecond,
+		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
@@ -490,27 +497,38 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	}
 	title, _ := ReadSessionTitle(harness, rawID, transcriptPath, "", "")
 
+	lastAssistantMsg := agents.TruncateRunes(
+		strings.TrimSpace(cmp.Or(in.LastAssistantMessage, in.LastAssistantMessageKebab, in.LastAssistantMessageCamel)),
+		transcript.MaxLastAssistantRunes,
+	)
+	if event == "StopFailure" && lastAssistantMsg == "" {
+		if errDetail := strings.TrimSpace(cmp.Or(in.Error, in.ErrorDetails, in.Message)); errDetail != "" {
+			lastAssistantMsg = "Turn stopped with error: " + agents.TruncateRunes(errDetail, 1000)
+		}
+	}
+
 	backend, rexSess, rexBlk, tmuxPane := detectHookBackend(harness)
 	_ = pushToLocalNode("", node.HookEnvelope{
-		Harness:       harness,
-		Backend:       backend,
-		Event:         event,
-		RawID:         rawID,
-		PID:           pidPtr,
-		CWD:           cwd,
-		Transcript:    transcriptPath,
-		State:         state,
-		StopReason:    stopReason,
-		PendingAction: pending,
-		Name:          sessName,
-		Title:         title,
-		ClaudeSocket:  strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
-		ClaudeToken:   os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
-		RexSession:    rexSess,
-		RexBlock:      rexBlk,
-		TmuxPane:      tmuxPane,
-		ToolError:     toolErr,
-		FullyIdle:     in.FullyIdle,
+		Harness:              harness,
+		Backend:              backend,
+		Event:                event,
+		RawID:                rawID,
+		PID:                  pidPtr,
+		CWD:                  cwd,
+		Transcript:           transcriptPath,
+		State:                state,
+		StopReason:           stopReason,
+		PendingAction:        pending,
+		Name:                 sessName,
+		Title:                title,
+		ClaudeSocket:         strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
+		ClaudeToken:          os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
+		RexSession:           rexSess,
+		RexBlock:             rexBlk,
+		TmuxPane:             tmuxPane,
+		ToolError:            toolErr,
+		LastAssistantMessage: lastAssistantMsg,
+		FullyIdle:            in.FullyIdle,
 	})
 
 	devName := "local"

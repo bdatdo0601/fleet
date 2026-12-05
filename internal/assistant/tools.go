@@ -306,7 +306,7 @@ func fleetAgentToolSpecs() []ToolSpec {
 			"body":     strProp("Markdown note body to append"),
 			"limit":    intProp("Max notes to return when listing"),
 		}, "agent_id")),
-		makeToolSpec("fleet_agent_transcript", "Fetch the full untruncated transcript (or full final assistant response) for a Fleet agent session over the node WebSocket. Use final_only=true to retrieve a long final report without tool-call noise.", schemaObj(map[string]any{
+		makeToolSpec("fleet_agent_transcript", "Fetch the full untruncated transcript (or full final assistant response) for a Fleet agent session over the node WebSocket. Ground-truth source when verifying whether a session has completed or produced a final report; use final_only=true to retrieve a long final report without tool-call noise.", schemaObj(map[string]any{
 			"agent_id":   strProp("Session name, device/name, title, or session_id"),
 			"final_only": boolProp("Return only the complete untruncated final assistant response"),
 			"last_n":     intProp("Return only the last N transcript entries"),

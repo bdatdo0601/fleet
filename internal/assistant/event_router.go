@@ -670,10 +670,11 @@ func buildWatchInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) went quiet and hit stale_timeout (the node may have paused or slept; the watch remains active if it resumes). Inspect `fleet_session_events` / `fleet_session_artifacts` only if needed, then give a 1-line headline + <=2 short bullets in #%s.",
 			harness, cmp.Or(name, sessID), sessID, device, channelID)
 	case newState == "idle":
-		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to idle. "+
-			"If its last response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to idle (its turn ended). "+
+			"Before deciding to reply `NO_REPLY` or reporting the session as still working, if `Last response` looks like a mid-turn progress note, seems stale, or appears truncated, call `fleet_agent_transcript(final_only=true)` first to verify the actual final response. "+
+			"If the verified final response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
 			"Never call `fleet_follow_up` just to ask a running/waiting session for status. "+
-			"If `Last response` appears truncated and contains a plan, table, or report meant for the user, call `fleet_agent_transcript(final_only=true)` first before summarizing in #%s (1-line headline <=80 chars + <=3 short bullets).",
+			"Otherwise summarize the completed response in #%s (1-line headline <=80 chars + <=3 short bullets).",
 			harness, cmp.Or(name, sessID), sessID, device, channelID)
 	case resumedTopic:
 		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",

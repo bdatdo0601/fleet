@@ -6,39 +6,44 @@ import (
 	"maps"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/session"
 )
 
 type trackedSession struct {
-	harness         string
-	backend         string
-	rawID           string
-	pid             *int
-	cwd             string
-	repo            string
-	branch          string
-	name            string
-	explicitName    bool
-	title           string
-	state           string
-	stopReason      string
-	pendingAction   map[string]string
-	activeSubagents map[string]string
-	gitStatus       string
-	gitDiffStat     string
-	transcriptPath  string
-	claudeSocket    string
-	claudeToken     string
-	rexSession      string
-	rexBlock        string
-	tmuxPane        string
-	actionSeq       uint64
-	progress        *progressTracker
-	lastDigest      *agents.TurnDigest
-	turnCount       int
-	artifacts       map[string]agents.ArtifactInfo
+	harness               string
+	backend               string
+	rawID                 string
+	pid                   *int
+	cwd                   string
+	repo                  string
+	branch                string
+	name                  string
+	explicitName          bool
+	title                 string
+	state                 string
+	stopReason            string
+	pendingAction         map[string]string
+	activeSubagents       map[string]string
+	gitStatus             string
+	gitDiffStat           string
+	transcriptPath        string
+	claudeSocket          string
+	claudeToken           string
+	rexSession            string
+	rexBlock              string
+	tmuxPane              string
+	actionSeq             uint64
+	hookSeq               uint64
+	turnStartedAt         time.Time
+	pendingTurnCompleteAt time.Time
+	pendingFinalAssistant string
+	progress              *progressTracker
+	lastDigest            *agents.TurnDigest
+	turnCount             int
+	artifacts             map[string]agents.ArtifactInfo
 }
 
 func cloneTrackedSession(ts *trackedSession) *trackedSession {

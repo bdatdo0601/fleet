@@ -11,6 +11,8 @@ Use this skill whenever the user asks what coding agents are doing, wants to fol
 - **Start with `fleet_list_agents`** (no parameters needed, or filter by `device` / `harness` / `state`).
   - Do **NOT** send status-check `fleet_follow_up` pokes to running or waiting sessions.
   - Read `live_progress` (`phase`, `steps`, `recent_text`, `files_touched`, `commands_run`, `links`, `last_error`), `pending_action`, `git_diff_stat`, `last_digest`, and `effective_capabilities` directly from the snapshot.
+  - Treat `state == "idle"` as authoritative that the turn stopped; clearly distinguish `working` (active turn) vs `waiting_process` (waiting on background subagents/processes) vs `idle` (turn finished).
+  - When the user asks whether a session finished, or when `last_digest.final_assistant` looks like an in-progress narration or disagrees with `state`/`updated_at`, call `fleet_agent_transcript(agent_id=..., final_only=true)` (or `last_n=6`) to verify ground-truth final output before claiming the session is still working.
 - **Organize the briefing by urgency:**
   1. **Needs You (`waiting_permission` / `waiting_question`):** State session name, device/harness, what it is asking (`pending_action.tool` + `pending_action.detail`), how long it has been waiting, and whether remote reply is available (`effective_capabilities.remote_approve.ok`).
   2. **Working (`working`):** Give 1 crisp line per session with current `live_progress.phase`, completed/total `steps` if present, key `files_touched`, and any `last_error` or PR `links`.

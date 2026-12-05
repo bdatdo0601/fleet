@@ -128,4 +128,22 @@ func TestLiveProgressMigrationZeroEventBloatAndRespondCapability(t *testing.T) {
 	if capErr := EvaluateRespondPendingCapability(waitingSess, "codex-as:stale"); capErr == nil || capErr.Code != ErrCodeActionResolved {
 		t.Fatalf("expected action_already_resolved for stale action_id, got %+v", capErr)
 	}
+
+	// Transitioning to idle clears stale LiveProgress even without a new digest.
+	idleSess, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:      "codex",
+			Backend:      BackendRex,
+			RawID:        "cdx-1",
+			State:        "idle",
+			Capabilities: caps,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idleSess.LiveProgress != nil {
+		t.Fatalf("expected LiveProgress cleared on idle transition, got %+v", idleSess.LiveProgress)
+	}
 }
