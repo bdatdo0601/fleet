@@ -2841,3 +2841,15 @@ test("topic title badges clip overflowing text and wrap labels in .topic-pill-ti
   assert.match(chatJS, /className:\s*"topic-split-chip"[\s\S]*?className:\s*"topic-pill-title"/);
   assert.match(chatJS, /title:\s*`\$\{top\.title \|\| top\.slug\} \(\$\$\{top\.slug\}\) — click for topic actions`/);
 });
+
+test("app.css defines design tokens and polishes shared console and generative UI components", () => {
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  for (const token of ["--border-subtle", "--shadow-sm", "--shadow-md", "--shadow-btn", "--focus-ring", "--surface-glass"]) {
+    assert.ok(css.includes(token), `expected design token ${token} in app.css`);
+  }
+  assert.match(css, /\.btn\s*\{[^}]*box-shadow:\s*var\(--shadow-btn\);/);
+  assert.match(css, /\.card\s*\{[^}]*border-radius:\s*12px;[^}]*box-shadow:\s*var\(--shadow-sm\);/s);
+  assert.match(css, /\.a2ui-tab-bar\s*\{[^}]*border-radius:\s*10px;[^}]*background:\s*var\(--surface-alt\);/s);
+  assert.match(css, /\.a2ui-metric-ok\s*\{[^}]*background:\s*color-mix\(/s);
+  assert.match(css, /\.a2ui-slider::-webkit-slider-thumb\s*\{[^}]*background:\s*var\(--accent\);/s);
+});
