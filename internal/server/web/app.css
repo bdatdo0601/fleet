@@ -6550,7 +6550,9 @@ html.view-chat .toast-container {
 
 .sessions-drawer-list {
   flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 10px 12px 18px;
   display: flex;
   flex-direction: column;
@@ -6565,6 +6567,7 @@ html.view-chat .toast-container {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .session-drawer-card-waiting {
@@ -6589,30 +6592,84 @@ html.view-chat .toast-container {
 .session-attach-box,
 .session-details-box {
   margin-top: 4px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .session-reply-row {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 6px;
   width: 100%;
+  min-width: 0;
 }
 
+textarea.session-reply-input,
 .session-reply-input {
-  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
-  padding: 5px 9px;
-  font-size: 12.5px;
-  border-radius: 8px;
+  min-height: 54px;
+  max-height: 140px;
+  padding: 8px 11px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  border-radius: 9px;
+  resize: vertical;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.session-reply-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.session-reply-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
 }
 
 .session-reply-send {
   flex: 0 0 auto;
+  margin-left: auto;
+  min-height: 30px;
+  padding: 5px 12px;
+}
+
+.session-details-md {
+  min-width: 0;
+  max-width: 100%;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.session-details-md .chat-h1 { font-size: 15px; }
+.session-details-md .chat-h2 { font-size: 14px; }
+.session-details-md .chat-h3,
+.session-details-md .chat-h4,
+.session-details-md .chat-h5,
+.session-details-md .chat-h6 { font-size: 13px; }
+
+.session-details-md .chat-code-wrap .code-block {
+  font-size: 11.5px;
+  padding: 8px 10px;
 }
 
 .drawer-edge-handle {
@@ -6685,9 +6742,24 @@ html.kb-open .drawer-edge-handle {
     min-height: 36px;
   }
 
+  textarea.session-reply-input,
   .session-reply-input {
     font-size: 16px;
-    min-height: 36px;
+    line-height: 1.4;
+    min-height: 62px;
+    padding: 10px 12px;
+  }
+
+  .session-reply-send {
+    min-height: 40px;
+    padding: 8px 16px;
+    font-size: 13.5px;
+  }
+
+  .session-details-md {
+    padding: 10px 12px;
+    font-size: 13.5px;
+    line-height: 1.55;
   }
 
   .drawer-edge-handle {

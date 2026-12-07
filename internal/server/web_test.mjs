@@ -4334,6 +4334,179 @@ test("createSessionsDrawerPane renders direct inline answer input on waiting_que
   });
 });
 
+test("createSessionsDrawerPane renders markdown details, preserves scroll on details toggle, and uses textarea reply box", async () => {
+  await withMockDOM(async () => {
+    const prevFetch = globalThis.fetch;
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const mem = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+    globalThis.window = {
+      innerWidth: 390,
+      location: { origin: "http://127.0.0.1:7443" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const requests = [];
+    const mdDigest = [
+      "### Summary",
+      "",
+      "- Updated `chat_sessions.js`",
+      "- Checked **mobile** spacing",
+      "",
+      "```js",
+      "console.log('ok');",
+      "```",
+    ].join("\n");
+    const sessionList = [
+      {
+        session_id: "laptop:claude:s1",
+        device: "laptop",
+        harness: "claude",
+        backend: "rex",
+        name: "first-card",
+        repo: "fleet",
+        state: "idle",
+        live: true,
+        last_digest: { turn_number: 1, final_assistant: mdDigest },
+        effective_capabilities: {
+          remote_ui: "claude_remote_control",
+          follow_up_idle: { ok: true, via: "claude_uds" },
+        },
+        updated_at: "2026-12-07T16:10:00Z",
+      },
+      {
+        session_id: "mini:codex:s2",
+        device: "mini",
+        harness: "codex",
+        backend: "rex",
+        name: "second-card",
+        repo: "fleet",
+        state: "idle",
+        live: true,
+        last_digest: { turn_number: 2, final_assistant: "All `tests` passed." },
+        effective_capabilities: {
+          remote_ui: "codex_remote_control",
+          follow_up_idle: { ok: true, via: "codex_queue_resume" },
+        },
+        updated_at: "2026-12-07T16:09:00Z",
+      },
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const jsonResp = (data) => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => JSON.stringify(data),
+      });
+      if (method === "GET" && url === "/v1/sessions") {
+        return jsonResp({ sessions: sessionList });
+      }
+      if (method === "GET" && url === "/v1/devices") {
+        return jsonResp({ devices: [] });
+      }
+      if (method === "GET" && url.includes("kind=transcript")) {
+        return jsonResp({ content: "## Transcript\n\n- **Done** with `renderMarkdownDOM`" });
+      }
+      if (method === "GET" && url.includes("kind=git_diff")) {
+        return jsonResp({ content: "diff --git a/a.js b/a.js\n+ok" });
+      }
+      if (method === "POST" && url.endsWith("/follow-up")) {
+        return jsonResp({ accepted: true, via: "claude_uds", mode: "wake_idle" });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const pane = createSessionsDrawerPane();
+      pane.onActivate();
+      await new Promise((r) => setTimeout(r, 0));
+
+      const listEl = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("sessions-drawer-list"))[0];
+      assert.ok(listEl);
+
+      // Reply input is a textarea with a dedicated actions/hint footer.
+      const replyIn = walkNodes(listEl, (n) => n.classList && n.classList.contains("session-reply-input"))[0];
+      assert.equal(replyIn.tagName, "TEXTAREA");
+      const hintEl = walkNodes(listEl, (n) => n.classList && n.classList.contains("session-reply-hint"))[0];
+      assert.ok(hintEl && hintEl.textContent.includes("will wake"));
+
+      // Plain Enter does not submit; Shift+Enter submits.
+      replyIn.value = "line 1\nline 2";
+      let plainPrevented = false;
+      (replyIn.listeners.get("keydown") || [])[0]({
+        key: "Enter",
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault() { plainPrevented = true; },
+      });
+      assert.equal(plainPrevented, false);
+      assert.equal(requests.some((r) => r.method === "POST"), false);
+
+      let shiftPrevented = false;
+      (replyIn.listeners.get("keydown") || [])[0]({
+        key: "Enter",
+        shiftKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault() { shiftPrevented = true; },
+      });
+      assert.equal(shiftPrevented, true);
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(requests.some((r) => r.method === "POST" && r.body.message === "line 1\nline 2"));
+
+      // Mock scrollTop + getBoundingClientRect to verify scroll position stability on Details toggle.
+      listEl.scrollTop = 220;
+      listEl.getBoundingClientRect = () => ({ top: 100, bottom: 700 });
+      const cardsBefore = walkNodes(listEl, (n) => n.classList && n.classList.contains("session-drawer-card"));
+      assert.equal(cardsBefore.length, 2);
+      cardsBefore[1].getBoundingClientRect = () => ({ top: 260, bottom: 420 });
+
+      const detailsBtn2 = walkNodes(cardsBefore[1], (n) => n.tagName === "BUTTON" && n.textContent === "Details ▾")[0];
+      assert.ok(detailsBtn2);
+      detailsBtn2.click();
+      // Simulate clear() resetting scrollTop to 0 and layout shift on newly rendered card:
+      assert.equal(listEl.scrollTop, 220);
+
+      // Expanded details render last_digest markdown instead of raw <pre>.
+      const detailsBox = walkNodes(listEl, (n) => n.classList && n.classList.contains("session-details-box"))[0];
+      assert.ok(detailsBox);
+      const mdWrap = walkNodes(detailsBox, (n) => n.classList && n.classList.contains("session-details-md"))[0];
+      assert.ok(mdWrap);
+      assert.ok(walkNodes(mdWrap, (n) => n.classList && n.classList.contains("chat-md")).length > 0);
+      assert.ok(walkNodes(mdWrap, (n) => n.classList && n.classList.contains("inline-code") && n.textContent === "tests").length === 1);
+
+      // Final Reply renders markdown; Git Diff renders <pre class="code-block">.
+      const finalBtn = walkNodes(detailsBox, (n) => n.tagName === "BUTTON" && n.textContent === "Final Reply")[0];
+      finalBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(walkNodes(detailsBox, (n) => n.tagName === "H2" && n.textContent === "Transcript").length === 1);
+
+      const diffBtn = walkNodes(detailsBox, (n) => n.tagName === "BUTTON" && n.textContent === "Git Diff")[0];
+      diffBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(walkNodes(detailsBox, (n) => n.tagName === "PRE" && n.classList.contains("code-block") && n.textContent.includes("diff --git")).length === 1);
+
+      pane.destroy();
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
+
 test("sw.js precaches chat_sessions.js and app.css includes drawer-kb-active rule", () => {
   const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
   assert.ok(swJS.includes('"/assets/chat_sessions.js"'), "expected sw.js APP_SHELL to include chat_sessions.js");
@@ -4346,5 +4519,8 @@ test("sw.js precaches chat_sessions.js and app.css includes drawer-kb-active rul
   assert.match(css, /\.drawer-tab-bar/);
   assert.match(css, /\.drawer-edge-handle/);
   assert.match(css, /\.session-reply-input/);
+  assert.match(css, /\.session-reply-actions/);
+  assert.match(css, /\.session-details-md/);
   assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*\.session-reply-input\s*\{[^}]*font-size:\s*16px;/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*\.session-reply-send\s*\{[^}]*min-height:\s*40px;/);
 });
