@@ -530,6 +530,7 @@ function scheduleOverviewBadgeRefresh() {
         state.overview = ov;
         renderTopbar(ov, state.route);
         syncOverviewBadgeCount();
+        window.dispatchEvent(new CustomEvent("fleet-overview-updated", { detail: ov }));
       }
     } catch {
       // non-fatal badge refresh

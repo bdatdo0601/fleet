@@ -37,6 +37,7 @@ type trackedSession struct {
 	rexSession            string
 	rexBlock              string
 	tmuxPane              string
+	remoteURL             string
 	actionSeq             uint64
 	hookSeq               uint64
 	turnStartedAt         time.Time
@@ -102,6 +103,10 @@ func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
 		LiveProgress:   ts.snapshotLiveProgressLocked(),
 		LastDigest:     ts.lastDigest,
 		Artifacts:      arts,
+		RemoteURL:      ts.remoteURL,
+		RexSession:     ts.rexSession,
+		RexBlock:       ts.rexBlock,
+		TmuxPane:       ts.tmuxPane,
 	}
 }
 
@@ -373,6 +378,10 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 		return
 	}
 	harness, backend, cwd, pid, state := ts.harness, ts.backend, ts.cwd, ts.pid, ts.state
+	var claudeProbeTarget *trackedSession
+	if harness == "claude" && ts.remoteURL == "" {
+		claudeProbeTarget = cloneTrackedSession(ts)
+	}
 	d.mu.Unlock()
 
 	closed, agyStatus := d.reconcileSessionLiveness(rawID, harness, backend, pid)
@@ -384,6 +393,7 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	// Refresh artifacts & git diff stat and emit filtered updates on changes.
 	freshArts := d.collectArtifacts(harness, rawID, cwd)
 	_, branch, status, diffStat := CollectGitInfo(ctx, cwd)
+	probedRemoteURL := d.probeClaudeRemoteURL(ctx, claudeProbeTarget)
 
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
@@ -392,6 +402,11 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 		return
 	}
 	prevDiff := cur.gitDiffStat
+	remoteURLChanged := false
+	if probedRemoteURL != "" && cur.remoteURL == "" {
+		cur.remoteURL = probedRemoteURL
+		remoteURLChanged = true
+	}
 	if branch != "" {
 		cur.branch = branch
 	}
@@ -401,6 +416,14 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	cur.artifacts = nextMap
 
 	snap := d.toSnapshot(cur)
+	if remoteURLChanged {
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "remote_url -> " + probedRemoteURL,
+			Payload:   map[string]any{"remote_url": probedRemoteURL},
+		})
+	}
 	for _, a := range changedArts {
 		kind := agents.EventArtifactUpdate
 		if a.Kind == "plan" {
@@ -421,7 +444,15 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 			Payload:   map[string]any{"branch": branch, "diff_stat": diffStat},
 		})
 	}
+	var persistSeq uint64
+	var persistData []byte
+	if remoteURLChanged {
+		persistSeq, persistData = d.snapshotPersistLocked()
+	}
 	d.mu.Unlock()
+	if remoteURLChanged {
+		d.writePersistedSessions(persistSeq, persistData)
+	}
 }
 
 func (d *Daemon) closeTrackedSession(rawID, reason string) {

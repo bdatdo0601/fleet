@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   live_progress_json  TEXT NOT NULL DEFAULT '',
   last_digest_json    TEXT NOT NULL DEFAULT '',
   turn_count          INTEGER NOT NULL DEFAULT 0,
+  remote_url          TEXT NOT NULL DEFAULT '',
+  rex_session         TEXT NOT NULL DEFAULT '',
+  rex_block           TEXT NOT NULL DEFAULT '',
+  tmux_pane           TEXT NOT NULL DEFAULT '',
   started_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
@@ -241,6 +245,10 @@ type Session struct {
 	LiveProgress    *LiveProgress         `json:"live_progress,omitempty"`
 	LastDigest      *TurnDigest           `json:"last_digest,omitempty"`
 	TurnCount       int                   `json:"turn_count"`
+	RemoteURL       string                `json:"remote_url,omitempty"`
+	RexSession      string                `json:"rex_session,omitempty"`
+	RexBlock        string                `json:"rex_block,omitempty"`
+	TmuxPane        string                `json:"tmux_pane,omitempty"`
 	StartedAt       string                `json:"started_at"`
 	UpdatedAt       string                `json:"updated_at"`
 }
@@ -360,9 +368,17 @@ func Open(path string) (*Hub, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := ensureSessionsColumn(db, "live_progress_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		_ = db.Close()
-		return nil, err
+	for _, col := range []struct{ name, def string }{
+		{"live_progress_json", "TEXT NOT NULL DEFAULT ''"},
+		{"remote_url", "TEXT NOT NULL DEFAULT ''"},
+		{"rex_session", "TEXT NOT NULL DEFAULT ''"},
+		{"rex_block", "TEXT NOT NULL DEFAULT ''"},
+		{"tmux_pane", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureSessionsColumn(db, col.name, col.def); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	// On fresh lighthouse startup, mark previously persisted nodes offline until they reconnect over WS.
 	_, _ = db.Exec("UPDATE nodes SET online = 0")

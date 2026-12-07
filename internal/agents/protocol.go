@@ -172,6 +172,10 @@ type SessionSnapshot struct {
 	LiveProgress   *LiveProgress         `json:"live_progress,omitempty"`
 	LastDigest     *TurnDigest           `json:"last_digest,omitempty"`
 	Artifacts      []ArtifactInfo        `json:"artifacts,omitempty"`
+	RemoteURL      string                `json:"remote_url,omitempty"`
+	RexSession     string                `json:"rex_session,omitempty"`
+	RexBlock       string                `json:"rex_block,omitempty"`
+	TmuxPane       string                `json:"tmux_pane,omitempty"`
 }
 
 // NodeSnapshot carries a full reconciled snapshot of all live sessions on a node.

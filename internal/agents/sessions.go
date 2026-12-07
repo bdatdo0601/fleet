@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -42,6 +43,10 @@ type sessionRow struct {
 	liveProgressJSON  string
 	lastDigestJSON    string
 	turnCount         int
+	remoteURL         string
+	rexSession        string
+	rexBlock          string
+	tmuxPane          string
 	startedAt         string
 	updatedAt         string
 }
@@ -49,7 +54,7 @@ type sessionRow struct {
 const sessionCols = "session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch, " +
 	"state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json, " +
 	"title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json, " +
-	"turn_count, started_at, updated_at"
+	"turn_count, remote_url, rex_session, rex_block, tmux_pane, started_at, updated_at"
 
 func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
 	var r sessionRow
@@ -58,7 +63,8 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error
 		&r.pid, &r.cwd, &r.repo, &r.branch, &r.state, &r.stopReason, &r.closeReason,
 		&r.stateChangedAt, &r.pendingActionJSON, &r.capabilitiesJSON,
 		&r.title, &r.name, &r.customName, &r.summary, &r.gitStatus, &r.gitDiffStat,
-		&r.transcriptPath, &r.liveProgressJSON, &r.lastDigestJSON, &r.turnCount, &r.startedAt, &r.updatedAt,
+		&r.transcriptPath, &r.liveProgressJSON, &r.lastDigestJSON, &r.turnCount,
+		&r.remoteURL, &r.rexSession, &r.rexBlock, &r.tmuxPane, &r.startedAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -233,9 +239,25 @@ func rowToSession(r *sessionRow, now time.Time) Session {
 		LiveProgress:    parseLiveProgress(r.liveProgressJSON),
 		LastDigest:      parseDigest(r.lastDigestJSON),
 		TurnCount:       r.turnCount,
+		RemoteURL:       r.remoteURL,
+		RexSession:      r.rexSession,
+		RexBlock:        r.rexBlock,
+		TmuxPane:        r.tmuxPane,
 		StartedAt:       r.startedAt,
 		UpdatedAt:       r.updatedAt,
 	}
+}
+
+func sanitizeRemoteURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 512 {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	return u.String()
 }
 
 func normalizeState(raw string) string {
@@ -347,6 +369,10 @@ func applyExistingSessionRow(row *sessionRow, existing *sessionRow, state string
 	row.gitStatus = cmp.Or(row.gitStatus, existing.gitStatus)
 	row.gitDiffStat = cmp.Or(row.gitDiffStat, existing.gitDiffStat)
 	row.stopReason = cmp.Or(row.stopReason, existing.stopReason)
+	row.remoteURL = cmp.Or(row.remoteURL, existing.remoteURL)
+	row.rexSession = cmp.Or(row.rexSession, existing.rexSession)
+	row.rexBlock = cmp.Or(row.rexBlock, existing.rexBlock)
+	row.tmuxPane = cmp.Or(row.tmuxPane, existing.tmuxPane)
 	if state == "closed" {
 		row.closeReason = cmp.Or(row.closeReason, existing.closeReason)
 	} else {
@@ -421,6 +447,10 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 		gitStatus:      strings.TrimSpace(snap.GitStatus),
 		gitDiffStat:    strings.TrimSpace(snap.GitDiffStat),
 		transcriptPath: strings.TrimSpace(snap.TranscriptPath),
+		remoteURL:      sanitizeRemoteURL(snap.RemoteURL),
+		rexSession:     strings.TrimSpace(snap.RexSession),
+		rexBlock:       strings.TrimSpace(snap.RexBlock),
+		tmuxPane:       strings.TrimSpace(snap.TmuxPane),
 		startedAt:      nowISO,
 		updatedAt:      nowISO,
 		stateChangedAt: nowISO,
@@ -504,8 +534,8 @@ func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
 		   session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch,
 		   state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json,
 		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json,
-		   turn_count, started_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		   turn_count, remote_url, rex_session, rex_block, tmux_pane, started_at, updated_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id) DO UPDATE SET
 		   backend = excluded.backend, full_raw_id = excluded.full_raw_id, pid = excluded.pid,
 		   cwd = excluded.cwd, repo = excluded.repo, branch = excluded.branch,
@@ -515,12 +545,14 @@ func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
 		   custom_name = excluded.custom_name, summary = excluded.summary, git_status = excluded.git_status,
 		   git_diff_stat = excluded.git_diff_stat, transcript_path = excluded.transcript_path,
 		   live_progress_json = excluded.live_progress_json, last_digest_json = excluded.last_digest_json,
-		   turn_count = excluded.turn_count, updated_at = excluded.updated_at`,
+		   turn_count = excluded.turn_count, remote_url = excluded.remote_url,
+		   rex_session = excluded.rex_session, rex_block = excluded.rex_block, tmux_pane = excluded.tmux_pane,
+		   updated_at = excluded.updated_at`,
 		row.sessionID, row.device, row.harness, row.backend, row.rawID, row.fullRawID, row.pid,
 		row.cwd, row.repo, row.branch, row.state, row.stopReason, row.closeReason, row.stateChangedAt,
 		row.pendingActionJSON, row.capabilitiesJSON, row.title, row.name, row.customName, row.summary,
 		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.liveProgressJSON, row.lastDigestJSON, row.turnCount,
-		row.startedAt, row.updatedAt,
+		row.remoteURL, row.rexSession, row.rexBlock, row.tmuxPane, row.startedAt, row.updatedAt,
 	)
 	return err
 }
@@ -693,7 +725,7 @@ func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bo
 	if err != nil {
 		return Session{}, err
 	}
-	if (push.EventKind == EventProgressUpdate || push.Session.LiveProgress != nil) && onProgress != nil {
+	if (push.EventKind == EventProgressUpdate || push.Session.LiveProgress != nil || tr != nil || notifyTurn) && onProgress != nil {
 		onProgress(sess)
 	}
 	if tr != nil && onTr != nil {
