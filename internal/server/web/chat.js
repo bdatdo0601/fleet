@@ -210,8 +210,8 @@ export function classifyChatComposerKey(ev, opts = {}) {
   if (!ev || ev.isComposing || ev.keyCode === 229) {
     return "ignore";
   }
-  if (ev.key === "Enter" && ev.shiftKey) {
-    return "newline";
+  if (ev.key === "Enter" && ev.shiftKey && !ev.altKey) {
+    return "send";
   }
   if (opts.autocompleteOpen) {
     if (ev.key === "ArrowDown") {
@@ -223,14 +223,105 @@ export function classifyChatComposerKey(ev, opts = {}) {
     if (ev.key === "Escape") {
       return "ac_close";
     }
-    if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+    if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey)) {
       return "ac_apply";
     }
   }
-  if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
+  if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey) && !ev.altKey) {
     return "send";
   }
+  if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
+    return "newline";
+  }
   return "ignore";
+}
+
+function normalizeOptimisticMatchContent(raw) {
+  return String(raw || "").trim().replace(/^(?:\/(?:new|auto-approve|autoapprove|yolo|ping|notify|[a-z0-9._-]+)|\$[a-z0-9._-]+)\s+/gi, "").trim();
+}
+
+function optimisticMatchesServerMessage(opt, srv) {
+  if (!opt || !srv || srv.role !== "user") {
+    return false;
+  }
+  if (opt._serverID && srv.id === opt._serverID) {
+    return true;
+  }
+  if (opt._sendState !== "pending") {
+    return false;
+  }
+  if (typeof srv.id !== "number" || srv.id <= (opt._afterMaxServerID || 0)) {
+    return false;
+  }
+  if (opt.topic_id && srv.topic_id && opt.topic_id !== srv.topic_id) {
+    return false;
+  }
+  const optText = String(opt.content || "").trim();
+  const srvText = String(srv.content || "").trim();
+  if (optText === srvText) {
+    return true;
+  }
+  const optNorm = normalizeOptimisticMatchContent(optText);
+  return Boolean(optNorm && optNorm === srvText);
+}
+
+/**
+ * Merge authoritative server messages with locally confirmed and in-flight/failed optimistic messages without duplicates.
+ */
+export function mergeChatMessages(serverMsgs = [], optimisticMsgs = [], confirmedMsgs = null, focusedTopicID = "") {
+  const focus = String(focusedTopicID || "").trim();
+  const base = Array.isArray(serverMsgs) ? serverMsgs.slice() : [];
+  const serverIDs = new Set();
+  for (const m of base) {
+    if (m && typeof m.id === "number" && m.id > 0) {
+      serverIDs.add(m.id);
+    }
+  }
+  if (confirmedMsgs) {
+    const entries = confirmedMsgs instanceof Map ? Array.from(confirmedMsgs.values()) : Array.isArray(confirmedMsgs) ? confirmedMsgs : [];
+    const extras = [];
+    for (const item of entries) {
+      const m = item && item.msg ? item.msg : item;
+      if (!m || typeof m.id !== "number" || m.id <= 0 || serverIDs.has(m.id)) {
+        continue;
+      }
+      if (focus && m.topic_id !== focus) {
+        continue;
+      }
+      serverIDs.add(m.id);
+      extras.push(m);
+    }
+    extras.sort((a, b) => a.id - b.id);
+    base.push(...extras);
+  }
+  const matchedServerIDs = new Set();
+  const pendingOrFailed = [];
+  for (const opt of Array.isArray(optimisticMsgs) ? optimisticMsgs : []) {
+    if (!opt) {
+      continue;
+    }
+    if (focus && opt.topic_id !== focus) {
+      continue;
+    }
+    if (opt._serverID && serverIDs.has(opt._serverID)) {
+      continue;
+    }
+    let matched = false;
+    for (const srv of base) {
+      if (!srv || typeof srv.id !== "number" || matchedServerIDs.has(srv.id)) {
+        continue;
+      }
+      if (optimisticMatchesServerMessage(opt, srv)) {
+        matchedServerIDs.add(srv.id);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      pendingOrFailed.push(opt);
+    }
+  }
+  return [...base, ...pendingOrFailed];
 }
 
 /**
@@ -1511,7 +1602,7 @@ export async function renderChat(main, ctx, sub) {
     className: "chat-input",
     rows: "1",
     disabled: isEventsFeed,
-    title: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Enter to send · Shift+Enter for newline · Tip: $topic, /new, /haiku, /sol",
+    title: isEventsFeed ? "#events is a live zero-token Fleet event feed (read-only)" : "Shift+Enter to send · Enter for newline · Tip: $topic, /new, /haiku, /sol",
     placeholder: isEventsFeed ? "#events is read-only" : "Message assistant…",
   });
   const fileInput = el("input", { type: "file", multiple: true, className: "hidden" });
@@ -1637,7 +1728,7 @@ export async function renderChat(main, ctx, sub) {
   detailSelect.addEventListener("change", () => {
     detailVisibility = saveDetailVisibility(detailSelect.value);
     closeMoreMenu();
-    renderMessages(lastLoadedMsgs, { skipScroll: true });
+    renderTranscript({ skipScroll: true });
     for (const entry of activeStreams.values()) {
       renderStreamWorkAndHeader(entry);
     }
@@ -1662,6 +1753,9 @@ export async function renderChat(main, ctx, sub) {
   let queuedCount = 0;
   let lastLoadedMsgs = [];
   let msgByID = new Map();
+  let optimisticMsgs = [];
+  let optimisticSeq = 0;
+  const confirmedSentMsgs = new Map();
   const activeStreams = new Map();
   const expandedRuns = new Set();
   const routingRevealTimers = new Map();
@@ -3040,8 +3134,18 @@ export async function renderChat(main, ctx, sub) {
       syncModelSelectForActiveView();
       updateGrantPill(msgRes.grant || null);
       lastLoadedMsgs = msgRes.messages || [];
-      msgByID = new Map(lastLoadedMsgs.map((m) => [m.id, m]));
-      renderMessages(lastLoadedMsgs, opts);
+      for (const m of lastLoadedMsgs) {
+        if (m && typeof m.id === "number") {
+          confirmedSentMsgs.delete(m.id);
+        }
+      }
+      for (const [cid, rec] of confirmedSentMsgs) {
+        if (rec && rec.addedAtLoadSeq < seq) {
+          confirmedSentMsgs.delete(cid);
+        }
+      }
+      optimisticMsgs = optimisticMsgs.filter((opt) => !(opt._serverID && lastLoadedMsgs.some((m) => m.id === opt._serverID)));
+      renderTranscript(opts);
       queuedCount = Number(msgRes.queued_count || 0);
       const serverRuns = Array.isArray(msgRes.active_runs) ? msgRes.active_runs : msgRes.active_run ? [msgRes.active_run] : [];
       syncServerActiveRuns(serverRuns);
@@ -3078,6 +3182,85 @@ export async function renderChat(main, ctx, sub) {
     } catch (err) {
       toast(err.message, "error");
     }
+  };
+
+  const maxLoadedServerID = () => {
+    let maxID = 0;
+    for (const m of lastLoadedMsgs) {
+      if (m && typeof m.id === "number" && m.id > maxID) {
+        maxID = m.id;
+      }
+    }
+    for (const cid of confirmedSentMsgs.keys()) {
+      if (typeof cid === "number" && cid > maxID) {
+        maxID = cid;
+      }
+    }
+    return maxID;
+  };
+
+  const removeOptimisticMessage = (clientID) => {
+    optimisticMsgs = optimisticMsgs.filter((m) => m._clientID !== clientID);
+    renderTranscript({ skipScroll: true });
+  };
+
+  const dispatchOptimisticSend = async (optMsg, msgPayloadBase, needsLocation) => {
+    let clientContext = msgPayloadBase.client_context || null;
+    if (needsLocation) {
+      try {
+        const locFix = await acquireQuickLocationForSend();
+        clientContext = buildClientContextPayload({
+          optIn: loadLocationOptIn(),
+          cached: locFix,
+          precision: locationPrecision,
+          timezone: browserTimezone(),
+        });
+      } catch {
+        clientContext = buildClientContextPayload({ optIn: false, timezone: browserTimezone() });
+      }
+    }
+    const msgPayload = { ...msgPayloadBase };
+    if (clientContext) {
+      msgPayload.client_context = clientContext;
+    }
+    try {
+      const res = await api("POST", "/v1/assistant/messages", msgPayload);
+      const serverMsg = res && res.message;
+      if (serverMsg && typeof serverMsg.id === "number" && serverMsg.id > 0) {
+        optMsg._serverID = serverMsg.id;
+        confirmedSentMsgs.set(serverMsg.id, { msg: serverMsg, addedAtLoadSeq: channelLoadSeq });
+        optimisticMsgs = optimisticMsgs.filter((m) => m._clientID !== optMsg._clientID);
+        renderTranscript({ forceScrollBottom: true });
+      } else {
+        optimisticMsgs = optimisticMsgs.filter((m) => m._clientID !== optMsg._clientID);
+        await loadChannelData({ forceScrollBottom: true });
+      }
+    } catch (err) {
+      optMsg._sendState = "failed";
+      optMsg._sendError = (err && err.message) || "Failed to send";
+      optMsg._retryPayload = msgPayload;
+      renderTranscript({ skipScroll: true });
+      toast(optMsg._sendError, "error");
+    }
+  };
+
+  const retryOptimisticMessage = async (optMsg) => {
+    if (!optMsg || optMsg._sendState === "pending") {
+      return;
+    }
+    optMsg._sendState = "pending";
+    optMsg._sendError = "";
+    optMsg._afterMaxServerID = maxLoadedServerID();
+    renderTranscript({ skipScroll: true });
+    const payload = optMsg._retryPayload || {
+      channel: optMsg.channel_id || activeChannel,
+      content: optMsg.content || "",
+      model: optMsg._retryModel || modelSelect.value,
+      file_ids: optMsg._retryFileIDs || [],
+      topic_id: optMsg.topic_id || "",
+      reply_to_id: optMsg.reply_to_id || 0,
+    };
+    await dispatchOptimisticSend(optMsg, payload, !optMsg._retryPayload);
   };
 
   const sendMessage = async (overrideText = null) => {
@@ -3119,55 +3302,45 @@ export async function renderChat(main, ctx, sub) {
       hideAutocomplete();
       resizeComposer();
     }
-    let clientContext = null;
-    try {
-      const locFix = await acquireQuickLocationForSend();
-      clientContext = buildClientContextPayload({
-        optIn: loadLocationOptIn(),
-        cached: locFix,
-        precision: locationPrecision,
-        timezone: browserTimezone(),
-      });
-    } catch {
-      clientContext = buildClientContextPayload({ optIn: false, timezone: browserTimezone() });
+    const targetTopicID = focusedTopicID || (prevReply && prevReply.topicId) || "";
+    const targetReplyToID = (prevReply && prevReply.msgId) || 0;
+    const clientID = `opt-${++optimisticSeq}-${Date.now()}`;
+    const optFiles = prevFiles.map((f) => ({
+      ...f,
+      url: f.url || `/v1/assistant/files/${f.id}`,
+    }));
+    const optMsg = {
+      id: clientID,
+      _clientID: clientID,
+      _sendState: "pending",
+      _sendError: "",
+      _afterMaxServerID: maxLoadedServerID(),
+      _retryFileIDs: fileIDs,
+      _retryModel: modelSelect.value,
+      role: "user",
+      channel_id: activeChannel,
+      topic_id: targetTopicID,
+      reply_to_id: targetReplyToID,
+      content: text,
+      source: "web",
+      created_at: new Date().toISOString(),
+      widgets: optFiles.length > 0 ? [{ kind: "files", data: { files: optFiles } }] : undefined,
+    };
+    optimisticMsgs = [...optimisticMsgs, optMsg];
+    renderTranscript({ forceScrollBottom: true });
+
+    const msgPayloadBase = {
+      channel: activeChannel,
+      content: text,
+      model: modelSelect.value,
+      file_ids: fileIDs,
+      topic_id: targetTopicID,
+      reply_to_id: targetReplyToID,
+    };
+    if (sandboxMode !== "auto") {
+      msgPayloadBase.sandbox_mode = sandboxMode;
     }
-    try {
-      const msgPayload = {
-        channel: activeChannel,
-        content: text,
-        model: modelSelect.value,
-        file_ids: fileIDs,
-        topic_id: focusedTopicID || (prevReply && prevReply.topicId) || "",
-        reply_to_id: (prevReply && prevReply.msgId) || 0,
-      };
-      if (sandboxMode !== "auto") {
-        msgPayload.sandbox_mode = sandboxMode;
-      }
-      if (clientContext) {
-        msgPayload.client_context = clientContext;
-      }
-      await api("POST", "/v1/assistant/messages", msgPayload);
-    } catch (err) {
-      if (isComposer) {
-        if (!inputEl.value) {
-          inputEl.value = prevRaw;
-        }
-        const seen = new Set(pendingFiles.map((f) => f.id));
-        const restored = [];
-        for (const f of prevFiles) {
-          if (!seen.has(f.id)) {
-            seen.add(f.id);
-            restored.push(f);
-          }
-        }
-        pendingFiles = [...restored, ...pendingFiles];
-        replyTarget = prevReply;
-        renderPendingFiles();
-        renderReplyChip();
-        resizeComposer();
-      }
-      toast(err.message, "error");
-    }
+    await dispatchOptimisticSend(optMsg, msgPayloadBase, true);
   };
 
   let openPopoverCleanup = null;
@@ -3279,12 +3452,15 @@ export async function renderChat(main, ctx, sub) {
   };
 
   const renderedMsgs = new Map();
+  const messageDOMKey = (m, i) => (m && m._clientID ? `client:${m._clientID}` : m && m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`);
   const buildMessageBubble = (m) => {
     const isUser = m.role === "user";
+    const sendState = m._sendState || "";
     const hasHTMLWidget = Array.isArray(m.widgets) && m.widgets.some((w) => w && (w.kind === "html" || w.kind === "a2ui"));
+    const stateClass = sendState === "pending" ? " chat-msg-pending" : sendState === "failed" ? " chat-msg-failed" : "";
     const bubble = el("div", {
-      className: `chat-msg ${isUser ? "chat-msg-user" : "chat-msg-assistant"}${hasHTMLWidget ? " chat-msg-has-widget" : ""}`,
-      dataset: { msgId: String(m.id || "") },
+      className: `chat-msg ${isUser ? "chat-msg-user" : "chat-msg-assistant"}${hasHTMLWidget ? " chat-msg-has-widget" : ""}${stateClass}`,
+      dataset: m._clientID ? { clientMsgId: String(m._clientID) } : { msgId: String(m.id || "") },
     });
     const top = m.topic_id ? topicByID.get(m.topic_id) : null;
     const topicPillEl =
@@ -3308,7 +3484,7 @@ export async function renderChat(main, ctx, sub) {
           })()
         : null;
     const replyBtn =
-      !isEventsFeed && m.id
+      !isEventsFeed && !sendState && typeof m.id === "number" && m.id > 0
         ? el("button", {
             type: "button",
             className: "chat-reply-btn",
@@ -3488,7 +3664,40 @@ export async function renderChat(main, ctx, sub) {
     }
     const footer = formatMessageFooter(m, { includeIdentity: isUser });
     if (isUser) {
-      if (footer || replyBtn) {
+      if (m._sendState === "pending") {
+        bubble.appendChild(
+          el(
+            "div",
+            { className: "chat-msg-foot-row" },
+            el("div", { className: "chat-msg-footer chat-msg-send-status mono", text: "Sending…" }),
+          ),
+        );
+      } else if (m._sendState === "failed") {
+        const failLabel = m._sendError ? `Failed: ${m._sendError}` : "Failed to send";
+        bubble.appendChild(
+          el(
+            "div",
+            { className: "chat-msg-foot-row chat-msg-fail-row" },
+            el("div", { className: "chat-msg-footer chat-msg-send-status chat-msg-send-failed mono", text: failLabel, title: failLabel }),
+            el(
+              "div",
+              { className: "chat-msg-fail-actions" },
+              el("button", {
+                type: "button",
+                className: "btn btn-sm chat-msg-fail-btn",
+                text: "Retry",
+                onclick: () => void retryOptimisticMessage(m),
+              }),
+              el("button", {
+                type: "button",
+                className: "btn btn-sm btn-ghost chat-msg-fail-btn",
+                text: "Remove",
+                onclick: () => removeOptimisticMessage(m._clientID),
+              }),
+            ),
+          ),
+        );
+      } else if (footer || replyBtn) {
         bubble.appendChild(
           el(
             "div",
@@ -3518,6 +3727,8 @@ export async function renderChat(main, ctx, sub) {
       m.reply_to_id || 0,
       m.source || "",
       m.created_at || "",
+      m._sendState || "",
+      m._sendError || "",
       top ? `${top.title}:${top.attention_state}:${top.status}:${Boolean(top.needs_user)}` : "",
       m.model || "",
       m.prompt_tokens || 0,
@@ -3540,13 +3751,13 @@ export async function renderChat(main, ctx, sub) {
       msgItemsEl,
       renderedMsgs,
       messages,
-      (m, i) => (m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`),
+      messageDOMKey,
       messageRenderKey,
       (m) => buildMessageBubble(m),
     );
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
-      const id = m.id !== undefined && m.id !== null ? `id:${m.id}` : `idx:${i}`;
+      const id = messageDOMKey(m, i);
       const rec = renderedMsgs.get(id);
       if (!rec) {
         continue;
@@ -3578,6 +3789,12 @@ export async function renderChat(main, ctx, sub) {
     if (shouldScroll) {
       scrollMessagesToBottom();
     }
+  };
+
+  const renderTranscript = (opts = {}) => {
+    const merged = mergeChatMessages(lastLoadedMsgs, optimisticMsgs, confirmedSentMsgs, focusedTopicID);
+    msgByID = new Map(merged.filter((m) => typeof m.id === "number" && m.id > 0).map((m) => [m.id, m]));
+    renderMessages(merged, opts);
   };
 
   // --- `$topic` Autocomplete ---
@@ -3728,6 +3945,8 @@ export async function renderChat(main, ctx, sub) {
           onclick: async () => {
             try {
               await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/reset`, { clear_history: true });
+              optimisticMsgs = [];
+              confirmedSentMsgs.clear();
               clearAllStreams();
               focusedTopicID = "";
               localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
@@ -4191,6 +4410,10 @@ export async function renderChat(main, ctx, sub) {
           });
         } else {
           if (type === "channel_reset" || (!tid && activeStreams.size === 1)) {
+            if (type === "channel_reset") {
+              optimisticMsgs = [];
+              confirmedSentMsgs.clear();
+            }
             clearAllStreams();
           } else if (tid) {
             clearStreamEntry(tid);

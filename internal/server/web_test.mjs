@@ -55,9 +55,11 @@ import {
   formatModelOverrideLabel,
   formatSandboxModeLabel,
   formatToolDuration,
+  mergeChatMessages,
   nextSandboxMode,
   parseChatSub,
   reconcileMessageNodes,
+  renderChat,
   renderSandboxRunCard,
   renderToolStepsDisclosure,
   renderWidgetNode,
@@ -1475,12 +1477,12 @@ test("parseChatSub extracts channel, topic, and message deep-link params", () =>
 });
 
 test("classifyChatComposerKey handles Enter, Shift+Enter, autocomplete, modifiers, and IME", () => {
-  // Normal Enter sends, Shift+Enter inserts newline.
-  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: false }), "send");
-  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true }), "newline");
+  // Plain Enter inserts newline; Shift+Enter sends.
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: false }), "newline");
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true }), "send");
 
-  // Shift+Enter still inserts newline even when topic autocomplete is open.
-  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true }, { autocompleteOpen: true }), "newline");
+  // Shift+Enter still sends even when topic autocomplete is open; plain Enter applies autocomplete.
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true }, { autocompleteOpen: true }), "send");
   assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: false }, { autocompleteOpen: true }), "ac_apply");
   assert.equal(classifyChatComposerKey({ key: "Tab", shiftKey: false }, { autocompleteOpen: true }), "ac_apply");
   assert.equal(classifyChatComposerKey({ key: "ArrowDown" }, { autocompleteOpen: true }), "ac_next");
@@ -1498,8 +1500,36 @@ test("classifyChatComposerKey handles Enter, Shift+Enter, autocomplete, modifier
   assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true, isComposing: true }), "ignore");
   assert.equal(classifyChatComposerKey({ key: "Enter", keyCode: 229 }), "ignore");
   assert.equal(classifyChatComposerKey({ key: "Enter", altKey: true }), "ignore");
+  assert.equal(classifyChatComposerKey({ key: "Enter", shiftKey: true, altKey: true }), "ignore");
   assert.equal(classifyChatComposerKey({ key: "Enter", ctrlKey: true }), "send");
   assert.equal(classifyChatComposerKey({ key: "Enter", metaKey: true }), "send");
+
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  assert.ok(chatJS.includes("Shift+Enter to send · Enter for newline"), "expected composer tooltip to match swapped keybind");
+});
+
+test("mergeChatMessages preserves optimistic pending/failed messages and avoids duplicates", () => {
+  const srv1 = { id: 10, role: "user", content: "earlier", topic_id: "t1" };
+  const opt1 = { id: "opt-1", _clientID: "opt-1", _sendState: "pending", _afterMaxServerID: 10, role: "user", content: "hello", topic_id: "t1" };
+  const opt2 = { id: "opt-2", _clientID: "opt-2", _sendState: "pending", _afterMaxServerID: 10, role: "user", content: "hello", topic_id: "t1" };
+
+  // Both pending messages stay visible before server echoes them.
+  assert.equal(mergeChatMessages([srv1], [opt1, opt2], null, "t1").length, 3);
+
+  // If SSE reloads serverMsgs with one echoed "hello", only one pending duplicate is suppressed (1-to-1).
+  const srvEcho1 = { id: 11, role: "user", content: "hello", topic_id: "t1" };
+  const mergedMid = mergeChatMessages([srv1, srvEcho1], [opt1, opt2], null, "t1");
+  assert.equal(mergedMid.length, 3);
+  assert.equal(mergedMid[1].id, 11);
+  assert.equal(mergedMid[2]._clientID, "opt-2");
+
+  // Confirmed map restores a newly sent message if a stale GET resolves without it.
+  const confirmed = new Map([[12, { msg: { id: 12, role: "user", content: "confirmed", topic_id: "t1" }, addedAtLoadSeq: 1 }]]);
+  const staleMerged = mergeChatMessages([srv1], [], confirmed, "t1");
+  assert.deepEqual(staleMerged.map((m) => m.id), [10, 12]);
+
+  // Topic filtering excludes optimistic/confirmed messages from other topics.
+  assert.deepEqual(mergeChatMessages([srv1], [opt1], confirmed, "t2").map((m) => m.id), [10]);
 });
 
 test("computeComposerHeight resets on empty, adds border-box offset, and clamps at maxHeight", () => {
@@ -2852,4 +2882,192 @@ test("app.css defines design tokens and polishes shared console and generative U
   assert.match(css, /\.a2ui-tab-bar\s*\{[^}]*border-radius:\s*10px;[^}]*background:\s*var\(--surface-alt\);/s);
   assert.match(css, /\.a2ui-metric-ok\s*\{[^}]*background:\s*color-mix\(/s);
   assert.match(css, /\.a2ui-slider::-webkit-slider-thumb\s*\{[^}]*background:\s*var\(--accent\);/s);
+});
+
+test("renderChat displays optimistic pending user bubble immediately, reconciles on server confirm, and supports retry/remove on failure", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.documentElement.style.setProperty = () => {};
+    doc.body = doc.createElement("body");
+    doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    const winListeners = new Map();
+    globalThis.window = {
+      innerWidth: 420,
+      innerHeight: 800,
+      location: { hash: "#chat/general" },
+      addEventListener: (t, fn) => {
+        if (!winListeners.has(t)) winListeners.set(t, []);
+        winListeners.get(t).push(fn);
+      },
+      removeEventListener: (t, fn) => {
+        const list = winListeners.get(t) || [];
+        winListeners.set(t, list.filter((f) => f !== fn));
+      },
+      scrollTo: () => {},
+      navigator: {},
+    };
+
+    const serverMessages = [];
+    let nextMsgID = 100;
+    let deferredPost = null;
+    let postBehavior = "defer";
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(body),
+      });
+      if (method === "GET" && url === "/v1/assistant/channels") {
+        return jsonResp(200, { channels: [{ id: "general", title: "General" }] });
+      }
+      if (method === "GET" && url === "/v1/assistant/status") {
+        return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
+        return jsonResp(200, { channel: "general", messages: serverMessages.slice(), topics: [], active_runs: [], queued_count: 0 });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/approvals")) {
+        return jsonResp(200, { approvals: [] });
+      }
+      if (method === "GET" && url === "/v1/assistant/location") {
+        return jsonResp(200, { available: false });
+      }
+      if (method === "POST" && url === "/v1/assistant/messages") {
+        const body = JSON.parse(init.body || "{}");
+        if (postBehavior === "fail") {
+          return jsonResp(502, { error: "upstream timeout" });
+        }
+        const confirm = () => {
+          const saved = {
+            id: ++nextMsgID,
+            channel_id: body.channel || "general",
+            topic_id: body.topic_id || "",
+            role: "user",
+            content: body.content,
+            source: "web",
+            created_at: "2026-12-07T05:00:00Z",
+          };
+          serverMessages.push(saved);
+          return jsonResp(202, { message: saved, event: { id: 1 } });
+        };
+        if (postBehavior === "defer") {
+          return new Promise((resolve) => {
+            deferredPost = () => resolve(confirm());
+          });
+        }
+        return confirm();
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const main = doc.createElement("main");
+      const ac = new AbortController();
+      await renderChat(main, { signal: ac.signal }, "general");
+
+      const textarea = main.querySelector(".chat-input");
+      const msgItems = main.querySelector(".chat-msg-group");
+      assert.ok(textarea && msgItems, "expected chat composer and message container");
+
+      // Plain Enter does NOT submit.
+      textarea.value = "hello line 1";
+      let enterPrevented = false;
+      for (const fn of textarea.listeners.get("keydown") || []) {
+        fn({ key: "Enter", shiftKey: false, preventDefault() { enterPrevented = true; } });
+      }
+      assert.equal(enterPrevented, false, "plain Enter must not prevent newline");
+      assert.equal(msgItems.children.length, 0);
+
+      // Shift+Enter sends and appends optimistic pending bubble BEFORE POST resolves.
+      textarea.value = "hello optimistic";
+      let shiftPrevented = false;
+      for (const fn of textarea.listeners.get("keydown") || []) {
+        fn({ key: "Enter", shiftKey: true, preventDefault() { shiftPrevented = true; } });
+      }
+      assert.equal(shiftPrevented, true, "Shift+Enter must prevent default and send");
+      assert.equal(textarea.value, "");
+
+      // Allow microtasks up to fetch start so deferredPost is registered, while POST is still pending.
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(msgItems.children.length, 1, "expected optimistic message to appear immediately while POST is pending");
+      assert.ok(msgItems.children[0].classList.contains("chat-msg-pending"));
+      assert.match(msgItems.children[0].textContent, /hello optimistic/);
+      assert.match(msgItems.children[0].textContent, /Sending…/);
+
+      // Resolve POST and verify optimistic bubble transitions to confirmed without duplicate.
+      deferredPost();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(msgItems.children.length, 1, "expected no duplicate after server confirm");
+      assert.equal(msgItems.children[0].classList.contains("chat-msg-pending"), false);
+      assert.equal(msgItems.children[0].dataset.msgId, "101");
+
+      // Failing send shows failed state with Retry and Remove; Retry succeeds cleanly.
+      postBehavior = "fail";
+      textarea.value = "retry me";
+      for (const fn of textarea.listeners.get("keydown") || []) {
+        fn({ key: "Enter", shiftKey: true, preventDefault() {} });
+      }
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(msgItems.children.length, 2);
+      const failedNode = msgItems.children[1];
+      assert.ok(failedNode.classList.contains("chat-msg-failed"));
+      assert.match(failedNode.textContent, /upstream timeout/);
+
+      // Click Retry now with immediate success.
+      postBehavior = "ok";
+      const failBtns = walkNodes(failedNode, (n) => n.tagName === "BUTTON" && n.classList.contains("chat-msg-fail-btn"));
+      assert.equal(failBtns.length, 2);
+      failBtns[0].click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(msgItems.children.length, 2, "expected retried message to confirm without duplicate");
+      assert.equal(msgItems.children[1].classList.contains("chat-msg-failed"), false);
+      assert.equal(msgItems.children[1].dataset.msgId, "102");
+
+      // Failing send can also be removed cleanly.
+      postBehavior = "fail";
+      textarea.value = "drop me";
+      for (const fn of textarea.listeners.get("keydown") || []) {
+        fn({ key: "Enter", shiftKey: true, preventDefault() {} });
+      }
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(msgItems.children.length, 3);
+      const removeBtn = walkNodes(msgItems.children[2], (n) => n.tagName === "BUTTON" && n.textContent === "Remove")[0];
+      assert.ok(removeBtn);
+      removeBtn.click();
+      assert.equal(msgItems.children.length, 2);
+
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+      }
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+      globalThis.fetch = prevFetch;
+    }
+  });
 });
