@@ -309,7 +309,7 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
     card.appendChild(el("div", { className: "gen-widget-title", text: title }));
   }
   if (!surfaceData || typeof surfaceData !== "object") {
-    card.appendChild(el("div", { className: "small muted", text: "Invalid A2UI surface" }));
+    card.appendChild(el("div", { className: "a2ui-empty", text: "Invalid A2UI surface" }));
     return card;
   }
 
@@ -322,7 +322,7 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
   }
   const rootID = String(surfaceData.root || (rawComps[0] && rawComps[0].id) || "");
   if (!rootID || !byID.has(rootID)) {
-    card.appendChild(el("div", { className: "small muted", text: "Empty A2UI surface" }));
+    card.appendChild(el("div", { className: "a2ui-empty", text: "Empty A2UI surface" }));
     return card;
   }
 
@@ -343,7 +343,46 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
     fn();
   };
 
-  const renderComponent = (compID, scopeItem = undefined, visiting = new Set()) => {
+  const componentKind = (compID) => {
+    const c = byID.get(String(compID || ""));
+    return c ? String(c.component || c.type || "").trim() : "";
+  };
+
+  const findDuplicateTitleID = (rootCompID) => {
+    const normTitle = String(title || "").trim().toLowerCase();
+    if (!normTitle) return "";
+    const rootComp = byID.get(String(rootCompID || ""));
+    if (!rootComp || String(rootComp.component || rootComp.type || "").trim() !== "Card") {
+      return "";
+    }
+    let candidateID = "";
+    if (rootComp.child) {
+      const inner = byID.get(String(rootComp.child));
+      const innerKind = inner ? String(inner.component || inner.type || "").trim() : "";
+      if (innerKind === "Column" && Array.isArray(inner.children) && inner.children.length > 0) {
+        candidateID = String(inner.children[0] || "");
+      } else {
+        candidateID = String(rootComp.child);
+      }
+    } else if (Array.isArray(rootComp.children) && rootComp.children.length > 0) {
+      candidateID = String(rootComp.children[0] || "");
+    }
+    if (!candidateID) return "";
+    const cand = byID.get(candidateID);
+    if (!cand || String(cand.component || cand.type || "").trim() !== "Text") {
+      return "";
+    }
+    const rawTxt = typeof cand.text === "string"
+      ? cand.text
+      : cand.text && typeof cand.text === "object"
+        ? cand.text.literalString ?? cand.text.literal ?? ""
+        : "";
+    return String(rawTxt || "").trim().toLowerCase() === normTitle ? candidateID : "";
+  };
+
+  const duplicateTitleID = findDuplicateTitleID(rootID);
+
+  const renderComponent = (compID, scopeItem = undefined, visiting = new Set(), isSurfaceRoot = false) => {
     const id = String(compID || "");
     if (!id || !byID.has(id)) {
       return el("span", { className: "small muted", text: id ? `[missing ${id}]` : "" });
@@ -364,17 +403,23 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
         const box = el("div", { className: cls.join(" ") });
         const children = Array.isArray(comp.children) ? comp.children : [];
         for (const cid of children) {
+          if (duplicateTitleID && String(cid) === duplicateTitleID) continue;
           box.appendChild(renderComponent(cid, scopeItem, nextVisiting));
         }
         return box;
       }
 
       case "Row": {
+        const children = Array.isArray(comp.children) ? comp.children : [];
         const cls = ["a2ui-row"];
+        if (children.length > 0 && children.every((cid) => componentKind(cid) === "Metric")) {
+          cls.push("a2ui-metrics-row");
+        } else if (children.length > 0 && children.every((cid) => componentKind(cid) === "Button")) {
+          cls.push("a2ui-actions-row");
+        }
         if (comp.align) cls.push(`a2ui-align-${String(comp.align).toLowerCase()}`);
         if (comp.justify) cls.push(`a2ui-justify-${String(comp.justify).toLowerCase()}`);
         const box = el("div", { className: cls.join(" ") });
-        const children = Array.isArray(comp.children) ? comp.children : [];
         for (const cid of children) {
           box.appendChild(renderComponent(cid, scopeItem, nextVisiting));
         }
@@ -383,11 +428,20 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
 
       case "Card": {
         const tone = comp.tone ? normalizeTone(comp.tone) : "";
-        const box = el("div", { className: tone ? `a2ui-card a2ui-card-${tone}` : "a2ui-card" });
+        const cls = ["a2ui-card"];
+        if (tone) {
+          cls.push(`a2ui-card-${tone}`);
+        } else if (isSurfaceRoot) {
+          cls.push("a2ui-card-flat");
+        }
+        const box = el("div", { className: cls.join(" ") });
         if (comp.child) {
-          box.appendChild(renderComponent(comp.child, scopeItem, nextVisiting));
+          if (!(duplicateTitleID && String(comp.child) === duplicateTitleID)) {
+            box.appendChild(renderComponent(comp.child, scopeItem, nextVisiting));
+          }
         } else if (Array.isArray(comp.children)) {
           for (const cid of comp.children) {
+            if (duplicateTitleID && String(cid) === duplicateTitleID) continue;
             box.appendChild(renderComponent(cid, scopeItem, nextVisiting));
           }
         }
@@ -398,6 +452,10 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
         const box = el("div", { className: "a2ui-list" });
         const ch = comp.children;
         if (Array.isArray(ch)) {
+          if (ch.length === 0) {
+            box.appendChild(el("div", { className: "a2ui-empty", text: "No items" }));
+            return box;
+          }
           for (const cid of ch) {
             box.appendChild(renderComponent(cid, scopeItem, nextVisiting));
           }
@@ -410,7 +468,7 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
             while (box.firstChild) box.removeChild(box.firstChild);
             const items = resolveA2UIPointer(dataModel, listPath, scopeItem);
             if (!Array.isArray(items) || items.length === 0) {
-              box.appendChild(el("div", { className: "small muted", text: "(empty)" }));
+              box.appendChild(el("div", { className: "a2ui-empty", text: "No items" }));
               return;
             }
             for (const item of items) {
@@ -425,7 +483,7 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
       case "Tabs": {
         const tabs = Array.isArray(comp.tabItems) ? comp.tabItems : Array.isArray(comp.tabs) ? comp.tabs : [];
         if (tabs.length === 0) {
-          return el("div", { className: "small muted", text: "(no tabs)" });
+          return el("div", { className: "a2ui-empty", text: "No tabs" });
         }
         if (!activeTabs.has(id)) {
           activeTabs.set(id, 0);
@@ -522,7 +580,7 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
         const rawSrc = scalarText(resolveA2UIValue(comp.url ?? comp.src, dataModel, scopeItem));
         const alt = scalarText(resolveA2UIValue(comp.alt || comp.description || "image", dataModel, scopeItem));
         if (!isSafeA2UIImageURL(rawSrc)) {
-          return el("div", { className: "small muted", text: "[blocked image URL]" });
+          return el("div", { className: "a2ui-empty", text: "[blocked image URL]" });
         }
         return el("img", { className: "a2ui-image", src: rawSrc, alt, loading: "lazy" });
       }
@@ -573,6 +631,9 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
               kv.appendChild(el("div", { className: "kv-value", text: scalarText(resolveA2UIValue(v, dataModel, scopeItem)) }));
             }
           }
+          if (!kv.firstChild) {
+            kv.appendChild(el("div", { className: "a2ui-empty", text: "No details" }));
+          }
         });
         return kv;
       }
@@ -596,8 +657,13 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
             tbl.appendChild(thead);
           }
           const tbody = el("tbody");
+          if (rows.length === 0) {
+            const colSpan = Math.max(cols.length, 1);
+            tbody.appendChild(el("tr", null, el("td", { colspan: colSpan, className: "a2ui-table-empty", text: "No rows" })));
+          }
           for (const row of rows) {
-            const tr = el("tr", { className: comp.rowAction ? "a2ui-table-row-clickable" : "" });
+            const clickable = Boolean(comp.rowAction && sendPromptFn);
+            const tr = el("tr", clickable ? { className: "a2ui-table-row-clickable", tabindex: "0", role: "button" } : {});
             if (Array.isArray(row)) {
               for (const cellVal of row) {
                 tr.appendChild(el("td", { text: scalarText(resolveA2UIValue(cellVal, dataModel, scopeItem)) }));
@@ -607,10 +673,17 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
                 tr.appendChild(el("td", { text: scalarText(resolveA2UIValue(row[col.key], dataModel, row)) }));
               }
             }
-            if (comp.rowAction && sendPromptFn) {
-              tr.addEventListener("click", () => {
+            if (clickable) {
+              const triggerRow = () => {
                 const prompt = formatA2UIActionPrompt(comp.rowAction, dataModel, row);
                 if (prompt) sendPromptFn(prompt);
+              };
+              tr.addEventListener("click", triggerRow);
+              tr.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                  ev.preventDefault();
+                  triggerRow();
+                }
               });
             }
             tbody.appendChild(tr);
@@ -718,6 +791,10 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
           const cur = resolveA2UIValue(comp.value, dataModel, scopeItem);
           const curArr = Array.isArray(cur) ? cur.map(String) : cur !== undefined && cur !== null ? [String(cur)] : [];
           while (group.firstChild) group.removeChild(group.firstChild);
+          if (opts.length === 0) {
+            group.appendChild(el("div", { className: "a2ui-empty", text: "No options" }));
+            return;
+          }
           for (const opt of opts) {
             const optVal = typeof opt === "string" ? opt : String(opt.value ?? opt.label ?? "");
             const optLbl = typeof opt === "string" ? opt : scalarText(resolveA2UIValue(opt.label ?? opt.value ?? "", dataModel, scopeItem));
@@ -810,6 +887,6 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
     }
   };
 
-  card.appendChild(renderComponent(rootID));
+  card.appendChild(renderComponent(rootID, undefined, new Set(), true));
   return card;
 }
