@@ -1,4 +1,4 @@
-import { api, badge, clear, el, formatDuration, relTime, section, state, toast } from "./lib.js";
+import { api, badge, clear, el, formatDuration, isUserActivelyViewing, relTime, section, sendReadReceipt, state, syncWebPresence, toast } from "./lib.js";
 import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
 import { renderNotifyJobsSection } from "./notify_jobs.js";
 
@@ -556,6 +556,18 @@ export async function renderInbox(container, ctx, sub = "") {
   let refreshTimer = null;
   let pollTimer = null;
   let loadSeq = 0;
+  let lastFilteredApprovals = [];
+  syncWebPresence();
+
+  const emitVisibleInboxReceipts = () => {
+    if (!isUserActivelyViewing() || activeTab === "notify" || lastFilteredApprovals.length === 0) {
+      return;
+    }
+    const approvalIDs = lastFilteredApprovals.map((a) => a && a.id).filter(Boolean);
+    if (approvalIDs.length > 0) {
+      void sendReadReceipt({ approvalIDs });
+    }
+  };
 
   const loadFeed = async (showErr = true) => {
     const seq = ++loadSeq;
@@ -647,9 +659,11 @@ export async function renderInbox(container, ctx, sub = "") {
     );
 
     if (activeTab === "notify") {
+      lastFilteredApprovals = [];
       container.appendChild(renderNotifyJobsSection(filtered.notifyJobs, filtered.retiredNotifyJobs, refreshAfterAction));
       return;
     }
+    lastFilteredApprovals = filtered.approvals;
 
     const hasAny =
       filtered.approvals.length > 0 ||
@@ -709,6 +723,7 @@ export async function renderInbox(container, ctx, sub = "") {
         ),
       );
     }
+    emitVisibleInboxReceipts();
   };
 
   const onSSE = (ev) => {
@@ -741,9 +756,11 @@ export async function renderInbox(container, ctx, sub = "") {
   }, 30000);
 
   window.addEventListener("fleet-sse", onSSE);
+  window.addEventListener("fleet-user-active", emitVisibleInboxReceipts);
   document.addEventListener("visibilitychange", onVisibility);
   const cleanup = () => {
     window.removeEventListener("fleet-sse", onSSE);
+    window.removeEventListener("fleet-user-active", emitVisibleInboxReceipts);
     document.removeEventListener("visibilitychange", onVisibility);
     if (refreshTimer) {
       clearTimeout(refreshTimer);

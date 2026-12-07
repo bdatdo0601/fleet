@@ -1,4 +1,4 @@
-import { api, badge, clear, closeModal, confirmDialog, copyText, el, field, formatBytes, openModal, state, svgIcon, toast } from "./lib.js";
+import { api, badge, clear, closeModal, confirmDialog, copyText, el, field, formatBytes, isUserActivelyViewing, openModal, sendReadReceipt, state, svgIcon, syncWebPresence, toast } from "./lib.js";
 import {
   buildClientContextPayload,
   clearCachedLocation,
@@ -1666,6 +1666,8 @@ export async function renderChat(main, ctx, sub) {
   } else if (!isEventsFeed && parsedSub.topicId) {
     localStorage.setItem(`fleet_chat_topic:${activeChannel}`, parsedSub.topicId);
   }
+  state.activeChatTopic = focusedTopicID;
+  syncWebPresence();
   let topicModelPatchSeq = 0;
   const pendingTopicModelPatch = new Map();
   const syncModelSelectForActiveView = () => {
@@ -3046,6 +3048,10 @@ export async function renderChat(main, ctx, sub) {
     }
 
     topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+    if (state.activeChatTopic !== focusedTopicID) {
+      state.activeChatTopic = focusedTopicID;
+      syncWebPresence();
+    }
     syncStreamBubblesBox();
     renderActivityStrip();
 
@@ -3789,6 +3795,42 @@ export async function renderChat(main, ctx, sub) {
     if (shouldScroll) {
       scrollMessagesToBottom();
     }
+    emitVisibleChatReceipts();
+  };
+
+  const emitVisibleChatReceipts = () => {
+    if (!isUserActivelyViewing() || isEventsFeed) {
+      return;
+    }
+    const approvalIDs = pendingApprovals.map((a) => a && a.id).filter(Boolean);
+    if (focusedTopicID) {
+      const merged = mergeChatMessages(lastLoadedMsgs, optimisticMsgs, confirmedSentMsgs, focusedTopicID);
+      const messageIDs = merged.filter((m) => typeof m.id === "number" && m.id > 0).map((m) => m.id);
+      if (messageIDs.length === 0 && approvalIDs.length === 0) {
+        return;
+      }
+      void sendReadReceipt({
+        channelID: activeChannel,
+        topicID: focusedTopicID,
+        messageIDs,
+        approvalIDs,
+      });
+      return;
+    }
+    let upToMessageID = 0;
+    for (const m of lastLoadedMsgs) {
+      if (m && typeof m.id === "number" && m.id > upToMessageID) {
+        upToMessageID = m.id;
+      }
+    }
+    if (upToMessageID <= 0 && approvalIDs.length === 0) {
+      return;
+    }
+    void sendReadReceipt({
+      channelID: activeChannel,
+      upToMessageID,
+      approvalIDs,
+    });
   };
 
   const renderTranscript = (opts = {}) => {
@@ -4434,6 +4476,7 @@ export async function renderChat(main, ctx, sub) {
     }
   };
   window.addEventListener("fleet-sse", onFleetSSE);
+  window.addEventListener("fleet-user-active", emitVisibleChatReceipts);
 
   const handleWidgetAction = async (rawAction) => {
     const verdict = classifyWidgetAction(rawAction);
@@ -4570,6 +4613,7 @@ export async function renderChat(main, ctx, sub) {
     document.removeEventListener("click", onDocClickActions);
     window.removeEventListener("keydown", onKeyShortcut);
     window.removeEventListener("fleet-sse", onFleetSSE);
+    window.removeEventListener("fleet-user-active", emitVisibleChatReceipts);
     window.removeEventListener("fleet-online", onFleetOnline);
     window.removeEventListener("message", onWindowMsg);
     window.removeEventListener("fleet-theme-change", syncWidgetThemes);
@@ -4584,6 +4628,8 @@ export async function renderChat(main, ctx, sub) {
     }
     kbTimers.clear();
     state.activeChatChannel = "";
+    state.activeChatTopic = "";
+    syncWebPresence();
     document.documentElement.classList.remove("kb-open");
   };
 }

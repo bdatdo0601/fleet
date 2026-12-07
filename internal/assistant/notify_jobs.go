@@ -1155,7 +1155,7 @@ func (e *Engine) finalizeMatchedNotifyJobs(ctx context.Context, cfg Config, ch C
 	body := cmp.Or(extractNotificationHeadline(msg.Content), truncateText(strings.TrimSpace(msg.Content), 240))
 	if item, err := e.store.AddOutbox(ch.ID, priority, title, body); err == nil {
 		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: ch.ID, Data: item})
-		if discordNotified {
+		if discordNotified || e.IsMessageRead(ch.ID, msg.ID) {
 			_ = e.store.MarkOutboxDelivered(item.ID)
 		} else if cfg.Notifications.Enabled && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
 			e.dispatchOutboxNotification(ctx, item)

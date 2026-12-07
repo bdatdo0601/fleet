@@ -726,6 +726,7 @@ func configToolSpecs() []ToolSpec {
 				"mention_on_urgent":           boolProp("Tag the user (<@user_id>) when an urgent alert fires in this channel"),
 				"notes":                       strProp("Natural-language hint for System-1 Smart Ping Gate (e.g. \"Only ping if CI fails on main or needs my approval\")"),
 				"smart_ping_gate":             boolProp("Enable/disable System-1 LLM gating on smart discord_ping decisions"),
+				"read_receipt_grace_seconds":  intProp("Seconds to wait for a Web Console read receipt before pushing Discord/webhook alerts when actively viewing (0-30, default 3)"),
 				"quiet_hours_start":           strProp("Quiet hours start HH:MM (24h)"),
 				"quiet_hours_end":             strProp("Quiet hours end HH:MM (24h)"),
 				"timezone":                    strProp("IANA timezone, Local, or UTC"),

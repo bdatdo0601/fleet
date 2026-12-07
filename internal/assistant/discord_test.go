@@ -1827,6 +1827,7 @@ func TestDiscordPingChannelSilentWebMirrorsAndAsyncDone(t *testing.T) {
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
+	eng.readReceiptGraceOverride = 100 * time.Millisecond
 	eng.Start(t.Context())
 
 	// 1. Web user actively viewing: fast turn mirrors silently to #general and sends NO #pings alert.

@@ -693,13 +693,40 @@ func registerAssistantRoutingRoutes(
 	mux.HandleFunc("POST /v1/assistant/presence", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Visible   bool   `json:"visible"`
+			Active    *bool  `json:"active"`
+			Route     string `json:"route"`
 			ChannelID string `json:"channel_id"`
+			TopicID   string `json:"topic_id"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
-		fleet.Assistant.RecordWebPresence(req.Visible, req.ChannelID)
+		active := req.Visible
+		if req.Active != nil {
+			active = *req.Active
+		}
+		fleet.Assistant.RecordWebPresenceDetail(req.Visible, active, req.Route, req.ChannelID, req.TopicID)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/receipts", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req assistant.ReadReceiptInput
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		recorded, err := fleet.Assistant.RecordReadReceipt(req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recorded": recorded})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/receipts", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		list, err := fleet.Assistant.ListReadReceipts(r.URL.Query().Get("channel"), queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"receipts": list})
 		return nil
 	}))
 }

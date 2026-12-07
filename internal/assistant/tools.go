@@ -162,6 +162,7 @@ type toolExecContext struct {
 	ChannelID       string
 	TopicID         string
 	Source          string
+	TriggerSource   string
 	Model           string
 	Round           int
 	RunID           string

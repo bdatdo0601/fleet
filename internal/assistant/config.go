@@ -255,11 +255,19 @@ type ChannelAlertPolicy struct {
 	Notes                 string `json:"notes,omitempty"`
 }
 
+const (
+	// DefaultReadReceiptGraceSeconds is how long outbound notifications wait for a Web Console read receipt when a viewer is active.
+	DefaultReadReceiptGraceSeconds = 3
+	// MaxReadReceiptGraceSeconds caps the read receipt grace window.
+	MaxReadReceiptGraceSeconds = 30
+)
+
 // AlertingConfig configures adaptive per-channel Discord ping and notification gating.
 type AlertingConfig struct {
-	SmartPingGate   *bool                         `json:"smart_ping_gate,omitempty"`
-	DefaultPolicy   ChannelAlertPolicy            `json:"default_policy,omitzero"`
-	ChannelPolicies map[string]ChannelAlertPolicy `json:"channel_policies,omitempty"`
+	SmartPingGate           *bool                         `json:"smart_ping_gate,omitempty"`
+	ReadReceiptGraceSeconds *int                          `json:"read_receipt_grace_seconds,omitempty"`
+	DefaultPolicy           ChannelAlertPolicy            `json:"default_policy,omitzero"`
+	ChannelPolicies         map[string]ChannelAlertPolicy `json:"channel_policies,omitempty"`
 }
 
 // EventsConfig controls the unified assistant event router, smart System-1 triage, quiet hours, proactive batching, and SQS inbox.
@@ -611,8 +619,10 @@ func DefaultEventInboxConfig() EventInboxConfig {
 func DefaultAlertingConfig() AlertingConfig {
 	on := true
 	off := false
+	grace := DefaultReadReceiptGraceSeconds
 	return AlertingConfig{
-		SmartPingGate: &on,
+		SmartPingGate:           &on,
+		ReadReceiptGraceSeconds: &grace,
 		DefaultPolicy: ChannelAlertPolicy{
 			DiscordPing:           "opt_in",
 			ChannelNotify:         "smart",
@@ -620,6 +630,18 @@ func DefaultAlertingConfig() AlertingConfig {
 			MentionOnUrgent:       &on,
 		},
 	}
+}
+
+func cloneIntPtr(src, fallback *int) *int {
+	if src == nil {
+		if fallback == nil {
+			return nil
+		}
+		v := *fallback
+		return &v
+	}
+	v := *src
+	return &v
 }
 
 // DefaultEventsConfig returns default settings for the unified assistant event router.
@@ -751,6 +773,7 @@ func normalizeChannelAlertPolicy(p ChannelAlertPolicy, isDefault bool, def Chann
 func normalizeAlertingConfig(a AlertingConfig) AlertingConfig {
 	def := DefaultAlertingConfig()
 	a.SmartPingGate = cloneBoolPtr(a.SmartPingGate, def.SmartPingGate)
+	a.ReadReceiptGraceSeconds = cloneIntPtr(a.ReadReceiptGraceSeconds, def.ReadReceiptGraceSeconds)
 	a.DefaultPolicy = normalizeChannelAlertPolicy(a.DefaultPolicy, true, def.DefaultPolicy)
 	if len(a.ChannelPolicies) > 0 {
 		clean := make(map[string]ChannelAlertPolicy, len(a.ChannelPolicies))
@@ -946,15 +969,25 @@ func ValidateEventsConfig(e EventsConfig) error {
 			return newErr(fmt.Sprintf("events.proactive.digest_times entry %q must be HH:MM (00:00-23:59)", slot), http.StatusBadRequest)
 		}
 	}
-	if err := validateChannelAlertPolicy("events.alerting.default_policy", e.Alerting.DefaultPolicy); err != nil {
+	if err := validateAlertingConfig(e.Alerting); err != nil {
 		return err
 	}
-	for chID, pol := range e.Alerting.ChannelPolicies {
+	return validateEventInboxConfig(e.Inbox)
+}
+
+func validateAlertingConfig(a AlertingConfig) error {
+	if a.ReadReceiptGraceSeconds != nil && (*a.ReadReceiptGraceSeconds < 0 || *a.ReadReceiptGraceSeconds > MaxReadReceiptGraceSeconds) {
+		return newErr(fmt.Sprintf("events.alerting.read_receipt_grace_seconds must be between 0 and %d", MaxReadReceiptGraceSeconds), http.StatusBadRequest)
+	}
+	if err := validateChannelAlertPolicy("events.alerting.default_policy", a.DefaultPolicy); err != nil {
+		return err
+	}
+	for chID, pol := range a.ChannelPolicies {
 		if err := validateChannelAlertPolicy(fmt.Sprintf("events.alerting.channel_policies[%q]", chID), pol); err != nil {
 			return err
 		}
 	}
-	return validateEventInboxConfig(e.Inbox)
+	return nil
 }
 
 func validateChannelAlertPolicy(prefix string, p ChannelAlertPolicy) error {
