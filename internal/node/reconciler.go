@@ -32,6 +32,8 @@ type trackedSession struct {
 	transcriptPath        string
 	claudeSocket          string
 	claudeToken           string
+	agyLSAddress          string
+	agyCSRFToken          string
 	rexSession            string
 	rexBlock              string
 	tmuxPane              string

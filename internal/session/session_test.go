@@ -934,6 +934,39 @@ func TestAgyDefaultAppBackendLifecycle(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestDiscoverAgyHubEnv(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), ".gemini", "antigravity")
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", appDir)
+
+	if _, _, err := DiscoverAgyHubEnv(); err == nil {
+		t.Fatal("expected error when no hub_*.json exists")
+	}
+
+	daemonDir := filepath.Join(appDir, "daemon")
+	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hubBytes, err := json.Marshal(agyHubInfo{
+		PID:       os.Getpid(),
+		HTTPPort:  51317,
+		CSRFToken: "hub-csrf-123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daemonDir, "hub_51317.json"), hubBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, csrf, err := DiscoverAgyHubEnv()
+	if err != nil {
+		t.Fatalf("DiscoverAgyHubEnv failed: %v", err)
+	}
+	if addr != "127.0.0.1:51317" || csrf != "hub-csrf-123" {
+		t.Fatalf("unexpected DiscoverAgyHubEnv result: addr=%q csrf=%q", addr, csrf)
+	}
+}
+
 func TestEnsureCodexRemoteControlWarnsOnConflict(t *testing.T) {
 	se := newSessionEnv(t)
 	codexBin := se.writeExec("codex", `#!/bin/sh

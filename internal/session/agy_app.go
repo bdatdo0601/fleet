@@ -571,6 +571,15 @@ func AgyAppAvailable() (bool, string) {
 	return true, ""
 }
 
+// DiscoverAgyHubEnv returns the live Antigravity desktop Hub address and CSRF token.
+func DiscoverAgyHubEnv() (lsAddr, csrfToken string, err error) {
+	hub, err := discoverAgyHub()
+	if err != nil {
+		return "", "", err
+	}
+	return fmt.Sprintf("127.0.0.1:%d", hub.HTTPPort), hub.CSRFToken, nil
+}
+
 // AgyAppDataDir returns the Antigravity app data directory (respecting FLEET_AGY_APP_DATA_DIR).
 func AgyAppDataDir() string {
 	return agyAppDataDir()

@@ -54,7 +54,22 @@ func FindAgentAPIBinary() string {
 			return envBin
 		}
 	}
-	return findExecutable("agentapi", []string{".gemini/antigravity/bin/agentapi"})
+	return findExecutable("agentapi", []string{".gemini/antigravity/bin/agentapi", ".gemini/antigravity-cli/bin/agentapi"})
+}
+
+func agentAPICommandArgs(bin string, subargs ...string) []string {
+	base := filepath.Base(bin)
+	envExe := strings.TrimSpace(os.Getenv("ANTIGRAVITY_AGENTAPI_EXE"))
+	isMulticall := base == "agy" ||
+		base == "language_server" ||
+		strings.HasPrefix(base, "language_server_") ||
+		(envExe != "" && bin == envExe && base != "agentapi")
+	args := make([]string, 0, len(subargs)+2)
+	args = append(args, bin)
+	if isMulticall {
+		args = append(args, "agentapi")
+	}
+	return append(args, subargs...)
 }
 
 // FindCodexBinary locates the `codex` executable on PATH or standard install dirs.
@@ -83,10 +98,39 @@ func resolveCommandBinary(name string) string {
 	return name
 }
 
+func mergeEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	overrideKeys := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			overrideKeys[key] = struct{}{}
+		}
+	}
+	merged := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			if _, drop := overrideKeys[key]; drop {
+				continue
+			}
+		}
+		merged = append(merged, entry)
+	}
+	return append(merged, overrides...)
+}
+
 func runCommandCapture(ctx context.Context, cmd []string, timeout time.Duration) (int, string) {
+	return runCommandCaptureWithEnv(ctx, cmd, nil, timeout)
+}
+
+func runCommandCaptureWithEnv(ctx context.Context, cmd, extraEnv []string, timeout time.Duration) (int, string) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c := exec.CommandContext(runCtx, resolveCommandBinary(cmd[0]), cmd[1:]...)
+	if len(extraEnv) > 0 {
+		c.Env = mergeEnv(os.Environ(), extraEnv)
+	}
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
 	c.Stderr = &stderr
@@ -371,6 +415,51 @@ func (d *Daemon) followUpUnavailable(provider string, p agents.NodeFollowUpParam
 	}
 }
 
+func (d *Daemon) resolveAntigravityLSEnv(rawID, backend string) (lsAddr, csrfToken string, err error) {
+	var hookAddr, hookCSRF, trackedBackend string
+	d.mu.Lock()
+	if ts := d.sessions[rawID]; ts != nil {
+		hookAddr = strings.TrimSpace(ts.agyLSAddress)
+		hookCSRF = strings.TrimSpace(ts.agyCSRFToken)
+		trackedBackend = strings.TrimSpace(ts.backend)
+	}
+	d.mu.Unlock()
+
+	effBackend := cmp.Or(strings.TrimSpace(backend), trackedBackend, agents.BackendApp)
+	discoverFn := d.opts.DiscoverAgyHubFn
+	if discoverFn == nil {
+		discoverFn = session.DiscoverAgyHubEnv
+	}
+	envAddr := strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
+	envCSRF := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+
+	if effBackend == agents.BackendApp {
+		hubAddr, hubCSRF, hubErr := discoverFn()
+		if hubErr == nil && strings.TrimSpace(hubAddr) != "" {
+			return strings.TrimSpace(hubAddr), strings.TrimSpace(hubCSRF), nil
+		}
+		if hookAddr != "" && hookCSRF != "" {
+			return hookAddr, hookCSRF, nil
+		}
+		if envAddr != "" {
+			return envAddr, envCSRF, nil
+		}
+		return "", "", hubErr
+	}
+
+	if hookAddr != "" && hookCSRF != "" {
+		return hookAddr, hookCSRF, nil
+	}
+	hubAddr, hubCSRF, hubErr := discoverFn()
+	if hubErr == nil && strings.TrimSpace(hubAddr) != "" {
+		return strings.TrimSpace(hubAddr), strings.TrimSpace(hubCSRF), nil
+	}
+	if envAddr != "" {
+		return envAddr, envCSRF, nil
+	}
+	return "", "", fmt.Errorf("antigravity LS address not available for %s session: %w", effBackend, hubErr)
+}
+
 func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
 	if err := session.ValidateRawSessionID(p.FullRawID); err != nil {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, err.Error())
@@ -383,8 +472,27 @@ func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFo
 	if p.From != "" {
 		title = agents.TruncateRunes("Fleet follow-up from "+p.From, 80)
 	}
-	cmd := []string{bin, "send-message", "--title=" + title, "--", p.FullRawID, text}
-	if rc, detail := d.runDeliveryCmd(ctx, cmd); rc != 0 {
+	cmd := agentAPICommandArgs(bin, "send-message", "--title="+title, "--", p.FullRawID, text)
+	var rc int
+	var detail string
+	if d.opts.RunCmdFn != nil {
+		rc, detail = d.opts.RunCmdFn(ctx, cmd)
+	} else {
+		lsAddr, csrfToken, lsErr := d.resolveAntigravityLSEnv(p.FullRawID, p.Backend)
+		if lsErr != nil || lsAddr == "" {
+			msg := "Antigravity LS address not available"
+			if lsErr != nil {
+				msg = lsErr.Error()
+			}
+			return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, msg)
+		}
+		extraEnv := []string{"ANTIGRAVITY_LS_ADDRESS=" + lsAddr}
+		if csrfToken != "" {
+			extraEnv = append(extraEnv, "ANTIGRAVITY_CSRF_TOKEN="+csrfToken)
+		}
+		rc, detail = runCommandCaptureWithEnv(ctx, cmd, extraEnv, 15*time.Second)
+	}
+	if rc != 0 {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, cmp.Or(detail, fmt.Sprintf("agentapi exited %d", rc)))
 	}
 	return agents.NodeFollowUpResult{Accepted: true, Via: "agentapi", Mode: p.Mode}, nil
