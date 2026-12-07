@@ -2825,3 +2825,19 @@ test("renderWidgetNode renders loading/empty states and app.css enforces mobile 
   assert.match(css, /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*\.a2ui-tab-btn\s*\{[^}]*min-height:\s*40px;/);
   assert.match(css, /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*\.a2ui-input\s*\{[^}]*min-height:\s*42px;[^}]*font-size:\s*16px;/);
 });
+
+test("topic title badges clip overflowing text and wrap labels in .topic-pill-title", () => {
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+
+  assert.match(css, /\.chat-msg-head\s*\{[^}]*min-width:\s*0;/);
+  assert.match(css, /\.topic-pill\s*\{[^}]*max-width:\s*min\(240px,\s*100%\);[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/);
+  assert.match(css, /\.topic-pill-title\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/);
+  assert.match(css, /\.chat-stream-topic\s*\{[^}]*overflow:\s*hidden;/);
+  assert.match(css, /\.ws-topic-pill\s*\{[^}]*overflow:\s*hidden;/);
+
+  assert.match(chatJS, /className:\s*"topic-pill small chat-activity-topic"[\s\S]*?className:\s*"topic-pill-title"/);
+  assert.match(chatJS, /topicBadgeLabel\s*=\s*el\("span",\s*\{\s*className:\s*"topic-pill-title"\s*\}\)/);
+  assert.match(chatJS, /className:\s*"topic-split-chip"[\s\S]*?className:\s*"topic-pill-title"/);
+  assert.match(chatJS, /title:\s*`\$\{top\.title \|\| top\.slug\} \(\$\$\{top\.slug\}\) — click for topic actions`/);
+});

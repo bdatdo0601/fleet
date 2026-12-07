@@ -76,6 +76,23 @@ func makeTopicSlugBase(title string) string {
 	return cmp.Or(sanitizeSlug(strings.Join(kept, "-")), "topic")
 }
 
+const (
+	maxInitialTopicTitleRunes = 36
+	maxRefinedTopicTitleRunes = 40
+)
+
+func trimRunesAtWord(s string, maxRunes, minSpaceIdx int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	cut := string(runes[:maxRunes])
+	if idx := strings.LastIndex(cut, " "); idx > minSpaceIdx {
+		cut = cut[:idx]
+	}
+	return strings.TrimSpace(cut)
+}
+
 func makeInitialTopicTitle(prompt string, aliases map[string]string) string {
 	_, _, stripped := parseTurnDirectives(prompt, aliases)
 	if _, rest := parseNewTopicCommand(stripped); rest != "" {
@@ -89,14 +106,15 @@ func makeInitialTopicTitle(prompt string, aliases map[string]string) string {
 		fields = fields[1:]
 	}
 	joined := strings.Join(fields, " ")
-	if len(joined) <= 52 {
+	if len([]rune(joined)) <= maxInitialTopicTitleRunes {
 		return joined
 	}
-	cut := joined[:52]
-	if idx := strings.LastIndex(cut, " "); idx > 20 {
-		cut = cut[:idx]
+	cut := trimRunesAtWord(joined, maxInitialTopicTitleRunes, 14)
+	trimmed := strings.TrimSpace(strings.TrimRight(cut, ".,:;!?-"))
+	if trimmed == "" {
+		trimmed = cut
 	}
-	return strings.TrimSpace(cut) + "…"
+	return trimmed + "…"
 }
 
 func parseNewTopicCommand(text string) (bool, string) {
@@ -661,8 +679,7 @@ func shouldRefineTopicTitle(top *Topic, msgCount int, force bool) bool {
 	if force {
 		return true
 	}
-	needsInitial := strings.HasSuffix(top.Title, "…") || len([]rune(top.Title)) >= 45 || top.Title == "New Topic"
-	if top.TitleMsgCount == 0 && !top.TitleRefined && needsInitial {
+	if top.TitleMsgCount == 0 && !top.TitleRefined {
 		return true
 	}
 	if top.TitleMsgCount < 4 && msgCount >= 4 {
@@ -704,12 +721,12 @@ func formatTopicTitleTranscript(msgs []Message) string {
 
 func buildTopicTitlePrompt(top Topic, msgs []Message, force bool) (sys, prompt string) {
 	transcript := formatTopicTitleTranscript(msgs)
-	if !top.TitleRefined && top.TitleMsgCount == 0 && !force && (strings.HasSuffix(top.Title, "…") || top.Title == "New Topic") {
-		sys = "Generate a concise, specific 2-6 word title summarizing this conversation topic. Avoid generic filler like 'Quick Question' or 'Help With'. Reply ONLY with the plain title (no quotes, markdown, or trailing punctuation)."
+	if !top.TitleRefined && top.TitleMsgCount == 0 && !force {
+		sys = "Generate a concise, specific 2-4 word title (under 36 characters) summarizing this conversation topic. Avoid generic filler like 'Quick Question' or 'Help With'. Reply ONLY with the plain title (no quotes, markdown, or trailing punctuation)."
 		prompt = transcript
 		return sys, prompt
 	}
-	sys = "Review the current topic title against the conversation excerpt. If the current title still accurately captures the full topic, reply ONLY with KEEP. Otherwise reply ONLY with a better, concise 2-6 word title (no quotes, markdown, or trailing punctuation)."
+	sys = "Review the current topic title against the conversation excerpt. If the current title still accurately captures the full topic and is concise (2-4 words, under 36 characters), reply ONLY with KEEP. Otherwise reply ONLY with a better, concise 2-4 word title under 36 characters (no quotes, markdown, or trailing punctuation)."
 	prompt = fmt.Sprintf("Current title: %s\n\nConversation:\n%s", top.Title, transcript)
 	return sys, prompt
 }
@@ -719,8 +736,8 @@ func cleanRefinedTopicTitle(raw string) (title string, keep bool) {
 	if cleaned == "" || strings.EqualFold(cleaned, "KEEP") || strings.HasPrefix(cleaned, "{") || strings.HasPrefix(cleaned, "[") {
 		return "", true
 	}
-	if len(cleaned) > 64 {
-		cleaned = strings.TrimSpace(cleaned[:64])
+	if len([]rune(cleaned)) > maxRefinedTopicTitleRunes {
+		cleaned = strings.TrimRight(trimRunesAtWord(cleaned, maxRefinedTopicTitleRunes, 16), "\"'`.,:;- ")
 	}
 	return cleaned, cleaned == ""
 }
