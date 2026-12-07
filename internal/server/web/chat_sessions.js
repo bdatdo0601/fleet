@@ -25,6 +25,7 @@ import {
   formatAttentionStateBadge,
   formatSessionLatestText,
 } from "./inbox.js";
+import { renderMarkdownDOM } from "./chat_markdown.js";
 
 export const QUICK_SPAWN_HARNESS_STORAGE_KEY = "fleet_quick_spawn_harness";
 export const QUICK_SPAWN_REPO_STORAGE_KEY = "fleet_quick_spawn_repo";
@@ -573,6 +574,7 @@ export function createSessionsDrawerPane({
   let activeAttachID = "";
   const expandedDetailIDs = new Set();
   const artifactPreviewByID = new Map();
+  const cardByID = new Map();
   let pendingRender = false;
   let sseTimer = null;
   let loadSeq = 0;
@@ -1301,7 +1303,7 @@ export function createSessionsDrawerPane({
               if (!attachOpen && !deviceIPsLoaded) {
                 await loadDeviceIPs();
               }
-              renderList();
+              renderList({ anchorSessionID: ag.session_id });
             },
           }),
         );
@@ -1321,120 +1323,151 @@ export function createSessionsDrawerPane({
           } else {
             expandedDetailIDs.add(ag.session_id);
           }
-          renderList();
+          renderList({ anchorSessionID: ag.session_id });
         },
       }),
     );
 
+    const autoResizeReplyInput = (textarea) => {
+      if (!textarea || !textarea.style) {
+        return;
+      }
+      textarea.style.height = "auto";
+      if (typeof textarea.scrollHeight === "number" && textarea.scrollHeight > 0) {
+        textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 54), 140)}px`;
+      }
+    };
+
+    const createSessionReplyComposer = ({
+      formClass,
+      placeholder,
+      ariaLabel,
+      hintText = "",
+      onSubmit,
+    }) => {
+      const errEl = el("div", { className: "session-reply-err" });
+      const sendBtn = el("button", {
+        type: "submit",
+        className: "btn btn-sm btn-primary session-reply-send",
+        text: "Send",
+      });
+      const hintEl = hintText
+        ? el("span", { className: "session-reply-hint small muted", text: hintText, title: hintText })
+        : null;
+      const runSubmit = () => onSubmit({ inputEl, sendBtn, errEl });
+      const inputEl = el("textarea", {
+        rows: 2,
+        className: "session-reply-input",
+        value: draftByID.get(ag.session_id) || "",
+        placeholder,
+        "aria-label": ariaLabel,
+        onclick: (ev) => ev.stopPropagation(),
+        oninput: () => {
+          if (inputEl.value) {
+            draftByID.set(ag.session_id, inputEl.value);
+          } else {
+            draftByID.delete(ag.session_id);
+          }
+          autoResizeReplyInput(inputEl);
+        },
+        onkeydown: (ev) => {
+          if (!ev || ev.isComposing || ev.keyCode === 229) {
+            return;
+          }
+          if (ev.key === "Enter" && (ev.shiftKey || ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+            ev.preventDefault();
+            if (typeof formEl.requestSubmit === "function") {
+              formEl.requestSubmit();
+            } else {
+              void runSubmit();
+            }
+          }
+        },
+      });
+      const formEl = el(
+        "form",
+        {
+          className: formClass,
+          onclick: (ev) => ev.stopPropagation(),
+          onsubmit: async (ev) => {
+            ev.preventDefault();
+            await runSubmit();
+          },
+        },
+        el(
+          "div",
+          { className: "session-reply-row" },
+          inputEl,
+          el("div", { className: "session-reply-actions" }, hintEl, sendBtn),
+        ),
+        errEl,
+      );
+      if (inputEl.value) {
+        autoResizeReplyInput(inputEl);
+      }
+      return formEl;
+    };
+
     let replyFormEl = null;
     if (remoteApproveOK && ag.state === "waiting_question") {
-      const ansIn = el("input", {
-        type: "text",
-        className: "session-reply-input",
-        enterkeyhint: "send",
-        value: draftByID.get(ag.session_id) || "",
+      replyFormEl = createSessionReplyComposer({
+        formClass: "session-reply-form session-answer-form",
         placeholder: "Type answer…",
-        "aria-label": "Answer question",
-        onclick: (ev) => ev.stopPropagation(),
-        oninput: () => {
-          if (ansIn.value) {
-            draftByID.set(ag.session_id, ansIn.value);
-          } else {
+        ariaLabel: "Answer question",
+        onSubmit: async ({ inputEl, sendBtn }) => {
+          const answer = inputEl.value.trim();
+          if (!answer) {
+            toast("Answer is required", "warn");
+            return;
+          }
+          inputEl.disabled = true;
+          sendBtn.disabled = true;
+          const ok = await handleRespond(ag, { decision: "answer", answer });
+          if (ok) {
             draftByID.delete(ag.session_id);
+            inputEl.value = "";
+            autoResizeReplyInput(inputEl);
+          } else {
+            inputEl.disabled = false;
+            sendBtn.disabled = false;
           }
         },
       });
-      const sendAnsBtn = el("button", {
-        type: "submit",
-        className: "btn btn-sm btn-primary session-reply-send",
-        text: "Send",
-      });
-      replyFormEl = el(
-        "form",
-        {
-          className: "session-reply-form session-answer-form",
-          onclick: (ev) => ev.stopPropagation(),
-          onsubmit: async (ev) => {
-            ev.preventDefault();
-            const answer = ansIn.value.trim();
-            if (!answer) {
-              toast("Answer is required", "warn");
-              return;
-            }
-            ansIn.disabled = true;
-            sendAnsBtn.disabled = true;
-            const ok = await handleRespond(ag, { decision: "answer", answer });
-            if (ok) {
-              draftByID.delete(ag.session_id);
-              ansIn.value = "";
-            } else {
-              ansIn.disabled = false;
-              sendAnsBtn.disabled = false;
-            }
-          },
-        },
-        el("div", { className: "session-reply-row" }, ansIn, sendAnsBtn),
-      );
     } else if (!isWait && fuHint.canReply) {
-      const replyIn = el("input", {
-        type: "text",
-        className: "session-reply-input",
-        enterkeyhint: "send",
-        value: draftByID.get(ag.session_id) || "",
-        placeholder: `Reply (${fuHint.modeLabel})…`,
-        "aria-label": `Follow-up prompt for ${ag.name || ag.session_id}`,
-        onclick: (ev) => ev.stopPropagation(),
-        oninput: () => {
-          if (replyIn.value) {
-            draftByID.set(ag.session_id, replyIn.value);
-          } else {
+      replyFormEl = createSessionReplyComposer({
+        formClass: "session-reply-form",
+        placeholder: "Reply to session…",
+        ariaLabel: `Follow-up prompt for ${ag.name || ag.session_id}`,
+        hintText: fuHint.modeLabel,
+        onSubmit: async ({ inputEl, sendBtn, errEl }) => {
+          const message = inputEl.value.trim();
+          if (!message) {
+            toast("Reply message is required", "warn");
+            return;
+          }
+          inputEl.disabled = true;
+          sendBtn.disabled = true;
+          clear(errEl);
+          try {
+            const res = await api("POST", `/v1/sessions/${encodeURIComponent(ag.session_id)}/follow-up`, {
+              message,
+              mode: "auto",
+            });
             draftByID.delete(ag.session_id);
+            inputEl.value = "";
+            autoResizeReplyInput(inputEl);
+            toast(`Delivered via ${res.via} (${res.mode})`, "ok");
+            pendingRender = false;
+            await refresh({ includeClosed: showClosed });
+          } catch (err) {
+            errEl.appendChild(renderCapErrorBox(err));
+            toast(err.message || "Follow-up failed", "warn");
+          } finally {
+            inputEl.disabled = false;
+            sendBtn.disabled = false;
           }
         },
       });
-      const replyErrEl = el("div", { className: "session-reply-err" });
-      const sendReplyBtn = el("button", {
-        type: "submit",
-        className: "btn btn-sm btn-primary session-reply-send",
-        text: "Send",
-      });
-      replyFormEl = el(
-        "form",
-        {
-          className: "session-reply-form",
-          onclick: (ev) => ev.stopPropagation(),
-          onsubmit: async (ev) => {
-            ev.preventDefault();
-            const message = replyIn.value.trim();
-            if (!message) {
-              toast("Reply message is required", "warn");
-              return;
-            }
-            replyIn.disabled = true;
-            sendReplyBtn.disabled = true;
-            clear(replyErrEl);
-            try {
-              const res = await api("POST", `/v1/sessions/${encodeURIComponent(ag.session_id)}/follow-up`, {
-                message,
-                mode: "auto",
-              });
-              draftByID.delete(ag.session_id);
-              replyIn.value = "";
-              toast(`Delivered via ${res.via} (${res.mode})`, "ok");
-              pendingRender = false;
-              await refresh({ includeClosed: showClosed });
-            } catch (err) {
-              replyErrEl.appendChild(renderCapErrorBox(err));
-              toast(err.message || "Follow-up failed", "warn");
-            } finally {
-              replyIn.disabled = false;
-              sendReplyBtn.disabled = false;
-            }
-          },
-        },
-        el("div", { className: "session-reply-row" }, replyIn, sendReplyBtn),
-        replyErrEl,
-      );
     }
 
     let attachBoxEl = null;
@@ -1446,10 +1479,22 @@ export function createSessionsDrawerPane({
     if (detailsOpen) {
       const cachedArt = artifactPreviewByID.get(ag.session_id);
       const artOut = el("div", { className: "mt-1" });
+      const appendArtifactEntry = (entry) => {
+        if (!entry) {
+          return;
+        }
+        const text = typeof entry === "string" ? entry : entry.text;
+        const kind = typeof entry === "string" ? "diff" : entry.kind;
+        if (kind === "markdown") {
+          artOut.appendChild(el("div", { className: "session-details-md" }, renderMarkdownDOM(text)));
+        } else {
+          artOut.appendChild(el("pre", { className: "code-block small", text }));
+        }
+      };
       if (cachedArt) {
-        artOut.appendChild(el("pre", { className: "code-block small", text: cachedArt }));
+        appendArtifactEntry(cachedArt);
       }
-      const readArtifact = async (query) => {
+      const readArtifact = async (query, kind = "diff") => {
         clear(artOut);
         artOut.appendChild(el("div", { className: "small muted", text: "Reading from node…" }));
         try {
@@ -1458,9 +1503,10 @@ export function createSessionsDrawerPane({
             `/v1/sessions/${encodeURIComponent(ag.session_id)}/artifacts/read?${query}`,
           );
           const text = (res && res.content) || "(empty)";
-          artifactPreviewByID.set(ag.session_id, text);
+          const entry = { text, kind };
+          artifactPreviewByID.set(ag.session_id, entry);
           clear(artOut);
-          artOut.appendChild(el("pre", { className: "code-block small", text }));
+          appendArtifactEntry(entry);
         } catch (err) {
           clear(artOut);
           artOut.appendChild(renderCapErrorBox(err));
@@ -1472,7 +1518,7 @@ export function createSessionsDrawerPane({
         "div",
         { className: "session-details-box" },
         !isClosed && (linkInfo.rexTarget || linkInfo.kind === "terminal") ? renderAttachBox(ag, linkInfo) : null,
-        lastText ? el("pre", { className: "code-block small mt-1", text: lastText }) : null,
+        lastText ? el("div", { className: "session-details-md mt-1" }, renderMarkdownDOM(lastText)) : null,
         el(
           "div",
           { className: "actions-row mt-1" },
@@ -1480,13 +1526,13 @@ export function createSessionsDrawerPane({
             type: "button",
             className: "btn btn-sm",
             text: "Final Reply",
-            onclick: () => void readArtifact("kind=transcript&final_only=1"),
+            onclick: () => void readArtifact("kind=transcript&final_only=1", "markdown"),
           }),
           el("button", {
             type: "button",
             className: "btn btn-sm",
             text: "Git Diff",
-            onclick: () => void readArtifact("kind=git_diff"),
+            onclick: () => void readArtifact("kind=git_diff", "diff"),
           }),
           onAskInChat
             ? el("button", {
@@ -1532,9 +1578,12 @@ export function createSessionsDrawerPane({
       );
     }
 
-    return el(
+    const cardEl = el(
       "article",
-      { className: `session-drawer-card${isWait ? " session-drawer-card-waiting" : ""}` },
+      {
+        className: `session-drawer-card${isWait ? " session-drawer-card-waiting" : ""}`,
+        "data-session-id": ag.session_id,
+      },
       el(
         "div",
         { className: "topic-card-head" },
@@ -1555,9 +1604,38 @@ export function createSessionsDrawerPane({
       attachBoxEl,
       detailsBoxEl,
     );
+    cardByID.set(ag.session_id, cardEl);
+    return cardEl;
   };
 
-  const renderList = () => {
+  const renderList = ({ anchorSessionID = "" } = {}) => {
+    const prevScrollTop = typeof listEl.scrollTop === "number" ? listEl.scrollTop : 0;
+    const canMeasure = typeof listEl.getBoundingClientRect === "function";
+    let anchorID = anchorSessionID;
+    let prevCardOffset = null;
+    if (canMeasure && (anchorID || prevScrollTop > 0)) {
+      const listRect = listEl.getBoundingClientRect();
+      if (!anchorID) {
+        for (const [sid, elCard] of cardByID.entries()) {
+          if (typeof elCard.getBoundingClientRect !== "function") {
+            continue;
+          }
+          const rect = elCard.getBoundingClientRect();
+          if (rect.bottom > listRect.top + 4) {
+            anchorID = sid;
+            prevCardOffset = rect.top - listRect.top;
+            break;
+          }
+        }
+      } else {
+        const anchorEl = cardByID.get(anchorID);
+        if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+          prevCardOffset = anchorEl.getBoundingClientRect().top - listRect.top;
+        }
+      }
+    }
+
+    cardByID.clear();
     clear(listEl);
     if (loading && !loadedOnce) {
       listEl.appendChild(el("div", { className: "small muted topic-empty-note", text: "Loading sessions…" }));
@@ -1619,6 +1697,21 @@ export function createSessionsDrawerPane({
       for (const ag of closedMatched.slice(0, 20)) {
         listEl.appendChild(renderSessionCard(ag));
       }
+    }
+
+    if (canMeasure && anchorID && prevCardOffset !== null) {
+      const nextCard = cardByID.get(anchorID);
+      if (nextCard && typeof nextCard.getBoundingClientRect === "function") {
+        const listRect = listEl.getBoundingClientRect();
+        const cardRect = nextCard.getBoundingClientRect();
+        const curScroll = typeof listEl.scrollTop === "number" ? listEl.scrollTop : 0;
+        const layoutOffset = cardRect.top - listRect.top + curScroll;
+        listEl.scrollTop = Math.max(0, Math.round(layoutOffset - prevCardOffset));
+        return;
+      }
+    }
+    if (typeof listEl.scrollTop === "number" && prevScrollTop > 0) {
+      listEl.scrollTop = prevScrollTop;
     }
   };
 
