@@ -49,6 +49,8 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 		"masquerade",
 		"dnat to 10.99.0.2",
 		"wg-quick@wg0",
+		"burst 1024 kbytes",
+		"nf_conntrack_udp_timeout=15",
 	} {
 		if !strings.Contains(LightsailProxyCloudFormationYAML, want) {
 			t.Fatalf("expected Lightsail CloudFormation template to contain %q", want)

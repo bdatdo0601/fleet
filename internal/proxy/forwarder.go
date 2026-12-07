@@ -137,6 +137,7 @@ type udpSession struct {
 	remote    net.Addr
 	localConn *net.UDPConn
 	lastSeen  atomic.Int64
+	replied   atomic.Bool
 }
 
 type udpForwarder struct {
@@ -196,6 +197,9 @@ func (f *udpForwarder) getOrCreateSession(remote net.Addr) (*udpSession, error) 
 }
 
 func (f *udpForwarder) evictOldestLocked() {
+	var oldestUnrepliedKey string
+	var oldestUnreplied *udpSession
+	var oldestUnrepliedTS int64
 	var oldestKey string
 	var oldestSess *udpSession
 	var oldestTS int64
@@ -206,11 +210,20 @@ func (f *udpForwarder) evictOldestLocked() {
 			oldestSess = s
 			oldestTS = ts
 		}
+		if !s.replied.Load() && (oldestUnreplied == nil || ts < oldestUnrepliedTS) {
+			oldestUnrepliedKey = k
+			oldestUnreplied = s
+			oldestUnrepliedTS = ts
+		}
 	}
-	if oldestSess != nil {
-		delete(f.sessions, oldestKey)
-		_ = oldestSess.localConn.Close()
-		f.warnThrottled("proxy: evicted idle session %s (cap=%d)", oldestKey, f.opts.maxSessions)
+	evictKey, evictSess := oldestKey, oldestSess
+	if oldestUnreplied != nil {
+		evictKey, evictSess = oldestUnrepliedKey, oldestUnreplied
+	}
+	if evictSess != nil {
+		delete(f.sessions, evictKey)
+		_ = evictSess.localConn.Close()
+		f.warnThrottled("proxy: evicted idle session %s (cap=%d, replied=%t)", evictKey, f.opts.maxSessions, evictSess.replied.Load())
 	}
 }
 
@@ -230,6 +243,7 @@ func (f *udpForwarder) pumpReplies(sess *udpSession) {
 		if err != nil {
 			return
 		}
+		sess.replied.Store(true)
 		sess.lastSeen.Store(time.Now().UnixNano())
 		_ = f.tunnelConn.SetWriteDeadline(time.Now().Add(tunnelReplyWriteTimout))
 		if _, wErr := f.tunnelConn.WriteTo(buf[:n], sess.remote); wErr != nil {
