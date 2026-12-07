@@ -561,7 +561,8 @@ func (h *Hub) recordSessionEventAndWatchesLocked(
 	}
 	tr := StateTransition{
 		SessionID: row.sessionID, Device: row.device, Harness: row.harness, Backend: row.backend,
-		Name: row.name, Title: row.title, OldState: prevState, NewState: row.state,
+		Name: row.name, Title: row.title, Repo: row.repo, Branch: row.branch, CWD: row.cwd,
+		OldState: prevState, NewState: row.state,
 		CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
 		Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
 		LastAssistant: lastAsst, LiveProgress: sess.LiveProgress, ChangedAt: row.stateChangedAt, EventID: eventID,
@@ -1261,6 +1262,9 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 			Backend:       row.backend,
 			Name:          row.name,
 			Title:         row.title,
+			Repo:          row.repo,
+			Branch:        row.branch,
+			CWD:           row.cwd,
 			OldState:      row.state,
 			NewState:      "note",
 			StateChanged:  false,

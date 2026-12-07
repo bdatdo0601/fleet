@@ -349,3 +349,25 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 		t.Fatalf("expected fallback to default static ping on LLM error, got %+v", dFallback)
 	}
 }
+
+func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
+
+	res, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
+		"action":                 "set_global",
+		"triage_notes":           "Always wake on staging deploy failures.",
+		"agent_debounce_seconds": 15,
+	}, "", chatCtx)
+	if err != nil {
+		t.Fatalf("assistant_config_alerts set_global failed: %v", err)
+	}
+	m, _ := res.(map[string]any)
+	if m["status"] != "saved" {
+		t.Fatalf("expected status=saved, got %+v", res)
+	}
+	live := eng.Config()
+	if live.Events.Proactive.TriageNotes != "Always wake on staging deploy failures." || live.Events.Proactive.AgentDebounceSeconds != 15 {
+		t.Fatalf("unexpected proactive config after set_global: %+v", live.Events.Proactive)
+	}
+}

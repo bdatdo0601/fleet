@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -612,5 +613,290 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 	}
 	if !turnRequiresUserAttention(*ch, turnOptions{TopicID: fyiTop.ID, TriggerSource: "event", EventType: "agent.transition"}, nil) {
 		t.Fatal("expected agent.transition event turn to require user attention")
+	}
+}
+
+func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
+	var mu sync.Mutex
+	var decCalls int
+	var lastReqState map[string]any
+	nextAction := "attach_context"
+	nextTopicID := ""
+	nextTopicProb := 0.90
+	nextNoneProb := 0.05
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			State map[string]any `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		decCalls++
+		lastReqState = req.State
+		act := nextAction
+		tid := nextTopicID
+		tp := nextTopicProb
+		np := nextNoneProb
+		mu.Unlock()
+
+		answers := map[string]any{
+			"action": map[string]any{"choice": act, "probabilities": map[string]float64{act: 0.92}},
+		}
+		if tid != "" {
+			answers["matched_topic"] = map[string]any{
+				"choice": tid,
+				"probabilities": map[string]float64{
+					tid:    tp,
+					"none": np,
+				},
+			}
+		} else {
+			answers["matched_topic"] = map[string]any{
+				"choice": "none",
+				"probabilities": map[string]float64{
+					"none": 0.95,
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 120
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.TriageNotes = "Treat auth-api PR updates as urgent."
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	genCh, _ := eng.store.GetChannel("general")
+	authTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    genCh.ID,
+		ContextEpoch: genCh.ContextEpoch,
+		Title:        "Auth API Refresh Token Fix",
+		Summary:      "Fix JWT refresh rotation in auth-api",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Billing Worker Migration",
+		Summary:      "Run migration on billing-worker",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Completed agent.transition enters Lane-2, flushes at 30s (faster than 120s), matches #general topic,
+	// binds session, attaches silent context note without waking System-2, and passes triage_notes.
+	mu.Lock()
+	nextAction = "attach_context"
+	nextTopicID = authTop.ID
+	mu.Unlock()
+
+	t0 := time.Now()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       701,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  "laptop:codex:auth-1",
+		Title:    "Agent auth-fix: idle",
+		Summary:  "auth-fix (codex on laptop) -> idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:codex:auth-1",
+			"device":         "laptop",
+			"name":           "auth-fix",
+			"repo":           "auth-api",
+			"branch":         "fix/jwt-refresh",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"git_diff_stat":  "2 files changed, 24 insertions(+)",
+			"last_assistant": "Implemented refresh token rotation and unit tests pass.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Second), false); flushed {
+		t.Fatal("expected agent completion batch to wait for 30s agent_debounce_seconds")
+	}
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(35*time.Second), false); !flushed {
+		t.Fatal("expected agent completion batch to flush at 35s (< 120s default)")
+	}
+	mu.Lock()
+	calls1 := decCalls
+	reqState1 := lastReqState
+	mu.Unlock()
+	if calls1 != 1 {
+		t.Fatalf("expected 1 Jev call, got %d", calls1)
+	}
+	if reqState1["triage_notes"] != "Treat auth-api PR updates as urgent." {
+		t.Fatalf("expected triage_notes passed to Jev state, got %+v", reqState1["triage_notes"])
+	}
+	openTopicsRaw, _ := reqState1["open_topics"].([]any)
+	if len(openTopicsRaw) < 2 {
+		t.Fatalf("expected open_topics from #general and #fleet-ops, got %+v", reqState1["open_topics"])
+	}
+	reloadedAuth, _ := eng.store.GetTopic(authTop.ID)
+	if !strings.Contains(strings.Join(reloadedAuth.ActiveSessions, ","), "laptop:codex:auth-1") {
+		t.Fatalf("expected session bound to matched topic, got %+v", reloadedAuth.ActiveSessions)
+	}
+	authMsgs, _ := eng.store.ListMessagesByTopic(genCh.ID, authTop.ID, 10)
+	if len(authMsgs) != 1 || !strings.Contains(authMsgs[0].Content, "Implemented refresh token rotation") {
+		t.Fatalf("expected silent context note appended to #general topic, got %+v", authMsgs)
+	}
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected attach_context not to wake System-2, got %+v", inbox)
+	}
+
+	// 2. Subsequent update from bound session skips open_topics search and can suggest -> wakes #general topic directly.
+	mu.Lock()
+	nextAction = "suggest"
+	nextTopicID = ""
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       702,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  "laptop:codex:auth-1",
+		Title:    "Agent auth-fix: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:codex:auth-1",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"last_assistant": "CI failed on lint check — ready for your decision.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
+		t.Fatal("expected second bound session completion to flush")
+	}
+	mu.Lock()
+	reqState2 := lastReqState
+	mu.Unlock()
+	if reqState2["bound_topic"] == nil {
+		t.Fatalf("expected bound_topic in state for already-bound session, got %+v", reqState2)
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].TopicID != authTop.ID || inbox[0].Source != "event_batch" {
+		t.Fatalf("expected suggest decision to wake #general authTop, got %+v", inbox)
+	}
+
+	// 3. resolve decision marks #fleet-ops topic done without waking System-2.
+	mu.Lock()
+	nextAction = "resolve"
+	nextTopicID = opsTop.ID
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       703,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  "laptop:claude:billing-1",
+		Title:    "Agent billing: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:billing-1",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"summary":        "Migration finished cleanly.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(115*time.Second), false); !flushed {
+		t.Fatal("expected resolve batch to flush")
+	}
+	reloadedOps, _ := eng.store.GetTopic(opsTop.ID)
+	if reloadedOps.Status != TopicStatusDone || reloadedOps.NeedsUser {
+		t.Fatalf("expected resolve decision to close #fleet-ops topic, got %+v", reloadedOps)
+	}
+
+	// 4. Rapid working -> idle -> working cancels buffered idle transition before flush (0 extra Jev calls).
+	mu.Lock()
+	callsBeforeCancel := decCalls
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 704, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
+		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "working", "new_state": "idle", "last_assistant": "Step 1 done."},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 705, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
+		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "idle", "new_state": "working"},
+	})
+	eng.routerMu.Lock()
+	pendingAfterWorking := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterWorking != 0 {
+		t.Fatalf("expected working transition to cancel buffered idle event, got %d", pendingAfterWorking)
+	}
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(200*time.Second), false); flushed {
+		t.Fatal("expected no batch flush after cancellation")
+	}
+	mu.Lock()
+	callsAfterCancel := decCalls
+	mu.Unlock()
+	if callsAfterCancel != callsBeforeCancel {
+		t.Fatalf("expected 0 Jev calls after rapid working resume, got %d -> %d", callsBeforeCancel, callsAfterCancel)
+	}
+
+	// 5. agent.watch idle cancels buffered agent.transition idle AND suppresses follow-on agent.transition idle.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 706, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
+		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 707, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1", ChannelHint: "fleet-ops",
+		Payload: map[string]any{"origin_trusted": true, "session_id": "laptop:claude:watch-1", "new_state": "idle", "last_assistant": "Done."},
+	})
+	eng.routerMu.Lock()
+	pendingAfterWatch := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterWatch != 0 {
+		t.Fatalf("expected agent.watch idle to cancel buffered agent.transition idle, got %d", pendingAfterWatch)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 708, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
+		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
+	})
+	eng.routerMu.Lock()
+	pendingAfterSuppress := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterSuppress != 0 {
+		t.Fatalf("expected immediate agent.transition idle after watch/handoff to be suppressed, got %d", pendingAfterSuppress)
+	}
+
+	// 6. Unmatched info agent.transition with matched_topic=none is downgraded to sleep (no inbox spam).
+	mu.Lock()
+	nextAction = "suggest"
+	nextTopicID = ""
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 709, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:unrelated",
+		Payload: map[string]any{"session_id": "laptop:codex:unrelated", "old_state": "working", "new_state": "idle", "last_assistant": "Edited local scratch file."},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(250*time.Second), false); !flushed {
+		t.Fatal("expected flush to run")
+	}
+	inboxAfterUnmatched, _ := eng.store.ListInbox("queued", 10)
+	if len(inboxAfterUnmatched) != 2 { // 1 from suggest (#general) + 1 from agent.watch (#fleet-ops)
+		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
 	}
 }

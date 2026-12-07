@@ -490,3 +490,203 @@ func TestFleetNotifyJobToolPermissionsAndLifecycle(t *testing.T) {
 		t.Fatalf("expected completed job, got %+v", got)
 	}
 }
+
+func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
+	var mu sync.Mutex
+	var decCalls int
+	matchTargetTopicID := ""
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			State struct {
+				Event      map[string]any `json:"event"`
+				OpenTopics []any          `json:"open_topics"`
+			} `json:"state"`
+			Questions map[string]any `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		decCalls++
+		tid := matchTargetTopicID
+		mu.Unlock()
+
+		answers := map[string]any{}
+		for qid := range req.Questions {
+			if qid == "matched_topic" {
+				if tid != "" {
+					answers[qid] = map[string]any{
+						"choice":        tid,
+						"probabilities": map[string]float64{tid: 0.91, "none": 0.04},
+					}
+				} else {
+					answers[qid] = map[string]any{
+						"choice":        "none",
+						"probabilities": map[string]float64{"none": 0.95},
+					}
+				}
+				continue
+			}
+			answers[qid] = map[string]any{"noul": 0.93}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	genCh, _ := eng.store.GetChannel("general")
+	topCtx, _ := eng.store.CreateTopic(Topic{
+		ChannelID: genCh.ID, ContextEpoch: genCh.ContextEpoch,
+		Title: "Frontend Auth PR", Summary: "Waiting on auth PR updates", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	topResolve, _ := eng.store.CreateTopic(Topic{
+		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch,
+		Title: "Deploy Verification", Summary: "Wait for smoke test session", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+
+	// 1. Validate routing_action constraints and auto topic persistence (not retired by sweepBoundNotifyJobs).
+	if _, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Bad action", Description: "x", Mode: NotifyJobModeSchedule, IntervalSeconds: 60, RoutingAction: NotifyJobActionAttachContext,
+	}); err == nil {
+		t.Fatal("expected schedule mode to reject attach_context routing_action")
+	}
+	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
+	res, err := eng.dispatchTool(t.Context(), "fleet_notify_job", map[string]any{
+		"action":         "create",
+		"title":          "Attach PR context",
+		"description":    "Attach frontend auth PR events to matching open topic",
+		"mode":           "event",
+		"routing_action": "attach_context",
+		"sources":        []any{"github"},
+		"topic_id":       "auto",
+		"indefinite":     true,
+	}, "", chatCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxJob := res.(map[string]any)["job"].(NotifyJob)
+	if ctxJob.RoutingAction != NotifyJobActionAttachContext || ctxJob.TopicID != NotifyJobTopicAuto {
+		t.Fatalf("unexpected auto attach_context job: %+v", ctxJob)
+	}
+	eng.sweepBoundNotifyJobs(formatTimerUTC(time.Now().UTC()))
+	if stillActive, _ := eng.store.GetNotifyJob(ctxJob.ID); stillActive.Status != NotifyJobStatusActive {
+		t.Fatalf("expected topic_id=auto job NOT retired by sweepBoundNotifyJobs, got %+v", stillActive)
+	}
+
+	// 2. routing_action=attach_context + topic_id=auto matches open topic in 1 Jev call, appends silent note, 0 inbox turns.
+	mu.Lock()
+	matchTargetTopicID = topCtx.ID
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 801, Type: "github.pr.comment", Severity: "info", Source: "github",
+		Subject: "github:org/frontend#19", Title: "Review comment on PR #19", Summary: "LGTM with minor nit",
+		Payload: map[string]any{"repo": "org/frontend"},
+	})
+	mu.Lock()
+	callsAfterAttach := decCalls
+	mu.Unlock()
+	if callsAfterAttach != 1 {
+		t.Fatalf("expected single Jev call for job + auto topic match, got %d", callsAfterAttach)
+	}
+	msgs, _ := eng.store.ListMessagesByTopic(genCh.ID, topCtx.ID, 10)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "Attach PR context") {
+		t.Fatalf("expected silent context note appended to matched topic, got %+v", msgs)
+	}
+	if updatedJob, _ := eng.store.GetNotifyJob(ctxJob.ID); updatedJob.TriggerCount != 1 {
+		t.Fatalf("expected TriggerCount=1 after attach_context, got %+v", updatedJob)
+	}
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected 0 inbox wakes on attach_context, got %+v", inbox)
+	}
+	_ = eng.DeleteNotifyJob(ctxJob.ID)
+
+	// 3. routing_action=resolve resolves matched topic silently.
+	resJob, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Auto-resolve smoke test", Description: "Resolve deploy topic when smoke test session finishes",
+		Mode: NotifyJobModeEvent, RoutingAction: NotifyJobActionResolve, Sources: []string{"agent"}, TopicID: NotifyJobTopicAuto, Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	matchTargetTopicID = topResolve.ID
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 802, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:smoke-1",
+		Title: "Smoke tests done", Summary: "All smoke tests green",
+		Payload: map[string]any{"session_id": "laptop:claude:smoke-1", "old_state": "working", "new_state": "idle", "last_assistant": "Smoke suite passed."},
+	})
+	gotResolve, _ := eng.store.GetTopic(topResolve.ID)
+	if gotResolve.Status != TopicStatusDone || gotResolve.NeedsUser {
+		t.Fatalf("expected routing_action=resolve to mark topic done, got %+v", gotResolve)
+	}
+	_ = eng.DeleteNotifyJob(resJob.ID)
+
+	// 4. routing_action=ignore suppresses matching event before Lane-2 batching.
+	ignJob, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Ignore noisy bot", Description: "Ignore CI flake warnings from staging",
+		Mode: NotifyJobModeEvent, RoutingAction: NotifyJobActionIgnore, Sources: []string{"github"}, Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 803, Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:org/repo@staging", Title: "Staging flake",
+	})
+	eng.routerMu.Lock()
+	batchAfterIgnore := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if batchAfterIgnore != 0 {
+		t.Fatalf("expected ignored event not to enter pendingBatch, got %d", batchAfterIgnore)
+	}
+	if updatedIgn, _ := eng.store.GetNotifyJob(ignJob.ID); updatedIgn.TriggerCount != 1 {
+		t.Fatalf("expected ignore job TriggerCount=1, got %+v", updatedIgn)
+	}
+	_ = eng.DeleteNotifyJob(ignJob.ID)
+
+	// 5. routing_action=wake enqueues turn without forcing sacred Discord ping under opt_in policy.
+	wakeJob, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Wake on slack mention", Description: "Wake topic on mention",
+		Mode: NotifyJobModeEvent, RoutingAction: NotifyJobActionWake, Sources: []string{"slack"}, ChannelID: "general", Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 804, Type: "slack.mention", Severity: "warn", Source: "slack:socket:work", Subject: "slack:work:C1:9.0", Title: "Mention",
+	})
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].Source != "event" {
+		t.Fatalf("expected wake job to enqueue event turn, got %+v", inbox)
+	}
+	matchedJobs := extractMatchedNotifyJobs(map[string]any{"matched_notify_jobs": []MatchedNotifyJob{{
+		ID: wakeJob.ID, Title: wakeJob.Title, RoutingAction: NotifyJobActionWake,
+	}}})
+	cfgOptIn := eng.Config()
+	cfgOptIn.Discord.PingChannelID = "555555555555555555"
+	cfgOptIn.Events.Alerting.DefaultPolicy.DiscordPing = "opt_in"
+	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	dWake := eng.resolveTurnDiscordDelivery(t.Context(), cfgOptIn, *genCh, turnOptions{
+		TriggerSource: "event", MatchedNotifyJobs: matchedJobs,
+	}, "Handled mention", nil, false, daytime)
+	if dWake.SendPing {
+		t.Fatalf("expected routing_action=wake NOT to force sacred ping under opt_in, got %+v", dWake)
+	}
+	dNotify := eng.resolveTurnDiscordDelivery(t.Context(), cfgOptIn, *genCh, turnOptions{
+		TriggerSource: "event", MatchedNotifyJobs: []MatchedNotifyJob{{ID: wakeJob.ID, Title: wakeJob.Title, RoutingAction: NotifyJobActionNotify}},
+	}, "Alert", nil, false, daytime)
+	if !dNotify.SendPing {
+		t.Fatalf("expected routing_action=notify to force sacred ping under opt_in, got %+v", dNotify)
+	}
+}

@@ -20,6 +20,8 @@ const (
 	routeTriage          = "triage"
 	routeWakeOps         = "wake_ops"
 	routeEscalateGeneral = "escalate_general"
+	routeAttachContext   = "attach_context"
+	routeResolveTopic    = "resolve_topic"
 
 	handoffIdleSuppressWindow = 30 * time.Second
 )
@@ -92,14 +94,22 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 			return
 		}
 	}
+	if action == routeBatch && ev.Type == "agent.transition" {
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		if e.isRecentSessionHandoff(sid, now) || !e.hasOngoingCandidateTopics() {
+			e.markEventsHandled(ev.ID)
+			return
+		}
+	}
 	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
 		e.enqueueProactiveBatch(ev, now)
 		return
 	}
+	matchedTopicID := ""
 	if action == routeTriage {
-		action, targetChannel = e.triageEventWithSystem1(ctx, ev, targetChannel)
+		action, targetChannel, matchedTopicID = e.triageEventWithSystem1(ctx, ev, targetChannel)
 	}
-	e.executeRoutedEvent(ctx, cfg, ev, action, targetChannel)
+	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
 }
 
 func formatEventLogLine(ev events.Event) string {
@@ -203,6 +213,9 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		}
 		return routeEventsOnly, "events"
 	case "agent.transition":
+		if ev.Severity == "info" && proactiveEnabled(cfg) && isActionableAgentCompletion(ev) {
+			return routeBatch, targetChannel
+		}
 		return routeBySeverity(ev.Severity, false)
 	default:
 		if ev.Severity == "critical" {
@@ -237,11 +250,12 @@ func routeBySeverity(severity string, triageWarn bool) (string, string) {
 	return routeEventsOnly, "events"
 }
 
-func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, targetChannel string) (string, string) {
+func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, targetChannel string) (string, string, string) {
 	rtCfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		return routeOpsNotify, "fleet-ops"
+		return routeOpsNotify, "fleet-ops", ""
 	}
+	pCfg := normalizeEventProactiveConfig(e.Config().Events.Proactive)
 	state := map[string]any{
 		"type":     ev.Type,
 		"severity": ev.Severity,
@@ -252,33 +266,68 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 		"summary":  truncateText(ev.Summary, 400),
 		"payload":  ev.Payload,
 	}
+	if pCfg.TriageNotes != "" {
+		state["triage_notes"] = pCfg.TriageNotes
+	}
+	boundTop, candMap, criteria := e.prepareTriageTopicState([]events.Event{ev}, state)
+	var matchedTopicID, matchedTopicChannel string
+	if boundTop != nil {
+		matchedTopicID = boundTop.ID
+		matchedTopicChannel = boundTop.ChannelID
+	}
 	questions := []DecisionQuestion{{
 		ID:   "action",
 		Type: "choice",
-		Instructions: "Decide how the always-on Fleet assistant should handle this event: " +
-			"archive (keep only in #events), ops_turn (wake #fleet-ops agent to investigate or inspect), " +
+		Instructions: "Decide how the always-on Fleet assistant should handle this event (honoring triage_notes if present): " +
+			"archive (keep only in #events), " +
+			"attach_context (append a silent note to matched_topic with 0 LLM tokens), " +
+			"resolve (resolve/clear attention on matched_topic with 0 LLM tokens), " +
+			"ops_turn (wake #fleet-ops or matched_topic to investigate or inspect), " +
 			"or escalate_general (alert the user immediately in #general and Discord).",
 		Criteria: map[string]string{
 			"archive":          "Routine or low-value noise that requires no action beyond the event log",
-			"ops_turn":         "Actionable engineering/agent/job failure or warning that #fleet-ops should investigate",
+			"attach_context":   "Relevant update for an open topic that only needs silent context attached",
+			"resolve":          "Event resolves or completes the work an open topic was waiting on",
+			"ops_turn":         "Actionable engineering/agent/job failure or warning that the assistant should investigate",
 			"escalate_general": "Urgent human attention needed now (blocked critical work, security, infra outage, or repeat failures)",
 		},
 	}}
+	if boundTop == nil && len(criteria) > 1 {
+		questions = append(questions, buildMatchedTopicQuestion(criteria))
+	}
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if err != nil {
-		return routeOpsNotify, "fleet-ops"
+		return routeOpsNotify, "fleet-ops", ""
+	}
+	if boundTop == nil && len(candMap) > 0 {
+		if mt, ok := ans["matched_topic"]; ok {
+			if top, _, matched := selectMatchedOpenTopic(mt, candMap); matched {
+				matchedTopicID = top.ID
+				matchedTopicChannel = top.ChannelID
+			}
+		}
 	}
 	switch ans["action"].Value {
 	case "archive":
-		return routeEventsOnly, "events"
+		return routeEventsOnly, "events", ""
+	case "attach_context":
+		if matchedTopicID != "" {
+			return routeAttachContext, matchedTopicChannel, matchedTopicID
+		}
+		return routeOpsNotify, "fleet-ops", ""
+	case "resolve":
+		if matchedTopicID != "" {
+			return routeResolveTopic, matchedTopicChannel, matchedTopicID
+		}
+		return routeOpsNotify, "fleet-ops", ""
 	case "ops_turn":
-		return routeWakeOps, cmp.Or(strings.TrimSpace(ev.ChannelHint), targetChannel, "fleet-ops")
+		return routeWakeOps, cmp.Or(matchedTopicChannel, strings.TrimSpace(ev.ChannelHint), targetChannel, "fleet-ops"), matchedTopicID
 	case "escalate_general":
-		return routeEscalateGeneral, "general"
+		return routeEscalateGeneral, "general", ""
 	default:
-		return routeOpsNotify, "fleet-ops"
+		return routeOpsNotify, "fleet-ops", ""
 	}
 }
 
@@ -286,17 +335,41 @@ func isCriticalSystemEvent(ev events.Event) bool {
 	return ev.Severity == "critical" || staticStage0Routes[ev.Type] == routeEscalateGeneral
 }
 
-func (e *Engine) executeRoutedEvent(ctx context.Context, cfg Config, ev events.Event, action, targetChannel string) {
+func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev events.Event, action, targetChannel, matchedTopicID string) {
 	switch action {
 	case routeEventsOnly:
 		return
 	case routeOpsNotify:
 		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
 		e.markEventsHandled(ev.ID)
+	case routeAttachContext:
+		if matchedTopicID != "" {
+			if top, err := e.store.GetTopic(matchedTopicID); err == nil && top != nil {
+				e.bindBatchTopicsAndSessions(top.ID, []events.Event{ev})
+				e.appendSilentTopicNote(*top, "event_context", formatEventContextNote([]events.Event{ev}, ""))
+				e.markEventsHandled(ev.ID)
+				e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
+				return
+			}
+		}
+		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
+		e.markEventsHandled(ev.ID)
+	case routeResolveTopic:
+		if matchedTopicID != "" {
+			if top, err := e.store.GetTopic(matchedTopicID); err == nil && top != nil {
+				e.bindBatchTopicsAndSessions(top.ID, []events.Event{ev})
+				e.applyEventTopicResolution(ctx, *top, formatEventResolveNote([]events.Event{ev}, ""))
+				e.markEventsHandled(ev.ID)
+				e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
+				return
+			}
+		}
+		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
+		e.markEventsHandled(ev.ID)
 	case routeBatch:
 		e.enqueueProactiveBatch(ev, time.Now())
 	case routeWakeOps:
-		e.enqueueEventTurn(ev, targetChannel)
+		e.enqueueEventTurnWithTopic(ev, targetChannel, matchedTopicID)
 	case routeEscalateGeneral:
 		e.markEventsHandled(ev.ID)
 		if effectiveChannelAlertPolicy(cfg.Events.Alerting, "general").DiscordPing == "opt_in" && !isCriticalSystemEvent(ev) {
@@ -432,14 +505,38 @@ func strVal(v any) string {
 }
 
 func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
+	e.enqueueEventTurnWithTopic(ev, targetChannel, "")
+}
+
+func (e *Engine) resolveTargetChannelAndTopic(targetChannel, preferredTopicID string, ev events.Event) (string, *Channel, string) {
 	chID := cmp.Or(strings.TrimSpace(targetChannel), "fleet-ops")
-	ch, err := e.store.GetChannel(chID)
-	if err != nil || ch == nil {
-		chID = "fleet-ops"
-		ch, _ = e.store.GetChannel(chID)
+	var topicID string
+	var ch *Channel
+	if preferredTopicID != "" {
+		if top, err := e.store.GetTopic(preferredTopicID); err == nil && top != nil && top.Status == TopicStatusOngoing {
+			if targetCh, cErr := e.store.GetChannel(top.ChannelID); cErr == nil && targetCh != nil {
+				chID = targetCh.ID
+				ch = targetCh
+				topicID = e.resumeTopicByID(*targetCh, top.ID)
+			}
+		}
 	}
-	inboxSource := "event"
-	triggerSource := ""
+	if ch == nil {
+		var err error
+		ch, err = e.store.GetChannel(chID)
+		if err != nil || ch == nil {
+			chID = "fleet-ops"
+			ch, _ = e.store.GetChannel(chID)
+		}
+	}
+	if ch != nil && topicID == "" {
+		topicID = e.resolveEventTopicID(*ch, ev)
+	}
+	return chID, ch, topicID
+}
+
+func resolveEventInboxSource(ev events.Event) (inboxSource, triggerSource string) {
+	inboxSource = "event"
 	switch ev.Type {
 	case "agent.watch":
 		inboxSource = "agent_watch"
@@ -449,16 +546,17 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	if (ev.Type == "agent.watch" || ev.Type == "agent.handoff") && !eventOriginTrusted(ev) {
 		// Device-authored content from a non-admin device runs as an untrusted "event" turn so
 		// isUntrustedEventTurn blocks write tools. The original source stays as the trigger source.
-		triggerSource = inboxSource
-		inboxSource = "event"
+		return "event", inboxSource
 	}
-	var topicID string
-	if ch != nil {
-		topicID = e.resolveEventTopicID(*ch, ev)
-		if topicID != "" && (ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "agent.transition") {
-			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
-				e.bindTopicSession(topicID, sid)
-			}
+	return inboxSource, ""
+}
+
+func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, preferredTopicID string) {
+	chID, ch, topicID := e.resolveTargetChannelAndTopic(targetChannel, preferredTopicID, ev)
+	inboxSource, triggerSource := resolveEventInboxSource(ev)
+	if ch != nil && topicID != "" && (ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "agent.transition") {
+		if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
+			e.bindTopicSession(topicID, sid)
 		}
 	}
 	payload := map[string]any{
@@ -473,10 +571,11 @@ func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
 	e.attachEventBindings(topicID, ev, payload)
 	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
 	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
-		if ev.Type == "agent.handoff" {
-			if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
-				e.recordSessionHandoff(sid, time.Now())
-			}
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		watchState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
+		if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
+			e.cancelPendingBatchAgent(sid)
+			e.recordSessionHandoff(sid, time.Now())
 		}
 		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})

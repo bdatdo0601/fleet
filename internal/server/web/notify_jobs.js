@@ -68,6 +68,19 @@ export function openCreateNotifyJobModal(onCreated) {
     el("option", { value: "schedule", text: "Scheduled check / summary" }),
     el("option", { value: "hybrid", text: "Hybrid (inbound events + periodic check)" }),
   );
+  const routingActionSel = el(
+    "select",
+    null,
+    el("option", { value: "notify", text: "Notify (wake + Discord #pings)" }),
+    el("option", { value: "wake", text: "Wake (channel policy only)" }),
+    el("option", { value: "attach_context", text: "Attach Context (silent note, 0 LLM)" }),
+    el("option", { value: "resolve", text: "Resolve Topic (silent, 0 LLM)" }),
+    el("option", { value: "ignore", text: "Ignore (suppress matching event)" }),
+  );
+  const topicIn = el("input", {
+    type: "text",
+    placeholder: 'Blank, or "auto" to match open topics',
+  });
   const sourcesIn = el("input", {
     type: "text",
     placeholder: "Optional: slack, github, agent, infra (blank = all)",
@@ -124,6 +137,8 @@ export function openCreateNotifyJobModal(onCreated) {
         return;
       }
       const mode = modeSel.value;
+      const routingAction = routingActionSel.value || "notify";
+      const topicId = topicIn.value.trim();
       const sources = sourcesIn.value
         .split(",")
         .map((s) => s.trim().toLowerCase())
@@ -133,11 +148,15 @@ export function openCreateNotifyJobModal(onCreated) {
         title,
         description,
         mode,
+        routing_action: routingAction,
         sources,
         channel_id: channelIn.value.trim() || "general",
         priority: prioritySel.value || "normal",
         indefinite: indefiniteChk.checked,
       };
+      if (topicId) {
+        payload.topic_id = topicId;
+      }
       if (mode !== "event") {
         payload.interval_minutes = Math.max(1, Number.parseFloat(intervalMinsIn.value || "30") || 30);
         payload.always_notify = alwaysNotifyChk.checked;
@@ -175,7 +194,13 @@ export function openCreateNotifyJobModal(onCreated) {
       "div",
       { className: "grid-2" },
       field("Mode", modeSel),
+      field("Routing Action", routingActionSel),
+    ),
+    el(
+      "div",
+      { className: "grid-2" },
       field("Sources (comma-separated, optional)", sourcesIn),
+      field("Topic (optional)", topicIn),
     ),
     scheduleOpts,
     el(
@@ -226,6 +251,15 @@ function renderActiveNotifyJobCard(job, onChanged) {
   });
 
   const sourceBadges = (Array.isArray(job.sources) ? job.sources : []).map((s) => badge(s, "neutral"));
+  const routingAct = String(job.routing_action || "notify").toLowerCase();
+  const routingLabelMap = {
+    wake: "Wake",
+    attach_context: "Context",
+    resolve: "Resolve",
+    ignore: "Ignore",
+  };
+  const routingBadge = routingLabelMap[routingAct] ? badge(routingLabelMap[routingAct], "neutral") : null;
+  const autoTopicBadge = String(job.topic_id || "").toLowerCase() === "auto" ? badge("Auto-topic", "neutral") : null;
   const metaParts = [
     `#${job.channel_id || "general"}`,
     `Triggered ${job.trigger_count || 0}x`,
@@ -243,6 +277,8 @@ function renderActiveNotifyJobCard(job, onChanged) {
         "div",
         { className: "inbox-card-title-row" },
         badge(formatNotifyJobMode(job), "info"),
+        routingBadge,
+        autoTopicBadge,
         job.priority === "urgent" ? badge("Urgent", "danger") : null,
         ...sourceBadges,
         el("strong", { text: job.title }),

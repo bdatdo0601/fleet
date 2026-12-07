@@ -915,6 +915,27 @@ func TestPublishAgentTransitionRecoveryFromWaiting(t *testing.T) {
 	if !sawS2 {
 		t.Fatal("expected waiting_permission->working transition to be published")
 	}
+
+	f.publishAgentTransition(agents.StateTransition{
+		SessionID:    "laptop:codex:s3",
+		Device:       "laptop",
+		Harness:      "codex",
+		Name:         "s3",
+		Repo:         "fleet",
+		Branch:       "feat/test",
+		CWD:          "/Users/test/workspace/fleet",
+		OldState:     "working",
+		NewState:     "idle",
+		StateChanged: true,
+		ChangedAt:    "2026-12-01T20:02:00Z",
+	})
+	evs2, err := f.Events.List(events.Filter{TypePrefix: "agent.transition", Subject: "laptop:codex:s3", Limit: 5})
+	if err != nil || len(evs2) == 0 {
+		t.Fatalf("expected s3 transition published, got %+v err=%v", evs2, err)
+	}
+	if evs2[0].Payload["repo"] != "fleet" || evs2[0].Payload["branch"] != "feat/test" || evs2[0].Payload["cwd"] != "/Users/test/workspace/fleet" {
+		t.Fatalf("expected repo/branch/cwd in transition payload, got %+v", evs2[0].Payload)
+	}
 }
 
 func TestAssistantDepsMemorySearchScopeAll(t *testing.T) {
