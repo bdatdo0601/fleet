@@ -572,6 +572,15 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
   }
   const kind = String(w.kind || "").toLowerCase();
   if (kind === "html") {
+    const htmlStr = String(w.html || "");
+    if (!htmlStr.trim()) {
+      return el(
+        "div",
+        { className: "gen-widget-card" },
+        w.title ? el("div", { className: "gen-widget-title", text: w.title }) : null,
+        el("div", { className: "a2ui-empty", text: "Empty widget" }),
+      );
+    }
     const wData = w.data && typeof w.data === "object" ? w.data : {};
     const frame = el("iframe", {
       className: "gen-widget-frame",
@@ -579,6 +588,19 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
       src: "/assistant-widget",
       title: w.title || "Interactive widget",
     });
+    const loadingEl = el(
+      "div",
+      { className: "gen-widget-loading", role: "status" },
+      el("span", { className: "gen-widget-loading-dot", "aria-hidden": "true" }),
+      el("span", { text: "Loading widget…" }),
+    );
+    const widgetCard = el(
+      "div",
+      { className: "gen-widget-card is-loading" },
+      w.title ? el("div", { className: "gen-widget-title", text: w.title }) : null,
+      loadingEl,
+      frame,
+    );
     frame._fleetMeta = {
       channelID: (widgetMeta && widgetMeta.channelID) || "",
       msgID: (widgetMeta && widgetMeta.msgID) || msgID || 0,
@@ -594,7 +616,7 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
       }
       try {
         if (frame.contentWindow) {
-          const msg = { type: "render", html: w.html || "", theme: currentTheme() };
+          const msg = { type: "render", html: htmlStr, theme: currentTheme() };
           if (wData.tool_input !== undefined) {
             msg.toolInput = wData.tool_input;
           }
@@ -610,6 +632,8 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
     frame._fleetRender = postRender;
     frame._fleetAck = () => {
       acked = true;
+      widgetCard.classList.remove("is-loading");
+      loadingEl.remove();
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
@@ -635,12 +659,7 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
         }, 150);
       }
     });
-    return el(
-      "div",
-      { className: "gen-widget-card" },
-      w.title ? el("div", { className: "gen-widget-title", text: w.title }) : null,
-      frame,
-    );
+    return widgetCard;
   }
   let data = w.data || {};
   if (typeof data === "string" && kind !== "markdown") {
@@ -674,6 +693,10 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
   const card = el("div", { className: "gen-native-card" }, w.title ? el("div", { className: "gen-widget-title", text: w.title }) : null);
   if (kind === "markdown") {
     const md = typeof data === "string" ? data : data.markdown || data.content || data.text || "";
+    if (!String(md).trim()) {
+      card.appendChild(el("div", { className: "a2ui-empty", text: "No content" }));
+      return card;
+    }
     card.appendChild(renderMarkdownDOM(md));
     return card;
   }
@@ -704,12 +727,21 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
         }),
       );
     }
+    if (!row.firstChild) {
+      card.appendChild(el("div", { className: "a2ui-empty", text: "No options available" }));
+      return card;
+    }
     card.appendChild(row);
     return card;
   }
   if (kind === "key_value" && data && typeof data === "object") {
+    const entries = Object.entries(data);
+    if (entries.length === 0) {
+      card.appendChild(el("div", { className: "a2ui-empty", text: "No details" }));
+      return card;
+    }
     const kv = el("div", { className: "kv-list" });
-    for (const [k, v] of Object.entries(data)) {
+    for (const [k, v] of entries) {
       kv.appendChild(el("div", { className: "kv-label", text: k }));
       kv.appendChild(el("div", { className: "kv-value", text: typeof v === "string" ? v : JSON.stringify(v) }));
     }
@@ -717,6 +749,10 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
     return card;
   }
   if (kind === "agents" && Array.isArray(data.agents)) {
+    if (data.agents.length === 0) {
+      card.appendChild(el("div", { className: "a2ui-empty", text: "No active agents" }));
+      return card;
+    }
     for (const ag of data.agents) {
       const labelText = ag.repo
         ? `${ag.name || ag.session_id || "agent"} (${ag.device || "?"} · ${ag.repo})`
@@ -739,6 +775,10 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
     return card;
   }
   if (kind === "agenda" && Array.isArray(data.items)) {
+    if (data.items.length === 0) {
+      card.appendChild(el("div", { className: "a2ui-empty", text: "No agenda items" }));
+      return card;
+    }
     for (const it of data.items) {
       card.appendChild(
         el(
@@ -815,6 +855,10 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
       );
       item.appendChild(row);
       list.appendChild(item);
+    }
+    if (!list.firstChild) {
+      card.appendChild(el("div", { className: "a2ui-empty", text: "No files attached" }));
+      return card;
     }
     card.appendChild(list);
     return card;

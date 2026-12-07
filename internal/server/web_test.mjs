@@ -2734,3 +2734,94 @@ test("app.css renders assistant messages flat/borderless and widens chat column 
   const innerBlock = css.slice(css.indexOf(".chat-messages-inner {"), css.indexOf(".chat-msg-group {"));
   assert.ok(innerBlock.includes("max-width: 960px;"), "expected wider 960px chat column");
 });
+
+test("A2UI surface deduplicates root card title, classifies metric/action rows, and renders empty states", async () => {
+  await withMockDOM(() => {
+    const sent = [];
+    const surface = {
+      version: "v0.9",
+      root: "cardRoot",
+      components: [
+        { id: "cardRoot", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["dupTitle", "metricsRow", "tbl", "actsRow"] },
+        { id: "dupTitle", component: "Text", text: "Deploy Summary", variant: "h4" },
+        { id: "metricsRow", component: "Row", children: ["m1", "m2"] },
+        { id: "m1", component: "Metric", label: "Latency", value: "120ms" },
+        { id: "m2", component: "Metric", label: "Errors", value: "0", tone: "ok" },
+        { id: "tbl", component: "Table", columns: ["Name", "State"], rows: [], rowAction: { prompt: "Inspect {{ Name }}" } },
+        { id: "actsRow", component: "Row", children: ["b1", "b2"] },
+        { id: "b1", component: "Button", label: "Retry", action: { prompt: "Retry" } },
+        { id: "b2", component: "Button", label: "Details", action: { prompt: "Details" } },
+      ],
+    };
+
+    const node = renderA2UISurface(surface, "Deploy Summary", (p) => sent.push(p));
+    const findByClass = (rootNode, cls, acc = []) => {
+      if (rootNode.classList && rootNode.classList.contains(cls)) acc.push(rootNode);
+      for (const c of rootNode.children || []) findByClass(c, cls, acc);
+      return acc;
+    };
+    const titles = findByClass(node, "gen-widget-title");
+    assert.equal(titles.length, 1);
+    const h4s = findByClass(node, "a2ui-text-h4");
+    assert.equal(h4s.length, 0, "expected duplicate leading card heading to be omitted");
+
+    const flatCard = node.querySelector(".a2ui-card-flat");
+    assert.ok(flatCard, "expected un-toned root Card to receive a2ui-card-flat");
+    assert.ok(node.querySelector(".a2ui-metrics-row"), "expected metric Row to receive a2ui-metrics-row");
+    assert.ok(node.querySelector(".a2ui-actions-row"), "expected button Row to receive a2ui-actions-row");
+    assert.ok(node.querySelector(".a2ui-table-empty"), "expected empty Table to render .a2ui-table-empty");
+    assert.match(node.textContent, /No rows/);
+
+    // Clickable row supports keyboard activation via Enter.
+    const clickableSurface = {
+      root: "t",
+      components: [
+        { id: "t", component: "Table", columns: ["service"], rows: [{ service: "api" }], rowAction: { prompt: "Check {{ service }}" } },
+      ],
+    };
+    const tblNode = renderA2UISurface(clickableSurface, "", (p) => sent.push(p));
+    const rowEl = tblNode.querySelector(".a2ui-table-row-clickable");
+    assert.ok(rowEl);
+    assert.equal(rowEl.getAttribute("role"), "button");
+    assert.equal(rowEl.getAttribute("tabindex"), "0");
+    for (const fn of rowEl.listeners.get("keydown") || []) {
+      fn({ key: "Enter", preventDefault() {} });
+    }
+    assert.deepEqual(sent, ["Check api"]);
+  });
+});
+
+test("renderWidgetNode renders loading/empty states and app.css enforces mobile generative UI polish", async () => {
+  await withMockDOM(() => {
+    const htmlCard = renderWidgetNode({ kind: "html", title: "Live Chart", html: "<div>hi</div>" }, () => {});
+    assert.ok(htmlCard.classList.contains("is-loading"));
+    assert.ok(htmlCard.querySelector(".gen-widget-loading"));
+    const frame = htmlCard.querySelector(".gen-widget-frame");
+    frame._fleetAck();
+    assert.equal(htmlCard.classList.contains("is-loading"), false);
+    assert.equal(htmlCard.querySelector(".gen-widget-loading"), null);
+
+    const emptyHtml = renderWidgetNode({ kind: "html", title: "Empty Chart", html: "" }, () => {});
+    assert.ok(emptyHtml.querySelector(".a2ui-empty"));
+
+    for (const w of [
+      { kind: "markdown", data: "" },
+      { kind: "choices", data: { choices: [] } },
+      { kind: "key_value", data: {} },
+      { kind: "agents", data: { agents: [] } },
+      { kind: "agenda", data: { items: [] } },
+      { kind: "files", data: { files: [] } },
+    ]) {
+      const node = renderWidgetNode(w, () => {});
+      assert.ok(node.querySelector(".a2ui-empty"), `expected empty state for widget kind ${w.kind}`);
+    }
+  });
+
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.a2ui-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(css, /\.chat-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(css, /\.a2ui-metrics-row\s*\{[^}]*display:\s*grid;/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*\.a2ui-tab-btn\s*\{[^}]*min-height:\s*40px;/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*\.a2ui-input\s*\{[^}]*min-height:\s*42px;[^}]*font-size:\s*16px;/);
+});
