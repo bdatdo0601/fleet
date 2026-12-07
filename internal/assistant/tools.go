@@ -2245,6 +2245,9 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 	if isLighthouse && !res.WorkerOnline {
 		out["hint"] = "Lighthouse fleet node is currently offline; run `fleet node install` on the lighthouse so host tasks execute."
 	}
+	if hints := e.toolMemoryHints(ctx, "spawn session merge"); len(hints) > 0 {
+		out["relevant_memory"] = hints
+	}
 	return out, nil
 }
 
@@ -2258,7 +2261,19 @@ func (e *Engine) execFleetKillTool(ctx context.Context, args map[string]any, raw
 			ArgsJSON:  cmp.Or(rawArgs, "{}"),
 		}
 	}
-	return e.deps.KillAgent(ctx, sid)
+	res, err := e.deps.KillAgent(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	if hints := e.toolMemoryHints(ctx, "kill session merge cleanup"); len(hints) > 0 {
+		if m, ok := res.(map[string]any); ok {
+			out := maps.Clone(m)
+			out["relevant_memory"] = hints
+			return out, nil
+		}
+		return map[string]any{"kill": res, "relevant_memory": hints}, nil
+	}
+	return res, nil
 }
 
 func (e *Engine) execEscalateToGeneralTool(ctx context.Context, args map[string]any) (any, error) {

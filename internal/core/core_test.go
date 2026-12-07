@@ -19,6 +19,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -913,5 +914,31 @@ func TestPublishAgentTransitionRecoveryFromWaiting(t *testing.T) {
 	}
 	if !sawS2 {
 		t.Fatal("expected waiting_permission->working transition to be published")
+	}
+}
+
+func TestAssistantDepsMemorySearchScopeAll(t *testing.T) {
+	f, _, _ := newTestFleet(t)
+	if _, err := f.Memory.Upsert(memory.UpsertParams{
+		Scope:   "global",
+		Key:     "spawn-merge-proactively",
+		Kind:    "preference",
+		Tier:    "always",
+		Summary: "Let spawned sessions merge proactively",
+		Body:    "Pass merge when ready in spawn prompts.",
+		Source:  "fleet",
+		Device:  "lighthouse",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := &assistantDeps{fleet: f}
+	res, err := deps.MemorySearch("spawn merge", "all", "", "", 5)
+	if err != nil {
+		t.Fatalf("MemorySearch(scope=all) failed: %v", err)
+	}
+	items, ok := res.([]memory.Item)
+	if !ok || len(items) == 0 || items[0].Key != "spawn-merge-proactively" {
+		t.Fatalf("expected spawn-merge-proactively hit for scope=all, got %#v", res)
 	}
 }
