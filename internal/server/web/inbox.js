@@ -225,9 +225,21 @@ function setCardButtonsDisabled(actionsEl, disabled) {
   }
 }
 
-function renderApprovalCard(apr, onChanged) {
+function renderApprovalCard(apr, onChanged, onDismiss = null) {
   const busy = { v: false };
   const actionsRow = el("div", { className: "inbox-actions" });
+
+  const finishDecided = async (msg, kind) => {
+    toast(msg, kind);
+    if (onDismiss) {
+      onDismiss(apr.id);
+    }
+    try {
+      await onChanged();
+    } catch {
+      // Approval is already decided on server; keep card dismissed.
+    }
+  };
 
   const decide = async (decision, scope = "") => {
     if (busy.v) {
@@ -237,12 +249,10 @@ function renderApprovalCard(apr, onChanged) {
     setCardButtonsDisabled(actionsRow, true);
     try {
       await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, { decision, scope });
-      toast(decision === "approve" ? "Approved" : "Denied", decision === "approve" ? "ok" : "info");
-      await onChanged();
+      await finishDecided(decision === "approve" ? "Approved" : "Denied", decision === "approve" ? "ok" : "info");
     } catch (err) {
       if (err && err.status === 409) {
-        toast("Approval already decided", "info");
-        await onChanged();
+        await finishDecided("Approval already decided", "info");
         return;
       }
       toast((err && err.message) || "Failed to decide approval", "error");
@@ -560,6 +570,7 @@ export async function renderInbox(container, ctx, sub = "") {
   let pollTimer = null;
   let loadSeq = 0;
   let lastFilteredApprovals = [];
+  const decidedApprovalIDs = new Set();
   syncWebPresence();
 
   const emitVisibleInboxReceipts = () => {
@@ -579,6 +590,19 @@ export async function renderInbox(container, ctx, sub = "") {
       if (seq !== loadSeq || (ctx.signal && ctx.signal.aborted)) {
         return;
       }
+      if (nextFeed && Array.isArray(nextFeed.approvals)) {
+        const beforeLen = nextFeed.approvals.length;
+        nextFeed.approvals = nextFeed.approvals.filter((a) => a && !decidedApprovalIDs.has(a.id));
+        const removed = beforeLen - nextFeed.approvals.length;
+        if (removed > 0 && nextFeed.counts) {
+          if (typeof nextFeed.counts.approvals === "number") {
+            nextFeed.counts.approvals = nextFeed.approvals.length;
+          }
+          if (typeof nextFeed.counts.total === "number") {
+            nextFeed.counts.total = Math.max(0, nextFeed.counts.total - removed);
+          }
+        }
+      }
       feed = nextFeed;
       draw();
     } catch (err) {
@@ -592,9 +616,43 @@ export async function renderInbox(container, ctx, sub = "") {
     }
   };
 
+  const dismissApprovalLocally = (approvalID) => {
+    const cleanID = String(approvalID || "").trim();
+    if (!cleanID) {
+      return;
+    }
+    decidedApprovalIDs.add(cleanID);
+    while (decidedApprovalIDs.size > 200) {
+      const oldest = decidedApprovalIDs.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      decidedApprovalIDs.delete(oldest);
+    }
+    if (!feed || !Array.isArray(feed.approvals)) {
+      return;
+    }
+    const prevLen = feed.approvals.length;
+    feed.approvals = feed.approvals.filter((a) => a && a.id !== cleanID);
+    const removed = prevLen - feed.approvals.length;
+    if (removed > 0) {
+      if (feed.counts) {
+        if (typeof feed.counts.approvals === "number") {
+          feed.counts.approvals = feed.approvals.length;
+        }
+        if (typeof feed.counts.total === "number") {
+          feed.counts.total = Math.max(0, feed.counts.total - removed);
+        }
+      }
+      draw();
+    }
+  };
+
   const refreshAfterAction = async () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
+    }
     await loadFeed(false);
-    window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
   };
 
   const tabCount = (id, counts, mutesCount, notifyCount) => {
@@ -691,7 +749,7 @@ export async function renderInbox(container, ctx, sub = "") {
         section(
           `Approvals (${filtered.approvals.length})`,
           { className: "inbox-section" },
-          el("div", { className: "inbox-list" }, ...filtered.approvals.map((a) => renderApprovalCard(a, refreshAfterAction))),
+          el("div", { className: "inbox-list" }, ...filtered.approvals.map((a) => renderApprovalCard(a, refreshAfterAction, dismissApprovalLocally))),
         ),
       );
     }
@@ -732,6 +790,9 @@ export async function renderInbox(container, ctx, sub = "") {
   const onSSE = (ev) => {
     const t = ev && ev.detail ? ev.detail.type : "";
     const payload = ev && ev.detail ? ev.detail.payload : null;
+    if (t === "approval_decided" && payload && payload.data && payload.data.id) {
+      dismissApprovalLocally(payload.data.id);
+    }
     const isReconnect = t === "status" && payload && payload.status === "live";
     if (!isReconnect && !["attention_updated", "notify_jobs_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed", "channel_reset"].includes(t)) {
       return;

@@ -513,14 +513,19 @@ function syncOverviewBadgeCount() {
 }
 
 let overviewBadgeRefreshTimer = null;
+let overviewBadgeRefreshSeq = 0;
 function scheduleOverviewBadgeRefresh() {
   if (overviewBadgeRefreshTimer) {
     return;
   }
   overviewBadgeRefreshTimer = setTimeout(async () => {
     overviewBadgeRefreshTimer = null;
+    const seq = ++overviewBadgeRefreshSeq;
     try {
       const ov = await api("GET", "/v1/overview");
+      if (seq !== overviewBadgeRefreshSeq) {
+        return;
+      }
       if (ov && typeof ov === "object") {
         state.overview = ov;
         renderTopbar(ov, state.route);
@@ -710,12 +715,14 @@ function ensureAssistantSSE() {
       } else if (evType === "approval") {
         const apr = payload.data || {};
         const ch = payload.channel_id || apr.channel_id || "general";
-        const curApr = (state.overview && state.overview.assistant && state.overview.assistant.pending_approvals) || 0;
-        if (state.overview && state.overview.assistant) {
-          state.overview.assistant.pending_approvals = curApr + 1;
+        if (ch !== "events") {
+          const curApr = (state.overview && state.overview.assistant && state.overview.assistant.pending_approvals) || 0;
+          if (state.overview && state.overview.assistant) {
+            state.overview.assistant.pending_approvals = curApr + 1;
+          }
+          syncOverviewBadgeCount();
+          renderTopbar(state.overview, state.route);
         }
-        syncOverviewBadgeCount();
-        renderTopbar(state.overview, state.route);
         scheduleOverviewBadgeRefresh();
         const viewingChannel = state.route === "chat" && state.activeChatChannel === ch;
         if (ch !== "events") {
@@ -732,12 +739,16 @@ function ensureAssistantSSE() {
           }
         }
       } else if (evType === "approval_decided") {
-        const curApr = (state.overview && state.overview.assistant && state.overview.assistant.pending_approvals) || 0;
-        if (state.overview && state.overview.assistant) {
-          state.overview.assistant.pending_approvals = Math.max(0, curApr - 1);
+        const apr = payload.data || {};
+        const ch = payload.channel_id || apr.channel_id || "";
+        if (ch !== "events") {
+          const curApr = (state.overview && state.overview.assistant && state.overview.assistant.pending_approvals) || 0;
+          if (state.overview && state.overview.assistant) {
+            state.overview.assistant.pending_approvals = Math.max(0, curApr - 1);
+          }
+          syncOverviewBadgeCount();
+          renderTopbar(state.overview, state.route);
         }
-        syncOverviewBadgeCount();
-        renderTopbar(state.overview, state.route);
         scheduleOverviewBadgeRefresh();
       } else if (evType === "topics_updated" || evType === "attention_updated" || evType === "channel_reset") {
         scheduleOverviewBadgeRefresh();

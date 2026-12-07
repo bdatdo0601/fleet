@@ -1107,6 +1107,7 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	})
 	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	e.PublishAttentionUpdated("approval", "", "")
 	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
 		Approved: approve,
 		Scope:    cleanScope,
@@ -2166,6 +2167,8 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	if err != nil {
 		return err
 	}
+	originTrigger, originAA := e.resolveApprovalOriginContext(apr, payload, cfg)
+	resumeAutoApprove := originAA || (strings.EqualFold(originTrigger, "discord") && cfg.Discord.AutoApprove)
 	topicTitle := ""
 	if apr.TopicID != "" {
 		if t, err := e.store.GetTopic(apr.TopicID); err == nil && t != nil {
@@ -2174,10 +2177,10 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	}
 	e.rekeyActiveRunByEvent(eventID, ch.ID, apr.TopicID, topicTitle, "Approval: "+apr.ToolName, "thinking")
 	if apr.ToolName == FrontierEscalationTool {
-		return e.handleFrontierEscalationResume(ctx, cfg, ch, eventID, apr, payload)
+		return e.handleFrontierEscalationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
 	}
 	if apr.ToolName == MCPElicitationApprovalTool {
-		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload)
+		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
 	}
 	var toolSummary string
 	var widgets []WidgetPayload
@@ -2222,6 +2225,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
+		AutoApprove:         resumeAutoApprove,
 		TriggerSource:       "approval",
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
@@ -2232,13 +2236,13 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	})
 }
 
-func (e *Engine) completeMCPElicitationApproval(ctx context.Context, cfg Config, challenge MCPElicitationChallenge, choice string) (any, error) {
+func (e *Engine) completeMCPElicitationApproval(ctx context.Context, cfg Config, challenge MCPElicitationChallenge, choice string, bypassHITL bool) (any, error) {
 	selected := cmp.Or(choice, PickAutoAllowElicitationChoice(challenge.Options))
 	if selected == "" {
 		return nil, newErr(fmt.Sprintf("no allow choice available for %s", challenge.FullToolName), http.StatusBadRequest)
 	}
 	res, err := e.mcp.CallToolWithElicitation(ctx, challenge.FullToolName, challenge.Arguments, challenge.RequestState, BuildMCPElicitationResponses(challenge.RequestKey, challenge.FieldName, "accept", selected))
-	if cfg.AutoApprove {
+	if cfg.AutoApprove || bypassHITL {
 		for range maxMCPElicitationAutoRound - 1 {
 			eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err)
 			if !ok {
@@ -2254,7 +2258,7 @@ func (e *Engine) completeMCPElicitationApproval(ctx context.Context, cfg Config,
 	return res, err
 }
 
-func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any) error {
+func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any, resumeAutoApprove bool) error {
 	var challenge MCPElicitationChallenge
 	_ = json.Unmarshal([]byte(apr.ArgsJSON), &challenge)
 	choice := strings.TrimSpace(strArg(payload, "choice"))
@@ -2273,7 +2277,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 			_ = e.store.SetApprovalResult(apr.ID, "failed", err.Error())
 			toolSummary = fmt.Sprintf("Confirmed action `%s` failed: %s", challenge.FullToolName, err.Error())
 		} else {
-			res, execErr := e.completeMCPElicitationApproval(ctx, cfg, challenge, choice)
+			res, execErr := e.completeMCPElicitationApproval(ctx, cfg, challenge, choice, resumeAutoApprove)
 			if eligErr, ok := errors.AsType[*MCPElicitationRequiredError](execErr); ok {
 				rawCh, mErr := json.Marshal(eligErr.Challenge)
 				if mErr == nil {
@@ -2289,6 +2293,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 						EventID:          eventID,
 						TopicID:          apr.TopicID,
 						ReplyToID:        apr.MessageID,
+						AutoApprove:      resumeAutoApprove,
 						ResumeRunID:      apr.RunID,
 						ResumeRunRound:   apr.RunRound,
 						ResumeSkipCallID: apr.CallID,
@@ -2349,6 +2354,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
+		AutoApprove:         resumeAutoApprove,
 		TriggerSource:       "approval",
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
@@ -2358,7 +2364,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 	})
 }
 
-func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any) error {
+func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any, resumeAutoApprove bool) error {
 	var args frontierEscalationArgs
 	_ = json.Unmarshal([]byte(apr.ArgsJSON), &args)
 	fallback := cmp.Or(args.FallbackModel, concreteDefaultChat(cfg))
@@ -2367,6 +2373,7 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 			EventID:         eventID,
 			TopicID:         apr.TopicID,
 			ReplyToID:       apr.MessageID,
+			AutoApprove:     resumeAutoApprove,
 			TriggerSource:   "approval",
 			TriggerUserText: args.OriginalPrompt,
 		})
@@ -2395,6 +2402,7 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 		TopicID:         apr.TopicID,
 		ReplyToID:       apr.MessageID,
 		TrackGrant:      isTopic,
+		AutoApprove:     resumeAutoApprove,
 		TriggerSource:   "approval",
 		TriggerUserText: args.OriginalPrompt,
 	})
@@ -2979,7 +2987,7 @@ func (e *Engine) resolveTurnRouteForRun(
 		return turnRoute{
 			Model:      run.Model,
 			CleanText:  cleanText,
-			BypassHITL: cfg.AutoApprove || opts.AutoApprove || bypassHITL || (opts.TriggerSource == "discord" && cfg.Discord.AutoApprove),
+			BypassHITL: effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
 		}, false, nil
 	}
 	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
@@ -2987,6 +2995,13 @@ func (e *Engine) resolveTurnRouteForRun(
 		opts.NotifyOnDone = true
 	}
 	if route.Escalate != nil {
+		liveCfg := e.Config()
+		if effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
+			route.Model = cmp.Or(route.Escalate.FrontierModel, liveCfg.Models.Frontier)
+			route.BypassHITL = true
+			route.Escalate = nil
+			return route, false, nil
+		}
 		if run != nil && e.store != nil {
 			_ = e.store.FinishRun(run.ID, RunStatusWaitingApproval)
 		}
@@ -3608,6 +3623,11 @@ func (e *Engine) executeSingleToolCall(
 	localCtx.Steps = &localSteps
 	localCtx.StepsMu = &localStepsMu
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
+	if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
+		if autoOut, handled, autoErr := e.tryAutoApproveToolError(ctx, tc, &localCtx, aprErr); handled {
+			outStr, execErr = autoOut, autoErr
+		}
+	}
 	durMs := time.Since(startedAt).Milliseconds()
 	step, errPreview := buildCompletedToolStep(callID, tc, roundNum, summary, argsPreview, outStr, durMs, execErr)
 	var formattedOut string
@@ -3827,6 +3847,18 @@ func (e *Engine) recordTurnGrantUsage(cfg Config, channelID, topicID string, cos
 }
 
 func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc *frontierEscalationArgs, opts turnOptions) error {
+	liveCfg := e.Config()
+	if effectiveAutoApprove(liveCfg, opts.AutoApprove, false, opts.TriggerSource) {
+		return e.runAgentTurn(ctx, liveCfg, ch, "chat", esc.OriginalPrompt, cmp.Or(esc.FrontierModel, liveCfg.Models.Frontier), turnOptions{
+			EventID:         opts.EventID,
+			TopicID:         opts.TopicID,
+			ReplyToID:       opts.ReplyToID,
+			UserMessageID:   opts.UserMessageID,
+			AutoApprove:     true,
+			TriggerSource:   opts.TriggerSource,
+			TriggerUserText: esc.OriginalPrompt,
+		})
+	}
 	rawArgs, err := json.Marshal(esc)
 	if err != nil {
 		return err
@@ -4033,7 +4065,264 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 	}
 }
 
+func effectiveAutoApprove(cfg Config, turnAutoApprove, slashAutoApprove bool, triggerSource string) bool {
+	if cfg.AutoApprove || turnAutoApprove || slashAutoApprove {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(triggerSource), "discord") && cfg.Discord.AutoApprove
+}
+
+func isMandatoryHITLRiskLevel(riskLevel string) bool {
+	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
+	case "host_write", "host_exec", "lighthouse_spawn":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string) bool {
+	lowSrc := strings.ToLower(strings.TrimSpace(triggerSource))
+	if lowSrc == "event" || lowSrc == "event_batch" {
+		return false
+	}
+	if e == nil || e.deps == nil {
+		return false
+	}
+	var args map[string]any
+	if json.Unmarshal([]byte(argsJSON), &args) != nil {
+		return false
+	}
+	target := cmp.Or(strArg(args, "agent_id"), strArg(args, "to"), strArg(args, "session_id"))
+	if target == "" {
+		return false
+	}
+	meta, err := inspectAgentMeta(e.deps, target)
+	if err != nil {
+		return false
+	}
+	return e.resolveRespondOriginTrust(meta, &toolExecContext{Source: triggerSource, TriggerSource: triggerSource})
+}
+
+func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource string) bool {
+	if aprErr == nil || isMandatoryHITLRiskLevel(aprErr.RiskLevel) {
+		return false
+	}
+	if !effectiveAutoApprove(cfg, turnAutoApprove, false, triggerSource) {
+		return false
+	}
+	if aprErr.ToolName == MCPElicitationApprovalTool {
+		var challenge MCPElicitationChallenge
+		if json.Unmarshal([]byte(aprErr.ArgsJSON), &challenge) != nil {
+			return false
+		}
+		return PickAutoAllowElicitationChoice(challenge.Options) != ""
+	}
+	if strings.EqualFold(strings.TrimSpace(aprErr.RiskLevel), "agent_permission") {
+		return e.isAgentPermissionAutoApprovable(aprErr.ArgsJSON, triggerSource)
+	}
+	return true
+}
+
+func (e *Engine) effectiveCtxAutoApprove(cfg Config, tctx *toolExecContext) bool {
+	if tctx == nil {
+		return cfg.AutoApprove
+	}
+	return effectiveAutoApprove(cfg, tctx.BypassHITL, false, cmp.Or(tctx.TriggerSource, tctx.Source))
+}
+
+func mergeOriginPayloadHints(payload map[string]any, aliases map[string]string, triggerSource *string, autoApprove *bool) {
+	if payload == nil {
+		return
+	}
+	if aa, ok := payload["auto_approve"].(bool); ok && aa {
+		*autoApprove = true
+	}
+	if *triggerSource == "" {
+		*triggerSource = cmp.Or(strings.TrimSpace(strArg(payload, "trigger_source")), strings.TrimSpace(strArg(payload, "source")))
+	}
+	if !*autoApprove {
+		content := cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
+		_, slashAA, _ := parseTurnDirectives(content, aliases)
+		*autoApprove = slashAA
+	}
+}
+
+func (e *Engine) lookupOriginUserMessage(msgID int64) *Message {
+	if e == nil || e.store == nil || msgID <= 0 {
+		return nil
+	}
+	msg, err := e.store.GetMessageByID(msgID)
+	if err != nil || msg == nil {
+		return nil
+	}
+	if msg.Role == "user" {
+		return msg
+	}
+	if msg.ReplyToID <= 0 {
+		return nil
+	}
+	orig, oErr := e.store.GetMessageByID(msg.ReplyToID)
+	if oErr != nil {
+		return nil
+	}
+	return orig
+}
+
+func (e *Engine) resolveApprovalOriginContext(apr *Approval, payload map[string]any, cfg Config) (triggerSource string, autoApprove bool) {
+	if apr == nil {
+		return "", false
+	}
+	mergeOriginPayloadHints(payload, cfg.Models.Aliases, &triggerSource, &autoApprove)
+	if e != nil && e.store != nil && apr.RunID != "" {
+		if origPayload, ok := e.store.GetRunOriginPayload(apr.RunID); ok {
+			mergeOriginPayloadHints(origPayload, cfg.Models.Aliases, &triggerSource, &autoApprove)
+		}
+	}
+	if triggerSource == "" || !autoApprove {
+		if userMsg := e.lookupOriginUserMessage(apr.MessageID); userMsg != nil {
+			if triggerSource == "" {
+				triggerSource = strings.TrimSpace(userMsg.Source)
+			}
+			if !autoApprove {
+				_, slashAA, _ := parseTurnDirectives(userMsg.Content, cfg.Models.Aliases)
+				autoApprove = slashAA
+			}
+		}
+	}
+	return triggerSource, autoApprove
+}
+
+func (e *Engine) completeMCPElicitationChallenge(ctx context.Context, cfg Config, rawArgs string, bypassHITL bool) (string, error) {
+	if e.mcp == nil {
+		return "", newErr("MCP manager unavailable", http.StatusServiceUnavailable)
+	}
+	var challenge MCPElicitationChallenge
+	if err := json.Unmarshal([]byte(rawArgs), &challenge); err != nil {
+		return "", err
+	}
+	res, err := e.completeMCPElicitationApproval(ctx, cfg, challenge, "", bypassHITL)
+	if err != nil {
+		if eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err); ok {
+			rawCh, mErr := json.Marshal(eligErr.Challenge)
+			if mErr == nil {
+				return "", &approvalRequiredError{
+					ToolName:   MCPElicitationApprovalTool,
+					ServerName: eligErr.Challenge.ServerName,
+					Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
+					RiskLevel:  "mcp_elicitation",
+					ArgsJSON:   string(rawCh),
+				}
+			}
+		}
+		return "", err
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func (e *Engine) tryAutoApproveToolError(ctx context.Context, tc ToolCall, localCtx *toolExecContext, aprErr *approvalRequiredError) (string, bool, error) {
+	if e == nil || localCtx == nil || aprErr == nil {
+		return "", false, nil
+	}
+	liveCfg := e.Config()
+	if !e.canAutoApprovePendingChallenge(liveCfg, aprErr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
+		return "", false, nil
+	}
+	localCtx.Config = liveCfg
+	localCtx.BypassHITL = true
+	if aprErr.ToolName == MCPElicitationApprovalTool {
+		outStr, err := e.completeMCPElicitationChallenge(ctx, liveCfg, aprErr.ArgsJSON, true)
+		return outStr, true, err
+	}
+	outStr, err := e.executeTool(ctx, tc, localCtx)
+	return outStr, true, err
+}
+
+func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, ch Channel, model string, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
+	var extraWidgets []WidgetPayload
+	extraWidgets = append(extraWidgets, widgets...)
+	var res string
+	var execErr error
+	toolName := aprErr.ToolName
+	argsJSON := cmp.Or(aprErr.ArgsJSON, "{}")
+	if aprErr.ToolName == MCPElicitationApprovalTool {
+		var challenge MCPElicitationChallenge
+		_ = json.Unmarshal([]byte(argsJSON), &challenge)
+		if challenge.FullToolName != "" {
+			toolName = challenge.FullToolName
+			if b, mErr := json.Marshal(cmp.Or[any](challenge.Arguments, map[string]any{})); mErr == nil {
+				argsJSON = string(b)
+			}
+		}
+		res, execErr = e.completeMCPElicitationChallenge(ctx, liveCfg, aprErr.ArgsJSON, true)
+	} else {
+		res, execErr = e.executeTool(ctx, ToolCall{
+			ID:       cmp.Or(aprErr.CallID, randomHexID("auto")),
+			Type:     "function",
+			Function: ToolCallFunction{Name: aprErr.ToolName, Arguments: aprErr.ArgsJSON},
+		}, &toolExecContext{
+			ChannelID:     ch.ID,
+			TopicID:       opts.TopicID,
+			Source:        "approval",
+			TriggerSource: opts.TriggerSource,
+			Config:        liveCfg,
+			BypassHITL:    true,
+			Widgets:       &extraWidgets,
+		})
+	}
+	if nestedApr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
+		return e.pauseForApprovalLockedFallback(ctx, ch, model, StreamUsage{}, extraWidgets, nestedApr, opts)
+	}
+	var toolSummary string
+	var ephemeral *ephemeralToolResult
+	callID := cmp.Or(aprErr.CallID, randomHexID("auto"))
+	if execErr != nil {
+		toolSummary = fmt.Sprintf("Auto-approved action `%s` failed: %s", toolName, truncateText(execErr.Error(), 600))
+	} else {
+		shaped := e.formatToolResultForLLM(ch.ID, opts.TopicID, toolName, res)
+		toolSummary = fmt.Sprintf("Auto-approved action `%s` executed (%s).", toolName, formatByteSize(int64(len(res))))
+		ephemeral = &ephemeralToolResult{
+			CallID:   callID,
+			ToolName: toolName,
+			ArgsJSON: argsJSON,
+			Content:  shaped,
+		}
+	}
+	if aprErr.ServerName != "" {
+		e.activateMCPServers(ch.ID, opts.TopicID, []string{aprErr.ServerName})
+	}
+	resumeSkipCallID := cmp.Or(opts.ResumeSkipCallID, aprErr.CallID)
+	if opts.ResumeRunID != "" && e.store != nil {
+		_ = e.store.FinishRun(opts.ResumeRunID, RunStatusRunning)
+	}
+	return e.runAgentTurn(ctx, liveCfg, ch, "approval", toolSummary, model, turnOptions{
+		EventID:             opts.EventID,
+		TopicID:             opts.TopicID,
+		ReplyToID:           opts.ReplyToID,
+		AutoApprove:         true,
+		TriggerSource:       "approval",
+		TriggerUserText:     toolSummary,
+		EphemeralToolResult: ephemeral,
+		InitialWidgets:      extraWidgets,
+		ResumeRunID:         opts.ResumeRunID,
+		ResumeRunRound:      opts.ResumeRunRound,
+		ResumeSkipCallID:    resumeSkipCallID,
+	})
+}
+
 func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
+	liveCfg := e.Config()
+	if e.canAutoApprovePendingChallenge(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource) {
+		return e.executeAutoApprovedPause(ctx, liveCfg, ch, model, widgets, aprErr, opts)
+	}
+	return e.pauseForApprovalLockedFallback(ctx, ch, model, usage, widgets, aprErr, opts)
+}
+
+func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,

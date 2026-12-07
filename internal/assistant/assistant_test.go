@@ -4055,3 +4055,198 @@ func TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice(t *testing.T) {
 		t.Fatalf("expected follow-up turn prompt to include persisted stop summary and tool recap")
 	}
 }
+
+func TestAutoApprovePrecedenceOverHITLSurfacing(t *testing.T) {
+	var step atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.96}}}`))
+		case "/chat/completions":
+			var req struct {
+				Model  string `json:"model"`
+				Stream bool   `json:"stream"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"KEEP"}}]}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch step.Add(1) {
+			case 1:
+				_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"frontier:%s\"}}]}\n\n", req.Model)
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			case 2:
+				_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"paused-auto:%s\"}}]}\n\n", req.Model)
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			default:
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"resumed-after-mandatory\"}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "home-hub", WorkerOnline: true}}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	hostDir := filepath.Join(tmp, "host-rw")
+	if err := os.MkdirAll(hostDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-or-test"
+	cfg.AutoApprove = true
+	cfg.HostAccess = HostAccessConfig{
+		Enabled: true,
+		Paths:   []HostPathMount{{Name: "work", Path: hostDir, Mode: "read_write"}},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	drainApprovalEvents := func() []Approval {
+		var seen []Approval
+		for {
+			select {
+			case ev := <-sub:
+				if ev.Type == "approval" {
+					if a, ok := ev.Data.(Approval); ok {
+						seen = append(seen, a)
+					}
+				}
+			default:
+				return seen
+			}
+		}
+	}
+
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. pauseForFrontierEscalation evaluates live AutoApprove before creating/surfacing HITL.
+	if err := eng.pauseForFrontierEscalation(t.Context(), *ch, &frontierEscalationArgs{
+		OriginalPrompt: "complex architecture task",
+		FrontierModel:  DefaultFrontierModel,
+		FallbackModel:  DefaultChatModel,
+		Probability:    0.95,
+	}, turnOptions{}); err != nil {
+		t.Fatalf("pauseForFrontierEscalation with AutoApprove=true failed: %v", err)
+	}
+	if pend, pErr := eng.Store().ListApprovals("pending", 10); pErr != nil || len(pend) != 0 {
+		t.Fatalf("expected 0 pending approvals after pauseForFrontierEscalation with AutoApprove=true, got %+v (%v)", pend, pErr)
+	}
+	if evs := drainApprovalEvents(); len(evs) != 0 {
+		t.Fatalf("expected 0 approval SSE events for auto-approved frontier escalation, got %+v", evs)
+	}
+
+	// 2. pauseForApproval with eligible tool (vault_write) when AutoApprove=true auto-approves without queueing HITL.
+	if err := eng.pauseForApproval(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
+		ToolName:  "vault_write",
+		Summary:   "Write Projects/AutoPrecedence.md",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"Projects/AutoPrecedence.md","content":"auto-precedence-ok"}`,
+	}, turnOptions{}); err != nil {
+		t.Fatalf("pauseForApproval eligible tool failed: %v", err)
+	}
+	if pend, pErr := eng.Store().ListApprovals("pending", 10); pErr != nil || len(pend) != 0 {
+		t.Fatalf("expected 0 pending approvals for eligible vault_write with AutoApprove=true, got %+v (%v)", pend, pErr)
+	}
+	if evs := drainApprovalEvents(); len(evs) != 0 {
+		t.Fatalf("expected 0 approval SSE events for eligible vault_write, got %+v", evs)
+	}
+	v, _ := eng.Vault()
+	if got, rErr := v.ReadFile("Projects/AutoPrecedence.md"); rErr != nil || got != "auto-precedence-ok" {
+		t.Fatalf("expected Projects/AutoPrecedence.md written via auto-approve precedence, got %q (%v)", got, rErr)
+	}
+
+	// 3. tryAutoApproveToolError catches live AutoApprove toggle for eligible tools while keeping mandatory HITL tools gated.
+	tctxStale := &toolExecContext{ChannelID: "general", Source: "chat", Config: DefaultConfig(), BypassHITL: false}
+	if out, handled, autoErr := eng.tryAutoApproveToolError(t.Context(), ToolCall{
+		ID:       "tc-live-aa",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_write", Arguments: `{"path":"Projects/LiveToggle.md","content":"live-ok"}`},
+	}, tctxStale, &approvalRequiredError{
+		ToolName:  "vault_write",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"Projects/LiveToggle.md","content":"live-ok"}`,
+	}); !handled || autoErr != nil || !strings.Contains(out, "saved") {
+		t.Fatalf("expected live AutoApprove toggle to auto-execute vault_write, got handled=%v out=%q err=%v", handled, out, autoErr)
+	}
+
+	// Mandatory HITL tools (host_write, host_exec, lighthouse_spawn) must NEVER auto-approve even with AutoApprove=true.
+	for _, mandatory := range []*approvalRequiredError{
+		{ToolName: "host_write_file", RiskLevel: "host_write", Summary: "Write host file"},
+		{ToolName: "host_exec", RiskLevel: "host_exec", Summary: "Run shell cmd"},
+		{ToolName: "fleet_spawn_agent", RiskLevel: "lighthouse_spawn", Summary: "Spawn lighthouse worker"},
+	} {
+		if eng.canAutoApprovePendingChallenge(eng.Config(), mandatory, true, "chat") {
+			t.Fatalf("expected mandatory HITL risk %q NOT to be eligible for auto-approve", mandatory.RiskLevel)
+		}
+	}
+
+	// 4. Discord.AutoApprove=true preserves auto-approve eligibility across resumed approval turns while keeping web turns gated.
+	fVal := false
+	tVal := true
+	if _, err := eng.SetAutoApprove(&fVal, &tVal); err != nil {
+		t.Fatal(err)
+	}
+	discMsg, err := eng.Store().AppendMessage(Message{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Role:         "user",
+		Content:      "write host file then vault note",
+		Source:       "discord",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.pauseForApproval(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
+		ToolName:  "host_write_file",
+		RiskLevel: "host_write",
+		Summary:   "Create host file work:out.txt",
+		ArgsJSON:  `{"mount":"work","path":"out.txt","content":"hello"}`,
+	}, turnOptions{ReplyToID: discMsg.ID, TriggerSource: "discord"}); err != nil {
+		t.Fatalf("pauseForApproval mandatory host_write failed: %v", err)
+	}
+	pendHost, err := eng.Store().ListApprovals("pending", 10)
+	if err != nil || len(pendHost) != 1 || pendHost[0].ToolName != "host_write_file" {
+		t.Fatalf("expected mandatory host_write_file approval queued despite Discord.AutoApprove=true, got %+v (%v)", pendHost, err)
+	}
+	originSrc, originAA := eng.resolveApprovalOriginContext(&pendHost[0], nil, eng.Config())
+	if originSrc != "discord" || originAA {
+		t.Fatalf("expected resolved origin discord without per-turn aa, got src=%q aa=%v", originSrc, originAA)
+	}
+	if !eng.canAutoApprovePendingChallenge(eng.Config(), &approvalRequiredError{
+		ToolName:  "vault_write",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"Projects/AfterHost.md","content":"ok"}`,
+	}, originAA, originSrc) {
+		t.Fatalf("expected resumed Discord turn to retain Discord.AutoApprove eligibility")
+	}
+	if eng.canAutoApprovePendingChallenge(eng.Config(), &approvalRequiredError{
+		ToolName:  "vault_write",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"Projects/WebBlocked.md","content":"no"}`,
+	}, false, "web") {
+		t.Fatalf("expected web turn NOT to auto-approve when only Discord.AutoApprove=true")
+	}
+}

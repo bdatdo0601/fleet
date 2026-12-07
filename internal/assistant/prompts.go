@@ -106,7 +106,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 		slashModel, slashAutoApprove, cleanText = dirs.Model, dirs.AutoApprove, dirs.Cleaned
 		notifyOnDone = dirs.NotifyOnDone
 	}
-	bypassHITL := cfg.AutoApprove || opts.AutoApprove || slashAutoApprove || (opts.TriggerSource == "discord" && cfg.Discord.AutoApprove)
+	bypassHITL := effectiveAutoApprove(cfg, opts.AutoApprove, slashAutoApprove, opts.TriggerSource)
 	notifyOnDone = opts.NotifyOnDone || notifyOnDone
 	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit), e.resolveTopicModelOverride(source, opts.TopicID))
 	if chosen == "" {

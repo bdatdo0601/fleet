@@ -770,19 +770,25 @@ func handleAssistantSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 	}
 }
 
-func registerAssistantActionRoutes(
-	mux *http.ServeMux,
-	fleet *core.Fleet,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("GET /v1/assistant/approvals", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		list, err := fleet.Assistant.Store().ListApprovals(r.URL.Query().Get("status"), queryInt(r, "limit"))
+func handleListApprovals(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		activeOnly := q.Get("active_only") == "1" || strings.EqualFold(q.Get("active_only"), "true")
+		list, err := fleet.Assistant.Store().ListApprovalsFiltered(q.Get("status"), q.Get("channel"), activeOnly, queryInt(r, "limit"))
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"approvals": list})
 		return nil
-	}))
+	}
+}
+
+func registerAssistantActionRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/approvals", route(true, handleListApprovals(fleet)))
 	mux.HandleFunc("POST /v1/assistant/approvals/{id}/decide", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Decision string `json:"decision"`

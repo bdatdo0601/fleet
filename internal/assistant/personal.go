@@ -51,12 +51,31 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 	rawArgs := string(rawArgsBytes)
 
 	cfg := e.Config()
-	if ext.RequireApproval && !cfg.AutoApprove {
+	if ext.RequireApproval && !e.canAutoApprovePendingChallenge(cfg, &approvalRequiredError{
+		ToolName:   ext.FullName,
+		ServerName: ext.ServerName,
+		RiskLevel:  "personal_mcp",
+		ArgsJSON:   rawArgs,
+	}, false, "personal") {
 		return e.queuePersonalApproval(ctx, ext.FullName, ext.ServerName, "personal_mcp", fmt.Sprintf("[%s] Execute personal MCP tool %s", cmp.Or(callerDevice, "personal"), ext.FullName), rawArgs)
 	}
 	res, callErr := e.callExternalMCPWithElicitation(ctx, ext.FullName, args, cfg.AutoApprove)
 	if callErr != nil {
 		if aprReq, ok := errors.AsType[*approvalRequiredError](callErr); ok {
+			liveCfg := e.Config()
+			if e.canAutoApprovePendingChallenge(liveCfg, aprReq, false, "personal") {
+				if aprReq.ToolName == MCPElicitationApprovalTool {
+					if autoOut, aErr := e.completeMCPElicitationChallenge(ctx, liveCfg, aprReq.ArgsJSON, true); aErr == nil {
+						var decoded any
+						if json.Unmarshal([]byte(autoOut), &decoded) == nil {
+							return decoded, nil
+						}
+						return autoOut, nil
+					}
+				} else {
+					return e.callExternalMCPWithElicitation(ctx, ext.FullName, args, true)
+				}
+			}
 			return e.queuePersonalApproval(ctx, aprReq.ToolName, aprReq.ServerName, aprReq.RiskLevel, fmt.Sprintf("[%s] %s", cmp.Or(callerDevice, "personal"), aprReq.Summary), aprReq.ArgsJSON)
 		}
 		return nil, callErr

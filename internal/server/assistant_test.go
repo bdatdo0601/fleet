@@ -1679,3 +1679,121 @@ func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
 		t.Fatalf("expected 1 receipt for fleet-ops filter, got %+v", listRes.Receipts)
 	}
 }
+
+func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	stStore := f.Assistant.Store()
+
+	doneTopic, err := stStore.CreateTopic(assistant.Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Closed Topic",
+		Status:       assistant.TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openTopic, err := stStore.CreateTopic(assistant.Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Open Topic",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aprOpen, err := stStore.CreateApproval(assistant.Approval{
+		ID:        "apr-http-open",
+		ChannelID: "general",
+		TopicID:   openTopic.ID,
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Projects/Open.md"}`,
+		Summary:   "Write Open.md",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.CreateApproval(assistant.Approval{
+		ID:        "apr-http-closed",
+		ChannelID: "general",
+		TopicID:   doneTopic.ID,
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Projects/Closed.md"}`,
+		Summary:   "Closed topic approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.CreateApproval(assistant.Approval{
+		ID:        "apr-http-ops",
+		ChannelID: "fleet-ops",
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Projects/Ops.md"}`,
+		Summary:   "Ops approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Filtered active_only + channel returns only general's ongoing approval.
+	st, _, rawFiltered := doRawReq(t, srv.URL+"/v1/assistant/approvals?status=pending&channel=general&active_only=1&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET filtered approvals failed: %d %s", st, string(rawFiltered))
+	}
+	var filteredRes struct {
+		Approvals []assistant.Approval `json:"approvals"`
+	}
+	if err := json.Unmarshal(rawFiltered, &filteredRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(filteredRes.Approvals) != 1 || filteredRes.Approvals[0].ID != aprOpen.ID {
+		t.Fatalf("expected only %s in filtered general active pending approvals, got %+v", aprOpen.ID, filteredRes.Approvals)
+	}
+
+	// Subscribe to SSE before deciding so we verify connected clients receive approval_decided and attention_updated.
+	sub := f.Assistant.Subscribe()
+	defer f.Assistant.Unsubscribe(sub)
+
+	st, _, rawDecide := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+aprOpen.ID+"/decide", http.MethodPost, `{"decision":"approve"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST decide failed: %d %s", st, string(rawDecide))
+	}
+	var decideRes struct {
+		Approval assistant.Approval `json:"approval"`
+	}
+	if err := json.Unmarshal(rawDecide, &decideRes); err != nil || decideRes.Approval.Status != "approved" {
+		t.Fatalf("expected approved status in decide response, got %s (%v)", string(rawDecide), err)
+	}
+
+	var gotDecided, gotAttention bool
+	dl := time.After(2 * time.Second)
+	for !gotDecided || !gotAttention {
+		select {
+		case ev := <-sub:
+			if ev.Type == "approval_decided" {
+				if apr, ok := ev.Data.(assistant.Approval); ok && apr.ID == aprOpen.ID && apr.Status == "approved" {
+					gotDecided = true
+				}
+			}
+			if ev.Type == "attention_updated" {
+				gotAttention = true
+			}
+		case <-dl:
+			t.Fatalf("timed out waiting for SSE broadcast (gotDecided=%v gotAttention=%v)", gotDecided, gotAttention)
+		}
+	}
+
+	// Subsequent filtered GET returns 0 pending approvals for general.
+	st, _, rawAfter := doRawReq(t, srv.URL+"/v1/assistant/approvals?status=pending&channel=general&active_only=1&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET approvals after decide failed: %d %s", st, string(rawAfter))
+	}
+	var afterRes struct {
+		Approvals []assistant.Approval `json:"approvals"`
+	}
+	if err := json.Unmarshal(rawAfter, &afterRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterRes.Approvals) != 0 {
+		t.Fatalf("expected 0 pending approvals in general after decide, got %+v", afterRes.Approvals)
+	}
+}

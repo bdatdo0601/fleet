@@ -1085,7 +1085,7 @@ function formatApprovalArgs(toolName, argsJSON) {
   return `${toolName}(${JSON.stringify(parsed, null, 2)})`;
 }
 
-function renderApprovalCard(apr, onDecided) {
+function renderApprovalCard(apr, onDecided, opts = {}) {
   const isEscalation = apr.tool_name === "frontier_escalation";
   const isElicitation = apr.tool_name === "mcp_elicitation";
   let escArgs = {};
@@ -1103,7 +1103,8 @@ function renderApprovalCard(apr, onDecided) {
       elicArgs = {};
     }
   }
-  let deciding = false;
+  const { onDismiss = null, onDecideStart = null, onDecideCancel = null, isDeciding = false } = opts || {};
+  let deciding = Boolean(isDeciding);
   let actionsRow = null;
   const setButtonsDisabled = (disabled) => {
     if (!actionsRow) {
@@ -1113,12 +1114,31 @@ function renderApprovalCard(apr, onDecided) {
       btn.disabled = disabled;
     }
   };
+  const finishDecided = async (msg, toastKind) => {
+    toast(msg, toastKind);
+    if (onDismiss) {
+      onDismiss(apr.id);
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
+    }
+    if (onDecided) {
+      try {
+        await onDecided();
+      } catch {
+        // Approval is already decided on server; keep card dismissed.
+      }
+    }
+  };
   const decide = async (decision, scope = "") => {
     if (deciding) {
       return;
     }
     deciding = true;
     setButtonsDisabled(true);
+    if (onDecideStart) {
+      onDecideStart(apr.id);
+    }
     try {
       await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, { decision, scope });
       const msg = isEscalation
@@ -1134,14 +1154,18 @@ function renderApprovalCard(apr, onDecided) {
           : decision === "approve"
             ? "Approved — resuming"
             : "Denied";
-      toast(msg, decision === "approve" ? "ok" : "info");
-      if (onDecided) {
-        await onDecided();
-      }
+      await finishDecided(msg, decision === "approve" ? "ok" : "info");
     } catch (err) {
+      if (onDecideCancel) {
+        onDecideCancel(apr.id);
+      }
+      if (err && err.status === 409) {
+        await finishDecided("Approval already decided", "info");
+        return;
+      }
       deciding = false;
       setButtonsDisabled(false);
-      toast(err.message, "error");
+      toast((err && err.message) || "Failed to decide approval", "error");
     }
   };
   if (isElicitation) {
@@ -1192,6 +1216,7 @@ function renderApprovalCard(apr, onDecided) {
         });
       }),
     );
+    setButtonsDisabled(deciding);
     card.appendChild(actionsRow);
     return card;
   }
@@ -1228,6 +1253,7 @@ function renderApprovalCard(apr, onDecided) {
       el("button", { type: "button", className: "btn btn-sm", text: "Once", onclick: () => decide("approve", "once") }),
       el("button", { type: "button", className: "btn btn-sm", text: `Use ${shortFallback}`, onclick: () => decide("deny") }),
     );
+    setButtonsDisabled(deciding);
     card.appendChild(actionsRow);
     return card;
   }
@@ -1252,6 +1278,7 @@ function renderApprovalCard(apr, onDecided) {
     el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve") }),
     el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
   );
+  setButtonsDisabled(deciding);
   card.appendChild(actionsRow);
   return card;
 }
@@ -3119,6 +3146,18 @@ export async function renderChat(main, ctx, sub) {
   });
 
   let pendingApprovals = [];
+  const decidedApprovalIDs = new Set();
+  const inFlightApprovalIDs = new Set();
+  const trimApprovalSet = (set) => {
+    while (set.size > 200) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      set.delete(oldest);
+    }
+  };
+  let currentMessageCount = 0;
   let channelLoadSeq = 0;
   const updateGrantPill = (grant) => {
     if (!grant) {
@@ -3138,7 +3177,7 @@ export async function renderChat(main, ctx, sub) {
       const qTopic = focusedTopicID ? `&topic_id=${encodeURIComponent(focusedTopicID)}` : "";
       const [msgRes, aprRes] = await Promise.all([
         api("GET", `/v1/assistant/messages?channel=${encodeURIComponent(activeChannel)}&limit=100${qTopic}`, undefined, { signal }),
-        api("GET", "/v1/assistant/approvals?status=pending&limit=20", undefined, { signal }),
+        api("GET", `/v1/assistant/approvals?status=pending&channel=${encodeURIComponent(activeChannel)}&active_only=1&limit=50`, undefined, { signal }),
       ]);
       if (seq !== channelLoadSeq || (signal && signal.aborted)) {
         return;
@@ -3157,7 +3196,7 @@ export async function renderChat(main, ctx, sub) {
         clearDeepLinkHash();
         return loadChannelData(opts);
       }
-      const allPending = (aprRes.approvals || []).filter((a) => a.channel_id === activeChannel);
+      const allPending = (aprRes.approvals || []).filter((a) => a && a.channel_id === activeChannel && !decidedApprovalIDs.has(a.id));
       pendingApprovals = focusedTopicID ? allPending.filter((a) => a.topic_id === focusedTopicID || !a.topic_id) : allPending;
       syncFocusAndDrawerUI();
       syncModelSelectForActiveView();
@@ -3825,11 +3864,64 @@ export async function renderChat(main, ctx, sub) {
     ]);
   };
 
+  const renderApprovalsBox = () => {
+    emptyBox.classList.toggle("hidden", currentMessageCount > 0 || pendingApprovals.length > 0);
+    clear(approvalsBox);
+    approvalsBox.classList.toggle("hidden", pendingApprovals.length === 0);
+    for (const apr of pendingApprovals) {
+      const card = renderApprovalCard(apr, loadChannelData, {
+        isDeciding: inFlightApprovalIDs.has(apr.id),
+        onDecideStart: (id) => {
+          if (id) {
+            inFlightApprovalIDs.add(id);
+          }
+        },
+        onDecideCancel: (id) => {
+          if (id) {
+            inFlightApprovalIDs.delete(id);
+          }
+        },
+        onDismiss: (id) => dismissPendingApproval(id),
+      });
+      if (apr.topic_id) {
+        const top = topicByID.get(apr.topic_id);
+        if (top) {
+          applyTopicTone(card, top.id);
+          const head = card.querySelector(".approval-head");
+          if (head) {
+            const topBadge = badge(`$${top.slug}`, "info");
+            topBadge.classList.add("topic-approval-badge");
+            applyTopicTone(topBadge, top.id);
+            head.appendChild(topBadge);
+          }
+        }
+      }
+      approvalsBox.appendChild(card);
+    }
+  };
+
+  const dismissPendingApproval = (approvalID) => {
+    const cleanID = String(approvalID || "").trim();
+    if (!cleanID) {
+      return false;
+    }
+    decidedApprovalIDs.add(cleanID);
+    inFlightApprovalIDs.delete(cleanID);
+    trimApprovalSet(decidedApprovalIDs);
+    const prevLen = pendingApprovals.length;
+    pendingApprovals = pendingApprovals.filter((a) => a && a.id !== cleanID);
+    if (pendingApprovals.length !== prevLen) {
+      renderApprovalsBox();
+      emitVisibleChatReceipts();
+      return true;
+    }
+    return false;
+  };
+
   const renderMessages = (messages, opts = {}) => {
     const wasEmpty = renderedMsgs.size === 0;
     const shouldScroll = !opts.skipScroll && (Boolean(opts.forceScrollBottom) || wasEmpty || isNearBottom(msgListEl));
-    const isEmpty = messages.length === 0 && pendingApprovals.length === 0;
-    emptyBox.classList.toggle("hidden", !isEmpty);
+    currentMessageCount = messages.length;
     msgItemsEl.classList.toggle("hidden", messages.length === 0);
 
     reconcileMessageNodes(
@@ -3856,25 +3948,7 @@ export async function renderChat(main, ctx, sub) {
       rec.node.classList.toggle("chat-msg-tail", !sameNext);
     }
 
-    clear(approvalsBox);
-    approvalsBox.classList.toggle("hidden", pendingApprovals.length === 0);
-    for (const apr of pendingApprovals) {
-      const card = renderApprovalCard(apr, loadChannelData);
-      if (apr.topic_id) {
-        const top = topicByID.get(apr.topic_id);
-        if (top) {
-          applyTopicTone(card, top.id);
-          const head = card.querySelector(".approval-head");
-          if (head) {
-            const topBadge = badge(`$${top.slug}`, "info");
-            topBadge.classList.add("topic-approval-badge");
-            applyTopicTone(topBadge, top.id);
-            head.appendChild(topBadge);
-          }
-        }
-      }
-      approvalsBox.appendChild(card);
-    }
+    renderApprovalsBox();
     if (shouldScroll) {
       scrollMessagesToBottom();
     }
@@ -4517,7 +4591,20 @@ export async function renderChat(main, ctx, sub) {
       if (type === "approval" || type === "approval_decided") {
         scheduleChannelAttentionRefresh();
       }
-      if (d.channel_id === activeChannel) {
+      const decidedID = type === "approval_decided" && d.data && d.data.id ? String(d.data.id) : "";
+      const dismissedLocally = decidedID ? dismissPendingApproval(decidedID) : false;
+      if (type === "channel_reset" && d.channel_id === activeChannel) {
+        for (const apr of pendingApprovals) {
+          if (apr && apr.id) {
+            decidedApprovalIDs.add(apr.id);
+          }
+        }
+        trimApprovalSet(decidedApprovalIDs);
+        inFlightApprovalIDs.clear();
+        pendingApprovals = [];
+        renderApprovalsBox();
+      }
+      if (d.channel_id === activeChannel || dismissedLocally) {
         const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
         if (type === "message" || type === "message_done") {
           const curEntry = tid ? activeStreams.get(tid) : activeStreams.size === 1 ? Array.from(activeStreams.values())[0] : null;

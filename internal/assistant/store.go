@@ -1428,16 +1428,31 @@ func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 
 // ListApprovals returns approvals filtered by status (all if empty).
 func (s *Store) ListApprovals(status string, limit int) ([]Approval, error) {
+	return s.ListApprovalsFiltered(status, "", false, limit)
+}
+
+// ListApprovalsFiltered returns approvals filtered by optional status, channelID, and activeOnly (pending excluding #events and closed/stale-epoch topics).
+func (s *Store) ListApprovalsFiltered(status, channelID string, activeOnly bool, limit int) ([]Approval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if limit <= 0 {
 		limit = 50
 	}
 	query := `SELECT ` + approvalSelectCols + ` FROM assistant_approvals`
+	var clauses []string
 	var args []any
-	if status != "" {
-		query += " WHERE status = ?"
+	if activeOnly && status == "pending" {
+		clauses = append(clauses, activePendingApprovalWhere)
+	} else if status != "" {
+		clauses = append(clauses, "status = ?")
 		args = append(args, status)
+	}
+	if cleanCh := strings.TrimSpace(channelID); cleanCh != "" {
+		clauses = append(clauses, "channel_id = ?")
+		args = append(args, cleanCh)
+	}
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
 	query += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)

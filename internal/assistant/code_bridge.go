@@ -760,6 +760,36 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 	}
 	curApr := aprErr
 	for range maxMCPElicitationAutoRound {
+		liveCfg := b.eng.Config()
+		if b.eng.canAutoApprovePendingChallenge(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
+			autoCtx := *localCtx
+			autoCtx.Config = liveCfg
+			autoCtx.BypassHITL = true
+			autoChoice := ""
+			if curApr.ToolName == MCPElicitationApprovalTool {
+				var ch MCPElicitationChallenge
+				if json.Unmarshal([]byte(curApr.ArgsJSON), &ch) == nil {
+					autoChoice = PickAutoAllowElicitationChoice(ch.Options)
+				}
+			}
+			resStr, nextApr, execErr := b.executeApprovedChallenge(ctx, Approval{
+				ToolName:   curApr.ToolName,
+				ServerName: curApr.ServerName,
+				ArgsJSON:   curApr.ArgsJSON,
+			}, codeApprovalDecision{
+				Approved: true,
+				Choice:   autoChoice,
+				Note:     "auto-approved",
+			}, &autoCtx)
+			if nextApr != nil {
+				curApr = nextApr
+				continue
+			}
+			if execErr != nil {
+				return "", execErr
+			}
+			return resStr, nil
+		}
 		apr, err := b.eng.store.CreateApproval(Approval{
 			ChannelID:  b.tctx.ChannelID,
 			TopicID:    b.tctx.TopicID,
@@ -810,6 +840,7 @@ func (b *codeToolBridge) awaitSingleApproval(ctx context.Context, apr Approval) 
 		if updated, err := b.eng.store.DecideApproval(apr.ID, false, "timed out waiting for approval"); err == nil {
 			b.eng.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: updated.ChannelID, TopicID: updated.TopicID, Data: updated})
 			b.eng.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: updated.ChannelID, TopicID: updated.TopicID})
+			b.eng.PublishAttentionUpdated("approval", "", "")
 			return codeApprovalDecision{}, &codeBridgeErr{
 				status:     http.StatusForbidden,
 				code:       "approval_timeout",
@@ -840,6 +871,7 @@ func (b *codeToolBridge) awaitSingleApproval(ctx context.Context, apr Approval) 
 		if updated, err := b.eng.store.DecideApproval(apr.ID, false, "cancelled"); err == nil {
 			b.eng.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: updated.ChannelID, TopicID: updated.TopicID, Data: updated})
 			b.eng.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: updated.ChannelID, TopicID: updated.TopicID})
+			b.eng.PublishAttentionUpdated("approval", "", "")
 		}
 		return codeApprovalDecision{}, &codeBridgeErr{
 			status:     http.StatusRequestTimeout,
@@ -877,7 +909,9 @@ func (b *codeToolBridge) executeApprovedChallenge(
 		Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
 	}, &approvedCtx)
 	if err != nil {
-		_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+		if apr.ID != "" {
+			_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+		}
 		return "", nil, &codeBridgeErr{
 			status:     http.StatusBadRequest,
 			code:       "tool_error",
@@ -885,7 +919,9 @@ func (b *codeToolBridge) executeApprovedChallenge(
 			message:    err.Error(),
 		}
 	}
-	_ = b.eng.store.SetApprovalResult(apr.ID, "executed", res)
+	if apr.ID != "" {
+		_ = b.eng.store.SetApprovalResult(apr.ID, "executed", res)
+	}
 	if apr.ServerName != "" {
 		b.eng.activateMCPServers(b.tctx.ChannelID, b.tctx.TopicID, []string{apr.ServerName})
 	}
@@ -900,11 +936,14 @@ func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr 
 	}
 	var challenge MCPElicitationChallenge
 	_ = json.Unmarshal([]byte(apr.ArgsJSON), &challenge)
-	res, err := b.eng.completeMCPElicitationApproval(ctx, b.eng.Config(), challenge, dec.Choice)
+	liveCfg := b.eng.Config()
+	res, err := b.eng.completeMCPElicitationApproval(ctx, liveCfg, challenge, dec.Choice, b.eng.effectiveCtxAutoApprove(liveCfg, b.tctx))
 	if eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err); ok {
 		rawCh, mErr := json.Marshal(eligErr.Challenge)
 		if mErr == nil {
-			_ = b.eng.store.SetApprovalResult(apr.ID, "executed", "chained confirmation")
+			if apr.ID != "" {
+				_ = b.eng.store.SetApprovalResult(apr.ID, "executed", "chained confirmation")
+			}
 			return "", &approvalRequiredError{
 				ToolName:   MCPElicitationApprovalTool,
 				ServerName: eligErr.Challenge.ServerName,
@@ -915,12 +954,16 @@ func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr 
 		}
 	}
 	if err != nil {
-		_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+		if apr.ID != "" {
+			_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+		}
 		return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "tool_error", approvalID: apr.ID, message: err.Error()}
 	}
 	resJSON, _ := json.Marshal(res)
 	resStr := string(resJSON)
-	_ = b.eng.store.SetApprovalResult(apr.ID, "executed", resStr)
+	if apr.ID != "" {
+		_ = b.eng.store.SetApprovalResult(apr.ID, "executed", resStr)
+	}
 	if apr.ServerName != "" {
 		b.eng.activateMCPServers(b.tctx.ChannelID, b.tctx.TopicID, []string{apr.ServerName})
 	}
