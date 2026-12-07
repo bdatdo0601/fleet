@@ -967,6 +967,7 @@ func registerAssistantNotifyJobRoutes(
 			Title           string   `json:"title"`
 			Description     string   `json:"description"`
 			Mode            string   `json:"mode"`
+			RoutingAction   string   `json:"routing_action"`
 			Sources         []string `json:"sources"`
 			ChannelID       string   `json:"channel_id"`
 			TopicID         string   `json:"topic_id"`
@@ -1006,6 +1007,7 @@ func registerAssistantNotifyJobRoutes(
 			Title:           req.Title,
 			Description:     req.Description,
 			Mode:            req.Mode,
+			RoutingAction:   req.RoutingAction,
 			Sources:         req.Sources,
 			ChannelID:       req.ChannelID,
 			TopicID:         req.TopicID,

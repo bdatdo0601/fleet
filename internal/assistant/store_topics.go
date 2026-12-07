@@ -149,6 +149,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_notify_jobs", "routing_action", "TEXT NOT NULL DEFAULT 'notify'"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err
@@ -2031,6 +2032,42 @@ func (s *Store) FindOngoingTopicsBySession(sessionRef string) ([]Topic, error) {
 		   )
 		 ORDER BY t.updated_at DESC, t.rowid DESC`,
 		cleanRef, cleanRef, cleanRef,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Topic
+	for rows.Next() {
+		t, sErr := scanTopic(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ListOngoingTopicsAllChannels returns ongoing topics in active channel epochs across channels
+// (excluding system #events and #briefing), ordered by updated_at DESC.
+func (s *Store) ListOngoingTopicsAllChannels(limit int) ([]Topic, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 12
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
+		 FROM assistant_topics t
+		 WHERE t.status = 'ongoing'
+		   AND t.channel_id NOT IN ('events', 'briefing')
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		 ORDER BY t.updated_at DESC, t.rowid DESC
+		 LIMIT ?`,
+		limit,
 	)
 	if err != nil {
 		return nil, err

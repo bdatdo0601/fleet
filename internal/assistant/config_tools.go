@@ -733,6 +733,8 @@ func configToolSpecs() []ToolSpec {
 				"waiting_dwell_minutes":       intProp("Minutes before stuck waiting_* sessions alert"),
 				"escalation_cooldown_minutes": intProp("Cooldown minutes between repeat escalations"),
 				"salience_threshold":          map[string]any{"type": "number", "description": "Proactive batch salience threshold (0.1-100)"},
+				"agent_debounce_seconds":      intProp("Debounce window (seconds) before Jev evaluates completed agent.transition updates (default 30)"),
+				"triage_notes":                strProp("Natural-language guidance injected into built-in Jev event-to-topic triage"),
 				"max_general_pings_per_hour":  intProp("Max proactive #pings per hour"),
 				"digest_ping":                 boolProp("Always ping on #briefing digests"),
 				"async_ping_min_seconds":      intProp("Minimum turn seconds before web/chat async completion pings Discord"),

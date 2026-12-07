@@ -2397,16 +2397,30 @@ test("notify jobs helpers, UI rendering, service worker cache, and opt-in settin
     doc._byId.set("modal-close", closeBtn);
 
     const sec = renderNotifyJobsSection(
-      [{ id: "nj-1", title: "Slack deploy", description: "Notify on failure", mode: "event", sources: ["slack"], indefinite: true, trigger_count: 2 }],
+      [{
+        id: "nj-1",
+        title: "Slack deploy",
+        description: "Notify on failure",
+        mode: "event",
+        routing_action: "attach_context",
+        topic_id: "auto",
+        sources: ["slack"],
+        indefinite: true,
+        trigger_count: 2,
+      }],
       [{ id: "nj-2", title: "Old job", status: "expired", status_reason: "Time limit reached", updated_at: "2026-12-04T11:00:00Z" }],
       () => {},
     );
     assert.ok(sec.textContent.includes("Notification Jobs (1)"));
     assert.ok(sec.textContent.includes("Slack deploy"));
+    assert.ok(sec.textContent.includes("Context"));
+    assert.ok(sec.textContent.includes("Auto-topic"));
     assert.ok(sec.textContent.includes("Recently Auto-Retired (1)"));
 
     openCreateNotifyJobModal(() => {});
     assert.ok(bodyEl.textContent.includes("Create Notify Job"));
+    assert.ok(bodyEl.textContent.includes("Routing Action"));
+    assert.ok(bodyEl.textContent.includes("Topic (optional)"));
     assert.ok(bodyEl.textContent.includes("Priority"));
     closeModal();
   });

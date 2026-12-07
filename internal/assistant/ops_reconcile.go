@@ -250,6 +250,9 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	if ev.Source == "assistant_sweep" || (newState != "working" && newState != "idle" && newState != "closed") {
 		return
 	}
+	if newState == "working" {
+		e.cancelPendingBatchAgent(sid)
+	}
 	e.routerMu.Lock()
 	delete(e.waitingAlerted, sid)
 	e.routerMu.Unlock()

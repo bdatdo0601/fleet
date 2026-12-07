@@ -20,6 +20,9 @@ const (
 	metaKeyProactiveMutes  = "events_proactive_mutes"
 	metaKeyHandledEventIDs = "events_handled_ids"
 	maxHandledEventIDs     = 500
+
+	eventTopicMatchMinProb = 0.70
+	eventTopicNoneMaxProb  = 0.25
 )
 
 // EventMuteRule suppresses or snoozes proactive batching for matching event types, subjects, or actors.
@@ -93,6 +96,31 @@ func proactiveEnabled(cfg EventsConfig) bool {
 	return *cfg.Proactive.Enabled
 }
 
+func isActionableAgentCompletion(ev events.Event) bool {
+	if !strings.EqualFold(strings.TrimSpace(ev.Type), "agent.transition") || ev.Source == "assistant_sweep" {
+		return false
+	}
+	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
+	oldState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
+	closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
+	switch newState {
+	case "idle":
+		if oldState != "" && oldState != "working" && oldState != "waiting_permission" && oldState != "waiting_question" {
+			return false
+		}
+	case "closed":
+		if closeReason == "stale_timeout" {
+			return false
+		}
+	default:
+		return false
+	}
+	return strings.TrimSpace(strVal(ev.Payload["last_assistant"])) != "" ||
+		strings.TrimSpace(strVal(ev.Payload["summary"])) != "" ||
+		strings.TrimSpace(strVal(ev.Payload["git_diff_stat"])) != "" ||
+		strings.TrimSpace(strVal(ev.Payload["title"])) != ""
+}
+
 func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))
 	if w, ok := cfg.SalienceWeights[evType]; ok {
@@ -104,6 +132,12 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 		}
 	}
 	if isNoisyGitHubEvent(ev) {
+		return 0.0
+	}
+	if evType == "agent.transition" {
+		if isActionableAgentCompletion(ev) {
+			return 5.0
+		}
 		return 0.0
 	}
 	if strings.HasPrefix(evType, "slack.") {
@@ -251,6 +285,78 @@ func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev eve
 	return false
 }
 
+func batchHasActionableAgentCompletion(batch []events.Event) bool {
+	return slices.ContainsFunc(batch, isActionableAgentCompletion)
+}
+
+func batchIsOnlyInfoAgentCompletions(batch []events.Event) bool {
+	if len(batch) == 0 {
+		return false
+	}
+	for _, ev := range batch {
+		if !strings.EqualFold(strings.TrimSpace(ev.Type), "agent.transition") || ev.Severity != "info" {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) cancelPendingBatchAgentLocked(sid string) (handledIDs []int64, maxRemovedID int64, ok bool) {
+	cleanSID := strings.TrimSpace(sid)
+	if cleanSID == "" || len(e.pendingBatch) == 0 {
+		return nil, 0, false
+	}
+	cfg := e.Config().Events.Proactive
+	kept := make([]events.Event, 0, len(e.pendingBatch))
+	newSalience := 0.0
+	for _, bev := range e.pendingBatch {
+		evSID := strings.TrimSpace(cmp.Or(strVal(bev.Payload["session_id"]), bev.Subject))
+		if strings.EqualFold(strings.TrimSpace(bev.Type), "agent.transition") && strings.EqualFold(evSID, cleanSID) {
+			if bev.ID > 0 {
+				handledIDs = append(handledIDs, bev.ID)
+				maxRemovedID = max(maxRemovedID, bev.ID)
+			}
+			continue
+		}
+		kept = append(kept, bev)
+		newSalience += eventSalienceWeight(cfg, bev)
+	}
+	if len(kept) == len(e.pendingBatch) {
+		return nil, 0, false
+	}
+	e.pendingBatch = kept
+	e.batchSalience = newSalience
+	if len(kept) == 0 {
+		e.batchFirstAt = time.Time{}
+		e.batchLastAt = time.Time{}
+	}
+	return handledIDs, maxRemovedID, true
+}
+
+func (e *Engine) cancelPendingBatchAgent(sid string) {
+	if e == nil || strings.TrimSpace(sid) == "" {
+		return
+	}
+	e.routerMu.Lock()
+	handledIDs, maxRemovedID, cancelled := e.cancelPendingBatchAgentLocked(sid)
+	e.routerMu.Unlock()
+	if cancelled {
+		e.advanceProactiveCursor(maxRemovedID)
+		e.markEventsHandled(handledIDs...)
+	}
+}
+
+func (e *Engine) releaseProactiveWake(now time.Time) {
+	if e == nil {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	if n := len(e.proactiveWakes); n > 0 && e.proactiveWakes[n-1].Equal(now) {
+		e.proactiveWakes = e.proactiveWakes[:n-1]
+	}
+}
+
 // FlushProactiveBatchIfReady evaluates accumulated Lane-2 events once salience + debounce or max-wait thresholds trigger.
 func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, force bool) bool {
 	if e == nil || e.store == nil {
@@ -271,6 +377,12 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 		return false
 	}
 	debounce := time.Duration(max(pCfg.BatchDebounceSeconds, 1)) * time.Second
+	if batchHasActionableAgentCompletion(e.pendingBatch) {
+		agentDeb := time.Duration(max(pCfg.AgentDebounceSeconds, 1)) * time.Second
+		if agentDeb < debounce {
+			debounce = agentDeb
+		}
+	}
 	maxWait := time.Duration(max(pCfg.BatchMaxWaitMinutes, 1)) * time.Minute
 	aboveThreshold := e.batchSalience >= pCfg.SalienceThreshold
 	debounced := aboveThreshold && now.Sub(e.batchLastAt) >= debounce
@@ -301,8 +413,11 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 		return true
 	}
 
-	decision, targetChannel := e.triageEventBatchWithSystem1(ctx, batch, salience)
-	e.executeBatchDecision(cfg.Events, batch, salience, decision, targetChannel, now)
+	res := e.triageEventBatchWithSystem1(ctx, batch, salience)
+	if res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" {
+		e.releaseProactiveWake(now)
+	}
+	e.executeBatchTriage(ctx, cfg.Events, batch, salience, res, now)
 	e.advanceProactiveCursor(maxID)
 	return true
 }
@@ -344,16 +459,216 @@ func (e *Engine) advanceProactiveCursor(id int64) {
 	_ = e.store.SetMeta(metaKeyProactiveCursor, fmt.Sprint(id))
 }
 
-func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events.Event, salience float64) (string, string) {
-	defaultTarget := batchTargetChannel(batch)
-	rtCfg, err := e.resolveRuntimeConfig(ctx)
-	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		if batchHasSeverity(batch, "error") {
-			return "quiet_prep", defaultTarget
-		}
-		return "sleep", defaultTarget
-	}
+type batchTriageResult struct {
+	Decision              string
+	TargetChannel         string
+	MatchedTopicID        string
+	MatchedTopicChannelID string
+	MatchProb             float64
+}
 
+func (e *Engine) hasOngoingCandidateTopics() bool {
+	if e == nil || e.store == nil {
+		return false
+	}
+	topics, err := e.store.ListOngoingTopicsAllChannels(1)
+	return err == nil && len(topics) > 0
+}
+
+func (e *Engine) loadCandidateOpenTopics(limit int) (map[string]Topic, []map[string]any, map[string]string) {
+	if e == nil || e.store == nil {
+		return nil, nil, nil
+	}
+	topics, err := e.store.ListOngoingTopicsAllChannels(limit)
+	if err != nil || len(topics) == 0 {
+		return nil, nil, nil
+	}
+	candMap := make(map[string]Topic, len(topics))
+	topicList := make([]map[string]any, 0, len(topics))
+	criteria := make(map[string]string, len(topics)+1)
+	criteria["none"] = "Event does not clearly belong to any of these open topics"
+	for _, t := range topics {
+		candMap[t.ID] = t
+		msgs, _ := e.store.ListMessagesByTopic(t.ChannelID, t.ID, 4)
+		var recent []map[string]string
+		var excerptParts []string
+		for _, m := range msgs {
+			if m.Role != "user" && m.Role != "assistant" {
+				continue
+			}
+			txt := truncateText(strings.Join(strings.Fields(m.Content), " "), 160)
+			if txt == "" {
+				continue
+			}
+			recent = append(recent, map[string]string{"role": m.Role, "text": txt})
+			excerptParts = append(excerptParts, txt)
+		}
+		if len(recent) > 3 {
+			recent = recent[len(recent)-3:]
+		}
+		entry := map[string]any{
+			"id":         t.ID,
+			"channel_id": t.ChannelID,
+			"slug":       t.Slug,
+			"title":      t.Title,
+			"summary":    truncateText(cmp.Or(t.Summary, t.Title), 180),
+			"needs_user": t.NeedsUser,
+			"updated_at": t.UpdatedAt,
+		}
+		if len(t.ActiveSessions) > 0 {
+			entry["active_sessions"] = t.ActiveSessions
+		}
+		if len(recent) > 0 {
+			entry["recent_turns"] = recent
+		}
+		topicList = append(topicList, entry)
+		snippet := cmp.Or(t.Summary, strings.Join(excerptParts, " | "), t.Title)
+		criteria[t.ID] = fmt.Sprintf("#%s $%s (%s): %s", t.ChannelID, t.Slug, t.Title, truncateText(snippet, 200))
+	}
+	return candMap, topicList, criteria
+}
+
+func buildMatchedTopicQuestion(criteria map[string]string) DecisionQuestion {
+	return DecisionQuestion{
+		ID:           "matched_topic",
+		Type:         "choice",
+		Instructions: "Does this event clearly belong to one of the open_topics? Match ONLY when the event clearly relates to the same task, repo/PR, session, or Slack thread; otherwise pick none.",
+		Criteria:     criteria,
+	}
+}
+
+func selectMatchedOpenTopic(ans DecisionAnswer, candMap map[string]Topic) (Topic, float64, bool) {
+	chosen := strings.TrimSpace(ans.Value)
+	if chosen == "" || strings.EqualFold(chosen, "none") {
+		return Topic{}, 0, false
+	}
+	top, exists := candMap[chosen]
+	if !exists {
+		return Topic{}, 0, false
+	}
+	pChosen := ans.Prob(chosen)
+	pNone := ans.Prob("none")
+	if pChosen < eventTopicMatchMinProb || pNone >= eventTopicNoneMaxProb {
+		return Topic{}, pChosen, false
+	}
+	return top, pChosen, true
+}
+
+func (e *Engine) findBoundTopicForEvent(ev events.Event) (*Topic, bool) {
+	if tid := strings.TrimSpace(strVal(ev.Payload["topic_id"])); tid != "" {
+		if top, err := e.store.GetTopic(tid); err == nil && top != nil && top.Status == TopicStatusOngoing {
+			if ch, cErr := e.store.GetChannel(top.ChannelID); cErr == nil && ch != nil && ch.ContextEpoch == top.ContextEpoch {
+				return top, true
+			}
+		}
+	}
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	if strings.HasPrefix(evType, "agent.") {
+		if top, ok := e.findBoundAgentTopic(ev); ok {
+			return top, true
+		}
+	}
+	if b, ok := extractSlackBindingFromEvent(ev); ok {
+		if top, found := e.findBoundSlackTopic(evType, b); found {
+			return top, true
+		}
+	}
+	if ob, ok := extractOpsBindingFromEvent(ev); ok && ob.Provider != "agent" {
+		if matches, err := e.store.FindOngoingTopicsByBinding(ob.Provider, ob.Subject); err == nil && len(matches) > 0 {
+			top := matches[0]
+			return &top, true
+		}
+	}
+	return nil, false
+}
+
+func (e *Engine) findBoundAgentTopic(ev events.Event) (*Topic, bool) {
+	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+	dev := strings.TrimSpace(strVal(ev.Payload["device"]))
+	name := strings.TrimSpace(strVal(ev.Payload["name"]))
+	refs := []string{sid}
+	if dev != "" && name != "" {
+		refs = append(refs, dev+"/"+name)
+	}
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if matches, err := e.store.FindOngoingTopicsBySession(ref); err == nil && len(matches) > 0 {
+			top := matches[0]
+			return &top, true
+		}
+	}
+	return nil, false
+}
+
+func (e *Engine) findBoundSlackTopic(evType string, b TopicBinding) (*Topic, bool) {
+	matches, err := e.store.FindOngoingTopicsBySlackBinding(b.Account, b.ChannelID, b.ThreadTS, b.LastTS)
+	if err != nil || len(matches) == 0 {
+		return nil, false
+	}
+	for _, m := range matches {
+		isExact := (b.ThreadTS != "" && (m.ThreadTS == b.ThreadTS || m.RootTS == b.ThreadTS)) ||
+			(b.LastTS != "" && (m.RootTS == b.LastTS || (m.ThreadTS != "" && m.ThreadTS == b.LastTS)))
+		if isExact || evType == "slack.dm" || b.ChannelType == "im" || b.ChannelType == "mpim" {
+			if top, tErr := e.store.GetTopic(m.TopicID); tErr == nil && top != nil && top.Status == TopicStatusOngoing {
+				return top, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (e *Engine) findBoundTopicForBatch(batch []events.Event) (*Topic, bool) {
+	if e == nil || e.store == nil {
+		return nil, false
+	}
+	for _, ev := range batch {
+		if top, ok := e.findBoundTopicForEvent(ev); ok {
+			return top, true
+		}
+	}
+	return nil, false
+}
+
+func (e *Engine) bindBatchTopicsAndSessions(topicID string, batch []events.Event) {
+	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" || len(batch) == 0 {
+		return
+	}
+	bindings := extractSlackBindingsFromEvents(batch)
+	opsBindings := extractOpsBindingsFromEvents(batch)
+	if len(bindings) > 0 {
+		e.bindTopicSlackContexts(topicID, bindings)
+	}
+	if len(opsBindings) > 0 {
+		e.bindTopicOpsContexts(topicID, opsBindings)
+	}
+}
+
+func (e *Engine) applyEventTopicResolution(ctx context.Context, top Topic, note string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	bindings, _ := e.store.ListTopicBindings(top.ID)
+	hasWaiting := false
+	for _, b := range bindings {
+		if b.Provider == "agent" && b.ChannelType == "waiting" {
+			hasWaiting = true
+			break
+		}
+	}
+	if top.ChannelID == "fleet-ops" || hasWaiting {
+		_ = e.resolveOpsTopic(ctx, top, true, note)
+		return
+	}
+	if top.NeedsUser {
+		_ = e.resolveOpsTopic(ctx, top, false, note)
+		return
+	}
+	e.appendSilentTopicNote(top, "event_resolution", note)
+}
+
+func formatBatchEventSummaries(batch []events.Event) []map[string]any {
 	summaries := make([]map[string]any, 0, min(len(batch), 25))
 	for _, ev := range batch[:min(len(batch), 25)] {
 		item := map[string]any{
@@ -362,7 +677,7 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 			"source":   ev.Source,
 			"subject":  ev.Subject,
 			"title":    ev.Title,
-			"summary":  truncateText(ev.Summary, 160),
+			"summary":  truncateText(ev.Summary, 180),
 		}
 		if ev.Actor != "" {
 			item["actor"] = ev.Actor
@@ -376,44 +691,202 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 		if ct := strVal(ev.Payload["channel_type"]); ct != "" {
 			item["channel_type"] = ct
 		}
+		for _, k := range []string{"session_id", "name", "repo", "branch", "old_state", "new_state", "git_diff_stat", "last_assistant"} {
+			if v := strings.TrimSpace(strVal(ev.Payload[k])); v != "" {
+				limit := 160
+				if k == "last_assistant" {
+					limit = 240
+				}
+				item[k] = truncateText(v, limit)
+			}
+		}
 		summaries = append(summaries, item)
 	}
+	return summaries
+}
+
+func formatSingleEventContextLine(ev events.Event) string {
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	if strings.HasPrefix(evType, "agent.") {
+		label := cmp.Or(strVal(ev.Payload["name"]), strVal(ev.Payload["session_id"]), ev.Subject, "session")
+		if !eventOriginTrusted(ev) {
+			label = cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject, "session")
+		}
+		state := cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]), "updated")
+		loc := ""
+		if repo := strings.TrimSpace(strVal(ev.Payload["repo"])); repo != "" {
+			loc = " [" + repo
+			if branch := strings.TrimSpace(strVal(ev.Payload["branch"])); branch != "" {
+				loc += "@" + branch
+			}
+			loc += "]"
+		}
+		excerpt := cmp.Or(strVal(ev.Payload["last_assistant"]), strVal(ev.Payload["summary"]), ev.Summary)
+		excerpt = truncateText(strings.Join(strings.Fields(excerpt), " "), 220)
+		line := fmt.Sprintf("- `%s` -> `%s`%s", label, state, loc)
+		if diff := strings.TrimSpace(strVal(ev.Payload["git_diff_stat"])); diff != "" {
+			line += fmt.Sprintf(" (`%s`)", truncateText(diff, 80))
+		}
+		if excerpt != "" {
+			line += ": " + excerpt
+		}
+		return line
+	}
+	headline := truncateText(cmp.Or(ev.Title, ev.Type), 120)
+	summary := truncateText(strings.Join(strings.Fields(ev.Summary), " "), 180)
+	if summary != "" && summary != headline {
+		return fmt.Sprintf("- `%s` (%s): %s — %s", ev.Type, cmp.Or(ev.Subject, ev.Source), headline, summary)
+	}
+	return fmt.Sprintf("- `%s` (%s): %s", ev.Type, cmp.Or(ev.Subject, ev.Source), headline)
+}
+
+func formatEventContextNote(batch []events.Event, ruleTitle string) string {
+	if len(batch) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if ruleTitle != "" {
+		fmt.Fprintf(&b, "**Event Context** _(rule: %s)_\n", ruleTitle)
+	} else {
+		b.WriteString("**Matched Event Update**\n")
+	}
+	for _, ev := range batch[:min(len(batch), 4)] {
+		b.WriteString(formatSingleEventContextLine(ev))
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatEventResolveNote(batch []events.Event, ruleTitle string) string {
+	if len(batch) == 0 {
+		return "Auto-resolved from matched event."
+	}
+	last := batch[len(batch)-1]
+	label := cmp.Or(strVal(last.Payload["name"]), last.Subject, last.Title, last.Type)
+	if strings.HasPrefix(strings.ToLower(last.Type), "agent.") && !eventOriginTrusted(last) {
+		label = cmp.Or(strVal(last.Payload["session_id"]), last.Subject, last.Type)
+	}
+	note := fmt.Sprintf("Auto-resolved from `%s` (`%s`): %s", last.Type, label, truncateText(cmp.Or(last.Summary, last.Title, "completed"), 160))
+	if ruleTitle != "" {
+		note += fmt.Sprintf(" _(rule: %s)_", ruleTitle)
+	}
+	return note
+}
+
+func (e *Engine) prepareTriageTopicState(batch []events.Event, state map[string]any) (*Topic, map[string]Topic, map[string]string) {
+	if boundTop, hasBound := e.findBoundTopicForBatch(batch); hasBound {
+		state["bound_topic"] = map[string]any{
+			"id":         boundTop.ID,
+			"channel_id": boundTop.ChannelID,
+			"slug":       boundTop.Slug,
+			"title":      boundTop.Title,
+			"needs_user": boundTop.NeedsUser,
+		}
+		return boundTop, nil, nil
+	}
+	candMap, openTopics, criteria := e.loadCandidateOpenTopics(10)
+	if len(openTopics) > 0 {
+		state["open_topics"] = openTopics
+	}
+	return nil, candMap, criteria
+}
+
+func normalizeBatchTriageDecision(res *batchTriageResult, batch []events.Event) {
+	if (res.Decision == "attach_context" || res.Decision == "resolve") && res.MatchedTopicID == "" {
+		switch {
+		case batchIsOnlyInfoAgentCompletions(batch):
+			res.Decision = "sleep"
+		case batchHasSeverity(batch, "error"):
+			res.Decision = "quiet_prep"
+		default:
+			res.Decision = "fyi"
+		}
+	}
+	if batchIsOnlyInfoAgentCompletions(batch) && res.MatchedTopicID == "" && res.Decision != "escalate" {
+		res.Decision = "sleep"
+	}
+}
+
+func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events.Event, salience float64) batchTriageResult {
+	defaultTarget := batchTargetChannel(batch)
+	res := batchTriageResult{Decision: "sleep", TargetChannel: defaultTarget}
+	rtCfg, err := e.resolveRuntimeConfig(ctx)
+	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
+		if batchHasSeverity(batch, "error") {
+			res.Decision = "quiet_prep"
+		}
+		return res
+	}
+
+	pCfg := normalizeEventProactiveConfig(e.Config().Events.Proactive)
 	state := map[string]any{
 		"event_count":       len(batch),
 		"total_salience":    salience,
-		"events":            summaries,
+		"events":            formatBatchEventSummaries(batch),
 		"active_topic_refs": e.activeTopicHints(),
 	}
+	if pCfg.TriageNotes != "" {
+		state["triage_notes"] = pCfg.TriageNotes
+	}
+
+	boundTop, candMap, criteria := e.prepareTriageTopicState(batch, state)
+	if boundTop != nil {
+		res.MatchedTopicID = boundTop.ID
+		res.MatchedTopicChannelID = boundTop.ChannelID
+		res.MatchProb = 1.0
+	}
+
 	questions := []DecisionQuestion{{
 		ID:   "action",
 		Type: "choice",
-		Instructions: "Triage this batch of inbound events for the user's proactive assistant. Pick one: " +
-			"sleep (ignore until scheduled briefing), quiet_prep (run read-only investigation silently in #fleet-ops with no alert), " +
-			"fyi (post a 1-line FYI summary in #fleet-ops with no needs_user badge and no Discord ping), " +
-			"suggest (do safe read-only prep then propose 1-tap next actions), or escalate (urgent human attention needed in #general).",
+		Instructions: "Triage this batch of inbound events for the user's proactive assistant (honoring triage_notes if present). Pick one: " +
+			"sleep (ignore until scheduled briefing), " +
+			"attach_context (append a silent context note to matched_topic with 0 LLM tokens; best for routine agent completions or progress updates), " +
+			"resolve (clear needs_user or close matched_topic as done with 0 LLM tokens when this completes awaited work), " +
+			"quiet_prep (run read-only investigation silently in #fleet-ops with no alert), " +
+			"fyi (post a 1-line FYI summary with no needs_user badge and no Discord ping), " +
+			"suggest (do safe read-only prep then propose 1-tap next actions), or escalate (urgent human attention needed).",
 		Criteria: map[string]string{
-			"sleep":      "Low-signal routine noise (pushes, passing CI, informational chatter) or Slack DMs/mentions already answered or resolved by a slack.self reply or resolution reaction in the same batch",
-			"quiet_prep": "Worth silently inspecting logs/diffs/PR context into #fleet-ops so findings are ready if the user asks",
-			"fyi":        "Informational Slack or external update worth a 1-line summary in #fleet-ops with no needs_user badge and no Discord ping",
-			"suggest":    "Actionable item for the user (review request, changes requested, unresolved Slack mention/DM, failed CI on active PR)",
-			"escalate":   "Urgent incident, repeated failures, or time-sensitive blocker requiring an immediate #general/Discord ping",
+			"sleep":          "Low-signal routine noise, unrelated local agent sessions, or Slack DMs/mentions already resolved in the same batch",
+			"attach_context": "Routine session completion or progress update relevant to an open topic that does not need an immediate reply or ping",
+			"resolve":        "Event clearly finishes or resolves the work an open topic was waiting on",
+			"quiet_prep":     "Worth silently inspecting logs/diffs/PR context into #fleet-ops so findings are ready if the user asks",
+			"fyi":            "Informational update worth a 1-line summary with no needs_user badge and no Discord ping",
+			"suggest":        "Actionable item for the user (review request, changes requested, unresolved Slack mention/DM, failed CI, or agent completion needing next step)",
+			"escalate":       "Urgent incident, repeated failures, or time-sensitive blocker requiring an immediate alert",
 		},
 	}}
+	if boundTop == nil && len(criteria) > 1 {
+		questions = append(questions, buildMatchedTopicQuestion(criteria))
+	}
+
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if err != nil {
 		if batchHasSeverity(batch, "error") {
-			return "quiet_prep", defaultTarget
+			res.Decision = "quiet_prep"
 		}
-		return "sleep", defaultTarget
+		return res
 	}
-	switch ans["action"].Value {
-	case "sleep", "quiet_prep", "fyi", "suggest", "escalate":
-		return ans["action"].Value, defaultTarget
+	if boundTop == nil && len(candMap) > 0 {
+		if mt, ok := ans["matched_topic"]; ok {
+			if top, prob, matched := selectMatchedOpenTopic(mt, candMap); matched {
+				res.MatchedTopicID = top.ID
+				res.MatchedTopicChannelID = top.ChannelID
+				res.MatchProb = prob
+			}
+		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(ans["action"].Value)) {
+	case "sleep", "attach_context", "resolve", "quiet_prep", "fyi", "suggest", "escalate":
+		res.Decision = strings.ToLower(strings.TrimSpace(ans["action"].Value))
 	default:
-		return "quiet_prep", defaultTarget
+		res.Decision = "quiet_prep"
 	}
+	normalizeBatchTriageDecision(&res, batch)
+	return res
 }
 
 func (e *Engine) activeTopicHints() []string {
@@ -435,21 +908,46 @@ func (e *Engine) activeTopicHints() []string {
 }
 
 func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, salience float64, decision, targetChannel string, now time.Time) {
-	if decision == "sleep" {
-		return
-	}
-	if decision == "escalate" && !e.allowGeneralPing(cfg.Proactive.MaxGeneralPingsHour, now) {
-		decision = "suggest"
-	}
+	e.executeBatchTriage(context.Background(), cfg, batch, salience, batchTriageResult{
+		Decision:      decision,
+		TargetChannel: targetChannel,
+	}, now)
+}
 
-	chID := cmp.Or(targetChannel, "fleet-ops")
+func (e *Engine) tryExecuteSilentBatchTopicAction(ctx context.Context, chID, topicID, decision string, batch []events.Event, salience float64, ids []int64) bool {
+	if topicID == "" {
+		return false
+	}
+	top, tErr := e.store.GetTopic(topicID)
+	if tErr != nil || top == nil {
+		return false
+	}
+	if decision == "attach_context" {
+		e.appendSilentTopicNote(*top, "event_context", formatEventContextNote(batch, ""))
+	} else {
+		e.applyEventTopicResolution(ctx, *top, formatEventResolveNote(batch, ""))
+	}
+	e.markEventsHandled(ids...)
+	e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
+		"decision":    decision,
+		"event_count": len(batch),
+		"salience":    salience,
+	}})
+	return true
+}
+
+func (e *Engine) resolveBatchTargetChannelAndTopic(batch []events.Event, res batchTriageResult) (string, string) {
+	chID := cmp.Or(res.MatchedTopicChannelID, res.TargetChannel, "fleet-ops")
 	ch, err := e.store.GetChannel(chID)
 	if err != nil || ch == nil {
 		chID = "fleet-ops"
 		ch, _ = e.store.GetChannel(chID)
 	}
 	var topicID string
-	if ch != nil {
+	if ch != nil && res.MatchedTopicID != "" {
+		topicID = e.resumeTopicByID(*ch, res.MatchedTopicID)
+	}
+	if ch != nil && topicID == "" {
 		for _, ev := range batch {
 			if tid := e.resolveEventTopicID(*ch, ev); tid != "" {
 				topicID = tid
@@ -457,14 +955,44 @@ func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, sa
 			}
 		}
 	}
+	return chID, topicID
+}
+
+func batchEventIDs(batch []events.Event) []int64 {
+	ids := make([]int64, 0, len(batch))
+	for _, ev := range batch {
+		if ev.ID > 0 {
+			ids = append(ids, ev.ID)
+		}
+	}
+	return ids
+}
+
+func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time) {
+	decision := res.Decision
+	if decision == "sleep" {
+		return
+	}
+	if decision == "escalate" && !e.allowGeneralPing(cfg.Proactive.MaxGeneralPingsHour, now) {
+		decision = "suggest"
+	}
+
+	chID, topicID := e.resolveBatchTargetChannelAndTopic(batch, res)
 	bindings := extractSlackBindingsFromEvents(batch)
 	opsBindings := extractOpsBindingsFromEvents(batch)
-	if topicID != "" && len(bindings) > 0 {
-		e.bindTopicSlackContexts(topicID, bindings)
+	e.bindBatchTopicsAndSessions(topicID, batch)
+	ids := batchEventIDs(batch)
+
+	if decision == "attach_context" || decision == "resolve" {
+		if e.tryExecuteSilentBatchTopicAction(ctx, chID, topicID, decision, batch, salience, ids) {
+			return
+		}
+		if batchIsOnlyInfoAgentCompletions(batch) {
+			return
+		}
+		decision = "fyi"
 	}
-	if topicID != "" && len(opsBindings) > 0 {
-		e.bindTopicOpsContexts(topicID, opsBindings)
-	}
+
 	prompt := buildBatchInboxPrompt(batch, salience, decision, chID)
 	dedupe := fmt.Sprintf("evbatch:%d:%d", maxEventID(batch), now.UTC().UnixNano())
 	payload := map[string]any{
@@ -479,12 +1007,6 @@ func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, sa
 		payload["ops_bindings"] = opsBindings
 	}
 	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
-		ids := make([]int64, 0, len(batch))
-		for _, ev := range batch {
-			if ev.ID > 0 {
-				ids = append(ids, ev.ID)
-			}
-		}
 		e.markEventsHandled(ids...)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
 			"decision":    decision,

@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS assistant_notify_jobs (
   title             TEXT NOT NULL,
   description       TEXT NOT NULL,
   mode              TEXT NOT NULL DEFAULT 'event',
+  routing_action    TEXT NOT NULL DEFAULT 'notify',
   sources_json      TEXT NOT NULL DEFAULT '[]',
   channel_id        TEXT NOT NULL DEFAULT 'general',
   topic_id          TEXT NOT NULL DEFAULT '',

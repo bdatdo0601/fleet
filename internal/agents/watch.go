@@ -26,6 +26,9 @@ type StateTransition struct {
 	Backend       string            `json:"backend,omitempty"`
 	Name          string            `json:"name"`
 	Title         string            `json:"title"`
+	Repo          string            `json:"repo,omitempty"`
+	Branch        string            `json:"branch,omitempty"`
+	CWD           string            `json:"cwd,omitempty"`
 	OldState      string            `json:"old_state"`
 	NewState      string            `json:"new_state"`
 	CloseReason   string            `json:"close_reason,omitempty"`
@@ -191,6 +194,9 @@ func buildCloseTransition(row *sessionRow, reason, nowISO string) StateTransitio
 		Backend:       row.backend,
 		Name:          row.name,
 		Title:         row.title,
+		Repo:          row.repo,
+		Branch:        row.branch,
+		CWD:           row.cwd,
 		OldState:      row.state,
 		NewState:      "closed",
 		CloseReason:   reason,
@@ -675,6 +681,9 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 					Backend:     row.backend,
 					Name:        row.name,
 					Title:       row.title,
+					Repo:        row.repo,
+					Branch:      row.branch,
+					CWD:         row.cwd,
 					OldState:    row.state,
 					NewState:    row.state,
 					CloseReason: row.closeReason,

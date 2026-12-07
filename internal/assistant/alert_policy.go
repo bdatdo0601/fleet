@@ -183,8 +183,18 @@ func matchedNotifyJobTitles(jobs []MatchedNotifyJob) string {
 	return strings.Join(titles, ", ")
 }
 
+func hasPingNotifyJob(jobs []MatchedNotifyJob) bool {
+	for _, j := range jobs {
+		act := strings.ToLower(strings.TrimSpace(j.RoutingAction))
+		if act == "" || act == NotifyJobActionNotify {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldPingOptIn(opts turnOptions) bool {
-	if len(opts.MatchedNotifyJobs) > 0 || opts.NotifyOnDone || opts.CriticalSystemAlert {
+	if hasPingNotifyJob(opts.MatchedNotifyJobs) || opts.NotifyOnDone || opts.CriticalSystemAlert {
 		return true
 	}
 	return opts.TurnAlert != nil && (opts.TurnAlert.Level == "ping" || opts.TurnAlert.Level == "urgent")
@@ -236,7 +246,7 @@ func resolveMirrorVisibility(cfg Config, pol ChannelAlertPolicy, opts turnOption
 			return mirrorAllowed, false
 		}
 		if pol.DiscordPing == "opt_in" {
-			optedIn := len(opts.MatchedNotifyJobs) > 0 || opts.NotifyOnDone || opts.CriticalSystemAlert
+			optedIn := hasPingNotifyJob(opts.MatchedNotifyJobs) || opts.NotifyOnDone || opts.CriticalSystemAlert
 			if optedIn && strings.TrimSpace(cfg.Discord.PingChannelID) == "" {
 				return mirrorAllowed, false
 			}
@@ -260,7 +270,7 @@ func hasUrgentMatchedJob(jobs []MatchedNotifyJob) bool {
 
 func initialResolvedPingState(cfg Config, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) resolvedPingState {
 	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
-	hasMatchedJobs := len(opts.MatchedNotifyJobs) > 0
+	hasMatchedJobs := hasPingNotifyJob(opts.MatchedNotifyJobs)
 	st := resolvedPingState{
 		staticPing: shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now),
 		baseSilent: shouldSilentMirror(cfg.Discord, cfg.Events.Proactive, opts),
@@ -307,7 +317,7 @@ func (e *Engine) resolveTurnDiscordDelivery(
 		pol.DiscordPing == "smart" &&
 		isProactiveSmartGateSource(opts.TriggerSource) &&
 		!opts.NotifyOnDone &&
-		len(opts.MatchedNotifyJobs) == 0 &&
+		!hasPingNotifyJob(opts.MatchedNotifyJobs) &&
 		!opts.CriticalSystemAlert &&
 		opts.ProactiveDecision != "escalate" &&
 		st.staticPing {
@@ -412,6 +422,12 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	}
 	if _, has := args["digest_ping"]; has {
 		pro["digest_ping"] = boolArg(args, "digest_ping")
+	}
+	if notes, has := args["triage_notes"].(string); has {
+		pro["triage_notes"] = strings.TrimSpace(notes)
+	}
+	if agentDeb := intArg(args, "agent_debounce_seconds", 0); agentDeb > 0 {
+		pro["agent_debounce_seconds"] = agentDeb
 	}
 	if rawWeights, ok := args["salience_weights"].(map[string]any); ok {
 		pro["salience_weights"] = rawWeights

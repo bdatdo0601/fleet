@@ -382,15 +382,16 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"reason":  strProp("Optional note for why this was muted/snoozed"),
 			"id":      strProp("Rule ID for unmute"),
 		})),
-		makeToolSpec("fleet_notify_job", "Manage opt-in Notification Jobs evaluated by Jev against inbound events and/or periodic checks. Use whenever the user asks to be notified, kept posted, watched, or sent periodic summaries.", schemaObj(map[string]any{
+		makeToolSpec("fleet_notify_job", "Manage opt-in Notification Jobs & assistant-modifiable event routing rules evaluated by Jev against inbound events and/or periodic checks. Use whenever the user asks to be notified, kept posted, watched, sent periodic summaries, or to route/attach/ignore matching events temporarily, continuously, or permanently.", schemaObj(map[string]any{
 			"action":           strProp("list, create, update, complete, or remove (default list)"),
 			"id":               strProp("Notify job ID (for update, complete, remove)"),
 			"title":            strProp("Short job title (e.g. 'Slack deploy failures', 'Shaw packets')"),
 			"description":      strProp("Natural-language criteria and monitoring instructions"),
 			"mode":             strProp("event (inbound events only), schedule (periodic check/summary), or hybrid (both)"),
+			"routing_action":   strProp("notify (default: wake + sacred Discord ping), wake (wake assistant using normal channel alert policy), attach_context (silent note in matched/target topic, 0 LLM tokens), resolve (auto-resolve matched/target topic, 0 LLM tokens), or ignore (semantic Jev mute)"),
 			"sources":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional event source filters (e.g. slack, github, agent, infra, external); empty matches all"},
 			"channel_id":       strProp("Target Fleet channel (defaults to current channel)"),
-			"topic_id":         strProp("Optional topic ID ('current' binds to active topic)"),
+			"topic_id":         strProp("Optional topic ID: 'auto' (Jev matches open topics across channels), 'current' (binds to active topic), or explicit topic ID"),
 			"session_id":       strProp("Optional Fleet agent session ID; auto-retires when session closes"),
 			"interval_minutes": map[string]any{"type": "number", "description": "Check cadence in minutes for schedule/hybrid jobs (minimum 1 minute)"},
 			"interval_seconds": intProp("Check cadence in seconds for schedule/hybrid jobs (minimum 60s)"),

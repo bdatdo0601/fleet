@@ -96,6 +96,7 @@ const (
 	DefaultEventsWaitingDwellMins     = 2
 	DefaultEventsCooldownMins         = 30
 	DefaultProactiveBatchDebounceSec  = 120
+	DefaultProactiveAgentDebounceSec  = 30
 	DefaultProactiveBatchMaxWaitMins  = 30
 	DefaultProactiveSalienceThreshold = 5.0
 	DefaultProactiveImmediateDebounce = 45
@@ -204,6 +205,7 @@ type MCPServerConfig struct {
 type EventProactiveConfig struct {
 	Enabled              *bool              `json:"enabled,omitempty"`
 	BatchDebounceSeconds int                `json:"batch_debounce_seconds,omitempty"`
+	AgentDebounceSeconds int                `json:"agent_debounce_seconds,omitempty"`
 	BatchMaxWaitMinutes  int                `json:"batch_max_wait_minutes,omitempty"`
 	SalienceThreshold    float64            `json:"salience_threshold,omitempty"`
 	ImmediateDebounceSec int                `json:"immediate_debounce_seconds,omitempty"`
@@ -212,6 +214,7 @@ type EventProactiveConfig struct {
 	DigestEnabled        *bool              `json:"digest_enabled,omitempty"`
 	DigestTimes          []string           `json:"digest_times,omitempty"`
 	DigestPing           *bool              `json:"digest_ping,omitempty"`
+	TriageNotes          string             `json:"triage_notes,omitempty"`
 	SalienceWeights      map[string]float64 `json:"salience_weights,omitempty"`
 }
 
@@ -572,6 +575,7 @@ func DefaultEventProactiveConfig() EventProactiveConfig {
 	return EventProactiveConfig{
 		Enabled:              &on,
 		BatchDebounceSeconds: DefaultProactiveBatchDebounceSec,
+		AgentDebounceSeconds: DefaultProactiveAgentDebounceSec,
 		BatchMaxWaitMinutes:  DefaultProactiveBatchMaxWaitMins,
 		SalienceThreshold:    DefaultProactiveSalienceThreshold,
 		ImmediateDebounceSec: DefaultProactiveImmediateDebounce,
@@ -685,6 +689,9 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 	if p.BatchDebounceSeconds <= 0 {
 		p.BatchDebounceSeconds = def.BatchDebounceSeconds
 	}
+	if p.AgentDebounceSeconds <= 0 {
+		p.AgentDebounceSeconds = def.AgentDebounceSeconds
+	}
 	if p.BatchMaxWaitMinutes <= 0 {
 		p.BatchMaxWaitMinutes = def.BatchMaxWaitMinutes
 	}
@@ -709,6 +716,7 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 		}
 		p.SalienceWeights = clean
 	}
+	p.TriageNotes = truncateText(strings.TrimSpace(p.TriageNotes), 1000)
 	return p
 }
 
@@ -937,6 +945,9 @@ func validateEventInboxConfig(in EventInboxConfig) error {
 
 // ValidateEventsConfig validates EventsConfig fields.
 func ValidateEventsConfig(e EventsConfig) error {
+	if e.Proactive.AgentDebounceSeconds < 0 || e.Proactive.AgentDebounceSeconds > 600 {
+		return newErr("events.proactive.agent_debounce_seconds must be between 0 and 600", http.StatusBadRequest)
+	}
 	e = normalizeEventsConfig(e)
 	if _, ok := parseHHMM(e.QuietHoursStart); !ok {
 		return newErr(fmt.Sprintf("events.quiet_hours_start %q must be HH:MM (00:00-23:59)", e.QuietHoursStart), http.StatusBadRequest)

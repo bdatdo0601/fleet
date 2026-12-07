@@ -24,6 +24,13 @@ const (
 	NotifyJobStatusExpired   = "expired"
 	NotifyJobStatusCompleted = "completed"
 
+	NotifyJobActionNotify        = "notify"
+	NotifyJobActionWake          = "wake"
+	NotifyJobActionAttachContext = "attach_context"
+	NotifyJobActionResolve       = "resolve"
+	NotifyJobActionIgnore        = "ignore"
+	NotifyJobTopicAuto           = "auto"
+
 	notifyJobMatchMinProb          = 0.65
 	notifyJobStillRelevantMinProb  = 0.35
 	notifyJobRelevanceCheckEvery   = 2 * time.Hour
@@ -40,6 +47,7 @@ type NotifyJob struct {
 	Title           string   `json:"title"`
 	Description     string   `json:"description"`
 	Mode            string   `json:"mode"` // event | schedule | hybrid
+	RoutingAction   string   `json:"routing_action,omitempty"`
 	Sources         []string `json:"sources,omitempty"`
 	ChannelID       string   `json:"channel_id"`
 	TopicID         string   `json:"topic_id,omitempty"`
@@ -68,6 +76,7 @@ type NotifyJobPatch struct {
 	Title           *string   `json:"title,omitempty"`
 	Description     *string   `json:"description,omitempty"`
 	Mode            *string   `json:"mode,omitempty"`
+	RoutingAction   *string   `json:"routing_action,omitempty"`
 	Sources         *[]string `json:"sources,omitempty"`
 	ChannelID       *string   `json:"channel_id,omitempty"`
 	TopicID         *string   `json:"topic_id,omitempty"`
@@ -85,15 +94,16 @@ type NotifyJobPatch struct {
 
 // MatchedNotifyJob summarizes a NotifyJob that triggered an assistant turn.
 type MatchedNotifyJob struct {
-	ID          string  `json:"id"`
-	Title       string  `json:"title"`
-	Description string  `json:"description,omitempty"`
-	Priority    string  `json:"priority,omitempty"`
-	Confidence  float64 `json:"confidence,omitempty"`
-	Mode        string  `json:"mode,omitempty"`
+	ID            string  `json:"id"`
+	Title         string  `json:"title"`
+	Description   string  `json:"description,omitempty"`
+	Priority      string  `json:"priority,omitempty"`
+	Confidence    float64 `json:"confidence,omitempty"`
+	Mode          string  `json:"mode,omitempty"`
+	RoutingAction string  `json:"routing_action,omitempty"`
 }
 
-const notifyJobSelectCols = `id, title, description, mode, sources_json, channel_id, topic_id, session_id,
+const notifyJobSelectCols = `id, title, description, mode, routing_action, sources_json, channel_id, topic_id, session_id,
 	interval_seconds, always_notify, priority, cooldown_seconds, indefinite, expires_at, auto_expire,
 	status, status_reason, trigger_count, last_matched_at, last_checked_at, next_check_at, next_relevance_at,
 	created_by, created_at, updated_at`
@@ -103,7 +113,7 @@ func scanNotifyJob(scanner interface{ Scan(...any) error }) (NotifyJob, error) {
 	var sourcesJSON string
 	var alwaysNotify, indefinite, autoExpire int
 	if err := scanner.Scan(
-		&j.ID, &j.Title, &j.Description, &j.Mode, &sourcesJSON, &j.ChannelID, &j.TopicID, &j.SessionID,
+		&j.ID, &j.Title, &j.Description, &j.Mode, &j.RoutingAction, &sourcesJSON, &j.ChannelID, &j.TopicID, &j.SessionID,
 		&j.IntervalSeconds, &alwaysNotify, &j.Priority, &j.CooldownSeconds, &indefinite, &j.ExpiresAt, &autoExpire,
 		&j.Status, &j.StatusReason, &j.TriggerCount, &j.LastMatchedAt, &j.LastCheckedAt, &j.NextCheckAt, &j.NextRelevanceAt,
 		&j.CreatedBy, &j.CreatedAt, &j.UpdatedAt,
@@ -161,6 +171,15 @@ func validateNotifyJobCore(j *NotifyJob) error {
 	default:
 		return newErr(fmt.Sprintf("invalid mode %q (expected event, schedule, or hybrid)", j.Mode), http.StatusBadRequest)
 	}
+	j.RoutingAction = strings.ToLower(cmp.Or(strings.TrimSpace(j.RoutingAction), NotifyJobActionNotify))
+	switch j.RoutingAction {
+	case NotifyJobActionNotify, NotifyJobActionWake, NotifyJobActionAttachContext, NotifyJobActionResolve, NotifyJobActionIgnore:
+	default:
+		return newErr(fmt.Sprintf("invalid routing_action %q (expected notify, wake, attach_context, resolve, or ignore)", j.RoutingAction), http.StatusBadRequest)
+	}
+	if j.Mode == NotifyJobModeSchedule && (j.RoutingAction == NotifyJobActionAttachContext || j.RoutingAction == NotifyJobActionResolve || j.RoutingAction == NotifyJobActionIgnore) {
+		return newErr(fmt.Sprintf("routing_action %q is not valid for schedule-only notify jobs", j.RoutingAction), http.StatusBadRequest)
+	}
 	j.Priority = strings.ToLower(cmp.Or(strings.TrimSpace(j.Priority), "normal"))
 	if j.Priority != "urgent" {
 		j.Priority = "normal"
@@ -170,6 +189,9 @@ func validateNotifyJobCore(j *NotifyJob) error {
 		j.ChannelID = "fleet-ops"
 	}
 	j.TopicID = strings.TrimSpace(j.TopicID)
+	if strings.EqualFold(j.TopicID, NotifyJobTopicAuto) {
+		j.TopicID = NotifyJobTopicAuto
+	}
 	j.SessionID = strings.TrimSpace(j.SessionID)
 	j.Sources = normalizeNotifyJobSources(j.Sources)
 	j.CreatedBy = cmp.Or(strings.TrimSpace(j.CreatedBy), "chat")
@@ -248,12 +270,12 @@ func (s *Store) CreateNotifyJob(j NotifyJob) (NotifyJob, error) {
 	defer s.mu.Unlock()
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_notify_jobs(
-			id, title, description, mode, sources_json, channel_id, topic_id, session_id,
+			id, title, description, mode, routing_action, sources_json, channel_id, topic_id, session_id,
 			interval_seconds, always_notify, priority, cooldown_seconds, indefinite, expires_at, auto_expire,
 			status, status_reason, trigger_count, last_matched_at, last_checked_at, next_check_at, next_relevance_at,
 			created_by, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		j.ID, j.Title, j.Description, j.Mode, string(sourcesBytes), j.ChannelID, j.TopicID, j.SessionID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.ID, j.Title, j.Description, j.Mode, j.RoutingAction, string(sourcesBytes), j.ChannelID, j.TopicID, j.SessionID,
 		j.IntervalSeconds, boolToSQLiteInt(j.AlwaysNotify), j.Priority, j.CooldownSeconds,
 		boolToSQLiteInt(j.Indefinite), j.ExpiresAt, boolToSQLiteInt(j.AutoExpire),
 		j.Status, j.StatusReason, j.TriggerCount, j.LastMatchedAt, j.LastCheckedAt, j.NextCheckAt, j.NextRelevanceAt,
@@ -327,6 +349,9 @@ func applyNotifyJobPatch(j *NotifyJob, patch NotifyJobPatch) {
 	}
 	if patch.Mode != nil {
 		j.Mode = *patch.Mode
+	}
+	if patch.RoutingAction != nil {
+		j.RoutingAction = *patch.RoutingAction
 	}
 	if patch.Sources != nil {
 		j.Sources = *patch.Sources
@@ -409,11 +434,11 @@ func (s *Store) UpdateNotifyJob(id string, patch NotifyJobPatch) (NotifyJob, err
 	defer s.mu.Unlock()
 	if _, err := s.db.Exec(
 		`UPDATE assistant_notify_jobs SET
-			title = ?, description = ?, mode = ?, sources_json = ?, channel_id = ?, topic_id = ?, session_id = ?,
+			title = ?, description = ?, mode = ?, routing_action = ?, sources_json = ?, channel_id = ?, topic_id = ?, session_id = ?,
 			interval_seconds = ?, always_notify = ?, priority = ?, cooldown_seconds = ?, indefinite = ?, expires_at = ?, auto_expire = ?,
 			status = ?, status_reason = ?, next_check_at = ?, next_relevance_at = ?, updated_at = ?
 		 WHERE id = ?`,
-		cur.Title, cur.Description, cur.Mode, string(sourcesBytes), cur.ChannelID, cur.TopicID, cur.SessionID,
+		cur.Title, cur.Description, cur.Mode, cur.RoutingAction, string(sourcesBytes), cur.ChannelID, cur.TopicID, cur.SessionID,
 		cur.IntervalSeconds, boolToSQLiteInt(cur.AlwaysNotify), cur.Priority, cur.CooldownSeconds,
 		boolToSQLiteInt(cur.Indefinite), cur.ExpiresAt, boolToSQLiteInt(cur.AutoExpire),
 		cur.Status, cur.StatusReason, cur.NextCheckAt, cur.NextRelevanceAt, cur.UpdatedAt, cur.ID,
@@ -747,7 +772,7 @@ func buildNotifyJobEventState(ev events.Event) map[string]any {
 	}
 	if len(ev.Payload) > 0 {
 		compact := make(map[string]any)
-		for _, k := range []string{"account", "channel_id", "channel_name", "channel_type", "text", "message", "repo", "branch", "status", "state", "new_state", "session_id", "name"} {
+		for _, k := range []string{"account", "channel_id", "channel_name", "channel_type", "text", "message", "repo", "branch", "cwd", "status", "state", "old_state", "new_state", "session_id", "name", "title", "git_diff_stat", "last_assistant"} {
 			if v, ok := ev.Payload[k]; ok && v != nil {
 				if s, isStr := v.(string); isStr {
 					compact[k] = truncateText(s, 400)
@@ -763,53 +788,117 @@ func buildNotifyJobEventState(ev events.Event) map[string]any {
 	return state
 }
 
-func (e *Engine) evaluateNotifyJobBatchWithJev(ctx context.Context, ev events.Event, batch []NotifyJob) []MatchedNotifyJob {
-	if e == nil || e.llm == nil || len(batch) == 0 {
-		return nil
+func isStaticBoundTopicID(topicID string) bool {
+	clean := strings.TrimSpace(topicID)
+	return clean != "" && !strings.EqualFold(clean, NotifyJobTopicAuto)
+}
+
+func notifyJobWantsAutoTopic(j NotifyJob) bool {
+	if strings.EqualFold(strings.TrimSpace(j.TopicID), NotifyJobTopicAuto) {
+		return true
 	}
-	rtCfg, err := e.resolveRuntimeConfig(ctx)
-	if err != nil || strings.TrimSpace(rtCfg.APIKey) == "" || strings.TrimSpace(rtCfg.Models.Decision) == "" {
-		return nil
-	}
-	questions := make([]DecisionQuestion, 0, len(batch))
+	return strings.TrimSpace(j.TopicID) == "" &&
+		(j.RoutingAction == NotifyJobActionAttachContext || j.RoutingAction == NotifyJobActionResolve)
+}
+
+func buildNotifyJobDecisionQuestions(batch []NotifyJob) []DecisionQuestion {
+	questions := make([]DecisionQuestion, 0, len(batch)+1)
 	for _, j := range batch {
+		actionVerb := "notify the user now"
+		switch j.RoutingAction {
+		case NotifyJobActionIgnore:
+			actionVerb = "suppress/ignore this event now"
+		case NotifyJobActionAttachContext:
+			actionVerb = "attach this event as context to a topic"
+		case NotifyJobActionResolve:
+			actionVerb = "resolve/clear attention on a matching topic"
+		case NotifyJobActionWake:
+			actionVerb = "wake the assistant for this event"
+		}
 		questions = append(questions, DecisionQuestion{
 			ID:   "job_" + j.ID,
 			Type: "noul",
 			Instructions: fmt.Sprintf(
-				"Notification Job %q: %s\nDoes this incoming event satisfy this notification job's criteria and deserve notifying the user now? "+
-					"Notifications are sacred: answer true ONLY when the event clearly matches the job's criteria.",
-				j.Title, truncateText(j.Description, 500),
+				"Notification/Routing Rule %q: %s\nDoes this incoming event satisfy this rule's criteria to %s? "+
+					"Answer true ONLY when the event clearly matches the rule's criteria.",
+				j.Title, truncateText(j.Description, 500), actionVerb,
 			),
 			Criteria: map[string]string{
-				"true":  "Event clearly matches this notification job's criteria and is worth notifying the user",
-				"false": "Event is unrelated, routine noise, or does not clearly match this job",
+				"true":  "Event clearly matches this rule's criteria",
+				"false": "Event is unrelated, routine noise, or does not clearly match this rule",
 			},
 		})
 	}
-	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	ans, dErr := e.llm.DecideState(tCtx, rtCfg, map[string]any{"event": buildNotifyJobEventState(ev)}, questions)
-	if dErr != nil {
-		return nil
-	}
+	return questions
+}
+
+func collectMatchedNotifyJobs(batch []NotifyJob, ans map[string]DecisionAnswer) []MatchedNotifyJob {
 	var matched []MatchedNotifyJob
 	for _, j := range batch {
-		if a, ok := ans["job_"+j.ID]; ok {
-			p := a.Prob("true")
-			if p >= notifyJobMatchMinProb {
-				matched = append(matched, MatchedNotifyJob{
-					ID:          j.ID,
-					Title:       j.Title,
-					Description: j.Description,
-					Priority:    j.Priority,
-					Confidence:  p,
-					Mode:        j.Mode,
-				})
+		a, ok := ans["job_"+j.ID]
+		if !ok {
+			continue
+		}
+		p := a.Prob("true")
+		if p < notifyJobMatchMinProb {
+			continue
+		}
+		matched = append(matched, MatchedNotifyJob{
+			ID:            j.ID,
+			Title:         j.Title,
+			Description:   j.Description,
+			Priority:      j.Priority,
+			Confidence:    p,
+			Mode:          j.Mode,
+			RoutingAction: cmp.Or(j.RoutingAction, NotifyJobActionNotify),
+		})
+	}
+	return matched
+}
+
+func (e *Engine) evaluateNotifyJobBatchWithJev(ctx context.Context, ev events.Event, batch []NotifyJob) ([]MatchedNotifyJob, *Topic) {
+	if e == nil || e.llm == nil || len(batch) == 0 {
+		return nil, nil
+	}
+	rtCfg, err := e.resolveRuntimeConfig(ctx)
+	if err != nil || strings.TrimSpace(rtCfg.APIKey) == "" || strings.TrimSpace(rtCfg.Models.Decision) == "" {
+		return nil, nil
+	}
+	wantsTopic := slices.ContainsFunc(batch, notifyJobWantsAutoTopic)
+	var boundTop *Topic
+	var candMap map[string]Topic
+	var openTopics []map[string]any
+	var criteria map[string]string
+	if wantsTopic {
+		if bt, ok := e.findBoundTopicForBatch([]events.Event{ev}); ok {
+			boundTop = bt
+		} else {
+			candMap, openTopics, criteria = e.loadCandidateOpenTopics(10)
+		}
+	}
+
+	questions := buildNotifyJobDecisionQuestions(batch)
+	state := map[string]any{"event": buildNotifyJobEventState(ev)}
+	if len(openTopics) > 0 {
+		state["open_topics"] = openTopics
+		questions = append(questions, buildMatchedTopicQuestion(criteria))
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	ans, dErr := e.llm.DecideState(tCtx, rtCfg, state, questions)
+	if dErr != nil {
+		return nil, boundTop
+	}
+	matched := collectMatchedNotifyJobs(batch, ans)
+	matchedTop := boundTop
+	if matchedTop == nil && len(candMap) > 0 {
+		if mt, ok := ans["matched_topic"]; ok {
+			if top, _, ok := selectMatchedOpenTopic(mt, candMap); ok {
+				matchedTop = &top
 			}
 		}
 	}
-	return matched
+	return matched, matchedTop
 }
 
 func buildNotifyJobEventPrompt(ev events.Event, matched []MatchedNotifyJob, targetCh string) string {
@@ -830,11 +919,73 @@ func buildNotifyJobEventPrompt(ev events.Event, matched []MatchedNotifyJob, targ
 		}
 	}
 	b.WriteString(wrapUntrustedEventData(body))
-	fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_slack_read` or `fleet_inspect_agent`). "+
-		"If this is a false positive or already resolved, reply exact `%s`. "+
-		"Otherwise notify the user concisely in #%s with a 1-line headline (<=80 chars) + <=3 short bullets.",
-		SilentTurnToken, targetCh)
+	if len(matched) > 0 && matched[0].RoutingAction == NotifyJobActionWake {
+		fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_slack_read` or `fleet_inspect_agent`). "+
+			"If this is a false positive or already resolved, reply exact `%s`. "+
+			"Otherwise summarize or take the next step concisely in #%s with a 1-line headline (<=80 chars) + <=3 short bullets.",
+			SilentTurnToken, targetCh)
+	} else {
+		fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_slack_read` or `fleet_inspect_agent`). "+
+			"If this is a false positive or already resolved, reply exact `%s`. "+
+			"Otherwise notify the user concisely in #%s with a 1-line headline (<=80 chars) + <=3 short bullets.",
+			SilentTurnToken, targetCh)
+	}
 	return b.String()
+}
+
+func (e *Engine) recordNotifyJobMatches(matched []MatchedNotifyJob, now time.Time) {
+	if e == nil || e.store == nil || len(matched) == 0 {
+		return
+	}
+	nowISO := formatTimerUTC(now.UTC())
+	for _, mj := range matched {
+		_ = e.store.RecordNotifyJobMatch(mj.ID, nowISO)
+	}
+	e.publishNotifyJobsUpdated("matched", nil)
+}
+
+func (e *Engine) resolveNotifyJobTargetTopic(primary NotifyJob, autoMatched *Topic, ev events.Event) (string, *Channel, string, *Topic) {
+	if isStaticBoundTopicID(primary.TopicID) {
+		chID := cmp.Or(strings.TrimSpace(primary.ChannelID), "general")
+		ch, cErr := e.store.GetChannel(chID)
+		if cErr != nil || ch == nil {
+			chID = "general"
+			ch, _ = e.store.GetChannel(chID)
+		}
+		var topicID string
+		var top *Topic
+		if ch != nil {
+			topicID = e.resumeTopicByID(*ch, primary.TopicID)
+			if topicID != "" {
+				top, _ = e.store.GetTopic(topicID)
+			}
+		}
+		return chID, ch, topicID, top
+	}
+	if notifyJobWantsAutoTopic(primary) && autoMatched != nil {
+		ch, cErr := e.store.GetChannel(autoMatched.ChannelID)
+		if cErr == nil && ch != nil {
+			if tid := e.resumeTopicByID(*ch, autoMatched.ID); tid != "" {
+				top, _ := e.store.GetTopic(tid)
+				return ch.ID, ch, tid, top
+			}
+		}
+	}
+	chID := cmp.Or(strings.TrimSpace(primary.ChannelID), "general")
+	ch, cErr := e.store.GetChannel(chID)
+	if cErr != nil || ch == nil {
+		chID = "general"
+		ch, _ = e.store.GetChannel(chID)
+	}
+	var topicID string
+	var top *Topic
+	if ch != nil {
+		topicID = e.resolveEventTopicID(*ch, ev)
+		if topicID != "" {
+			top, _ = e.store.GetTopic(topicID)
+		}
+	}
+	return chID, ch, topicID, top
 }
 
 func (e *Engine) evaluateAndDispatchNotifyJobsForEvent(ctx context.Context, cfg Config, ev events.Event, now time.Time) bool {
@@ -857,9 +1008,14 @@ func (e *Engine) evaluateAndDispatchNotifyJobsForEvent(ctx context.Context, cfg 
 		return false
 	}
 	var matched []MatchedNotifyJob
+	var autoMatchedTopic *Topic
 	for i := 0; i < len(candidates); i += notifyJobEvalBatchSize {
 		end := min(i+notifyJobEvalBatchSize, len(candidates))
-		matched = append(matched, e.evaluateNotifyJobBatchWithJev(ctx, ev, candidates[i:end])...)
+		m, top := e.evaluateNotifyJobBatchWithJev(ctx, ev, candidates[i:end])
+		matched = append(matched, m...)
+		if autoMatchedTopic == nil && top != nil {
+			autoMatchedTopic = top
+		}
 	}
 	if len(matched) == 0 {
 		return false
@@ -873,17 +1029,47 @@ func (e *Engine) evaluateAndDispatchNotifyJobsForEvent(ctx context.Context, cfg 
 			break
 		}
 	}
-	chID := cmp.Or(strings.TrimSpace(primary.ChannelID), "general")
-	ch, cErr := e.store.GetChannel(chID)
-	if cErr != nil || ch == nil {
-		chID = "general"
-		ch, _ = e.store.GetChannel(chID)
-	}
-	topicID := ""
-	if ch != nil && primary.TopicID != "" {
-		topicID = e.resumeTopicByID(*ch, primary.TopicID)
-	} else if ch != nil {
-		topicID = e.resolveEventTopicID(*ch, ev)
+	action := cmp.Or(primary.RoutingAction, NotifyJobActionNotify)
+	chID, _, topicID, targetTop := e.resolveNotifyJobTargetTopic(primary, autoMatchedTopic, ev)
+
+	switch action {
+	case NotifyJobActionIgnore:
+		e.recordNotifyJobMatches(matched, now)
+		e.markEventsHandled(ev.ID)
+		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
+			"decision":            "notify_job_ignore",
+			"matched_notify_jobs": matched,
+			"event_type":          ev.Type,
+		}})
+		return true
+	case NotifyJobActionAttachContext:
+		if targetTop == nil {
+			return false
+		}
+		e.bindBatchTopicsAndSessions(targetTop.ID, []events.Event{ev})
+		e.appendSilentTopicNote(*targetTop, "event_context", formatEventContextNote([]events.Event{ev}, primary.Title))
+		e.recordNotifyJobMatches(matched, now)
+		e.markEventsHandled(ev.ID)
+		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: targetTop.ChannelID, TopicID: targetTop.ID, Data: map[string]any{
+			"decision":            "notify_job_attach_context",
+			"matched_notify_jobs": matched,
+			"event_type":          ev.Type,
+		}})
+		return true
+	case NotifyJobActionResolve:
+		if targetTop == nil {
+			return false
+		}
+		e.bindBatchTopicsAndSessions(targetTop.ID, []events.Event{ev})
+		e.applyEventTopicResolution(ctx, *targetTop, formatEventResolveNote([]events.Event{ev}, primary.Title))
+		e.recordNotifyJobMatches(matched, now)
+		e.markEventsHandled(ev.ID)
+		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: targetTop.ChannelID, TopicID: targetTop.ID, Data: map[string]any{
+			"decision":            "notify_job_resolve",
+			"matched_notify_jobs": matched,
+			"event_type":          ev.Type,
+		}})
+		return true
 	}
 
 	payload := map[string]any{
@@ -945,7 +1131,7 @@ func (e *Engine) dispatchDueNotifyJobs(now time.Time) {
 			}
 			continue
 		}
-		if j.TopicID != "" && !e.notifyJobTopicActive(j.TopicID) {
+		if isStaticBoundTopicID(j.TopicID) && !e.notifyJobTopicActive(j.TopicID) {
 			if r, rErr := e.store.RetireNotifyJob(j.ID, NotifyJobStatusCompleted, "Bound topic resolved", nowISO); rErr == nil {
 				e.publishNotifyJobsUpdated("completed", &r)
 			}
@@ -954,20 +1140,25 @@ func (e *Engine) dispatchDueNotifyJobs(now time.Time) {
 		interval := max(j.IntervalSeconds, notifyJobMinIntervalSeconds)
 		nextCheck := formatTimerUTC(now.UTC().Add(time.Duration(interval) * time.Second))
 		chID := cmp.Or(strings.TrimSpace(j.ChannelID), "general")
+		targetTopicID := ""
+		if isStaticBoundTopicID(j.TopicID) {
+			targetTopicID = j.TopicID
+		}
 		payload := map[string]any{
 			"notify_job_id": j.ID,
 			"matched_notify_jobs": []MatchedNotifyJob{{
-				ID:          j.ID,
-				Title:       j.Title,
-				Description: j.Description,
-				Priority:    j.Priority,
-				Confidence:  1.0,
-				Mode:        j.Mode,
+				ID:            j.ID,
+				Title:         j.Title,
+				Description:   j.Description,
+				Priority:      j.Priority,
+				Confidence:    1.0,
+				Mode:          j.Mode,
+				RoutingAction: cmp.Or(j.RoutingAction, NotifyJobActionNotify),
 			}},
 			"prompt": buildNotifyJobSchedulePrompt(j, now),
 		}
 		dedupe := fmt.Sprintf("nj:%s:%s", j.ID, nowISO)
-		if _, ins, qErr := e.store.EnqueueInboxTopic(chID, j.TopicID, "notify_job", dedupe, payload, ""); qErr == nil && ins {
+		if _, ins, qErr := e.store.EnqueueInboxTopic(chID, targetTopicID, "notify_job", dedupe, payload, ""); qErr == nil && ins {
 			_ = e.store.MarkNotifyJobChecked(j.ID, nowISO, nextCheck)
 			e.notify()
 		}
@@ -1007,7 +1198,7 @@ func (e *Engine) sweepBoundNotifyJobs(nowISO string) {
 	}
 	var sessionStates map[string]string
 	for _, j := range active {
-		if j.TopicID != "" && !e.notifyJobTopicActive(j.TopicID) {
+		if isStaticBoundTopicID(j.TopicID) && !e.notifyJobTopicActive(j.TopicID) {
 			if r, rErr := e.store.RetireNotifyJob(j.ID, NotifyJobStatusCompleted, "Bound topic resolved", nowISO); rErr == nil {
 				e.publishNotifyJobsUpdated("completed", &r)
 			}
@@ -1151,6 +1342,9 @@ func (e *Engine) finalizeMatchedNotifyJobs(ctx context.Context, cfg Config, ch C
 	}
 	e.publishNotifyJobsUpdated("matched", nil)
 
+	if !hasPingNotifyJob(opts.MatchedNotifyJobs) {
+		return
+	}
 	title := cmp.Or(matchedNotifyJobTitles(opts.MatchedNotifyJobs), "Notification")
 	body := cmp.Or(extractNotificationHeadline(msg.Content), truncateText(strings.TrimSpace(msg.Content), 240))
 	if item, err := e.store.AddOutbox(ch.ID, priority, title, body); err == nil {
@@ -1324,6 +1518,7 @@ func (e *Engine) execCreateNotifyJobTool(args map[string]any, tctx *toolExecCont
 		Title:           strArg(args, "title"),
 		Description:     strArg(args, "description"),
 		Mode:            mode,
+		RoutingAction:   strArg(args, "routing_action"),
 		Sources:         sources,
 		ChannelID:       chID,
 		TopicID:         topicID,
@@ -1357,6 +1552,9 @@ func (e *Engine) execUpdateNotifyJobTool(args map[string]any, tctx *toolExecCont
 	}
 	if v, ok := args["mode"].(string); ok {
 		patch.Mode = &v
+	}
+	if v, ok := args["routing_action"].(string); ok {
+		patch.RoutingAction = &v
 	}
 	if _, ok := args["sources"]; ok {
 		s := stringSliceArg(args, "sources")
