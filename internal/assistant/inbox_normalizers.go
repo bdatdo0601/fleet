@@ -79,7 +79,7 @@ func verifyWebhookSignature(source string, rawBody []byte, headers map[string]st
 			return errors.New("missing or invalid x-hub-signature-256")
 		}
 		want := hmacSHA256Hex(cleanSecret, rawBody)
-		if !constantTimeHexEqual(strings.TrimPrefix(sig, "sha256="), want) {
+		if !constantTimeHexEqual(sig[len("sha256="):], want) {
 			return errors.New("github webhook signature mismatch")
 		}
 		return nil

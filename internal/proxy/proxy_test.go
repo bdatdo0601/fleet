@@ -484,3 +484,128 @@ func TestParseLastHandshakeSec(t *testing.T) {
 		t.Fatalf("non-zero handshake: got %d, want 1733611100", got)
 	}
 }
+
+func TestForwarderReapsUnrepliedFasterThanVerified(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var mu sync.Mutex
+	var ports []string
+	silentSeen := make(chan struct{}, 4)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			msg := string(buf[:n])
+			mu.Lock()
+			ports = append(ports, msg+"@"+addr.String())
+			mu.Unlock()
+			if msg == "silent" {
+				select {
+				case silentSeen <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			_, _ = pc.WriteTo([]byte("ok:"+msg), addr)
+		}
+	}()
+
+	tunnelPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tunnelPC.Close() }()
+
+	verifiedPeer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = verifiedPeer.Close() }()
+
+	unrepliedPeer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unrepliedPeer.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runUDPForwarder(ctx, tunnelPC, pc.LocalAddr().String(), forwarderOpts{
+			maxSessions:          4,
+			idleTimeout:          500 * time.Millisecond,
+			unrepliedIdleTimeout: 40 * time.Millisecond,
+			reapInterval:         15 * time.Millisecond,
+		}, nil)
+	}()
+
+	buf := make([]byte, 128)
+	if _, err := verifiedPeer.WriteTo([]byte("v1"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = verifiedPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := verifiedPeer.ReadFrom(buf); err != nil || string(buf[:n]) != "ok:v1" {
+		t.Fatalf("verifiedPeer first reply: got %q err=%v", buf[:n], err)
+	}
+
+	if _, err := unrepliedPeer.WriteTo([]byte("silent"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-silentSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for silent packet")
+	}
+
+	// Past unrepliedIdleTimeout + reapInterval (100ms > 40ms), but well under idleTimeout (500ms).
+	time.Sleep(100 * time.Millisecond)
+
+	if _, err := verifiedPeer.WriteTo([]byte("v2"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = verifiedPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := verifiedPeer.ReadFrom(buf); err != nil || string(buf[:n]) != "ok:v2" {
+		t.Fatalf("verifiedPeer second reply: got %q err=%v", buf[:n], err)
+	}
+	if _, err := unrepliedPeer.WriteTo([]byte("u2"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = unrepliedPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := unrepliedPeer.ReadFrom(buf); err != nil || string(buf[:n]) != "ok:u2" {
+		t.Fatalf("unrepliedPeer second reply: got %q err=%v", buf[:n], err)
+	}
+
+	mu.Lock()
+	gotPorts := append([]string(nil), ports...)
+	mu.Unlock()
+	byMsg := make(map[string]string)
+	for _, entry := range gotPorts {
+		msg, addr, _ := strings.Cut(entry, "@")
+		byMsg[msg] = addr
+	}
+	if byMsg["v1"] == "" || byMsg["v1"] != byMsg["v2"] {
+		t.Fatalf("expected verifiedPeer to keep same local UDP port, got %v", byMsg)
+	}
+	if byMsg["silent"] == "" || byMsg["u2"] == "" || byMsg["silent"] == byMsg["u2"] {
+		t.Fatalf("expected unrepliedPeer to be reaped and re-dial a new port, got %v", byMsg)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runUDPForwarder returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for forwarder shutdown")
+	}
+}
