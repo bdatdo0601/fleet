@@ -623,6 +623,7 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
 
       case "Button": {
         const cls = buttonClassForVariant(comp.variant);
+        let resetTimer = null;
         const btn = el("button", {
           type: "button",
           className: cls,
@@ -631,6 +632,16 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
             const prompt = formatA2UIActionPrompt(comp.action, dataModel, scopeItem) || scalarText(resolveA2UIValue(comp.label ?? comp.text, dataModel, scopeItem)).trim();
             if (prompt) {
               sendPromptFn(prompt);
+              const hasEventAction = Boolean(comp.action && typeof comp.action === "object" && (comp.action.event || comp.action.context));
+              if (hasEventAction && !comp.child) {
+                const prevText = btn.textContent;
+                btn.textContent = "Submitted ✓";
+                if (resetTimer) clearTimeout(resetTimer);
+                resetTimer = setTimeout(() => {
+                  btn.textContent = prevText;
+                  resetTimer = null;
+                }, 1400);
+              }
             }
           },
         });

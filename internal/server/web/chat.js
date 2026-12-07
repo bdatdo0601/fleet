@@ -12,6 +12,7 @@ import {
 } from "./chat_location.js";
 import { renderMarkdownDOM } from "./chat_markdown.js";
 import { renderA2UISurface } from "./chat_a2ui.js";
+import { handleWidgetBridgeMessage } from "./chat_widget_bridge.js";
 import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
 import { openSandboxWorkspaceModal } from "./chat_workspace.js";
@@ -650,18 +651,26 @@ export function formatChannelOptionLabel(ch) {
   return count > 0 ? `${base} (${count})` : base;
 }
 
-export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction, onLocationOptIn, onDismissTopic) {
+export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopicAction, onLocationOptIn, onDismissTopic, widgetMeta = null) {
   if (!w) {
     return null;
   }
   const kind = String(w.kind || "").toLowerCase();
   if (kind === "html") {
+    const wData = w.data && typeof w.data === "object" ? w.data : {};
     const frame = el("iframe", {
       className: "gen-widget-frame",
       sandbox: "allow-scripts",
       src: "/assistant-widget",
       title: w.title || "Interactive widget",
     });
+    frame._fleetMeta = {
+      channelID: (widgetMeta && widgetMeta.channelID) || "",
+      msgID: (widgetMeta && widgetMeta.msgID) || msgID || 0,
+      widgetIndex: widgetMeta && typeof widgetMeta.widgetIndex === "number" ? widgetMeta.widgetIndex : 0,
+      mcpApp: Boolean(wData.mcp_app),
+      server: String(wData.server || ""),
+    };
     let acked = false;
     let retryTimer = null;
     const postRender = () => {
@@ -670,7 +679,14 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
       }
       try {
         if (frame.contentWindow) {
-          frame.contentWindow.postMessage({ type: "render", html: w.html || "", theme: currentTheme() }, "*");
+          const msg = { type: "render", html: w.html || "", theme: currentTheme() };
+          if (wData.tool_input !== undefined) {
+            msg.toolInput = wData.tool_input;
+          }
+          if (wData.tool_result !== undefined) {
+            msg.toolResult = wData.tool_result;
+          }
+          frame.contentWindow.postMessage(msg, "*");
         }
       } catch {
         // ignore transient iframe readiness error
@@ -3278,8 +3294,18 @@ export async function renderChat(main, ctx, sub) {
           void mergeTopics(idA, idB);
         }
       };
-      for (const w of m.widgets) {
-        const wNode = renderWidgetNode(w, (act) => void handleWidgetAction(act), retryWithFrontier, m.id, onTopicWidgetAction, (followUp) => openLocationModal(followUp), onDismissTopic);
+      for (let wi = 0; wi < m.widgets.length; wi++) {
+        const w = m.widgets[wi];
+        const wNode = renderWidgetNode(
+          w,
+          (act) => void handleWidgetAction(act),
+          retryWithFrontier,
+          m.id,
+          onTopicWidgetAction,
+          (followUp) => openLocationModal(followUp),
+          onDismissTopic,
+          { channelID: activeChannel, msgID: m.id || 0, widgetIndex: wi },
+        );
         if (wNode) {
           bubble.appendChild(wNode);
         }
@@ -3979,6 +4005,26 @@ export async function renderChat(main, ctx, sub) {
         return;
       }
       void handleWidgetAction(ev.data.action);
+    } else if (ev.data.type === "fleet-widget-submit" || ev.data.jsonrpc === "2.0") {
+      void handleWidgetBridgeMessage(ev, frame, {
+        handleWidgetAction,
+        getTheme: currentTheme,
+        onResize: () => {
+          if (isNearBottom(msgListEl, 120)) {
+            scrollMessagesToBottom();
+          }
+        },
+        callWidgetMCPTool: async (meta, toolName, toolArgs) => {
+          const resp = await api("POST", "/v1/assistant/widget/mcp-call", {
+            channel_id: meta.channelID || activeChannel,
+            message_id: meta.msgID || 0,
+            widget_index: meta.widgetIndex || 0,
+            tool_name: toolName,
+            arguments: toolArgs || {},
+          });
+          return resp.result;
+        },
+      });
     }
   };
   window.addEventListener("message", onWindowMsg);

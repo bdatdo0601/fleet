@@ -58,6 +58,11 @@ import {
   shouldHandleWidgetActionMessage,
 } from "./web/chat.js";
 import {
+  formatStructuredWidgetSubmission,
+  handleWidgetBridgeMessage,
+  shouldHandleWidgetBridgeMessage,
+} from "./web/chat_widget_bridge.js";
+import {
   canMergeTopics,
   createTopicsDrawer,
   filterTopicsForAutocomplete,
@@ -2456,4 +2461,67 @@ test("per-topic model persistence helpers, custom select options, and drawer bad
     });
     assert.ok(drawer.drawerEl.textContent.includes("gemini-4-neon"), "expected topic card meta to show saved topic model");
   });
+});
+
+test("widget bridge validates origin, formats submissions, preserves slash guards, and handles MCP Apps RPC", async () => {
+  assert.equal(shouldHandleWidgetBridgeMessage({ origin: "null", data: { type: "fleet-widget-submit" } }), true);
+  assert.equal(shouldHandleWidgetBridgeMessage({ origin: "https://evil.example", data: { type: "fleet-widget-submit" } }), false);
+
+  const submitted = formatStructuredWidgetSubmission("deploy_submit", { env: "prod", replicas: 3 }, "Deploy", { topic: "ops" });
+  assert.ok(submitted.includes("[Widget: Deploy]") && submitted.includes('"env":"prod"') && submitted.includes('"topic":"ops"'));
+
+  // Leading-slash safety: /auto-approve stays blocked and /status stays confirm-gated.
+  const blockedSlash = formatStructuredWidgetSubmission("/auto-approve", { force: true });
+  assert.equal(classifyWidgetAction(blockedSlash).kind, "block");
+  const confirmSlash = formatStructuredWidgetSubmission("/status");
+  assert.equal(classifyWidgetAction(confirmSlash).kind, "confirm");
+
+  const posted = [];
+  const actions = [];
+  const fakeFrame = {
+    style: {},
+    _fleetMeta: { mcpApp: true, channelID: "general", msgID: 42, widgetIndex: 0 },
+    contentWindow: {
+      postMessage: (msg) => posted.push(msg),
+    },
+  };
+  let resizedHeight = 0;
+  const deps = {
+    handleWidgetAction: async (text) => {
+      actions.push(text);
+    },
+    getTheme: () => "dark",
+    onResize: (h) => {
+      resizedHeight = h;
+    },
+    callWidgetMCPTool: async (_meta, name, args) => ({ tool: name, args, ok: true }),
+  };
+
+  // ui/initialize
+  await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", id: 1, method: "ui/initialize" } }, fakeFrame, deps);
+  assert.equal(posted[0].id, 1);
+  assert.equal(posted[0].result.hostContext.theme, "dark");
+
+  // ui/update-model-context + fleet-widget-submit
+  await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", id: 2, method: "ui/update-model-context", params: { filter: "open" } } }, fakeFrame, deps);
+  await handleWidgetBridgeMessage({ origin: "null", data: { type: "fleet-widget-submit", action: "apply", payload: { env: "staging" }, label: "Apply" } }, fakeFrame, deps);
+  assert.equal(actions.length, 1);
+  assert.ok(actions[0].includes('"filter":"open"') && actions[0].includes('"env":"staging"'));
+
+  // ui/message
+  await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", id: 3, method: "ui/message", params: { content: [{ type: "text", text: "Check logs" }] } } }, fakeFrame, deps);
+  assert.equal(actions[1], "Check logs");
+
+  // ui/notifications/size-changed clamps to [48, 640]
+  await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 999 } } }, fakeFrame, deps);
+  assert.equal(fakeFrame.style.height, "640px");
+  assert.equal(resizedHeight, 640);
+
+  // tools/call allowed on mcpApp frame and denied on plain frame
+  await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "ping_ro", arguments: { a: 1 } } } }, fakeFrame, deps);
+  assert.deepEqual(posted[3], { jsonrpc: "2.0", id: 4, result: { tool: "ping_ro", args: { a: 1 }, ok: true } });
+
+  const plainFrame = { style: {}, _fleetMeta: { mcpApp: false }, contentWindow: { postMessage: (msg) => posted.push(msg) } };
+  await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "ping_ro" } } }, plainFrame, deps);
+  assert.equal(posted[4].error.code, -32601);
 });

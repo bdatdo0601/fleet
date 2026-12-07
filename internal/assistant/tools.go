@@ -432,7 +432,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 }
 
 func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
-	return []ToolSpec{
+	specs := []ToolSpec{
 		makeToolSpec("fleet_memory_proposals", "List, approve, or reject curated Fleet shared memory proposals.", schemaObj(map[string]any{
 			"action":      strProp("list, approve, or reject (default list)"),
 			"status":      strProp("Optional status filter for list (pending, approved, rejected)"),
@@ -487,9 +487,72 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"path": strProp("Relative path inside vault"), "content": strProp("Full Markdown content"),
 			"vault": strProp("Optional vault name (default \"agent\")"),
 		}, "path", "content")),
-		makeToolSpec("render_a2ui", "Attach a standardized A2UI v0.9 native UI surface to this reply (flat components + optional dataModel bindings). Prefer this for multi-section dashboards, ops triage, tables, tabs, forms, and interactive views.", schemaObj(map[string]any{
+		makeToolSpec("tool_output_read", "Read a slice of a truncated tool output saved earlier in this channel by output_id.", schemaObj(map[string]any{
+			"output_id": strProp("Saved output ID (e.g. out-a1b2c3d4e5f6) from a truncation notice"),
+			"offset":    intProp("Starting byte offset (default 0)"),
+			"max_bytes": intProp("Max bytes to return (default 16384, max 32768)"),
+		}, "output_id")),
+	}
+	return append(specs, uiToolSpecs()...)
+}
+
+func uiToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		makeToolSpec("ask_form", "Attach a dynamic interactive form card to collect structured user input (text, textarea, number, password, select, multiselect, checkbox, slider, date/time). Compiles deterministically to A2UI with bound values and a Submit button.", schemaObj(map[string]any{
+			"title":       strProp("Form title"),
+			"summary":     strProp("1-2 sentence plain-text takeaway for Discord and notifications"),
+			"description": strProp("Optional short instructions shown above fields"),
+			"fields": map[string]any{
+				"type": "array",
+				"items": schemaObj(map[string]any{
+					"name":        strProp("Field identifier (snake_case)"),
+					"label":       strProp("Display label"),
+					"type":        strProp("text | textarea | number | password | select | multiselect | checkbox | slider | date | time | datetime"),
+					"options":     map[string]any{"type": "array", "description": "Required for select/multiselect (strings or {label,value})"},
+					"default":     map[string]any{"description": "Optional default value"},
+					"placeholder": strProp("Optional placeholder"),
+					"min":         map[string]any{"type": "number"},
+					"max":         map[string]any{"type": "number"},
+					"step":        map[string]any{"type": "number"},
+				}, "name"),
+				"description": "Ordered list of form fields",
+			},
+			"submit_label": strProp("Submit button label (default \"Submit\")"),
+			"cancel_label": strProp("Optional cancel/skip button label"),
+			"action_name":  strProp("Optional action identifier (default \"form_submit\")"),
+		}, "title", "fields")),
+		makeToolSpec("render_table", "Attach a structured interactive table card with optional row click action and follow-up buttons.", schemaObj(map[string]any{
+			"title":             strProp("Table title"),
+			"summary":           strProp("1-2 sentence plain-text takeaway"),
+			"description":       strProp("Optional caption above table"),
+			"columns":           map[string]any{"type": "array", "description": "Column names (strings) or {key, label} objects"},
+			"rows":              map[string]any{"type": "array", "description": "Array of row arrays or row objects keyed by column key"},
+			"row_action_prompt": strProp("Optional prompt sent when a row is clicked (supports {{field}} interpolation)"),
+			"actions":           map[string]any{"type": "array", "description": "Optional [{label, prompt, variant?}] footer buttons"},
+		}, "title", "columns", "rows")),
+		makeToolSpec("render_dashboard", "Attach a structured multi-metric or tabbed dashboard card.", schemaObj(map[string]any{
+			"title":       strProp("Dashboard title"),
+			"summary":     strProp("1-2 sentence plain-text takeaway"),
+			"description": strProp("Optional subtitle"),
+			"metrics":     map[string]any{"type": "array", "description": "Array of {label, value, delta?, tone?}"},
+			"sections":    map[string]any{"type": "array", "description": "Array of {title, tone?, markdown?, items?, table?, badges?}"},
+			"tabs":        map[string]any{"type": "boolean", "description": "Render sections as tabs when true and >=2 sections exist"},
+			"actions":     map[string]any{"type": "array", "description": "Optional [{label, prompt, variant?}] footer buttons"},
+		}, "title")),
+		makeToolSpec("render_ui", "Render a custom Generative UI surface using compact OpenUI-style DSL (dsl) or delegate layout/widget authoring to the UI subagent (intent + data). Prefer ask_form, render_table, render_dashboard, or render_card(choices) for standard patterns.", schemaObj(map[string]any{
+			"title":   strProp("Surface title"),
+			"summary": strProp("1-2 sentence plain-text takeaway"),
+			"dsl":     strProp("Optional compact OpenUI-style DSL (Column, Row, Card, Tabs, Tab, Form, Text, Badge, Metric, KeyValue, Table, TextField, Select, MultiSelect, CheckBox, Slider, DateInput, Button)"),
+			"intent":  strProp("What the UI should display or collect (delegates to the fast UI subagent when dsl is omitted)"),
+			"data":    map[string]any{"description": "Optional structured JSON data for the UI subagent to display"},
+			"inputs":  map[string]any{"type": "array", "description": "Optional desired input controls for the UI subagent"},
+			"actions": map[string]any{"type": "array", "description": "Optional desired action buttons/prompts"},
+			"mode":    strProp("auto (default) | a2ui | html"),
+		}, "title")),
+		makeToolSpec("render_a2ui", "Attach a standardized A2UI v0.9 native UI surface to this reply (flat components + optional dataModel bindings, or compact dsl). Prefer ask_form/render_table/render_dashboard/render_ui for easier authoring.", schemaObj(map[string]any{
 			"title":      strProp("Surface title"),
 			"summary":    strProp("1-2 sentence plain-text takeaway shown in Discord and notifications"),
+			"dsl":        strProp("Optional compact OpenUI-style DSL compiled server-side into A2UI v0.9"),
 			"root":       strProp("Root component ID (defaults to \"root\" or the first component)"),
 			"surface_id": strProp("Optional A2UI surfaceId (default \"surface-1\")"),
 			"catalog_id": strProp("Optional catalog URI (default Fleet A2UI v0.9 catalog)"),
@@ -521,11 +584,6 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"summary": strProp("1-2 sentence plain-text takeaway shown in Discord and notifications where interactive HTML cannot render"),
 			"html":    strProp("Self-contained HTML snippet (inline <style>/<script>/<svg> only; no external URLs)"),
 		}, "title", "summary", "html")),
-		makeToolSpec("tool_output_read", "Read a slice of a truncated tool output saved earlier in this channel by output_id.", schemaObj(map[string]any{
-			"output_id": strProp("Saved output ID (e.g. out-a1b2c3d4e5f6) from a truncation notice"),
-			"offset":    intProp("Starting byte offset (default 0)"),
-			"max_bytes": intProp("Max bytes to return (default 16384, max 32768)"),
-		}, "output_id")),
 	}
 }
 
@@ -750,8 +808,8 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if strings.HasPrefix(name, "timer_") || name == "outbox_notify" {
 		return e.dispatchAutomationTool(ctx, name, args, tctx)
 	}
-	if name == "render_card" || name == "render_a2ui" || name == "render_widget" {
-		return e.dispatchUITool(name, args, tctx)
+	if isUITool(name) {
+		return e.dispatchUITool(ctx, name, args, tctx)
 	}
 	if isCredentialTool(name) {
 		return e.dispatchCredentialTool(ctx, name, args, rawArgs, tctx)
@@ -859,7 +917,11 @@ func (e *Engine) dispatchExternalMCPTool(ctx context.Context, name string, args 
 			ArgsJSON:   cmp.Or(rawArgs, "{}"),
 		}
 	}
-	return e.callExternalMCPWithElicitation(ctx, name, args, tctx.BypassHITL)
+	res, err := e.callExternalMCPWithElicitation(ctx, name, args, tctx.BypassHITL)
+	if err == nil {
+		e.maybeAttachMCPAppWidget(ctx, ext, args, res, tctx)
+	}
+	return res, err
 }
 
 func isUntrustedEventTurn(tctx *toolExecContext) bool {
@@ -1780,12 +1842,29 @@ func (e *Engine) buildRenderCardPayload(args map[string]any) (WidgetPayload, err
 	}
 }
 
-func (e *Engine) dispatchUITool(name string, args map[string]any, tctx *toolExecContext) (any, error) {
+func isUITool(name string) bool {
+	switch name {
+	case "ask_form", "render_table", "render_dashboard", "render_ui", "render_card", "render_a2ui", "render_widget":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) dispatchUITool(ctx context.Context, name string, args map[string]any, tctx *toolExecContext) (any, error) {
 	var (
 		wp  WidgetPayload
 		err error
 	)
 	switch name {
+	case "ask_form":
+		wp, err = buildAskFormPayload(args)
+	case "render_table":
+		wp, err = buildRenderTablePayload(args)
+	case "render_dashboard":
+		wp, err = buildRenderDashboardPayload(args)
+	case "render_ui":
+		wp, err = e.execRenderUITool(ctx, args, tctx)
 	case "render_card":
 		wp, err = e.buildRenderCardPayload(args)
 	case "render_a2ui":
