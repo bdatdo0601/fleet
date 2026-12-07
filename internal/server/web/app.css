@@ -1983,22 +1983,22 @@ html.view-chat .main-content {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  padding: 14px max(16px, env(safe-area-inset-right)) 16px max(16px, env(safe-area-inset-left));
+  padding: 12px max(12px, env(safe-area-inset-right)) 16px max(12px, env(safe-area-inset-left));
 }
 
 .chat-messages-inner {
-  max-width: 860px;
+  max-width: 960px;
   width: 100%;
   min-width: 0;
   margin: 0 auto;
-  padding: 0 6px;
+  padding: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .chat-msg-group {
-  max-width: 860px;
+  max-width: 960px;
   width: 100%;
   min-width: 0;
   margin: 0 auto;
@@ -2087,21 +2087,21 @@ html.view-chat .main-content {
   align-self: stretch;
   width: 100%;
   max-width: 100%;
-  padding: 14px 16px;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 4px 0 6px;
+  border-radius: 0;
+  border: none;
+  background: transparent;
   color: var(--text);
-  line-height: 1.55;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  line-height: 1.6;
+  box-shadow: none;
 }
 
 .chat-msg-assistant.chat-msg-first:not(:first-child) {
-  margin-top: 10px;
+  margin-top: 14px;
 }
 
 .chat-msg-assistant.chat-msg-cont {
-  margin-top: 4px;
+  margin-top: 8px;
 }
 
 .chat-doc-head {
@@ -2944,7 +2944,7 @@ html.kb-open .chat-composer {
 }
 
 .chat-composer-inner {
-  max-width: 900px;
+  max-width: 960px;
   width: 100%;
   margin: 0 auto;
   display: flex;
@@ -3113,7 +3113,7 @@ html.view-chat .toast-container {
 
   .chat-msg-assistant {
     max-width: 100%;
-    padding: 12px 13px;
+    padding: 4px 0 6px;
   }
 
   .chat-msg-has-widget {
@@ -3200,6 +3200,10 @@ html.view-chat .toast-container {
     width: 38px;
     min-width: 38px;
     padding: 0;
+  }
+
+  .chat-messages {
+    padding: 10px max(10px, env(safe-area-inset-right)) 14px max(10px, env(safe-area-inset-left));
   }
 }
 
@@ -3878,6 +3882,11 @@ html.view-chat .toast-container {
 .chat-msg-highlight {
   outline: 2px solid var(--accent);
   transition: outline-color 0.3s ease;
+}
+
+.chat-msg-assistant.chat-msg-highlight {
+  border-radius: 8px;
+  outline-offset: 4px;
 }
 
 .topic-popover {

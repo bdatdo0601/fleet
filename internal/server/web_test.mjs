@@ -2725,3 +2725,12 @@ test("renderWorkTimeline collapses multiple sandboxRuns into one closed disclosu
     );
   });
 });
+
+test("app.css renders assistant messages flat/borderless and widens chat column to 960px", () => {
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  const assistantBlock = css.slice(css.indexOf(".chat-msg-assistant {"), css.indexOf(".chat-msg-assistant.chat-msg-first"));
+  assert.ok(assistantBlock.includes("background: transparent;"), "expected borderless transparent assistant message");
+  assert.ok(assistantBlock.includes("border: none;"), "expected no outer card border on assistant message");
+  const innerBlock = css.slice(css.indexOf(".chat-messages-inner {"), css.indexOf(".chat-msg-group {"));
+  assert.ok(innerBlock.includes("max-width: 960px;"), "expected wider 960px chat column");
+});
