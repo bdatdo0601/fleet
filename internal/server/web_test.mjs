@@ -2690,3 +2690,38 @@ test("app.js registers reasoning_delta and turn_round SSE events and sw.js cache
   const swSrc = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
   assert.ok(swSrc.includes('"/assets/chat_work.js"'), "expected sw.js APP_SHELL to include /assets/chat_work.js");
 });
+
+test("renderWorkTimeline collapses multiple sandboxRuns into one closed disclosure", async () => {
+  await withMockDOM(() => {
+    const runs = [
+      { data: { lang: "python", exit_code: 0, duration_ms: 262, code: "print(1)", tool_calls: 1 } },
+      { data: { lang: "python", exit_code: 1, duration_ms: 260, code: "bad()", stderr: "err" } },
+      { data: { lang: "python", exit_code: 0, duration_ms: 1200, code: "print(3)", tool_calls: 2 } },
+    ];
+    const timeline = renderWorkTimeline({
+      sandboxRuns: runs,
+      renderSandboxRun: renderSandboxRunCard,
+      visibility: "all",
+      open: false,
+    });
+    assert.equal(timeline.tagName, "DETAILS");
+    assert.equal(timeline.hasAttribute("open"), false);
+    const summary = timeline.children[0];
+    assert.ok(summary.textContent.includes("3 Python runs"), `expected '3 Python runs', got ${summary.textContent}`);
+    assert.ok(summary.textContent.includes("1 failed"), `expected '1 failed' badge, got ${summary.textContent}`);
+    const body = timeline.children[1];
+    assert.equal(body.children.length, 1);
+    assert.equal(body.children[0].className, "work-sandbox-runs");
+    assert.equal(body.children[0].children.length, 3);
+    assert.ok(body.children[0].children.every((c) => c.className === "sandbox-run-card"));
+
+    assert.equal(
+      renderWorkTimeline({ sandboxRuns: runs, renderSandboxRun: renderSandboxRunCard, visibility: "none" }),
+      null,
+    );
+    assert.equal(
+      renderWorkTimeline({ sandboxRuns: runs, renderSandboxRun: renderSandboxRunCard, visibility: "thought" }),
+      null,
+    );
+  });
+});

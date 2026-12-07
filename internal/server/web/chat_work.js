@@ -211,6 +211,25 @@ export function summarizeToolSteps(steps = [], activeTools = []) {
   return base;
 }
 
+function normalizeSandboxRunLang(rawLang) {
+  const lang = String(rawLang || "python").toLowerCase().trim();
+  if (lang === "sh" || lang === "bash") return "Shell";
+  if (lang === "ts" || lang === "typescript" || lang === "js" || lang === "javascript") return "TypeScript";
+  if (lang === "python" || lang === "python3" || lang === "") return "Python";
+  return "code";
+}
+
+/**
+ * Produce a compact label for grouped sandbox_run widgets (e.g. "3 Python runs").
+ */
+export function summarizeSandboxRuns(runs = []) {
+  const list = Array.isArray(runs) ? runs.filter((r) => r && r.data && typeof r.data === "object") : [];
+  if (list.length === 0) return "";
+  const langs = new Set(list.map((r) => normalizeSandboxRunLang(r.data.lang)));
+  const label = langs.size === 1 ? Array.from(langs)[0] : "code";
+  return `${list.length} ${label} run${list.length === 1 ? "" : "s"}`;
+}
+
 function iconOrGlyph(paths, className, fallbackText = "") {
   if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
     return svgIcon(paths, className);
@@ -366,6 +385,8 @@ export function renderToolStepItem(step, { running = false, elapsedText = "", is
 export function renderWorkTimeline({
   steps = [],
   activeTools = [],
+  sandboxRuns = [],
+  renderSandboxRun = null,
   reasoning = "",
   notes = [],
   isLive = false,
@@ -387,15 +408,21 @@ export function renderWorkTimeline({
 
   const visSteps = showTools && Array.isArray(steps) ? steps.filter(Boolean) : [];
   const visActive = showTools && Array.isArray(activeTools) ? activeTools.filter(Boolean) : [];
+  const visSandboxRuns =
+    showTools && Array.isArray(sandboxRuns) ? sandboxRuns.filter((r) => r && r.data && typeof r.data === "object") : [];
   const visReasoning = showThought ? String(reasoning || "").trim() : "";
   const visNotes = showThought && Array.isArray(notes) ? notes.map((n) => String(n || "").trim()).filter(Boolean) : [];
 
-  if (visSteps.length === 0 && visActive.length === 0 && !visReasoning && visNotes.length === 0) {
+  if (visSteps.length === 0 && visActive.length === 0 && visSandboxRuns.length === 0 && !visReasoning && visNotes.length === 0) {
     return null;
   }
 
-  const totalMs = visSteps.reduce((acc, s) => acc + (Number(s.duration_ms) || 0), 0);
-  const errCount = visSteps.filter((s) => s.status === "error" || s.status === "denied").length;
+  let totalMs = visSteps.reduce((acc, s) => acc + (Number(s.duration_ms) || 0), 0);
+  let errCount = visSteps.filter((s) => s.status === "error" || s.status === "denied").length;
+  if (visSteps.length === 0 && visSandboxRuns.length > 0) {
+    totalMs = visSandboxRuns.reduce((acc, r) => acc + (Number(r.data.duration_ms) || 0), 0);
+    errCount = visSandboxRuns.filter((r) => Number(r.data.exit_code || 0) !== 0).length;
+  }
   const durLabel = !isLive && totalMs > 0 ? formatToolDuration(totalMs) : "";
 
   let summaryText = title;
@@ -406,6 +433,8 @@ export function renderWorkTimeline({
       const semantic = summarizeToolSteps(visSteps);
       const countLabel = `${visSteps.length} tool${visSteps.length === 1 ? "" : "s"}`;
       summaryText = semantic ? `${semantic} · ${countLabel}` : `${countLabel} used`;
+    } else if (visSandboxRuns.length > 0) {
+      summaryText = summarizeSandboxRuns(visSandboxRuns);
     } else {
       summaryText = "Thought process";
     }
@@ -414,7 +443,7 @@ export function renderWorkTimeline({
   let leadingIcon;
   if (isLive) {
     leadingIcon = el("span", { className: "work-timeline-live-dot", "aria-hidden": "true" });
-  } else if (visSteps.length === 0 && visReasoning) {
+  } else if (visSteps.length === 0 && visSandboxRuns.length === 0 && visReasoning) {
     leadingIcon = iconOrGlyph(
       [
         "M9.5 4.5a3 3 0 0 0-3 3v.5a2.5 2.5 0 0 0-2 2.45 2.5 2.5 0 0 0 1 2v.05a3 3 0 0 0 3 3h1v4",
@@ -487,6 +516,18 @@ export function renderWorkTimeline({
     });
     if (item) {
       bodyEl.appendChild(item);
+    }
+  }
+  if (visSandboxRuns.length > 0 && typeof renderSandboxRun === "function") {
+    const runsEl = el("div", { className: "work-sandbox-runs" });
+    for (const run of visSandboxRuns) {
+      const card = renderSandboxRun(run.data, run.title || "");
+      if (card) {
+        runsEl.appendChild(card);
+      }
+    }
+    if (runsEl.children.length > 0) {
+      bodyEl.appendChild(runsEl);
     }
   }
 
