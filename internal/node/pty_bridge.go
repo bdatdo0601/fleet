@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -154,6 +155,34 @@ func (d *Daemon) capturePTYTail(ctx context.Context, tgt ptyTarget) (string, err
 		return "", fmt.Errorf("%s capture exited %d: %s", tgt.backend, rc, cmp.Or(stderr, "unknown error"))
 	}
 	return tailLines(stdout, 40), nil
+}
+
+var (
+	ansiEscapeRE      = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	claudeRemoteURLRE = regexp.MustCompile(`https://claude\.ai/code/session_[A-Za-z0-9_-]+`)
+)
+
+func extractClaudeRemoteURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	clean := ansiEscapeRE.ReplaceAllString(raw, "")
+	return claudeRemoteURLRE.FindString(clean)
+}
+
+func (d *Daemon) probeClaudeRemoteURL(ctx context.Context, ts *trackedSession) string {
+	if ts == nil || ts.harness != "claude" || ts.remoteURL != "" {
+		return ""
+	}
+	tgt, ok := resolvePTYTarget(ts)
+	if !ok {
+		return ""
+	}
+	out, err := d.capturePTYTail(ctx, tgt)
+	if err != nil {
+		return ""
+	}
+	return extractClaudeRemoteURL(out)
 }
 
 func (d *Daemon) sendPTYText(ctx context.Context, tgt ptyTarget, text string) error {

@@ -79,7 +79,7 @@ function isNodeOnline(nodes, devName) {
   return Boolean((nodes || []).find((n) => n.device === devName && n.online));
 }
 
-function renderCapErrorBox(err) {
+export function renderCapErrorBox(err) {
   const d = (err && err.data) || null;
   if (!d || (!d.reason && !d.capability)) {
     return el("div", { className: "alert-banner alert-danger", text: err ? err.message : "Request failed" });
@@ -494,7 +494,7 @@ async function closeAllAgents(harness, label, deviceFilter, liveCount, onDone) {
   }
 }
 
-async function respondToPendingSession(sid, payload, onDone) {
+export async function respondToPendingSession(sid, payload, onDone) {
   try {
     const res = await api("POST", `/v1/sessions/${encodeURIComponent(sid)}/respond`, payload);
     toast(`Sent ${res.decision} via ${res.via}`, "ok");

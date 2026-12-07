@@ -2,7 +2,7 @@
 
 Feasibility investigation and phased UX/architecture proposal for adding a responsive **Sessions Drawer** inside the `#chat` web UI (`internal/server/web/`) so the user can spawn, monitor, deep-link, approve, and follow up on Fleet agent sessions from mobile (Pixel 10) and desktop without leaving chat.
 
-> **Status:** **Proposal (Design Only — Not Implemented Yet).** Phases 1–3 are feasible with frontend-only changes against existing endpoints; Phase 4 adds targeted `fleet node` and `agents.db` enhancements for per-session deep links.
+> **Status:** **Implemented (Phases 1–4a)** in `internal/server/web/chat_sessions.js`, `internal/server/web/chat_topics.js`, `internal/server/web/chat.js`, `internal/server/web/app.css`, `internal/server/web/sw.js`, `internal/agents/` (`protocol.go`, `agents.go`, `sessions.go`), and `internal/node/` (`reconciler.go`, `state.go`, `pty_bridge.go`). Phase 4b (`rexpocket://open` 1-tap pane launch) awaits upstream `BROWSABLE` intent filter support in `leizhiyuan/rexpocket`.
 
 ---
 

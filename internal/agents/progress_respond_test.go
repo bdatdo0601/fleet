@@ -146,4 +146,73 @@ func TestLiveProgressMigrationZeroEventBloatAndRespondCapability(t *testing.T) {
 	if idleSess.LiveProgress != nil {
 		t.Fatalf("expected LiveProgress cleared on idle transition, got %+v", idleSess.LiveProgress)
 	}
+
+	// State transitions also trigger SetOnProgress so open drawers receive rich snapshots.
+	mu.Lock()
+	totalCB := len(progressCallbacks)
+	mu.Unlock()
+	if totalCB < 3 {
+		t.Fatalf("expected SetOnProgress called on progress + waiting + idle transitions (>=3), got %d", totalCB)
+	}
+}
+
+func TestRemoteMetadataMigrationAndSanitizeRemoteURL(t *testing.T) {
+	if got := sanitizeRemoteURL("https://claude.ai/code/session_abc123"); got != "https://claude.ai/code/session_abc123" {
+		t.Fatalf("expected valid https remote URL preserved, got %q", got)
+	}
+	for _, bad := range []string{
+		"",
+		"http://claude.ai/code/session_abc",
+		"javascript:alert(1)",
+		"data:text/html,hi",
+		"https:///missing-host",
+	} {
+		if got := sanitizeRemoteURL(bad); got != "" {
+			t.Fatalf("expected unsafe/invalid remote URL %q rejected, got %q", bad, got)
+		}
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "agents.db")
+	h, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+
+	sess, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:    "claude",
+			Backend:    BackendRex,
+			RawID:      "cl-meta-1",
+			State:      "working",
+			RemoteURL:  "https://claude.ai/code/session_xyz789",
+			RexSession: "claude-fix",
+			RexBlock:   "blk-1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.RemoteURL != "https://claude.ai/code/session_xyz789" || sess.RexSession != "claude-fix" || sess.RexBlock != "blk-1" {
+		t.Fatalf("unexpected persisted remote metadata: %+v", sess)
+	}
+
+	// Subsequent snapshot omitting remote metadata preserves existing values.
+	updated, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:   "claude",
+			Backend:   BackendRex,
+			RawID:     "cl-meta-1",
+			State:     "idle",
+			RemoteURL: "javascript:evil()",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.RemoteURL != "https://claude.ai/code/session_xyz789" || updated.RexSession != "claude-fix" || updated.RexBlock != "blk-1" {
+		t.Fatalf("expected existing remote metadata preserved and unsafe URL ignored, got %+v", updated)
+	}
 }
