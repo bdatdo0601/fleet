@@ -5,6 +5,8 @@
   --surface-alt: #eeeeff;
   --border: #9bb0bf;
   --border-strong: #7394a4;
+  --border-subtle: rgba(115, 148, 164, 0.34);
+  --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
   --text: #395252;
   --text-muted: #476363;
   --text-soft: #547075;
@@ -43,6 +45,10 @@
   --toast-error-bg: #fdeceb;
   --toast-error-border: #e65239;
   --shadow: 0 10px 25px rgba(57, 82, 82, 0.18);
+  --shadow-sm: 0 1px 2px rgba(57, 82, 82, 0.08), 0 4px 12px rgba(57, 82, 82, 0.07);
+  --shadow-md: 0 4px 14px rgba(57, 82, 82, 0.12), 0 1px 3px rgba(57, 82, 82, 0.08);
+  --shadow-btn: 0 1px 2px rgba(57, 82, 82, 0.08);
+  --focus-ring: 0 0 0 3px var(--accent-soft);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: "Inconsolata", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -54,6 +60,8 @@
     --surface-alt: #413941;
     --border: #525252;
     --border-strong: #6b5e6b;
+    --border-subtle: rgba(166, 150, 166, 0.24);
+    --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
     --text: #fafafa;
     --text-muted: #d4c8d4;
     --text-soft: #a696a6;
@@ -92,6 +100,10 @@
     --toast-error-bg: #3b1c22;
     --toast-error-border: #e93d3d;
     --shadow: 0 16px 36px rgba(15, 8, 15, 0.55);
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24), 0 8px 20px rgba(0, 0, 0, 0.16);
+    --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
+    --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --focus-ring: 0 0 0 3px var(--accent-soft);
   }
 }
 
@@ -101,6 +113,8 @@
   --surface-alt: #413941;
   --border: #525252;
   --border-strong: #6b5e6b;
+  --border-subtle: rgba(166, 150, 166, 0.24);
+  --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
   --text: #fafafa;
   --text-muted: #d4c8d4;
   --text-soft: #a696a6;
@@ -139,6 +153,10 @@
   --toast-error-bg: #3b1c22;
   --toast-error-border: #e93d3d;
   --shadow: 0 16px 36px rgba(15, 8, 15, 0.55);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24), 0 8px 20px rgba(0, 0, 0, 0.16);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --focus-ring: 0 0 0 3px var(--accent-soft);
 }
 
 *, *::before, *::after {
@@ -221,8 +239,9 @@ a:hover {
   justify-content: space-between;
   gap: 10px 14px;
   padding: max(8px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) 8px max(18px, env(safe-area-inset-left));
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  background: var(--surface-glass);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .topbar-left {
@@ -307,13 +326,13 @@ a:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
-  border-radius: 6px;
+  padding: 6px 11px;
+  border-radius: 8px;
   font-weight: 500;
   color: var(--text-muted);
   white-space: nowrap;
   flex: 0 0 auto;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .nav-link:hover {
@@ -344,10 +363,10 @@ a:hover {
 .caller-badge {
   font-family: var(--font-mono);
   font-size: 12px;
-  padding: 4px 8px;
-  border-radius: 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
   background: var(--surface-alt);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-subtle);
   color: var(--text-muted);
   max-width: 100%;
   overflow: hidden;
@@ -391,9 +410,9 @@ a:hover {
   padding: 28px 18px;
   text-align: center;
   color: var(--text-soft);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-alt) 65%, var(--surface));
+  border: 1px dashed var(--border);
+  border-radius: 12px;
 }
 
 .page-header {
@@ -471,7 +490,7 @@ a:hover {
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 16px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   padding-bottom: 8px;
 }
 
@@ -480,13 +499,14 @@ a:hover {
   align-items: center;
   gap: 6px;
   padding: 6px 12px;
-  border-radius: 6px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
   font: inherit;
   font-weight: 500;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .sub-tab:hover {
@@ -497,7 +517,7 @@ a:hover {
 .sub-tab.active {
   background: var(--accent-soft);
   color: var(--accent-text);
-  border-color: transparent;
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   font-weight: 600;
 }
 
@@ -509,18 +529,20 @@ a:hover {
 }
 
 .chip {
-  padding: 5px 11px;
+  padding: 5px 12px;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   background: var(--surface);
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .chip:hover {
   background: var(--surface-alt);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
   color: var(--text);
 }
 
@@ -528,6 +550,7 @@ a:hover {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
+  box-shadow: var(--shadow-btn);
 }
 
 .btn {
@@ -535,9 +558,9 @@ a:hover {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 7px 12px;
-  border-radius: 6px;
-  border: 1px solid var(--border-strong);
+  padding: 7px 13px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 72%, transparent);
   background: var(--surface);
   color: var(--text);
   font: inherit;
@@ -545,51 +568,63 @@ a:hover {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  box-shadow: var(--shadow-btn);
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.08s ease;
 }
 
 .btn:hover:not(:disabled) {
   background: var(--surface-alt);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(0.5px);
 }
 
 .btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+  box-shadow: none;
 }
 
 .btn-sm {
-  padding: 4px 9px;
+  padding: 5px 10px;
   font-size: 12px;
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 12%, var(--accent)), var(--accent));
   border-color: var(--accent);
   color: var(--accent-fg);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 8%, var(--accent-hover)), var(--accent-hover));
   border-color: var(--accent-hover);
+  box-shadow: var(--shadow-sm);
 }
 
 .btn-danger {
-  background: var(--danger);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 10%, var(--danger)), var(--danger));
   border-color: var(--danger);
   color: var(--danger-fg);
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: var(--danger-hover);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 6%, var(--danger-hover)), var(--danger-hover));
   border-color: var(--danger-hover);
+  box-shadow: var(--shadow-sm);
 }
 
 .btn-ghost {
   border-color: transparent;
   background: transparent;
+  box-shadow: none;
 }
 
 .btn-ghost:hover:not(:disabled) {
   background: var(--surface-alt);
+  border-color: transparent;
 }
 
 input[type="text"],
@@ -599,14 +634,24 @@ input[type="search"],
 select,
 textarea {
   padding: 7px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 78%, transparent);
   background: var(--surface);
   color: var(--text);
   font: inherit;
   font-size: 13px;
   max-width: 100%;
   min-width: 0;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+input[type="text"]:hover,
+input[type="password"]:hover,
+input[type="number"]:hover,
+input[type="search"]:hover,
+select:hover,
+textarea:hover {
+  border-color: var(--border-strong);
 }
 
 textarea {
@@ -617,16 +662,18 @@ textarea {
 }
 
 input:focus, select:focus, textarea:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+  outline: none;
 }
 
 .badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.4;
@@ -664,10 +711,11 @@ input:focus, select:focus, textarea:focus {
 
 .card {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   padding: 14px 16px;
   min-width: 0;
+  box-shadow: var(--shadow-sm);
 }
 
 .card > textarea {
@@ -676,9 +724,9 @@ input:focus, select:focus, textarea:focus {
 }
 
 .mapping-card {
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
   background: var(--surface-alt);
   min-width: 0;
 }
@@ -691,11 +739,13 @@ input:focus, select:focus, textarea:focus {
 
 .card-clickable {
   cursor: pointer;
-  transition: border-color 0.12s ease, transform 0.08s ease;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.1s ease;
 }
 
 .card-clickable:hover {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
   text-decoration: none;
 }
 
@@ -764,41 +814,39 @@ input:focus, select:focus, textarea:focus {
   justify-content: space-between;
   gap: 8px 12px;
   padding: 10px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
   font-size: 13px;
 }
 
 .alert-warn {
   background: var(--warn-bg);
   color: var(--warn-text);
-  border-color: transparent;
 }
 
 .alert-danger {
   background: var(--danger-bg);
   color: var(--danger-text);
-  border-color: transparent;
 }
 
 .alert-info {
   background: var(--accent-soft);
   color: var(--accent-text);
-  border-color: transparent;
 }
 
 .alert-ok {
   background: var(--ok-bg);
   color: var(--ok-text);
-  border-color: transparent;
 }
 
 .table-wrap {
   width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
 }
 
 table {
@@ -809,8 +857,8 @@ table {
 }
 
 th, td {
-  padding: 9px 11px;
-  border-bottom: 1px solid var(--border);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
   vertical-align: top;
 }
 
@@ -822,6 +870,10 @@ th {
   background: var(--surface-alt);
   font-weight: 600;
   white-space: nowrap;
+}
+
+tbody tr:hover td {
+  background: color-mix(in srgb, var(--surface-alt) 55%, transparent);
 }
 
 tr:last-child td {
@@ -919,8 +971,16 @@ tr.row-clickable:hover td {
 .checkbox-row {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   font-size: 13px;
+  cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
   cursor: pointer;
 }
 
@@ -954,10 +1014,11 @@ tr.row-clickable:hover td {
 }
 
 .message-card {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
   margin-bottom: 8px;
 }
 
@@ -990,7 +1051,8 @@ tr.row-clickable:hover td {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(20, 14, 20, 0.62);
+  background: rgba(20, 14, 20, 0.56);
+  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1003,8 +1065,8 @@ tr.row-clickable:hover td {
   display: flex;
   flex-direction: column;
   background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
   box-shadow: var(--shadow);
   min-height: 0;
 }
@@ -1019,8 +1081,8 @@ tr.row-clickable:hover td {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
   flex: 0 0 auto;
 }
 
@@ -1064,14 +1126,14 @@ tr.row-clickable:hover td {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
   box-shadow: var(--shadow);
   border: 1px solid var(--toast-border);
-  border-left-width: 3px;
+  border-left-width: 3.5px;
   background: var(--toast-bg);
   color: var(--text);
   max-width: 100%;
@@ -1110,10 +1172,11 @@ tr.row-clickable:hover td {
 
 .details-box {
   margin-top: 14px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   background: var(--surface);
-  padding: 10px 14px;
+  box-shadow: var(--shadow-sm);
+  padding: 12px 14px;
 }
 
 .details-box summary {
@@ -1164,10 +1227,11 @@ tr.row-clickable:hover td {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 12px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
   background: var(--surface-alt);
+  box-shadow: var(--shadow-sm);
   min-width: 0;
 }
 
@@ -1307,8 +1371,9 @@ tr.row-clickable:hover td {
     align-items: stretch;
     justify-content: space-around;
     gap: 2px;
-    background: var(--surface);
-    border-top: 1px solid var(--border);
+    background: var(--surface-glass);
+    backdrop-filter: blur(10px);
+    border-top: 1px solid var(--border-subtle);
     padding: 4px max(4px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
     overflow-x: auto;
     scrollbar-width: none;
@@ -1735,8 +1800,9 @@ html.view-chat .main-content {
   justify-content: space-between;
   gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  background: var(--surface-glass);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border-subtle);
   overflow: visible;
 }
 
@@ -2012,7 +2078,7 @@ html.view-chat .main-content {
   padding: 24px 14px;
   border: 1px dashed var(--border);
   border-radius: 12px;
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface-alt) 65%, var(--surface));
 }
 
 .chat-msg {
@@ -2253,6 +2319,7 @@ html.view-chat .main-content {
 }
 
 .chat-msg-user .chat-quote {
+  background: rgba(0, 0, 0, 0.14);
   border-left-color: rgba(255, 255, 255, 0.65);
   color: var(--bubble-user-muted);
 }
@@ -2330,7 +2397,9 @@ html.view-chat .main-content {
 
 .chat-quote {
   margin: 8px 0;
-  padding: 4px 0 4px 12px;
+  padding: 8px 12px;
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--surface-alt));
   border-left: 3px solid var(--accent);
   color: var(--text-muted);
 }
@@ -2345,8 +2414,8 @@ html.view-chat .main-content {
 
 .chat-hr {
   border: 0;
-  border-top: 1px solid var(--border-strong);
-  margin: 10px 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 12px 0;
 }
 
 .chat-table-wrap {
@@ -2355,9 +2424,10 @@ html.view-chat .main-content {
   max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .chat-table-wrap:first-child {
@@ -2376,9 +2446,9 @@ html.view-chat .main-content {
 
 .chat-table th,
 .chat-table td {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  border-right: 1px solid var(--border);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
   text-transform: none;
   letter-spacing: normal;
   text-align: left;
@@ -2434,10 +2504,11 @@ html.view-chat .main-content {
   margin: 8px 0;
   max-width: 100%;
   min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   overflow: hidden;
   background: var(--code-bg);
+  box-shadow: var(--shadow-sm);
 }
 
 .chat-code-wrap:first-child {
@@ -2453,8 +2524,8 @@ html.view-chat .main-content {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 10px;
-  border-bottom: 1px solid var(--border);
+  padding: 5px 10px 5px 12px;
+  border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-alt);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -2469,20 +2540,22 @@ html.view-chat .main-content {
 }
 
 .chat-code-copy {
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 72%, transparent);
+  border-radius: 6px;
   background: var(--surface);
   color: var(--text-muted);
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
-  padding: 1px 7px;
+  padding: 2px 8px;
   cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
 }
 
 .chat-code-copy:hover {
   color: var(--text);
-  background: var(--bg);
+  background: var(--surface-alt);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
 }
 
 .chat-md .chat-code-wrap .code-block {
@@ -2516,8 +2589,9 @@ html.view-chat .main-content {
 .inline-code {
   font-family: var(--font-mono);
   font-size: 12px;
-  padding: 1px 4px;
-  border-radius: 4px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
   background: var(--code-bg);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -2553,11 +2627,11 @@ html.view-chat .main-content {
 .gen-widget-card,
 .approval-card {
   margin-top: 10px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
+  padding: 15px 17px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
   background: var(--surface);
-  box-shadow: var(--bubble-shadow);
+  box-shadow: var(--shadow-sm);
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -2574,9 +2648,9 @@ html.view-chat .main-content {
   gap: 8px;
   padding: 10px 12px;
   margin-bottom: 4px;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px dashed var(--border);
-  background: var(--surface-alt);
+  background: color-mix(in srgb, var(--surface-alt) 65%, var(--surface));
   color: var(--text-soft);
   font-size: 12.5px;
 }
@@ -2592,15 +2666,17 @@ html.view-chat .main-content {
 
 .approval-card {
   margin-top: 0;
-  padding: 12px 14px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: 100%;
-  border-left: 3px solid var(--warn-text);
+  background: color-mix(in srgb, var(--warn-bg) 18%, var(--surface));
+  border-left: 3.5px solid var(--warn-text);
 }
 
 .approval-card-escalation {
+  background: color-mix(in srgb, var(--accent-soft) 18%, var(--surface));
   border-left-color: var(--accent);
 }
 
@@ -2611,7 +2687,7 @@ html.view-chat .main-content {
   letter-spacing: -0.01em;
   margin-bottom: 10px;
   padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   color: var(--text);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -2632,8 +2708,8 @@ html.view-chat .main-content {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border-subtle);
   min-width: 0;
 }
 
@@ -2791,9 +2867,9 @@ html.view-chat .main-content {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
   background: var(--surface-alt);
   min-width: 0;
   max-width: 100%;
@@ -2807,19 +2883,23 @@ html.view-chat .main-content {
 }
 
 .a2ui-card-ok {
-  border-left: 3px solid var(--ok);
+  border-left: 3.5px solid var(--ok);
+  background: color-mix(in srgb, var(--ok-bg) 32%, var(--surface-alt));
 }
 
 .a2ui-card-warn {
-  border-left: 3px solid var(--warn);
+  border-left: 3.5px solid var(--warn);
+  background: color-mix(in srgb, var(--warn-bg) 32%, var(--surface-alt));
 }
 
 .a2ui-card-danger {
-  border-left: 3px solid var(--danger);
+  border-left: 3.5px solid var(--danger);
+  background: color-mix(in srgb, var(--danger-bg) 32%, var(--surface-alt));
 }
 
 .a2ui-card-info {
-  border-left: 3px solid var(--accent);
+  border-left: 3.5px solid var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 32%, var(--surface-alt));
 }
 
 .a2ui-tabs {
@@ -2837,38 +2917,41 @@ html.view-chat .main-content {
   max-width: 100%;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
-  gap: 6px;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 8px;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
 }
 
 .a2ui-tab-btn {
   appearance: none;
   flex: 0 0 auto;
   white-space: nowrap;
-  min-height: 36px;
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
+  min-height: 34px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-muted);
-  border-radius: 8px;
+  border-radius: 7px;
   padding: 6px 12px;
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .a2ui-tab-btn:hover {
-  border-color: var(--border-strong);
   color: var(--text);
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
 }
 
 .a2ui-tab-btn.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
   color: var(--accent-text);
   font-weight: 600;
+  box-shadow: var(--shadow-btn);
 }
 
 .a2ui-tab-panel {
@@ -2880,40 +2963,44 @@ html.view-chat .main-content {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
   background: var(--surface-alt);
   min-width: 0;
   flex: 1 1 130px;
 }
 
 .a2ui-metric-ok {
-  border-left: 3px solid var(--ok);
+  border-left: 3.5px solid var(--ok);
+  background: color-mix(in srgb, var(--ok-bg) 34%, var(--surface-alt));
 }
 
 .a2ui-metric-warn {
-  border-left: 3px solid var(--warn);
+  border-left: 3.5px solid var(--warn);
+  background: color-mix(in srgb, var(--warn-bg) 34%, var(--surface-alt));
 }
 
 .a2ui-metric-danger {
-  border-left: 3px solid var(--danger);
+  border-left: 3.5px solid var(--danger);
+  background: color-mix(in srgb, var(--danger-bg) 34%, var(--surface-alt));
 }
 
 .a2ui-metric-info {
-  border-left: 3px solid var(--accent);
+  border-left: 3.5px solid var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 34%, var(--surface-alt));
 }
 
 .a2ui-metric-label {
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
   color: var(--text-soft);
 }
 
 .a2ui-metric-value {
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 700;
   line-height: 1.2;
   letter-spacing: -0.02em;
@@ -2931,9 +3018,10 @@ html.view-chat .main-content {
   max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .a2ui-table {
@@ -2946,7 +3034,7 @@ html.view-chat .main-content {
 .a2ui-table td {
   text-align: left;
   padding: 9px 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
   min-width: 72px;
 }
@@ -3010,11 +3098,22 @@ html.view-chat .main-content {
   min-height: 38px;
   padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 78%, transparent);
   background: var(--surface);
   color: var(--text);
   font: inherit;
   font-size: 13.5px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.a2ui-input:hover {
+  border-color: var(--border-strong);
+}
+
+.a2ui-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+  outline: none;
 }
 
 .a2ui-checkbox {
@@ -3022,8 +3121,15 @@ html.view-chat .main-content {
   align-items: center;
   gap: 10px;
   min-height: 36px;
+  padding: 3px 6px 3px 2px;
+  border-radius: 8px;
   font-size: 13.5px;
   cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.a2ui-checkbox:hover {
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
 }
 
 .a2ui-checkbox input[type="checkbox"] {
@@ -3041,17 +3147,62 @@ html.view-chat .main-content {
 }
 
 .a2ui-slider {
+  -webkit-appearance: none;
+  appearance: none;
   width: 100%;
   min-height: 32px;
+  background: transparent;
   accent-color: var(--accent);
   cursor: pointer;
 }
 
+.a2ui-slider:focus-visible {
+  outline: none;
+}
+
+.a2ui-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+}
+
+.a2ui-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -6px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  box-shadow: var(--shadow-btn);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.a2ui-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: var(--focus-ring);
+}
+
+.a2ui-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+}
+
+.a2ui-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  box-shadow: var(--shadow-btn);
+}
+
 .a2ui-empty {
-  padding: 14px 12px;
-  border-radius: 8px;
+  padding: 15px 12px;
+  border-radius: 10px;
   border: 1px dashed var(--border);
-  background: var(--surface-alt);
+  background: color-mix(in srgb, var(--surface-alt) 65%, var(--surface));
   color: var(--text-soft);
   font-size: 13px;
   text-align: center;
@@ -3059,7 +3210,7 @@ html.view-chat .main-content {
 
 .a2ui-divider {
   border: 0;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-subtle);
   margin: 4px 0;
 }
 
@@ -3116,8 +3267,9 @@ html.view-chat .main-content {
 
 .chat-composer {
   flex: 0 0 auto;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
+  background: var(--surface-glass);
+  backdrop-filter: blur(10px);
+  border-top: 1px solid var(--border-subtle);
   padding: 6px max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
 }
 
@@ -3183,12 +3335,13 @@ html.kb-open .chat-composer {
   max-height: 128px;
   padding: 8px 14px;
   border-radius: 20px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 78%, transparent);
   background: var(--bg);
   color: var(--text);
   font: inherit;
   line-height: 1.35;
   overflow-y: hidden;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .chat-input::placeholder {
@@ -3203,18 +3356,20 @@ html.kb-open .chat-composer {
   flex: 0 0 auto;
   height: 38px;
   min-height: 38px;
-  padding: 0 14px;
+  padding: 0 15px;
   border-radius: 999px;
-  background: var(--accent);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 12%, var(--accent)), var(--accent));
   border-color: var(--accent);
   color: var(--accent-fg);
   font-weight: 600;
   white-space: nowrap;
+  box-shadow: var(--shadow-btn);
 }
 
 .chat-send-btn:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: linear-gradient(180deg, color-mix(in srgb, #fff 8%, var(--accent-hover)), var(--accent-hover));
   border-color: var(--accent-hover);
+  box-shadow: var(--shadow-sm);
 }
 
 .chat-send-icon {
@@ -3458,11 +3613,11 @@ html.view-chat .toast-container {
   .gen-native-card,
   .gen-widget-card {
     padding: 12px;
-    border-radius: 10px;
+    border-radius: 12px;
   }
 
   .a2ui-card {
-    padding: 10px 12px;
+    padding: 11px 12px;
   }
 
   .a2ui-card-flat {
@@ -3475,7 +3630,7 @@ html.view-chat .toast-container {
   }
 
   .a2ui-metric-value {
-    font-size: 17px;
+    font-size: 18px;
   }
 
   .gen-native-card .kv-list {
@@ -3627,10 +3782,10 @@ html.view-chat .toast-container {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
   min-width: 0;
 }
 
@@ -3654,9 +3809,9 @@ html.view-chat .toast-container {
 .seg-control {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
-  border-radius: 7px;
-  border: 1px solid var(--border-strong);
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
   background: var(--surface-alt);
   gap: 2px;
 }
@@ -3668,9 +3823,10 @@ html.view-chat .toast-container {
   font: inherit;
   font-size: 12px;
   font-weight: 500;
-  padding: 4px 10px;
-  border-radius: 5px;
+  padding: 5px 11px;
+  border-radius: 7px;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .seg-btn:hover {
@@ -3681,7 +3837,7 @@ html.view-chat .toast-container {
   background: var(--surface);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-btn);
 }
 
 /* Compact Attention Strip */
@@ -3689,9 +3845,10 @@ html.view-chat .toast-container {
   display: flex;
   flex-direction: column;
   background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-left: 3px solid var(--warn-text);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-left: 3.5px solid var(--warn-text);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
   margin-bottom: 16px;
   overflow: hidden;
 }
@@ -3702,8 +3859,8 @@ html.view-chat .toast-container {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border-subtle);
   font-size: 13px;
 }
 
@@ -3740,8 +3897,8 @@ html.view-chat .toast-container {
   display: flex;
   flex-direction: column;
   background: var(--surface-alt);
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   min-width: 0;
   max-height: 70vh;
 }
@@ -3810,12 +3967,13 @@ html.view-chat .toast-container {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
   background: var(--surface);
+  box-shadow: var(--shadow-btn);
   min-width: 0;
-  transition: border-color 0.12s ease;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.1s ease;
 }
 
 .kanban-card[onclick],
@@ -3825,6 +3983,13 @@ html.view-chat .toast-container {
 
 .kanban-card:hover {
   border-color: var(--border-strong);
+}
+
+.kanban-card-clickable:hover,
+.kanban-card[onclick]:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
 }
 
 .kanban-card-head {
@@ -3906,7 +4071,7 @@ html.view-chat .toast-container {
   flex-direction: column;
   gap: 4px;
   padding: 12px;
-  border-right: 1px solid var(--border);
+  border-right: 1px solid var(--border-subtle);
   background: var(--surface-alt);
   overflow-y: auto;
 }
@@ -3917,8 +4082,8 @@ html.view-chat .toast-container {
   justify-content: space-between;
   width: 100%;
   text-align: left;
-  padding: 8px 10px;
-  border-radius: 6px;
+  padding: 8px 11px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
@@ -3926,6 +4091,7 @@ html.view-chat .toast-container {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .settings-nav-btn:hover {
@@ -3935,6 +4101,7 @@ html.view-chat .toast-container {
 
 .settings-nav-btn.active {
   background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   color: var(--accent-text);
   font-weight: 600;
 }
@@ -3950,9 +4117,10 @@ html.view-chat .toast-container {
 
 .settings-card {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 13px 15px;
+  box-shadow: var(--shadow-sm);
   min-width: 0;
 }
 
@@ -3989,7 +4157,7 @@ html.view-chat .toast-container {
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 16px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-subtle);
   background: var(--surface);
 }
 
@@ -4143,13 +4311,14 @@ html.view-chat .toast-container {
   max-width: min(240px, 100%);
   min-width: 0;
   overflow: hidden;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
   color: var(--text);
   font-size: 11px;
   cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
 .topic-pill:hover {
@@ -4415,13 +4584,14 @@ html.view-chat .toast-container {
 }
 
 .topic-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 9px 11px;
   background: var(--bg);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
 .topic-card-active {
@@ -4559,19 +4729,22 @@ html.view-chat .toast-container {
   max-width: min(240px, 100%);
   min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--border-strong);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 75%, transparent);
   border-radius: 999px;
-  padding: 2px 8px;
+  padding: 3px 10px;
   background: var(--surface);
   color: var(--text);
   font-size: 11px;
   font-family: var(--font-mono);
   cursor: pointer;
+  box-shadow: var(--shadow-btn);
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
 }
 
 .topic-split-chip:hover {
   border-color: var(--accent);
-  color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .topic-split-origin {
@@ -4609,9 +4782,10 @@ html.view-chat .toast-container {
 }
 
 .chat-activity-item {
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
   background: var(--surface-alt);
+  box-shadow: var(--shadow-sm);
   overflow: hidden;
 }
 
@@ -4805,10 +4979,11 @@ html.view-chat .toast-container {
 
 .tool-steps-disclosure {
   margin: 0 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   background: var(--surface-alt);
-  padding: 6px 10px;
+  box-shadow: var(--shadow-sm);
+  padding: 7px 12px;
 }
 
 .tool-steps-summary {
@@ -4927,8 +5102,8 @@ html.view-chat .toast-container {
 }
 
 .tool-step-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
 }
@@ -5042,10 +5217,11 @@ html.view-chat .toast-container {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
   background: var(--surface-alt);
+  box-shadow: var(--shadow-sm);
 }
 
 .chat-thinking-dots {
@@ -5212,10 +5388,10 @@ html.view-chat .toast-container {
 
 .sandbox-run-card {
   margin-top: 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
   background: var(--surface-alt);
-  padding: 6px 10px;
+  padding: 8px 11px;
 }
 
 .work-sandbox-runs .sandbox-run-card {
@@ -5707,15 +5883,19 @@ html.view-chat .toast-container {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 14px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .inbox-card-waiting {
-  border-left: 3px solid var(--warn);
+  border-left: 3.5px solid var(--warn);
 }
 
 .inbox-card-idle {
-  border-left: 3px solid var(--secondary);
+  border-left: 3.5px solid var(--secondary);
 }
 
 .inbox-card-top {
@@ -5740,7 +5920,11 @@ html.view-chat .toast-container {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
   margin-bottom: 10px;
 }
 
