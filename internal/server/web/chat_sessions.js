@@ -37,6 +37,14 @@ function defaultStorage() {
   }
 }
 
+function defaultNavigator() {
+  try {
+    return typeof navigator !== "undefined" ? navigator : null;
+  } catch {
+    return null;
+  }
+}
+
 function isNodeDescendant(root, target) {
   if (!root || !target) {
     return false;
@@ -55,23 +63,87 @@ function isNodeDescendant(root, target) {
 }
 
 /**
- * Validate external deep-link URLs (only https:// and ssh:// schemes with a non-empty host are allowed).
+ * Detect client OS platform for provider deep links (handles iPadOS desktop-mode UA).
+ */
+export function detectClientPlatform(nav = defaultNavigator()) {
+  if (!nav || typeof nav !== "object") {
+    return "other";
+  }
+  const ua = String(nav.userAgent || "");
+  const plat = String(nav.platform || "");
+  const maxTouch = Number(nav.maxTouchPoints || 0);
+  if (/Android/i.test(ua)) {
+    return "android";
+  }
+  if (/iPad|iPhone|iPod/i.test(ua) || ((/Macintosh|MacIntel/i.test(ua) || /MacIntel/i.test(plat)) && maxTouch > 1)) {
+    return "ios";
+  }
+  if (/Macintosh|Mac OS X|MacIntel/i.test(ua) || /Mac/i.test(plat)) {
+    return "macos";
+  }
+  return "other";
+}
+
+function hasControlChars(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate external deep-link URLs (https://, ssh://, rexpocket://open, and rex://).
  */
 export function sanitizeExternalHref(raw) {
   const trimmed = String(raw || "").trim();
-  if (!trimmed) {
+  if (!trimmed || hasControlChars(trimmed)) {
     return "";
   }
   try {
     const u = new URL(trimmed);
     const proto = String(u.protocol || "").toLowerCase();
-    if ((proto !== "https:" && proto !== "ssh:") || !u.hostname) {
-      return "";
+    if (proto === "https:" || proto === "ssh:") {
+      return u.hostname ? u.toString() : "";
     }
-    return u.toString();
+    if (proto === "rexpocket:") {
+      return u.hostname.toLowerCase() === "open" ? u.toString() : "";
+    }
+    if (proto === "rex:") {
+      return u.toString();
+    }
+    return "";
   } catch {
     return "";
   }
+}
+
+/**
+ * Build a sanitized rexpocket://open deep-link URL targeting a host/session/block.
+ */
+export function buildRexPocketHref({ host = "", device = "", session = "", block = "" } = {}) {
+  const h = String(host || "").trim();
+  const d = String(device || "").trim();
+  const s = String(session || "").trim();
+  const b = String(block || "").trim();
+  const targetHost = h || d;
+  if (!targetHost) {
+    return "";
+  }
+  const params = new URLSearchParams();
+  params.set("host", targetHost);
+  if (d && d !== targetHost) {
+    params.set("device", d);
+  }
+  if (s) {
+    params.set("session", s);
+  }
+  if (b) {
+    params.set("block", b);
+  }
+  return sanitizeExternalHref(`rexpocket://open?${params.toString()}`);
 }
 
 function buildSSHAttachCommand(session, deviceHost) {
@@ -86,24 +158,49 @@ function buildSSHAttachCommand(session, deviceHost) {
   return `ssh ${host} -t 'fleet session ${cliHarness} attach ${target}'`;
 }
 
+function buildRexAppLink(platform, rexPocketUrl, rexAppUrl) {
+  if (platform === "android") {
+    return { appUrl: rexPocketUrl, appLabel: rexPocketUrl ? "RexPocket ↗" : "", appName: "RexPocket" };
+  }
+  if (platform === "ios" || platform === "macos") {
+    return { appUrl: rexAppUrl, appLabel: "Rex ↗", appName: "Rex" };
+  }
+  return { appUrl: rexPocketUrl, appLabel: rexPocketUrl ? "RexPocket ↗" : "", appName: "Rex / RexPocket" };
+}
+
 /**
  * Resolve provider-specific Open-in-App deep link and fallback attach metadata.
  */
-export function resolveSessionDeepLink(session, deviceIPMap = {}) {
+export function resolveSessionDeepLink(session, deviceIPMap = {}, opts = {}) {
   const s = session || {};
   const caps = sessionCaps(s);
   const remoteUI = String(caps.remote_ui || "none").trim().toLowerCase();
+  const platform = String((opts && opts.platform) || detectClientPlatform()).trim().toLowerCase();
+  const backend = String(s.backend || "").trim().toLowerCase();
   const device = String(s.device || "").trim();
   const deviceIP = String((deviceIPMap && deviceIPMap[device]) || "").trim();
   const sshHref = deviceIP ? sanitizeExternalHref(`ssh://${deviceIP}`) : "";
   const sshAttachCmd = buildSSHAttachCommand(s, deviceIP || device);
   const remoteURL = sanitizeExternalHref(s.remote_url);
+  const rexHost = deviceIP || device;
+  const rexSession = String(s.rex_session || "").trim();
+  const rexBlock = String(s.rex_block || "").trim();
+  const rexPocketUrl = buildRexPocketHref({ host: rexHost, device, session: rexSession, block: rexBlock });
+  const rexAppUrl = sanitizeExternalHref("rex://");
+  const hasRexMetadata = remoteUI === "rex_terminal" || (backend === "rex" && Boolean(rexHost || rexSession || rexBlock));
+  const rexTarget = hasRexMetadata
+    ? { host: rexHost, device, session: rexSession, block: rexBlock, rexPocketUrl, rexAppUrl }
+    : null;
+  const rexAppLink = rexTarget ? buildRexAppLink(platform, rexPocketUrl, rexAppUrl) : { appUrl: "", appLabel: "" };
 
   switch (remoteUI) {
     case "antigravity_app_web":
       return {
         kind: "web",
+        platform,
         label: "Antigravity ↗",
+        appUrl: "",
+        appLabel: "",
         url: remoteURL || "https://antigravity.google.com",
         copyText: String(s.full_raw_id || s.title || s.name || s.session_id || "").trim(),
         hint: "Opens Antigravity App/Web (conversation ID copied on fallback).",
@@ -112,40 +209,57 @@ export function resolveSessionDeepLink(session, deviceIPMap = {}) {
     case "claude_remote_control":
       return {
         kind: "web",
+        platform,
         label: remoteURL ? "Claude RC ↗" : "Claude Code ↗",
+        appUrl: rexAppLink.appUrl,
+        appLabel: rexAppLink.appLabel,
         url: remoteURL || "https://claude.ai/code",
         copyText: sshAttachCmd,
         hint: remoteURL
-          ? "Opens captured Claude Remote Control session link (routes to Claude app on Android)."
+          ? "Opens captured Claude Remote Control session link (routes to Claude app on Android/iOS)."
           : "Opens claude.ai/code Remote Control list (session URL pending capture).",
-        rexTarget: null,
+        rexTarget,
       };
     case "codex_remote_control":
       return {
         kind: "web",
+        platform,
         label: "Codex RC ↗",
+        appUrl: rexAppLink.appUrl,
+        appLabel: rexAppLink.appLabel,
         url: remoteURL || "https://chatgpt.com",
         copyText: sshAttachCmd,
         hint: "Opens ChatGPT / Codex Remote Control.",
-        rexTarget: null,
+        rexTarget,
       };
-    case "rex_terminal":
+    case "rex_terminal": {
+      let hint = "Open in Rex / RexPocket or copy SSH attach command.";
+      if (platform === "android") {
+        hint = "Opens host & session in RexPocket (requires rexpocket:// intent filter) or copy SSH attach.";
+      } else if (platform === "ios") {
+        hint = "Opens the official Rex app on iPad/iOS (no session URL path yet; select host & session below).";
+      } else if (platform === "macos") {
+        hint = "Opens the official Rex app on macOS, or copy the SSH attach command.";
+      }
       return {
         kind: "terminal",
-        label: "RexPocket / SSH",
+        platform,
+        label: platform === "android" ? "RexPocket" : platform === "ios" ? "Rex" : "Rex / SSH",
+        appUrl: rexAppLink.appUrl,
+        appLabel: rexAppLink.appLabel,
         url: sshHref,
         copyText: sshAttachCmd,
-        hint: "Open host & session in RexPocket (or copy SSH attach command).",
-        rexTarget: {
-          host: deviceIP || device,
-          session: String(s.rex_session || "").trim(),
-          block: String(s.rex_block || "").trim(),
-        },
+        hint,
+        rexTarget,
       };
+    }
     default:
       return {
         kind: "terminal",
+        platform,
         label: "Attach",
+        appUrl: "",
+        appLabel: "",
         url: sshHref,
         copyText: sshAttachCmd,
         hint: "Copy SSH attach command or open ssh:// URI.",
@@ -323,7 +437,9 @@ export function createSessionsDrawerPane({
   onSpawnToggleChange = null,
   signal = null,
   storage = defaultStorage(),
+  platform = "",
 } = {}) {
+  const resolvedPlatform = String(platform || detectClientPlatform()).trim().toLowerCase();
   let sessions = [];
   let closedSessions = [];
   let loadedOnce = false;
@@ -335,6 +451,8 @@ export function createSessionsDrawerPane({
   let spawnMeta = null;
   let spawnMetaPromise = null;
   let deviceIPMap = {};
+  let deviceIPsLoaded = false;
+  let deviceIPsPromise = null;
   let stateFilter = "all";
   let filterQuery = "";
   let activeReplyID = "";
@@ -380,6 +498,44 @@ export function createSessionsDrawerPane({
     onBadgeChange({ count: summary.sessionsCount, tone: summary.sessionsTone, sessions: loadedOnce ? sessions : null });
   };
 
+  const mergeDeviceIPs = (devRes) => {
+    const nextIPs = {};
+    for (const d of (devRes && devRes.devices) || []) {
+      if (d && d.name && d.ip) {
+        nextIPs[d.name] = d.ip;
+      }
+    }
+    const prevKeys = Object.keys(deviceIPMap);
+    const nextKeys = Object.keys(nextIPs);
+    const changed =
+      prevKeys.length !== nextKeys.length || nextKeys.some((k) => deviceIPMap[k] !== nextIPs[k]);
+    deviceIPMap = nextIPs;
+    deviceIPsLoaded = true;
+    return changed;
+  };
+
+  const loadDeviceIPs = async () => {
+    if (deviceIPsLoaded) {
+      return deviceIPMap;
+    }
+    if (deviceIPsPromise) {
+      return deviceIPsPromise;
+    }
+    deviceIPsPromise = api("GET", "/v1/devices", undefined, { signal })
+      .then((devRes) => {
+        const changed = mergeDeviceIPs(devRes);
+        if (changed && loadedOnce && !isTypingInList()) {
+          scheduleRender();
+        }
+        return deviceIPMap;
+      })
+      .catch(() => deviceIPMap)
+      .finally(() => {
+        deviceIPsPromise = null;
+      });
+    return deviceIPsPromise;
+  };
+
   const loadSpawnMeta = async (force = false) => {
     if (spawnMeta && !force) {
       return spawnMeta;
@@ -393,13 +549,7 @@ export function createSessionsDrawerPane({
       fetchPathsCatalog("", { signal }),
     ])
       .then(([provRes, devRes, pathsCatalog]) => {
-        const nextIPs = {};
-        for (const d of (devRes && devRes.devices) || []) {
-          if (d && d.name && d.ip) {
-            nextIPs[d.name] = d.ip;
-          }
-        }
-        deviceIPMap = nextIPs;
+        mergeDeviceIPs(devRes);
         spawnMeta = { provRes: provRes || {}, devRes: devRes || {}, pathsCatalog: pathsCatalog || {} };
         return spawnMeta;
       })
@@ -720,10 +870,48 @@ export function createSessionsDrawerPane({
     return ok;
   };
 
+  const openRexAppNotice = (linkInfo) => {
+    if (!linkInfo || !linkInfo.appUrl || !linkInfo.appUrl.startsWith("rex://")) {
+      return;
+    }
+    const rex = linkInfo.rexTarget;
+    if (rex && rex.session) {
+      void copyText(rex.session);
+      toast(`Opening Rex — ${rex.session} on ${rex.host || "host"}`, "ok");
+    } else {
+      toast(`Opening Rex on ${(rex && rex.host) || "host"}`, "ok");
+    }
+  };
+
   const renderAttachBox = (ag, linkInfo) => {
+    const rex = linkInfo.rexTarget;
+    const appBtn = linkInfo.appUrl
+      ? el("a", {
+          href: linkInfo.appUrl,
+          className: "btn btn-sm btn-primary",
+          text: linkInfo.appLabel || "Open ↗",
+          title: linkInfo.hint,
+          onclick: (ev) => {
+            ev.stopPropagation();
+            openRexAppNotice(linkInfo);
+          },
+        })
+      : null;
+    const copySessionBtn =
+      rex && rex.session
+        ? el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Copy Session",
+            onclick: async (ev) => {
+              ev.stopPropagation();
+              await copyText(rex.session, copySessionBtn);
+            },
+          })
+        : null;
     const copyBtn = el("button", {
       type: "button",
-      className: "btn btn-sm btn-primary",
+      className: appBtn ? "btn btn-sm" : "btn btn-sm btn-primary",
       text: "Copy SSH",
       onclick: async (ev) => {
         ev.stopPropagation();
@@ -738,7 +926,12 @@ export function createSessionsDrawerPane({
           onclick: (ev) => ev.stopPropagation(),
         })
       : null;
-    const rex = linkInfo.rexTarget;
+    let hostPrefix = "Rex / RexPocket host";
+    if (linkInfo.platform === "ios" || linkInfo.platform === "macos") {
+      hostPrefix = "Rex host";
+    } else if (linkInfo.platform === "android") {
+      hostPrefix = "RexPocket host";
+    }
     return el(
       "div",
       { className: "session-attach-box" },
@@ -747,13 +940,13 @@ export function createSessionsDrawerPane({
         ? el(
             "div",
             { className: "mono small mt-1" },
-            `RexPocket host: ${rex.host || "-"}`,
+            `${hostPrefix}: ${rex.host || "-"}`,
             rex.session ? ` · session: ${rex.session}` : "",
             rex.block ? ` · block: ${rex.block}` : "",
           )
         : null,
       el("pre", { className: "code-block small mt-1", text: linkInfo.copyText }),
-      el("div", { className: "actions-row mt-1" }, copyBtn, sshBtn),
+      el("div", { className: "actions-row mt-1" }, appBtn, copySessionBtn, copyBtn, sshBtn),
     );
   };
 
@@ -763,7 +956,7 @@ export function createSessionsDrawerPane({
     const stBadge = formatAttentionStateBadge(ag.state);
     const repoLabel = ag.repo ? `${ag.repo}${ag.branch ? `@${ag.branch}` : ""}` : ag.cwd || "";
     const preview = formatSessionLatestText(ag);
-    const linkInfo = resolveSessionDeepLink(ag, deviceIPMap);
+    const linkInfo = resolveSessionDeepLink(ag, deviceIPMap, { platform: resolvedPlatform });
     const fuHint = formatFollowUpHint(ag);
     const remoteApproveOK = isWait && canRemoteApproveAgent(ag);
 
@@ -879,27 +1072,41 @@ export function createSessionsDrawerPane({
         }),
       );
     } else if (!isClosed) {
-      const attachOpen = activeAttachID === ag.session_id;
-      actionsRow.appendChild(
-        el("button", {
-          type: "button",
-          className: `btn btn-sm${attachOpen ? " active" : ""}`,
-          text: linkInfo.label,
-          title: linkInfo.hint,
-          onclick: async (ev) => {
-            ev.stopPropagation();
-            activeAttachID = attachOpen ? "" : ag.session_id;
-            if (!attachOpen && !spawnMeta) {
-              try {
-                await loadSpawnMeta();
-              } catch {
-                // Non-fatal: still display fallback attach command without IP.
+      const hasDirectRexApp =
+        linkInfo.appUrl &&
+        (linkInfo.platform === "android" || linkInfo.platform === "ios" || linkInfo.platform === "macos");
+      if (hasDirectRexApp) {
+        actionsRow.appendChild(
+          el("a", {
+            href: linkInfo.appUrl,
+            className: "btn btn-sm",
+            text: linkInfo.appLabel || linkInfo.label,
+            title: linkInfo.hint,
+            onclick: (ev) => {
+              ev.stopPropagation();
+              openRexAppNotice(linkInfo);
+            },
+          }),
+        );
+      } else {
+        const attachOpen = activeAttachID === ag.session_id;
+        actionsRow.appendChild(
+          el("button", {
+            type: "button",
+            className: `btn btn-sm${attachOpen ? " active" : ""}`,
+            text: linkInfo.label,
+            title: linkInfo.hint,
+            onclick: async (ev) => {
+              ev.stopPropagation();
+              activeAttachID = attachOpen ? "" : ag.session_id;
+              if (!attachOpen && !deviceIPsLoaded) {
+                await loadDeviceIPs();
               }
-            }
-            renderList();
-          },
-        }),
-      );
+              renderList();
+            },
+          }),
+        );
+      }
     }
 
     const detailsOpen = expandedDetailIDs.has(ag.session_id);
@@ -1048,6 +1255,7 @@ export function createSessionsDrawerPane({
         "div",
         { className: "session-details-box" },
         questionAnswerRow,
+        !isClosed && (linkInfo.rexTarget || linkInfo.kind === "terminal") ? renderAttachBox(ag, linkInfo) : null,
         lastText ? el("pre", { className: "code-block small mt-1", text: lastText }) : null,
         el(
           "div",
@@ -1214,6 +1422,9 @@ export function createSessionsDrawerPane({
     loadError = "";
     if (!loadedOnce) {
       renderList();
+    }
+    if (!deviceIPsLoaded && Object.keys(deviceIPMap).length === 0) {
+      void loadDeviceIPs();
     }
     try {
       const query = includeClosed ? "?include_closed=true" : "";
