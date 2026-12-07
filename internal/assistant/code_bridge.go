@@ -142,6 +142,7 @@ type codeToolBridge struct {
 	srv       *http.Server
 	sem       chan struct{}
 	callCount atomic.Int32
+	callSeq   atomic.Int64
 	closedCh  chan struct{}
 	closeOnce sync.Once
 	callWG    sync.WaitGroup
@@ -381,6 +382,11 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	argsJSON := string(argsBytes)
 	callID := randomHexID("cc")
 
+	seq, stepKey, cachedVal, cachedErr, hit := b.prepareDurableBridgedCall(canonicalName, argsJSON)
+	if hit {
+		return cachedVal, cachedErr
+	}
+
 	execCtx, execCancel := context.WithCancel(reqCtx)
 	defer execCancel()
 	go func() {
@@ -411,15 +417,66 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 
 	var bErr *codeBridgeErr
 	if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
-		outStr, bErr = b.waitForLiveApproval(execCtx, aprErr, &localCtx)
-		execErr = nil
+		outStr, bErr = b.waitForLiveApproval(execCtx, aprErr, &localCtx, stepKey)
 	} else if execErr != nil {
 		bErr = &codeBridgeErr{status: http.StatusBadRequest, code: "tool_error", message: execErr.Error()}
 	}
 
 	durMs := time.Since(started).Milliseconds()
-	b.recordToolDone(callID, canonicalName, argsJSON, outStr, durMs, bErr)
+	step := b.recordToolDone(callID, canonicalName, argsJSON, outStr, durMs, bErr)
+	return b.finishBridgedCall(reqCtx, seq, stepKey, canonicalName, argsJSON, outStr, step, localWidgets, localMedia, bErr)
+}
 
+func (b *codeToolBridge) prepareDurableBridgedCall(canonicalName, argsJSON string) (int, string, any, *codeBridgeErr, bool) {
+	if b.tctx == nil || b.tctx.RunID == "" || b.eng == nil || b.eng.store == nil {
+		return 0, "", nil, nil, false
+	}
+	seq := int(b.callSeq.Add(1))
+	stepKey := fmt.Sprintf("%s:%d", cmp.Or(b.tctx.ParentCallID, "code"), seq)
+	if cached, ok := b.lookupCachedCodeCall(b.tctx.RunID, b.tctx.RunRound, stepKey, canonicalName, argsJSON); ok {
+		b.tctx.appendStep(cached.Step)
+		b.mu.Lock()
+		b.toolsUsed = appendUniqueStringSliceItem(b.toolsUsed, canonicalName)
+		if len(cached.Widgets) > 0 {
+			b.widgets = append(b.widgets, cached.Widgets...)
+		}
+		b.mu.Unlock()
+		if cached.ErrMessage != "" {
+			return seq, stepKey, nil, &codeBridgeErr{
+				status:     cmp.Or(cached.ErrStatus, http.StatusBadRequest),
+				code:       cmp.Or(cached.ErrCode, "tool_error"),
+				message:    cached.ErrMessage,
+				approvalID: cached.ApprovalID,
+				note:       cached.Note,
+			}, true
+		}
+		return seq, stepKey, decodeCodeToolOutputValue(cached.Shaped), nil, true
+	}
+	if intentBytes, mErr := json.Marshal(codeCallIntentPayload{ToolName: canonicalName, Arguments: argsJSON}); mErr == nil {
+		_ = b.eng.store.RecordRunStep(RunStep{
+			RunID:          b.tctx.RunID,
+			Round:          b.tctx.RunRound,
+			Seq:            seq,
+			Kind:           RunStepCodeCallIntent,
+			CallID:         stepKey,
+			ToolName:       canonicalName,
+			ReplayPolicy:   toolReplayPolicy(canonicalName, argsJSON),
+			PayloadJSON:    string(intentBytes),
+			IdempotencyKey: fmt.Sprintf("%s:%d:%s", b.tctx.RunID, b.tctx.RunRound, stepKey),
+		})
+	}
+	return seq, stepKey, nil, nil, false
+}
+
+func (b *codeToolBridge) finishBridgedCall(
+	reqCtx context.Context,
+	seq int,
+	stepKey, canonicalName, argsJSON, outStr string,
+	step ToolStep,
+	localWidgets []WidgetPayload,
+	localMedia []ContentPart,
+	bErr *codeBridgeErr,
+) (any, *codeBridgeErr) {
 	b.mu.Lock()
 	b.toolsUsed = appendUniqueStringSliceItem(b.toolsUsed, canonicalName)
 	if len(localWidgets) > 0 {
@@ -428,8 +485,12 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	if len(localMedia) > 0 {
 		appendVisionMediaParts(&b.media, localMedia)
 	}
+	shouldPersist := stepKey != "" && reqCtx.Err() == nil && !b.eng.isStopping()
 	if bErr != nil {
 		b.mu.Unlock()
+		if shouldPersist {
+			b.persistCodeCallResult(seq, stepKey, canonicalName, argsJSON, "", step, localWidgets, bErr)
+		}
 		return nil, bErr
 	}
 	var unwrappedMedia []ContentPart
@@ -438,8 +499,62 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 		appendVisionMediaParts(&b.media, unwrappedMedia)
 	}
 	b.mu.Unlock()
-
+	if shouldPersist {
+		b.persistCodeCallResult(seq, stepKey, canonicalName, argsJSON, shaped, step, localWidgets, nil)
+	}
 	return decodeCodeToolOutputValue(shaped), nil
+}
+
+func (b *codeToolBridge) lookupCachedCodeCall(runID string, round int, stepKey, toolName, argsJSON string) (codeCallResultPayload, bool) {
+	steps, err := b.eng.store.ListRunSteps(runID)
+	if err != nil {
+		return codeCallResultPayload{}, false
+	}
+	for _, st := range steps {
+		if st.Round != round || st.Kind != RunStepCodeCallResult || st.CallID != stepKey {
+			continue
+		}
+		var res codeCallResultPayload
+		if json.Unmarshal([]byte(st.PayloadJSON), &res) == nil && res.ToolName == toolName && res.Arguments == argsJSON {
+			return res, true
+		}
+	}
+	return codeCallResultPayload{}, false
+}
+
+func (b *codeToolBridge) persistCodeCallResult(seq int, stepKey, toolName, argsJSON, shaped string, step ToolStep, widgets []WidgetPayload, bErr *codeBridgeErr) {
+	if b.tctx == nil || b.tctx.RunID == "" || b.eng == nil || b.eng.store == nil {
+		return
+	}
+	payload := codeCallResultPayload{
+		ToolName:  toolName,
+		Arguments: argsJSON,
+		Shaped:    shaped,
+		Step:      step,
+		Widgets:   widgets,
+	}
+	if bErr != nil {
+		payload.ErrCode = bErr.code
+		payload.ErrMessage = bErr.message
+		payload.ErrStatus = bErr.status
+		payload.ApprovalID = bErr.approvalID
+		payload.Note = bErr.note
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_ = b.eng.store.RecordRunStep(RunStep{
+		RunID:          b.tctx.RunID,
+		Round:          b.tctx.RunRound,
+		Seq:            seq,
+		Kind:           RunStepCodeCallResult,
+		CallID:         stepKey,
+		ToolName:       toolName,
+		ReplayPolicy:   toolReplayPolicy(toolName, argsJSON),
+		PayloadJSON:    string(raw),
+		IdempotencyKey: fmt.Sprintf("%s:%d:%s", b.tctx.RunID, b.tctx.RunRound, stepKey),
+	})
 }
 
 func decodeCodeToolOutputValue(shaped string) any {
@@ -494,9 +609,9 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 	})
 }
 
-func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr string, durMs int64, bErr *codeBridgeErr) {
+func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr string, durMs int64, bErr *codeBridgeErr) ToolStep {
 	if b.tctx == nil {
-		return
+		return ToolStep{}
 	}
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
@@ -567,6 +682,7 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 			"tool_calls":     toolCount,
 		},
 	})
+	return step
 }
 
 func (b *codeToolBridge) codeApprovalTimeout() time.Duration {
@@ -637,7 +753,7 @@ func (b *codeToolBridge) restoreActiveRunAfterApproval() {
 	})
 }
 
-func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approvalRequiredError, localCtx *toolExecContext) (string, *codeBridgeErr) {
+func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approvalRequiredError, localCtx *toolExecContext, stepKey string) (string, *codeBridgeErr) {
 	var pausedTimers []*pausableTimer
 	if b.timer != nil {
 		b.timer.Pause()
@@ -663,6 +779,9 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 		apr, err := b.eng.store.CreateApproval(Approval{
 			ChannelID:  b.tctx.ChannelID,
 			TopicID:    b.tctx.TopicID,
+			RunID:      b.tctx.RunID,
+			RunRound:   b.tctx.RunRound,
+			CallID:     stepKey,
 			ToolName:   curApr.ToolName,
 			ServerName: curApr.ServerName,
 			ArgsJSON:   curApr.ArgsJSON,
@@ -726,6 +845,14 @@ func (b *codeToolBridge) awaitSingleApproval(ctx context.Context, apr Approval) 
 			}
 		}
 	case <-ctx.Done():
+		if b.eng != nil && b.eng.isStopping() {
+			return codeApprovalDecision{}, &codeBridgeErr{
+				status:     http.StatusRequestTimeout,
+				code:       "interrupted",
+				approvalID: apr.ID,
+				message:    fmt.Sprintf("approval %s interrupted by daemon shutdown", apr.ID),
+			}
+		}
 		if updated, err := b.eng.store.DecideApproval(apr.ID, false, "cancelled"); err == nil {
 			b.eng.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: updated.ChannelID, TopicID: updated.TopicID, Data: updated})
 			b.eng.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: updated.ChannelID, TopicID: updated.TopicID})

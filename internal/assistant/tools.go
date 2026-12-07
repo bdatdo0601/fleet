@@ -164,6 +164,9 @@ type toolExecContext struct {
 	Source          string
 	Model           string
 	Round           int
+	RunID           string
+	RunRound        int
+	ParentCallID    string
 	Config          Config
 	BypassHITL      bool
 	SandboxMode     string
@@ -196,6 +199,7 @@ type approvalRequiredError struct {
 	Summary    string
 	RiskLevel  string
 	ArgsJSON   string
+	CallID     string
 }
 
 func (e *approvalRequiredError) Error() string { return "approval required: " + e.Summary }

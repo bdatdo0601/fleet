@@ -2,7 +2,7 @@
 
 Investigation and architectural proposal for crash-recoverable agent execution in Fleet (`internal/assistant`), modeled after `@earendil-works/pi-durable` (`earendil-works/pi`), plus findings on the `maxToolRounds` (`1000`) boundary.
 
-> **Status:** Proposal-only for full crash-recoverable turn durability (Task 2). A targeted, safe UX and context-preservation improvement for `maxToolRounds` (`1000`) was implemented alongside this document (Task 3).
+> **Status:** **Implemented (Phases 1–4 + crash-loop `restart_count` protection)** in `internal/assistant/store_runs.go`, `internal/assistant/durable.go`, `internal/assistant/engine.go`, `internal/assistant/code_bridge.go`, and `internal/assistant/store.go`.
 
 ---
 
@@ -67,51 +67,59 @@ Fleet already persists coarse-grained queue, conversation, and feature state in 
 
 ---
 
-## 4. Proposed Design: Durable Turns in Fleet
+## 4. Implemented Design: Crash-Only Durable Turns in Fleet
 
-Rather than overloading `assistant_messages`, add a lightweight run ledger in `assistant.db` modeled on `pi-durable`'s separation of **run execution state** from **user-visible chat messages**.
+Rather than overloading `assistant_messages`, Fleet uses a dedicated run ledger in `assistant.db` modeled on `pi-durable`'s separation of **run execution state** from **user-visible chat messages**. All recovery is crash-only: `fleet sync` restarts, `SIGTERM`, `SIGKILL`, and power loss share the exact same startup recovery path with no external coordination.
 
-### 4.1 Schema Additions (`internal/assistant/store.go`)
+### 4.1 Schema (`internal/assistant/store_runs.go`, `internal/assistant/store.go`)
 
 1. **`assistant_runs` (one row per inbox execution / logical turn):**
-   - `id TEXT PRIMARY KEY` (UUID), `inbox_event_id INTEGER NOT NULL UNIQUE`, `channel_id TEXT NOT NULL`, `topic_id TEXT NOT NULL DEFAULT ''`, `context_epoch INTEGER NOT NULL`.
-   - `status TEXT NOT NULL` (`running` | `waiting_approval` | `completed` | `failed` | `cancelled` | `paused_limit`).
-   - `model TEXT NOT NULL`, `round INTEGER NOT NULL DEFAULT 0`, `last_message_id INTEGER NOT NULL DEFAULT 0`.
-   - `usage_json TEXT NOT NULL DEFAULT '{}'`, `notes_json TEXT NOT NULL DEFAULT '[]'`, `reasoning TEXT NOT NULL DEFAULT ''`.
+   - `id TEXT PRIMARY KEY` (`run-...`), `inbox_event_id INTEGER NOT NULL UNIQUE`, `channel_id TEXT NOT NULL`, `topic_id TEXT NOT NULL DEFAULT ''`, `context_epoch INTEGER NOT NULL DEFAULT 1`.
+   - `status TEXT NOT NULL` (`running` | `waiting_approval` | `paused_limit` | `completed` | `failed` | `cancelled`).
+   - `model TEXT NOT NULL`, `round INTEGER NOT NULL DEFAULT 0`, `restart_count INTEGER NOT NULL DEFAULT 0`.
+   - `usage_json`, `notes_json`, `reasoning`, `widgets_json`, `last_ui_text`, `topic_resolved`.
    - `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`.
 
 2. **`assistant_run_steps` (append-only per-round & per-tool checkpoint log):**
    - `id INTEGER PRIMARY KEY AUTOINCREMENT`, `run_id TEXT NOT NULL`, `round INTEGER NOT NULL`, `seq INTEGER NOT NULL`.
-   - `kind TEXT NOT NULL` (`assistant_calls` | `tool_intent` | `tool_result` | `media_user` | `partial_text`).
+   - `kind TEXT NOT NULL` (`assistant_calls` | `tool_intent` | `tool_result` | `code_call_intent` | `code_call_result`).
    - `call_id TEXT NOT NULL DEFAULT ''`, `tool_name TEXT NOT NULL DEFAULT ''`, `replay_policy TEXT NOT NULL DEFAULT 'unsafe'` (`safe` | `unsafe`).
    - `payload_json TEXT NOT NULL` (assistant `content` + `tool_calls`, validated args, or shaped tool result / error).
    - `idempotency_key TEXT NOT NULL DEFAULT ''` (`run_id + ":" + round + ":" + call_id`).
    - `UNIQUE(run_id, round, kind, call_id)`.
 
-### 4.2 Execution & Recovery Flow (`internal/assistant/engine.go`)
+3. **Approval linkage (`assistant_approvals`):**
+   - Additive columns `run_id TEXT NOT NULL DEFAULT ''`, `run_round INTEGER NOT NULL DEFAULT 0`, and `call_id TEXT NOT NULL DEFAULT ''` migrated via `migrateRunsSchema`.
 
-1. **Turn Start / Resume (`runAgentTurn`):**
-   - Look up an active/paused `assistant_runs` row for `ev.ID` (or `opts.ResumeRunID`).
-   - If resuming: rebuild `msgs` by combining `prepareTurnMessages(...)` with all ordered `assistant_calls` and `tool_result` rows from `assistant_run_steps`, restore `totalUsage`, `turnSteps`, `turnNotes`, `turnReasoning`, and continue from `round = run.Round + 1`.
-   - If a `tool_intent` row has no matching `tool_result` row:
-     - If `replay_policy == "safe"`, re-execute the tool call using its stored validated arguments.
-     - If `replay_policy == "unsafe"`, synthesize a deterministic tool result (`{"error":"interrupted by daemon restart before completion; may have partially executed"}`) so the model sees the interruption and does not silently double-mutate external state.
-2. **Per-Round Checkpointing:**
-   - When `streamTurnRound` returns tool calls (`len(turn.ToolCalls) > 0`), commit the `assistant_calls` row and `tool_intent` rows (with `replay_policy` resolved from a tool metadata table: read-only `vault_read`, `vault_search`, `fleet_agents`, etc. = `safe`; mutating/MCP/sandbox tools = `unsafe` unless flagged idempotent) **before** invoking `executeToolBatch`.
-   - As each tool in `executeToolBatch` finishes, commit its `tool_result` row immediately (`payload_json` = formatted LLM content + `ToolStep` metadata).
-3. **Approval Pause & Resume (`pauseForApproval` & `handleApprovalResume`):**
-   - Persist `run_id` on `assistant_approvals` (`run_id TEXT NOT NULL DEFAULT ''`) and set `assistant_runs.status = 'waiting_approval'`.
-   - On `handleApprovalResume`, resume from `run_id` so the LLM retains all `1..N-1` rounds of tool context leading up to the approval instead of only `EphemeralToolResult`.
-   - For Code Mode (`code_bridge.go`), persist nested bridged call results keyed by `(run_id, round, parent_call_id, seq)` (mirroring `pi-durable`'s `NestedCallDoc`) and treat Code Mode approval suspension as a restartable pause rather than a live in-memory Go channel wait (or replay completed bridged calls from cache on resume).
-4. **Retention & Compaction:**
-   - Prune `assistant_run_steps` for terminal runs (`completed` / `cancelled`) after a configurable window (e.g., 7 days or when `context_epoch` advances), keeping `paused_limit` / `waiting_approval` runs until resolved or superseded.
+### 4.2 Execution, Replay Policy & Recovery Flow (`internal/assistant/durable.go`, `engine.go`, `code_bridge.go`)
 
-### 4.3 Follow-Up Implementation Plan
+1. **Turn Start, Resume & Crash-Loop Circuit Breaker (`acquireTurnRun`, `runAgentTurn`):**
+   - `CreateOrResumeRun` creates a row for `inbox_event_id` or increments `restart_count` when `RecoverRunningInbox()` requeues an interrupted event.
+   - If `run.Status == "completed"` (crash happened between `AppendMessage`/`FinishRun` and `FinishInbox`), `runAgentTurn` returns immediately without duplicating replies.
+   - If `run.RestartCount >= defaultMaxRunRestarts` (`5`), the run transitions to `failed` and posts a clear crash-loop message so poison turns cannot boot-loop `fleet serve`.
+2. **Per-Round Checkpointing (`checkpointRoundIntents`, `executeSingleToolCall`):**
+   - Before invoking `executeToolBatch`, `RecordRoundIntents` atomically writes `assistant_calls`, one `tool_intent` per call (with `toolReplayPolicy` = `safe` for strictly read-only built-ins and `unsafe` by default), and updated `assistant_runs` state.
+   - Each finished tool writes its `tool_result` row immediately on completion (skipped on `ctx.Err()` / shutdown so unfinished intents remain recoverable).
+3. **Mid-Turn Recovery (`reconstructRunHistory`, `resolveInterruptedRound`):**
+   - Completed rounds rebuild `assistant(tool_calls)` + `tool` pairs into `msgs` without re-executing tools.
+   - For an incomplete round: cached `tool_result` rows act as cache hits; missing `safe` tools rerun automatically; missing `unsafe` tools settle as deterministic `interrupted` tool errors without double-executing side effects.
+   - If pending `assistant_approvals` exist for that `(run_id, round)` (e.g., `code_exec` crashed while awaiting approval), the run marks `waiting_approval` and leaves the approval card live.
+4. **Approval & `maxToolRounds` Continuation (`ReopenRunForResume`, `handleApprovalResume`):**
+   - `pauseForApproval` sets `status = 'waiting_approval'` and saves `run_id`, `run_round`, and `call_id` on `Approval`.
+   - `handleApprovalResume` / `handleMCPElicitationResume` reconstructs prior rounds `1..run_round-1` (plus any completed siblings in `run_round`) before the approval pause marker, while preserving `[approval_result]` and `EphemeralToolResult`.
+   - Reaching `maxToolRounds` sets `status = 'paused_limit'`; a follow-up `"continue"` / `"resume"` / `"keep going"` turn reopens the run and replays up to `maxReplayRoundsOnContinue` (`40`) / `maxReplayPayloadBytes` (`256 KiB`) of prior rounds before the stop summary.
+5. **Code Mode Bridged Call Cache & Shutdown-Safe Approvals (`code_bridge.go`):**
+   - `codeToolBridge.invokeTool` assigns deterministic `stepKey`s (`<parentCallID>:<seq>`), commits `code_call_intent`, caches `code_call_result` on completion, and returns cached results on replay.
+   - `awaitSingleApproval` preserves pending approvals in SQLite when `e.isStopping()` is true (daemon restart/`fleet sync`), only cancelling on explicit user cancellation.
+6. **Retention (`PruneOldRuns`):**
+   - `runSchedulerTick` prunes `assistant_run_steps` for terminal runs older than 24h and terminal `assistant_runs` older than 7d while preserving `running`, `waiting_approval`, and `paused_limit` runs.
 
-- **Phase 1 (Schema + Read/Write Ledger):** Add `assistant_runs` and `assistant_run_steps` tables + `Store` helpers + `replay_policy` classification on tool definitions (`safe` vs `unsafe`).
-- **Phase 2 (Loop Checkpointing & Startup Resume):** Update `runAgentTurn` and `executeToolBatch` to commit `assistant_calls`, `tool_intent`, and `tool_result` per round, and reconstruct `msgs` on `RecoverRunningInbox()`.
-- **Phase 3 (Approval & Limit Continuation):** Link `assistant_approvals.run_id` and `paused_limit` runs so both HITL approval resumes and `maxToolRounds` `"Continue"` turns resume the exact prior `assistant_runs` state (with full prior tool outputs).
-- **Phase 4 (Code Mode Replay Cache):** Cache bridged tool calls in `assistant_run_steps` and convert `codeAprWaiters` to durable park/resume.
+### 4.3 Implementation Phases (Completed)
+
+- **Phase 1 (Schema + Read/Write Ledger):** `assistant_runs`, `assistant_run_steps`, `assistant_approvals` linkage, `restart_count`, and `toolReplayPolicy` (`store_runs.go`, `store.go`, `durable.go`).
+- **Phase 2 (Loop Checkpointing & Startup Resume):** Per-round intent commit, per-tool result checkpointing, and startup `reconstructRunHistory` / `resolveInterruptedRound` (`engine.go`).
+- **Phase 3 (Approval & Limit Continuation):** `waiting_approval` and `paused_limit` reconstruction across restarts (`engine.go`).
+- **Phase 4 (Code Mode Replay Cache):** Bridged call caching + shutdown-safe `code_bridge.go` approval preservation.
 
 ---
 
@@ -130,10 +138,10 @@ In `internal/assistant/engine.go`:
      - `buildChatTurnMessages` (`internal/assistant/prompts.go:527-572`) skips `tool_steps`, `reasoning`, and `sandbox_run` widgets (`prompts.go:570`) and never reads `tool_calls_json` / `tool_call_id`.
      - Consequently, if the user replied `"continue"`, the LLM saw only `"Stopped after reaching max tool rounds (1000)."` with **zero knowledge** of any of the 1000 rounds of tool calls or results.
 
-### 5.2 Small Safe Fix Implemented Now vs Deferred Durable Replay
+### 5.2 Small Safe Fix & Durable Continuation Implemented
 
-- **Implemented now (`internal/assistant/engine.go`):**
-  - Replaced the bare stop string with `buildMaxToolRoundsStopContent` (`engine.go:2662`), which persists the round/tool count, recent progress notes (up to last 3), the last up to 5 tool calls (round, tool name, status, error/summary), and explicit resume instructions. Because this text lives in the persisted `assistant` message's `content`, both the user and the LLM on a follow-up `"continue"` turn see where work stopped.
-  - Attached a 1-tap `Continue` `choices` widget (`buildMaxToolRoundsChoiceWidget`), which renders as an interactive Continue button in `#chat` and Discord and sets `needs_user = true` on autonomous/background topic runs (`turnRequiresUserAttention`, `engine.go:3373`).
-  - Added `TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice` in `internal/assistant/assistant_test.go`.
-- **Deferred (requires Phase 1–3 of §4):** Replaying full 1000-round raw tool outputs across a `Continue` turn without polluting `assistant_messages` requires the `assistant_runs` / `assistant_run_steps` ledger proposed above.
+- **Summary + Continue button (`internal/assistant/engine.go`):**
+  - Replaced the bare stop string with `buildMaxToolRoundsStopContent`, persisting the round/tool count, recent progress notes (up to last 3), the last up to 5 tool calls (round, tool name, status, error/summary), and explicit resume instructions.
+  - Attached a 1-tap `Continue` `choices` widget (`buildMaxToolRoundsChoiceWidget`), which renders as an interactive Continue button in `#chat` and Discord and sets `needs_user = true` on autonomous/background topic runs (`turnRequiresUserAttention`).
+- **Durable raw history replay (`internal/assistant/durable.go`, `engine.go`):**
+  - Reaching `maxToolRounds` marks the run `paused_limit`; replying `"continue"` / `"resume"` / `"keep going"` reopens that run and replays up to `maxReplayRoundsOnContinue` (`40`) / `maxReplayPayloadBytes` (`256 KiB`) of prior `assistant` + `tool` rounds from `assistant_run_steps`.
