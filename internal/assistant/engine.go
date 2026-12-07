@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	maxToolRounds             = 60
+	maxToolRounds             = 1000
 	maxConcurrentWorkers      = 8
 	maxParallelToolCalls      = 12
 	maxConcurrentLocalCompute = 2
