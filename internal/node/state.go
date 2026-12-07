@@ -41,6 +41,8 @@ type persistedSession struct {
 	TranscriptPath  string             `json:"transcript_path,omitempty"`
 	ClaudeSocket    string             `json:"claude_socket,omitempty"`
 	ClaudeToken     string             `json:"claude_token,omitempty"`
+	AgyLSAddress    string             `json:"agy_ls_address,omitempty"`
+	AgyCSRFToken    string             `json:"agy_csrf_token,omitempty"`
 	RexSession      string             `json:"rex_session,omitempty"`
 	RexBlock        string             `json:"rex_block,omitempty"`
 	TmuxPane        string             `json:"tmux_pane,omitempty"`
@@ -140,6 +142,8 @@ func (d *Daemon) loadPersistedSessions() {
 			transcriptPath:  s.TranscriptPath,
 			claudeSocket:    s.ClaudeSocket,
 			claudeToken:     s.ClaudeToken,
+			agyLSAddress:    s.AgyLSAddress,
+			agyCSRFToken:    s.AgyCSRFToken,
 			rexSession:      s.RexSession,
 			rexBlock:        s.RexBlock,
 			tmuxPane:        s.TmuxPane,
@@ -179,6 +183,8 @@ func (d *Daemon) snapshotPersistLocked() (uint64, []byte) {
 			TranscriptPath:  ts.transcriptPath,
 			ClaudeSocket:    ts.claudeSocket,
 			ClaudeToken:     ts.claudeToken,
+			AgyLSAddress:    ts.agyLSAddress,
+			AgyCSRFToken:    ts.agyCSRFToken,
 			RexSession:      ts.rexSession,
 			RexBlock:        ts.rexBlock,
 			TmuxPane:        ts.tmuxPane,

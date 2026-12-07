@@ -43,6 +43,8 @@ type HookEnvelope struct {
 	Title                string            `json:"title,omitempty"`
 	ClaudeSocket         string            `json:"claude_socket,omitempty"`
 	ClaudeToken          string            `json:"claude_token,omitempty"`
+	AgyLSAddress         string            `json:"agy_ls_address,omitempty"`
+	AgyCSRFToken         string            `json:"agy_csrf_token,omitempty"`
 	RexSession           string            `json:"rex_session,omitempty"`
 	RexBlock             string            `json:"rex_block,omitempty"`
 	TmuxPane             string            `json:"tmux_pane,omitempty"`
@@ -83,6 +85,7 @@ type Opts struct {
 	ProbeSocketFn       func(string) bool
 	PIDAliveFn          func(int) bool
 	CheckAgyStatusFn    func(string) (session.AgyConversationStatus, error)
+	DiscoverAgyHubFn    func() (lsAddr, csrfToken string, err error)
 	CheckBgProcsFn      func(harness string, pid int) []string
 	ListAgyAppFn        func() []session.AgyAppSessionInfo
 	CollectArtifactsFn  func(harness, rawID, cwd string) []agents.ArtifactInfo
@@ -538,6 +541,11 @@ func applyHookMetadataLocked(ts *trackedSession, env HookEnvelope) bool {
 	if v := strings.TrimSpace(env.ClaudeSocket); v != "" && (ts.claudeSocket != v || ts.claudeToken != env.ClaudeToken) {
 		ts.claudeSocket = v
 		ts.claudeToken = env.ClaudeToken
+		changed = true
+	}
+	if v := strings.TrimSpace(env.AgyLSAddress); v != "" && (ts.agyLSAddress != v || ts.agyCSRFToken != env.AgyCSRFToken) {
+		ts.agyLSAddress = v
+		ts.agyCSRFToken = env.AgyCSRFToken
 		changed = true
 	}
 	changed = setIfChanged(&ts.rexSession, env.RexSession) || changed

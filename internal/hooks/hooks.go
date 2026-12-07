@@ -443,6 +443,13 @@ func isSubagentLifecycleEvent(harness, event string) bool {
 	return (harness == "claude" || harness == "codex") && (event == "SubagentStart" || event == "SubagentStop")
 }
 
+func hookAgyLSEnv(harness string) (string, string) {
+	if harness != "antigravity" {
+		return "", ""
+	}
+	return strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")), strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+}
+
 // RunHook processes a single lifecycle hook payload from stdin, forwards it to local `fleet node`, and writes harness JSON to stdout.
 func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (int, error) {
 	if !paths.ValidHarness(harness) {
@@ -508,6 +515,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	}
 
 	backend, rexSess, rexBlk, tmuxPane := detectHookBackend(harness)
+	agyLSAddr, agyCSRFToken := hookAgyLSEnv(harness)
 	_ = pushToLocalNode("", node.HookEnvelope{
 		Harness:              harness,
 		Backend:              backend,
@@ -523,6 +531,8 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		Title:                title,
 		ClaudeSocket:         strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")),
 		ClaudeToken:          os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
+		AgyLSAddress:         agyLSAddr,
+		AgyCSRFToken:         agyCSRFToken,
 		RexSession:           rexSess,
 		RexBlock:             rexBlk,
 		TmuxPane:             tmuxPane,

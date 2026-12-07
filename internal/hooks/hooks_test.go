@@ -358,3 +358,50 @@ func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
 		t.Fatalf("unexpected idle_prompt envelope: %+v", env)
 	}
 }
+
+func TestRunHookAntigravityForwardsLSEnvOnlyForAntigravity(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-agy-env-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:54321")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "agy-csrf-secret")
+
+	gotCh := make(chan node.HookEnvelope, 4)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		var env node.HookEnvelope
+		if json.NewDecoder(r.Body).Decode(&env) == nil {
+			gotCh <- env
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	var out bytes.Buffer
+	rc, err := RunHook("antigravity", strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":"agy-env-1","workspacePaths":["/tmp"]}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("antigravity PreInvocation failed: rc=%d err=%v", rc, err)
+	}
+	env := <-gotCh
+	if env.AgyLSAddress != "localhost:54321" || env.AgyCSRFToken != "agy-csrf-secret" {
+		t.Fatalf("expected antigravity LS env forwarded, got addr=%q csrf=%q", env.AgyLSAddress, env.AgyCSRFToken)
+	}
+
+	out.Reset()
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"cl-in-agy-term","cwd":"/tmp"}`), &out, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude SessionStart failed: rc=%d err=%v", rc, err)
+	}
+	env = <-gotCh
+	if env.AgyLSAddress != "" || env.AgyCSRFToken != "" {
+		t.Fatalf("expected non-antigravity hook to omit Agy LS env, got addr=%q csrf=%q", env.AgyLSAddress, env.AgyCSRFToken)
+	}
+}

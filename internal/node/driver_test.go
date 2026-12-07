@@ -3,7 +3,11 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -564,5 +568,191 @@ func TestRespondPendingStaleStateReconciliation(t *testing.T) {
 	evs = drainOutboxEvents()
 	if len(evs) == 0 || evs[len(evs)-1].Session.State != "closed" || evs[len(evs)-1].Session.CloseReason != "reconciled_missing" {
 		t.Fatalf("expected closed/reconciled_missing state_update, got %+v", evs)
+	}
+}
+
+func TestAntigravityFollowUpInjectsLSEnvAndMulticallArgs(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9999")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "stale-env-csrf")
+
+	tmpDir := t.TempDir()
+	recordPath := filepath.Join(tmpDir, "agentapi-calls.jsonl")
+	fakeAgentAPI := filepath.Join(tmpDir, "agentapi")
+	script := `#!/bin/sh
+if [ -z "$ANTIGRAVITY_LS_ADDRESS" ] || [ -z "$ANTIGRAVITY_CSRF_TOKEN" ]; then
+  echo '{"error":"ANTIGRAVITY_LS_ADDRESS is not set"}' >&2
+  exit 1
+fi
+printf '%s|%s|%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$*" >> "` + recordPath + `"
+`
+	if err := os.WriteFile(fakeAgentAPI, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(tmpDir, "state")
+	hubAddr := "127.0.0.1:51317"
+	hubCSRF := "live-hub-csrf"
+	var hubErr error
+
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		AgentAPIBin:         fakeAgentAPI,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		DiscoverAgyHubFn: func() (string, string, error) {
+			return hubAddr, hubCSRF, hubErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. antigravity:app prefers live DiscoverAgyHubFn over stale process & hook env.
+	appID := "11111111-1111-1111-1111-111111111111"
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:      "antigravity",
+		Backend:      agents.BackendApp,
+		Event:        "Stop",
+		RawID:        appID,
+		CWD:          tmpDir,
+		State:        "idle",
+		AgyLSAddress: "127.0.0.1:11111",
+		AgyCSRFToken: "stale-hook-csrf",
+	})
+	res, capErr := d.deliverFollowUp(t.Context(), agents.NodeFollowUpParams{
+		SessionID: "laptop:antigravity:" + appID,
+		Harness:   "antigravity",
+		Backend:   agents.BackendApp,
+		FullRawID: appID,
+		Message:   "check app",
+		Mode:      agents.FollowUpWakeIdle,
+	})
+	if capErr != nil || !res.Accepted || res.Via != "agentapi" {
+		t.Fatalf("expected app follow-up accepted via agentapi, got res=%+v err=%+v", res, capErr)
+	}
+
+	// 2. antigravity:rex prefers hook-captured LS env and persists across restart.
+	rexID := "22222222-2222-2222-2222-222222222222"
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:      "antigravity",
+		Backend:      agents.BackendRex,
+		Event:        "Stop",
+		RawID:        rexID,
+		CWD:          tmpDir,
+		State:        "idle",
+		AgyLSAddress: "127.0.0.1:42424",
+		AgyCSRFToken: "rex-hook-csrf",
+	})
+	d.persistSessions()
+
+	dRestarted, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		AgentAPIBin:         fakeAgentAPI,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		DiscoverAgyHubFn: func() (string, string, error) {
+			return hubAddr, hubCSRF, hubErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dRestarted.loadPersistedSessions()
+
+	res, capErr = dRestarted.deliverFollowUp(t.Context(), agents.NodeFollowUpParams{
+		SessionID: "laptop:antigravity:" + rexID,
+		Harness:   "antigravity",
+		Backend:   agents.BackendRex,
+		FullRawID: rexID,
+		Message:   "check rex",
+		Mode:      agents.FollowUpWakeIdle,
+	})
+	if capErr != nil || !res.Accepted || res.Via != "agentapi" {
+		t.Fatalf("expected rex follow-up accepted via agentapi after restart, got res=%+v err=%+v", res, capErr)
+	}
+
+	// 3. antigravity:rex without hook-captured LS env falls back to DiscoverAgyHubFn.
+	rexFallbackID := "33333333-3333-3333-3333-333333333333"
+	dRestarted.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "antigravity",
+		Backend: agents.BackendRex,
+		Event:   "Stop",
+		RawID:   rexFallbackID,
+		CWD:     tmpDir,
+		State:   "idle",
+	})
+	res, capErr = dRestarted.deliverFollowUp(t.Context(), agents.NodeFollowUpParams{
+		SessionID: "laptop:antigravity:" + rexFallbackID,
+		Harness:   "antigravity",
+		Backend:   agents.BackendRex,
+		FullRawID: rexFallbackID,
+		Message:   "check rex fallback",
+		Mode:      agents.FollowUpWakeIdle,
+	})
+	if capErr != nil || !res.Accepted {
+		t.Fatalf("expected rex fallback follow-up accepted, got res=%+v err=%+v", res, capErr)
+	}
+
+	rawRec, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawRec)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 agentapi invocations, got %d:\n%s", len(lines), string(rawRec))
+	}
+	if !strings.HasPrefix(lines[0], "127.0.0.1:51317|live-hub-csrf|send-message ") {
+		t.Fatalf("expected app follow-up to use live hub env, got %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], "127.0.0.1:42424|rex-hook-csrf|send-message ") {
+		t.Fatalf("expected rex follow-up to use persisted hook env, got %q", lines[1])
+	}
+	if !strings.HasPrefix(lines[2], "127.0.0.1:51317|live-hub-csrf|send-message ") {
+		t.Fatalf("expected rex fallback to use hub env, got %q", lines[2])
+	}
+
+	// 4. When hub, hook, and env are all unavailable, return capability_unavailable cleanly.
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+	hubAddr, hubCSRF, hubErr = "", "", errors.New("antigravity app is not running")
+	noHookID := "44444444-4444-4444-4444-444444444444"
+	_, missingErr := dRestarted.deliverFollowUp(t.Context(), agents.NodeFollowUpParams{
+		SessionID: "laptop:antigravity:" + noHookID,
+		Harness:   "antigravity",
+		Backend:   agents.BackendApp,
+		FullRawID: noHookID,
+		Message:   "should fail",
+		Mode:      agents.FollowUpWakeIdle,
+	})
+	if missingErr == nil || missingErr.Code != agents.ErrCodeCapabilityUnavailable || !strings.Contains(missingErr.Reason, "antigravity app is not running") {
+		t.Fatalf("expected capability_unavailable with hub error reason, got %+v", missingErr)
+	}
+
+	// 5. Verify multicall subcommand insertion for language_server / agy / ANTIGRAVITY_AGENTAPI_EXE.
+	t.Setenv("ANTIGRAVITY_AGENTAPI_EXE", "/opt/agy/ls-bin")
+	if got := agentAPICommandArgs("/Applications/Antigravity.app/Contents/Resources/bin/language_server", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Applications/Antigravity.app/Contents/Resources/bin/language_server", "agentapi", "send-message", "id", "hi"}) {
+		t.Fatalf("unexpected language_server args: %v", got)
+	}
+	if got := agentAPICommandArgs("/usr/local/bin/language_server_macos_arm", "send-message", "id", "hi"); !slices.Equal(got, []string{"/usr/local/bin/language_server_macos_arm", "agentapi", "send-message", "id", "hi"}) {
+		t.Fatalf("unexpected language_server_macos_arm args: %v", got)
+	}
+	if got := agentAPICommandArgs("/Users/datdo/.local/bin/agy", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Users/datdo/.local/bin/agy", "agentapi", "send-message", "id", "hi"}) {
+		t.Fatalf("unexpected agy args: %v", got)
+	}
+	if got := agentAPICommandArgs("/opt/agy/ls-bin", "send-message", "id", "hi"); !slices.Equal(got, []string{"/opt/agy/ls-bin", "agentapi", "send-message", "id", "hi"}) {
+		t.Fatalf("unexpected ANTIGRAVITY_AGENTAPI_EXE args: %v", got)
+	}
+	if got := agentAPICommandArgs("/Users/datdo/.gemini/antigravity/bin/agentapi", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Users/datdo/.gemini/antigravity/bin/agentapi", "send-message", "id", "hi"}) {
+		t.Fatalf("unexpected wrapper agentapi args: %v", got)
+	}
+	if got := agentAPICommandArgs("/bin/echo", "send-message", "id", "hi"); !slices.Equal(got, []string{"/bin/echo", "send-message", "id", "hi"}) {
+		t.Fatalf("unexpected /bin/echo args: %v", got)
 	}
 }
