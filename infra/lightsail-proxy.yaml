@@ -105,8 +105,9 @@ Resources:
               Cidrs:
                 - 0.0.0.0/0
       UserData: !Sub |
-        #!/bin/bash
-        set -euo pipefail
+        #!/bin/sh
+        # Lightsail prepends its own #!/bin/sh header, so keep UserData POSIX /bin/sh (dash) compatible.
+        set -eu
         export DEBIAN_FRONTEND=noninteractive
 
         apt-get update -y

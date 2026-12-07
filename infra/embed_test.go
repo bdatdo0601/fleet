@@ -57,10 +57,14 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 		"systemctl restart wg-quick@wg0",
 		"nf_conntrack_max=65536",
 		"chmod 600 /var/log/cloud-init.log",
+		"set -eu",
 	} {
 		if !strings.Contains(LightsailProxyCloudFormationYAML, want) {
 			t.Fatalf("expected Lightsail CloudFormation template to contain %q", want)
 		}
+	}
+	if strings.Contains(LightsailProxyCloudFormationYAML, "pipefail") {
+		t.Fatal("Lightsail UserData must remain POSIX /bin/sh compatible without pipefail")
 	}
 	if strings.Contains(LightsailProxyCloudFormationYAML, "Value: !Ref ServerPrivateKey") {
 		t.Fatal("ServerPrivateKey must not be exposed in CloudFormation Outputs")
