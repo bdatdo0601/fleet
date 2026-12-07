@@ -3,8 +3,10 @@ import fs from "node:fs";
 import test from "node:test";
 
 import {
+  buildReadReceiptPayload,
   closeModal,
   confirmDialog,
+  createReceiptAckState,
   el,
   formatBytes,
   formatMessageTarget,
@@ -3070,4 +3072,63 @@ test("renderChat displays optimistic pending user bubble immediately, reconciles
       globalThis.fetch = prevFetch;
     }
   });
+});
+
+test("buildReadReceiptPayload deduplicates watermarks, topic message IDs, approvals, and outbox IDs", () => {
+  const ack = createReceiptAckState();
+
+  // Unfocused channel view sends monotonic channel watermark and approvals.
+  const first = buildReadReceiptPayload(
+    { channelID: "general", upToMessageID: 15, approvalIDs: ["apr-1", "apr-1"] },
+    ack,
+  );
+  assert.deepEqual(first.payload, {
+    source: "web",
+    channel_id: "general",
+    up_to_message_id: 15,
+    approval_ids: ["apr-1"],
+  });
+  ack.channelWatermark.set("general", first.newWatermark);
+  for (const id of first.newAprs) ack.approvalIDs.add(id);
+
+  // Repeating same watermark and approval produces null (no duplicate POST).
+  assert.equal(buildReadReceiptPayload({ channelID: "general", upToMessageID: 12, approvalIDs: ["apr-1"] }, ack), null);
+
+  // Topic-focused view sends explicit message_ids above watermark without advancing channel watermark.
+  const topicView = buildReadReceiptPayload(
+    { channelID: "general", topicID: "t-1", messageIDs: [10, 15, 22, 25], approvalIDs: ["apr-2"] },
+    ack,
+  );
+  assert.deepEqual(topicView.payload, {
+    source: "web",
+    channel_id: "general",
+    topic_id: "t-1",
+    message_ids: [22, 25],
+    approval_ids: ["apr-2"],
+  });
+  for (const id of topicView.newMsgs) ack.messageIDs.add(id);
+  for (const id of topicView.newAprs) ack.approvalIDs.add(id);
+
+  // Outbox IDs deduplicate independently.
+  const outboxReq = buildReadReceiptPayload({ channelID: "briefing", outboxIDs: [9, 9, 0] }, ack);
+  assert.deepEqual(outboxReq.payload, {
+    source: "web",
+    channel_id: "briefing",
+    outbox_ids: [9],
+  });
+  for (const id of outboxReq.newOutbox) ack.outboxIDs.add(id);
+  assert.equal(buildReadReceiptPayload({ channelID: "briefing", outboxIDs: [9] }, ack), null);
+});
+
+test("web UI modules wire read receipts and activity-gated presence", () => {
+  const libJS = fs.readFileSync(new URL("./web/lib.js", import.meta.url), "utf8");
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  const inboxJS = fs.readFileSync(new URL("./web/inbox.js", import.meta.url), "utf8");
+
+  assert.ok(libJS.includes("/v1/assistant/receipts"), "expected lib.js to post receipts");
+  assert.ok(appJS.includes("/v1/assistant/presence") && appJS.includes("initUserActivityTracking"), "expected app.js to wire presence and activity tracking");
+  assert.ok(appJS.includes("sendReadReceipt"), "expected app.js to emit outbox read receipts");
+  assert.ok(chatJS.includes("emitVisibleChatReceipts") && chatJS.includes("sendReadReceipt"), "expected chat.js to emit message and approval receipts");
+  assert.ok(inboxJS.includes("emitVisibleInboxReceipts") && inboxJS.includes("sendReadReceipt"), "expected inbox.js to emit approval receipts");
 });

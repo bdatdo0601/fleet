@@ -4,6 +4,8 @@ export const state = {
   isAdmin: false,
   route: "overview",
   activeChatChannel: "",
+  activeChatTopic: "",
+  sseStatus: "disconnected",
   modalOpen: false,
   editing: false,
 };
@@ -945,4 +947,228 @@ export function shouldSkipAutoRefresh(section, sub = "") {
     (section === "memory" && sub === "curator") ||
     (section === "agents" && (sub === "messages" || sub === "routing"))
   );
+}
+
+export const USER_ACTIVE_WINDOW_MS = 180_000;
+let lastUserActivityAt = 0;
+let activityTrackingInstalled = false;
+
+export function markUserActivity() {
+  const now = Date.now();
+  const wasInactive = lastUserActivityAt === 0 || now - lastUserActivityAt > USER_ACTIVE_WINDOW_MS;
+  lastUserActivityAt = now;
+  if (wasInactive && typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("fleet-user-active"));
+  }
+}
+
+export function isUserActivelyViewing(now = Date.now()) {
+  if (typeof document !== "undefined" && document.hidden) {
+    return false;
+  }
+  if (lastUserActivityAt <= 0) {
+    return false;
+  }
+  return now - lastUserActivityAt <= USER_ACTIVE_WINDOW_MS;
+}
+
+export function syncWebPresence() {
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("fleet-presence-sync"));
+  }
+}
+
+export function initUserActivityTracking(onBecomeActive) {
+  if (activityTrackingInstalled || typeof document === "undefined" || typeof window === "undefined") {
+    return;
+  }
+  activityTrackingInstalled = true;
+  if (!document.hidden) {
+    lastUserActivityAt = Date.now();
+  }
+  const onActiveEvent = () => {
+    const wasInactive = !isUserActivelyViewing();
+    markUserActivity();
+    if (wasInactive && typeof onBecomeActive === "function") {
+      onBecomeActive();
+    }
+  };
+  let lastMoveAt = 0;
+  const onPointerMove = () => {
+    const now = Date.now();
+    if (now - lastMoveAt < 5000) {
+      return;
+    }
+    lastMoveAt = now;
+    onActiveEvent();
+  };
+  for (const evName of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+    document.addEventListener(evName, onActiveEvent, { passive: true });
+  }
+  document.addEventListener("pointermove", onPointerMove, { passive: true });
+  window.addEventListener("focus", onActiveEvent);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      onActiveEvent();
+    }
+  });
+}
+
+export function createReceiptAckState() {
+  return {
+    channelWatermark: new Map(),
+    messageIDs: new Set(),
+    approvalIDs: new Set(),
+    outboxIDs: new Set(),
+  };
+}
+
+function trimBoundedSet(set, maxSize = 500) {
+  while (set.size > maxSize) {
+    const first = set.values().next().value;
+    if (first === undefined) {
+      break;
+    }
+    set.delete(first);
+  }
+}
+
+export function buildReadReceiptPayload(input = {}, ackState = null) {
+  const channelID = String(input.channelID || "").trim();
+  const topicID = String(input.topicID || "").trim();
+  const upTo = Number(input.upToMessageID || 0);
+  const rawMsgs = Array.isArray(input.messageIDs) ? input.messageIDs : [];
+  const rawAprs = Array.isArray(input.approvalIDs) ? input.approvalIDs : [];
+  const rawOutbox = Array.isArray(input.outboxIDs) ? input.outboxIDs : [];
+
+  const payload = { source: String(input.source || "web").trim() || "web" };
+  if (channelID) {
+    payload.channel_id = channelID;
+  }
+  if (topicID) {
+    payload.topic_id = topicID;
+  }
+
+  let hasAny = false;
+  let newWatermark = 0;
+  const newMsgs = [];
+  const newAprs = [];
+  const newOutbox = [];
+
+  if (channelID && upTo > 0) {
+    const prev = ackState ? ackState.channelWatermark.get(channelID) || 0 : 0;
+    if (upTo > prev) {
+      payload.up_to_message_id = upTo;
+      newWatermark = upTo;
+      hasAny = true;
+    }
+  }
+
+  const effectiveWatermark = newWatermark || (ackState && channelID ? ackState.channelWatermark.get(channelID) || 0 : 0);
+
+  for (const rawID of rawMsgs) {
+    const id = Number(rawID);
+    if (!Number.isFinite(id) || id <= 0) {
+      continue;
+    }
+    if (effectiveWatermark > 0 && id <= effectiveWatermark) {
+      continue;
+    }
+    if (ackState && ackState.messageIDs.has(id)) {
+      continue;
+    }
+    if (!newMsgs.includes(id)) {
+      newMsgs.push(id);
+    }
+  }
+  if (newMsgs.length > 0) {
+    payload.message_ids = newMsgs;
+    hasAny = true;
+  }
+
+  for (const rawID of rawAprs) {
+    const id = String(rawID || "").trim();
+    if (!id || (ackState && ackState.approvalIDs.has(id))) {
+      continue;
+    }
+    if (!newAprs.includes(id)) {
+      newAprs.push(id);
+    }
+  }
+  if (newAprs.length > 0) {
+    payload.approval_ids = newAprs;
+    hasAny = true;
+  }
+
+  for (const rawID of rawOutbox) {
+    const id = Number(rawID);
+    if (!Number.isFinite(id) || id <= 0 || (ackState && ackState.outboxIDs.has(id))) {
+      continue;
+    }
+    if (!newOutbox.includes(id)) {
+      newOutbox.push(id);
+    }
+  }
+  if (newOutbox.length > 0) {
+    payload.outbox_ids = newOutbox;
+    hasAny = true;
+  }
+
+  if (!hasAny) {
+    return null;
+  }
+  return { payload, newWatermark, newMsgs, newAprs, newOutbox };
+}
+
+const defaultReceiptAckState = createReceiptAckState();
+
+export async function sendReadReceipt(input = {}) {
+  if (!state.isAdmin || typeof fetch !== "function") {
+    return false;
+  }
+  const built = buildReadReceiptPayload(input, defaultReceiptAckState);
+  if (!built) {
+    return false;
+  }
+  const { payload, newWatermark, newMsgs, newAprs, newOutbox } = built;
+  const channelID = payload.channel_id || "";
+  const prevWatermark = channelID ? defaultReceiptAckState.channelWatermark.get(channelID) || 0 : 0;
+  if (newWatermark > 0 && channelID) {
+    defaultReceiptAckState.channelWatermark.set(channelID, newWatermark);
+  }
+  for (const id of newMsgs) {
+    defaultReceiptAckState.messageIDs.add(id);
+  }
+  for (const id of newAprs) {
+    defaultReceiptAckState.approvalIDs.add(id);
+  }
+  for (const id of newOutbox) {
+    defaultReceiptAckState.outboxIDs.add(id);
+  }
+  trimBoundedSet(defaultReceiptAckState.messageIDs);
+  trimBoundedSet(defaultReceiptAckState.approvalIDs);
+  trimBoundedSet(defaultReceiptAckState.outboxIDs);
+
+  try {
+    await api("POST", "/v1/assistant/receipts", payload);
+    return true;
+  } catch {
+    if (newWatermark > 0 && channelID) {
+      if (prevWatermark > 0) {
+        defaultReceiptAckState.channelWatermark.set(channelID, prevWatermark);
+      } else {
+        defaultReceiptAckState.channelWatermark.delete(channelID);
+      }
+    }
+    for (const id of newMsgs) {
+      defaultReceiptAckState.messageIDs.delete(id);
+    }
+    for (const id of newAprs) {
+      defaultReceiptAckState.approvalIDs.delete(id);
+    }
+    for (const id of newOutbox) {
+      defaultReceiptAckState.outboxIDs.delete(id);
+    }
+    return false;
+  }
 }

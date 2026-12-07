@@ -1871,6 +1871,10 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 	if !mirrorAllowed && !sendPing {
 		return false
 	}
+	e.suppressTurnPingIfRead(ctx, cfg, ch.ID, opts, assistantMsgID, mirrorAllowed, &sendPing, &dec)
+	if !mirrorAllowed && !sendPing {
+		return false
+	}
 	tok, err := e.resolveDiscordBotToken(ctx, cfg.Discord)
 	if err != nil {
 		return false

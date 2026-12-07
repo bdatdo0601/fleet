@@ -215,8 +215,15 @@ type Engine struct {
 
 	presenceMu        sync.Mutex
 	webPresenceSeen   bool
+	webPresenceActive bool
 	webLastVisibleAt  time.Time
+	webVisibleRoute   string
 	webVisibleChannel string
+	webVisibleTopic   string
+
+	receiptMu                sync.Mutex
+	receiptWaiters           map[string][]chan struct{}
+	readReceiptGraceOverride time.Duration
 
 	notifyMu sync.RWMutex
 	notifier Notifier
@@ -345,6 +352,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		activeRuns:          make(map[string]*activeRunEntry),
 		activeMCP:           make(map[string]map[string]bool),
 		codeAprWaiters:      make(map[string]chan codeApprovalDecision),
+		receiptWaiters:      make(map[string][]chan struct{}),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
@@ -658,6 +666,11 @@ func (e *Engine) hasSubscribers() bool {
 
 // RecordWebPresence tracks whether an authenticated Fleet Console tab is actively visible.
 func (e *Engine) RecordWebPresence(visible bool, channelID string) {
+	e.RecordWebPresenceDetail(visible, visible, "", channelID, "")
+}
+
+// RecordWebPresenceDetail tracks Fleet Console tab visibility, user activity, route, channel, and focused topic.
+func (e *Engine) RecordWebPresenceDetail(visible, active bool, route, channelID, topicID string) {
 	if e == nil {
 		return
 	}
@@ -665,27 +678,34 @@ func (e *Engine) RecordWebPresence(visible bool, channelID string) {
 	e.webPresenceSeen = true
 	if visible {
 		e.webLastVisibleAt = time.Now()
+		e.webPresenceActive = active
+		e.webVisibleRoute = strings.ToLower(strings.TrimSpace(route))
 		e.webVisibleChannel = strings.TrimSpace(channelID)
+		e.webVisibleTopic = strings.TrimSpace(topicID)
 	} else {
 		e.webLastVisibleAt = time.Time{}
+		e.webPresenceActive = false
+		e.webVisibleRoute = ""
 		e.webVisibleChannel = ""
+		e.webVisibleTopic = ""
 	}
 	e.presenceMu.Unlock()
 }
 
-// IsWebUserViewing reports whether an open Fleet Console tab was recently reported visible.
+// IsWebUserViewing reports whether an open Fleet Console tab was recently reported visible and active.
 func (e *Engine) IsWebUserViewing(now time.Time) bool {
 	if e == nil || !e.hasSubscribers() {
 		return false
 	}
 	e.presenceMu.Lock()
 	seen := e.webPresenceSeen
+	active := e.webPresenceActive
 	last := e.webLastVisibleAt
 	e.presenceMu.Unlock()
 	if !seen {
 		return true
 	}
-	return !last.IsZero() && now.Sub(last) <= 90*time.Second
+	return active && !last.IsZero() && now.Sub(last) <= webPresenceTTLSeconds*time.Second
 }
 
 // SetTrustedDeviceFunc registers a callback reporting whether device is an active admin/lighthouse node.
@@ -942,6 +962,7 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
 	}
 	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, TopicID: topicID, Data: msg})
+	e.recordImplicitEnqueueReadReceipt(channelID, topicID, source, replyToID, msg.ID)
 	if topicID != "" {
 		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, topicID, FrontierEscalationTool)
 	} else {
@@ -1074,6 +1095,16 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	if err != nil {
 		return Approval{}, err
 	}
+	receiptSource := "web"
+	if strings.Contains(strings.ToLower(storedNote), "discord") {
+		receiptSource = "discord"
+	}
+	_, _ = e.RecordReadReceipt(ReadReceiptInput{
+		Source:      receiptSource,
+		ChannelID:   apr.ChannelID,
+		TopicID:     apr.TopicID,
+		ApprovalIDs: []string{apr.ID},
+	})
 	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
 	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
@@ -2862,6 +2893,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		ChannelID:     ch.ID,
 		TopicID:       opts.TopicID,
 		Source:        source,
+		TriggerSource: opts.TriggerSource,
 		Config:        cfg,
 		BypassHITL:    route.BypassHITL,
 		SandboxMode:   opts.SandboxMode,
@@ -3803,9 +3835,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 	}
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
-	if opts.TriggerSource == "discord" || !e.IsWebUserViewing(time.Now()) {
-		_ = e.sendApprovalToDiscord(ctx, e.Config(), ch, apr)
-	}
+	e.dispatchApprovalNotification(ctx, ch, apr, opts.TriggerSource, false)
 	return nil
 }
 
@@ -4030,23 +4060,7 @@ func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string,
 	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
-	cfg := e.Config()
-	sentInteractive := e.sendApprovalToDiscord(ctx, cfg, ch, apr)
-	if !sentInteractive && cfg.Notifications.Enabled && (cfg.Notifications.NotifyApprovals == nil || *cfg.Notifications.NotifyApprovals) {
-		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-			_ = e.dispatchNotification(nCtx, Notification{
-				Category:  "approval",
-				ChannelID: ch.ID,
-				Priority:  "urgent",
-				Title:     "Approval needed: " + apr.ToolName,
-				Summary:   apr.Summary,
-				Fields: []NotificationField{
-					{Name: "Channel", Value: "#" + ch.ID, Inline: true},
-					{Name: "Risk", Value: apr.RiskLevel, Inline: true},
-				},
-			})
-		})
-	}
+	e.dispatchApprovalNotification(ctx, ch, apr, opts.TriggerSource, true)
 	return nil
 }
 
@@ -4061,6 +4075,9 @@ func (e *Engine) activeNotifier(cfg NotificationsConfig) Notifier {
 }
 
 func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error {
+	if e.IsNotificationRead(n) {
+		return nil
+	}
 	cfg := e.Config()
 	if !cfg.Notifications.Enabled {
 		return nil
@@ -4069,9 +4086,13 @@ func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error
 }
 
 func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem) {
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	cfg := e.Config()
+	reqCtx, cancel := context.WithTimeout(ctx, e.readReceiptGraceDuration(cfg)+15*time.Second)
+	defer cancel()
+	if e.waitForOutboxReadReceipt(reqCtx, cfg, item) {
+		_ = e.store.MarkOutboxDelivered(item.ID)
+		return
+	}
 	if e.sendOutboxToDiscord(reqCtx, cfg, item) {
 		_ = e.store.MarkOutboxDelivered(item.ID)
 		return
@@ -4082,6 +4103,7 @@ func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem
 	if err := e.dispatchNotification(reqCtx, Notification{
 		Category:  "outbox",
 		ChannelID: item.ChannelID,
+		OutboxID:  item.ID,
 		Priority:  item.Priority,
 		Title:     cmp.Or(item.Title, "Assistant Notification"),
 		Summary:   item.Body,

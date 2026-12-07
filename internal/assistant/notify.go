@@ -23,13 +23,17 @@ type NotificationField struct {
 
 // Notification describes an outbound read-only alert emitted by the assistant.
 type Notification struct {
-	Category  string              `json:"category,omitempty"` // approval, delegation, briefing, alert
-	ChannelID string              `json:"channel_id,omitempty"`
-	Priority  string              `json:"priority,omitempty"` // low, normal, urgent
-	Title     string              `json:"title"`
-	Summary   string              `json:"summary"`
-	DeepLink  string              `json:"deep_link,omitempty"`
-	Fields    []NotificationField `json:"fields,omitempty"`
+	Category   string              `json:"category,omitempty"` // approval, delegation, briefing, alert
+	ChannelID  string              `json:"channel_id,omitempty"`
+	TopicID    string              `json:"topic_id,omitempty"`
+	MessageID  int64               `json:"message_id,omitempty"`
+	ApprovalID string              `json:"approval_id,omitempty"`
+	OutboxID   int64               `json:"outbox_id,omitempty"`
+	Priority   string              `json:"priority,omitempty"` // low, normal, urgent
+	Title      string              `json:"title"`
+	Summary    string              `json:"summary"`
+	DeepLink   string              `json:"deep_link,omitempty"`
+	Fields     []NotificationField `json:"fields,omitempty"`
 }
 
 // Notifier dispatches outbound read-only alerts to an external messaging sink.

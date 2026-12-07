@@ -375,9 +375,16 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	ev := map[string]any{}
 	pro := map[string]any{}
 	disc := map[string]any{}
+	alerting := map[string]any{}
 
 	if _, has := args["smart_ping_gate"]; has {
-		ev["alerting"] = map[string]any{"smart_ping_gate": boolArg(args, "smart_ping_gate")}
+		alerting["smart_ping_gate"] = boolArg(args, "smart_ping_gate")
+	}
+	if _, has := args["read_receipt_grace_seconds"]; has {
+		alerting["read_receipt_grace_seconds"] = intArg(args, "read_receipt_grace_seconds", DefaultReadReceiptGraceSeconds)
+	}
+	if len(alerting) > 0 {
+		ev["alerting"] = alerting
 	}
 	if start := strings.TrimSpace(strArg(args, "quiet_hours_start")); start != "" {
 		ev["quiet_hours_start"] = start

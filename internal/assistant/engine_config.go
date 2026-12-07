@@ -92,7 +92,7 @@ func isZeroEventInboxConfig(in EventInboxConfig) bool {
 }
 
 func isZeroAlertingConfig(a AlertingConfig) bool {
-	return a.SmartPingGate == nil && len(a.ChannelPolicies) == 0 &&
+	return a.SmartPingGate == nil && a.ReadReceiptGraceSeconds == nil && len(a.ChannelPolicies) == 0 &&
 		a.DefaultPolicy.DiscordPing == "" && a.DefaultPolicy.ChannelNotify == "" &&
 		a.DefaultPolicy.AllowQuietHoursBypass == nil && a.DefaultPolicy.MentionOnUrgent == nil &&
 		a.DefaultPolicy.Notes == ""

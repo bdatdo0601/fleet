@@ -1,4 +1,18 @@
-import { api, clear, closeModal, el, resolveRouteSection, shouldSkipAutoRefresh, state, svgIcon, toast } from "./lib.js";
+import {
+  api,
+  clear,
+  closeModal,
+  el,
+  initUserActivityTracking,
+  isUserActivelyViewing,
+  resolveRouteSection,
+  sendReadReceipt,
+  shouldSkipAutoRefresh,
+  state,
+  svgIcon,
+  syncWebPresence,
+  toast,
+} from "./lib.js";
 import { renderOverview } from "./overview.js";
 import { renderDevices } from "./devices.js";
 import { renderAgents } from "./agents.js";
@@ -388,10 +402,13 @@ async function renderCurrentRoute(seq) {
   const isChat = section === "chat";
   document.documentElement.classList.toggle("view-chat", isChat);
   if (!isChat) {
+    state.activeChatChannel = "";
+    state.activeChatTopic = "";
     document.documentElement.classList.remove("kb-open");
     document.documentElement.style.removeProperty("--vvh");
     document.documentElement.style.removeProperty("--vvt");
   }
+  syncWebPresence();
   renderTopbar(state.overview, section);
 
   const main = document.getElementById("app-main");
@@ -582,10 +599,18 @@ function reportWebPresence(visible) {
   if (!state.isAdmin) {
     return;
   }
+  const isVisible = Boolean(visible);
+  const active = isVisible && isUserActivelyViewing();
   fetch("/v1/assistant/presence", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ visible: Boolean(visible), channel_id: state.activeChatChannel || "" }),
+    body: JSON.stringify({
+      visible: isVisible,
+      active,
+      route: state.route || "",
+      channel_id: state.activeChatChannel || "",
+      topic_id: state.activeChatTopic || "",
+    }),
     keepalive: true,
   }).catch(() => {});
 }
@@ -596,6 +621,16 @@ function startPresenceHeartbeat() {
   if (presenceTimer) {
     return;
   }
+  initUserActivityTracking(() => {
+    if (state.sseStatus === "live") {
+      reportWebPresence(!document.hidden);
+    }
+  });
+  window.addEventListener("fleet-presence-sync", () => {
+    if (state.sseStatus === "live") {
+      reportWebPresence(!document.hidden);
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (state.sseStatus === "live") {
       reportWebPresence(!document.hidden);
@@ -665,6 +700,9 @@ function ensureAssistantSSE() {
           const title = it.title || `Assistant (#${ch})`;
           if (!document.hidden) {
             toast(`${title}: ${it.body || ""}`, it.priority === "urgent" ? "warn" : "info");
+            if (isUserActivelyViewing() && it.id) {
+              void sendReadReceipt({ channelID: ch, outboxIDs: [it.id] });
+            }
           } else {
             showBrowserAlert(title, it.body || "", ch);
           }
@@ -925,6 +963,11 @@ function init() {
     renderRoute();
   });
 
+  initUserActivityTracking(() => {
+    if (state.sseStatus === "live") {
+      reportWebPresence(!document.hidden);
+    }
+  });
   refresh();
 }
 

@@ -1640,3 +1640,42 @@ func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
 		t.Fatalf("POST /v1/assistant/widget/mcp-call write tool expected 403, got %d", st)
 	}
 }
+
+func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	// 1. Extended POST /v1/assistant/presence accepts visible, active, route, channel_id, topic_id.
+	presBody := `{"visible":true,"active":true,"route":"chat","channel_id":"general","topic_id":"t-1"}`
+	st, _, rawPres := doRawReq(t, srv.URL+"/v1/assistant/presence", http.MethodPost, presBody, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPres), `"ok":true`) {
+		t.Fatalf("POST /v1/assistant/presence failed: %d %s", st, string(rawPres))
+	}
+
+	// 2. POST /v1/assistant/receipts records channel watermark, messages, approvals, and outbox items.
+	recBody := `{"source":"web","channel_id":"general","up_to_message_id":42,"approval_ids":["apr-http-1"],"outbox_ids":[9]}`
+	st, _, rawRec := doRawReq(t, srv.URL+"/v1/assistant/receipts", http.MethodPost, recBody, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRec), `"recorded":3`) {
+		t.Fatalf("POST /v1/assistant/receipts expected recorded:3, got %d %s", st, string(rawRec))
+	}
+	if !f.Assistant.IsMessageRead("general", 42) || !f.Assistant.IsApprovalReadOrDecided("apr-http-1") || !f.Assistant.IsOutboxRead(9) {
+		t.Fatal("expected receipts recorded via HTTP to be readable from Engine")
+	}
+
+	// Record another receipt in fleet-ops and verify GET filtering.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/receipts", http.MethodPost, `{"channel_id":"fleet-ops","approval_ids":["apr-http-2"]}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/receipts fleet-ops failed: %d", st)
+	}
+	st, _, rawList := doRawReq(t, srv.URL+"/v1/assistant/receipts?channel=fleet-ops&limit=10", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/receipts failed: %d %s", st, string(rawList))
+	}
+	var listRes struct {
+		Receipts []assistant.ReadReceipt `json:"receipts"`
+	}
+	if err := json.Unmarshal(rawList, &listRes); err != nil {
+		t.Fatalf("unmarshal receipts failed: %v", err)
+	}
+	if len(listRes.Receipts) != 1 || listRes.Receipts[0].ItemID != "apr-http-2" {
+		t.Fatalf("expected 1 receipt for fleet-ops filter, got %+v", listRes.Receipts)
+	}
+}

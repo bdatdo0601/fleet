@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 )
 
 // ListPersonalMCPTools returns external MCP tools whose server explicitly opts into personal_devices exposure.
@@ -53,19 +52,19 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 
 	cfg := e.Config()
 	if ext.RequireApproval && !cfg.AutoApprove {
-		return e.queuePersonalApproval(ctx, cfg, ext.FullName, ext.ServerName, "personal_mcp", fmt.Sprintf("[%s] Execute personal MCP tool %s", cmp.Or(callerDevice, "personal"), ext.FullName), rawArgs)
+		return e.queuePersonalApproval(ctx, ext.FullName, ext.ServerName, "personal_mcp", fmt.Sprintf("[%s] Execute personal MCP tool %s", cmp.Or(callerDevice, "personal"), ext.FullName), rawArgs)
 	}
 	res, callErr := e.callExternalMCPWithElicitation(ctx, ext.FullName, args, cfg.AutoApprove)
 	if callErr != nil {
 		if aprReq, ok := errors.AsType[*approvalRequiredError](callErr); ok {
-			return e.queuePersonalApproval(ctx, cfg, aprReq.ToolName, aprReq.ServerName, aprReq.RiskLevel, fmt.Sprintf("[%s] %s", cmp.Or(callerDevice, "personal"), aprReq.Summary), aprReq.ArgsJSON)
+			return e.queuePersonalApproval(ctx, aprReq.ToolName, aprReq.ServerName, aprReq.RiskLevel, fmt.Sprintf("[%s] %s", cmp.Or(callerDevice, "personal"), aprReq.Summary), aprReq.ArgsJSON)
 		}
 		return nil, callErr
 	}
 	return res, nil
 }
 
-func (e *Engine) queuePersonalApproval(ctx context.Context, cfg Config, toolName, serverName, riskLevel, summary, argsJSON string) (map[string]any, error) {
+func (e *Engine) queuePersonalApproval(ctx context.Context, toolName, serverName, riskLevel, summary, argsJSON string) (map[string]any, error) {
 	apr, err := e.store.CreateApproval(Approval{
 		ChannelID:  "fleet-ops",
 		ToolName:   toolName,
@@ -80,22 +79,7 @@ func (e *Engine) queuePersonalApproval(ctx context.Context, cfg Config, toolName
 	}
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: "fleet-ops", Data: apr})
 	e.appendSystemChannelNotice("fleet-ops", "personal_approval", fmt.Sprintf("Personal device requested approval `%s`: **%s**\nApprove or deny in Fleet Console or Discord `#fleet-ops`.", apr.ID, apr.Summary))
-	sentInteractive := e.sendApprovalToDiscord(ctx, cfg, Channel{ID: "fleet-ops", Title: "#fleet-ops"}, apr)
-	if !sentInteractive && cfg.Notifications.Enabled && (cfg.Notifications.NotifyApprovals == nil || *cfg.Notifications.NotifyApprovals) {
-		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-			_ = e.dispatchNotification(nCtx, Notification{
-				Category:  "approval",
-				ChannelID: "fleet-ops",
-				Priority:  "urgent",
-				Title:     "Approval needed: " + apr.ToolName,
-				Summary:   apr.Summary,
-				Fields: []NotificationField{
-					{Name: "Channel", Value: "#fleet-ops", Inline: true},
-					{Name: "Risk", Value: apr.RiskLevel, Inline: true},
-				},
-			})
-		})
-	}
+	e.dispatchApprovalNotification(ctx, Channel{ID: "fleet-ops", Title: "#fleet-ops"}, apr, "personal", true)
 	return map[string]any{
 		"status":      "approval_required",
 		"approval_id": apr.ID,

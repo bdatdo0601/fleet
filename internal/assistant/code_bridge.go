@@ -721,23 +721,7 @@ func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, t
 	} else {
 		ch = *chPtr
 	}
-	cfg := b.eng.Config()
-	sentInteractive := b.eng.sendApprovalToDiscord(ctx, cfg, ch, apr)
-	if !sentInteractive && cfg.Notifications.Enabled && (cfg.Notifications.NotifyApprovals == nil || *cfg.Notifications.NotifyApprovals) {
-		b.eng.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-			_ = b.eng.dispatchNotification(nCtx, Notification{
-				Category:  "approval",
-				ChannelID: ch.ID,
-				Priority:  "urgent",
-				Title:     "Approval needed: " + apr.ToolName,
-				Summary:   apr.Summary,
-				Fields: []NotificationField{
-					{Name: "Channel", Value: "#" + ch.ID, Inline: true},
-					{Name: "Risk", Value: apr.RiskLevel, Inline: true},
-				},
-			})
-		})
-	}
+	b.eng.dispatchApprovalNotification(ctx, ch, apr, b.tctx.TriggerSource, true)
 }
 
 func (b *codeToolBridge) restoreActiveRunAfterApproval() {

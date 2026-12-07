@@ -301,6 +301,18 @@ CREATE TABLE IF NOT EXISTS assistant_custom_tools (
   approved_at      TEXT NOT NULL,
   updated_at       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS assistant_read_receipts (
+  kind       TEXT NOT NULL,
+  item_id    TEXT NOT NULL,
+  channel_id TEXT NOT NULL DEFAULT '',
+  message_id INTEGER NOT NULL DEFAULT 0,
+  source     TEXT NOT NULL DEFAULT 'web',
+  read_at    TEXT NOT NULL,
+  PRIMARY KEY (kind, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_read_receipts_channel
+  ON assistant_read_receipts(channel_id, read_at DESC);
 `
 
 // Channel represents one persistent assistant conversation stream.
