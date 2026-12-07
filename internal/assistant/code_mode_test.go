@@ -779,3 +779,57 @@ func TestCodeModeToolsSearchMatchesBoundSkillDescriptions(t *testing.T) {
 		t.Fatalf("expected tools_search(email) to surface dormant google-gmail via skill description, got %s", searchJSON)
 	}
 }
+
+func TestCodeBridgeWaitForLiveApprovalAutoApprovePrecedence(t *testing.T) {
+	eng, _, _ := setupCodeModeTestEngine(t, false)
+	cfg := eng.Config()
+	cfg.AutoApprove = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	localCtx := &toolExecContext{
+		ChannelID:     "general",
+		Source:        "chat",
+		TriggerSource: "web",
+		Config:        DefaultConfig(), // stale context before live AutoApprove=true
+		BypassHITL:    false,
+		Published:     &publishedPathTracker{},
+	}
+	bridge := &codeToolBridge{eng: eng, tctx: localCtx}
+
+	resStr, bErr := bridge.waitForLiveApproval(t.Context(), &approvalRequiredError{
+		ToolName:  "vault_write",
+		Summary:   "Write Projects/CodeAutoPrecedence.md",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"Projects/CodeAutoPrecedence.md","content":"# Bridged Auto"}`,
+	}, localCtx, "cc-auto-1")
+	if bErr != nil {
+		t.Fatalf("expected bridged auto-approve precedence to succeed without HITL, got %v", bErr)
+	}
+	if !strings.Contains(resStr, "saved") {
+		t.Fatalf("expected saved result from auto-approved bridged write, got %s", resStr)
+	}
+	if pend, err := eng.Store().ListApprovals("pending", 10); err != nil || len(pend) != 0 {
+		t.Fatalf("expected 0 pending approvals for auto-approved bridged call, got %+v (%v)", pend, err)
+	}
+	select {
+	case ev := <-sub:
+		if ev.Type == "approval" || ev.Type == "code_approval_wait" {
+			t.Fatalf("unexpected HITL event emitted under auto-approve precedence: %+v", ev)
+		}
+	default:
+	}
+
+	// Mandatory host_write inside waitForLiveApproval must still surface HITL even when AutoApprove=true.
+	if eng.canAutoApprovePendingChallenge(eng.Config(), &approvalRequiredError{
+		ToolName:  "host_write_file",
+		RiskLevel: "host_write",
+		ArgsJSON:  `{"mount":"work","path":"x.txt","content":"1"}`,
+	}, true, "web") {
+		t.Fatal("expected host_write inside code_bridge not to auto-approve")
+	}
+}

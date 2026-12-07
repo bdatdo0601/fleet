@@ -121,6 +121,7 @@ import {
   formatAttentionStateBadge,
   formatSessionLatestText,
   groupAttentionItems,
+  renderInbox,
 } from "./web/inbox.js";
 import {
   formatNotifyJobLifetime,
@@ -3353,4 +3354,263 @@ test("app.css defines 10 light/dark topic accent tokens and touch-friendly popov
   assert.match(css, /\.topic-pill\[data-topic-tone\]\s*\{[^}]*color:\s*var\(--topic-text\);/);
   assert.match(css, /\.topic-focus-bar\[data-topic-tone\]\s*\{[^}]*border-left:\s*4px solid var\(--topic-accent\);/);
   assert.match(css, /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*\.topic-color-swatch\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;/);
+});
+
+test("renderChat dismisses HITL approval prompt on Approve, 409 conflict, and SSE approval_decided, and keeps on error", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.documentElement.style.setProperty = () => {};
+    doc.body = doc.createElement("body");
+    doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    const winListeners = new Map();
+    let overviewRefreshCount = 0;
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { hash: "#chat/general" },
+      addEventListener: (t, fn) => {
+        if (!winListeners.has(t)) winListeners.set(t, []);
+        winListeners.get(t).push(fn);
+      },
+      removeEventListener: (t, fn) => {
+        const list = winListeners.get(t) || [];
+        winListeners.set(t, list.filter((f) => f !== fn));
+      },
+      dispatchEvent: (ev) => {
+        if (ev && ev.type === "fleet-overview-refresh") {
+          overviewRefreshCount += 1;
+        }
+        for (const fn of winListeners.get(ev.type) || []) {
+          fn(ev);
+        }
+        return true;
+      },
+      scrollTo: () => {},
+      navigator: {},
+    };
+
+    let serverApprovals = [
+      { id: "apr-1", channel_id: "general", tool_name: "vault_write", summary: "Write note 1", risk_level: "vault_write", status: "pending", args_json: "{}" },
+      { id: "apr-2", channel_id: "general", tool_name: "vault_write", summary: "Write note 2", risk_level: "vault_write", status: "pending", args_json: "{}" },
+      { id: "apr-3", channel_id: "general", tool_name: "vault_write", summary: "Write note 3", risk_level: "vault_write", status: "pending", args_json: "{}" },
+    ];
+    let decideMode = "ok_even_if_reload_fails";
+    let failReload = false;
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(body),
+      });
+      if (method === "GET" && url === "/v1/assistant/channels") {
+        return jsonResp(200, { channels: [{ id: "general", title: "General" }] });
+      }
+      if (method === "GET" && url === "/v1/assistant/status") {
+        return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
+        if (failReload) {
+          return jsonResp(503, { error: "temporary reload failure" });
+        }
+        return jsonResp(200, { channel: "general", messages: [], topics: [], active_runs: [], queued_count: 0 });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/approvals")) {
+        // Deliberately keep returning stale apr-1 when decideMode is ok_even_if_reload_fails to verify local dismissal sticks.
+        return jsonResp(200, { approvals: serverApprovals.slice() });
+      }
+      if (method === "GET" && url === "/v1/assistant/location") {
+        return jsonResp(200, { available: false });
+      }
+      if (method === "POST" && url.startsWith("/v1/assistant/approvals/") && url.endsWith("/decide")) {
+        if (decideMode === "error_500") {
+          return jsonResp(500, { error: "backend unavailable" });
+        }
+        if (decideMode === "conflict_409") {
+          return jsonResp(409, { error: "approval not found or already decided" });
+        }
+        failReload = true;
+        return jsonResp(200, { approval: { id: "apr-1", status: "approved" } });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const root = doc.createElement("div");
+      const ac = new AbortController();
+      await renderChat(root, { signal: ac.signal, navigate: () => {} }, "general");
+
+      const walkNodes = (n, pred, acc = []) => {
+        if (pred(n)) acc.push(n);
+        for (const c of n.children || []) walkNodes(c, pred, acc);
+        return acc;
+      };
+      const cards = () => walkNodes(root, (n) => n.classList.contains("approval-card"));
+      assert.equal(cards().length, 3);
+
+      // 1. Approve apr-1: card must dismiss immediately even when subsequent reload fails.
+      const apr1ApproveBtn = walkNodes(cards()[0], (n) => n.tagName === "BUTTON" && n.textContent === "Approve")[0];
+      apr1ApproveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(cards().length, 2, "expected apr-1 card to dismiss immediately even if reload fails");
+      assert.ok(!cards().some((c) => c.textContent.includes("Write note 1")));
+      assert.ok(overviewRefreshCount >= 1, "expected fleet-overview-refresh dispatched");
+
+      // 2. Genuine 500 error keeps apr-2 visible and re-enables buttons.
+      failReload = false;
+      decideMode = "error_500";
+      const apr2ApproveBtn = walkNodes(cards()[0], (n) => n.tagName === "BUTTON" && n.textContent === "Approve")[0];
+      apr2ApproveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(cards().length, 2, "expected card to remain on 500 error");
+      assert.equal(apr2ApproveBtn.disabled, false, "expected Approve button re-enabled after 500 error");
+
+      // 3. 409 Conflict ("already decided") dismisses apr-2 immediately.
+      decideMode = "conflict_409";
+      serverApprovals = serverApprovals.filter((a) => a.id !== "apr-2");
+      apr2ApproveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(cards().length, 1, "expected apr-2 card to dismiss on 409 already decided");
+
+      // 4. SSE approval_decided dismisses apr-3 immediately for other connected clients/tabs.
+      serverApprovals = [];
+      for (const fn of winListeners.get("fleet-sse") || []) {
+        fn({ detail: { type: "approval_decided", payload: { channel_id: "general", data: { id: "apr-3", status: "approved" } } } });
+      }
+      assert.equal(cards().length, 0, "expected apr-3 card to dismiss immediately on SSE approval_decided");
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 0));
+
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+      }
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+test("renderInbox dismisses approval card immediately on Approve and SSE approval_decided", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.body = doc.createElement("body");
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    const winListeners = new Map();
+    globalThis.window = {
+      addEventListener: (t, fn) => {
+        if (!winListeners.has(t)) winListeners.set(t, []);
+        winListeners.get(t).push(fn);
+      },
+      removeEventListener: (t, fn) => {
+        const list = winListeners.get(t) || [];
+        winListeners.set(t, list.filter((f) => f !== fn));
+      },
+      dispatchEvent: () => true,
+      navigator: {},
+    };
+
+    let failAttentionRefresh = false;
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(body),
+      });
+      if (method === "GET" && url === "/v1/assistant/attention") {
+        if (failAttentionRefresh) {
+          return jsonResp(503, { error: "attention refresh failed" });
+        }
+        return jsonResp(200, {
+          agents: [],
+          topics: [],
+          approvals: [
+            { id: "inb-1", channel_id: "general", tool_name: "vault_write", summary: "Inbox approval 1", created_at: "2026-12-07T10:00:00Z" },
+            { id: "inb-2", channel_id: "general", tool_name: "vault_write", summary: "Inbox approval 2", created_at: "2026-12-07T10:00:01Z" },
+          ],
+          mutes: [],
+          notify_jobs: [],
+          counts: { total: 2, waiting_agents: 0, idle_agents: 0, topics: 0, approvals: 2 },
+        });
+      }
+      if (method === "POST" && url === "/v1/assistant/approvals/inb-1/decide") {
+        failAttentionRefresh = true;
+        return jsonResp(200, { approval: { id: "inb-1", status: "approved" } });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const root = doc.createElement("div");
+      const ac = new AbortController();
+      await renderInbox(root, { signal: ac.signal, navigate: () => {} }, "approvals");
+
+      const walkNodes = (n, pred, acc = []) => {
+        if (pred(n)) acc.push(n);
+        for (const c of n.children || []) walkNodes(c, pred, acc);
+        return acc;
+      };
+      const cards = () => walkNodes(root, (n) => n.classList.contains("inbox-card"));
+      assert.equal(cards().length, 2);
+
+      const approveBtn = walkNodes(cards()[0], (n) => n.tagName === "BUTTON" && n.textContent === "Approve")[0];
+      approveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(cards().length, 1, "expected inb-1 to dismiss immediately even if /attention fails");
+      assert.ok(!cards()[0].textContent.includes("Inbox approval 1"));
+
+      for (const fn of winListeners.get("fleet-sse") || []) {
+        fn({ detail: { type: "approval_decided", payload: { data: { id: "inb-2", status: "approved" } } } });
+      }
+      assert.equal(cards().length, 0, "expected inb-2 to dismiss immediately on SSE approval_decided");
+      ac.abort();
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

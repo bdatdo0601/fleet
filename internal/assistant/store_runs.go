@@ -361,6 +361,34 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 	return run, false, nil
 }
 
+// GetRunOriginPayload returns the JSON payload of the inbox event attached to runID, if present.
+func (s *Store) GetRunOriginPayload(runID string) (map[string]any, bool) {
+	cleanID := strings.TrimSpace(runID)
+	if cleanID == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, false
+	}
+	var raw string
+	err := s.db.QueryRow(
+		`SELECT i.payload_json FROM assistant_runs r
+		 JOIN assistant_inbox i ON i.id = r.inbox_event_id
+		 WHERE r.id = ?`,
+		cleanID,
+	).Scan(&raw)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(raw), &payload) != nil || payload == nil {
+		return nil, false
+	}
+	return payload, true
+}
+
 // GetLatestPausedLimitRun returns the newest paused_limit run for (channelID, topicID, epoch), if any.
 func (s *Store) GetLatestPausedLimitRun(channelID, topicID string, epoch int) (*AssistantRun, error) {
 	s.mu.Lock()
