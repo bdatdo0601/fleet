@@ -54,7 +54,7 @@ func ensureCodexRemoteControl(codexBin string, stderr io.Writer) {
 		return
 	}
 	stderr = cmp.Or(stderr, io.Discard)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, codexBin, "remote-control", "start").CombinedOutput()
 	if err == nil {
@@ -179,6 +179,33 @@ func effectiveStartPolicy(opts StartOpts) Policy {
 	return PolicyAuto
 }
 
+func prepareLaunchSetup(spec Spec, opts StartOpts, directory, harnessBin, self string, useRex bool) (string, Policy, error) {
+	if shouldUseWorktree(opts) {
+		var err error
+		directory, err = ensureSessionWorktree(directory, opts.Name, opts.Stderr)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	switch spec.Name {
+	case HarnessAgy:
+		if err := EnsureAgyHook(self, ""); err != nil {
+			return "", "", err
+		}
+	case HarnessCodex:
+		if !useRex {
+			ensureCodexRemoteControl(harnessBin, opts.Stderr)
+		}
+	}
+	pol := effectiveStartPolicy(opts)
+	if os.Getenv("FLEET_SKIP_AUTO_TRUST") != "1" {
+		if tErr := EnsureDirectoryTrusted(spec.Name, directory); tErr != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "fleet session %s: warning: could not pre-trust %s: %v\n", spec.Name, directory, tErr)
+		}
+	}
+	return directory, pol, nil
+}
+
 // Start launches a new detached or attached session in the Antigravity app (agy default), Rex, or tmux.
 func Start(opts StartOpts) (string, error) {
 	opts.Stdout = cmp.Or(opts.Stdout, io.Discard)
@@ -202,27 +229,10 @@ func Start(opts StartOpts) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if shouldUseWorktree(opts) {
-		directory, err = ensureSessionWorktree(directory, opts.Name, opts.Stderr)
-		if err != nil {
-			return "", err
-		}
-	}
 	self := resolveSelfBin(opts.SelfBin)
-	switch spec.Name {
-	case HarnessAgy:
-		if err := EnsureAgyHook(self, ""); err != nil {
-			return "", err
-		}
-	case HarnessCodex:
-		ensureCodexRemoteControl(harnessBin, opts.Stderr)
-	}
-
-	pol := effectiveStartPolicy(opts)
-	if os.Getenv("FLEET_SKIP_AUTO_TRUST") != "1" {
-		if tErr := EnsureDirectoryTrusted(spec.Name, directory); tErr != nil {
-			_, _ = fmt.Fprintf(opts.Stderr, "fleet session %s: warning: could not pre-trust %s: %v\n", spec.Name, directory, tErr)
-		}
+	directory, pol, err := prepareLaunchSetup(spec, opts, directory, harnessBin, self, useRex)
+	if err != nil {
+		return "", err
 	}
 
 	if useRex {

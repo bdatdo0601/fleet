@@ -1,14 +1,68 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
+
+func reconcileSnapshotDuplicates(ctx context.Context, fleet *core.Fleet, device string, snap *agents.NodeSnapshot) {
+	for _, s := range snap.Sessions {
+		if strings.TrimSpace(s.Name) == "" || strings.EqualFold(strings.TrimSpace(s.State), "closed") {
+			continue
+		}
+		if norm, ok := agents.NormalizeProvider(s.Harness); ok {
+			if sid, _, idErr := agents.MakeSessionID(device, norm, strings.TrimSpace(s.RawID)); idErr == nil {
+				if sess, gErr := fleet.Agents.GetSession(sid); gErr == nil {
+					fleet.ReconcileDuplicateSpawn(ctx, sess)
+				}
+			}
+		}
+	}
+}
+
+func handleNodeFrame(ctx context.Context, fleet *core.Fleet, device string, conn *ws.WSConn, frame agents.NodeFrame) {
+	switch frame.Type {
+	case "hello":
+		if frame.Hello == nil {
+			return
+		}
+		hello := *frame.Hello
+		hello.Device = device
+		if fleet.Broker != nil {
+			fleet.Broker.Register(device, conn, hello)
+		}
+		_ = fleet.Agents.UpsertNode(hello, true)
+	case "snapshot":
+		if frame.Snapshot == nil {
+			return
+		}
+		_ = fleet.Agents.ApplyNodeSnapshot(device, *frame.Snapshot)
+		reconcileSnapshotDuplicates(ctx, fleet, device, frame.Snapshot)
+	case "heartbeat":
+		if frame.Heartbeat == nil {
+			return
+		}
+		_ = fleet.Agents.TouchDeviceSessions(device, frame.Heartbeat.RawIDs)
+	case "event":
+		if frame.Event == nil {
+			return
+		}
+		if sess, aErr := fleet.Agents.ApplyNodeEvent(device, *frame.Event); aErr == nil {
+			fleet.ReconcileDuplicateSpawn(ctx, sess)
+		}
+	case "rpc_resp":
+		if frame.RPCResp != nil && fleet.Broker != nil {
+			fleet.Broker.HandleRPCResponse(*frame.RPCResp)
+		}
+	}
+}
 
 func registerNodeWSRoute(
 	mux *http.ServeMux,
@@ -38,37 +92,7 @@ func registerNodeWSRoute(
 			if json.Unmarshal(raw, &frame) != nil {
 				continue
 			}
-			switch frame.Type {
-			case "hello":
-				if frame.Hello == nil {
-					continue
-				}
-				hello := *frame.Hello
-				hello.Device = device
-				if fleet.Broker != nil {
-					fleet.Broker.Register(device, conn, hello)
-				}
-				_ = fleet.Agents.UpsertNode(hello, true)
-			case "snapshot":
-				if frame.Snapshot == nil {
-					continue
-				}
-				_ = fleet.Agents.ApplyNodeSnapshot(device, *frame.Snapshot)
-			case "heartbeat":
-				if frame.Heartbeat == nil {
-					continue
-				}
-				_ = fleet.Agents.TouchDeviceSessions(device, frame.Heartbeat.RawIDs)
-			case "event":
-				if frame.Event == nil {
-					continue
-				}
-				_, _ = fleet.Agents.ApplyNodeEvent(device, *frame.Event)
-			case "rpc_resp":
-				if frame.RPCResp != nil && fleet.Broker != nil {
-					fleet.Broker.HandleRPCResponse(*frame.RPCResp)
-				}
-			}
+			handleNodeFrame(r.Context(), fleet, device, conn, frame)
 		}
 	}))
 }

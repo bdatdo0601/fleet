@@ -2064,3 +2064,62 @@ while True:
 		t.Fatalf("Kill(codex, old-tmux) failed: %v", err)
 	}
 }
+
+func TestStartCodexRexCallsRemoteControlOnce(t *testing.T) {
+	se := newSessionEnv(t)
+	_ = se.installFakeRex()
+	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "")
+
+	rcCountFile := filepath.Join(se.base, "codex-rc-count.txt")
+	se.writeExec("codex", fmt.Sprintf(`#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, uuid
+from pathlib import Path
+args = sys.argv[1:]
+base = Path(%q)
+if args == ["--help"]:
+    print("Usage: codex [OPTIONS]\n  --dangerously-bypass-hook-trust")
+    sys.exit(0)
+if args[:2] == ["remote-control", "start"]:
+    with open(%q, "a") as f:
+        f.write("1\n")
+    sys.exit(0)
+session_id = str(uuid.uuid4())
+transcript = base / (session_id + ".jsonl")
+transcript.touch()
+name = os.environ.get("FLEET_SESSION_NAME") or "unnamed"
+subprocess.run([%q, "session", "codex", "__hook"], check=True, text=True, input=json.dumps({
+    "session_id": session_id, "cwd": os.getcwd(), "transcript_path": str(transcript)
+}))
+record = {"cwd": os.getcwd(), "args": args, "tty": os.isatty(0), "id": session_id, "pid": os.getpid()}
+(base / f"codex-{name}.json").write_text(json.dumps(record))
+(base / ("rex-ready-codex-" + name)).write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    signal.pause()
+`, se.base, rcCountFile, testFleetBin))
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	backend, err := Start(StartOpts{
+		Harness: "codex", Name: "rc-once", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("codex Rex Start failed: backend=%q err=%v", backend, err)
+	}
+	_ = se.waitRexReady("codex", "rc-once", 0)
+	raw, err := os.ReadFile(rcCountFile)
+	if err != nil {
+		t.Fatalf("expected remote-control start invocation log: %v", err)
+	}
+	lines := strings.Fields(string(raw))
+	if len(lines) != 1 {
+		t.Fatalf("expected codex remote-control start to run once on Rex start, ran %d times", len(lines))
+	}
+	if err := Kill("codex", "rc-once", &out); err != nil {
+		t.Fatalf("Kill(codex, rc-once) failed: %v", err)
+	}
+}

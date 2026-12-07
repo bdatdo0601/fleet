@@ -374,6 +374,11 @@ func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, st
 	prevState := ts.state
 	redundantIdle := exists && prevState == "idle" && state == "idle" && env.Event == "Notification"
 	metaChanged := applyHookMetadataLocked(ts, env)
+	if !strings.HasPrefix(rawID, "pid-") {
+		if d.coalescePIDPlaceholdersLocked(ts, env.PID, env.Transcript) {
+			metaChanged = true
+		}
+	}
 	effState, suppressWaiting := applyHookEnvelopeLocked(ts, env, state, prevState)
 	mySeq := ts.hookSeq
 	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") || effState == "idle" {
@@ -450,6 +455,11 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		return
 	}
 	rawID := strings.TrimSpace(env.RawID)
+	if strings.HasPrefix(rawID, "pid-") {
+		d.mu.Lock()
+		rawID = d.resolveHookRawIDLocked(normHarness, rawID, env)
+		d.mu.Unlock()
+	}
 	if env.Event == "SubagentStart" || env.Event == "SubagentStop" {
 		d.processSubagentHook(ctx, normHarness, rawID, env)
 		return
@@ -489,6 +499,89 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	}
 	freshArts := d.collectArtifacts(normHarness, rawID, phase.cwd)
 	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, digest, freshArts)
+}
+
+func matchesPIDPlaceholder(ts, other *trackedSession, envPID *int, envTranscript string) bool {
+	if ts == nil || other == nil || other.harness != ts.harness {
+		return false
+	}
+	tp := cmp.Or(ts.transcriptPath, strings.TrimSpace(envTranscript))
+	if tp != "" && other.transcriptPath == tp {
+		return true
+	}
+	pid := ts.pid
+	if (pid == nil || *pid <= 0) && envPID != nil && *envPID > 0 {
+		pid = envPID
+	}
+	return pid != nil && *pid > 0 && other.pid != nil && *other.pid == *pid
+}
+
+func adoptMissingSessionMetadataLocked(dst, src *trackedSession) {
+	if dst.pid == nil && src.pid != nil && *src.pid > 0 {
+		p := *src.pid
+		dst.pid = &p
+	}
+	setIfChanged(&dst.cwd, src.cwd)
+	setIfChanged(&dst.transcriptPath, src.transcriptPath)
+	setIfChanged(&dst.title, src.title)
+	if src.name != "" && (dst.name == "" || (!dst.explicitName && src.explicitName)) {
+		dst.name = src.name
+		dst.explicitName = src.explicitName
+	}
+	setIfChanged(&dst.rexSession, src.rexSession)
+	setIfChanged(&dst.rexBlock, src.rexBlock)
+	setIfChanged(&dst.tmuxPane, src.tmuxPane)
+	if dst.turnStartedAt.IsZero() && !src.turnStartedAt.IsZero() {
+		dst.turnStartedAt = src.turnStartedAt
+	}
+}
+
+func (d *Daemon) resolveHookRawIDLocked(normHarness, rawID string, env HookEnvelope) string {
+	if !strings.HasPrefix(rawID, "pid-") {
+		return rawID
+	}
+	envTP := strings.TrimSpace(env.Transcript)
+	pidMatch := ""
+	for id, ts := range d.sessions {
+		if strings.HasPrefix(id, "pid-") || ts.harness != normHarness {
+			continue
+		}
+		if envTP != "" && ts.transcriptPath == envTP {
+			return id
+		}
+		if pidMatch == "" && env.PID != nil && *env.PID > 0 && ts.pid != nil && *ts.pid == *env.PID {
+			pidMatch = id
+		}
+	}
+	return cmp.Or(pidMatch, rawID)
+}
+
+func (d *Daemon) coalescePIDPlaceholdersLocked(ts *trackedSession, envPID *int, envTranscript string) bool {
+	if ts == nil || strings.HasPrefix(ts.rawID, "pid-") {
+		return false
+	}
+	coalesced := false
+	for pidKey, other := range d.sessions {
+		if !strings.HasPrefix(pidKey, "pid-") || pidKey == ts.rawID {
+			continue
+		}
+		if !matchesPIDPlaceholder(ts, other, envPID, envTranscript) {
+			continue
+		}
+		adoptMissingSessionMetadataLocked(ts, other)
+		snap := d.toSnapshot(other)
+		snap.State = "closed"
+		snap.CloseReason = "coalesced_pid_session"
+		delete(d.sessions, pidKey)
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "state -> closed (coalesced_pid_session)",
+			Payload:   map[string]any{"new_state": "closed", "close_reason": "coalesced_pid_session"},
+		})
+		coalesced = true
+	}
+	return coalesced
 }
 
 func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env HookEnvelope) (*trackedSession, bool) {
