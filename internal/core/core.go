@@ -75,8 +75,9 @@ type SyncResult struct {
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
 type LighthouseInfo struct {
-	IP      string `json:"ip"`
-	Address string `json:"address"`
+	IP         string `json:"ip"`
+	Address    string `json:"address"`
+	LANAddress string `json:"lan_address,omitempty"`
 }
 
 // ApproveResult is returned by POST /v1/approve and POST /v1/set-group.
@@ -896,10 +897,14 @@ func (f *Fleet) buildApproveResult(opts ApproveOpts, dev *registry.Device, ip, c
 	if err != nil {
 		return ApproveResult{}, err
 	}
-	res.Lighthouse = &LighthouseInfo{
+	info := &LighthouseInfo{
 		IP:      paths.LighthouseIP,
 		Address: fmt.Sprintf("%s:%s", s["lighthouse_host"], s["lighthouse_port"]),
 	}
+	if lanIP := strings.TrimSpace(s["lighthouse_lan_ip"]); lanIP != "" {
+		info.LANAddress = fmt.Sprintf("%s:%s", lanIP, s["lighthouse_port"])
+	}
+	res.Lighthouse = info
 	return res, nil
 }
 

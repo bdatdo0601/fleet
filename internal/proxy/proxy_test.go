@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -325,6 +326,18 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 		t.Fatalf("expected echo:nebula-ping over WireGuard tunnel, got %q (logs=%s)", gotReply, dumpLogs())
 	}
 
+	// Handshake monitor polls every 2s and logs once last_handshake_time_sec > 0.
+	monDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(monDeadline) {
+		if strings.Contains(dumpLogs(), "WireGuard handshake established") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(dumpLogs(), "WireGuard handshake established") {
+		t.Fatalf("expected handshake established log, got logs=%s", dumpLogs())
+	}
+
 	cancel()
 	select {
 	case err := <-runErrCh:
@@ -333,5 +346,141 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Run shutdown")
+	}
+}
+
+func TestForwarderEvictsUnrepliedBeforeVerifiedSession(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var mu sync.Mutex
+	var verifiedPorts []string
+	silentSeen := make(chan struct{}, 4)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			msg := string(buf[:n])
+			if msg == "silent" {
+				select {
+				case silentSeen <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			mu.Lock()
+			verifiedPorts = append(verifiedPorts, addr.String())
+			mu.Unlock()
+			_, _ = pc.WriteTo([]byte("ok:"+msg), addr)
+		}
+	}()
+
+	tunnelPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tunnelPC.Close() }()
+
+	verifiedPeer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = verifiedPeer.Close() }()
+
+	unrepliedPeer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unrepliedPeer.Close() }()
+
+	thirdPeer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = thirdPeer.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runUDPForwarder(ctx, tunnelPC, pc.LocalAddr().String(), forwarderOpts{
+			maxSessions:  2,
+			idleTimeout:  30 * time.Second,
+			reapInterval: 5 * time.Second,
+		}, nil)
+	}()
+
+	buf := make([]byte, 128)
+	// Session 1: verified (receives reply).
+	if _, err := verifiedPeer.WriteTo([]byte("v1"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = verifiedPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := verifiedPeer.ReadFrom(buf); err != nil || string(buf[:n]) != "ok:v1" {
+		t.Fatalf("verifiedPeer first reply: got %q err=%v", buf[:n], err)
+	}
+
+	// Session 2: unreplied (spoofed/dropped flood traffic, newer than session 1).
+	if _, err := unrepliedPeer.WriteTo([]byte("silent"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-silentSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for silent packet")
+	}
+
+	// Session 3 forces eviction at maxSessions=2: must evict unrepliedPeer, not older verifiedPeer.
+	if _, err := thirdPeer.WriteTo([]byte("v3"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = thirdPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := thirdPeer.ReadFrom(buf); err != nil || string(buf[:n]) != "ok:v3" {
+		t.Fatalf("thirdPeer reply: got %q err=%v", buf[:n], err)
+	}
+
+	// Verified peer sends again: same local UDP source port proves its session was preserved.
+	if _, err := verifiedPeer.WriteTo([]byte("v2"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = verifiedPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := verifiedPeer.ReadFrom(buf); err != nil || string(buf[:n]) != "ok:v2" {
+		t.Fatalf("verifiedPeer second reply: got %q err=%v", buf[:n], err)
+	}
+
+	mu.Lock()
+	ports := append([]string(nil), verifiedPorts...)
+	mu.Unlock()
+	if len(ports) != 3 || ports[0] != ports[2] {
+		t.Fatalf("expected verifiedPeer to retain same local UDP port across eviction of unrepliedPeer, got %v", ports)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runUDPForwarder returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for forwarder shutdown")
+	}
+}
+
+func TestParseLastHandshakeSec(t *testing.T) {
+	if got := parseLastHandshakeSec(""); got != 0 {
+		t.Fatalf("empty ipc: got %d, want 0", got)
+	}
+	if got := parseLastHandshakeSec("public_key=abc\nlast_handshake_time_sec=0\n"); got != 0 {
+		t.Fatalf("zero handshake: got %d, want 0", got)
+	}
+	if got := parseLastHandshakeSec("public_key=abc\nlast_handshake_time_sec=1733611100\nlast_handshake_time_nsec=42\n"); got != 1733611100 {
+		t.Fatalf("non-zero handshake: got %d, want 1733611100", got)
 	}
 }

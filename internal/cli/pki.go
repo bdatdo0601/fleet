@@ -109,7 +109,12 @@ func printMobile(cio *IO, resp core.ApproveResult) {
 	cio.printf("\n--- Certificate (paste into the app) ---\n%s\n", strings.TrimSpace(resp.Cert))
 	cio.printf("\n--- CA (paste into the app) ---\n%s\n", strings.TrimSpace(resp.CA))
 	if resp.Lighthouse != nil {
-		cio.printf("\n--- Hosts ---\n  %s  lighthouse: yes  address: %s\n", resp.Lighthouse.IP, resp.Lighthouse.Address)
+		if resp.Lighthouse.LANAddress != "" {
+			cio.printf("\n--- Hosts ---\n  %s  lighthouse: yes  addresses: %s (home Wi-Fi), %s (public)\n",
+				resp.Lighthouse.IP, resp.Lighthouse.LANAddress, resp.Lighthouse.Address)
+		} else {
+			cio.printf("\n--- Hosts ---\n  %s  lighthouse: yes  address: %s\n", resp.Lighthouse.IP, resp.Lighthouse.Address)
+		}
 		cio.printf("\n--- Relays ---\n  %s  (add under Relays in Mobile Nebula for bidirectional relay)\n\n", resp.Lighthouse.IP)
 	}
 	cio.info(fmt.Sprintf("%s -> %s, cert expires %s", resp.Name, resp.IP, resp.NotAfter))

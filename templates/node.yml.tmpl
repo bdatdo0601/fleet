@@ -6,12 +6,13 @@ pki:
   key: @NEBULA_ETC@/host.key
 @BLOCKLIST@
 
-# Public DDNS name first; the LAN address covers routers without NAT loopback while
-# this machine is at home. Elsewhere the LAN entry just fails its handshake harmlessly.
+# LAN address first so home Wi-Fi devices stay on the LAN instead of hairpinning
+# through a cloud proxy or router NAT. Away from home, LAN fails fast/harmlessly
+# and traffic uses the public host.
 static_host_map:
   "@LIGHTHOUSE_IP@":
-    - "@LIGHTHOUSE_HOST@:@LIGHTHOUSE_PORT@"
     - "@LIGHTHOUSE_LAN_IP@:@LIGHTHOUSE_PORT@"
+    - "@LIGHTHOUSE_HOST@:@LIGHTHOUSE_PORT@"
 
 static_map:
   cadence: 30s # re-resolve DDNS so a home IP change is picked up quickly

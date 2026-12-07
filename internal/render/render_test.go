@@ -48,6 +48,21 @@ func TestAllPlaceholdersRendered(t *testing.T) {
 	if !strings.Contains(out, "home.example.com:443") {
 		t.Fatalf("expected host:port in mac config")
 	}
+
+	lanSettings := map[string]string{
+		"lighthouse_host":   "home.example.com",
+		"lighthouse_port":   "443",
+		"lighthouse_lan_ip": "192.168.1.50",
+	}
+	lanOut, err := Render("mac", lanSettings, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanIdx := strings.Index(lanOut, "192.168.1.50:443")
+	hostIdx := strings.Index(lanOut, "home.example.com:443")
+	if lanIdx < 0 || hostIdx < 0 || lanIdx > hostIdx {
+		t.Fatalf("expected LAN IP before public host in static_host_map:\n%s", lanOut)
+	}
 }
 
 func TestConfigChangeRequiresRestart(t *testing.T) {
