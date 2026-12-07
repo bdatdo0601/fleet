@@ -586,6 +586,9 @@ func TestDiscordGatewaySyncAndTwoWayTurn(t *testing.T) {
 	if div.ChannelID != "555555555555555555" {
 		t.Fatalf("unexpected divider channel %s", div.ChannelID)
 	}
+	if flags, _ := div.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d on /new context-cleared post, got %v", discordFlagSuppressNotifications, div.Payload["flags"])
+	}
 	divEmb := div.Payload["embeds"].([]any)[0].(map[string]any)
 	divDesc, _ := divEmb["description"].(string)
 	if !strings.Contains(divDesc, "Discord") || !strings.Contains(divDesc, "long-term memory") {
@@ -1087,6 +1090,13 @@ func TestDiscordContextClearedNoteFromWebReset(t *testing.T) {
 
 	noMirror := false
 	cfg.Discord.MirrorWebTurns = &noMirror
+	cfg.Discord.PingChannelID = "777777777777777777"
+	cfg.Notifications.Enabled = true
+	var notifyCalls atomic.Int32
+	eng.notifier = testNotifier(func(_ context.Context, _ Notification) error {
+		notifyCalls.Add(1)
+		return nil
+	})
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1098,6 +1108,9 @@ func TestDiscordContextClearedNoteFromWebReset(t *testing.T) {
 	note := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		return p.ChannelID == "555555555555555555"
 	})
+	if flags, _ := note.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d on context-cleared post, got %v", discordFlagSuppressNotifications, note.Payload["flags"])
+	}
 	embeds, _ := note.Payload["embeds"].([]any)
 	if len(embeds) != 1 {
 		t.Fatalf("expected 1 embed in context-cleared post, got %+v", note.Payload)
@@ -1129,6 +1142,14 @@ func TestDiscordContextClearedNoteFromWebReset(t *testing.T) {
 	}
 	if cursor != "880000000000000001" {
 		t.Fatalf("expected Discord cursor updated to 880000000000000001, got %q", cursor)
+	}
+	select {
+	case unexpected := <-disc.postCh:
+		t.Fatalf("expected no extra Discord post (e.g. #pings) on context clear, got %+v", unexpected)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if notifyCalls.Load() != 0 {
+		t.Fatalf("expected 0 webhook notification calls on context clear, got %d", notifyCalls.Load())
 	}
 }
 
