@@ -1443,6 +1443,21 @@ export async function renderChat(main, ctx, sub) {
     topicsBtnLabel,
     topicsBtnCount,
   );
+  const sessionsEdgeDot = el("span", { className: "topic-dot topic-dot-open hidden" });
+  const sessionsEdgeCount = el("span", { className: "drawer-edge-count hidden" });
+  const sessionsEdgeBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "drawer-edge-handle",
+      title: "Open Fleet Sessions (⌘⇧S / Ctrl+Shift+S)",
+      "aria-label": "Open Sessions drawer",
+      "aria-expanded": "false",
+    },
+    sessionsEdgeDot,
+    svgIcon(["M4 17l6-6-6-6", "M12 19h8"], "chat-topbar-icon"),
+    sessionsEdgeCount,
+  );
   const focusBar = el("div", { className: "topic-focus-bar hidden" });
 
   const channelSelect = el("select", { className: "chat-channel-select", "aria-label": "Channel" });
@@ -3073,15 +3088,26 @@ export async function renderChat(main, ctx, sub) {
     shell.classList.toggle("topics-drawer-open", open);
     topicsBtn.classList.toggle("active", open);
     topicsBtn.setAttribute("aria-expanded", String(open));
+    sessionsEdgeBtn.setAttribute(
+      "aria-expanded",
+      String(open && typeof topicsDrawer.getActiveTab === "function" && topicsDrawer.getActiveTab() === "sessions"),
+    );
   };
 
   let sessionsListCache = null;
+  let lastDrawerSummary = null;
+  let lastTopicsNeeds = false;
   const syncDrawerCombinedBadge = () => {
+    const activeTopics = isEventsFeed ? [] : channelTopics;
+    lastTopicsNeeds = activeTopics.some(
+      (t) => t && (t.status === "ongoing" || !t.status) && t.attention_state === "needs_user",
+    );
     const summary = summarizeDrawerBadge({
-      topics: isEventsFeed ? [] : channelTopics,
+      topics: activeTopics,
       sessions: sessionsListCache,
       overviewAgents: state.overview && state.overview.agents,
     });
+    lastDrawerSummary = summary;
     topicsBtn.classList.remove("hidden");
     topicsBtnCount.textContent = summary.count > 0 ? String(summary.count) : "";
     topicsBtnCount.classList.toggle("hidden", summary.count === 0);
@@ -3093,6 +3119,19 @@ export async function renderChat(main, ctx, sub) {
       topicsBtnDot.className = "topic-dot topic-dot-open";
     } else {
       topicsBtnDot.className = "topic-dot hidden";
+    }
+    sessionsEdgeCount.textContent = summary.sessionsCount > 0 ? String(summary.sessionsCount) : "";
+    sessionsEdgeCount.classList.toggle("hidden", summary.sessionsCount === 0);
+    sessionsEdgeBtn.classList.toggle("tone-needs", summary.sessionsTone === "needs");
+    sessionsEdgeBtn.classList.toggle("tone-running", summary.sessionsTone === "running");
+    if (summary.sessionsTone === "needs") {
+      sessionsEdgeDot.className = "topic-dot topic-dot-needs";
+    } else if (summary.sessionsTone === "running") {
+      sessionsEdgeDot.className = "topic-dot topic-dot-running";
+    } else if (summary.sessionsTone === "open") {
+      sessionsEdgeDot.className = "topic-dot topic-dot-open";
+    } else {
+      sessionsEdgeDot.className = "topic-dot hidden";
     }
     topicsDrawer.setSessionsBadge({ count: summary.sessionsCount, tone: summary.sessionsTone });
   };
@@ -3132,7 +3171,10 @@ export async function renderChat(main, ctx, sub) {
     sessionsPane,
     initialTab: drawerPrefs.tab,
     hideTopicsTab: isEventsFeed,
-    onTabChange: (tab) => saveChatDrawerTab(tab),
+    onTabChange: (tab) => {
+      saveChatDrawerTab(tab);
+      syncTopicsToggleUI();
+    },
     onOpenChange: (open) => saveChatDrawerOpen(open),
   });
 
@@ -3185,7 +3227,18 @@ export async function renderChat(main, ctx, sub) {
   };
 
   topicsBtn.addEventListener("click", () => {
-    topicsDrawer.toggle();
+    if (!topicsDrawer.isOpen() && lastDrawerSummary && lastDrawerSummary.sessionsTone === "needs" && !lastTopicsNeeds) {
+      topicsDrawer.setActiveTab("sessions");
+      topicsDrawer.setOpen(true);
+    } else {
+      topicsDrawer.toggle();
+    }
+    syncTopicsToggleUI();
+  });
+
+  sessionsEdgeBtn.addEventListener("click", () => {
+    topicsDrawer.setActiveTab("sessions");
+    topicsDrawer.setOpen(true);
     syncTopicsToggleUI();
   });
 
@@ -4251,6 +4304,7 @@ export async function renderChat(main, ctx, sub) {
     focusBar,
     msgListEl,
     composerBox,
+    sessionsEdgeBtn,
     topicsDrawer.backdropEl,
     topicsDrawer.drawerEl,
   );
@@ -4825,6 +4879,17 @@ export async function renderChat(main, ctx, sub) {
         attachBtn.focus();
         return;
       }
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      if (topicsDrawer.isOpen() && typeof topicsDrawer.getActiveTab === "function" && topicsDrawer.getActiveTab() === "sessions") {
+        topicsDrawer.setOpen(false);
+      } else {
+        topicsDrawer.setActiveTab("sessions");
+        topicsDrawer.setOpen(true);
+      }
+      syncTopicsToggleUI();
+      return;
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
