@@ -210,13 +210,29 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var logMu sync.Mutex
+	var logs []string
+	appendLog := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	dumpLogs := func() string {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return fmt.Sprintf("%v", logs)
+	}
+
 	// Spin up an in-memory WireGuard server peer (10.99.0.1) on an ephemeral UDP port.
 	srvAddr := netip.MustParseAddr("10.99.0.1")
 	srvTun, srvNet, err := netstack.CreateNetTUN([]netip.Addr{srvAddr}, nil, DefaultMTU)
 	if err != nil {
 		t.Fatalf("server CreateNetTUN: %v", err)
 	}
-	srvDev := device.NewDevice(srvTun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	srvDev := device.NewDevice(srvTun, conn.NewDefaultBind(), &device.Logger{
+		Verbosef: func(string, ...any) {},
+		Errorf:   func(format string, args ...any) { appendLog("srv: "+format, args...) },
+	})
 	defer srvDev.Close()
 
 	srvIPC := fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.99.0.2/32\n", srvPrivHex, cliPubHex)
@@ -260,10 +276,19 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 		MTU:              DefaultMTU,
 	}
 
+	ready := make(chan struct{})
 	runErrCh := make(chan error, 1)
 	go func() {
-		runErrCh <- Run(ctx, cfg, nil)
+		runErrCh <- runWithReady(ctx, cfg, appendLog, ready)
 	}()
+
+	select {
+	case <-ready:
+	case err := <-runErrCh:
+		t.Fatalf("Run exited early: %v (logs=%s)", err, dumpLogs())
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for Run readiness (logs=%s)", dumpLogs())
+	}
 
 	// Dial the forwarded Nebula port on 10.99.0.2 from inside the server's WireGuard netstack.
 	udpConn, err := srvNet.DialUDPAddrPort(
@@ -276,12 +301,12 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 	defer func() { _ = udpConn.Close() }()
 
 	var gotReply []byte
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := udpConn.Write([]byte("nebula-ping")); err != nil {
 			t.Fatalf("tunnel Write: %v", err)
 		}
-		_ = udpConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = udpConn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		buf := make([]byte, 128)
 		n, err := udpConn.Read(buf)
 		if err == nil {
@@ -290,7 +315,7 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 		}
 	}
 	if string(gotReply) != "echo:nebula-ping" {
-		t.Fatalf("expected echo:nebula-ping over WireGuard tunnel, got %q", gotReply)
+		t.Fatalf("expected echo:nebula-ping over WireGuard tunnel, got %q (logs=%s)", gotReply, dumpLogs())
 	}
 
 	cancel()

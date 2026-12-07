@@ -65,6 +65,10 @@ func BuildIPCConfig(cfg Config, resolvedEndpoint netip.AddrPort) (string, error)
 // Run establishes an outbound userspace WireGuard tunnel to cfg.Endpoint and forwards
 // UDP packets received inside the tunnel on TunnelClientIP:TunnelPort to cfg.LocalTarget.
 func Run(ctx context.Context, cfg Config, logf func(string, ...any)) error {
+	return runWithReady(ctx, cfg, logf, nil)
+}
+
+func runWithReady(ctx context.Context, cfg Config, logf func(string, ...any), ready chan<- struct{}) error {
 	cfg = NormalizeConfig(cfg)
 	if err := ValidateConfig(cfg); err != nil {
 		return err
@@ -102,19 +106,24 @@ func Run(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 		dev.Close()
 		return fmt.Errorf("configure WireGuard device: %w", err)
 	}
+
+	listenAP := netip.AddrPortFrom(clientAddr, uint16(cfg.TunnelPort))
+	tunnelConn, err := tnet.ListenUDPAddrPort(listenAP)
+	if err != nil {
+		dev.Close()
+		return fmt.Errorf("listen inside WireGuard tunnel (%s): %w", listenAP, err)
+	}
+	defer func() { _ = tunnelConn.Close() }()
+
 	if err := dev.Up(); err != nil {
 		dev.Close()
 		return fmt.Errorf("start WireGuard device: %w", err)
 	}
 	defer dev.Close()
 
-	listenAP := netip.AddrPortFrom(clientAddr, uint16(cfg.TunnelPort))
-	tunnelConn, err := tnet.ListenUDPAddrPort(listenAP)
-	if err != nil {
-		return fmt.Errorf("listen inside WireGuard tunnel (%s): %w", listenAP, err)
+	if ready != nil {
+		close(ready)
 	}
-	defer func() { _ = tunnelConn.Close() }()
-
 	logf("proxy: WireGuard tunnel up (%s -> %s), forwarding %s -> %s",
 		cfg.TunnelClientIP, endpointAP, listenAP, cfg.LocalTarget)
 
