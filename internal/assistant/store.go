@@ -111,6 +111,9 @@ CREATE TABLE IF NOT EXISTS assistant_approvals (
   status        TEXT NOT NULL DEFAULT 'pending',
   decision_note TEXT NOT NULL DEFAULT '',
   result_json   TEXT NOT NULL DEFAULT '',
+  run_id        TEXT NOT NULL DEFAULT '',
+  run_round     INTEGER NOT NULL DEFAULT 0,
+  call_id       TEXT NOT NULL DEFAULT '',
   created_at    TEXT NOT NULL,
   decided_at    TEXT NOT NULL DEFAULT ''
 );
@@ -387,6 +390,9 @@ type Approval struct {
 	ChannelID    string `json:"channel_id"`
 	TopicID      string `json:"topic_id,omitempty"`
 	MessageID    int64  `json:"message_id"`
+	RunID        string `json:"run_id,omitempty"`
+	RunRound     int    `json:"run_round,omitempty"`
+	CallID       string `json:"call_id,omitempty"`
 	ToolName     string `json:"tool_name"`
 	ServerName   string `json:"server_name,omitempty"`
 	ArgsJSON     string `json:"args_json"`
@@ -512,7 +518,10 @@ func ensureV2Schema(db *sql.DB) error {
 		if _, err = db.Exec(assistantSchema); err != nil {
 			return err
 		}
-		return migrateTopicsSchema(db)
+		if err := migrateTopicsSchema(db); err != nil {
+			return err
+		}
+		return migrateRunsSchema(db)
 	}
 	// Clean v2 reset: drop v1 conversation/delegation/inbox/outbox tables while preserving OAuth tokens & vault index.
 	drops := []string{
@@ -528,19 +537,29 @@ func ensureV2Schema(db *sql.DB) error {
 		"DROP TABLE IF EXISTS assistant_sandbox_files",
 		"DROP TABLE IF EXISTS assistant_discord_state",
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, stmt := range drops {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := tx.Exec(stmt); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec(assistantSchema); err != nil {
+	if _, err := tx.Exec(assistantSchema); err != nil {
 		return err
 	}
-	if err := migrateTopicsSchema(db); err != nil {
+	if _, err := tx.Exec(runsSchema); err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_version', '2')`)
-	return err
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_version', '2')`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return migrateTopicsSchema(db)
 }
 
 // Close closes the underlying SQLite connection.
@@ -695,7 +714,23 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 	); err != nil {
 		return Channel{}, err
 	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_runs SET status = 'cancelled', updated_at = ?
+		 WHERE channel_id = ? AND status IN ('running', 'waiting_approval', 'paused_limit')`,
+		now, cleanID,
+	); err != nil {
+		return Channel{}, err
+	}
 	if clearHistory {
+		if _, err := tx.Exec(
+			`DELETE FROM assistant_run_steps WHERE run_id IN (SELECT id FROM assistant_runs WHERE channel_id = ?)`,
+			cleanID,
+		); err != nil {
+			return Channel{}, err
+		}
+		if _, err := tx.Exec(`DELETE FROM assistant_runs WHERE channel_id = ?`, cleanID); err != nil {
+			return Channel{}, err
+		}
 		if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE channel_id = ?`, cleanID); err != nil {
 			return Channel{}, err
 		}
@@ -1356,16 +1391,16 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 	a.CreatedAt = cmp.Or(a.CreatedAt, registry.NowISO())
 	_, err := s.db.Exec(
 		`INSERT INTO assistant_approvals(
-			id, channel_id, topic_id, message_id, tool_name, server_name, args_json, summary,
+			id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
 			risk_level, status, decision_note, result_json, created_at, decided_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
-		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, a.ToolName, a.ServerName, a.ArgsJSON, a.Summary,
-		a.RiskLevel, a.Status, a.CreatedAt,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, strings.TrimSpace(a.RunID), a.RunRound, strings.TrimSpace(a.CallID),
+		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Status, a.CreatedAt,
 	)
 	return a, err
 }
 
-const approvalSelectCols = `id, channel_id, topic_id, message_id, tool_name, server_name, args_json, summary,
+const approvalSelectCols = `id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
 	risk_level, status, decision_note, result_json, created_at, decided_at`
 
 const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events' AND (topic_id = '' OR EXISTS (SELECT 1 FROM assistant_topics t JOIN assistant_channels c ON c.id = t.channel_id AND c.context_epoch = t.context_epoch WHERE t.id = assistant_approvals.topic_id AND t.status = 'ongoing'))`
@@ -1373,7 +1408,7 @@ const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	err := scanner.Scan(
-		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
+		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.RunID, &a.RunRound, &a.CallID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
 		&a.RiskLevel, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
 	)
 	return a, err

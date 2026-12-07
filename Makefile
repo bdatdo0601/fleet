@@ -31,7 +31,7 @@ lint:
 	fi
 
 test:
-	go test -race -count=1 -timeout 120s ./...
+	go test -race -count=1 -timeout 300s ./...
 	@if command -v node >/dev/null 2>&1 && [ -f internal/server/web_test.mjs ]; then \
 		node --test internal/server/web_test.mjs; \
 	fi

@@ -98,6 +98,9 @@ type turnOptions struct {
 	TurnAlert               *TurnAlertOverride
 	MatchedNotifyJobs       []MatchedNotifyJob
 	CriticalSystemAlert     bool
+	ResumeRunID             string
+	ResumeRunRound          int
+	ResumeSkipCallID        string
 }
 
 type turnRoute struct {
@@ -268,6 +271,7 @@ type Engine struct {
 	codeAprWaiters              map[string]chan codeApprovalDecision
 	codeApprovalTimeoutOverride time.Duration
 	maxToolRoundsOverride       int
+	maxRunRestartsOverride      int
 	credHTTPClient              *http.Client
 	wg                          sync.WaitGroup
 
@@ -451,6 +455,16 @@ func (e *Engine) Close() error {
 		return e.store.Close()
 	}
 	return nil
+}
+
+func (e *Engine) isStopping() bool {
+	if e == nil {
+		return false
+	}
+	e.cfgMu.RLock()
+	stopped := e.stopped
+	e.cfgMu.RUnlock()
+	return stopped
 }
 
 // Store exposes the backing Store for HTTP/CLI reads.
@@ -1514,6 +1528,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			return
 		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
 			_ = e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user")
+			_ = e.store.FinishRunByInboxEvent(ev.ID, RunStatusCancelled)
 			e.publishEvent(StreamEvent{
 				Type:      "run_cancelled",
 				ChannelID: ev.ChannelID,
@@ -1522,6 +1537,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			})
 		default:
 			_ = e.store.FinishInbox(ev.ID, "failed", runErr.Error())
+			_ = e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed)
 			e.publishEvent(StreamEvent{
 				Type:      "error",
 				ChannelID: ev.ChannelID,
@@ -1574,6 +1590,11 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 		if tickCount%120 == 2 {
 			e.PruneSandboxWorkspaces(now)
 		}
+	}
+	if tickCount%120 == 3 && e.store != nil {
+		stepCut := now.UTC().Add(-runStepRetention).Format(time.RFC3339)
+		runCut := now.UTC().Add(-runRowRetention).Format(time.RFC3339)
+		_, _ = e.store.PruneOldRuns(stepCut, runCut)
 	}
 	if tickCount%10 == 1 {
 		e.SyncAllVaultIndexes(ctx)
@@ -1968,6 +1989,12 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	if ev.Source == "chat" {
 		clientCtx = e.enrichClientContext(ctx, clientCtx)
 	}
+	var resumeRunID string
+	if ev.Source == "chat" && isContinueAfterLimitPrompt(userText) && e.store != nil {
+		if paused, pErr := e.store.GetLatestPausedLimitRun(ch.ID, topicID, ch.ContextEpoch); pErr == nil && paused != nil {
+			resumeRunID = paused.ID
+		}
+	}
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
 		EventID:                 ev.ID,
 		TopicID:                 topicID,
@@ -1990,6 +2017,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		ReplyToExternalID:       replyToExt,
 		EphemeralUserPrompt:     ephemeralUserPrompt,
 		ClientContext:           clientCtx,
+		ResumeRunID:             resumeRunID,
 	})
 }
 
@@ -2157,6 +2185,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	if apr.ServerName != "" {
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{apr.ServerName})
 	}
+	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
 		EventID:             eventID,
@@ -2166,6 +2195,9 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
 		InitialWidgets:      widgets,
+		ResumeRunID:         apr.RunID,
+		ResumeRunRound:      apr.RunRound,
+		ResumeSkipCallID:    resumeSkipCallID,
 	})
 }
 
@@ -2221,7 +2253,15 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 						Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
 						RiskLevel:  "mcp_elicitation",
 						ArgsJSON:   string(rawCh),
-					}, turnOptions{EventID: eventID, TopicID: apr.TopicID, ReplyToID: apr.MessageID})
+						CallID:     apr.CallID,
+					}, turnOptions{
+						EventID:          eventID,
+						TopicID:          apr.TopicID,
+						ReplyToID:        apr.MessageID,
+						ResumeRunID:      apr.RunID,
+						ResumeRunRound:   apr.RunRound,
+						ResumeSkipCallID: apr.CallID,
+					})
 				}
 			}
 			if execErr != nil {
@@ -2273,6 +2313,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 	if srvName := cmp.Or(challenge.ServerName, apr.ServerName); srvName != "" {
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
 	}
+	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
@@ -2280,6 +2321,9 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		TriggerSource:       "approval",
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
+		ResumeRunID:         apr.RunID,
+		ResumeRunRound:      apr.RunRound,
+		ResumeSkipCallID:    resumeSkipCallID,
 	})
 }
 
@@ -2530,7 +2574,236 @@ func (e *Engine) finishSilentTurn(cfg Config, chID string, totalUsage StreamUsag
 	}
 }
 
+func (e *Engine) effectiveMaxRunRestarts() int {
+	if e != nil && e.maxRunRestartsOverride > 0 {
+		return e.maxRunRestartsOverride
+	}
+	return defaultMaxRunRestarts
+}
+
+func (e *Engine) acquireTurnRun(ch Channel, opts turnOptions) (*AssistantRun, bool, error) {
+	if e == nil || e.store == nil || (opts.EventID <= 0 && opts.ResumeRunID == "") {
+		return nil, false, nil
+	}
+	if opts.ResumeRunID != "" {
+		run, crashRequeued, err := e.store.ReopenRunForResume(opts.ResumeRunID, opts.EventID)
+		if err != nil {
+			return nil, false, err
+		}
+		return &run, crashRequeued, nil
+	}
+	run, resumed, err := e.store.CreateOrResumeRun(opts.EventID, ch.ID, opts.TopicID, ch.ContextEpoch, "")
+	if err != nil {
+		return nil, false, err
+	}
+	return &run, resumed, nil
+}
+
+func (e *Engine) recordCodeApprovalOutcome(apr *Approval, ephemeral *ephemeralToolResult, toolSummary string) string {
+	if apr == nil || apr.RunID == "" || !strings.Contains(apr.CallID, ":") {
+		return apr.CallID
+	}
+	parentCallID, _, _ := strings.Cut(apr.CallID, ":")
+	if e != nil && e.store != nil {
+		var shaped, errCode, errMsg string
+		var statusCode int
+		stepStatus := "ok"
+		if ephemeral != nil {
+			shaped = ephemeral.Content
+		} else {
+			stepStatus = "denied"
+			if apr.Status == "approved" {
+				stepStatus = "error"
+				errCode = "tool_error"
+			} else {
+				errCode = "approval_denied"
+			}
+			errMsg = toolSummary
+			statusCode = http.StatusForbidden
+		}
+		if b, err := json.Marshal(codeCallResultPayload{
+			ToolName:   apr.ToolName,
+			Arguments:  apr.ArgsJSON,
+			Shaped:     shaped,
+			Step:       ToolStep{CallID: apr.CallID, Name: apr.ToolName, Status: stepStatus, Round: apr.RunRound},
+			ErrCode:    errCode,
+			ErrMessage: errMsg,
+			ErrStatus:  statusCode,
+			ApprovalID: apr.ID,
+		}); err == nil {
+			_ = e.store.RecordRunStep(RunStep{
+				RunID:        apr.RunID,
+				Round:        apr.RunRound,
+				Kind:         RunStepCodeCallResult,
+				CallID:       apr.CallID,
+				ToolName:     apr.ToolName,
+				ReplayPolicy: ReplayPolicyUnsafe,
+				PayloadJSON:  string(b),
+			})
+		}
+	}
+	return parentCallID
+}
+
+func (e *Engine) checkpointRoundIntents(run *AssistantRun, roundNum int, model, topicID string, turn ChatTurnResult, totalUsage StreamUsage, turnNotes []string, reasoning string, widgets []WidgetPayload, lastUIText string, topicResolved bool) {
+	if run == nil || run.ID == "" || e.store == nil {
+		return
+	}
+	run.Model = model
+	run.TopicID = topicID
+	run.Round = roundNum
+	run.Usage = totalUsage
+	run.Notes = append([]string(nil), turnNotes...)
+	run.Reasoning = reasoning
+	run.Widgets = append([]WidgetPayload(nil), widgets...)
+	run.LastUIText = lastUIText
+	run.TopicResolved = topicResolved
+
+	normCalls := make([]ToolCall, len(turn.ToolCalls))
+	intents := make([]RunStep, len(turn.ToolCalls))
+	for i, tc := range turn.ToolCalls {
+		cid := effectiveToolCallID(roundNum, i, tc.ID)
+		tc.ID = cid
+		normCalls[i] = tc
+		argBytes, _ := json.Marshal(toolIntentStepPayload{Arguments: tc.Function.Arguments})
+		intents[i] = RunStep{
+			CallID:         cid,
+			ToolName:       tc.Function.Name,
+			ReplayPolicy:   toolReplayPolicy(tc.Function.Name, tc.Function.Arguments),
+			PayloadJSON:    string(argBytes),
+			IdempotencyKey: fmt.Sprintf("%s:%d:%s", run.ID, roundNum, cid),
+		}
+	}
+	callsBytes, err := json.Marshal(assistantCallsStepPayload{Content: turn.Content, ToolCalls: normCalls})
+	if err != nil {
+		return
+	}
+	_ = e.store.RecordRoundIntents(run.ID, roundNum, string(callsBytes), intents, *run)
+}
+
+func (e *Engine) saveRunState(run *AssistantRun, status, model, topicID string, roundNum int, totalUsage StreamUsage, turnNotes []string, reasoning string, widgets []WidgetPayload, lastUIText string, topicResolved bool) {
+	if run == nil || run.ID == "" || e.store == nil {
+		return
+	}
+	run.Status = status
+	run.Model = model
+	run.TopicID = topicID
+	run.Round = roundNum
+	run.Usage = totalUsage
+	run.Notes = append([]string(nil), turnNotes...)
+	run.Reasoning = reasoning
+	run.Widgets = append([]WidgetPayload(nil), widgets...)
+	run.LastUIText = lastUIText
+	run.TopicResolved = topicResolved
+	_ = e.store.UpdateRunState(*run)
+}
+
+func (e *Engine) resolveInterruptedRound(
+	ctx context.Context,
+	chID, topicID, model, runID string,
+	roundNum int,
+	calls assistantCallsStepPayload,
+	completedByCallID map[string]toolResultStepPayload,
+	intentsByCallID map[string]RunStep,
+	existingSteps []RunStep,
+	tctx *toolExecContext,
+) ([]ChatMessage, []ToolStep, []WidgetPayload, *approvalRequiredError, error) {
+	toolMsgs := make([]ChatMessage, 0, len(calls.ToolCalls)+1)
+	var batchSteps []ToolStep
+	var addedWidgets []WidgetPayload
+	var batchMedia []ContentPart
+
+	for idx, tc := range calls.ToolCalls {
+		cid := effectiveToolCallID(roundNum, idx, tc.ID)
+		tc.ID = cid
+		if cached, ok := completedByCallID[cid]; ok {
+			batchSteps = append(batchSteps, cached.Step)
+			if len(cached.Widgets) > 0 {
+				addedWidgets = append(addedWidgets, cached.Widgets...)
+			}
+			toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: cached.Content})
+			continue
+		}
+		intent, hasIntent := intentsByCallID[cid]
+		storedPolicy := ReplayPolicyUnsafe
+		if hasIntent && intent.ReplayPolicy != "" {
+			storedPolicy = intent.ReplayPolicy
+		}
+		currentPolicy := toolReplayPolicy(tc.Function.Name, tc.Function.Arguments)
+		if storedPolicy == ReplayPolicySafe && currentPolicy == ReplayPolicySafe {
+			res := e.executeSingleToolCall(ctx, chID, topicID, model, roundNum, len(calls.ToolCalls), idx, tc, tctx)
+			if ctx.Err() != nil {
+				return nil, nil, nil, nil, ctx.Err()
+			}
+			if len(res.bridgedSteps) > 0 {
+				batchSteps = append(batchSteps, res.bridgedSteps...)
+			}
+			batchSteps = append(batchSteps, res.step)
+			if len(res.widgets) > 0 {
+				addedWidgets = append(addedWidgets, res.widgets...)
+			}
+			if len(res.media) > 0 {
+				appendVisionMediaParts(&batchMedia, res.media)
+			}
+			if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
+				return nil, batchSteps, addedWidgets, aprErr, nil
+			}
+			toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: res.formattedOut})
+			continue
+		}
+
+		// Unsafe tool cut off mid-execution: settle as interrupted without re-executing side effects.
+		interruptedOut := fmt.Sprintf(`{"error":"tool %s was interrupted by a daemon restart before completion and may have partially run"}`, tc.Function.Name)
+		if tc.Function.Name == "code_exec" {
+			interruptedOut = buildInterruptedCodeExecSummary(existingSteps, roundNum, cid)
+		}
+		step := ToolStep{
+			CallID:      cid,
+			Name:        tc.Function.Name,
+			Summary:     summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments),
+			ArgsPreview: formatToolArgsPreview(tc.Function.Arguments),
+			Status:      "error",
+			Error:       "interrupted by daemon restart",
+			Round:       roundNum,
+		}
+		if resPayload, mErr := json.Marshal(toolResultStepPayload{
+			Content:     interruptedOut,
+			Step:        step,
+			IsError:     true,
+			Interrupted: true,
+		}); mErr == nil && e.store != nil {
+			_ = e.store.RecordRunStep(RunStep{
+				RunID:        runID,
+				Round:        roundNum,
+				Seq:          idx + 1,
+				Kind:         RunStepToolResult,
+				CallID:       cid,
+				ToolName:     tc.Function.Name,
+				ReplayPolicy: ReplayPolicyUnsafe,
+				PayloadJSON:  string(resPayload),
+			})
+		}
+		batchSteps = append(batchSteps, step)
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: interruptedOut})
+	}
+	if len(batchMedia) > 0 {
+		parts := make([]ContentPart, 0, 1+len(batchMedia))
+		parts = append(parts, ContentPart{Type: "text", Text: "[Visual media loaded from tools/sandbox for inspection:]"})
+		parts = append(parts, batchMedia...)
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "user", Content: parts})
+	}
+	return toolMsgs, batchSteps, addedWidgets, nil, nil
+}
+
 func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, source, userText, explicitModel string, opts turnOptions) error {
+	run, crashRequeued, runErr := e.acquireTurnRun(ch, opts)
+	if runErr != nil {
+		return runErr
+	}
+	if run != nil && run.Status == RunStatusCompleted {
+		return nil
+	}
+
 	var skills []Skill
 	if v, err := e.vault(); err == nil && v != nil {
 		skills, _ = v.ListSkills()
@@ -2539,39 +2812,52 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	if err != nil {
 		return err
 	}
-	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
+
+	directCrashResume := run != nil && crashRequeued && opts.ResumeRunID == ""
+	route, escalated, err := e.resolveTurnRouteForRun(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts, run, directCrashResume)
+	if err != nil || escalated {
+		return err
+	}
 	if route.NotifyOnDone {
 		opts.NotifyOnDone = true
 	}
+	model := route.Model
 	if opts.TurnStartedAt.IsZero() {
 		opts.TurnStartedAt = time.Now()
 	}
-	if route.Escalate != nil {
-		return e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
-	}
-	model := route.Model
+
 	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
 	tools := e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 	activeKey := runKey(ch.ID, opts.TopicID)
-
 	toolLimit := e.effectiveMaxToolRounds()
-	e.updateActiveRun(activeKey, func(r *ActiveRun) {
-		r.Model = model
-		r.TopicID = opts.TopicID
-		r.Phase = "thinking"
-		r.Round = 1
-		r.MaxRounds = toolLimit
-		r.ToolName = ""
-		r.ActiveTools = nil
-	})
-	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
-	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
-	var turnSteps []ToolStep
-	var turnReasoning strings.Builder
-	var turnNotes []string
-	var toolsDirty atomic.Bool
-	var topicResolved bool
-	var turnAlert *TurnAlertOverride
+
+	ts := &turnExecState{
+		cfg:                 cfg,
+		ch:                  ch,
+		source:              source,
+		route:               route,
+		model:               model,
+		opts:                opts,
+		run:                 run,
+		msgs:                msgs,
+		tools:               tools,
+		activeKey:           activeKey,
+		toolLimit:           toolLimit,
+		widgets:             append([]WidgetPayload(nil), opts.InitialWidgets...),
+		lastUIToolRoundText: "",
+	}
+	if ts.run != nil {
+		if ts.run.RestartCount >= e.effectiveMaxRunRestarts() {
+			_ = e.store.FinishRun(ts.run.ID, RunStatusFailed)
+			stopMsg := fmt.Sprintf("Stopped after %d interrupted restarts to prevent a crash loop. Send a new message to retry.", ts.run.RestartCount)
+			return e.finalizeAgentTurn(ctx, cfg, ch, model, stopMsg, ts.run.Usage, ts.widgets, ts.steps, ts.run.Reasoning, ts.run.Notes, route, opts, ts.run.TopicResolved, ts.turnAlert)
+		}
+		ts.opts.ResumeRunID = ts.run.ID
+		if ts.run.Model == "" {
+			ts.run.Model = model
+		}
+	}
+
 	tctx := &toolExecContext{
 		ChannelID:     ch.ID,
 		TopicID:       opts.TopicID,
@@ -2579,62 +2865,254 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		Config:        cfg,
 		BypassHITL:    route.BypassHITL,
 		SandboxMode:   opts.SandboxMode,
-		Widgets:       &widgets,
+		Widgets:       &ts.widgets,
 		Published:     &publishedPathTracker{},
-		ToolsDirty:    &toolsDirty,
-		TopicResolved: &topicResolved,
-		TurnAlert:     &turnAlert,
+		ToolsDirty:    &ts.toolsDirty,
+		TopicResolved: &ts.topicResolved,
+		TurnAlert:     &ts.turnAlert,
+	}
+	if ts.run != nil {
+		tctx.RunID = ts.run.ID
 	}
 
-	canBeSilent := isSilentTurnSource(source)
-	var totalUsage StreamUsage
-	var lastUIToolRoundText string
-	for round := range toolLimit {
+	paused, err := e.restoreDurableRunState(ctx, ts, tctx, crashRequeued, directCrashResume)
+	if err != nil || paused {
+		return err
+	}
+
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Model = model
+		r.TopicID = ts.opts.TopicID
+		r.Phase = "thinking"
+		r.Round = ts.startRound + 1
+		r.MaxRounds = ts.startRound + toolLimit
+		r.ToolName = ""
+		r.ActiveTools = nil
+	})
+	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: ts.opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, ts.opts)})
+
+	return e.runTurnRoundsLoop(ctx, ts, tctx)
+}
+
+type turnExecState struct {
+	cfg                 Config
+	ch                  Channel
+	source              string
+	route               turnRoute
+	model               string
+	opts                turnOptions
+	run                 *AssistantRun
+	msgs                []ChatMessage
+	tools               []ToolSpec
+	activeKey           string
+	toolLimit           int
+	startRound          int
+	widgets             []WidgetPayload
+	steps               []ToolStep
+	reasoning           strings.Builder
+	notes               []string
+	toolsDirty          atomic.Bool
+	topicResolved       bool
+	turnAlert           *TurnAlertOverride
+	totalUsage          StreamUsage
+	lastUIToolRoundText string
+}
+
+func (e *Engine) resolveTurnRouteForRun(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	source, userText, explicitModel string,
+	tail []Message,
+	skills []Skill,
+	opts turnOptions,
+	run *AssistantRun,
+	directCrashResume bool,
+) (turnRoute, bool, error) {
+	if directCrashResume && strings.TrimSpace(run.Model) != "" {
+		_, bypassHITL, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
+		return turnRoute{
+			Model:      run.Model,
+			CleanText:  cleanText,
+			BypassHITL: cfg.AutoApprove || opts.AutoApprove || bypassHITL || (opts.TriggerSource == "discord" && cfg.Discord.AutoApprove),
+		}, false, nil
+	}
+	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
+	if route.NotifyOnDone {
+		opts.NotifyOnDone = true
+	}
+	if route.Escalate != nil {
+		if run != nil && e.store != nil {
+			_ = e.store.FinishRun(run.ID, RunStatusWaitingApproval)
+		}
+		return route, true, e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
+	}
+	return route, false, nil
+}
+
+func (e *Engine) restoreDurableRunState(
+	ctx context.Context,
+	ts *turnExecState,
+	tctx *toolExecContext,
+	crashRequeued, directCrashResume bool,
+) (bool, error) {
+	if ts.run == nil || e.store == nil {
+		return false, nil
+	}
+	existingSteps, _ := e.store.ListRunSteps(ts.run.ID)
+	isPausedLimitResume := !crashRequeued && ts.opts.ResumeRunRound == 0 && len(existingSteps) > 0
+	if !isPausedLimitResume && (directCrashResume || ts.opts.ResumeRunRound > 0) {
+		ts.totalUsage = ts.run.Usage
+		ts.notes = append([]string(nil), ts.run.Notes...)
+		if ts.run.Reasoning != "" {
+			ts.reasoning.WriteString(ts.run.Reasoning)
+		}
+		for _, w := range ts.run.Widgets {
+			appendWidget(&ts.widgets, w)
+		}
+		ts.lastUIToolRoundText = ts.run.LastUIText
+		ts.topicResolved = ts.run.TopicResolved
+	}
+
+	switch {
+	case ts.opts.ResumeRunRound > 0:
+		rec := reconstructRunHistory(existingSteps, ts.opts.ResumeRunRound, ts.opts.ResumeSkipCallID)
+		ts.appendRecoveredParts(rec)
+		ts.msgs = insertHistoryBeforeMarker(ts.msgs, rec.Msgs, "Paused awaiting your approval:")
+		ts.startRound = ts.run.Round
+	case isPausedLimitResume:
+		rec := reconstructRunHistory(existingSteps, ts.run.Round, "")
+		bounded := boundHistoryForReplay(rec.Msgs, maxReplayRoundsOnContinue, maxReplayPayloadBytes)
+		ts.msgs = insertHistoryBeforeMarker(ts.msgs, bounded, "Stopped after reaching max tool rounds")
+		ts.startRound = ts.run.Round
+	case directCrashResume && len(existingSteps) > 0:
+		return e.restoreDirectCrashRun(ctx, ts, tctx, existingSteps)
+	}
+	return false, nil
+}
+
+func (ts *turnExecState) appendRecoveredParts(rec reconstructedRun) {
+	ts.steps = append(ts.steps, rec.Steps...)
+	for _, w := range rec.Widgets {
+		appendWidget(&ts.widgets, w)
+	}
+}
+
+func (e *Engine) restoreDirectCrashRun(
+	ctx context.Context,
+	ts *turnExecState,
+	tctx *toolExecContext,
+	existingSteps []RunStep,
+) (bool, error) {
+	rec := reconstructRunHistory(existingSteps, 0, "")
+	ts.appendRecoveredParts(rec)
+	ts.msgs = append(ts.msgs, rec.Msgs...)
+	if rec.IncompleteRound <= 0 {
+		ts.startRound = ts.run.Round
+		return false, nil
+	}
+	pendingAprs, _ := e.store.ListPendingApprovalsForRun(ts.run.ID, rec.IncompleteRound)
+	if len(pendingAprs) > 0 {
+		_ = e.store.FinishRun(ts.run.ID, RunStatusWaitingApproval)
+		return true, nil
+	}
+	tctx.RunRound = rec.IncompleteRound
+	rMsgs, rSteps, rWidgets, aprErr, rErr := e.resolveInterruptedRound(
+		ctx, ts.ch.ID, ts.opts.TopicID, ts.model, ts.run.ID,
+		rec.IncompleteRound, rec.IncompleteCalls, rec.CompletedByCallID, rec.IntentsByCallID,
+		existingSteps, tctx,
+	)
+	if rErr != nil {
+		return false, rErr
+	}
+	ts.steps = append(ts.steps, rSteps...)
+	for _, w := range rWidgets {
+		appendWidget(&ts.widgets, w)
+	}
+	if aprErr != nil {
+		ts.widgets = appendTurnWorkWidgets(ts.widgets, ts.steps, ts.reasoning.String(), ts.notes)
+		ts.opts.ResumeRunRound = rec.IncompleteRound
+		e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, rec.IncompleteRound, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+		return true, e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
+	}
+	normCalls := make([]ToolCall, len(rec.IncompleteCalls.ToolCalls))
+	for idx, tc := range rec.IncompleteCalls.ToolCalls {
+		tc.ID = effectiveToolCallID(rec.IncompleteRound, idx, tc.ID)
+		normCalls[idx] = tc
+	}
+	ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: rec.IncompleteCalls.Content, ToolCalls: normCalls})
+	ts.msgs = append(ts.msgs, rMsgs...)
+	ts.startRound = rec.IncompleteRound
+	e.saveRunState(ts.run, RunStatusRunning, ts.model, ts.opts.TopicID, ts.startRound, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+	return false, nil
+}
+
+func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx *toolExecContext) error {
+	canBeSilent := isSilentTurnSource(ts.source)
+	for offset := range ts.toolLimit {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		roundNum := round + 1
-		turn, err := e.streamTurnRound(ctx, cfg, ch.ID, opts.TopicID, activeKey, model, roundNum, msgs, tools, canBeSilent)
+		roundNum := ts.startRound + offset + 1
+		tctx.RunRound = roundNum
+		turn, err := e.streamTurnRound(ctx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, ts.msgs, ts.tools, canBeSilent)
 		if err != nil {
 			return err
 		}
-		totalUsage.PromptTokens += turn.Usage.PromptTokens
-		totalUsage.CachedTokens += turn.Usage.CachedTokens
-		totalUsage.CompletionTokens += turn.Usage.CompletionTokens
-		totalUsage.CostUSD += turn.Usage.CostUSD
-		appendBoundedReasoning(&turnReasoning, turn.Reasoning)
+		ts.totalUsage.PromptTokens += turn.Usage.PromptTokens
+		ts.totalUsage.CachedTokens += turn.Usage.CachedTokens
+		ts.totalUsage.CompletionTokens += turn.Usage.CompletionTokens
+		ts.totalUsage.CostUSD += turn.Usage.CostUSD
+		appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
 
 		if len(turn.ToolCalls) == 0 {
-			finalContent := resolveFinalTurnContent(turn.Content, lastUIToolRoundText)
-			if isSilentTurnContent(source, finalContent) {
-				e.finishSilentTurn(cfg, ch.ID, totalUsage, route, opts)
-				return nil
-			}
-			if route.BorderlineProb > 0 {
-				widgets = append(widgets, buildFrontierRetryWidget(route.CleanText, cfg.Models.Frontier, route.BorderlineProb))
-			}
-			return e.finalizeAgentTurn(ctx, cfg, ch, model, finalContent, totalUsage, widgets, turnSteps, turnReasoning.String(), turnNotes, route, opts, topicResolved, turnAlert)
+			return e.finishTurnResponse(ctx, ts, turn.Content)
 		}
-		turnNotes = e.recordTurnRoundBoundary(ch.ID, opts.TopicID, activeKey, roundNum, turn.Content, turnNotes)
-		lastUIToolRoundText = nextUIToolRoundText(turn, lastUIToolRoundText)
-		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
-		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
-		turnSteps = append(turnSteps, batchSteps...)
+		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, roundNum, turn.Content, ts.notes)
+		ts.lastUIToolRoundText = nextUIToolRoundText(turn, ts.lastUIToolRoundText)
+		e.checkpointRoundIntents(ts.run, roundNum, ts.model, ts.opts.TopicID, turn, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
+		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ts.ch.ID, ts.opts.TopicID, ts.model, roundNum, turn.ToolCalls, tctx)
+		ts.steps = append(ts.steps, batchSteps...)
 		if batchErr != nil {
 			return batchErr
 		}
 		if aprErr != nil {
-			widgets = appendTurnWorkWidgets(widgets, turnSteps, turnReasoning.String(), turnNotes)
-			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr, opts)
+			ts.widgets = appendTurnWorkWidgets(ts.widgets, ts.steps, ts.reasoning.String(), ts.notes)
+			ts.opts.ResumeRunRound = roundNum
+			e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, roundNum, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+			return e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
 		}
-		msgs = append(msgs, toolMsgs...)
-		if toolsDirty.Swap(false) {
-			tools = e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
+		ts.msgs = append(ts.msgs, toolMsgs...)
+		if ts.toolsDirty.Swap(false) {
+			ts.tools = e.buildToolSpecsForMode(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode)
 		}
 	}
-	stopMsg := buildMaxToolRoundsStopContent(toolLimit, turnSteps, turnNotes)
-	widgets = append(widgets, buildMaxToolRoundsChoiceWidget())
-	return e.finalizeAgentTurn(ctx, cfg, ch, model, stopMsg, totalUsage, widgets, turnSteps, turnReasoning.String(), turnNotes, route, opts, topicResolved, turnAlert)
+	stopMsg := buildMaxToolRoundsStopContent(ts.toolLimit, ts.steps, ts.notes)
+	ts.widgets = append(ts.widgets, buildMaxToolRoundsChoiceWidget())
+	e.saveRunState(ts.run, RunStatusPausedLimit, ts.model, ts.opts.TopicID, ts.startRound+ts.toolLimit, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+	return e.finalizeAgentTurn(ctx, ts.cfg, ts.ch, ts.model, stopMsg, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert)
+}
+
+func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turnContent string) error {
+	finalContent := resolveFinalTurnContent(turnContent, ts.lastUIToolRoundText)
+	if isSilentTurnContent(ts.source, finalContent) {
+		if ts.run != nil && e.store != nil {
+			_ = e.store.FinishRun(ts.run.ID, RunStatusCompleted)
+		}
+		e.finishSilentTurn(ts.cfg, ts.ch.ID, ts.totalUsage, ts.route, ts.opts)
+		return nil
+	}
+	if ts.route.BorderlineProb > 0 {
+		ts.widgets = append(ts.widgets, buildFrontierRetryWidget(ts.route.CleanText, ts.cfg.Models.Frontier, ts.route.BorderlineProb))
+	}
+	if err := e.finalizeAgentTurn(ctx, ts.cfg, ts.ch, ts.model, finalContent, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert); err != nil {
+		return err
+	}
+	if ts.run != nil && e.store != nil {
+		_ = e.store.FinishRun(ts.run.ID, RunStatusCompleted)
+	}
+	return nil
 }
 
 func (e *Engine) effectiveMaxToolRounds() int {
@@ -2681,7 +3159,7 @@ func buildMaxToolRoundsStopContent(limit int, steps []ToolStep, notes []string) 
 			}
 		}
 	}
-	b.WriteString("\n\nReply \"continue\" (or click Continue below) to resume from this summary. Full intermediate tool outputs from earlier rounds are not persisted across turns.")
+	b.WriteString("\n\nReply \"continue\" (or click Continue below) to resume with recent tool history preserved.")
 	return b.String()
 }
 
@@ -2775,6 +3253,7 @@ func (e *Engine) finalizeAgentTurn(
 
 type toolBatchOutcome struct {
 	outStr       string
+	formattedOut string
 	execErr      error
 	widgets      []WidgetPayload
 	media        []ContentPart
@@ -3034,7 +3513,7 @@ func (e *Engine) executeSingleToolCall(
 	activeKey := runKey(channelID, topicID)
 	startedAt := time.Now()
 	startedISO := startedAt.UTC().Format(time.RFC3339)
-	callID := cmp.Or(strings.TrimSpace(tc.ID), fmt.Sprintf("r%d-%d", roundNum, idx))
+	callID := effectiveToolCallID(roundNum, idx, tc.ID)
 	summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
 	argsPreview := formatToolArgsPreview(tc.Function.Arguments)
 	var toolCount int
@@ -3077,32 +3556,100 @@ func (e *Engine) executeSingleToolCall(
 	localCtx := *tctx
 	localCtx.Model = model
 	localCtx.Round = roundNum
+	localCtx.RunRound = roundNum
+	localCtx.ParentCallID = callID
 	localCtx.Widgets = &localWidgets
 	localCtx.PendingMedia = &localMedia
 	localCtx.Steps = &localSteps
 	localCtx.StepsMu = &localStepsMu
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
 	durMs := time.Since(startedAt).Milliseconds()
+	step, errPreview := buildCompletedToolStep(callID, tc, roundNum, summary, argsPreview, outStr, durMs, execErr)
+	var formattedOut string
+	if step.Status != "approval" && ctx.Err() == nil {
+		formattedOut = e.persistToolStepOutcome(channelID, topicID, roundNum, idx, callID, tc, step, outStr, execErr, localWidgets, &localMedia, tctx)
+	}
+	e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount)
+	return toolBatchOutcome{outStr: outStr, formattedOut: formattedOut, execErr: execErr, widgets: localWidgets, media: localMedia, bridgedSteps: localSteps, step: step}
+}
+
+func buildCompletedToolStep(
+	callID string,
+	tc ToolCall,
+	roundNum int,
+	summary, argsPreview, outStr string,
+	durMs int64,
+	execErr error,
+) (ToolStep, string) {
 	status := "ok"
 	errPreview := ""
-	if _, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
+	if aprErr, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
 		status = "approval"
+		aprErr.CallID = callID
 	} else if execErr != nil {
 		status = "error"
 		errPreview = truncateText(strings.Join(strings.Fields(execErr.Error()), " "), 120)
 	}
-	outputPreview := formatToolOutputPreview(outStr)
 	step := ToolStep{
 		CallID:        callID,
 		Name:          tc.Function.Name,
 		Summary:       summary,
 		ArgsPreview:   argsPreview,
-		OutputPreview: outputPreview,
+		OutputPreview: formatToolOutputPreview(outStr),
 		Status:        status,
 		DurationMs:    durMs,
 		Error:         errPreview,
 		Round:         roundNum,
 	}
+	return step, errPreview
+}
+
+func (e *Engine) persistToolStepOutcome(
+	channelID, topicID string,
+	roundNum, idx int,
+	callID string,
+	tc ToolCall,
+	step ToolStep,
+	outStr string,
+	execErr error,
+	localWidgets []WidgetPayload,
+	localMedia *[]ContentPart,
+	tctx *toolExecContext,
+) string {
+	var formattedOut string
+	if execErr != nil {
+		formattedOut = fmt.Sprintf(`{"error":%q}`, execErr.Error())
+	} else {
+		formattedOut = e.formatToolResultForLLMWithMedia(channelID, topicID, tc.Function.Name, outStr, localMedia)
+	}
+	if tctx != nil && tctx.RunID != "" && e.store != nil {
+		if resPayload, mErr := json.Marshal(toolResultStepPayload{
+			Content: formattedOut,
+			Step:    step,
+			Widgets: localWidgets,
+			IsError: execErr != nil,
+		}); mErr == nil {
+			_ = e.store.RecordRunStep(RunStep{
+				RunID:        tctx.RunID,
+				Round:        roundNum,
+				Seq:          idx + 1,
+				Kind:         RunStepToolResult,
+				CallID:       callID,
+				ToolName:     tc.Function.Name,
+				ReplayPolicy: toolReplayPolicy(tc.Function.Name, tc.Function.Arguments),
+				PayloadJSON:  string(resPayload),
+			})
+		}
+	}
+	return formattedOut
+}
+
+func (e *Engine) finishToolRunMetrics(
+	activeKey, channelID, topicID, callID, toolName, summary, argsPreview string,
+	step ToolStep,
+	errPreview string,
+	roundNum, toolCount int,
+) {
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
 		for _, at := range r.ActiveTools {
@@ -3130,19 +3677,18 @@ func (e *Engine) executeSingleToolCall(
 		Data: map[string]any{
 			"topic_id":       topicID,
 			"call_id":        callID,
-			"name":           tc.Function.Name,
+			"name":           toolName,
 			"summary":        summary,
 			"args_preview":   argsPreview,
-			"output_preview": outputPreview,
-			"status":         status,
-			"duration_ms":    durMs,
+			"output_preview": step.OutputPreview,
+			"status":         step.Status,
+			"duration_ms":    step.DurationMs,
 			"error":          errPreview,
 			"round":          roundNum,
 			"max_rounds":     e.effectiveMaxToolRounds(),
 			"tool_calls":     toolCount,
 		},
 	})
-	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, media: localMedia, bridgedSteps: localSteps, step: step}
 }
 
 func (e *Engine) executeToolBatch(
@@ -3194,13 +3740,15 @@ func (e *Engine) executeToolBatch(
 		if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
 			return nil, batchSteps, aprErr, nil
 		}
-		outStr := res.outStr
-		if res.execErr != nil {
-			outStr = fmt.Sprintf(`{"error":%q}`, res.execErr.Error())
-		} else {
-			outStr = e.formatToolResultForLLMWithMedia(channelID, topicID, tc.Function.Name, outStr, &batchMedia)
+		outStr := res.formattedOut
+		if outStr == "" {
+			if res.execErr != nil {
+				outStr = fmt.Sprintf(`{"error":%q}`, res.execErr.Error())
+			} else {
+				outStr = e.formatToolResultForLLMWithMedia(channelID, topicID, tc.Function.Name, res.outStr, &batchMedia)
+			}
 		}
-		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: outStr})
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: effectiveToolCallID(roundNum, i, tc.ID), Content: outStr})
 	}
 	if len(batchMedia) > 0 {
 		parts := make([]ContentPart, 0, 1+len(batchMedia))
@@ -3464,6 +4012,9 @@ func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string,
 		ChannelID:  ch.ID,
 		TopicID:    opts.TopicID,
 		MessageID:  msg.ID,
+		RunID:      opts.ResumeRunID,
+		RunRound:   opts.ResumeRunRound,
+		CallID:     aprErr.CallID,
 		ToolName:   aprErr.ToolName,
 		ServerName: aprErr.ServerName,
 		ArgsJSON:   aprErr.ArgsJSON,
