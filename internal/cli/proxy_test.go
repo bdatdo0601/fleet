@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/proxy"
@@ -120,5 +121,52 @@ func TestResolveInitIngress(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Fatalf("answer %q: got %q err=%v, want %q", tc.answer, got, err, tc.want)
 		}
+	}
+}
+
+func TestBuildRedeployOpts(t *testing.T) {
+	now := time.Date(2026, 12, 7, 18, 30, 0, 0, time.UTC)
+
+	if _, _, err := buildRedeployOpts(nil, lightsailDeployOpts{}, now); err == nil {
+		t.Fatal("expected error for nil proxy config")
+	}
+	if _, _, err := buildRedeployOpts(&proxy.Config{Enabled: true, Provider: "custom"}, lightsailDeployOpts{}, now); err == nil {
+		t.Fatal("expected error for non-lightsail provider")
+	}
+
+	existing := &proxy.Config{
+		Enabled:       true,
+		Provider:      "lightsail",
+		StackName:     "fleet-udp-proxy",
+		AWSRegion:     "us-east-1",
+		AWSProfile:    "fleet-proxy",
+		PublicHost:    "lighthouse.example.com",
+		Route53ZoneID: "Z123456",
+		Endpoint:      "34.202.245.201:51820",
+		TunnelPort:    443,
+	}
+	opts, prevIP, err := buildRedeployOpts(existing, lightsailDeployOpts{BundleID: "micro_3_0"}, now)
+	if err != nil {
+		t.Fatalf("buildRedeployOpts: %v", err)
+	}
+	if prevIP != "34.202.245.201" {
+		t.Fatalf("prevIP: got %q, want 34.202.245.201", prevIP)
+	}
+	if opts.StackName != "fleet-udp-proxy" || opts.Region != "us-east-1" || opts.Profile != "fleet-proxy" {
+		t.Fatalf("unexpected inherited AWS options: %+v", opts)
+	}
+	if opts.Host != "lighthouse.example.com" || opts.Port != 443 || opts.WGPort != 51820 || opts.Route53Zone != "Z123456" {
+		t.Fatalf("unexpected inherited endpoint options: %+v", opts)
+	}
+	if opts.StaticIPName != "fleet-udp-proxy-ip" || opts.InstanceName != "fleet-udp-proxy-20261207183000" {
+		t.Fatalf("unexpected instance/staticIP naming: %+v", opts)
+	}
+	if opts.BundleID != "micro_3_0" {
+		t.Fatalf("expected override bundle micro_3_0, got %q", opts.BundleID)
+	}
+
+	var helpOut, helpErr bytes.Buffer
+	if rc := Run([]string{"proxy", "--help"}, &IO{Stdout: &helpOut, Stderr: &helpErr}); rc != 0 || !strings.Contains(helpOut.String(), "redeploy") {
+		t.Fatalf("expected proxy --help to document redeploy, rc=%d out=%q err=%q", rc, helpOut.String(), helpErr.String())
 	}
 }

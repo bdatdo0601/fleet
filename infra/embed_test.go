@@ -58,6 +58,8 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 		"nf_conntrack_max=65536",
 		"chmod 600 /var/log/cloud-init.log",
 		"set -eu",
+		"StaticIpName:",
+		"HasStaticIpName",
 	} {
 		if !strings.Contains(LightsailProxyCloudFormationYAML, want) {
 			t.Fatalf("expected Lightsail CloudFormation template to contain %q", want)

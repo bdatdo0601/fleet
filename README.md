@@ -44,7 +44,7 @@ into it from anywhere. No third-party servers are involved.
 |---|---|---|
 | Lighthouse, once | `fleet init --host H [--name NAME] [--ingress direct\|lightsail] [--route53-zone Z] [--lan-ip IP]` | Creates the CA, the registry and the lighthouse's cert, and starts nebula, the API, sync and (optionally) DNS updates or Lightsail UDP proxy |
 | Lighthouse | `fleet ddns setup\|status\|policy` | Keeps the public DNS name pointed at home (Route 53) |
-| Lighthouse | `fleet proxy template\|deploy\|configure\|install\|uninstall\|status\|destroy` | Runs an outbound WireGuard tunnel to a DDoS-hardened AWS Lightsail (or custom VPS) UDP proxy with zero router port-forwarding |
+| Lighthouse | `fleet proxy template\|deploy\|redeploy\|configure\|install\|uninstall\|status\|destroy` | Runs an outbound WireGuard tunnel to a DDoS-hardened AWS Lightsail (or custom VPS) UDP proxy with zero router port-forwarding |
 | Lighthouse / Admin | `fleet tls setup\|status\|renew\|policy\|disable` | Issues Let's Encrypt cert (Route 53 DNS-01), runs mesh HTTPS (`:443`) + private split-DNS (`:53`) |
 | New Mac | `fleet join NAME` | Prints a join request, waits for you to paste the approval, then installs everything |
 | Admin device | `fleet approve [--group admin\|managed] [--replace]` | Turns a pasted join request into the response to paste back |
@@ -162,7 +162,7 @@ Option B (AWS Lightsail DDoS-protected UDP proxy, zero router port-forwarding):
 ```bash
 fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1 [--aws-profile fleet-proxy] --lan-ip 192.168.1.50
 ```
-*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --region us-east-1 [--profile fleet-proxy]`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy --region us-east-1 [--profile fleet-proxy]`.)*
+*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --region us-east-1 [--profile fleet-proxy]`, replace the immutable Lightsail VM in place after template updates while keeping your static IP via `fleet proxy redeploy`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy --region us-east-1 [--profile fleet-proxy]`.)*
 `init` first checks that `aws` is installed (and checks Route 53 access when `--route53-zone` is given for Option A), so nothing is created if prerequisites are missing. If Lightsail deployment fails later during `init`, fix your AWS credentials and run `fleet proxy deploy`.
 Then it:
 1. asks you to set a **CA passphrase**, typed twice. Store it in your password manager; you'll need it for every approval.
