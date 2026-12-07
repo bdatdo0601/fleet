@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -426,5 +427,39 @@ func TestWaitingProcessStateModelAndLiveness(t *testing.T) {
 	}
 	if waitingList, err := hub.ListSessions("", "", "", "waiting", false); err != nil || len(waitingList) != 0 {
 		t.Fatalf("expected --state waiting not to match waiting_process, got %+v err=%v", waitingList, err)
+	}
+}
+
+func TestRecordSessionFollowUp(t *testing.T) {
+	hub := openTestHub(t)
+	sess, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness: "antigravity",
+			Backend: BackendApp,
+			RawID:   "raw-fu-1",
+			State:   "working",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := hub.RecordSessionFollowUp(sess.SessionID, "assistant:general", "please include the ack", FollowUpWakeIdle, "agentapi")
+	if err != nil {
+		t.Fatalf("RecordSessionFollowUp failed: %v", err)
+	}
+	if ev.Kind != EventFollowUp || ev.SessionID != sess.SessionID {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+	if !strings.Contains(ev.Summary, "from assistant:general (agentapi): please include the ack") {
+		t.Fatalf("unexpected follow-up summary: %q", ev.Summary)
+	}
+	if ev.Payload["from"] != "assistant:general" || ev.Payload["mode"] != FollowUpWakeIdle || ev.Payload["via"] != "agentapi" || ev.Payload["preview"] != "please include the ack" {
+		t.Fatalf("unexpected follow-up payload: %+v", ev.Payload)
+	}
+
+	_, evts, err := hub.ListSessionEvents(sess.SessionID, []string{EventFollowUp}, 10)
+	if err != nil || len(evts) != 1 || evts[0].ID != ev.ID || evts[0].Kind != EventFollowUp {
+		t.Fatalf("expected persisted EventFollowUp, got %+v err=%v", evts, err)
 	}
 }

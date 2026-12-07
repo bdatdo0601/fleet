@@ -588,6 +588,7 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 			Reason:     fmt.Sprintf("node %q is offline", sess.Device),
 		}
 	}
+	fromLabel := cmp.Or(strings.TrimSpace(from), caller.Name)
 	rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
 	defer cancel()
 	var rpcRes agents.NodeFollowUpResult
@@ -599,16 +600,20 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 		PID:       sess.PID,
 		Message:   text,
 		Mode:      normMode,
-		From:      cmp.Or(strings.TrimSpace(from), caller.Name),
+		From:      fromLabel,
 	}, &rpcRes); err != nil {
 		return FollowUpResult{}, err
+	}
+	effMode := cmp.Or(rpcRes.Mode, normMode)
+	if rpcRes.Accepted {
+		_, _ = f.Agents.RecordSessionFollowUp(sess.SessionID, fromLabel, text, effMode, rpcRes.Via)
 	}
 	return FollowUpResult{
 		SessionID: sess.SessionID,
 		Device:    sess.Device,
 		Accepted:  rpcRes.Accepted,
 		Via:       rpcRes.Via,
-		Mode:      cmp.Or(rpcRes.Mode, normMode),
+		Mode:      effMode,
 	}, nil
 }
 

@@ -584,7 +584,8 @@ if [ -z "$ANTIGRAVITY_LS_ADDRESS" ] || [ -z "$ANTIGRAVITY_CSRF_TOKEN" ]; then
   echo '{"error":"ANTIGRAVITY_LS_ADDRESS is not set"}' >&2
   exit 1
 fi
-printf '%s|%s|%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$*" >> "` + recordPath + `"
+flat=$(printf '%s' "$*" | tr '\n' ' ')
+printf '%s|%s|%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$flat" >> "` + recordPath + `"
 `
 	if err := os.WriteFile(fakeAgentAPI, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -710,6 +711,9 @@ printf '%s|%s|%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$*" >> 
 	}
 	if !strings.HasPrefix(lines[0], "127.0.0.1:51317|live-hub-csrf|send-message ") {
 		t.Fatalf("expected app follow-up to use live hub env, got %q", lines[0])
+	}
+	if !strings.Contains(lines[0], "check app") || !strings.Contains(lines[0], "hidden system message") || !strings.Contains(lines[0], "Briefly acknowledge") {
+		t.Fatalf("expected app follow-up text and visible ack hint, got %q", lines[0])
 	}
 	if !strings.HasPrefix(lines[1], "127.0.0.1:42424|rex-hook-csrf|send-message ") {
 		t.Fatalf("expected rex follow-up to use persisted hook env, got %q", lines[1])

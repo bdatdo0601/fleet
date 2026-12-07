@@ -1359,6 +1359,60 @@ func (h *Hub) RecordSessionHandoff(target, status, message, nextStep string) (Se
 	return sess, note, matchedWatch, nil
 }
 
+// RecordSessionFollowUp persists an audit event when a follow-up message is delivered to a session.
+func (h *Hub) RecordSessionFollowUp(sessionID, from, message, mode, via string) (SessionEvent, error) {
+	cleanMsg := strings.TrimSpace(message)
+	cleanFrom := strings.TrimSpace(from)
+	cleanMode := strings.TrimSpace(mode)
+	cleanVia := strings.TrimSpace(via)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return SessionEvent{}, err
+	}
+	row, err := h.resolveSessionRowLocked(sessionID)
+	if err != nil {
+		return SessionEvent{}, err
+	}
+	nowISO := registry.NowISO()
+	tx, err := h.db.Begin()
+	if err != nil {
+		return SessionEvent{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	channel := cmp.Or(cleanVia, cleanMode, EventFollowUp)
+	var summary string
+	if cleanFrom != "" {
+		summary = fmt.Sprintf("from %s (%s): %s", cleanFrom, channel, TruncateRunes(cleanMsg, 200))
+	} else {
+		summary = fmt.Sprintf("(%s): %s", channel, TruncateRunes(cleanMsg, 200))
+	}
+	summary = TruncateRunes(strings.TrimSpace(summary), 500)
+	payload := map[string]any{
+		"from":    cleanFrom,
+		"mode":    cleanMode,
+		"via":     cleanVia,
+		"preview": TruncateRunes(cleanMsg, 400),
+	}
+	id, err := h.appendEventLocked(tx, row.sessionID, EventFollowUp, summary, payload, nowISO)
+	if err != nil {
+		return SessionEvent{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionEvent{}, err
+	}
+	return SessionEvent{
+		ID:        id,
+		SessionID: row.sessionID,
+		Kind:      EventFollowUp,
+		Summary:   summary,
+		Payload:   payload,
+		CreatedAt: nowISO,
+	}, nil
+}
+
 // RenameSession sets a custom friendly handle on target session.
 func (h *Hub) RenameSession(callerDevice string, isAdmin bool, target, newName string) (string, string, error) {
 	slug, err := validateSessionName(newName)

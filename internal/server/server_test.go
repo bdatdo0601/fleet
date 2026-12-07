@@ -326,6 +326,19 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 	if askErr != nil || !askOut.Answered || askOut.Answer != "Everything is green." {
 		t.Fatalf("unexpected ask result: err=%v out=%+v", askErr, askOut)
 	}
+	mu.Lock()
+	deliveredCopy := append([]string(nil), delivered...)
+	mu.Unlock()
+	if len(deliveredCopy) == 0 || !strings.Contains(deliveredCopy[0], "hidden system message") {
+		t.Fatalf("expected antigravity delivery to include visible ack hint, got %+v", deliveredCopy)
+	}
+	_, fuEvts, fuEvtErr := f.Agents.ListSessionEvents("lighthouse:antigravity:conv-e2e-1", []string{agents.EventFollowUp}, 10)
+	if fuEvtErr != nil || len(fuEvts) != 1 {
+		t.Fatalf("expected 1 follow_up event, got %+v err=%v", fuEvts, fuEvtErr)
+	}
+	if fuEvts[0].Payload["via"] != "agentapi" || !strings.Contains(fuEvts[0].Summary, "what is status?") {
+		t.Fatalf("unexpected follow_up event: %+v", fuEvts[0])
+	}
 
 	// Watch + close verification.
 	var watchCreate struct {

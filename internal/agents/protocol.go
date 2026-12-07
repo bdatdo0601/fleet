@@ -13,6 +13,7 @@ const (
 	EventToolError      = "tool_error"
 	EventNoteUpdate     = "note_update"
 	EventHandoff        = "handoff"
+	EventFollowUp       = "follow_up"
 )
 
 // Node WS RPC method names.
