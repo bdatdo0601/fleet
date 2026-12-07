@@ -97,6 +97,9 @@ import {
   topicToneIndex,
 } from "./web/chat_topics.js";
 import {
+  QUICK_SPAWN_DEVICE_STORAGE_KEY,
+  QUICK_SPAWN_REPO_MAP_STORAGE_KEY,
+  buildQuickSpawnRepos,
   buildRexPocketHref,
   createSessionsDrawerPane,
   detectClientPlatform,
@@ -4068,6 +4071,146 @@ test("createSessionsDrawerPane renders platform Rex (iPad) and RexPocket (Androi
         "rexpocket://open?host=10.213.0.1&device=mini&session=agy-ui-pass&block=blk-9",
       );
       androidPane.destroy();
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
+
+test("buildQuickSpawnRepos scopes directories strictly per selected machine and formats clean labels", () => {
+  const catalog = {
+    paths: [
+      { device: "laptop", path: "/Users/me/workspace/fleet", tilde_path: "~/workspace/fleet", subpath: "fleet", repo: "fleet", use_count: 8, last_seen: "2026-12-07T10:00:00Z" },
+      { device: "laptop", path: "/Users/me/workspace/iron-fillet", tilde_path: "~/workspace/iron-fillet", subpath: "iron-fillet", repo: "iron-fillet", use_count: 5, last_seen: "2026-12-07T09:00:00Z" },
+      { device: "mini", path: "/Users/mini/workspace/vault", tilde_path: "~/workspace/vault", subpath: "vault", repo: "vault", use_count: 6, last_seen: "2026-12-07T11:00:00Z" },
+      { device: "mini", path: "/Users/mini/workspace/fleet", tilde_path: "~/workspace/fleet", subpath: "fleet", repo: "fleet", use_count: 4, last_seen: "2026-12-07T08:00:00Z" },
+    ],
+  };
+  const deviceConfigs = {
+    laptop: { workspace_dir: "~/workspace" },
+    mini: { workspace_dir: "~/workspace" },
+  };
+
+  const miniRepos = buildQuickSpawnRepos(catalog, { device: "mini", defaultDevices: ["laptop", "mini"], deviceConfigs });
+  assert.deepEqual(miniRepos.map((r) => r.name), ["vault", "fleet"]);
+  assert.equal(miniRepos.some((r) => r.name === "iron-fillet"), false);
+  assert.equal(miniRepos[0].pathHint, "~/workspace/vault");
+
+  const laptopRepos = buildQuickSpawnRepos(catalog, { device: "laptop", defaultDevices: ["laptop", "mini"], deviceConfigs });
+  assert.deepEqual(laptopRepos.map((r) => r.name), ["fleet", "iron-fillet"]);
+  assert.equal(laptopRepos.some((r) => r.name === "vault"), false);
+
+  const autoRepos = buildQuickSpawnRepos(catalog, { device: "", defaultDevices: ["laptop", "mini"], deviceConfigs });
+  assert.ok(autoRepos.length >= 3);
+  assert.ok(autoRepos.some((r) => r.name === "fleet" && r.devices.includes("laptop") && r.devices.includes("mini")));
+});
+
+test("createSessionsDrawerPane Quick Spawn updates directory cards when switching machines", async () => {
+  await withMockDOM(async () => {
+    const prevFetch = globalThis.fetch;
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const mem = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+    globalThis.window = {
+      innerWidth: 1280,
+      location: { origin: "http://127.0.0.1:7443" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const requests = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const jsonResp = (data) => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => JSON.stringify(data),
+      });
+      if (method === "GET" && url === "/v1/sessions") {
+        return jsonResp({ sessions: [] });
+      }
+      if (method === "GET" && url === "/v1/providers") {
+        return jsonResp({
+          config: {
+            default_devices: ["laptop", "mini"],
+            default_policy: "auto",
+            default_strategy: "least_agents",
+            devices: {
+              laptop: { workspace_dir: "~/workspace" },
+              mini: { workspace_dir: "~/workspace" },
+            },
+          },
+          nodes: [
+            { device: "laptop", online: true, live_sessions: 2 },
+            { device: "mini", online: true, live_sessions: 0 },
+          ],
+        });
+      }
+      if (method === "GET" && url === "/v1/devices") {
+        return jsonResp({
+          devices: [
+            { name: "laptop", kind: "mac", ip: "10.213.0.2" },
+            { name: "mini", kind: "mac", ip: "10.213.0.1" },
+          ],
+        });
+      }
+      if (method === "GET" && url === "/v1/agents/paths") {
+        return jsonResp({
+          paths: [
+            { device: "laptop", path: "/Users/me/workspace/laptop-only", tilde_path: "~/workspace/laptop-only", subpath: "laptop-only", repo: "laptop-only", use_count: 5, last_seen: "2026-12-07T12:00:00Z" },
+            { device: "mini", path: "/Users/mini/workspace/mini-only", tilde_path: "~/workspace/mini-only", subpath: "mini-only", repo: "mini-only", use_count: 3, last_seen: "2026-12-07T12:00:00Z" },
+          ],
+        });
+      }
+      if (method === "POST" && url === "/v1/sessions/spawn") {
+        return jsonResp({ harness: body.harness, backend: "rex", session_name: "quick-1", target_device: body.devices[0] || "laptop" });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const pane = createSessionsDrawerPane();
+      pane.onActivate();
+      pane.onToggleSpawn();
+      await new Promise((r) => setTimeout(r, 0));
+
+      const spawnForm = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("sessions-spawn-card"))[0];
+      assert.ok(spawnForm);
+      const repoIn = walkNodes(spawnForm, (n) => n.tagName === "INPUT" && n.getAttribute("aria-label") === "Repository or directory")[0];
+
+      const miniBtn = walkNodes(spawnForm, (n) => n.classList && n.classList.contains("spawn-device-chip") && n.textContent.includes("mini"))[0];
+      miniBtn.click();
+      const miniItems = walkNodes(spawnForm, (n) => n.classList && n.classList.contains("spawn-repo-item")).map((n) => n.textContent);
+      assert.ok(miniItems.some((t) => t.includes("mini-only")));
+      assert.equal(miniItems.some((t) => t.includes("laptop-only")), false);
+      assert.equal(repoIn.value, "mini-only");
+
+      const laptopBtn = walkNodes(spawnForm, (n) => n.classList && n.classList.contains("spawn-device-chip") && n.textContent.includes("laptop"))[0];
+      laptopBtn.click();
+      const laptopItems = walkNodes(spawnForm, (n) => n.classList && n.classList.contains("spawn-repo-item")).map((n) => n.textContent);
+      assert.ok(laptopItems.some((t) => t.includes("laptop-only")));
+      assert.equal(laptopItems.some((t) => t.includes("mini-only")), false);
+      assert.equal(repoIn.value, "laptop-only");
+      assert.equal(mem.get(QUICK_SPAWN_DEVICE_STORAGE_KEY), "laptop");
+
+      (spawnForm.listeners.get("submit") || [])[0]({ preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      const spawnReq = requests.find((r) => r.method === "POST" && r.url === "/v1/sessions/spawn");
+      assert.ok(spawnReq);
+      assert.deepEqual(spawnReq.body.devices, ["laptop"]);
+      assert.equal(spawnReq.body.repo_path, "laptop-only");
+      assert.equal(JSON.parse(mem.get(QUICK_SPAWN_REPO_MAP_STORAGE_KEY)).laptop, "laptop-only");
+
+      pane.destroy();
     } finally {
       globalThis.fetch = prevFetch;
       globalThis.window = prevWin;

@@ -28,6 +28,120 @@ import {
 
 export const QUICK_SPAWN_HARNESS_STORAGE_KEY = "fleet_quick_spawn_harness";
 export const QUICK_SPAWN_REPO_STORAGE_KEY = "fleet_quick_spawn_repo";
+export const QUICK_SPAWN_DEVICE_STORAGE_KEY = "fleet_quick_spawn_device";
+export const QUICK_SPAWN_REPO_MAP_STORAGE_KEY = "fleet_quick_spawn_repo_by_device";
+
+function loadSavedRepoByDevice(storage) {
+  if (!storage || typeof storage.getItem !== "function") {
+    return {};
+  }
+  try {
+    const raw = storage.getItem(QUICK_SPAWN_REPO_MAP_STORAGE_KEY);
+    if (!raw) {
+      return {};
+    }
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSavedRepoByDevice(storage, map) {
+  if (!storage || typeof storage.setItem !== "function") {
+    return;
+  }
+  try {
+    storage.setItem(QUICK_SPAWN_REPO_MAP_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch {
+    // Ignore quota/storage failures.
+  }
+}
+
+function extractRepoBasename(pathStr) {
+  const parts = String(pathStr || "")
+    .trim()
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : "";
+}
+
+/**
+ * Build directory suggestions strictly scoped to the chosen machine (or pooled for Auto).
+ */
+export function buildQuickSpawnRepos(
+  catalog,
+  { device = "", defaultDevices = [], deviceConfigs = {} } = {},
+) {
+  const entries = (catalog && Array.isArray(catalog.paths) ? catalog.paths : []).filter(
+    (p) => p && p.path,
+  );
+  const selectedDev = String(device || "").trim();
+
+  if (!selectedDev) {
+    return buildRepoSuggestions(catalog, defaultDevices, deviceConfigs).map((item) => {
+      const name = String(item.repo || "").trim() || extractRepoBasename(item.value) || item.value;
+      const rawPath = String(item.value || "").trim();
+      const pathHint = rawPath !== name ? rawPath : "";
+      return {
+        value: item.value,
+        name,
+        pathHint,
+        label: name,
+        detail: item.detail || item.value,
+        devices: Array.isArray(item.devices) ? item.devices : [],
+        last_seen: item.last_seen || "",
+        use_count: item.use_count || 1,
+      };
+    });
+  }
+
+  const devHasWS = Boolean(deviceConfigs[selectedDev] && deviceConfigs[selectedDev].workspace_dir);
+  const byValue = new Map();
+  for (const p of entries) {
+    if (p.device !== selectedDev) {
+      continue;
+    }
+    const val = String((devHasWS && p.subpath) || p.tilde_path || p.path || "").trim();
+    if (!val) {
+      continue;
+    }
+    const name = String(p.repo || "").trim() || extractRepoBasename(val) || val;
+    const fullPath = String(p.tilde_path || p.path || val).trim();
+    const pathHint = fullPath !== name ? fullPath : "";
+    const existing = byValue.get(val);
+    if (!existing) {
+      byValue.set(val, {
+        value: val,
+        name,
+        pathHint,
+        label: name,
+        detail: fullPath,
+        devices: [selectedDev],
+        last_seen: p.last_seen || "",
+        use_count: p.use_count || 1,
+      });
+    } else {
+      existing.use_count += p.use_count || 1;
+      if ((p.last_seen || "") > existing.last_seen) {
+        existing.last_seen = p.last_seen || "";
+      }
+      if (!existing.pathHint && pathHint) {
+        existing.pathHint = pathHint;
+      }
+    }
+  }
+
+  return Array.from(byValue.values()).sort((a, b) => {
+    if (a.last_seen !== b.last_seen) {
+      return a.last_seen > b.last_seen ? -1 : 1;
+    }
+    if (a.use_count !== b.use_count) {
+      return b.use_count - a.use_count;
+    }
+    return a.name.localeCompare(b.name);
+  });
+}
 
 function defaultStorage() {
   try {
@@ -589,30 +703,63 @@ export function createSessionsDrawerPane({
       .filter((d) => !d.revoked_at && d.kind !== "mobile")
       .map((d) => d.name);
     const defaultDevices = Array.isArray(cfg.default_devices) ? cfg.default_devices : [];
+    const autoAllowed = defaultDevices.length > 0 || devices.length > 1;
+    const savedRepoMap = { ...loadSavedRepoByDevice(storage) };
+    const deviceRepoKey = (dev) => dev || "__auto__";
 
     let selectedHarness = "claude";
-    let savedRepo = "";
+    let legacySavedRepo = "";
+    let savedDevice = null;
     if (storage && typeof storage.getItem === "function") {
       const h = String(storage.getItem(QUICK_SPAWN_HARNESS_STORAGE_KEY) || "").trim();
       if (h === "claude" || h === "agy" || h === "codex") {
         selectedHarness = h;
       }
-      savedRepo = String(storage.getItem(QUICK_SPAWN_REPO_STORAGE_KEY) || "").trim();
+      legacySavedRepo = String(storage.getItem(QUICK_SPAWN_REPO_STORAGE_KEY) || "").trim();
+      savedDevice = storage.getItem(QUICK_SPAWN_DEVICE_STORAGE_KEY);
     }
-    let selectedDevice = defaultDevices.length > 0 ? "" : devices[0] || "";
+
+    let selectedDevice = autoAllowed ? "" : devices[0] || "";
+    if (typeof savedDevice === "string") {
+      const trimmedDev = savedDevice.trim();
+      if (trimmedDev === "" && autoAllowed) {
+        selectedDevice = "";
+      } else if (trimmedDev && devices.includes(trimmedDev)) {
+        selectedDevice = trimmedDev;
+      }
+    }
+
+    const initialRepos = buildQuickSpawnRepos(meta.pathsCatalog, {
+      device: selectedDevice,
+      defaultDevices,
+      deviceConfigs: cfg.devices || {},
+    });
+    let initialRepo = savedRepoMap[deviceRepoKey(selectedDevice)] || "";
+    if (!initialRepo) {
+      if (!selectedDevice && legacySavedRepo) {
+        initialRepo = legacySavedRepo;
+      } else if (legacySavedRepo && initialRepos.some((r) => r.value === legacySavedRepo)) {
+        initialRepo = legacySavedRepo;
+      } else {
+        initialRepo = (initialRepos[0] && initialRepos[0].value) || "";
+      }
+    }
 
     const repoListId = `drawer-spawn-repos-${Date.now()}`;
     const repoDatalist = el("datalist", { id: repoListId });
+    const repoScopeTag = el("span", { className: "spawn-scope-tag" });
+    const repoListEl = el("div", { className: "spawn-repo-list" });
+    const repoEmptyEl = el("div", { className: "spawn-repo-empty small muted hidden" });
     const repoIn = el("input", {
       type: "text",
       list: repoListId,
-      value: savedRepo,
-      placeholder: "Repo (e.g. fleet) or ~/path",
+      value: initialRepo,
+      placeholder: "Repo name or ~/path",
       "aria-label": "Repository or directory",
     });
-    const repoChipsRow = el("div", { className: "chips-row sessions-repo-chips" });
-    const harnessChipsRow = el("div", { className: "chips-row sessions-pill-row" });
-    const deviceChipsRow = el("div", { className: "chips-row sessions-pill-row" });
+    const harnessSegRow = el("div", { className: "spawn-segmented", role: "group", "aria-label": "Agent harness" });
+    const deviceStripEl = el("div", { className: "spawn-device-strip" });
+    const deviceCountTag = el("span", { className: "spawn-scope-tag" });
     const promptIn = el("textarea", {
       rows: 2,
       placeholder: "Optional prompt (blank = interactive session)…",
@@ -647,17 +794,18 @@ export function createSessionsDrawerPane({
     const submitBtn = el("button", { type: "submit", className: "btn btn-sm btn-primary", text: "Spawn" });
 
     const syncHarnessPills = () => {
-      clear(harnessChipsRow);
+      clear(harnessSegRow);
       for (const [val, label] of [
         ["claude", "Claude"],
         ["agy", "Agy"],
         ["codex", "Codex"],
       ]) {
-        harnessChipsRow.appendChild(
+        harnessSegRow.appendChild(
           el("button", {
             type: "button",
-            className: `chip${selectedHarness === val ? " active" : ""}`,
+            className: `spawn-seg-btn${selectedHarness === val ? " active" : ""}`,
             text: label,
+            "aria-pressed": selectedHarness === val ? "true" : "false",
             onclick: () => {
               selectedHarness = val;
               if (storage && typeof storage.setItem === "function") {
@@ -670,68 +818,129 @@ export function createSessionsDrawerPane({
       }
     };
 
-    const syncRepoChips = () => {
-      const effDevs = selectedDevice ? [selectedDevice] : defaultDevices;
-      const suggestions = buildRepoSuggestions(meta.pathsCatalog, effDevs, cfg.devices || {});
+    const syncRepoList = () => {
+      const suggestions = buildQuickSpawnRepos(meta.pathsCatalog, {
+        device: selectedDevice,
+        defaultDevices,
+        deviceConfigs: cfg.devices || {},
+      });
       populateDatalist(repoDatalist, suggestions);
-      clear(repoChipsRow);
+      repoScopeTag.textContent = selectedDevice ? `on ${selectedDevice}` : "auto pool";
+      repoIn.setAttribute(
+        "placeholder",
+        selectedDevice ? `Path on ${selectedDevice} (e.g. fleet or ~/...)` : "Repo name or ~/path",
+      );
+
+      clear(repoListEl);
       const cur = repoIn.value.trim();
       for (const s of suggestions.slice(0, 8)) {
-        repoChipsRow.appendChild(
-          el("button", {
-            type: "button",
-            className: `chip${cur === s.value ? " active" : ""}`,
-            text: s.label,
-            title: s.detail,
-            onclick: () => {
-              repoIn.value = s.value;
-              syncRepoChips();
+        const hostTag =
+          !selectedDevice && s.devices && s.devices.length > 0
+            ? el("span", { className: "spawn-repo-host", text: s.devices.join(", ") })
+            : null;
+        repoListEl.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: `spawn-repo-item${cur === s.value ? " active" : ""}`,
+              title: s.detail,
+              onclick: () => {
+                repoIn.value = s.value;
+                savedRepoMap[deviceRepoKey(selectedDevice)] = s.value;
+                saveSavedRepoByDevice(storage, savedRepoMap);
+                syncRepoList();
+              },
             },
-          }),
+            el(
+              "span",
+              { className: "spawn-repo-meta" },
+              el("span", { className: "spawn-repo-name", text: s.name }),
+              hostTag,
+            ),
+            s.pathHint ? el("span", { className: "spawn-repo-path", text: s.pathHint }) : null,
+          ),
         );
       }
-      repoChipsRow.classList.toggle("hidden", suggestions.length === 0);
+      repoListEl.classList.toggle("hidden", suggestions.length === 0);
+      repoEmptyEl.textContent = selectedDevice
+        ? `No recent directories on ${selectedDevice} — enter a path below.`
+        : "No recorded directories yet — enter a path below.";
+      repoEmptyEl.classList.toggle("hidden", suggestions.length > 0);
+    };
+
+    const selectDevice = (nextDev) => {
+      selectedDevice = nextDev;
+      if (storage && typeof storage.setItem === "function") {
+        storage.setItem(QUICK_SPAWN_DEVICE_STORAGE_KEY, selectedDevice);
+      }
+      const nextRepos = buildQuickSpawnRepos(meta.pathsCatalog, {
+        device: selectedDevice,
+        defaultDevices,
+        deviceConfigs: cfg.devices || {},
+      });
+      const savedForDev = savedRepoMap[deviceRepoKey(selectedDevice)] || "";
+      const curVal = repoIn.value.trim();
+      const curMatches = curVal && nextRepos.some((r) => r.value === curVal);
+      if (savedForDev) {
+        repoIn.value = savedForDev;
+      } else if (!curMatches) {
+        repoIn.value = (nextRepos[0] && nextRepos[0].value) || "";
+      }
+      syncDeviceChips();
+      syncRepoList();
     };
 
     const syncDeviceChips = () => {
-      clear(deviceChipsRow);
-      if (defaultDevices.length > 0 || devices.length > 1) {
-        deviceChipsRow.appendChild(
-          el("button", {
-            type: "button",
-            className: `chip${selectedDevice === "" ? " active" : ""}`,
-            text: "Auto",
-            onclick: () => {
-              selectedDevice = "";
-              syncDeviceChips();
-              syncRepoChips();
+      clear(deviceStripEl);
+      const onlineCount = devices.filter((dev) => {
+        const node = nodes.find((n) => n.device === dev);
+        return Boolean(node && node.online);
+      }).length;
+      deviceCountTag.textContent = `${onlineCount}/${devices.length} online`;
+
+      if (autoAllowed) {
+        const poolCount = defaultDevices.length || devices.length;
+        deviceStripEl.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: `spawn-device-chip${selectedDevice === "" ? " active" : ""}`,
+              onclick: () => selectDevice(""),
             },
-          }),
+            el("span", { text: "Auto" }),
+            el("span", { className: "spawn-device-count", text: String(poolCount) }),
+          ),
         );
       }
       for (const dev of devices) {
         const node = nodes.find((n) => n.device === dev);
         const count = node ? node.live_sessions || 0 : 0;
         const online = Boolean(node && node.online);
-        deviceChipsRow.appendChild(
-          el("button", {
-            type: "button",
-            className: `chip${selectedDevice === dev ? " active" : ""}`,
-            text: `${dev} (${count})${online ? "" : " · off"}`,
-            onclick: () => {
-              selectedDevice = dev;
-              syncDeviceChips();
-              syncRepoChips();
+        deviceStripEl.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              className: `spawn-device-chip${selectedDevice === dev ? " active" : ""}`,
+              onclick: () => selectDevice(dev),
             },
-          }),
+            el("span", { className: `spawn-device-dot ${online ? "online" : "offline"}` }),
+            el("span", { text: dev }),
+            el("span", { className: "spawn-device-count", text: String(count) }),
+          ),
         );
       }
     };
 
-    repoIn.addEventListener("input", syncRepoChips);
+    repoIn.addEventListener("input", () => {
+      savedRepoMap[deviceRepoKey(selectedDevice)] = repoIn.value.trim();
+      syncRepoList();
+    });
     syncHarnessPills();
     syncDeviceChips();
-    syncRepoChips();
+    syncRepoList();
 
     const advDetails = el(
       "details",
@@ -739,7 +948,7 @@ export function createSessionsDrawerPane({
       el("summary", { className: "small muted", text: "Advanced" }),
       el(
         "div",
-        { className: "form-grid mt-1" },
+        { className: "spawn-adv-grid mt-1" },
         field("Backend", backendSel),
         field("Policy", policySel),
         field("Routing Strategy", stratSel),
@@ -756,8 +965,11 @@ export function createSessionsDrawerPane({
           submitBtn.disabled = true;
           clear(errBox);
           const repoPath = repoIn.value.trim();
+          savedRepoMap[deviceRepoKey(selectedDevice)] = repoPath;
+          saveSavedRepoByDevice(storage, savedRepoMap);
           if (storage && typeof storage.setItem === "function") {
             storage.setItem(QUICK_SPAWN_REPO_STORAGE_KEY, repoPath);
+            storage.setItem(QUICK_SPAWN_DEVICE_STORAGE_KEY, selectedDevice);
           }
           try {
             const res = await api("POST", "/v1/sessions/spawn", {
@@ -807,12 +1019,32 @@ export function createSessionsDrawerPane({
           onclick: () => setSpawnOpen(false),
         }),
       ),
-      repoChipsRow,
-      repoIn,
-      repoDatalist,
-      harnessChipsRow,
-      deviceChipsRow,
-      promptIn,
+      el(
+        "div",
+        { className: "spawn-section" },
+        el("div", { className: "spawn-section-head" }, el("span", { className: "spawn-label", text: "MACHINE" }), deviceCountTag),
+        deviceStripEl,
+      ),
+      el(
+        "div",
+        { className: "spawn-section" },
+        el("div", { className: "spawn-section-head" }, el("span", { className: "spawn-label", text: "DIRECTORY" }), repoScopeTag),
+        repoListEl,
+        repoEmptyEl,
+        el("div", { className: "spawn-repo-input-row" }, repoIn, repoDatalist),
+      ),
+      el(
+        "div",
+        { className: "spawn-section" },
+        el("div", { className: "spawn-section-head" }, el("span", { className: "spawn-label", text: "AGENT" })),
+        harnessSegRow,
+      ),
+      el(
+        "div",
+        { className: "spawn-section" },
+        el("div", { className: "spawn-section-head" }, el("span", { className: "spawn-label", text: "PROMPT" })),
+        promptIn,
+      ),
       errBox,
       el("div", { className: "actions-row flex-between" }, advDetails, submitBtn),
     );
