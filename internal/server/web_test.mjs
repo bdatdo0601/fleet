@@ -97,7 +97,9 @@ import {
   topicToneIndex,
 } from "./web/chat_topics.js";
 import {
+  buildRexPocketHref,
   createSessionsDrawerPane,
+  detectClientPlatform,
   filterDrawerSessions,
   formatAskInChatPrompt,
   formatFollowUpHint,
@@ -3708,39 +3710,78 @@ test("unified createTopicsDrawer switches between Topics and Sessions tabs clean
 });
 
 test("deep-link resolver, ask-in-chat prompt, badge summary, follow-up hints, and filters", () => {
+  assert.equal(detectClientPlatform({ userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 10)", platform: "Linux aarch64", maxTouchPoints: 5 }), "android");
+  assert.equal(detectClientPlatform({ userAgent: "Mozilla/5.0 (iPad; CPU OS 18_2 like Mac OS X)", platform: "iPad", maxTouchPoints: 5 }), "ios");
+  assert.equal(detectClientPlatform({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform: "MacIntel", maxTouchPoints: 5 }), "ios");
+  assert.equal(detectClientPlatform({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform: "MacIntel", maxTouchPoints: 0 }), "macos");
+  assert.equal(detectClientPlatform({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)", platform: "Linux x86_64", maxTouchPoints: 0 }), "other");
+
   assert.equal(sanitizeExternalHref("https://claude.ai/code/session_1"), "https://claude.ai/code/session_1");
   assert.equal(sanitizeExternalHref("ssh://10.213.0.2"), "ssh://10.213.0.2");
+  assert.equal(sanitizeExternalHref("rex://"), "rex://");
+  assert.equal(sanitizeExternalHref("rexpocket://open?host=10.213.0.1&session=s1&block=b1"), "rexpocket://open?host=10.213.0.1&session=s1&block=b1");
+  assert.equal(sanitizeExternalHref("rexpocket://evil?host=10.213.0.1"), "");
   assert.equal(sanitizeExternalHref("javascript:alert(1)"), "");
   assert.equal(sanitizeExternalHref("http://insecure.local"), "");
+  assert.equal(sanitizeExternalHref("rex://bad\nurl"), "");
 
-  const claudeWithURL = resolveSessionDeepLink({
-    session_id: "laptop:claude:c1",
-    device: "laptop",
-    harness: "claude",
-    name: "fix-auth",
-    remote_url: "https://claude.ai/code/session_abc",
-    effective_capabilities: { remote_ui: "claude_remote_control" },
-  });
+  assert.equal(
+    buildRexPocketHref({ host: "10.213.0.1", device: "mini", session: "agy-ui-pass", block: "blk-9" }),
+    "rexpocket://open?host=10.213.0.1&device=mini&session=agy-ui-pass&block=blk-9",
+  );
+  assert.equal(buildRexPocketHref({ host: "mini", device: "mini", session: "s1" }), "rexpocket://open?host=mini&session=s1");
+  assert.equal(buildRexPocketHref({}), "");
+
+  const claudeWithURL = resolveSessionDeepLink(
+    {
+      session_id: "laptop:claude:c1",
+      device: "laptop",
+      harness: "claude",
+      backend: "rex",
+      name: "fix-auth",
+      rex_session: "claude-fix-auth",
+      rex_block: "blk-2",
+      remote_url: "https://claude.ai/code/session_abc",
+      effective_capabilities: { remote_ui: "claude_remote_control" },
+    },
+    { laptop: "10.213.0.2" },
+    { platform: "ios" },
+  );
   assert.equal(claudeWithURL.kind, "web");
   assert.equal(claudeWithURL.url, "https://claude.ai/code/session_abc");
+  assert.equal(claudeWithURL.appUrl, "rex://");
+  assert.equal(claudeWithURL.appLabel, "Rex ↗");
+  assert.equal(claudeWithURL.rexTarget.session, "claude-fix-auth");
 
-  const rexLink = resolveSessionDeepLink(
-    {
-      session_id: "mini:antigravity:a1",
-      device: "mini",
-      harness: "antigravity",
-      name: "ui-pass",
-      rex_session: "agy-ui-pass",
-      rex_block: "blk-9",
-      effective_capabilities: { remote_ui: "rex_terminal" },
-    },
-    { mini: "10.213.0.1" },
-  );
-  assert.equal(rexLink.kind, "terminal");
-  assert.equal(rexLink.label, "RexPocket / SSH");
-  assert.equal(rexLink.url, "ssh://10.213.0.1");
-  assert.deepEqual(rexLink.rexTarget, { host: "10.213.0.1", session: "agy-ui-pass", block: "blk-9" });
-  assert.match(rexLink.copyText, /fleet session agy attach ui-pass/);
+  const rexSessionInput = {
+    session_id: "mini:antigravity:a1",
+    device: "mini",
+    harness: "antigravity",
+    backend: "rex",
+    name: "ui-pass",
+    rex_session: "agy-ui-pass",
+    rex_block: "blk-9",
+    effective_capabilities: { remote_ui: "rex_terminal" },
+  };
+  const rexAndroid = resolveSessionDeepLink(rexSessionInput, { mini: "10.213.0.1" }, { platform: "android" });
+  assert.equal(rexAndroid.kind, "terminal");
+  assert.equal(rexAndroid.label, "RexPocket");
+  assert.equal(rexAndroid.appLabel, "RexPocket ↗");
+  assert.equal(rexAndroid.appUrl, "rexpocket://open?host=10.213.0.1&device=mini&session=agy-ui-pass&block=blk-9");
+  assert.equal(rexAndroid.url, "ssh://10.213.0.1");
+  assert.match(rexAndroid.copyText, /fleet session agy attach ui-pass/);
+
+  const rexIpad = resolveSessionDeepLink(rexSessionInput, { mini: "10.213.0.1" }, { platform: "ios" });
+  assert.equal(rexIpad.kind, "terminal");
+  assert.equal(rexIpad.label, "Rex");
+  assert.equal(rexIpad.appLabel, "Rex ↗");
+  assert.equal(rexIpad.appUrl, "rex://");
+  assert.equal(rexIpad.rexTarget.host, "10.213.0.1");
+  assert.equal(rexIpad.rexTarget.session, "agy-ui-pass");
+
+  const rexMac = resolveSessionDeepLink(rexSessionInput, { mini: "10.213.0.1" }, { platform: "macos" });
+  assert.equal(rexMac.appUrl, "rex://");
+  assert.equal(rexMac.appLabel, "Rex ↗");
 
   const prompt = formatAskInChatPrompt({
     session_id: "laptop:codex:x1",
@@ -3944,6 +3985,89 @@ test("createSessionsDrawerPane handles approve, inline reply, quick spawn, immed
       assert.equal(pane.getSessions().length, 3);
 
       pane.destroy();
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
+
+test("createSessionsDrawerPane renders platform Rex (iPad) and RexPocket (Android) deep links", async () => {
+  await withMockDOM(async () => {
+    const prevFetch = globalThis.fetch;
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const mem = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+    globalThis.window = {
+      innerWidth: 1024,
+      location: { origin: "http://127.0.0.1:7443" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const rexSession = {
+      session_id: "mini:antigravity:a1",
+      device: "mini",
+      harness: "antigravity",
+      backend: "rex",
+      name: "ui-pass",
+      repo: "fleet",
+      state: "idle",
+      live: true,
+      rex_session: "agy-ui-pass",
+      rex_block: "blk-9",
+      effective_capabilities: { remote_ui: "rex_terminal" },
+      updated_at: "2026-12-07T15:00:00Z",
+    };
+
+    globalThis.fetch = async (url) => {
+      const jsonResp = (data) => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => JSON.stringify(data),
+      });
+      if (url === "/v1/sessions") {
+        return jsonResp({ sessions: [rexSession] });
+      }
+      if (url === "/v1/devices") {
+        return jsonResp({ devices: [{ name: "mini", kind: "mac", ip: "10.213.0.1" }] });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    try {
+      const ipadPane = createSessionsDrawerPane({ platform: "ios" });
+      ipadPane.onActivate();
+      await new Promise((r) => setTimeout(r, 0));
+      const rexAnchor = walkNodes(ipadPane.rootEl, (n) => n.tagName === "A" && n.textContent === "Rex ↗")[0];
+      assert.ok(rexAnchor);
+      assert.equal(rexAnchor.getAttribute("href"), "rex://");
+
+      const detailsBtn = walkNodes(ipadPane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Details ▾")[0];
+      detailsBtn.click();
+      const copySessionBtn = walkNodes(ipadPane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Copy Session")[0];
+      const copySSHBtn = walkNodes(ipadPane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Copy SSH")[0];
+      assert.ok(copySessionBtn);
+      assert.ok(copySSHBtn);
+      assert.ok(walkNodes(ipadPane.rootEl, (n) => (n.textContent || "").includes("Rex host: 10.213.0.1")).length > 0);
+      ipadPane.destroy();
+
+      const androidPane = createSessionsDrawerPane({ platform: "android" });
+      androidPane.onActivate();
+      await new Promise((r) => setTimeout(r, 0));
+      const pocketAnchor = walkNodes(androidPane.rootEl, (n) => n.tagName === "A" && n.textContent === "RexPocket ↗")[0];
+      assert.ok(pocketAnchor);
+      assert.equal(
+        pocketAnchor.getAttribute("href"),
+        "rexpocket://open?host=10.213.0.1&device=mini&session=agy-ui-pass&block=blk-9",
+      );
+      androidPane.destroy();
     } finally {
       globalThis.fetch = prevFetch;
       globalThis.window = prevWin;
