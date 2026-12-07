@@ -37,7 +37,7 @@ func initTestGitRepo(t *testing.T, dir string) {
 
 func TestEnsureSessionWorktreeCreatesReusesAndSkipsLinked(t *testing.T) {
 	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "iron-fillet")
+	primary := filepath.Join(tmp, "acme-app")
 	wtRoot := filepath.Join(tmp, "worktrees")
 	initTestGitRepo(t, primary)
 
@@ -49,7 +49,7 @@ func TestEnsureSessionWorktreeCreatesReusesAndSkipsLinked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensureSessionWorktree(primary): %v", err)
 	}
-	want := canonicalPath(filepath.Join(wtRoot, "iron-fillet", "fix-locks"))
+	want := canonicalPath(filepath.Join(wtRoot, "acme-app", "fix-locks"))
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}

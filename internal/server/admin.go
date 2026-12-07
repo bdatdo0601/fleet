@@ -250,13 +250,13 @@ func resolveLogPath(fleet *core.Fleet, name string) (string, string, error) {
 	case "serve":
 		return n, filepath.Join(fleet.Root, "serve.log"), nil
 	case "edge":
-		return n, "/var/log/fleet-edge.log", nil
+		return n, paths.EdgeLogPath, nil
 	case "ddns":
 		return n, filepath.Join(fleet.Root, "ddns.log"), nil
 	case "slacker":
 		return n, filepath.Join(fleet.Root, "slacker.log"), nil
 	case "sync":
-		return n, "/var/log/fleet-sync.log", nil
+		return n, paths.SyncLogPath, nil
 	case "nebula":
 		return n, paths.NebulaLogPath, nil
 	default:

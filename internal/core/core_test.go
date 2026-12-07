@@ -517,7 +517,7 @@ func TestSpawnAgentDefaultsOmittedRepoToDedicatedWorkspaceFolder(t *testing.T) {
 
 	if err := agents.SaveRoutingConfig(f.AgentConfigPath, agents.RoutingConfig{
 		Devices: map[string]agents.DeviceWorkspace{
-			"laptop": {WorkspaceDir: "~/workspace/iron-fillet"},
+			"laptop": {WorkspaceDir: "~/workspace/acme-app"},
 		},
 		DefaultDevices: []string{"laptop"},
 	}); err != nil {
@@ -565,8 +565,8 @@ func TestSpawnAgentDefaultsOmittedRepoToDedicatedWorkspaceFolder(t *testing.T) {
 		t.Fatalf("ListPaths(laptop) failed: %v", err)
 	} else {
 		for _, p := range list {
-			if p.Source == "spawn" || strings.Contains(p.Path, "iron-fillet") {
-				t.Fatalf("expected no spawn-sourced or iron-fillet tracked path, got %+v", list)
+			if p.Source == "spawn" || strings.Contains(p.Path, "acme-app") {
+				t.Fatalf("expected no spawn-sourced or acme-app tracked path, got %+v", list)
 			}
 		}
 	}
@@ -679,13 +679,13 @@ func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *tes
 
 			req := SpawnAgentRequest{
 				Source:     "slack",
-				DedupeKey:  "purplefish:EvDup1",
-				MessageKey: "slack:purplefish:C0BR3EQ5800:1796052657.748249",
+				DedupeKey:  "acme:EvDup1",
+				MessageKey: "slack:acme:C0123456789:1700000001.748249",
 				Harness:    "codex",
-				Name:       "slack-purplefish-c0br3eq5800-1796052657-748249",
+				Name:       "slack-acme-c0123456789-1700000001-748249",
 				Devices:    []string{"laptop", "office"},
 				Strategy:   strat,
-				RepoPath:   "~/workspace/purplefish",
+				RepoPath:   "~/workspace/acme",
 				Prompt:     "handle slack task",
 			}
 
@@ -715,7 +715,7 @@ func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *tes
 
 			// Different DedupeKey with same MessageKey must also deduplicate to the first machine.
 			reqMsgDup := req
-			reqMsgDup.DedupeKey = "purplefish:EvOther"
+			reqMsgDup.DedupeKey = "acme:EvOther"
 			resMsg, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), reqMsgDup)
 			if err != nil {
 				t.Fatalf("message_key dedupe SpawnAgent failed: %v", err)
@@ -946,7 +946,7 @@ func TestAssistantDepsMemorySearchScopeAll(t *testing.T) {
 func setupTwoNodeSpawnFleet(t *testing.T) (*Fleet, string) {
 	t.Helper()
 	f, tmp, _ := newTestFleet(t)
-	for _, dev := range []string{"laptop", "mbpppf2"} {
+	for _, dev := range []string{"laptop", "workstation"} {
 		_, pub := makeKeypair(t, tmp, dev)
 		if _, err := f.Approve(ApproveOpts{
 			Name: dev, Pubkey: pub, Kind: "mac", Group: "managed", Passphrase: testPassphrase,
@@ -956,10 +956,10 @@ func setupTwoNodeSpawnFleet(t *testing.T) (*Fleet, string) {
 	}
 	if err := agents.SaveRoutingConfig(f.AgentConfigPath, agents.RoutingConfig{
 		Devices: map[string]agents.DeviceWorkspace{
-			"laptop":  {WorkspaceDir: "~/workspace"},
-			"mbpppf2": {WorkspaceDir: "~/workspace"},
+			"laptop":      {WorkspaceDir: "~/workspace"},
+			"workstation": {WorkspaceDir: "~/workspace"},
 		},
-		DefaultDevices:  []string{"laptop", "mbpppf2"},
+		DefaultDevices:  []string{"laptop", "workstation"},
 		DefaultStrategy: agents.StrategyLeastAgents,
 	}); err != nil {
 		t.Fatal(err)
@@ -972,7 +972,7 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 		f, _ := setupTwoNodeSpawnFleet(t)
 		f.spawnRPCTimeout = 60 * time.Millisecond
 
-		// laptop already has 2 live sessions, so least_agents chooses mbpppf2.
+		// laptop already has 2 live sessions, so least_agents chooses workstation.
 		for _, rid := range []string{"agy-1", "agy-2"} {
 			if _, err := f.Agents.ApplyNodeEvent("laptop", agents.NodeEventPush{
 				Session: agents.SessionSnapshot{Harness: "antigravity", Backend: agents.BackendApp, RawID: rid, State: "working"},
@@ -994,9 +994,9 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 			mu.Unlock()
 			return agents.RPCResponse{}
 		})
-		register("mbpppf2", func(_ agents.RPCRequest) agents.RPCResponse {
+		register("workstation", func(_ agents.RPCRequest) agents.RPCResponse {
 			mu.Lock()
-			calls["mbpppf2"]++
+			calls["workstation"]++
 			mu.Unlock()
 			// Exceed f.spawnRPCTimeout so the hub returns 504, then simulate the node still finishing launch.
 			time.Sleep(150 * time.Millisecond)
@@ -1005,21 +1005,21 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 
 		req := SpawnAgentRequest{
 			Source:     "slack",
-			DedupeKey:  "purplefish:EvTimeout1",
-			MessageKey: "slack:purplefish:C07TCN6EB6E:1796629288.199929",
+			DedupeKey:  "acme:EvTimeout1",
+			MessageKey: "slack:acme:C0123456789:1700000100.199929",
 			Harness:    "codex",
-			Name:       "slack-purplefish-c07tcn6eb6e-1796629288-199929",
-			Devices:    []string{"laptop", "mbpppf2"},
+			Name:       "slack-acme-c0123456789-1700000100-199929",
+			Devices:    []string{"laptop", "workstation"},
 			Strategy:   agents.StrategyLeastAgents,
-			RepoPath:   "~/workspace/iron-fillet",
+			RepoPath:   "~/workspace/acme-app",
 			Prompt:     "investigate",
 		}
 		if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), req); err == nil {
 			t.Fatal("expected first SpawnAgent call to time out")
 		}
 
-		// Simulate mbpppf2's Codex SessionStart arriving after the hub RPC timeout.
-		if _, err := f.Agents.ApplyNodeEvent("mbpppf2", agents.NodeEventPush{
+		// Simulate workstation's Codex SessionStart arriving after the hub RPC timeout.
+		if _, err := f.Agents.ApplyNodeEvent("workstation", agents.NodeEventPush{
 			Session: agents.SessionSnapshot{
 				Harness: "codex", Backend: agents.BackendRex, RawID: "01a25176-c156-7b70-8f20-4841856c7d64",
 				Name: req.Name, ExplicitName: true, State: "working",
@@ -1028,19 +1028,19 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Slack retry must deduplicate to mbpppf2 without calling laptop or mbpppf2 again.
+		// Slack retry must deduplicate to workstation without calling laptop or workstation again.
 		res, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), req)
 		if err != nil {
 			t.Fatalf("retry SpawnAgent failed: %v", err)
 		}
-		if !res.Deduplicated || res.TargetDevice != "mbpppf2" {
-			t.Fatalf("expected deduplicated retry on mbpppf2, got %+v", res)
+		if !res.Deduplicated || res.TargetDevice != "workstation" {
+			t.Fatalf("expected deduplicated retry on workstation, got %+v", res)
 		}
 		mu.Lock()
-		lapCalls, mbpCalls := calls["laptop"], calls["mbpppf2"]
+		lapCalls, mbpCalls := calls["laptop"], calls["workstation"]
 		mu.Unlock()
 		if lapCalls != 0 || mbpCalls != 1 {
-			t.Fatalf("expected calls laptop=0 mbpppf2=1, got laptop=%d mbpppf2=%d", lapCalls, mbpCalls)
+			t.Fatalf("expected calls laptop=0 workstation=1, got laptop=%d workstation=%d", lapCalls, mbpCalls)
 		}
 	})
 
@@ -1048,8 +1048,8 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 		f, _ := setupTwoNodeSpawnFleet(t)
 		f.spawnRPCTimeout = 60 * time.Millisecond
 
-		// Give laptop 1 session so mbpppf2 is initially preferred, then add 2 sessions to mbpppf2 before retry
-		// to verify pending target_device pins the retry back to mbpppf2 instead of routing to laptop.
+		// Give laptop 1 session so workstation is initially preferred, then add 2 sessions to workstation before retry
+		// to verify pending target_device pins the retry back to workstation instead of routing to laptop.
 		if _, err := f.Agents.ApplyNodeEvent("laptop", agents.NodeEventPush{
 			Session: agents.SessionSnapshot{Harness: "antigravity", Backend: agents.BackendApp, RawID: "lap-1", State: "working"},
 		}); err != nil {
@@ -1069,11 +1069,11 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 		}, agents.NodeHello{Device: "laptop", Providers: agents.DefaultProviderProfiles()})
 
 		attempt := 0
-		f.Broker.Register("mbpppf2", &fakeCoreNodeConn{
+		f.Broker.Register("workstation", &fakeCoreNodeConn{
 			broker: f.Broker,
 			handler: func(_ agents.RPCRequest) agents.RPCResponse {
 				mu.Lock()
-				calls["mbpppf2"]++
+				calls["workstation"]++
 				attempt++
 				cur := attempt
 				mu.Unlock()
@@ -1082,27 +1082,27 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 					return agents.RPCResponse{}
 				}
 				return agents.RPCResponse{
-					Error:       "session 'slack-purplefish-c07tcn6eb6e-1796629288-199929' already exists",
+					Error:       "session 'slack-acme-c0123456789-1700000100-199929' already exists",
 					ErrorStatus: http.StatusConflict,
 				}
 			},
-		}, agents.NodeHello{Device: "mbpppf2", Providers: agents.DefaultProviderProfiles()})
+		}, agents.NodeHello{Device: "workstation", Providers: agents.DefaultProviderProfiles()})
 
 		req := SpawnAgentRequest{
 			Source:     "slack",
-			DedupeKey:  "purplefish:EvSticky",
-			MessageKey: "slack:purplefish:C07TCN6EB6E:1796629288.222222",
+			DedupeKey:  "acme:EvSticky",
+			MessageKey: "slack:acme:C0123456789:1700000100.222222",
 			Harness:    "codex",
-			Name:       "slack-purplefish-c07tcn6eb6e-1796629288-222222",
-			Devices:    []string{"laptop", "mbpppf2"},
+			Name:       "slack-acme-c0123456789-1700000100-222222",
+			Devices:    []string{"laptop", "workstation"},
 			Strategy:   agents.StrategyLeastAgents,
-			RepoPath:   "~/workspace/iron-fillet",
+			RepoPath:   "~/workspace/acme-app",
 		}
 		if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), req); err == nil {
 			t.Fatal("expected first call to time out")
 		}
-		for _, rid := range []string{"mbp-1", "mbp-2"} {
-			if _, err := f.Agents.ApplyNodeEvent("mbpppf2", agents.NodeEventPush{
+		for _, rid := range []string{"ws-1", "ws-2"} {
+			if _, err := f.Agents.ApplyNodeEvent("workstation", agents.NodeEventPush{
 				Session: agents.SessionSnapshot{Harness: "codex", Backend: agents.BackendRex, RawID: rid, State: "working"},
 			}); err != nil {
 				t.Fatal(err)
@@ -1113,14 +1113,14 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sticky retry failed: %v", err)
 		}
-		if !res.Deduplicated || res.TargetDevice != "mbpppf2" {
-			t.Fatalf("expected sticky retry on mbpppf2, got %+v", res)
+		if !res.Deduplicated || res.TargetDevice != "workstation" {
+			t.Fatalf("expected sticky retry on workstation, got %+v", res)
 		}
 		mu.Lock()
-		lapCalls, mbpCalls := calls["laptop"], calls["mbpppf2"]
+		lapCalls, mbpCalls := calls["laptop"], calls["workstation"]
 		mu.Unlock()
 		if lapCalls != 0 || mbpCalls != 2 {
-			t.Fatalf("expected calls laptop=0 mbpppf2=2, got laptop=%d mbpppf2=%d", lapCalls, mbpCalls)
+			t.Fatalf("expected calls laptop=0 workstation=2, got laptop=%d workstation=%d", lapCalls, mbpCalls)
 		}
 	})
 
@@ -1132,12 +1132,12 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		f.Broker.Register("mbpppf2", &fakeCoreNodeConn{
+		f.Broker.Register("workstation", &fakeCoreNodeConn{
 			broker: f.Broker,
 			handler: func(_ agents.RPCRequest) agents.RPCResponse {
 				return agents.RPCResponse{Error: "rex new failed: rex not running"}
 			},
-		}, agents.NodeHello{Device: "mbpppf2", Providers: agents.DefaultProviderProfiles()})
+		}, agents.NodeHello{Device: "workstation", Providers: agents.DefaultProviderProfiles()})
 		f.Broker.Register("laptop", &fakeCoreNodeConn{
 			broker: f.Broker,
 			handler: func(req agents.RPCRequest) agents.RPCResponse {
@@ -1156,16 +1156,16 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 
 		req := SpawnAgentRequest{
 			Source:     "slack",
-			DedupeKey:  "purplefish:EvFailover",
-			MessageKey: "slack:purplefish:C07TCN6EB6E:1796629288.333333",
+			DedupeKey:  "acme:EvFailover",
+			MessageKey: "slack:acme:C0123456789:1700000100.333333",
 			Harness:    "codex",
-			Name:       "slack-purplefish-c07tcn6eb6e-1796629288-333333",
-			Devices:    []string{"laptop", "mbpppf2"},
+			Name:       "slack-acme-c0123456789-1700000100-333333",
+			Devices:    []string{"laptop", "workstation"},
 			Strategy:   agents.StrategyLeastAgents,
-			RepoPath:   "~/workspace/iron-fillet",
+			RepoPath:   "~/workspace/acme-app",
 		}
 		if _, err := f.SpawnAgent(context.Background(), InternalAdminCaller(), req); err == nil {
-			t.Fatal("expected deterministic spawn error from mbpppf2")
+			t.Fatal("expected deterministic spawn error from workstation")
 		}
 		if rec, err := f.Agents.LookupSpawnDedup(req.DedupeKey, req.MessageKey); err != nil || rec != nil {
 			t.Fatalf("expected pending receipt cleared after deterministic error, got %+v err=%v", rec, err)
@@ -1202,19 +1202,19 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 				},
 			}, agents.NodeHello{Device: dev, Providers: agents.DefaultProviderProfiles()})
 		}
-		registerCloseMock("mbpppf2")
+		registerCloseMock("workstation")
 		registerCloseMock("laptop")
 
-		sessName := "slack-purplefish-c07tcn6eb6e-1796629288-444444"
-		if err := f.Agents.RecordPendingSpawnDedup("purplefish:EvDupKill", "slack:purplefish:C07TCN6EB6E:1796629288.444444", agents.SpawnReceipt{
-			TargetDevice: "mbpppf2", Harness: "codex", Backend: agents.BackendRex, SessionName: sessName,
+		sessName := "slack-acme-c0123456789-1700000100-444444"
+		if err := f.Agents.RecordPendingSpawnDedup("acme:EvDupKill", "slack:acme:C0123456789:1700000100.444444", agents.SpawnReceipt{
+			TargetDevice: "workstation", Harness: "codex", Backend: agents.BackendRex, SessionName: sessName,
 		}); err != nil {
 			t.Fatal(err)
 		}
 
 		pidMbp := 42471
 		pidLap := 5594
-		mbpSess, err := f.Agents.ApplyNodeEvent("mbpppf2", agents.NodeEventPush{
+		mbpSess, err := f.Agents.ApplyNodeEvent("workstation", agents.NodeEventPush{
 			Session: agents.SessionSnapshot{
 				Harness: "codex", Backend: agents.BackendRex, RawID: "01a25176-c156-7b70-8f20-4841856c7d64",
 				PID: &pidMbp, Name: sessName, ExplicitName: true, State: "working",
@@ -1223,8 +1223,8 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Same-device same-PID phantom row must be marked closed without calling RPCNodeClose on mbpppf2.
-		mbpPhantom, err := f.Agents.ApplyNodeEvent("mbpppf2", agents.NodeEventPush{
+		// Same-device same-PID phantom row must be marked closed without calling RPCNodeClose on workstation.
+		mbpPhantom, err := f.Agents.ApplyNodeEvent("workstation", agents.NodeEventPush{
 			Session: agents.SessionSnapshot{
 				Harness: "codex", Backend: agents.BackendRex, RawID: "pid-42471",
 				PID: &pidMbp, Name: sessName, ExplicitName: true, State: "working",
@@ -1269,11 +1269,11 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 			t.Fatalf("expected duplicate session closed with duplicate_spawn, got %+v", dup)
 		}
 		mu.Lock()
-		mbpClosed := len(closedCalls["mbpppf2"])
+		mbpClosed := len(closedCalls["workstation"])
 		lapClosed := len(closedCalls["laptop"])
 		mu.Unlock()
 		if mbpClosed != 0 || lapClosed != 1 {
-			t.Fatalf("expected RPCNodeClose mbpppf2=0 laptop=1, got mbpppf2=%d laptop=%d", mbpClosed, lapClosed)
+			t.Fatalf("expected RPCNodeClose workstation=0 laptop=1, got workstation=%d laptop=%d", mbpClosed, lapClosed)
 		}
 	})
 }

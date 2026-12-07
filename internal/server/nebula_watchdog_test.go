@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/system"
 )
 
 const sampleRelayErr = `time=2026-11-27T06:51:40.399-05:00 level=INFO msg="Failed to find target host info by ip" vpnAddrs=[10.213.0.4] certName=tablet relayTo=10.213.0.2 relayFrom=10.213.0.4 error="unable to find host with relay"` + "\n"
@@ -136,4 +137,43 @@ func TestNebulaWatchdogCRLFOffsetsAndStop(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	wd.Stop()
 	wd.Stop() // idempotent
+}
+
+func TestNebulaWatchdogContinuesAfterInPlaceLogRotation(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "nebula.log")
+
+	wd := &NebulaWatchdog{
+		StateDir:       dir,
+		LogPath:        logPath,
+		BurstWindow:    60 * time.Second,
+		BurstThreshold: 5,
+		Cooldown:       10 * time.Minute,
+	}
+	wd.Init()
+
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	appendLogLines(t, logPath, sampleRelayErr, 2)
+	if wd.CheckOnce(t0) {
+		t.Fatal("expected 2 errors not to trigger")
+	}
+
+	// Rotate the log in place while keeping its threshold small for the test.
+	rotated, err := system.RotateLogFile(logPath, 100, 3)
+	if err != nil || !rotated {
+		t.Fatalf("RotateLogFile failed: rotated=%v err=%v", rotated, err)
+	}
+
+	// Subsequent burst written across multiple poll ticks to the truncated file must still trigger.
+	appendLogLines(t, logPath, sampleRelayErr, 1)
+	if wd.CheckOnce(t0.Add(5 * time.Second)) {
+		t.Fatal("expected 3 total errors not to trigger")
+	}
+	appendLogLines(t, logPath, sampleRelayErr, 2)
+	if !wd.CheckOnce(t0.Add(10 * time.Second)) {
+		t.Fatal("expected watchdog to detect burst after in-place log rotation")
+	}
+	if _, err := os.Stat(logPath + ".1.gz"); err != nil {
+		t.Fatalf("expected rotated archive .1.gz: %v", err)
+	}
 }

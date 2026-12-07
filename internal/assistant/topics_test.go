@@ -1041,7 +1041,7 @@ func TestTopicBindsSpawnedSessionsAndMatchesWatches(t *testing.T) {
 		Type: "function",
 		Function: ToolCallFunction{
 			Name:      "fleet_spawn_agent",
-			Arguments: `{"harness":"claude","device":"laptop","repo_path":"~/workspace/iron-fillet","name":"issue-sweep","prompt":"triage"}`,
+			Arguments: `{"harness":"claude","device":"laptop","repo_path":"~/workspace/acme-app","name":"issue-sweep","prompt":"triage"}`,
 		},
 	}, tctx); err != nil {
 		t.Fatalf("fleet_spawn_agent failed: %v", err)

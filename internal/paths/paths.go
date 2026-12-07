@@ -49,7 +49,11 @@ const (
 	// DefaultNebulaEtc is the root-owned directory holding Nebula config, PKI, and fleet.json.
 	DefaultNebulaEtc = "/etc/fleet/nebula"
 	// NebulaLogPath is where the fleet-managed Nebula LaunchDaemon writes its log.
-	NebulaLogPath       = "/var/log/fleet-nebula.log"
+	NebulaLogPath = "/var/log/fleet-nebula.log"
+	// SyncLogPath is where the root `fleet sync` LaunchDaemon writes its log.
+	SyncLogPath = "/var/log/fleet-sync.log"
+	// EdgeLogPath is where the root `fleet edge` LaunchDaemon writes its log.
+	EdgeLogPath         = "/var/log/fleet-edge.log"
 	DefaultBrewSymlink  = "/opt/homebrew/bin/fleet"
 	DefaultLocalSymlink = "/usr/local/bin/fleet"
 	StandardPathEnv     = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
