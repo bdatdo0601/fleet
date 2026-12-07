@@ -1355,3 +1355,19 @@ func TestReadMessagesLastReadAndBroadcastAckEmojis(t *testing.T) {
 		t.Fatalf("expected is_broadcast=true direct_mention=false, got %+v", ev.Payload)
 	}
 }
+
+func handleAccountEnvelope(
+	ctx context.Context,
+	acct AccountConfig,
+	cfg Config,
+	env socketEnvelope,
+	slack *SlackClient,
+	spawnFn SpawnFunc,
+	publishEventFn EventPublishFunc,
+) (shouldACK bool, err error) {
+	return handleAccountEnvelopeWithTracked(ctx, acct, cfg, env, slack, spawnFn, publishEventFn, nil)
+}
+
+func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (events.Event, bool) {
+	return buildSlackSocketEventWithTracked(acct, cfg, p, nil)
+}

@@ -375,7 +375,7 @@ func TestMCPTransportLargeSSEOversizedHTTPAndStdioError(t *testing.T) {
 			_, _ = fmt.Fprintf(stdoutW, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32000,\"message\":\"boom from stdio\"}}\n", req.ID)
 		}
 	}()
-	_, rpcErr := conn.callTool(t.Context(), nil, "fail_tool", nil)
+	_, rpcErr := conn.callToolWithElicitation(t.Context(), nil, "fail_tool", nil, "", nil)
 	if rpcErr == nil || !strings.Contains(rpcErr.Error(), "boom from stdio") {
 		t.Fatalf("expected matched stdio JSON-RPC error, got %v", rpcErr)
 	}

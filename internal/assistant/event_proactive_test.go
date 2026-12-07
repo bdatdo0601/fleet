@@ -263,8 +263,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	if eng.shouldDebounceImmediate(cfg.Events, routeWakeOps, events.Event{Type: "agent.handoff", Subject: "s4"}, time.Now()) {
 		t.Fatal("expected agent.handoff never debounced")
 	}
-	if !shouldSendDiscordPing(DiscordConfig{PingChannelID: "123"}, EventProactiveConfig{}, turnOptions{TriggerSource: "agent_handoff"}, false, time.Now()) {
-		t.Fatal("expected shouldSendDiscordPing true for agent_handoff")
+	if !shouldSendDiscordPingForTurn(DiscordConfig{PingChannelID: "123"}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now()) {
+		t.Fatal("expected shouldSendDiscordPingForTurn true for agent_handoff")
 	}
 
 	// 2. slack.self and github.push have 0.0 weight -> never enter pending batch.
@@ -287,7 +287,7 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	}
 
 	// 4. escalate decision wakes #fleet-ops once and does NOT double-escalate to #general.
-	eng.executeBatchDecision(cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, "escalate", "fleet-ops", t0)
+	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "fleet-ops"}, t0)
 	genMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(genMsgs) != 0 {
 		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)

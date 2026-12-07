@@ -285,16 +285,6 @@ func SessionStateDir(harness string) string {
 	return filepath.Join(LocalStateRoot(), "fleet-session", harness)
 }
 
-// SlackerLocalStateDir returns the legacy local worker state directory under LocalStateRoot.
-func SlackerLocalStateDir() string {
-	return filepath.Join(LocalStateRoot(), "fleet-slacker")
-}
-
-// AgentWorkerLocalStateDir returns the legacy local agent worker state directory under LocalStateRoot.
-func AgentWorkerLocalStateDir() string {
-	return filepath.Join(LocalStateRoot(), "fleet-worker")
-}
-
 // NodeLocalStateDir returns the local fleet node daemon state directory under LocalStateRoot.
 func NodeLocalStateDir() string {
 	return filepath.Join(LocalStateRoot(), "fleet-node")
@@ -306,11 +296,6 @@ func NodeSocketPath() string {
 		return v
 	}
 	return filepath.Join(CacheDir(), "node.sock")
-}
-
-// AgentRelayStateDir returns the local agent relay state directory under LocalStateRoot.
-func AgentRelayStateDir() string {
-	return filepath.Join(LocalStateRoot(), "fleet-relay")
 }
 
 // ObsidianSyncLabelFor returns the LaunchAgent label for the primary ("agent") or a named extra vault.

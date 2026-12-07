@@ -461,20 +461,3 @@ func buildHarnessArgs(spec Spec, opts harnessLaunchOpts) ([]string, error) {
 		return nil, fmt.Errorf("unsupported harness %q", spec.Name)
 	}
 }
-
-// BuildHarnessArgs constructs exact CLI arguments for launching or resuming a harness process.
-func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
-	return BuildHarnessArgsForDir(spec, name, "", selfBin, resumeID, prompt, policy)
-}
-
-// BuildHarnessArgsForDir constructs exact CLI arguments for launching or resuming a harness process in directory.
-func BuildHarnessArgsForDir(spec Spec, name, directory, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
-	return buildHarnessArgs(spec, harnessLaunchOpts{
-		Name:      name,
-		Directory: directory,
-		SelfBin:   selfBin,
-		ResumeID:  resumeID,
-		Prompt:    prompt,
-		Policy:    policy,
-	})
-}

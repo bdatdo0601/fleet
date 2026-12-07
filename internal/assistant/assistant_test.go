@@ -3057,7 +3057,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 	}
 
 	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.
-	eng.enqueueEventTurn(events.Event{
+	eng.enqueueEventTurnWithTopic(events.Event{
 		ID:          42,
 		Type:        "agent.watch",
 		Subject:     "laptop:antigravity:abc123456789",
@@ -3071,7 +3071,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 			"name":           "weekly-brag-scan",
 			"new_state":      "idle",
 		},
-	}, "general")
+	}, "general", "")
 
 	inbox, err := eng.Store().ListInbox("queued", 10)
 	if err != nil || len(inbox) == 0 {
@@ -3449,7 +3449,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 	eng.Start(t.Context())
 	defer eng.Stop()
 
-	eng.enqueueEventTurn(events.Event{
+	eng.enqueueEventTurnWithTopic(events.Event{
 		ID:          99,
 		Type:        "agent.watch",
 		Subject:     "laptop:claude:abc1",
@@ -3464,7 +3464,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 			"new_state":      "idle",
 			"last_assistant": "All 8 triage agents are running in the background.",
 		},
-	}, "general")
+	}, "general", "")
 
 	var gotSilent, gotDelta, gotMsgDone bool
 	deadline := time.After(4 * time.Second)

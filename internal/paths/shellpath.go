@@ -192,21 +192,3 @@ func LoginShellPath(ctx context.Context, shell, home, username string) (string, 
 	}
 	return runShellProbe(ctx, shell, loginArgs, env)
 }
-
-// RefreshProcessPathFromLoginShell updates the current process's PATH (and unset SHELL) from the user's login shell.
-func RefreshProcessPathFromLoginShell(ctx context.Context) string {
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		home = os.Getenv("HOME")
-	}
-	shell := ResolveUserShell(ctx, "")
-	if os.Getenv("SHELL") == "" && shell != "" {
-		_ = os.Setenv("SHELL", shell)
-	}
-	shellPath, _ := LoginShellPath(ctx, shell, home, "")
-	merged := MergePathEnv(shellPath, os.Getenv("PATH"), filepath.Join(home, ".local", "bin"), StandardPathEnv)
-	if merged != "" {
-		_ = os.Setenv("PATH", merged)
-	}
-	return merged
-}

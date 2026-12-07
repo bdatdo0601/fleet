@@ -13,11 +13,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
-// SmokeTestBinary verifies binPath executes `<binPath> version` and exits 0.
-func SmokeTestBinary(binPath string) error {
-	return SmokeTestBinaryAsOwner(binPath, "")
-}
-
 // SmokeTestBinaryAsOwner verifies binPath executes `<binPath> version` as owner (when running as root) and exits 0.
 func SmokeTestBinaryAsOwner(binPath, owner string) error {
 	if IsRoot() && strings.TrimSpace(owner) != "" {

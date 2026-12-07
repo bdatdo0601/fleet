@@ -504,10 +504,6 @@ func strVal(v any) string {
 	return s
 }
 
-func (e *Engine) enqueueEventTurn(ev events.Event, targetChannel string) {
-	e.enqueueEventTurnWithTopic(ev, targetChannel, "")
-}
-
 func (e *Engine) resolveTargetChannelAndTopic(targetChannel, preferredTopicID string, ev events.Event) (string, *Channel, string) {
 	chID := cmp.Or(strings.TrimSpace(targetChannel), "fleet-ops")
 	var topicID string

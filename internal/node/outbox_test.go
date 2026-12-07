@@ -89,3 +89,9 @@ func TestAcquirePIDLockIsExclusive(t *testing.T) {
 	}
 	release2()
 }
+
+func (d *Daemon) openOutbox() uint64 {
+	gen, _ := d.beginOutbox()
+	d.prependFullSnapshot(gen)
+	return gen
+}

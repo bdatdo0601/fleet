@@ -286,10 +286,6 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 	return turnRoute{Model: fallback, CleanText: cleanText, BypassHITL: bypassHITL}
 }
 
-func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string) []ChatMessage {
-	return e.buildPromptMessagesWithTurnContext(ctx, ch, tail, slashAliases, "", "", "", "")
-}
-
 func readSoulAndStyle(v *Vault) string {
 	if v == nil {
 		return ""
@@ -347,14 +343,6 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 		b.WriteString("- Lead with the direct answer on line 1 (<= 100 chars); keep routine replies under 5 lines.\n")
 	}
 	return b.String()
-}
-
-func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision string) []ChatMessage {
-	return e.buildPromptMessagesWithSandboxMode(ctx, ch, tail, slashAliases, refContext, clientCtxLine, source, proactiveDecision, "")
-}
-
-func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string) []ChatMessage {
-	return e.buildPromptMessagesWithMemory(ctx, ch, tail, slashAliases, refContext, clientCtxLine, source, proactiveDecision, sandboxMode, false)
 }
 
 func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory bool) []ChatMessage {

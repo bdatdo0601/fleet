@@ -2123,3 +2123,18 @@ while True:
 		t.Fatalf("Kill(codex, rc-once) failed: %v", err)
 	}
 }
+
+func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
+	return BuildHarnessArgsForDir(spec, name, "", selfBin, resumeID, prompt, policy)
+}
+
+func BuildHarnessArgsForDir(spec Spec, name, directory, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
+	return buildHarnessArgs(spec, harnessLaunchOpts{
+		Name:      name,
+		Directory: directory,
+		SelfBin:   selfBin,
+		ResumeID:  resumeID,
+		Prompt:    prompt,
+		Policy:    policy,
+	})
+}

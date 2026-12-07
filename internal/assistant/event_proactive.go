@@ -907,13 +907,6 @@ func (e *Engine) activeTopicHints() []string {
 	return hints
 }
 
-func (e *Engine) executeBatchDecision(cfg EventsConfig, batch []events.Event, salience float64, decision, targetChannel string, now time.Time) {
-	e.executeBatchTriage(context.Background(), cfg, batch, salience, batchTriageResult{
-		Decision:      decision,
-		TargetChannel: targetChannel,
-	}, now)
-}
-
 func (e *Engine) tryExecuteSilentBatchTopicAction(ctx context.Context, chID, topicID, decision string, batch []events.Event, salience float64, ids []int64) bool {
 	if topicID == "" {
 		return false
@@ -1184,10 +1177,6 @@ func (e *Engine) buildScheduledDigestPrompt(ctx context.Context, cfg Config, now
 		return "", 0, "", false
 	}
 	return prompt, maxID, slotKey, true
-}
-
-func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, int64, bool) {
-	return e.buildBriefingDigestPromptWithContext(context.Background(), cfg, now)
 }
 
 func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg Config, now time.Time) (string, int64, bool) {
