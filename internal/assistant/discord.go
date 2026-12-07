@@ -2467,6 +2467,7 @@ func buildContextClearedDiscordPayload(ch Channel, origin string, clearHistory b
 		desc = "Conversation context was cleared in **Fleet Console**. Messages above this note are no longer part of active context.\n\n*Discord history and long-term memory are preserved.*"
 	}
 	return map[string]any{
+		"flags": discordFlagSuppressNotifications,
 		"embeds": []map[string]any{{
 			"title":       "🧹 Context Cleared — New Conversation",
 			"description": desc,
