@@ -456,6 +456,15 @@ Cleanup removes slacker services, local receipts/locks, and terminal DB job reco
   Homebrew prefix. Work in the owner's home directory (agent configs, skills, memory harvest, usage) runs in a
   separate `fleet sync-owner` process as the owner, never as root.
 
+### Publishing & operational hardening checklist
+
+Before making a fork or deployment public:
+- **Scrub Git history or publish a clean snapshot:** Old commits can still retain hostnames, test IPs, or personal commit emails even after scrubbing `HEAD`.
+- **Rotate your home WAN IP after moving off Option A:** Passive DNS archives cache historical `A` records; cycle your router WAN lease once Lightsail owns the hostname and disable any router-built-in DDNS.
+- **Set an AWS Budgets alert:** Even though `nftables` caps sustained proxy bandwidth (`MaxMbitPerSec`), add a low monthly billing alert (e.g., \$10/mo) on your AWS account.
+- **Harden GitHub access:** Require hardware MFA / passkeys, protect `main` with required status checks, and require approval for first-time contributor fork workflows because `main` releases install as `root` via `fleet sync`.
+- **Keep webhook verification strict:** If using `fleet events inbox`, keep `allow_unsigned: false` on webhook sources and rotate `IngestToken` if a `/in/<token>/...` URL leaks.
+
 ## FAQ
 
 **Do I have to re-register a device when it changes networks?**

@@ -18,28 +18,31 @@ import (
 )
 
 const (
-	defaultMaxSessions     = 2048
-	defaultIdleTimeout     = 3 * time.Minute
-	defaultReapInterval    = 30 * time.Second
-	defaultHandshakePoll   = 2 * time.Second
-	defaultHandshakeWarn   = 20 * time.Second
-	slowHandshakePoll      = 30 * time.Second
-	maxUDPPacketBytes      = 65535
-	warnThrottleInterval   = 30 * time.Second
-	tunnelReplyWriteTimout = 5 * time.Second
+	defaultMaxSessions          = 2048
+	defaultIdleTimeout          = 3 * time.Minute
+	defaultUnrepliedIdleTimeout = 15 * time.Second
+	defaultReapInterval         = 15 * time.Second
+	defaultHandshakePoll        = 2 * time.Second
+	defaultHandshakeWarn        = 20 * time.Second
+	slowHandshakePoll           = 30 * time.Second
+	maxUDPPacketBytes           = 65535
+	warnThrottleInterval        = 30 * time.Second
+	tunnelReplyWriteTimout      = 5 * time.Second
 )
 
 type forwarderOpts struct {
-	maxSessions  int
-	idleTimeout  time.Duration
-	reapInterval time.Duration
+	maxSessions          int
+	idleTimeout          time.Duration
+	unrepliedIdleTimeout time.Duration
+	reapInterval         time.Duration
 }
 
 func defaultForwarderOpts() forwarderOpts {
 	return forwarderOpts{
-		maxSessions:  defaultMaxSessions,
-		idleTimeout:  defaultIdleTimeout,
-		reapInterval: defaultReapInterval,
+		maxSessions:          defaultMaxSessions,
+		idleTimeout:          defaultIdleTimeout,
+		unrepliedIdleTimeout: defaultUnrepliedIdleTimeout,
+		reapInterval:         defaultReapInterval,
 	}
 }
 
@@ -317,11 +320,16 @@ func (f *udpForwarder) pumpReplies(sess *udpSession) {
 }
 
 func (f *udpForwarder) reapIdleOnce(now time.Time) {
-	cutoff := now.Add(-f.opts.idleTimeout).UnixNano()
+	verifiedCutoff := now.Add(-f.opts.idleTimeout).UnixNano()
+	unrepliedCutoff := now.Add(-f.opts.unrepliedIdleTimeout).UnixNano()
 	var expired []*udpSession
 
 	f.mu.Lock()
 	for k, s := range f.sessions {
+		cutoff := unrepliedCutoff
+		if s.replied.Load() {
+			cutoff = verifiedCutoff
+		}
 		if s.lastSeen.Load() < cutoff {
 			delete(f.sessions, k)
 			expired = append(expired, s)
@@ -355,6 +363,9 @@ func runUDPForwarder(ctx context.Context, tunnelConn net.PacketConn, localTarget
 	}
 	if opts.idleTimeout <= 0 {
 		opts.idleTimeout = defaultIdleTimeout
+	}
+	if opts.unrepliedIdleTimeout <= 0 {
+		opts.unrepliedIdleTimeout = defaultUnrepliedIdleTimeout
 	}
 	if opts.reapInterval <= 0 {
 		opts.reapInterval = defaultReapInterval

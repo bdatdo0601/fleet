@@ -262,14 +262,6 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				handleError(w, r, err, quiet)
 				return
 			}
-			if !isLocal && !viaEdge {
-				if domain, ready := httpsReady(); ready && !isBootstrapMeshRoute(r) {
-					writeJSON(w, http.StatusUpgradeRequired, map[string]string{
-						"error": fmt.Sprintf("plaintext mesh HTTP is disabled; use https://%s", domain),
-					})
-					return
-				}
-			}
 			if !quiet {
 				_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", peerIP, r.Method, r.URL.RequestURI())
 			}
@@ -281,6 +273,14 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 			if caller == nil {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
 				return
+			}
+			if !isLocal && !viaEdge {
+				if domain, ready := httpsReady(); ready && !isBootstrapMeshRoute(r) {
+					writeJSON(w, http.StatusUpgradeRequired, map[string]string{
+						"error": fmt.Sprintf("plaintext mesh HTTP is disabled; use https://%s", domain),
+					})
+					return
+				}
 			}
 			if adminOnly && !core.IsAdmin(caller) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("%s is not an admin device", caller.Name)})

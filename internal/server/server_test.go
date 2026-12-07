@@ -619,4 +619,14 @@ func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
 	if recLocal.Code != http.StatusOK {
 		t.Fatalf("expected direct loopback GET /v1/overview to succeed (200), got %d: %s", recLocal.Code, recLocal.Body.String())
 	}
+
+	// 5. Non-member LAN client must receive 403 without leaking the private HTTPS domain in a 426.
+	reqLAN := httptest.NewRequest(http.MethodGet, "/v1/overview", nil)
+	reqLAN.RemoteAddr = "192.168.1.99:54321"
+	reqLAN.Host = "192.168.1.50:7443"
+	recLAN := httptest.NewRecorder()
+	h.ServeHTTP(recLAN, reqLAN)
+	if recLAN.Code != http.StatusForbidden || strings.Contains(recLAN.Body.String(), domain) {
+		t.Fatalf("expected 403 without domain leak for non-member LAN probe, got %d: %s", recLAN.Code, recLAN.Body.String())
+	}
 }
