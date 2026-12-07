@@ -31,6 +31,7 @@ Commands:
   serve           (lighthouse, launchd) run the API
   edge            (lighthouse, root launchd) run HTTPS :443 proxy & private mesh DNS :53
   ddns            (lighthouse) keep the public DNS name pointed at home
+  proxy           (lighthouse) manage DDoS-protected Lightsail/WireGuard UDP proxy
   tls             (lighthouse/admin) manage Let's Encrypt HTTPS cert & private mesh DNS
   status          show this machine's fleet status
   node            run or manage the per-Mac fleet node session daemon (install|start|stop|status|logs)
@@ -77,6 +78,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"status":         cmdStatus,
 		"node":           cmdNode,
 		"ddns":           cmdDDNS,
+		"proxy":          cmdProxy,
 		"tls":            cmdTLS,
 		"edge":           cmdEdge,
 		"agents":         cmdAgents,

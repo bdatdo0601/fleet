@@ -1,0 +1,216 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fleet DDoS-protected Nebula UDP Proxy (AWS Lightsail + WireGuard + nftables)
+
+Parameters:
+  InstanceName:
+    Type: String
+    Default: fleet-udp-proxy
+    MinLength: 1
+    Description: AWS Lightsail instance name.
+  BundleId:
+    Type: String
+    Default: nano_3_0
+    AllowedValues:
+      - nano_3_0
+      - micro_3_0
+      - small_3_0
+    Description: Lightsail instance bundle size (nano_3_0 is ~$5/month with static IPv4 and 1 TB transfer).
+  BlueprintId:
+    Type: String
+    Default: ubuntu_24_04
+    Description: Lightsail OS blueprint ID.
+  NebulaPort:
+    Type: Number
+    Default: 443
+    MinValue: 1
+    MaxValue: 65535
+    Description: Public UDP port forwarded through WireGuard to the home lighthouse.
+  WireGuardPort:
+    Type: Number
+    Default: 51820
+    MinValue: 1
+    MaxValue: 65535
+    Description: WireGuard UDP listen port for the home lighthouse tunnel.
+  ServerPrivateKey:
+    Type: String
+    NoEcho: true
+    MinLength: 40
+    Description: WireGuard server X25519 private key (base64).
+  ClientPublicKey:
+    Type: String
+    MinLength: 40
+    Description: Home lighthouse WireGuard X25519 public key (base64).
+  PerIPRateLimit:
+    Type: Number
+    Default: 15
+    MinValue: 1
+    MaxValue: 1000
+    Description: Maximum new UDP flows per second allowed per source IP.
+  GlobalRateLimit:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 10000
+    Description: Maximum total new UDP flows per second forwarded to the lighthouse.
+  MaxMbitPerSec:
+    Type: Number
+    Default: 25
+    MinValue: 1
+    MaxValue: 500
+    Description: Maximum sustained forwarded UDP bandwidth (Mbit/s) to protect egress allowance.
+  SSHAllowedCidr:
+    Type: String
+    Default: ""
+    Description: Optional CIDR allowed for SSH TCP/22 (empty keeps SSH closed in Lightsail firewall).
+
+Conditions:
+  HasSSHCidr: !Not [!Equals [!Ref SSHAllowedCidr, ""]]
+
+Resources:
+  ProxyInstance:
+    Type: AWS::Lightsail::Instance
+    Properties:
+      InstanceName: !Ref InstanceName
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ""
+      BlueprintId: !Ref BlueprintId
+      BundleId: !Ref BundleId
+      Networking:
+        Ports: !If
+          - HasSSHCidr
+          - - FromPort: !Ref NebulaPort
+              ToPort: !Ref NebulaPort
+              Protocol: udp
+              Cidrs:
+                - 0.0.0.0/0
+            - FromPort: !Ref WireGuardPort
+              ToPort: !Ref WireGuardPort
+              Protocol: udp
+              Cidrs:
+                - 0.0.0.0/0
+            - FromPort: 22
+              ToPort: 22
+              Protocol: tcp
+              Cidrs:
+                - !Ref SSHAllowedCidr
+          - - FromPort: !Ref NebulaPort
+              ToPort: !Ref NebulaPort
+              Protocol: udp
+              Cidrs:
+                - 0.0.0.0/0
+            - FromPort: !Ref WireGuardPort
+              ToPort: !Ref WireGuardPort
+              Protocol: udp
+              Cidrs:
+                - 0.0.0.0/0
+      UserData: !Sub |
+        #!/bin/bash
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+
+        apt-get update -y
+        apt-get install -y --no-install-recommends wireguard-tools nftables
+
+        cat >/etc/sysctl.d/99-fleet-proxy.conf <<'EOF'
+        net.ipv4.ip_forward=1
+        net.netfilter.nf_conntrack_udp_timeout=60
+        net.netfilter.nf_conntrack_udp_timeout_stream=180
+        net.core.rmem_max=8388608
+        net.core.wmem_max=8388608
+        EOF
+        sysctl --system
+
+        umask 077
+        mkdir -p /etc/wireguard
+        cat >/etc/wireguard/wg0.conf <<EOF
+        [Interface]
+        Address = 10.99.0.1/24
+        ListenPort = ${WireGuardPort}
+        PrivateKey = ${ServerPrivateKey}
+        MTU = 1420
+
+        [Peer]
+        PublicKey = ${ClientPublicKey}
+        AllowedIPs = 10.99.0.2/32
+        EOF
+        chmod 600 /etc/wireguard/wg0.conf
+
+        IFACE=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        if [ -z "$IFACE" ]; then
+          echo "failed to detect default network interface" >&2
+          exit 1
+        fi
+        PER_IP_BURST=$(( ${PerIPRateLimit} * 2 ))
+        GLOBAL_BURST=$(( ${GlobalRateLimit} * 2 ))
+        MAX_KBPS=$(( ${MaxMbitPerSec} * 125 ))
+
+        cat >/etc/nftables.conf <<EOF
+        #!/usr/sbin/nft -f
+        flush ruleset
+
+        table inet fleet_proxy {
+          set per_ip_new {
+            type ipv4_addr
+            size 65535
+            flags dynamic,timeout
+            timeout 1m
+          }
+
+          chain input {
+            type filter hook input priority filter; policy drop;
+            iif "lo" accept
+            ct state established,related accept
+            udp dport ${WireGuardPort} accept
+            tcp dport 22 accept
+            icmp type echo-request limit rate 5/second accept
+          }
+
+          chain forward {
+            type filter hook forward priority filter; policy drop;
+            iifname "wg0" oifname "$IFACE" ct state established,related accept
+            iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state established,related limit rate over $MAX_KBPS kbytes/second drop
+            iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state established,related accept
+            iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state new update @per_ip_new { ip saddr limit rate over ${PerIPRateLimit}/second burst $PER_IP_BURST packets } drop
+            iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state new limit rate over ${GlobalRateLimit}/second burst $GLOBAL_BURST packets drop
+            iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state new accept
+          }
+        }
+
+        table ip fleet_nat {
+          chain prerouting {
+            type nat hook prerouting priority dstnat; policy accept;
+            iifname "$IFACE" udp dport ${NebulaPort} dnat to 10.99.0.2:${NebulaPort}
+          }
+
+          chain postrouting {
+            type nat hook postrouting priority srcnat; policy accept;
+            oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} masquerade
+          }
+        }
+        EOF
+        chmod 644 /etc/nftables.conf
+
+        nft -c -f /etc/nftables.conf
+        systemctl enable --now nftables
+        systemctl enable --now wg-quick@wg0
+
+  ProxyStaticIp:
+    Type: AWS::Lightsail::StaticIp
+    Properties:
+      StaticIpName: !Sub "${InstanceName}-ip"
+      AttachedTo: !Ref ProxyInstance
+
+Outputs:
+  InstanceName:
+    Description: Lightsail proxy instance name
+    Value: !Ref ProxyInstance
+  StaticIp:
+    Description: Public static IPv4 address for lighthouse DNS A record
+    Value: !GetAtt ProxyStaticIp.IpAddress
+  WireGuardEndpoint:
+    Description: WireGuard UDP endpoint (StaticIp:WireGuardPort)
+    Value: !Sub "${ProxyStaticIp.IpAddress}:${WireGuardPort}"
+  NebulaPort:
+    Description: Public Nebula UDP port proxied to the home lighthouse
+    Value: !Ref NebulaPort

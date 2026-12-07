@@ -92,6 +92,22 @@ func TestDaemonPlistValidation(t *testing.T) {
 	if !strings.Contains(rootDaemonPlist, "<string>"+paths.RootPathEnv+"</string>") || strings.Contains(rootDaemonPlist, "/opt/homebrew") {
 		t.Fatalf("expected root-only PATH when User is empty:\n%s", rootDaemonPlist)
 	}
+	if u, err := user.Current(); err == nil && u.Username != "" && u.HomeDir != "" {
+		proxyPlist, err := BuildDaemonPlist(DaemonOpts{
+			Label:     paths.ProxyLabel,
+			Args:      []string{"/usr/local/libexec/fleet/fleet", "proxy", "run", "--state-dir", filepath.Join(u.HomeDir, ".fleet")},
+			User:      u.Username,
+			KeepAlive: true,
+			LogPath:   filepath.Join(u.HomeDir, ".fleet", "proxy.log"),
+			WorkDir:   filepath.Join(u.HomeDir, ".fleet"),
+		})
+		if err != nil {
+			t.Fatalf("BuildDaemonPlist proxy failed: %v", err)
+		}
+		if !strings.Contains(proxyPlist, paths.ProxyLabel) || !strings.Contains(proxyPlist, "proxy.log") || !strings.Contains(proxyPlist, "<string>run</string>") {
+			t.Fatalf("unexpected proxy plist:\n%s", proxyPlist)
+		}
+	}
 }
 
 func TestInstallBinaryAtomicAndRollbackAndClientUpdate(t *testing.T) {

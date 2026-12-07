@@ -7,3 +7,9 @@ import _ "embed"
 //
 //go:embed inbox.yaml
 var InboxCloudFormationYAML string
+
+// LightsailProxyCloudFormationYAML is the CloudFormation template deploying the DDoS-hardened
+// AWS Lightsail WireGuard + nftables UDP proxy for a home lighthouse.
+//
+//go:embed lightsail-proxy.yaml
+var LightsailProxyCloudFormationYAML string
