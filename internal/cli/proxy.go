@@ -27,20 +27,22 @@ import (
 )
 
 type lightsailDeployOpts struct {
-	Host        string
-	Port        int
-	Region      string
-	Profile     string
-	StackName   string
-	BundleID    string
-	WGPort      int
-	PerIPRate   int
-	GlobalRate  int
-	MaxMbit     int
-	Route53Zone string
-	NoDNS       bool
-	SSHCIDR     string
-	NoInstall   bool
+	Host         string
+	Port         int
+	Region       string
+	Profile      string
+	StackName    string
+	InstanceName string
+	StaticIPName string
+	BundleID     string
+	WGPort       int
+	PerIPRate    int
+	GlobalRate   int
+	MaxMbit      int
+	Route53Zone  string
+	NoDNS        bool
+	SSHCIDR      string
+	NoInstall    bool
 }
 
 func proxyUsageText() string {
@@ -49,6 +51,7 @@ func proxyUsageText() string {
 Subcommands:
   template   print the AWS Lightsail proxy CloudFormation template
   deploy     deploy/update the AWS Lightsail WireGuard+nftables UDP proxy stack
+  redeploy   replace the Lightsail instance in place (latest template) while keeping its static IP
   configure  save a custom WireGuard proxy endpoint (Lightsail, Oracle, OVH, Hetzner)
   install    register and start the local outbound proxy LaunchDaemon
   uninstall  stop and remove the local proxy LaunchDaemon [--purge]
@@ -66,6 +69,7 @@ func cmdProxy(args []string, cio *IO) error {
 	sub := map[string]func([]string, *IO) error{
 		"template":  cmdProxyTemplate,
 		"deploy":    cmdProxyDeploy,
+		"redeploy":  cmdProxyRedeploy,
 		"configure": cmdProxyConfigure,
 		"install":   cmdProxyInstall,
 		"uninstall": cmdProxyUninstall,
@@ -88,16 +92,14 @@ func cmdProxyTemplate(args []string, cio *IO) error {
 	return nil
 }
 
-func cmdProxyDeploy(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("proxy deploy", flag.ContinueOnError)
-	var opts lightsailDeployOpts
+func registerLightsailFlags(fs *flag.FlagSet, opts *lightsailDeployOpts, defaultStack string, defaultWGPort int) {
 	fs.StringVar(&opts.Host, "host", "", "public lighthouse DNS hostname (defaults to fleet.db setting)")
 	fs.IntVar(&opts.Port, "port", 0, "Nebula UDP port to forward (defaults to fleet.db setting or 443)")
 	fs.StringVar(&opts.Region, "region", "", "AWS region (defaults to AWS_REGION or AWS CLI config)")
 	fs.StringVar(&opts.Profile, "profile", "", "optional AWS CLI profile")
-	fs.StringVar(&opts.StackName, "stack", proxy.DefaultStackName, "CloudFormation stack name")
+	fs.StringVar(&opts.StackName, "stack", defaultStack, "CloudFormation stack name")
 	fs.StringVar(&opts.BundleID, "bundle", proxy.DefaultBundleID, "Lightsail bundle ID (nano_3_0, micro_3_0, small_3_0)")
-	fs.IntVar(&opts.WGPort, "wg-port", proxy.DefaultWireGuardPort, "WireGuard UDP listen port on Lightsail")
+	fs.IntVar(&opts.WGPort, "wg-port", defaultWGPort, "WireGuard UDP listen port on Lightsail")
 	fs.IntVar(&opts.PerIPRate, "per-ip-rate", proxy.DefaultPerIPRateLimit, "max new UDP flows/sec per source IP")
 	fs.IntVar(&opts.GlobalRate, "global-rate", proxy.DefaultGlobalRateLimit, "max total new UDP flows/sec forwarded")
 	fs.IntVar(&opts.MaxMbit, "max-mbit", proxy.DefaultMaxMbitPerSec, "max sustained forwarded Mbit/s")
@@ -105,6 +107,12 @@ func cmdProxyDeploy(args []string, cio *IO) error {
 	fs.BoolVar(&opts.NoDNS, "no-dns", false, "skip Route 53 A-record update")
 	fs.StringVar(&opts.SSHCIDR, "ssh-cidr", "", "optional CIDR to open TCP/22 in Lightsail firewall")
 	fs.BoolVar(&opts.NoInstall, "no-install", false, "save proxy.json without installing LaunchDaemon")
+}
+
+func cmdProxyDeploy(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("proxy deploy", flag.ContinueOnError)
+	var opts lightsailDeployOpts
+	registerLightsailFlags(fs, &opts, proxy.DefaultStackName, proxy.DefaultWireGuardPort)
 
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
@@ -121,6 +129,74 @@ func cmdProxyDeploy(args []string, cio *IO) error {
 		return err
 	}
 	printProxyDeploySummary(cio, cfg, staticIP, opts.NoInstall)
+	return nil
+}
+
+func buildRedeployOpts(existing *proxy.Config, overrides lightsailDeployOpts, now time.Time) (opts lightsailDeployOpts, prevIP string, err error) {
+	if existing == nil || !existing.Enabled {
+		return lightsailDeployOpts{}, "", errors.New("no Lightsail proxy is configured yet; run `fleet proxy deploy` first")
+	}
+	if existing.Provider != "" && !strings.EqualFold(strings.TrimSpace(existing.Provider), proxy.DefaultProvider) {
+		return lightsailDeployOpts{}, "", fmt.Errorf("proxy provider is %q; `fleet proxy redeploy` only supports AWS Lightsail stacks", existing.Provider)
+	}
+	opts = overrides
+	opts.StackName = cmp.Or(strings.TrimSpace(opts.StackName), strings.TrimSpace(existing.StackName), proxy.DefaultStackName)
+	opts.Region = cmp.Or(strings.TrimSpace(opts.Region), strings.TrimSpace(existing.AWSRegion))
+	opts.Profile = cmp.Or(strings.TrimSpace(opts.Profile), strings.TrimSpace(existing.AWSProfile))
+	opts.Host = cmp.Or(strings.TrimSpace(opts.Host), strings.TrimSpace(existing.PublicHost))
+	if opts.Port <= 0 {
+		opts.Port = existing.TunnelPort
+	}
+	opts.Route53Zone = cmp.Or(strings.TrimSpace(opts.Route53Zone), strings.TrimSpace(existing.Route53ZoneID))
+	if hostPart, portPart, splitErr := net.SplitHostPort(strings.TrimSpace(existing.Endpoint)); splitErr == nil {
+		prevIP = hostPart
+		if opts.WGPort <= 0 {
+			if p, pErr := strconv.Atoi(portPart); pErr == nil && p > 0 {
+				opts.WGPort = p
+			}
+		}
+	}
+	if opts.WGPort <= 0 {
+		opts.WGPort = proxy.DefaultWireGuardPort
+	}
+	opts.StaticIPName = opts.StackName + "-ip"
+	opts.InstanceName = fmt.Sprintf("%s-%s", opts.StackName, now.UTC().Format("20060102150405"))
+	return opts, prevIP, nil
+}
+
+func cmdProxyRedeploy(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("proxy redeploy", flag.ContinueOnError)
+	var opts lightsailDeployOpts
+	registerLightsailFlags(fs, &opts, "", 0)
+
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected positional args: %s", strings.Join(pos, " "))
+	}
+	if err := requireNotRoot("proxy redeploy"); err != nil {
+		return err
+	}
+	existing, err := proxy.LoadConfig(paths.ProxyConfigPath(paths.StateDir()))
+	if err != nil {
+		return err
+	}
+	opts, prevIP, err := buildRedeployOpts(existing, opts, time.Now())
+	if err != nil {
+		return err
+	}
+	cio.printf("Replacing Lightsail instance in stack %s (%s) -> %s while preserving static IP %s...\n",
+		opts.StackName, cmp.Or(opts.Region, "default"), opts.InstanceName, opts.StaticIPName)
+	cfg, staticIP, err := deployLightsailProxy(opts, cio)
+	if err != nil {
+		return err
+	}
+	printProxyDeploySummary(cio, cfg, staticIP, opts.NoInstall)
+	if prevIP != "" && staticIP == prevIP {
+		cio.info(fmt.Sprintf("Static IP preserved (%s).", staticIP))
+	}
 	return nil
 }
 
@@ -209,6 +285,9 @@ func runLightsailStackDeploy(opts lightsailDeployOpts, srvPriv, cliPub string, c
 		return nil, err
 	}
 
+	instName := cmp.Or(strings.TrimSpace(opts.InstanceName), opts.StackName)
+	staticIPName := cmp.Or(strings.TrimSpace(opts.StaticIPName), opts.StackName+"-ip")
+
 	cmdArgs := appendAWSProfile([]string{
 		"cloudformation", "deploy",
 		"--region", opts.Region,
@@ -216,7 +295,8 @@ func runLightsailStackDeploy(opts lightsailDeployOpts, srvPriv, cliPub string, c
 		"--template-file", tmpPath,
 		"--no-fail-on-empty-changeset",
 		"--parameter-overrides",
-		"InstanceName=" + opts.StackName,
+		"InstanceName=" + instName,
+		"StaticIpName=" + staticIPName,
 		"BundleId=" + opts.BundleID,
 		"NebulaPort=" + strconv.Itoa(opts.Port),
 		"WireGuardPort=" + strconv.Itoa(opts.WGPort),

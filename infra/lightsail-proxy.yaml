@@ -62,9 +62,14 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional CIDR allowed for SSH TCP/22 (empty keeps SSH closed in Lightsail firewall).
+  StaticIpName:
+    Type: String
+    Default: ""
+    Description: Optional fixed Lightsail StaticIp name (defaults to <InstanceName>-ip so instance replacement can preserve the static IP).
 
 Conditions:
   HasSSHCidr: !Not [!Equals [!Ref SSHAllowedCidr, ""]]
+  HasStaticIpName: !Not [!Equals [!Ref StaticIpName, ""]]
 
 Resources:
   ProxyInstance:
@@ -208,7 +213,10 @@ Resources:
   ProxyStaticIp:
     Type: AWS::Lightsail::StaticIp
     Properties:
-      StaticIpName: !Sub "${InstanceName}-ip"
+      StaticIpName: !If
+        - HasStaticIpName
+        - !Ref StaticIpName
+        - !Sub "${InstanceName}-ip"
       AttachedTo: !Ref ProxyInstance
 
 Outputs:
