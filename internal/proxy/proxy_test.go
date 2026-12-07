@@ -29,6 +29,13 @@ func TestKeypairConfigRoundtripAndValidation(t *testing.T) {
 	if hx, err := Base64KeyToHex(pub); err != nil || len(hx) != 64 {
 		t.Fatalf("Base64KeyToHex: len=%d err=%v", len(hx), err)
 	}
+	ipcCfg, err := BuildIPCConfig(Config{
+		ClientPrivateKey: priv,
+		ServerPublicKey:  pub,
+	}, netip.MustParseAddrPort("[::ffff:203.0.113.10]:51820"))
+	if err != nil || !bytes.Contains([]byte(ipcCfg), []byte("endpoint=203.0.113.10:51820\n")) {
+		t.Fatalf("expected IPv4-unmapped endpoint in IPC config, got %q err=%v", ipcCfg, err)
+	}
 
 	_, srvPub, err := GenerateKeypair()
 	if err != nil {

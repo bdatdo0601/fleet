@@ -53,6 +53,7 @@ func BuildIPCConfig(cfg Config, resolvedEndpoint netip.AddrPort) (string, error)
 	if !resolvedEndpoint.IsValid() {
 		return "", fmt.Errorf("invalid resolved endpoint %v", resolvedEndpoint)
 	}
+	resolvedEndpoint = netip.AddrPortFrom(resolvedEndpoint.Addr().Unmap(), resolvedEndpoint.Port())
 	var b strings.Builder
 	fmt.Fprintf(&b, "private_key=%s\n", privHex)
 	fmt.Fprintf(&b, "public_key=%s\n", pubHex)
@@ -80,7 +81,8 @@ func runWithReady(ctx context.Context, cfg Config, logf func(string, ...any), re
 	if err != nil {
 		return fmt.Errorf("resolve WireGuard endpoint %q: %w", cfg.Endpoint, err)
 	}
-	endpointAP := udpEndpoint.AddrPort()
+	ap := udpEndpoint.AddrPort()
+	endpointAP := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	ipc, err := BuildIPCConfig(cfg, endpointAP)
 	if err != nil {
 		return err
