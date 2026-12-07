@@ -4132,6 +4132,7 @@ html.view-chat .toast-container {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   margin-bottom: 4px;
 }
 
@@ -4139,7 +4140,9 @@ html.view-chat .toast-container {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 240px;
+  max-width: min(240px, 100%);
+  min-width: 0;
+  overflow: hidden;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -4154,6 +4157,9 @@ html.view-chat .toast-container {
 }
 
 .topic-pill-title {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4550,6 +4556,9 @@ html.view-chat .toast-container {
 .topic-split-chip {
   display: inline-flex;
   align-items: center;
+  max-width: min(240px, 100%);
+  min-width: 0;
+  overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 999px;
   padding: 2px 8px;
@@ -4587,6 +4596,9 @@ html.view-chat .toast-container {
 
 .chat-stream-topic {
   display: inline-flex;
+  max-width: min(200px, 100%);
+  min-width: 0;
+  overflow: hidden;
   margin-bottom: 6px;
 }
 
@@ -4637,11 +4649,10 @@ html.view-chat .toast-container {
 }
 
 .chat-activity-topic {
-  flex: 0 0 auto;
-  max-width: 150px;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 150px;
   cursor: pointer;
 }
 
@@ -5136,6 +5147,10 @@ html.view-chat .toast-container {
     padding: 5px 7px;
   }
 
+  .topic-pill {
+    max-width: min(180px, 100%);
+  }
+
   .chat-activity-topic {
     max-width: 96px;
   }
@@ -5533,6 +5548,10 @@ html.view-chat .toast-container {
 }
 
 .ws-topic-pill {
+  max-width: min(220px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 7px;
   font-size: 11px;
 }

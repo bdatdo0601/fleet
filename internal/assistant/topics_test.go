@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -919,7 +920,9 @@ func waitTopicCondition(t *testing.T, eng *Engine, topicID string, pred func(*To
 }
 
 func TestProgressiveTopicTitleEvolutionKeepLockAndSlugAlias(t *testing.T) {
-	if shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix"}, 2, false) ||
+	if !shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix"}, 2, false) ||
+		shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix", TitleRefined: true, TitleMsgCount: 2}, 2, false) ||
+		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix", TitleRefined: true, TitleMsgCount: 2}, 4, false) ||
 		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "This is a truncated opening…"}, 2, false) ||
 		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix"}, 4, false) ||
 		shouldRefineTopicTitle(&Topic{ID: "t", Title: "Docker Networking", TitleRefined: true, TitleMsgCount: 4}, 6, false) ||
@@ -1237,5 +1240,46 @@ func TestTopicModelPersistenceMergeAndTurnRouting(t *testing.T) {
 	autoCreated, err := eng.store.GetTopic(msg.TopicID)
 	if err != nil || autoCreated.Model != "anthropic/claude-sonnet-5.5" {
 		t.Fatalf("expected auto-created topic to inherit ModelOverride, got %+v err=%v", autoCreated, err)
+	}
+}
+
+func TestTopicTitleLengthLimitsAndUTF8(t *testing.T) {
+	initLong := makeInitialTopicTitle("Please investigate why the production Kubernetes ingress controller drops WebSocket connections", nil)
+	if !strings.HasSuffix(initLong, "…") {
+		t.Fatalf("expected truncated initial title to end with ellipsis, got %q", initLong)
+	}
+	if runes := utf8.RuneCountInString(strings.TrimSuffix(initLong, "…")); runes > maxInitialTopicTitleRunes {
+		t.Fatalf("expected initial title prefix <= %d runes, got %d (%q)", maxInitialTopicTitleRunes, runes, initLong)
+	}
+	if !utf8.ValidString(initLong) {
+		t.Fatalf("expected valid UTF-8 initial title, got %q", initLong)
+	}
+
+	initUTF8 := makeInitialTopicTitle("Kiểm tra lỗi kết nối cơ sở dữ liệu PostgreSQL trên máy chủ sản xuất ngay lập tức", nil)
+	if !utf8.ValidString(initUTF8) || !strings.HasSuffix(initUTF8, "…") {
+		t.Fatalf("expected valid UTF-8 truncated initial title, got %q", initUTF8)
+	}
+	if runes := utf8.RuneCountInString(strings.TrimSuffix(initUTF8, "…")); runes > maxInitialTopicTitleRunes {
+		t.Fatalf("expected UTF-8 initial title prefix <= %d runes, got %d (%q)", maxInitialTopicTitleRunes, runes, initUTF8)
+	}
+
+	if title, keep := cleanRefinedTopicTitle("KEEP"); !keep || title != "" {
+		t.Fatalf("expected KEEP to return keep=true, got title=%q keep=%v", title, keep)
+	}
+	if title, keep := cleanRefinedTopicTitle(`"Docker Networking"`); keep || title != "Docker Networking" {
+		t.Fatalf("expected short refined title to stay intact, got title=%q keep=%v", title, keep)
+	}
+
+	refinedLong, keep := cleanRefinedTopicTitle("Investigating Kubernetes Ingress WebSocket Disconnections Across Production Clusters")
+	if keep {
+		t.Fatalf("expected long refined title not to be treated as KEEP")
+	}
+	if !utf8.ValidString(refinedLong) || utf8.RuneCountInString(refinedLong) > maxRefinedTopicTitleRunes {
+		t.Fatalf("expected refined title <= %d valid UTF-8 runes, got %d (%q)", maxRefinedTopicTitleRunes, utf8.RuneCountInString(refinedLong), refinedLong)
+	}
+
+	refinedUTF8, keep := cleanRefinedTopicTitle("Khắc phục sự cố kết nối cơ sở dữ liệu PostgreSQL trên cụm máy chủ sản xuất")
+	if keep || !utf8.ValidString(refinedUTF8) || utf8.RuneCountInString(refinedUTF8) > maxRefinedTopicTitleRunes {
+		t.Fatalf("expected refined UTF-8 title <= %d valid runes, got %d (%q)", maxRefinedTopicTitleRunes, utf8.RuneCountInString(refinedUTF8), refinedUTF8)
 	}
 }

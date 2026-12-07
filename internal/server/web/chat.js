@@ -874,9 +874,8 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
           type: "button",
           className: "topic-split-chip",
           title: part.title || part.slug,
-          text: `$${part.slug || part.title || part.topic_id}`,
           onclick: () => onTopicAction && onTopicAction("focus", part.topic_id),
-        }),
+        }, el("span", { className: "topic-pill-title", text: `$${part.slug || part.title || part.topic_id}` })),
       );
     }
     if (data.parts.length >= 2 && onTopicAction) {
@@ -903,9 +902,8 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
           type: "button",
           className: "topic-split-chip",
           title: ref.title || ref.slug,
-          text: `$${ref.slug || ref.title || ref.topic_id}`,
           onclick: () => onTopicAction && onTopicAction("focus", ref.topic_id),
-        }),
+        }, el("span", { className: "topic-pill-title", text: `$${ref.slug || ref.title || ref.topic_id}` })),
       );
     }
     return bar;
@@ -2080,13 +2078,16 @@ export async function renderChat(main, ctx, sub) {
 
       const topicPill =
         !focusedTopicID && topicTitle
-          ? el("button", {
-              type: "button",
-              className: "topic-pill small chat-activity-topic",
-              title: `Focus ${topicTitle}`,
-              text: topicTitle,
-              onclick: () => void setFocusedTopic(entry.key),
-            })
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "topic-pill small chat-activity-topic",
+                title: `Focus ${topicTitle}`,
+                onclick: () => void setFocusedTopic(entry.key),
+              },
+              el("span", { className: "topic-pill-title", text: topicTitle }),
+            )
           : null;
 
       const stopStreamBtn = el("button", {
@@ -2209,7 +2210,8 @@ export async function renderChat(main, ctx, sub) {
     entry.stopBtn.textContent = r.stopping ? "Stopping…" : "Stop";
 
     if (!focusedTopicID && title) {
-      entry.topicBadge.textContent = title;
+      entry.topicBadgeLabel.textContent = title;
+      entry.topicBadge.title = `Focus ${title}`;
       entry.topicBadge.classList.remove("hidden");
     } else {
       entry.topicBadge.classList.add("hidden");
@@ -2276,11 +2278,16 @@ export async function renderChat(main, ctx, sub) {
     const headDot = el("span", { className: "chat-activity-dot", "aria-hidden": "true" });
     const headModel = el("span", { className: "chat-doc-model mono", text: "Assistant" });
     const headPhase = el("span", { className: "chat-stream-phase small muted" });
-    const topicBadge = el("button", {
-      type: "button",
-      className: "topic-pill small chat-stream-topic hidden",
-      onclick: () => void setFocusedTopic(key),
-    });
+    const topicBadgeLabel = el("span", { className: "topic-pill-title" });
+    const topicBadge = el(
+      "button",
+      {
+        type: "button",
+        className: "topic-pill small chat-stream-topic hidden",
+        onclick: () => void setFocusedTopic(key),
+      },
+      topicBadgeLabel,
+    );
     const stopBtn = el("button", {
       type: "button",
       className: "btn btn-sm btn-danger chat-activity-stop",
@@ -2325,6 +2332,7 @@ export async function renderChat(main, ctx, sub) {
       headModel,
       headPhase,
       topicBadge,
+      topicBadgeLabel,
       stopBtn,
       workSlotEl,
       bodyEl,
@@ -3287,7 +3295,7 @@ export async function renderChat(main, ctx, sub) {
               {
                 type: "button",
                 className: "topic-pill",
-                title: `$${top.slug} — click for topic actions`,
+                title: `${top.title || top.slug} ($${top.slug}) — click for topic actions`,
                 onclick: (ev) => {
                   ev.stopPropagation();
                   openMessageTopicPopover(pill, m, top);
