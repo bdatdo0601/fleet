@@ -111,6 +111,9 @@ CREATE TABLE IF NOT EXISTS assistant_approvals (
   status        TEXT NOT NULL DEFAULT 'pending',
   decision_note TEXT NOT NULL DEFAULT '',
   result_json   TEXT NOT NULL DEFAULT '',
+  run_id        TEXT NOT NULL DEFAULT '',
+  run_round     INTEGER NOT NULL DEFAULT 0,
+  call_id       TEXT NOT NULL DEFAULT '',
   created_at    TEXT NOT NULL,
   decided_at    TEXT NOT NULL DEFAULT ''
 );
@@ -534,22 +537,29 @@ func ensureV2Schema(db *sql.DB) error {
 		"DROP TABLE IF EXISTS assistant_sandbox_files",
 		"DROP TABLE IF EXISTS assistant_discord_state",
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, stmt := range drops {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := tx.Exec(stmt); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec(assistantSchema); err != nil {
+	if _, err := tx.Exec(assistantSchema); err != nil {
 		return err
 	}
-	if err := migrateTopicsSchema(db); err != nil {
+	if _, err := tx.Exec(runsSchema); err != nil {
 		return err
 	}
-	if err := migrateRunsSchema(db); err != nil {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_version', '2')`); err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_version', '2')`)
-	return err
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return migrateTopicsSchema(db)
 }
 
 // Close closes the underlying SQLite connection.

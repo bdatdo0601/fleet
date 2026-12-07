@@ -80,21 +80,76 @@ CREATE INDEX IF NOT EXISTS idx_assistant_run_steps_run
 `
 
 func migrateRunsSchema(db *sql.DB) error {
-	if _, err := db.Exec(runsSchema); err != nil {
+	var runTables int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assistant_runs', 'assistant_run_steps')`,
+	).Scan(&runTables); err != nil {
 		return err
 	}
-	for _, spec := range []struct {
-		table, col, def string
-	}{
-		{"assistant_approvals", "run_id", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "run_round", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_approvals", "call_id", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
+	cols, err := listApprovalColumns(db)
+	if err != nil {
+		return err
+	}
+	missingCols := missingApprovalRunColumns(cols)
+	if runTables == 2 && len(missingCols) == 0 {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if runTables < 2 {
+		if _, err := tx.Exec(runsSchema); err != nil {
 			return err
 		}
 	}
-	return nil
+	for _, alter := range missingCols {
+		if _, err := tx.Exec(alter); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func listApprovalColumns(db *sql.DB) (map[string]bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(assistant_approvals)`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid, notnull, pk int
+			name, ctype      string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	return cols, rows.Err()
+}
+
+func missingApprovalRunColumns(cols map[string]bool) []string {
+	specs := []struct {
+		col   string
+		alter string
+	}{
+		{"run_id", `ALTER TABLE assistant_approvals ADD COLUMN run_id TEXT NOT NULL DEFAULT ''`},
+		{"run_round", `ALTER TABLE assistant_approvals ADD COLUMN run_round INTEGER NOT NULL DEFAULT 0`},
+		{"call_id", `ALTER TABLE assistant_approvals ADD COLUMN call_id TEXT NOT NULL DEFAULT ''`},
+	}
+	var out []string
+	for _, s := range specs {
+		if !cols[s.col] {
+			out = append(out, s.alter)
+		}
+	}
+	return out
 }
 
 // AssistantRun persists durable turn metadata and accumulated state across crashes/restarts.
