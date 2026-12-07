@@ -62,11 +62,16 @@ func splitToolNamespace(name string) (ns, method, callPath string) {
 			return ns, tID, ns + "." + tID
 		}
 	}
+	if rest, ok := strings.CutPrefix(name, "custom__"); ok && rest != "" {
+		tID := sanitizeCodeIdent(rest)
+		return "custom", tID, "custom." + tID
+	}
 	prefixes := []struct {
 		prefix string
 		ns     string
 	}{
 		{"assistant_config_", "config"},
+		{"custom_tool_", "custom_admin"},
 		{"fleet_", "fleet"},
 		{"vault_", "vault"},
 		{"host_", "host"},

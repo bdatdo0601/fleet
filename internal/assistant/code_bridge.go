@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -398,6 +399,9 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	localCtx := *b.tctx
 	localCtx.Widgets = &localWidgets
 	localCtx.PendingMedia = &localMedia
+	if b.timer != nil {
+		localCtx.CodeTimers = append(slices.Clone(b.tctx.CodeTimers), b.timer)
+	}
 
 	outStr, execErr := b.eng.executeTool(execCtx, ToolCall{
 		ID:       callID,
@@ -625,9 +629,25 @@ func (b *codeToolBridge) restoreActiveRunAfterApproval() {
 }
 
 func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approvalRequiredError, localCtx *toolExecContext) (string, *codeBridgeErr) {
+	var pausedTimers []*pausableTimer
 	if b.timer != nil {
 		b.timer.Pause()
-		defer b.timer.Resume()
+		pausedTimers = append(pausedTimers, b.timer)
+	}
+	if b.tctx != nil {
+		for _, pt := range b.tctx.CodeTimers {
+			if pt != nil && pt != b.timer {
+				pt.Pause()
+				pausedTimers = append(pausedTimers, pt)
+			}
+		}
+	}
+	if len(pausedTimers) > 0 {
+		defer func() {
+			for _, pt := range pausedTimers {
+				pt.Resume()
+			}
+		}()
 	}
 	curApr := aprErr
 	for range maxMCPElicitationAutoRound {
@@ -843,7 +863,7 @@ func buildTypeScriptRunnerScript(shimRelImport, userCode string) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "import { ToolError, tools, fleet, vault, host, sandbox, skill, config, mcp_admin, mcp, creds, timer, ui, util, __writeResult } from %q;\n", shimRelImport)
+	fmt.Fprintf(&b, "import { ToolError, tools, fleet, vault, host, sandbox, skill, custom, custom_admin, config, mcp_admin, mcp, creds, timer, ui, util, ARGS, __writeResult } from %q;\n", shimRelImport)
 	for _, imp := range imports {
 		b.WriteString(imp)
 		b.WriteByte('\n')
@@ -1031,6 +1051,8 @@ vault = _NamespaceProxy("vault")
 host = _NamespaceProxy("host")
 sandbox = _NamespaceProxy("sandbox")
 skill = _NamespaceProxy("skill")
+custom = _NamespaceProxy("custom")
+custom_admin = _NamespaceProxy("custom_admin")
 config = _NamespaceProxy("config")
 mcp_admin = _NamespaceProxy("mcp_admin")
 mcp = _MCPNamespaceProxy()
@@ -1043,6 +1065,18 @@ util = _NamespaceProxy("util")
 def _main():
     user_path = os.environ["FLEET_USER_SCRIPT_PATH"]
     res_path = os.environ["FLEET_CODE_RESULT_PATH"]
+    if ct_dir := os.environ.get("FLEET_CUSTOM_TOOL_DIR"):
+        if ct_dir not in sys.path:
+            sys.path.insert(0, ct_dir)
+    args_val = {}
+    if args_path := os.environ.get("FLEET_CUSTOM_TOOL_ARGS_PATH"):
+        try:
+            with open(args_path, "r", encoding="utf-8") as afh:
+                loaded = json.load(afh)
+                if isinstance(loaded, dict):
+                    args_val = loaded
+        except Exception:
+            args_val = {}
     with open(user_path, "r", encoding="utf-8") as fh:
         src = fh.read()
 
@@ -1050,11 +1084,14 @@ def _main():
         "__name__": "__main__",
         "tools": tools,
         "ToolError": ToolError,
+        "ARGS": args_val,
         "fleet": fleet,
         "vault": vault,
         "host": host,
         "sandbox": sandbox,
         "skill": skill,
+        "custom": custom,
+        "custom_admin": custom_admin,
         "config": config,
         "mcp_admin": mcp_admin,
         "mcp": mcp,
@@ -1206,12 +1243,25 @@ export const vault = makeNamespace("vault");
 export const host = makeNamespace("host");
 export const sandbox = makeNamespace("sandbox");
 export const skill = makeNamespace("skill");
+export const custom = makeNamespace("custom");
+export const custom_admin = makeNamespace("custom_admin");
 export const config = makeNamespace("config");
 export const mcp_admin = makeNamespace("mcp_admin");
 export const creds = makeNamespace("creds");
 export const timer = makeNamespace("timer");
 export const ui = makeNamespace("ui");
 export const util = makeNamespace("util");
+
+export const ARGS: Record<string, any> = (() => {
+  const argsPath = process.env.FLEET_CUSTOM_TOOL_ARGS_PATH;
+  if (!argsPath) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(argsPath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+})();
 
 export async function __writeResult(val: unknown): Promise<void> {
   const resPath = process.env.FLEET_CODE_RESULT_PATH;

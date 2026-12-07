@@ -448,8 +448,8 @@ func TestVaultSafetySkillsAndSearch(t *testing.T) {
 		t.Fatalf("unexpected parsed frontmatter: %+v", sk)
 	}
 	skills, err := v.ListSkills()
-	if err != nil || len(skills) != 3 {
-		t.Fatalf("expected 3 skills (2 scaffolded + morning-briefing), got %d (%v)", len(skills), err)
+	if err != nil || len(skills) != 7 {
+		t.Fatalf("expected 7 skills (6 scaffolded + morning-briefing), got %d (%v)", len(skills), err)
 	}
 	supSkill, err := v.GetSkill("fleet-session-supervisor")
 	if err != nil || !strings.Contains(supSkill.Content, "fleet_respond_agent") {

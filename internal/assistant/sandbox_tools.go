@@ -19,10 +19,7 @@ func buildSandboxPromptSection(cfg Config) string {
 	}
 	var b strings.Builder
 	b.WriteString("\n## Sandboxed Computer (/work)\n")
-	b.WriteString("- Use `sandbox_*` tools for reading, analyzing, converting, or generating files (PDF, DOCX, XLSX, PPTX, CSV, static chart image files, OCR, archives); use `render_widget` for inline interactive Generative UI charts in `#chat`. Do NOT use `fleet_spawn_agent` for document/file tasks.\n")
-	b.WriteString("- Uploaded chat attachments are staged in `/work/in/`. Write generated deliverables to `/work/out/` and call `sandbox_publish_file` so the user receives a downloadable card/preview in `#chat`.\n")
-	b.WriteString("- Pre-installed offline tools: Python 3 (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), Bun TypeScript (`bun`), `pandoc`, `poppler-utils` (`pdftotext`, `pdftoppm`), `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv`.\n")
-	b.WriteString("- Visual media inspection: use `sandbox_view_media` to visually inspect PNG/JPEG/WebP/GIF images, render PDF pages (e.g. scanned receipts, charts, tables), or extract video keyframes into your vision context.\n")
+	b.WriteString("- Use `sandbox_*` for `/work/in/` uploads, doc/media conversion, `sandbox_view_media`, and `sandbox_publish_file` (`/work/out/` deliverables). Offline by default (`internet=true` or `sandbox_install_packages` triggers approval; see `skill_read(\"self-extension\")` for pre-installed tools).\n")
 	if len(cfg.Sandbox.Profiles) > 0 {
 		fmt.Fprintf(&b, "- Enabled sandbox profiles: [%s]\n", strings.Join(cfg.Sandbox.Profiles, ", "))
 		for _, p := range cfg.Sandbox.Profiles {
@@ -41,7 +38,6 @@ func buildSandboxPromptSection(cfg Config) string {
 			strings.Join(cfg.Sandbox.ExtraAptPackages, ", "),
 			strings.Join(cfg.Sandbox.ExtraPipPackages, ", "))
 	}
-	b.WriteString("- Sandbox runs offline by default; set `internet=true` (with `allowed_hosts` and `reason`) only when external network access is required (triggers user approval). If a needed package is missing, call `sandbox_install_packages` (user approves once and it is permanently baked into the sandbox image).\n")
 	return b.String()
 }
 

@@ -20,10 +20,10 @@ func codeModeToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec(
 			"tools_search",
-			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints.",
+			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints.",
 			schemaObj(map[string]any{
 				"query":     strProp("Optional search keywords (omit or empty to list top tools and namespace counts)"),
-				"namespace": strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, vault, host, sandbox, creds, timer, ui)"),
+				"namespace": strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui)"),
 				"lang":      strProp("Signature language: python (default) or ts"),
 				"limit":     intProp("Max tools to return (default 15, max 40)"),
 			}),
@@ -59,17 +59,14 @@ func buildCodeModePromptSection(cfg Config, mode string) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n## Code Mode (Programmatic Tool Calling)\n")
+	b.WriteString("\n## Code Mode\n")
 	if mode == CodeModeOnly {
-		b.WriteString("- **Code-only tool calling is active**: instead of 70+ individual tool schemas, use `tools_search` -> `tools_info` -> `code_exec` to discover and run tools in Python (`lang=\"python\"`, default) or TypeScript/Bun (`lang=\"ts\"`).\n")
-		b.WriteString("- Call `sandbox_install_packages` and `sandbox_reset` directly as top-level tools when needed (never inside `code_exec`).\n")
+		b.WriteString("- **Code-only mode:** only 5 top-level schemas are attached (`tools_search`, `tools_info`, `code_exec`, `sandbox_install_packages`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — discover with `tools_search`/`tools_info` and call inside `code_exec` (`python` default or `ts`). Call `sandbox_install_packages`/`sandbox_reset` top-level only.\n")
 	} else {
-		b.WriteString("- **Hybrid Code Mode is active**: you may call tools directly or batch multi-step workflows, loops, parallel calls, and local data filtering inside `code_exec` (`python` or `ts`).\n")
+		b.WriteString("- **Hybrid Code Mode:** call tools directly or batch workflows in `code_exec` (`python` or `ts`).\n")
 	}
-	b.WriteString("- **Available namespaces inside `code_exec`**: `fleet.*`, `vault.*`, `host.*`, `sandbox.*`, `skill.*`, `config.*` (`assistant_config_*`), `mcp_admin.*` (`mcp_list`/`activate`/`configure`/`restart`/`test`/`remove`/`oauth_connect`), `mcp.<server>.<tool>`, `creds.*` (`onepassword_*`/`credential_list_aliases`/`http_request_with_credential`), `timer.*`, `ui.*` (`render_a2ui`/`render_card`/`render_widget`), and `util.*` (including `util.topic_resolve(status=\"done\", reason=\"...\")` — or flat `tools.<tool_name>(...)`).\n")
-	b.WriteString("- **Self-configuration works in code**: configure/activate MCP servers via `mcp_admin.list()` / `mcp_admin.activate(name=...)` / `mcp_admin.configure(...)` and immediately call `mcp.<server>.<tool>(...)` on the next line; inspect/update assistant settings via `config.get()` / `config.update(...)`.\n")
-	b.WriteString("- **Python vs TypeScript**: in Python (`lang=\"python\"`), calls are synchronous (`fleet.list_agents()`), use `tools.parallel(...)` for concurrency, and the final expression (or `RESULT`) is returned; in TypeScript (`lang=\"ts\"`), all tool calls return Promises (`await fleet.list_agents()`), use `await Promise.all([...])`, and `return` the summary object.\n")
-	fmt.Fprintf(&b, "- **Live approvals**: approval-gated calls inside `code_exec` pause the script (up to %ds) while the user approves/denies in Web UI or Discord, then resume in place; catch `ToolError` if denied or timed out.\n",
+	b.WriteString("- Namespaces: `fleet.*`, `vault.*`, `host.*`, `sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, or `tools.<name>(...)`. Hot-reloads (`config.update`, `mcp_admin.*`, `custom_admin.write`) apply on the next line.\n")
+	fmt.Fprintf(&b, "- Python is sync (`tools.parallel`, last expr/`RESULT`); TS is `await`/`return`. HITL pauses up to %ds.\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
 }

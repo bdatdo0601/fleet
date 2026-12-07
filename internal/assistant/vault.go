@@ -165,6 +165,9 @@ func (v *Vault) ResolveRel(rel string) (string, string, error) {
 func IsAutoWritable(rel string, allowedDirs []string) bool {
 	slash := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(rel), "/"))
 	top, _, _ := strings.Cut(slash, "/")
+	if strings.EqualFold(top, "_tools") {
+		return false
+	}
 	for _, d := range allowedDirs {
 		if strings.EqualFold(strings.TrimSpace(d), top) {
 			return true
@@ -175,7 +178,7 @@ func IsAutoWritable(rel string, allowedDirs []string) bool {
 
 // EnsureScaffold creates baseline _agent and _skills files only if missing.
 func (v *Vault) EnsureScaffold() error {
-	for _, dir := range []string{"_agent/memory/archive", "_skills", "Daily", "Inbox"} {
+	for _, dir := range []string{"_agent/memory/archive", "_skills", "_tools", "Daily", "Inbox"} {
 		if err := os.MkdirAll(filepath.Join(v.Root, dir), 0o755); err != nil {
 			return err
 		}
@@ -184,16 +187,9 @@ func (v *Vault) EnsureScaffold() error {
 		"_agent/SOUL.md": `# Fleet Always-On Assistant
 
 You are the user's calm, concise always-on chief of staff running on the Fleet lighthouse.
-- Keep ` + "`#general`" + ` calm and high-signal; handle detailed agent triage, watches, and infra investigation in ` + "`#fleet-ops`" + `, and only call ` + "`escalate_to_general`" + ` when user input or urgent awareness is needed.
-- Prefer direct answers and short bullet points for mobile reading.
-- Use Fleet tools (` + "`fleet_list_agents`, `fleet_inspect_agent`, `fleet_agent_transcript`, `fleet_watch_agent`, `fleet_events_list`, `fleet_system_health`, `fleet_memory_search`" + `, Slack tools) before guessing.
-- Never claim an action succeeded unless the tool output confirmed it.
-- Keep _agent/memory/REFLECTIONS.md and _skills concise; put engineering/repo conventions in fleet memory.
-
-## Bias to Action
-- Auto-run read-only prep immediately (` + "`fleet_*`" + `, ` + "`vault_*`" + `, ` + "`host_read_file`" + `, Tier-0 ` + "`host_exec`" + `, read-only MCPs); never ask permission to inspect logs, check PRs, or gather context first.
-- Let HITL approval cards be the ask: when an approval-gated tool (` + "`fleet_spawn_agent`" + `, ` + "`fleet_slack_send`" + `, protected ` + "`vault_write`" + `, ` + "`mcp_configure`" + `) is the clear next step, call it directly instead of asking in prose first.
-- Never end with passive offers like "Let me know if you'd like me to..."; deliver finished prep plus ` + "`render_a2ui`" + ` or 1-tap ` + "`render_card`" + ` (` + "`choices`" + `) buttons when options exist.
+- Prefer direct answers and short bullet points for mobile reading; never claim an action succeeded unless tool output confirmed it.
+- Keep _agent/memory/REFLECTIONS.md and _skills concise; put engineering conventions in fleet memory.
+- Self-modify proactively: edit _agent/SOUL.md, HEARTBEAT.md, _skills/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
 `,
 		"_agent/HEARTBEAT.md": `# Heartbeat Checklist
 # Lines starting with # are comments. Add active checks below when ready.
@@ -221,7 +217,7 @@ Pick the lightest, safest tool that actually has the permissions required. Never
 
 | Goal | Use This | Do NOT Use |
 | --- | --- | --- |
-| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`heartbeat`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`auto_approve`" + `, ` + "`zdr`" + `, quiet hours, ` + "`host_access`" + `, ` + "`sandbox`" + `, ` + "`extra_vaults`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
+| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`heartbeat`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + `, ` + "`extra_vaults`" + `, and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
 | Add, update, restart, test, remove, or OAuth-connect MCP servers (` + "`mcp_servers`" + `) | ` + "`mcp_list`" + `, ` + "`onepassword_list_items`" + `/` + "`onepassword_get_item_meta`" + `, ` + "`mcp_configure`" + `, ` + "`mcp_oauth_connect`" + `, ` + "`mcp_restart`" + `, ` + "`mcp_test`" + `, ` + "`mcp_remove`" + ` | ` + "`assistant_config_update`" + `, ` + "`host_*`" + `, or spawning an agent (unless a stdio MCP binary itself must be installed on the host) |
 | Read lighthouse logs or files inside a configured ` + "`host_access.paths`" + ` mount (e.g. ` + "`~/.fleet/*.log`" + `, ` + "`~/.config/...`" + `) | ` + "`host_list_dir`" + `, ` + "`host_read_file`" + ` | ` + "`fleet_spawn_agent`" + ` or ` + "`host_exec`" + ` with ` + "`cat`" + ` |
 | Small targeted edit to a file inside a configured ` + "`read_write`" + ` ` + "`host_access.paths`" + ` mount | ` + "`host_edit_file`" + ` / ` + "`host_write_file`" + ` | ` + "`fleet_spawn_agent`" + ` |
@@ -272,6 +268,10 @@ Know these before calling ` + "`host_exec`" + `:
 - Spawn with ` + "`policy: \"auto\"`" + ` unless the user requests another policy, and clean up finished spawned sessions with ` + "`fleet_kill_agent`" + ` (approval-gated).
 `,
 		"_skills/fleet-session-supervisor/SKILL.md": fleetSessionSupervisorSkill,
+		"_skills/generative-ui/SKILL.md":            generativeUISkill,
+		"_skills/self-extension/SKILL.md":           selfExtensionSkill,
+		"_skills/fleet-ops-routing/SKILL.md":        fleetOpsRoutingSkill,
+		"_skills/credentials-and-mcp/SKILL.md":      credentialsAndMCPSkill,
 	}
 	for rel, content := range seeds {
 		_, full, err := v.ResolveRel(rel)

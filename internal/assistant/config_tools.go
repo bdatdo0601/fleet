@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -418,6 +419,12 @@ func (e *Engine) validatePatchedConfig(next Config, rawPatch map[string]any) err
 	if err := ValidateExposure(next.VaultExposure, "vault_exposure"); err != nil {
 		return err
 	}
+	for _, dir := range next.AutoWriteDirs {
+		cleanDir := strings.Trim(strings.TrimSpace(filepath.ToSlash(dir)), "/")
+		if strings.EqualFold(cleanDir, "_tools") {
+			return newErr("_tools cannot be added to auto_write_dirs; manage custom tools via custom_tool_write", http.StatusBadRequest)
+		}
+	}
 	return ValidateEventsConfig(next.Events)
 }
 
@@ -689,21 +696,18 @@ func configToolSpecs() []ToolSpec {
 				"enabled":                    boolProp("Enable/disable always-on scheduler & heartbeat"),
 				"zdr":                        boolProp("Enforce OpenRouter Zero Data Retention"),
 				"data_collection":            strProp("OpenRouter data collection policy: deny or allow"),
-				"auto_approve":               boolProp("Global HITL bypass flag"),
 				"heartbeat_interval_minutes": intProp("Periodic heartbeat interval in minutes (0 disables)"),
 				"observer_threshold_tokens":  intProp("Unobserved token threshold before running Observer"),
 				"observer_idle_minutes":      intProp("Idle minutes before flushing Observer (0 disables)"),
 				"reflector_threshold_bytes":  intProp("Observations size threshold before running Reflector"),
 				"git_auto_commit":            boolProp("Auto-commit Obsidian vault changes"),
 				"auto_write_dirs":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
-				"extra_vaults":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Mounted extra Obsidian vaults"},
 				"topics":                     map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
 				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, proactive 3-lane batching, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes, proactive.{enabled,salience_threshold,digest_enabled,digest_times,digest_ping,...}, inbox)"},
 				"local_llm":                  map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
 				"embeddings":                 map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
 				"transcribe":                 map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},
 				"sandbox":                    map[string]any{"type": "object", "description": "Sandbox VM settings (enabled, code_mode: code_only|hybrid|off, code_approval_timeout_sec: 15-600, cpus, memory_mb, idle_minutes, retention_days: 0-365 (default 7, 0 disables auto cleanup), max_file_mb, max_active, profiles, extra_apt_packages, extra_pip_packages)"},
-				"host_access":                map[string]any{"type": "object", "description": "Scoped host file & Seatbelt exec settings (enabled, allow_exec, auto_allow_read_exec, exec_timeout_sec, allowed_read_commands, paths)"},
 				"notifications":              map[string]any{"type": "object", "description": "Outbound notification settings (enabled, fleet_base_url, discord_webhook_op_ref, discord_channel_op_refs, notify_approvals, min_priority)"},
 				"discord":                    map[string]any{"type": "object", "description": "Discord bot settings (enabled, category_name, ping_channel_name, ping_channel_id, auto_sync_channels, channels, allow_approvals, auto_approve, mirror_web_turns, silent_web_mirrors, async_ping_min_seconds, fleet_base_url)"},
 				"channel_model":              strProp("Optional per-channel model override for the current channel (alias, provider/model, \"auto\", or \"\" to clear override and use global default_chat)"),

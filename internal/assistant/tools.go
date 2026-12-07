@@ -159,22 +159,24 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 }
 
 type toolExecContext struct {
-	ChannelID     string
-	TopicID       string
-	Source        string
-	Model         string
-	Round         int
-	Config        Config
-	BypassHITL    bool
-	SandboxMode   string
-	Widgets       *[]WidgetPayload
-	PendingMedia  *[]ContentPart
-	Steps         *[]ToolStep
-	StepsMu       *sync.Mutex
-	Published     *publishedPathTracker
-	ToolsDirty    *atomic.Bool
-	TopicResolved *bool
-	TurnAlert     **TurnAlertOverride
+	ChannelID       string
+	TopicID         string
+	Source          string
+	Model           string
+	Round           int
+	Config          Config
+	BypassHITL      bool
+	SandboxMode     string
+	CustomToolDepth int
+	CodeTimers      []*pausableTimer
+	Widgets         *[]WidgetPayload
+	PendingMedia    *[]ContentPart
+	Steps           *[]ToolStep
+	StepsMu         *sync.Mutex
+	Published       *publishedPathTracker
+	ToolsDirty      *atomic.Bool
+	TopicResolved   *bool
+	TurnAlert       **TurnAlertOverride
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -249,9 +251,11 @@ func (e *Engine) buildDirectToolSpecs(ctx context.Context, channelID, topicID, s
 	specs := fleetToolSpecs()
 	specs = append(specs, configToolSpecs()...)
 	specs = append(specs, skillToolSpecs()...)
+	specs = append(specs, customAdminToolSpecs()...)
 	specs = append(specs, credentialAndMCPToolSpecs()...)
 	if cfg.Sandbox.Enabled && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
 		specs = append(specs, sandboxToolSpecs()...)
+		specs = append(specs, e.approvedCustomToolSpecs()...)
 	}
 	if cfg.HostAccess.Enabled {
 		if len(cfg.HostAccess.Paths) > 0 {
@@ -764,6 +768,12 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if strings.HasPrefix(name, "host_") {
 		return e.dispatchHostTool(ctx, name, args, rawArgs, tctx)
 	}
+	if strings.HasPrefix(name, "custom_tool_") {
+		return e.dispatchCustomToolAdmin(ctx, name, args, rawArgs, tctx)
+	}
+	if strings.HasPrefix(name, "custom__") {
+		return e.dispatchCustomToolExec(ctx, name, args, rawArgs, tctx)
+	}
 	if strings.HasPrefix(name, "mcp__") && e.mcp != nil {
 		return e.dispatchExternalMCPTool(ctx, name, args, rawArgs, tctx)
 	}
@@ -1204,6 +1214,9 @@ func (e *Engine) execVaultWriteTool(ctx context.Context, name string, args map[s
 	}
 	rel := strArg(args, "path")
 	cleanRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel))), "/")
+	if cleanRel == "_tools" || strings.HasPrefix(cleanRel, "_tools/") {
+		return nil, newErr("_tools/ cannot be modified with vault_write/vault_append; use custom_tool_write or custom_tool_remove", http.StatusForbidden)
+	}
 	if isUntrustedEventTurn(tctx) && (cleanRel == "_agent" || strings.HasPrefix(cleanRel, "_agent/") || cleanRel == "_skills" || strings.HasPrefix(cleanRel, "_skills/")) {
 		return nil, newErr("modifying _agent/ or _skills/ is forbidden during event-triggered turns", http.StatusForbidden)
 	}
