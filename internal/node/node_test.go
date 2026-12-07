@@ -781,9 +781,9 @@ func TestWaitingProcessTransitionsAcrossHarnesses(t *testing.T) {
 
 func TestParseBackgroundChildren(t *testing.T) {
 	psOutput := strings.Join([]string{
-		"51776 51756 51756 S+   /Users/datdo/.local/bin/claude --permission-mode auto",
+		"51776 51756 51756 S+   /Users/alice/.local/bin/claude --permission-mode auto",
 		"52247 51776 51756 SN+  npm exec chrome-devtools-mcp@latest --browserUrl http://127.0.0.1:9222",
-		"52249 51776 51756 S+   /Users/datdo/.local/bin/uv tool uvx blender-mcp",
+		"52249 51776 51756 S+   /Users/alice/.local/bin/uv tool uvx blender-mcp",
 		"40827 51776 51756 S+   caffeinate -i -t 300",
 		"53000 51776 53000 S    /opt/homebrew/bin/fleet agent-hook --harness claude",
 		"53001 51776 53001 Z    /bin/zsh -c sleep 10",
@@ -804,7 +804,7 @@ func TestDaemonPersistsLiveSessionsAcrossRestart(t *testing.T) {
 	deadPID := 99999
 
 	d1, err := New(Opts{
-		Device:              "mbpppf2",
+		Device:              "workstation",
 		APIURL:              "http://127.0.0.1:7443",
 		StateDir:            stateDir,
 		DisableCodexAppSrv:  true,
@@ -884,7 +884,7 @@ func TestDaemonPersistsLiveSessionsAcrossRestart(t *testing.T) {
 	t.Cleanup(func() { _ = os.Remove(sockPath) })
 	agyDir := t.TempDir()
 	d2, err := New(Opts{
-		Device:              "mbpppf2",
+		Device:              "workstation",
 		APIURL:              srv.URL,
 		SocketPath:          sockPath,
 		StateDir:            stateDir,
@@ -964,7 +964,7 @@ func TestDaemonPersistsLiveSessionsAcrossRestart(t *testing.T) {
 func TestDaemonNotificationDoesNotClobberWaitingPrompt(t *testing.T) {
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	d, err := New(Opts{
-		Device:              "mbpppf2",
+		Device:              "workstation",
 		APIURL:              "http://127.0.0.1:7443",
 		DisableCodexAppSrv:  true,
 		DisableStreamTailer: true,
@@ -1313,7 +1313,7 @@ func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 	newDaemon := func(stateSub string) *Daemon {
 		t.Helper()
 		d, err := New(Opts{
-			Device:              "mbpppf2",
+			Device:              "workstation",
 			APIURL:              "http://127.0.0.1:7443",
 			StateDir:            filepath.Join(home, stateSub),
 			DisableCodexAppSrv:  true,

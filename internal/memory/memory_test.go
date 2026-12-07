@@ -47,11 +47,11 @@ func TestStoreCRUDFTS5RevisionsAndRevert(t *testing.T) {
 
 	// Repo notes default to searchable and queue curation when source=fleet.
 	res2, err := st.Upsert(UpsertParams{
-		Scope:   "repo:iron-fillet",
+		Scope:   "repo:acme-app",
 		Key:     "C++_PyMuPDF/gotcha",
 		Kind:    "reference",
 		Summary: "PyMuPDF C++ insert_pdf partial failure",
-		Body:    "Run op://Server/IronFilletDev/OCR_DATABASE_URL checks before retrying insert_pdf.",
+		Body:    "Run op://Server/AcmeAppDev/OCR_DATABASE_URL checks before retrying insert_pdf.",
 		Source:  "fleet",
 		Device:  "lighthouse",
 	})
@@ -98,7 +98,7 @@ func TestStoreCRUDFTS5RevisionsAndRevert(t *testing.T) {
 	}
 
 	// Promote repo item to global/always with lock.
-	promoted, err := st.Promote("repo:iron-fillet", "c_pymupdf-gotcha", "global", "pymupdf-rule", "always", "", "laptop", true)
+	promoted, err := st.Promote("repo:acme-app", "c_pymupdf-gotcha", "global", "pymupdf-rule", "always", "", "laptop", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestBackupProtectionAndContextBudget(t *testing.T) {
 
 	// Human/fleet/locked entries cannot be overwritten by claude_backup.
 	if _, err := st.Upsert(UpsertParams{
-		Scope:  "repo:iron-fillet",
+		Scope:  "repo:acme-app",
 		Key:    "prefer-few-prs",
 		Kind:   "feedback",
 		Body:   "Human curated rule",
@@ -141,7 +141,7 @@ func TestBackupProtectionAndContextBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	protRes, err := st.Upsert(UpsertParams{
-		Scope:  "repo:iron-fillet",
+		Scope:  "repo:acme-app",
 		Key:    "prefer-few-prs",
 		Kind:   "feedback",
 		Body:   "Claude backup stale overwrite",
@@ -156,7 +156,7 @@ func TestBackupProtectionAndContextBudget(t *testing.T) {
 
 	// Mtime ordering protects newer backup from older timestamp.
 	if _, err := st.Upsert(UpsertParams{
-		Scope:       "repo:iron-fillet",
+		Scope:       "repo:acme-app",
 		Key:         "newer-note",
 		Kind:        "project",
 		Body:        "Newer body",
@@ -166,7 +166,7 @@ func TestBackupProtectionAndContextBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	staleRes, err := st.Upsert(UpsertParams{
-		Scope:       "repo:iron-fillet",
+		Scope:       "repo:acme-app",
 		Key:         "newer-note",
 		Kind:        "project",
 		Body:        "Older body",
@@ -192,7 +192,7 @@ func TestBackupProtectionAndContextBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ctxRes, err := st.RenderContext("iron-fillet", "laptop")
+	ctxRes, err := st.RenderContext("acme-app", "laptop")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,9 +214,9 @@ func TestParseClaudeMemoryCanonicalRepoHarvestAndCache(t *testing.T) {
 	_ = os.MkdirAll(repoDir, 0o755)
 	if _, err := exec.LookPath("git"); err == nil {
 		_ = exec.Command("git", "-C", repoDir, "init").Run()
-		_ = exec.Command("git", "-C", repoDir, "remote", "add", "origin", "git@github.com:org/iron-fillet.git").Run()
-		if got := CanonicalRepo(repoDir); got != "iron-fillet" {
-			t.Fatalf("expected canonical repo iron-fillet, got %q", got)
+		_ = exec.Command("git", "-C", repoDir, "remote", "add", "origin", "git@github.com:org/acme-app.git").Run()
+		if got := CanonicalRepo(repoDir); got != "acme-app" {
+			t.Fatalf("expected canonical repo acme-app, got %q", got)
 		}
 	}
 
@@ -280,10 +280,10 @@ Plan the fewest PRs possible and avoid sweeping changes.
 	}
 
 	// Context cache roundtrip.
-	if err := SaveContextCache(cacheDir, "iron-fillet", "[Fleet Memory]\n- [global/prefer-few-prs] minimal PRs", nil, nil); err != nil {
+	if err := SaveContextCache(cacheDir, "acme-app", "[Fleet Memory]\n- [global/prefer-few-prs] minimal PRs", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := LoadContextCache(cacheDir, "iron-fillet"); !strings.Contains(got, "minimal PRs") {
+	if got := LoadContextCache(cacheDir, "acme-app"); !strings.Contains(got, "minimal PRs") {
 		t.Fatalf("unexpected cached context: %q", got)
 	}
 }
@@ -357,7 +357,7 @@ func TestCuratorOpenRouterProposalMergeAndWorker(t *testing.T) {
 
 	// Add repo feedback -> curator queues promote_global into memory_proposals when ReviewGlobal=true.
 	if _, err := st.Upsert(UpsertParams{
-		Scope: "repo:iron-fillet", Key: "prefer-few-prs", Kind: "feedback",
+		Scope: "repo:acme-app", Key: "prefer-few-prs", Kind: "feedback",
 		Body: "Keep PR count minimal", Source: "fleet",
 	}); err != nil {
 		t.Fatal(err)
@@ -570,7 +570,7 @@ func TestCuratorOptOutDefaultAndPermanentDelete(t *testing.T) {
 	}
 
 	if _, err := st.Upsert(UpsertParams{
-		Scope: "repo:iron-fillet", Key: "prefer-few-prs", Kind: "feedback",
+		Scope: "repo:acme-app", Key: "prefer-few-prs", Kind: "feedback",
 		Body: "Plan fewest PRs possible.", Source: "fleet", Device: "laptop",
 	}); err != nil {
 		t.Fatal(err)
@@ -1214,7 +1214,7 @@ func TestCuratorQueuesPromoteGlobalFromUntrustedDevice(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := st.Upsert(UpsertParams{
-				Scope: "repo:iron-fillet", Key: "prefer-few-prs", Kind: "feedback",
+				Scope: "repo:acme-app", Key: "prefer-few-prs", Kind: "feedback",
 				Body: "Plan fewest PRs possible.", Source: "fleet", Device: tc.device,
 			}); err != nil {
 				t.Fatal(err)

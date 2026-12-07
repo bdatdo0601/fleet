@@ -133,7 +133,7 @@ Back up `~/.fleet`. To confirm it worked:
 ```bash
 fleet status        # nebula, sync, serve and ddns loaded; lighthouse reachable as 10.213.0.1
 fleet ddns status   # public IP == DNS answer
-fleet ls            # one device: mini
+fleet ls            # one device: lighthouse
 ```
 
 ## Adding devices
@@ -197,7 +197,7 @@ Each certificate carries one group. The CA signs it into the certificate, so a d
 - **Lost a device:** run `fleet revoke NAME`, and remove its SSH key from `authorized_keys` wherever you added it.
 - **Reinstalled a Mac:** run `fleet join NAME --force` on it, then `fleet approve --replace`. It keeps its IP.
 - **Logs:** `/var/log/fleet-sync.log` (every Mac), `~/.fleet/serve.log` and `~/.fleet/ddns.log` (lighthouse),
-  `/var/log/fleet-nebula.log`.
+  `/var/log/fleet-nebula.log`. `fleet sync` rotates system and owner logs in place at 10 MiB, keeping up to 3 gzipped backups.
 
 ## Web UI
 

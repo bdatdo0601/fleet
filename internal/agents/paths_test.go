@@ -25,7 +25,7 @@ func TestPathHelpers(t *testing.T) {
 	if got := ToTildePath("/Users/alice/workspace/fleet"); got != "~/workspace/fleet" {
 		t.Errorf("ToTildePath(/Users/...) = %q", got)
 	}
-	if got := ToTildePath("/home/dat/src/app"); got != "~/src/app" {
+	if got := ToTildePath("/home/alice/src/app"); got != "~/src/app" {
 		t.Errorf("ToTildePath(/home/...) = %q", got)
 	}
 	if got := ToTildePath("/opt/app"); got != "" {

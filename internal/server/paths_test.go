@@ -100,7 +100,7 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for cross-device POST /v1/agents/paths, got %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/paths?device=mini&path=/Users/alice/workspace/fleet", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+	if err := client.Call(srv.URL, http.MethodDelete, "/v1/agents/paths?device=lighthouse&path=/Users/alice/workspace/fleet", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for cross-device DELETE /v1/agents/paths, got %v", err)
 	}
 

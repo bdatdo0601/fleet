@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -283,6 +284,50 @@ func maybeRestartUpgradedNodeAgent(cio *IO, stamp string, restartNode, alreadyRe
 	return true
 }
 
+func rotateLogBasenames(pathsList []string) string {
+	names := make([]string, len(pathsList))
+	for i, p := range pathsList {
+		names[i] = filepath.Base(p)
+	}
+	return strings.Join(names, ", ")
+}
+
+func rotateSystemLogs(cio *IO, stamp string) {
+	rotated, err := system.RotateLogFiles(
+		[]string{paths.NebulaLogPath, paths.SyncLogPath, paths.EdgeLogPath},
+		system.DefaultLogMaxBytes,
+		system.DefaultLogBackups,
+	)
+	if len(rotated) > 0 {
+		cio.printf("%s rotated system logs: %s\n", stamp, rotateLogBasenames(rotated))
+	}
+	if err != nil {
+		cio.printf("%s system log rotation warning: %v\n", stamp, err)
+	}
+}
+
+func rotateOwnerLogs(cio *IO, stamp string, node client.NodeConfig) {
+	logPaths := []string{
+		filepath.Join(paths.NodeLocalStateDir(), "node.log"),
+	}
+	if strings.HasPrefix(node.API, "http://127.0.0.1") {
+		stateDir := cmp.Or(node.StateDir, paths.StateDir())
+		for _, name := range []string{"serve.log", "ddns.log", "slacker.log", "sandbox-agent.log", "obsidian-sync.log"} {
+			logPaths = append(logPaths, filepath.Join(stateDir, name))
+		}
+		if extras, gErr := filepath.Glob(filepath.Join(stateDir, "obsidian-sync-*.log")); gErr == nil {
+			logPaths = append(logPaths, extras...)
+		}
+	}
+	rotated, err := system.RotateLogFiles(logPaths, system.DefaultLogMaxBytes, system.DefaultLogBackups)
+	if len(rotated) > 0 {
+		cio.printf("%s rotated owner logs: %s\n", stamp, rotateLogBasenames(rotated))
+	}
+	if err != nil {
+		cio.printf("%s owner log rotation warning: %v\n", stamp, err)
+	}
+}
+
 // cmdSyncOwner runs the owner half of `fleet sync`: agent configs, synced skills, memory harvest,
 // LaunchAgent restarts, and usage reporting. It must not run as root.
 func cmdSyncOwner(args []string, cio *IO) error {
@@ -304,6 +349,7 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	}
 	owner := currentUsername()
 	stamp := time.Now().Format("2006-01-02T15:04:05")
+	rotateOwnerLogs(cio, stamp, node)
 
 	mcpUpdated, mcpSyncErr := mcpinstall.SyncOwnerConfigs(owner)
 	if mcpSyncErr != nil {
@@ -465,6 +511,7 @@ func cmdSync(args []string, cio *IO) error {
 	stamp := time.Now().Format("2006-01-02T15:04:05")
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	node = backfillSyncNode(node, isLighthouse)
+	rotateSystemLogs(cio, stamp)
 
 	if isLighthouse && syncLighthousePhase(cio, stamp, node, *noUpdate, *force) {
 		return nil

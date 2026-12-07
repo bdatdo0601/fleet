@@ -529,13 +529,13 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 	var first, second core.SpawnAgentResult
 	body := map[string]any{
 		"source":      "slack",
-		"dedupe_key":  "purplefish:EvSrv1",
-		"message_key": "slack:purplefish:C0BR3EQ5800:1796052657.748249",
+		"dedupe_key":  "acme:EvSrv1",
+		"message_key": "slack:acme:C0123456789:1700000001.748249",
 		"harness":     "codex",
-		"name":        "slack-purplefish-c0br3eq5800-1796052657-748249",
+		"name":        "slack-acme-c0123456789-1700000001-748249",
 		"devices":     []string{"laptop", "office"},
 		"strategy":    "round_robin",
-		"repo_path":   "~/workspace/purplefish",
+		"repo_path":   "~/workspace/acme",
 		"prompt":      "fix bug",
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", body, 5*time.Second, nil, &first); err != nil {
@@ -563,8 +563,8 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 	err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/spawn", map[string]any{
 		"harness":   "codex",
 		"device":    first.TargetDevice,
-		"name":      "slack-purplefish-c0br3eq5800-1796052657-748249",
-		"repo_path": "~/workspace/purplefish",
+		"name":      "slack-acme-c0123456789-1700000001-748249",
+		"repo_path": "~/workspace/acme",
 	}, 5*time.Second, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "HTTP 409") {
 		t.Fatalf("expected HTTP 409 on manual duplicate session name, got %v", err)

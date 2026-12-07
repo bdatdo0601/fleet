@@ -351,7 +351,7 @@ func TestClaudePTYTailAndCustomAnswerOption(t *testing.T) {
 	captureScreen := ""
 
 	d, err := New(Opts{
-		Device:              "mbpppf2",
+		Device:              "workstation",
 		APIURL:              "http://127.0.0.1:7443",
 		DisableCodexAppSrv:  true,
 		DisableStreamTailer: true,
@@ -394,7 +394,7 @@ func TestClaudePTYTailAndCustomAnswerOption(t *testing.T) {
 		},
 	})
 	_, tailErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
-		SessionID: "mbpppf2:claude:cl-tail",
+		SessionID: "workstation:claude:cl-tail",
 		Harness:   "claude",
 		Backend:   agents.BackendRex,
 		FullRawID: "cl-tail",
@@ -430,7 +430,7 @@ func TestClaudePTYTailAndCustomAnswerOption(t *testing.T) {
 
 	sentCmds = nil
 	res, respErr := d.deliverRespondPending(t.Context(), agents.NodeRespondPendingParams{
-		SessionID: "mbpppf2:claude:cl-tail",
+		SessionID: "workstation:claude:cl-tail",
 		Harness:   "claude",
 		Backend:   agents.BackendRex,
 		FullRawID: "cl-tail",
@@ -747,13 +747,13 @@ printf '%s|%s|%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$flat" 
 	if got := agentAPICommandArgs("/usr/local/bin/language_server_macos_arm", "send-message", "id", "hi"); !slices.Equal(got, []string{"/usr/local/bin/language_server_macos_arm", "agentapi", "send-message", "id", "hi"}) {
 		t.Fatalf("unexpected language_server_macos_arm args: %v", got)
 	}
-	if got := agentAPICommandArgs("/Users/datdo/.local/bin/agy", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Users/datdo/.local/bin/agy", "agentapi", "send-message", "id", "hi"}) {
+	if got := agentAPICommandArgs("/Users/alice/.local/bin/agy", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Users/alice/.local/bin/agy", "agentapi", "send-message", "id", "hi"}) {
 		t.Fatalf("unexpected agy args: %v", got)
 	}
 	if got := agentAPICommandArgs("/opt/agy/ls-bin", "send-message", "id", "hi"); !slices.Equal(got, []string{"/opt/agy/ls-bin", "agentapi", "send-message", "id", "hi"}) {
 		t.Fatalf("unexpected ANTIGRAVITY_AGENTAPI_EXE args: %v", got)
 	}
-	if got := agentAPICommandArgs("/Users/datdo/.gemini/antigravity/bin/agentapi", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Users/datdo/.gemini/antigravity/bin/agentapi", "send-message", "id", "hi"}) {
+	if got := agentAPICommandArgs("/Users/alice/.gemini/antigravity/bin/agentapi", "send-message", "id", "hi"); !slices.Equal(got, []string{"/Users/alice/.gemini/antigravity/bin/agentapi", "send-message", "id", "hi"}) {
 		t.Fatalf("unexpected wrapper agentapi args: %v", got)
 	}
 	if got := agentAPICommandArgs("/bin/echo", "send-message", "id", "hi"); !slices.Equal(got, []string{"/bin/echo", "send-message", "id", "hi"}) {

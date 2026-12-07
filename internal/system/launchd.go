@@ -320,7 +320,7 @@ func InstallSyncDaemon(binPath, workDir string, reloadDetached bool, watchPaths 
 		Label:          paths.SyncLabel,
 		Args:           []string{binPath, "sync"},
 		Interval:       paths.SyncIntervalSeconds,
-		LogPath:        "/var/log/fleet-sync.log",
+		LogPath:        paths.SyncLogPath,
 		WorkDir:        workDir,
 		ReloadDetached: reloadDetached,
 		WatchPaths:     watchPaths,
@@ -407,7 +407,7 @@ func InstallEdgeDaemon(binPath, stateDir, workDir string) error {
 		Label:     paths.EdgeLabel,
 		Args:      []string{binPath, "edge", "--state-dir", stateDir},
 		KeepAlive: true,
-		LogPath:   "/var/log/fleet-edge.log",
+		LogPath:   paths.EdgeLogPath,
 		WorkDir:   workDir,
 	})
 }

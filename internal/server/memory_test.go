@@ -59,7 +59,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 
 	var upRes memory.UpsertResult
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope": "repo:iron-fillet",
+		"scope": "repo:acme-app",
 		"key":   "prefer-few-prs",
 		"kind":  "preference",
 		"body":  "Keep PR count minimal and changes focused.",
@@ -68,7 +68,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 	}
 
 	var ctxRes memory.ContextResult
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/context?repo=iron-fillet", nil, 5*time.Second, nil, &ctxRes); err != nil {
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/context?repo=acme-app", nil, 5*time.Second, nil, &ctxRes); err != nil {
 		t.Fatalf("GET /v1/memory/context failed: %v", err)
 	}
 	if !strings.Contains(ctxRes.Rendered, "prefer-few-prs") {
@@ -86,7 +86,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 	// Managed device POST /v1/memory forces req.Device = caller.Name even if spoofing another device.
 	var spoofRes memory.UpsertResult
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope":  "repo:iron-fillet",
+		"scope":  "repo:acme-app",
 		"key":    "spoof-check",
 		"kind":   "preference",
 		"body":   "Check device attribution.",
@@ -105,12 +105,12 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 		body   map[string]any
 	}{
 		{http.MethodPost, "/v1/memory", map[string]any{"scope": "global", "key": "bad-global", "kind": "preference", "body": "no"}},
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:iron-fillet", "key": "bad-always", "kind": "preference", "tier": "always", "body": "no"}},
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:iron-fillet", "key": "bad-lock", "kind": "preference", "locked": true, "body": "no"}},
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:iron-fillet", "key": "bad-human", "kind": "preference", "source": "human", "body": "no"}},
-		{http.MethodPost, "/v1/memory/promote", map[string]any{"from_scope": "repo:iron-fillet", "from_key": "prefer-few-prs", "to_scope": "global", "to_key": "promoted", "tier": "always"}},
-		{http.MethodPost, "/v1/memory/revert", map[string]any{"scope": "repo:iron-fillet", "key": "prefer-few-prs", "revision": 1}},
-		{http.MethodDelete, "/v1/memory/item?scope=repo:iron-fillet&key=prefer-few-prs&hard=true", nil},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:acme-app", "key": "bad-always", "kind": "preference", "tier": "always", "body": "no"}},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:acme-app", "key": "bad-lock", "kind": "preference", "locked": true, "body": "no"}},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:acme-app", "key": "bad-human", "kind": "preference", "source": "human", "body": "no"}},
+		{http.MethodPost, "/v1/memory/promote", map[string]any{"from_scope": "repo:acme-app", "from_key": "prefer-few-prs", "to_scope": "global", "to_key": "promoted", "tier": "always"}},
+		{http.MethodPost, "/v1/memory/revert", map[string]any{"scope": "repo:acme-app", "key": "prefer-few-prs", "revision": 1}},
+		{http.MethodDelete, "/v1/memory/item?scope=repo:acme-app&key=prefer-few-prs&hard=true", nil},
 	} {
 		if err := client.Call(srv.URL, tc.method, tc.path, tc.body, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 			t.Fatalf("expected 403 for managed %s %s (%+v), got %v", tc.method, tc.path, tc.body, err)
@@ -254,7 +254,7 @@ func TestManagedMemorySyncRemapsGlobalAndEnforcesBoundaries(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
 		"items": []map[string]any{
 			{
-				"scope":  "repo:iron-fillet",
+				"scope":  "repo:acme-app",
 				"key":    "repo-note",
 				"kind":   "preference",
 				"body":   "Repo memory from managed harvest.",
@@ -275,9 +275,9 @@ func TestManagedMemorySyncRemapsGlobalAndEnforcesBoundaries(t *testing.T) {
 		t.Fatalf("expected 2 created items, got %+v", syncRes)
 	}
 
-	repoItem, err := f.Memory.Get("repo:iron-fillet", "repo-note", false)
+	repoItem, err := f.Memory.Get("repo:acme-app", "repo-note", false)
 	if err != nil || repoItem.Item.Device != "office" {
-		t.Fatalf("expected repo:iron-fillet item owned by office, got %+v err=%v", repoItem, err)
+		t.Fatalf("expected repo:acme-app item owned by office, got %+v err=%v", repoItem, err)
 	}
 	devItem, err := f.Memory.Get("device:office", "codex-note", false)
 	if err != nil || devItem.Item.Device != "office" || devItem.Item.Source != "codex_backup" {
@@ -289,9 +289,9 @@ func TestManagedMemorySyncRemapsGlobalAndEnforcesBoundaries(t *testing.T) {
 
 	for _, badItem := range []map[string]any{
 		{"scope": "device:other", "key": "k1", "kind": "reference", "body": "b", "source": "claude_backup"},
-		{"scope": "repo:iron-fillet", "key": "k2", "kind": "reference", "tier": "always", "body": "b", "source": "claude_backup"},
-		{"scope": "repo:iron-fillet", "key": "k3", "kind": "reference", "locked": true, "body": "b", "source": "claude_backup"},
-		{"scope": "repo:iron-fillet", "key": "k4", "kind": "reference", "body": "b", "source": "human"},
+		{"scope": "repo:acme-app", "key": "k2", "kind": "reference", "tier": "always", "body": "b", "source": "claude_backup"},
+		{"scope": "repo:acme-app", "key": "k3", "kind": "reference", "locked": true, "body": "b", "source": "claude_backup"},
+		{"scope": "repo:acme-app", "key": "k4", "kind": "reference", "body": "b", "source": "human"},
 	} {
 		if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
 			"items": []map[string]any{badItem},

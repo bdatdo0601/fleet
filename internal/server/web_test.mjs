@@ -1901,11 +1901,11 @@ test("renderA2UISurface renders layout, metrics, tabs, dynamic lists, reactive i
     // Update TextField input and ChoicePicker, then click submit Button.
     const inputs = findAll(node, (n) => n.tagName === "INPUT" && n.classList.contains("a2ui-input"));
     assert.equal(inputs.length, 1);
-    inputs[0].value = "iron-fillet";
+    inputs[0].value = "acme-app";
     for (const fn of inputs[0].listeners.get("input") || []) {
       fn({ target: inputs[0] });
     }
-    assert.match(node.textContent, /iron-fillet/);
+    assert.match(node.textContent, /acme-app/);
 
     const warnBtn = findAll(node, (n) => n.tagName === "BUTTON" && n.textContent === "warn")[0];
     warnBtn.click();
@@ -1913,7 +1913,7 @@ test("renderA2UISurface renders layout, metrics, tabs, dynamic lists, reactive i
     const submitBtn = findAll(node, (n) => n.tagName === "BUTTON" && n.textContent === "Run Filter")[0];
     submitBtn.click();
     assert.equal(sent.length, 1);
-    assert.equal(sent[0], "[A2UI: filter] repo=iron-fillet, sev=warn, strict=true");
+    assert.equal(sent[0], "[A2UI: filter] repo=acme-app, sev=warn, strict=true");
   });
 });
 

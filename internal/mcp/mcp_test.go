@@ -259,7 +259,7 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"-C", repoDir, "init"},
-		{"-C", repoDir, "remote", "add", "origin", "git@github.com:example/iron-fillet.git"},
+		{"-C", repoDir, "remote", "add", "origin", "git@github.com:example/acme-app.git"},
 	} {
 		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
@@ -281,7 +281,7 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 
 	for _, item := range []memory.UpsertParams{
 		{Scope: "global", Key: "g-pref", Kind: "preference", Tier: "always", Body: "global pref", Source: "human"},
-		{Scope: "repo:iron-fillet", Key: "r-note", Kind: "project", Tier: "searchable", Body: "iron-fillet note", Source: "fleet"},
+		{Scope: "repo:acme-app", Key: "r-note", Kind: "project", Tier: "searchable", Body: "acme-app note", Source: "fleet"},
 		{Scope: "repo:other", Key: "o-note", Kind: "project", Tier: "searchable", Body: "other repo note", Source: "fleet"},
 	} {
 		if _, err := f.Memory.Upsert(item); err != nil {
@@ -333,14 +333,14 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 	}
 
 	s1 := memoryKeys(parseToolJSON(1))
-	if !s1["global/g-pref"] || !s1["repo:iron-fillet/r-note"] || s1["repo:other/o-note"] {
+	if !s1["global/g-pref"] || !s1["repo:acme-app/r-note"] || s1["repo:other/o-note"] {
 		t.Fatalf("unexpected initial search results: %+v", s1)
 	}
 
 	setRes := parseToolJSON(2)
 	setItem := setRes["memory"].(map[string]any)
-	if setRes["action"] != "created" || setItem["scope"] != "repo:iron-fillet" || setItem["key"] != "new-conv" {
-		t.Fatalf("expected repo:iron-fillet/new-conv created, got %+v", setRes)
+	if setRes["action"] != "created" || setItem["scope"] != "repo:acme-app" || setItem["key"] != "new-conv" {
+		t.Fatalf("expected repo:acme-app/new-conv created, got %+v", setRes)
 	}
 
 	delRes := parseToolJSON(3)
@@ -349,12 +349,12 @@ func TestMCPMemoryToolsResolveSessionRepoFromRootCWD(t *testing.T) {
 	}
 
 	s2 := memoryKeys(parseToolJSON(4))
-	if s2["repo:iron-fillet/new-conv"] || !s2["repo:iron-fillet/r-note"] {
+	if s2["repo:acme-app/new-conv"] || !s2["repo:acme-app/r-note"] {
 		t.Fatalf("expected new-conv deleted after archive, got %+v", s2)
 	}
 
 	s3 := memoryKeys(parseToolJSON(5))
-	if !s3["global/g-pref"] || s3["repo:iron-fillet/r-note"] || s3["repo:other/o-note"] {
+	if !s3["global/g-pref"] || s3["repo:acme-app/r-note"] || s3["repo:other/o-note"] {
 		t.Fatalf("expected global-only fallback without session_id on CWD=/, got %+v", s3)
 	}
 }
