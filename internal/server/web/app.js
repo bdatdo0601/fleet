@@ -1,4 +1,4 @@
-import { api, clear, closeModal, el, state, svgIcon, toast } from "./lib.js";
+import { api, clear, closeModal, el, resolveRouteSection, shouldSkipAutoRefresh, state, svgIcon, toast } from "./lib.js";
 import { renderOverview } from "./overview.js";
 import { renderDevices } from "./devices.js";
 import { renderAgents } from "./agents.js";
@@ -721,8 +721,12 @@ function setAutoRefresh(ms) {
   }
   if (ms > 0) {
     refreshTimer = setInterval(() => {
-      const { section, sub } = parseHash();
-      const skipSection = section === "system" || section === "slacker" || section === "chat" || section === "inbox" || section === "skills" || (section === "memory" && sub === "curator") || (section === "agents" && (sub === "messages" || sub === "routing"));
+      if (!state.overview) {
+        return;
+      }
+      const { section: hashSection, sub } = parseHash();
+      const section = resolveRouteSection(hashSection, state.route, state.isAdmin);
+      const skipSection = shouldSkipAutoRefresh(section, sub);
       const ae = document.activeElement;
       const typing = Boolean(ae && ae.closest("#app-main") && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
       if (document.hidden || state.modalOpen || state.editing || typing || skipSection || navigator.onLine === false) {
@@ -888,6 +892,23 @@ function init() {
 
   window.addEventListener("online", () => {
     updateOfflineBanner(false);
+    if (!state.overview) {
+      refresh();
+      return;
+    }
+    const { section: hashSection, sub } = parseHash();
+    const section = resolveRouteSection(hashSection, state.route, state.isAdmin);
+    if (section === "chat") {
+      ensureAssistantSSE();
+      scheduleOverviewBadgeRefresh();
+      window.dispatchEvent(new CustomEvent("fleet-online"));
+      return;
+    }
+    if (shouldSkipAutoRefresh(section, sub)) {
+      ensureAssistantSSE();
+      scheduleOverviewBadgeRefresh();
+      return;
+    }
     refresh();
   });
   window.addEventListener("offline", () => {

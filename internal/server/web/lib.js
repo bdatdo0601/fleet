@@ -916,3 +916,33 @@ export function renderKanbanBoard(columns, opts = {}) {
   }
   return board;
 }
+
+/**
+ * Resolve the effective route section when window.location.hash may be empty (e.g. PWA start_url `/`).
+ */
+export function resolveRouteSection(hashSection, currentRoute = "", isAdmin = false) {
+  const hash = String(hashSection || "").trim();
+  if (hash) {
+    return hash;
+  }
+  const cur = String(currentRoute || "").trim();
+  if (cur) {
+    return cur;
+  }
+  return isAdmin ? "chat" : "overview";
+}
+
+/**
+ * Return true for sections that manage their own live updates and should not be torn down by global auto-refresh.
+ */
+export function shouldSkipAutoRefresh(section, sub = "") {
+  return (
+    section === "system" ||
+    section === "slacker" ||
+    section === "chat" ||
+    section === "inbox" ||
+    section === "skills" ||
+    (section === "memory" && sub === "curator") ||
+    (section === "agents" && (sub === "messages" || sub === "routing"))
+  );
+}

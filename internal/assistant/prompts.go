@@ -85,6 +85,17 @@ func parseTurnDirectives(text string, aliases map[string]string) (model string, 
 	return d.Model, d.AutoApprove, d.Cleaned
 }
 
+func (e *Engine) resolveTopicModelOverride(source, topicID string) string {
+	if (source != "chat" && source != "approval") || topicID == "" || e.store == nil {
+		return ""
+	}
+	top, err := e.store.GetTopic(topicID)
+	if err != nil || top == nil {
+		return ""
+	}
+	return strings.TrimSpace(top.Model)
+}
+
 func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, source, userText, explicit string, tail []Message, skills []Skill, opts turnOptions) turnRoute {
 	var slashModel string
 	var slashAutoApprove bool
@@ -97,7 +108,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 	}
 	bypassHITL := cfg.AutoApprove || opts.AutoApprove || slashAutoApprove || (opts.TriggerSource == "discord" && cfg.Discord.AutoApprove)
 	notifyOnDone = opts.NotifyOnDone || notifyOnDone
-	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit))
+	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit), e.resolveTopicModelOverride(source, opts.TopicID))
 	if chosen == "" {
 		for _, sk := range skills {
 			if sk.Model != "" && strings.Contains(strings.ToLower(cleanText), strings.ToLower(sk.Name)) {

@@ -1138,3 +1138,104 @@ func TestTopicAutoArchiveResolvesOPRefKeyAndClosesBriefingTopics(t *testing.T) {
 		t.Fatalf("expected non-needs_user briefing topic deterministically marked done, got %+v", gotBrief)
 	}
 }
+
+func TestTopicModelPersistenceMergeAndTurnRouting(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CreateTopic, UpdateTopic, GetTopic, ListTopics preserve Model and clear back to "".
+	topA, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Model A",
+		Model:        "google/gemini-4-neon",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topA.Model != "google/gemini-4-neon" {
+		t.Fatalf("expected created topic model google/gemini-4-neon, got %q", topA.Model)
+	}
+	gotA, err := eng.store.GetTopic(topA.ID)
+	if err != nil || gotA.Model != "google/gemini-4-neon" {
+		t.Fatalf("GetTopic expected model google/gemini-4-neon, got %+v err=%v", gotA, err)
+	}
+	list, err := eng.store.ListTopics("general", 1, true)
+	if err != nil || len(list) != 1 || list[0].Model != "google/gemini-4-neon" {
+		t.Fatalf("ListTopics expected model google/gemini-4-neon, got %+v err=%v", list, err)
+	}
+
+	autoModel := "auto"
+	updA, err := eng.store.UpdateTopic(topA.ID, TopicPatch{Model: &autoModel})
+	if err != nil || updA.Model != "auto" {
+		t.Fatalf("UpdateTopic to auto failed: %+v err=%v", updA, err)
+	}
+	clearModel := ""
+	updA, err = eng.store.UpdateTopic(topA.ID, TopicPatch{Model: &clearModel})
+	if err != nil || updA.Model != "" {
+		t.Fatalf("UpdateTopic clear failed: %+v err=%v", updA, err)
+	}
+
+	// 2. MergeTopics preserves dst.Model, or inherits src.Model when dst.Model == "".
+	srcWithModel, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Src", Model: "anthropic/claude-opus-5.5"})
+	dstEmpty, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Dst Empty"})
+	mergedEmptyDst, err := eng.store.MergeTopics(srcWithModel.ID, dstEmpty.ID)
+	if err != nil || mergedEmptyDst.Model != "anthropic/claude-opus-5.5" {
+		t.Fatalf("expected dst to inherit src model on merge, got %+v err=%v", mergedEmptyDst, err)
+	}
+
+	srcOther, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Src Other", Model: "openai/gpt-6.2-sol"})
+	dstKeep, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Dst Keep", Model: "google/gemini-4-neon"})
+	mergedKeep, err := eng.store.MergeTopics(srcOther.ID, dstKeep.ID)
+	if err != nil || mergedKeep.Model != "google/gemini-4-neon" {
+		t.Fatalf("expected dst to keep its own model on merge, got %+v err=%v", mergedKeep, err)
+	}
+
+	// 3. resolveTurnRoute uses Topic.Model for chat/approval, overrides Channel.Model, yields to /directive and explicit override, and ignores timer/heartbeat.
+	ch := Channel{ID: "general", ContextEpoch: 1, Model: "anthropic/claude-haiku-5.5"}
+	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "chat", "continue debugging", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "google/gemini-4-neon" {
+		t.Fatalf("expected chat route to use Topic.Model over Channel.Model, got %q", r.Model)
+	}
+	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "approval", "approved", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "google/gemini-4-neon" {
+		t.Fatalf("expected approval route to use Topic.Model, got %q", r.Model)
+	}
+	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "chat", "override once", "openai/gpt-6.2-astra", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected explicit override to beat Topic.Model, got %q", r.Model)
+	}
+	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "chat", "/haiku quick question", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "anthropic/claude-haiku-5.5" {
+		t.Fatalf("expected slash directive to beat Topic.Model, got %q", r.Model)
+	}
+	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "timer", "check build", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "anthropic/claude-haiku-5.5" {
+		t.Fatalf("expected timer route NOT to use interactive Topic.Model, got %q", r.Model)
+	}
+	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "heartbeat", "tick", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "anthropic/claude-haiku-5.5" {
+		t.Fatalf("expected heartbeat route NOT to use interactive Topic.Model, got %q", r.Model)
+	}
+
+	// 4. Auto-created topic via ForceNewTopic inherits opts.ModelOverride.
+	msg, ev, err := eng.EnqueueUserMessageWithTopic("general", "Investigate DNS failure", UserMessageOptions{
+		ModelOverride: "anthropic/claude-sonnet-5.5",
+		ForceNewTopic: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.TopicID == "" || ev.TopicID == "" {
+		t.Fatalf("expected ForceNewTopic to assign topic ID, got msg=%+v ev=%+v", msg, ev)
+	}
+	autoCreated, err := eng.store.GetTopic(msg.TopicID)
+	if err != nil || autoCreated.Model != "anthropic/claude-sonnet-5.5" {
+		t.Fatalf("expected auto-created topic to inherit ModelOverride, got %+v err=%v", autoCreated, err)
+	}
+}

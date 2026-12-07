@@ -1494,3 +1494,49 @@ func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// POST /v1/assistant/topics with optional model persists it.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost,
+		`{"channel":"general","title":"Model Topic","model":"anthropic/claude-sonnet-5.5"}`, nil, "")
+	if st != http.StatusCreated || !strings.Contains(string(body), `"model":"anthropic/claude-sonnet-5.5"`) {
+		t.Fatalf("POST /v1/assistant/topics with model unexpected: %d %s", st, string(body))
+	}
+	var created struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// PATCH /v1/assistant/topics/{id} updates model and surfaces in GET /topics and GET /messages.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(created.Topic.ID), http.MethodPatch,
+		`{"model":"google/gemini-4-neon"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"model":"google/gemini-4-neon"`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} model unexpected: %d %s", st, string(body))
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"model":"google/gemini-4-neon"`) {
+		t.Fatalf("GET /v1/assistant/topics missing persisted model: %d %s", st, string(body))
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"model":"google/gemini-4-neon"`) {
+		t.Fatalf("GET /v1/assistant/messages missing persisted topic model: %d %s", st, string(body))
+	}
+
+	// PATCH {"model":""} clears persisted topic model.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(created.Topic.ID), http.MethodPatch,
+		`{"model":""}`, nil, "")
+	if st != http.StatusOK || strings.Contains(string(body), `"model":`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} clear model unexpected: %d %s", st, string(body))
+	}
+}
