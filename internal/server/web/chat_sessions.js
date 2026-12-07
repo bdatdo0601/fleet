@@ -569,7 +569,7 @@ export function createSessionsDrawerPane({
   let deviceIPsPromise = null;
   let stateFilter = "all";
   let filterQuery = "";
-  let activeReplyID = "";
+  const draftByID = new Map();
   let activeAttachID = "";
   const expandedDetailIDs = new Set();
   const artifactPreviewByID = new Map();
@@ -1251,39 +1251,6 @@ export function createSessionsDrawerPane({
           }),
         );
       });
-      actionsRow.appendChild(
-        el("button", {
-          type: "button",
-          className: qOpts.length > 0 ? "btn btn-sm" : "btn btn-sm btn-primary",
-          text: qOpts.length > 0 ? "Answer…" : "Answer",
-          onclick: (ev) => {
-            ev.stopPropagation();
-            if (expandedDetailIDs.has(ag.session_id)) {
-              expandedDetailIDs.delete(ag.session_id);
-            } else {
-              expandedDetailIDs.add(ag.session_id);
-            }
-            renderList();
-          },
-        }),
-      );
-    }
-
-    if (!isWait && fuHint.canReply) {
-      const replying = activeReplyID === ag.session_id;
-      actionsRow.appendChild(
-        el("button", {
-          type: "button",
-          className: `btn btn-sm${replying ? " btn-primary" : ""}`,
-          text: "Reply",
-          title: fuHint.modeLabel,
-          onclick: (ev) => {
-            ev.stopPropagation();
-            activeReplyID = replying ? "" : ag.session_id;
-            renderList();
-          },
-        }),
-      );
     }
 
     if (linkInfo.kind === "web" && linkInfo.url) {
@@ -1360,18 +1327,82 @@ export function createSessionsDrawerPane({
     );
 
     let replyFormEl = null;
-    if (activeReplyID === ag.session_id) {
-      const replyIn = el("textarea", {
-        rows: 2,
-        placeholder: `Reply to ${ag.name || ag.session_id} (${fuHint.modeLabel})…`,
-        "aria-label": `Follow-up prompt for ${ag.name || ag.session_id}`,
+    if (remoteApproveOK && ag.state === "waiting_question") {
+      const ansIn = el("input", {
+        type: "text",
+        className: "session-reply-input",
+        enterkeyhint: "send",
+        value: draftByID.get(ag.session_id) || "",
+        placeholder: "Type answer…",
+        "aria-label": "Answer question",
+        onclick: (ev) => ev.stopPropagation(),
+        oninput: () => {
+          if (ansIn.value) {
+            draftByID.set(ag.session_id, ansIn.value);
+          } else {
+            draftByID.delete(ag.session_id);
+          }
+        },
       });
-      const replyErrEl = el("div");
-      const sendReplyBtn = el("button", { type: "submit", className: "btn btn-sm btn-primary", text: "Send" });
+      const sendAnsBtn = el("button", {
+        type: "submit",
+        className: "btn btn-sm btn-primary session-reply-send",
+        text: "Send",
+      });
+      replyFormEl = el(
+        "form",
+        {
+          className: "session-reply-form session-answer-form",
+          onclick: (ev) => ev.stopPropagation(),
+          onsubmit: async (ev) => {
+            ev.preventDefault();
+            const answer = ansIn.value.trim();
+            if (!answer) {
+              toast("Answer is required", "warn");
+              return;
+            }
+            ansIn.disabled = true;
+            sendAnsBtn.disabled = true;
+            const ok = await handleRespond(ag, { decision: "answer", answer });
+            if (ok) {
+              draftByID.delete(ag.session_id);
+              ansIn.value = "";
+            } else {
+              ansIn.disabled = false;
+              sendAnsBtn.disabled = false;
+            }
+          },
+        },
+        el("div", { className: "session-reply-row" }, ansIn, sendAnsBtn),
+      );
+    } else if (!isWait && fuHint.canReply) {
+      const replyIn = el("input", {
+        type: "text",
+        className: "session-reply-input",
+        enterkeyhint: "send",
+        value: draftByID.get(ag.session_id) || "",
+        placeholder: `Reply (${fuHint.modeLabel})…`,
+        "aria-label": `Follow-up prompt for ${ag.name || ag.session_id}`,
+        onclick: (ev) => ev.stopPropagation(),
+        oninput: () => {
+          if (replyIn.value) {
+            draftByID.set(ag.session_id, replyIn.value);
+          } else {
+            draftByID.delete(ag.session_id);
+          }
+        },
+      });
+      const replyErrEl = el("div", { className: "session-reply-err" });
+      const sendReplyBtn = el("button", {
+        type: "submit",
+        className: "btn btn-sm btn-primary session-reply-send",
+        text: "Send",
+      });
       replyFormEl = el(
         "form",
         {
           className: "session-reply-form",
+          onclick: (ev) => ev.stopPropagation(),
           onsubmit: async (ev) => {
             ev.preventDefault();
             const message = replyIn.value.trim();
@@ -1379,6 +1410,7 @@ export function createSessionsDrawerPane({
               toast("Reply message is required", "warn");
               return;
             }
+            replyIn.disabled = true;
             sendReplyBtn.disabled = true;
             clear(replyErrEl);
             try {
@@ -1386,7 +1418,8 @@ export function createSessionsDrawerPane({
                 message,
                 mode: "auto",
               });
-              activeReplyID = "";
+              draftByID.delete(ag.session_id);
+              replyIn.value = "";
               toast(`Delivered via ${res.via} (${res.mode})`, "ok");
               pendingRender = false;
               await refresh({ includeClosed: showClosed });
@@ -1394,34 +1427,14 @@ export function createSessionsDrawerPane({
               replyErrEl.appendChild(renderCapErrorBox(err));
               toast(err.message || "Follow-up failed", "warn");
             } finally {
+              replyIn.disabled = false;
               sendReplyBtn.disabled = false;
             }
           },
         },
-        replyIn,
+        el("div", { className: "session-reply-row" }, replyIn, sendReplyBtn),
         replyErrEl,
-        el(
-          "div",
-          { className: "actions-row flex-between mt-1" },
-          el("span", { className: "small muted", text: fuHint.modeLabel }),
-          el(
-            "div",
-            { className: "actions-row" },
-            el("button", {
-              type: "button",
-              className: "btn btn-sm btn-ghost",
-              text: "Cancel",
-              onclick: () => {
-                activeReplyID = "";
-                pendingRender = false;
-                renderList();
-              },
-            }),
-            sendReplyBtn,
-          ),
-        ),
       );
-      setTimeout(() => replyIn.focus(), 0);
     }
 
     let attachBoxEl = null;
@@ -1454,39 +1467,10 @@ export function createSessionsDrawerPane({
         }
       };
 
-      let questionAnswerRow = null;
-      if (remoteApproveOK && ag.state === "waiting_question") {
-        const ansIn = el("input", {
-          type: "text",
-          className: "grow",
-          placeholder: "Type answer…",
-          "aria-label": "Answer question",
-        });
-        const ansBtn = el("button", {
-          type: "button",
-          className: "btn btn-sm btn-primary",
-          text: "Send Answer",
-          onclick: async () => {
-            const answer = ansIn.value.trim();
-            if (!answer) {
-              toast("Answer is required", "warn");
-              return;
-            }
-            ansBtn.disabled = true;
-            const ok = await handleRespond(ag, { decision: "answer", answer });
-            if (!ok) {
-              ansBtn.disabled = false;
-            }
-          },
-        });
-        questionAnswerRow = el("div", { className: "actions-row mt-1" }, ansIn, ansBtn);
-      }
-
       const lastText = (ag.last_digest && ag.last_digest.final_assistant) || "";
       detailsBoxEl = el(
         "div",
         { className: "session-details-box" },
-        questionAnswerRow,
         !isClosed && (linkInfo.rexTarget || linkInfo.kind === "terminal") ? renderAttachBox(ag, linkInfo) : null,
         lastText ? el("pre", { className: "code-block small mt-1", text: lastText }) : null,
         el(

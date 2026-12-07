@@ -3950,14 +3950,14 @@ test("createSessionsDrawerPane handles approve, inline reply, quick spawn, immed
       await new Promise((r) => setTimeout(r, 0));
       assert.ok(requests.some((r) => r.method === "POST" && r.url === "/v1/sessions/laptop%3Acodex%3As1/respond" && r.body.decision === "approve"));
 
-      // Inline Reply form on idle session must not be clobbered by SSE while textarea is focused.
-      const replyBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Reply")[0];
-      assert.ok(replyBtn);
-      replyBtn.click();
+      // Always-visible inline reply form on idle session (1 tap to type, not clobbered by SSE while focused).
       const replyForm = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("session-reply-form"))[0];
-      const replyInput = walkNodes(replyForm, (n) => n.tagName === "TEXTAREA")[0];
+      assert.ok(replyForm);
+      const replyInput = walkNodes(replyForm, (n) => n.classList && n.classList.contains("session-reply-input"))[0];
+      assert.ok(replyInput);
       replyInput.focus();
       replyInput.value = "run make check";
+      (replyInput.listeners.get("input") || [])[0]();
       pane.handleSSE("session_progress", {
         data: { session_id: "laptop:codex:s1", state: "working", live: true, live_progress: { phase: "Testing" } },
       });
@@ -4219,11 +4219,132 @@ test("createSessionsDrawerPane Quick Spawn updates directory cards when switchin
   });
 });
 
+test("createSessionsDrawerPane renders direct inline answer input on waiting_question and preserves drafts", async () => {
+  await withMockDOM(async () => {
+    const prevFetch = globalThis.fetch;
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const mem = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+    globalThis.window = {
+      innerWidth: 1280,
+      location: { origin: "http://127.0.0.1:7443" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const requests = [];
+    let sessionList = [
+      {
+        session_id: "laptop:claude:q1",
+        device: "laptop",
+        harness: "claude",
+        backend: "rex",
+        name: "ask-user",
+        repo: "fleet",
+        state: "waiting_question",
+        live: true,
+        waiting_seconds: 5,
+        pending_action: { kind: "question", detail: "Deploy target?", options: JSON.stringify(["staging", "prod"]), action_id: "act-q1" },
+        effective_capabilities: {
+          remote_ui: "claude_remote_control",
+          remote_approve: { ok: true, via: "claude_uds" },
+        },
+        updated_at: "2026-12-07T16:10:00Z",
+      },
+      {
+        session_id: "mini:claude:i1",
+        device: "mini",
+        harness: "claude",
+        backend: "rex",
+        name: "idle-draft",
+        repo: "fleet",
+        state: "idle",
+        live: true,
+        effective_capabilities: {
+          remote_ui: "claude_remote_control",
+          follow_up_idle: { ok: true, via: "claude_uds" },
+        },
+        updated_at: "2026-12-07T16:09:00Z",
+      },
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const jsonResp = (data) => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => JSON.stringify(data),
+      });
+      if (method === "GET" && url === "/v1/sessions") {
+        return jsonResp({ sessions: sessionList });
+      }
+      if (method === "GET" && url === "/v1/devices") {
+        return jsonResp({ devices: [] });
+      }
+      if (method === "POST" && url === "/v1/sessions/laptop%3Aclaude%3Aq1/respond") {
+        sessionList = sessionList.map((s) => (s.session_id === "laptop:claude:q1" ? { ...s, state: "working", pending_action: null } : s));
+        return jsonResp({ ok: true, decision: body.decision });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const pane = createSessionsDrawerPane();
+      pane.onActivate();
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Draft typed in idle session's always-visible input survives filter toggle re-renders.
+      const idleForm = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("session-reply-form") && !n.classList.contains("session-answer-form"))[0];
+      assert.ok(idleForm);
+      const idleInput = walkNodes(idleForm, (n) => n.classList && n.classList.contains("session-reply-input"))[0];
+      idleInput.value = "check benchmarks";
+      (idleInput.listeners.get("input") || [])[0]();
+
+      const waitingChip = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("chip") && n.textContent.startsWith("Waiting"))[0];
+      waitingChip.click();
+      const allChip = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("chip") && n.textContent.startsWith("All"))[0];
+      allChip.click();
+
+      const restoredIdleInput = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("session-reply-input") && !n.parentNode.parentNode.classList.contains("session-answer-form"))[0];
+      assert.equal(restoredIdleInput.value, "check benchmarks");
+
+      // waiting_question renders direct inline answer input without clicking Answer first.
+      const ansForm = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("session-answer-form"))[0];
+      assert.ok(ansForm);
+      const ansInput = walkNodes(ansForm, (n) => n.classList && n.classList.contains("session-reply-input"))[0];
+      ansInput.value = "canary";
+      (ansInput.listeners.get("input") || [])[0]();
+      (ansForm.listeners.get("submit") || [])[0]({ preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(requests.some((r) => r.method === "POST" && r.url === "/v1/sessions/laptop%3Aclaude%3Aq1/respond" && r.body.decision === "answer" && r.body.answer === "canary"));
+
+      pane.destroy();
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
+
 test("sw.js precaches chat_sessions.js and app.css includes drawer-kb-active rule", () => {
   const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
   assert.ok(swJS.includes('"/assets/chat_sessions.js"'), "expected sw.js APP_SHELL to include chat_sessions.js");
 
+  const chatJS = fs.readFileSync(new URL("./web/chat.js", import.meta.url), "utf8");
+  assert.ok(chatJS.includes("drawer-edge-handle"), "expected chat.js to render drawer-edge-handle");
+
   const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
   assert.match(css, /\.drawer-kb-active/);
   assert.match(css, /\.drawer-tab-bar/);
+  assert.match(css, /\.drawer-edge-handle/);
+  assert.match(css, /\.session-reply-input/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*\.session-reply-input\s*\{[^}]*font-size:\s*16px;/);
 });
