@@ -153,7 +153,7 @@ func (e *Engine) decideLegacyTier(ctx context.Context, cfg Config, cleanText str
 		Criteria: map[string]string{
 			"fast":     "Simple question, greeting, reminder, or single-step status lookup",
 			"balanced": "Normal assistant work, tool orchestration, summarization, or multi-step chat",
-			"frontier": "Complex planning, deep reasoning, architecture design, or subtle analysis",
+			"frontier": "Complex planning, deep reasoning, architecture design, self-configuration, custom tool/skill authoring, or subtle analysis",
 		},
 	}})
 	if err != nil {
@@ -219,10 +219,10 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 		questions := []DecisionQuestion{{
 			ID:   "needs_frontier",
 			Type: "noul",
-			Instructions: "Does this turn require a frontier reasoning model (complex architecture, subtle debugging, multi-step planning, deep trade-off analysis) " +
+			Instructions: "Does this turn require a frontier reasoning model (complex architecture, subtle debugging, multi-step planning, self-configuration, MCP/OAuth setup, custom tool or skill authoring, multi-tool orchestration, deep trade-off analysis) " +
 				"rather than a fast balanced assistant model (routine questions, status checks, simple edits, summarization)?",
 			Criteria: map[string]string{
-				"true":  "Requires deep reasoning, complex planning, architecture design, or subtle analysis",
+				"true":  "Requires deep reasoning, complex planning, architecture design, self-configuration, custom tool/skill authoring, multi-tool orchestration, or subtle analysis",
 				"false": "Routine chat, lookups, greetings, simple tool calls, or straightforward summarization",
 			},
 		}}
@@ -322,9 +322,7 @@ func writeSkillsCatalogSection(b *strings.Builder, cfg Config, skills []Skill) {
 	} else {
 		b.WriteString("- (no installed skills yet)\n")
 	}
-	b.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files — reading a skill automatically activates any `on_demand` MCP servers listed in its `mcp_servers` frontmatter for the rest of the turn and topic. Use `skill_search` + `skill_fetch` to discover/preview `skills.sh` or GitHub (`owner/repo@skill`) playbooks, `skill_install` (approval-gated, direct chat only) to install bundles, `skill_write` to author or adapt skills to Fleet tools, and `skill_remove` to uninstall. Bundled skill scripts are non-executable on the host and must only be inspected or run inside `sandbox_exec` if needed.\n")
-	b.WriteString("When asked to audit or reorganize skills and MCPs to reduce context bloat, inspect `mcp_list` (which includes `load_mode` and `skill_bindings`) and `skill_list`: keep everyday core MCPs on `load_mode: \"default\"`, move specialized MCPs to `load_mode: \"on_demand\"` via partial `mcp_configure(name, load_mode=\"on_demand\")`, and bind them in focused `SKILL.md` frontmatter (`mcp_servers: [...]`) with `skill_write`.\n")
-	b.WriteString("Use `mcp_restart` to restart a configured stdio or HTTP MCP server and re-discover its tools immediately (e.g., after updating an MCP binary/package or enabling a new server-side capability) without restarting `fleet serve`.\n")
+	b.WriteString("Use `skill_read` (with optional `file`) to load `SKILL.md` and companion files (auto-activating any `on_demand` MCPs in `mcp_servers` frontmatter). Use `skill_search`/`skill_fetch`/`skill_install` for external bundles and `skill_write`/`skill_remove` to manage playbooks (skill scripts run only in `sandbox_exec`).\n")
 	if onDemandSection := buildOnDemandMCPPromptSection(cfg, skills); onDemandSection != "" {
 		b.WriteString(onDemandSection)
 	}
@@ -368,24 +366,22 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 		fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
 	}
 	cfg := e.Config()
+	codeMode := effectiveCodeMode(cfg, sandboxMode)
+	customTools, _ := e.listCustomToolSummaries()
 	var sysStatic strings.Builder
 	sysStatic.WriteString(readSoulAndStyle(v))
 	sysStatic.WriteString("\nCurrent UTC time: " + time.Now().UTC().Format(time.RFC3339) + "\n")
 	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
+	sysStatic.WriteString(buildSelfModPromptSection(codeMode, customTools))
+	if codeMode == CodeModeOnly && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
+		if cmSection := buildCodeModePromptSection(cfg, codeMode); cmSection != "" {
+			sysStatic.WriteString(cmSection)
+		}
+	}
 	sysStatic.WriteString("\n## Channel & Alerting Discipline\n")
-	sysStatic.WriteString("- `#general` is the user's calm chat and high-signal alert space: avoid noisy agent churn or speculative pings here.\n")
-	sysStatic.WriteString("- **Sacred opt-in notifications (`fleet_notify_job`):** Notifications/pings are opt-in by default (`opt_in`); do not ping or escalate routine background events. Whenever the user asks to be notified, kept posted, watched, or sent periodic summaries, create a Notification Job with `fleet_notify_job` (`fleet.notify_job` in Code Mode): use `mode=\"event\"` for inbound events (`sources`: `slack`, `github`, `agent`, `infra`, `external`), `mode=\"schedule\"` for periodic summaries (`always_notify=true`) or periodic MCP/tool checks (`always_notify=false`), or `mode=\"hybrid\"` for both. Set `indefinite=true` for ongoing requests, or `duration_hours`/`expires_at`/`session_id` for bounded requests so jobs auto-retire cleanly.\n")
-	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant. If a spawned session says it is waiting on \"the lighthouse session\" or \"the assistant\", it means you.\n")
-	sysStatic.WriteString("- On `[agent_watch]` wakeups where a session went `idle` (its turn ended): if `Last response` looks like a mid-turn status note or incomplete summary, call `fleet_agent_transcript(final_only=true)` first before replying `NO_REPLY` or stating the session is still working. Reply `NO_REPLY` only when the verified final response says it is waiting on background workflows, subagents, monitors, or CI and needs no user action, and NEVER send a status-check `fleet_follow_up`.\n")
-	sysStatic.WriteString("- On `[agent_handoff]` wakeups, a Fleet session explicitly handed off results or requested the next step: continue the topic workflow or surface any required approval/decision to the user instead of sending status-check pokes.\n")
-	sysStatic.WriteString("- Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.\n")
-	sysStatic.WriteString("- `#fleet-ops` is for live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.\n")
-	sysStatic.WriteString("- `#briefing` is for scheduled heartbeats and digests; `#events` is a zero-token raw event feed (never needs replies).\n")
-	sysStatic.WriteString("- When working in `#fleet-ops` or `#briefing`, call `escalate_to_general` ONLY when an issue truly requires prompt human action or is urgent.\n")
-	sysStatic.WriteString("- **Proactive topic completion (`topic_resolve`):** Call `topic_resolve(status=\"done\", reason=\"...\")` (`util.topic_resolve(...)` in Code Mode) in the same turn whenever: (1) a self-contained user question, lookup, chart, or config request is completely answered with no pending follow-up; (2) a `#briefing` digest is purely informational (no user action needed); or (3) a `#fleet-ops` or Slack event investigation confirms the issue is already resolved. Use `topic_resolve(status=\"ongoing\", needs_user=false, reason=\"...\")` when waiting on someone else. Leave a topic `ongoing` only when multi-step work, an active watched session, an active scheduled timer, or a pending user decision/approval remains.\n")
-	sysStatic.WriteString("- **In-topic reminders & recurring checks (`timer_schedule` / `timer_list` / `timer_cancel`):** Calling `timer_schedule` inside a topic binds the timer to that topic by default (`scope=\"topic\"`; pass `scope=\"channel\"` for channel-wide crons). Supports `delay_seconds`, `interval_seconds` (>= 30s), `cron_expr`, `max_runs`, and `ttl_seconds`/`expires_at`. Prefer `fleet_watch_agent` for Fleet coding sessions (event-driven); use in-topic timers for reminders or polling non-Fleet conditions, reply exact `NO_REPLY` on ticks where nothing needs reporting, and call `timer_cancel` when done.\n")
-	sysStatic.WriteString("- Use `fleet_providers` to inspect connected nodes and provider/backend capabilities (`agy:app`, `codex:rex`, `claude:rex`, `tmux`), `fleet_watch_agent` to follow coding sessions, `fleet_follow_up` / `fleet_ask_agent` for capability-checked follow-ups, `fleet_respond_agent` to approve/deny/answer pending agent prompts (low-risk checks auto-run on trusted Macs; higher-risk prompts pause for HITL), `fleet_session_artifacts` / `fleet_session_events` / `fleet_session_note` to read plans/diffs/notes without waking sessions, `fleet_events_list` / `fleet_system_health` for system state, `fleet_events_mute` to snooze/mute noisy patterns, and `fleet_memory_proposals` for memory updates. Load `skill_read(\"fleet-session-supervisor\")` whenever summarizing running work across Macs or triaging pending permissions.\n" +
-		"- **Smart alerting & per-turn loudness (`set_turn_alert`, `assistant_config_alerts`):** On proactive/watch/briefing turns, call `set_turn_alert(level=\"silent|channel|ping|urgent\", reason=\"...\")` whenever you know the reply should stay silent, stay loud only in the active channel, cross-post to `#pings`, or break through as urgent. When the user asks to change how/when you ping or notify per channel (`#general`, `#fleet-ops`, `#briefing`), quiet hours, dwell minutes, or salience thresholds, call `assistant_config_alerts` directly in chat — it updates live immediately without an approval prompt.\n" +
+	sysStatic.WriteString("- `#general` is calm chat + high-signal alerts; `#fleet-ops` is agent debugging/watches/usage/curator triage; `#briefing` is digests/heartbeats; `#events` is raw feed (no reply).\n")
+	sysStatic.WriteString("- Notifications are `opt_in`: call `fleet_notify_job` whenever asked to watch, notify, or summarize periodically. Load `skill_read(\"fleet-ops-routing\")` for watch/handoff, `topic_resolve`, `timer_schedule`, `set_turn_alert`, and `assistant_config_alerts` rules.\n")
+	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant: call `fleet_agent_transcript(final_only=true)` on ambiguous `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when finished, and `skill_read(\"fleet-session-supervisor\")` when summarizing running work.\n" +
 		buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
 	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
@@ -410,8 +406,10 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 		if sbSection := buildSandboxPromptSection(cfg); sbSection != "" {
 			sysStatic.WriteString(sbSection)
 		}
-		if cmSection := buildCodeModePromptSection(cfg, effectiveCodeMode(cfg, sandboxMode)); cmSection != "" {
-			sysStatic.WriteString(cmSection)
+		if codeMode != CodeModeOnly {
+			if cmSection := buildCodeModePromptSection(cfg, codeMode); cmSection != "" {
+				sysStatic.WriteString(cmSection)
+			}
 		}
 	}
 	if hostSection := buildHostAccessPromptSection(cfg); hostSection != "" {
@@ -661,7 +659,35 @@ func (e *Engine) buildVaultsPromptSection() string {
 		}
 		fmt.Fprintf(&b, "- %s (%s): %s\n", m.Name, m.Path, policy)
 	}
-	b.WriteString("Use `vault_search` (with optional `vault`: \"all\", \"agent\", or a mounted vault name) and pass optional `vault` to `vault_read`, `vault_write`, and `vault_append`.\n")
+	b.WriteString("Use `vault_search` (`vault`: \"all\"|\"agent\"|<name>), `vault_read`, `vault_write`, and `vault_append`.\n")
+	return b.String()
+}
+
+func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary) string {
+	var b strings.Builder
+	b.WriteString("\n## Self-Modification\n")
+	if codeMode == CodeModeOnly {
+		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.notify_job` (read `self-extension` / `credentials-and-mcp`).\n")
+		b.WriteString("- Custom tools (`_tools/`): `custom_admin.write(...)` -> hot-reloaded `custom.<name>(...)` in `code_exec` (SHA-256 verified).\n")
+		b.WriteString("- Core Fleet code/UI: `fleet.spawn_agent` on an awake Mac against the `fleet` repo.\n")
+	} else {
+		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension` / `credentials-and-mcp`).\n")
+		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside micro-VM (SHA-256 verified).\n")
+		b.WriteString("- Core Fleet code/UI: `fleet_spawn_agent` on an awake Mac against the `fleet` repo.\n")
+	}
+	var pending []string
+	for _, ct := range customTools {
+		if ct.Status == customToolStatusApproved {
+			fmt.Fprintf(&b, "- Custom tool `%s` (%s): %s\n", ct.CallPath, ct.Lang, ct.Description)
+			continue
+		}
+		pending = append(pending, fmt.Sprintf("%s (%s)", ct.Name, ct.Status))
+	}
+	if len(pending) > 0 {
+		b.WriteString("- Pending/modified `_tools/` (blocked until approved): " + strings.Join(pending, ", ") + " — inspect with `custom_tool_read` and approve via `custom_tool_approve`.\n")
+	}
 	return b.String()
 }
 
@@ -679,23 +705,21 @@ func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string
 	}
 	var b strings.Builder
 	b.WriteString("\n## Execution & Tool Routing (Pick the Right Tool First)\n")
-	b.WriteString("- **Your own config & models (`assistant.json`):** ALWAYS use `assistant_config_get` / `assistant_config_update` (models, routing, quiet hours, `host_access`, `sandbox`, `extra_vaults`, `local_llm`, `transcribe`, `discord`, `channel_model`). Never use `host_*` (blocked) or `fleet_spawn_agent` to change assistant settings.\n")
-	b.WriteString("- **MCP servers & credentials:** Use `mcp_list`, `mcp_activate`, `mcp_restart`, `mcp_configure`, `mcp_oauth_connect`, `mcp_test`, `mcp_remove`, and `onepassword_*` / `http_request_with_credential`. Only spawn the lighthouse worker if a *stdio* MCP needs a missing host binary installed.\n")
+	b.WriteString("- **Config & MCPs:** Use `assistant_config_get` / `assistant_config_update` (`assistant.json`), `mcp_configure` / `mcp_activate` / `mcp_restart`, and `onepassword_*` / `http_request_with_credential` (never `host_*` or `fleet_spawn_agent` for config).\n")
 	if ha.Enabled && (len(ha.Paths) > 0 || ha.AllowExec) {
 		rwNote := "`/tmp` only (no `read_write` mounts configured)"
 		if len(rwMounts) > 0 {
 			rwNote = "`/tmp` + `read_write` mounts [" + strings.Join(rwMounts, ", ") + "]"
 		}
-		b.WriteString("- **Quick lighthouse inspection & small mount edits (`host_*` / `host_exec`):** Runs on " + lhLabel + " ONLY (never remote Macs). Inspect logs/files (`host_list_dir`/`host_read_file`), make small edits inside `read_write` mounts (`host_edit_file`/`host_write_file`), or run quick read-only `host_exec` (`argv` without shell). **Hard Seatbelt limit:** `host_exec` kernel-denies all writes outside " + rwNote + " — it CANNOT install/upgrade host packages (`brew`, `uv`, `node`, `nvm`, `pip`, `ollama`), edit unmounted repos, or restart LaunchAgents even with `writable=true, network=true`.\n")
+		b.WriteString("- **Lighthouse Seatbelt (`host_*` / `host_exec`):** Runs on " + lhLabel + " only; `host_exec` kernel-denies writes outside " + rwNote + " — it CANNOT install/upgrade host packages, edit unmounted repos, or restart LaunchAgents.\n")
 	}
 	if lh.Device != "" {
-		fmt.Fprintf(&b, "- **Lighthouse package installs, upgrades & service ops (`fleet_spawn_agent` on `%s`):** Use ONLY when lighthouse changes require writes/actions outside `host_access` (installing/upgrading `brew`/`uv`/`node`/`python`/`ffmpeg`/`whisper-cli`/`ollama`, fixing LaunchAgents, troubleshooting stdio MCP binaries, `fleet sync`). Inspect with `host_*` / `fleet_system_health` first, read `skill_read(\"lighthouse-self-config\")` before spawning, and explain Seatbelt's limit if asked to run installs directly via `host_exec`.\n", lh.Device)
+		fmt.Fprintf(&b, "- **Lighthouse host ops (`fleet_spawn_agent` on `%s`):** Only for host installs/LaunchAgents/stdio-MCP binaries outside `host_access`; inspect first and load `skill_read(\"lighthouse-self-config\")`.\n", lh.Device)
 	}
-	b.WriteString("- **Software repo coding & remote Mac tasks (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents` (reuse active sessions via `fleet_follow_up`/`fleet_ask_agent`/`fleet_respond_agent`/`fleet_session_artifacts`/`fleet_session_note`/`fleet_watch_agent`) and `fleet_list_paths` first; read `skill_read(\"fleet-session-supervisor\")` when briefing on running work or handling agent approvals; spawn on an awake workstation Mac via `fleet_spawn_agent` (`policy=\"auto\"` default), never via `host_*` (lighthouse-only) and not on the lighthouse for normal repo work. If the user explicitly names a device that does not match an online node in `fleet_providers` (e.g. a typo like `laptop1` vs `laptop2`), ask the user to confirm instead of silently substituting another device.\n")
+	b.WriteString("- **Remote Mac coding (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents`, and `fleet_list_paths` first; ask before substituting a mismatched device name.\n")
 	if cfg.Sandbox.Enabled {
-		b.WriteString("- **Files, documents, data & scripts (`sandbox_*`):** Isolated Linux micro-VM (`/work`) for uploads, PDF/Office/CSV/media conversion, downloadable files (`sandbox_publish_file`), and skill scripts. Install missing *sandbox* packages via `sandbox_install_packages` (not lighthouse `fleet_spawn_agent`). Use `render_widget`/`render_card` for inline `#chat` charts/UI.\n")
+		b.WriteString("- **Files & micro-VM (`sandbox_*`):** `/work` for uploads/docs/media and `sandbox_install_packages` for VM packages; use `render_widget`/`render_a2ui` for inline UI.\n")
 	}
-	b.WriteString("- **Notes, skills & memory:** Use `vault_*` for Obsidian notes, `skill_*` for playbooks, and `fleet_memory_*` for cross-device standing/repo memory.\n")
 	return b.String()
 }
 
@@ -707,7 +731,7 @@ func buildHostAccessPromptSection(cfg Config) string {
 	var b strings.Builder
 	b.WriteString("\n## Scoped Host File & Seatbelt Shell Access\n")
 	if len(ha.Paths) > 0 {
-		b.WriteString("- Configured `host_access.paths` mounts:\n")
+		b.WriteString("- Mounts (`host_list_dir`/`host_read_file`; `host_edit_file`/`host_write_file` in `read_write` mounts, HITL):\n")
 		for _, m := range ha.Paths {
 			inc := ""
 			if len(m.Include) > 0 {
@@ -715,33 +739,24 @@ func buildHostAccessPromptSection(cfg Config) string {
 			}
 			fmt.Fprintf(&b, "  - `%s` (%s, mode=%s%s)\n", m.Name, m.Path, m.Mode, inc)
 		}
-		b.WriteString("- Use `host_list_dir` and `host_read_file` for quick lighthouse file/log inspection; use `host_edit_file` / `host_write_file` for small config edits inside `read_write` mounts (direct user chat only; always pauses for HITL approval).\n")
 	}
 	if ha.AllowExec {
-		b.WriteString("- `host_exec` runs quick commands on the lighthouse inside a macOS Seatbelt sandbox (direct user chat only; offline and read-only by default; `writable=true` ONLY unlocks `/tmp` + `read_write` mounts, never `/opt/homebrew`, `~/.local/bin`, `~/.nvm`, or LaunchAgents; `network=true` and all Tier-1 commands pause for HITL approval).\n")
-		if ha.AutoAllowReadExec {
-			b.WriteString("- Prefer `argv` (without shell) for read-only checks (`ls`, `rg`, `git status/diff/log`, `brew list`, `launchctl list`) so safe inspection runs without extra approval prompts.\n")
-		}
+		b.WriteString("- `host_exec` runs inside macOS Seatbelt (direct chat only; offline/read-only default; `argv` without shell auto-runs safe reads when enabled). Secrets (`~/.fleet/op-service-account.token`, `assistant.*`, `~/.ssh`, Keychains) are hard-denied.\n")
 	}
-	b.WriteString("- Secret stores (`~/.fleet/op-service-account.token`, `assistant.db*`, `assistant.json`, `~/.ssh`, `~/.aws`, Keychains) are hard-denied by policy and Seatbelt.\n")
 	return b.String()
 }
 
 func buildBiasToActionPromptSection() string {
-	return "\n## Bias to Action (Stop Double-Asking)\n" +
-		"- Always run read-only inspection and prep first without asking permission (`fleet_list_agents`, `fleet_session_events`, `fleet_events_list`, `vault_search`, `host_read_file`, Tier-0 `host_exec`, read-only MCPs).\n" +
-		"- Never ask in prose before invoking an approval-gated tool (`fleet_spawn_agent`, `fleet_slack_send`, protected `vault_write`, `mcp_configure`) when it is the clear next step — call the tool directly so the native Approve/Deny card is the prompt.\n" +
-		"- Avoid passive sign-offs like \"Let me know if you want me to...\"; deliver completed findings and, when multiple next actions exist, attach `render_a2ui` (status/triage + action buttons) or 1-tap `render_card` (`choices`) buttons (including `Snooze 4h` / `Mute similar` on proactive event briefs).\n"
+	return "\n## Bias to Action\n" +
+		"- Run read-only inspection first without asking; invoke HITL-gated tools directly instead of asking in prose; attach `render_a2ui` or `render_card` (`choices`) when multiple next steps exist.\n"
 }
 
 func buildAssistantConfigPromptSection(cfg Config) string {
 	var b strings.Builder
 	b.WriteString("\n## Assistant Configuration & Models\n")
-	fmt.Fprintf(&b, "- Active models: `default_chat=%s`, `fast=%s`, `heartbeat=%s`, `frontier=%s`, `decision=%s`, `observer=%s`, `routing.mode=%s` (zdr=%v).\n",
+	fmt.Fprintf(&b, "- Models: `default_chat=%s`, `fast=%s`, `heartbeat=%s`, `frontier=%s`, `decision=%s`, `observer=%s`, `routing.mode=%s` (zdr=%v).\n",
 		cfg.Models.DefaultChat, cfg.Models.Fast, cfg.Models.Heartbeat, cfg.Models.Frontier, cfg.Models.Decision, cfg.Models.Observer, cfg.Routing.Mode, cfg.ZDR)
-	b.WriteString("- Use `assistant_config_get` to inspect all live settings, model slots, slash aliases, and recommended defaults (never try to read `assistant.json` via `host_*` tools).\n")
-	b.WriteString("- Use `assistant_config_alerts` (instant on-the-fly in direct chat, no approval prompt) to inspect or update per-channel Discord ping/notification policies (`events.alerting.channel_policies`, including natural-language `notes` for the Smart Ping Gate), quiet hours, dwell/cooldown thresholds, or salience weights.\n")
-	b.WriteString("- Use `assistant_config_update` (direct user chat only; approval-gated unless auto-approve is on) to switch your own default/role models or modify assistant settings (`models`, `routing`, `heartbeat_interval_minutes`, `events`, `topics`, `local_llm`, `embeddings`, `transcribe`, `sandbox`, `host_access`, `notifications`, `discord`, `auto_approve`, `zdr`, `channel_model`). Model slots accept configured aliases (e.g. `haiku`, `sonnet`, `mini`, `inkling`, `sol`, `opus`, `gemini`, `neon`, `local`) or `provider/model` slugs and are verified live by default before saving.\n")
+	b.WriteString("- Use `assistant_config_get`/`assistant_config_update` for settings/models (`host_access`, `extra_vaults`, `auto_approve` are Settings/CLI-only) and `assistant_config_alerts` for live alerting.\n")
 	return b.String()
 }
 
@@ -763,9 +778,7 @@ func (e *Engine) buildOPPromptSection(ctx context.Context) string {
 		}
 		b.WriteString("Accessible vaults: " + strings.Join(names, ", ") + "\n")
 	}
-	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential`, and `onepassword_store_item` to inspect item metadata/op:// references and inject credentials at runtime without ever requesting or displaying plaintext secrets.\n")
-	b.WriteString("To fetch authenticated binary attachments or API exports directly into sandbox `/work/in/` (e.g., Gmail PDFs via `gmail.googleapis.com/gmail/v1/users/me/messages/{id}/attachments/{attId}` with `decode_json_base64_field=\"data\"`, Drive files, or GitHub CI log zips) without spawning remote agents, call `http_request_with_credential` with `oauth_server` (e.g. `\"google-gmail\"`, `\"google-workspace\"`) or `alias` and `save_to_sandbox=\"in/<filename>\"`.\n")
-	b.WriteString("For external or internal MCP setup, use `mcp_list`, `mcp_activate`, `mcp_restart`, `mcp_configure` (approval-gated; pass secrets via `op://` in `env_refs`, `header_refs`, or `oauth.client_secret_op_ref`, never plaintext; for official Google Workspace MCPs use `transport: \"http\"` with primary `/mcp/v1` endpoints like `https://gmailmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, or `https://drivemcp.googleapis.com/mcp/v1` — Fleet supports `2026-07-28` form elicitation natively — and `oauth: {\"enabled\":true,\"provider\":\"google\",\"client_id\":\"...\",\"client_secret_op_ref\":\"op://...\",\"scopes\":[...]}`, NOT stdio wrappers like `uvx workspace-mcp`), `mcp_oauth_connect` (attaches an interactive sign-in card in `#chat` whenever OAuth sign-in or re-authorization is needed), and `mcp_test`.\n")
+	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential` (`save_to_sandbox`), and `mcp_configure`/`mcp_oauth_connect` without exposing secrets. Load `skill_read(\"credentials-and-mcp\")` for Google Workspace `/mcp/v1` OAuth & attachment details.\n")
 	return b.String()
 }
 
@@ -820,8 +833,7 @@ func buildGoogleCalendarGuidanceSection(cfg Config) string {
 		return ""
 	}
 	return "\n## Google Calendar Invite Sharing (`fromGmail` Reservations)\n" +
-		"- Google Calendar auto-imported Gmail reservation events (`eventType: \"fromGmail\"`, such as flights and hotels) reject adding external attendees via `update_event` (Google returns an internal error).\n" +
-		"- When asked to share or send calendar invites for travel/reservation events (or when `update_event` fails adding attendees), inspect `eventType` or create shareable calendar invites via `create_event` carrying the original title, start/end times, location, confirmation details, and requested `attendees` (skipping events where the recipient is already organizer or attendee), or email the itinerary via `google-gmail` after activating it.\n"
+		"- Auto-imported Gmail reservations (`eventType: \"fromGmail\"`) reject adding attendees via `update_event`; call `create_event` with the original event details and `attendees` instead (see `skill_read(\"credentials-and-mcp\")`).\n"
 }
 
 func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
@@ -831,11 +843,10 @@ func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
 	var b strings.Builder
 	if lh.WorkerOnline {
 		fmt.Fprintf(&b, "\n## Lighthouse Host Worker (%s, online)\n", lh.Device)
-		fmt.Fprintf(&b, "- `%s` has a local Fleet worker online for lighthouse host operations outside Seatbelt `host_access` (installing/upgrading `brew`/`uv`/`node`/`python` packages, fixing LaunchAgents, troubleshooting stdio MCP binaries) via `fleet_spawn_agent(device=%q, harness=\"agy\", repo_path=\"~\", policy=\"auto\", ...)` (`harness` defaults to `agy` on `%s` unless the user specifies another harness) — call `skill_read(\"lighthouse-self-config\")` before spawning. Always requires explicit user approval.\n", lh.Device, lh.Device, lh.Device)
-		b.WriteString("- Do NOT spawn the lighthouse worker for assistant config/models (`assistant_config_update`), MCP config (`mcp_configure`), quick log/file/status checks (`host_*`), document/data tasks (`sandbox_*`), or normal repo coding (target awake Macs like `laptop`/`office`).\n")
+		fmt.Fprintf(&b, "- Spawn `fleet_spawn_agent(device=%q, harness=\"agy\", repo_path=\"~\", policy=\"auto\")` only for lighthouse installs/services outside `host_access` (never for config, MCP config, or normal repo coding; load `skill_read(\"lighthouse-self-config\")` first).\n", lh.Device)
 	} else {
 		fmt.Fprintf(&b, "\n## Lighthouse Host Worker (%s, offline)\n", lh.Device)
-		fmt.Fprintf(&b, "- `%s`'s local `fleet node` daemon is currently offline; if host package installs or service self-configuration are needed, tell the user they can enable it once with `fleet node install` on `%s` (using Rex or tmux).\n", lh.Device, lh.Device)
+		fmt.Fprintf(&b, "- `%s` daemon is offline; run `fleet node install` on `%s` if host package/service ops are needed.\n", lh.Device, lh.Device)
 	}
 	return b.String()
 }
@@ -843,33 +854,14 @@ func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
 func buildGenerativeUIPromptSection() string {
 	return strings.ReplaceAll(`
 ## Generative UI (~render_a2ui~, ~render_card~ & ~render_widget~)
-- **Strict Tool-Call & Placement Rules:**
-  - ALWAYS call ~render_a2ui~, ~render_card~, or ~render_widget~ as tools — NEVER paste ~~~~render_card~~~~, ~~~~a2ui~~~~, raw JSON, or raw HTML/SVG blocks into Markdown text.
-  - Attached UI always renders **BELOW** your message text (never write "above" or "brief is above").
-  - Write your concise user-facing reply **after** UI tool calls complete so the saved message includes both the text summary and the attached UI.
-- **When to pick which tool:**
-  - **~render_a2ui~ (primary native UI, A2UI v0.9):** Use for ops triage, CI/agent status dashboards, multi-section briefs, tables, comparisons, tabbed views, and interactive forms/filters. Always pass ~title~ and a 1-2 sentence plain-text ~summary~ (used for Discord & notifications; surfaces with inputs/tabs show an "Open in Fleet" link in Discord).
-  - **~render_card~:** Use for simple standalone ~choices~ (~{"choices":[{"label":"...","value":"..."}]}~), ~mcp_oauth~ (prefer ~mcp_oauth_connect~), ~location_opt_in~, or single-purpose ~key_value~ / ~agents~ / ~agenda~ / ~markdown~.
-  - **~render_widget~:** Use ONLY for custom interactive ~<svg>~ or ~<canvas>~ charts/diagrams that native A2UI components cannot express. Do NOT use ~sandbox_exec~ unless the user asked for a downloadable file.
-- **~render_a2ui~ Catalog (A2UI v0.9 flat ~components~ array + optional ~data_model~ with ~{"path":"/x"}~ or ~"@ /x"~ bindings):**
-  - Layout: ~Column~ (~children~), ~Row~ (~children~), ~Card~ (~child~, ~tone~: ~ok|warn|danger|info~), ~List~ (~children~ array or ~{"componentId":"row","path":"/items"}~ template), ~Tabs~ (~tabItems:[{"title":"...","child":"..."}]~), ~Divider~, ~Modal~ (~entryPointChild~, ~contentChild~).
-  - Display: ~Text~ (~text~, ~variant~: ~h1..h5|body|caption|code~, ~markdown~), ~Badge~ (~text~, ~tone~), ~Metric~ (~label~, ~value~, ~delta~, ~tone~), ~Table~ (~columns~, ~rows~, ~rowAction~), ~KeyValue~ (~items:[{"key":"...","value":"..."}]~), ~Icon~ (~name~), ~Image~ (~url~ using ~data:image/...~ or ~/v1/assistant/files/...~ only).
-  - Interactive: ~Button~ (~label~ or ~child~, ~variant~: ~primary|secondary|danger|ghost~, ~action~: ~{"event":{"name":"...","context":{"prompt":"..."}}}~ or ~{"prompt":"..."}~), ~TextField~ (~label~, ~value~ path, ~variant~), ~CheckBox~ (~label~, ~value~ path), ~ChoicePicker~ (~label~, ~options~, ~value~ path, ~variant~), ~Slider~ (~label~, ~value~ path, ~min~, ~max~), ~DateTimeInput~ (~label~, ~value~ path).
-  - Compact example: ~{"title":"CI Status","summary":"main failed on check; 1 session active.","root":"root","data_model":{"ci":{"status":"Failing"}},"components":[{"id":"root","component":"Column","children":["hdr","act"]},{"id":"hdr","component":"Row","children":["m1","b1"]},{"id":"m1","component":"Metric","label":"Branch","value":"main","tone":"danger"},{"id":"b1","component":"Badge","text":"@ /ci/status","tone":"danger"},{"id":"act","component":"Button","label":"Snooze 4h","action":{"prompt":"Snooze github.ci.failed for 4h"}}]}~
-- NEVER build OAuth sign-in buttons, login forms, or external links with ~render_widget~ (its sandboxed iframe blocks popups, external navigation, and ~fetch~); always call ~mcp_oauth_connect~ for MCP OAuth sign-in cards.
-- ~render_widget~ rules (sandboxed iframe, strict CSP ~default-src 'none'~):
-  - Always pass ~summary~ (1-2 plain-text sentences) so Discord and notifications show a clear takeaway with an Open in Fleet link.
-  - Self-contained HTML with inline ~<style>~, ~<svg viewBox="...">~ or ~<canvas>~, and inline ~<script>~ only (never wrap ~html~ in markdown code fences); external URLs/CDNs/Chart.js/D3/Plotly/fonts are blocked and rejected (only ~data:~ images work).
-  - Style with host CSS variables (~--text~, ~--muted~, ~--border~, ~--accent~, ~--surface~) so light and dark themes adapt cleanly.
-  - Add ~data-fleet-action="<prompt text>"~ to clickable elements to send follow-up prompts into ~#chat~; keep layouts mobile-friendly and compact (<= 480px tall).
+- Call ~render_a2ui~ (primary A2UI v0.9 UI), ~render_card~ (~choices~, ~key_value~, ~agents~, ~agenda~, ~markdown~), or ~render_widget~ (inline ~<svg>~/~<canvas>~ HTML under strict CSP using ~--accent~ / ~--text~ / ~--surface~ and ~data-fleet-action~; NEVER raw Markdown fences). UI renders below text; use ~mcp_oauth_connect~ for OAuth sign-in.
+- Load ~skill_read("generative-ui")~ before building multi-component ~render_a2ui~ or ~render_widget~ payloads.
 `, "~", "`")
 }
 
 func buildLocationPromptSection() string {
 	return strings.ReplaceAll(`
 ## User Location & Local Context
-- The active user turn may end with a ~[Client context: ...]~ line showing local time, timezone, device, approximate location (coarse ~1 km by default), and ~home_airports~.
-- Use ~live~ or fresh ~cached~ location for Maps, nearby searches, directions, weather, and local recommendations; use ~home_airports~ (or the nearest airport when traveling) for flight searches. Never claim coarse ~1 km coordinates represent an exact street address.
-- If location is ~unset~, ~stale~, or only ~home_default~ and the user asks a location-dependent question ("near me", directions, local spots, departing flights without an origin), ask if they want to enable location sharing and attach ~render_card(kind="location_opt_in", title="Share approximate location?", data={"reason":"...","follow_up":"..."})~.
+- Turns may end with ~[Client context: ...]~ (local time, device, ~1 km location, ~home_airports~); use ~live~/~cached~ location for nearby lookups or ~home_airports~ for flights. If ~unset~/~stale~/~home_default~ on a local ask, attach ~render_card(kind="location_opt_in")~.
 `, "~", "`")
 }
