@@ -46,6 +46,7 @@ type persistedSession struct {
 	RexSession      string             `json:"rex_session,omitempty"`
 	RexBlock        string             `json:"rex_block,omitempty"`
 	TmuxPane        string             `json:"tmux_pane,omitempty"`
+	RemoteURL       string             `json:"remote_url,omitempty"`
 	ActionSeq       uint64             `json:"action_seq,omitempty"`
 	LastDigest      *agents.TurnDigest `json:"last_digest,omitempty"`
 	TurnCount       int                `json:"turn_count,omitempty"`
@@ -147,6 +148,7 @@ func (d *Daemon) loadPersistedSessions() {
 			rexSession:      s.RexSession,
 			rexBlock:        s.RexBlock,
 			tmuxPane:        s.TmuxPane,
+			remoteURL:       s.RemoteURL,
 			actionSeq:       s.ActionSeq,
 			lastDigest:      cloneTurnDigest(s.LastDigest),
 			turnCount:       s.TurnCount,
@@ -188,6 +190,7 @@ func (d *Daemon) snapshotPersistLocked() (uint64, []byte) {
 			RexSession:      ts.rexSession,
 			RexBlock:        ts.rexBlock,
 			TmuxPane:        ts.tmuxPane,
+			RemoteURL:       ts.remoteURL,
 			ActionSeq:       ts.actionSeq,
 			LastDigest:      cloneTurnDigest(ts.lastDigest),
 			TurnCount:       ts.turnCount,

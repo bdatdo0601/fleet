@@ -14,6 +14,9 @@ export const TOPIC_COLOR_PALETTE = [
 ];
 
 export const TOPIC_COLOR_STORAGE_PREFIX = "fleet_topic_color:";
+export const CHAT_DRAWER_OPEN_STORAGE_KEY = "fleet_chat_drawer_open";
+export const CHAT_DRAWER_TAB_STORAGE_KEY = "fleet_chat_drawer_tab";
+export const DESKTOP_DRAWER_BREAKPOINT = 1100;
 
 function defaultTopicStorage() {
   try {
@@ -21,6 +24,50 @@ function defaultTopicStorage() {
   } catch {
     return null;
   }
+}
+
+/**
+ * Load persisted unified drawer preferences (desktop restores open state; mobile/tablet starts closed).
+ */
+export function loadChatDrawerPrefs(
+  storage = defaultTopicStorage(),
+  viewportWidth = typeof window !== "undefined" ? window.innerWidth : 0,
+) {
+  let tab = "topics";
+  let open = false;
+  if (storage && typeof storage.getItem === "function") {
+    const rawTab = String(storage.getItem(CHAT_DRAWER_TAB_STORAGE_KEY) || "").trim().toLowerCase();
+    if (rawTab === "sessions" || rawTab === "topics") {
+      tab = rawTab;
+    }
+    const rawOpen = String(storage.getItem(CHAT_DRAWER_OPEN_STORAGE_KEY) || "").trim();
+    if (Number(viewportWidth) >= DESKTOP_DRAWER_BREAKPOINT && rawOpen === "1") {
+      open = true;
+    }
+  }
+  return { open, tab };
+}
+
+/**
+ * Persist unified drawer open/closed preference.
+ */
+export function saveChatDrawerOpen(open, storage = defaultTopicStorage()) {
+  const val = open ? "1" : "0";
+  if (storage && typeof storage.setItem === "function") {
+    storage.setItem(CHAT_DRAWER_OPEN_STORAGE_KEY, val);
+  }
+  return val;
+}
+
+/**
+ * Persist unified drawer active tab ("topics" | "sessions").
+ */
+export function saveChatDrawerTab(tab, storage = defaultTopicStorage()) {
+  const norm = String(tab || "").trim().toLowerCase() === "sessions" ? "sessions" : "topics";
+  if (storage && typeof storage.setItem === "function") {
+    storage.setItem(CHAT_DRAWER_TAB_STORAGE_KEY, norm);
+  }
+  return norm;
 }
 
 /**
@@ -355,6 +402,11 @@ export function createTopicsDrawer({
   onMergeTopic,
   onRenameTopic,
   onClose,
+  sessionsPane = null,
+  initialTab = "topics",
+  hideTopicsTab = false,
+  onTabChange = null,
+  onOpenChange = null,
 }) {
   let isOpen = false;
   let showArchived = false;
@@ -365,6 +417,8 @@ export function createTopicsDrawer({
   let mergePickerTopicID = "";
   let renameTopicID = "";
   let draggingTopicID = "";
+  let sessionsBadge = { count: 0, tone: "none" };
+  let activeTab = sessionsPane && (hideTopicsTab || initialTab === "sessions") ? "sessions" : "topics";
 
   const searchIn = el("input", {
     type: "search",
@@ -373,45 +427,167 @@ export function createTopicsDrawer({
     "aria-label": "Filter topics",
   });
   const titleEl = el("strong", { text: "Topics" });
+  const filterWrapEl = el("div", { className: "topics-drawer-filter" }, searchIn);
   const bodyEl = el("div", { className: "topics-drawer-body" });
   const backdrop = el("div", {
     className: "topics-drawer-backdrop hidden",
     onclick: () => setOpen(false),
   });
+
+  const newTopicBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm",
+    text: "+ New",
+    title: "Create a new topic in this channel",
+    onclick: () => onCreateTopic && onCreateTopic(),
+  });
+  const spawnSessionBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm hidden",
+    text: "+ Spawn",
+    title: "Spawn a Fleet agent session",
+    onclick: () => sessionsPane && sessionsPane.onToggleSpawn && sessionsPane.onToggleSpawn(),
+  });
+  const refreshSessionsBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm hidden",
+    text: "↻",
+    title: "Refresh agent sessions",
+    "aria-label": "Refresh agent sessions",
+    onclick: () => sessionsPane && sessionsPane.onRefresh && sessionsPane.onRefresh(),
+  });
+
+  const topicsTabDot = el("span", { className: "topic-dot topic-dot-open hidden" });
+  const topicsTabCount = el("span", { className: "drawer-tab-count hidden" });
+  const sessionsTabDot = el("span", { className: "topic-dot topic-dot-open hidden" });
+  const sessionsTabCount = el("span", { className: "drawer-tab-count hidden" });
+
+  let topicsTabBtn = null;
+  let sessionsTabBtn = null;
+  let headLeftEl = el("div", { className: "actions-row" }, titleEl);
+
+  if (sessionsPane) {
+    topicsTabBtn = el(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        className: `drawer-tab${hideTopicsTab ? " hidden" : ""}`,
+        "aria-selected": "false",
+        onclick: () => setActiveTab("topics"),
+      },
+      topicsTabDot,
+      el("span", { text: "Topics" }),
+      topicsTabCount,
+    );
+    sessionsTabBtn = el(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        className: "drawer-tab",
+        "aria-selected": "false",
+        onclick: () => setActiveTab("sessions"),
+      },
+      sessionsTabDot,
+      el("span", { text: "Sessions" }),
+      sessionsTabCount,
+    );
+    headLeftEl = el(
+      "div",
+      { className: "drawer-tab-bar", role: "tablist", "aria-label": "Drawer sections" },
+      topicsTabBtn,
+      sessionsTabBtn,
+    );
+  }
+
+  const syncTabUI = () => {
+    const onSessions = Boolean(sessionsPane) && activeTab === "sessions";
+    if (topicsTabBtn) {
+      topicsTabBtn.classList.toggle("active", !onSessions);
+      topicsTabBtn.setAttribute("aria-selected", String(!onSessions));
+    }
+    if (sessionsTabBtn) {
+      sessionsTabBtn.classList.toggle("active", onSessions);
+      sessionsTabBtn.setAttribute("aria-selected", String(onSessions));
+    }
+    filterWrapEl.classList.toggle("hidden", onSessions);
+    bodyEl.classList.toggle("hidden", onSessions);
+    if (sessionsPane && sessionsPane.rootEl) {
+      sessionsPane.rootEl.classList.toggle("hidden", !onSessions);
+    }
+    newTopicBtn.classList.toggle("hidden", onSessions);
+    spawnSessionBtn.classList.toggle("hidden", !onSessions);
+    refreshSessionsBtn.classList.toggle("hidden", !onSessions);
+    if (sessionsPane && sessionsPane.isSpawnOpen) {
+      spawnSessionBtn.classList.toggle("active", Boolean(sessionsPane.isSpawnOpen()));
+    }
+  };
+
+  const syncSessionsTabBadge = () => {
+    const count = Number(sessionsBadge.count || 0);
+    const tone = String(sessionsBadge.tone || "none");
+    sessionsTabCount.textContent = count > 0 ? String(count) : "";
+    sessionsTabCount.classList.toggle("hidden", count <= 0);
+    if (tone === "needs") {
+      sessionsTabDot.className = "topic-dot topic-dot-needs";
+    } else if (tone === "running") {
+      sessionsTabDot.className = "topic-dot topic-dot-running";
+    } else if (tone === "open") {
+      sessionsTabDot.className = "topic-dot topic-dot-open";
+    } else {
+      sessionsTabDot.className = "topic-dot hidden";
+    }
+  };
+
+  const syncTopicsTabBadge = () => {
+    const { ongoing } = sortTopicsForDrawer(currentTopics);
+    topicsTabCount.textContent = ongoing.length > 0 ? String(ongoing.length) : "";
+    topicsTabCount.classList.toggle("hidden", ongoing.length === 0);
+    const hasNeeds = ongoing.some((t) => t.attention_state === "needs_user");
+    const hasRunning = ongoing.some((t) => t.attention_state === "running" || t.attention_state === "queued");
+    if (hasNeeds) {
+      topicsTabDot.className = "topic-dot topic-dot-needs";
+    } else if (hasRunning) {
+      topicsTabDot.className = "topic-dot topic-dot-running";
+    } else if (ongoing.length > 0) {
+      topicsTabDot.className = "topic-dot topic-dot-open";
+    } else {
+      topicsTabDot.className = "topic-dot hidden";
+    }
+  };
+
   const drawer = el(
     "aside",
     {
       className: "topics-drawer",
       role: "dialog",
-      "aria-label": "Channel topics",
+      "aria-label": sessionsPane ? "Topics and sessions drawer" : "Channel topics",
       "aria-hidden": "true",
       inert: true,
     },
     el(
       "div",
       { className: "topics-drawer-head" },
-      el("div", { className: "actions-row" }, titleEl),
+      headLeftEl,
       el(
         "div",
-        { className: "actions-row" },
-        el("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "+ New",
-          title: "Create a new topic in this channel",
-          onclick: () => onCreateTopic && onCreateTopic(),
-        }),
+        { className: "actions-row drawer-head-actions" },
+        newTopicBtn,
+        spawnSessionBtn,
+        refreshSessionsBtn,
         el("button", {
           type: "button",
           className: "btn btn-sm",
           text: "×",
-          "aria-label": "Close topics drawer",
+          "aria-label": "Close drawer",
           onclick: () => setOpen(false),
         }),
       ),
     ),
-    el("div", { className: "topics-drawer-filter" }, searchIn),
+    filterWrapEl,
     bodyEl,
+    sessionsPane ? sessionsPane.rootEl : null,
   );
 
   const renderCard = (t) => {
@@ -717,6 +893,27 @@ export function createTopicsDrawer({
     render();
   });
 
+  function setActiveTab(nextTab) {
+    if (!sessionsPane) {
+      activeTab = "topics";
+      syncTabUI();
+      return activeTab;
+    }
+    const target = hideTopicsTab || String(nextTab || "").toLowerCase() === "sessions" ? "sessions" : "topics";
+    const changed = activeTab !== target;
+    activeTab = target;
+    syncTabUI();
+    if (isOpen && activeTab === "sessions" && sessionsPane.onActivate) {
+      sessionsPane.onActivate();
+    } else if (isOpen && activeTab === "topics") {
+      render();
+    }
+    if (changed && onTabChange) {
+      onTabChange(activeTab);
+    }
+    return activeTab;
+  }
+
   function setOpen(next) {
     isOpen = Boolean(next);
     drawer.classList.toggle("open", isOpen);
@@ -727,12 +924,24 @@ export function createTopicsDrawer({
       drawer.setAttribute("inert", "");
     }
     backdrop.classList.toggle("hidden", !isOpen);
+    syncTabUI();
     if (isOpen) {
-      render();
+      if (activeTab === "sessions" && sessionsPane && sessionsPane.onActivate) {
+        sessionsPane.onActivate();
+      } else {
+        render();
+      }
     } else if (onClose) {
       onClose();
     }
+    if (onOpenChange) {
+      onOpenChange(isOpen);
+    }
   }
+
+  syncTabUI();
+  syncSessionsTabBadge();
+  syncTopicsTabBadge();
 
   return {
     drawerEl: drawer,
@@ -740,10 +949,18 @@ export function createTopicsDrawer({
     isOpen: () => isOpen,
     setOpen,
     toggle: () => setOpen(!isOpen),
+    getActiveTab: () => activeTab,
+    setActiveTab,
+    syncActionState: () => syncTabUI(),
+    setSessionsBadge: (next) => {
+      sessionsBadge = next && typeof next === "object" ? next : { count: 0, tone: "none" };
+      syncSessionsTabBadge();
+    },
     update: ({ channel, topics, focusedTopicID }) => {
       currentChannel = channel || currentChannel;
       currentTopics = Array.isArray(topics) ? topics : [];
       currentFocusedID = focusedTopicID || "";
+      syncTopicsTabBadge();
       render();
     },
   };

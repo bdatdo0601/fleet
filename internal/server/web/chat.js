@@ -22,13 +22,21 @@ import {
   createTopicsDrawer,
   filterTopicsForAutocomplete,
   findTopicTrigger,
+  loadChatDrawerPrefs,
   loadTopicToneOverride,
   parseSlashMerge,
   resolveTopicTone,
+  saveChatDrawerOpen,
+  saveChatDrawerTab,
   saveTopicToneOverride,
   sortTopicsForDrawer,
   topicDotClass,
 } from "./chat_topics.js";
+import {
+  createSessionsDrawerPane,
+  formatAskInChatPrompt,
+  summarizeDrawerBadge,
+} from "./chat_sessions.js";
 import {
   DETAIL_VISIBILITY_OPTIONS,
   formatElapsedSince,
@@ -1419,15 +1427,15 @@ export async function renderChat(main, ctx, sub) {
   );
   const topicsBtnDot = el("span", { className: "topic-dot topic-dot-open hidden" });
   const topicsBtnIcon = svgIcon(["M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01"], "chat-topbar-icon");
-  const topicsBtnLabel = el("span", { className: "chat-btn-label", text: "Topics" });
+  const topicsBtnLabel = el("span", { className: "chat-btn-label", text: "Drawer" });
   const topicsBtnCount = el("span", { className: "topics-btn-count hidden" });
   const topicsBtn = el(
     "button",
     {
       type: "button",
-      className: `btn btn-sm btn-ghost chat-topbar-btn topics-toggle-btn${isEventsFeed ? " hidden" : ""}`,
-      title: "Toggle topics drawer (⌘J / Ctrl+J)",
-      "aria-label": "Topics",
+      className: "btn btn-sm btn-ghost chat-topbar-btn topics-toggle-btn",
+      title: "Toggle Topics & Sessions drawer (⌘J / Ctrl+J)",
+      "aria-label": "Topics and Sessions drawer",
       "aria-expanded": "false",
     },
     topicsBtnDot,
@@ -3067,6 +3075,51 @@ export async function renderChat(main, ctx, sub) {
     topicsBtn.setAttribute("aria-expanded", String(open));
   };
 
+  let sessionsListCache = null;
+  const syncDrawerCombinedBadge = () => {
+    const summary = summarizeDrawerBadge({
+      topics: isEventsFeed ? [] : channelTopics,
+      sessions: sessionsListCache,
+      overviewAgents: state.overview && state.overview.agents,
+    });
+    topicsBtn.classList.remove("hidden");
+    topicsBtnCount.textContent = summary.count > 0 ? String(summary.count) : "";
+    topicsBtnCount.classList.toggle("hidden", summary.count === 0);
+    if (summary.tone === "needs") {
+      topicsBtnDot.className = "topic-dot topic-dot-needs";
+    } else if (summary.tone === "running") {
+      topicsBtnDot.className = "topic-dot topic-dot-running";
+    } else if (summary.tone === "open") {
+      topicsBtnDot.className = "topic-dot topic-dot-open";
+    } else {
+      topicsBtnDot.className = "topic-dot hidden";
+    }
+    topicsDrawer.setSessionsBadge({ count: summary.sessionsCount, tone: summary.sessionsTone });
+  };
+
+  const drawerPrefs = loadChatDrawerPrefs(
+    typeof localStorage !== "undefined" ? localStorage : null,
+    typeof window !== "undefined" ? window.innerWidth : 0,
+  );
+
+  const sessionsPane = createSessionsDrawerPane({
+    signal,
+    onAskInChat: async (ag) => {
+      if (typeof window !== "undefined" && window.innerWidth <= 900) {
+        topicsDrawer.setOpen(false);
+        syncTopicsToggleUI();
+      }
+      await sendMessage(formatAskInChatPrompt(ag));
+    },
+    onBadgeChange: ({ sessions: latest }) => {
+      sessionsListCache = latest;
+      syncDrawerCombinedBadge();
+    },
+    onSpawnToggleChange: () => {
+      topicsDrawer.syncActionState();
+    },
+  });
+
   const topicsDrawer = createTopicsDrawer({
     onFocusTopic: (tid) => void setFocusedTopic(tid),
     onCreateTopic: openCreateTopicModal,
@@ -3076,24 +3129,15 @@ export async function renderChat(main, ctx, sub) {
     onMergeTopic: (src, dst) => void mergeTopics(src.id, dst.id),
     onRenameTopic: (t, title) => void patchTopic(t.id, { title }),
     onClose: () => syncTopicsToggleUI(),
+    sessionsPane,
+    initialTab: drawerPrefs.tab,
+    hideTopicsTab: isEventsFeed,
+    onTabChange: (tab) => saveChatDrawerTab(tab),
+    onOpenChange: (open) => saveChatDrawerOpen(open),
   });
 
   const syncFocusAndDrawerUI = () => {
-    const { ongoing } = sortTopicsForDrawer(channelTopics);
-    topicsBtn.classList.toggle("hidden", isEventsFeed);
-    topicsBtnCount.textContent = ongoing.length > 0 ? String(ongoing.length) : "";
-    topicsBtnCount.classList.toggle("hidden", ongoing.length === 0);
-    const hasNeeds = ongoing.some((t) => t.attention_state === "needs_user");
-    const hasRunning = ongoing.some((t) => t.attention_state === "running" || t.attention_state === "queued");
-    if (hasNeeds) {
-      topicsBtnDot.className = "topic-dot topic-dot-needs";
-    } else if (hasRunning) {
-      topicsBtnDot.className = "topic-dot topic-dot-running";
-    } else if (ongoing.length > 0) {
-      topicsBtnDot.className = "topic-dot topic-dot-open";
-    } else {
-      topicsBtnDot.className = "topic-dot hidden";
-    }
+    syncDrawerCombinedBadge();
 
     topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
     if (state.activeChatTopic !== focusedTopicID) {
@@ -4211,6 +4255,11 @@ export async function renderChat(main, ctx, sub) {
     topicsDrawer.drawerEl,
   );
   main.appendChild(shell);
+  syncDrawerCombinedBadge();
+  if (drawerPrefs.open) {
+    topicsDrawer.setOpen(true);
+    syncTopicsToggleUI();
+  }
 
   await loadChannelData({ skipScroll: Boolean(parsedSub.msgId) });
   if (signal && signal.aborted) {
@@ -4242,6 +4291,17 @@ export async function renderChat(main, ctx, sub) {
     document.documentElement.style.setProperty("--vvh", `${Math.round(vh)}px`);
     document.documentElement.style.setProperty("--vvt", `${Math.round(vt)}px`);
     document.documentElement.classList.toggle("kb-open", kbOpen);
+    const ae = typeof document !== "undefined" ? document.activeElement : null;
+    let inDrawer = false;
+    let curNode = ae;
+    while (curNode) {
+      if (curNode === topicsDrawer.drawerEl) {
+        inDrawer = true;
+        break;
+      }
+      curNode = curNode.parentNode;
+    }
+    topicsDrawer.drawerEl.classList.toggle("drawer-kb-active", Boolean(kbOpen && topicsDrawer.isOpen() && inDrawer));
     if (kbOpen) {
       window.scrollTo(0, 0);
     }
@@ -4574,6 +4634,13 @@ export async function renderChat(main, ctx, sub) {
       void refreshChannelsNow();
       return;
     }
+    if (type === "session_progress" || type === "attention_updated") {
+      sessionsPane.handleSSE(type, d);
+      syncDrawerCombinedBadge();
+      if (type === "session_progress") {
+        return;
+      }
+    }
     if (type === "topics_updated") {
       scheduleChannelAttentionRefresh();
       if (d.channel_id === activeChannel) {
@@ -4646,8 +4713,10 @@ export async function renderChat(main, ctx, sub) {
       toast(d.data.error, "error");
     }
   };
+  const onOverviewUpdated = () => syncDrawerCombinedBadge();
   window.addEventListener("fleet-sse", onFleetSSE);
   window.addEventListener("fleet-user-active", emitVisibleChatReceipts);
+  window.addEventListener("fleet-overview-updated", onOverviewUpdated);
 
   const handleWidgetAction = async (rawAction) => {
     const verdict = classifyWidgetAction(rawAction);
@@ -4757,7 +4826,7 @@ export async function renderChat(main, ctx, sub) {
         return;
       }
     }
-    if (!isEventsFeed && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
       topicsDrawer.toggle();
       syncTopicsToggleUI();
@@ -4778,6 +4847,7 @@ export async function renderChat(main, ctx, sub) {
     }
     stopActivityTicker();
     stopVoiceRecording();
+    sessionsPane.destroy();
     clearAllStreams();
     closeTopicPopover();
     unsubOAuth();
@@ -4785,6 +4855,7 @@ export async function renderChat(main, ctx, sub) {
     window.removeEventListener("keydown", onKeyShortcut);
     window.removeEventListener("fleet-sse", onFleetSSE);
     window.removeEventListener("fleet-user-active", emitVisibleChatReceipts);
+    window.removeEventListener("fleet-overview-updated", onOverviewUpdated);
     window.removeEventListener("fleet-online", onFleetOnline);
     window.removeEventListener("message", onWindowMsg);
     window.removeEventListener("fleet-theme-change", syncWidgetThemes);

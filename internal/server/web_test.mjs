@@ -77,6 +77,8 @@ import {
   shouldHandleWidgetBridgeMessage,
 } from "./web/chat_widget_bridge.js";
 import {
+  CHAT_DRAWER_OPEN_STORAGE_KEY,
+  CHAT_DRAWER_TAB_STORAGE_KEY,
   TOPIC_COLOR_PALETTE,
   applyTopicTone,
   canMergeTopics,
@@ -84,13 +86,25 @@ import {
   filterTopicsForAutocomplete,
   findTopicTrigger,
   formatTopicStatusText,
+  loadChatDrawerPrefs,
   loadTopicToneOverride,
   parseSlashMerge,
   resolveTopicTone,
+  saveChatDrawerOpen,
+  saveChatDrawerTab,
   saveTopicToneOverride,
   sortTopicsForDrawer,
   topicToneIndex,
 } from "./web/chat_topics.js";
+import {
+  createSessionsDrawerPane,
+  filterDrawerSessions,
+  formatAskInChatPrompt,
+  formatFollowUpHint,
+  resolveSessionDeepLink,
+  sanitizeExternalHref,
+  summarizeDrawerBadge,
+} from "./web/chat_sessions.js";
 import {
   classifyWorkspaceFile,
   collectWorkspaceTopics,
@@ -3627,4 +3641,322 @@ test("renderInbox dismisses approval card immediately on Approve and SSE approva
       globalThis.fetch = prevFetch;
     }
   });
+});
+
+test("loadChatDrawerPrefs persists open state on desktop and starts tucked away on mobile", () => {
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  assert.deepEqual(loadChatDrawerPrefs(storage, 1280), { open: false, tab: "topics" });
+  saveChatDrawerOpen(true, storage);
+  saveChatDrawerTab("sessions", storage);
+  assert.equal(mem.get(CHAT_DRAWER_OPEN_STORAGE_KEY), "1");
+  assert.equal(mem.get(CHAT_DRAWER_TAB_STORAGE_KEY), "sessions");
+
+  // Desktop (>= 1100px) restores both open and tab; Pixel 10 (412px) starts closed while keeping tab.
+  assert.deepEqual(loadChatDrawerPrefs(storage, 1280), { open: true, tab: "sessions" });
+  assert.deepEqual(loadChatDrawerPrefs(storage, 412), { open: false, tab: "sessions" });
+});
+
+test("unified createTopicsDrawer switches between Topics and Sessions tabs cleanly", async () => {
+  await withMockDOM((doc) => {
+    const sessRoot = doc.createElement("div");
+    sessRoot.className = "sessions-drawer-pane hidden";
+    let activations = 0;
+    let spawnClicks = 0;
+    let tabEvents = [];
+    const drawer = createTopicsDrawer({
+      sessionsPane: {
+        rootEl: sessRoot,
+        onActivate: () => {
+          activations++;
+        },
+        onToggleSpawn: () => {
+          spawnClicks++;
+        },
+        isSpawnOpen: () => false,
+      },
+      initialTab: "topics",
+      onTabChange: (t) => tabEvents.push(t),
+    });
+
+    assert.equal(drawer.getActiveTab(), "topics");
+    assert.equal(sessRoot.classList.contains("hidden"), true);
+    drawer.setOpen(true);
+    assert.equal(activations, 0);
+
+    drawer.setActiveTab("sessions");
+    assert.equal(drawer.getActiveTab(), "sessions");
+    assert.equal(sessRoot.classList.contains("hidden"), false);
+    assert.equal(activations, 1);
+    assert.deepEqual(tabEvents, ["sessions"]);
+
+    const spawnBtn = walkNodes(drawer.drawerEl, (n) => n.tagName === "BUTTON" && n.textContent === "+ Spawn")[0];
+    assert.ok(spawnBtn);
+    assert.equal(spawnBtn.classList.contains("hidden"), false);
+    spawnBtn.click();
+    assert.equal(spawnClicks, 1);
+
+    drawer.setSessionsBadge({ count: 2, tone: "needs" });
+    const tabBtns = walkNodes(drawer.drawerEl, (n) => n.classList && n.classList.contains("drawer-tab"));
+    assert.equal(tabBtns.length, 2);
+    assert.match(tabBtns[1].textContent, /Sessions2/);
+  });
+});
+
+test("deep-link resolver, ask-in-chat prompt, badge summary, follow-up hints, and filters", () => {
+  assert.equal(sanitizeExternalHref("https://claude.ai/code/session_1"), "https://claude.ai/code/session_1");
+  assert.equal(sanitizeExternalHref("ssh://10.213.0.2"), "ssh://10.213.0.2");
+  assert.equal(sanitizeExternalHref("javascript:alert(1)"), "");
+  assert.equal(sanitizeExternalHref("http://insecure.local"), "");
+
+  const claudeWithURL = resolveSessionDeepLink({
+    session_id: "laptop:claude:c1",
+    device: "laptop",
+    harness: "claude",
+    name: "fix-auth",
+    remote_url: "https://claude.ai/code/session_abc",
+    effective_capabilities: { remote_ui: "claude_remote_control" },
+  });
+  assert.equal(claudeWithURL.kind, "web");
+  assert.equal(claudeWithURL.url, "https://claude.ai/code/session_abc");
+
+  const rexLink = resolveSessionDeepLink(
+    {
+      session_id: "mini:antigravity:a1",
+      device: "mini",
+      harness: "antigravity",
+      name: "ui-pass",
+      rex_session: "agy-ui-pass",
+      rex_block: "blk-9",
+      effective_capabilities: { remote_ui: "rex_terminal" },
+    },
+    { mini: "10.213.0.1" },
+  );
+  assert.equal(rexLink.kind, "terminal");
+  assert.equal(rexLink.label, "RexPocket / SSH");
+  assert.equal(rexLink.url, "ssh://10.213.0.1");
+  assert.deepEqual(rexLink.rexTarget, { host: "10.213.0.1", session: "agy-ui-pass", block: "blk-9" });
+  assert.match(rexLink.copyText, /fleet session agy attach ui-pass/);
+
+  const prompt = formatAskInChatPrompt({
+    session_id: "laptop:codex:x1",
+    device: "laptop",
+    harness: "codex",
+    backend: "rex",
+    name: "api-fix",
+    repo: "fleet",
+    branch: "main",
+    state: "idle",
+    summary: "All tests pass",
+  });
+  assert.match(prompt, /laptop\/api-fix/);
+  assert.match(prompt, /fleet@main/);
+  assert.match(prompt, /All tests pass/);
+
+  const summary = summarizeDrawerBadge({
+    topics: [{ id: "t1", status: "ongoing", attention_state: "open" }],
+    sessions: null,
+    overviewAgents: { live: 3, waiting: 1, working: 1 },
+  });
+  assert.deepEqual(summary, { count: 4, tone: "needs", topicsCount: 1, sessionsCount: 3, sessionsTone: "needs" });
+
+  assert.equal(formatFollowUpHint({ live: true, state: "idle", effective_capabilities: { follow_up_idle: { ok: true, via: "codex_queue_resume" } } }).canReply, true);
+  assert.equal(formatFollowUpHint({ live: true, state: "waiting_permission", effective_capabilities: { follow_up_idle: { ok: true } } }).canReply, false);
+
+  const filtered = filterDrawerSessions(
+    [
+      { session_id: "s1", live: true, state: "waiting_permission", name: "auth-fix", repo: "fleet" },
+      { session_id: "s2", live: true, state: "idle", name: "docs", repo: "vault" },
+    ],
+    { stateFilter: "waiting", query: "fleet" },
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].session_id, "s1");
+});
+
+test("createSessionsDrawerPane handles approve, inline reply, quick spawn, immediate Ask in Chat, and live SSE", async () => {
+  await withMockDOM(async (doc) => {
+    const prevFetch = globalThis.fetch;
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const mem = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+    globalThis.window = {
+      innerWidth: 1280,
+      location: { origin: "http://127.0.0.1:7443" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const requests = [];
+    let sessionList = [
+      {
+        session_id: "laptop:codex:s1",
+        device: "laptop",
+        harness: "codex",
+        backend: "rex",
+        name: "build-fix",
+        repo: "fleet",
+        branch: "main",
+        state: "waiting_permission",
+        live: true,
+        waiting_seconds: 12,
+        pending_action: { kind: "permission", tool: "bash", detail: "go test ./...", action_id: "act-1" },
+        effective_capabilities: {
+          remote_ui: "codex_remote_control",
+          remote_approve: { ok: true, via: "codex_app_server" },
+          follow_up_idle: { ok: true, via: "codex_queue_resume" },
+        },
+        updated_at: "2026-12-07T15:00:00Z",
+      },
+      {
+        session_id: "mini:claude:s2",
+        device: "mini",
+        harness: "claude",
+        backend: "rex",
+        name: "ui-polish",
+        repo: "fleet",
+        state: "idle",
+        live: true,
+        last_digest: { turn_number: 2, final_assistant: "Updated drawer styles." },
+        effective_capabilities: {
+          remote_ui: "claude_remote_control",
+          follow_up_idle: { ok: true, via: "claude_uds" },
+        },
+        updated_at: "2026-12-07T14:58:00Z",
+      },
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const jsonResp = (status, data) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(data),
+      });
+      if (method === "GET" && url === "/v1/sessions") {
+        return jsonResp(200, { sessions: sessionList });
+      }
+      if (method === "POST" && url === "/v1/sessions/laptop%3Acodex%3As1/respond") {
+        sessionList = sessionList.map((s) => (s.session_id === "laptop:codex:s1" ? { ...s, state: "working", pending_action: null } : s));
+        return jsonResp(200, { ok: true, decision: body.decision, via: "codex_app_server" });
+      }
+      if (method === "POST" && url === "/v1/sessions/mini%3Aclaude%3As2/follow-up") {
+        return jsonResp(200, { accepted: true, session_id: "mini:claude:s2", via: "claude_uds", mode: "wake_idle" });
+      }
+      if (method === "GET" && url === "/v1/providers") {
+        return jsonResp(200, {
+          config: { default_devices: ["laptop"], default_policy: "auto", default_strategy: "least_agents", devices: { laptop: { workspace_dir: "~/workspace" } } },
+          nodes: [{ device: "laptop", online: true, live_sessions: 1 }],
+        });
+      }
+      if (method === "GET" && url === "/v1/devices") {
+        return jsonResp(200, { devices: [{ name: "laptop", kind: "mac", ip: "10.213.0.2" }] });
+      }
+      if (method === "GET" && url === "/v1/agents/paths") {
+        return jsonResp(200, { paths: [{ device: "laptop", path: "~/workspace/fleet", repo: "fleet", use_count: 5 }], repos: ["fleet"] });
+      }
+      if (method === "POST" && url === "/v1/sessions/spawn") {
+        const spawned = {
+          session_id: "laptop:claude:s3",
+          device: "laptop",
+          harness: "claude",
+          backend: "rex",
+          name: "new-task",
+          repo: "fleet",
+          state: "working",
+          live: true,
+          effective_capabilities: { remote_ui: "claude_remote_control" },
+          updated_at: "2026-12-07T15:01:00Z",
+        };
+        sessionList = [spawned, ...sessionList];
+        return jsonResp(200, { harness: "claude", backend: "rex", session_name: "new-task", target_device: "laptop", session: spawned });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const asked = [];
+      const badges = [];
+      const pane = createSessionsDrawerPane({
+        onAskInChat: async (ag) => asked.push(ag.session_id),
+        onBadgeChange: (b) => badges.push(b),
+      });
+
+      pane.onActivate();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(pane.getSessions().length, 2);
+      assert.equal(badges.at(-1).count, 2);
+      assert.equal(badges.at(-1).tone, "needs");
+
+      // 1-tap Approve on waiting session.
+      const approveBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Approve")[0];
+      assert.ok(approveBtn);
+      approveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(requests.some((r) => r.method === "POST" && r.url === "/v1/sessions/laptop%3Acodex%3As1/respond" && r.body.decision === "approve"));
+
+      // Inline Reply form on idle session must not be clobbered by SSE while textarea is focused.
+      const replyBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Reply")[0];
+      assert.ok(replyBtn);
+      replyBtn.click();
+      const replyForm = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("session-reply-form"))[0];
+      const replyInput = walkNodes(replyForm, (n) => n.tagName === "TEXTAREA")[0];
+      replyInput.focus();
+      replyInput.value = "run make check";
+      pane.handleSSE("session_progress", {
+        data: { session_id: "laptop:codex:s1", state: "working", live: true, live_progress: { phase: "Testing" } },
+      });
+      assert.equal(replyInput.isConnected, true);
+      assert.equal(doc.activeElement, replyInput);
+      (replyForm.listeners.get("submit") || [])[0]({ preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(requests.some((r) => r.method === "POST" && r.url === "/v1/sessions/mini%3Aclaude%3As2/follow-up" && r.body.message === "run make check"));
+
+      // Expand Details and click Ask in Chat.
+      const detailsBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Details ▾")[1];
+      detailsBtn.click();
+      const askBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Ask in Chat")[0];
+      askBtn.click();
+      assert.deepEqual(asked, ["mini:claude:s2"]);
+
+      // Quick Spawn card.
+      pane.onToggleSpawn();
+      await new Promise((r) => setTimeout(r, 0));
+      const spawnForm = walkNodes(pane.rootEl, (n) => n.classList && n.classList.contains("sessions-spawn-card"))[0];
+      assert.ok(spawnForm);
+      const promptArea = walkNodes(spawnForm, (n) => n.tagName === "TEXTAREA")[0];
+      promptArea.value = "fix lint";
+      (spawnForm.listeners.get("submit") || [])[0]({ preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(requests.some((r) => r.method === "POST" && r.url === "/v1/sessions/spawn" && r.body.prompt === "fix lint"));
+      assert.equal(pane.isSpawnOpen(), false);
+      assert.equal(pane.getSessions().length, 3);
+
+      pane.destroy();
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
+
+test("sw.js precaches chat_sessions.js and app.css includes drawer-kb-active rule", () => {
+  const swJS = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
+  assert.ok(swJS.includes('"/assets/chat_sessions.js"'), "expected sw.js APP_SHELL to include chat_sessions.js");
+
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.drawer-kb-active/);
+  assert.match(css, /\.drawer-tab-bar/);
 });

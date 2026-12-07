@@ -760,3 +760,76 @@ printf '%s|%s|%s\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$flat" 
 		t.Fatalf("unexpected /bin/echo args: %v", got)
 	}
 }
+
+func TestExtractClaudeRemoteURLAndReconcileCapture(t *testing.T) {
+	rawANSI := "\x1b[32mRemote Control active\x1b[0m\r\nConnect: \x1b]8;;https://claude.ai/code/session_01AbC_9z\x07https://claude.ai/code/session_01AbC_9z\x1b]8;;\x07\r\n"
+	if got := extractClaudeRemoteURL(rawANSI); got != "https://claude.ai/code/session_01AbC_9z" {
+		t.Fatalf("expected extracted session URL, got %q", got)
+	}
+	if got := extractClaudeRemoteURL("http://claude.ai/code/session_123 https://evil.example/session_123"); got != "" {
+		t.Fatalf("expected non-claude-https URLs ignored, got %q", got)
+	}
+
+	stateDir := t.TempDir()
+	pid := os.Getpid()
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		PIDAliveFn: func(p int) bool {
+			return p == pid
+		},
+		RunCaptureCmdFn: func(_ context.Context, cmd []string) (string, string, int) {
+			if len(cmd) >= 2 && cmd[0] == "rex" && cmd[1] == "capture" {
+				return "\x1b[1mSession:\x1b[0m https://claude.ai/code/session_live42\n", "", 0
+			}
+			return "", "", 1
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:    "claude",
+		Backend:    agents.BackendRex,
+		Event:      "UserPromptSubmit",
+		RawID:      "cl-rc-1",
+		PID:        &pid,
+		CWD:        "/tmp/repo",
+		State:      "working",
+		RexSession: "claude-rc",
+		RexBlock:   "blk-rc",
+	})
+
+	d.Reconcile(t.Context())
+
+	d.mu.Lock()
+	ts := d.sessions["cl-rc-1"]
+	snap := d.toSnapshot(ts)
+	d.mu.Unlock()
+	if snap.RemoteURL != "https://claude.ai/code/session_live42" || snap.RexSession != "claude-rc" || snap.RexBlock != "blk-rc" {
+		t.Fatalf("unexpected reconciled snapshot metadata: %+v", snap)
+	}
+
+	// Restart daemon from stateDir and verify remote_url + rex metadata round-trip.
+	d2, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2.mu.Lock()
+	restored := d2.sessions["cl-rc-1"]
+	d2.mu.Unlock()
+	if restored == nil || restored.remoteURL != "https://claude.ai/code/session_live42" || restored.rexSession != "claude-rc" || restored.rexBlock != "blk-rc" {
+		t.Fatalf("expected remote_url and rex metadata restored from state.json, got %+v", restored)
+	}
+}
