@@ -4877,6 +4877,10 @@ html.view-chat .toast-container {
   padding: 6px 10px;
 }
 
+.work-sandbox-runs .sandbox-run-card {
+  margin-top: 6px;
+}
+
 .sandbox-run-summary {
   display: flex;
   align-items: center;

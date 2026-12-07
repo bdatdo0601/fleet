@@ -3338,6 +3338,7 @@ export async function renderChat(main, ctx, sub) {
     const widgets = Array.isArray(m.widgets) ? m.widgets : [];
     const otherWidgets = [];
     let workSteps = [];
+    const workSandboxRuns = [];
     let workReasoning = "";
     let workNotes = [];
     for (let wi = 0; wi < widgets.length; wi++) {
@@ -3369,6 +3370,10 @@ export async function renderChat(main, ctx, sub) {
         }
         continue;
       }
+      if (!isUser && wKind === "sandbox_run" && wData && typeof wData === "object") {
+        workSandboxRuns.push({ data: wData, title: w.title || "" });
+        continue;
+      }
       if (!isUser && wKind === "reasoning") {
         const rText = typeof wData === "string" ? wData : wData.text || wData.reasoning || "";
         if (rText && String(rText).trim()) {
@@ -3379,9 +3384,11 @@ export async function renderChat(main, ctx, sub) {
       otherWidgets.push({ widget: w, index: wi });
     }
 
-    if (!isUser && (workSteps.length > 0 || workReasoning.trim() || workNotes.length > 0)) {
+    if (!isUser && (workSteps.length > 0 || workSandboxRuns.length > 0 || workReasoning.trim() || workNotes.length > 0)) {
       const timelineNode = renderWorkTimeline({
         steps: workSteps,
+        sandboxRuns: workSandboxRuns,
+        renderSandboxRun: renderSandboxRunCard,
         reasoning: workReasoning,
         notes: workNotes,
         visibility: detailVisibility,

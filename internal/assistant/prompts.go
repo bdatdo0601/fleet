@@ -153,7 +153,7 @@ func (e *Engine) decideLegacyTier(ctx context.Context, cfg Config, cleanText str
 		Criteria: map[string]string{
 			"fast":     "Simple question, greeting, reminder, or single-step status lookup",
 			"balanced": "Normal assistant work, tool orchestration, summarization, or multi-step chat",
-			"frontier": "Complex planning, deep reasoning, architecture design, self-configuration, custom tool/skill authoring, or subtle analysis",
+			"frontier": "Complex planning, deep reasoning, architecture design, self-configuration, custom tool/skill authoring, changing how the Fleet app/chat UI behaves, or subtle analysis",
 		},
 	}})
 	if err != nil {
@@ -219,10 +219,10 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 		questions := []DecisionQuestion{{
 			ID:   "needs_frontier",
 			Type: "noul",
-			Instructions: "Does this turn require a frontier reasoning model (complex architecture, subtle debugging, multi-step planning, self-configuration, MCP/OAuth setup, custom tool or skill authoring, multi-tool orchestration, deep trade-off analysis) " +
+			Instructions: "Does this turn require a frontier reasoning model (complex architecture, subtle debugging, multi-step planning, self-configuration, MCP/OAuth setup, custom tool or skill authoring, requests to change how the Fleet app, chat UI, display, or assistant itself behaves, multi-tool orchestration, deep trade-off analysis) " +
 				"rather than a fast balanced assistant model (routine questions, status checks, simple edits, summarization)?",
 			Criteria: map[string]string{
-				"true":  "Requires deep reasoning, complex planning, architecture design, self-configuration, custom tool/skill authoring, multi-tool orchestration, or subtle analysis",
+				"true":  "Requires deep reasoning, complex planning, architecture design, self-configuration, custom tool/skill authoring, changing how the Fleet app/chat UI behaves, multi-tool orchestration, or subtle analysis",
 				"false": "Routine chat, lookups, greetings, simple tool calls, or straightforward summarization",
 			},
 		}}
@@ -344,7 +344,7 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 		b.WriteString("- **Line 1:** One plain-text summary headline (<= 80 chars, e.g. `Morning briefing: 2 PRs need review`).\n")
 		b.WriteString("- **Body:** At most 8 single-line bullets grouped by topic; omit empty sections. Reply exact `NO_REPLY` if everything is routine.\n")
 	default:
-		b.WriteString("- Lead with the direct answer on line 1 (<= 100 chars when practical) so mobile/watch notifications are immediately clear. Keep routine replies under 5 lines unless asked for depth.\n")
+		b.WriteString("- Lead with the direct answer on line 1 (<= 100 chars); keep routine replies under 5 lines.\n")
 	}
 	return b.String()
 }
@@ -378,10 +378,10 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 			sysStatic.WriteString(cmSection)
 		}
 	}
-	sysStatic.WriteString("\n## Channel & Alerting Discipline\n")
-	sysStatic.WriteString("- `#general` is calm chat + high-signal alerts; `#fleet-ops` is agent debugging/watches/usage/curator triage; `#briefing` is digests/heartbeats; `#events` is raw feed (no reply).\n")
-	sysStatic.WriteString("- Notifications are `opt_in`: call `fleet_notify_job` whenever asked to watch, notify, or summarize periodically. Load `skill_read(\"fleet-ops-routing\")` for watch/handoff, `topic_resolve`, `timer_schedule`, `set_turn_alert`, and `assistant_config_alerts` rules.\n")
-	sysStatic.WriteString("- You ARE the lighthouse coordinator/assistant: call `fleet_agent_transcript(final_only=true)` on ambiguous `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when finished, and `skill_read(\"fleet-session-supervisor\")` when summarizing running work.\n" +
+	sysStatic.WriteString("\n## Channel & Alerting\n")
+	sysStatic.WriteString("- Channels: `#general` (calm user chat), `#fleet-ops` (agent/usage/curator triage), `#briefing` (digests), `#events` (raw feed, no reply).\n")
+	sysStatic.WriteString("- Alerts are `opt_in`: call `fleet_notify_job` when asked to watch/notify; load `skill_read(\"fleet-ops-routing\")` for watch/handoff, `topic_resolve`, `timer_schedule`, `set_turn_alert`, and `assistant_config_alerts`.\n")
+	sysStatic.WriteString("- You ARE the lighthouse coordinator: call `fleet_agent_transcript(final_only=true)` on ambiguous `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` when summarizing active work.\n" +
 		buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
 	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
@@ -667,15 +667,15 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 	var b strings.Builder
 	b.WriteString("\n## Self-Modification\n")
 	if codeMode == CodeModeOnly {
+		b.WriteString("- **You own Fleet:** this chat app, web UI (`internal/server/web/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
-		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.notify_job` (read `self-extension` / `credentials-and-mcp`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_admin.write(...)` -> hot-reloaded `custom.<name>(...)` in `code_exec` (SHA-256 verified).\n")
-		b.WriteString("- Core Fleet code/UI: `fleet.spawn_agent` on an awake Mac against the `fleet` repo.\n")
 	} else {
+		b.WriteString("- **You own Fleet:** this chat app, web UI (`internal/server/web/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
-		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension` / `credentials-and-mcp`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside micro-VM (SHA-256 verified).\n")
-		b.WriteString("- Core Fleet code/UI: `fleet_spawn_agent` on an awake Mac against the `fleet` repo.\n")
 	}
 	var pending []string
 	for _, ct := range customTools {

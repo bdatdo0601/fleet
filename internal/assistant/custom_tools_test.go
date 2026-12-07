@@ -349,9 +349,11 @@ func TestMinimalPromptSelfModParityAndFrontierRouting(t *testing.T) {
 		t.Fatalf("expected minimal static system prompt (< 8500 bytes), got %d bytes", len(sysPrompt))
 	}
 
-	// Must include self-mod ladder, code_only anti-refusal parity, custom tools, and all scaffolded skills.
+	// Must include self-mod ladder, self-ownership anti-refusal, code_only anti-refusal parity, custom tools, and all scaffolded skills.
 	for _, want := range []string{
 		"Self-Modification",
+		"You own Fleet",
+		`NEVER say "the app controls that"`,
 		"NEVER claim a tool is missing because it is absent from top-level schemas",
 		"custom.daily_digest",
 		"synced_tool (unapproved)",
@@ -411,8 +413,8 @@ func TestMinimalPromptSelfModParityAndFrontierRouting(t *testing.T) {
 	if route.Model != cfg.Models.Frontier {
 		t.Fatalf("expected frontier model %q, got %q", cfg.Models.Frontier, route.Model)
 	}
-	if !strings.Contains(capturedQuestions, "self-configuration") || !strings.Contains(capturedQuestions, "custom tool") {
-		t.Fatalf("expected needs_frontier prompt to mention self-configuration and custom tool authoring, got %s", capturedQuestions)
+	if !strings.Contains(capturedQuestions, "self-configuration") || !strings.Contains(capturedQuestions, "custom tool") || !strings.Contains(capturedQuestions, "Fleet app") {
+		t.Fatalf("expected needs_frontier prompt to mention self-configuration, custom tool authoring, and Fleet app/UI changes, got %s", capturedQuestions)
 	}
 }
 
