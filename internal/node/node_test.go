@@ -1298,3 +1298,108 @@ func TestClaudeStopLastAssistantFlushRetryIdlePromptStopFailureAndHookSeq(t *tes
 		t.Fatalf("expected newer UserPromptSubmit not to be clobbered by stale Stop digest, got state=%q digest=%+v", raceSess.state, raceSess.lastDigest)
 	}
 }
+
+func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	pid := 42471
+	tp := filepath.Join(t.TempDir(), "rollout-codex.jsonl")
+	if err := os.WriteFile(tp, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uuid := "01a25176-c156-7b70-8f20-4841856c7d64"
+
+	newDaemon := func(stateSub string) *Daemon {
+		t.Helper()
+		d, err := New(Opts{
+			Device:              "mbpppf2",
+			APIURL:              "http://127.0.0.1:7443",
+			StateDir:            filepath.Join(home, stateSub),
+			DisableCodexAppSrv:  true,
+			DisableStreamTailer: true,
+			ProbeProvidersFn:    agents.DefaultProviderProfiles,
+			PIDAliveFn:          func(int) bool { return true },
+			CheckBgProcsFn:      func(string, int) []string { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.openOutbox()
+		d.mu.Lock()
+		d.out = nil
+		d.mu.Unlock()
+		return d
+	}
+
+	// 1. pid-<pid> arriving AFTER real UUID coalesces into UUID without creating a duplicate session.
+	d := newDaemon("s1")
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "SessionStart",
+		RawID: uuid, PID: &pid, CWD: "/tmp/repo", Transcript: tp, Name: "slack-codex-1", State: "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "PreToolUse",
+		RawID: "pid-42471", PID: &pid, CWD: "/tmp/repo", Transcript: tp, State: "working",
+	})
+
+	d.mu.Lock()
+	count := len(d.sessions)
+	_, hasUUID := d.sessions[uuid]
+	_, hasPID := d.sessions["pid-42471"]
+	d.mu.Unlock()
+	if count != 1 || !hasUUID || hasPID {
+		t.Fatalf("expected pid-42471 to coalesce into UUID session, count=%d hasUUID=%v hasPID=%v", count, hasUUID, hasPID)
+	}
+
+	// 2. Real UUID arriving AFTER pid-<pid> adopts metadata and closes the pid-<pid> row with coalesced_pid_session.
+	d2 := newDaemon("s2")
+	d2.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "UserPromptSubmit",
+		RawID: "pid-42471", PID: &pid, CWD: "/tmp/repo", Transcript: tp, Name: "slack-codex-2", State: "working",
+	})
+	d2.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "SessionStart",
+		RawID: uuid, PID: &pid, CWD: "/tmp/repo", Transcript: tp, State: "working",
+	})
+
+	d2.mu.Lock()
+	count2 := len(d2.sessions)
+	ts2 := d2.sessions[uuid]
+	outbox := append([]agents.NodeFrame(nil), d2.out...)
+	d2.mu.Unlock()
+	if count2 != 1 || ts2 == nil || ts2.name != "slack-codex-2" {
+		t.Fatalf("expected UUID to adopt pid-42471 name, count=%d ts=%+v", count2, ts2)
+	}
+	sawCoalescedClose := false
+	for _, fr := range outbox {
+		if fr.Event != nil && fr.Event.Session.RawID == "pid-42471" && fr.Event.Session.State == "closed" && fr.Event.Session.CloseReason == "coalesced_pid_session" {
+			sawCoalescedClose = true
+		}
+	}
+	if !sawCoalescedClose {
+		t.Fatal("expected coalesced_pid_session close event for pid-42471")
+	}
+
+	// 3. Reconcile cleans up pre-existing persisted pid-* duplicate alongside UUID.
+	d3 := newDaemon("s3")
+	d3.mu.Lock()
+	d3.sessions[uuid] = &trackedSession{
+		harness: "codex", backend: agents.BackendRex, rawID: uuid, pid: &pid,
+		cwd: "/tmp/repo", transcriptPath: tp, state: "working", artifacts: map[string]agents.ArtifactInfo{},
+	}
+	d3.sessions["pid-42471"] = &trackedSession{
+		harness: "codex", backend: agents.BackendRex, rawID: "pid-42471", pid: &pid,
+		cwd: "/tmp/repo", transcriptPath: tp, name: "adopted-name", explicitName: true, state: "working", artifacts: map[string]agents.ArtifactInfo{},
+	}
+	d3.mu.Unlock()
+	d3.Reconcile(t.Context())
+
+	d3.mu.Lock()
+	count3 := len(d3.sessions)
+	ts3 := d3.sessions[uuid]
+	d3.mu.Unlock()
+	if count3 != 1 || ts3 == nil || ts3.name != "adopted-name" {
+		t.Fatalf("expected Reconcile to coalesce pid-42471 into UUID, count=%d ts=%+v", count3, ts3)
+	}
+}

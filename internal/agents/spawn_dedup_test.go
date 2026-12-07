@@ -80,3 +80,91 @@ func TestSpawnDedupLifecycleAndPersistence(t *testing.T) {
 		t.Fatalf("expected original dedupe_key to remain deduplicated after close, got %+v err=%v", gotOrig, err)
 	}
 }
+
+func TestPendingSpawnDedupAndFullExplicitNames(t *testing.T) {
+	hub, err := Open(filepath.Join(t.TempDir(), "agents.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = hub.Close() })
+
+	// 1. Explicit names preserve full 46-char deterministic Slack names without colliding on a 32-char prefix.
+	nameA := "slack-purplefish-c07tcn6eb6e-1796629288-199929"
+	nameB := "slack-purplefish-c07tcn6eb6e-1796629999-888888"
+	sessA, err := hub.ApplyNodeEvent("mbpppf2", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "codex", Backend: BackendRex, RawID: "raw-a",
+			Name: nameA, ExplicitName: true, State: "working",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyNodeEvent A: %v", err)
+	}
+	sessB, err := hub.ApplyNodeEvent("laptop", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "codex", Backend: BackendRex, RawID: "raw-b",
+			Name: nameB, ExplicitName: true, State: "working",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyNodeEvent B: %v", err)
+	}
+	if sessA.Name != nameA || sessB.Name != nameB || sessA.Name == sessB.Name {
+		t.Fatalf("expected full distinct explicit names, got %q and %q", sessA.Name, sessB.Name)
+	}
+	liveA, err := hub.FindLiveSessionsByName("codex", nameA)
+	if err != nil || len(liveA) != 1 || liveA[0].SessionID != sessA.SessionID {
+		t.Fatalf("FindLiveSessionsByName(nameA) = %+v err=%v", liveA, err)
+	}
+
+	// 2. Pending receipt lifecycle: record pending -> lookup -> promote -> pending cannot downgrade -> clear pending only.
+	pendName := "slack-purplefish-c07tcn6eb6e-1796630000-111111"
+	pendRec := SpawnReceipt{
+		TargetDevice: "mbpppf2",
+		Harness:      "codex",
+		Backend:      BackendRex,
+		SessionName:  pendName,
+		RepoPath:     "~/workspace/iron-fillet",
+	}
+	if err := hub.RecordPendingSpawnDedup("purplefish:EvPend", "slack:purplefish:C07TCN6EB6E:1796630000.111111", pendRec); err != nil {
+		t.Fatalf("RecordPendingSpawnDedup: %v", err)
+	}
+	gotPend, err := hub.LookupSpawnDedup("purplefish:EvPend", "")
+	if err != nil || gotPend == nil || !gotPend.Pending || gotPend.TargetDevice != "mbpppf2" {
+		t.Fatalf("expected pending receipt on mbpppf2, got %+v err=%v", gotPend, err)
+	}
+	byName, err := hub.LookupSpawnDedupBySessionName("codex", pendName)
+	if err != nil || byName == nil || !byName.Pending || byName.TargetDevice != "mbpppf2" {
+		t.Fatalf("LookupSpawnDedupBySessionName = %+v err=%v", byName, err)
+	}
+
+	// ClearPendingSpawnDedup removes pending rows.
+	if err := hub.ClearPendingSpawnDedup("purplefish:EvPend", "slack:purplefish:C07TCN6EB6E:1796630000.111111"); err != nil {
+		t.Fatalf("ClearPendingSpawnDedup: %v", err)
+	}
+	if gotCleared, err := hub.LookupSpawnDedup("purplefish:EvPend", "slack:purplefish:C07TCN6EB6E:1796630000.111111"); err != nil || gotCleared != nil {
+		t.Fatalf("expected cleared pending receipt to be nil, got %+v err=%v", gotCleared, err)
+	}
+
+	// Confirm via ConfirmSpawnDedupBySessionName, verify RecordPendingSpawnDedup and ClearPendingSpawnDedup do NOT overwrite/delete confirmed rows.
+	if err := hub.RecordPendingSpawnDedup("purplefish:EvConf", "slack:purplefish:C07TCN6EB6E:1796629288.199929", SpawnReceipt{
+		TargetDevice: "laptop", Harness: "codex", Backend: BackendRex, SessionName: nameA,
+	}); err != nil {
+		t.Fatalf("RecordPendingSpawnDedup 2: %v", err)
+	}
+	if err := hub.ConfirmSpawnDedupBySessionName("codex", nameA, sessA); err != nil {
+		t.Fatalf("ConfirmSpawnDedupBySessionName: %v", err)
+	}
+	if err := hub.RecordPendingSpawnDedup("purplefish:EvConf", "slack:purplefish:C07TCN6EB6E:1796629288.199929", SpawnReceipt{
+		TargetDevice: "laptop", Harness: "codex", Backend: BackendRex, SessionName: nameA,
+	}); err != nil {
+		t.Fatalf("RecordPendingSpawnDedup downgrade attempt: %v", err)
+	}
+	if err := hub.ClearPendingSpawnDedup("purplefish:EvConf", "slack:purplefish:C07TCN6EB6E:1796629288.199929"); err != nil {
+		t.Fatalf("ClearPendingSpawnDedup on confirmed: %v", err)
+	}
+	gotConf, err := hub.LookupSpawnDedup("purplefish:EvConf", "")
+	if err != nil || gotConf == nil || gotConf.Pending || gotConf.SessionID != sessA.SessionID || gotConf.TargetDevice != "mbpppf2" {
+		t.Fatalf("expected confirmed receipt preserved with sessA, got %+v err=%v", gotConf, err)
+	}
+}

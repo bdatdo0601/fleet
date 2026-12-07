@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
@@ -171,6 +172,9 @@ type Fleet struct {
 	ReleaseAnchor    *release.TrustAnchor
 	approveMu        sync.Mutex
 	spawnMu          sync.Mutex
+	dupKillMu        sync.Mutex
+	dupKilling       map[string]bool
+	spawnRPCTimeout  time.Duration
 	IdentifyOverride func(peerIP string) *registry.Device // optional hook for tests
 }
 

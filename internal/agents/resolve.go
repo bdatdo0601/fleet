@@ -185,11 +185,11 @@ func (h *Hub) resolveTitleAndNameLocked(
 		return effTitle, baseName, 1, nil
 	}
 	if name != nil && strings.TrimSpace(*name) != "" {
-		slug := SlugifyName(*name, 5, 32)
-		if slug != "" {
-			if explicitName {
+		if explicitName {
+			if slug := SlugifyName(*name, 10, 64); slug != "" {
 				return effTitle, slug, 0, nil
 			}
+		} else if slug := SlugifyName(*name, 5, 32); slug != "" {
 			uniq, err := h.uniqueAutoNameLocked(q, slug, device, sessionID)
 			return effTitle, uniq, 0, err
 		}

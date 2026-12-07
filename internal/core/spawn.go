@@ -18,7 +18,14 @@ import (
 	"github.com/bdatdo0601/fleet/internal/session"
 )
 
-const nodeRPCTimeout = 20 * time.Second
+const (
+	nodeRPCTimeout      = 20 * time.Second
+	nodeSpawnRPCTimeout = 35 * time.Second
+)
+
+func (f *Fleet) effectiveSpawnRPCTimeout() time.Duration {
+	return cmp.Or(f.spawnRPCTimeout, nodeSpawnRPCTimeout)
+}
 
 // SpawnAgentRequest configures Fleet.SpawnAgent.
 type SpawnAgentRequest struct {
@@ -356,14 +363,155 @@ func isSessionExistsErr(err error) bool {
 	return false
 }
 
-func (f *Fleet) lookupSpawnDedupResult(caller *registry.Device, dedupeKey, messageKey string) (*SpawnAgentResult, error) {
-	if (dedupeKey == "" && messageKey == "") || f.Agents == nil {
-		return nil, nil
+func isUncertainSpawnErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
 	}
-	rec, err := f.Agents.LookupSpawnDedup(dedupeKey, messageKey)
+	if ce, ok := errors.AsType[*agents.CapabilityError](err); ok && ce.Status == http.StatusGatewayTimeout {
+		return true
+	}
+	return false
+}
+
+func choosePrimarySession(live []agents.Session, preferredSID, preferredDevice string) agents.Session {
+	if preferredSID != "" {
+		for _, s := range live {
+			if s.SessionID == preferredSID {
+				return s
+			}
+		}
+	}
+	if preferredDevice != "" {
+		for _, s := range live {
+			if !strings.HasPrefix(s.FullRawID, "pid-") && s.Device == preferredDevice {
+				return s
+			}
+		}
+	}
+	for _, s := range live {
+		if !strings.HasPrefix(s.FullRawID, "pid-") {
+			return s
+		}
+	}
+	return live[0]
+}
+
+func (f *Fleet) killDuplicateSession(ctx context.Context, winner, dup agents.Session) {
+	if dup.Device == winner.Device && dup.PID != nil && winner.PID != nil && *dup.PID > 0 && *dup.PID == *winner.PID {
+		if f.Agents != nil {
+			_ = f.Agents.MarkSessionClosed(dup.SessionID, "coalesced_pid_session")
+		}
+		return
+	}
+	f.dupKillMu.Lock()
+	if f.dupKilling == nil {
+		f.dupKilling = map[string]bool{}
+	}
+	if f.dupKilling[dup.SessionID] {
+		f.dupKillMu.Unlock()
+		return
+	}
+	f.dupKilling[dup.SessionID] = true
+	f.dupKillMu.Unlock()
+	defer func() {
+		f.dupKillMu.Lock()
+		delete(f.dupKilling, dup.SessionID)
+		f.dupKillMu.Unlock()
+	}()
+
+	if f.Broker != nil && f.Broker.IsOnline(dup.Device) {
+		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRPCTimeout)
+		defer cancel()
+		_ = f.Broker.Call(rpcCtx, dup.Device, agents.RPCNodeClose, agents.NodeCloseParams{
+			SessionID: dup.SessionID,
+			Harness:   dup.Harness,
+			Name:      dup.Name,
+			FullRawID: dup.FullRawID,
+			PID:       dup.PID,
+		}, nil)
+	}
+	if f.Agents != nil {
+		_ = f.Agents.MarkSessionClosed(dup.SessionID, "duplicate_spawn")
+	}
+}
+
+func (f *Fleet) killDuplicateSessionsAsync(ctx context.Context, winner agents.Session, live []agents.Session) {
+	for _, dup := range live {
+		if dup.SessionID == winner.SessionID {
+			continue
+		}
+		go f.killDuplicateSession(ctx, winner, dup)
+	}
+}
+
+// ReconcileDuplicateSpawn promotes pending spawn_dedup receipts once a session lands and terminates any duplicate live spawns.
+func (f *Fleet) ReconcileDuplicateSpawn(ctx context.Context, sess agents.Session) {
+	if f.Agents == nil || sess.State == "closed" || strings.TrimSpace(sess.Name) == "" {
+		return
+	}
+	rec, err := f.Agents.LookupSpawnDedupBySessionName(sess.Harness, sess.Name)
 	if err != nil || rec == nil {
-		return nil, err
+		return
 	}
+	live, err := f.Agents.FindLiveSessionsByName(sess.Harness, sess.Name)
+	if err != nil || len(live) == 0 {
+		return
+	}
+	winner := choosePrimarySession(live, rec.SessionID, rec.TargetDevice)
+	if rec.Pending || rec.SessionID == "" {
+		_ = f.Agents.ConfirmSpawnDedupBySessionName(sess.Harness, rec.SessionName, winner)
+	}
+	if len(live) > 1 {
+		f.killDuplicateSessionsAsync(ctx, winner, live)
+	}
+}
+
+func (f *Fleet) dedupResultFromLiveSession(
+	caller *registry.Device,
+	dedupeKey, messageKey, harness, backend, sessName, fallbackRepo string,
+	winner agents.Session,
+	status string,
+	deduplicated bool,
+) (SpawnAgentResult, error) {
+	if !IsAdmin(caller) && winner.Device != caller.Name {
+		return SpawnAgentResult{}, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, winner.Device), http.StatusForbidden)
+	}
+	resolvedRepo := cmp.Or(winner.CWD, fallbackRepo)
+	finalBackend := cmp.Or(winner.Backend, backend)
+	finalName := cmp.Or(winner.Name, sessName)
+	if f.Agents != nil && (dedupeKey != "" || messageKey != "") {
+		_ = f.Agents.RecordSpawnDedup(dedupeKey, messageKey, agents.SpawnReceipt{
+			SessionID:    winner.SessionID,
+			TargetDevice: winner.Device,
+			Harness:      harness,
+			Backend:      finalBackend,
+			SessionName:  finalName,
+			RepoPath:     resolvedRepo,
+			RawID:        winner.FullRawID,
+		})
+	}
+	sCopy := winner
+	return SpawnAgentResult{
+		SessionID:    winner.SessionID,
+		TargetDevice: winner.Device,
+		Harness:      harness,
+		Backend:      finalBackend,
+		SessionName:  finalName,
+		RepoPath:     resolvedRepo,
+		RawID:        winner.FullRawID,
+		Status:       status,
+		WorkerOnline: f.Broker != nil && f.Broker.IsOnline(winner.Device),
+		Deduplicated: deduplicated,
+		Session:      &sCopy,
+	}, nil
+}
+
+func (f *Fleet) buildConfirmedDedupResult(
+	ctx context.Context,
+	caller *registry.Device,
+	rec *agents.SpawnReceipt,
+	normHarness, sessName string,
+) (*SpawnAgentResult, error) {
 	if !IsAdmin(caller) && rec.TargetDevice != caller.Name {
 		return nil, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, rec.TargetDevice), http.StatusForbidden)
 	}
@@ -373,14 +521,29 @@ func (f *Fleet) lookupSpawnDedupResult(caller *registry.Device, dedupeKey, messa
 			storedSess = &s
 		}
 	}
+	if live, lErr := f.Agents.FindLiveSessionsByName(normHarness, cmp.Or(rec.SessionName, sessName)); lErr == nil && len(live) > 0 {
+		winner := choosePrimarySession(live, rec.SessionID, rec.TargetDevice)
+		if len(live) > 1 {
+			f.killDuplicateSessionsAsync(ctx, winner, live)
+		}
+		if rec.SessionID == "" {
+			_ = f.Agents.ConfirmSpawnDedupBySessionName(normHarness, cmp.Or(rec.SessionName, sessName), winner)
+			storedSess = &winner
+		}
+	}
+	sid, rawID := rec.SessionID, rec.RawID
+	if storedSess != nil {
+		sid = cmp.Or(sid, storedSess.SessionID)
+		rawID = cmp.Or(rawID, storedSess.FullRawID)
+	}
 	return &SpawnAgentResult{
-		SessionID:    rec.SessionID,
+		SessionID:    sid,
 		TargetDevice: rec.TargetDevice,
 		Harness:      rec.Harness,
 		Backend:      rec.Backend,
 		SessionName:  rec.SessionName,
 		RepoPath:     rec.RepoPath,
-		RawID:        rec.RawID,
+		RawID:        rawID,
 		Status:       "deduplicated",
 		WorkerOnline: f.Broker != nil && f.Broker.IsOnline(rec.TargetDevice),
 		Deduplicated: true,
@@ -388,27 +551,76 @@ func (f *Fleet) lookupSpawnDedupResult(caller *registry.Device, dedupeKey, messa
 	}, nil
 }
 
-func (f *Fleet) handleSpawnConflict(err error, dedupeKey, messageKey, targetDevice, harness, backend, sessName, resolvedRepo string) (SpawnAgentResult, error) {
+func (f *Fleet) checkExistingSpawnDedup(
+	ctx context.Context,
+	caller *registry.Device,
+	dedupeKey, messageKey, normHarness, harness, backend, sessName, repoPath string,
+) (res *SpawnAgentResult, pendingDevice string, err error) {
+	if (dedupeKey == "" && messageKey == "") || f.Agents == nil {
+		return nil, "", nil
+	}
+	rec, err := f.Agents.LookupSpawnDedup(dedupeKey, messageKey)
+	if err != nil {
+		return nil, "", err
+	}
+	if rec != nil && !rec.Pending {
+		res, cErr := f.buildConfirmedDedupResult(ctx, caller, rec, normHarness, sessName)
+		return res, "", cErr
+	}
+	if rec != nil && rec.Pending {
+		pendingDevice = rec.TargetDevice
+	}
+	if live, lErr := f.Agents.FindLiveSessionsByName(normHarness, sessName); lErr == nil && len(live) > 0 {
+		winner := choosePrimarySession(live, "", pendingDevice)
+		dedupRes, dErr := f.dedupResultFromLiveSession(caller, dedupeKey, messageKey, harness, backend, sessName, repoPath, winner, "deduplicated", true)
+		if dErr != nil {
+			return nil, "", dErr
+		}
+		if len(live) > 1 {
+			f.killDuplicateSessionsAsync(ctx, winner, live)
+		}
+		return &dedupRes, "", nil
+	}
+	return nil, pendingDevice, nil
+}
+
+func (f *Fleet) handleSpawnConflict(ctx context.Context, err error, dedupeKey, messageKey, targetDevice, normHarness, harness, backend, sessName, resolvedRepo string) (SpawnAgentResult, error) {
 	if !isSessionExistsErr(err) {
 		return SpawnAgentResult{}, err
 	}
 	if (dedupeKey != "" || messageKey != "") && f.Agents != nil {
+		var sid, rawID string
+		var storedSess *agents.Session
+		if live, lErr := f.Agents.FindLiveSessionsByName(normHarness, sessName); lErr == nil && len(live) > 0 {
+			winner := choosePrimarySession(live, "", targetDevice)
+			if len(live) > 1 {
+				f.killDuplicateSessionsAsync(ctx, winner, live)
+			}
+			sid = winner.SessionID
+			rawID = winner.FullRawID
+			storedSess = &winner
+		}
 		_ = f.Agents.RecordSpawnDedup(dedupeKey, messageKey, agents.SpawnReceipt{
+			SessionID:    sid,
 			TargetDevice: targetDevice,
 			Harness:      harness,
 			Backend:      backend,
 			SessionName:  sessName,
 			RepoPath:     resolvedRepo,
+			RawID:        rawID,
 		})
 		return SpawnAgentResult{
+			SessionID:    sid,
 			TargetDevice: targetDevice,
 			Harness:      harness,
 			Backend:      backend,
 			SessionName:  sessName,
 			RepoPath:     resolvedRepo,
+			RawID:        rawID,
 			Status:       "deduplicated",
 			WorkerOnline: true,
 			Deduplicated: true,
+			Session:      storedSess,
 		}, nil
 	}
 	return SpawnAgentResult{}, newFleetErr(err.Error(), http.StatusConflict)
@@ -473,6 +685,77 @@ func effectiveSpawnPolicy(cfg agents.RoutingConfig, source, explicit string) str
 	return cfg.EffectivePolicy(explicit)
 }
 
+func (f *Fleet) resolveSpawnTarget(
+	cfg agents.RoutingConfig,
+	scope string,
+	selectDevs []string,
+	strat, repoPath, normHarness, harness, backend string,
+) (targetDevice, resolvedRepo, usedScope, resolvedBackend string, err error) {
+	var onlineMap map[string]bool
+	if f.Broker != nil {
+		onlineMap = f.Broker.OnlineDevices()
+	}
+	targetDevice, resolvedRepo, usedScope, err = agents.SelectTargetDevice(cfg, scope, selectDevs, strat, repoPath, f.Agents, onlineMap)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	if f.Broker == nil || !f.Broker.IsOnline(targetDevice) {
+		return "", "", "", "", &agents.CapabilityError{
+			Code:                  agents.ErrCodeDeviceOffline,
+			Status:                http.StatusServiceUnavailable,
+			Device:                targetDevice,
+			Provider:              normHarness,
+			Backend:               backend,
+			Capability:            "spawn",
+			Reason:                fmt.Sprintf("node %q is offline or asleep (no active fleet node connection)", targetDevice),
+			SupportedAlternatives: []string{"fleet_providers"},
+		}
+	}
+	resolvedBackend = backend
+	if profs, ok := f.Broker.NodeProviders(targetDevice); ok {
+		resolvedBack, capErr := agents.ResolveSpawnBackend(targetDevice, harness, backend, profs)
+		if capErr != nil {
+			return "", "", "", "", capErr
+		}
+		resolvedBackend = resolvedBack
+	}
+	return targetDevice, resolvedRepo, usedScope, resolvedBackend, nil
+}
+
+func (f *Fleet) handleSpawnRPCError(
+	ctx context.Context,
+	caller *registry.Device,
+	err error,
+	dedupeKey, messageKey, usedScope, targetDevice, normHarness, harness, backend, sessName, resolvedRepo string,
+	createRepoDir bool,
+) (SpawnAgentResult, error) {
+	if isSessionExistsErr(err) {
+		return f.handleSpawnConflict(ctx, err, dedupeKey, messageKey, targetDevice, normHarness, harness, backend, sessName, resolvedRepo)
+	}
+	hasDedupKeys := dedupeKey != "" || messageKey != ""
+	if !hasDedupKeys || f.Agents == nil {
+		return SpawnAgentResult{}, err
+	}
+	if isUncertainSpawnErr(err) {
+		if live, lErr := f.Agents.FindLiveSessionsByName(normHarness, sessName); lErr == nil && len(live) > 0 {
+			winner := choosePrimarySession(live, "", targetDevice)
+			if len(live) > 1 {
+				f.killDuplicateSessionsAsync(ctx, winner, live)
+			}
+			_ = f.Agents.SetLastDevice(usedScope, winner.Device)
+			if resolvedRepo != "" && resolvedRepo != "~" && !createRepoDir {
+				_ = f.Agents.RecordPath(winner.Device, resolvedRepo, agents.RepoNameFromPath(resolvedRepo), "spawn", true)
+			}
+			if res, rErr := f.dedupResultFromLiveSession(caller, dedupeKey, messageKey, harness, backend, sessName, resolvedRepo, winner, "launched", false); rErr == nil {
+				return res, nil
+			}
+		}
+		return SpawnAgentResult{}, err
+	}
+	_ = f.Agents.ClearPendingSpawnDedup(dedupeKey, messageKey)
+	return SpawnAgentResult{}, err
+}
+
 // SpawnAgent resolves target device/backend capabilities and launches the session immediately via WS RPC.
 // Offline target nodes fail fast with *agents.CapabilityError (device_offline).
 func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req SpawnAgentRequest) (SpawnAgentResult, error) {
@@ -499,41 +782,36 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 
 	dedupeKey := strings.TrimSpace(req.DedupeKey)
 	messageKey := strings.TrimSpace(req.MessageKey)
-	if dupRes, dErr := f.lookupSpawnDedupResult(caller, dedupeKey, messageKey); dErr != nil {
+	hasDedupKeys := dedupeKey != "" || messageKey != ""
+	normHarness := cmp.Or(func() string { p, _ := agents.NormalizeProvider(harness); return p }(), harness)
+
+	dupRes, pendingDevice, dErr := f.checkExistingSpawnDedup(ctx, caller, dedupeKey, messageKey, normHarness, harness, backend, sessName, repoPath)
+	if dErr != nil {
 		return SpawnAgentResult{}, dErr
-	} else if dupRes != nil {
+	}
+	if dupRes != nil {
 		return *dupRes, nil
 	}
 
-	var onlineMap map[string]bool
-	if f.Broker != nil {
-		onlineMap = f.Broker.OnlineDevices()
+	selectDevs := devs
+	if pendingDevice != "" && slices.Contains(devs, pendingDevice) {
+		selectDevs = []string{pendingDevice}
 	}
-	targetDevice, resolvedRepo, usedScope, err := agents.SelectTargetDevice(cfg, scope, devs, strat, repoPath, f.Agents, onlineMap)
+	targetDevice, resolvedRepo, usedScope, backend, err := f.resolveSpawnTarget(cfg, scope, selectDevs, strat, repoPath, normHarness, harness, backend)
 	if err != nil {
 		return SpawnAgentResult{}, err
 	}
-	if f.Broker == nil || !f.Broker.IsOnline(targetDevice) {
-		return SpawnAgentResult{}, &agents.CapabilityError{
-			Code:                  agents.ErrCodeDeviceOffline,
-			Status:                http.StatusServiceUnavailable,
-			Device:                targetDevice,
-			Provider:              cmp.Or(func() string { p, _ := agents.NormalizeProvider(harness); return p }(), harness),
-			Backend:               backend,
-			Capability:            "spawn",
-			Reason:                fmt.Sprintf("node %q is offline or asleep (no active fleet node connection)", targetDevice),
-			SupportedAlternatives: []string{"fleet_providers"},
-		}
-	}
-	if profs, ok := f.Broker.NodeProviders(targetDevice); ok {
-		resolvedBack, capErr := agents.ResolveSpawnBackend(targetDevice, harness, backend, profs)
-		if capErr != nil {
-			return SpawnAgentResult{}, capErr
-		}
-		backend = resolvedBack
+	if hasDedupKeys && f.Agents != nil {
+		_ = f.Agents.RecordPendingSpawnDedup(dedupeKey, messageKey, agents.SpawnReceipt{
+			TargetDevice: targetDevice,
+			Harness:      harness,
+			Backend:      backend,
+			SessionName:  sessName,
+			RepoPath:     resolvedRepo,
+		})
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, nodeRPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(ctx, f.effectiveSpawnRPCTimeout())
 	defer cancel()
 	var rpcRes agents.NodeSpawnResult
 	if err := f.Broker.Call(rpcCtx, targetDevice, agents.RPCNodeSpawn, agents.NodeSpawnParams{
@@ -546,10 +824,17 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 		Model:         strings.TrimSpace(req.Model),
 		Policy:        effectiveSpawnPolicy(cfg, req.Source, pol),
 	}, &rpcRes); err != nil {
-		return f.handleSpawnConflict(err, dedupeKey, messageKey, targetDevice, harness, backend, sessName, resolvedRepo)
+		return f.handleSpawnRPCError(ctx, caller, err, dedupeKey, messageKey, usedScope, targetDevice, normHarness, harness, backend, sessName, resolvedRepo, createRepoDir)
 	}
 
-	return f.finalizeSpawnResult(dedupeKey, messageKey, usedScope, targetDevice, harness, backend, sessName, resolvedRepo, createRepoDir, rpcRes), nil
+	res := f.finalizeSpawnResult(dedupeKey, messageKey, usedScope, targetDevice, harness, backend, sessName, resolvedRepo, createRepoDir, rpcRes)
+	if hasDedupKeys && f.Agents != nil {
+		if live, lErr := f.Agents.FindLiveSessionsByName(normHarness, res.SessionName); lErr == nil && len(live) > 1 {
+			winner := choosePrimarySession(live, res.SessionID, res.TargetDevice)
+			f.killDuplicateSessionsAsync(ctx, winner, live)
+		}
+	}
+	return res, nil
 }
 
 // FollowUpSession validates effective capabilities and dispatches a follow-up prompt over WS RPC.

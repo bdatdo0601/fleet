@@ -160,7 +160,7 @@ func releaseListenerLock(path string) {
 }
 
 func defaultSpawnFunc(apiBase string) SpawnFunc {
-	hc := &http.Client{Timeout: 30 * time.Second}
+	hc := &http.Client{Timeout: 45 * time.Second}
 	base := strings.TrimRight(apiBase, "/")
 	return func(ctx context.Context, reqBody SpawnRequest) (int, error) {
 		raw, err := json.Marshal(reqBody)
