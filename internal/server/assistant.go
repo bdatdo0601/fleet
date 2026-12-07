@@ -45,10 +45,49 @@ th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--bord
 (() => {
 const root = document.getElementById("root");
 let hasRendered = false;
+let currentTheme = "light";
+let currentToolInput = null;
+let currentToolResult = null;
+let nextRpcId = 1;
+const themeListeners = new Set();
+const pendingRpc = new Map();
 function applyTheme(theme) {
-  if (theme === "dark") document.documentElement.setAttribute("data-theme", "dark");
+  currentTheme = theme === "dark" ? "dark" : "light";
+  if (currentTheme === "dark") document.documentElement.setAttribute("data-theme", "dark");
   else document.documentElement.removeAttribute("data-theme");
+  for (const fn of themeListeners) {
+    try { fn(currentTheme); } catch {}
+  }
+  window.dispatchEvent(new MessageEvent("message", {
+    data: { jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { theme: currentTheme } }
+  }));
 }
+window.fleet = {
+  submit(action, payload, label) {
+    parent.postMessage({ type: "fleet-widget-submit", action: String(action || ""), payload: payload === undefined ? null : payload, label: String(label || "") }, "*");
+  },
+  sendPrompt(text) {
+    parent.postMessage({ type: "fleet-widget-action", action: String(text || "") }, "*");
+  },
+  callTool(name, args) {
+    const id = nextRpcId++;
+    return new Promise((resolve, reject) => {
+      pendingRpc.set(id, { resolve, reject });
+      parent.postMessage({ jsonrpc: "2.0", id, method: "tools/call", params: { name: String(name || ""), arguments: args && typeof args === "object" ? args : {} } }, "*");
+    });
+  },
+  updateContext(context) {
+    const id = nextRpcId++;
+    parent.postMessage({ jsonrpc: "2.0", id, method: "ui/update-model-context", params: context && typeof context === "object" ? context : { content: context } }, "*");
+  },
+  getTheme() { return currentTheme; },
+  getToolInput() { return currentToolInput; },
+  getToolResult() { return currentToolResult; },
+  onThemeChange(fn) {
+    if (typeof fn === "function") themeListeners.add(fn);
+    return () => themeListeners.delete(fn);
+  }
+};
 function sendHeight() {
   const h = Math.max(48, Math.ceil(Math.max(root.scrollHeight, root.getBoundingClientRect().height)));
   parent.postMessage({ type: "fleet-widget-resize", height: h }, "*");
@@ -70,11 +109,20 @@ window.addEventListener("unhandledrejection", (ev) => {
 window.addEventListener("message", (ev) => {
   if (window.self === window.top || ev.source !== window.parent) return;
   if (!ev.data) return;
+  if (ev.data.jsonrpc === "2.0" && ev.data.id !== undefined && ev.data.id !== null && pendingRpc.has(ev.data.id)) {
+    const entry = pendingRpc.get(ev.data.id);
+    pendingRpc.delete(ev.data.id);
+    if (ev.data.error) entry.reject(new Error(ev.data.error.message || "RPC error"));
+    else entry.resolve(ev.data.result);
+    return;
+  }
   if (ev.data.type === "theme") {
     applyTheme(ev.data.theme);
     return;
   }
   if (ev.data.type !== "render") return;
+  if (ev.data.toolInput !== undefined) currentToolInput = ev.data.toolInput;
+  if (ev.data.toolResult !== undefined) currentToolResult = ev.data.toolResult;
   applyTheme(ev.data.theme);
   if (hasRendered) {
     parent.postMessage({ type: "fleet-widget-rendered" }, "*");
@@ -113,6 +161,14 @@ window.addEventListener("message", (ev) => {
     window.dispatchEvent(new Event("load"));
   } catch (err) {
     showWidgetError(err && err.message ? err.message : err);
+  }
+  if (currentToolInput !== null) {
+    window.dispatchEvent(new CustomEvent("fleet:tool-input", { detail: currentToolInput }));
+    window.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: currentToolInput } } }));
+  }
+  if (currentToolResult !== null) {
+    window.dispatchEvent(new CustomEvent("fleet:tool-result", { detail: currentToolResult }));
+    window.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: currentToolResult } }));
   }
   parent.postMessage({ type: "fleet-widget-rendered" }, "*");
   sendHeight();
@@ -174,6 +230,7 @@ func registerAssistantRoutes(
 		return
 	}
 	registerAssistantAdminRoutes(mux, fleet, route)
+	registerAssistantWidgetRoutes(mux, fleet, route)
 	registerAssistantChatRoutes(mux, fleet, route)
 	registerAssistantSkillRoutes(mux, fleet, route)
 	registerAssistantVaultRoutes(mux, fleet, route)
@@ -283,6 +340,13 @@ func registerAssistantAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
 		return nil
 	}))
+}
+
+func registerAssistantWidgetRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /assistant-widget", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if sfd := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))); sfd != "" && sfd != "iframe" {
 			return &core.FleetError{Msg: "widget must be loaded in an iframe", Status: http.StatusForbidden}
@@ -297,6 +361,24 @@ func registerAssistantAdminRoutes(
 		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(assistantWidgetHTML))
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/widget/mcp-call", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			ChannelID   string         `json:"channel_id"`
+			MessageID   int64          `json:"message_id"`
+			WidgetIndex int            `json:"widget_index"`
+			ToolName    string         `json:"tool_name"`
+			Arguments   map[string]any `json:"arguments"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.Assistant.CallWidgetMCPTool(r.Context(), req.ChannelID, req.MessageID, req.WidgetIndex, req.ToolName, req.Arguments)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 		return nil
 	}))
 }

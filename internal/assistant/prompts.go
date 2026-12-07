@@ -853,9 +853,9 @@ func buildLighthouseWorkerPromptSection(lh LighthouseWorkerStatus) string {
 
 func buildGenerativeUIPromptSection() string {
 	return strings.ReplaceAll(`
-## Generative UI (~render_a2ui~, ~render_card~ & ~render_widget~)
-- Call ~render_a2ui~ (primary A2UI v0.9 UI), ~render_card~ (~choices~, ~key_value~, ~agents~, ~agenda~, ~markdown~), or ~render_widget~ (inline ~<svg>~/~<canvas>~ HTML under strict CSP using ~--accent~ / ~--text~ / ~--surface~ and ~data-fleet-action~; NEVER raw Markdown fences). UI renders below text; use ~mcp_oauth_connect~ for OAuth sign-in.
-- Load ~skill_read("generative-ui")~ before building multi-component ~render_a2ui~ or ~render_widget~ payloads.
+## Generative UI
+- Use ~ask_form~ (forms), ~render_card~ (~choices~, ~key_value~, ~agents~, ~agenda~, ~markdown~), ~render_table~, ~render_dashboard~, or ~render_ui~ (~dsl~ or ~intent~+~data~), then ~render_a2ui~/~render_widget~ (CSP, ~--accent~/~--text~/~--surface~, ~window.fleet.submit~/~data-fleet-action~; no raw fences).
+- UI renders below text; use ~mcp_oauth_connect~ for OAuth; load ~skill_read("generative-ui")~ for DSL/widget syntax.
 `, "~", "`")
 }
 

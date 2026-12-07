@@ -1540,3 +1540,103 @@ func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
 		t.Fatalf("PATCH /v1/assistant/topics/{id} clear model unexpected: %d %s", st, string(body))
 	}
 }
+
+func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64          `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "ping_ro",
+							"description": "Read-only ping",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+						{
+							"name":        "mutate_rw",
+							"description": "Write tool",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": false},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"pong": true, "args": req.Params["arguments"]},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	f, srv, _ := setupTestServer(t)
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.MCPServers = []assistant.MCPServerConfig{{
+		Name:           "bridge",
+		Transport:      "http",
+		URL:            mcpSrv.URL,
+		Enabled:        true,
+		ApprovalPolicy: assistant.MCPApprovalPolicyWritesOnly,
+	}}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// /assistant-widget includes window.fleet bridge and MCP Apps lifecycle events.
+	st, _, wb := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /assistant-widget expected 200, got %d", st)
+	}
+	wbStr := string(wb)
+	for _, want := range []string{"window.fleet", "fleet-widget-submit", "ui/notifications/tool-input", "ui/notifications/tool-result"} {
+		if !strings.Contains(wbStr, want) {
+			t.Fatalf("expected /assistant-widget HTML to contain %q", want)
+		}
+	}
+
+	msg, err := f.Assistant.Store().AppendMessage(assistant.Message{
+		ChannelID: "general",
+		Role:      "assistant",
+		Content:   "MCP App",
+		Widgets: []assistant.WidgetPayload{{
+			Kind:  "html",
+			Title: "Ping App",
+			HTML:  "<div>hi</div>",
+			Data:  map[string]any{"mcp_app": true, "server": "bridge", "resource_uri": "ui://bridge/ping"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid read-only tool call returns 200.
+	callBody := fmt.Sprintf(`{"channel_id":"general","message_id":%d,"widget_index":0,"tool_name":"ping_ro","arguments":{"q":"ok"}}`, msg.ID)
+	st, _, respBody := doRawReq(t, srv.URL+"/v1/assistant/widget/mcp-call", http.MethodPost, callBody, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(respBody), `"pong":true`) {
+		t.Fatalf("POST /v1/assistant/widget/mcp-call read-only expected 200, got %d (%s)", st, string(respBody))
+	}
+
+	// Write tool call returns 403.
+	badBody := fmt.Sprintf(`{"channel_id":"general","message_id":%d,"widget_index":0,"tool_name":"mutate_rw","arguments":{}}`, msg.ID)
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/widget/mcp-call", http.MethodPost, badBody, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("POST /v1/assistant/widget/mcp-call write tool expected 403, got %d", st)
+	}
+}

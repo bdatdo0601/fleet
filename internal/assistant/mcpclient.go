@@ -32,6 +32,7 @@ import (
 
 const (
 	mcpMaxHTTPResponseBytes    = 4 * 1024 * 1024
+	mcpAppMaxHTMLBytes         = 512 * 1024
 	mcpProtocolVersion         = "2026-07-28"
 	mcpLegacyProtocolVersion   = "2024-11-05"
 	MCPElicitationApprovalTool = "mcp_elicitation"
@@ -347,6 +348,14 @@ type ExternalTool struct {
 	RequireApproval bool
 	ReadOnly        bool
 	Destructive     bool
+	UIResourceURI   string
+}
+
+// MCPResourceContent represents one text resource read from an MCP server via resources/read.
+type MCPResourceContent struct {
+	URI      string `json:"uri"`
+	MimeType string `json:"mimeType,omitempty"`
+	Text     string `json:"text"`
 }
 
 func mcpToolRequiresApproval(cfg MCPServerConfig, remoteName string, readOnlyHint *bool) bool {
@@ -995,6 +1004,18 @@ func (m *MCPManager) CallToolWithElicitation(ctx context.Context, fullName strin
 	return conn.callToolWithElicitation(ctx, reader, tool.RemoteName, args, requestState, inputResponses)
 }
 
+// ReadResource reads a resource (such as an MCP App ui:// HTML bundle) from a configured server.
+func (m *MCPManager) ReadResource(ctx context.Context, serverName, uri string) (MCPResourceContent, error) {
+	conn, err := m.ensureConn(ctx, strings.TrimSpace(serverName))
+	if err != nil {
+		return MCPResourceContent{}, err
+	}
+	m.mu.Lock()
+	reader := m.reader
+	m.mu.Unlock()
+	return conn.readResource(ctx, reader, uri)
+}
+
 func (c *mcpClientConn) isStarted() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1275,6 +1296,7 @@ func (c *mcpClientConn) handshakeLocked(ctx context.Context, opReader OPReaderFu
 					ReadOnlyHint    *bool `json:"readOnlyHint"`
 					DestructiveHint *bool `json:"destructiveHint"`
 				} `json:"annotations"`
+				Meta map[string]any `json:"_meta"`
 			} `json:"tools"`
 			NextCursor string `json:"nextCursor"`
 		}
@@ -1306,6 +1328,7 @@ func (c *mcpClientConn) handshakeLocked(ctx context.Context, opReader OPReaderFu
 				RequireApproval: mcpToolRequiresApproval(c.cfg, t.Name, readOnlyHint),
 				ReadOnly:        readOnly,
 				Destructive:     destructive,
+				UIResourceURI:   extractUIResourceURIFromMeta(t.Meta),
 			})
 		}
 		if strings.TrimSpace(res.NextCursor) == "" {
@@ -1395,6 +1418,94 @@ func (c *mcpClientConn) callToolHTTP(ctx context.Context, opReader OPReaderFunc,
 		return nil, err
 	}
 	return c.decodeToolCallResult(raw, remoteName, args)
+}
+
+func extractUIResourceURIFromMeta(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	if uiObj, ok := meta["ui"].(map[string]any); ok {
+		if u := strings.TrimSpace(strArg(uiObj, "resourceUri")); strings.HasPrefix(u, "ui://") {
+			return u
+		}
+	}
+	if u := strings.TrimSpace(strArg(meta, "ui/resourceUri")); strings.HasPrefix(u, "ui://") {
+		return u
+	}
+	return ""
+}
+
+func (c *mcpClientConn) readResource(ctx context.Context, opReader OPReaderFunc, uri string) (MCPResourceContent, error) {
+	cleanURI := strings.TrimSpace(uri)
+	if cleanURI == "" {
+		return MCPResourceContent{}, newErr("MCP resource URI is required", http.StatusBadRequest)
+	}
+	if opReader == nil {
+		opReader = defaultOPReader
+	}
+	var (
+		raw json.RawMessage
+		err error
+	)
+	if c.cfg.Transport == "http" {
+		c.mu.Lock()
+		if !c.started {
+			c.mu.Unlock()
+			return MCPResourceContent{}, errors.New("MCP server not running")
+		}
+		httpCli := c.httpClient
+		protoVer := c.effectiveProtocolVersion()
+		stateless := c.useStatelessMeta()
+		c.mu.Unlock()
+
+		params := map[string]any{"uri": cleanURI}
+		if stateless {
+			params["_meta"] = mcpStatelessMeta()
+		}
+		id := c.nextID.Add(1)
+		reqBody := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "resources/read",
+			"params":  params,
+		}
+		raw, err = c.httpCall(ctx, opReader, httpCli, protoVer, stateless, "resources/read", reqBody, id, nil)
+	} else {
+		c.mu.Lock()
+		if !c.started {
+			c.mu.Unlock()
+			return MCPResourceContent{}, errors.New("MCP server not running")
+		}
+		raw, err = c.rpcCallWithHeadersLocked(ctx, opReader, "resources/read", map[string]any{"uri": cleanURI}, nil)
+		c.mu.Unlock()
+	}
+	if err != nil {
+		return MCPResourceContent{}, err
+	}
+	var env struct {
+		Contents []struct {
+			URI      string `json:"uri"`
+			MimeType string `json:"mimeType"`
+			Text     string `json:"text"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return MCPResourceContent{}, fmt.Errorf("parse MCP resources/read result: %w", err)
+	}
+	for _, item := range env.Contents {
+		if strings.TrimSpace(item.Text) == "" {
+			continue
+		}
+		if len(item.Text) > mcpAppMaxHTMLBytes {
+			return MCPResourceContent{}, fmt.Errorf("MCP App resource exceeds %d byte limit", mcpAppMaxHTMLBytes)
+		}
+		return MCPResourceContent{
+			URI:      cmp.Or(strings.TrimSpace(item.URI), cleanURI),
+			MimeType: strings.TrimSpace(item.MimeType),
+			Text:     item.Text,
+		}, nil
+	}
+	return MCPResourceContent{}, newErr(fmt.Sprintf("MCP resource %q returned no text content", cleanURI), http.StatusNotFound)
 }
 
 func (c *mcpClientConn) decodeToolCallResult(raw json.RawMessage, remoteName string, args map[string]any) (any, error) {

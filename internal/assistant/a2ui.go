@@ -227,6 +227,9 @@ func buildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
 		return WidgetPayload{}, newErr(fmt.Sprintf("unsupported a2ui catalogId %q", catalogID), http.StatusBadRequest)
 	}
 	if len(rawComponents) == 0 {
+		if dsl := strArg(args, "dsl"); dsl != "" {
+			return compileUIDSL(dsl, title, summary)
+		}
 		return WidgetPayload{}, newErr("render_a2ui requires a non-empty components array (or updateComponents message)", http.StatusBadRequest)
 	}
 	if len(rawComponents) > a2uiMaxComponents {
@@ -844,7 +847,7 @@ func matchFencedUIBlockOpen(line string) (fenceChar byte, fenceLen int, lang str
 	}
 	tag := strings.ToLower(fields[0])
 	switch tag {
-	case "render_card", "render_a2ui", "a2ui", "render_widget":
+	case "render_card", "render_a2ui", "a2ui", "render_widget", "ui", "openui":
 		return ch, count, tag, true
 	default:
 		return 0, 0, "", false
@@ -896,6 +899,9 @@ func parseRescuedFencedUI(e *Engine, lang, body string) (WidgetPayload, bool) {
 			args = map[string]any{"title": "Interactive Widget", "html": trimmed}
 		}
 		wp, err := buildRenderWidgetPayload(args)
+		return wp, err == nil
+	case "ui", "openui":
+		wp, err := compileUIDSL(trimmed, "Interactive View", "")
 		return wp, err == nil
 	default:
 		return WidgetPayload{}, false

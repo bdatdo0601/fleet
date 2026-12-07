@@ -793,6 +793,32 @@ func (s *Store) ListMessages(channelID string, limit int) ([]Message, error) {
 	return s.ListMessagesByTopic(channelID, "", limit)
 }
 
+// GetMessageWidgets returns the persisted widgets array for a specific message in a channel.
+func (s *Store) GetMessageWidgets(channelID string, msgID int64) ([]WidgetPayload, error) {
+	if msgID <= 0 {
+		return nil, newErr("message_id is required", http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	var raw string
+	err := s.db.QueryRow(`SELECT widgets_json FROM assistant_messages WHERE id = ? AND channel_id = ?`, msgID, cleanCh).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, newErr("message not found", http.StatusNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var widgets []WidgetPayload
+	if err := json.Unmarshal([]byte(raw), &widgets); err != nil {
+		return nil, err
+	}
+	return widgets, nil
+}
+
 // ListContextMessages returns unobserved messages for the active (channel_id, context_epoch).
 func (s *Store) ListContextMessages(channelID string, epoch, limit int) ([]Message, error) {
 	return s.ListTopicContextMessages(channelID, epoch, "", limit)
