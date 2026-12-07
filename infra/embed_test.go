@@ -51,6 +51,10 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 		"wg-quick@wg0",
 		"burst 1024 kbytes",
 		"nf_conntrack_udp_timeout=15",
+		"modprobe nf_conntrack",
+		"sysctl -e --system",
+		"systemctl restart nftables",
+		"systemctl restart wg-quick@wg0",
 	} {
 		if !strings.Contains(LightsailProxyCloudFormationYAML, want) {
 			t.Fatalf("expected Lightsail CloudFormation template to contain %q", want)

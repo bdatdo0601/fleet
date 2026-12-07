@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,9 @@ const (
 	defaultMaxSessions     = 2048
 	defaultIdleTimeout     = 3 * time.Minute
 	defaultReapInterval    = 30 * time.Second
+	defaultHandshakePoll   = 2 * time.Second
+	defaultHandshakeWarn   = 20 * time.Second
+	slowHandshakePoll      = 30 * time.Second
 	maxUDPPacketBytes      = 65535
 	warnThrottleInterval   = 30 * time.Second
 	tunnelReplyWriteTimout = 5 * time.Second
@@ -123,6 +127,16 @@ func runWithReady(ctx context.Context, cfg Config, logf func(string, ...any), re
 	}
 	defer dev.Close()
 
+	monCtx, stopMon := context.WithCancel(ctx)
+	var monWG sync.WaitGroup
+	monWG.Go(func() {
+		monitorWireGuardHandshake(monCtx, dev, endpointAP.String(), defaultHandshakeWarn, defaultHandshakePoll, logf)
+	})
+	defer func() {
+		stopMon()
+		monWG.Wait()
+	}()
+
 	if ready != nil {
 		close(ready)
 	}
@@ -130,6 +144,53 @@ func runWithReady(ctx context.Context, cfg Config, logf func(string, ...any), re
 		cfg.TunnelClientIP, endpointAP, listenAP, cfg.LocalTarget)
 
 	return runUDPForwarder(ctx, tunnelConn, cfg.LocalTarget, defaultForwarderOpts(), logf)
+}
+
+func parseLastHandshakeSec(ipc string) int64 {
+	for line := range strings.SplitSeq(ipc, "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "last_handshake_time_sec="); ok {
+			secs, err := strconv.ParseInt(strings.TrimSpace(after), 10, 64)
+			if err == nil && secs > 0 {
+				return secs
+			}
+		}
+	}
+	return 0
+}
+
+func monitorWireGuardHandshake(ctx context.Context, dev *device.Device, endpoint string, warnAfter, pollInterval time.Duration, logf func(string, ...any)) {
+	if logf == nil || dev == nil {
+		return
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultHandshakePoll
+	}
+	started := time.Now()
+	warned := false
+	timer := time.NewTimer(pollInterval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		ipc, err := dev.IpcGet()
+		if err == nil && parseLastHandshakeSec(ipc) > 0 {
+			logf("proxy: WireGuard handshake established with %s", endpoint)
+			return
+		}
+		nextPoll := pollInterval
+		if !warned && warnAfter > 0 && time.Since(started) >= warnAfter {
+			warned = true
+			logf("proxy: warning: no WireGuard handshake with %s after %s (check Lightsail firewall/UserData or peer keys)", endpoint, warnAfter)
+		}
+		if warned {
+			nextPoll = slowHandshakePoll
+		}
+		timer.Reset(nextPoll)
+	}
 }
 
 type udpSession struct {

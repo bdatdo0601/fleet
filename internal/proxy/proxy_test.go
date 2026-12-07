@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -325,6 +326,18 @@ func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
 		t.Fatalf("expected echo:nebula-ping over WireGuard tunnel, got %q (logs=%s)", gotReply, dumpLogs())
 	}
 
+	// Handshake monitor polls every 2s and logs once last_handshake_time_sec > 0.
+	monDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(monDeadline) {
+		if strings.Contains(dumpLogs(), "WireGuard handshake established") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(dumpLogs(), "WireGuard handshake established") {
+		t.Fatalf("expected handshake established log, got logs=%s", dumpLogs())
+	}
+
 	cancel()
 	select {
 	case err := <-runErrCh:
@@ -457,5 +470,17 @@ func TestForwarderEvictsUnrepliedBeforeVerifiedSession(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for forwarder shutdown")
+	}
+}
+
+func TestParseLastHandshakeSec(t *testing.T) {
+	if got := parseLastHandshakeSec(""); got != 0 {
+		t.Fatalf("empty ipc: got %d, want 0", got)
+	}
+	if got := parseLastHandshakeSec("public_key=abc\nlast_handshake_time_sec=0\n"); got != 0 {
+		t.Fatalf("zero handshake: got %d, want 0", got)
+	}
+	if got := parseLastHandshakeSec("public_key=abc\nlast_handshake_time_sec=1733611100\nlast_handshake_time_nsec=42\n"); got != 1733611100 {
+		t.Fatalf("non-zero handshake: got %d, want 1733611100", got)
 	}
 }
