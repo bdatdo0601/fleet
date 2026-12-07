@@ -1339,10 +1339,6 @@ func (c *mcpClientConn) handshakeLocked(ctx context.Context, opReader OPReaderFu
 	return nil
 }
 
-func (c *mcpClientConn) callTool(ctx context.Context, opReader OPReaderFunc, remoteName string, args map[string]any) (any, error) {
-	return c.callToolWithElicitation(ctx, opReader, remoteName, args, "", nil)
-}
-
 func (c *mcpClientConn) findToolSchemaLocked(remoteName string) map[string]any {
 	for _, t := range c.tools {
 		if t.RemoteName == remoteName {

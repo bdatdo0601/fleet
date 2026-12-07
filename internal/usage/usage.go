@@ -764,24 +764,3 @@ func ReportToLighthouseContext(ctx context.Context, apiURL string, items []agent
 	}
 	return client.CallContext(ctx, api, "POST", "/v1/usage", map[string]any{"usage": items}, 10*time.Second, nil, nil)
 }
-
-// StartPeriodicReporter runs a best-effort background loop reporting harness usage to the lighthouse.
-func StartPeriodicReporter(ctx context.Context, interval time.Duration, apiURL string) {
-	if interval <= 0 {
-		interval = 10 * time.Minute
-	}
-	go func() {
-		timer := time.NewTimer(2 * time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				items := CollectAll(ctx, CollectOpts{})
-				_ = ReportToLighthouseContext(ctx, apiURL, items)
-				timer.Reset(interval)
-			}
-		}
-	}()
-}

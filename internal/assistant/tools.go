@@ -232,10 +232,6 @@ func makeToolSpec(name, desc string, params map[string]any) ToolSpec {
 	}
 }
 
-func (e *Engine) buildToolSpecs(ctx context.Context, channelID, topicID string) []ToolSpec {
-	return e.buildToolSpecsForMode(ctx, channelID, topicID, "")
-}
-
 func (e *Engine) buildToolSpecsForMode(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
 	cfg := e.Config()
 	mode := effectiveCodeMode(cfg, sandboxMode)

@@ -209,10 +209,6 @@ type parsedTopicInput struct {
 	CleanedText   string
 }
 
-func parseTopicInput(text string, topics []Topic, aliases map[string]string) parsedTopicInput {
-	return parseTopicInputWithAliases(text, topics, nil, aliases)
-}
-
 func parseTopicInputWithAliases(text string, topics []Topic, slugAliases, aliases map[string]string) parsedTopicInput {
 	res := parsedTopicInput{CleanedText: strings.TrimSpace(text)}
 	// Strip /new <prompt> if present after leading model/auto-approve directives.

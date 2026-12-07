@@ -1758,10 +1758,6 @@ func shouldSilentMirror(cfg DiscordConfig, proactive EventProactiveConfig, opts 
 	return cfg.PingChannelID != ""
 }
 
-func shouldSendDiscordPing(cfg DiscordConfig, proactive EventProactiveConfig, opts turnOptions, webViewing bool, now time.Time) bool {
-	return shouldSendDiscordPingForTurn(cfg, EventsConfig{Proactive: proactive}, opts, "", nil, webViewing, now)
-}
-
 func shouldSendPingByTriggerSource(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
 	switch opts.TriggerSource {
 	case "web", "chat", "":

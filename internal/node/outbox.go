@@ -76,19 +76,6 @@ func (d *Daemon) prependFullSnapshot(gen uint64) {
 	}
 }
 
-// openOutbox starts a new connection generation whose stream begins with a full snapshot.
-// Frames queued for an earlier connection are discarded.
-func (d *Daemon) openOutbox() uint64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.outSeq++
-	d.outGen = d.outSeq
-	d.outWake = make(chan struct{}, 1)
-	d.out = nil
-	d.enqueueLocked(d.fullSnapshotFrameLocked())
-	return d.outGen
-}
-
 func (d *Daemon) closeOutbox(gen uint64) {
 	d.mu.Lock()
 	if d.outGen == gen {

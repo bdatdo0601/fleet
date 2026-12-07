@@ -779,18 +779,6 @@ func hasSlackBroadcastMention(text string) bool {
 	return strings.Contains(low, "<!here") || strings.Contains(low, "<!channel") || strings.Contains(low, "<!everyone")
 }
 
-func handleAccountEnvelope(
-	ctx context.Context,
-	acct AccountConfig,
-	cfg Config,
-	env socketEnvelope,
-	slack *SlackClient,
-	spawnFn SpawnFunc,
-	publishEventFn EventPublishFunc,
-) (shouldACK bool, err error) {
-	return handleAccountEnvelopeWithTracked(ctx, acct, cfg, env, slack, spawnFn, publishEventFn, nil)
-}
-
 func handleAccountEnvelopeWithTracked(
 	ctx context.Context,
 	acct AccountConfig,
@@ -929,10 +917,6 @@ func isExternalSlackTeam(acct AccountConfig, p eventsAPIPayload) bool {
 		}
 	}
 	return false
-}
-
-func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (events.Event, bool) {
-	return buildSlackSocketEventWithTracked(acct, cfg, p, nil)
 }
 
 func buildSlackDeletedEventWithTracked(

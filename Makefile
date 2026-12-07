@@ -19,7 +19,7 @@ lint:
 	go vet ./...
 	@diff=$$(go fix -diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'go fix ./...' to apply fixes."; exit 1; fi
 	golangci-lint run ./...
-	"$(DEADCODE)" ./cmd/fleet
+	@dc=$$("$(DEADCODE)" ./cmd/fleet ./cmd/release-sign); if [ -n "$$dc" ]; then echo "$$dc"; echo "Remove unreachable functions reported by deadcode."; exit 1; fi
 	@if command -v node >/dev/null 2>&1; then \
 		for f in internal/server/web/*.js; do \
 			[ -f "$$f" ] || continue; \
@@ -41,9 +41,10 @@ build-release-check:
 	out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
 	seq=$$(git show -s --format=%ct HEAD 2>/dev/null || echo 0); \
 	ldflags="$(LDFLAGS) -X github.com/bdatdo0601/fleet/internal/version.ReleaseSeq=$$seq"; \
-	for arch in arm64 amd64; do \
-		CGO_ENABLED=0 GOOS=darwin GOARCH="$$arch" go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-$$arch" ./cmd/fleet; \
-	done; \
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-arm64" ./cmd/fleet & p1=$$!; \
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-amd64" ./cmd/fleet & p2=$$!; \
+	CGO_ENABLED=0 go build -trimpath -o "$$out/release-sign" ./cmd/release-sign & p3=$$!; \
+	wait "$$p1"; wait "$$p2"; wait "$$p3"; \
 	if [ "$$(go env GOOS)" = "darwin" ]; then \
 		"$$out/fleet-darwin-$$(go env GOARCH)" version >/dev/null; \
 	fi

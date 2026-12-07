@@ -709,23 +709,3 @@ func ExecuteCredentialHTTPBytes(
 		Truncated:   truncated,
 	}, secrets, nil
 }
-
-// ExecuteCredentialHTTP resolves a 1Password secret in memory, enforces host allowlisting,
-// sends the HTTP request, and scrubs any echoed secret before returning the response.
-func ExecuteCredentialHTTP(
-	ctx context.Context,
-	cfg Config,
-	reader OPReaderFunc,
-	httpClient *http.Client,
-	reqSpec CredentialHTTPRequest,
-) (map[string]any, error) {
-	res, secrets, err := ExecuteCredentialHTTPBytes(ctx, cfg, reader, httpClient, reqSpec)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"status":       res.Status,
-		"content_type": res.ContentType,
-		"body":         scrubAllSecrets(string(res.Body), secrets),
-	}, nil
-}

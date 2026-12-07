@@ -16,7 +16,6 @@ import (
 	// Register pure-Go SQLite driver for reading Antigravity conversation_summaries.db.
 	_ "modernc.org/sqlite"
 
-	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/transcript"
 )
 
@@ -48,16 +47,6 @@ var (
 	codexIndexCacheMu sync.Mutex
 	codexIndexCache   = map[string]codexIndexCacheEntry{}
 )
-
-// FindSessionTranscript resolves the local transcript file path for a live harness session.
-func FindSessionTranscript(harness, fullRawID, cwd string) string {
-	return transcript.FindSession(harness, fullRawID, cwd)
-}
-
-// ReadTranscriptTail reads up to the last maxItems normalized events from a harness transcript JSONL.
-func ReadTranscriptTail(harness, transcriptPath, cwd string, maxItems int) (string, []agents.TailItem) {
-	return transcript.ReadTail(harness, transcriptPath, cwd, maxItems)
-}
 
 func isRegularFile(path string) bool {
 	fi, err := os.Stat(path)

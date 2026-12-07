@@ -1283,3 +1283,7 @@ func TestTopicTitleLengthLimitsAndUTF8(t *testing.T) {
 		t.Fatalf("expected refined UTF-8 title <= %d valid runes, got %d (%q)", maxRefinedTopicTitleRunes, utf8.RuneCountInString(refinedUTF8), refinedUTF8)
 	}
 }
+
+func parseTopicInput(text string, topics []Topic, aliases map[string]string) parsedTopicInput {
+	return parseTopicInputWithAliases(text, topics, nil, aliases)
+}

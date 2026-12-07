@@ -1,20 +1,13 @@
 package cli
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/release"
-	"github.com/bdatdo0601/fleet/internal/version"
 )
 
 const (
@@ -98,73 +91,17 @@ func cmdReleaseSign(args []string, cio *IO) error {
 	if *dir == "" || *commit == "" || *seq <= 0 || *builtAt == "" {
 		return fmt.Errorf("usage: fleet release sign --dir DIR --commit SHA --seq UNIX_TIME --built-at RFC3339 (keys in $%s and $%s)", releaseSigningKeyEnv, releaseMLDSASigningKeyEnv)
 	}
-	priv, err := release.ParsePrivateKey(os.Getenv(releaseSigningKeyEnv))
+	m, err := release.SignDir(release.SignDirOptions{
+		Dir:        *dir,
+		Commit:     *commit,
+		Seq:        *seq,
+		BuiltAt:    *builtAt,
+		Ed25519Key: os.Getenv(releaseSigningKeyEnv),
+		MLDSAKey:   os.Getenv(releaseMLDSASigningKeyEnv),
+	})
 	if err != nil {
-		return fmt.Errorf("%s: %w", releaseSigningKeyEnv, err)
-	}
-	mldsaPriv, err := release.ParseMLDSAPrivateKey(os.Getenv(releaseMLDSASigningKeyEnv))
-	if err != nil {
-		return fmt.Errorf("%s: %w", releaseMLDSASigningKeyEnv, err)
-	}
-	m := release.Manifest{
-		Schema:    release.SchemaVersion,
-		Version:   version.Version,
-		Commit:    strings.TrimSpace(*commit),
-		Seq:       *seq,
-		BuiltAt:   strings.TrimSpace(*builtAt),
-		Artifacts: map[string]release.Artifact{},
-	}
-	for _, arch := range []string{"arm64", "amd64"} {
-		name := "fleet-darwin-" + arch
-		a, err := describeArtifact(filepath.Join(*dir, name))
-		if err != nil {
-			return err
-		}
-		m.Artifacts[release.FleetArtifactKey("darwin", arch)] = a
-	}
-	if err := m.Validate(); err != nil {
-		return err
-	}
-	mBytes, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	mBytes = append(mBytes, '\n')
-	sig := release.Sign(mBytes, priv)
-	mldsaSig, err := release.SignMLDSA(mBytes, mldsaPriv)
-	if err != nil {
-		return err
-	}
-	pub, _ := priv.Public().(ed25519.PublicKey)
-	if _, err := release.VerifyWithKeys(mBytes, sig, mldsaSig, nil); err != nil {
-		return fmt.Errorf("signed manifest does not verify against internal/release/trust.json (ed25519=%s mldsa=%s): %w",
-			base64.StdEncoding.EncodeToString(pub),
-			base64.StdEncoding.EncodeToString(mldsaPriv.PublicKey().Bytes()),
-			err)
-	}
-	if err := os.WriteFile(filepath.Join(*dir, release.ManifestFile), mBytes, 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(*dir, release.SignatureFile), []byte(sig+"\n"), 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(*dir, release.MLDSASignatureFile), []byte(mldsaSig+"\n"), 0o644); err != nil {
 		return err
 	}
 	cio.printf("signed release %s (seq %d) in %s\n", m.ShortCommit(), m.Seq, *dir)
 	return nil
-}
-
-func describeArtifact(path string) (release.Artifact, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return release.Artifact{}, err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return release.Artifact{}, err
-	}
-	return release.Artifact{File: filepath.Base(path), SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}, nil
 }
