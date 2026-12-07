@@ -828,6 +828,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 			ContextEpoch: ch.ContextEpoch,
 			Title:        makeInitialTopicTitle(parent.Content, e.Config().Models.Aliases),
 			Summary:      truncateText(parent.Content, 160),
+			Model:        strings.TrimSpace(opts.ModelOverride),
 			Status:       TopicStatusOngoing,
 		}); cErr == nil {
 			_ = e.store.SetMessageTopic(parent.ID, created.ID)
@@ -843,6 +844,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 			ContextEpoch: ch.ContextEpoch,
 			Title:        makeInitialTopicTitle(content, e.Config().Models.Aliases),
 			Summary:      truncateText(content, 160),
+			Model:        strings.TrimSpace(opts.ModelOverride),
 			Status:       TopicStatusOngoing,
 		})
 		if err != nil {
@@ -1808,6 +1810,7 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		ContextEpoch: ch.ContextEpoch,
 		Title:        makeInitialTopicTitle(userText, cfg.Models.Aliases),
 		Summary:      truncateText(cleanText, 160),
+		Model:        strings.TrimSpace(ev.ModelOverride),
 		Status:       TopicStatusOngoing,
 	}); err == nil {
 		return created.ID, created.Title, cls.ReferencedTopicIDs, cls.FrontierProb, false

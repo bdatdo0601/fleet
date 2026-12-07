@@ -12,6 +12,8 @@ import {
   openModal,
   renderKanbanBoard,
   renderViewToggle,
+  resolveRouteSection,
+  shouldSkipAutoRefresh,
   state,
 } from "./web/lib.js";
 import {
@@ -30,6 +32,7 @@ import {
   setA2UIPointer,
 } from "./web/chat_a2ui.js";
 import {
+  channelModelStorageKey,
   classifyChatComposerKey,
   classifyStreamStatusDot,
   classifyWidgetAction,
@@ -49,7 +52,9 @@ import {
   renderToolStepsDisclosure,
   renderWidgetNode,
   resolveInitialFocusedTopic,
+  resolveSelectedModelForView,
   scrollMessageIntoContainer,
+  setModelSelectValue,
   shouldHandleWidgetActionMessage,
 } from "./web/chat.js";
 import {
@@ -2284,7 +2289,9 @@ test("inbox approval actions, waiting-session buttons, and SSE/badge sync", () =
 
   const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
   assert.ok(appJS.includes("fleet-overview-refresh"), "expected app.js to listen for fleet-overview-refresh");
-  assert.ok(appJS.includes('section === "inbox"'), "expected app.js setAutoRefresh to skip tearing down inbox");
+  assert.ok(appJS.includes("shouldSkipAutoRefresh"), "expected app.js setAutoRefresh to use shouldSkipAutoRefresh");
+  const libJS = fs.readFileSync(new URL("./web/lib.js", import.meta.url), "utf8");
+  assert.ok(libJS.includes('section === "inbox"'), "expected lib.js shouldSkipAutoRefresh to skip tearing down inbox");
 });
 
 test("notify jobs helpers, UI rendering, service worker cache, and opt-in settings", async () => {
@@ -2356,4 +2363,97 @@ test("notify jobs helpers, UI rendering, service worker cache, and opt-in settin
   const settingsJS = fs.readFileSync(new URL("./web/chat_settings.js", import.meta.url), "utf8");
   assert.ok(settingsJS.includes('"opt_in"'), "expected chat_settings.js to expose opt_in policy");
   assert.ok(settingsJS.includes("#inbox/notify"), "expected chat_settings.js to link to #inbox/notify");
+});
+
+test("auto-refresh route resolution skips root chat view and online reconnect preserves chat", () => {
+  assert.equal(resolveRouteSection("", "", true), "chat");
+  assert.equal(resolveRouteSection("", "", false), "overview");
+  assert.equal(resolveRouteSection("", "chat", false), "chat");
+  assert.equal(resolveRouteSection("overview", "chat", true), "overview");
+
+  assert.equal(shouldSkipAutoRefresh("chat"), true);
+  assert.equal(shouldSkipAutoRefresh("inbox"), true);
+  assert.equal(shouldSkipAutoRefresh("skills"), true);
+  assert.equal(shouldSkipAutoRefresh("system"), true);
+  assert.equal(shouldSkipAutoRefresh("slacker"), true);
+  assert.equal(shouldSkipAutoRefresh("memory", "curator"), true);
+  assert.equal(shouldSkipAutoRefresh("agents", "messages"), true);
+  assert.equal(shouldSkipAutoRefresh("agents", "routing"), true);
+  assert.equal(shouldSkipAutoRefresh("overview"), false);
+  assert.equal(shouldSkipAutoRefresh("devices"), false);
+  assert.equal(shouldSkipAutoRefresh("agents", ""), false);
+
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appJS.includes("resolveRouteSection(hashSection, state.route, state.isAdmin)"), "expected app.js to resolve empty hash to effective route");
+  assert.ok(appJS.includes("fleet-online"), "expected app.js online listener to dispatch fleet-online instead of tearing down chat");
+});
+
+test("per-topic model persistence helpers, custom select options, and drawer badge", async () => {
+  const storeMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+  fakeStorage.setItem(channelModelStorageKey("general"), "anthropic/claude-sonnet-5.5");
+
+  const topicMap = new Map([
+    ["top-1", { id: "top-1", model: "google/gemini-4-neon" }],
+    ["top-2", { id: "top-2", model: "" }],
+  ]);
+
+  assert.equal(
+    resolveSelectedModelForView({ focusedTopicID: "top-1", topicByID: topicMap, channelId: "general", storage: fakeStorage }),
+    "google/gemini-4-neon",
+  );
+  assert.equal(
+    resolveSelectedModelForView({ focusedTopicID: "top-2", topicByID: topicMap, channelId: "general", storage: fakeStorage }),
+    "",
+  );
+  assert.equal(
+    resolveSelectedModelForView({ focusedTopicID: "top-missing", topicByID: topicMap, channelId: "general", storage: fakeStorage }),
+    "",
+  );
+  assert.equal(
+    resolveSelectedModelForView({ focusedTopicID: "", topicByID: topicMap, channelId: "general", storage: fakeStorage }),
+    "anthropic/claude-sonnet-5.5",
+  );
+
+  await withMockDOM(() => {
+    const sel = el(
+      "select",
+      null,
+      el("option", { value: "", text: "Default" }),
+      el("option", { value: "auto", text: "Auto" }),
+      el("option", { value: "google/gemini-4-neon", text: "Gemini 4 Neon" }),
+    );
+    setModelSelectValue(sel, "google/gemini-4-neon");
+    assert.equal(sel.value, "google/gemini-4-neon");
+    assert.equal(sel.children.length, 3);
+
+    // Custom slug not in built-in list adds a temporary option.
+    setModelSelectValue(sel, "xai/grok-5-custom");
+    assert.equal(sel.value, "xai/grok-5-custom");
+    assert.equal(sel.children.length, 4);
+    assert.equal(sel.children[3].dataset.customModel, "1");
+    assert.equal(sel.children[3].textContent, "grok-5-custom");
+
+    // Switching back to built-in or empty cleans up the temporary option.
+    setModelSelectValue(sel, "auto");
+    assert.equal(sel.value, "auto");
+    assert.equal(sel.children.length, 3);
+
+    setModelSelectValue(sel, "xai/grok-5-custom");
+    assert.equal(sel.children.length, 4);
+    setModelSelectValue(sel, "");
+    assert.equal(sel.value, "");
+    assert.equal(sel.children.length, 3);
+
+    const drawer = createTopicsDrawer({});
+    drawer.update({
+      channel: "general",
+      topics: [{ id: "top-1", slug: "dns-fix", title: "DNS Fix", status: "ongoing", model: "google/gemini-4-neon", updated_at: new Date().toISOString() }],
+      focusedTopicID: "top-1",
+    });
+    assert.ok(drawer.drawerEl.textContent.includes("gemini-4-neon"), "expected topic card meta to show saved topic model");
+  });
 });

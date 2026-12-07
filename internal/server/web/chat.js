@@ -258,6 +258,64 @@ export function formatModelOverrideLabel(modelValue) {
 }
 
 /**
+ * LocalStorage key for the channel-level (unified view) model selection.
+ */
+export function channelModelStorageKey(channelId) {
+  return `fleet_chat_model:${channelId}`;
+}
+
+/**
+ * Resolve the model override value that should be active for the current topic or unified view.
+ */
+export function resolveSelectedModelForView({ focusedTopicID = "", topicByID = null, channelId = "", storage = null } = {}) {
+  if (focusedTopicID) {
+    const top = topicByID && typeof topicByID.get === "function" ? topicByID.get(focusedTopicID) : null;
+    if (top) {
+      return String(top.model || "").trim();
+    }
+    return "";
+  }
+  if (storage && typeof storage.getItem === "function" && channelId) {
+    return String(storage.getItem(channelModelStorageKey(channelId)) || "").trim();
+  }
+  return "";
+}
+
+/**
+ * Set a <select> element's value, adding or cleaning up a temporary custom model <option> as needed.
+ */
+export function setModelSelectValue(selectEl, value) {
+  if (!selectEl) {
+    return;
+  }
+  const val = String(value || "").trim();
+  const options = Array.from(selectEl.children || []);
+  const getOptVal = (opt) =>
+    opt && typeof opt.getAttribute === "function" && opt.hasAttribute("value") ? opt.getAttribute("value") || "" : String((opt && opt.value) || "");
+  let customOpt = null;
+  let hasBuiltinMatch = false;
+  for (const opt of options) {
+    if (opt && opt.dataset && opt.dataset.customModel === "1") {
+      customOpt = opt;
+    } else if (getOptVal(opt) === val) {
+      hasBuiltinMatch = true;
+    }
+  }
+  if (!val || hasBuiltinMatch) {
+    if (customOpt) {
+      customOpt.remove();
+    }
+  } else if (customOpt) {
+    customOpt.setAttribute("value", val);
+    customOpt.value = val;
+    customOpt.textContent = shortModelName(val);
+  } else {
+    selectEl.appendChild(el("option", { value: val, text: shortModelName(val), dataset: { customModel: "1" } }));
+  }
+  selectEl.value = val;
+}
+
+/**
  * Classify SSE stream status into compact indicator dot and optional status-bar banner props.
  */
 export function classifyStreamStatusDot(statusText) {
@@ -1419,13 +1477,14 @@ export async function renderChat(main, ctx, sub) {
     ),
     el("span", { text: "Assistant Settings" }),
   );
+  const modelLabelEl = el("div", { className: "chat-more-label", text: "Model" });
   const moreMenuEl = el(
     "div",
     { className: "chat-more-menu hidden", role: "menu", "aria-label": "Chat options" },
     el(
       "div",
       { className: `chat-more-section${isEventsFeed ? " hidden" : ""}` },
-      el("div", { className: "chat-more-label", text: "Model" }),
+      modelLabelEl,
       modelSelect,
     ),
     el("div", { className: `chat-more-divider${isEventsFeed ? " hidden" : ""}` }),
@@ -1446,14 +1505,6 @@ export async function renderChat(main, ctx, sub) {
     }
     syncStatusBarVisibility();
   };
-  modelSelect.addEventListener("change", () => {
-    syncModelOverrideUI();
-    closeMoreMenu();
-  });
-  modelOverridePill.addEventListener("click", () => {
-    modelSelect.value = "";
-    syncModelOverrideUI();
-  });
   moreBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();
     closeActionsMenu();
@@ -1530,6 +1581,69 @@ export async function renderChat(main, ctx, sub) {
   } else if (!isEventsFeed && parsedSub.topicId) {
     localStorage.setItem(`fleet_chat_topic:${activeChannel}`, parsedSub.topicId);
   }
+  let topicModelPatchSeq = 0;
+  const pendingTopicModelPatch = new Map();
+  const syncModelSelectForActiveView = () => {
+    const nextModel = resolveSelectedModelForView({
+      focusedTopicID,
+      topicByID,
+      channelId: activeChannel,
+      storage: localStorage,
+    });
+    setModelSelectValue(modelSelect, nextModel);
+    modelLabelEl.textContent = focusedTopicID ? "Topic Model" : "Model";
+    modelOverridePill.title = focusedTopicID ? "Saved model for this topic — click to reset to default" : "Active model override — click to reset to default";
+    syncModelOverrideUI();
+  };
+  const applyModelSelection = async (nextRaw) => {
+    const nextModel = String(nextRaw || "").trim();
+    setModelSelectValue(modelSelect, nextModel);
+    syncModelOverrideUI();
+    if (focusedTopicID) {
+      const tid = focusedTopicID;
+      const seq = ++topicModelPatchSeq;
+      pendingTopicModelPatch.set(tid, { seq, model: nextModel });
+      if (topicByID.has(tid)) {
+        topicByID.get(tid).model = nextModel;
+        topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+      }
+      try {
+        const res = await api("PATCH", `/v1/assistant/topics/${encodeURIComponent(tid)}`, { model: nextModel });
+        const curPending = pendingTopicModelPatch.get(tid);
+        if (curPending && curPending.seq === seq) {
+          pendingTopicModelPatch.delete(tid);
+          if (res && res.topic && topicByID.has(tid)) {
+            topicByID.get(tid).model = res.topic.model || "";
+            topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+          }
+          if (focusedTopicID === tid) {
+            syncModelSelectForActiveView();
+          }
+        }
+      } catch (err) {
+        const curPending = pendingTopicModelPatch.get(tid);
+        if (curPending && curPending.seq === seq) {
+          pendingTopicModelPatch.delete(tid);
+          toast(err.message, "error");
+          void loadChannelData();
+        }
+      }
+      return;
+    }
+    if (nextModel) {
+      localStorage.setItem(channelModelStorageKey(activeChannel), nextModel);
+    } else {
+      localStorage.removeItem(channelModelStorageKey(activeChannel));
+    }
+  };
+  modelSelect.addEventListener("change", () => {
+    void applyModelSelection(modelSelect.value);
+    closeMoreMenu();
+  });
+  modelOverridePill.addEventListener("click", () => {
+    void applyModelSelection("");
+  });
+  syncModelSelectForActiveView();
   const clearDeepLinkHash = () => {
     if (
       typeof window !== "undefined" &&
@@ -2645,6 +2759,7 @@ export async function renderChat(main, ctx, sub) {
       topicsDrawer.setOpen(false);
     }
     syncFocusAndDrawerUI();
+    syncModelSelectForActiveView();
     await loadChannelData({ forceScrollBottom: true });
   };
 
@@ -2835,6 +2950,12 @@ export async function renderChat(main, ctx, sub) {
       }
       channelTopics = Array.isArray(msgRes.topics) ? msgRes.topics : [];
       topicByID = new Map(channelTopics.map((t) => [t.id, t]));
+      for (const [tid, pending] of pendingTopicModelPatch) {
+        const top = topicByID.get(tid);
+        if (top) {
+          top.model = pending.model;
+        }
+      }
       if (focusedTopicID && !topicByID.has(focusedTopicID)) {
         focusedTopicID = "";
         localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
@@ -2844,6 +2965,7 @@ export async function renderChat(main, ctx, sub) {
       const allPending = (aprRes.approvals || []).filter((a) => a.channel_id === activeChannel);
       pendingApprovals = focusedTopicID ? allPending.filter((a) => a.topic_id === focusedTopicID || !a.topic_id) : allPending;
       syncFocusAndDrawerUI();
+      syncModelSelectForActiveView();
       updateGrantPill(msgRes.grant || null);
       lastLoadedMsgs = msgRes.messages || [];
       msgByID = new Map(lastLoadedMsgs.map((m) => [m.id, m]));
@@ -3570,16 +3692,24 @@ export async function renderChat(main, ctx, sub) {
     }, 400);
   };
 
+  let lastStreamStatus = state.sseStatus || "connecting";
   const onFleetSSE = (ev) => {
     const detail = ev.detail || {};
     const type = detail.type;
     const d = detail.payload || {};
     if (type === "status") {
-      setStatus(d.status || "live", d.status === "live" ? "ok" : "warn");
+      lastStreamStatus = d.status || "live";
+      setStatus(lastStreamStatus, lastStreamStatus === "live" ? "ok" : "warn");
       return;
     }
     if (type === "ready") {
+      const wasDisconnected = lastStreamStatus === "reconnecting" || lastStreamStatus === "disconnected" || lastStreamStatus === "offline";
+      lastStreamStatus = "live";
       setStatus("live", "ok");
+      if (wasDisconnected) {
+        void loadChannelData();
+        void refreshChannelsNow();
+      }
       return;
     }
     if (type === "run_start") {
@@ -3895,6 +4025,12 @@ export async function renderChat(main, ctx, sub) {
   };
   window.addEventListener("keydown", onKeyShortcut);
 
+  const onFleetOnline = () => {
+    void loadChannelData();
+    void refreshChannelsNow();
+  };
+  window.addEventListener("fleet-online", onFleetOnline);
+
   state.routeCleanup = () => {
     if (channelAttentionTimer) {
       clearTimeout(channelAttentionTimer);
@@ -3908,6 +4044,7 @@ export async function renderChat(main, ctx, sub) {
     document.removeEventListener("click", onDocClickActions);
     window.removeEventListener("keydown", onKeyShortcut);
     window.removeEventListener("fleet-sse", onFleetSSE);
+    window.removeEventListener("fleet-online", onFleetOnline);
     window.removeEventListener("message", onWindowMsg);
     window.removeEventListener("fleet-theme-change", syncWidgetThemes);
     window.removeEventListener("resize", syncViewport);

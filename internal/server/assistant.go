@@ -504,11 +504,12 @@ func registerAssistantTopicRoutes(
 		var req struct {
 			Channel string `json:"channel"`
 			Title   string `json:"title"`
+			Model   string `json:"model"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			return err
 		}
-		top, err := fleet.Assistant.CreateChannelTopic(req.Channel, req.Title)
+		top, err := fleet.Assistant.CreateChannelTopic(req.Channel, req.Title, req.Model)
 		if err != nil {
 			return err
 		}
@@ -518,6 +519,7 @@ func registerAssistantTopicRoutes(
 	mux.HandleFunc("PATCH /v1/assistant/topics/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Title     *string `json:"title"`
+			Model     *string `json:"model"`
 			Status    *string `json:"status"`
 			Pinned    *bool   `json:"pinned"`
 			NeedsUser *bool   `json:"needs_user"`
@@ -527,6 +529,7 @@ func registerAssistantTopicRoutes(
 		}
 		patch := assistant.TopicPatch{
 			Title:     req.Title,
+			Model:     req.Model,
 			Status:    req.Status,
 			Pinned:    req.Pinned,
 			NeedsUser: req.NeedsUser,

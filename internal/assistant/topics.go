@@ -955,7 +955,7 @@ func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]To
 }
 
 // CreateChannelTopic manually creates a new ongoing topic in channelID.
-func (e *Engine) CreateChannelTopic(channelID, title string) (Topic, error) {
+func (e *Engine) CreateChannelTopic(channelID, title, model string) (Topic, error) {
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	if cleanCh == "events" {
 		return Topic{}, newErr("#events is read-only and does not support topics", http.StatusBadRequest)
@@ -969,6 +969,7 @@ func (e *Engine) CreateChannelTopic(channelID, title string) (Topic, error) {
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		Title:        cleanTitle,
+		Model:        strings.TrimSpace(model),
 		Status:       TopicStatusOngoing,
 		TitleRefined: strings.TrimSpace(title) != "",
 		TitleLocked:  strings.TrimSpace(title) != "",
@@ -1252,6 +1253,7 @@ func (e *Engine) dispatchCompoundSplit(
 			ContextEpoch:  ch.ContextEpoch,
 			Title:         title,
 			Summary:       truncateText(p.Text, 160),
+			Model:         strings.TrimSpace(ev.ModelOverride),
 			Status:        TopicStatusOngoing,
 			TitleRefined:  p.Title != "",
 			TitleMsgCount: 2,

@@ -311,6 +311,7 @@ export function createTopicsDrawer({
     const isFocused = currentFocusedID === t.id;
     const isArchived = t.status === "archived" || t.status === "done";
     const statusText = formatTopicStatusText(t);
+    const modelText = t.model ? (t.model === "auto" ? "Auto" : String(t.model).split("/").pop()) : "";
     const preview = t.last_preview || "";
     const acts = [];
     acts.push(
@@ -489,6 +490,7 @@ export function createTopicsDrawer({
           { className: "topic-card-meta small muted" },
           el("code", { className: "inline-code", text: `$${t.slug}` }),
           statusText ? el("span", { text: ` · ${statusText}` }) : null,
+          modelText ? el("span", { className: "mono", text: ` · ${modelText}` }) : null,
         ),
         preview ? el("div", { className: "topic-card-preview small muted", text: preview }) : null,
       ),

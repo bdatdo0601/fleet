@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS assistant_topics (
   title                 TEXT NOT NULL,
   status                TEXT NOT NULL DEFAULT 'ongoing',
   summary               TEXT NOT NULL DEFAULT '',
+  model                 TEXT NOT NULL DEFAULT '',
   pinned                INTEGER NOT NULL DEFAULT 0,
   title_refined         INTEGER NOT NULL DEFAULT 0,
   needs_user            INTEGER NOT NULL DEFAULT 0,
