@@ -1,5 +1,112 @@
 import { badge, clear, el, relTime } from "./lib.js";
 
+export const TOPIC_COLOR_PALETTE = [
+  { id: 0, label: "Blue" },
+  { id: 1, label: "Teal" },
+  { id: 2, label: "Violet" },
+  { id: 3, label: "Amber" },
+  { id: 4, label: "Green" },
+  { id: 5, label: "Rose" },
+  { id: 6, label: "Sky" },
+  { id: 7, label: "Indigo" },
+  { id: 8, label: "Plum" },
+  { id: 9, label: "Coral" },
+];
+
+export const TOPIC_COLOR_STORAGE_PREFIX = "fleet_topic_color:";
+
+function defaultTopicStorage() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compute a deterministic palette tone index (0..9) from a topic ID.
+ */
+export function topicToneIndex(topicID) {
+  const id = String(topicID || "").trim();
+  if (!id) {
+    return -1;
+  }
+  let h = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) % TOPIC_COLOR_PALETTE.length;
+}
+
+/**
+ * Load an explicit user-picked topic tone override (0..9), or -1 if unset.
+ */
+export function loadTopicToneOverride(topicID, storage = defaultTopicStorage()) {
+  const id = String(topicID || "").trim();
+  if (!id || !storage || typeof storage.getItem !== "function") {
+    return -1;
+  }
+  const raw = storage.getItem(`${TOPIC_COLOR_STORAGE_PREFIX}${id}`);
+  if (raw === null || raw === undefined || raw === "") {
+    return -1;
+  }
+  const n = Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(n) || n < 0 || n >= TOPIC_COLOR_PALETTE.length) {
+    return -1;
+  }
+  return n;
+}
+
+/**
+ * Persist or clear (pass null/-1) a user-picked topic tone override.
+ */
+export function saveTopicToneOverride(topicID, toneIndex, storage = defaultTopicStorage()) {
+  const id = String(topicID || "").trim();
+  if (!id || !storage) {
+    return -1;
+  }
+  const key = `${TOPIC_COLOR_STORAGE_PREFIX}${id}`;
+  if (toneIndex === null || toneIndex === undefined || toneIndex === "" || Number(toneIndex) < 0) {
+    if (typeof storage.removeItem === "function") {
+      storage.removeItem(key);
+    }
+    return -1;
+  }
+  const n = Number.parseInt(String(toneIndex), 10);
+  if (!Number.isInteger(n) || n < 0 || n >= TOPIC_COLOR_PALETTE.length) {
+    return -1;
+  }
+  if (typeof storage.setItem === "function") {
+    storage.setItem(key, String(n));
+  }
+  return n;
+}
+
+/**
+ * Resolve the active tone index (override when set, otherwise deterministic hash).
+ */
+export function resolveTopicTone(topicID, storage = defaultTopicStorage()) {
+  const override = loadTopicToneOverride(topicID, storage);
+  return override >= 0 ? override : topicToneIndex(topicID);
+}
+
+/**
+ * Apply or clear `data-topic-tone` on a DOM element for the given topic ID.
+ */
+export function applyTopicTone(node, topicID, storage = defaultTopicStorage()) {
+  if (!node || !node.dataset) {
+    return -1;
+  }
+  const tone = resolveTopicTone(topicID, storage);
+  if (tone >= 0) {
+    node.dataset.topicTone = String(tone);
+  } else {
+    delete node.dataset.topicTone;
+  }
+  return tone;
+}
+
 /**
  * Detect an active `$slug` topic autocomplete trigger before the caret.
  * Ignores currency (`$50`), uppercase env vars (`$HOME`), and code spans.
@@ -444,8 +551,8 @@ export function createTopicsDrawer({
         "div",
         { className: "topic-merge-picker" },
         el("div", { className: "small muted", text: `Merge "${t.title || t.slug}" into:` }),
-        ...orderedTargets.slice(0, 8).map((dst) =>
-          el(
+        ...orderedTargets.slice(0, 8).map((dst) => {
+          const optBtn = el(
             "button",
             {
               type: "button",
@@ -459,8 +566,10 @@ export function createTopicsDrawer({
             el("span", { className: topicDotClass(dst.attention_state) }),
             el("code", { className: "inline-code small", text: `$${dst.slug}` }),
             el("span", { className: "topic-ac-title", text: dst.title || "" }),
-          ),
-        ),
+          );
+          applyTopicTone(optBtn, dst.id);
+          return optBtn;
+        }),
       );
     }
 
@@ -498,6 +607,7 @@ export function createTopicsDrawer({
       renameRowEl,
       mergePickerEl,
     );
+    applyTopicTone(card, t.id);
 
     if (onMergeTopic && currentTopics.length > 1) {
       card.addEventListener("dragstart", (ev) => {

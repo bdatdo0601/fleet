@@ -1,5 +1,5 @@
 import { api, badge, clear, confirmDialog, el, formatBytes, openModal, relTime, toast } from "./lib.js";
-import { topicDotClass } from "./chat_topics.js";
+import { applyTopicTone, topicDotClass } from "./chat_topics.js";
 
 const TEXT_PREVIEW_EXTS = new Set([
   ".txt",
@@ -423,6 +423,9 @@ export async function openSandboxWorkspaceModal({
             },
           })
         : null;
+    if (topicPill) {
+      applyTopicTone(topicPill, item.topic_id);
+    }
 
     const previewBox = el("div", { className: "ws-preview-box hidden" });
     const renderSavedPreview = async () => {
@@ -885,7 +888,11 @@ export async function openSandboxWorkspaceModal({
             groupBody.appendChild(list);
           }
 
-          scrollEl.appendChild(el("section", { className: `workspace-topic-group${isCurrent ? " is-current" : ""}` }, groupHead, groupBody));
+          const groupEl = el("section", { className: `workspace-topic-group${isCurrent ? " is-current" : ""}` }, groupHead, groupBody);
+          if (g.id) {
+            applyTopicTone(groupEl, g.id);
+          }
+          scrollEl.appendChild(groupEl);
         }
         return;
       }
