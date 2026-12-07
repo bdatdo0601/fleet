@@ -6596,9 +6596,70 @@ html.view-chat .toast-container {
   gap: 6px;
 }
 
-.session-reply-form textarea {
+.session-reply-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
-  resize: vertical;
+}
+
+.session-reply-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 9px;
+  font-size: 12.5px;
+  border-radius: 8px;
+}
+
+.session-reply-send {
+  flex: 0 0 auto;
+}
+
+.drawer-edge-handle {
+  position: fixed;
+  right: 0;
+  bottom: 96px;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 10px 8px 11px;
+  border: 1px solid var(--border-strong);
+  border-right: 0;
+  border-radius: 10px 0 0 10px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: transform 0.16s ease, opacity 0.16s ease, padding-right 0.14s ease, border-color 0.14s ease;
+}
+
+.drawer-edge-handle:hover {
+  padding-right: 13px;
+  border-color: var(--accent);
+}
+
+.drawer-edge-handle.tone-running {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
+}
+
+.drawer-edge-handle.tone-needs {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
+}
+
+.drawer-edge-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+
+.chat-shell.topics-drawer-open .drawer-edge-handle,
+html.kb-open .drawer-edge-handle {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(100%);
 }
 
 @media (max-width: 768px) {
@@ -6622,5 +6683,15 @@ html.view-chat .toast-container {
   .spawn-seg-btn,
   .spawn-repo-item {
     min-height: 36px;
+  }
+
+  .session-reply-input {
+    font-size: 16px;
+    min-height: 36px;
+  }
+
+  .drawer-edge-handle {
+    bottom: 84px;
+    min-height: 40px;
   }
 }
