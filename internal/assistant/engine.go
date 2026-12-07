@@ -267,6 +267,7 @@ type Engine struct {
 	codeAprMu                   sync.Mutex
 	codeAprWaiters              map[string]chan codeApprovalDecision
 	codeApprovalTimeoutOverride time.Duration
+	maxToolRoundsOverride       int
 	credHTTPClient              *http.Client
 	wg                          sync.WaitGroup
 
@@ -1484,7 +1485,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		Source:         ev.Source,
 		TriggerPreview: triggerPreview,
 		Phase:          "routing",
-		MaxRounds:      maxToolRounds,
+		MaxRounds:      e.effectiveMaxToolRounds(),
 		StartedAt:      registry.NowISO(),
 		cancel:         turnCancel,
 	}
@@ -2553,12 +2554,13 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	tools := e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 	activeKey := runKey(ch.ID, opts.TopicID)
 
+	toolLimit := e.effectiveMaxToolRounds()
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Model = model
 		r.TopicID = opts.TopicID
 		r.Phase = "thinking"
 		r.Round = 1
-		r.MaxRounds = maxToolRounds
+		r.MaxRounds = toolLimit
 		r.ToolName = ""
 		r.ActiveTools = nil
 	})
@@ -2587,7 +2589,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	canBeSilent := isSilentTurnSource(source)
 	var totalUsage StreamUsage
 	var lastUIToolRoundText string
-	for round := range maxToolRounds {
+	for round := range toolLimit {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2630,7 +2632,57 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			tools = e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 		}
 	}
-	return e.finalizeAgentTurn(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, turnSteps, turnReasoning.String(), turnNotes, route, opts, topicResolved, turnAlert)
+	stopMsg := buildMaxToolRoundsStopContent(toolLimit, turnSteps, turnNotes)
+	widgets = append(widgets, buildMaxToolRoundsChoiceWidget())
+	return e.finalizeAgentTurn(ctx, cfg, ch, model, stopMsg, totalUsage, widgets, turnSteps, turnReasoning.String(), turnNotes, route, opts, topicResolved, turnAlert)
+}
+
+func (e *Engine) effectiveMaxToolRounds() int {
+	if e != nil && e.maxToolRoundsOverride > 0 {
+		return e.maxToolRoundsOverride
+	}
+	return maxToolRounds
+}
+
+func buildMaxToolRoundsChoiceWidget() WidgetPayload {
+	return WidgetPayload{
+		Kind:  "choices",
+		Title: "Resume",
+		Data: map[string]any{
+			"choices": []map[string]string{
+				{
+					"label": "Continue",
+					"value": "Continue from where you stopped after reaching the tool-round limit.",
+				},
+			},
+		},
+	}
+}
+
+func buildMaxToolRoundsStopContent(limit int, steps []ToolStep, notes []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Stopped after reaching max tool rounds (%d; %d tool call(s) executed).", limit, len(steps))
+	if len(notes) > 0 {
+		b.WriteString("\n\nRecent progress notes:")
+		start := max(0, len(notes)-3)
+		for _, n := range notes[start:] {
+			fmt.Fprintf(&b, "\n- %s", truncateText(strings.TrimSpace(n), 200))
+		}
+	}
+	if len(steps) > 0 {
+		b.WriteString("\n\nLast tool calls:")
+		start := max(0, len(steps)-5)
+		for _, s := range steps[start:] {
+			detail := cmp.Or(s.Error, s.Summary)
+			if detail != "" {
+				fmt.Fprintf(&b, "\n- round %d `%s` (%s): %s", s.Round, s.Name, s.Status, truncateText(detail, 160))
+			} else {
+				fmt.Fprintf(&b, "\n- round %d `%s` (%s)", s.Round, s.Name, s.Status)
+			}
+		}
+	}
+	b.WriteString("\n\nReply \"continue\" (or click Continue below) to resume from this summary. Full intermediate tool outputs from earlier rounds are not persisted across turns.")
+	return b.String()
 }
 
 func appendBoundedReasoning(b *strings.Builder, raw string) {
@@ -3012,7 +3064,7 @@ func (e *Engine) executeSingleToolCall(
 			"args_preview": argsPreview,
 			"model":        model,
 			"round":        roundNum,
-			"max_rounds":   maxToolRounds,
+			"max_rounds":   e.effectiveMaxToolRounds(),
 			"tool_calls":   toolCount,
 			"batch_size":   batchSize,
 			"started_at":   startedISO,
@@ -3086,7 +3138,7 @@ func (e *Engine) executeSingleToolCall(
 			"duration_ms":    durMs,
 			"error":          errPreview,
 			"round":          roundNum,
-			"max_rounds":     maxToolRounds,
+			"max_rounds":     e.effectiveMaxToolRounds(),
 			"tool_calls":     toolCount,
 		},
 	})

@@ -3913,3 +3913,145 @@ func TestAgentTurnStreamsReasoningAndToolStepPreviews(t *testing.T) {
 		t.Fatalf("expected standalone reasoning widget when 0 tools used, got %+v", secondDone.Widgets)
 	}
 }
+
+func TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice(t *testing.T) {
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		w.Header().Set("Content-Type", "application/json")
+		switch rpc.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}}})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": []map[string]any{{"name": "ping", "description": "Ping", "inputSchema": map[string]any{"type": "object"}}}}})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": "pong"}}}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{}})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	var llmRound atomic.Int32
+	var seenContinueHistory atomic.Bool
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		round := llmRound.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if round <= 2 {
+			tcs := []map[string]any{
+				{"index": 0, "id": fmt.Sprintf("call_r%d", round), "type": "function", "function": map[string]any{"name": "mcp__probe__ping", "arguments": `{}`}},
+			}
+			r1, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": fmt.Sprintf("Step %d note", round)}}}})
+			r2, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": tcs}}}})
+			_, _ = w.Write([]byte("data: " + string(r1) + "\n\n"))
+			_, _ = w.Write([]byte("data: " + string(r2) + "\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		for _, m := range req.Messages {
+			if role, _ := m["role"].(string); role == "assistant" {
+				if content, _ := m["content"].(string); strings.Contains(content, "Stopped after reaching max tool rounds (2; 2 tool call(s) executed)") && strings.Contains(content, "mcp__probe__ping") {
+					seenContinueHistory.Store(true)
+				}
+			}
+		}
+		r1, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "Resumed cleanly."}}}})
+		_, _ = w.Write([]byte("data: " + string(r1) + "\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	eng.maxToolRoundsOverride = 2
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.AutoApprove = true
+	cfg.Routing.Mode = RoutingModeOff
+	cfg.MCPServers = []MCPServerConfig{{Name: "probe", Transport: "http", URL: mcpSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	if _, _, err := eng.EnqueueUserMessage("general", "loop tools", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var firstDone *Message
+	deadline := time.After(5 * time.Second)
+	for firstDone == nil {
+		select {
+		case ev := <-sub:
+			if ev.Type == "message_done" && ev.ChannelID == "general" {
+				if m, ok := ev.Data.(Message); ok {
+					firstDone = &m
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for max tool rounds stop message")
+		}
+	}
+
+	if !strings.Contains(firstDone.Content, "Stopped after reaching max tool rounds (2; 2 tool call(s) executed).") {
+		t.Fatalf("expected stop summary in content, got %q", firstDone.Content)
+	}
+	if !strings.Contains(firstDone.Content, "mcp__probe__ping") || !strings.Contains(firstDone.Content, `Reply "continue"`) {
+		t.Fatalf("expected tool recap and continue guidance in content, got %q", firstDone.Content)
+	}
+	var hasChoices, hasToolSteps bool
+	for _, w := range firstDone.Widgets {
+		if w.Kind == "choices" {
+			hasChoices = true
+		}
+		if w.Kind == "tool_steps" {
+			hasToolSteps = true
+		}
+	}
+	if !hasChoices || !hasToolSteps {
+		t.Fatalf("expected both choices and tool_steps widgets on stop message, got %+v", firstDone.Widgets)
+	}
+
+	// Follow-up continue turn receives the persisted summary in assistant history.
+	if _, _, err := eng.EnqueueUserMessage("general", "continue", ""); err != nil {
+		t.Fatal(err)
+	}
+	var secondDone *Message
+	deadline2 := time.After(5 * time.Second)
+	for secondDone == nil {
+		select {
+		case ev := <-sub:
+			if ev.Type == "message_done" && ev.ChannelID == "general" {
+				if m, ok := ev.Data.(Message); ok && m.ID != firstDone.ID {
+					secondDone = &m
+				}
+			}
+		case <-deadline2:
+			t.Fatalf("timed out waiting for continue turn completion")
+		}
+	}
+	if !seenContinueHistory.Load() {
+		t.Fatalf("expected follow-up turn prompt to include persisted stop summary and tool recap")
+	}
+}
