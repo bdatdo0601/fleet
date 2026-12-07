@@ -128,7 +128,7 @@ Option B (AWS Lightsail DDoS-protected UDP proxy, zero router port-forwarding):
 ```bash
 fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1 --lan-ip 192.168.1.50
 ```
-*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --aws-region us-east-1`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy`.)*
+*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --region us-east-1`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy`.)*
 `init` first checks the AWS setup (when `--route53-zone` is given), so nothing is created if it's missing.
 Then it:
 1. asks you to set a **CA passphrase**, typed twice. Store it in your password manager; you'll need it for every approval.
