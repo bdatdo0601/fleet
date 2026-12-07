@@ -6291,24 +6291,248 @@ html.view-chat .toast-container {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-alt);
-  max-height: 58%;
+  max-height: 68%;
   overflow-y: auto;
 }
 
 .sessions-spawn-card {
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 11px 12px;
+  gap: 10px;
+  box-shadow: var(--shadow-sm);
+}
+
+.spawn-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.spawn-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
-.sessions-repo-chips,
-.sessions-pill-row {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+.spawn-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-soft);
 }
 
-.sessions-repo-chips::-webkit-scrollbar,
-.sessions-pill-row::-webkit-scrollbar {
+.spawn-scope-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.spawn-device-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+}
+
+.spawn-device-strip::-webkit-scrollbar {
   display: none;
+}
+
+.spawn-device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.spawn-device-chip:hover {
+  background: var(--surface-alt);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.spawn-device-chip.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.spawn-device-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.spawn-device-dot.online {
+  background: var(--ok);
+}
+
+.spawn-device-dot.offline {
+  background: var(--text-soft);
+}
+
+.spawn-device-count {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-soft);
+}
+
+.spawn-device-chip.active .spawn-device-count {
+  color: var(--accent-text);
+}
+
+.spawn-repo-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+}
+
+.spawn-repo-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.spawn-repo-item:hover {
+  background: var(--surface-alt);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+}
+
+.spawn-repo-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.spawn-repo-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.spawn-repo-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-repo-item.active .spawn-repo-name {
+  color: var(--accent-text);
+}
+
+.spawn-repo-host {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-soft);
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-repo-path {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-repo-empty {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--bg);
+}
+
+.spawn-repo-input-row input {
+  width: 100%;
+  font-size: 12.5px;
+}
+
+.spawn-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.spawn-seg-btn {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.spawn-seg-btn:hover {
+  color: var(--text);
+}
+
+.spawn-seg-btn.active {
+  background: var(--surface);
+  color: var(--accent-text);
+  font-weight: 600;
+  box-shadow: var(--shadow-btn);
+}
+
+.spawn-adv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 420px) {
+  .spawn-adv-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .sessions-drawer-filter {
@@ -6392,5 +6616,11 @@ html.view-chat .toast-container {
 
   .session-card-actions .btn {
     min-height: 38px;
+  }
+
+  .spawn-device-chip,
+  .spawn-seg-btn,
+  .spawn-repo-item {
+    min-height: 36px;
   }
 }

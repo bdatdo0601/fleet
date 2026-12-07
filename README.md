@@ -69,7 +69,7 @@ into it from anywhere. No third-party servers are involved.
   In Energy settings, turn on "Prevent automatic sleeping" and "Start up automatically after a power failure".
 - **Ingress path (choose one):**
   - **Option A — Direct router port-forward (free):** Reserve the Mac's LAN IP and forward **UDP 443** to it. Check for CGNAT: the router's WAN IP must equal `curl ifconfig.me`. Your home IP appears in DNS and absorbs any direct traffic.
-  - **Option B — AWS Lightsail UDP proxy (~\$5/mo, zero router port-forwarding, DDoS-hardened):** An embedded CloudFormation stack (`infra/lightsail-proxy.yaml`) provisions a `nano_3_0` Lightsail instance with AWS Shield Standard + `nftables` per-IP/global rate limits, and your Mac connects outbound over WireGuard (`fleet proxy`). Works behind CGNAT and keeps your home IP off public DNS.
+  - **Option B — AWS Lightsail UDP proxy (~\$5/mo, zero router port-forwarding, DDoS-hardened):** An embedded CloudFormation stack (`infra/lightsail-proxy.yaml`) provisions a `nano_3_0` Lightsail instance with AWS Shield Standard + `nftables` per-IP/global rate limits, and your Mac connects outbound over WireGuard (`fleet proxy`). Requires an AWS account and `aws` CLI credentials during deploy/destroy ([step 3b](#3b-aws-credentials-for-lightsail-proxy-option-b)). Works behind CGNAT and keeps your home IP off public DNS.
 - **A DNS name** that points at your lighthouse entry, e.g. `lighthouse.example.com`. If your DNS is on Route 53, `fleet`
   can keep it updated itself ([step 3](#3-dns-updates-route-53-optional)) or point it automatically at your Lightsail proxy static IP.
 
@@ -101,7 +101,7 @@ old one, let one signed release roll out, then switch the secret and remove the 
 
 ### 3. DNS updates (Route 53, optional)
 
-`fleet ddns` checks every 5 minutes whether your public IP still matches what the zone's own nameservers answer.
+For **Option A (direct ingress)**, `fleet ddns` checks every 5 minutes whether your public IP still matches what the zone's own nameservers answer.
 Only when it differs does it update the A record (TTL 60). After your home IP changes, devices reconnect within
 about 6 minutes, and connections that are already open keep working.
 
@@ -117,6 +117,40 @@ about 6 minutes, and connections that are already open keep working.
    aws configure --profile fleet-ddns     # paste the key; region us-east-1
    ```
 
+### 3b. AWS credentials for Lightsail proxy (Option B)
+
+If you use **Option B (Lightsail proxy)**, `fleet init --ingress lightsail`, `fleet proxy deploy`, and `fleet proxy destroy`
+invoke your local `aws` CLI to manage the CloudFormation stack and optional Route 53 record.
+
+1. **Install the AWS CLI** if not already installed:
+   ```bash
+   brew install awscli
+   ```
+2. **Ensure your AWS identity has permissions** to deploy and delete the stack:
+   - **CloudFormation:** `cloudformation:CreateStack`, `UpdateStack`, `DeleteStack`, `DescribeStacks`, `DescribeStackEvents`, `CreateChangeSet`, `DescribeChangeSet`, `ExecuteChangeSet`, `GetTemplateSummary`
+   - **Lightsail:** `lightsail:*` (provisions the `AWS::Lightsail::Instance` and `AWS::Lightsail::StaticIp`)
+   - **Route 53 (optional):** `route53:ListHostedZonesByName` and `route53:ChangeResourceRecordSets` on your hosted zone so `fleet proxy deploy` can point your hostname `A` record at the proxy's static IP (omit by passing `--no-dns`)
+
+   > **Important:** The narrow `fleet-ddns` profile from [step 3](#3-dns-updates-route-53-optional) only allows updating one Route 53 `A` record and cannot deploy or delete Lightsail CloudFormation stacks.
+3. **Configure credentials on your Mac** using either AWS IAM Identity Center (SSO) or IAM access keys:
+   ```bash
+   # Option 1: AWS IAM Identity Center (SSO, short-lived credentials)
+   aws configure sso --profile fleet-proxy
+   aws sso login --profile fleet-proxy
+
+   # Option 2: IAM user access keys (stored in ~/.aws/credentials; or omit --profile for default)
+   aws configure --profile fleet-proxy
+   # Alternatively export AWS_PROFILE=fleet-proxy (or AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION)
+   ```
+   Verify that the `aws` CLI can authenticate:
+   ```bash
+   aws sts get-caller-identity --profile fleet-proxy
+   ```
+4. **Know which flag each command uses:**
+   - `fleet init --ingress lightsail` uses your default AWS CLI profile (`default` / `AWS_PROFILE`) unless you pass `--aws-profile <name>`.
+   - `fleet proxy deploy` and `fleet proxy destroy` accept `--profile <name>` (or use your default AWS CLI profile / environment variables).
+5. **No runtime AWS credentials required:** Once deployed, the LaunchDaemon (`fleet proxy run`) needs **zero AWS credentials**—it keeps only WireGuard keys and the proxy endpoint in `~/.fleet/proxy.json` (`0600`). You can let an SSO session expire after `deploy`, or even deploy from another machine via `fleet proxy template` and import the endpoint/keys with `fleet proxy configure`.
+
 ### 4. Create the fleet
 
 Option A (direct router port-forward + optional Route 53 DDNS):
@@ -126,10 +160,10 @@ fleet init --host lighthouse.example.com --ingress direct --route53-zone Z… --
 
 Option B (AWS Lightsail DDoS-protected UDP proxy, zero router port-forwarding):
 ```bash
-fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1 --lan-ip 192.168.1.50
+fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1 [--aws-profile fleet-proxy] --lan-ip 192.168.1.50
 ```
-*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --aws-region us-east-1`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy`.)*
-`init` first checks the AWS setup (when `--route53-zone` is given), so nothing is created if it's missing.
+*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --region us-east-1 [--profile fleet-proxy]`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy --region us-east-1 [--profile fleet-proxy]`.)*
+`init` first checks that `aws` is installed (and checks Route 53 access when `--route53-zone` is given for Option A), so nothing is created if prerequisites are missing. If Lightsail deployment fails later during `init`, fix your AWS credentials and run `fleet proxy deploy`.
 Then it:
 1. asks you to set a **CA passphrase**, typed twice. Store it in your password manager; you'll need it for every approval.
 2. asks for sudo.
@@ -140,8 +174,9 @@ Then it:
 
 Back up `~/.fleet`. To confirm it worked:
 ```bash
-fleet status        # nebula, sync, serve and ddns loaded; lighthouse reachable as 10.213.0.1
-fleet ddns status   # public IP == DNS answer
+fleet status        # nebula, sync, serve and ddns/proxy loaded; lighthouse reachable as 10.213.0.1
+fleet ddns status   # Option A: public IP == DNS answer
+fleet proxy status  # Option B: Lightsail static IP, DNS check, and WireGuard tunnel status
 fleet ls            # one device: lighthouse
 ```
 
