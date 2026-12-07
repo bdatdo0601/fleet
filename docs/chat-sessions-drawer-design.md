@@ -22,8 +22,8 @@ Feasibility investigation and phased UX/architecture proposal for adding a respo
 
 | Area | Current Implementation | Reusable Assets / Gaps |
 |---|---|---|
-| **Chat shell & drawer** | `chat.js` + `chat_topics.js` (`createTopicsDrawer`) + `app.css` (`.topics-drawer`, `.topics-drawer-backdrop`, `.chat-shell.topics-drawer-open`) | **Reuse** responsive CSS pattern (360px desktop push at `>= 1100px`, right overlay at `769px–1099px`, bottom sheet `top: 18%` at `<= 768px`). **Gap:** need mutual exclusion so only one drawer opens at a time, plus `kb-open` / `--vvh` height adaptation when typing inside a mobile bottom sheet. |
-| **Chat topbar** | `.chat-topbar` (`chat.js:3955–4007`) renders menu button, `channelSelect`, `statusDot`, `topicsBtn`, `workBtn` (hidden `<= 640px`), `New Chat`, and `moreBtn` (`⋯`). | **Gap:** add a compact `Sessions` trigger button with waiting/live dot and badge count; verify horizontal budget on 390–412px Pixel 10 screens. |
+| **Chat shell & drawer** | `chat.js` + `chat_topics.js` (`createTopicsDrawer`) + `app.css` (`.topics-drawer`, `.topics-drawer-backdrop`, `.chat-shell.topics-drawer-open`) | **Reuse** responsive CSS pattern (360px desktop push at `>= 1100px`, right overlay at `769px–1099px`, bottom sheet `top: 18%` at `<= 768px`) inside a **single unified drawer** with a `Topics \| Sessions` segmented switcher. **Gap:** add `localStorage` persistence for desktop open state and active tab, plus `kb-open` / `--vvh` height adaptation when typing inside a mobile bottom sheet. |
+| **Chat topbar** | `.chat-topbar` (`chat.js:3955–4007`) renders menu button, `channelSelect`, `statusDot`, `topicsBtn`, `workBtn` (hidden `<= 640px`), `New Chat`, and `moreBtn` (`⋯`). | Replace `topicsBtn` with **one unified drawer toggle** (tucked neatly into `.chat-topbar-right` with combined highest-priority status dot and count), preserving the Pixel 10 (`<= 640px`) topbar width budget without adding another button. |
 | **SSE live stream** | `app.js` maintains one `EventSource("/v1/assistant/stream")` (`SSE_EVENT_TYPES`) and dispatches `CustomEvent("fleet-sse")` on `window`. Includes `"session_progress"` and `"attention_updated"`. | `agents.js` and `inbox.js` already subscribe to `session_progress` and `attention_updated`; `chat.js` does not yet handle them. Reusing `fleet-sse` adds zero new network connections. |
 | **Session cards & controls** | `agents.js` (`bucketAgentSessions`, `sessionCaps`, `formatLiveProgressSummary`, `openSpawnSessionModal`, `openFollowUpModal`, `openAgentInspectModal`, `respondToPendingSession`) and `inbox.js` (`formatAttentionStateBadge`, `canRemoteApproveAgent`, `formatSessionLatestText`). | **Gap:** `agents.js` opens heavy full-screen modals (`8`-field spawn form, multi-tab inspect modal). Drawer needs compact inline cards, inline 1-tap `Approve`/`Deny`/`Answer`, inline `Reply`, and a low-friction Quick Spawn card. Shared helpers (`respondToPendingSession`, `formatSessionLatestText`) should be exported/shared rather than duplicated. |
 | **Repo & device pickers** | `lib.js` (`createDevicePoolPicker`, `buildRepoSuggestions`, `fetchPathsCatalog`, `relTime`, `formatDuration`, `badge`, `api`). | Directly reusable inside Quick Spawn. |
@@ -68,27 +68,30 @@ The repo already defines an ACP v2-shaped session schema and control contract th
 
 ## 3. Recommended UX & Responsive Layout
 
-### 3.1 Placement, Entry Point & Mutual Exclusion
+### 3.1 Placement, Entry Point & Persistence
 
-1. **Topbar trigger (`#chat` header):** Add a `Sessions` button in `.chat-topbar-right` immediately left of `Topics`:
-   - Shows a status dot (`warn` when `agents.waiting > 0`, `accent` when `agents.working > 0`, `ok` when `agents.live > 0`, hidden when `0`) and compact live/waiting count.
-   - Keyboard shortcut on desktop: `Cmd+Shift+S` / `Ctrl+Shift+S` (leaving `Cmd/Ctrl+J` for `Topics`).
-2. **Mobile Pixel 10 topbar width budget (`<= 640px`, ~390–412px viewport):**
-   - Left (`~160–190px`): menu (`34px`) + `channelSelect` (`flex: 0 1 140px; min-width: 72px`) + `statusDot` (`8px`).
-   - Right (`~180px`): `Sessions` icon+dot+count (`~48px`) + `Topics` icon+dot+count (`~48px`) + `New Chat` icon (`34px`) + `⋯` (`34px`). (`Work` is already hidden at `<= 640px` and lives in `⋯`).
-   - Both drawer buttons stay 1-tap reachable without wrapping or horizontal overflow.
-3. **Mutual exclusion:** `Topics` and `Sessions` share the same right-edge / bottom-sheet slot. Opening one automatically closes the other (`setActiveDrawer("sessions" | "topics" | null)`).
+1. **Single unified topbar toggle (`#chat` header):** Replace the standalone `topicsBtn` in `.chat-topbar-right` with one compact drawer toggle button (tucked away cleanly next to `New Chat` and `⋯` so the topbar stays uncluttered):
+   - Shows the highest-priority status dot across Topics and Sessions (`warn` when any session is `waiting_*` or topic `needs_user`, `accent` when running/working, `ok` when open/idle, hidden when `0`) plus a compact combined count.
+   - Desktop keyboard shortcut: `Cmd+J` / `Ctrl+J` toggles the unified drawer.
+2. **In-drawer segmented switcher (`Topics | Sessions`):**
+   - The drawer header renders a two-segment tab switcher (**`Topics`** and **`Sessions`**), each displaying its own attention dot/count.
+   - The right side of the header shows the context-sensitive primary action (`+ New` on Topics, `+ Spawn` on Sessions) alongside `×` close.
+   - Using one unified toggle instead of two separate topbar buttons avoids horizontal crowding on Pixel 10 (`<= 640px`, 390–412px wide).
+3. **`localStorage` persistence:**
+   - `fleet_chat_drawer_open` (`"1"` \| `"0"`): persisted whenever the user opens or closes the drawer; restored automatically on desktop (`>= 1100px`) on page load. On mobile/tablet (`< 1100px`), the drawer always starts tucked away (closed) on load so the bottom sheet or overlay does not obscure the chat thread.
+   - `fleet_chat_drawer_tab` (`"topics"` \| `"sessions"`): remembered across reloads on both desktop and mobile.
 
 ### 3.2 Desktop vs. Mobile Geometry
 
 ```text
-Desktop (>= 1100px) — 360px right push drawer
+Desktop (>= 1100px) — 360px right push drawer (open state persisted)
 ┌──────────────────────────────────────┬──────────────────────────┐
-│ #general  ●     [Sessions 3] [Topics]│ Sessions (3)  [+ Spawn][×]│
-├──────────────────────────────────────┼──────────────────────────┤
-│                                      │ ┌ Quick Spawn (optional) │
-│   Assistant Chat Stream              │ │ Repo chips · Harness   │
-│   (stays interactive side-by-side)   │ ├────────────────────────┤
+│ #general  ●         [Drawer 5] [+]⋯  │ [Topics 2 | Sessions 3]  │
+├──────────────────────────────────────┤  [+ Spawn]          [×]  │
+│                                      ├──────────────────────────┤
+│   Assistant Chat Stream              │ ┌ Quick Spawn (optional) │
+│   (stays interactive side-by-side)   │ │ Repo chips · Harness   │
+│                                      │ ├────────────────────────┤
 │                                      │ │ NEEDS ACTION (1)       │
 │                                      │ │ ● fix-auth  claude:rex │
 │                                      │ │   Bash: git push ...   │
@@ -97,13 +100,13 @@ Desktop (>= 1100px) — 360px right push drawer
 │ [+] Message assistant…        [Send] │ │ WORKING (1) · IDLE (1) │
 └──────────────────────────────────────┴──────────────────────────┘
 
-Mobile (Pixel 10, <= 768px) — Bottom sheet (top: 14%; full height when kb-open)
+Mobile (Pixel 10, <= 768px) — Bottom sheet (starts closed; top: 14%; full height when kb-open)
 ┌──────────────────────────────────────┐
-│ ☰ [general ▾] ●  [⚡3] [☰2] [+] [⋯] │
+│ ☰ [general ▾] ●      [☰ 5] [+] [⋯]  │
 ├──────────────────────────────────────┤
 │   (dimmed backdrop)                  │
 ├──────────────────────────────────────┤
-│ ═════ Sessions · 3 live   [+Spawn][×]│
+│ ══ [Topics 2 | Sessions 3] [+Spawn]× │
 │ [All] [Waiting 1] [Working 1] [Idle] │
 │ ┌──────────────────────────────────┐ │
 │ │ ● fix-auth  claude:rex · laptop  │ │
@@ -118,14 +121,14 @@ Mobile (Pixel 10, <= 768px) — Bottom sheet (top: 14%; full height when kb-open
 └──────────────────────────────────────┘
 ```
 
-- **Desktop (`>= 1100px`):** `.chat-shell.sessions-drawer-open` applies `margin-right: 360px` to `.chat-topbar`, `.chat-status-bar`, `.topic-focus-bar`, `.chat-messages`, and `.chat-composer` (same mechanism as `.topics-drawer-open`).
-- **Tablet (`769px–1099px`):** Right-side overlay (`width: min(380px, 92vw)`) with backdrop.
-- **Mobile (`<= 768px`):** Bottom sheet starting at `top: 14%` with `border-radius: 14px 14px 0 0` and `44px` minimum touch targets on buttons/chips.
+- **Desktop (`>= 1100px`):** `.chat-shell.drawer-open` (replacing `.topics-drawer-open`) applies `margin-right: 360px` to `.chat-topbar`, `.chat-status-bar`, `.topic-focus-bar`, `.chat-messages`, and `.chat-composer`, and restores `fleet_chat_drawer_open` on load.
+- **Tablet (`769px–1099px`):** Right-side overlay (`width: min(380px, 92vw)`) with backdrop; starts closed on load.
+- **Mobile (`<= 768px`):** Bottom sheet starting at `top: 14%` with `border-radius: 14px 14px 0 0` and `44px` minimum touch targets on buttons/chips; starts closed on load.
 - **Mobile soft-keyboard adaptation (`kb-open`):** When a user taps the Quick Spawn prompt or an inline Reply input inside the drawer on Pixel 10, `window.visualViewport` shrinks (`html.kb-open`). The mobile drawer should expand to `top: max(8px, env(safe-area-inset-top))` and constrain `max-height: calc(var(--vvh, 100dvh) - 8px)` so the active input and Submit button remain visible above the Android keyboard.
 
 ### 3.3 Drawer Structure & Interaction Model
 
-1. **Header:** `Sessions` title + live/waiting badge, **`+ Spawn`** toggle button, manual **`↻`** refresh, **`×`** close.
+1. **Header:** Unified **`Topics | Sessions`** segmented switcher with per-tab attention dots/counts, context-sensitive **`+ New`** / **`+ Spawn`** toggle button, manual **`↻`** refresh (on Sessions), **`×`** close.
 2. **Collapsible Inline Quick Spawn Card (minimal friction):**
    - Toggled open/closed via **`+ Spawn`** (fetches `/v1/providers`, `/v1/agents/paths`, `/v1/devices` lazily on first open and caches briefly).
    - **4 primary controls:**
@@ -154,14 +157,14 @@ Mobile (Pixel 10, <= 768px) — Bottom sheet (top: 14%; full height when kb-open
      - *Waiting + `!remote_approve.ok` (e.g., `antigravity:app`):* primary **`Open in Antigravity`** action.
      - *Not waiting + follow-up capable:* **`Reply`** button toggles an inline compact composer directly inside the card (`POST /v1/sessions/{id}/follow-up`, `mode: "auto"`), labeling the effective path (`will wake idle`, `will queue`, or `will steer`).
      - **`Open ↗`** button (provider deep link or attach popover; see [Section 5](#5-deep-links--open-in-app-per-provider)).
-     - **`Details ▾`** (or tapping card header): expands inline full `last_digest.final_assistant`, `Final Reply` / `Git Diff` on-demand artifact buttons (`GET /v1/sessions/{id}/artifacts/read`), **`Ask in Chat`** (inserts/pre-fills `@<name>` / session context into `#chat` composer), and **`Close`**.
+     - **`Details ▾`** (or tapping card header): expands inline full `last_digest.final_assistant`, `Final Reply` / `Git Diff` on-demand artifact buttons (`GET /v1/sessions/{id}/artifacts/read`), **`Ask in Chat`** (immediately sends a prompt referencing `session_id`, `name`, `device`, `harness`, `state`, and latest summary/pending action into `#chat` via `sendMessage`, auto-closing the drawer on `<= 900px` screens so the assistant response is immediately visible), and **`Close`**.
 
 ---
 
 ## 4. Fetching & Live Synchronization Strategy
 
-1. **Closed drawer (zero extra polling):** Topbar `Sessions` dot/count reads `state.overview.agents`, which `app.js` already fetches on load and refreshes when `attention_updated` arrives.
-2. **Open drawer:**
+1. **Closed drawer (zero extra polling):** The unified topbar toggle's combined dot/count reads `state.overview.agents` alongside `channelTopics`, which `app.js` already fetches on load and refreshes when `attention_updated` arrives.
+2. **Open drawer (on `Sessions` tab):**
    - Calls `GET /v1/sessions` (live sessions only) on drawer open.
    - Subscribes to `window` `"fleet-sse"` events:
      - `session_progress`: merges `ev.detail.payload.data` directly into the matching cached session row and re-renders only that card/bucket.
@@ -180,7 +183,7 @@ Today, `effective_capabilities.remote_ui` (`internal/agents/capabilities.go`) on
 | `antigravity_app_web` (`antigravity:app`) | `full_raw_id` (conversation UUID); `internal/session/agy_app.go:678` references `https://antigravity.google.com`. | Open `https://antigravity.google.com` (or `https://antigravity.google.com/remote` / conversation URL if supported; Android App Links / browser handles handoff). | Open `https://antigravity.google.com` (or `antigravity://` if native desktop scheme is supported). | **Unverified:** whether `antigravity.google.com` or `antigravity://` accepts `<full_raw_id>` as a direct conversation path on Android/macOS. Copy `title` / `full_raw_id` as fallback helper. |
 | `claude_remote_control` (`claude:rex`, `claude:tmux`) | `name` (passed to `--remote-control <name>` in `internal/session/spec.go:329`), `full_raw_id`. | Primary: open captured `https://claude.ai/code/session_...` URL (Android App Links routes directly into Claude app; fallback `https://claude.ai/code`). | Open captured `https://claude.ai/code/session_...` (fallback `https://claude.ai/code`) + secondary copyable attach command. | **Backend gap:** `fleet node` does not yet parse/store the `https://claude.ai/code/session_...` URL printed by Claude `--remote-control` at startup. |
 | `codex_remote_control` (`codex:rex`, `codex:tmux`) | `full_raw_id` (Codex thread UUID); `codex remote-control start` pairs the host (`internal/session/lifecycle.go:59`). | Open `https://chatgpt.com` (or ChatGPT Android app -> Codex/Remote tab). Most actions (`Approve`, `Reply`, `Steer`) already work inline in Fleet without leaving the drawer. | Open `https://chatgpt.com` or copy `fleet session codex attach <name>`. | **Unverified:** Codex Remote Control does not document a public per-thread `https://` deep link from `full_raw_id`; landing page + copyable thread/name is the safe fallback. |
-| `rex_terminal` (`antigravity:rex`, or fallback for `claude:rex`/`codex:rex`) | `device`, `harness`, `name` (`rex_session` / `rex_block` exist in `internal/node/state.go`, not in `agents.db` `Session`). | No official Rex Android app or web UI (`rex` `0.1.0-preview.23` has macOS/Windows/iOS clients). Offer copyable `ssh <device> -t 'fleet session <h> attach <name>'` + optional `ssh://<nebula_ip>` intent (Termius/ConnectBot). | Copyable `ssh <device> -t 'fleet session <h> attach <name>'` (or local `rex` command if on same machine). | **Backend gap:** persist/return `rex_session` and device Nebula/SSH host metadata if needed for attach commands. |
+| `rex_terminal` (`antigravity:rex`, or fallback for `claude:rex`/`codex:rex`) | `device`, `harness`, `name` (`rex_session` / `rex_block` exist in `internal/node/state.go`, not in `agents.db` `Session`). | Target **RexPocket** (`github.com/leizhiyuan/rexpocket`, `me.leaver.rexpocket`), which connects to Rex over LAN (`:7297`), built-in Tailscale, or `ssh://<host>` (compatible with Nebula IPs). **Current upstream gap:** `AndroidManifest.xml` only declares `MAIN`/`LAUNCHER` (no `ACTION_VIEW` + `CATEGORY_BROWSABLE` intent filter), though `Alerts.kt` already defines `AlertTarget(hostId, sessionId, blockId)` and `MainActivity.acceptAlert()` routes to `model.openAlert(...)`. **Phase 4a (today):** display host/Nebula IP + `rex_session` + copyable `ssh`/`attach` command. **Phase 4b (with RexPocket intent filter PR):** 1-tap `rexpocket://open?host=<host>&session=<rex_session>&block=<rex_block>` deep link straight to the pane. | Copyable `ssh <device> -t 'fleet session <h> attach <name>'` (or local `rex` command if on same machine). | **Backend + app gap:** persist/return `rex_session` and `rex_block` in `agents.db`, and add a `BROWSABLE` `rexpocket://open` intent filter in `rexpocket` for 1-tap Pixel 10 launch. |
 | `none` (`*:tmux`, `claude:standalone`) | `device`, `harness`, `name`. | Copyable SSH attach command + optional `ssh://<nebula_ip>` link. | Copyable `ssh <device> -t 'fleet session <h> attach <name>'`. | Same as above. |
 
 ---
@@ -188,8 +191,8 @@ Today, `effective_capabilities.remote_ui` (`internal/agents/capabilities.go`) on
 ## 6. Phased Implementation Plan & Rough Scope
 
 ### Phase 1: Read-Only Live Status Drawer (Frontend Only)
-- **Files:** `internal/server/web/chat_sessions.js` (new), `internal/server/web/chat.js`, `internal/server/web/app.css`, `internal/server/web/sw.js` (`APP_SHELL` + cache bump), `internal/server/web_test.mjs`.
-- **Behavior:** Topbar `Sessions` button with live/waiting dot & count; responsive right/bottom drawer mutually exclusive with `Topics`; `All`/`Waiting`/`Working`/`Idle` filters; live `session_progress` + debounced `attention_updated` updates; expandable inline turn summary + on-demand `Final Reply` and `Git Diff` reads; **`Ask in Chat`** button that pre-fills chat composer with session reference.
+- **Files:** `internal/server/web/chat_sessions.js` (new), `internal/server/web/chat_topics.js`, `internal/server/web/chat.js`, `internal/server/web/app.css`, `internal/server/web/sw.js` (`APP_SHELL` + cache bump), `internal/server/web_test.mjs`.
+- **Behavior:** Unified topbar drawer toggle with combined live/waiting dot & count; `localStorage` persistence (`fleet_chat_drawer_open` restored on `>= 1100px`, `fleet_chat_drawer_tab` remembered across reloads); in-drawer `Topics | Sessions` segmented switcher; `All`/`Waiting`/`Working`/`Idle` filters; live `session_progress` + debounced `attention_updated` updates; expandable inline turn summary + on-demand `Final Reply` and `Git Diff` reads; **`Ask in Chat`** button that sends immediately into the active `#chat` topic.
 
 ### Phase 2: Inline Quick Approvals & Follow-Up (Frontend Only)
 - **Files:** `internal/server/web/chat_sessions.js`, `internal/server/web/agents.js` / `internal/server/web/inbox.js` (extract/export shared `respondToPendingSession`, `formatSessionLatestText`, `canRemoteApproveAgent`).
@@ -201,28 +204,33 @@ Today, `effective_capabilities.remote_ui` (`internal/agents/capabilities.go`) on
 
 ### Phase 4: Provider Deep Links & Rich Transition Events (Backend + Node + Frontend)
 - **Files:**
-  - `internal/agents/agents.go`, `internal/agents/sessions.go`, `internal/agents/protocol.go`: add `remote_url` (and optional `rex_session` / `attach_hint`) columns/fields to `sessions` and `SessionSnapshot`.
-  - `internal/node/daemon.go`, `internal/node/pty_bridge.go`: detect and capture Claude `--remote-control` `https://claude.ai/code/session_...` URLs from initial PTY/transcript output; include `rex_session` in snapshots.
+  - `internal/agents/agents.go`, `internal/agents/sessions.go`, `internal/agents/protocol.go`: add `remote_url`, `rex_session`, and `rex_block` (and optional `attach_hint`) columns/fields to `sessions` and `SessionSnapshot`.
+  - `internal/node/daemon.go`, `internal/node/pty_bridge.go`: detect and capture Claude `--remote-control` `https://claude.ai/code/session_...` URLs from initial PTY/transcript output; include `rex_session` and `rex_block` in snapshots.
   - `internal/core/events_wire.go`, `internal/assistant/attention.go`: include compact `Session` snapshot on `attention_updated` (or emit `session_progress` on transitions) to eliminate follow-up `GET /v1/sessions` reloads.
-  - `internal/server/web/chat_sessions.js` (and `agents.js` / `inbox.js`): render `Open ↗` deep-link button + SSH/attach copy sheet.
+  - `internal/server/web/chat_sessions.js` (and `agents.js` / `inbox.js`): render `Open ↗` deep-link button (including `rexpocket://open?...` when enabled) + SSH/attach copy sheet.
+  - *(External dependency for 1-tap RexPocket pane launch)*: upstream/fork change in `leizhiyuan/rexpocket` adding `ACTION_VIEW` + `CATEGORY_BROWSABLE` for `rexpocket://open` wired to `Alerts` / `RexViewModel.openAlert`.
 
 ---
 
 ## 7. Risks & Mitigations
 
-1. **Mobile keyboard crushes bottom-sheet inputs (Pixel 10):** If `.sessions-drawer` stays anchored at `top: 14%` when Android's soft keyboard opens, the textarea gets pushed off-screen. **Mitigation:** when `html.kb-open` is active and focus is inside the drawer, switch the sheet to full-height (`top: max(8px, env(safe-area-inset-top))`, `height: calc(var(--vvh, 100dvh) - 8px)`).
-2. **Mobile topbar crowding (`<= 640px`):** Adding a second drawer button next to `Topics` can squeeze `channelSelect` on 390–412px screens. **Mitigation:** hide `.chat-btn-label` on `<= 640px`, enforce `min-width: 72px; flex: 0 1 140px` on `.chat-channel-select`, and test at `360px` width.
-3. **Claude Remote Control URL capture fragility:** Claude Code prints `https://claude.ai/code/session_...` asynchronously to PTY output after startup and may redraw via TUI escapes. **Mitigation:** strip ANSI escapes before regex matching in `fleet node`, store only validated `https://claude.ai/code/...` URLs, and always retain `https://claude.ai/code` as fallback.
-4. **Assistant vs. direct UI divergence:** Users can spawn/message sessions either via Assistant chat tools (`fleet_*`) or directly from the drawer. **Mitigation:** both paths share `agents.db` and `session_progress`/`attention_updated` SSE broadcasts, so Assistant-spawned sessions appear immediately in the drawer and vice versa.
-5. **Swarm / closed-session noise:** Long-running instances accumulate closed sessions in SQLite. **Mitigation:** query `GET /v1/sessions` (live only) by default and defer `include_closed=true` until the user expands the `Closed` section.
+1. **Mobile keyboard crushes bottom-sheet inputs (Pixel 10):** If the unified drawer stays anchored at `top: 14%` when Android's soft keyboard opens, the textarea gets pushed off-screen. **Mitigation:** when `html.kb-open` is active and focus is inside the drawer, switch the sheet to full-height (`top: max(8px, env(safe-area-inset-top))`, `height: calc(var(--vvh, 100dvh) - 8px)`).
+2. **Mobile topbar crowding (`<= 640px`):** Eliminated by replacing `topicsBtn` with one unified drawer toggle (`Topics | Sessions` segmented inside the drawer), keeping the Pixel 10 topbar at the exact same button count as today.
+3. **RexPocket deep-link dependency (Phase 4b):** Upstream `leizhiyuan/rexpocket` currently lacks a `BROWSABLE` intent filter in `AndroidManifest.xml`. **Mitigation:** ship Phase 4a first with `rex_session` / `rex_block` + copyable `ssh` / `ssh://<nebula_ip>` attach hints (works with unmodified RexPocket over SSH/Tailscale/LAN), then wire `rexpocket://open` once the app intent filter is added.
+4. **Claude Remote Control URL capture fragility:** Claude Code prints `https://claude.ai/code/session_...` asynchronously to PTY output after startup and may redraw via TUI escapes. **Mitigation:** strip ANSI escapes before regex matching in `fleet node`, store only validated `https://claude.ai/code/...` URLs, and always retain `https://claude.ai/code` as fallback.
+5. **Assistant vs. direct UI divergence:** Users can spawn/message sessions either via Assistant chat tools (`fleet_*`) or directly from the drawer. **Mitigation:** both paths share `agents.db` and `session_progress`/`attention_updated` SSE broadcasts, so Assistant-spawned sessions appear immediately in the drawer and vice versa.
+6. **Swarm / closed-session noise:** Long-running instances accumulate closed sessions in SQLite. **Mitigation:** query `GET /v1/sessions` (live only) by default and defer `include_closed=true` until the user expands the `Closed` section.
 
 ---
 
-## 8. Open Questions
+## 8. Resolved Decisions & Remaining Phase 4 Check
 
-1. **Mobile topbar entry:** Do you prefer **two dedicated topbar buttons** (`Sessions` + `Topics`) for 1-tap access, or **one drawer toggle** with a `Sessions | Topics` segmented header inside the drawer to keep the mobile topbar minimal?
-2. **Desktop default state:** Should the drawer remember its last open/closed state in `localStorage` on desktop (`>= 1100px`), or always start closed on page load?
-3. **Deep-link validation on Pixel 10:**
-   - Does `https://antigravity.google.com` (or an `antigravity://` scheme) open directly into the Antigravity Android app, and does any URL path jump straight to a conversation UUID (`full_raw_id`)?
-   - On Pixel 10, which SSH/terminal app (if any — e.g. Termius, ConnectBot, or a community Rex client) do you want `ssh://` or copy commands tailored for?
-4. **Chat context bridge:** When clicking **`Ask in Chat`** on a session card, should it pre-fill the `#chat` composer with the session reference (`@<device>/<name>`), or immediately send a message?
+| Decision | Chosen Behavior | Notes |
+|---|---|---|
+| **1. Topbar entry** | **Single unified drawer toggle** (`Topics \| Sessions` segmented header inside drawer) | Keeps mobile Pixel 10 topbar compact and uncluttered (`Cmd/Ctrl+J`). |
+| **2. Open-state persistence** | **Persist in `localStorage`** (`fleet_chat_drawer_open`, `fleet_chat_drawer_tab`) | Auto-restore open state on desktop (`>= 1100px`); start tucked away (closed) on mobile/tablet (`< 1100px`) while remembering last tab. |
+| **3. Mobile terminal app (`rex_terminal`)** | **RexPocket** (`leizhiyuan/rexpocket`, `me.leaver.rexpocket`) | Phase 4a surfaces `rex_session`/`rex_block` + Nebula SSH/attach info; Phase 4b adds `rexpocket://open` deep link once `rexpocket` exposes a `BROWSABLE` intent filter. |
+| **4. `Ask in Chat` action** | **Send immediately** | Dispatches directly into the active `#chat` topic and auto-closes the drawer on narrow screens (`<= 900px`). |
+
+**Remaining Phase 4 verification item:**
+- Confirm on Pixel 10 whether `https://antigravity.google.com` or an `antigravity://` URI routes directly to a specific conversation UUID (`full_raw_id`) in the Antigravity Android app, or whether the landing URL + copied ID remains the fallback.
