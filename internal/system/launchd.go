@@ -412,6 +412,27 @@ func InstallEdgeDaemon(binPath, stateDir, workDir string) error {
 	})
 }
 
+// InstallProxyDaemon installs/updates the lighthouse outbound WireGuard UDP proxy LaunchDaemon.
+func InstallProxyDaemon(binPath, username, stateDir, workDir string) error {
+	if binPath == "" {
+		binPath = paths.InstalledBinaryPath()
+	}
+	if stateDir == "" {
+		stateDir = paths.StateDirForOwner(username)
+	}
+	if workDir == "" {
+		workDir = stateDir
+	}
+	return InstallDaemon(DaemonOpts{
+		Label:     paths.ProxyLabel,
+		Args:      []string{binPath, "proxy", "run", "--state-dir", stateDir},
+		User:      username,
+		KeepAlive: true,
+		LogPath:   filepath.Join(stateDir, "proxy.log"),
+		WorkDir:   workDir,
+	})
+}
+
 // StartDaemon kickstarts or bootstraps a system LaunchDaemon.
 func StartDaemon(label string) error {
 	plistPath := filepath.Join(LaunchDaemonsDir, label+".plist")

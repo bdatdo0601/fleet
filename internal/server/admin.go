@@ -259,8 +259,10 @@ func resolveLogPath(fleet *core.Fleet, name string) (string, string, error) {
 		return n, paths.SyncLogPath, nil
 	case "nebula":
 		return n, paths.NebulaLogPath, nil
+	case "proxy":
+		return n, filepath.Join(fleet.Root, "proxy.log"), nil
 	default:
-		return "", "", &core.FleetError{Msg: "unknown log name (expected serve, edge, ddns, slacker, sync, or nebula)", Status: http.StatusBadRequest}
+		return "", "", &core.FleetError{Msg: "unknown log name (expected serve, edge, ddns, slacker, sync, nebula, or proxy)", Status: http.StatusBadRequest}
 	}
 }
 

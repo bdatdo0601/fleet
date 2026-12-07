@@ -370,10 +370,12 @@ func RunRoute53ChangeContext(
 	}
 	args := []string{
 		"route53", "change-resource-record-sets",
-		"--profile", profile,
 		"--hosted-zone-id", zoneID,
 		"--change-batch", string(batchJSON),
 		"--output", "json",
+	}
+	if p := strings.TrimSpace(profile); p != "" {
+		args = append(args, "--profile", p)
 	}
 	var stdout, stderr string
 	if runFn != nil {

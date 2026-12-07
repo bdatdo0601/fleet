@@ -37,6 +37,7 @@ const (
 	ObsidianSyncLabel  = LabelPrefix + ".obsidian-sync"
 	SandboxAgentLabel  = LabelPrefix + ".sandbox-agent"
 	EdgeLabel          = LabelPrefix + ".edge"
+	ProxyLabel         = LabelPrefix + ".proxy"
 	NebulaLabel        = LabelPrefix + ".nebula"
 
 	SyncIntervalSeconds = 300
@@ -106,6 +107,11 @@ func TLSDir(stateDir string) string {
 // EdgeTokenPath returns the shared secret file authenticating loopback edge proxy requests.
 func EdgeTokenPath(stateDir string) string {
 	return filepath.Join(stateDir, "edge.token")
+}
+
+// ProxyConfigPath returns the lighthouse outbound WireGuard proxy configuration file path.
+func ProxyConfigPath(stateDir string) string {
+	return filepath.Join(stateDir, "proxy.json")
 }
 
 // SandboxSocketPath returns the Unix domain socket path for the gui/<uid> sandbox LaunchAgent bridge.

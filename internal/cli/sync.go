@@ -312,7 +312,7 @@ func rotateOwnerLogs(cio *IO, stamp string, node client.NodeConfig) {
 	}
 	if strings.HasPrefix(node.API, "http://127.0.0.1") {
 		stateDir := cmp.Or(node.StateDir, paths.StateDir())
-		for _, name := range []string{"serve.log", "ddns.log", "slacker.log", "sandbox-agent.log", "obsidian-sync.log"} {
+		for _, name := range []string{"serve.log", "ddns.log", "slacker.log", "sandbox-agent.log", "proxy.log", "obsidian-sync.log"} {
 			logPaths = append(logPaths, filepath.Join(stateDir, name))
 		}
 		if extras, gErr := filepath.Glob(filepath.Join(stateDir, "obsidian-sync-*.log")); gErr == nil {
@@ -616,7 +616,7 @@ func ensureLighthousePublishedRelease(cio *IO, stamp string, node client.NodeCon
 // restartStaleLighthouseDaemons restarts lighthouse daemons that still run a replaced fleet binary.
 func restartStaleLighthouseDaemons(cio *IO, stamp string) {
 	restarted, err := system.RestartStaleDaemons(paths.InstalledBinaryPath(),
-		paths.ServeLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel)
+		paths.ServeLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel)
 	if len(restarted) > 0 {
 		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
 	}
@@ -668,7 +668,7 @@ func cmdStatus(args []string, cio *IO) error {
 		cio.printf("%-44s %s\n", label+":", st)
 	}
 	if isLighthouse {
-		for _, label := range []string{paths.SlackerLabel, paths.EdgeLabel} {
+		for _, label := range []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel} {
 			if _, err := os.Stat(filepath.Join(system.LaunchDaemonsDir, label+".plist")); err == nil {
 				st := "NOT loaded"
 				if system.LaunchdLoaded(label) {

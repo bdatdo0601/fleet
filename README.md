@@ -42,8 +42,9 @@ into it from anywhere. No third-party servers are involved.
 
 | Where | Command | What it does |
 |---|---|---|
-| Lighthouse, once | `fleet init --host H [--name NAME] [--route53-zone Z] [--lan-ip IP]` | Creates the CA, the registry and the lighthouse's cert, and starts nebula, the API, sync and (optionally) DNS updates |
+| Lighthouse, once | `fleet init --host H [--name NAME] [--ingress direct\|lightsail] [--route53-zone Z] [--lan-ip IP]` | Creates the CA, the registry and the lighthouse's cert, and starts nebula, the API, sync and (optionally) DNS updates or Lightsail UDP proxy |
 | Lighthouse | `fleet ddns setup\|status\|policy` | Keeps the public DNS name pointed at home (Route 53) |
+| Lighthouse | `fleet proxy template\|deploy\|configure\|install\|uninstall\|status\|destroy` | Runs an outbound WireGuard tunnel to a DDoS-hardened AWS Lightsail (or custom VPS) UDP proxy with zero router port-forwarding |
 | Lighthouse / Admin | `fleet tls setup\|status\|renew\|policy\|disable` | Issues Let's Encrypt cert (Route 53 DNS-01), runs mesh HTTPS (`:443`) + private split-DNS (`:53`) |
 | New Mac | `fleet join NAME` | Prints a join request, waits for you to paste the approval, then installs everything |
 | Admin device | `fleet approve [--group admin\|managed] [--replace]` | Turns a pasted join request into the response to paste back |
@@ -66,10 +67,11 @@ into it from anywhere. No third-party servers are involved.
 
 - **An always-on Mac** with Homebrew and the GitHub CLI (`brew install gh`).
   In Energy settings, turn on "Prevent automatic sleeping" and "Start up automatically after a power failure".
-- **Router:** reserve the Mac's LAN IP and forward **UDP 443** to it. Check for CGNAT: the router's WAN IP must equal
-  `curl ifconfig.me`. If they differ, port forwarding can't work, and the lighthouse has to run somewhere with a public IP.
-- **A DNS name** that points at your home connection, e.g. `lighthouse.example.com`. If your DNS is on Route 53, `fleet`
-  can keep it updated itself ([step 3](#3-dns-updates-route-53-optional)). Otherwise, use your router's DDNS.
+- **Ingress path (choose one):**
+  - **Option A — Direct router port-forward (free):** Reserve the Mac's LAN IP and forward **UDP 443** to it. Check for CGNAT: the router's WAN IP must equal `curl ifconfig.me`. Your home IP appears in DNS and absorbs any direct traffic.
+  - **Option B — AWS Lightsail UDP proxy (~\$5/mo, zero router port-forwarding, DDoS-hardened):** An embedded CloudFormation stack (`infra/lightsail-proxy.yaml`) provisions a `nano_3_0` Lightsail instance with AWS Shield Standard + `nftables` per-IP/global rate limits, and your Mac connects outbound over WireGuard (`fleet proxy`). Works behind CGNAT and keeps your home IP off public DNS.
+- **A DNS name** that points at your lighthouse entry, e.g. `lighthouse.example.com`. If your DNS is on Route 53, `fleet`
+  can keep it updated itself ([step 3](#3-dns-updates-route-53-optional)) or point it automatically at your Lightsail proxy static IP.
 
 ### 2. Install
 
@@ -117,9 +119,16 @@ about 6 minutes, and connections that are already open keep working.
 
 ### 4. Create the fleet
 
+Option A (direct router port-forward + optional Route 53 DDNS):
 ```bash
-fleet init --host lighthouse.example.com --route53-zone Z… --lan-ip 192.168.1.50
+fleet init --host lighthouse.example.com --ingress direct --route53-zone Z… --lan-ip 192.168.1.50
 ```
+
+Option B (AWS Lightsail DDoS-protected UDP proxy, zero router port-forwarding):
+```bash
+fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1 --lan-ip 192.168.1.50
+```
+*(Interactive `fleet init --host ...` prompts you to choose between `direct` and `lightsail` if `--ingress` is omitted. You can also switch an existing lighthouse anytime with `fleet proxy deploy --aws-region us-east-1`, configure any WireGuard VPS such as Oracle Always Free or OVHcloud with `fleet proxy configure`, or remove the stack with `fleet proxy destroy`.)*
 `init` first checks the AWS setup (when `--route53-zone` is given), so nothing is created if it's missing.
 Then it:
 1. asks you to set a **CA passphrase**, typed twice. Store it in your password manager; you'll need it for every approval.

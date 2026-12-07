@@ -21,6 +21,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/mcpinstall"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
+	"github.com/bdatdo0601/fleet/internal/proxy"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -175,7 +176,44 @@ func activateNodeRuntime(cio *IO, owner, root, syncWorkDir string, serve bool) (
 	return instBin, nil
 }
 
-func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int, dnsCfg *ddns.Route53) error {
+const (
+	ingressDirect    = "direct"
+	ingressLightsail = "lightsail"
+)
+
+func resolveInitIngress(flagVal, zoneID string, cio *IO) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(flagVal))
+	switch mode {
+	case ingressDirect, ingressLightsail:
+		return mode, nil
+	case "":
+	default:
+		return "", fmt.Errorf("invalid --ingress %q (expected direct or lightsail)", flagVal)
+	}
+	if strings.TrimSpace(zoneID) != "" {
+		return ingressDirect, nil
+	}
+	if cio == nil || (cio.AskLine == nil && !cio.isInteractive()) {
+		return ingressDirect, nil
+	}
+	cio.printf("Ingress mode:\n")
+	cio.printf("  1) direct    - forward UDP port on your home router (free, optional Route 53 DDNS)\n")
+	cio.printf("  2) lightsail - AWS Lightsail DDoS-protected UDP proxy (~$5/mo, zero router port-forwarding)\n")
+	ans, err := cio.askLine("Choose ingress [1]: ")
+	if err != nil {
+		return "", err
+	}
+	switch strings.ToLower(strings.TrimSpace(ans)) {
+	case "", "1", ingressDirect:
+		return ingressDirect, nil
+	case "2", ingressLightsail:
+		return ingressLightsail, nil
+	default:
+		return "", fmt.Errorf("invalid ingress choice %q (expected 1/direct or 2/lightsail)", ans)
+	}
+}
+
+func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int, dnsCfg *ddns.Route53, lsOpts *lightsailDeployOpts) error {
 	lh, err := fleet.Registry.Lighthouse()
 	if err != nil || lh == nil {
 		return fmt.Errorf("lighthouse missing from registry after init")
@@ -202,7 +240,15 @@ func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int,
 	if err != nil {
 		return err
 	}
-	if dnsCfg != nil {
+	entryNote := "-> forward this UDP port on the router to this Mac"
+	if lsOpts != nil {
+		if _, staticIP, pErr := deployLightsailProxy(*lsOpts, cio); pErr != nil {
+			cio.printf("warning: Lightsail proxy not deployed: %v\n         fix it, then run: fleet proxy deploy --host %s --port %d\n", pErr, host, port)
+			entryNote = "-> Lightsail proxy pending (`fleet proxy deploy`)"
+		} else {
+			entryNote = fmt.Sprintf("-> proxied via AWS Lightsail (%s); no router port-forward needed", staticIP)
+		}
+	} else if dnsCfg != nil {
 		if err := ddnsActivate(cio, fleet, *dnsCfg, instBin, root, workDir); err != nil {
 			cio.printf("warning: DNS not set up: %v\n         fix it, then run: fleet ddns setup --zone-id %s\n", err, dnsCfg.ZoneID)
 		}
@@ -211,12 +257,12 @@ func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int,
 	cio.printf(`
 Lighthouse ready.
   CA id:        %s   (join codes show this id; check that it matches)
-  Public entry: %s:%d/udp  -> forward this UDP port on the router to this Mac
+  Public entry: %s:%d/udp  %s
   Back up:      %s/ca.key and the passphrase (e.g. 1Password)
 
 Next, register your laptop. On the laptop:   fleet join laptop
                        Then on this Mac:     fleet approve --group admin
-`, caID, host, port, root)
+`, caID, host, port, entryNote, root)
 	return nil
 }
 
@@ -227,15 +273,29 @@ func cmdInit(args []string, cio *IO) error {
 	port := fs.Int("port", 443, "UDP port forwarded to this Mac (default 443)")
 	lanIP := fs.String("lan-ip", "", "this Mac's reserved LAN IP")
 	zoneID := fs.String("route53-zone", "", "keep --host pointed at this network via Route 53")
-	awsProf := fs.String("aws-profile", "fleet-ddns", "AWS profile for DNS updates")
+	awsProf := fs.String("aws-profile", "fleet-ddns", "AWS profile for DNS updates (or Lightsail deploy)")
+	ingress := fs.String("ingress", "", "ingress mode: direct (router port-forward) or lightsail (AWS DDoS proxy)")
+	awsRegion := fs.String("aws-region", "", "AWS region for --ingress lightsail")
+	proxyStack := fs.String("proxy-stack", proxy.DefaultStackName, "CloudFormation stack name for --ingress lightsail")
+	proxyBundle := fs.String("proxy-bundle", proxy.DefaultBundleID, "Lightsail bundle ID for --ingress lightsail")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 || *host == "" {
-		return fmt.Errorf("usage: fleet init --host HOST [--name NAME] [--port 443] [--lan-ip IP] [--route53-zone ZONE_ID]")
+		return fmt.Errorf("usage: fleet init --host HOST [--name NAME] [--port 443] [--lan-ip IP] [--ingress direct|lightsail] [--route53-zone ZONE_ID]")
 	}
 	if err := requireNotRoot("init"); err != nil {
+		return err
+	}
+	awsProfExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "aws-profile" {
+			awsProfExplicit = true
+		}
+	})
+	mode, err := resolveInitIngress(*ingress, *zoneID, cio)
+	if err != nil {
 		return err
 	}
 	lhName := strings.TrimSpace(*name)
@@ -258,7 +318,25 @@ func cmdInit(args []string, cio *IO) error {
 		return err
 	}
 	var dnsCfg *ddns.Route53
-	if *zoneID != "" {
+	var lsOpts *lightsailDeployOpts
+	if mode == ingressLightsail {
+		if _, err := exec.LookPath("aws"); err != nil {
+			return fmt.Errorf("aws CLI not found (required for --ingress lightsail): brew install awscli")
+		}
+		lsProfile := ""
+		if awsProfExplicit {
+			lsProfile = strings.TrimSpace(*awsProf)
+		}
+		lsOpts = &lightsailDeployOpts{
+			Host:        *host,
+			Port:        *port,
+			Region:      *awsRegion,
+			Profile:     lsProfile,
+			StackName:   *proxyStack,
+			BundleID:    *proxyBundle,
+			Route53Zone: *zoneID,
+		}
+	} else if *zoneID != "" {
 		cfg, err := ddnsPreflight(*host, *zoneID, *awsProf)
 		if err != nil {
 			return err
@@ -290,7 +368,7 @@ func cmdInit(args []string, cio *IO) error {
 	defer func() { _ = fleet.Close() }()
 
 	cio.info("CA, registry and lighthouse certificate created in " + root)
-	return finishInit(cio, fleet, keyStr, root, *host, *port, dnsCfg)
+	return finishInit(cio, fleet, keyStr, root, *host, *port, dnsCfg, lsOpts)
 }
 
 func writePendingJoinRequest(name string, cio *IO) (string, string, string, error) {

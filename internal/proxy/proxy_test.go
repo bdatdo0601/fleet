@@ -1,0 +1,305 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+)
+
+func TestKeypairConfigRoundtripAndValidation(t *testing.T) {
+	priv, pub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair: %v", err)
+	}
+	derived, err := PublicKeyFromPrivate(priv)
+	if err != nil || derived != pub {
+		t.Fatalf("PublicKeyFromPrivate mismatch: got %q err=%v, want %q", derived, err, pub)
+	}
+	if hx, err := Base64KeyToHex(pub); err != nil || len(hx) != 64 {
+		t.Fatalf("Base64KeyToHex: len=%d err=%v", len(hx), err)
+	}
+
+	_, srvPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "nested", "proxy.json")
+	cfg := Config{
+		Enabled:          true,
+		AWSRegion:        "us-east-1",
+		PublicHost:       "LIGHTHOUSE.EXAMPLE.COM.",
+		Endpoint:         "203.0.113.10:51820",
+		ServerPublicKey:  srvPub,
+		ClientPrivateKey: priv,
+		ClientPublicKey:  pub,
+	}
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("ValidateConfig: %v", err)
+	}
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	fi, err := os.Stat(cfgPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil || loaded == nil {
+		t.Fatalf("LoadConfig: %v (%+v)", err, loaded)
+	}
+	if loaded.PublicHost != "lighthouse.example.com" || loaded.TunnelClientIP != DefaultTunnelClientIP || loaded.LocalTarget != "127.0.0.1:443" {
+		t.Fatalf("unexpected normalized config: %+v", loaded)
+	}
+	view := loaded.Redact()
+	if !view.HasPrivateKey || view.ClientPublicKey != pub {
+		t.Fatalf("unexpected redacted view: %+v", view)
+	}
+
+	bad := cfg
+	bad.ServerPublicKey = "not-base64"
+	if err := ValidateConfig(bad); err == nil {
+		t.Fatal("expected error for invalid server_public_key")
+	}
+	bad = cfg
+	bad.Endpoint = "missing-port"
+	if err := ValidateConfig(bad); err == nil {
+		t.Fatal("expected error for invalid endpoint")
+	}
+	if missing, err := LoadConfig(filepath.Join(t.TempDir(), "missing.json")); err != nil || missing != nil {
+		t.Fatalf("expected nil, nil for missing config, got %+v err=%v", missing, err)
+	}
+}
+
+func startLocalEchoUDP(t *testing.T) (string, func() []string) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var mu sync.Mutex
+	var seenAddrs []string
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			seenAddrs = append(seenAddrs, addr.String())
+			mu.Unlock()
+			_, _ = pc.WriteTo(append([]byte("echo:"), buf[:n]...), addr)
+		}
+	}()
+	return pc.LocalAddr().String(), func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seenAddrs...)
+	}
+}
+
+func TestUDPForwarderMultiplexingIdleReapAndCap(t *testing.T) {
+	targetAddr, seenAddrs := startLocalEchoUDP(t)
+
+	tunnelPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tunnelPC.Close() }()
+
+	peer1, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peer1.Close() }()
+
+	peer2, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peer2.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runUDPForwarder(ctx, tunnelPC, targetAddr, forwarderOpts{
+			maxSessions:  1,
+			idleTimeout:  60 * time.Millisecond,
+			reapInterval: 15 * time.Millisecond,
+		}, nil)
+	}()
+
+	// Peer 1 sends and receives its own reply.
+	if _, err := peer1.WriteTo([]byte("one"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 128)
+	_ = peer1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := peer1.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "echo:one" {
+		t.Fatalf("peer1 reply: got %q err=%v", buf[:n], err)
+	}
+
+	// Peer 2 sends with maxSessions=1 -> evicts peer 1 and uses a distinct local UDP source port.
+	if _, err := peer2.WriteTo([]byte("two"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = peer2.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "echo:two" {
+		t.Fatalf("peer2 reply: got %q err=%v", buf[:n], err)
+	}
+
+	addrs := seenAddrs()
+	if len(addrs) != 2 || addrs[0] == addrs[1] {
+		t.Fatalf("expected 2 distinct local UDP source ports, got %v", addrs)
+	}
+
+	// Wait past idleTimeout + reapInterval so peer2 is reaped, then confirm peer1 can send again.
+	time.Sleep(110 * time.Millisecond)
+	if _, err := peer1.WriteTo([]byte("again"), tunnelPC.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = peer1.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "echo:again" {
+		t.Fatalf("peer1 after reap: got %q err=%v", buf[:n], err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runUDPForwarder returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for forwarder shutdown")
+	}
+}
+
+func TestRunEndToEndUserspaceWireGuardTunnel(t *testing.T) {
+	srvPriv, srvPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliPriv, cliPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPrivHex, err := Base64KeyToHex(srvPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliPubHex, err := Base64KeyToHex(cliPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Spin up an in-memory WireGuard server peer (10.99.0.1) on an ephemeral UDP port.
+	srvAddr := netip.MustParseAddr("10.99.0.1")
+	srvTun, srvNet, err := netstack.CreateNetTUN([]netip.Addr{srvAddr}, nil, DefaultMTU)
+	if err != nil {
+		t.Fatalf("server CreateNetTUN: %v", err)
+	}
+	srvDev := device.NewDevice(srvTun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	defer srvDev.Close()
+
+	srvIPC := fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.99.0.2/32\n", srvPrivHex, cliPubHex)
+	if err := srvDev.IpcSet(srvIPC); err != nil {
+		t.Fatalf("server IpcSet: %v", err)
+	}
+	if err := srvDev.Up(); err != nil {
+		t.Fatalf("server Up: %v", err)
+	}
+	ipcState, err := srvDev.IpcGet()
+	if err != nil {
+		t.Fatalf("server IpcGet: %v", err)
+	}
+	var srvListenPort string
+	for line := range bytes.SplitSeq([]byte(ipcState), []byte("\n")) {
+		if after, ok := bytes.CutPrefix(line, []byte("listen_port=")); ok {
+			srvListenPort = string(bytes.TrimSpace(after))
+			break
+		}
+	}
+	if srvListenPort == "" || srvListenPort == "0" {
+		t.Fatalf("failed to read ephemeral WireGuard server listen_port from:\n%s", ipcState)
+	}
+
+	echoTarget, _ := startLocalEchoUDP(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := Config{
+		Enabled:          true,
+		Endpoint:         "127.0.0.1:" + srvListenPort,
+		ServerPublicKey:  srvPub,
+		ClientPrivateKey: cliPriv,
+		ClientPublicKey:  cliPub,
+		TunnelClientIP:   DefaultTunnelClientIP,
+		TunnelServerIP:   DefaultTunnelServerIP,
+		TunnelPort:       4430,
+		LocalTarget:      echoTarget,
+		KeepaliveSeconds: 1,
+		MTU:              DefaultMTU,
+	}
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- Run(ctx, cfg, nil)
+	}()
+
+	// Dial the forwarded Nebula port on 10.99.0.2 from inside the server's WireGuard netstack.
+	udpConn, err := srvNet.DialUDPAddrPort(
+		netip.AddrPortFrom(srvAddr, 0),
+		netip.MustParseAddrPort("10.99.0.2:4430"),
+	)
+	if err != nil {
+		t.Fatalf("srvNet.DialUDPAddrPort: %v", err)
+	}
+	defer func() { _ = udpConn.Close() }()
+
+	var gotReply []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := udpConn.Write([]byte("nebula-ping")); err != nil {
+			t.Fatalf("tunnel Write: %v", err)
+		}
+		_ = udpConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 128)
+		n, err := udpConn.Read(buf)
+		if err == nil {
+			gotReply = buf[:n]
+			break
+		}
+	}
+	if string(gotReply) != "echo:nebula-ping" {
+		t.Fatalf("expected echo:nebula-ping over WireGuard tunnel, got %q", gotReply)
+	}
+
+	cancel()
+	select {
+	case err := <-runErrCh:
+		if err != nil {
+			t.Fatalf("Run returned error on shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Run shutdown")
+	}
+}
