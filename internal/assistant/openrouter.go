@@ -81,6 +81,7 @@ type StreamUsage struct {
 // ChatTurnResult is the completed result of one streaming chat completion call.
 type ChatTurnResult struct {
 	Content      string
+	Reasoning    string
 	ToolCalls    []ToolCall
 	FinishReason string
 	Usage        StreamUsage
@@ -264,7 +265,8 @@ func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 	return body
 }
 
-// StreamChat performs a streaming chat completion request, calling onDelta for each text chunk.
+// StreamChat performs a streaming chat completion request, calling onDelta for each text chunk
+// and optional onReasoning callbacks for reasoning/thinking deltas.
 func (c *openRouterClient) StreamChat(
 	ctx context.Context,
 	cfg Config,
@@ -272,6 +274,7 @@ func (c *openRouterClient) StreamChat(
 	msgs []ChatMessage,
 	tools []ToolSpec,
 	onDelta func(string),
+	onReasoning ...func(string),
 ) (ChatTurnResult, error) {
 	baseURL, apiKey, effModel, isLocal, err := resolveLLMTarget(cfg, model)
 	if err != nil {
@@ -309,7 +312,7 @@ func (c *openRouterClient) StreamChat(
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		return ChatTurnResult{}, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 	}
-	return readChatSSE(resp.Body, onDelta)
+	return readChatSSE(resp.Body, onDelta, onReasoning...)
 }
 
 type streamChunk struct {
@@ -320,8 +323,10 @@ type streamChunk struct {
 	Choices []struct {
 		FinishReason string `json:"finish_reason"`
 		Delta        struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content          string `json:"content"`
+			Reasoning        string `json:"reasoning"`
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Type     string `json:"type"`
@@ -342,11 +347,16 @@ type streamChunk struct {
 	} `json:"usage"`
 }
 
-func readChatSSE(r io.Reader, onDelta func(string)) (ChatTurnResult, error) {
+func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string)) (ChatTurnResult, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	var content strings.Builder
+	var reasoning strings.Builder
+	var reasonFn func(string)
+	if len(onReasoning) > 0 && onReasoning[0] != nil {
+		reasonFn = onReasoning[0]
+	}
 	var finishReason string
 	var usage StreamUsage
 	tcMap := map[int]*ToolCall{}
@@ -393,6 +403,12 @@ func readChatSSE(r io.Reader, onDelta func(string)) (ChatTurnResult, error) {
 		if ch.FinishReason != "" {
 			finishReason = ch.FinishReason
 		}
+		if rDelta := cmp.Or(ch.Delta.Reasoning, ch.Delta.ReasoningContent); rDelta != "" {
+			reasoning.WriteString(rDelta)
+			if reasonFn != nil {
+				reasonFn(rDelta)
+			}
+		}
 		if ch.Delta.Content != "" {
 			content.WriteString(ch.Delta.Content)
 			if onDelta != nil {
@@ -406,6 +422,7 @@ func readChatSSE(r io.Reader, onDelta func(string)) (ChatTurnResult, error) {
 	}
 	return ChatTurnResult{
 		Content:      content.String(),
+		Reasoning:    reasoning.String(),
 		ToolCalls:    sortedToolCalls(tcMap),
 		FinishReason: finishReason,
 		Usage:        usage,

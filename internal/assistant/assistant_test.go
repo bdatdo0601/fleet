@@ -3664,3 +3664,252 @@ func TestSecurityResolveTurnRouteAndUntrustedEventTurn(t *testing.T) {
 		t.Fatalf("expected chat vault_write to Inbox/note.md to succeed, got %v", err)
 	}
 }
+
+func TestReadChatSSEReasoningDeltas(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning":"First step. "}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_content":"Second step."}}]}`,
+		`data: {"choices":[{"delta":{"content":"Final answer."}}]}`,
+		`data: {"choices":[{"finish_reason":"stop","delta":{}}]}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n")
+
+	var gotContent []string
+	var gotReason []string
+	res, err := readChatSSE(
+		strings.NewReader(sse),
+		func(d string) { gotContent = append(gotContent, d) },
+		func(r string) { gotReason = append(gotReason, r) },
+	)
+	if err != nil {
+		t.Fatalf("readChatSSE failed: %v", err)
+	}
+	if res.Reasoning != "First step. Second step." {
+		t.Fatalf("unexpected Reasoning: %q", res.Reasoning)
+	}
+	if res.Content != "Final answer." {
+		t.Fatalf("unexpected Content: %q", res.Content)
+	}
+	if strings.Join(gotReason, "") != "First step. Second step." {
+		t.Fatalf("unexpected onReasoning chunks: %v", gotReason)
+	}
+	if strings.Join(gotContent, "") != "Final answer." {
+		t.Fatalf("unexpected onDelta chunks: %v", gotContent)
+	}
+}
+
+func TestToolStepPreviewRedactionAndFormatting(t *testing.T) {
+	if got := formatToolArgsPreview("{}"); got != "" {
+		t.Fatalf("expected empty preview for {}, got %q", got)
+	}
+	argsPreview := formatToolArgsPreview(`{"query":"flights","api_key":"secret-123","nested":{"token":"tok-abc","password":"pw"}}`)
+	if strings.Contains(argsPreview, "secret-123") || strings.Contains(argsPreview, "tok-abc") || strings.Contains(argsPreview, "pw") {
+		t.Fatalf("expected secrets redacted in argsPreview: %s", argsPreview)
+	}
+	if !strings.Contains(argsPreview, "[redacted]") || !strings.Contains(argsPreview, "flights") {
+		t.Fatalf("expected redacted marker and safe fields in argsPreview: %s", argsPreview)
+	}
+
+	outJSON := formatToolOutputPreview(`{"items":[1,2],"image":"data:image/png;base64,AAAA1234BBBB","token":"tok-xyz"}`)
+	if strings.Contains(outJSON, "AAAA1234BBBB") || strings.Contains(outJSON, "tok-xyz") {
+		t.Fatalf("expected base64 and token stripped in outputPreview: %s", outJSON)
+	}
+	if !strings.Contains(outJSON, "[base64 omitted]") || !strings.Contains(outJSON, "[redacted]") {
+		t.Fatalf("expected base64 and token placeholders in outputPreview: %s", outJSON)
+	}
+
+	longOut := formatToolOutputPreview(strings.Repeat("x", maxToolOutputPreviewBytes+300))
+	if len(longOut) > maxToolOutputPreviewBytes+10 {
+		t.Fatalf("expected outputPreview bounded, got len=%d", len(longOut))
+	}
+}
+
+func TestAgentTurnStreamsReasoningAndToolStepPreviews(t *testing.T) {
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "server/discover":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion, "serverInfo": map[string]any{"name": "lookup"}, "capabilities": map[string]any{"tools": map[string]any{}}},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "search",
+						"description": "search places",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}},
+						"annotations": map[string]any{"readOnlyHint": true},
+					}},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"matches": []string{"Boston Common"}},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	var llmRound atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		round := llmRound.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch round {
+		case 1:
+			tcs := []map[string]any{
+				{"index": 0, "id": "call_r1", "type": "function", "function": map[string]any{"name": "mcp__lookup__search", "arguments": `{"query":"Boston","api_key":"secret-val"}`}},
+			}
+			r1, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"reasoning": "Planning lookup. ", "content": "Checking lookup..."}}}})
+			r2, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": tcs}}}})
+			_, _ = w.Write([]byte("data: " + string(r1) + "\n\n"))
+			_, _ = w.Write([]byte("data: " + string(r2) + "\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		case 2:
+			r1, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "Found Boston Common."}}}})
+			_, _ = w.Write([]byte("data: " + string(r1) + "\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		default:
+			r1, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"reasoning": "Pure thinking.", "content": "Direct reply."}}}})
+			_, _ = w.Write([]byte("data: " + string(r1) + "\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.AutoApprove = true
+	cfg.Routing.Mode = RoutingModeOff
+	cfg.MCPServers = []MCPServerConfig{{Name: "lookup", Transport: "http", URL: mcpSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	if _, _, err := eng.EnqueueUserMessage("general", "find Boston", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawReasonDelta, sawTurnRound, sawToolStartPreview, sawToolDonePreview bool
+	var firstDone *Message
+	deadline := time.After(5 * time.Second)
+	for firstDone == nil {
+		select {
+		case ev := <-sub:
+			if ev.ChannelID != "general" {
+				continue
+			}
+			switch ev.Type {
+			case "reasoning_delta":
+				sawReasonDelta = true
+			case "turn_round":
+				if m, ok := ev.Data.(map[string]any); ok && m["note"] == "Checking lookup..." {
+					sawTurnRound = true
+				}
+			case "tool_start":
+				if m, ok := ev.Data.(map[string]any); ok {
+					ap, _ := m["args_preview"].(string)
+					if strings.Contains(ap, "Boston") && strings.Contains(ap, "[redacted]") && !strings.Contains(ap, "secret-val") {
+						sawToolStartPreview = true
+					}
+				}
+			case "tool_done":
+				if m, ok := ev.Data.(map[string]any); ok {
+					ap, _ := m["args_preview"].(string)
+					op, _ := m["output_preview"].(string)
+					if strings.Contains(ap, "Boston") && strings.Contains(op, "Boston Common") {
+						sawToolDonePreview = true
+					}
+				}
+			case "message_done":
+				if m, ok := ev.Data.(Message); ok {
+					firstDone = &m
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for first turn message_done")
+		}
+	}
+	if !sawReasonDelta || !sawTurnRound || !sawToolStartPreview || !sawToolDonePreview {
+		t.Fatalf("missing stream telemetry: reason=%v round=%v startPrev=%v donePrev=%v", sawReasonDelta, sawTurnRound, sawToolStartPreview, sawToolDonePreview)
+	}
+	var toolWidget *WidgetPayload
+	for i := range firstDone.Widgets {
+		if firstDone.Widgets[i].Kind == "tool_steps" {
+			toolWidget = &firstDone.Widgets[i]
+		}
+	}
+	if toolWidget == nil || toolWidget.Title != "1 tool used" {
+		t.Fatalf("expected tool_steps widget with '1 tool used', got %+v", firstDone.Widgets)
+	}
+	dataMap, _ := toolWidget.Data.(map[string]any)
+	stepsSlice, _ := dataMap["steps"].([]ToolStep)
+	if len(stepsSlice) != 1 || !strings.Contains(stepsSlice[0].ArgsPreview, "Boston") || !strings.Contains(stepsSlice[0].OutputPreview, "Boston Common") {
+		t.Fatalf("expected ArgsPreview and OutputPreview on persisted ToolStep, got %+v", dataMap["steps"])
+	}
+	if dataMap["reasoning"] != "Planning lookup." {
+		t.Fatalf("expected persisted reasoning in tool_steps widget, got %+v", dataMap["reasoning"])
+	}
+	notesSlice, _ := dataMap["notes"].([]string)
+	if len(notesSlice) != 1 || notesSlice[0] != "Checking lookup..." {
+		t.Fatalf("expected persisted round note in tool_steps widget, got %+v", dataMap["notes"])
+	}
+
+	// Second turn: 0 tool calls with reasoning emits standalone reasoning widget (ignored by Discord).
+	if _, _, err := eng.EnqueueUserMessage("general", "think only", ""); err != nil {
+		t.Fatal(err)
+	}
+	var secondDone *Message
+	deadline2 := time.After(5 * time.Second)
+	for secondDone == nil {
+		select {
+		case ev := <-sub:
+			if ev.Type == "message_done" && ev.ChannelID == "general" {
+				if m, ok := ev.Data.(Message); ok && m.ID != firstDone.ID {
+					secondDone = &m
+				}
+			}
+		case <-deadline2:
+			t.Fatalf("timed out waiting for second turn message_done")
+		}
+	}
+	var foundReasoningWidget bool
+	for _, w := range secondDone.Widgets {
+		if w.Kind == "reasoning" {
+			foundReasoningWidget = true
+			if emb, isHTML := widgetToDiscordEmbed(w, false); emb != nil || isHTML {
+				t.Fatalf("expected reasoning widget to produce no Discord embed, got %+v", emb)
+			}
+		}
+	}
+	if !foundReasoningWidget {
+		t.Fatalf("expected standalone reasoning widget when 0 tools used, got %+v", secondDone.Widgets)
+	}
+}

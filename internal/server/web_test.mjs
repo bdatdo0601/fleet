@@ -18,10 +18,20 @@ import {
 } from "./web/lib.js";
 import {
   parseMarkdownBlocks,
+  patchStreamingMarkdownDOM,
   renderMarkdownDOM,
   sanitizeLinkHref,
+  stabilizeStreamingMarkdown,
   tokenizeInlineMarkdown,
 } from "./web/chat_markdown.js";
+import {
+  classifyToolKind,
+  loadDetailVisibility,
+  renderToolStepItem,
+  renderWorkTimeline,
+  saveDetailVisibility,
+  summarizeToolSteps,
+} from "./web/chat_work.js";
 import { buildMCPOAuthRedirectURI, parseMCPOAuthPaste, renderMCPOAuthCard, startMCPOAuth } from "./web/chat_oauth.js";
 import {
   formatA2UIActionPrompt,
@@ -2524,4 +2534,159 @@ test("widget bridge validates origin, formats submissions, preserves slash guard
   const plainFrame = { style: {}, _fleetMeta: { mcpApp: false }, contentWindow: { postMessage: (msg) => posted.push(msg) } };
   await handleWidgetBridgeMessage({ origin: "null", data: { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "ping_ro" } } }, plainFrame, deps);
   assert.equal(posted[4].error.code, -32601);
+});
+
+test("stabilizeStreamingMarkdown closes unclosed fences, inline code, and bold markers", () => {
+  assert.equal(stabilizeStreamingMarkdown("```js\nconst x = 1;"), "```js\nconst x = 1;\n```");
+  assert.equal(stabilizeStreamingMarkdown("~~~python\nprint(1)\n"), "~~~python\nprint(1)\n~~~");
+  assert.equal(stabilizeStreamingMarkdown("Run `fleet status"), "Run `fleet status`");
+  assert.equal(stabilizeStreamingMarkdown("This is **important"), "This is **important**");
+  assert.equal(stabilizeStreamingMarkdown("Already **closed** and `ok`.\n\n```sh\nls\n```"), "Already **closed** and `ok`.\n\n```sh\nls\n```");
+});
+
+test("patchStreamingMarkdownDOM preserves unchanged leading blocks and toggles stream caret", async () => {
+  await withMockDOM(() => {
+    const container = el("div");
+    patchStreamingMarkdownDOM(container, "First paragraph.\n\nSecond", { streaming: true });
+    const root = container.firstChild;
+    assert.ok(root.classList.contains("chat-md"));
+    const firstParaNode = root.children[0];
+    assert.equal(firstParaNode.tagName, "P");
+    assert.equal(firstParaNode.textContent, "First paragraph.");
+    assert.ok(root.querySelector(".chat-stream-caret"), "expected active stream caret");
+
+    // Append more tokens to second paragraph; first paragraph DOM node must be reused verbatim.
+    patchStreamingMarkdownDOM(container, "First paragraph.\n\nSecond **updated", { streaming: true });
+    assert.equal(root.children[0], firstParaNode, "expected leading block node identity preserved");
+    assert.ok(root.children[1].textContent.includes("Second updated"));
+    assert.ok(root.querySelector(".chat-stream-caret"), "expected caret after patch");
+
+    // Finalizing with streaming:false removes the caret.
+    patchStreamingMarkdownDOM(container, "First paragraph.\n\nSecond **updated**", { streaming: false });
+    assert.equal(root.children[0], firstParaNode);
+    assert.equal(root.querySelector(".chat-stream-caret"), null, "expected caret removed when streaming finishes");
+  });
+});
+
+test("chat_work semantic grouping, detail visibility storage, and two-level tool drawers", async () => {
+  assert.equal(classifyToolKind("vault_search"), "search");
+  assert.equal(classifyToolKind("host_read_file"), "read");
+  assert.equal(classifyToolKind("vault_write"), "write");
+  assert.equal(classifyToolKind("host_exec"), "command");
+  assert.equal(classifyToolKind("web_fetch"), "fetch");
+  assert.equal(classifyToolKind("fleet_spawn_agent"), "agent");
+
+  assert.equal(
+    summarizeToolSteps([
+      { name: "vault_search" },
+      { name: "web_search" },
+      { name: "read_file" },
+    ]),
+    "Searched 2, read 1",
+  );
+  assert.equal(summarizeToolSteps([{ name: "host_exec" }, { name: "sandbox_exec" }]), "Ran 2 commands");
+  assert.equal(summarizeToolSteps([], [{ name: "web_search" }]), "Calling web_search");
+
+  const mem = new Map();
+  const store = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  assert.equal(loadDetailVisibility(store), "all");
+  saveDetailVisibility("tools", store);
+  assert.equal(loadDetailVisibility(store), "tools");
+  saveDetailVisibility("bogus", store);
+  assert.equal(loadDetailVisibility(store), "all");
+
+  await withMockDOM(() => {
+    const toggleCalls = [];
+    const richStep = renderToolStepItem({
+      name: "vault_read",
+      summary: "Projects/Plan.md",
+      args_preview: '{\n  "path": "Projects/Plan.md"\n}',
+      output_preview: "# Plan\nReady",
+      status: "ok",
+      duration_ms: 42,
+    });
+    assert.ok(richStep.querySelector(".tool-step-card"), "expected nested <details> drawer for step with previews");
+    assert.ok(richStep.textContent.includes("Input"));
+    assert.ok(richStep.textContent.includes("Output"));
+    assert.ok(richStep.textContent.includes("Projects/Plan.md"));
+
+    const legacyStep = renderToolStepItem({
+      name: "legacy_tool",
+      summary: "old step",
+      status: "error",
+      error: "boom",
+    });
+    assert.equal(legacyStep.querySelector(".tool-step-card"), null, "expected flat row for legacy step without previews");
+    assert.ok(legacyStep.textContent.includes("boom"));
+
+    const timeline = renderWorkTimeline({
+      steps: [
+        {
+          call_id: "c1",
+          name: "vault_search",
+          summary: "plan",
+          args_preview: '{"q":"plan"}',
+          output_preview: '{"hits":2}',
+          status: "ok",
+          duration_ms: 120,
+        },
+      ],
+      reasoning: "Checking vault first.",
+      notes: ["Let me look that up."],
+      visibility: "all",
+      open: true,
+      onToggle: (v) => toggleCalls.push(v),
+    });
+    assert.equal(timeline.tagName, "DETAILS");
+    assert.ok(timeline.hasAttribute("open"));
+    assert.ok(timeline.textContent.includes("Checking vault first."));
+    assert.ok(timeline.textContent.includes("Let me look that up."));
+    assert.ok(timeline.textContent.includes("Searched 1 · 1 tool"));
+
+    // Spurious toggle matching initial state is ignored; real state flip fires onToggle.
+    const toggleHandlers = timeline.listeners.get("toggle") || [];
+    assert.equal(toggleHandlers.length, 1);
+    toggleHandlers[0]();
+    assert.deepEqual(toggleCalls, []);
+    timeline.open = false;
+    timeline.removeAttribute("open");
+    toggleHandlers[0]();
+    assert.deepEqual(toggleCalls, [false]);
+
+    const toolsOnly = renderWorkTimeline({
+      steps: [{ name: "vault_search", status: "ok" }],
+      reasoning: "Secret thought",
+      visibility: "tools",
+    });
+    assert.ok(toolsOnly.textContent.includes("vault_search"));
+    assert.ok(!toolsOnly.textContent.includes("Secret thought"));
+
+    const thoughtOnly = renderWorkTimeline({
+      steps: [{ name: "vault_search", status: "ok" }],
+      reasoning: "Visible thought",
+      visibility: "thought",
+    });
+    assert.ok(thoughtOnly.textContent.includes("Visible thought"));
+    assert.ok(!thoughtOnly.textContent.includes("vault_search"));
+
+    assert.equal(
+      renderWorkTimeline({
+        steps: [{ name: "vault_search", status: "ok" }],
+        reasoning: "Hidden thought",
+        visibility: "none",
+      }),
+      null,
+    );
+  });
+});
+
+test("app.js registers reasoning_delta and turn_round SSE events and sw.js caches chat_work.js", () => {
+  const appSrc = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appSrc.includes('"reasoning_delta"'), "expected reasoning_delta in SSE_EVENT_TYPES");
+  assert.ok(appSrc.includes('"turn_round"'), "expected turn_round in SSE_EVENT_TYPES");
+  const swSrc = fs.readFileSync(new URL("./web/sw.js", import.meta.url), "utf8");
+  assert.ok(swSrc.includes('"/assets/chat_work.js"'), "expected sw.js APP_SHELL to include /assets/chat_work.js");
 });

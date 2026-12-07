@@ -978,108 +978,293 @@ export function renderInlineDOM(text) {
   return renderInlineNodes(tokenizeInlineMarkdown(text));
 }
 
+function renderSingleBlock(block) {
+  switch (block.type) {
+    case "heading": {
+      const tag = `h${Math.min(Math.max(block.level || 1, 1), 6)}`;
+      return el(tag, { className: `chat-h chat-h${block.level}` }, renderInlineNodes(block.children));
+    }
+    case "paragraph":
+      return el("p", { className: "chat-p" }, renderInlineNodes(block.children));
+    case "hr":
+      return el("hr", { className: "chat-hr" });
+    case "blockquote": {
+      const bq = el("blockquote", { className: "chat-quote" });
+      renderBlocksInto(bq, block.children);
+      return bq;
+    }
+    case "code": {
+      const copyBtn = el("button", {
+        type: "button",
+        className: "chat-code-copy",
+        text: "Copy",
+        onclick: (ev) => {
+          ev.stopPropagation();
+          copyText(block.code, copyBtn);
+        },
+      });
+      const header = el(
+        "div",
+        { className: "chat-code-header" },
+        el("span", { className: "chat-code-lang", text: block.lang || "code" }),
+        copyBtn,
+      );
+      const pre = el("pre", { className: "code-block" }, el("code", { text: block.code }));
+      return el("div", { className: "chat-code-wrap" }, header, pre);
+    }
+    case "list": {
+      const tag = block.ordered ? "ol" : "ul";
+      const props = { className: block.ordered ? "chat-list chat-ol" : "chat-list chat-ul" };
+      if (block.ordered && block.start && block.start !== 1) {
+        props.start = String(block.start);
+      }
+      const listEl = el(tag, props);
+      for (const item of block.items) {
+        const isTask = item.checked !== null && item.checked !== undefined;
+        const li = el("li", isTask ? { className: "chat-task-item" } : null);
+        if (isTask) {
+          li.appendChild(
+            el("input", {
+              type: "checkbox",
+              className: "chat-task-check",
+              checked: Boolean(item.checked),
+              disabled: true,
+              "aria-label": item.checked ? "Completed task" : "Pending task",
+            }),
+          );
+        }
+        if (item.inline && item.inline.length > 0) {
+          li.appendChild(renderInlineNodes(item.inline));
+        }
+        if (item.blocks && item.blocks.length > 0) {
+          renderBlocksInto(li, item.blocks);
+        }
+        listEl.appendChild(li);
+      }
+      return listEl;
+    }
+    case "table": {
+      const alignClass = (idx) => {
+        const a = block.alignments[idx];
+        return a ? `chat-align-${a}` : null;
+      };
+      const theadRow = el("tr");
+      block.header.forEach((cellTokens, idx) => {
+        theadRow.appendChild(el("th", { className: alignClass(idx) }, renderInlineNodes(cellTokens)));
+      });
+      const tbody = el("tbody");
+      for (const row of block.rows) {
+        const tr = el("tr");
+        row.forEach((cellTokens, idx) => {
+          tr.appendChild(el("td", { className: alignClass(idx) }, renderInlineNodes(cellTokens)));
+        });
+        tbody.appendChild(tr);
+      }
+      return el(
+        "div",
+        { className: "chat-table-wrap" },
+        el("table", { className: "chat-table" }, el("thead", null, theadRow), tbody),
+      );
+    }
+    default:
+      return null;
+  }
+}
+
 function renderBlocksInto(container, blocks) {
   for (const block of blocks) {
-    switch (block.type) {
-      case "heading": {
-        const tag = `h${Math.min(Math.max(block.level || 1, 1), 6)}`;
-        container.appendChild(el(tag, { className: `chat-h chat-h${block.level}` }, renderInlineNodes(block.children)));
-        break;
-      }
-      case "paragraph":
-        container.appendChild(el("p", { className: "chat-p" }, renderInlineNodes(block.children)));
-        break;
-      case "hr":
-        container.appendChild(el("hr", { className: "chat-hr" }));
-        break;
-      case "blockquote": {
-        const bq = el("blockquote", { className: "chat-quote" });
-        renderBlocksInto(bq, block.children);
-        container.appendChild(bq);
-        break;
-      }
-      case "code": {
-        const copyBtn = el("button", {
-          type: "button",
-          className: "chat-code-copy",
-          text: "Copy",
-          onclick: (ev) => {
-            ev.stopPropagation();
-            copyText(block.code, copyBtn);
-          },
-        });
-        const header = el(
-          "div",
-          { className: "chat-code-header" },
-          el("span", { className: "chat-code-lang", text: block.lang || "code" }),
-          copyBtn,
-        );
-        const pre = el("pre", { className: "code-block" }, el("code", { text: block.code }));
-        container.appendChild(el("div", { className: "chat-code-wrap" }, header, pre));
-        break;
-      }
-      case "list": {
-        const tag = block.ordered ? "ol" : "ul";
-        const props = { className: block.ordered ? "chat-list chat-ol" : "chat-list chat-ul" };
-        if (block.ordered && block.start && block.start !== 1) {
-          props.start = String(block.start);
-        }
-        const listEl = el(tag, props);
-        for (const item of block.items) {
-          const isTask = item.checked !== null && item.checked !== undefined;
-          const li = el("li", isTask ? { className: "chat-task-item" } : null);
-          if (isTask) {
-            li.appendChild(
-              el("input", {
-                type: "checkbox",
-                className: "chat-task-check",
-                checked: Boolean(item.checked),
-                disabled: true,
-                "aria-label": item.checked ? "Completed task" : "Pending task",
-              }),
-            );
-          }
-          if (item.inline && item.inline.length > 0) {
-            li.appendChild(renderInlineNodes(item.inline));
-          }
-          if (item.blocks && item.blocks.length > 0) {
-            renderBlocksInto(li, item.blocks);
-          }
-          listEl.appendChild(li);
-        }
-        container.appendChild(listEl);
-        break;
-      }
-      case "table": {
-        const alignClass = (idx) => {
-          const a = block.alignments[idx];
-          return a ? `chat-align-${a}` : null;
-        };
-        const theadRow = el("tr");
-        block.header.forEach((cellTokens, idx) => {
-          theadRow.appendChild(el("th", { className: alignClass(idx) }, renderInlineNodes(cellTokens)));
-        });
-        const tbody = el("tbody");
-        for (const row of block.rows) {
-          const tr = el("tr");
-          row.forEach((cellTokens, idx) => {
-            tr.appendChild(el("td", { className: alignClass(idx) }, renderInlineNodes(cellTokens)));
-          });
-          tbody.appendChild(tr);
-        }
-        container.appendChild(
-          el(
-            "div",
-            { className: "chat-table-wrap" },
-            el("table", { className: "chat-table" }, el("thead", null, theadRow), tbody),
-          ),
-        );
-        break;
-      }
-      default:
-        break;
+    const node = renderSingleBlock(block);
+    if (node) {
+      container.appendChild(node);
     }
   }
+}
+
+/**
+ * Close dangling fenced code blocks, inline code ticks, or bold markers while streaming markdown.
+ */
+export function stabilizeStreamingMarkdown(raw) {
+  const text = String(raw || "").replace(/\r\n?/g, "\n");
+  if (!text) {
+    return "";
+  }
+  const lines = text.split("\n");
+  let openFence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!openFence) {
+      const fence = matchFenceOpen(line);
+      if (fence) {
+        openFence = fence;
+      }
+    } else {
+      const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (m && m[1][0] === openFence.char && m[1].length >= openFence.len) {
+        openFence = null;
+      }
+    }
+  }
+  if (openFence) {
+    const needsNL = text.endsWith("\n") ? "" : "\n";
+    return `${text}${needsNL}${openFence.char.repeat(openFence.len)}`;
+  }
+
+  let tailIdx = lines.length - 1;
+  while (tailIdx > 0 && lines[tailIdx] === "") {
+    tailIdx -= 1;
+  }
+  const tailLine = lines[tailIdx];
+  if (!tailLine) {
+    return text;
+  }
+  let pos = 0;
+  let openTickLen = 0;
+  let inBold = false;
+  while (pos < tailLine.length) {
+    const ch = tailLine[pos];
+    if (ch === "\\" && pos + 1 < tailLine.length) {
+      pos += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 1;
+      while (pos + run < tailLine.length && tailLine[pos + run] === "`") {
+        run += 1;
+      }
+      const closeIdx = findExactBackticks(tailLine, pos + run, run);
+      if (closeIdx !== -1) {
+        pos = closeIdx + run;
+        continue;
+      }
+      openTickLen = run;
+      break;
+    }
+    if (tailLine.startsWith("**", pos)) {
+      const prev = pos > 0 ? tailLine[pos - 1] : "";
+      const next = pos + 2 < tailLine.length ? tailLine[pos + 2] : "";
+      if (!inBold && !isWhitespace(next)) {
+        inBold = true;
+        pos += 2;
+        continue;
+      }
+      if (inBold && !isWhitespace(prev)) {
+        inBold = false;
+        pos += 2;
+        continue;
+      }
+    }
+    pos += 1;
+  }
+  let suffix = "";
+  if (openTickLen === 1) {
+    suffix += "`";
+  }
+  if (inBold) {
+    suffix += "**";
+  }
+  if (!suffix) {
+    return text;
+  }
+  lines[tailIdx] = `${tailLine}${suffix}`;
+  return lines.join("\n");
+}
+
+function findStreamCaretTarget(root, lastNode) {
+  let cur = lastNode;
+  while (cur) {
+    const tag = String(cur.tagName || "").toUpperCase();
+    if (tag === "P" || /^H[1-6]$/.test(tag)) {
+      return cur;
+    }
+    if (tag === "UL" || tag === "OL") {
+      const li = cur.children && cur.children.length > 0 ? cur.children[cur.children.length - 1] : null;
+      if (!li) {
+        return root;
+      }
+      const lastInLi = li.children && li.children.length > 0 ? li.children[li.children.length - 1] : null;
+      const lastTag = lastInLi ? String(lastInLi.tagName || "").toUpperCase() : "";
+      if (lastTag === "P" || lastTag === "UL" || lastTag === "OL") {
+        cur = lastInLi;
+        continue;
+      }
+      return li;
+    }
+    if (tag === "BLOCKQUOTE") {
+      const inner = cur.children && cur.children.length > 0 ? cur.children[cur.children.length - 1] : null;
+      if (inner) {
+        cur = inner;
+        continue;
+      }
+      return cur;
+    }
+    return root;
+  }
+  return root;
+}
+
+/**
+ * Incrementally patch a streaming markdown container, preserving unchanged leading blocks.
+ */
+export function patchStreamingMarkdownDOM(container, rawText, { streaming = true } = {}) {
+  if (!container) {
+    return null;
+  }
+  let root = container._streamRoot;
+  if (!root || root.parentNode !== container) {
+    while (container.firstChild) {
+      container.removeChild(container.firstChild);
+    }
+    root = el("div", { className: "chat-md" });
+    container.appendChild(root);
+    container._streamRoot = root;
+    root._streamBlocks = [];
+    root._streamCaret = null;
+  }
+  if (root._streamCaret) {
+    root._streamCaret.remove();
+    root._streamCaret = null;
+  }
+
+  const text = String(rawText || "");
+  const effective = streaming ? stabilizeStreamingMarkdown(text) : text;
+  const blocks = parseMarkdownBlocks(effective);
+  const prev = Array.isArray(root._streamBlocks) ? root._streamBlocks : [];
+  const next = [];
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const key = JSON.stringify(block);
+    const oldRec = i < prev.length ? prev[i] : null;
+    if (oldRec && oldRec.key === key && oldRec.node && oldRec.node.parentNode === root) {
+      next.push(oldRec);
+      continue;
+    }
+    const node = renderSingleBlock(block);
+    if (!node) {
+      continue;
+    }
+    if (oldRec && oldRec.node && oldRec.node.parentNode === root) {
+      root.replaceChild(node, oldRec.node);
+    } else {
+      root.appendChild(node);
+    }
+    next.push({ key, node });
+  }
+  for (let i = next.length; i < prev.length; i++) {
+    if (prev[i] && prev[i].node && prev[i].node.parentNode === root) {
+      prev[i].node.remove();
+    }
+  }
+  root._streamBlocks = next;
+
+  if (streaming && text.trim().length > 0) {
+    const caret = el("span", { className: "chat-stream-caret", "aria-hidden": "true" });
+    const lastBlockNode = next.length > 0 ? next[next.length - 1].node : null;
+    const target = findStreamCaretTarget(root, lastBlockNode);
+    target.appendChild(caret);
+    root._streamCaret = caret;
+  }
+  return root;
 }
 
 export function renderMarkdownDOM(raw) {

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -119,21 +120,24 @@ type StreamEvent struct {
 
 // ActiveToolCall describes a tool call currently executing inside an active turn.
 type ActiveToolCall struct {
-	CallID    string `json:"call_id,omitempty"`
-	Name      string `json:"name"`
-	Summary   string `json:"summary,omitempty"`
-	StartedAt string `json:"started_at,omitempty"`
+	CallID      string `json:"call_id,omitempty"`
+	Name        string `json:"name"`
+	Summary     string `json:"summary,omitempty"`
+	ArgsPreview string `json:"args_preview,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
 }
 
 // ToolStep records one completed (or paused) tool invocation inside a turn.
 type ToolStep struct {
-	CallID     string `json:"call_id,omitempty"`
-	Name       string `json:"name"`
-	Summary    string `json:"summary,omitempty"`
-	Status     string `json:"status"`
-	DurationMs int64  `json:"duration_ms,omitempty"`
-	Error      string `json:"error,omitempty"`
-	Round      int    `json:"round,omitempty"`
+	CallID        string `json:"call_id,omitempty"`
+	Name          string `json:"name"`
+	Summary       string `json:"summary,omitempty"`
+	ArgsPreview   string `json:"args_preview,omitempty"`
+	OutputPreview string `json:"output_preview,omitempty"`
+	Status        string `json:"status"`
+	DurationMs    int64  `json:"duration_ms,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Round         int    `json:"round,omitempty"`
 }
 
 // ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
@@ -152,6 +156,8 @@ type ActiveRun struct {
 	ToolCalls      int              `json:"tool_calls,omitempty"`
 	ActiveTools    []ActiveToolCall `json:"active_tools,omitempty"`
 	Steps          []ToolStep       `json:"steps,omitempty"`
+	Reasoning      string           `json:"reasoning,omitempty"`
+	Notes          []string         `json:"notes,omitempty"`
 	StartedAt      string           `json:"started_at"`
 }
 
@@ -1240,6 +1246,7 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 func cloneActiveRun(r ActiveRun) ActiveRun {
 	r.ActiveTools = slices.Clone(r.ActiveTools)
 	r.Steps = slices.Clone(r.Steps)
+	r.Notes = slices.Clone(r.Notes)
 	return r
 }
 
@@ -2334,7 +2341,23 @@ func (e *Engine) loadTurnTail(ch Channel, opts turnOptions) ([]Message, error) {
 	return filtered, nil
 }
 
-const maxRunStepsTracked = 40
+const (
+	maxRunStepsTracked        = 40
+	maxToolArgsPreviewBytes   = 1200
+	maxToolOutputPreviewBytes = 1600
+	maxReasoningStoredBytes   = 4000
+	maxTurnNotesTracked       = 6
+	maxTurnNoteBytes          = 400
+)
+
+var reDataURIBase64 = regexp.MustCompile(`(?i)data:[a-z0-9.+/-]+;base64,[A-Za-z0-9+/=_-]+`)
+
+func appendBoundedText(cur, addition string, maxBytes int) string {
+	if addition == "" {
+		return cur
+	}
+	return truncateText(cur+addition, maxBytes)
+}
 
 func (e *Engine) buildRunStartData(chID, model string, route turnRoute, opts turnOptions) map[string]any {
 	startedAt := registry.NowISO()
@@ -2443,7 +2466,7 @@ func (e *Engine) streamTurnRound(
 	streamed := false
 	streamingOpen := !canBeSilent
 	var deltaBuf strings.Builder
-	return e.llm.StreamChat(ctx, cfg, model, msgs, tools, func(delta string) {
+	onDelta := func(delta string) {
 		if delta == "" {
 			return
 		}
@@ -2463,8 +2486,36 @@ func (e *Engine) streamTurnRound(
 				r.Phase = "streaming"
 			})
 		}
-		e.publishEvent(StreamEvent{Type: "delta", ChannelID: chID, TopicID: topicID, Data: map[string]string{"delta": delta, "topic_id": topicID}})
-	})
+		e.publishEvent(StreamEvent{
+			Type:      "delta",
+			ChannelID: chID,
+			TopicID:   topicID,
+			Data: map[string]any{
+				"delta":    delta,
+				"topic_id": topicID,
+				"round":    roundNum,
+			},
+		})
+	}
+	onReasoning := func(rDelta string) {
+		if rDelta == "" {
+			return
+		}
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Reasoning = appendBoundedText(r.Reasoning, rDelta, maxReasoningStoredBytes)
+		})
+		e.publishEvent(StreamEvent{
+			Type:      "reasoning_delta",
+			ChannelID: chID,
+			TopicID:   topicID,
+			Data: map[string]any{
+				"delta":    rDelta,
+				"topic_id": topicID,
+				"round":    roundNum,
+			},
+		})
+	}
+	return e.llm.StreamChat(ctx, cfg, model, msgs, tools, onDelta, onReasoning)
 }
 
 func (e *Engine) finishSilentTurn(cfg Config, chID string, totalUsage StreamUsage, route turnRoute, opts turnOptions) {
@@ -2514,6 +2565,8 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, opts)})
 	widgets := append([]WidgetPayload(nil), opts.InitialWidgets...)
 	var turnSteps []ToolStep
+	var turnReasoning strings.Builder
+	var turnNotes []string
 	var toolsDirty atomic.Bool
 	var topicResolved bool
 	var turnAlert *TurnAlertOverride
@@ -2547,6 +2600,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		totalUsage.CachedTokens += turn.Usage.CachedTokens
 		totalUsage.CompletionTokens += turn.Usage.CompletionTokens
 		totalUsage.CostUSD += turn.Usage.CostUSD
+		appendBoundedReasoning(&turnReasoning, turn.Reasoning)
 
 		if len(turn.ToolCalls) == 0 {
 			finalContent := resolveFinalTurnContent(turn.Content, lastUIToolRoundText)
@@ -2557,8 +2611,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			if route.BorderlineProb > 0 {
 				widgets = append(widgets, buildFrontierRetryWidget(route.CleanText, cfg.Models.Frontier, route.BorderlineProb))
 			}
-			return e.finalizeAgentTurn(ctx, cfg, ch, model, finalContent, totalUsage, widgets, turnSteps, route, opts, topicResolved, turnAlert)
+			return e.finalizeAgentTurn(ctx, cfg, ch, model, finalContent, totalUsage, widgets, turnSteps, turnReasoning.String(), turnNotes, route, opts, topicResolved, turnAlert)
 		}
+		turnNotes = e.recordTurnRoundBoundary(ch.ID, opts.TopicID, activeKey, roundNum, turn.Content, turnNotes)
 		lastUIToolRoundText = nextUIToolRoundText(turn, lastUIToolRoundText)
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
 		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ch.ID, opts.TopicID, model, roundNum, turn.ToolCalls, tctx)
@@ -2567,9 +2622,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			return batchErr
 		}
 		if aprErr != nil {
-			if len(turnSteps) > 0 {
-				widgets = append(widgets, buildToolStepsWidget(turnSteps))
-			}
+			widgets = appendTurnWorkWidgets(widgets, turnSteps, turnReasoning.String(), turnNotes)
 			return e.pauseForApproval(ctx, ch, model, totalUsage, widgets, aprErr, opts)
 		}
 		msgs = append(msgs, toolMsgs...)
@@ -2577,7 +2630,73 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 			tools = e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
 		}
 	}
-	return e.finalizeAgentTurn(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, turnSteps, route, opts, topicResolved, turnAlert)
+	return e.finalizeAgentTurn(ctx, cfg, ch, model, fmt.Sprintf("Stopped after reaching max tool rounds (%d).", maxToolRounds), totalUsage, widgets, turnSteps, turnReasoning.String(), turnNotes, route, opts, topicResolved, turnAlert)
+}
+
+func appendBoundedReasoning(b *strings.Builder, raw string) {
+	rText := strings.TrimSpace(raw)
+	if rText == "" || b.Len() >= maxReasoningStoredBytes {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteString("\n\n")
+	}
+	if b.Len() >= maxReasoningStoredBytes {
+		return
+	}
+	b.WriteString(truncateText(rText, maxReasoningStoredBytes-b.Len()))
+}
+
+func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, roundNum int, rawContent string, turnNotes []string) []string {
+	note := strings.TrimSpace(rawContent)
+	if note == "" {
+		if rawContent != "" {
+			e.publishEvent(StreamEvent{
+				Type:      "turn_round",
+				ChannelID: channelID,
+				TopicID:   topicID,
+				Data: map[string]any{
+					"topic_id": topicID,
+					"round":    roundNum,
+				},
+			})
+		}
+		return turnNotes
+	}
+	boundedNote := truncateText(note, maxTurnNoteBytes)
+	if len(turnNotes) < maxTurnNotesTracked {
+		turnNotes = append(turnNotes, boundedNote)
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Notes = append(r.Notes, boundedNote)
+		})
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "turn_round",
+		ChannelID: channelID,
+		TopicID:   topicID,
+		Data: map[string]any{
+			"topic_id": topicID,
+			"round":    roundNum,
+			"note":     boundedNote,
+		},
+	})
+	return turnNotes
+}
+
+func appendTurnWorkWidgets(widgets []WidgetPayload, steps []ToolStep, reasoning string, notes []string) []WidgetPayload {
+	if len(steps) > 0 {
+		return append(widgets, buildToolStepsWidget(steps, reasoning, notes))
+	}
+	if r := strings.TrimSpace(reasoning); r != "" {
+		return append(widgets, WidgetPayload{
+			Kind:  "reasoning",
+			Title: "Reasoning",
+			Data: map[string]any{
+				"text": r,
+			},
+		})
+	}
+	return widgets
 }
 
 func (e *Engine) finalizeAgentTurn(
@@ -2588,14 +2707,14 @@ func (e *Engine) finalizeAgentTurn(
 	totalUsage StreamUsage,
 	widgets []WidgetPayload,
 	turnSteps []ToolStep,
+	turnReasoning string,
+	turnNotes []string,
 	route turnRoute,
 	opts turnOptions,
 	topicResolved bool,
 	turnAlert *TurnAlertOverride,
 ) error {
-	if len(turnSteps) > 0 {
-		widgets = append(widgets, buildToolStepsWidget(turnSteps))
-	}
+	widgets = appendTurnWorkWidgets(widgets, turnSteps, turnReasoning, turnNotes)
 	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
 	opts.TopicResolvedInTurn = topicResolved
 	opts.TurnAlert = turnAlert
@@ -2762,7 +2881,73 @@ func summarizeToolCallArgs(toolName, argsJSON string) string {
 	return summarizeGenericToolArgs(parsed)
 }
 
-func buildToolStepsWidget(steps []ToolStep) WidgetPayload {
+func redactSensitiveValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			if isSensitiveArgKey(k) {
+				out[k] = "[redacted]"
+				continue
+			}
+			out[k] = redactSensitiveValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactSensitiveValue(item)
+		}
+		return out
+	case string:
+		cleaned := reDataURIBase64.ReplaceAllString(val, "[base64 omitted]")
+		return truncateText(cleaned, 600)
+	default:
+		return v
+	}
+}
+
+func formatToolArgsPreview(argsJSON string) string {
+	raw := strings.TrimSpace(argsJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		cleaned := reDataURIBase64.ReplaceAllString(raw, "[base64 omitted]")
+		return truncateText(cleaned, maxToolArgsPreviewBytes)
+	}
+	redacted := redactSensitiveValue(parsed)
+	formatted, err := json.MarshalIndent(redacted, "", "  ")
+	if err != nil {
+		return truncateText(raw, maxToolArgsPreviewBytes)
+	}
+	text := strings.TrimSpace(string(formatted))
+	if text == "" || text == "{}" || text == "null" {
+		return ""
+	}
+	return truncateText(text, maxToolArgsPreviewBytes)
+}
+
+func formatToolOutputPreview(outStr string) string {
+	raw := strings.TrimSpace(outStr)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			redacted := redactSensitiveValue(parsed)
+			if formatted, mErr := json.MarshalIndent(redacted, "", "  "); mErr == nil {
+				return truncateText(strings.TrimSpace(string(formatted)), maxToolOutputPreviewBytes)
+			}
+		}
+	}
+	cleaned := reDataURIBase64.ReplaceAllString(raw, "[base64 omitted]")
+	return truncateText(cleaned, maxToolOutputPreviewBytes)
+}
+
+func buildToolStepsWidget(steps []ToolStep, reasoning string, notes []string) WidgetPayload {
 	capped := steps
 	if len(capped) > maxRunStepsTracked {
 		capped = capped[len(capped)-maxRunStepsTracked:]
@@ -2771,12 +2956,19 @@ func buildToolStepsWidget(steps []ToolStep) WidgetPayload {
 	if len(steps) == 1 {
 		plural = ""
 	}
+	data := map[string]any{
+		"steps": append([]ToolStep(nil), capped...),
+	}
+	if r := strings.TrimSpace(reasoning); r != "" {
+		data["reasoning"] = r
+	}
+	if len(notes) > 0 {
+		data["notes"] = append([]string(nil), notes...)
+	}
 	return WidgetPayload{
 		Kind:  "tool_steps",
 		Title: fmt.Sprintf("%d tool%s used", len(steps), plural),
-		Data: map[string]any{
-			"steps": append([]ToolStep(nil), capped...),
-		},
+		Data:  data,
 	}
 }
 
@@ -2792,6 +2984,7 @@ func (e *Engine) executeSingleToolCall(
 	startedISO := startedAt.UTC().Format(time.RFC3339)
 	callID := cmp.Or(strings.TrimSpace(tc.ID), fmt.Sprintf("r%d-%d", roundNum, idx))
 	summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
+	argsPreview := formatToolArgsPreview(tc.Function.Arguments)
 	var toolCount int
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Phase = "tool"
@@ -2800,10 +2993,11 @@ func (e *Engine) executeSingleToolCall(
 		r.ToolCalls++
 		toolCount = r.ToolCalls
 		r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
-			CallID:    callID,
-			Name:      tc.Function.Name,
-			Summary:   summary,
-			StartedAt: startedISO,
+			CallID:      callID,
+			Name:        tc.Function.Name,
+			Summary:     summary,
+			ArgsPreview: argsPreview,
+			StartedAt:   startedISO,
 		})
 	})
 	e.publishEvent(StreamEvent{
@@ -2811,16 +3005,17 @@ func (e *Engine) executeSingleToolCall(
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id":   topicID,
-			"call_id":    callID,
-			"name":       tc.Function.Name,
-			"summary":    summary,
-			"model":      model,
-			"round":      roundNum,
-			"max_rounds": maxToolRounds,
-			"tool_calls": toolCount,
-			"batch_size": batchSize,
-			"started_at": startedISO,
+			"topic_id":     topicID,
+			"call_id":      callID,
+			"name":         tc.Function.Name,
+			"summary":      summary,
+			"args_preview": argsPreview,
+			"model":        model,
+			"round":        roundNum,
+			"max_rounds":   maxToolRounds,
+			"tool_calls":   toolCount,
+			"batch_size":   batchSize,
+			"started_at":   startedISO,
 		},
 	})
 	var localWidgets []WidgetPayload
@@ -2844,14 +3039,17 @@ func (e *Engine) executeSingleToolCall(
 		status = "error"
 		errPreview = truncateText(strings.Join(strings.Fields(execErr.Error()), " "), 120)
 	}
+	outputPreview := formatToolOutputPreview(outStr)
 	step := ToolStep{
-		CallID:     callID,
-		Name:       tc.Function.Name,
-		Summary:    summary,
-		Status:     status,
-		DurationMs: durMs,
-		Error:      errPreview,
-		Round:      roundNum,
+		CallID:        callID,
+		Name:          tc.Function.Name,
+		Summary:       summary,
+		ArgsPreview:   argsPreview,
+		OutputPreview: outputPreview,
+		Status:        status,
+		DurationMs:    durMs,
+		Error:         errPreview,
+		Round:         roundNum,
 	}
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
@@ -2878,16 +3076,18 @@ func (e *Engine) executeSingleToolCall(
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id":    topicID,
-			"call_id":     callID,
-			"name":        tc.Function.Name,
-			"summary":     summary,
-			"status":      status,
-			"duration_ms": durMs,
-			"error":       errPreview,
-			"round":       roundNum,
-			"max_rounds":  maxToolRounds,
-			"tool_calls":  toolCount,
+			"topic_id":       topicID,
+			"call_id":        callID,
+			"name":           tc.Function.Name,
+			"summary":        summary,
+			"args_preview":   argsPreview,
+			"output_preview": outputPreview,
+			"status":         status,
+			"duration_ms":    durMs,
+			"error":          errPreview,
+			"round":          roundNum,
+			"max_rounds":     maxToolRounds,
+			"tool_calls":     toolCount,
 		},
 	})
 	return toolBatchOutcome{outStr: outStr, execErr: execErr, widgets: localWidgets, media: localMedia, bridgedSteps: localSteps, step: step}
