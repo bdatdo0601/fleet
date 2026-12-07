@@ -273,6 +273,9 @@ func (d *assistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatu
 }
 
 func (d *assistantDeps) MemorySearch(query, scope, kind, tier string, limit int) (any, error) {
+	if strings.EqualFold(strings.TrimSpace(scope), "all") {
+		scope = ""
+	}
 	return d.fleet.Memory.Search(memory.SearchFilter{
 		Query: query,
 		Scope: scope,

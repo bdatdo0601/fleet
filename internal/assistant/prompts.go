@@ -354,6 +354,10 @@ func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Chan
 }
 
 func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string) []ChatMessage {
+	return e.buildPromptMessagesWithMemory(ctx, ch, tail, slashAliases, refContext, clientCtxLine, source, proactiveDecision, sandboxMode, false)
+}
+
+func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory bool) []ChatMessage {
 	v, _ := e.vault()
 	var reflections, observations, fleetCtx string
 	var skills []Skill
@@ -387,8 +391,8 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
 		sysStatic.WriteString(calSection)
 	}
-	if fleetCtx != "" {
-		sysStatic.WriteString("\n## Fleet Standing Memory\n" + fleetCtx + "\n")
+	if memSection := buildFleetMemoryPromptSection(fleetCtx, e.deps != nil); memSection != "" {
+		sysStatic.WriteString(memSection)
 	}
 	var lh LighthouseWorkerStatus
 	if e.deps != nil {
@@ -444,7 +448,7 @@ func (e *Engine) buildPromptMessagesWithSandboxMode(ctx context.Context, ch Chan
 		parts[0].CacheControl = map[string]any{"type": "ephemeral"}
 	}
 	out := []ChatMessage{{Role: "system", Content: parts}}
-	return append(out, e.buildChatTurnMessages(tail, slashAliases, refContext, clientCtxLine)...)
+	return append(out, e.buildChatTurnMessages(ctx, tail, slashAliases, refContext, clientCtxLine, !skipTailMemory)...)
 }
 
 func extractImageFileIDsFromWidgets(widgets []WidgetPayload) []string {
@@ -506,7 +510,7 @@ func (e *Engine) loadUserImageParts(widgets []WidgetPayload, remaining int) []Co
 	return parts
 }
 
-func (e *Engine) buildChatTurnMessages(tail []Message, slashAliases map[string]string, refContext, clientCtxLine string) []ChatMessage {
+func (e *Engine) buildChatTurnMessages(ctx context.Context, tail []Message, slashAliases map[string]string, refContext, clientCtxLine string, injectTurnMemory bool) []ChatMessage {
 	out := make([]ChatMessage, 0, len(tail))
 	lastIdx := len(tail) - 1
 	lastUserIdx := -1
@@ -531,6 +535,7 @@ func (e *Engine) buildChatTurnMessages(tail []Message, slashAliases map[string]s
 		var imgParts []ContentPart
 		if m.Role == "user" {
 			_, _, txt = parseTurnDirectives(txt, slashAliases)
+			rawUserText := txt
 			if i == lastIdx && strings.TrimSpace(refContext) != "" {
 				txt = "[Cross-topic context referenced via $slug]\n" + refContext + "\n\n[Current message]\n" + txt
 			}
@@ -539,6 +544,11 @@ func (e *Engine) buildChatTurnMessages(tail []Message, slashAliases map[string]s
 			}
 			if i == lastIdx && strings.TrimSpace(clientCtxLine) != "" {
 				txt += "\n" + clientCtxLine
+			}
+			if i == lastIdx && injectTurnMemory {
+				if memBlock := e.buildTurnMemoryBlock(ctx, rawUserText); memBlock != "" {
+					txt += "\n" + memBlock
+				}
 			}
 			if (i == lastUserIdx || i == prevUserIdx) && remainingImgs > 0 {
 				imgParts = e.loadUserImageParts(m.Widgets, remainingImgs)
@@ -743,6 +753,20 @@ func buildHostAccessPromptSection(cfg Config) string {
 	if ha.AllowExec {
 		b.WriteString("- `host_exec` runs inside macOS Seatbelt (direct chat only; offline/read-only default; `argv` without shell auto-runs safe reads when enabled). Secrets (`~/.fleet/op-service-account.token`, `assistant.*`, `~/.ssh`, Keychains) are hard-denied.\n")
 	}
+	return b.String()
+}
+
+func buildFleetMemoryPromptSection(fleetCtx string, hasDeps bool) string {
+	if fleetCtx == "" && !hasDeps {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n## Fleet Standing Memory\n")
+	if fleetCtx != "" {
+		b.WriteString(fleetCtx)
+		b.WriteByte('\n')
+	}
+	b.WriteString("- **Pre-flight memory check:** Read `[Relevant Fleet Memory]` or `fleet_memory_search` before spawn/merge/kill/PR/order/booking.\n")
 	return b.String()
 }
 

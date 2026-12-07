@@ -2490,14 +2490,27 @@ func (e *Engine) prepareTurnMessages(
 			clientCtxLine = forceLine
 		}
 	}
-	msgs := e.buildPromptMessagesWithSandboxMode(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode)
+	hasEphemeralUser := strings.TrimSpace(opts.EphemeralUserPrompt) != ""
+	msgs := e.buildPromptMessagesWithMemory(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode, hasEphemeralUser)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
-		msgs = append(msgs, ChatMessage{Role: "user", Content: userText + "\n" + clientCtxLine})
+		retryTxt := userText
+		if clientCtxLine != "" {
+			retryTxt += "\n" + clientCtxLine
+		}
+		if !hasEphemeralUser {
+			if memBlock := e.buildTurnMemoryBlock(ctx, userText); memBlock != "" {
+				retryTxt += "\n" + memBlock
+			}
+		}
+		msgs = append(msgs, ChatMessage{Role: "user", Content: retryTxt})
 	}
-	if strings.TrimSpace(opts.EphemeralUserPrompt) != "" {
+	if hasEphemeralUser {
 		ephem := opts.EphemeralUserPrompt
 		if clientCtxLine != "" {
 			ephem += "\n" + clientCtxLine
+		}
+		if memBlock := e.buildTurnMemoryBlock(ctx, opts.EphemeralUserPrompt); memBlock != "" {
+			ephem += "\n" + memBlock
 		}
 		msgs = append(msgs, ChatMessage{Role: "user", Content: ephem})
 	}
