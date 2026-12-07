@@ -77,13 +77,19 @@ import {
   shouldHandleWidgetBridgeMessage,
 } from "./web/chat_widget_bridge.js";
 import {
+  TOPIC_COLOR_PALETTE,
+  applyTopicTone,
   canMergeTopics,
   createTopicsDrawer,
   filterTopicsForAutocomplete,
   findTopicTrigger,
   formatTopicStatusText,
+  loadTopicToneOverride,
   parseSlashMerge,
+  resolveTopicTone,
+  saveTopicToneOverride,
   sortTopicsForDrawer,
+  topicToneIndex,
 } from "./web/chat_topics.js";
 import {
   classifyWorkspaceFile,
@@ -3131,4 +3137,220 @@ test("web UI modules wire read receipts and activity-gated presence", () => {
   assert.ok(appJS.includes("sendReadReceipt"), "expected app.js to emit outbox read receipts");
   assert.ok(chatJS.includes("emitVisibleChatReceipts") && chatJS.includes("sendReadReceipt"), "expected chat.js to emit message and approval receipts");
   assert.ok(inboxJS.includes("emitVisibleInboxReceipts") && inboxJS.includes("sendReadReceipt"), "expected inbox.js to emit approval receipts");
+});
+
+test("topic color helpers hash deterministically, persist user overrides, and apply data-topic-tone", async () => {
+  assert.equal(TOPIC_COLOR_PALETTE.length, 10);
+  assert.equal(topicToneIndex(""), -1);
+  assert.equal(topicToneIndex("   "), -1);
+
+  const t1 = topicToneIndex("top-alpha");
+  const t2 = topicToneIndex("top-alpha");
+  assert.equal(t1, t2);
+  assert.ok(t1 >= 0 && t1 < TOPIC_COLOR_PALETTE.length);
+
+  const store = new Map();
+  const fakeStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+
+  assert.equal(loadTopicToneOverride("top-alpha", fakeStorage), -1);
+  assert.equal(resolveTopicTone("top-alpha", fakeStorage), t1);
+
+  const picked = (t1 + 3) % TOPIC_COLOR_PALETTE.length;
+  assert.equal(saveTopicToneOverride("top-alpha", picked, fakeStorage), picked);
+  assert.equal(loadTopicToneOverride("top-alpha", fakeStorage), picked);
+  assert.equal(resolveTopicTone("top-alpha", fakeStorage), picked);
+
+  // Invalid stored values fall back to deterministic hash.
+  store.set("fleet_topic_color:top-alpha", "999");
+  assert.equal(loadTopicToneOverride("top-alpha", fakeStorage), -1);
+  assert.equal(resolveTopicTone("top-alpha", fakeStorage), t1);
+
+  // Clearing override restores deterministic hash.
+  assert.equal(saveTopicToneOverride("top-alpha", null, fakeStorage), -1);
+  assert.equal(resolveTopicTone("top-alpha", fakeStorage), t1);
+
+  await withMockDOM(() => {
+    const node = el("div", { className: "chat-msg-assistant" });
+    assert.equal(applyTopicTone(node, "top-alpha", fakeStorage), t1);
+    assert.equal(node.dataset.topicTone, String(t1));
+    assert.equal(applyTopicTone(node, "", fakeStorage), -1);
+    assert.equal(node.dataset.topicTone, undefined);
+
+    const drawer = createTopicsDrawer({});
+    drawer.update({
+      channel: "general",
+      topics: [
+        { id: "top-alpha", slug: "alpha", title: "Alpha", status: "ongoing", updated_at: new Date().toISOString() },
+        { id: "top-beta", slug: "beta", title: "Beta", status: "ongoing", updated_at: new Date().toISOString() },
+      ],
+      focusedTopicID: "",
+    });
+    const cards = [];
+    const walk = (n) => {
+      if (n.classList && n.classList.contains("topic-card")) cards.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(drawer.drawerEl);
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].dataset.topicTone, String(topicToneIndex("top-alpha")));
+    assert.equal(cards[1].dataset.topicTone, String(topicToneIndex("top-beta")));
+  });
+});
+
+test("renderChat applies deterministic topic tones across responses, pills, and focus bar, and updates on color override", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.documentElement.style.setProperty = () => {};
+    doc.body = doc.createElement("body");
+    doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { hash: "#chat/general" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      scrollTo: () => {},
+      navigator: {},
+    };
+
+    const topics = [
+      { id: "topic-a", slug: "deploy", title: "Deploy", status: "ongoing", attention_state: "open", updated_at: "2026-12-07T10:00:00Z" },
+      { id: "topic-b", slug: "billing", title: "Billing", status: "ongoing", attention_state: "open", updated_at: "2026-12-07T09:59:00Z" },
+    ];
+    const messages = [
+      { id: 1, channel_id: "general", topic_id: "topic-a", role: "user", content: "Deploy status?", created_at: "2026-12-07T10:00:00Z" },
+      { id: 2, channel_id: "general", topic_id: "topic-a", role: "assistant", content: "Green.", model: "haiku", created_at: "2026-12-07T10:00:02Z" },
+      { id: 3, channel_id: "general", topic_id: "topic-b", role: "assistant", content: "Invoice paid.", model: "haiku", created_at: "2026-12-07T10:00:05Z" },
+      { id: 4, channel_id: "general", topic_id: "", role: "assistant", content: "Unassigned note.", model: "haiku", created_at: "2026-12-07T10:00:06Z" },
+    ];
+
+    globalThis.fetch = async (url) => {
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(body),
+      });
+      if (url === "/v1/assistant/channels") {
+        return jsonResp(200, { channels: [{ id: "general", title: "General" }] });
+      }
+      if (url === "/v1/assistant/status") {
+        return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      }
+      if (url.startsWith("/v1/assistant/messages")) {
+        return jsonResp(200, { channel: "general", messages, topics, active_runs: [], queued_count: 0 });
+      }
+      if (url.startsWith("/v1/assistant/approvals")) {
+        return jsonResp(200, { approvals: [] });
+      }
+      if (url === "/v1/assistant/location") {
+        return jsonResp(200, { available: false });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    try {
+      const root = doc.createElement("div");
+      renderChat(root, { sub: "general", navigate: () => {} });
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+
+      const walkNodes = (n, pred, acc = []) => {
+        if (pred(n)) acc.push(n);
+        for (const c of n.children || []) walkNodes(c, pred, acc);
+        return acc;
+      };
+      const msgItems = walkNodes(root, (n) => n.classList.contains("chat-msg-group"))[0];
+      assert.equal(msgItems.children.length, 4);
+
+      const expectedA = String(topicToneIndex("topic-a"));
+      const expectedB = String(topicToneIndex("topic-b"));
+
+      // User message bubble stays user-styled, while its topic pill receives topic tone.
+      const userMsg = msgItems.children[0];
+      assert.equal(userMsg.dataset.topicTone, undefined);
+      const userPill = walkNodes(userMsg, (n) => n.classList.contains("topic-pill"))[0];
+      assert.equal(userPill.dataset.topicTone, expectedA);
+
+      // Assistant messages receive topic tone matching their topic_id; unassigned has none.
+      const asstA = msgItems.children[1];
+      const asstB = msgItems.children[2];
+      const asstUnassigned = msgItems.children[3];
+      assert.equal(asstA.dataset.topicTone, expectedA);
+      assert.equal(asstB.dataset.topicTone, expectedB);
+      assert.equal(asstUnassigned.dataset.topicTone, undefined);
+      assert.equal(walkNodes(asstA, (n) => n.classList.contains("topic-pill"))[0].dataset.topicTone, expectedA);
+
+      // Open topic popover and pick an explicit color override for topic-a.
+      const asstAPill = walkNodes(asstA, (n) => n.classList.contains("topic-pill"))[0];
+      asstAPill.click();
+      const newTone = (Number(expectedA) + 4) % TOPIC_COLOR_PALETTE.length;
+      const swatch = walkNodes(
+        asstA,
+        (n) => n.classList.contains("topic-color-swatch") && n.dataset.topicTone === String(newTone),
+      )[0];
+      assert.ok(swatch, "expected color swatch button inside topic popover");
+      swatch.click();
+
+      // Re-rendered user pill and assistant bubble both reflect the new tone immediately.
+      assert.equal(msgItems.children[1].dataset.topicTone, String(newTone));
+      assert.equal(walkNodes(msgItems.children[0], (n) => n.classList.contains("topic-pill"))[0].dataset.topicTone, String(newTone));
+
+      // Focus topic-a and verify focusBar inherits the active topic tone.
+      const updatedPill = walkNodes(msgItems.children[1], (n) => n.classList.contains("topic-pill"))[0];
+      updatedPill.click();
+      const focusItem = walkNodes(msgItems.children[1], (n) => n.classList.contains("topic-popover-item") && n.textContent === "Focus this topic")[0];
+      assert.ok(focusItem);
+      focusItem.click();
+      await new Promise((r) => setTimeout(r, 0));
+      const focusBar = walkNodes(root, (n) => n.classList.contains("topic-focus-bar"))[0];
+      assert.equal(focusBar.dataset.topicTone, String(newTone));
+
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+      }
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+test("app.css defines 10 light/dark topic accent tokens and touch-friendly popover swatches", () => {
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  for (let i = 0; i < 10; i++) {
+    assert.ok(css.includes(`[data-topic-tone="${i}"]`), `expected [data-topic-tone="${i}"] in app.css`);
+    assert.ok(css.includes(`:root[data-theme="dark"] [data-topic-tone="${i}"]`), `expected dark theme token ${i} in app.css`);
+  }
+  assert.match(css, /\.chat-msg-assistant\[data-topic-tone\]\s*\{[^}]*border-left:\s*3px solid var\(--topic-accent\);/);
+  assert.match(css, /\.topic-pill\[data-topic-tone\]\s*\{[^}]*color:\s*var\(--topic-text\);/);
+  assert.match(css, /\.topic-focus-bar\[data-topic-tone\]\s*\{[^}]*border-left:\s*4px solid var\(--topic-accent\);/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*\.topic-color-swatch\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;/);
 });

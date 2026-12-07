@@ -17,10 +17,15 @@ import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
 import { openSandboxWorkspaceModal } from "./chat_workspace.js";
 import {
+  TOPIC_COLOR_PALETTE,
+  applyTopicTone,
   createTopicsDrawer,
   filterTopicsForAutocomplete,
   findTopicTrigger,
+  loadTopicToneOverride,
   parseSlashMerge,
+  resolveTopicTone,
+  saveTopicToneOverride,
   sortTopicsForDrawer,
   topicDotClass,
 } from "./chat_topics.js";
@@ -960,14 +965,18 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
       if (!part || !part.topic_id) {
         continue;
       }
-      bar.appendChild(
-        el("button", {
+      const chipBtn = el(
+        "button",
+        {
           type: "button",
           className: "topic-split-chip",
           title: part.title || part.slug,
           onclick: () => onTopicAction && onTopicAction("focus", part.topic_id),
-        }, el("span", { className: "topic-pill-title", text: `$${part.slug || part.title || part.topic_id}` })),
+        },
+        el("span", { className: "topic-pill-title", text: `$${part.slug || part.title || part.topic_id}` }),
       );
+      applyTopicTone(chipBtn, part.topic_id);
+      bar.appendChild(chipBtn);
     }
     if (data.parts.length >= 2 && onTopicAction) {
       bar.appendChild(
@@ -988,14 +997,18 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
       if (!ref || !ref.topic_id) {
         continue;
       }
-      bar.appendChild(
-        el("button", {
+      const chipBtn = el(
+        "button",
+        {
           type: "button",
           className: "topic-split-chip",
           title: ref.title || ref.slug,
           onclick: () => onTopicAction && onTopicAction("focus", ref.topic_id),
-        }, el("span", { className: "topic-pill-title", text: `$${ref.slug || ref.title || ref.topic_id}` })),
+        },
+        el("span", { className: "topic-pill-title", text: `$${ref.slug || ref.title || ref.topic_id}` }),
       );
+      applyTopicTone(chipBtn, ref.topic_id);
+      bar.appendChild(chipBtn);
     }
     return bar;
   }
@@ -2172,6 +2185,7 @@ export async function renderChat(main, ctx, sub) {
         onclick: () => scrollMessagesToBottom(),
       });
 
+      const actTopicID = !isEventsFeed ? entry.key : "";
       const topicPill =
         !focusedTopicID && topicTitle
           ? el(
@@ -2185,6 +2199,9 @@ export async function renderChat(main, ctx, sub) {
               el("span", { className: "topic-pill-title", text: topicTitle }),
             )
           : null;
+      if (topicPill) {
+        applyTopicTone(topicPill, actTopicID);
+      }
 
       const stopStreamBtn = el("button", {
         type: "button",
@@ -2204,6 +2221,7 @@ export async function renderChat(main, ctx, sub) {
       );
 
       const itemEl = el("div", { className: "chat-activity-item" }, rowEl);
+      applyTopicTone(itemEl, actTopicID);
       liveActivityRefs.push({ entry, queued: showQueued, headlineEl, activeDurRefs: [] });
       activityStripEl.appendChild(itemEl);
     }
@@ -2305,6 +2323,9 @@ export async function renderChat(main, ctx, sub) {
     entry.stopBtn.disabled = Boolean(r.stopping);
     entry.stopBtn.textContent = r.stopping ? "Stopping…" : "Stop";
 
+    const streamTopicID = !isEventsFeed ? entry.key : "";
+    applyTopicTone(entry.node, streamTopicID);
+    applyTopicTone(entry.topicBadge, streamTopicID);
     if (!focusedTopicID && title) {
       entry.topicBadgeLabel.textContent = title;
       entry.topicBadge.title = `Focus ${title}`;
@@ -3058,9 +3079,11 @@ export async function renderChat(main, ctx, sub) {
     clear(focusBar);
     const activeTop = focusedTopicID ? topicByID.get(focusedTopicID) : null;
     if (!activeTop) {
+      applyTopicTone(focusBar, "");
       focusBar.classList.add("hidden");
       return;
     }
+    applyTopicTone(focusBar, activeTop.id);
     focusBar.classList.remove("hidden");
     const isArchived = activeTop.status === "archived" || activeTop.status === "done";
     focusBar.append(
@@ -3404,6 +3427,17 @@ export async function renderChat(main, ctx, sub) {
 
   const openMessageTopicPopover = (anchorBtn, m, top) => {
     closeTopicPopover();
+    const overrideTone = loadTopicToneOverride(top.id);
+    const activeTone = resolveTopicTone(top.id);
+    const applySelectedTone = (toneOrNull) => {
+      saveTopicToneOverride(top.id, toneOrNull);
+      closeTopicPopover();
+      syncFocusAndDrawerUI();
+      for (const entry of activeStreams.values()) {
+        renderStreamWorkAndHeader(entry);
+      }
+      renderTranscript({ skipScroll: true });
+    };
     const pop = el(
       "div",
       { className: "topic-popover" },
@@ -3443,6 +3477,44 @@ export async function renderChat(main, ctx, sub) {
           void reassignMessage(m.id, "", true);
         },
       }),
+      el(
+        "div",
+        { className: "topic-popover-colors" },
+        el(
+          "div",
+          { className: "topic-popover-colors-head" },
+          el("span", { className: "small muted", text: "Topic color" }),
+          el("button", {
+            type: "button",
+            className: `btn btn-sm topic-popover-auto${overrideTone < 0 ? " is-selected" : ""}`,
+            text: "Auto",
+            "aria-pressed": overrideTone < 0 ? "true" : "false",
+            title: "Use deterministic automatic color",
+            onclick: (ev) => {
+              ev.stopPropagation();
+              applySelectedTone(null);
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "topic-popover-swatches", role: "group", "aria-label": "Topic color swatches" },
+          ...TOPIC_COLOR_PALETTE.map((tone) =>
+            el("button", {
+              type: "button",
+              className: `topic-color-swatch${activeTone === tone.id ? " is-selected" : ""}`,
+              dataset: { topicTone: String(tone.id) },
+              title: tone.label,
+              "aria-label": `Topic color: ${tone.label}`,
+              "aria-pressed": overrideTone === tone.id ? "true" : "false",
+              onclick: (ev) => {
+                ev.stopPropagation();
+                applySelectedTone(tone.id);
+              },
+            }),
+          ),
+        ),
+      ),
     );
     anchorBtn.parentElement.appendChild(pop);
     const onDocClick = (ev) => {
@@ -3450,8 +3522,9 @@ export async function renderChat(main, ctx, sub) {
         closeTopicPopover();
       }
     };
-    setTimeout(() => document.addEventListener("click", onDocClick), 0);
+    const docTimer = setTimeout(() => document.addEventListener("click", onDocClick), 0);
     openPopoverCleanup = () => {
+      clearTimeout(docTimer);
       document.removeEventListener("click", onDocClick);
       pop.remove();
     };
@@ -3468,6 +3541,10 @@ export async function renderChat(main, ctx, sub) {
       className: `chat-msg ${isUser ? "chat-msg-user" : "chat-msg-assistant"}${hasHTMLWidget ? " chat-msg-has-widget" : ""}${stateClass}`,
       dataset: m._clientID ? { clientMsgId: String(m._clientID) } : { msgId: String(m.id || "") },
     });
+    const msgTopicID = !isEventsFeed && m.topic_id ? String(m.topic_id).trim() : "";
+    if (!isUser && msgTopicID) {
+      applyTopicTone(bubble, msgTopicID);
+    }
     const top = m.topic_id ? topicByID.get(m.topic_id) : null;
     const topicPillEl =
       !isEventsFeed && top
@@ -3486,6 +3563,7 @@ export async function renderChat(main, ctx, sub) {
               el("span", { className: topicDotClass(top.attention_state) }),
               el("span", { className: "topic-pill-title", text: top.title || top.slug }),
             );
+            applyTopicTone(pill, top.id);
             return pill;
           })()
         : null;
@@ -3736,6 +3814,7 @@ export async function renderChat(main, ctx, sub) {
       m._sendState || "",
       m._sendError || "",
       top ? `${top.title}:${top.attention_state}:${top.status}:${Boolean(top.needs_user)}` : "",
+      !isEventsFeed && m.topic_id ? resolveTopicTone(m.topic_id) : -1,
       m.model || "",
       m.prompt_tokens || 0,
       m.cached_tokens || 0,
@@ -3784,9 +3863,13 @@ export async function renderChat(main, ctx, sub) {
       if (apr.topic_id) {
         const top = topicByID.get(apr.topic_id);
         if (top) {
+          applyTopicTone(card, top.id);
           const head = card.querySelector(".approval-head");
           if (head) {
-            head.appendChild(badge(`$${top.slug}`, "info"));
+            const topBadge = badge(`$${top.slug}`, "info");
+            topBadge.classList.add("topic-approval-badge");
+            applyTopicTone(topBadge, top.id);
+            head.appendChild(topBadge);
           }
         }
       }
@@ -3905,6 +3988,7 @@ export async function renderChat(main, ctx, sub) {
         el("code", { className: "inline-code small", text: `$${t.slug}` }),
         el("span", { className: "topic-ac-title", text: t.title || "" }),
       );
+      applyTopicTone(row, t.id);
       acBox.appendChild(row);
     });
   };

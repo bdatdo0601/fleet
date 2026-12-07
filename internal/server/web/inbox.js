@@ -1,6 +1,7 @@
 import { api, badge, clear, el, formatDuration, isUserActivelyViewing, relTime, section, sendReadReceipt, state, syncWebPresence, toast } from "./lib.js";
 import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
 import { renderNotifyJobsSection } from "./notify_jobs.js";
+import { applyTopicTone } from "./chat_topics.js";
 
 const FILTER_TABS = [
   { id: "all", label: "All" },
@@ -470,7 +471,7 @@ function renderTopicCard(top, ctx, onChanged) {
   };
 
   const chatHash = `#chat/${encodeURIComponent(top.channel_id || "fleet-ops")}?topic=${encodeURIComponent(top.topic_id)}`;
-  return el(
+  const card = el(
     "article",
     { className: "card inbox-card" },
     el(
@@ -518,6 +519,8 @@ function renderTopicCard(top, ctx, onChanged) {
         : null,
     ),
   );
+  applyTopicTone(card, top.topic_id);
+  return card;
 }
 
 function renderMuteCard(rule, onChanged) {
