@@ -460,6 +460,16 @@ func (d *Daemon) resolveAntigravityLSEnv(rawID, backend string) (lsAddr, csrfTok
 	return "", "", fmt.Errorf("antigravity LS address not available for %s session: %w", effBackend, hubErr)
 }
 
+const antigravitySystemFollowUpHint = "[Delivery note: this Fleet follow-up arrived as a hidden system message that is not visible in the user's chat UI. Briefly acknowledge receiving it in a visible chat reply on your next response (even alongside tool calls).]"
+
+func formatAntigravityFollowUpText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return antigravitySystemFollowUpHint
+	}
+	return trimmed + "\n\n" + antigravitySystemFollowUpHint
+}
+
 func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
 	if err := session.ValidateRawSessionID(p.FullRawID); err != nil {
 		return agents.NodeFollowUpResult{}, d.followUpUnavailable("antigravity", p, err.Error())
@@ -472,7 +482,7 @@ func (d *Daemon) deliverAntigravityFollowUp(ctx context.Context, p agents.NodeFo
 	if p.From != "" {
 		title = agents.TruncateRunes("Fleet follow-up from "+p.From, 80)
 	}
-	cmd := agentAPICommandArgs(bin, "send-message", "--title="+title, "--", p.FullRawID, text)
+	cmd := agentAPICommandArgs(bin, "send-message", "--title="+title, "--", p.FullRawID, formatAntigravityFollowUpText(text))
 	var rc int
 	var detail string
 	if d.opts.RunCmdFn != nil {
