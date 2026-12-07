@@ -446,6 +446,8 @@ const SSE_EVENT_TYPES = [
   "run_cancelled",
   "tool_start",
   "tool_done",
+  "reasoning_delta",
+  "turn_round",
   "delta",
   "message",
   "message_created",

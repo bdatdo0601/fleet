@@ -567,7 +567,7 @@ func formatAssistantWidgetsHistoryHint(widgets []WidgetPayload) string {
 	var parts []string
 	for _, w := range widgets {
 		switch w.Kind {
-		case "tool_steps", "topic_refs", "topic_split", "frontier_retry", "sandbox_run", "files":
+		case "tool_steps", "reasoning", "topic_refs", "topic_split", "frontier_retry", "sandbox_run", "files":
 			continue
 		case "a2ui":
 			dataMap, _ := w.Data.(map[string]any)

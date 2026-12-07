@@ -1,4 +1,4 @@
-import { api, badge, clear, closeModal, confirmDialog, el, field, formatBytes, openModal, state, svgIcon, toast } from "./lib.js";
+import { api, badge, clear, closeModal, confirmDialog, copyText, el, field, formatBytes, openModal, state, svgIcon, toast } from "./lib.js";
 import {
   buildClientContextPayload,
   clearCachedLocation,
@@ -10,7 +10,7 @@ import {
   saveCachedLocation,
   saveLocationOptIn,
 } from "./chat_location.js";
-import { renderMarkdownDOM } from "./chat_markdown.js";
+import { patchStreamingMarkdownDOM, renderMarkdownDOM } from "./chat_markdown.js";
 import { renderA2UISurface } from "./chat_a2ui.js";
 import { handleWidgetBridgeMessage } from "./chat_widget_bridge.js";
 import { renderMCPOAuthCard, subscribeMCPOAuthDone } from "./chat_oauth.js";
@@ -24,6 +24,18 @@ import {
   sortTopicsForDrawer,
   topicDotClass,
 } from "./chat_topics.js";
+import {
+  DETAIL_VISIBILITY_OPTIONS,
+  formatElapsedSince,
+  formatToolDuration,
+  loadDetailVisibility,
+  renderThinkingIndicator,
+  renderToolStepsDisclosure,
+  renderWorkTimeline,
+  saveDetailVisibility,
+} from "./chat_work.js";
+
+export { formatElapsedSince, formatToolDuration, renderToolStepsDisclosure };
 
 export function shouldHandleWidgetActionMessage(ev) {
   return Boolean(
@@ -358,52 +370,6 @@ export function classifyStreamStatusDot(statusText) {
 }
 
 /**
- * Format a tool duration in milliseconds into a compact human label.
- */
-export function formatToolDuration(ms) {
-  const n = Number(ms);
-  if (!Number.isFinite(n) || n < 0) {
-    return "";
-  }
-  if (n < 1000) {
-    return `${Math.round(n)}ms`;
-  }
-  if (n < 10000) {
-    return `${(n / 1000).toFixed(1)}s`;
-  }
-  const totalSec = Math.round(n / 1000);
-  if (totalSec < 60) {
-    return `${totalSec}s`;
-  }
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-}
-
-/**
- * Format elapsed whole seconds/minutes since an ISO timestamp.
- */
-export function formatElapsedSince(isoStr, nowMs = Date.now()) {
-  if (!isoStr) {
-    return "";
-  }
-  const ts = Date.parse(isoStr);
-  if (!Number.isFinite(ts)) {
-    return "";
-  }
-  const diffSec = Math.floor((nowMs - ts) / 1000);
-  if (diffSec < 1) {
-    return "";
-  }
-  if (diffSec < 60) {
-    return `${diffSec}s`;
-  }
-  const mins = Math.floor(diffSec / 60);
-  const secs = diffSec % 60;
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-}
-
-/**
  * Format a single-line status headline for an active assistant run.
  */
 export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now()) {
@@ -471,57 +437,6 @@ export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now())
     return `${base} · ${queuedCount} queued`;
   }
   return base;
-}
-
-/**
- * Render a collapsed <details> disclosure of tool steps executed during a turn.
- */
-export function renderToolStepsDisclosure(steps, title = "") {
-  if (!Array.isArray(steps) || steps.length === 0) {
-    return null;
-  }
-  const totalMs = steps.reduce((acc, s) => acc + (Number(s && s.duration_ms) || 0), 0);
-  const errCount = steps.filter((s) => s && s.status === "error").length;
-  const label = title || `${steps.length} tool${steps.length === 1 ? "" : "s"} used`;
-  const durLabel = totalMs > 0 ? formatToolDuration(totalMs) : "";
-
-  const summaryEl = el(
-    "summary",
-    { className: "tool-steps-summary" },
-    el("span", { className: "tool-steps-icon", "aria-hidden": "true", text: "⚙" }),
-    el("span", { text: label }),
-    durLabel ? el("span", { className: "muted mono", text: `· ${durLabel}` }) : null,
-    errCount > 0 ? badge(`${errCount} failed`, "danger") : null,
-  );
-
-  const listEl = el("div", { className: "tool-steps-list" });
-  for (const s of steps) {
-    if (!s) {
-      continue;
-    }
-    const status = String(s.status || "ok");
-    const glyph = status === "error" ? "✗" : status === "approval" ? "⏸" : "✓";
-    const glyphClass = status === "error" ? "tool-step-err" : status === "approval" ? "tool-step-warn" : "tool-step-ok";
-    const stepDur = Number(s.duration_ms) > 0 ? formatToolDuration(s.duration_ms) : "";
-    listEl.appendChild(
-      el(
-        "div",
-        { className: "tool-step-entry" },
-        el(
-          "div",
-          { className: "tool-step-row" },
-          el("span", { className: `tool-step-glyph ${glyphClass}`, "aria-hidden": "true", text: glyph }),
-          el("code", { className: "tool-step-name mono", text: s.name || "tool" }),
-          s.summary
-            ? el("span", { className: "tool-step-summary muted", text: s.summary, title: s.summary })
-            : el("span", { className: "tool-step-summary" }),
-          stepDur ? el("span", { className: "tool-step-dur mono muted", text: stepDur }) : null,
-        ),
-        s.error ? el("div", { className: "tool-step-error small", text: s.error }) : null,
-      ),
-    );
-  }
-  return el("details", { className: "tool-steps-disclosure" }, summaryEl, listEl);
 }
 
 /**
@@ -745,7 +660,13 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
   }
   if (kind === "tool_steps") {
     const steps = Array.isArray(data.steps) ? data.steps : [];
-    return renderToolStepsDisclosure(steps, w.title || "");
+    const reasoning = typeof data.reasoning === "string" ? data.reasoning : "";
+    const notes = Array.isArray(data.notes) ? data.notes : [];
+    return renderWorkTimeline({ steps, reasoning, notes, title: w.title || "" });
+  }
+  if (kind === "reasoning") {
+    const text = typeof data === "string" ? data : data.text || data.reasoning || "";
+    return renderWorkTimeline({ reasoning: text, title: w.title || "" });
   }
   if (kind === "sandbox_run" && data && typeof data === "object") {
     return renderSandboxRunCard(data, w.title || "");
@@ -1214,16 +1135,18 @@ export function formatMessageTime(isoStr, nowMs = Date.now()) {
   return `${datePart}, ${timePart}`;
 }
 
-function formatMessageFooter(m) {
+function formatMessageFooter(m, { includeIdentity = true } = {}) {
   const parts = [];
-  const timeLabel = formatMessageTime(m && m.created_at);
-  if (timeLabel) {
-    parts.push(timeLabel);
+  if (includeIdentity) {
+    const timeLabel = formatMessageTime(m && m.created_at);
+    if (timeLabel) {
+      parts.push(timeLabel);
+    }
   }
   if (m.source === "discord") {
     parts.push("via Discord");
   }
-  if (m.model) {
+  if (includeIdentity && m.model) {
     parts.push(m.model);
   }
   if (m.prompt_tokens > 0) {
@@ -1493,6 +1416,13 @@ export async function renderChat(main, ctx, sub) {
     ),
     el("span", { text: "Assistant Settings" }),
   );
+  let detailVisibility = loadDetailVisibility();
+  const detailSelect = el(
+    "select",
+    { className: "chat-model-select chat-detail-select", "aria-label": "Assistant details visibility" },
+    ...DETAIL_VISIBILITY_OPTIONS.map((opt) => el("option", { value: opt.value, text: opt.label })),
+  );
+  detailSelect.value = detailVisibility;
   const modelLabelEl = el("div", { className: "chat-more-label", text: "Model" });
   const moreMenuEl = el(
     "div",
@@ -1502,6 +1432,12 @@ export async function renderChat(main, ctx, sub) {
       { className: `chat-more-section${isEventsFeed ? " hidden" : ""}` },
       modelLabelEl,
       modelSelect,
+    ),
+    el(
+      "div",
+      { className: `chat-more-section${isEventsFeed ? " hidden" : ""}` },
+      el("div", { className: "chat-more-label", text: "Details" }),
+      detailSelect,
     ),
     el("div", { className: `chat-more-divider${isEventsFeed ? " hidden" : ""}` }),
     workMenuItem,
@@ -1655,6 +1591,14 @@ export async function renderChat(main, ctx, sub) {
   modelSelect.addEventListener("change", () => {
     void applyModelSelection(modelSelect.value);
     closeMoreMenu();
+  });
+  detailSelect.addEventListener("change", () => {
+    detailVisibility = saveDetailVisibility(detailSelect.value);
+    closeMoreMenu();
+    renderMessages(lastLoadedMsgs, { skipScroll: true });
+    for (const entry of activeStreams.values()) {
+      renderStreamWorkAndHeader(entry);
+    }
   });
   modelOverridePill.addEventListener("click", () => {
     void applyModelSelection("");
@@ -2000,6 +1944,16 @@ export async function renderChat(main, ctx, sub) {
         }
       }
     }
+    for (const entry of activeStreams.values()) {
+      if (entry.headPhase) {
+        entry.headPhase.textContent = formatStreamHeadPhase(entry, nowMs);
+      }
+      if (Array.isArray(entry.activeDurRefs)) {
+        for (const d of entry.activeDurRefs) {
+          d.el.textContent = formatElapsedSince(d.startedAt || entry.run.started_at, nowMs);
+        }
+      }
+    }
   };
 
   const ensureActivityTicker = (hasVisible) => {
@@ -2012,25 +1966,25 @@ export async function renderChat(main, ctx, sub) {
     }
   };
 
+  const isPureRoutingRun = (entry) => {
+    const r = entry.run || {};
+    const hasTools = Array.isArray(r.active_tools) && r.active_tools.length > 0;
+    const hasSteps = Array.isArray(r.steps) && r.steps.length > 0;
+    const hasReasoning = Boolean(entry.reasoning && entry.reasoning.trim().length > 0);
+    return (!r.model || r.phase === "routing") && !r.has_text && !hasTools && !hasSteps && !hasReasoning && !r.stopping && !entry.routingRevealed;
+  };
+
   const syncStreamBubblesBox = () => {
     let visibleBubbles = 0;
     for (const entry of activeStreams.values()) {
       const hiddenByFocus = Boolean(focusedTopicID && entry.key !== focusedTopicID);
-      const hasText = Boolean(entry.text && entry.text.trim().length > 0);
-      const showBubble = !hiddenByFocus && hasText;
+      const showBubble = !hiddenByFocus && !isPureRoutingRun(entry);
       entry.node.classList.toggle("hidden", !showBubble);
       if (showBubble) {
         visibleBubbles++;
       }
     }
     streamsBox.classList.toggle("hidden", visibleBubbles === 0);
-  };
-
-  const isPureRoutingRun = (entry) => {
-    const r = entry.run || {};
-    const hasTools = Array.isArray(r.active_tools) && r.active_tools.length > 0;
-    const hasSteps = Array.isArray(r.steps) && r.steps.length > 0;
-    return (!r.model || r.phase === "routing") && !r.has_text && !hasTools && !hasSteps && !r.stopping && !entry.routingRevealed;
   };
 
   const renderActivityStrip = () => {
@@ -2047,7 +2001,7 @@ export async function renderChat(main, ctx, sub) {
             const cur = activeStreams.get(entry.key);
             if (cur) {
               cur.routingRevealed = true;
-              renderActivityStrip();
+              refreshStreamEntry(cur);
             }
           }, 350);
           routingRevealTimers.set(entry.key, timer);
@@ -2059,9 +2013,10 @@ export async function renderChat(main, ctx, sub) {
 
     liveActivityRefs = [];
     clear(activityStripEl);
-    activityStripEl.classList.toggle("hidden", visible.length === 0);
+    const showStrip = visible.length > 1 || (visible.length === 1 && queuedCount > 0);
+    activityStripEl.classList.toggle("hidden", !showStrip);
     ensureActivityTicker(visible.length > 0);
-    if (visible.length === 0) {
+    if (!showStrip) {
       return;
     }
 
@@ -2070,26 +2025,13 @@ export async function renderChat(main, ctx, sub) {
       const r = entry.run || {};
       const top = entry.key ? topicByID.get(entry.key) : null;
       const topicTitle = top ? top.title : r.topic_title || "";
-      const isExpanded = expandedRuns.has(entry.key);
-      const activeTools = Array.isArray(r.active_tools) ? r.active_tools : [];
-      const steps = Array.isArray(r.steps) ? r.steps : [];
-      const totalSteps = activeTools.length + steps.length;
-
-      const toggleExpand = () => {
-        if (expandedRuns.has(entry.key)) {
-          expandedRuns.delete(entry.key);
-        } else {
-          expandedRuns.add(entry.key);
-        }
-        renderActivityStrip();
-      };
 
       const headlineEl = el("button", {
         type: "button",
         className: "chat-activity-text",
         text: formatActivityHeadline(r, showQueued, nowMs),
-        title: "Click to show/hide live activity details",
-        onclick: toggleExpand,
+        title: "Scroll to live assistant turn",
+        onclick: () => scrollMessagesToBottom(),
       });
 
       const topicPill =
@@ -2102,14 +2044,6 @@ export async function renderChat(main, ctx, sub) {
               onclick: () => void setFocusedTopic(entry.key),
             })
           : null;
-
-      const detailsBtn = el("button", {
-        type: "button",
-        className: "btn btn-sm chat-activity-toggle",
-        "aria-expanded": isExpanded ? "true" : "false",
-        text: isExpanded ? "Hide ▴" : totalSteps > 0 ? `${totalSteps} step${totalSteps === 1 ? "" : "s"} ▾` : "Details ▾",
-        onclick: toggleExpand,
-      });
 
       const stopStreamBtn = el("button", {
         type: "button",
@@ -2125,80 +2059,11 @@ export async function renderChat(main, ctx, sub) {
         el("span", { className: `chat-activity-dot${r.stopping ? " is-stopping" : ""}`, "aria-hidden": "true" }),
         topicPill,
         headlineEl,
-        el("div", { className: "chat-activity-actions" }, detailsBtn, stopStreamBtn),
+        el("div", { className: "chat-activity-actions" }, stopStreamBtn),
       );
 
       const itemEl = el("div", { className: "chat-activity-item" }, rowEl);
-      const activeDurRefs = [];
-
-      if (isExpanded) {
-        const detailEl = el("div", { className: "chat-activity-detail" });
-        const metaBits = [];
-        if (r.model) {
-          metaBits.push(shortModelName(r.model));
-        }
-        if (r.round > 0) {
-          metaBits.push(`round ${r.round}/${r.max_rounds || 60}`);
-        }
-        if (r.source && r.source !== "chat") {
-          metaBits.push(`source: ${r.source}`);
-        }
-        if (r.trigger_preview || metaBits.length > 0) {
-          detailEl.appendChild(
-            el(
-              "div",
-              { className: "chat-activity-meta small muted" },
-              r.trigger_preview ? el("span", { className: "chat-activity-trigger", text: `"${r.trigger_preview}"` }) : null,
-              metaBits.length > 0 ? el("span", { className: "mono", text: metaBits.join(" · ") }) : null,
-            ),
-          );
-        }
-
-        if (activeTools.length === 0 && steps.length === 0) {
-          const quiet = !r.model || r.phase === "routing" ? "Classifying topic & routing…" : r.phase === "streaming" ? "Streaming assistant response…" : "Waiting for model response…";
-          detailEl.appendChild(el("div", { className: "small muted", text: quiet }));
-        } else {
-          for (const st of steps) {
-            const status = String(st.status || "ok");
-            const glyph = status === "error" ? "✗" : status === "approval" ? "⏸" : "✓";
-            const glyphClass = status === "error" ? "tool-step-err" : status === "approval" ? "tool-step-warn" : "tool-step-ok";
-            const durText = Number(st.duration_ms) > 0 ? formatToolDuration(st.duration_ms) : "";
-            detailEl.appendChild(
-              el(
-                "div",
-                { className: "chat-activity-step" },
-                el("span", { className: `tool-step-glyph ${glyphClass}`, "aria-hidden": "true", text: glyph }),
-                el("code", { className: "tool-step-name mono", text: st.name || "tool" }),
-                st.summary ? el("span", { className: "tool-step-summary muted", text: st.summary, title: st.summary }) : el("span", { className: "tool-step-summary" }),
-                durText ? el("span", { className: "tool-step-dur mono muted", text: durText }) : null,
-              ),
-            );
-            if (st.error) {
-              detailEl.appendChild(el("div", { className: "tool-step-error small", text: st.error }));
-            }
-          }
-          for (const at of activeTools) {
-            const durEl = el("span", {
-              className: "tool-step-dur mono muted",
-              text: formatElapsedSince(at.started_at || r.started_at, nowMs),
-            });
-            activeDurRefs.push({ el: durEl, startedAt: at.started_at });
-            detailEl.appendChild(
-              el(
-                "div",
-                { className: "chat-activity-step is-running" },
-                el("span", { className: "tool-step-glyph tool-step-running", "aria-hidden": "true", text: "⟳" }),
-                el("code", { className: "tool-step-name mono", text: at.name || "tool" }),
-                at.summary ? el("span", { className: "tool-step-summary muted", text: at.summary, title: at.summary }) : el("span", { className: "tool-step-summary" }),
-                durEl,
-              ),
-            );
-          }
-        }
-        itemEl.appendChild(detailEl);
-      }
-
-      liveActivityRefs.push({ entry, queued: showQueued, headlineEl, activeDurRefs });
+      liveActivityRefs.push({ entry, queued: showQueued, headlineEl, activeDurRefs: [] });
       activityStripEl.appendChild(itemEl);
     }
   };
@@ -2259,17 +2124,137 @@ export async function renderChat(main, ctx, sub) {
     }
   };
 
+  const formatStreamHeadPhase = (entry, nowMs = Date.now()) => {
+    const r = entry.run || {};
+    if (r.stopping) {
+      return "Stopping…";
+    }
+    const activeTools = Array.isArray(r.active_tools) ? r.active_tools : [];
+    const elapsed = formatElapsedSince(r.started_at, nowMs);
+    if (r.phase === "approval") {
+      return `Waiting for approval (${r.tool_name || "action"})${elapsed ? ` · ${elapsed}` : ""}`;
+    }
+    if (activeTools.length > 0) {
+      const names = activeTools.slice(0, 2).map((t) => t && t.name).filter(Boolean).join(", ");
+      const extra = activeTools.length > 2 ? ` +${activeTools.length - 2}` : "";
+      return `Running ${names || "tool"}${extra}${elapsed ? ` · ${elapsed}` : ""}`;
+    }
+    if (entry.text && entry.text.trim().length > 0) {
+      return elapsed ? `Writing · ${elapsed}` : "Writing…";
+    }
+    if (!r.model || r.phase === "routing") {
+      return "Routing…";
+    }
+    const roundPart = r.round > 1 ? ` · round ${r.round}` : "";
+    return `Thinking${roundPart}${elapsed ? ` · ${elapsed}` : ""}`;
+  };
+
+  const renderStreamWorkAndHeader = (entry) => {
+    if (!entry) {
+      return;
+    }
+    const nowMs = Date.now();
+    const r = entry.run || {};
+    const top = entry.key ? topicByID.get(entry.key) : null;
+    const title = top ? top.title : r.topic_title || "";
+
+    entry.headDot.className = `chat-activity-dot${r.stopping ? " is-stopping" : ""}`;
+    entry.headModel.textContent = r.model ? shortModelName(r.model) : "Assistant";
+    entry.headPhase.textContent = formatStreamHeadPhase(entry, nowMs);
+    entry.stopBtn.disabled = Boolean(r.stopping);
+    entry.stopBtn.textContent = r.stopping ? "Stopping…" : "Stop";
+
+    if (!focusedTopicID && title) {
+      entry.topicBadge.textContent = title;
+      entry.topicBadge.classList.remove("hidden");
+    } else {
+      entry.topicBadge.classList.add("hidden");
+    }
+
+    const activeTools = Array.isArray(r.active_tools) ? r.active_tools : [];
+    const steps = Array.isArray(r.steps) ? r.steps : [];
+    const hasText = Boolean(entry.text && entry.text.trim().length > 0);
+    const hasReasoning = Boolean(entry.reasoning && entry.reasoning.trim().length > 0);
+    const hasNotes = Array.isArray(entry.notes) && entry.notes.length > 0;
+    const hasWork = steps.length > 0 || activeTools.length > 0 || hasReasoning || hasNotes;
+
+    clear(entry.workSlotEl);
+    entry.activeDurRefs = [];
+
+    if (hasWork) {
+      const autoOpen = activeTools.length > 0 || ((hasReasoning || hasNotes) && !hasText);
+      const isOpen = entry.userToggledWork !== null ? entry.userToggledWork : autoOpen;
+      const timeline = renderWorkTimeline({
+        steps,
+        activeTools,
+        reasoning: entry.reasoning,
+        notes: entry.notes,
+        isLive: true,
+        headline: formatActivityHeadline(r, 0, nowMs),
+        visibility: detailVisibility,
+        open: isOpen,
+        openToolIDs: entry.openToolIDs,
+        nowMs,
+        onToggle: (nextOpen) => {
+          entry.userToggledWork = nextOpen;
+        },
+        onToolToggle: (stepKey, nextOpen) => {
+          if (nextOpen) {
+            entry.openToolIDs.add(stepKey);
+          } else {
+            entry.openToolIDs.delete(stepKey);
+          }
+        },
+      });
+      if (timeline) {
+        entry.workSlotEl.appendChild(timeline);
+        entry.activeDurRefs = Array.isArray(timeline._activeDurRefs) ? timeline._activeDurRefs : [];
+        return;
+      }
+    }
+
+    if (!hasText) {
+      entry.workSlotEl.appendChild(
+        renderThinkingIndicator(
+          formatActivityHeadline(r, 0, nowMs),
+          r.model ? shortModelName(r.model) : "",
+        ),
+      );
+    }
+  };
+
   const ensureStreamEntry = (topicID) => {
     const key = streamKeyOf(topicID);
     let entry = activeStreams.get(key);
     if (entry) {
       return entry;
     }
-    const topicBadge = el("span", { className: "topic-pill small chat-stream-topic hidden" });
+    const headDot = el("span", { className: "chat-activity-dot", "aria-hidden": "true" });
+    const headModel = el("span", { className: "chat-doc-model mono", text: "Assistant" });
+    const headPhase = el("span", { className: "chat-stream-phase small muted" });
+    const topicBadge = el("button", {
+      type: "button",
+      className: "topic-pill small chat-stream-topic hidden",
+      onclick: () => void setFocusedTopic(key),
+    });
+    const stopBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-danger chat-activity-stop",
+      text: "Stop",
+    });
+    const headEl = el(
+      "div",
+      { className: "chat-doc-head chat-stream-head" },
+      el("div", { className: "chat-doc-meta" }, headDot, headModel, headPhase, topicBadge),
+      el("div", { className: "chat-doc-actions" }, stopBtn),
+    );
+    const workSlotEl = el("div", { className: "chat-stream-work" });
     const bodyEl = el("div", { className: "chat-stream-body" });
-    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card chat-msg-tail hidden" }, topicBadge, bodyEl);
+    const node = el("div", { className: "chat-msg chat-msg-assistant chat-stream-card chat-msg-tail hidden" }, headEl, workSlotEl, bodyEl);
     entry = {
       key,
+      runSeq: 0,
+      completing: false,
       run: {
         topic_id: key,
         model: "",
@@ -2284,26 +2269,31 @@ export async function renderChat(main, ctx, sub) {
         has_text: false,
       },
       text: "",
+      reasoning: "",
+      notes: [],
+      userToggledWork: null,
+      openToolIDs: new Set(),
       raf: 0,
+      workRaf: 0,
       routingRevealed: false,
       node,
+      headDot,
+      headModel,
+      headPhase,
       topicBadge,
+      stopBtn,
+      workSlotEl,
       bodyEl,
+      activeDurRefs: [],
     };
+    stopBtn.onclick = () => void cancelStreamRun(key, stopBtn);
     activeStreams.set(key, entry);
     streamsBox.appendChild(node);
     return entry;
   };
 
   const refreshStreamEntry = (entry) => {
-    const top = entry.key ? topicByID.get(entry.key) : null;
-    const title = top ? top.title : entry.run.topic_title || "";
-    if (!focusedTopicID && title) {
-      entry.topicBadge.textContent = title;
-      entry.topicBadge.classList.remove("hidden");
-    } else {
-      entry.topicBadge.classList.add("hidden");
-    }
+    renderStreamWorkAndHeader(entry);
     syncStreamBubblesBox();
     renderActivityStrip();
   };
@@ -2329,6 +2319,10 @@ export async function renderChat(main, ctx, sub) {
     if (entry.raf) {
       cancelAnimationFrame(entry.raf);
       entry.raf = 0;
+    }
+    if (entry.workRaf) {
+      cancelAnimationFrame(entry.workRaf);
+      entry.workRaf = 0;
     }
     entry.node.remove();
     activeStreams.delete(key);
@@ -2361,6 +2355,12 @@ export async function renderChat(main, ctx, sub) {
       const entry = ensureStreamEntry(k);
       const wasStopping = Boolean(entry.run && entry.run.stopping);
       const hadText = Boolean(entry.run && entry.run.has_text) || Boolean(entry.text && entry.text.trim().length > 0);
+      if (typeof r.reasoning === "string" && r.reasoning.length > entry.reasoning.length) {
+        entry.reasoning = r.reasoning;
+      }
+      if (Array.isArray(r.notes) && r.notes.length > entry.notes.length) {
+        entry.notes = r.notes.slice();
+      }
       entry.run = {
         ...entry.run,
         ...r,
@@ -2369,13 +2369,17 @@ export async function renderChat(main, ctx, sub) {
         stopping: wasStopping,
         has_text: hadText,
       };
-      if (entry.run.model || (entry.run.phase && entry.run.phase !== "routing") || entry.run.active_tools.length > 0 || entry.run.steps.length > 0) {
+      if (entry.run.model || (entry.run.phase && entry.run.phase !== "routing") || entry.run.active_tools.length > 0 || entry.run.steps.length > 0 || entry.reasoning) {
         entry.routingRevealed = true;
       }
       refreshStreamEntry(entry);
     }
     for (const k of Array.from(activeStreams.keys())) {
       if (!seen.has(k)) {
+        const cur = activeStreams.get(k);
+        if (cur && cur.completing) {
+          continue;
+        }
         clearStreamEntry(k);
       }
     }
@@ -3231,32 +3235,84 @@ export async function renderChat(main, ctx, sub) {
       dataset: { msgId: String(m.id || "") },
     });
     const top = m.topic_id ? topicByID.get(m.topic_id) : null;
-    if (!isEventsFeed && (top || m.source === "split")) {
-      const head = el("div", { className: "chat-msg-head" });
-      if (top) {
-        const pill = el(
-          "button",
-          {
+    const topicPillEl =
+      !isEventsFeed && top
+        ? (() => {
+            const pill = el(
+              "button",
+              {
+                type: "button",
+                className: "topic-pill",
+                title: `$${top.slug} — click for topic actions`,
+                onclick: (ev) => {
+                  ev.stopPropagation();
+                  openMessageTopicPopover(pill, m, top);
+                },
+              },
+              el("span", { className: topicDotClass(top.attention_state) }),
+              el("span", { className: "topic-pill-title", text: top.title || top.slug }),
+            );
+            return pill;
+          })()
+        : null;
+    const replyBtn =
+      !isEventsFeed && m.id
+        ? el("button", {
             type: "button",
-            className: "topic-pill",
-            title: `$${top.slug} — click for topic actions`,
-            onclick: (ev) => {
-              ev.stopPropagation();
-              openMessageTopicPopover(pill, m, top);
+            className: "chat-reply-btn",
+            text: "↩",
+            title: "Reply to this message",
+            "aria-label": "Reply to message",
+            onclick: () => setReplyTarget(m),
+          })
+        : null;
+
+    if (isUser) {
+      if (!isEventsFeed && (topicPillEl || m.source === "split")) {
+        const head = el("div", { className: "chat-msg-head" });
+        head.appendChild(topicPillEl || el("span"));
+        if (m.source === "split") {
+          head.appendChild(el("span", { className: "small muted topic-split-origin", text: "↳ split" }));
+        }
+        bubble.appendChild(head);
+      }
+    } else {
+      const modelLabel = m.model ? shortModelName(m.model) : "Assistant";
+      const timeLabel = formatMessageTime(m && m.created_at);
+      const hasCopyText = Boolean(m.content && String(m.content).trim().length > 0);
+      const copyBtn = hasCopyText
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "chat-doc-action-btn chat-copy-btn",
+              title: "Copy message",
+              "aria-label": "Copy message",
+              onclick: (ev) => {
+                ev.stopPropagation();
+                copyText(m.content || "", copyBtn);
+              },
             },
-          },
-          el("span", { className: topicDotClass(top.attention_state) }),
-          el("span", { className: "topic-pill-title", text: top.title || top.slug }),
-        );
-        head.appendChild(pill);
-      } else {
-        head.appendChild(el("span"));
-      }
-      if (m.source === "split") {
-        head.appendChild(el("span", { className: "small muted topic-split-origin", text: "↳ split" }));
-      }
-      bubble.appendChild(head);
+            svgIcon(["M8 8h10v12H8z", "M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"], "chat-doc-action-icon"),
+          )
+        : null;
+      const metaEl = el(
+        "div",
+        { className: "chat-doc-meta" },
+        el("span", { className: "chat-doc-model mono", text: modelLabel }),
+        topicPillEl,
+        m.source === "split" ? el("span", { className: "small muted topic-split-origin", text: "↳ split" }) : null,
+      );
+      const actionsEl = el(
+        "div",
+        { className: "chat-doc-actions" },
+        timeLabel ? el("span", { className: "chat-doc-time muted", text: timeLabel }) : null,
+        copyBtn,
+        replyBtn,
+      );
+      bubble.appendChild(el("div", { className: "chat-doc-head" }, metaEl, actionsEl));
     }
+
     if (m.reply_to_id > 0) {
       const parent = msgByID.get(m.reply_to_id);
       if (parent) {
@@ -3278,8 +3334,69 @@ export async function renderChat(main, ctx, sub) {
         );
       }
     }
-    bubble.appendChild(renderMarkdownDOM(m.content));
-    if (Array.isArray(m.widgets)) {
+
+    const widgets = Array.isArray(m.widgets) ? m.widgets : [];
+    const otherWidgets = [];
+    let workSteps = [];
+    let workReasoning = "";
+    let workNotes = [];
+    for (let wi = 0; wi < widgets.length; wi++) {
+      const w = widgets[wi];
+      if (!w) {
+        continue;
+      }
+      const wKind = String(w.kind || "").toLowerCase();
+      let wData = w.data || {};
+      if (typeof wData === "string") {
+        try {
+          const parsed = JSON.parse(wData);
+          if (parsed && typeof parsed === "object") {
+            wData = parsed;
+          }
+        } catch {
+          // keep string
+        }
+      }
+      if (!isUser && wKind === "tool_steps") {
+        if (Array.isArray(wData.steps)) {
+          workSteps = workSteps.concat(wData.steps);
+        }
+        if (typeof wData.reasoning === "string" && wData.reasoning.trim()) {
+          workReasoning = workReasoning ? `${workReasoning}\n\n${wData.reasoning}` : wData.reasoning;
+        }
+        if (Array.isArray(wData.notes)) {
+          workNotes = workNotes.concat(wData.notes);
+        }
+        continue;
+      }
+      if (!isUser && wKind === "reasoning") {
+        const rText = typeof wData === "string" ? wData : wData.text || wData.reasoning || "";
+        if (rText && String(rText).trim()) {
+          workReasoning = workReasoning ? `${workReasoning}\n\n${rText}` : String(rText);
+        }
+        continue;
+      }
+      otherWidgets.push({ widget: w, index: wi });
+    }
+
+    if (!isUser && (workSteps.length > 0 || workReasoning.trim() || workNotes.length > 0)) {
+      const timelineNode = renderWorkTimeline({
+        steps: workSteps,
+        reasoning: workReasoning,
+        notes: workNotes,
+        visibility: detailVisibility,
+        open: false,
+      });
+      if (timelineNode) {
+        bubble.appendChild(timelineNode);
+      }
+    }
+
+    if (isUser || String(m.content || "").trim().length > 0) {
+      bubble.appendChild(renderMarkdownDOM(m.content));
+    }
+
+    if (otherWidgets.length > 0) {
       const msgTopic = m.topic_id ? topicByID.get(m.topic_id) : null;
       const canDismissTopic = Boolean(
         m.topic_id &&
@@ -3294,42 +3411,40 @@ export async function renderChat(main, ctx, sub) {
           void mergeTopics(idA, idB);
         }
       };
-      for (let wi = 0; wi < m.widgets.length; wi++) {
-        const w = m.widgets[wi];
+      for (const entry of otherWidgets) {
         const wNode = renderWidgetNode(
-          w,
+          entry.widget,
           (act) => void handleWidgetAction(act),
           retryWithFrontier,
           m.id,
           onTopicWidgetAction,
           (followUp) => openLocationModal(followUp),
           onDismissTopic,
-          { channelID: activeChannel, msgID: m.id || 0, widgetIndex: wi },
+          { channelID: activeChannel, msgID: m.id || 0, widgetIndex: entry.index },
         );
         if (wNode) {
           bubble.appendChild(wNode);
         }
       }
     }
-    const footer = formatMessageFooter(m);
-    const replyBtn =
-      !isEventsFeed && m.id
-        ? el("button", {
-            type: "button",
-            className: "chat-reply-btn",
-            text: "↩",
-            title: "Reply to this message",
-            "aria-label": "Reply to message",
-            onclick: () => setReplyTarget(m),
-          })
-        : null;
-    if (footer || replyBtn) {
+    const footer = formatMessageFooter(m, { includeIdentity: isUser });
+    if (isUser) {
+      if (footer || replyBtn) {
+        bubble.appendChild(
+          el(
+            "div",
+            { className: "chat-msg-foot-row" },
+            footer ? el("div", { className: "chat-msg-footer mono", text: footer }) : null,
+            replyBtn,
+          ),
+        );
+      }
+    } else if (footer) {
       bubble.appendChild(
         el(
           "div",
           { className: "chat-msg-foot-row" },
-          footer ? el("div", { className: "chat-msg-footer mono", text: footer }) : null,
-          replyBtn,
+          el("div", { className: "chat-msg-footer mono", text: footer }),
         ),
       );
     }
@@ -3351,6 +3466,7 @@ export async function renderChat(main, ctx, sub) {
       m.completion_tokens || 0,
       m.cost_usd || 0,
       m.widgets || null,
+      detailVisibility,
     ]);
   };
 
@@ -3754,8 +3870,15 @@ export async function renderChat(main, ctx, sub) {
         clearTimeout(rt);
         routingRevealTimers.delete(tid);
       }
+      entry.runSeq += 1;
+      entry.completing = false;
       entry.text = "";
+      entry.reasoning = "";
+      entry.notes = [];
+      entry.userToggledWork = null;
+      entry.openToolIDs.clear();
       entry.routingRevealed = true;
+      entry.bodyEl._streamRoot = null;
       clear(entry.bodyEl);
       entry.run = {
         topic_id: tid,
@@ -3793,6 +3916,7 @@ export async function renderChat(main, ctx, sub) {
           call_id: callID,
           name: td.name || "tool",
           summary: td.summary || "",
+          args_preview: td.args_preview || "",
           started_at: td.started_at || new Date().toISOString(),
         });
         entry.run = {
@@ -3805,7 +3929,11 @@ export async function renderChat(main, ctx, sub) {
           tool_calls: td.tool_calls || (entry.run.tool_calls || 0) + 1,
           active_tools: nextActive,
         };
+        const nearBottom = isNearBottom(msgListEl);
         refreshStreamEntry(entry);
+        if (nearBottom) {
+          scrollMessagesToBottom();
+        }
       }
       return;
     }
@@ -3830,6 +3958,8 @@ export async function renderChat(main, ctx, sub) {
             call_id: td.call_id || "",
             name: td.name || "tool",
             summary: td.summary || "",
+            args_preview: td.args_preview || "",
+            output_preview: td.output_preview || "",
             status: td.status || "ok",
             duration_ms: td.duration_ms || 0,
             error: td.error || "",
@@ -3847,7 +3977,11 @@ export async function renderChat(main, ctx, sub) {
             active_tools: nextActive,
             steps: nextSteps,
           };
+          const nearBottom = isNearBottom(msgListEl);
           refreshStreamEntry(entry);
+          if (nearBottom) {
+            scrollMessagesToBottom();
+          }
         }
       }
       return;
@@ -3868,6 +4002,48 @@ export async function renderChat(main, ctx, sub) {
       }
       return;
     }
+    if (type === "reasoning_delta") {
+      if (d.channel_id === activeChannel) {
+        const td = d.data || {};
+        const tid = streamKeyOf(d.topic_id || td.topic_id);
+        const entry = ensureStreamEntry(tid);
+        entry.routingRevealed = true;
+        entry.reasoning += td.delta || "";
+        if (!entry.run.has_text) {
+          entry.run.phase = "thinking";
+        }
+        if (!entry.workRaf) {
+          entry.workRaf = requestAnimationFrame(() => {
+            entry.workRaf = 0;
+            const nearBottom = isNearBottom(msgListEl);
+            refreshStreamEntry(entry);
+            if (nearBottom) {
+              scrollMessagesToBottom();
+            }
+          });
+        }
+      }
+      return;
+    }
+    if (type === "turn_round") {
+      if (d.channel_id === activeChannel) {
+        const td = d.data || {};
+        const tid = streamKeyOf(d.topic_id || td.topic_id);
+        const entry = activeStreams.get(tid);
+        if (entry) {
+          const note = String(td.note || entry.text || "").trim();
+          if (note && entry.notes[entry.notes.length - 1] !== note) {
+            entry.notes.push(note);
+          }
+          entry.text = "";
+          entry.run.has_text = false;
+          entry.bodyEl._streamRoot = null;
+          clear(entry.bodyEl);
+          refreshStreamEntry(entry);
+        }
+      }
+      return;
+    }
     if (type === "delta") {
       if (d.channel_id !== activeChannel) {
         return;
@@ -3876,18 +4052,23 @@ export async function renderChat(main, ctx, sub) {
       const tid = streamKeyOf(d.topic_id || td.topic_id);
       const entry = ensureStreamEntry(tid);
       entry.routingRevealed = true;
+      const hadText = Boolean(entry.run && entry.run.has_text);
       entry.text += td.delta || "";
       if (entry.text.trim().length > 0) {
         entry.run.phase = "streaming";
         entry.run.has_text = true;
       }
-      refreshStreamEntry(entry);
+      if (!hadText && entry.run.has_text) {
+        refreshStreamEntry(entry);
+      } else {
+        syncStreamBubblesBox();
+        renderActivityStrip();
+      }
       if (!entry.raf) {
         entry.raf = requestAnimationFrame(() => {
           entry.raf = 0;
           const nearBottom = isNearBottom(msgListEl);
-          clear(entry.bodyEl);
-          entry.bodyEl.appendChild(renderMarkdownDOM(entry.text));
+          patchStreamingMarkdownDOM(entry.bodyEl, entry.text, { streaming: true });
           syncStreamBubblesBox();
           if (nearBottom) {
             scrollMessagesToBottom();
@@ -3934,12 +4115,29 @@ export async function renderChat(main, ctx, sub) {
       }
       if (d.channel_id === activeChannel) {
         const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
-        if (type === "channel_reset" || (!tid && activeStreams.size === 1)) {
-          clearAllStreams();
-        } else if (tid) {
-          clearStreamEntry(tid);
+        if (type === "message" || type === "message_done") {
+          const curEntry = tid ? activeStreams.get(tid) : activeStreams.size === 1 ? Array.from(activeStreams.values())[0] : null;
+          const targetKey = curEntry ? curEntry.key : tid;
+          const expectedSeq = curEntry ? curEntry.runSeq : 0;
+          if (curEntry) {
+            curEntry.completing = true;
+          }
+          void loadChannelData().then(() => {
+            if (curEntry) {
+              const after = activeStreams.get(targetKey);
+              if (after && after.runSeq === expectedSeq) {
+                clearStreamEntry(targetKey);
+              }
+            }
+          });
+        } else {
+          if (type === "channel_reset" || (!tid && activeStreams.size === 1)) {
+            clearAllStreams();
+          } else if (tid) {
+            clearStreamEntry(tid);
+          }
+          void loadChannelData();
         }
-        loadChannelData();
       }
       return;
     }

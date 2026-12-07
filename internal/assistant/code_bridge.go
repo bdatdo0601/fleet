@@ -418,7 +418,7 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	}
 
 	durMs := time.Since(started).Milliseconds()
-	b.recordToolDone(callID, canonicalName, argsJSON, durMs, bErr)
+	b.recordToolDone(callID, canonicalName, argsJSON, outStr, durMs, bErr)
 
 	b.mu.Lock()
 	b.toolsUsed = appendUniqueStringSliceItem(b.toolsUsed, canonicalName)
@@ -459,6 +459,7 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 	}
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
+	argsPreview := formatToolArgsPreview(argsJSON)
 	startedISO := time.Now().UTC().Format(time.RFC3339)
 	var toolCount int
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
@@ -467,10 +468,11 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 		r.ToolCalls++
 		toolCount = r.ToolCalls
 		r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
-			CallID:    callID,
-			Name:      toolName,
-			Summary:   summary,
-			StartedAt: startedISO,
+			CallID:      callID,
+			Name:        toolName,
+			Summary:     summary,
+			ArgsPreview: argsPreview,
+			StartedAt:   startedISO,
 		})
 	})
 	b.eng.publishEvent(StreamEvent{
@@ -478,25 +480,27 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data: map[string]any{
-			"topic_id":   b.tctx.TopicID,
-			"call_id":    callID,
-			"name":       toolName,
-			"summary":    summary,
-			"model":      b.tctx.Model,
-			"round":      b.tctx.Round,
-			"max_rounds": maxToolRounds,
-			"tool_calls": toolCount,
-			"started_at": startedISO,
+			"topic_id":     b.tctx.TopicID,
+			"call_id":      callID,
+			"name":         toolName,
+			"summary":      summary,
+			"args_preview": argsPreview,
+			"model":        b.tctx.Model,
+			"round":        b.tctx.Round,
+			"max_rounds":   maxToolRounds,
+			"tool_calls":   toolCount,
+			"started_at":   startedISO,
 		},
 	})
 }
 
-func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON string, durMs int64, bErr *codeBridgeErr) {
+func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr string, durMs int64, bErr *codeBridgeErr) {
 	if b.tctx == nil {
 		return
 	}
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
+	argsPreview := formatToolArgsPreview(argsJSON)
 	status := "ok"
 	errPreview := ""
 	if bErr != nil {
@@ -508,14 +512,17 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON string, durMs
 		}
 		errPreview = truncateText(strings.Join(strings.Fields(bErr.message), " "), 120)
 	}
+	outputPreview := formatToolOutputPreview(outStr)
 	step := ToolStep{
-		CallID:     callID,
-		Name:       toolName,
-		Summary:    summary,
-		Status:     status,
-		DurationMs: durMs,
-		Error:      errPreview,
-		Round:      b.tctx.Round,
+		CallID:        callID,
+		Name:          toolName,
+		Summary:       summary,
+		ArgsPreview:   argsPreview,
+		OutputPreview: outputPreview,
+		Status:        status,
+		DurationMs:    durMs,
+		Error:         errPreview,
+		Round:         b.tctx.Round,
 	}
 	b.tctx.appendStep(step)
 
@@ -546,16 +553,18 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON string, durMs
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data: map[string]any{
-			"topic_id":    b.tctx.TopicID,
-			"call_id":     callID,
-			"name":        toolName,
-			"summary":     summary,
-			"status":      status,
-			"duration_ms": durMs,
-			"error":       errPreview,
-			"round":       b.tctx.Round,
-			"max_rounds":  maxToolRounds,
-			"tool_calls":  toolCount,
+			"topic_id":       b.tctx.TopicID,
+			"call_id":        callID,
+			"name":           toolName,
+			"summary":        summary,
+			"args_preview":   argsPreview,
+			"output_preview": outputPreview,
+			"status":         status,
+			"duration_ms":    durMs,
+			"error":          errPreview,
+			"round":          b.tctx.Round,
+			"max_rounds":     maxToolRounds,
+			"tool_calls":     toolCount,
 		},
 	})
 }
