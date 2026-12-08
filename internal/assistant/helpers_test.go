@@ -41,3 +41,34 @@ func (e *Engine) buildPromptMessagesWithTurnContext(ctx context.Context, ch Chan
 func (e *Engine) buildToolSpecs(ctx context.Context, channelID, topicID string) []ToolSpec {
 	return e.buildToolSpecsForMode(ctx, channelID, topicID, "")
 }
+
+func (e *Engine) buildToolSpecsForMode(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
+	return e.buildToolSpecsForTurn(ctx, channelID, topicID, sandboxMode, false)
+}
+
+func (e *Engine) buildDirectToolSpecs(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
+	return e.buildDirectToolSpecsForTurn(ctx, channelID, topicID, sandboxMode, false)
+}
+
+func (e *Engine) buildCodeCatalog(ctx context.Context, channelID, topicID, sandboxMode string) []codeCatalogEntry {
+	return e.buildCodeCatalogForTurn(ctx, channelID, topicID, sandboxMode, false)
+}
+
+func buildCodeModePromptSection(cfg Config, mode string) string {
+	return buildCodeModePromptSectionForTurn(cfg, mode, false)
+}
+
+func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string {
+	return buildToolRoutingPromptSectionForTurn(cfg, lh, false)
+}
+
+func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory bool) []ChatMessage {
+	return e.buildPromptMessagesForTurn(ctx, ch, tail, slashAliases, refContext, clientCtxLine, source, proactiveDecision, sandboxMode, skipTailMemory, isBackgroundTurnSource(source))
+}
+
+// SetNowFunc overrides the clock used for grant expiration checks (used in tests).
+func (e *Engine) SetNowFunc(fn func() time.Time) {
+	e.cfgMu.Lock()
+	e.nowFn = fn
+	e.cfgMu.Unlock()
+}

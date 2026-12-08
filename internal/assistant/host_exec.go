@@ -3,8 +3,10 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
@@ -61,8 +64,9 @@ func hostExecToolSpec() ToolSpec {
 		"writable":    boolProp("Allow writes strictly inside /tmp and configured read_write host_access mounts (always requires HITL approval; does NOT unlock /opt/homebrew, ~/.local/bin, ~/.nvm, or LaunchAgents)"),
 		"network":     boolProp("Allow outbound network access (always requires HITL approval; does not relax the Seatbelt write jail)"),
 		"timeout_sec": intProp("Execution timeout in seconds (default 30, max 120)"),
-		"reason":      strProp("Short reason shown in the approval card"),
-	}))
+		"purpose":     strProp("Required short explanation of why this host command is needed (shown in approval card, notifications, and grant log)"),
+		"reason":      strProp("Optional extra detail shown in the approval card"),
+	}, "purpose"))
 }
 
 func sbplQuote(s string) string {
@@ -475,23 +479,238 @@ func collectHostWritablePaths(cfg HostAccessConfig, stateRoot string) ([]string,
 	return writable, nil
 }
 
-func formatHostExecSummary(argv []string, command, workDir string, writable, network bool, reason string) string {
-	cmdText := command
+type hostExecSafetyVerdict struct {
+	Verdict    string  `json:"verdict"`
+	Label      string  `json:"label"`
+	Confidence float64 `json:"confidence,omitempty"`
+	Safe       bool    `json:"safe"`
+	Model      string  `json:"model,omitempty"`
+}
+
+type hostExecApprovalMeta struct {
+	Tier           string `json:"tier"`
+	Mount          string `json:"mount,omitempty"`
+	WorkDir        string `json:"work_dir,omitempty"`
+	Writable       bool   `json:"writable"`
+	Network        bool   `json:"network"`
+	CommandPreview string `json:"command_preview"`
+	Purpose        string `json:"purpose"`
+	JevVerdict     string `json:"jev_verdict"`
+	JevLabel       string `json:"jev_label"`
+	JevModel       string `json:"jev_model,omitempty"`
+}
+
+func formatHostExecCommandPreview(argv []string, command string) string {
+	cmdText := strings.TrimSpace(command)
 	if len(argv) > 0 {
 		cmdText = strings.Join(argv, " ")
 	}
-	flags := []string{"ro", "offline"}
-	if writable {
-		flags[0] = "rw"
+	return truncateText(cmdText, 120)
+}
+
+func formatHostExecSummary(meta hostExecApprovalMeta) string {
+	flags := []string{cmp.Or(meta.Tier, "tier1"), "ro", "offline"}
+	if meta.Writable {
+		flags[1] = "rw"
 	}
-	if network {
-		flags[1] = "net"
+	if meta.Network {
+		flags[2] = "net"
 	}
-	summary := fmt.Sprintf("Run host_exec [%s] in %s: %s", strings.Join(flags, ","), workDir, truncateText(cmdText, 80))
-	if reason != "" {
-		summary += " — " + truncateText(reason, 60)
+	loc := cmp.Or(meta.Mount, meta.WorkDir)
+	summary := fmt.Sprintf("Run host_exec [%s] in %s: %s", strings.Join(flags, ","), loc, truncateText(meta.CommandPreview, 80))
+	if meta.Purpose != "" {
+		summary += " — Purpose: " + truncateText(meta.Purpose, 60)
+	}
+	if meta.JevLabel != "" {
+		summary += " [jev: " + meta.JevLabel + "]"
 	}
 	return summary
+}
+
+func buildHostExecApprovalArgsJSON(args map[string]any, rawArgs string, meta hostExecApprovalMeta) string {
+	enriched := make(map[string]any, len(args)+1)
+	maps.Copy(enriched, args)
+	enriched["_host_exec_meta"] = meta
+	if b, err := json.Marshal(enriched); err == nil {
+		return string(b)
+	}
+	return cmp.Or(rawArgs, "{}")
+}
+
+func extractHostExecApprovalMeta(argsJSON string) (hostExecApprovalMeta, bool) {
+	var parsed map[string]any
+	if json.Unmarshal([]byte(cmp.Or(argsJSON, "{}")), &parsed) != nil || parsed == nil {
+		return hostExecApprovalMeta{}, false
+	}
+	var meta hostExecApprovalMeta
+	if rawMeta, ok := parsed["_host_exec_meta"]; ok && rawMeta != nil {
+		if b, mErr := json.Marshal(rawMeta); mErr == nil {
+			_ = json.Unmarshal(b, &meta)
+		}
+	}
+	if meta.CommandPreview == "" {
+		meta.CommandPreview = formatHostExecCommandPreview(strSliceArg(parsed, "argv"), strArg(parsed, "command"))
+	}
+	if meta.Purpose == "" {
+		meta.Purpose = strings.TrimSpace(cmp.Or(strArg(parsed, "purpose"), strArg(parsed, "reason")))
+	}
+	if meta.Mount == "" {
+		meta.Mount = strArg(parsed, "mount")
+		if sub := strArg(parsed, "subpath"); sub != "" && meta.Mount != "" {
+			meta.Mount += ":" + sub
+		}
+	}
+	if meta.Tier == "" {
+		meta.Writable = boolArg(parsed, "writable")
+		meta.Network = boolArg(parsed, "network")
+		meta.Tier = "tier1"
+	}
+	return meta, true
+}
+
+func (e *Engine) classifyHostExecWithJev(
+	ctx context.Context,
+	cfg Config,
+	meta hostExecApprovalMeta,
+	argv []string,
+	readOnlyTier0Equiv bool,
+) hostExecSafetyVerdict {
+	rtCfg := cfg
+	if strings.TrimSpace(rtCfg.Models.Decision) == "" {
+		rtCfg.Models.Decision = DefaultDecisionModel
+	}
+	modelName := rtCfg.Models.Decision
+	if e == nil || e.llm == nil {
+		return hostExecSafetyVerdict{
+			Verdict: "unavailable",
+			Label:   "unavailable (approval required)",
+			Model:   modelName,
+		}
+	}
+	timeout := time.Duration(normalizeRoutingConfig(rtCfg.Routing).DecisionTimeoutMS) * time.Millisecond
+	dCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	state := map[string]any{
+		"tool":           "host_exec",
+		"tier":           meta.Tier,
+		"read_only_argv": readOnlyTier0Equiv,
+		"mount":          cmp.Or(meta.Mount, "(default)"),
+		"work_dir":       meta.WorkDir,
+		"writable":       meta.Writable,
+		"network":        meta.Network,
+		"command":        meta.CommandPreview,
+		"argv":           argv,
+		"purpose":        meta.Purpose,
+	}
+	questions := []DecisionQuestion{{
+		ID:   "host_exec_safety",
+		Type: "choice",
+		Instructions: "Classify whether this macOS Seatbelt host_exec command is clearly safe and strictly read-only inspection. " +
+			"Only choose safe_readonly when argv is a strictly non-destructive read-only inspection command with no writes, no network access, no secret/credential access, and a matching benign purpose.",
+		Criteria: map[string]string{
+			"safe_readonly": "Strictly read-only non-destructive argv inspection matching the stated purpose",
+			"needs_review":  "Shell command string, write/network flags, ambiguous purpose, or non-trivial side effects requiring human review",
+			"unsafe":        "Destructive, privilege-escalating, secret-probing, or mismatched command",
+		},
+	}}
+	ansMap, err := e.llm.DecideState(dCtx, rtCfg, state, questions)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(dCtx.Err(), context.DeadlineExceeded) {
+			return hostExecSafetyVerdict{
+				Verdict: "timeout",
+				Label:   "timeout (fail-closed)",
+				Model:   modelName,
+			}
+		}
+		return hostExecSafetyVerdict{
+			Verdict: "error",
+			Label:   "error (fail-closed)",
+			Model:   modelName,
+		}
+	}
+	ans, ok := ansMap["host_exec_safety"]
+	if !ok {
+		return hostExecSafetyVerdict{
+			Verdict: "unknown",
+			Label:   "no verdict (fail-closed)",
+			Model:   modelName,
+		}
+	}
+	val := strings.ToLower(strings.TrimSpace(ans.Value))
+	safeProb := ans.Prob("safe_readonly")
+	clearlySafe := val == "safe_readonly" && (safeProb >= 0.70 || (len(ans.Probabilities) == 0 && (ans.Confidence == 0 || ans.Confidence >= 0.70)))
+	conf := max(ans.Confidence, ans.Prob(val))
+	if val == "" {
+		val = "unknown"
+	}
+	label := val
+	if conf > 0 {
+		label = fmt.Sprintf("%s (%.0f%%)", val, conf*100)
+	} else if !clearlySafe {
+		label = val + " (fail-closed)"
+	}
+	return hostExecSafetyVerdict{
+		Verdict:    val,
+		Label:      label,
+		Confidence: conf,
+		Safe:       clearlySafe,
+		Model:      modelName,
+	}
+}
+
+func (e *Engine) logHostExecEvent(eventType, channelID, topicID, subject, title, summary string, payload map[string]any) {
+	if e == nil {
+		return
+	}
+	attrs := []any{"event_type", eventType, "channel_id", channelID, "topic_id", topicID, "summary", summary}
+	e.log().Info("host_exec audit event", attrs...)
+	if e.deps != nil {
+		_, _, _ = e.deps.PublishEvent(events.Event{
+			Type:      eventType,
+			Severity:  "info",
+			Source:    "assistant",
+			Subject:   cmp.Or(subject, channelID),
+			DedupeKey: fmt.Sprintf("%s:%s:%d", eventType, cmp.Or(subject, channelID), e.nowUTC().UnixNano()),
+			Title:     title,
+			Summary:   summary,
+			Payload:   payload,
+		})
+	}
+}
+
+func (e *Engine) checkActiveHostExecGrant(channelID, topicID string) *HostExecGrant {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(channelID), "general"))
+	if err != nil {
+		return nil
+	}
+	active, expired, gErr := e.store.GetActiveHostExecGrant(ch.ID, topicID, ch.ContextEpoch, e.nowUTC())
+	if gErr != nil {
+		return nil
+	}
+	if expired != nil {
+		e.logHostExecEvent(
+			"host_exec.grant_ended",
+			expired.ChannelID,
+			expired.TopicID,
+			expired.ApprovalID,
+			"Host exec grant ended",
+			fmt.Sprintf("Host exec %s grant ended (expired/epoch changed) — Purpose: %s", expired.Mode, cmp.Or(expired.Purpose, "(none)")),
+			map[string]any{
+				"channel_id":  expired.ChannelID,
+				"topic_id":    expired.TopicID,
+				"mode":        expired.Mode,
+				"purpose":     expired.Purpose,
+				"approval_id": expired.ApprovalID,
+				"reason":      "expired",
+			},
+		)
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: expired.ChannelID, TopicID: expired.TopicID})
+	}
+	return active
 }
 
 func (e *Engine) getHostExecRunner() HostExecRunner {
@@ -514,18 +733,24 @@ func applyHostGitSafetyFlags(argv []string, tier0 bool) []string {
 }
 
 func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+	if err := ensureDirectChatHostTool(tctx); err != nil {
+		return nil, err
+	}
 	if !tctx.Config.HostAccess.AllowExec {
 		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings", http.StatusForbidden)
 	}
-	if tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, newErr("host_exec is only allowed during direct user chat", http.StatusForbidden)
+	purpose := strings.TrimSpace(strArg(args, "purpose"))
+	if purpose == "" {
+		return nil, newErr("purpose is required for host_exec", http.StatusBadRequest)
 	}
 	argv := strSliceArg(args, "argv")
 	command := strArg(args, "command")
 	if (command == "" && len(argv) == 0) || (command != "" && len(argv) > 0) {
 		return nil, newErr("provide either argv or command (not both)", http.StatusBadRequest)
 	}
-	workDir, err := e.resolveHostExecWorkDir(tctx.Config.HostAccess, strArg(args, "mount"), strArg(args, "subpath"))
+	mountName := strArg(args, "mount")
+	subpath := strArg(args, "subpath")
+	workDir, err := e.resolveHostExecWorkDir(tctx.Config.HostAccess, mountName, subpath)
 	if err != nil {
 		return nil, err
 	}
@@ -539,18 +764,30 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 		}
 	}
 
-	tier0 := tctx.Config.HostAccess.AutoAllowReadExec &&
-		len(argv) > 0 && command == "" && !writable && !network &&
+	readOnlyTier0Equiv := len(argv) > 0 && command == "" && !writable && !network &&
 		isSafeReadOnlyArgv(argv, tctx.Config.HostAccess.AllowedReadCommands)
+	tierLabel := "tier1"
+	if readOnlyTier0Equiv {
+		tierLabel = "tier0"
+	}
+	mountDisplay := mountName
+	if subpath != "" && mountDisplay != "" {
+		mountDisplay += ":" + subpath
+	}
+	cmdPreview := formatHostExecCommandPreview(argv, command)
+	meta := hostExecApprovalMeta{
+		Tier:           tierLabel,
+		Mount:          mountDisplay,
+		WorkDir:        workDir,
+		Writable:       writable,
+		Network:        network,
+		CommandPreview: cmdPreview,
+		Purpose:        truncateText(purpose, 240),
+	}
 
-	// Tier 1 commands always require explicit HITL approval (never bypassed by auto_approve).
-	if !tier0 && tctx.Source != "approval" {
-		return nil, &approvalRequiredError{
-			ToolName:  "host_exec",
-			Summary:   formatHostExecSummary(argv, command, workDir, writable, network, strArg(args, "reason")),
-			RiskLevel: "host_exec",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	tier0, err := e.authorizeHostExec(ctx, args, rawArgs, tctx, meta, argv, readOnlyTier0Equiv)
+	if err != nil {
+		return nil, err
 	}
 
 	execArgv := applyHostGitSafetyFlags(argv, tier0)
@@ -572,4 +809,63 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 	res.Stdout = e.scrubKnownSecrets(res.Stdout)
 	res.Stderr = e.scrubKnownSecrets(res.Stderr)
 	return res, nil
+}
+
+func (e *Engine) authorizeHostExec(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, argv []string, readOnlyTier0Equiv bool) (bool, error) {
+	if tctx.Source == "approval" {
+		return readOnlyTier0Equiv, nil
+	}
+	if grant := e.checkActiveHostExecGrant(tctx.ChannelID, tctx.TopicID); grant != nil {
+		e.logHostExecEvent(
+			"host_exec.grant_call",
+			tctx.ChannelID,
+			tctx.TopicID,
+			grant.ApprovalID,
+			"Host exec covered by active grant",
+			fmt.Sprintf("Executed host_exec under %s grant (%s) — %s — Purpose: %s", grant.Mode, cmp.Or(meta.Mount, meta.WorkDir), meta.CommandPreview, meta.Purpose),
+			map[string]any{
+				"channel_id":  tctx.ChannelID,
+				"topic_id":    tctx.TopicID,
+				"grant_mode":  grant.Mode,
+				"approval_id": grant.ApprovalID,
+				"tier":        meta.Tier,
+				"mount":       meta.Mount,
+				"writable":    meta.Writable,
+				"command":     meta.CommandPreview,
+				"purpose":     meta.Purpose,
+			},
+		)
+		return readOnlyTier0Equiv, nil
+	}
+	verdict := e.classifyHostExecWithJev(ctx, tctx.Config, meta, argv, readOnlyTier0Equiv)
+	meta.JevVerdict = verdict.Verdict
+	meta.JevLabel = verdict.Label
+	meta.JevModel = verdict.Model
+	tier0 := tctx.Config.HostAccess.AutoAllowReadExec && readOnlyTier0Equiv && verdict.Safe
+	if !tier0 {
+		return false, &approvalRequiredError{
+			ToolName:  "host_exec",
+			Summary:   formatHostExecSummary(meta),
+			RiskLevel: "host_exec",
+			ArgsJSON:  buildHostExecApprovalArgsJSON(args, rawArgs, meta),
+		}
+	}
+	e.logHostExecEvent(
+		"host_exec.jev_auto_approved",
+		tctx.ChannelID,
+		tctx.TopicID,
+		"",
+		"Host exec auto-approved by jev",
+		fmt.Sprintf("Auto-approved read-only host_exec (%s) — %s — Purpose: %s [jev: %s]", cmp.Or(meta.Mount, meta.WorkDir), meta.CommandPreview, meta.Purpose, verdict.Label),
+		map[string]any{
+			"channel_id": tctx.ChannelID,
+			"topic_id":   tctx.TopicID,
+			"tier":       meta.Tier,
+			"mount":      meta.Mount,
+			"command":    meta.CommandPreview,
+			"purpose":    meta.Purpose,
+			"jev":        verdict,
+		},
+	)
+	return true, nil
 }

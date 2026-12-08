@@ -551,14 +551,15 @@ func registerAssistantMessageRoutes(
 		}
 		topics, _ := fleet.Assistant.ListChannelTopics(ch, true)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"channel":      ch,
-			"topic_id":     topicID,
-			"messages":     msgs,
-			"topics":       topics,
-			"grant":        fleet.Assistant.ActiveTopicFrontierGrant(ch, topicID),
-			"active_run":   fleet.Assistant.ActiveRun(ch),
-			"active_runs":  fleet.Assistant.ActiveRunsForChannel(ch),
-			"queued_count": fleet.Assistant.Store().CountQueuedInbox(ch),
+			"channel":         ch,
+			"topic_id":        topicID,
+			"messages":        msgs,
+			"topics":          topics,
+			"grant":           fleet.Assistant.ActiveTopicFrontierGrant(ch, topicID),
+			"host_exec_grant": fleet.Assistant.ActiveTopicHostExecGrant(ch, topicID),
+			"active_run":      fleet.Assistant.ActiveRun(ch),
+			"active_runs":     fleet.Assistant.ActiveRunsForChannel(ch),
+			"queued_count":    fleet.Assistant.Store().CountQueuedInbox(ch),
 		})
 		return nil
 	}))
@@ -722,6 +723,13 @@ func registerAssistantRoutingRoutes(
 	}))
 	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if err := fleet.Assistant.RevokeTopicFrontierGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/host-exec-grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if err := fleet.Assistant.RevokeTopicHostExecGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

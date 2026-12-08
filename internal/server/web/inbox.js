@@ -2,6 +2,7 @@ import { api, badge, clear, el, formatDuration, isUserActivelyViewing, relTime, 
 import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
 import { renderNotifyJobsSection } from "./notify_jobs.js";
 import { applyTopicTone } from "./chat_topics.js";
+import { parseHostExecApprovalDetails } from "./chat_messages.js";
 
 const FILTER_TABS = [
   { id: "all", label: "All" },
@@ -210,6 +211,14 @@ export function buildApprovalCardActions(apr) {
       { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
     ];
   }
+  if (toolName === "host_exec") {
+    return [
+      { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+      { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
+      { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+      { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+    ];
+  }
   return [
     { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "" },
     { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
@@ -279,6 +288,18 @@ function renderApprovalCard(apr, onChanged, onDismiss = null) {
     }),
   );
 
+  const hostInfo = apr && apr.tool_name === "host_exec" ? parseHostExecApprovalDetails(apr.args_json) : null;
+  const hostDetailLine = hostInfo
+    ? [
+        hostInfo.tier,
+        hostInfo.writable ? "writable" : "read-only",
+        hostInfo.loc,
+        hostInfo.purpose ? `Purpose: ${hostInfo.purpose}` : "",
+        hostInfo.jevLabel ? `jev: ${hostInfo.jevLabel}` : "",
+        hostInfo.cmd ? `$ ${hostInfo.cmd}` : "",
+      ].filter(Boolean).join(" · ")
+    : "";
+
   return el(
     "article",
     { className: "card inbox-card inbox-card-waiting" },
@@ -289,6 +310,7 @@ function renderApprovalCard(apr, onChanged, onDismiss = null) {
       el("span", { className: "inbox-meta", text: `#${apr.channel_id || "general"} · ${relTime(apr.created_at)}` }),
     ),
     apr.summary ? el("div", { className: "inbox-excerpt", text: apr.summary }) : null,
+    hostDetailLine ? el("div", { className: "small muted", text: hostDetailLine }) : null,
     actionsRow,
   );
 }

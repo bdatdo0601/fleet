@@ -838,7 +838,11 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 	if (action != "approve" && action != "deny") || aprID == "" {
 		return
 	}
-	apr, err := e.DecideApprovalWithScope(aprID, action == "approve", choice, "decided via Discord")
+	note := "decided via Discord"
+	if choice != "" {
+		note = fmt.Sprintf("decided via Discord (%s)", choice)
+	}
+	apr, err := e.DecideApprovalWithScope(aprID, action == "approve", choice, note)
 	if err != nil {
 		existing, gErr := e.store.GetApproval(aprID)
 		if gErr != nil || existing == nil {
@@ -1534,9 +1538,41 @@ func buildApprovalDiscordPayload(apr Approval, deepLink string) map[string]any {
 		return buildElicitationApprovalDiscordPayload(apr, deepLink)
 	}
 	desc := truncateText(strings.TrimSpace(apr.Summary), 350)
-	buttons := []map[string]any{
-		{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID},
-		{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
+	fields := []map[string]any{
+		{"name": "Channel", "value": "#" + apr.ChannelID, "inline": true},
+		{"name": "Risk", "value": cmp.Or(apr.RiskLevel, "write"), "inline": true},
+	}
+	var buttons []map[string]any
+	if apr.ToolName == "host_exec" {
+		buttons = []map[string]any{
+			{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
+			{"type": 2, "style": 1, "label": "Allow 30m", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeTTL30m},
+			{"type": 2, "style": 1, "label": "Allow session", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeSession},
+			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
+		}
+		if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
+			perm := "read-only"
+			if meta.Writable {
+				perm = "writable"
+			}
+			fields = append(fields,
+				map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true},
+			)
+			if meta.Purpose != "" {
+				fields = append(fields, map[string]any{"name": "Purpose", "value": truncateText(meta.Purpose, 200), "inline": false})
+			}
+			if meta.CommandPreview != "" {
+				fields = append(fields, map[string]any{"name": "Command", "value": "`" + truncateText(meta.CommandPreview, 180) + "`", "inline": false})
+			}
+			if meta.JevLabel != "" {
+				fields = append(fields, map[string]any{"name": "jev Verdict", "value": meta.JevLabel, "inline": true})
+			}
+		}
+	} else {
+		buttons = []map[string]any{
+			{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID},
+			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
+		}
 	}
 	if deepLink != "" {
 		buttons = append(buttons, buildDiscordLinkButton(deepLink))
@@ -1548,12 +1584,9 @@ func buildApprovalDiscordPayload(apr Approval, deepLink string) map[string]any {
 			"title":       truncateText("Approval needed: "+apr.ToolName, 120),
 			"description": desc,
 			"color":       0xef4444,
-			"fields": []map[string]any{
-				{"name": "Channel", "value": "#" + apr.ChannelID, "inline": true},
-				{"name": "Risk", "value": cmp.Or(apr.RiskLevel, "write"), "inline": true},
-			},
-			"footer":    map[string]string{"text": "Fleet Assistant · ID " + apr.ID},
-			"timestamp": time.Now().UTC().Format(time.RFC3339),
+			"fields":      fields,
+			"footer":      map[string]string{"text": "Fleet Assistant · ID " + apr.ID},
+			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 		}},
 		"components": buildDiscordActionRow(buttons),
 	}

@@ -87,8 +87,8 @@ func isDirectOnlyCodeTool(name string) bool {
 	return builtInToolIndex[name].DirectOnly
 }
 
-func (e *Engine) buildCodeCatalog(ctx context.Context, channelID, topicID, sandboxMode string) []codeCatalogEntry {
-	specs := e.buildDirectToolSpecs(ctx, channelID, topicID, sandboxMode)
+func (e *Engine) buildCodeCatalogForTurn(ctx context.Context, channelID, topicID, sandboxMode string, disableHostTools bool) []codeCatalogEntry {
+	specs := e.buildDirectToolSpecsForTurn(ctx, channelID, topicID, sandboxMode, disableHostTools)
 	entries := make([]codeCatalogEntry, 0, len(specs))
 	for _, sp := range specs {
 		name := sp.Function.Name
@@ -404,7 +404,7 @@ func (e *Engine) execToolsSearch(ctx context.Context, args map[string]any, tctx 
 	lang := normalizeCodeLang(strArg(args, "lang"))
 	limit := min(max(intArg(args, "limit", 15), 1), 40)
 
-	entries := e.buildCodeCatalog(ctx, channelID, topicID, sandboxMode)
+	entries := e.buildCodeCatalogForTurn(ctx, channelID, topicID, sandboxMode, toolCtxDisablesHostTools(tctx))
 	nsCounts := make(map[string]int)
 	for _, ent := range entries {
 		nsCounts[ent.Namespace]++
@@ -485,7 +485,7 @@ func (e *Engine) execToolsInfo(ctx context.Context, args map[string]any, tctx *t
 		sandboxMode = tctx.SandboxMode
 	}
 	lang := normalizeCodeLang(strArg(args, "lang"))
-	entries := e.buildCodeCatalog(ctx, channelID, topicID, sandboxMode)
+	entries := e.buildCodeCatalogForTurn(ctx, channelID, topicID, sandboxMode, toolCtxDisablesHostTools(tctx))
 
 	var interfaces []map[string]any
 	var notFound []string

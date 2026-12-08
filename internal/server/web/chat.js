@@ -327,6 +327,11 @@ export async function renderChat(main, ctx, sub) {
     className: "badge badge-info grant-pill hidden",
     title: "Active frontier topic grant — click to revoke",
   });
+  const hostExecGrantPill = el("button", {
+    type: "button",
+    className: "badge badge-warn grant-pill hidden",
+    title: "Active host_exec grant — click to revoke",
+  });
   const modelOverridePill = el("button", {
     type: "button",
     className: "badge badge-info model-override-pill hidden",
@@ -392,10 +397,11 @@ export async function renderChat(main, ctx, sub) {
     attentionStripEl,
     autoApprovePill,
     grantPill,
+    hostExecGrantPill,
     modelOverridePill,
   );
   const syncStatusBarVisibility = () => {
-    const hasVisible = [connectionBannerPill, attentionStripEl, autoApprovePill, grantPill, modelOverridePill].some(
+    const hasVisible = [connectionBannerPill, attentionStripEl, autoApprovePill, grantPill, hostExecGrantPill, modelOverridePill].some(
       (n) => !n.classList.contains("hidden"),
     );
     statusBar.classList.toggle("hidden", !hasVisible);
@@ -671,6 +677,24 @@ export async function renderChat(main, ctx, sub) {
     const cost = Number(grant.cost_usd || 0).toFixed(2);
     grantPill.textContent = `Frontier topic (${grant.turns_used || 0}/${grant.max_turns || 5} · $${cost}) ×`;
     grantPill.classList.remove("hidden");
+    syncStatusBarVisibility();
+  };
+
+  const updateHostExecGrantPill = (grant) => {
+    if (!grant) {
+      hostExecGrantPill.classList.add("hidden");
+      hostExecGrantPill.textContent = "";
+      syncStatusBarVisibility();
+      return;
+    }
+    let scopeLabel = "session";
+    if (grant.mode === "ttl_30m" && grant.expires_at) {
+      const remMin = Math.max(1, Math.ceil((Date.parse(grant.expires_at) - Date.now()) / 60000));
+      scopeLabel = Number.isFinite(remMin) ? `${remMin}m` : "30m";
+    }
+    const purposePart = grant.purpose ? `: ${grant.purpose}` : "";
+    hostExecGrantPill.textContent = `Host exec (${scopeLabel}${purposePart}) ×`;
+    hostExecGrantPill.classList.remove("hidden");
     syncStatusBarVisibility();
   };
 
@@ -1461,6 +1485,7 @@ export async function renderChat(main, ctx, sub) {
       syncFocusAndDrawerUI();
       syncModelSelectForActiveView();
       updateGrantPill(msgRes.grant || null);
+      updateHostExecGrantPill(msgRes.host_exec_grant || null);
       lastLoadedMsgs = msgRes.messages || [];
       for (const m of lastLoadedMsgs) {
         if (m && typeof m.id === "number") {
@@ -1651,6 +1676,16 @@ export async function renderChat(main, ctx, sub) {
       const q = focusedTopicID ? `?topic_id=${encodeURIComponent(focusedTopicID)}` : "";
       await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/grant${q}`);
       toast("Frontier topic grant revoked", "info");
+      await loadChannelData();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+  hostExecGrantPill.addEventListener("click", async () => {
+    try {
+      const q = focusedTopicID ? `?topic_id=${encodeURIComponent(focusedTopicID)}` : "";
+      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/host-exec-grant${q}`);
+      toast("Host exec grant revoked", "info");
       await loadChannelData();
     } catch (err) {
       toast(err.message, "error");

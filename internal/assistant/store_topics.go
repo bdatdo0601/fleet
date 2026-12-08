@@ -1355,6 +1355,130 @@ func (s *Store) DeleteTopicFrontierGrant(channelID, topicID string) error {
 	return err
 }
 
+// UpsertHostExecGrant stores or refreshes a time-limited or session-scoped host_exec grant.
+func (s *Store) UpsertHostExecGrant(g HostExecGrant) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("assistant store is closed")
+	}
+	now := registry.NowISO()
+	chID := cmp.Or(strings.TrimSpace(g.ChannelID), "general")
+	topID := strings.TrimSpace(g.TopicID)
+	_, err := s.db.Exec(
+		`INSERT INTO assistant_host_exec_grants(
+			channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(channel_id, topic_id) DO UPDATE SET
+			context_epoch = excluded.context_epoch,
+			mode = excluded.mode,
+			purpose = excluded.purpose,
+			approval_id = excluded.approval_id,
+			expires_at = excluded.expires_at,
+			updated_at = excluded.updated_at`,
+		chID, topID, g.ContextEpoch, strings.TrimSpace(g.Mode), strings.TrimSpace(g.Purpose),
+		strings.TrimSpace(g.ApprovalID), strings.TrimSpace(g.ExpiresAt), now, now,
+	)
+	return err
+}
+
+// GetActiveHostExecGrant returns an active host_exec grant for (channelID, topicID, epoch) at now,
+// deleting and returning any expired/stale grant in expiredOut so callers can log its termination.
+func (s *Store) GetActiveHostExecGrant(channelID, topicID string, epoch int, now time.Time) (active, expiredOut *HostExecGrant, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	var g HostExecGrant
+	qErr := s.db.QueryRow(
+		`SELECT channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
+		 FROM assistant_host_exec_grants
+		 WHERE channel_id = ? AND topic_id = ?`,
+		cleanCh, cleanTop,
+	).Scan(&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Purpose, &g.ApprovalID, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if qErr != nil {
+		return nil, nil, qErr
+	}
+	isExpired := g.ContextEpoch != epoch
+	if !isExpired && g.Mode == HostExecScopeTTL30m {
+		exp, pErr := time.Parse(time.RFC3339, g.ExpiresAt)
+		if pErr != nil || !now.Before(exp) {
+			isExpired = true
+		}
+	}
+	if !isExpired && g.Mode != HostExecScopeTTL30m && g.Mode != HostExecScopeSession {
+		isExpired = true
+	}
+	if isExpired {
+		_, _ = s.db.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, cleanTop)
+		return nil, &g, nil
+	}
+	return &g, nil, nil
+}
+
+// ListChannelHostExecGrants returns all host_exec grants currently stored for channelID.
+func (s *Store) ListChannelHostExecGrants(channelID string) ([]HostExecGrant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	rows, err := s.db.Query(
+		`SELECT channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
+		 FROM assistant_host_exec_grants
+		 WHERE channel_id = ?`,
+		cleanCh,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []HostExecGrant
+	for rows.Next() {
+		var g HostExecGrant
+		if sErr := rows.Scan(&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Purpose, &g.ApprovalID, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt); sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// DeleteTopicHostExecGrant removes a host_exec grant for (channelID, topicID) and returns the deleted row if present.
+func (s *Store) DeleteTopicHostExecGrant(channelID, topicID string) (*HostExecGrant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	var g HostExecGrant
+	qErr := s.db.QueryRow(
+		`SELECT channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
+		 FROM assistant_host_exec_grants
+		 WHERE channel_id = ? AND topic_id = ?`,
+		cleanCh, cleanTop,
+	).Scan(&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Purpose, &g.ApprovalID, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if qErr != nil {
+		return nil, qErr
+	}
+	if _, err := s.db.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, cleanTop); err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
 // CancelPendingTopicApprovalsByTool cancels pending approvals for toolName in (channelID, topicID), or channel-wide when topicID is empty.
 func (s *Store) CancelPendingTopicApprovalsByTool(channelID, topicID, toolName string) error {
 	s.mu.Lock()
@@ -1522,6 +1646,9 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		}
 	}
 	if err := mergeFrontierGrantsTx(tx, dst.ChannelID, src.ID, dst.ID); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, dst.ChannelID, src.ID); err != nil {
 		return Topic{}, err
 	}
 	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {

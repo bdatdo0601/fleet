@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -625,6 +626,32 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 		}
 		sentInteractive := e.sendApprovalToDiscord(nCtx, liveCfg, ch, apr)
 		if !sentInteractive && allowWebhookFallback && liveCfg.Notifications.Enabled && (liveCfg.Notifications.NotifyApprovals == nil || *liveCfg.Notifications.NotifyApprovals) {
+			fields := []NotificationField{
+				{Name: "Channel", Value: "#" + cmp.Or(ch.ID, "general"), Inline: true},
+				{Name: "Risk", Value: apr.RiskLevel, Inline: true},
+			}
+			if apr.ToolName == "host_exec" {
+				if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
+					perm := "read-only"
+					if meta.Writable {
+						perm = "writable"
+					}
+					fields = append(fields, NotificationField{
+						Name:   "Host Exec",
+						Value:  fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")),
+						Inline: true,
+					})
+					if meta.Purpose != "" {
+						fields = append(fields, NotificationField{Name: "Purpose", Value: meta.Purpose, Inline: false})
+					}
+					if meta.CommandPreview != "" {
+						fields = append(fields, NotificationField{Name: "Command", Value: meta.CommandPreview, Inline: false})
+					}
+					if meta.JevLabel != "" {
+						fields = append(fields, NotificationField{Name: "jev Verdict", Value: meta.JevLabel, Inline: true})
+					}
+				}
+			}
 			_ = e.dispatchNotification(nCtx, Notification{
 				Category:   "approval",
 				ChannelID:  ch.ID,
@@ -634,10 +661,7 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 				Priority:   "urgent",
 				Title:      "Approval needed: " + apr.ToolName,
 				Summary:    apr.Summary,
-				Fields: []NotificationField{
-					{Name: "Channel", Value: "#" + cmp.Or(ch.ID, "general"), Inline: true},
-					{Name: "Risk", Value: apr.RiskLevel, Inline: true},
-				},
+				Fields:     fields,
 			})
 		}
 	})

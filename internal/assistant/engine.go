@@ -104,6 +104,7 @@ type turnOptions struct {
 	ResumeRunRound          int
 	ResumeSkipCallID        string
 	UntrustedEvent          bool
+	DisableHostTools        bool
 }
 
 type turnRoute struct {
@@ -189,6 +190,7 @@ type Engine struct {
 	hostExec    HostExecRunner
 	transcriber AudioTranscriber
 	synthesizer AudioSynthesizer
+	nowFn       func() time.Time
 	Probes      DoctorProbes
 
 	opMu     sync.RWMutex
@@ -1104,24 +1106,29 @@ func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval,
 	return e.DecideApprovalWithScope(id, approve, "", note)
 }
 
-// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once" or "topic") or elicitation choice.
+// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_30m", or "session") or elicitation choice.
 func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
 	rawChoice := strings.TrimSpace(scope)
 	cleanScope := strings.ToLower(rawChoice)
-	if cleanScope != "topic" {
-		cleanScope = "once"
+	switch cleanScope {
+	case "topic", HostExecScopeTTL30m, HostExecScopeSession:
+	default:
+		cleanScope = HostExecScopeOnce
 	}
 	storedNote := strings.TrimSpace(note)
 	if storedNote == "" {
-		if approve && cleanScope == "topic" {
-			storedNote = "scope:topic"
-		} else if rawChoice != "" && cleanScope != "once" && cleanScope != "topic" {
+		if approve && (cleanScope == "topic" || cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession) {
+			storedNote = "scope:" + cleanScope
+		} else if rawChoice != "" && cleanScope == HostExecScopeOnce && !strings.EqualFold(rawChoice, HostExecScopeOnce) {
 			storedNote = "choice:" + rawChoice
 		}
 	}
 	apr, err := e.store.DecideApproval(id, approve, storedNote)
 	if err != nil {
 		return Approval{}, err
+	}
+	if approve && apr.ToolName == "host_exec" && (cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession) {
+		e.activateHostExecGrant(apr, cleanScope)
 	}
 	receiptSource := "web"
 	if strings.Contains(strings.ToLower(storedNote), "discord") {
@@ -1202,6 +1209,97 @@ func (e *Engine) RevokeTopicFrontierGrant(channelID, topicID string) error {
 		return err
 	}
 	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: clean, TopicID: strings.TrimSpace(topicID)})
+	return nil
+}
+
+func (e *Engine) nowUTC() time.Time {
+	if e != nil && e.nowFn != nil {
+		return e.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (e *Engine) activateHostExecGrant(apr Approval, mode string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(apr.ChannelID), "general"))
+	if err != nil || ch == nil {
+		return
+	}
+	meta, _ := extractHostExecApprovalMeta(apr.ArgsJSON)
+	expiresAt := ""
+	if mode == HostExecScopeTTL30m {
+		expiresAt = e.nowUTC().Add(HostExecGrantTTL).Format(time.RFC3339)
+	}
+	g := HostExecGrant{
+		ChannelID:    ch.ID,
+		TopicID:      strings.TrimSpace(apr.TopicID),
+		ContextEpoch: ch.ContextEpoch,
+		Mode:         mode,
+		Purpose:      meta.Purpose,
+		ApprovalID:   apr.ID,
+		ExpiresAt:    expiresAt,
+	}
+	if uErr := e.store.UpsertHostExecGrant(g); uErr != nil {
+		e.warnErr("upsert host_exec grant failed", uErr, "approval_id", apr.ID)
+		return
+	}
+	scopeDesc := "session"
+	if mode == HostExecScopeTTL30m {
+		scopeDesc = "30m until " + expiresAt
+	}
+	e.logHostExecEvent(
+		"host_exec.grant_started",
+		g.ChannelID,
+		g.TopicID,
+		apr.ID,
+		"Host exec grant started",
+		fmt.Sprintf("Started host_exec %s grant (%s) — Purpose: %s", mode, scopeDesc, cmp.Or(meta.Purpose, "(none)")),
+		map[string]any{
+			"channel_id":  g.ChannelID,
+			"topic_id":    g.TopicID,
+			"mode":        g.Mode,
+			"purpose":     g.Purpose,
+			"approval_id": g.ApprovalID,
+			"expires_at":  g.ExpiresAt,
+		},
+	)
+	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: g.ChannelID, TopicID: g.TopicID})
+}
+
+// ActiveTopicHostExecGrant returns the currently valid host_exec grant for (channelID, topicID), if any.
+func (e *Engine) ActiveTopicHostExecGrant(channelID, topicID string) *HostExecGrant {
+	return e.checkActiveHostExecGrant(channelID, topicID)
+}
+
+// RevokeTopicHostExecGrant revokes the active host_exec grant for (channelID, topicID) and logs its termination.
+func (e *Engine) RevokeTopicHostExecGrant(channelID, topicID string) error {
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	removed, err := e.store.DeleteTopicHostExecGrant(cleanCh, cleanTop)
+	if err != nil {
+		return err
+	}
+	if removed != nil {
+		e.logHostExecEvent(
+			"host_exec.grant_ended",
+			removed.ChannelID,
+			removed.TopicID,
+			removed.ApprovalID,
+			"Host exec grant revoked",
+			fmt.Sprintf("Revoked host_exec %s grant — Purpose: %s", removed.Mode, cmp.Or(removed.Purpose, "(none)")),
+			map[string]any{
+				"channel_id":  removed.ChannelID,
+				"topic_id":    removed.TopicID,
+				"mode":        removed.Mode,
+				"purpose":     removed.Purpose,
+				"approval_id": removed.ApprovalID,
+				"reason":      "revoked",
+			},
+		)
+	}
+	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: cleanCh, TopicID: cleanTop})
 	return nil
 }
 
@@ -1291,9 +1389,31 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	if msgs, err := e.store.ListUnobservedMessages(id, 200); err == nil {
 		pendingMsgs = msgs
 	}
+	var existingGrants []HostExecGrant
+	if e.store != nil {
+		existingGrants, _ = e.store.ListChannelHostExecGrants(id)
+	}
 	ch, err := e.store.ResetChannelContext(id, clearHistory)
 	if err != nil {
 		return Channel{}, err
+	}
+	for _, g := range existingGrants {
+		e.logHostExecEvent(
+			"host_exec.grant_ended",
+			g.ChannelID,
+			g.TopicID,
+			g.ApprovalID,
+			"Host exec grant ended",
+			fmt.Sprintf("Host exec %s grant ended (channel reset) — Purpose: %s", g.Mode, cmp.Or(g.Purpose, "(none)")),
+			map[string]any{
+				"channel_id":  g.ChannelID,
+				"topic_id":    g.TopicID,
+				"mode":        g.Mode,
+				"purpose":     g.Purpose,
+				"approval_id": g.ApprovalID,
+				"reason":      "channel_reset",
+			},
+		)
 	}
 	e.publishEvent(StreamEvent{
 		Type:      "channel_reset",
@@ -2211,6 +2331,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	if apr.ToolName == MCPElicitationApprovalTool {
 		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
 	}
+	bgOrigin := apr.RunID != "" && e.store != nil && isBackgroundTurnSource(e.store.GetRunOriginSource(apr.RunID))
 	var toolSummary string
 	var widgets []WidgetPayload
 	var ephemeral *ephemeralToolResult
@@ -2219,7 +2340,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 			ID:       apr.ID,
 			Type:     "function",
 			Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
-		}, &toolExecContext{ChannelID: ch.ID, TopicID: apr.TopicID, Source: "approval", Config: cfg, BypassHITL: true, Widgets: &widgets})
+		}, &toolExecContext{ChannelID: ch.ID, TopicID: apr.TopicID, Source: "approval", Config: cfg, BypassHITL: true, DisableHostTools: bgOrigin, Widgets: &widgets})
 		if execErr != nil {
 			e.warnErr("set approval result failed", e.store.SetApprovalResult(apr.ID, "failed", execErr.Error()), "approval_id", apr.ID)
 			toolSummary = fmt.Sprintf("Approved action `%s` failed: %s", apr.ToolName, truncateText(execErr.Error(), 600))
@@ -2263,6 +2384,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		ResumeRunID:         apr.RunID,
 		ResumeRunRound:      apr.RunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
+		DisableHostTools:    bgOrigin,
 	})
 }
 
@@ -2381,6 +2503,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
 	}
 	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
+	bgOrigin := apr.RunID != "" && e.store != nil && isBackgroundTurnSource(e.store.GetRunOriginSource(apr.RunID))
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
@@ -2392,6 +2515,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		ResumeRunID:         apr.RunID,
 		ResumeRunRound:      apr.RunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
+		DisableHostTools:    bgOrigin,
 	})
 }
 
@@ -2531,7 +2655,8 @@ func (e *Engine) prepareTurnMessages(
 		}
 	}
 	hasEphemeralUser := strings.TrimSpace(opts.EphemeralUserPrompt) != ""
-	msgs := e.buildPromptMessagesWithMemory(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode, hasEphemeralUser)
+	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)
+	msgs := e.buildPromptMessagesForTurn(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode, hasEphemeralUser, disableHostTools)
 	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
 		retryTxt := userText
 		if clientCtxLine != "" {
@@ -2926,8 +3051,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		opts.TurnStartedAt = time.Now()
 	}
 
+	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)
 	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
-	tools := e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
+	tools := e.buildToolSpecsForTurn(ctx, ch.ID, opts.TopicID, opts.SandboxMode, disableHostTools)
 	activeKey := runKey(ch.ID, opts.TopicID)
 	toolLimit := e.effectiveMaxToolRounds()
 
@@ -2959,18 +3085,19 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 
 	tctx := &toolExecContext{
-		ChannelID:     ch.ID,
-		TopicID:       opts.TopicID,
-		Source:        source,
-		TriggerSource: opts.TriggerSource,
-		Config:        cfg,
-		BypassHITL:    route.BypassHITL,
-		SandboxMode:   opts.SandboxMode,
-		Widgets:       &ts.widgets,
-		Published:     &publishedPathTracker{},
-		ToolsDirty:    &ts.toolsDirty,
-		TopicResolved: &ts.topicResolved,
-		TurnAlert:     &ts.turnAlert,
+		ChannelID:        ch.ID,
+		TopicID:          opts.TopicID,
+		Source:           source,
+		TriggerSource:    opts.TriggerSource,
+		Config:           cfg,
+		BypassHITL:       route.BypassHITL,
+		DisableHostTools: disableHostTools,
+		SandboxMode:      opts.SandboxMode,
+		Widgets:          &ts.widgets,
+		Published:        &publishedPathTracker{},
+		ToolsDirty:       &ts.toolsDirty,
+		TopicResolved:    &ts.topicResolved,
+		TurnAlert:        &ts.turnAlert,
 	}
 	if ts.run != nil {
 		tctx.RunID = ts.run.ID
@@ -3193,7 +3320,7 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		}
 		ts.msgs = append(ts.msgs, toolMsgs...)
 		if ts.toolsDirty.Swap(false) {
-			ts.tools = e.buildToolSpecsForMode(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode)
+			ts.tools = e.buildToolSpecsForTurn(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode, ts.opts.DisableHostTools || isBackgroundTurnSource(ts.source))
 		}
 	}
 	stopMsg := buildMaxToolRoundsStopContent(ts.toolLimit, ts.steps, ts.notes)
@@ -4322,13 +4449,14 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 			Type:     "function",
 			Function: ToolCallFunction{Name: aprErr.ToolName, Arguments: aprErr.ArgsJSON},
 		}, &toolExecContext{
-			ChannelID:     ch.ID,
-			TopicID:       opts.TopicID,
-			Source:        "approval",
-			TriggerSource: opts.TriggerSource,
-			Config:        liveCfg,
-			BypassHITL:    true,
-			Widgets:       &extraWidgets,
+			ChannelID:        ch.ID,
+			TopicID:          opts.TopicID,
+			Source:           "approval",
+			TriggerSource:    opts.TriggerSource,
+			Config:           liveCfg,
+			BypassHITL:       true,
+			DisableHostTools: opts.DisableHostTools,
+			Widgets:          &extraWidgets,
 		})
 	}
 	if nestedApr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
@@ -4368,6 +4496,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 		ResumeRunID:         opts.ResumeRunID,
 		ResumeRunRound:      opts.ResumeRunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
+		DisableHostTools:    opts.DisableHostTools,
 	})
 }
 

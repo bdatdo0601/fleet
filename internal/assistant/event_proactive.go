@@ -1391,6 +1391,7 @@ func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) strin
 		b.WriteByte('\n')
 	}
 	b.WriteString("Produce a `#briefing` digest (1-line summary + max 8 single-line bullets, omit empty sections). ")
+	b.WriteString("Use read-only snapshot/API tools (`custom.briefing_snapshot` if installed, `fleet_*`, `vault_*`) for context; host tools (`host_*` / `host_exec`) are not available. ")
 	b.WriteString("If open unacted `#fleet-ops` items or new actionable events need user action, group them under `Needs your attention` and attach `render_card` (`choices`) with concrete next steps. ")
 	b.WriteString("For purely FYI digests with no user action needed, omit choice cards and `Needs your attention` (or reply exact `NO_REPLY` if everything is routine).")
 	return b.String()

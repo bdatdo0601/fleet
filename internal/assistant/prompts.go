@@ -340,13 +340,14 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 	case source == "heartbeat" || source == "event_digest" || channelID == "briefing":
 		b.WriteString("- **Line 1:** One plain-text summary headline (<= 80 chars, e.g. `Morning briefing: 2 PRs need review`).\n")
 		b.WriteString("- **Body:** At most 8 single-line bullets grouped by topic; omit empty sections. Reply exact `NO_REPLY` if everything is routine.\n")
+		b.WriteString("- Use read-only snapshot/API tools (`custom.briefing_snapshot` if installed, `fleet_*`, `vault_*`); host tools (`host_*` / `host_exec`) are unavailable in background turns.\n")
 	default:
 		b.WriteString("- Lead with the direct answer on line 1 (<= 100 chars); keep routine replies under 5 lines.\n")
 	}
 	return b.String()
 }
 
-func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory bool) []ChatMessage {
+func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory, disableHostTools bool) []ChatMessage {
 	v, _ := e.vault()
 	var reflections, observations, fleetCtx string
 	var skills []Skill
@@ -368,7 +369,7 @@ func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, 
 	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
 	sysStatic.WriteString(buildSelfModPromptSection(codeMode, customTools))
 	if codeMode == CodeModeOnly && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
-		if cmSection := buildCodeModePromptSection(cfg, codeMode); cmSection != "" {
+		if cmSection := buildCodeModePromptSectionForTurn(cfg, codeMode, disableHostTools); cmSection != "" {
 			sysStatic.WriteString(cmSection)
 		}
 	}
@@ -388,7 +389,7 @@ func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, 
 	if e.deps != nil {
 		lh = e.deps.LighthouseWorkerStatus()
 	}
-	sysStatic.WriteString(buildToolRoutingPromptSection(cfg, lh))
+	sysStatic.WriteString(buildToolRoutingPromptSectionForTurn(cfg, lh, disableHostTools))
 	sysStatic.WriteString(buildAssistantConfigPromptSection(cfg))
 	if vaultsSection := e.buildVaultsPromptSection(); vaultsSection != "" {
 		sysStatic.WriteString(vaultsSection)
@@ -401,13 +402,15 @@ func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, 
 			sysStatic.WriteString(sbSection)
 		}
 		if codeMode != CodeModeOnly {
-			if cmSection := buildCodeModePromptSection(cfg, codeMode); cmSection != "" {
+			if cmSection := buildCodeModePromptSectionForTurn(cfg, codeMode, disableHostTools); cmSection != "" {
 				sysStatic.WriteString(cmSection)
 			}
 		}
 	}
-	if hostSection := buildHostAccessPromptSection(cfg); hostSection != "" {
-		sysStatic.WriteString(hostSection)
+	if !disableHostTools {
+		if hostSection := buildHostAccessPromptSection(cfg); hostSection != "" {
+			sysStatic.WriteString(hostSection)
+		}
 	}
 	if cfg.Transcribe.Enabled {
 		sysStatic.WriteString("\n## Local Audio Transcription\n- Uploaded voice notes/audio files are transcribed locally on the lighthouse; use `transcribe_audio` to transcribe audio files in sandbox `/work` or mounted vaults.\n")
@@ -695,7 +698,7 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 	return b.String()
 }
 
-func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string {
+func buildToolRoutingPromptSectionForTurn(cfg Config, lh LighthouseWorkerStatus, disableHostTools bool) string {
 	ha := normalizeHostAccessConfig(cfg.HostAccess)
 	var rwMounts []string
 	for _, m := range ha.Paths {
@@ -710,14 +713,14 @@ func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string
 	var b strings.Builder
 	b.WriteString("\n## Execution & Tool Routing (Pick the Right Tool First)\n")
 	b.WriteString("- **Config & MCPs:** Use `assistant_config_get` / `assistant_config_update` (`assistant.json`), `mcp_configure` / `mcp_activate` / `mcp_restart`, and `onepassword_*` / `http_request_with_credential` (never `host_*` or `fleet_spawn_agent` for config).\n")
-	if ha.Enabled && (len(ha.Paths) > 0 || ha.AllowExec) {
+	if !disableHostTools && ha.Enabled && (len(ha.Paths) > 0 || ha.AllowExec) {
 		rwNote := "`/tmp` only (no `read_write` mounts configured)"
 		if len(rwMounts) > 0 {
 			rwNote = "`/tmp` + `read_write` mounts [" + strings.Join(rwMounts, ", ") + "]"
 		}
 		b.WriteString("- **Lighthouse Seatbelt (`host_*` / `host_exec`):** Runs on " + lhLabel + " only; `host_exec` kernel-denies writes outside " + rwNote + " — it CANNOT install/upgrade host packages, edit unmounted repos, or restart LaunchAgents.\n")
 	}
-	if lh.Device != "" {
+	if !disableHostTools && lh.Device != "" {
 		fmt.Fprintf(&b, "- **Lighthouse host ops (`fleet_spawn_agent` on `%s`):** Only for host installs/LaunchAgents/stdio-MCP binaries outside `host_access`; inspect first and load `skill_read(\"lighthouse-self-config\")`.\n", lh.Device)
 	}
 	b.WriteString("- **Remote Mac coding (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents`, and `fleet_list_paths` first; ask before substituting a mismatched device name.\n")
