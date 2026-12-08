@@ -105,7 +105,7 @@ func isActionableAgentCompletion(ev events.Event) bool {
 	closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
 	switch newState {
 	case "idle":
-		if oldState != "" && oldState != "working" && oldState != "waiting_permission" && oldState != "waiting_question" {
+		if oldState == "idle" {
 			return false
 		}
 	case "closed":
@@ -239,6 +239,108 @@ func eventMatchesMutes(ev events.Event, rules []EventMuteRule) bool {
 	return false
 }
 
+type idleNotifyRecord struct {
+	digestKey  string
+	notifiedAt time.Time
+	turnActive bool
+}
+
+const idleNotifyRetention = 24 * time.Hour
+
+func idleEventDigestKey(ev events.Event) string {
+	return strings.Join([]string{
+		strings.TrimSpace(strVal(ev.Payload["last_assistant"])),
+		strings.TrimSpace(strVal(ev.Payload["summary"])),
+		strings.TrimSpace(strVal(ev.Payload["git_diff_stat"])),
+		strings.TrimSpace(strVal(ev.Payload["title"])),
+	}, "\x00")
+}
+
+func idleNotifyKey(evType, sid string) string {
+	return strings.ToLower(strings.TrimSpace(evType)) + ":" + strings.ToLower(strings.TrimSpace(sid))
+}
+
+func (e *Engine) markSessionTurnActive(sid string) {
+	cleanSID := strings.TrimSpace(sid)
+	if e == nil || cleanSID == "" {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	for _, evType := range []string{"agent.transition", "agent.watch"} {
+		k := idleNotifyKey(evType, cleanSID)
+		if st, ok := e.idleNotifyBySession[k]; ok {
+			st.turnActive = true
+			e.idleNotifyBySession[k] = st
+		}
+	}
+}
+
+func (e *Engine) clearIdleNotifyState(sid string) {
+	cleanSID := strings.TrimSpace(sid)
+	if e == nil || cleanSID == "" {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	for _, evType := range []string{"agent.transition", "agent.watch"} {
+		delete(e.idleNotifyBySession, idleNotifyKey(evType, cleanSID))
+	}
+}
+
+func agentEventSessionAndStates(ev events.Event) (evType, sid, oldState, newState string) {
+	evType = strings.ToLower(strings.TrimSpace(ev.Type))
+	sid = strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+	oldState = strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
+	newState = strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
+	return evType, sid, oldState, newState
+}
+
+func (e *Engine) recordIdleNotified(ev events.Event, now time.Time) {
+	if e == nil {
+		return
+	}
+	evType, sid, _, newState := agentEventSessionAndStates(ev)
+	if (evType != "agent.transition" && evType != "agent.watch") || sid == "" || newState != "idle" {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	if e.idleNotifyBySession == nil {
+		e.idleNotifyBySession = make(map[string]idleNotifyRecord)
+	}
+	if len(e.idleNotifyBySession) > 500 {
+		cutoff := now.Add(-idleNotifyRetention)
+		for k, st := range e.idleNotifyBySession {
+			if st.notifiedAt.Before(cutoff) {
+				delete(e.idleNotifyBySession, k)
+			}
+		}
+	}
+	e.idleNotifyBySession[idleNotifyKey(evType, sid)] = idleNotifyRecord{
+		digestKey:  idleEventDigestKey(ev),
+		notifiedAt: now,
+		turnActive: false,
+	}
+}
+
+func (e *Engine) shouldSuppressIdleFlap(ev events.Event) bool {
+	if e == nil {
+		return false
+	}
+	evType, sid, oldState, newState := agentEventSessionAndStates(ev)
+	if (evType != "agent.transition" && evType != "agent.watch") || sid == "" || newState != "idle" || oldState != "waiting_process" {
+		return false
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	st, ok := e.idleNotifyBySession[idleNotifyKey(evType, sid)]
+	if !ok || st.turnActive {
+		return false
+	}
+	return idleEventDigestKey(ev) == st.digestKey
+}
+
 func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 	if e == nil {
 		return
@@ -253,7 +355,14 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 		e.advanceProactiveCursor(ev.ID)
 		return
 	}
+	var handledIDs []int64
 	e.routerMu.Lock()
+	if evType, sid, _, _ := agentEventSessionAndStates(ev); evType == "agent.transition" && sid != "" {
+		// Coalesce multiple buffered transitions for the same session so salience isn't double-counted.
+		if ids, _, cancelled := e.cancelPendingBatchAgentLocked(sid); cancelled {
+			handledIDs = ids
+		}
+	}
 	if len(e.pendingBatch) == 0 {
 		e.batchFirstAt = now
 	}
@@ -261,6 +370,9 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 	e.batchLastAt = now
 	e.batchSalience += weight
 	e.routerMu.Unlock()
+	if len(handledIDs) > 0 {
+		e.markEventsHandled(handledIDs...)
+	}
 }
 
 func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev events.Event, now time.Time) bool {
@@ -418,8 +530,17 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 		e.releaseProactiveWake(now)
 	}
 	e.executeBatchTriage(ctx, cfg.Events, batch, salience, res, now)
+	e.recordBatchIdleNotified(batch, now)
 	e.advanceProactiveCursor(maxID)
 	return true
+}
+
+func (e *Engine) recordBatchIdleNotified(batch []events.Event, now time.Time) {
+	for _, bev := range batch {
+		if evType, _, _, newState := agentEventSessionAndStates(bev); evType == "agent.transition" && newState == "idle" {
+			e.recordIdleNotified(bev, now)
+		}
+	}
 }
 
 func (e *Engine) allowHourlySlot(slots *[]time.Time, maxPerHour int, now time.Time) bool {

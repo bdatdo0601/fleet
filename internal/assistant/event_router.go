@@ -76,7 +76,17 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	}
 
 	now := time.Now()
+	if e.shouldSuppressIdleFlap(ev) {
+		if ev.Type == "agent.transition" {
+			e.handleAgentTransitionResolution(ctx, ev)
+		}
+		e.markEventsHandled(ev.ID)
+		return
+	}
 	if e.evaluateAndDispatchNotifyJobsForEvent(ctx, cfg, ev, now) {
+		if strings.EqualFold(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"])), "idle") {
+			e.recordIdleNotified(ev, now)
+		}
 		return
 	}
 	if e.handleIncomingSlackContextEvent(ctx, ev, now) {
@@ -572,6 +582,9 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 		if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
 			e.cancelPendingBatchAgent(sid)
 			e.recordSessionHandoff(sid, time.Now())
+			if ev.Type == "agent.watch" && watchState == "idle" {
+				e.recordIdleNotified(ev, time.Now())
+			}
 		}
 		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})

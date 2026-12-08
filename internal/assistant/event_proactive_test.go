@@ -900,3 +900,213 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
 	}
 }
+
+func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
+	var mu sync.Mutex
+	var decCalls int
+	var targetTopicID string
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		decCalls++
+		tid := targetTopicID
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"action": map[string]any{"choice": "suggest", "probabilities": map[string]float64{"suggest": 0.93}},
+				"matched_topic": map[string]any{
+					"choice":        tid,
+					"probabilities": map[string]float64{tid: 0.92, "none": 0.03},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 120
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.MaxWakesPerHour = 10
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Background Task Watch",
+		Summary:      "Track bg worker",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	targetTopicID = top.ID
+	mu.Unlock()
+
+	t0 := time.Now()
+
+	// 1. waiting_process -> idle IS actionable and wakes the bound topic after debounce.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 901, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
+		Title: "Agent bg-1: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:bg-1",
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": "Background suite passed.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(35*time.Second), false); !flushed {
+		t.Fatal("expected waiting_process -> idle transition to flush")
+	}
+	mu.Lock()
+	calls1 := decCalls
+	mu.Unlock()
+	if calls1 != 1 {
+		t.Fatalf("expected 1 Jev call for waiting_process -> idle, got %d", calls1)
+	}
+	inbox1, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox1) != 1 || inbox1[0].TopicID != top.ID {
+		t.Fatalf("expected waiting_process -> idle to enqueue inbox wake, got %+v", inbox1)
+	}
+
+	// 2. Post-notification idle -> waiting_process -> idle flap (no active turn, same digest) is suppressed.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 902, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
+		Payload: map[string]any{
+			"session_id": "laptop:claude:bg-1",
+			"old_state":  "idle",
+			"new_state":  "waiting_process",
+		},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 903, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
+		Title: "Agent bg-1: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:bg-1",
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": "Background suite passed.",
+		},
+	})
+	eng.routerMu.Lock()
+	pendingAfterFlap := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterFlap != 0 {
+		t.Fatalf("expected transient idle <-> waiting_process flap not to enter pendingBatch, got %d", pendingAfterFlap)
+	}
+
+	// 3. New active turn (via PublishAttentionUpdated working) unlocks next waiting_process -> idle notification.
+	eng.PublishAttentionUpdated("agent", "laptop:claude:bg-1", "working")
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 904, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
+		Title: "Agent bg-1: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:bg-1",
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": "Second turn finished.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
+		t.Fatal("expected waiting_process -> idle after new working turn to flush")
+	}
+	inbox2, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox2) != 2 {
+		t.Fatalf("expected 2nd inbox wake after new working turn, got %d (%+v)", len(inbox2), inbox2)
+	}
+
+	// 4. working -> idle followed quickly by idle -> waiting_process cancels premature idle so waiting_process -> idle notifies once.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 905, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:bg-2",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"last_assistant": "Main turn done; starting background check.",
+		},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 906, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
+		Payload: map[string]any{
+			"session_id": "laptop:claude:bg-2",
+			"old_state":  "idle",
+			"new_state":  "waiting_process",
+		},
+	})
+	eng.routerMu.Lock()
+	pendingAfterWaitProc := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterWaitProc != 0 {
+		t.Fatalf("expected waiting_process transition to cancel buffered idle event, got %d", pendingAfterWaitProc)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 907, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:bg-2",
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": "Background check finished.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(115*time.Second), false); !flushed {
+		t.Fatal("expected settled waiting_process -> idle to flush once")
+	}
+	inbox3, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox3) != 3 {
+		t.Fatalf("expected 3rd inbox wake after coalesced waiting_process -> idle, got %d (%+v)", len(inbox3), inbox3)
+	}
+
+	// 5. agent.watch idle -> waiting_process -> idle flap is suppressed even after >30s handoff window.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 908, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "fleet-ops",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:w-flap",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"last_assistant": "Watch turn done.",
+		},
+	})
+	inbox4, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox4) != 4 {
+		t.Fatalf("expected initial agent.watch idle to enqueue, got %d", len(inbox4))
+	}
+	// Expire handoffIdleSuppressWindow to prove flap guard still blocks waiting_process -> idle with same digest.
+	eng.routerMu.Lock()
+	eng.lastHandoffAt["laptop:claude:w-flap"] = time.Now().Add(-time.Minute)
+	eng.routerMu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 909, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "fleet-ops",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:w-flap",
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": "Watch turn done.",
+		},
+	})
+	inbox5, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox5) != 4 {
+		t.Fatalf("expected agent.watch waiting_process -> idle flap to be suppressed, got %d", len(inbox5))
+	}
+}

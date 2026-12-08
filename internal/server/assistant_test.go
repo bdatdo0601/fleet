@@ -769,6 +769,106 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	}
 }
 
+func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
+	var idleWakeups atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
+		case "/chat/completions":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(bodyBytes), "office:claude:idle-srv-1") && strings.Contains(string(bodyBytes), "idle") {
+				idleWakeups.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Watched session is idle.\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, tmp := setupTestServer(t)
+	_, _ = approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":true}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/config failed: %d (%s)", st, string(b))
+	}
+
+	if _, err := f.Agents.CreateWatch(agents.CreateWatchParams{
+		WatcherDevice:  agents.AssistantDevice,
+		WatcherSession: agents.AssistantSessionID("general"),
+		Target:         "office/idle-worker",
+		Events:         []string{"idle", "closed"},
+		AllowPending:   true,
+	}); err != nil {
+		t.Fatalf("CreateWatch failed: %v", err)
+	}
+
+	if _, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		EventKind: agents.EventStateUpdate,
+		Session: agents.SessionSnapshot{
+			Harness:      "claude",
+			Backend:      agents.BackendRex,
+			RawID:        "idle-srv-1",
+			Name:         "idle-worker",
+			ExplicitName: true,
+			State:        "waiting_process",
+			LastDigest:   &agents.TurnDigest{TurnNumber: 1, FinalAssistant: "Finished edits; waiting on bg task."},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeEvent waiting_process failed: %v", err)
+	}
+
+	if _, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		EventKind: agents.EventStateUpdate,
+		Session: agents.SessionSnapshot{
+			Harness:      "claude",
+			Backend:      agents.BackendRex,
+			RawID:        "idle-srv-1",
+			Name:         "idle-worker",
+			ExplicitName: true,
+			State:        "idle",
+			LastDigest:   &agents.TurnDigest{TurnNumber: 1, FinalAssistant: "Finished edits; waiting on bg task."},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeEvent idle failed: %v", err)
+	}
+
+	dl := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl) && idleWakeups.Load() < 1 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := idleWakeups.Load(); got != 1 {
+		t.Fatalf("expected 1 assistant wakeup on waiting_process -> idle, got %d", got)
+	}
+
+	// Transient idle -> waiting_process -> idle flap with same digest must NOT wake the assistant again.
+	for _, st := range []string{"waiting_process", "idle"} {
+		if _, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+			EventKind: agents.EventStateUpdate,
+			Session: agents.SessionSnapshot{
+				Harness:      "claude",
+				Backend:      agents.BackendRex,
+				RawID:        "idle-srv-1",
+				Name:         "idle-worker",
+				ExplicitName: true,
+				State:        st,
+				LastDigest:   &agents.TurnDigest{TurnNumber: 1, FinalAssistant: "Finished edits; waiting on bg task."},
+			},
+		}); err != nil {
+			t.Fatalf("ApplyNodeEvent flap %s failed: %v", st, err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := idleWakeups.Load(); got != 1 {
+		t.Fatalf("expected flap idle -> waiting_process -> idle not to re-wake assistant, got %d", got)
+	}
+}
+
 func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
