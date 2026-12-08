@@ -1106,6 +1106,26 @@ func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval,
 	return e.DecideApprovalWithScope(id, approve, "", note)
 }
 
+func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote string) {
+	if apr.RiskLevel == "model" || apr.RiskLevel == "hitl_policy" || cleanScope == HostExecScopeOnce {
+		return
+	}
+	grantedBy := "web"
+	if strings.Contains(strings.ToLower(storedNote), "discord") {
+		grantedBy = "discord"
+	}
+	grantPurpose := truncateText(apr.Summary, 160)
+	if apr.ToolName == "host_exec" {
+		if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok && meta.Purpose != "" {
+			grantPurpose = meta.Purpose
+		}
+		if cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession {
+			e.activateHostExecGrant(apr, cleanScope)
+		}
+	}
+	_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, cleanScope, grantPurpose, apr.ID, grantedBy)
+}
+
 // DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_15m", "ttl_30m", "ttl_2h", or "session") or elicitation choice.
 func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
 	rawChoice := strings.TrimSpace(scope)
@@ -1127,21 +1147,8 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	if err != nil {
 		return Approval{}, err
 	}
-	grantedBy := "web"
-	if strings.Contains(strings.ToLower(storedNote), "discord") {
-		grantedBy = "discord"
-	}
-	if approve && apr.RiskLevel != "model" && apr.RiskLevel != "hitl_policy" && cleanScope != HostExecScopeOnce {
-		grantPurpose := truncateText(apr.Summary, 160)
-		if apr.ToolName == "host_exec" {
-			if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok && meta.Purpose != "" {
-				grantPurpose = meta.Purpose
-			}
-			if cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession {
-				e.activateHostExecGrant(apr, cleanScope)
-			}
-		}
-		_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, cleanScope, grantPurpose, apr.ID, grantedBy)
+	if approve {
+		e.activateApprovedScopeGrant(apr, cleanScope, storedNote)
 	}
 	receiptSource := "web"
 	if strings.Contains(strings.ToLower(storedNote), "discord") {

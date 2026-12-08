@@ -285,7 +285,7 @@ func (e *Engine) execAssistantHITLPolicyTool(ctx context.Context, args map[strin
 			"channel_grants": e.ListActiveAuthGrants(chID),
 		}, nil
 	case "request_grant":
-		return e.execHITLRequestGrant(args, rawArgs, tctx, cmp.Or(targetCh, curCh, "general"), targetTopic)
+		return e.execHITLRequestGrant(args, tctx, cmp.Or(targetCh, curCh, "general"), targetTopic)
 	case "set_policy", "remove_channel":
 		return e.execHITLSetPolicy(ctx, action, args, rawArgs, tctx, targetCh, targetTopic)
 	default:
@@ -293,7 +293,7 @@ func (e *Engine) execAssistantHITLPolicyTool(ctx context.Context, args map[strin
 	}
 }
 
-func (e *Engine) execHITLRequestGrant(args map[string]any, rawArgs string, tctx *toolExecContext, chID, topicID string) (any, error) {
+func (e *Engine) execHITLRequestGrant(args map[string]any, tctx *toolExecContext, chID, topicID string) (any, error) {
 	if chID == "default" {
 		chID = cmp.Or(tctx.ChannelID, "general")
 	}

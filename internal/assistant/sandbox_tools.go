@@ -167,7 +167,8 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 	if req.Script == "" && req.Command == "" {
 		return nil, newErr("either script or command is required", http.StatusBadRequest)
 	}
-	if req.Internet {
+	switch {
+	case req.Internet:
 		hosts := "public internet (ports 80/443)"
 		if len(req.AllowedHosts) > 0 {
 			hosts = strings.Join(req.AllowedHosts, ", ")
@@ -179,14 +180,14 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 		if err := e.checkToolHITL(tctx, "sandbox_internet", "sandbox_exec", summary, cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}
-	} else if tctx.Source == "chat" {
+	case tctx.Source == "chat":
 		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
 		if rule == hitlActionDeny || rule == hitlActionAsk {
 			if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", "Run sandbox command", cmp.Or(rawArgs, "{}")); err != nil {
 				return nil, err
 			}
 		}
-	} else if tctx.Source != "approval" {
+	case tctx.Source != "approval":
 		if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", fmt.Sprintf("Run sandbox command during %s run", cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}

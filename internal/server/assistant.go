@@ -701,41 +701,11 @@ func registerAssistantTopicRoutes(
 	}))
 }
 
-func registerAssistantRoutingRoutes(
+func registerAssistantHITLRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("POST /v1/assistant/channels/{id}/retry-frontier", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			ReplaceMessageID int64  `json:"replace_message_id"`
-			Prompt           string `json:"prompt"`
-			GrantTopic       bool   `json:"grant_topic"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		ev, err := fleet.Assistant.RetryWithFrontier(r.PathValue("id"), req.ReplaceMessageID, req.Prompt, req.GrantTopic)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"event": ev})
-		return nil
-	}))
-	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if err := fleet.Assistant.RevokeTopicFrontierGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return nil
-	}))
-	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/host-exec-grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if err := fleet.Assistant.RevokeTopicHostExecGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return nil
-	}))
 	mux.HandleFunc("POST /v1/assistant/channels/{id}/auth-grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			TopicID string `json:"topic_id"`
@@ -783,6 +753,44 @@ func registerAssistantRoutingRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"hitl": view.HITL, "changes": changes})
+		return nil
+	}))
+}
+
+func registerAssistantRoutingRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	registerAssistantHITLRoutes(mux, fleet, route)
+	mux.HandleFunc("POST /v1/assistant/channels/{id}/retry-frontier", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			ReplaceMessageID int64  `json:"replace_message_id"`
+			Prompt           string `json:"prompt"`
+			GrantTopic       bool   `json:"grant_topic"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		ev, err := fleet.Assistant.RetryWithFrontier(r.PathValue("id"), req.ReplaceMessageID, req.Prompt, req.GrantTopic)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"event": ev})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if err := fleet.Assistant.RevokeTopicFrontierGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/host-exec-grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if err := fleet.Assistant.RevokeTopicHostExecGrant(r.PathValue("id"), r.URL.Query().Get("topic_id")); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/presence", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
