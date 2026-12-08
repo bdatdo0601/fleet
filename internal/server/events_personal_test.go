@@ -77,7 +77,7 @@ func TestEventsAndAgentWatchRoutes(t *testing.T) {
 }
 
 func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, workDev := approveTestDevice(t, f, tmp, "workbox", "mac", "managed")
 	_, personalDev := approveTestDevice(t, f, tmp, "homebox", "mac", "managed")
 	_ = workDev
@@ -94,10 +94,10 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.VaultExposure = assistant.ExposurePersonalDevices
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	v, err := f.Assistant.Vault()
+	v, err := eng.Vault()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,14 +146,14 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 	}
 
 	// Personal device can read/set/clear coarse location via /v1/personal/location and /v1/assistant/location.
-	f.Assistant.Probes.ReverseGeocode = func(_ context.Context, _, _ float64) (string, error) {
+	eng.Probes.ReverseGeocode = func(_ context.Context, _, _ float64) (string, error) {
 		return "Boston, MA, US", nil
 	}
 	cfg.Location = assistant.LocationConfig{
 		Precision:    assistant.LocationPrecisionCoarse,
 		HomeAirports: []string{"BOS"},
 	}
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/location", http.MethodPost, `{"lat":42.3649,"lng":-71.0549,"accuracy_m":15}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"Boston, MA, US"`) || !strings.Contains(string(b), `"lat":42.36`) {

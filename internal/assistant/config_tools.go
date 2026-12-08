@@ -146,8 +146,8 @@ var forbiddenNestedConfigKeys = []struct {
 	{section: "embeddings", keys: []string{"api_key"}},
 	{section: "discord", keys: []string{"authorized_user_id", "auto_approve", "bot_token_op_ref", "guild_id"}},
 	{section: "transcribe", keys: []string{"command"}},
-	{section: "events", keys: []string{"inbox"}},
-	{section: "sandbox", keys: []string{"image"}},
+	{section: "events", keys: []string{"inbox", "trust_rules"}},
+	{section: "sandbox", keys: []string{"untrusted_allow_network", "python_bin", "bun_bin"}},
 }
 
 func validateNestedForbiddenKeys(patch map[string]any) error {
@@ -395,9 +395,6 @@ func (e *Engine) validatePatchedConfig(next Config, rawPatch map[string]any) err
 		}
 	}
 	if err := ValidateCodeMode(next.Sandbox.CodeMode); err != nil {
-		return err
-	}
-	if err := validateSandboxPackages(next.Sandbox); err != nil {
 		return err
 	}
 	if err := ValidateHostAccessConfig(next.HostAccess, e.stateRoot); err != nil {
@@ -711,7 +708,7 @@ func configToolSpecs() []ToolSpec {
 				"local_llm":                  map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
 				"embeddings":                 map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
 				"transcribe":                 map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},
-				"sandbox":                    map[string]any{"type": "object", "description": "Sandbox VM settings (enabled, code_mode: code_only|hybrid|off, code_approval_timeout_sec: 15-600, cpus, memory_mb, idle_minutes, retention_days: 0-365 (default 7, 0 disables auto cleanup), max_file_mb, max_active, profiles, extra_apt_packages, extra_pip_packages)"},
+				"sandbox":                    map[string]any{"type": "object", "description": "Code workspace settings (enabled, code_mode: code_only|hybrid|off, code_approval_timeout_sec: 15-600, max_timeout_sec: 15-1800, retention_days: 0-365 (default 7, 0 disables auto cleanup), max_file_mb)"},
 				"notifications":              map[string]any{"type": "object", "description": "Outbound notification settings (enabled, fleet_base_url, discord_webhook_op_ref, discord_channel_op_refs, notify_approvals, min_priority)"},
 				"discord":                    map[string]any{"type": "object", "description": "Discord bot settings (enabled, category_name, ping_channel_name, ping_channel_id, auto_sync_channels, channels, allow_approvals, auto_approve, mirror_web_turns, silent_web_mirrors, async_ping_min_seconds, fleet_base_url)"},
 				"channel_model":              strProp("Optional per-channel model override for the current channel (alias, provider/model, \"auto\", or \"\" to clear override and use global default_chat)"),

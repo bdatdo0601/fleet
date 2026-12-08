@@ -788,8 +788,12 @@ func (e *Engine) verifyApprovedCustomTool(toolName string) (*CustomToolBundle, e
 }
 
 func stageCustomToolFiles(workDir, tag string, bundle *CustomToolBundle, args map[string]any) ([]string, func(), error) {
+	resolvedWork := workDir
+	if realWork, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+		resolvedWork = realWork
+	}
 	ctDirName := ".fleet_ct_" + tag
-	ctHostDir := filepath.Join(workDir, ctDirName)
+	ctHostDir := filepath.Join(resolvedWork, ctDirName)
 	if err := os.MkdirAll(ctHostDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -808,7 +812,7 @@ func stageCustomToolFiles(workDir, tag string, bundle *CustomToolBundle, args ma
 		}
 	}
 	argsName := ".fleet_ct_args_" + tag + ".json"
-	argsHostPath := filepath.Join(workDir, argsName)
+	argsHostPath := filepath.Join(resolvedWork, argsName)
 	argsPayload := args
 	if argsPayload == nil {
 		argsPayload = map[string]any{}
@@ -823,8 +827,8 @@ func stageCustomToolFiles(workDir, tag string, bundle *CustomToolBundle, args ma
 		return nil, nil, err
 	}
 	env := []string{
-		"FLEET_CUSTOM_TOOL_DIR=/work/" + ctDirName,
-		"FLEET_CUSTOM_TOOL_ARGS_PATH=/work/" + argsName,
+		"FLEET_CUSTOM_TOOL_DIR=" + ctHostDir,
+		"FLEET_CUSTOM_TOOL_ARGS_PATH=" + argsHostPath,
 	}
 	return env, func() {
 		cleanupFiles()
@@ -889,11 +893,14 @@ func (e *Engine) dispatchCustomToolExec(ctx context.Context, fullName string, ar
 		}
 	}()
 
+	untrusted := isUntrustedEventTurn(tctx)
 	req := SandboxExecRequest{
 		Script:          runnerScript,
 		Lang:            bundle.Manifest.Lang,
 		TimeoutSec:      timeoutSec,
 		Internet:        bundle.Manifest.Internet,
+		Offline:         untrusted && !e.effectiveUntrustedAllowNetwork(tctx.Config),
+		Ephemeral:       untrusted,
 		Reason:          "custom tool " + bundle.Manifest.Name,
 		ExternalTimeout: true,
 	}

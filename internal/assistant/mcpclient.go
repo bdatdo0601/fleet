@@ -576,25 +576,6 @@ func (m *MCPManager) SetOPReader(fn OPReaderFunc) {
 	m.mu.Unlock()
 }
 
-// SetHTTPClient sets the HTTP client used for HTTP MCP calls and OAuth exchanges.
-func (m *MCPManager) SetHTTPClient(cli *http.Client) {
-	if cli == nil {
-		return
-	}
-	m.mu.Lock()
-	m.httpClient = cli
-	m.customHTTPClient = true
-	for _, conn := range m.conns {
-		conn.mu.Lock()
-		conn.httpClient = cli
-		conn.mu.Unlock()
-	}
-	m.mu.Unlock()
-	if m.oauth != nil {
-		m.oauth.SetHTTPClient(cli)
-	}
-}
-
 // OAuth returns the underlying MCPOAuthManager.
 func (m *MCPManager) OAuth() *MCPOAuthManager {
 	return m.oauth

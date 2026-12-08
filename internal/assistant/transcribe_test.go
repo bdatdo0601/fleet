@@ -80,6 +80,20 @@ func TestIsAudioFileAndLocalWhisperTranscriber(t *testing.T) {
 	if !strings.Contains(string(ffArgs), "-ar 16000 -ac 1") {
 		t.Fatalf("expected ffmpeg 16kHz mono normalization, got %q", string(ffArgs))
 	}
+
+	// State-root models/ directory takes precedence when no explicit ModelPath is configured.
+	stateRoot := filepath.Join(tmp, "assistant-state")
+	if err := os.MkdirAll(filepath.Join(stateRoot, "models"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateModel := filepath.Join(stateRoot, "models", "ggml-custom-test.bin")
+	if err := os.WriteFile(stateModel, []byte("ggml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateTr := NewLocalWhisperTranscriberForState(stateRoot)
+	if got := stateTr.ResolveModelPath(""); got != stateModel {
+		t.Fatalf("expected state-root model %q, got %q", stateModel, got)
+	}
 }
 
 func TestAutoTranscribeChatIngressAndTools(t *testing.T) {

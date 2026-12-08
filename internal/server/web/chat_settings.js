@@ -1,5 +1,6 @@
 import { api, badge, clear, closeModal, el, field, openModal, toast } from "./lib.js";
 import { startMCPOAuth, subscribeMCPOAuthDone } from "./chat_oauth.js";
+import { openAssistantPermissionsModal } from "./chat_permissions.js";
 
 function makeFeatureCard(title, subtitle, checkbox, bodyChildren, extraClass = "") {
   const statusBadge = badge(checkbox.checked ? "On" : "Off", checkbox.checked ? "ok" : "neutral");
@@ -300,6 +301,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
 
   const sbCfg = cfg.sandbox || {};
   const sbEnabledChk = el("input", { type: "checkbox", checked: Boolean(sbCfg.enabled) });
+  const sbUntrustedNetChk = el("input", { type: "checkbox", checked: Boolean(sbCfg.untrusted_allow_network) });
   const sbCodeModeSel = el(
     "select",
     {},
@@ -308,18 +310,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
     el("option", { value: "off", text: "Off (Direct Tools Only)", selected: sbCfg.code_mode === "off" }),
   );
   const sbCodeAprTimeoutIn = el("input", { type: "number", min: "15", max: "600", value: String(sbCfg.code_approval_timeout_sec ?? 120) });
-  const sbCPUsIn = el("input", { type: "number", min: "1", max: "8", value: String(sbCfg.cpus ?? 4) });
-  const sbMemIn = el("input", { type: "number", min: "256", max: "8192", step: "128", value: String(sbCfg.memory_mb ?? 4096) });
-  const sbIdleIn = el("input", { type: "number", min: "1", max: "120", value: String(sbCfg.idle_minutes ?? 20) });
   const sbRetentionIn = el("input", { type: "number", min: "0", max: "365", value: String(sbCfg.retention_days ?? 7) });
   const sbMaxFileIn = el("input", { type: "number", min: "1", max: "100", value: String(sbCfg.max_file_mb ?? 50) });
-  const sbMaxActiveIn = el("input", { type: "number", min: "1", max: "3", value: String(sbCfg.max_active ?? 3) });
-  const sbProfiles = new Set(sbCfg.profiles || []);
-  const sbProfileChks = {
-    browser: el("input", { type: "checkbox", checked: sbProfiles.has("browser") }),
-    office: el("input", { type: "checkbox", checked: sbProfiles.has("office") }),
-    media: el("input", { type: "checkbox", checked: sbProfiles.has("media") }),
-  };
 
   const haCfg = cfg.host_access || {};
   const haEnabledChk = el("input", { type: "checkbox", checked: Boolean(haCfg.enabled) });
@@ -416,11 +408,6 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const transAutoChk = el("input", { type: "checkbox", checked: transCfg.auto_transcribe !== false });
   const transModelIn = el("input", { type: "text", value: transCfg.model_path || "", placeholder: "~/.fleet/models/ggml-small.en.bin" });
   const transLangIn = el("input", { type: "text", value: transCfg.language || "", placeholder: "auto" });
-
-  const extraPkgsSummary = [
-    ...(sbCfg.extra_apt_packages || []).map((p) => `apt:${p}`),
-    ...(sbCfg.extra_pip_packages || []).map((p) => `pip:${p}`),
-  ];
 
   const doctorBox = el("div", { className: "stack-sm mt-2" });
   const renderDoctorResults = (rep) => {
@@ -671,8 +658,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
 
   // --- Tab 4: Sandbox & Host ---
   const sandboxFeature = makeFeatureCard(
-    "Apple Container Micro-VM Sandbox",
-    "Isolated micro-VM for file reading, media & document generation",
+    "OS User Space & Native Seatbelt Code Mode",
+    "Runs inside isolated fleet-assistant OS user space; trusted turns run online, untrusted events use offline ephemeral dirs by default.",
     sbEnabledChk,
     [
       el(
@@ -680,44 +667,23 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         { className: "grid-2" },
         field("Tool Calling Mode", sbCodeModeSel),
         field("Live Approval Wait Timeout (s, 15-600)", sbCodeAprTimeoutIn),
-        field("CPUs (1-8)", sbCPUsIn),
-        field("Memory MB (256-8192)", sbMemIn),
-        field("Idle Auto-Stop (mins)", sbIdleIn),
         field("Workspace Auto-Cleanup (days, 0 = off)", sbRetentionIn),
         field("Max File Size (MB)", sbMaxFileIn),
-        field("Max Active VMs (1-3)", sbMaxActiveIn),
       ),
-      el(
-        "div",
-        { className: "stack-sm" },
-        el("div", { className: "small muted", text: "Optional sandbox capability profiles (rebuild image after toggling):" }),
-        el("label", { className: "check-row" }, sbProfileChks.browser, el("span", { text: "browser (headless Chromium + Playwright)" })),
-        el("label", { className: "check-row" }, sbProfileChks.office, el("span", { text: "office (LibreOffice headless DOCX/XLSX/PPTX → PDF)" })),
-        el("label", { className: "check-row" }, sbProfileChks.media, el("span", { text: "media (ffmpeg audio/video processing)" })),
-      ),
-      extraPkgsSummary.length > 0
-        ? el("div", { className: "small muted mono", text: `Custom packages: ${extraPkgsSummary.join(", ")}` })
-        : el("div", { className: "small muted", text: "Pre-baked offline PDF/Office/CSV/chart toolkit; extra packages are approval-gated." }),
+      el("label", { className: "check-row" }, sbUntrustedNetChk, el("span", { text: "Allow outbound network during untrusted event runs (default off)" })),
       el(
         "div",
         { className: "actions-row" },
         el("button", {
           type: "button",
-          className: "btn btn-sm",
-          text: "Build Sandbox Image",
-          onclick: async (ev) => {
-            const btn = ev.currentTarget;
-            btn.disabled = true;
-            btn.textContent = "Building…";
-            try {
-              const res = await api("POST", "/v1/assistant/sandbox/build", { rebuild_base: false });
-              toast(`Sandbox image ready: ${res.image}`, "ok");
-            } catch (err) {
-              toast(err.message, "error");
-            } finally {
-              btn.disabled = false;
-              btn.textContent = "Build Sandbox Image";
-            }
+          className: "btn btn-sm btn-primary",
+          text: "Open Permissions & Trust",
+          onclick: () => {
+            void openAssistantPermissionsModal(() => {
+              if (onSaved) {
+                onSaved();
+              }
+            });
           },
         }),
         el("button", {
@@ -737,8 +703,8 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
     ],
   );
   const hostAccessFeature = makeFeatureCard(
-    "Host File & Seatbelt Shell Access",
-    "Scoped host file reads/writes (Layer A) and macOS Seatbelt host_exec over gui/<uid> sandbox-agent (Layer B). Secret stores remain hard-denied; writes and Tier-1 commands always require HITL approval.",
+    "Owner Host Access & POSIX ACLs",
+    "Rare owner-side host_exec over fleet-rpc.sock (requires Web/CLI once-only approval) and agent-proposed macOS POSIX ACL directory grants. Secret stores are kernel-denied.",
     haEnabledChk,
     [
       el("label", { className: "check-row" }, haAllowExecChk, el("span", { text: "Enable Seatbelt-sandboxed host_exec (direct chat only)" })),
@@ -1275,20 +1241,14 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         sandbox: {
           ...sbCfg,
           enabled: sbEnabledChk.checked,
+          untrusted_allow_network: sbUntrustedNetChk.checked,
           code_mode: sbCodeModeSel.value || "code_only",
           code_approval_timeout_sec: Number.parseInt(sbCodeAprTimeoutIn.value || "120", 10) || 120,
-          cpus: Number.parseInt(sbCPUsIn.value || "4", 10) || 4,
-          memory_mb: Number.parseInt(sbMemIn.value || "4096", 10) || 4096,
-          idle_minutes: Number.parseInt(sbIdleIn.value || "20", 10) || 20,
           retention_days: (() => {
             const parsed = Number.parseInt(sbRetentionIn.value, 10);
             return Number.isNaN(parsed) ? 7 : Math.min(365, Math.max(0, parsed));
           })(),
           max_file_mb: Number.parseInt(sbMaxFileIn.value || "50", 10) || 50,
-          max_active: Number.parseInt(sbMaxActiveIn.value || "3", 10) || 3,
-          profiles: Object.entries(sbProfileChks)
-            .filter(([, chk]) => chk.checked)
-            .map(([name]) => name),
         },
         local_llm: {
           ...localCfg,

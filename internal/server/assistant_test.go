@@ -37,12 +37,12 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
 	// Start assistant worker for this test.
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
@@ -63,7 +63,7 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 		{Name: "personal", Path: personalDir, AutoWriteDirs: []string{"Inbox"}},
 		{Name: "ref", Path: roDir, ReadOnly: true},
 	}
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -100,12 +100,12 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 		}
 	}))
 	defer mockSkillReg.Close()
-	f.Assistant.SetSkillRegistry(&assistant.SkillRegistry{
+	eng.Probes.SkillRegistry = &assistant.SkillRegistry{
 		RegistryBaseURL:  mockSkillReg.URL,
 		GitHubAPIBaseURL: mockSkillReg.URL,
 		GitHubRawBaseURL: mockSkillReg.URL,
 		AllowPrivateURLs: true,
-	})
+	}
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/skills/search?q=pdf", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "anthropics/skills@pdf") {
 		t.Fatalf("GET /v1/assistant/skills/search expected 200 with pdf match, got %d (%s)", st, string(b))
 	}
@@ -161,7 +161,7 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 		}
 		return env
 	}()
-	if v, vErr := f.Assistant.Vault(); vErr == nil {
+	if v, vErr := eng.Vault(); vErr == nil {
 		for _, args := range [][]string{
 			{"-C", v.Root, "init"},
 			{"-C", v.Root, "config", "user.email", "test@fleet.local"},
@@ -268,15 +268,15 @@ func TestAssistantRoutingEndpoints(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, _ := setupTestServer(t)
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-or-test"
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -374,17 +374,17 @@ func TestAssistantFilesAndSandboxRoutes(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-or-test"
 	cfg.Routing.Mode = assistant.RoutingModeOff
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -487,7 +487,7 @@ func TestAssistantMCPOAuthRoutes(t *testing.T) {
 	}))
 	defer mcpSrv.Close()
 
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	cfg := assistant.DefaultConfig()
 	cfg.MCPServers = []assistant.MCPServerConfig{{
 		Name:      "gcal",
@@ -504,7 +504,7 @@ func TestAssistantMCPOAuthRoutes(t *testing.T) {
 			Scopes:       []string{"https://www.googleapis.com/auth/calendar"},
 		},
 	}}
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -575,9 +575,9 @@ func TestAssistantAutoApproveRoutes(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, _ := setupTestServer(t)
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	// Persist auto_approve via POST /v1/assistant/config and verify /v1/overview reflects it.
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":true,"discord":{"auto_approve":true}}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"auto_approve":true`) {
@@ -680,7 +680,7 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	f.Broker.Register("office", &fakeServerNodeConn{
 		broker: f.Broker,
@@ -697,8 +697,8 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 		},
 	}, agents.NodeHello{Device: "office", Providers: agents.DefaultProviderProfiles()})
 	_ = office
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":true}`, nil, ""); st != http.StatusOK {
 		t.Fatalf("POST /v1/assistant/config failed: %d (%s)", st, string(b))
@@ -827,10 +827,10 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, _ = approveTestDevice(t, f, tmp, "office", "mac", "managed")
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":true}`, nil, ""); st != http.StatusOK {
 		t.Fatalf("POST /v1/assistant/config failed: %d (%s)", st, string(b))
@@ -928,9 +928,9 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, _ := setupTestServer(t)
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	cfgReq := map[string]any{
 		"enabled":                   true,
@@ -1002,16 +1002,16 @@ func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
 		mockLLM.Close()
 	}()
 
-	f, srv, _ := setupTestServer(t)
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-test"
 	cfg.Routing.Mode = assistant.RoutingModeOff
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1078,16 +1078,16 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, srv, _ := setupTestServer(t)
-	f.Assistant.Start(t.Context())
-	defer f.Assistant.Stop()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	eng.Start(t.Context())
+	defer eng.Stop()
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-test"
 	cfg.Routing.Mode = assistant.RoutingModeOff
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1167,7 +1167,7 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 }
 
 func TestAssistantMCPRestartEndpoint(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	var mu sync.Mutex
 	toolsList := []string{"ping"}
@@ -1201,7 +1201,7 @@ func TestAssistantMCPRestartEndpoint(t *testing.T) {
 		{Name: "ext", Transport: "http", URL: mcpSrv.URL, Enabled: true},
 		{Name: "disabled_ext", Transport: "http", URL: mcpSrv.URL, Enabled: false},
 	}
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1236,15 +1236,15 @@ func TestAssistantMCPRestartEndpoint(t *testing.T) {
 }
 
 func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.Sandbox.Enabled = true
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	v, _, err := f.Assistant.ResolveVault("")
+	v, _, err := eng.ResolveVault("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1293,7 +1293,7 @@ func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
 	}
 
 	// Topic-linked upload, topic filtering, and POST /v1/assistant/sandbox/cleanup.
-	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+	top, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    "general",
 		ContextEpoch: 1,
 		Title:        "Invoice Audit",
@@ -1340,15 +1340,15 @@ func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
 }
 
 func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
-	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+	top, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    "fleet-ops",
 		ContextEpoch: 1,
 		Title:        "CI triage item",
@@ -1422,17 +1422,17 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 }
 
 func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	seedTestSession(t, f, "laptop", "codex", "att1", "waiting_permission")
-	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+	top, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    "fleet-ops",
 		ContextEpoch: 1,
 		Title:        "Slack alert",
@@ -1442,7 +1442,7 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+	_ = eng.Store().UpsertTopicBinding(assistant.TopicBinding{
 		TopicID:   top.ID,
 		Provider:  "slack",
 		Account:   "work",
@@ -1522,8 +1522,8 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 }
 
 func TestApprovalDecidePayloads(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
-	stStore := f.Assistant.Store()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	stStore := eng.Store()
 
 	mkApr := func(id string) string {
 		apr, err := stStore.CreateApproval(assistant.Approval{
@@ -1573,7 +1573,7 @@ func TestApprovalDecidePayloads(t *testing.T) {
 }
 
 func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
-	f, srv, tmp := setupTestServer(t)
+	f, _, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
 	// 1. Create a NotifyJob via POST.
@@ -1645,10 +1645,10 @@ func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
 }
 
 func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1735,7 +1735,7 @@ func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
 	}))
 	defer mcpSrv.Close()
 
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
 	cfg.MCPServers = []assistant.MCPServerConfig{{
@@ -1745,7 +1745,7 @@ func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
 		Enabled:        true,
 		ApprovalPolicy: assistant.MCPApprovalPolicyWritesOnly,
 	}}
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1761,7 +1761,7 @@ func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
 		}
 	}
 
-	msg, err := f.Assistant.Store().AppendMessage(assistant.Message{
+	msg, err := eng.Store().AppendMessage(assistant.Message{
 		ChannelID: "general",
 		Role:      "assistant",
 		Content:   "MCP App",
@@ -1791,7 +1791,7 @@ func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
 }
 
 func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	// 1. Extended POST /v1/assistant/presence accepts visible, active, route, channel_id, topic_id.
 	presBody := `{"visible":true,"active":true,"route":"chat","channel_id":"general","topic_id":"t-1"}`
@@ -1806,7 +1806,7 @@ func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
 	if st != http.StatusOK || !strings.Contains(string(rawRec), `"recorded":3`) {
 		t.Fatalf("POST /v1/assistant/receipts expected recorded:3, got %d %s", st, string(rawRec))
 	}
-	if !f.Assistant.IsMessageRead("general", 42) || !f.Assistant.IsApprovalReadOrDecided("apr-http-1") || !f.Assistant.IsOutboxRead(9) {
+	if !eng.IsMessageRead("general", 42) || !eng.IsApprovalReadOrDecided("apr-http-1") || !eng.IsOutboxRead(9) {
 		t.Fatal("expected receipts recorded via HTTP to be readable from Engine")
 	}
 
@@ -1830,8 +1830,8 @@ func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
 }
 
 func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
-	stStore := f.Assistant.Store()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	stStore := eng.Store()
 
 	doneTopic, err := stStore.CreateTopic(assistant.Topic{
 		ChannelID:    "general",
@@ -1899,8 +1899,8 @@ func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
 	}
 
 	// Subscribe to SSE before deciding so we verify connected clients receive approval_decided and attention_updated.
-	sub := f.Assistant.Subscribe()
-	defer f.Assistant.Unsubscribe(sub)
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
 
 	st, _, rawDecide := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+aprOpen.ID+"/decide", http.MethodPost, `{"decision":"approve"}`, nil, "")
 	if st != http.StatusOK {
@@ -2054,7 +2054,7 @@ func TestAssistantTTSEndpoint(t *testing.T) {
 	}))
 	defer mockTTS.Close()
 
-	f, srv, _ := setupTestServer(t)
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	cfg := assistant.DefaultConfig()
 	cfg.TTS = assistant.TTSConfig{
 		Provider: "openai",
@@ -2062,7 +2062,7 @@ func TestAssistantTTSEndpoint(t *testing.T) {
 		APIKey:   "sk-test-tts",
 		Voice:    "alloy",
 	}
-	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
 	}
 
@@ -2098,15 +2098,15 @@ func TestAssistantTTSEndpoint(t *testing.T) {
 func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
 	_, srv, _ := setupTestServer(t)
 
-	// 1. Grant Full authorization via POST /v1/assistant/channels/general/auth-grant and see it in /v1/assistant/messages.
-	stGrant, _, rawGrant := doRawReq(t, srv.URL+"/v1/assistant/channels/general/auth-grant", http.MethodPost, `{"mode":"ttl_30m","purpose":"deploy fixes"}`, map[string]string{"Content-Type": "application/json"}, "")
+	// 1. Grant domain-scoped authorization via POST /v1/assistant/channels/general/auth-grant and see it in /v1/assistant/messages.
+	stGrant, _, rawGrant := doRawReq(t, srv.URL+"/v1/assistant/channels/general/auth-grant", http.MethodPost, `{"domain":"agents","mode":"ttl_30m","purpose":"deploy fixes"}`, map[string]string{"Content-Type": "application/json"}, "")
 	if stGrant != http.StatusOK || !strings.Contains(string(rawGrant), `"ttl_30m"`) || !strings.Contains(string(rawGrant), `"deploy fixes"`) {
 		t.Fatalf("POST auth-grant failed: %d %s", stGrant, string(rawGrant))
 	}
 
 	stMsgs, _, rawMsgs := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general", http.MethodGet, "", nil, "")
-	if stMsgs != http.StatusOK || !strings.Contains(string(rawMsgs), `"auth_grant"`) || !strings.Contains(string(rawMsgs), `"deploy fixes"`) {
-		t.Fatalf("GET /v1/assistant/messages missing auth_grant: %d %s", stMsgs, string(rawMsgs))
+	if stMsgs != http.StatusOK || !strings.Contains(string(rawMsgs), `"auth_grants"`) || !strings.Contains(string(rawMsgs), `"deploy fixes"`) {
+		t.Fatalf("GET /v1/assistant/messages missing auth_grants: %d %s", stMsgs, string(rawMsgs))
 	}
 
 	// 2. Inspect and update HITL policy via GET/PUT /v1/assistant/hitl.
@@ -2125,7 +2125,7 @@ func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
 	}
 
 	// 3. Revoke via DELETE /v1/assistant/channels/general/auth-grant.
-	stDel, _, _ := doRawReq(t, srv.URL+"/v1/assistant/channels/general/auth-grant", http.MethodDelete, "", nil, "")
+	stDel, _, _ := doRawReq(t, srv.URL+"/v1/assistant/channels/general/auth-grant?domain=agents", http.MethodDelete, "", nil, "")
 	if stDel != http.StatusOK {
 		t.Fatalf("DELETE auth-grant failed: %d", stDel)
 	}

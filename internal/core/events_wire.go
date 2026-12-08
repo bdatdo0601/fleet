@@ -30,8 +30,8 @@ func (f *Fleet) wireEvents() {
 }
 
 func (f *Fleet) publishAgentProgress(sess agents.Session) {
-	if f.Assistant != nil {
-		f.Assistant.PublishSessionProgress(sess)
+	if f.OnAgentProgress != nil {
+		f.OnAgentProgress(sess)
 	}
 }
 
@@ -62,8 +62,8 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 	if !ev.StateChanged {
 		return
 	}
-	if f.Assistant != nil {
-		f.Assistant.PublishAttentionUpdated("agent", ev.SessionID, ev.NewState)
+	if f.OnAgentAttention != nil {
+		f.OnAgentAttention("agent", ev.SessionID, ev.NewState)
 	}
 	if f.Events == nil {
 		return

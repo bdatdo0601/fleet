@@ -571,16 +571,24 @@ func resolveEventInboxSource(ev events.Event) (inboxSource, triggerSource string
 func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, preferredTopicID string) {
 	chID, ch, topicID := e.resolveTargetChannelAndTopic(targetChannel, preferredTopicID, ev)
 	inboxSource, triggerSource := resolveEventInboxSource(ev)
+	trusted := e.isEventTrusted(ev)
+	if !trusted && inboxSource != "event" {
+		if triggerSource == "" {
+			triggerSource = inboxSource
+		}
+		inboxSource = "event"
+	}
 	if ch != nil && topicID != "" && (ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "agent.transition") {
 		if sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject)); sid != "" {
 			e.bindTopicSession(topicID, sid)
 		}
 	}
 	payload := map[string]any{
-		"event_id":   ev.ID,
-		"event_type": ev.Type,
-		"subject":    ev.Subject,
-		"prompt":     buildEventInboxPrompt(ev, chID, topicID != ""),
+		"event_id":        ev.ID,
+		"event_type":      ev.Type,
+		"subject":         ev.Subject,
+		"untrusted_event": !trusted,
+		"prompt":          buildEventInboxPromptWithTrust(ev, chID, topicID != "", trusted),
 	}
 	if triggerSource != "" {
 		payload["source"] = triggerSource
@@ -691,7 +699,7 @@ func wrapUntrustedEventData(text string) string {
 		"<untrusted_event_data>\n" + safe + "\n</untrusted_event_data>"
 }
 
-func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
+func buildEventInboxPromptWithTrust(ev events.Event, channelID string, resumedTopic, trusted bool) string {
 	switch ev.Type {
 	case "agent.handoff":
 		return buildHandoffInboxPrompt(ev, channelID, resumedTopic)
@@ -706,7 +714,10 @@ func buildEventInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 				body += "\nPayload: " + truncateText(string(b), 600)
 			}
 		}
-		return wrapUntrustedEventData(body) + fmt.Sprintf("\nInvestigate briefly if needed (use `fleet_slack_read` for Slack events). If already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and summarize in 1 short line in #%s. Otherwise summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID, channelID)
+		if !trusted {
+			body = wrapUntrustedEventData(body)
+		}
+		return body + fmt.Sprintf("\nInvestigate briefly if needed (use `fleet_slack_read` for Slack events). If already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and summarize in 1 short line in #%s. Otherwise summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID, channelID)
 	}
 }
 

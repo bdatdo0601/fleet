@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/styleguide"
@@ -19,14 +20,14 @@ func styleGuidePayload(content string) map[string]any {
 
 func registerStyleRoutes(
 	mux *http.ServeMux,
-	fleet *core.Fleet,
+	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/style-guide", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		if fleet.Assistant == nil {
+		if eng == nil {
 			return &core.FleetError{Msg: "assistant vault unavailable", Status: http.StatusServiceUnavailable}
 		}
-		v, err := fleet.Assistant.Vault()
+		v, err := eng.Vault()
 		if err != nil {
 			return err
 		}
@@ -39,7 +40,7 @@ func registerStyleRoutes(
 	}))
 
 	mux.HandleFunc("PUT /v1/style-guide", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if fleet.Assistant == nil {
+		if eng == nil {
 			return &core.FleetError{Msg: "assistant vault unavailable", Status: http.StatusServiceUnavailable}
 		}
 		var req struct {
@@ -52,14 +53,14 @@ func registerStyleRoutes(
 		if err != nil {
 			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
 		}
-		v, err := fleet.Assistant.Vault()
+		v, err := eng.Vault()
 		if err != nil {
 			return err
 		}
 		if _, err := v.WriteFile(styleguide.VaultRelPath, norm); err != nil {
 			return err
 		}
-		v.MaybeGitCommit(fleet.Assistant.Config().GitAutoCommit, "style: update "+styleguide.VaultRelPath)
+		v.MaybeGitCommit(eng.Config().GitAutoCommit, "style: update "+styleguide.VaultRelPath)
 		writeJSON(w, http.StatusOK, styleGuidePayload(norm))
 		return nil
 	}))

@@ -6,164 +6,34 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const (
-	sandboxOutputCapBytes    = 16 * 1024
-	defaultSandboxUpstreamOS = "ghcr.io/astral-sh/uv:python3.13-bookworm-slim"
+const sandboxOutputCapBytes = 16 * 1024
 
-	sandboxBaseSteps = `
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get -o Acquire::ForceIPv4=true update && apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::Retries=3 --no-install-recommends \
-    ca-certificates \
-    curl \
-    file \
-    fonts-dejavu-core \
-    jq \
-    libffi8 \
-    libgdk-pixbuf-2.0-0 \
-    libpango-1.0-0 \
-    libpangocairo-1.0-0 \
-    pandoc \
-    poppler-utils \
-    ripgrep \
-    shared-mime-info \
-    sqlite3 \
-    tesseract-ocr \
-    unzip \
-    zip \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN UV_COMPILE_BYTECODE=0 UV_LINK_MODE=copy uv pip install --system --no-cache \
-    pypdf \
-    pdfplumber \
-    pymupdf \
-    weasyprint \
-    reportlab \
-    python-docx \
-    openpyxl \
-    python-pptx \
-    pandas \
-    duckdb \
-    matplotlib \
-    pillow \
-    tabulate
-
-RUN BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash \
-    && chmod 755 /usr/local/bin/bun
-`
-
-	sandboxFooter = `
-RUN groupadd -g 1000 sandbox && useradd -m -u 1000 -g 1000 -s /bin/sh sandbox \
-    && mkdir -p /work/in /work/out && chown -R sandbox:sandbox /work
-
-USER sandbox
-WORKDIR /work
-ENV HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib BUN_INSTALL_CACHE_DIR=/tmp/bun-cache TMPDIR=/tmp
-`
-
-	// DefaultSandboxContainerfile defines the pre-baked document, data, OCR, and chart toolkit for the assistant sandbox.
-	DefaultSandboxContainerfile = "FROM " + defaultSandboxUpstreamOS + "\n" + sandboxBaseSteps + sandboxFooter
-)
-
-// RenderCustomContainerfile builds a single-stage Containerfile directly from an upstream base image
-// so BuildKit caches base layers without triggering local FROM oci-layout HTTP 500 lookups.
-func RenderCustomContainerfile(baseImage string, profiles, extraApt, extraPip []string) (string, error) {
-	base := strings.TrimSpace(baseImage)
-	if base == "" || base == DefaultSandboxBaseImage {
-		base = defaultSandboxUpstreamOS
-	}
-	if strings.ContainsAny(base, "\r\n\t ") {
-		return "", newErr(fmt.Sprintf("invalid base image %q", base), http.StatusBadRequest)
-	}
-	normProfiles := make([]string, len(profiles))
-	for i, p := range profiles {
-		normProfiles[i] = strings.ToLower(strings.TrimSpace(p))
-	}
-	normProfiles = normalizeStringList(normProfiles)
-	if err := ValidateSandboxProfiles(normProfiles); err != nil {
-		return "", err
-	}
-	var aptClean, pipClean []string
-	for _, raw := range normalizeStringList(extraApt) {
-		if err := ValidateAptPackageName(raw); err != nil {
-			return "", err
-		}
-		aptClean = append(aptClean, raw)
-	}
-	for _, raw := range normalizeStringList(extraPip) {
-		if err := ValidatePipPackageSpec(raw); err != nil {
-			return "", err
-		}
-		pipClean = append(pipClean, raw)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "FROM %s\n", base)
-	b.WriteString(sandboxBaseSteps)
-	writeSandboxProfileLayers(&b, normProfiles)
-	if len(aptClean) > 0 {
-		fmt.Fprintf(&b, "RUN apt-get -o Acquire::ForceIPv4=true update && apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::Retries=3 --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\n", strings.Join(aptClean, " "))
-	}
-	if len(pipClean) > 0 {
-		quoted := make([]string, len(pipClean))
-		for i, p := range pipClean {
-			quoted[i] = strconv.Quote(p)
-		}
-		fmt.Fprintf(&b, "RUN UV_COMPILE_BYTECODE=0 UV_LINK_MODE=copy uv pip install --system --no-cache %s\n", strings.Join(quoted, " "))
-	}
-	b.WriteString(sandboxFooter)
-	return b.String(), nil
+// LocalExecOpts describes one native Seatbelt-confined command execution inside the assistant user space.
+type LocalExecOpts struct {
+	WorkDir      string
+	Command      []string
+	Env          []string
+	Offline      bool
+	Ephemeral    bool
+	StateRoot    string
+	FleetRPCSock string
 }
 
-func writeSandboxProfileLayers(b *strings.Builder, profiles []string) {
-	for _, p := range profiles {
-		switch p {
-		case "media":
-			b.WriteString("RUN apt-get -o Acquire::ForceIPv4=true update && apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::Retries=3 --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*\n")
-		case "office":
-			b.WriteString("RUN apt-get -o Acquire::ForceIPv4=true update && apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::Retries=3 --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress && rm -rf /var/lib/apt/lists/*\n")
-		case "browser":
-			b.WriteString("RUN apt-get -o Acquire::ForceIPv4=true update && apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::Retries=3 --no-install-recommends chromium fonts-liberation && rm -rf /var/lib/apt/lists/*\n")
-			b.WriteString("RUN UV_COMPILE_BYTECODE=0 UV_LINK_MODE=copy uv pip install --system --no-cache playwright\n")
-			b.WriteString("ENV PLAYWRIGHT_BROWSERS_PATH=/usr/bin CHROMIUM_PATH=/usr/bin/chromium\n")
-		}
-	}
-}
-
-// SandboxStartOpts describes container launch arguments passed to a SandboxRunner.
-type SandboxStartOpts struct {
-	Name     string
-	Image    string
-	Network  string
-	CPUs     int
-	MemoryMB int
-	WorkDir  string
-}
-
-// SandboxExecOpts describes a single command execution inside a running sandbox container.
-type SandboxExecOpts struct {
-	Name    string
-	WorkDir string
-	Command []string
-	Env     []string
-}
-
-// SandboxRawResult holds exit code and capped stdout/stderr from container exec.
+// SandboxRawResult holds exit code and capped stdout/stderr from local execution.
 type SandboxRawResult struct {
 	ExitCode  int
 	Stdout    string
@@ -179,6 +49,8 @@ type SandboxExecRequest struct {
 	Workdir         string
 	TimeoutSec      int
 	Internet        bool
+	Offline         bool
+	Ephemeral       bool
 	AllowedHosts    []string
 	Reason          string
 	ExtraEnv        []string
@@ -218,272 +90,173 @@ type SandboxCleanupStats struct {
 	ChannelsScanned int   `json:"channels_scanned,omitempty"`
 }
 
-// SandboxBuildResult reports built sandbox images and installed custom packages.
-type SandboxBuildResult struct {
-	BaseImage        string   `json:"base_image"`
-	Image            string   `json:"image"`
-	Network          string   `json:"network"`
-	BaseRebuilt      bool     `json:"base_rebuilt"`
-	Profiles         []string `json:"profiles,omitempty"`
-	ExtraAptPackages []string `json:"extra_apt_packages,omitempty"`
-	ExtraPipPackages []string `json:"extra_pip_packages,omitempty"`
-}
-
-// SandboxRunner abstracts container CLI operations so SandboxManager is unit-testable without a VM host.
+// SandboxRunner abstracts Seatbelt command execution so SandboxManager is unit-testable without sandbox-exec.
 type SandboxRunner interface {
-	FindBinary() string
-	SystemStatus(ctx context.Context) error
-	NetworkExists(ctx context.Context, name string) bool
-	EnsureNetwork(ctx context.Context, name, subnet string) (string, error)
-	ImageExists(ctx context.Context, image string) bool
-	BuildImage(ctx context.Context, tag, containerfilePath, contextDir string, cpus, memoryMB int, noCache bool) (string, error)
-	StartContainer(ctx context.Context, opts SandboxStartOpts) error
-	ExecContainer(ctx context.Context, opts SandboxExecOpts) (SandboxRawResult, error)
-	StopRemoveContainer(ctx context.Context, name string) error
+	Available(ctx context.Context) error
+	ExecLocal(ctx context.Context, opts LocalExecOpts) (SandboxRawResult, error)
 }
 
-// AppleContainerRunner executes Apple's `container` CLI (macOS 26+).
-type AppleContainerRunner struct {
+// LocalSeatbeltRunner runs Code Mode and sandbox scripts natively under the assistant user via macOS sandbox-exec.
+type LocalSeatbeltRunner struct {
 	mu  sync.Mutex
 	bin string
 }
 
-// NewAppleContainerRunner constructs a runner backed by Apple's `container` CLI.
-func NewAppleContainerRunner() *AppleContainerRunner {
-	return &AppleContainerRunner{}
+// NewLocalSeatbeltRunner constructs a native Seatbelt execution runner.
+func NewLocalSeatbeltRunner() *LocalSeatbeltRunner {
+	return &LocalSeatbeltRunner{}
 }
 
-func (r *AppleContainerRunner) binary() string {
+func (r *LocalSeatbeltRunner) findBinary() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.bin != "" {
 		return r.bin
 	}
-	return r.findBinaryLocked()
-}
-
-// FindBinary locates Apple's `container` CLI in PATH or standard Homebrew locations.
-func (r *AppleContainerRunner) FindBinary() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.findBinaryLocked()
-}
-
-func (r *AppleContainerRunner) findBinaryLocked() string {
-	if p, err := exec.LookPath("container"); err == nil {
+	if p, err := exec.LookPath("sandbox-exec"); err == nil {
 		r.bin = p
 		return p
 	}
-	for _, cand := range []string{"/opt/homebrew/bin/container", "/usr/local/bin/container"} {
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			r.bin = cand
-			return cand
-		}
+	if fi, err := os.Stat("/usr/bin/sandbox-exec"); err == nil && !fi.IsDir() {
+		r.bin = "/usr/bin/sandbox-exec"
+		return r.bin
 	}
 	return ""
 }
 
-// SystemStatus verifies that `container system status` succeeds.
-func (r *AppleContainerRunner) SystemStatus(ctx context.Context) error {
-	bin := r.binary()
-	if bin == "" {
-		return newErr("Apple `container` CLI not found (install with `brew install container`)", http.StatusServiceUnavailable)
-	}
-	out, err := exec.CommandContext(ctx, bin, "system", "status").CombinedOutput()
-	if err != nil {
-		return newErr(fmt.Sprintf("container system is not running (%s): %s", err, strings.TrimSpace(string(out))), http.StatusServiceUnavailable)
+// Available checks whether macOS sandbox-exec is present.
+func (r *LocalSeatbeltRunner) Available(_ context.Context) error {
+	if r.findBinary() == "" {
+		return newErr("macOS `sandbox-exec` binary not found at /usr/bin/sandbox-exec", http.StatusServiceUnavailable)
 	}
 	return nil
 }
 
-// NetworkExists checks whether a named container network exists locally.
-func (r *AppleContainerRunner) NetworkExists(ctx context.Context, name string) bool {
-	bin := r.binary()
-	if bin == "" {
-		return false
-	}
-	return exec.CommandContext(ctx, bin, "network", "inspect", name).Run() == nil
+func sbQuote(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-// EnsureNetwork inspects or creates an internal host-only vmnet network and returns its gateway IP.
-func (r *AppleContainerRunner) EnsureNetwork(ctx context.Context, name, subnet string) (string, error) {
-	bin := r.binary()
-	if bin == "" {
-		return "", newErr("Apple `container` CLI not found", http.StatusServiceUnavailable)
+func appendResolvedPathVariants(dst []string, p string) []string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" || clean == "." {
+		return dst
 	}
-	if out, err := exec.CommandContext(ctx, bin, "network", "inspect", name).CombinedOutput(); err == nil {
-		return parseNetworkGateway(out, subnet), nil
+	if !slices.Contains(dst, clean) {
+		dst = append(dst, clean)
 	}
-	out, err := exec.CommandContext(ctx, bin, "network", "create", "--internal", "--subnet", subnet, name).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("create internal container network %q: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
-	inspOut, _ := exec.CommandContext(ctx, bin, "network", "inspect", name).CombinedOutput()
-	return parseNetworkGateway(inspOut, subnet), nil
-}
-
-func parseNetworkGateway(raw []byte, fallbackSubnet string) string {
-	if len(raw) > 0 {
-		var items []map[string]any
-		if json.Unmarshal(raw, &items) == nil && len(items) > 0 {
-			if gw := findGatewayString(items[0]); gw != "" {
-				return gw
-			}
-		}
-		var obj map[string]any
-		if json.Unmarshal(raw, &obj) == nil {
-			if gw := findGatewayString(obj); gw != "" {
-				return gw
-			}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" && !slices.Contains(dst, resolved) {
+		dst = append(dst, resolved)
+	} else if dirResolved, dErr := filepath.EvalSymlinks(filepath.Dir(clean)); dErr == nil && dirResolved != "" {
+		joined := filepath.Join(dirResolved, filepath.Base(clean))
+		if !slices.Contains(dst, joined) {
+			dst = append(dst, joined)
 		}
 	}
-	if pfx, err := netip.ParsePrefix(fallbackSubnet); err == nil && pfx.Addr().Is4() {
-		return pfx.Addr().Next().String()
-	}
-	return "192.168.127.1"
+	return dst
 }
 
-func findGatewayString(m map[string]any) string {
-	for k, v := range m {
-		if strings.Contains(strings.ToLower(k), "gateway") {
-			if s, ok := v.(string); ok {
-				if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && addr.IsValid() {
-					return addr.String()
-				}
-			}
+// BuildLocalCodeSeatbeltProfile generates the SBPL profile for native Code Mode / script runs.
+func BuildLocalCodeSeatbeltProfile(opts LocalExecOpts) string {
+	var b strings.Builder
+	b.WriteString("(version 1)\n(allow default)\n")
+
+	if opts.Ephemeral {
+		b.WriteString("(deny file-write* (with no-report))\n")
+		b.WriteString("(allow file-write*\n")
+		b.WriteString("  (literal \"/dev/null\")\n")
+		b.WriteString("  (literal \"/dev/zero\")\n")
+		b.WriteString("  (literal \"/dev/dtracehelper\")\n")
+		b.WriteString("  (regex #\"^/dev/tty\")\n")
+		b.WriteString("  (regex #\"^/dev/fd/\")\n")
+		var writeDirs []string
+		for _, base := range []string{opts.WorkDir, "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"} {
+			writeDirs = appendResolvedPathVariants(writeDirs, base)
 		}
-		if sub, ok := v.(map[string]any); ok {
-			if gw := findGatewayString(sub); gw != "" {
-				return gw
-			}
+		for _, d := range writeDirs {
+			fmt.Fprintf(&b, "  (subpath %s)\n", sbQuote(d))
+		}
+		b.WriteString(")\n")
+	}
+
+	if opts.Offline {
+		b.WriteString("(deny network-outbound (with no-report))\n")
+		b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+	}
+
+	// Secret Shield: always prevent scripts from reading or mutating sensitive state/tokens/sockets.
+	var deniedLiterals []string
+	if strings.TrimSpace(opts.StateRoot) != "" {
+		secretNames := []string{
+			"rpc.token",
+			"assistant.db",
+			"assistant.db-wal",
+			"assistant.db-shm",
+			"assistant.json",
+			"op-service-account.token",
+			"admin.token",
+			"edge.token",
+			"assistant-approval.key",
+			"assistant-rpc.token",
+		}
+		for _, name := range secretNames {
+			deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(opts.StateRoot, name))
 		}
 	}
-	return ""
+	if strings.TrimSpace(opts.FleetRPCSock) != "" {
+		deniedLiterals = appendResolvedPathVariants(deniedLiterals, opts.FleetRPCSock)
+	}
+	b.WriteString("(deny file-read* file-write* (with no-report)\n")
+	for _, p := range deniedLiterals {
+		fmt.Fprintf(&b, "  (literal %s)\n", sbQuote(p))
+	}
+	b.WriteString("  (regex #\"/fleet-rpc\\.sock$\")\n")
+	b.WriteString("  (regex #\"/\\.fleet(-assistant)?/(op-service-account\\.token|admin\\.token|edge\\.token|assistant-approval\\.key|assistant-rpc\\.token|rpc\\.token|assistant\\.db(-wal|-shm)?|assistant\\.json)$\")\n")
+	b.WriteString(")\n")
+
+	return b.String()
 }
 
-// ImageExists checks whether image tag is present locally in `container image ls`.
-func (r *AppleContainerRunner) ImageExists(ctx context.Context, image string) bool {
-	bin := r.binary()
-	if bin == "" {
-		return false
-	}
-	return exec.CommandContext(ctx, bin, "image", "inspect", image).Run() == nil
+var strippedSubprocessEnvKeys = map[string]bool{
+	"OP_SERVICE_ACCOUNT_TOKEN": true,
+	"FLEET_ADMIN_TOKEN":        true,
+	"FLEET_EDGE_TOKEN":         true,
+	"OPENROUTER_API_KEY":       true,
+	"ANTHROPIC_API_KEY":        true,
+	"OPENAI_API_KEY":           true,
+	"DISCORD_BOT_TOKEN":        true,
 }
 
-func truncateTailText(s string, maxLen int) string {
-	s = strings.TrimSpace(s)
-	if maxLen <= 0 || len(s) <= maxLen {
-		return s
-	}
-	runes := []rune(s)
-	if len(runes) <= maxLen {
-		return s
-	}
-	return "..." + string(runes[len(runes)-maxLen:])
-}
-
-func (r *AppleContainerRunner) startBuilderWithDNS(ctx context.Context, bin string, cpus, memoryMB int) error {
-	args := []string{
-		"builder", "start",
-		"--cpus", strconv.Itoa(max(cpus, 4)),
-		"--memory", fmt.Sprintf("%dM", max(memoryMB, 4096)),
-		"--dns", "1.1.1.1",
-		"--dns", "8.8.8.8",
-	}
-	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-func (r *AppleContainerRunner) ensureBuilderDNS(ctx context.Context, bin string, cpus, memoryMB int) {
-	out, err := exec.CommandContext(ctx, bin, "builder", "status").CombinedOutput()
-	if err == nil && !strings.Contains(strings.ToLower(string(out)), "not running") {
-		return
-	}
-	if startErr := r.startBuilderWithDNS(ctx, bin, cpus, memoryMB); startErr != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "sandbox builder start warning: %v\n", startErr)
-	}
-}
-
-func (r *AppleContainerRunner) runContainerBuild(ctx context.Context, bin string, args []string) (string, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	var outBuf bytes.Buffer
-	mw := io.MultiWriter(os.Stderr, &outBuf)
-	cmd.Stdout = mw
-	cmd.Stderr = mw
-	err := cmd.Run()
-	return outBuf.String(), err
-}
-
-// BuildImage builds an OCI image tag from containerfilePath using `container build` while streaming progress.
-func (r *AppleContainerRunner) BuildImage(ctx context.Context, tag, containerfilePath, contextDir string, cpus, memoryMB int, noCache bool) (string, error) {
-	bin := r.binary()
-	if bin == "" {
-		return "", newErr("Apple `container` CLI not found", http.StatusServiceUnavailable)
-	}
-	buildCPUs := max(cpus, 4)
-	buildMemMB := max(memoryMB, 4096)
-	args := []string{
-		"build",
-		"-t", tag,
-		"-f", containerfilePath,
-		"-c", strconv.Itoa(buildCPUs),
-		"-m", fmt.Sprintf("%dM", buildMemMB),
-		"--dns", "1.1.1.1",
-		"--dns", "8.8.8.8",
-		"--progress", "plain",
-	}
-	if noCache {
-		args = append(args, "--no-cache")
-	}
-	args = append(args, contextDir)
-
-	r.ensureBuilderDNS(ctx, bin, buildCPUs, buildMemMB)
-	out, err := r.runContainerBuild(ctx, bin, args)
-	if err != nil && strings.Contains(out, "Temporary failure resolving") {
-		_, _ = fmt.Fprintf(os.Stderr, "sandbox build DNS failure detected; recreating builder with --dns 1.1.1.1 --dns 8.8.8.8...\n")
-		_ = exec.CommandContext(ctx, bin, "builder", "delete", "--force").Run()
-		if startErr := r.startBuilderWithDNS(ctx, bin, buildCPUs, buildMemMB); startErr != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "sandbox builder restart warning: %v\n", startErr)
+func buildLocalExecEnv(opts LocalExecOpts) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || strippedSubprocessEnvKeys[k] {
+			continue
 		}
-		out, err = r.runContainerBuild(ctx, bin, args)
+		if strings.HasPrefix(k, "FLEET_") {
+			continue
+		}
+		env = append(env, kv)
 	}
-	if err != nil {
-		return out, fmt.Errorf("container build %s failed: %w\n%s", tag, err, truncateTailText(out, 1800))
+	if opts.StateRoot != "" {
+		homeDir := filepath.Dir(opts.StateRoot)
+		if homeDir != "" && homeDir != "." {
+			env = append(env, "HOME="+homeDir)
+		}
 	}
-	return out, nil
-}
-
-// StartContainer starts a hardened, offline micro-VM container with bounded resources.
-func (r *AppleContainerRunner) StartContainer(ctx context.Context, opts SandboxStartOpts) error {
-	bin := r.binary()
-	if bin == "" {
-		return newErr("Apple `container` CLI not found", http.StatusServiceUnavailable)
+	envDir := os.TempDir()
+	if opts.Ephemeral && opts.WorkDir != "" {
+		envDir = opts.WorkDir
+		env = append(env, "TMPDIR="+opts.WorkDir)
 	}
-	_ = exec.CommandContext(ctx, bin, "rm", "-f", opts.Name).Run()
-	args := []string{
-		"run", "-d",
-		"--name", opts.Name,
-		"--network", opts.Network,
-		"--no-dns",
-		"--cpus", strconv.Itoa(max(opts.CPUs, 1)),
-		"--memory", fmt.Sprintf("%dM", max(opts.MemoryMB, 256)),
-		"--read-only",
-		"--cap-drop", "ALL",
-		"--user", "1000:1000",
-		"--tmpfs", "/tmp",
-		"-v", opts.WorkDir + ":/work",
-		"-w", "/work",
-		opts.Image,
-		"sleep", "infinity",
-	}
-	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("container run %s failed: %w (%s)", opts.Name, err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	env = append(env,
+		"PYTHONUNBUFFERED=1",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"MPLCONFIGDIR="+filepath.Join(envDir, ".mplconfig"),
+		"BUN_INSTALL_CACHE_DIR="+filepath.Join(envDir, ".bun-cache"),
+	)
+	env = append(env, opts.Env...)
+	return env
 }
 
 type cappedBuffer struct {
@@ -507,23 +280,26 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// ExecContainer executes one command inside an already-running container.
-func (r *AppleContainerRunner) ExecContainer(ctx context.Context, opts SandboxExecOpts) (SandboxRawResult, error) {
-	bin := r.binary()
-	if bin == "" {
-		return SandboxRawResult{}, newErr("Apple `container` CLI not found", http.StatusServiceUnavailable)
+// ExecLocal executes Command inside Seatbelt confinement with WorkDir as the working directory.
+func (r *LocalSeatbeltRunner) ExecLocal(ctx context.Context, opts LocalExecOpts) (SandboxRawResult, error) {
+	sbBin := r.findBinary()
+	if sbBin == "" {
+		return SandboxRawResult{}, newErr("macOS `sandbox-exec` binary not found", http.StatusServiceUnavailable)
 	}
-	args := []string{"exec"}
-	for _, kv := range opts.Env {
-		args = append(args, "-e", kv)
+	if len(opts.Command) == 0 {
+		return SandboxRawResult{}, newErr("command is required", http.StatusBadRequest)
 	}
-	if opts.WorkDir != "" {
-		args = append(args, "-w", opts.WorkDir)
-	}
-	args = append(args, opts.Name)
+	profile := BuildLocalCodeSeatbeltProfile(opts)
+	args := make([]string, 0, 2+len(opts.Command))
+	args = append(args, "-p", profile)
 	args = append(args, opts.Command...)
 
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, sbBin, args...)
+	if opts.WorkDir != "" {
+		cmd.Dir = opts.WorkDir
+	}
+	cmd.Env = buildLocalExecEnv(opts)
+
 	stdout := &cappedBuffer{limit: sandboxOutputCapBytes}
 	stderr := &cappedBuffer{limit: sandboxOutputCapBytes}
 	cmd.Stdout = stdout
@@ -546,53 +322,47 @@ func (r *AppleContainerRunner) ExecContainer(ctx context.Context, opts SandboxEx
 	}, nil
 }
 
-// StopRemoveContainer stops and removes a sandbox container.
-func (r *AppleContainerRunner) StopRemoveContainer(ctx context.Context, name string) error {
-	bin := r.binary()
-	if bin == "" {
-		return nil
-	}
-	_ = exec.CommandContext(ctx, bin, "stop", name).Run()
-	_ = exec.CommandContext(ctx, bin, "rm", "-f", name).Run()
-	return nil
-}
-
-type activeSandbox struct {
-	channelID     string
-	containerName string
-	image         string
-	network       string
-	gatewayIP     string
-	lastUsed      time.Time
-	inFlight      int
-}
-
-// SandboxManager manages scale-to-zero per-channel sandbox micro-VMs and workspace staging.
+// SandboxManager manages per-channel workspaces, ephemeral untrusted workdirs, and native Seatbelt execution.
 type SandboxManager struct {
-	mu      sync.Mutex
-	rootDir string
-	runner  SandboxRunner
-	active  map[string]*activeSandbox
+	mu           sync.Mutex
+	rootDir      string
+	stateRoot    string
+	fleetRPCSock string
+	runner       SandboxRunner
 }
 
-// NewSandboxManager creates a SandboxManager rooted at rootDir using runner (or AppleContainerRunner by default).
+// NewSandboxManager creates a SandboxManager rooted at rootDir using runner (or LocalSeatbeltRunner by default).
 func NewSandboxManager(rootDir string, runner SandboxRunner) *SandboxManager {
 	if runner == nil {
-		runner = NewAppleContainerRunner()
+		runner = NewLocalSeatbeltRunner()
+	}
+	stateRoot := ""
+	if rootDir != "" {
+		stateRoot = filepath.Dir(rootDir)
 	}
 	return &SandboxManager{
-		rootDir: rootDir,
-		runner:  runner,
-		active:  make(map[string]*activeSandbox),
+		rootDir:   rootDir,
+		stateRoot: stateRoot,
+		runner:    runner,
 	}
 }
 
-func (m *SandboxManager) setRunner(r SandboxRunner) {
+// SetPaths configures the assistant state root and owner fleet-rpc.sock path for Seatbelt Secret Shield rules.
+func (m *SandboxManager) SetPaths(stateRoot, fleetRPCSock string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r != nil {
-		m.runner = r
+	if strings.TrimSpace(stateRoot) != "" {
+		m.stateRoot = stateRoot
 	}
+	if strings.TrimSpace(fleetRPCSock) != "" {
+		m.fleetRPCSock = fleetRPCSock
+	}
+}
+
+func (m *SandboxManager) getRunnerAndPaths() (SandboxRunner, string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.runner, m.stateRoot, m.fleetRPCSock
 }
 
 // WorkDir ensures and returns the host /work directory for channelID.
@@ -605,6 +375,21 @@ func (m *SandboxManager) WorkDir(channelID string) (string, error) {
 		}
 	}
 	return workDir, nil
+}
+
+// CleanupStaleEphemeralWorkDirs sweeps leftover untrusted ephemeral directories after an unclean shutdown.
+func (m *SandboxManager) CleanupStaleEphemeralWorkDirs() {
+	if m == nil || m.rootDir == "" {
+		return
+	}
+	ephemBase := filepath.Join(m.rootDir, ".ephemeral")
+	entries, err := os.ReadDir(ephemBase)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		_ = os.RemoveAll(filepath.Join(ephemBase, ent.Name()))
+	}
 }
 
 // openWorkRoot returns a symlink-jailed *os.Root for channelID's /work directory.
@@ -679,7 +464,7 @@ func writeFileInRoot(root *os.Root, relPath string, data []byte, mode os.FileMod
 	return cErr
 }
 
-// ResolveWorkPath resolves a relative or /work-prefixed path safely inside the channel sandbox workspace.
+// ResolveWorkPath resolves a relative or /work-prefixed path safely inside the channel workspace.
 func (m *SandboxManager) ResolveWorkPath(channelID, rawPath string) (abs, cleanRel string, err error) {
 	workDir, err := m.WorkDir(channelID)
 	if err != nil {
@@ -864,86 +649,6 @@ func (m *SandboxManager) WriteTextFile(channelID, relPath, content string) (stri
 	return cleanRel, nil
 }
 
-func (m *SandboxManager) ensureActiveMapLocked() {
-	if m.active == nil {
-		m.active = make(map[string]*activeSandbox)
-	}
-}
-
-func (m *SandboxManager) evictLRULocked(ctx context.Context, maxActive int) error {
-	for len(m.active) >= maxActive {
-		var oldest *activeSandbox
-		for _, cand := range m.active {
-			if cand.inFlight > 0 {
-				continue
-			}
-			if oldest == nil || cand.lastUsed.Before(oldest.lastUsed) {
-				oldest = cand
-			}
-		}
-		if oldest == nil {
-			return newErr("all sandbox container slots are currently busy executing commands", http.StatusConflict)
-		}
-		_ = m.runner.StopRemoveContainer(ctx, oldest.containerName)
-		delete(m.active, oldest.channelID)
-	}
-	return nil
-}
-
-func (m *SandboxManager) ensureActiveLocked(ctx context.Context, cfg SandboxConfig, channelID string) (*activeSandbox, error) {
-	m.ensureActiveMapLocked()
-	norm := normalizeSandboxConfig(cfg)
-	if cur, ok := m.active[channelID]; ok {
-		if cur.image == norm.Image && cur.network == norm.Network {
-			cur.lastUsed = time.Now()
-			return cur, nil
-		}
-		if cur.inFlight > 0 {
-			return nil, newErr("sandbox container is currently busy executing another command", http.StatusConflict)
-		}
-		_ = m.runner.StopRemoveContainer(ctx, cur.containerName)
-		delete(m.active, channelID)
-	}
-	if err := m.evictLRULocked(ctx, norm.MaxActive); err != nil {
-		return nil, err
-	}
-	if err := m.runner.SystemStatus(ctx); err != nil {
-		return nil, err
-	}
-	if !m.runner.ImageExists(ctx, norm.Image) {
-		return nil, newErr(fmt.Sprintf("sandbox image %q is not built yet — run `fleet assistant sandbox-build` or click Build Sandbox Image in Settings", norm.Image), http.StatusFailedDependency)
-	}
-	gw, err := m.runner.EnsureNetwork(ctx, norm.Network, DefaultSandboxSubnet)
-	if err != nil {
-		return nil, err
-	}
-	workDir, err := m.WorkDir(channelID)
-	if err != nil {
-		return nil, err
-	}
-	cName := "fleet-sb-" + SanitizeFileName(channelID)
-	if err := m.runner.StartContainer(ctx, SandboxStartOpts{
-		Name:     cName,
-		Image:    norm.Image,
-		Network:  norm.Network,
-		CPUs:     norm.CPUs,
-		MemoryMB: norm.MemoryMB,
-		WorkDir:  workDir,
-	}); err != nil {
-		return nil, err
-	}
-	act := &activeSandbox{
-		channelID:     channelID,
-		containerName: cName,
-		image:         norm.Image,
-		network:       norm.Network,
-		gatewayIP:     gw,
-		lastUsed:      time.Now(),
-	}
-	m.active[channelID] = act
-	return act, nil
-}
-
 func snapshotDirMtimes(dir string) map[string]int64 {
 	out := make(map[string]int64)
 	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
@@ -969,43 +674,123 @@ func randomScriptTag() string {
 	return hex.EncodeToString(b[:])
 }
 
-// SandboxBridgeReadyFunc prepares host-side bridge resources once the sandbox container and gateway IP are active.
+// SandboxBridgeReadyFunc prepares host-side bridge resources once the workspace directory is ready.
 type SandboxBridgeReadyFunc func(ctx context.Context, gatewayIP, workDir string) (extraEnv []string, cleanup func(), err error)
 
-// Exec runs an inline script or shell command inside the channel sandbox micro-VM.
+// ResolvePythonBinary finds the assistant venv Python binary or falls back to system python3.
+func ResolvePythonBinary(stateRoot, configured string) string {
+	if clean := expandHomePath(configured); clean != "" {
+		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
+			return clean
+		}
+	}
+	var cands []string
+	if stateRoot != "" {
+		homeDir := filepath.Dir(stateRoot)
+		cands = append(cands,
+			filepath.Join(homeDir, ".local", "venv", "bin", "python3"),
+			filepath.Join(stateRoot, "venv", "bin", "python3"),
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cands = append(cands, filepath.Join(home, ".local", "venv", "bin", "python3"))
+	}
+	for _, cand := range cands {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("python3"); err == nil {
+		return p
+	}
+	for _, cand := range []string{"/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"} {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// ResolveBunBinary finds the bun runtime binary for TypeScript Code Mode.
+func ResolveBunBinary(configured string) string {
+	if clean := expandHomePath(configured); clean != "" {
+		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
+			return clean
+		}
+	}
+	if p, err := exec.LookPath("bun"); err == nil {
+		return p
+	}
+	var cands []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cands = append(cands, filepath.Join(home, ".bun", "bin", "bun"))
+	}
+	cands = append(cands, "/opt/homebrew/bin/bun", "/usr/local/bin/bun")
+	for _, cand := range cands {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// Exec runs an inline script or shell command inside the assistant workspace.
 func (m *SandboxManager) Exec(ctx context.Context, cfg SandboxConfig, channelID string, req SandboxExecRequest) (SandboxExecResult, error) {
 	return m.ExecWithBridge(ctx, cfg, channelID, req, nil)
 }
 
-// ExecWithBridge runs a script inside the channel sandbox micro-VM with an optional host-side bridge setup callback.
+// ExecWithBridge runs a script under macOS Seatbelt with an optional loopback tool-bridge setup callback.
 func (m *SandboxManager) ExecWithBridge(ctx context.Context, cfg SandboxConfig, channelID string, req SandboxExecRequest, onReady SandboxBridgeReadyFunc) (SandboxExecResult, error) {
 	if !cfg.Enabled {
 		return SandboxExecResult{}, newErr("sandbox is disabled; enable it in Assistant Settings", http.StatusBadRequest)
 	}
+	runner, stateRoot, fleetRPCSock := m.getRunnerAndPaths()
+	if err := runner.Available(ctx); err != nil {
+		return SandboxExecResult{}, err
+	}
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
 
-	m.mu.Lock()
-	act, err := m.ensureActiveLocked(ctx, cfg, channelID)
-	if err != nil {
-		m.mu.Unlock()
-		return SandboxExecResult{}, err
+	var workDir string
+	var ephemCleanup func()
+	if req.Ephemeral {
+		ephemBase := filepath.Join(m.rootDir, ".ephemeral")
+		if err := os.MkdirAll(ephemBase, 0o755); err != nil {
+			return SandboxExecResult{}, err
+		}
+		ed, err := os.MkdirTemp(ephemBase, "run-*")
+		if err != nil {
+			return SandboxExecResult{}, err
+		}
+		for _, sub := range []string{"in", "out"} {
+			_ = os.MkdirAll(filepath.Join(ed, sub), 0o755)
+		}
+		workDir = ed
+		ephemCleanup = func() { _ = os.RemoveAll(ed) }
+	} else {
+		var err error
+		workDir, err = m.WorkDir(channelID)
+		if err != nil {
+			return SandboxExecResult{}, err
+		}
 	}
-	act.inFlight++
-	containerName := act.containerName
-	gatewayIP := cmp.Or(act.gatewayIP, "192.168.127.1")
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		act.inFlight--
-		act.lastUsed = time.Now()
-		m.mu.Unlock()
-	}()
+	if ephemCleanup != nil {
+		defer ephemCleanup()
+	}
 
-	workDir, execWorkdir, err := m.resolveExecWorkdir(channelID, req.Workdir)
-	if err != nil {
-		return SandboxExecResult{}, err
+	execWorkdir := workDir
+	if wd := strings.TrimSpace(req.Workdir); wd != "" {
+		cleanWD, wErr := cleanWorkRelPath(wd)
+		if wErr != nil {
+			return SandboxExecResult{}, wErr
+		}
+		full, jErr := resolveJailedPath(workDir, cleanWD, "symlink escapes sandbox /work")
+		if jErr != nil {
+			return SandboxExecResult{}, jErr
+		}
+		execWorkdir = full
 	}
-	envVars, proxy, envCleanup, err := prepareSandboxExecEnv(ctx, gatewayIP, workDir, req, onReady)
+
+	envVars, proxy, envCleanup, err := prepareLocalExecEnv(ctx, workDir, req, onReady)
 	if err != nil {
 		return SandboxExecResult{}, err
 	}
@@ -1016,7 +801,7 @@ func (m *SandboxManager) ExecWithBridge(ctx context.Context, cfg SandboxConfig, 
 		defer envCleanup()
 	}
 
-	cmdArgs, cleanup, err := prepareSandboxCommand(workDir, req)
+	cmdArgs, cleanup, err := prepareLocalSandboxCommand(stateRoot, cfg, workDir, req)
 	if err != nil {
 		return SandboxExecResult{}, err
 	}
@@ -1024,31 +809,13 @@ func (m *SandboxManager) ExecWithBridge(ctx context.Context, cfg SandboxConfig, 
 		defer cleanup()
 	}
 
-	return m.runContainerCommand(ctx, containerName, execWorkdir, workDir, cmdArgs, envVars, req, proxy)
+	return m.runLocalCommand(ctx, runner, stateRoot, fleetRPCSock, execWorkdir, workDir, cmdArgs, envVars, cfg, req, proxy)
 }
 
-func (m *SandboxManager) resolveExecWorkdir(channelID, workdir string) (workDir, execWorkdir string, err error) {
-	workDir, err = m.WorkDir(channelID)
-	if err != nil {
-		return "", "", err
-	}
-	execWorkdir = "/work"
-	if wd := strings.TrimSpace(workdir); wd != "" {
-		_, cleanWD, wdErr := m.ResolveWorkPath(channelID, wd)
-		if wdErr != nil {
-			return "", "", wdErr
-		}
-		if cleanWD != "." {
-			execWorkdir = "/work/" + cleanWD
-		}
-	}
-	return workDir, execWorkdir, nil
-}
-
-func prepareSandboxExecEnv(ctx context.Context, gatewayIP, workDir string, req SandboxExecRequest, onReady SandboxBridgeReadyFunc) (envVars []string, proxy *EgressProxy, cleanup func(), err error) {
+func prepareLocalExecEnv(ctx context.Context, workDir string, req SandboxExecRequest, onReady SandboxBridgeReadyFunc) (envVars []string, proxy *EgressProxy, cleanup func(), err error) {
 	envVars = append(envVars, req.ExtraEnv...)
-	if req.Internet {
-		proxy, err = StartEgressProxy(net.JoinHostPort(gatewayIP, "0"), req.AllowedHosts, nil)
+	if req.Internet && !req.Offline && len(req.AllowedHosts) > 0 {
+		proxy, err = StartEgressProxy("127.0.0.1:0", req.AllowedHosts, nil)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("start sandbox egress proxy: %w", err)
 		}
@@ -1060,7 +827,7 @@ func prepareSandboxExecEnv(ctx context.Context, gatewayIP, workDir string, req S
 		)
 	}
 	if onReady != nil {
-		bridgeEnv, bridgeCleanup, bErr := onReady(ctx, gatewayIP, workDir)
+		bridgeEnv, bridgeCleanup, bErr := onReady(ctx, "127.0.0.1", workDir)
 		if bErr != nil {
 			if proxy != nil {
 				_ = proxy.Close()
@@ -1073,10 +840,13 @@ func prepareSandboxExecEnv(ctx context.Context, gatewayIP, workDir string, req S
 	return envVars, proxy, cleanup, nil
 }
 
-func (m *SandboxManager) runContainerCommand(
+func (m *SandboxManager) runLocalCommand(
 	ctx context.Context,
-	containerName, execWorkdir, workDir string,
+	runner SandboxRunner,
+	stateRoot, fleetRPCSock string,
+	execWorkdir, workDir string,
 	cmdArgs, envVars []string,
+	cfg SandboxConfig,
 	req SandboxExecRequest,
 	proxy *EgressProxy,
 ) (SandboxExecResult, error) {
@@ -1089,30 +859,39 @@ func (m *SandboxManager) runContainerCommand(
 		if timeoutSec <= 0 {
 			timeoutSec = 30
 		}
-		timeoutSec = min(timeoutSec, DefaultSandboxMaxTimeoutSec)
+		maxT := cfg.MaxTimeoutSec
+		if maxT <= 0 {
+			maxT = DefaultSandboxMaxTimeoutSec
+		}
+		timeoutSec = min(timeoutSec, maxT)
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 		defer cancel()
 	}
 
-	raw, execErr := m.runner.ExecContainer(runCtx, SandboxExecOpts{
-		Name:    containerName,
-		WorkDir: execWorkdir,
-		Command: cmdArgs,
-		Env:     envVars,
+	raw, execErr := runner.ExecLocal(runCtx, LocalExecOpts{
+		WorkDir:      execWorkdir,
+		Command:      cmdArgs,
+		Env:          envVars,
+		Offline:      req.Offline,
+		Ephemeral:    req.Ephemeral,
+		StateRoot:    stateRoot,
+		FleetRPCSock: fleetRPCSock,
 	})
 	if execErr != nil {
 		return SandboxExecResult{}, execErr
 	}
 
-	after := snapshotDirMtimes(outDir)
 	var newFiles []string
-	for rel, mt := range after {
-		if prev, ok := before[rel]; !ok || prev != mt {
-			newFiles = append(newFiles, "out/"+rel)
+	if !req.Ephemeral {
+		after := snapshotDirMtimes(outDir)
+		for rel, mt := range after {
+			if prev, ok := before[rel]; !ok || prev != mt {
+				newFiles = append(newFiles, "out/"+rel)
+			}
 		}
+		sort.Strings(newFiles)
 	}
-	sort.Strings(newFiles)
 
 	res := SandboxExecResult{
 		ExitCode:  raw.ExitCode,
@@ -1127,114 +906,52 @@ func (m *SandboxManager) runContainerCommand(
 	return res, nil
 }
 
-func prepareSandboxCommand(workDir string, req SandboxExecRequest) (cmdArgs []string, cleanup func(), err error) {
+func prepareLocalSandboxCommand(stateRoot string, cfg SandboxConfig, workDir string, req SandboxExecRequest) (cmdArgs []string, cleanup func(), err error) {
 	if script := strings.TrimSpace(req.Script); script != "" {
 		lang := strings.ToLower(cmp.Or(strings.TrimSpace(req.Lang), "python"))
 		var ext, interp, subcmd string
 		switch lang {
 		case "python", "python3":
-			ext, interp = ".py", "python3"
+			ext = ".py"
+			interp = ResolvePythonBinary(stateRoot, cfg.PythonBin)
+			if interp == "" {
+				return nil, nil, newErr("python3 binary not found; run `fleet assistant user update` to install the Python environment", http.StatusServiceUnavailable)
+			}
 		case "sh", "bash":
-			ext, interp = ".sh", "sh"
+			ext, interp = ".sh", "/bin/sh"
 		case "ts", "typescript", "js", "javascript":
-			ext, interp, subcmd = ".ts", "bun", "run"
+			ext, subcmd = ".ts", "run"
+			interp = ResolveBunBinary(cfg.BunBin)
+			if interp == "" {
+				return nil, nil, newErr("bun binary not found; install bun for TypeScript Code Mode", http.StatusServiceUnavailable)
+			}
 		default:
 			return nil, nil, newErr(fmt.Sprintf("unsupported script lang %q (use python, ts, or sh)", req.Lang), http.StatusBadRequest)
 		}
+		resolvedWork := workDir
+		if rw, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+			resolvedWork = rw
+		}
 		name := ".fleet_run_" + randomScriptTag() + ext
-		hostScript := filepath.Join(workDir, name)
+		hostScript := filepath.Join(resolvedWork, name)
 		if wErr := os.WriteFile(hostScript, []byte(req.Script), 0o644); wErr != nil {
 			return nil, nil, wErr
 		}
 		if subcmd != "" {
-			return []string{interp, subcmd, "/work/" + name}, func() { _ = os.Remove(hostScript) }, nil
+			return []string{interp, subcmd, hostScript}, func() { _ = os.Remove(hostScript) }, nil
 		}
-		return []string{interp, "/work/" + name}, func() { _ = os.Remove(hostScript) }, nil
+		return []string{interp, hostScript}, func() { _ = os.Remove(hostScript) }, nil
 	}
 	command := strings.TrimSpace(req.Command)
 	if command == "" {
 		return nil, nil, newErr("either script or command is required", http.StatusBadRequest)
 	}
-	return []string{"sh", "-c", command}, nil, nil
+	return []string{"/bin/sh", "-c", command}, nil, nil
 }
 
-// BuildImages ensures the offline network exists and builds a single-stage sandbox OCI image with BuildKit layer caching.
-func (m *SandboxManager) BuildImages(ctx context.Context, cfg SandboxConfig, rebuildBase bool) (SandboxBuildResult, error) {
-	norm := normalizeSandboxConfig(cfg)
-	if err := validateSandboxPackages(norm); err != nil {
-		return SandboxBuildResult{}, err
-	}
-	if err := m.runner.SystemStatus(ctx); err != nil {
-		return SandboxBuildResult{}, err
-	}
-	if _, err := m.runner.EnsureNetwork(ctx, norm.Network, DefaultSandboxSubnet); err != nil {
-		return SandboxBuildResult{}, err
-	}
-	if err := os.MkdirAll(m.rootDir, 0o755); err != nil {
-		return SandboxBuildResult{}, err
-	}
-	tmpDir, err := os.MkdirTemp(m.rootDir, ".build-*")
-	if err != nil {
-		return SandboxBuildResult{}, err
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	cfBody, err := RenderCustomContainerfile("", norm.Profiles, norm.ExtraAptPackages, norm.ExtraPipPackages)
-	if err != nil {
-		return SandboxBuildResult{}, err
-	}
-	cfPath := filepath.Join(tmpDir, "Containerfile")
-	if err := os.WriteFile(cfPath, []byte(cfBody), 0o644); err != nil {
-		return SandboxBuildResult{}, err
-	}
-	buildMemMB := max(norm.MemoryMB, 4096)
-	if len(norm.Profiles) > 0 {
-		for _, p := range norm.Profiles {
-			if p == "browser" || p == "office" {
-				buildMemMB = max(buildMemMB, 6144)
-				break
-			}
-		}
-	}
-	if _, err := m.runner.BuildImage(ctx, norm.Image, cfPath, tmpDir, max(norm.CPUs, 4), buildMemMB, rebuildBase); err != nil {
-		return SandboxBuildResult{}, err
-	}
-
-	m.mu.Lock()
-	var toStop []string
-	for chID, act := range m.active {
-		toStop = append(toStop, act.containerName)
-		delete(m.active, chID)
-	}
-	m.mu.Unlock()
-	for _, cName := range toStop {
-		_ = m.runner.StopRemoveContainer(ctx, cName)
-	}
-
-	return SandboxBuildResult{
-		BaseImage:        defaultSandboxUpstreamOS,
-		Image:            norm.Image,
-		Network:          norm.Network,
-		BaseRebuilt:      rebuildBase,
-		Profiles:         append([]string(nil), norm.Profiles...),
-		ExtraAptPackages: append([]string(nil), norm.ExtraAptPackages...),
-		ExtraPipPackages: append([]string(nil), norm.ExtraPipPackages...),
-	}, nil
-}
-
-// Reset stops/removes any active container for channelID and optionally clears /work/out and temp files.
-func (m *SandboxManager) Reset(ctx context.Context, channelID string, clearOutput bool) error {
+// Reset optionally clears /work/out for channelID.
+func (m *SandboxManager) Reset(_ context.Context, channelID string, clearOutput bool) error {
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
-	cName := "fleet-sb-" + SanitizeFileName(channelID)
-
-	m.mu.Lock()
-	if act, ok := m.active[channelID]; ok {
-		cName = act.containerName
-		delete(m.active, channelID)
-	}
-	m.mu.Unlock()
-
-	_ = m.runner.StopRemoveContainer(ctx, cName)
 	if clearOutput {
 		workDir, err := m.WorkDir(channelID)
 		if err != nil {
@@ -1249,40 +966,8 @@ func (m *SandboxManager) Reset(ctx context.Context, channelID string, clearOutpu
 	return nil
 }
 
-// ReapIdle stops and removes active sandbox containers when idle for >= idleMinutes.
-func (m *SandboxManager) ReapIdle(ctx context.Context, idleMinutes int) {
-	if idleMinutes <= 0 {
-		idleMinutes = DefaultSandboxIdleMinutes
-	}
-	threshold := time.Duration(idleMinutes) * time.Minute
-	m.mu.Lock()
-	var expired []string
-	for chID, act := range m.active {
-		if act.inFlight > 0 || time.Since(act.lastUsed) < threshold {
-			continue
-		}
-		expired = append(expired, act.containerName)
-		delete(m.active, chID)
-	}
-	m.mu.Unlock()
-	for _, cName := range expired {
-		_ = m.runner.StopRemoveContainer(ctx, cName)
-	}
-}
-
-// Close stops and removes all active sandbox containers during shutdown.
-func (m *SandboxManager) Close(ctx context.Context) {
-	m.mu.Lock()
-	var toStop []string
-	for chID, act := range m.active {
-		toStop = append(toStop, act.containerName)
-		delete(m.active, chID)
-	}
-	m.mu.Unlock()
-	for _, cName := range toStop {
-		_ = m.runner.StopRemoveContainer(ctx, cName)
-	}
-}
+// Close is a no-op retained for lifecycle parity during engine shutdown.
+func (m *SandboxManager) Close(_ context.Context) {}
 
 type pruneChannelTarget struct {
 	metaKey string

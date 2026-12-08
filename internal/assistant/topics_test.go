@@ -121,9 +121,9 @@ func TestTopicDollarSlugParsingAndSafety(t *testing.T) {
 }
 
 func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
-	if maxConcurrentWorkers != 8 || maxParallelToolCalls != 12 || maxConcurrentLocalCompute != 2 || DefaultSandboxMaxActive != 3 {
-		t.Fatalf("unexpected concurrency defaults: workers=%d tools=%d local=%d sandbox=%d",
-			maxConcurrentWorkers, maxParallelToolCalls, maxConcurrentLocalCompute, DefaultSandboxMaxActive)
+	if maxConcurrentWorkers != 8 || maxParallelToolCalls != 12 || maxConcurrentLocalCompute != 2 {
+		t.Fatalf("unexpected concurrency defaults: workers=%d tools=%d local=%d",
+			maxConcurrentWorkers, maxParallelToolCalls, maxConcurrentLocalCompute)
 	}
 
 	var mu sync.Mutex

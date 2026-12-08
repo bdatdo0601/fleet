@@ -40,6 +40,10 @@ type fakeDeps struct {
 	lhWorker     LighthouseWorkerStatus
 	systemHealth map[string]any
 	slackReadFn  func(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error)
+	observedCats []events.ObservedEventCategory
+	ownerPolicy  *OwnerPolicy
+	aclGrants    []POSIXPathGrant
+	aclErr       error
 }
 
 func (f *fakeDeps) LighthouseWorkerStatus() LighthouseWorkerStatus {
@@ -295,6 +299,41 @@ func (f *fakeDeps) SlackRead(ctx context.Context, account, channel, threadTS, qu
 func (f *fakeDeps) SlackSend(_ context.Context, _, channel, text, _ string) (any, error) {
 	f.sentSlack = append(f.sentSlack, channel+":"+text)
 	return map[string]any{"ok": true, "channel": channel}, nil
+}
+
+func (f *fakeDeps) ObservedEventCategories(_ int) ([]events.ObservedEventCategory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.observedCats != nil {
+		return append([]events.ObservedEventCategory(nil), f.observedCats...), nil
+	}
+	return nil, nil
+}
+
+func (f *fakeDeps) OwnerPolicy() (OwnerPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ownerPolicy != nil {
+		return *f.ownerPolicy, nil
+	}
+	return DefaultOwnerPolicy(), nil
+}
+
+func (f *fakeDeps) GrantHostPathACL(_ context.Context, path, mode, reason, approvalID, _, _ string) (POSIXPathGrant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.aclErr != nil {
+		return POSIXPathGrant{}, f.aclErr
+	}
+	g := POSIXPathGrant{
+		Path:      path,
+		Mode:      cmp.Or(mode, HostPathModeReadOnly),
+		Reason:    reason,
+		GrantedBy: cmp.Or(approvalID, "test"),
+		GrantedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	f.aclGrants = append(f.aclGrants, g)
+	return g, nil
 }
 
 func TestHelperMCPProcess(t *testing.T) {
@@ -3469,7 +3508,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 
 	// buildEventInboxPrompt keeps >600-char last_assistant tables up to 2400 chars.
 	longTable := "| Issue | Status |\n|---|---|\n" + strings.Repeat("| #12345 | ready |\n", 60)
-	built := buildEventInboxPrompt(events.Event{
+	built := buildEventInboxPromptWithTrust(events.Event{
 		Type: "agent.watch",
 		Payload: map[string]any{
 			"origin_trusted": true,
@@ -3480,7 +3519,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 			"new_state":      "idle",
 			"last_assistant": longTable,
 		},
-	}, "general", true)
+	}, "general", true, true)
 	if len(built) < 1100 {
 		t.Fatalf("expected buildEventInboxPrompt to preserve >600-char last_assistant, got len=%d", len(built))
 	}

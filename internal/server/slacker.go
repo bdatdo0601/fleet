@@ -117,15 +117,17 @@ func verifySlackerUpdate(ctx context.Context, fleet *core.Fleet, upd slacker.Con
 func registerSlackerRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	registerSlackerAdminRoutes(mux, fleet, route)
+	registerSlackerAdminRoutes(mux, fleet, bridge, route)
 	registerSlackerAgentRoutes(mux, fleet, route)
 }
 
 func registerSlackerAdminRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	var cfgMu sync.Mutex
@@ -191,17 +193,19 @@ func registerSlackerAdminRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("GET /v1/slacker/tracked", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/slacker/tracked", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		contexts := []slacker.TrackedContext{}
-		if fleet.Assistant != nil {
-			for _, b := range fleet.Assistant.ActiveSlackBindings() {
-				contexts = append(contexts, slacker.TrackedContext{
-					Account:     b.Account,
-					ChannelID:   b.ChannelID,
-					ChannelType: b.ChannelType,
-					ThreadTS:    b.ThreadTS,
-					RootTS:      b.RootTS,
-				})
+		if bridge != nil {
+			if bindings, err := bridge.ActiveSlackBindings(r.Context()); err == nil {
+				for _, b := range bindings {
+					contexts = append(contexts, slacker.TrackedContext{
+						Account:     b.Account,
+						ChannelID:   b.ChannelID,
+						ChannelType: b.ChannelType,
+						ThreadTS:    b.ThreadTS,
+						RootTS:      b.RootTS,
+					})
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"contexts": contexts})

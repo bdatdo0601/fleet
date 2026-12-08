@@ -55,10 +55,8 @@ func isZeroDiscordConfig(d DiscordConfig) bool {
 
 func isZeroSandboxConfig(s SandboxConfig) bool {
 	return !s.Enabled && s.CodeMode == "" && s.CodeApprovalTimeoutSec == 0 &&
-		s.Image == "" && s.BaseImage == "" && s.Network == "" &&
-		s.CPUs == 0 && s.MemoryMB == 0 && s.IdleMinutes == 0 && s.RetentionDays == nil &&
-		s.MaxFileMB == 0 && s.MaxActive == 0 && len(s.Profiles) == 0 &&
-		len(s.ExtraAptPackages) == 0 && len(s.ExtraPipPackages) == 0
+		s.RetentionDays == nil && s.MaxFileMB == 0 && s.MaxTimeoutSec == 0 &&
+		!s.UntrustedAllowNetwork && s.PythonBin == "" && s.BunBin == ""
 }
 
 func isZeroHostAccessConfig(h HostAccessConfig) bool {
@@ -266,9 +264,6 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 	if err := ValidateCodeMode(next.Sandbox.CodeMode); err != nil {
 		return ConfigView{}, err
 	}
-	if err := validateSandboxPackages(next.Sandbox); err != nil {
-		return ConfigView{}, err
-	}
 	if err := ValidateHostAccessConfig(next.HostAccess, e.stateRoot); err != nil {
 		return ConfigView{}, err
 	}
@@ -461,16 +456,6 @@ func (e *Engine) resolveRuntimeConfig(ctx context.Context) (Config, error) {
 	return cfg, nil
 }
 
-// SetOPReader overrides 1Password resolution (used by tests or custom brokers).
-func (e *Engine) SetOPReader(fn OPReaderFunc) {
-	e.opMu.Lock()
-	e.opReader = fn
-	e.opMu.Unlock()
-	if e.mcp != nil {
-		e.mcp.SetOPReader(fn)
-	}
-}
-
 func (e *Engine) getOPReader() OPReaderFunc {
 	e.opMu.RLock()
 	fn := e.opReader
@@ -654,33 +639,9 @@ func (e *Engine) TestConnection(ctx context.Context) error {
 	return err
 }
 
-// SetSandboxRunner overrides the container runtime backend (used in tests).
-func (e *Engine) SetSandboxRunner(r SandboxRunner) {
-	if e.sandbox != nil {
-		e.sandbox.setRunner(r)
-	}
-}
-
-// SetHostExecRunner overrides the Seatbelt host_exec backend (used in tests).
-func (e *Engine) SetHostExecRunner(r HostExecRunner) {
-	e.cfgMu.Lock()
-	e.hostExec = r
-	e.cfgMu.Unlock()
-}
-
-// SetSkillRegistry overrides the remote skill registry client (used in tests).
-func (e *Engine) SetSkillRegistry(r *SkillRegistry) {
-	e.cfgMu.Lock()
-	e.skills = r
-	e.cfgMu.Unlock()
-}
-
 func (e *Engine) skillRegistry() *SkillRegistry {
-	e.cfgMu.RLock()
-	r := e.skills
-	e.cfgMu.RUnlock()
-	if r != nil {
-		return r
+	if e != nil && e.Probes.SkillRegistry != nil {
+		return e.Probes.SkillRegistry
 	}
 	return NewSkillRegistry()
 }
@@ -718,15 +679,7 @@ func (e *Engine) InstallSkill(ctx context.Context, source, skill, ref, slug stri
 	return sk, bundle, nil
 }
 
-// BuildSandboxImages builds or rebuilds the sandbox OCI images and offline network.
-func (e *Engine) BuildSandboxImages(ctx context.Context, rebuildBase bool) (SandboxBuildResult, error) {
-	if e.sandbox == nil {
-		return SandboxBuildResult{}, newErr("sandbox unavailable", http.StatusServiceUnavailable)
-	}
-	return e.sandbox.BuildImages(ctx, e.Config().Sandbox, rebuildBase)
-}
-
-// ResetSandbox stops/removes the channel sandbox container and optionally clears /work/out.
+// ResetSandbox clears the channel workspace directory and optionally clears /work/out.
 func (e *Engine) ResetSandbox(ctx context.Context, channelID string, clearOutput bool) error {
 	if e.sandbox == nil {
 		return newErr("sandbox unavailable", http.StatusServiceUnavailable)

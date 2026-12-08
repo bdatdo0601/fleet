@@ -1072,12 +1072,14 @@ func (e *Engine) evaluateAndDispatchNotifyJobsForEvent(ctx context.Context, cfg 
 		return true
 	}
 
+	trusted := e.isEventTrusted(ev)
 	payload := map[string]any{
 		"event_id":              ev.ID,
 		"event_type":            ev.Type,
 		"subject":               ev.Subject,
 		"matched_notify_jobs":   matched,
 		"critical_system_alert": isCriticalSystemEvent(ev),
+		"untrusted_event":       !trusted,
 		"prompt":                buildNotifyJobEventPrompt(ev, matched, chID),
 	}
 	e.attachEventBindings(topicID, ev, payload)

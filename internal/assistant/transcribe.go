@@ -46,11 +46,18 @@ type AudioTranscriber interface {
 }
 
 // LocalWhisperTranscriber transcribes audio locally using ffmpeg + whisper-cli (whisper.cpp).
-type LocalWhisperTranscriber struct{}
+type LocalWhisperTranscriber struct {
+	stateRoot string
+}
 
 // NewLocalWhisperTranscriber constructs a LocalWhisperTranscriber.
 func NewLocalWhisperTranscriber() *LocalWhisperTranscriber {
 	return &LocalWhisperTranscriber{}
+}
+
+// NewLocalWhisperTranscriberForState constructs a LocalWhisperTranscriber that probes stateRoot/models first.
+func NewLocalWhisperTranscriberForState(stateRoot string) *LocalWhisperTranscriber {
+	return &LocalWhisperTranscriber{stateRoot: strings.TrimSpace(stateRoot)}
 }
 
 func findExecutable(names, candidates []string) string {
@@ -124,6 +131,17 @@ func (t *LocalWhisperTranscriber) ResolveModelPath(configured string) string {
 		return ""
 	}
 	var cands []string
+	if t.stateRoot != "" {
+		cands = append(cands,
+			filepath.Join(t.stateRoot, "models", "ggml-large-v3-turbo-q5_0.bin"),
+			filepath.Join(t.stateRoot, "models", "ggml-large-v3-turbo.bin"),
+			filepath.Join(t.stateRoot, "models", "ggml-base.en.bin"),
+		)
+		if matches, err := filepath.Glob(filepath.Join(t.stateRoot, "models", "*.bin")); err == nil && len(matches) > 0 {
+			sort.Strings(matches)
+			cands = append(cands, matches...)
+		}
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cands = append(cands,
 			filepath.Join(home, ".fleet", "models", "ggml-large-v3-turbo-q5_0.bin"),
@@ -160,7 +178,7 @@ func (t *LocalWhisperTranscriber) Transcribe(ctx context.Context, cfg Transcribe
 	}
 	modelPath := t.ResolveModelPath(cfg.ModelPath)
 	if modelPath == "" {
-		return "", newErr("whisper model file not found (set transcribe.model_path or place ggml-large-v3-turbo-q5_0.bin in ~/.fleet/models/)", http.StatusFailedDependency)
+		return "", newErr("whisper model file not found (set transcribe.model_path or place ggml-large-v3-turbo-q5_0.bin in models/)", http.StatusFailedDependency)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -199,4 +217,16 @@ func (t *LocalWhisperTranscriber) Transcribe(ctx context.Context, cfg Transcribe
 		return "", nil
 	}
 	return text, nil
+}
+
+func truncateTailText(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return "..." + string(runes[len(runes)-maxLen:])
 }

@@ -10,11 +10,11 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-func requirePersonalCaller(fleet *core.Fleet, c *registry.Device) error {
+func requirePersonalCaller(eng *assistant.Engine, c *registry.Device) error {
 	if !core.IsPersonalDevice(c) {
 		return &core.FleetError{Msg: "personal profile required; device is configured as work", Status: http.StatusForbidden}
 	}
-	if fleet.Assistant == nil {
+	if eng == nil {
 		return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
 	}
 	return nil
@@ -22,14 +22,14 @@ func requirePersonalCaller(fleet *core.Fleet, c *registry.Device) error {
 
 func registerPersonalRoutes(
 	mux *http.ServeMux,
-	fleet *core.Fleet,
+	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/personal/mcp/tools", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
-		list := fleet.Assistant.ListPersonalMCPTools(r.Context())
+		list := eng.ListPersonalMCPTools(r.Context())
 		type toolDTO struct {
 			FullName        string         `json:"full_name"`
 			ServerName      string         `json:"server_name"`
@@ -54,7 +54,7 @@ func registerPersonalRoutes(
 	}))
 
 	mux.HandleFunc("POST /v1/personal/mcp/call", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
 		var req struct {
@@ -69,7 +69,7 @@ func registerPersonalRoutes(
 		if fullName == "" {
 			return &core.FleetError{Msg: "tool name is required", Status: http.StatusBadRequest}
 		}
-		res, err := fleet.Assistant.CallPersonalMCPTool(r.Context(), c.Name, fullName, req.Arguments)
+		res, err := eng.CallPersonalMCPTool(r.Context(), c.Name, fullName, req.Arguments)
 		if err != nil {
 			return err
 		}
@@ -78,11 +78,11 @@ func registerPersonalRoutes(
 	}))
 
 	mux.HandleFunc("GET /v1/personal/vault/search", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
 		q := r.URL.Query()
-		res, err := fleet.Assistant.PersonalVaultSearch(r.Context(), cmp.Or(q.Get("q"), q.Get("query")), q.Get("vault"), queryInt(r, "limit"))
+		res, err := eng.PersonalVaultSearch(r.Context(), cmp.Or(q.Get("q"), q.Get("query")), q.Get("vault"), queryInt(r, "limit"))
 		if err != nil {
 			return err
 		}
@@ -91,11 +91,11 @@ func registerPersonalRoutes(
 	}))
 
 	mux.HandleFunc("GET /v1/personal/vault/read", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
 		q := r.URL.Query()
-		res, err := fleet.Assistant.PersonalVaultRead(q.Get("vault"), q.Get("path"))
+		res, err := eng.PersonalVaultRead(q.Get("vault"), q.Get("path"))
 		if err != nil {
 			return err
 		}
@@ -104,7 +104,7 @@ func registerPersonalRoutes(
 	}))
 
 	mux.HandleFunc("POST /v1/personal/vault/capture", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
 		var req struct {
@@ -116,7 +116,7 @@ func registerPersonalRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		res, err := fleet.Assistant.PersonalVaultCapture(r.Context(), req.Vault, req.Path, req.Content, req.Append)
+		res, err := eng.PersonalVaultCapture(r.Context(), req.Vault, req.Path, req.Content, req.Append)
 		if err != nil {
 			return err
 		}
@@ -124,24 +124,24 @@ func registerPersonalRoutes(
 		return nil
 	}))
 
-	registerPersonalLocationRoutes(mux, fleet, route)
+	registerPersonalLocationRoutes(mux, eng, route)
 }
 
 func registerPersonalLocationRoutes(
 	mux *http.ServeMux,
-	fleet *core.Fleet,
+	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/personal/location", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, fleet.Assistant.ResolveUserLocation(nil))
+		writeJSON(w, http.StatusOK, eng.ResolveUserLocation(nil))
 		return nil
 	}))
 
 	mux.HandleFunc("POST /v1/personal/location", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
 		var req assistant.UserLocation
@@ -152,7 +152,7 @@ func registerPersonalLocationRoutes(
 			req.Device = c.Name
 		}
 		req.Source = cmp.Or(strings.TrimSpace(req.Source), "personal_api")
-		res, err := fleet.Assistant.SetUserLocation(r.Context(), req)
+		res, err := eng.SetUserLocation(r.Context(), req)
 		if err != nil {
 			return err
 		}
@@ -161,10 +161,10 @@ func registerPersonalLocationRoutes(
 	}))
 
 	mux.HandleFunc("DELETE /v1/personal/location", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(fleet, c); err != nil {
+		if err := requirePersonalCaller(eng, c); err != nil {
 			return err
 		}
-		res, err := fleet.Assistant.ClearUserLocation()
+		res, err := eng.ClearUserLocation()
 		if err != nil {
 			return err
 		}

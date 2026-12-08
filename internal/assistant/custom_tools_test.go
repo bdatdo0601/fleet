@@ -387,9 +387,9 @@ func TestMinimalPromptSelfModParityAndFrontierRouting(t *testing.T) {
 	for _, sp := range eng.buildToolSpecsForMode(t.Context(), "general", "", "") {
 		topNames = append(topNames, sp.Function.Name)
 	}
-	wantOnly := []string{"tools_search", "tools_info", "code_exec", "sandbox_install_packages", "sandbox_reset"}
+	wantOnly := []string{"tools_search", "tools_info", "code_exec", "sandbox_reset"}
 	if !slices.Equal(topNames, wantOnly) {
-		t.Fatalf("expected exact 5 code_only tools, got %v", topNames)
+		t.Fatalf("expected exact 4 code_only tools, got %v", topNames)
 	}
 
 	// Verify routeInteractiveChat sends upgraded needs_frontier criteria covering self-config / custom tool authoring.

@@ -143,13 +143,13 @@ var builtInToolDefs = []builtInToolDef{
 
 	// Host access
 	{Name: "host_exec", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host", SummarizeArgs: summarizeExecToolArgsOpt},
+	{Name: "host_request_path_access", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host"},
 	{Name: "host_list_dir", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "host"},
 	{Name: "host_read_file", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "host", SummarizeArgs: summarizeFileToolArgs},
 	{Name: "host_edit_file", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host", SummarizeArgs: summarizeFileToolArgs},
 	{Name: "host_write_file", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host", SummarizeArgs: summarizeFileToolArgs},
 
 	// Sandbox
-	{Name: "sandbox_install_packages", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "sandbox", DirectOnly: true},
 	{Name: "sandbox_reset", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "sandbox", DirectOnly: true},
 	{Name: "sandbox_exec", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "sandbox", CodeExcluded: true, SummarizeArgs: summarizeExecToolArgsOpt},
 	{Name: "sandbox_list_files", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "sandbox"},

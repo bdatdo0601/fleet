@@ -1,6 +1,7 @@
 import { api, badge, clear, closeModal, confirmDialog, el, field, isUserActivelyViewing, openModal, sendReadReceipt, state, svgIcon, syncWebPresence, toast } from "./lib.js";
 import { buildClientContextPayload, createChatLocationController, loadLocationOptIn } from "./chat_location.js";
 import { subscribeMCPOAuthDone } from "./chat_oauth.js";
+import { openAssistantPermissionsModal } from "./chat_permissions.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
 import { openSandboxWorkspaceModal } from "./chat_workspace.js";
 import {
@@ -526,6 +527,23 @@ export async function renderChat(main, ctx, sub) {
     el("span", { text: "Work Files" }),
     workMenuCount,
   );
+  const permissionsMenuItem = el(
+    "button",
+    {
+      type: "button",
+      className: "chat-more-item",
+      role: "menuitem",
+      onclick: () => {
+        closeMoreMenu();
+        void openAssistantPermissionsModal(() => ctx.refresh());
+      },
+    },
+    svgIcon(
+      ["M12 2l7 4v6c0 5-3.5 9.7-7 11-3.5-1.3-7-6-7-11V6l7-4z"],
+      "chat-topbar-icon",
+    ),
+    el("span", { text: "Permissions & Trust" }),
+  );
   const settingsMenuItem = el(
     "button",
     {
@@ -558,6 +576,7 @@ export async function renderChat(main, ctx, sub) {
     el("div", { className: `chat-more-section${isEventsFeed ? " hidden" : ""}` }, el("div", { className: "chat-more-label", text: "Details" }), detailSelect),
     el("div", { className: `chat-more-divider${isEventsFeed ? " hidden" : ""}` }),
     workMenuItem,
+    permissionsMenuItem,
     settingsMenuItem,
   );
   const moreWrap = el("div", { className: "chat-more-wrap" }, moreBtn, moreMenuEl);
@@ -682,29 +701,32 @@ export async function renderChat(main, ctx, sub) {
     syncStatusBarVisibility();
   };
 
-  const updateHostExecGrantPill = (grant, legacyHostGrant = null) => {
-    const active = grant || legacyHostGrant;
-    if (!active) {
+  let activeAuthGrants = [];
+  const updateHostExecGrantPill = (grant, legacyHostGrant = null, grantsList = null) => {
+    const list = Array.isArray(grantsList) && grantsList.length > 0 ? grantsList : grant ? [grant] : legacyHostGrant ? [legacyHostGrant] : [];
+    activeAuthGrants = list;
+    if (list.length === 0) {
       hostExecGrantPill.classList.add("hidden");
       hostExecGrantPill.textContent = "";
       syncStatusBarVisibility();
       return;
     }
-    let scopeLabel = active.mode || "session";
+    const primary = list[0];
+    let scopeLabel = primary.mode || "session";
     if (scopeLabel === "session") {
       scopeLabel = "Session";
     } else if (scopeLabel === "topic") {
       scopeLabel = "Topic";
-    } else if (active.expires_at) {
-      const remMin = Math.max(1, Math.ceil((Date.parse(active.expires_at) - Date.now()) / 60000));
+    } else if (primary.expires_at) {
+      const remMin = Math.max(1, Math.ceil((Date.parse(primary.expires_at) - Date.now()) / 60000));
       scopeLabel = Number.isFinite(remMin) ? `${remMin}m left` : scopeLabel.replace("ttl_", "");
     } else {
       scopeLabel = scopeLabel.replace("ttl_", "");
     }
-    const prefix = grant ? "Full Auth" : "Host Exec";
-    const purposePart = active.purpose ? `: ${active.purpose}` : "";
-    hostExecGrantPill.title = `Active ${prefix} grant${purposePart} — click to revoke`;
-    hostExecGrantPill.textContent = `${prefix} · ${scopeLabel} ×`;
+    const domainTag = list.length > 1 ? `${list.length} domains` : primary.domain || (legacyHostGrant ? "host" : "auth");
+    const purposePart = primary.purpose ? `: ${primary.purpose}` : "";
+    hostExecGrantPill.title = `Active ${domainTag} grant${purposePart} — click to revoke`;
+    hostExecGrantPill.textContent = `Auth (${domainTag}) · ${scopeLabel} ×`;
     hostExecGrantPill.classList.remove("hidden");
     syncStatusBarVisibility();
   };
@@ -1273,10 +1295,11 @@ export async function renderChat(main, ctx, sub) {
       try {
         await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant`, {
           topic_id: grantTopicID,
+          domain: grantCmd.domain || "vault",
           mode: grantCmd.mode,
           purpose: grantCmd.purpose || "manual slash grant",
         });
-        toast(`Full authorization granted (${grantCmd.mode})`, "ok");
+        toast(`Domain authorization granted (${grantCmd.domain || "vault"} · ${grantCmd.mode})`, "ok");
         await loadChannelData();
       } catch (err) {
         toast((err && err.message) || "Failed to activate grant", "error");
@@ -1291,7 +1314,7 @@ export async function renderChat(main, ctx, sub) {
       try {
         const q = revokeTopicID ? `?topic_id=${encodeURIComponent(revokeTopicID)}` : "";
         await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant${q}`);
-        toast("Full authorization grant revoked", "info");
+        toast("Domain authorization grant revoked", "info");
         await loadChannelData();
       } catch (err) {
         toast((err && err.message) || "Failed to revoke grant", "error");
@@ -1530,7 +1553,7 @@ export async function renderChat(main, ctx, sub) {
       syncFocusAndDrawerUI();
       syncModelSelectForActiveView();
       updateGrantPill(msgRes.grant || null);
-      updateHostExecGrantPill(msgRes.auth_grant || null, msgRes.host_exec_grant || null);
+      updateHostExecGrantPill(msgRes.auth_grant || null, msgRes.host_exec_grant || null, msgRes.auth_grants || null);
       lastLoadedMsgs = msgRes.messages || [];
       for (const m of lastLoadedMsgs) {
         if (m && typeof m.id === "number") {
@@ -1728,9 +1751,16 @@ export async function renderChat(main, ctx, sub) {
   });
   hostExecGrantPill.addEventListener("click", async () => {
     try {
-      const q = focusedTopicID ? `?topic_id=${encodeURIComponent(focusedTopicID)}` : "";
-      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant${q}`);
-      toast("Full authorization grant revoked", "info");
+      const params = new URLSearchParams();
+      if (focusedTopicID) {
+        params.set("topic_id", focusedTopicID);
+      }
+      if (activeAuthGrants.length === 1 && activeAuthGrants[0] && activeAuthGrants[0].domain) {
+        params.set("domain", activeAuthGrants[0].domain);
+      }
+      const qs = params.toString();
+      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant${qs ? `?${qs}` : ""}`);
+      toast("Domain authorization grant revoked", "info");
       await loadChannelData();
     } catch (err) {
       toast(err.message, "error");

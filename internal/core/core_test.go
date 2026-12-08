@@ -953,7 +953,7 @@ func TestAssistantDepsMemorySearchScopeAll(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deps := &assistantDeps{fleet: f}
+	deps := NewAssistantDeps(f)
 	res, err := deps.MemorySearch("spawn merge", "all", "", "", 5)
 	if err != nil {
 		t.Fatalf("MemorySearch(scope=all) failed: %v", err)

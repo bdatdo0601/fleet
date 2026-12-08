@@ -100,6 +100,11 @@ func restartAndVerifyLighthouse(opts LighthouseUpdateOpts, targetBin, prevBin, o
 				daemonErrs = append(daemonErrs, fmt.Errorf("edge daemon: %w", err))
 			}
 		}
+		if LaunchdLoaded(paths.AssistantLabel) {
+			if err := InstallAssistantDaemon(targetBin, paths.DefaultAssistantUser, "", ""); err != nil {
+				daemonErrs = append(daemonErrs, fmt.Errorf("assistant daemon: %w", err))
+			}
+		}
 	}
 	if !opts.SkipDaemonControl || opts.HealthcheckFn != nil {
 		localAPI := cmp.Or(opts.LocalAPI, fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()))

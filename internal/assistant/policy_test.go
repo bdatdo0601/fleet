@@ -1,0 +1,132 @@
+package assistant
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+)
+
+func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
+	rules := []EventTrustRule{
+		{Source: "slack", Type: "*", Trust: "untrusted"},
+		{Source: "slack:socket:*", Type: "slack.dm", Trust: "untrusted"},
+		{Source: "slack:socket:*", Type: "slack.dm", Actor: "U12345", Trust: "trusted"},
+		{Source: "github:webhook", Type: "github.push", Trust: "trusted"},
+	}
+
+	dmOwner := events.Event{Source: "slack:socket:personal", Type: "slack.dm", Actor: "U12345"}
+	if tr, _ := EvaluateEventTrust(rules, dmOwner, nil); !tr {
+		t.Fatalf("expected actor-specific rule to trust owner Slack DM")
+	}
+
+	dmOther := events.Event{Source: "slack:socket:personal", Type: "slack.dm", Actor: "U99999"}
+	if tr, _ := EvaluateEventTrust(rules, dmOther, nil); tr {
+		t.Fatalf("expected non-matching actor Slack DM to remain untrusted")
+	}
+
+	ghPush := events.Event{Source: "github:webhook", Type: "github.push"}
+	if tr, _ := EvaluateEventTrust(rules, ghPush, nil); !tr {
+		t.Fatalf("expected explicit github.push rule to be trusted")
+	}
+
+	internalEv := events.Event{Source: "infra", Type: "infra.tls_renewed"}
+	if tr, _ := EvaluateEventTrust(rules, internalEv, nil); !tr {
+		t.Fatalf("expected built-in internal infra.* event to be trusted")
+	}
+
+	trustedAgent := events.Event{
+		Source:  "agents",
+		Type:    "agent.watch",
+		Payload: map[string]any{"origin_trusted": true},
+	}
+	if tr, _ := EvaluateEventTrust(rules, trustedAgent, nil); !tr {
+		t.Fatalf("expected origin_trusted=true agent.watch to be trusted")
+	}
+	untrustedAgent := events.Event{
+		Source:  "agents",
+		Type:    "agent.watch",
+		Payload: map[string]any{"origin_trusted": false},
+	}
+	if tr, _ := EvaluateEventTrust(rules, untrustedAgent, nil); tr {
+		t.Fatalf("expected origin_trusted=false agent.watch to be untrusted")
+	}
+
+	if EvaluateBatchTrust(rules, []events.Event{dmOwner, ghPush}, nil) != true {
+		t.Fatalf("expected batch of all-trusted events to be trusted")
+	}
+	if EvaluateBatchTrust(rules, []events.Event{dmOwner, dmOther}, nil) != false {
+		t.Fatalf("expected mixed batch containing one untrusted event to fail closed")
+	}
+	if EvaluateBatchTrust(rules, nil, nil) != false {
+		t.Fatalf("expected empty batch to fail closed")
+	}
+}
+
+func TestApprovalTicketSignerVerifyConsumeTamperExpiry(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	signer := NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
+	signer.nowFn = func() time.Time { return now }
+
+	args := `{"argv":["ls","-la"]}`
+	ticket := signer.Sign("apr-1", "host_exec", args, 60*time.Second)
+	if ticket == "" {
+		t.Fatalf("expected non-empty ticket")
+	}
+
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_exec", `{"argv":["rm","-rf","/"]}`); err == nil {
+		t.Fatalf("expected tampered args to fail verification")
+	}
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_acl_grant", args); err == nil {
+		t.Fatalf("expected wrong action to fail verification")
+	}
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_exec", args); err != nil {
+		t.Fatalf("expected valid ticket verification to pass: %v", err)
+	}
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_exec", args); err == nil {
+		t.Fatalf("expected replay of consumed ticket to fail")
+	}
+
+	expiredTicket := signer.Sign("apr-2", "host_exec", args, 5*time.Second)
+	now = now.Add(10 * time.Second)
+	if err := signer.VerifyAndConsume(expiredTicket, "apr-2", "host_exec", args); err == nil {
+		t.Fatalf("expected expired ticket to fail")
+	}
+}
+
+func TestOwnerPolicyRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	pol := DefaultOwnerPolicy()
+	pol.UntrustedAllowNetwork = true
+	pol.EventTrust = UpsertEventTrustRule(pol.EventTrust, EventTrustRule{
+		Source: "github:webhook",
+		Type:   "github.pr.review_requested",
+		Trust:  "trusted",
+		Note:   "approved",
+	}, false)
+	if err := SaveOwnerPolicy(dir, pol); err != nil {
+		t.Fatalf("SaveOwnerPolicy: %v", err)
+	}
+	loadedPol, err := LoadOwnerPolicy(dir)
+	if err != nil {
+		t.Fatalf("LoadOwnerPolicy: %v", err)
+	}
+	if !loadedPol.UntrustedAllowNetwork || len(loadedPol.EventTrust) != 1 || loadedPol.Capabilities.OwnerHostExec {
+		t.Fatalf("unexpected loaded policy: %+v", loadedPol)
+	}
+
+	secPath := filepath.Join(dir, "admin.token")
+	tok1, err := EnsureSecretFile(secPath, 0o600, nil, nil)
+	if err != nil || len(tok1) != 64 {
+		t.Fatalf("EnsureSecretFile: tok=%q err=%v", tok1, err)
+	}
+	tok2, err := EnsureSecretFile(secPath, 0o600, nil, nil)
+	if err != nil || tok1 != tok2 {
+		t.Fatalf("EnsureSecretFile idempotency failed: %q != %q (%v)", tok1, tok2, err)
+	}
+	if info, statErr := os.Stat(secPath); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected secret file mode: %v %v", info.Mode(), statErr)
+	}
+}

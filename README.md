@@ -57,7 +57,7 @@ into it from anywhere. No third-party servers are involved.
 | Any Mac | `fleet usage [--cached\|--local] [--json] [--harness H]` | Shows quota windows and usage status across `claude`, `codex`, and `antigravity` |
 | Any Mac | `fleet session <setup\|claude\|agy\|codex> ...` | Manages persistent Rex/tmux/app agent sessions (`start`, `start-attach`, `start-task`, `resume`, `attach`, `list`, `kill`, `kill-all`, `upgrade`) |
 | Any Mac / Admin | `fleet events [ls\|tail\|emit\|inbox-deploy\|inbox-policy\|inbox-configure\|inbox-status]` | Queries, streams, or emits authoritative Fleet Event Bus events and manages the SQS webhook inbox |
-| Lighthouse / Any Mac | `fleet assistant <setup\|doctor\|status\|ask\|approvals\|approve\|deny\|timers\|sandbox-*\|node-install\|mcp-*>` | Manages the always-on lighthouse assistant, Obsidian skills, HITL approvals, micro-VM sandbox, and external MCP OAuth |
+| Lighthouse / Any Mac | `fleet assistant <user\|serve\|open\|setup\|doctor\|status\|ask\|approvals\|approve\|deny\|timers\|sandbox-reset\|node-install\|mcp-*>` | Provisions the isolated `fleet-assistant` OS user space, runs the assistant daemon, opens local auth URLs, and manages Obsidian skills, HITL approvals, and MCP OAuth |
 | Lighthouse / Any Mac | `fleet slacker <manifest\|setup\|listen\|worker\|...>` | Lighthouse-hosted Slack Socket Mode reaction dispatcher and per-Mac pull workers |
 | Any Mac / Admin | `fleet memory ...` | Manages shared agent memory (`ls`, `search`, `set`, `import`, `promote`, `review`, `curator setup`) |
 | Any Mac | `fleet mcp status\|install\|uninstall\|serve` | Checks or manages MCP + lifecycle hook configs for installed agent harnesses, or runs the `stdio` MCP server |
@@ -65,7 +65,7 @@ into it from anywhere. No third-party servers are involved.
 | Any Mac | `fleet version` | Prints the compiled binary version, git commit, and platform |
 
 **Design docs:**
-- [Always-On Assistant Design](docs/assistant-design.md) — sleep-wake assistant architecture, System 1/2 routing, Obsidian vault skills, Apple `container` micro-VM sandbox, Event Bus, and proactive ingestion
+- [Always-On Assistant Design](docs/assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Obsidian vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
 - [Chat Sessions Drawer Design](docs/chat-sessions-drawer-design.md) — unified `Topics | Sessions` drawer in `#chat` and ACP-shaped session projection/control over `/v1/node/ws`
 - [Durable Turns Design](docs/durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
 
@@ -287,6 +287,22 @@ To install the Web UI as a PWA on macOS and iOS/iPadOS, browsers require `https:
 3. **Sync Macs:** `fleet sync` automatically manages `/etc/resolver/fleet.example.com -> 10.213.0.1` on every Mac, so `fleet.example.com` and `<device>.fleet.example.com` resolve over Nebula even on networks with DNS-rebinding protection.
 4. **Install PWA on iPhone/iPad/Mac:** Connect Mobile Nebula (optionally configure DNS `10.213.0.1` / match domain `fleet.example.com` if on a DNS-rebinding network), open `https://fleet.example.com/` in Safari or Chrome, and choose **Add to Home Screen** / **Install Fleet**.
 5. **Inspect or renew anytime:** `fleet tls status`, `fleet tls renew [--force]`, or `fleet tls disable`.
+
+## Always-On Assistant OS User Space (`fleet assistant user`)
+
+On the lighthouse, the always-on assistant runs in its own unprivileged macOS user space (`fleet-assistant`, state in `~fleet-assistant/.fleet-assistant/`) separate from the owner's `fleet serve` daemon:
+
+- **Provision & onboard on the lighthouse:**
+  ```sh
+  fleet assistant user create --obsidian-vault ~/Documents/Vault   # creates fleet-assistant user, Python venv, LaunchDaemon, and vault ACL
+  fleet assistant user status [--json]                             # inspect OS user, shared sockets, tokens, venv, and ACL grants
+  fleet assistant user grant-path ~/Projects/notes --mode read_write
+  fleet assistant user revoke-path ~/Projects/notes
+  fleet assistant user update                                      # repair permissions, Python packages, and LaunchDaemons
+  fleet assistant user remove --yes [--purge]                      # unload daemons, revoke POSIX ACLs, and delete OS user
+  ```
+- **Hardened local boundary & secrets:** `fleet serve` holds `~/.fleet/admin.token`, `op-service-account.token`, `assistant-approval.key`, and `assistant-rpc.token` (`0600`), resolves `op://` secrets strictly in memory over `fleet-rpc.sock` (`0660`), proxies assistant HTTP/SSE traffic over `assistant.sock` (`0660`), and gates loopback/`10.213.0.1` API calls behind `X-Fleet-Admin-Token` or the `fleet_admin_session` cookie (`fleet assistant open`).
+- **Native Seatbelt Code Mode & Event Trust:** Trusted turns get full assistant-workspace r/w and outbound internet by default; untrusted event turns run in ephemeral temp dirs with outbound internet blocked unless `untrusted_allow_network` is toggled on. Manage event trust rules (`Scan & Suggest (jev)`), host POSIX ACLs, active domain grants, and untrusted network access in **Permissions & Trust** (`#chat` → `•••` → **Permissions & Trust**).
 
 ## Agent sessions & `fleet node` (MCP)
 

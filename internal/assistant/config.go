@@ -54,17 +54,9 @@ const (
 	DefaultFrontierGrantIdleMinutes = 25
 	DefaultDecisionTimeoutMS        = 2000
 
-	DefaultSandboxImage           = "fleet-sandbox:latest"
-	DefaultSandboxBaseImage       = "fleet-sandbox:base"
-	DefaultSandboxNetwork         = "fleet-sandbox-offline"
-	DefaultSandboxSubnet          = "192.168.127.0/24"
-	DefaultSandboxCPUs            = 4
-	DefaultSandboxMemoryMB        = 4096
-	DefaultSandboxIdleMinutes     = 20
 	DefaultSandboxRetentionDays   = 7
 	MaxSandboxRetentionDays       = 365
 	DefaultSandboxMaxFileMB       = 50
-	DefaultSandboxMaxActive       = 3
 	DefaultSandboxMaxTimeoutSec   = 300
 	CodeModeOff                   = "off"
 	CodeModeHybrid                = "hybrid"
@@ -286,6 +278,7 @@ type EventsConfig struct {
 	WaitingDwellMinutes       int                  `json:"waiting_dwell_minutes,omitempty"`
 	EscalationCooldownMinutes int                  `json:"escalation_cooldown_minutes,omitempty"`
 	Routes                    map[string]string    `json:"routes,omitempty"`
+	TrustRules                []EventTrustRule     `json:"trust_rules,omitempty"`
 	Proactive                 EventProactiveConfig `json:"proactive,omitzero"`
 	Alerting                  AlertingConfig       `json:"alerting,omitzero"`
 	Inbox                     EventInboxConfig     `json:"inbox,omitzero"`
@@ -348,9 +341,6 @@ type VaultMount struct {
 	AutoWriteDirs []string `json:"auto_write_dirs,omitempty"`
 }
 
-// ValidSandboxProfiles lists optional heavier capability layers baked into the sandbox OCI image.
-var ValidSandboxProfiles = []string{"browser", "office", "media"}
-
 // LocalLLMConfig configures an optional local OpenAI-compatible/Ollama LLM endpoint for local/<model> routing.
 type LocalLLMConfig struct {
 	Enabled   bool   `json:"enabled"`
@@ -396,23 +386,17 @@ type TTSConfigView struct {
 	MaxChars   int     `json:"max_chars"`
 }
 
-// SandboxConfig configures the assistant's disposable Apple container micro-VM sandbox.
+// SandboxConfig configures native Seatbelt Code Mode execution inside the assistant user space.
 type SandboxConfig struct {
-	Enabled                bool     `json:"enabled"`
-	CodeMode               string   `json:"code_mode,omitempty"`
-	CodeApprovalTimeoutSec int      `json:"code_approval_timeout_sec,omitempty"`
-	Image                  string   `json:"image,omitempty"`
-	BaseImage              string   `json:"base_image,omitempty"`
-	Network                string   `json:"network,omitempty"`
-	CPUs                   int      `json:"cpus,omitempty"`
-	MemoryMB               int      `json:"memory_mb,omitempty"`
-	IdleMinutes            int      `json:"idle_minutes,omitempty"`
-	RetentionDays          *int     `json:"retention_days,omitempty"`
-	MaxFileMB              int      `json:"max_file_mb,omitempty"`
-	MaxActive              int      `json:"max_active,omitempty"`
-	Profiles               []string `json:"profiles,omitempty"`
-	ExtraAptPackages       []string `json:"extra_apt_packages,omitempty"`
-	ExtraPipPackages       []string `json:"extra_pip_packages,omitempty"`
+	Enabled                bool   `json:"enabled"`
+	UntrustedAllowNetwork  bool   `json:"untrusted_allow_network,omitempty"`
+	CodeMode               string `json:"code_mode,omitempty"`
+	CodeApprovalTimeoutSec int    `json:"code_approval_timeout_sec,omitempty"`
+	RetentionDays          *int   `json:"retention_days,omitempty"`
+	MaxTimeoutSec          int    `json:"max_timeout_sec,omitempty"`
+	MaxFileMB              int    `json:"max_file_mb,omitempty"`
+	PythonBin              string `json:"python_bin,omitempty"`
+	BunBin                 string `json:"bun_bin,omitempty"`
 }
 
 // HostPathMount configures one explicitly allowlisted host directory for scoped file/exec tools.
@@ -447,8 +431,6 @@ type LocationConfig struct {
 
 var (
 	vaultNameRE        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-	aptPkgNameRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,63}$`)
-	pipPkgSpecRE       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-\[\],<>=!~]{0,95}$`)
 	discordSnowflakeRE = regexp.MustCompile(`^[0-9]{15,22}$`)
 	airportCodeRE      = regexp.MustCompile(`^[A-Z0-9]{3,4}$`)
 )
@@ -1663,24 +1645,6 @@ func normalizeSandboxConfig(s SandboxConfig) SandboxConfig {
 	} else {
 		s.CodeApprovalTimeoutSec = min(max(s.CodeApprovalTimeoutSec, MinCodeApprovalTimeoutSec), MaxCodeApprovalTimeoutSec)
 	}
-	s.Image = cmp.Or(strings.TrimSpace(s.Image), DefaultSandboxImage)
-	s.BaseImage = cmp.Or(strings.TrimSpace(s.BaseImage), DefaultSandboxBaseImage)
-	s.Network = cmp.Or(strings.TrimSpace(s.Network), DefaultSandboxNetwork)
-	if s.CPUs <= 0 {
-		s.CPUs = DefaultSandboxCPUs
-	} else {
-		s.CPUs = min(max(s.CPUs, 1), 8)
-	}
-	if s.MemoryMB <= 0 {
-		s.MemoryMB = DefaultSandboxMemoryMB
-	} else {
-		s.MemoryMB = min(max(s.MemoryMB, 256), 8192)
-	}
-	if s.IdleMinutes <= 0 {
-		s.IdleMinutes = DefaultSandboxIdleMinutes
-	} else {
-		s.IdleMinutes = min(max(s.IdleMinutes, 1), 120)
-	}
 	days := effectiveSandboxRetentionDays(s)
 	s.RetentionDays = &days
 	if s.MaxFileMB <= 0 {
@@ -1688,20 +1652,13 @@ func normalizeSandboxConfig(s SandboxConfig) SandboxConfig {
 	} else {
 		s.MaxFileMB = min(max(s.MaxFileMB, 1), 100)
 	}
-	if s.MaxActive <= 0 {
-		s.MaxActive = DefaultSandboxMaxActive
+	if s.MaxTimeoutSec <= 0 {
+		s.MaxTimeoutSec = DefaultSandboxMaxTimeoutSec
 	} else {
-		s.MaxActive = min(max(s.MaxActive, 1), 3)
+		s.MaxTimeoutSec = min(max(s.MaxTimeoutSec, 15), 1800)
 	}
-	if len(s.Profiles) > 0 {
-		lower := make([]string, len(s.Profiles))
-		for i, p := range s.Profiles {
-			lower[i] = strings.ToLower(strings.TrimSpace(p))
-		}
-		s.Profiles = normalizeStringList(lower)
-	}
-	s.ExtraAptPackages = normalizeStringList(s.ExtraAptPackages)
-	s.ExtraPipPackages = normalizeStringList(s.ExtraPipPackages)
+	s.PythonBin = strings.TrimSpace(s.PythonBin)
+	s.BunBin = strings.TrimSpace(s.BunBin)
 	return s
 }
 
@@ -1711,63 +1668,7 @@ func copySandboxConfig(s SandboxConfig) SandboxConfig {
 		days := *cp.RetentionDays
 		cp.RetentionDays = &days
 	}
-	if len(cp.Profiles) > 0 {
-		cp.Profiles = append([]string(nil), cp.Profiles...)
-	}
-	if len(cp.ExtraAptPackages) > 0 {
-		cp.ExtraAptPackages = append([]string(nil), cp.ExtraAptPackages...)
-	}
-	if len(cp.ExtraPipPackages) > 0 {
-		cp.ExtraPipPackages = append([]string(nil), cp.ExtraPipPackages...)
-	}
 	return cp
-}
-
-// ValidateSandboxProfiles validates optional sandbox capability profile names.
-func ValidateSandboxProfiles(profiles []string) error {
-	for _, p := range profiles {
-		clean := strings.ToLower(strings.TrimSpace(p))
-		if !slices.Contains(ValidSandboxProfiles, clean) {
-			return newErr(fmt.Sprintf("invalid sandbox profile %q (valid: %s)", p, strings.Join(ValidSandboxProfiles, ", ")), http.StatusBadRequest)
-		}
-	}
-	return nil
-}
-
-// ValidateAptPackageName validates a Debian apt package name for sandbox image customization.
-func ValidateAptPackageName(pkg string) error {
-	clean := strings.TrimSpace(pkg)
-	if !aptPkgNameRE.MatchString(clean) {
-		return newErr(fmt.Sprintf("invalid apt package name %q (must match [a-z0-9][a-z0-9+.-]*)", pkg), http.StatusBadRequest)
-	}
-	return nil
-}
-
-// ValidatePipPackageSpec validates a PyPI package specifier (no URLs, VCS refs, flags, or shell metacharacters).
-func ValidatePipPackageSpec(spec string) error {
-	clean := strings.TrimSpace(spec)
-	if clean == "" || strings.HasPrefix(clean, "-") || strings.Contains(clean, "://") ||
-		strings.ContainsAny(clean, "@ \t\r\n;&|$`\\'\"") || !pipPkgSpecRE.MatchString(clean) {
-		return newErr(fmt.Sprintf("invalid pip package spec %q", spec), http.StatusBadRequest)
-	}
-	return nil
-}
-
-func validateSandboxPackages(s SandboxConfig) error {
-	if err := ValidateSandboxProfiles(s.Profiles); err != nil {
-		return err
-	}
-	for _, pkg := range s.ExtraAptPackages {
-		if err := ValidateAptPackageName(pkg); err != nil {
-			return err
-		}
-	}
-	for _, spec := range s.ExtraPipPackages {
-		if err := ValidatePipPackageSpec(spec); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func normalizeVaultMounts(mounts []VaultMount) []VaultMount {

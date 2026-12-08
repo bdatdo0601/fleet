@@ -147,6 +147,7 @@ import {
   saveLocationOptIn,
   shortLocationLabel,
 } from "./web/chat_location.js";
+import { renderPermissionsContent } from "./web/chat_permissions.js";
 import { openAssistantSettingsModal } from "./web/chat_settings.js";
 import { bucketAgentSessions, formatLiveProgressSummary, sessionCaps } from "./web/agents.js";
 import {
@@ -2433,9 +2434,25 @@ test("inbox approval actions, waiting-session buttons, and SSE/badge sync", () =
   ]);
 
   assert.deepEqual(buildApprovalCardActions({ tool_name: "host_exec" }), [
+    { label: "Approve once", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "host_request_path_access", risk_level: "host_acl_grant", web_only: true }), [
+    { label: "Approve once", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "vault_write", domain: "vault", topic_id: "top_2" }), [
     { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
-    { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
-    { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+    { label: "Allow vault (30m)", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
+    { label: "Allow vault (topic)", className: "btn btn-sm", decision: "approve", scope: "topic" },
+    { label: "Allow vault (session)", className: "btn btn-sm", decision: "approve", scope: "session" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "vault_write", domain: "vault", untrusted_turn: true, topic_id: "top_2" }), [
+    { label: "Approve once", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
     { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
   ]);
 
@@ -5013,7 +5030,6 @@ test("createChatStreamController handles SSE stream events, reconnect reloads, a
     }
   });
 });
-
 test("createChatComposer handles slash command menu, topic autocomplete, draft state, and cleanup", async () => {
   assert.ok(SLASH_COMMANDS.some((c) => c.command === "/new"));
   assert.deepEqual(findSlashTrigger("/ha", 3), { start: 0, end: 3, query: "ha" });
@@ -5163,8 +5179,9 @@ test("chat_messages helpers build message bubbles, keys, and approval cards", as
     assert.match(aprCard.textContent, /make check/);
     assert.match(aprCard.textContent, /verify repo checks/);
     assert.match(aprCard.textContent, /needs_review \(91%\)/);
-    assert.match(aprCard.textContent, /Allow for 30 minutes/);
-    assert.match(aprCard.textContent, /Allow for session/);
+    assert.match(aprCard.textContent, /Approve once/);
+    assert.doesNotMatch(aprCard.textContent, /Allow for 30 minutes/);
+    assert.doesNotMatch(aprCard.textContent, /Allow for session/);
 
     // Verify slash grant parsing & hitl_policy card rendering.
     assert.deepEqual(parseSlashGrant("/grant"), { mode: "ttl_30m", purpose: "" });
@@ -5447,5 +5464,73 @@ test("tool call accounting separates top-level tools from inner bridge calls in 
     } finally {
       globalThis.window = prevWin;
     }
+  });
+});
+
+test("chat_permissions.js renders observed events, ACL grants, active grants, and wires action handlers", async () => {
+  await withMockDOM(async (doc) => {
+    const root = doc.createElement("div");
+    const calls = [];
+    renderPermissionsContent(
+      root,
+      {
+        assistant_user: "fleet-assistant",
+        untrusted_allow_network: false,
+        observed_events: [
+          { source: "slacker", type: "slack.message", sample_actor: "alice", count: 7, trusted: false },
+          { source: "cli", type: "cli.manual", sample_actor: "owner", count: 2, trusted: true, rule_source: "rule:cli/cli.manual" },
+        ],
+        owner_policy: {
+          event_trust: [{ source: "cli", type: "cli.manual", trust: "trusted", note: "owner manual" }],
+        },
+        path_statuses: [{ path: "/Users/owner/Notes", mode: "read_write", reason: "obsidian", entries: [{ Index: 0 }] }],
+        active_grants: [{ channel_id: "general", topic_id: "top_1", domain: "vault", mode: "ttl_30m", purpose: "organize notes" }],
+      },
+      {
+        onToggleUntrustedNetwork: (allow) => calls.push(["net", allow]),
+        onSuggestEventTrust: async () => ({
+          suggestions: [{ source: "slacker", type: "slack.message", actor: "alice", recommended_trust: "trusted", reason: "teammate" }],
+        }),
+        onUpsertEventTrust: (rule) => calls.push(["upsert_trust", rule]),
+        onDeleteEventTrust: (rule) => calls.push(["del_trust", rule]),
+        onGrantPathACL: (req) => calls.push(["grant_acl", req]),
+        onRevokePathACL: (path) => calls.push(["revoke_acl", path]),
+        onRevokeGrant: (g) => calls.push(["revoke_grant", g]),
+      },
+    );
+
+    assert.match(root.textContent, /fleet-assistant/);
+    assert.match(root.textContent, /slack\.message/);
+    assert.match(root.textContent, /\/Users\/owner\/Notes/);
+    assert.match(root.textContent, /organize notes/);
+
+    const buttons = root.querySelectorAll("button");
+    const markTrustedBtn = buttons.find((b) => b.textContent === "Mark Trusted");
+    assert.ok(markTrustedBtn, "expected Mark Trusted button");
+    markTrustedBtn.click();
+    assert.deepEqual(calls.pop(), [
+      "upsert_trust",
+      { source: "slacker", type: "slack.message", actor: "alice", trust: "trusted", note: "web permissions toggle" },
+    ]);
+
+    const revokeAclBtn = buttons.find((b) => b.textContent === "Revoke ACL");
+    assert.ok(revokeAclBtn, "expected Revoke ACL button");
+    revokeAclBtn.click();
+    assert.deepEqual(calls.pop(), ["revoke_acl", "/Users/owner/Notes"]);
+
+    const revokeGrantBtn = buttons.find((b) => b.textContent === "Revoke");
+    assert.ok(revokeGrantBtn, "expected Revoke grant button");
+    revokeGrantBtn.click();
+    assert.equal(calls.pop()[0], "revoke_grant");
+
+    const suggestBtn = buttons.find((b) => b.textContent === "Scan & Suggest (jev)");
+    assert.ok(suggestBtn, "expected Scan & Suggest button");
+    suggestBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(root.textContent, /teammate/);
+
+    const settingsJS = fs.readFileSync(new URL("./web/chat_settings.js", import.meta.url), "utf8");
+    assert.ok(!settingsJS.includes("/v1/assistant/sandbox/build"), "chat_settings.js must not call removed /v1/assistant/sandbox/build");
+    assert.ok(settingsJS.includes("openAssistantPermissionsModal"), "chat_settings.js must link to Permissions UI");
   });
 });

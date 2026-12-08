@@ -61,7 +61,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 	var b strings.Builder
 	b.WriteString("\n## Code Mode\n")
 	if mode == CodeModeOnly {
-		b.WriteString("- **Code-only:** 5 top-level tools (`tools_search`, `tools_info`, `code_exec`, `sandbox_install_packages`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — batch `tools_info` (reuse schemas, skip `tools_search`/`tools_info` if known) and run in `code_exec` (`python`/`ts`); `sandbox_install_packages`/`sandbox_reset` are top-level only.\n")
+		b.WriteString("- **Code-only:** 4 top-level tools (`tools_search`, `tools_info`, `code_exec`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — batch `tools_info` (reuse schemas, skip `tools_search`/`tools_info` if known) and run in `code_exec` (`python`/`ts`); `sandbox_reset` is top-level only.\n")
 	} else {
 		b.WriteString("- **Hybrid Code Mode:** call tools directly or batch workflows in `code_exec` (`python` or `ts`).\n")
 	}
@@ -135,7 +135,11 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if timeoutSec <= 0 {
 		timeoutSec = defaultCodeExecTimeout
 	}
-	timeoutSec = min(timeoutSec, DefaultSandboxMaxTimeoutSec)
+	maxT := tctx.Config.Sandbox.MaxTimeoutSec
+	if maxT <= 0 {
+		maxT = DefaultSandboxMaxTimeoutSec
+	}
+	timeoutSec = min(timeoutSec, maxT)
 
 	tag := randomScriptTag()
 	runnerScript := pythonCodeShimSource
@@ -157,11 +161,14 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	}()
 
 	started := time.Now()
+	untrusted := isUntrustedEventTurn(tctx)
 	req := SandboxExecRequest{
 		Script:          runnerScript,
 		Lang:            lang,
 		Workdir:         strArg(args, "workdir"),
 		TimeoutSec:      timeoutSec,
+		Offline:         untrusted && !e.effectiveUntrustedAllowNetwork(tctx.Config),
+		Ephemeral:       untrusted,
 		Reason:          strArg(args, "reason"),
 		ExternalTimeout: true,
 	}

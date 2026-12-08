@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
-	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/ddns"
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -153,22 +152,25 @@ type ApproveOpts struct {
 
 // Fleet coordinates CA keys, the device registry, the agent session hub, shared memory, and Slacker.
 type Fleet struct {
-	Root              string
-	CAKey             string
-	CACrt             string
-	AgentConfigPath   string
-	SlackerConfigPath string
-	Registry          *registry.Registry
-	Agents            *agents.Hub
-	Broker            *agents.NodeBroker
-	Memory            *memory.Store
-	Curator           *memory.Curator
-	Embedder          *memory.Embedder
-	Slacker           *slacker.Store
-	SlackClient       *slacker.SlackClient
-	Events            *events.Bus
-	Assistant         *assistant.Engine
-	EdgeToken         string
+	Root                 string
+	CAKey                string
+	CACrt                string
+	AgentConfigPath      string
+	SlackerConfigPath    string
+	Registry             *registry.Registry
+	Agents               *agents.Hub
+	Broker               *agents.NodeBroker
+	Memory               *memory.Store
+	Curator              *memory.Curator
+	Embedder             *memory.Embedder
+	Slacker              *slacker.Store
+	SlackClient          *slacker.SlackClient
+	Events               *events.Bus
+	EdgeToken            string
+	AdminToken           string
+	OnAgentProgress      func(agents.Session)
+	OnAgentAttention     func(source, id, state string)
+	SyncedSkillsProvider func() []SyncedSkill
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor    *release.TrustAnchor
 	approveMu        sync.Mutex
@@ -257,22 +259,6 @@ func Open(root string) (*Fleet, error) {
 		Events:            evBus,
 	}
 	f.wireEvents()
-	astEngine, err := assistant.Open(
-		filepath.Join(root, "assistant.db"),
-		filepath.Join(root, "assistant.json"),
-		filepath.Join(root, "assistant-vault"),
-		&assistantDeps{fleet: f},
-	)
-	if err != nil {
-		_ = evBus.Close()
-		_ = slk.Close()
-		_ = mem.Close()
-		_ = hub.Close()
-		_ = reg.Close()
-		return nil, err
-	}
-	astEngine.SetTrustedDeviceFunc(func(device string) bool { return isTrustedAdminDevice(reg, device) })
-	f.Assistant = astEngine
 	f.backfillPathsOnce()
 	return f, nil
 }
@@ -401,11 +387,6 @@ func (f *Fleet) Close() error {
 	}
 	if f.Embedder != nil {
 		f.Embedder.Stop()
-	}
-	if f.Assistant != nil {
-		if err := f.Assistant.Close(); err != nil {
-			errs = append(errs, err)
-		}
 	}
 	if f.Registry != nil {
 		if err := f.Registry.Close(); err != nil {
@@ -734,6 +715,11 @@ func IsAdmin(dev *registry.Device) bool {
 	return dev != nil && (dev.Grp == "admin" || dev.Grp == "lighthouse")
 }
 
+// IsTrustedAdminDevice reports whether name is an active admin or lighthouse device.
+func (f *Fleet) IsTrustedAdminDevice(name string) bool {
+	return f != nil && isTrustedAdminDevice(f.Registry, name)
+}
+
 // isTrustedAdminDevice reports whether name is an active admin or lighthouse device in reg.
 // Unknown devices, lookup errors, and a nil registry are untrusted (fail closed).
 func isTrustedAdminDevice(reg *registry.Registry, name string) bool {
@@ -817,19 +803,8 @@ func (f *Fleet) Sync(dev *registry.Device, clientVersion, osName, archName strin
 			}
 		}
 	}
-	if f.Assistant != nil {
-		if v, vErr := f.Assistant.Vault(); vErr == nil {
-			if list, lErr := v.ListSkills(); lErr == nil {
-				for _, sk := range list {
-					if !sk.SyncToFleet {
-						continue
-					}
-					if full, gErr := v.GetSkill(sk.Name); gErr == nil && strings.TrimSpace(full.Content) != "" {
-						res.SyncedSkills = append(res.SyncedSkills, SyncedSkill{Name: full.Name, Content: full.Content})
-					}
-				}
-			}
-		}
+	if f.SyncedSkillsProvider != nil {
+		res.SyncedSkills = append(res.SyncedSkills, f.SyncedSkillsProvider()...)
 	}
 	return res, nil
 }

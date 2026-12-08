@@ -47,6 +47,7 @@ type DoctorProbes struct {
 	TranscribeProbe       func(TranscribeConfig) DoctorCheck
 	LighthouseWorkerProbe func(context.Context) DoctorCheck
 	ReverseGeocode        func(context.Context, float64, float64) (string, error)
+	SkillRegistry         *SkillRegistry
 }
 
 // FindOBBinary locates `ob` (obsidian-headless) across PATH, Homebrew, npm/nvm/fnm/volta/mise/pnpm, and login shell PATH.
@@ -581,7 +582,7 @@ func (e *Engine) checkDiscordBotDoctor(ctx context.Context, cfg Config) DoctorCh
 func (e *Engine) checkSandboxDoctor(ctx context.Context, cfg Config) DoctorCheck {
 	sb := normalizeSandboxConfig(cfg.Sandbox)
 	if !sb.Enabled {
-		return DoctorCheck{Name: "sandbox", Status: "skip", Detail: "Sandboxed computer disabled"}
+		return DoctorCheck{Name: "sandbox", Status: "skip", Detail: "Code workspace disabled"}
 	}
 	if e.Probes.SandboxProbe != nil {
 		return e.Probes.SandboxProbe(ctx, sb)
@@ -590,49 +591,35 @@ func (e *Engine) checkSandboxDoctor(ctx context.Context, cfg Config) DoctorCheck
 	if e.sandbox != nil && e.sandbox.runner != nil {
 		runner = e.sandbox.runner
 	} else {
-		runner = NewAppleContainerRunner()
+		runner = NewLocalSeatbeltRunner()
 	}
-	if runner.FindBinary() == "" {
-		return DoctorCheck{
-			Name:   "sandbox",
-			Status: "fail",
-			Detail: "Apple `container` CLI not found",
-			Hint:   "Install with `brew install container` on macOS 26+",
-		}
-	}
-	if err := runner.SystemStatus(ctx); err != nil {
-		hint := "Run `container system kernel set --recommended && brew services start container` (or `container system start`) on the lighthouse"
-		if strings.Contains(err.Error(), launchdMismatchNeedle) {
-			hint = "Run `fleet assistant sandbox-install` on the lighthouse to bridge Apple container from your gui/<uid> session (or `container system start` if stopped)"
-		}
+	if err := runner.Available(ctx); err != nil {
 		return DoctorCheck{
 			Name:   "sandbox",
 			Status: "fail",
 			Detail: err.Error(),
-			Hint:   hint,
+			Hint:   "macOS Seatbelt (/usr/bin/sandbox-exec) is required for native Code Mode",
 		}
 	}
-	if !runner.NetworkExists(ctx, sb.Network) {
+	py := ResolvePythonBinary(e.stateRoot, sb.PythonBin)
+	if py == "" {
 		return DoctorCheck{
 			Name:   "sandbox",
 			Status: "warn",
-			Detail: fmt.Sprintf("Internal network %q not created yet", sb.Network),
-			Hint:   "Run `fleet assistant sandbox-build` to create the offline network and build the sandbox image",
+			Detail: "Seatbelt ready, but python3 not found",
+			Hint:   "Run `fleet assistant user update` to install the Python environment",
 		}
 	}
-	if !runner.ImageExists(ctx, sb.Image) {
+	bun := ResolveBunBinary(sb.BunBin)
+	detail := fmt.Sprintf("Native Seatbelt ready (python=%s, bun=%s, untrusted_network=%v)", py, cmp.Or(bun, "missing"), e.effectiveUntrustedAllowNetwork(cfg))
+	if bun == "" {
 		return DoctorCheck{
 			Name:   "sandbox",
-			Status: "fail",
-			Detail: fmt.Sprintf("Sandbox image %q not built yet", sb.Image),
-			Hint:   "Run `fleet assistant sandbox-build` (or click Build Sandbox Image in Settings)",
+			Status: "warn",
+			Detail: detail,
+			Hint:   "Install bun to enable TypeScript Code Mode",
 		}
 	}
-	detail := fmt.Sprintf("Apple container ready (%s, net=%s, %d CPU, %d MB, max_active=%d", sb.Image, sb.Network, sb.CPUs, sb.MemoryMB, sb.MaxActive)
-	if len(sb.Profiles) > 0 {
-		detail += ", profiles=" + strings.Join(sb.Profiles, "+")
-	}
-	detail += ")"
 	return DoctorCheck{
 		Name:   "sandbox",
 		Status: "ok",
@@ -661,7 +648,7 @@ func (e *Engine) checkHostAccessDoctor(ctx context.Context, cfg Config) DoctorCh
 				Name:   "host_access",
 				Status: "fail",
 				Detail: err.Error(),
-				Hint:   "Run `fleet assistant sandbox-install` on the lighthouse so host_exec bridges via your gui/<uid> session",
+				Hint:   "Host exec uses Seatbelt confinement on the owner daemon",
 			}
 		}
 	}
@@ -803,7 +790,7 @@ func (e *Engine) checkTranscribeDoctor(cfg Config) DoctorCheck {
 			Name:   "transcribe",
 			Status: "warn",
 			Detail: fmt.Sprintf("whisper-cli (%s) and ffmpeg ready, but no GGML model file found", bin),
-			Hint:   "Download ggml-large-v3-turbo-q5_0.bin into ~/.fleet/models/ or set transcribe.model_path",
+			Hint:   "Download ggml-large-v3-turbo-q5_0.bin into <stateRoot>/models/ or ~/.fleet/models/ or set transcribe.model_path",
 		}
 	}
 	return DoctorCheck{

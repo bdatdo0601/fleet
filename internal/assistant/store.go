@@ -147,32 +147,20 @@ CREATE TABLE IF NOT EXISTS assistant_frontier_grants (
   PRIMARY KEY (channel_id, topic_id)
 );
 
-CREATE TABLE IF NOT EXISTS assistant_host_exec_grants (
-  channel_id    TEXT NOT NULL,
-  topic_id      TEXT NOT NULL DEFAULT '',
-  context_epoch INTEGER NOT NULL,
-  mode          TEXT NOT NULL,
-  purpose       TEXT NOT NULL DEFAULT '',
-  approval_id   TEXT NOT NULL DEFAULT '',
-  expires_at    TEXT NOT NULL DEFAULT '',
-  created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL,
-  PRIMARY KEY (channel_id, topic_id)
-);
-
 CREATE TABLE IF NOT EXISTS assistant_auth_grants (
   channel_id    TEXT NOT NULL,
   topic_id      TEXT NOT NULL DEFAULT '',
+  domain        TEXT NOT NULL DEFAULT '',
   context_epoch INTEGER NOT NULL,
   mode          TEXT NOT NULL,
-  scope         TEXT NOT NULL DEFAULT 'full',
+  scope         TEXT NOT NULL DEFAULT 'domain',
   purpose       TEXT NOT NULL DEFAULT '',
   approval_id   TEXT NOT NULL DEFAULT '',
   granted_by    TEXT NOT NULL DEFAULT '',
   expires_at    TEXT NOT NULL DEFAULT '',
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
-  PRIMARY KEY (channel_id, topic_id)
+  PRIMARY KEY (channel_id, topic_id, domain)
 );
 
 CREATE TABLE IF NOT EXISTS assistant_topics (
@@ -423,23 +411,27 @@ type Timer struct {
 
 // Approval represents a deferred Human-in-the-Loop tool call authorization.
 type Approval struct {
-	ID           string `json:"id"`
-	ChannelID    string `json:"channel_id"`
-	TopicID      string `json:"topic_id,omitempty"`
-	MessageID    int64  `json:"message_id"`
-	RunID        string `json:"run_id,omitempty"`
-	RunRound     int    `json:"run_round,omitempty"`
-	CallID       string `json:"call_id,omitempty"`
-	ToolName     string `json:"tool_name"`
-	ServerName   string `json:"server_name,omitempty"`
-	ArgsJSON     string `json:"args_json"`
-	Summary      string `json:"summary"`
-	RiskLevel    string `json:"risk_level"`
-	Status       string `json:"status"`
-	DecisionNote string `json:"decision_note,omitempty"`
-	ResultJSON   string `json:"result_json,omitempty"`
-	CreatedAt    string `json:"created_at"`
-	DecidedAt    string `json:"decided_at,omitempty"`
+	ID               string `json:"id"`
+	ChannelID        string `json:"channel_id"`
+	TopicID          string `json:"topic_id,omitempty"`
+	MessageID        int64  `json:"message_id"`
+	RunID            string `json:"run_id,omitempty"`
+	RunRound         int    `json:"run_round,omitempty"`
+	CallID           string `json:"call_id,omitempty"`
+	ToolName         string `json:"tool_name"`
+	ServerName       string `json:"server_name,omitempty"`
+	ArgsJSON         string `json:"args_json"`
+	Summary          string `json:"summary"`
+	RiskLevel        string `json:"risk_level"`
+	Domain           string `json:"domain,omitempty"`
+	UntrustedTurn    bool   `json:"untrusted_turn,omitempty"`
+	AllowGrantScopes bool   `json:"allow_grant_scopes"`
+	WebOnlyApproval  bool   `json:"web_only_approval,omitempty"`
+	Status           string `json:"status"`
+	DecisionNote     string `json:"decision_note,omitempty"`
+	ResultJSON       string `json:"result_json,omitempty"`
+	CreatedAt        string `json:"created_at"`
+	DecidedAt        string `json:"decided_at,omitempty"`
 }
 
 // OutboxItem records a proactive assistant notification.
@@ -469,28 +461,10 @@ type FrontierGrant struct {
 	UpdatedAt    string  `json:"updated_at"`
 }
 
-const (
-	HostExecScopeOnce    = "once"
-	HostExecScopeTTL30m  = "ttl_30m"
-	HostExecScopeSession = "session"
-	HostExecGrantTTL     = 30 * time.Minute
-)
-
-// HostExecGrant represents a time-based or session-scoped approval grant for host_exec.
-type HostExecGrant struct {
-	ChannelID    string `json:"channel_id"`
-	TopicID      string `json:"topic_id,omitempty"`
-	ContextEpoch int    `json:"context_epoch"`
-	Mode         string `json:"mode"`
-	Purpose      string `json:"purpose,omitempty"`
-	ApprovalID   string `json:"approval_id,omitempty"`
-	ExpiresAt    string `json:"expires_at,omitempty"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
-}
+const HostExecScopeOnce = "once"
 
 const (
-	AuthGrantScopeFull   = "full"
+	AuthGrantScopeDomain = "domain"
 	AuthGrantModeTTL15m  = "ttl_15m"
 	AuthGrantModeTTL30m  = "ttl_30m"
 	AuthGrantModeTTL2h   = "ttl_2h"
@@ -498,10 +472,11 @@ const (
 	AuthGrantModeSession = "session"
 )
 
-// AuthGrant represents a unified scoped authorization grant across all HITL domains.
+// AuthGrant represents a domain-scoped authorization grant for non-host HITL domains.
 type AuthGrant struct {
 	ChannelID    string `json:"channel_id"`
 	TopicID      string `json:"topic_id,omitempty"`
+	Domain       string `json:"domain"`
 	ContextEpoch int    `json:"context_epoch"`
 	Mode         string `json:"mode"`
 	Scope        string `json:"scope"`
@@ -778,9 +753,6 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 		return Channel{}, newErr(fmt.Sprintf("channel %q not found", id), http.StatusNotFound)
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ?`, cleanID); err != nil {
-		return Channel{}, err
-	}
-	if _, err := tx.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ?`, cleanID); err != nil {
 		return Channel{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ?`, cleanID); err != nil {
@@ -1467,6 +1439,17 @@ func (s *Store) DeleteTimer(id string) error {
 	return nil
 }
 
+func hydrateApprovalPolicyFlags(a *Approval) {
+	if a == nil {
+		return
+	}
+	if strings.TrimSpace(a.Domain) == "" {
+		a.Domain = hitlDomainForRisk(a.RiskLevel)
+	}
+	a.WebOnlyApproval = isWebOnlyApprovalRiskLevel(a.RiskLevel)
+	a.AllowGrantScopes = !a.UntrustedTurn && a.RiskLevel != "model" && !isOnceOnlyRiskLevel(a.RiskLevel)
+}
+
 // CreateApproval stores a new pending HITL tool approval.
 func (s *Store) CreateApproval(a Approval) (Approval, error) {
 	s.mu.Lock()
@@ -1476,29 +1459,40 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 	}
 	a.Status = cmp.Or(a.Status, "pending")
 	a.RiskLevel = cmp.Or(a.RiskLevel, "write")
+	a.Domain = cmp.Or(strings.TrimSpace(a.Domain), hitlDomainForRisk(a.RiskLevel))
 	a.CreatedAt = cmp.Or(a.CreatedAt, registry.NowISO())
+	hydrateApprovalPolicyFlags(&a)
+	untrustedInt := 0
+	if a.UntrustedTurn {
+		untrustedInt = 1
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO assistant_approvals(
 			id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
-			risk_level, status, decision_note, result_json, created_at, decided_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+			risk_level, domain, untrusted_turn, status, decision_note, result_json, created_at, decided_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
 		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, strings.TrimSpace(a.RunID), a.RunRound, strings.TrimSpace(a.CallID),
-		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Status, a.CreatedAt,
+		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, a.Status, a.CreatedAt,
 	)
 	return a, err
 }
 
 const approvalSelectCols = `id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
-	risk_level, status, decision_note, result_json, created_at, decided_at`
+	risk_level, domain, untrusted_turn, status, decision_note, result_json, created_at, decided_at`
 
 const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events' AND (topic_id = '' OR EXISTS (SELECT 1 FROM assistant_topics t JOIN assistant_channels c ON c.id = t.channel_id AND c.context_epoch = t.context_epoch WHERE t.id = assistant_approvals.topic_id AND t.status = 'ongoing'))`
 
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
+	var untrustedInt int
 	err := scanner.Scan(
 		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.RunID, &a.RunRound, &a.CallID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
-		&a.RiskLevel, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
+		&a.RiskLevel, &a.Domain, &untrustedInt, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
 	)
+	if err == nil {
+		a.UntrustedTurn = untrustedInt != 0
+		hydrateApprovalPolicyFlags(&a)
+	}
 	return a, err
 }
 

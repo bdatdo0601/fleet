@@ -1,0 +1,183 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/system"
+)
+
+func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "owner-state")
+	runDir := filepath.Join(tmp, "run")
+	vaultDir := filepath.Join(tmp, "ObsidianVault")
+	for _, d := range []string{stateDir, runDir, vaultDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("FLEET_STATE_DIR", stateDir)
+	t.Setenv("FLEET_ASSISTANT_RUN_DIR", runDir)
+
+	var recordedCmds []string
+	var daemonInstalls int
+	var daemonRemovals []string
+
+	origUserMgr := assistantUserMgrFactory
+	origACLMgr := assistantACLMgrFactory
+	origInstallDaemon := installAssistantDaemon
+	origRemoveDaemon := removeAssistantDaemon
+	t.Cleanup(func() {
+		assistantUserMgrFactory = origUserMgr
+		assistantACLMgrFactory = origACLMgr
+		installAssistantDaemon = origInstallDaemon
+		removeAssistantDaemon = origRemoveDaemon
+	})
+
+	assistantHome := filepath.Join(tmp, "assistant-home")
+	_ = os.MkdirAll(filepath.Join(assistantHome, ".fleet-assistant"), 0o750)
+
+	assistantUserMgrFactory = func() *system.UserManager {
+		return &system.UserManager{
+			Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				recordedCmds = append(recordedCmds, name+" "+strings.Join(args, " "))
+				return nil, nil
+			},
+			Lookups: system.UserLookupFuncs{
+				LookupUser: func(username string) (int, int, string, error) {
+					if username == "fleet-assistant" {
+						return 451, 451, assistantHome, nil
+					}
+					return 0, 0, "", os.ErrNotExist
+				},
+				LookupGroup: func(group string) (int, []string, error) {
+					if group == "fleet-assistant" {
+						return 451, []string{"owner", "fleet-assistant"}, nil
+					}
+					return 0, nil, os.ErrNotExist
+				},
+			},
+		}
+	}
+	assistantACLMgrFactory = func() *system.ACLManager {
+		return &system.ACLManager{
+			Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				recordedCmds = append(recordedCmds, name+" "+strings.Join(args, " "))
+				if name == "ls" {
+					return []byte("drwxr-xr-x+ 2 owner staff 64 Jan 1 00:00 " + vaultDir + "\n 0: user:fleet-assistant allow read,write,append,execute\n"), nil
+				}
+				return nil, nil
+			},
+		}
+	}
+	installAssistantDaemon = func(_, _, _, _ string) error {
+		daemonInstalls++
+		return nil
+	}
+	removeAssistantDaemon = func(label string) error {
+		daemonRemovals = append(daemonRemovals, label)
+		return nil
+	}
+
+	// 1. `fleet assistant user create --obsidian-vault <dir> --untrusted-network`
+	var out, errBuf bytes.Buffer
+	rc := Run([]string{
+		"assistant", "user", "create",
+		"--run-dir", runDir,
+		"--obsidian-vault", vaultDir,
+		"--untrusted-network",
+		"--skip-venv",
+	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 || !strings.Contains(out.String(), "provisioned user=fleet-assistant") {
+		t.Fatalf("assistant user create failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	pol, err := assistant.LoadOwnerPolicy(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pol.UntrustedAllowNetwork || len(pol.PathGrants) != 1 || pol.PathGrants[0].Mode != system.ACLModeReadWrite {
+		t.Fatalf("unexpected OwnerPolicy after user create: %+v", pol)
+	}
+
+	// 2. `fleet assistant user update`
+	out.Reset()
+	rc = Run([]string{"assistant", "user", "update", "--run-dir", runDir, "--skip-venv"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 || daemonInstalls != 1 {
+		t.Fatalf("assistant user update failed: rc=%d daemonInstalls=%d out=%q err=%q", rc, daemonInstalls, out.String(), errBuf.String())
+	}
+
+	// 3. `fleet assistant user grant-path <dir>` + `status --json` + `revoke-path <dir>`
+	extraDir := filepath.Join(tmp, "Projects")
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	rc = Run([]string{"assistant", "user", "grant-path", extraDir, "--mode", "read_only", "--reason", "code read"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 {
+		t.Fatalf("grant-path failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	out.Reset()
+	rc = Run([]string{"assistant", "user", "status", "--run-dir", runDir, "--json"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 {
+		t.Fatalf("user status --json failed: rc=%d err=%q", rc, errBuf.String())
+	}
+	var stPayload struct {
+		User   system.UserStatus     `json:"user"`
+		Policy assistant.OwnerPolicy `json:"policy"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &stPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !stPayload.User.Exists || len(stPayload.Policy.PathGrants) != 2 {
+		t.Fatalf("unexpected status JSON: %+v", stPayload)
+	}
+
+	out.Reset()
+	rc = Run([]string{"assistant", "user", "revoke-path", extraDir}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 {
+		t.Fatalf("revoke-path failed: rc=%d err=%q", rc, errBuf.String())
+	}
+	pol, _ = assistant.LoadOwnerPolicy(stateDir)
+	if len(pol.PathGrants) != 1 {
+		t.Fatalf("expected 1 path grant remaining after revoke-path, got %+v", pol.PathGrants)
+	}
+
+	// 4. `fleet assistant user remove` requires `--yes`; succeeds with `--yes`.
+	errBuf.Reset()
+	if rc := Run([]string{"assistant", "user", "remove"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc == 0 || !strings.Contains(errBuf.String(), "--yes") {
+		t.Fatalf("expected --yes requirement error, got rc=%d err=%q", rc, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	rc = Run([]string{"assistant", "user", "remove", "--run-dir", runDir, "--yes"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 || len(daemonRemovals) < 2 {
+		t.Fatalf("user remove --yes failed: rc=%d removals=%v err=%q", rc, daemonRemovals, errBuf.String())
+	}
+	pol, _ = assistant.LoadOwnerPolicy(stateDir)
+	if len(pol.PathGrants) != 0 {
+		t.Fatalf("expected all tracked path grants cleared after remove, got %+v", pol.PathGrants)
+	}
+
+	// 5. `fleet assistant open --print-only` prints local auth URL with admin.token.
+	if err := os.WriteFile(paths.AdminTokenPath(stateDir), []byte("tok-open-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	rc = Run([]string{"assistant", "open", "--port", "7443", "--print-only"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 || strings.TrimSpace(out.String()) != "http://127.0.0.1:7443/v1/auth/local?token=tok-open-123" {
+		t.Fatalf("assistant open unexpected: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	if len(recordedCmds) == 0 {
+		t.Fatal("expected recorded mock OS commands")
+	}
+}

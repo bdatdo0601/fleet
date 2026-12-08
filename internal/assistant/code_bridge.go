@@ -131,8 +131,6 @@ type codeBridgeErr struct {
 	note       string
 }
 
-func (e *codeBridgeErr) Error() string { return e.message }
-
 type codeToolBridge struct {
 	eng       *Engine
 	tctx      *toolExecContext
@@ -751,7 +749,7 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 	curApr := aprErr
 	for range maxMCPElicitationAutoRound {
 		liveCfg := b.eng.Config()
-		if !isUntrustedEventTurn(localCtx) && b.eng.canAutoApprovePendingChallengeInScope(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID) {
+		if b.eng.canAutoApprovePendingChallengeInScope(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID, localCtx.UntrustedEvent, localCtx.UntrustedEventSet) {
 			autoCtx := *localCtx
 			autoCtx.Config = liveCfg
 			autoCtx.BypassHITL = true
@@ -781,16 +779,17 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 			return resStr, nil
 		}
 		apr, err := b.eng.store.CreateApproval(Approval{
-			ChannelID:  b.tctx.ChannelID,
-			TopicID:    b.tctx.TopicID,
-			RunID:      b.tctx.RunID,
-			RunRound:   b.tctx.RunRound,
-			CallID:     stepKey,
-			ToolName:   curApr.ToolName,
-			ServerName: curApr.ServerName,
-			ArgsJSON:   curApr.ArgsJSON,
-			Summary:    curApr.Summary,
-			RiskLevel:  curApr.RiskLevel,
+			ChannelID:     b.tctx.ChannelID,
+			TopicID:       b.tctx.TopicID,
+			RunID:         b.tctx.RunID,
+			RunRound:      b.tctx.RunRound,
+			CallID:        stepKey,
+			ToolName:      curApr.ToolName,
+			ServerName:    curApr.ServerName,
+			ArgsJSON:      curApr.ArgsJSON,
+			Summary:       curApr.Summary,
+			RiskLevel:     curApr.RiskLevel,
+			UntrustedTurn: isUntrustedEventTurn(localCtx),
 		})
 		if err != nil {
 			return "", &codeBridgeErr{status: http.StatusInternalServerError, code: "approval_error", message: err.Error()}
@@ -893,6 +892,9 @@ func (b *codeToolBridge) executeApprovedChallenge(
 	approvedCtx := *localCtx
 	approvedCtx.Source = "approval"
 	approvedCtx.BypassHITL = true
+	approvedCtx.ApprovalID = apr.ID
+	approvedCtx.ApprovalTicket = dec.ApprovalTicket
+	approvedCtx.ApprovalArgsJSON = apr.ArgsJSON
 	res, err := b.eng.executeTool(ctx, ToolCall{
 		ID:       apr.ID,
 		Type:     "function",
@@ -961,18 +963,21 @@ func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr 
 }
 
 func prepareCodeExecutionFiles(workDir, tag, lang, userCode string) (extraEnv []string, cleanup func(), err error) {
+	resolvedWork := workDir
+	if realWork, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+		resolvedWork = realWork
+	}
 	resultName := ".fleet_code_res_" + tag + ".json"
-	resultHostPath := filepath.Join(workDir, resultName)
-	resultContainerPath := "/work/" + resultName
+	resultHostPath := filepath.Join(resolvedWork, resultName)
 
 	if normalizeCodeLang(lang) == "ts" {
 		shimName := ".fleet_code_shim_" + tag + ".ts"
-		shimHostPath := filepath.Join(workDir, shimName)
+		shimHostPath := filepath.Join(resolvedWork, shimName)
 		if wErr := os.WriteFile(shimHostPath, []byte(tsCodeShimSource), 0o644); wErr != nil {
 			return nil, nil, wErr
 		}
 		extraEnv = []string{
-			"FLEET_CODE_RESULT_PATH=" + resultContainerPath,
+			"FLEET_CODE_RESULT_PATH=" + resultHostPath,
 		}
 		cleanup = func() {
 			_ = os.Remove(shimHostPath)
@@ -982,13 +987,13 @@ func prepareCodeExecutionFiles(workDir, tag, lang, userCode string) (extraEnv []
 	}
 
 	userName := ".fleet_code_user_" + tag + ".py"
-	userHostPath := filepath.Join(workDir, userName)
+	userHostPath := filepath.Join(resolvedWork, userName)
 	if wErr := os.WriteFile(userHostPath, []byte(userCode), 0o644); wErr != nil {
 		return nil, nil, wErr
 	}
 	extraEnv = []string{
-		"FLEET_USER_SCRIPT_PATH=/work/" + userName,
-		"FLEET_CODE_RESULT_PATH=" + resultContainerPath,
+		"FLEET_USER_SCRIPT_PATH=" + userHostPath,
+		"FLEET_CODE_RESULT_PATH=" + resultHostPath,
 	}
 	cleanup = func() {
 		_ = os.Remove(userHostPath)
@@ -1029,23 +1034,33 @@ func buildTypeScriptRunnerScript(shimRelImport, userCode string) string {
 }
 
 func readCodeResultFile(workDir string, extraEnv []string) (hasResult bool, result any) {
-	var containerPath string
+	var resultPath string
 	for _, kv := range extraEnv {
 		if after, ok := strings.CutPrefix(kv, "FLEET_CODE_RESULT_PATH="); ok {
-			containerPath = after
+			resultPath = after
 			break
 		}
 	}
-	if containerPath == "" {
-		return false, nil
-	}
-	rel, err := cleanWorkRelPath(containerPath)
-	if err != nil || rel == "." {
+	if resultPath == "" {
 		return false, nil
 	}
 	rootDir := workDir
 	if realWork, rErr := filepath.EvalSymlinks(rootDir); rErr == nil {
 		rootDir = realWork
+	}
+	var rel string
+	if filepath.IsAbs(resultPath) {
+		cand, rErr := filepath.Rel(rootDir, resultPath)
+		if rErr == nil && cand != "" && cand != "." && cand != ".." && !strings.HasPrefix(cand, ".."+string(filepath.Separator)) {
+			rel = cand
+		}
+	}
+	if rel == "" {
+		var cErr error
+		rel, cErr = cleanWorkRelPath(resultPath)
+		if cErr != nil || rel == "." {
+			return false, nil
+		}
 	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {

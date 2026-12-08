@@ -116,7 +116,7 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		"routing": {"mode": "auto"},
 		"heartbeat_interval_minutes": 15,
 		"events": {"quiet_hours_start": "22:30"},
-		"sandbox": {"cpus": 6},
+		"sandbox": {"retention_days": 14},
 		"transcribe": {"language": "en"}
 	}`
 	if _, err := eng.executeTool(t.Context(), ToolCall{
@@ -137,7 +137,7 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 	if got.Models.Aliases["work"] != "google/gemini-4-neon" {
 		t.Fatalf("expected custom alias preserved, got %+v", got.Models.Aliases)
 	}
-	if got.Routing.Mode != RoutingModeAuto || got.HeartbeatIntervalMinutes != 15 || got.Events.QuietHoursStart != "22:30" || got.Sandbox.CPUs != 6 || got.Transcribe.Language != "en" {
+	if got.Routing.Mode != RoutingModeAuto || got.HeartbeatIntervalMinutes != 15 || got.Events.QuietHoursStart != "22:30" || got.Sandbox.RetentionDays == nil || *got.Sandbox.RetentionDays != 14 || got.Transcribe.Language != "en" {
 		t.Fatalf("unexpected updated settings: routing=%+v hb=%d events=%+v sandbox=%+v transcribe=%+v", got.Routing, got.HeartbeatIntervalMinutes, got.Events, got.Sandbox, got.Transcribe)
 	}
 	if got.APIKey != "sk-or-super-secret-value" || got.Embeddings.APIKey != "sk-embed-secret" || got.Discord.AuthorizedUserID != "143190607408398336" || len(got.Credentials) != 1 || len(got.MCPServers) != 1 || got.MCPServers[0].Env["SECRET"] != "raw-mcp-secret" {

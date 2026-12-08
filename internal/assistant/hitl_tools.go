@@ -14,10 +14,11 @@ import (
 func hitlPolicyToolSpec() ToolSpec {
 	return makeToolSpec(
 		"assistant_hitl_policy",
-		"Inspect or configure unified per-domain and per-channel HITL approval policies and time/topic/session Full authorization grants. Tightening rules and revoking grants take effect immediately in direct chat; relaxing rules or requesting a Full grant pauses for user confirmation.",
+		"Inspect or configure per-domain and per-channel HITL approval policies and time/topic/session domain authorization grants (vault, sandbox, agents, external_mcp, config_tools; never host). Tightening rules and revoking grants take effect immediately in direct chat; relaxing rules or requesting a domain grant pauses for user confirmation.",
 		schemaObj(map[string]any{
 			"action":                 strProp("get | set_policy | remove_channel | request_grant | revoke_grant (default get)"),
 			"channel_id":             strProp("Target Fleet channel ID (e.g. general, fleet-ops) or \"default\" for default_policy"),
+			"domain":                 strProp("Target domain for request_grant / revoke_grant: vault | sandbox | agents | external_mcp | config_tools"),
 			"domains":                map[string]any{"type": "object", "description": "Map of HITL domain (vault, sandbox, agents, external_mcp, config_tools, host) -> ask | auto | deny | null"},
 			"risks":                  map[string]any{"type": "object", "description": "Optional fine-grained risk_level overrides -> ask | auto | deny | null"},
 			"notes":                  strProp("Natural-language notes explaining approval preferences for this scope"),
@@ -237,7 +238,7 @@ func buildHITLConfigPatch(action, chID string, args map[string]any) (map[string]
 	return hitlPatch, nil
 }
 
-func (e *Engine) buildHITLGetResponse(channelID, topicID string) map[string]any {
+func (e *Engine) buildHITLGetResponse(channelID string) map[string]any {
 	cfg := e.Config()
 	effDom, effRisks, effNotes := effectiveHITLChannelSnapshot(cfg, channelID)
 	out := map[string]any{
@@ -251,7 +252,6 @@ func (e *Engine) buildHITLGetResponse(channelID, topicID string) map[string]any 
 		"effective_notes":      effNotes,
 	}
 	if channelID != "" && channelID != "default" {
-		out["active_grant"] = e.ActiveAuthGrant(channelID, topicID)
 		out["channel_grants"] = e.ListActiveAuthGrants(channelID)
 	}
 	return out
@@ -268,7 +268,7 @@ func (e *Engine) execAssistantHITLPolicyTool(ctx context.Context, args map[strin
 	targetCh := strings.ToLower(strings.TrimSpace(cmp.Or(strArg(args, "channel_id"), curCh)))
 	targetTopic := strings.TrimSpace(cmp.Or(strArg(args, "topic_id"), curTopic))
 	if action == "get" {
-		return e.buildHITLGetResponse(targetCh, targetTopic), nil
+		return e.buildHITLGetResponse(cmp.Or(targetCh, curCh)), nil
 	}
 	if tctx == nil || (tctx.Source != "chat" && tctx.Source != "approval") {
 		return nil, newErr("assistant_hitl_policy writes are only allowed during direct user chat", http.StatusForbidden)
@@ -276,12 +276,14 @@ func (e *Engine) execAssistantHITLPolicyTool(ctx context.Context, args map[strin
 	switch action {
 	case "revoke_grant":
 		chID := cmp.Or(targetCh, curCh, "general")
-		if err := e.RevokeAuthGrant(chID, targetTopic, "revoked"); err != nil {
+		domain := strings.ToLower(strings.TrimSpace(strArg(args, "domain")))
+		if err := e.RevokeAuthGrant(chID, targetTopic, domain, "revoked"); err != nil {
 			return nil, err
 		}
 		return map[string]any{
 			"status":         "revoked",
 			"channel_id":     chID,
+			"domain":         domain,
 			"channel_grants": e.ListActiveAuthGrants(chID),
 		}, nil
 	case "request_grant":
@@ -297,6 +299,10 @@ func (e *Engine) execHITLRequestGrant(args map[string]any, tctx *toolExecContext
 	if chID == "default" {
 		chID = cmp.Or(tctx.ChannelID, "general")
 	}
+	domain := strings.ToLower(strings.TrimSpace(strArg(args, "domain")))
+	if domain == "" || !isValidHITLDomain(domain) || domain == "host" {
+		return nil, newErr("domain is required for request_grant (vault, sandbox, agents, external_mcp, or config_tools)", http.StatusBadRequest)
+	}
 	purpose := strings.TrimSpace(strArg(args, "purpose"))
 	if purpose == "" {
 		return nil, newErr("purpose is required for request_grant", http.StatusBadRequest)
@@ -311,17 +317,18 @@ func (e *Engine) execHITLRequestGrant(args map[string]any, tctx *toolExecContext
 		argsCopy["action"] = "request_grant"
 		argsCopy["channel_id"] = chID
 		argsCopy["topic_id"] = topicID
+		argsCopy["domain"] = domain
 		argsCopy["mode"] = mode
 		argsCopy["purpose"] = purpose
 		b, _ := json.Marshal(argsCopy)
 		return nil, &approvalRequiredError{
 			ToolName:  "assistant_hitl_policy",
-			Summary:   fmt.Sprintf("Grant Full Authorization (%s) on #%s — Purpose: %s", mode, chID, truncateText(purpose, 140)),
+			Summary:   fmt.Sprintf("Grant %s Authorization (%s) on #%s — Purpose: %s", domain, mode, chID, truncateText(purpose, 140)),
 			RiskLevel: "hitl_policy",
 			ArgsJSON:  string(b),
 		}
 	}
-	grant, err := e.GrantAuth(chID, topicID, mode, purpose, "", "assistant_confirmed")
+	grant, err := e.GrantAuth(chID, topicID, domain, mode, purpose, "", "assistant_confirmed")
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +372,7 @@ func (e *Engine) execHITLSetPolicy(ctx context.Context, action string, args map[
 		fmt.Sprintf("Updated HITL policy (%s)", strings.Join(changes, ", ")),
 		map[string]any{"changes": changes, "relaxed": relaxed, "channel_id": chID, "hitl": view.HITL},
 	)
-	out := e.buildHITLGetResponse(cmp.Or(chID, "default"), topicID)
+	out := e.buildHITLGetResponse(cmp.Or(chID, "default"))
 	out["status"] = "saved"
 	out["changes"] = changes
 	return out, nil

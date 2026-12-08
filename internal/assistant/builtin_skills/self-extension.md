@@ -8,7 +8,7 @@ tags: [self-mod, custom-tools, runtime, code-mode]
 ## 1. The 4-Tier Self-Modification Ladder
 1. **Behavior & Playbooks (Obsidian Vault):** Edit `_agent/SOUL.md`, `_agent/HEARTBEAT.md`, or `_skills/<name>/SKILL.md` via `vault_write` / `skill_write` (`vault.write` / `skill.write` in Code Mode).
 2. **Settings, Routing, Alerts & Integrations:** Use `assistant_config_get` / `assistant_config_update` (`config.get` / `config.update`), `assistant_config_alerts`, `mcp_configure` / `mcp_activate` / `mcp_restart` (`mcp_admin.*`), and `fleet_notify_job` (`fleet.notify_job`). Note: `host_access`, `extra_vaults`, and `auto_approve` are Settings/CLI-only.
-3. **New Reusable Tools (Hot-Reloaded Runtime Extensions):** Author `_tools/<name>/` using `custom_tool_write` (`custom_admin.write` in Code Mode). Immediately after approval, `custom.<name>(...)` runs inside the isolated micro-VM with zero restart.
+3. **New Reusable Tools (Hot-Reloaded Runtime Extensions):** Author `_tools/<name>/` using `custom_tool_write` (`custom_admin.write` in Code Mode). Immediately after approval, `custom.<name>(...)` runs inside the isolated `fleet-assistant` Seatbelt sandbox with zero restart.
 4. **Core Fleet Bugs, Trust Boundaries, Schemas & UI:** Spawn a coding agent via `fleet_spawn_agent` on an awake Mac (`laptop` / `office`) targeting the `fleet` repo so CI builds a signed release and `fleet sync` upgrades the lighthouse.
 
 ## 2. Authoring `_tools/<name>/` Custom Tools
@@ -23,7 +23,7 @@ tags: [self-mod, custom-tools, runtime, code-mode]
   - `_tools/` is never auto-writable or deletable via `vault_write` / `vault_delete`. Every `custom_tool_write` or `custom_tool_approve` stores a cryptographic SHA-256 digest of all bundle files in local `assistant.db`.
   - If a file in `_tools/<name>/` is edited externally (e.g. via Obsidian Sync), execution fails closed until you inspect with `custom_tool_read` and re-approve with `custom_tool_approve`.
   - Set `internet=true` only if external HTTP egress proxy access is required; set `allow_background=true` only when safe for unattended timer/heartbeat/event runs.
-  - Pre-installed micro-VM toolkit: Python 3 (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), Bun TypeScript (`bun`), `pandoc`, `poppler-utils`, `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv` (add more via `sandbox_install_packages`).
+  - Pre-installed `fleet-assistant` OS user-space toolkit: Python 3 venv (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), Bun TypeScript (`bun`), `pandoc`, `poppler-utils`, `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv` (update packages via `fleet assistant user update`).
 
 ## 3. Example (`code_exec` Python)
 ```python

@@ -1,0 +1,424 @@
+package server
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/system"
+)
+
+type callerContextKey struct{}
+
+// AssistantBridgeOpts configures the owner-side proxy and internal client talking to assistant.sock.
+type AssistantBridgeOpts struct {
+	SocketPath    string
+	Fleet         *core.Fleet
+	Signer        *assistant.ApprovalTicketSigner
+	PolicyDir     string
+	ACL           *system.ACLManager
+	OwnerHome     string
+	AssistantUser string
+	OPCheckFn     func(ctx context.Context, tokenPath string) (string, bool, string, error)
+}
+
+// AssistantBridge connects the owner-privileged `fleet serve` HTTP server to the unprivileged
+// `fleet-assistant` daemon over assistant.sock, minting single-use HMAC tickets for owner-host
+// approvals and keeping 1Password service-account credentials exclusively on the owner daemon.
+type AssistantBridge struct {
+	SocketPath    string
+	Fleet         *core.Fleet
+	Signer        *assistant.ApprovalTicketSigner
+	PolicyDir     string
+	ACL           *system.ACLManager
+	OwnerHome     string
+	AssistantUser string
+	opCheckFn     func(ctx context.Context, tokenPath string) (string, bool, string, error)
+
+	client *http.Client
+	proxy  *httputil.ReverseProxy
+}
+
+// NewAssistantBridge constructs an AssistantBridge dialed to opts.SocketPath.
+func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
+	sock := cmp.Or(strings.TrimSpace(opts.SocketPath), paths.AssistantSocketPath(paths.AssistantRunDir()))
+	var stateRoot string
+	if opts.Fleet != nil {
+		stateRoot = opts.Fleet.Root
+	}
+	opts.PolicyDir = cmp.Or(strings.TrimSpace(opts.PolicyDir), stateRoot)
+	if opts.ACL == nil {
+		opts.ACL = system.NewACLManager()
+	}
+	opts.OwnerHome = cmp.Or(strings.TrimSpace(opts.OwnerHome), paths.HomeForUser(""))
+	opts.AssistantUser = cmp.Or(strings.TrimSpace(opts.AssistantUser), paths.DefaultAssistantUser)
+	if opts.OPCheckFn == nil {
+		opts.OPCheckFn = assistant.CheckOPHealth
+	}
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", sock)
+		},
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		DisableCompression:    false,
+		ForceAttemptHTTP2:     false,
+		ResponseHeaderTimeout: 0,
+	}
+
+	b := &AssistantBridge{
+		SocketPath:    sock,
+		Fleet:         opts.Fleet,
+		Signer:        opts.Signer,
+		PolicyDir:     opts.PolicyDir,
+		ACL:           opts.ACL,
+		OwnerHome:     opts.OwnerHome,
+		AssistantUser: opts.AssistantUser,
+		opCheckFn:     opts.OPCheckFn,
+		client: &http.Client{
+			Transport: transport,
+		},
+	}
+
+	target := &url.URL{Scheme: "http", Host: "assistant.local"}
+	rp := &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Transport:     transport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = "assistant.local"
+			pr.Out.Header.Del(headerCallerName)
+			pr.Out.Header.Del(headerCallerGroup)
+			pr.Out.Header.Del(headerCallerKind)
+			pr.Out.Header.Del(headerCallerProfile)
+			if caller, _ := pr.In.Context().Value(callerContextKey{}).(*registry.Device); caller != nil {
+				pr.Out.Header.Set(headerCallerName, caller.Name)
+				pr.Out.Header.Set(headerCallerGroup, caller.Grp)
+				pr.Out.Header.Set(headerCallerKind, caller.Kind)
+				pr.Out.Header.Set(headerCallerProfile, caller.Profile)
+			}
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error":  fmt.Sprintf("assistant daemon unavailable: %v", err),
+				"status": http.StatusServiceUnavailable,
+			})
+		},
+	}
+	b.proxy = rp
+	return b
+}
+
+// ProxyHTTP forwards an already-authenticated HTTP request to the assistant daemon.
+func (b *AssistantBridge) ProxyHTTP(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+	if b == nil || b.proxy == nil {
+		return &core.FleetError{Msg: "assistant bridge unavailable", Status: http.StatusServiceUnavailable}
+	}
+	ctx := context.WithValue(r.Context(), callerContextKey{}, caller)
+	b.proxy.ServeHTTP(w, r.WithContext(ctx))
+	return nil
+}
+
+// HandleOPToken stores or clears the 1Password service account token exclusively inside owner's ~/.fleet.
+func (b *AssistantBridge) HandleOPToken(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	if b == nil || b.Fleet == nil {
+		return &core.FleetError{Msg: "fleet owner state unavailable", Status: http.StatusServiceUnavailable}
+	}
+	var req struct {
+		Token string `json:"token"`
+		Clear bool   `json:"clear"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return err
+	}
+	tok := strings.TrimSpace(req.Token)
+	if req.Clear {
+		tok = ""
+	} else if tok == "" {
+		return &core.FleetError{Msg: "token or clear=true is required", Status: http.StatusBadRequest}
+	}
+	opPath := paths.OPServiceAccountTokenPath(b.Fleet.Root)
+	if err := assistant.SaveOPToken(opPath, tok); err != nil {
+		return err
+	}
+	binPath, hasToken, identity, err := b.opCheckFn(r.Context(), opPath)
+	chk := assistant.DoctorCheck{
+		Name:   "onepassword",
+		Status: "ok",
+		Detail: fmt.Sprintf("op authenticated (%s, %s)", cmp.Or(binPath, "op"), identity),
+	}
+	if err != nil {
+		chk.Status = "warn"
+		chk.Detail = err.Error()
+		if !hasToken {
+			chk.Hint = "Run `fleet assistant op-setup` to install a scoped OP_SERVICE_ACCOUNT_TOKEN on the lighthouse"
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": chk.Status == "ok", "check": chk})
+	return nil
+}
+
+// HandleDecideApproval intercepts approval decisions on the owner daemon so host_exec and
+// host_acl_grant approvals receive a 60s single-use owner HMAC ticket and are forced to once.
+func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	if b == nil {
+		return &core.FleetError{Msg: "assistant bridge unavailable", Status: http.StatusServiceUnavailable}
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		return &core.FleetError{Msg: "approval id is required", Status: http.StatusBadRequest}
+	}
+	var req struct {
+		Decision string `json:"decision"`
+		Approve  *bool  `json:"approve"`
+		Scope    string `json:"scope"`
+		Note     string `json:"note"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return err
+	}
+	dec := strings.ToLower(strings.TrimSpace(req.Decision))
+	if dec == "" && req.Approve != nil {
+		if *req.Approve {
+			dec = "approve"
+		} else {
+			dec = "deny"
+		}
+	}
+	if dec != "approve" && dec != "deny" && dec != "approved" && dec != "denied" {
+		return &core.FleetError{Msg: "decision must be approve or deny", Status: http.StatusBadRequest}
+	}
+	approved := dec == "approve" || dec == "approved"
+	scope := strings.TrimSpace(req.Scope)
+	var ticket string
+
+	if approved {
+		var aprWrap struct {
+			Approval assistant.Approval `json:"approval"`
+		}
+		if err := b.doJSON(r.Context(), http.MethodGet, "/internal/v1/approvals/"+url.PathEscape(id), nil, &aprWrap); err != nil {
+			return err
+		}
+		if aprWrap.Approval.RiskLevel == "host_exec" || aprWrap.Approval.RiskLevel == "host_acl_grant" {
+			if b.Signer == nil {
+				return &core.FleetError{Msg: "approval ticket signer unavailable", Status: http.StatusServiceUnavailable}
+			}
+			ticket = b.Signer.Sign(aprWrap.Approval.ID, aprWrap.Approval.RiskLevel, aprWrap.Approval.ArgsJSON, 60*time.Second)
+			scope = assistant.HostExecScopeOnce
+		}
+	}
+
+	payload := map[string]any{
+		"approve":         approved,
+		"scope":           scope,
+		"note":            req.Note,
+		"approval_ticket": ticket,
+	}
+	var out map[string]any
+	if err := b.doJSON(r.Context(), http.MethodPost, "/internal/v1/approvals/"+url.PathEscape(id)+"/decide", payload, &out); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (b *AssistantBridge) doJSON(ctx context.Context, method, path string, in, out any) error {
+	if b == nil || b.client == nil {
+		return &core.FleetError{Msg: "assistant bridge unavailable", Status: http.StatusServiceUnavailable}
+	}
+	var bodyReader io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://assistant.local"+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set(headerCallerName, "local")
+	req.Header.Set(headerCallerKind, "lighthouse")
+	req.Header.Set(headerCallerGroup, "admin")
+	req.Header.Set(headerCallerProfile, "personal")
+
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return &core.FleetError{Msg: fmt.Sprintf("assistant daemon unreachable: %v", err), Status: http.StatusServiceUnavailable}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		var apiErr struct {
+			Error  string `json:"error"`
+			Status int    `json:"status"`
+		}
+		if json.Unmarshal(respBytes, &apiErr) == nil && apiErr.Error != "" {
+			st := apiErr.Status
+			if st == 0 {
+				st = resp.StatusCode
+			}
+			return &core.FleetError{Msg: apiErr.Error, Status: st}
+		}
+		return &core.FleetError{Msg: strings.TrimSpace(string(respBytes)), Status: resp.StatusCode}
+	}
+	if out != nil && len(respBytes) > 0 {
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return fmt.Errorf("decode assistant response %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// Summary fetches the live assistant summary snapshot from assistant.sock.
+func (b *AssistantBridge) Summary(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/summary", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SyncedSkills fetches vault skills marked sync_to_fleet from assistant.sock.
+func (b *AssistantBridge) SyncedSkills(ctx context.Context) ([]core.SyncedSkill, error) {
+	var out struct {
+		Skills []core.SyncedSkill `json:"skills"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/synced-skills", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Skills, nil
+}
+
+// ActiveSlackBindings fetches ongoing Slack topic bindings from assistant.sock.
+func (b *AssistantBridge) ActiveSlackBindings(ctx context.Context) ([]assistant.TopicBinding, error) {
+	var out struct {
+		Bindings []assistant.TopicBinding `json:"bindings"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/slacker-bindings", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Bindings, nil
+}
+
+// AgentNotifyStates fetches configured proactive agent notify states from assistant.sock.
+func (b *AssistantBridge) AgentNotifyStates(ctx context.Context) ([]string, error) {
+	var out struct {
+		States []string `json:"states"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/agent-notify-states", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.States, nil
+}
+
+// ListGrants lists all active topic/TTL domain grants across assistant channels.
+func (b *AssistantBridge) ListGrants(ctx context.Context) ([]assistant.AuthGrant, error) {
+	var out struct {
+		Grants []assistant.AuthGrant `json:"grants"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/grants", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Grants, nil
+}
+
+// RevokeGrant revokes a domain grant on assistant.sock.
+func (b *AssistantBridge) RevokeGrant(ctx context.Context, channel, topicID, domain string) error {
+	q := url.Values{}
+	q.Set("channel", channel)
+	q.Set("topic_id", topicID)
+	q.Set("domain", domain)
+	return b.doJSON(ctx, http.MethodDelete, "/internal/v1/grants?"+q.Encode(), nil, nil)
+}
+
+// SuggestEventTrust invokes the assistant's event-trust advisor over assistant.sock.
+func (b *AssistantBridge) SuggestEventTrust(ctx context.Context, cats []events.ObservedEventCategory, rules []assistant.EventTrustRule) ([]assistant.EventTrustSuggestion, error) {
+	var out struct {
+		Suggestions []assistant.EventTrustSuggestion `json:"suggestions"`
+	}
+	payload := map[string]any{
+		"categories": cats,
+		"rules":      rules,
+	}
+	if err := b.doJSON(ctx, http.MethodPost, "/internal/v1/event-trust/suggest", payload, &out); err != nil {
+		return nil, err
+	}
+	return out.Suggestions, nil
+}
+
+// PublishProgress forwards a zero-token session progress snapshot to assistant SSE subscribers.
+func (b *AssistantBridge) PublishProgress(sess any) {
+	if b == nil || sess == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = b.doJSON(ctx, http.MethodPost, "/internal/v1/notify/progress", sess, nil)
+}
+
+// PublishAttention forwards an attention update signal to assistant SSE subscribers.
+func (b *AssistantBridge) PublishAttention(kind, sessionID, state string) {
+	if b == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = b.doJSON(ctx, http.MethodPost, "/internal/v1/notify/attention", map[string]string{
+		"kind":       kind,
+		"session_id": sessionID,
+		"state":      state,
+	}, nil)
+}
+
+func registerAssistantProxyRoutes(
+	mux *http.ServeMux,
+	bridge *AssistantBridge,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	if bridge == nil {
+		return
+	}
+	proxyAdmin := route(true, bridge.ProxyHTTP)
+	mux.HandleFunc("GET /assistant-widget", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		w.Header().Del("X-Frame-Options")
+		return bridge.ProxyHTTP(w, r, caller)
+	}))
+	mux.HandleFunc("GET /v1/style-guide", route(false, bridge.ProxyHTTP))
+	mux.HandleFunc("PUT /v1/style-guide", proxyAdmin)
+	mux.HandleFunc("/v1/personal/", route(false, bridge.ProxyHTTP))
+
+	// Owner-handled credential and HITL ticket-minting overrides.
+	mux.HandleFunc("POST /v1/assistant/op-token", route(true, bridge.HandleOPToken))
+	mux.HandleFunc("POST /v1/assistant/approvals/{id}/decide", route(true, bridge.HandleDecideApproval))
+
+	// All other /v1/assistant/* routes forward cleanly (SSE & multipart preserved) to assistant.sock.
+	mux.HandleFunc("/v1/assistant/", proxyAdmin)
+}

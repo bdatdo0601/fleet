@@ -20,7 +20,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
-	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -104,6 +103,7 @@ type turnOptions struct {
 	ResumeRunRound          int
 	ResumeSkipCallID        string
 	UntrustedEvent          bool
+	UntrustedEventSet       bool
 	DisableHostTools        bool
 }
 
@@ -188,7 +188,6 @@ type Engine struct {
 	deps        FleetDeps
 	llm         *openRouterClient
 	mcp         *MCPManager
-	skills      *SkillRegistry
 	sandbox     *SandboxManager
 	hostExec    HostExecRunner
 	transcriber AudioTranscriber
@@ -285,6 +284,7 @@ type Engine struct {
 	activeRuns                  map[string]*activeRunEntry
 	activeMCPMu                 sync.RWMutex
 	activeMCP                   map[string]map[string]bool
+	userSpaceMode               bool
 	codeAprMu                   sync.Mutex
 	codeAprWaiters              map[string]chan codeApprovalDecision
 	codeApprovalTimeoutOverride time.Duration
@@ -298,10 +298,11 @@ type Engine struct {
 }
 
 type codeApprovalDecision struct {
-	Approved bool
-	Scope    string
-	Choice   string
-	Note     string
+	Approved       bool
+	Scope          string
+	Choice         string
+	Note           string
+	ApprovalTicket string
 }
 
 // Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
@@ -340,10 +341,10 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		deps:                deps,
 		llm:                 newOpenRouterClient(),
 		mcp:                 mcpMgr,
-		skills:              NewSkillRegistry(),
-		sandbox:             NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
-		hostExec:            NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
-		transcriber:         NewLocalWhisperTranscriber(),
+		Probes:              DoctorProbes{SkillRegistry: NewSkillRegistry()},
+		sandbox:             NewSandboxManager(filepath.Join(stateRoot, "sandbox"), nil),
+		hostExec:            NewLocalHostExecRunner(),
+		transcriber:         NewLocalWhisperTranscriberForState(stateRoot),
 		synthesizer:         NewDefaultAudioSynthesizer(),
 		opReader:            opReader,
 		cfg:                 cfg,
@@ -398,6 +399,9 @@ func (e *Engine) Start(parent context.Context) {
 	}
 	if _, err := e.store.RecoverRunningInbox(); err != nil {
 		e.log().Warn("recover running inbox failed", "err", err)
+	}
+	if e.sandbox != nil {
+		e.sandbox.CleanupStaleEphemeralWorkDirs()
 	}
 	ctx, cancel := context.WithCancel(parent)
 	e.cancel = cancel
@@ -697,11 +701,6 @@ func (e *Engine) hasSubscribers() bool {
 	return len(e.subscribers) > 0
 }
 
-// RecordWebPresence tracks whether an authenticated Fleet Console tab is actively visible.
-func (e *Engine) RecordWebPresence(visible bool, channelID string) {
-	e.RecordWebPresenceDetail(visible, visible, "", channelID, "")
-}
-
 // RecordWebPresenceDetail tracks Fleet Console tab visibility, user activity, route, channel, and focused topic.
 func (e *Engine) RecordWebPresenceDetail(visible, active bool, route, channelID, topicID string) {
 	if e == nil {
@@ -741,6 +740,26 @@ func (e *Engine) IsWebUserViewing(now time.Time) bool {
 	return active && !last.IsZero() && now.Sub(last) <= webPresenceTTLSeconds*time.Second
 }
 
+// SetUserSpaceMode marks the Engine as running inside the isolated `fleet-assistant` OS user space.
+func (e *Engine) SetUserSpaceMode(enabled bool) {
+	if e == nil {
+		return
+	}
+	e.cfgMu.Lock()
+	e.userSpaceMode = enabled
+	e.cfgMu.Unlock()
+}
+
+func (e *Engine) isUserSpaceMode() bool {
+	if e == nil {
+		return false
+	}
+	e.cfgMu.RLock()
+	v := e.userSpaceMode
+	e.cfgMu.RUnlock()
+	return v
+}
+
 // SetTrustedDeviceFunc registers a callback reporting whether device is an active admin/lighthouse node.
 func (e *Engine) SetTrustedDeviceFunc(fn func(string) bool) {
 	if e == nil {
@@ -762,6 +781,57 @@ func (e *Engine) isTrustedDevice(device string) (known bool, trusted bool) {
 		return false, false
 	}
 	return true, fn(device)
+}
+
+// SetHostExecRunner overrides the HostExecRunner (e.g. to route rare owner host_exec over fleet-rpc.sock).
+func (e *Engine) SetHostExecRunner(r HostExecRunner) {
+	if e == nil || r == nil {
+		return
+	}
+	e.cfgMu.Lock()
+	e.hostExec = r
+	e.cfgMu.Unlock()
+}
+
+// SetOPReader overrides the 1Password secret resolver (e.g. to resolve via fleet-rpc.sock on owner).
+func (e *Engine) SetOPReader(fn OPReaderFunc) {
+	if e == nil || fn == nil {
+		return
+	}
+	e.opMu.Lock()
+	e.opReader = fn
+	e.opMu.Unlock()
+	if e.mcp != nil {
+		e.mcp.SetOPReader(fn)
+	}
+}
+
+// UserSpaceMode reports whether the Engine runs inside the isolated fleet-assistant OS user space.
+func (e *Engine) UserSpaceMode() bool {
+	return e.isUserSpaceMode()
+}
+
+// Sandbox returns the Engine's local Seatbelt sandbox manager.
+func (e *Engine) Sandbox() *SandboxManager {
+	if e == nil {
+		return nil
+	}
+	return e.sandbox
+}
+
+// ListDelegations returns all active assistant watch delegations sorted/normalized (never nil).
+func (e *Engine) ListDelegations() ([]AgentWatchInfo, error) {
+	if e == nil || e.deps == nil {
+		return []AgentWatchInfo{}, nil
+	}
+	watches, err := e.deps.ListWatches("")
+	if err != nil {
+		return nil, err
+	}
+	if watches == nil {
+		return []AgentWatchInfo{}, nil
+	}
+	return watches, nil
 }
 
 // PublishSessionProgress broadcasts a zero-token live session progress snapshot to SSE subscribers.
@@ -793,16 +863,6 @@ func (e *Engine) notify() {
 	}
 }
 
-// EnqueueUserMessage stores a user message, queues a wakeup, and wakes the worker.
-func (e *Engine) EnqueueUserMessage(channelID, content, modelOverride string) (Message, InboxEvent, error) {
-	return e.EnqueueUserMessageWithOptions(channelID, content, modelOverride, nil, false)
-}
-
-// EnqueueExternalMessage idempotently ingests a user message from an external bridge (e.g. Discord).
-func (e *Engine) EnqueueExternalMessage(channelID, content, source, externalID string, fileIDs []string) (Message, InboxEvent, bool, error) {
-	return e.EnqueueExternalMessageReply(channelID, content, source, externalID, fileIDs, 0)
-}
-
 // EnqueueExternalMessageReply idempotently ingests an external message with an optional parent replyToID.
 func (e *Engine) EnqueueExternalMessageReply(channelID, content, source, externalID string, fileIDs []string, replyToID int64) (Message, InboxEvent, bool, error) {
 	return e.enqueueMessageInternal(channelID, content, UserMessageOptions{
@@ -811,22 +871,6 @@ func (e *Engine) EnqueueExternalMessageReply(channelID, content, source, externa
 		ExternalID: externalID,
 		ReplyToID:  replyToID,
 	})
-}
-
-// EnqueueUserMessageWithFiles stores a user message with optional uploaded file attachments and wakes the worker.
-func (e *Engine) EnqueueUserMessageWithFiles(channelID, content, modelOverride string, fileIDs []string) (Message, InboxEvent, error) {
-	return e.EnqueueUserMessageWithOptions(channelID, content, modelOverride, fileIDs, false)
-}
-
-// EnqueueUserMessageWithOptions stores a user message with optional attachments and per-turn auto-approve override.
-func (e *Engine) EnqueueUserMessageWithOptions(channelID, content, modelOverride string, fileIDs []string, autoApprove bool) (Message, InboxEvent, error) {
-	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, UserMessageOptions{
-		ModelOverride: modelOverride,
-		FileIDs:       fileIDs,
-		AutoApprove:   autoApprove,
-		Source:        "web",
-	})
-	return msg, ev, err
 }
 
 // EnqueueUserMessageWithTopic stores a user message with explicit topic, reply, or new-topic options.
@@ -1104,13 +1148,12 @@ func (e *Engine) deliverCodeApprovalDecision(approvalID string, dec codeApproval
 	return true
 }
 
-// DecideApproval resolves a pending HITL approval and queues worker resumption.
-func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval, error) {
-	return e.DecideApprovalWithScope(id, approve, "", note)
-}
-
 func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote string) {
-	if apr.RiskLevel == "model" || apr.RiskLevel == "hitl_policy" || cleanScope == HostExecScopeOnce {
+	if apr.UntrustedTurn || apr.RiskLevel == "model" || isOnceOnlyRiskLevel(apr.RiskLevel) || cleanScope == HostExecScopeOnce {
+		return
+	}
+	dom := cmp.Or(strings.TrimSpace(apr.Domain), hitlDomainForRisk(apr.RiskLevel))
+	if dom == "" || dom == "host" {
 		return
 	}
 	grantedBy := "web"
@@ -1118,19 +1161,16 @@ func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote
 		grantedBy = "discord"
 	}
 	grantPurpose := truncateText(apr.Summary, 160)
-	if apr.ToolName == "host_exec" {
-		if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok && meta.Purpose != "" {
-			grantPurpose = meta.Purpose
-		}
-		if cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession {
-			e.activateHostExecGrant(apr, cleanScope)
-		}
-	}
-	_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, cleanScope, grantPurpose, apr.ID, grantedBy)
+	_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, dom, cleanScope, grantPurpose, apr.ID, grantedBy)
 }
 
 // DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_15m", "ttl_30m", "ttl_2h", or "session") or elicitation choice.
 func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
+	return e.DecideApprovalWithTicket(id, approve, scope, note, "")
+}
+
+// DecideApprovalWithTicket resolves a pending HITL approval and attaches an optional owner-signed approvalTicket.
+func (e *Engine) DecideApprovalWithTicket(id string, approve bool, scope, note, approvalTicket string) (Approval, error) {
 	rawChoice := strings.TrimSpace(scope)
 	cleanScope := strings.ToLower(rawChoice)
 	switch cleanScope {
@@ -1167,19 +1207,24 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
 	e.PublishAttentionUpdated("approval", "", "")
 	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
-		Approved: approve,
-		Scope:    cleanScope,
-		Choice:   rawChoice,
-		Note:     storedNote,
+		Approved:       approve,
+		Scope:          cleanScope,
+		Choice:         rawChoice,
+		Note:           storedNote,
+		ApprovalTicket: strings.TrimSpace(approvalTicket),
 	}) {
 		return apr, nil
 	}
-	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, map[string]any{
+	payload := map[string]any{
 		"approval_id": apr.ID,
 		"approved":    approve,
 		"scope":       cleanScope,
 		"choice":      rawChoice,
-	}, "")
+	}
+	if cleanTicket := strings.TrimSpace(approvalTicket); cleanTicket != "" {
+		payload["approval_ticket"] = cleanTicket
+	}
+	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, payload, "")
 	if err != nil {
 		return Approval{}, err
 	}
@@ -1202,11 +1247,6 @@ func (e *Engine) cancelPendingApprovals(aprs []Approval, note string) {
 	e.PublishAttentionUpdated("approval", "", "")
 }
 
-// ActiveFrontierGrant returns the currently valid frontier topic grant for channelID, if any.
-func (e *Engine) ActiveFrontierGrant(channelID string) *FrontierGrant {
-	return e.ActiveTopicFrontierGrant(channelID, "")
-}
-
 // ActiveTopicFrontierGrant returns the currently valid frontier topic grant for (channelID, topicID), if any.
 func (e *Engine) ActiveTopicFrontierGrant(channelID, topicID string) *FrontierGrant {
 	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(channelID), "general"))
@@ -1218,11 +1258,6 @@ func (e *Engine) ActiveTopicFrontierGrant(channelID, topicID string) *FrontierGr
 		return nil
 	}
 	return g
-}
-
-// RevokeFrontierGrant clears any active frontier topic grants on channelID and notifies SSE clients.
-func (e *Engine) RevokeFrontierGrant(channelID string) error {
-	return e.RevokeTopicFrontierGrant(channelID, "")
 }
 
 // RevokeTopicFrontierGrant clears the frontier grant for (channelID, topicID) (or all in channelID if topicID is empty).
@@ -1240,90 +1275,6 @@ func (e *Engine) nowUTC() time.Time {
 		return e.nowFn().UTC()
 	}
 	return time.Now().UTC()
-}
-
-func (e *Engine) activateHostExecGrant(apr Approval, mode string) {
-	if e == nil || e.store == nil {
-		return
-	}
-	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(apr.ChannelID), "general"))
-	if err != nil || ch == nil {
-		return
-	}
-	meta, _ := extractHostExecApprovalMeta(apr.ArgsJSON)
-	expiresAt := ""
-	if mode == HostExecScopeTTL30m {
-		expiresAt = e.nowUTC().Add(HostExecGrantTTL).Format(time.RFC3339)
-	}
-	g := HostExecGrant{
-		ChannelID:    ch.ID,
-		TopicID:      strings.TrimSpace(apr.TopicID),
-		ContextEpoch: ch.ContextEpoch,
-		Mode:         mode,
-		Purpose:      meta.Purpose,
-		ApprovalID:   apr.ID,
-		ExpiresAt:    expiresAt,
-	}
-	if uErr := e.store.UpsertHostExecGrant(g); uErr != nil {
-		e.warnErr("upsert host_exec grant failed", uErr, "approval_id", apr.ID)
-		return
-	}
-	scopeDesc := "session"
-	if mode == HostExecScopeTTL30m {
-		scopeDesc = "30m until " + expiresAt
-	}
-	e.logHostExecEvent(
-		"host_exec.grant_started",
-		g.ChannelID,
-		g.TopicID,
-		apr.ID,
-		"Host exec grant started",
-		fmt.Sprintf("Started host_exec %s grant (%s) — Purpose: %s", mode, scopeDesc, cmp.Or(meta.Purpose, "(none)")),
-		map[string]any{
-			"channel_id":  g.ChannelID,
-			"topic_id":    g.TopicID,
-			"mode":        g.Mode,
-			"purpose":     g.Purpose,
-			"approval_id": g.ApprovalID,
-			"expires_at":  g.ExpiresAt,
-		},
-	)
-	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: g.ChannelID, TopicID: g.TopicID})
-}
-
-// ActiveTopicHostExecGrant returns the currently valid host_exec grant for (channelID, topicID), if any.
-func (e *Engine) ActiveTopicHostExecGrant(channelID, topicID string) *HostExecGrant {
-	return e.checkActiveHostExecGrant(channelID, topicID)
-}
-
-// RevokeTopicHostExecGrant revokes the active host_exec grant for (channelID, topicID) and logs its termination.
-func (e *Engine) RevokeTopicHostExecGrant(channelID, topicID string) error {
-	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
-	cleanTop := strings.TrimSpace(topicID)
-	removed, err := e.store.DeleteTopicHostExecGrant(cleanCh, cleanTop)
-	if err != nil {
-		return err
-	}
-	if removed != nil {
-		e.logHostExecEvent(
-			"host_exec.grant_ended",
-			removed.ChannelID,
-			removed.TopicID,
-			removed.ApprovalID,
-			"Host exec grant revoked",
-			fmt.Sprintf("Revoked host_exec %s grant — Purpose: %s", removed.Mode, cmp.Or(removed.Purpose, "(none)")),
-			map[string]any{
-				"channel_id":  removed.ChannelID,
-				"topic_id":    removed.TopicID,
-				"mode":        removed.Mode,
-				"purpose":     removed.Purpose,
-				"approval_id": removed.ApprovalID,
-				"reason":      "revoked",
-			},
-		)
-	}
-	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: cleanCh, TopicID: cleanTop})
-	return nil
 }
 
 // RetryWithFrontier re-runs a borderline prompt directly on the configured frontier model, optionally granting the topic.
@@ -1412,33 +1363,13 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	if msgs, err := e.store.ListUnobservedMessages(id, 200); err == nil {
 		pendingMsgs = msgs
 	}
-	var existingGrants []HostExecGrant
 	var existingAuthGrants []AuthGrant
 	if e.store != nil {
-		existingGrants, _ = e.store.ListChannelHostExecGrants(id)
 		existingAuthGrants = e.ListActiveAuthGrants(id)
 	}
 	ch, err := e.store.ResetChannelContext(id, clearHistory)
 	if err != nil {
 		return Channel{}, err
-	}
-	for _, g := range existingGrants {
-		e.logHostExecEvent(
-			"host_exec.grant_ended",
-			g.ChannelID,
-			g.TopicID,
-			g.ApprovalID,
-			"Host exec grant ended",
-			fmt.Sprintf("Host exec %s grant ended (channel reset) — Purpose: %s", g.Mode, cmp.Or(g.Purpose, "(none)")),
-			map[string]any{
-				"channel_id":  g.ChannelID,
-				"topic_id":    g.TopicID,
-				"mode":        g.Mode,
-				"purpose":     g.Purpose,
-				"approval_id": g.ApprovalID,
-				"reason":      "channel_reset",
-			},
-		)
 	}
 	for _, ag := range existingAuthGrants {
 		e.logAuthEvent(
@@ -1446,11 +1377,12 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 			ag.ChannelID,
 			ag.TopicID,
 			cmp.Or(ag.ApprovalID, ag.ChannelID),
-			"Full authorization grant ended",
-			fmt.Sprintf("Full authorization %s grant ended (channel reset) — Purpose: %s", ag.Mode, cmp.Or(ag.Purpose, "(none)")),
+			"Domain authorization grant ended",
+			fmt.Sprintf("%s %s grant ended (channel reset) — Purpose: %s", ag.Domain, ag.Mode, cmp.Or(ag.Purpose, "(none)")),
 			map[string]any{
 				"channel_id":  ag.ChannelID,
 				"topic_id":    ag.TopicID,
+				"domain":      ag.Domain,
 				"mode":        ag.Mode,
 				"scope":       ag.Scope,
 				"purpose":     ag.Purpose,
@@ -1809,11 +1741,8 @@ func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
 
 func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastHeartbeat, lastObserverCheck *time.Time) {
 	cfg := e.Config()
-	if e.sandbox != nil {
-		e.sandbox.ReapIdle(ctx, cfg.Sandbox.IdleMinutes)
-		if tickCount%120 == 2 {
-			e.PruneSandboxWorkspaces(now)
-		}
+	if e.sandbox != nil && tickCount%120 == 2 {
+		e.PruneSandboxWorkspaces(now)
 	}
 	if tickCount%120 == 3 && e.store != nil {
 		stepCut := now.UTC().Add(-runStepRetention).Format(time.RFC3339)
@@ -1972,9 +1901,9 @@ func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config
 			}
 		}
 	}
-	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
+	if prompt, maxDigestID, slotKey, trusted, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
 		dedupe := "digest:" + slotKey
-		if _, ins, qErr := e.store.EnqueueInbox("briefing", "event_digest", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+		if _, ins, qErr := e.store.EnqueueInbox("briefing", "event_digest", dedupe, map[string]any{"prompt": prompt, "untrusted_event": !trusted}, cfg.Models.Heartbeat); qErr == nil && ins {
 			if maxDigestID > 0 {
 				e.warnErr("set digest cursor meta failed", e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID)))
 			}
@@ -2220,6 +2149,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 			resumeRunID = paused.ID
 		}
 	}
+	untrustedEv, untrustedEvSet := payload["untrusted_event"].(bool)
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
 		EventID:                 ev.ID,
 		TopicID:                 topicID,
@@ -2243,6 +2173,8 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		EphemeralUserPrompt:     ephemeralUserPrompt,
 		ClientContext:           clientCtx,
 		ResumeRunID:             resumeRunID,
+		UntrustedEvent:          untrustedEv,
+		UntrustedEventSet:       untrustedEvSet,
 	})
 }
 
@@ -2376,6 +2308,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
 	}
 	bgOrigin := apr.RunID != "" && e.store != nil && isBackgroundTurnSource(e.store.GetRunOriginSource(apr.RunID))
+	approvalTicket, _ := payload["approval_ticket"].(string)
 	var toolSummary string
 	var widgets []WidgetPayload
 	var ephemeral *ephemeralToolResult
@@ -2384,7 +2317,18 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 			ID:       apr.ID,
 			Type:     "function",
 			Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
-		}, &toolExecContext{ChannelID: ch.ID, TopicID: apr.TopicID, Source: "approval", Config: cfg, BypassHITL: true, DisableHostTools: bgOrigin, Widgets: &widgets})
+		}, &toolExecContext{
+			ChannelID:        ch.ID,
+			TopicID:          apr.TopicID,
+			Source:           "approval",
+			Config:           cfg,
+			BypassHITL:       true,
+			DisableHostTools: bgOrigin,
+			ApprovalID:       apr.ID,
+			ApprovalTicket:   approvalTicket,
+			ApprovalArgsJSON: apr.ArgsJSON,
+			Widgets:          &widgets,
+		})
 		if execErr != nil {
 			e.warnErr("set approval result failed", e.store.SetApprovalResult(apr.ID, "failed", execErr.Error()), "approval_id", apr.ID)
 			toolSummary = fmt.Sprintf("Approved action `%s` failed: %s", apr.ToolName, truncateText(execErr.Error(), 600))
@@ -2428,6 +2372,8 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		ResumeRunID:         apr.RunID,
 		ResumeRunRound:      apr.RunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
+		UntrustedEvent:      apr.UntrustedTurn,
+		UntrustedEventSet:   true,
 		DisableHostTools:    bgOrigin,
 	})
 }
@@ -3062,8 +3008,9 @@ func (e *Engine) resolveInterruptedRound(
 }
 
 func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, source, userText, explicitModel string, opts turnOptions) error {
-	if isUntrustedEventSource(source) {
+	if !opts.UntrustedEventSet && isUntrustedEventSource(source) {
 		opts.UntrustedEvent = true
+		opts.UntrustedEventSet = true
 	}
 	run, crashRequeued, runErr := e.acquireTurnRun(ch, opts)
 	if runErr != nil {
@@ -3129,19 +3076,21 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 
 	tctx := &toolExecContext{
-		ChannelID:        ch.ID,
-		TopicID:          opts.TopicID,
-		Source:           source,
-		TriggerSource:    opts.TriggerSource,
-		Config:           cfg,
-		BypassHITL:       route.BypassHITL,
-		DisableHostTools: disableHostTools,
-		SandboxMode:      opts.SandboxMode,
-		Widgets:          &ts.widgets,
-		Published:        &publishedPathTracker{},
-		ToolsDirty:       &ts.toolsDirty,
-		TopicResolved:    &ts.topicResolved,
-		TurnAlert:        &ts.turnAlert,
+		ChannelID:         ch.ID,
+		TopicID:           opts.TopicID,
+		Source:            source,
+		TriggerSource:     opts.TriggerSource,
+		Config:            cfg,
+		BypassHITL:        route.BypassHITL,
+		DisableHostTools:  disableHostTools,
+		UntrustedEvent:    opts.UntrustedEvent,
+		UntrustedEventSet: opts.UntrustedEventSet,
+		SandboxMode:       opts.SandboxMode,
+		Widgets:           &ts.widgets,
+		Published:         &publishedPathTracker{},
+		ToolsDirty:        &ts.toolsDirty,
+		TopicResolved:     &ts.topicResolved,
+		TurnAlert:         &ts.turnAlert,
 	}
 	if ts.run != nil {
 		tctx.RunID = ts.run.ID
@@ -3206,7 +3155,7 @@ func (e *Engine) resolveTurnRouteForRun(
 		return turnRoute{
 			Model:      run.Model,
 			CleanText:  cleanText,
-			BypassHITL: !isUntrustedEventSource(source) && effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
+			BypassHITL: !opts.UntrustedEvent && effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
 		}, false, nil
 	}
 	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
@@ -3215,7 +3164,7 @@ func (e *Engine) resolveTurnRouteForRun(
 	}
 	if route.Escalate != nil {
 		liveCfg := e.Config()
-		if !isUntrustedEventSource(source) && effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
+		if !opts.UntrustedEvent && effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
 			route.Model = cmp.Or(route.Escalate.FrontierModel, liveCfg.Models.Frontier)
 			route.BypassHITL = true
 			route.Escalate = nil
@@ -4332,15 +4281,6 @@ func effectiveAutoApprove(cfg Config, turnAutoApprove, slashAutoApprove bool, tr
 	return strings.EqualFold(strings.TrimSpace(triggerSource), "discord") && cfg.Discord.AutoApprove
 }
 
-func isMandatoryHITLRiskLevel(riskLevel string) bool {
-	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
-	case "host_write", "host_exec", "lighthouse_spawn":
-		return true
-	default:
-		return false
-	}
-}
-
 func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string) bool {
 	if isUntrustedEventSource(triggerSource) {
 		return false
@@ -4364,10 +4304,10 @@ func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string)
 }
 
 func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource string) bool {
-	return e.canAutoApprovePendingChallengeInScope(cfg, aprErr, turnAutoApprove, triggerSource, "", "")
+	return e.canAutoApprovePendingChallengeInScope(cfg, aprErr, turnAutoApprove, triggerSource, "", "", false, false)
 }
 
-func (e *Engine) canAutoApprovePendingChallengeInScope(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource, channelID, topicID string) bool {
+func (e *Engine) canAutoApprovePendingChallengeInScope(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource, channelID, topicID string, untrustedEvent, untrustedEventSet bool) bool {
 	if aprErr == nil {
 		return false
 	}
@@ -4376,12 +4316,14 @@ func (e *Engine) canAutoApprovePendingChallengeInScope(cfg Config, aprErr *appro
 		src = "chat"
 	}
 	evalCtx := &toolExecContext{
-		ChannelID:     channelID,
-		TopicID:       topicID,
-		Source:        src,
-		TriggerSource: triggerSource,
-		BypassHITL:    turnAutoApprove,
-		Config:        cfg,
+		ChannelID:         channelID,
+		TopicID:           topicID,
+		Source:            src,
+		TriggerSource:     triggerSource,
+		BypassHITL:        turnAutoApprove,
+		UntrustedEvent:    untrustedEvent,
+		UntrustedEventSet: untrustedEventSet,
+		Config:            cfg,
 	}
 	dec := e.EvaluateHITL(cfg, evalCtx, aprErr.RiskLevel, aprErr.ToolName)
 	if dec.Action != hitlActionAllow {
@@ -4504,11 +4446,11 @@ func (e *Engine) completeMCPElicitationChallenge(ctx context.Context, cfg Config
 }
 
 func (e *Engine) tryAutoApproveToolError(ctx context.Context, tc ToolCall, localCtx *toolExecContext, aprErr *approvalRequiredError) (string, bool, error) {
-	if e == nil || localCtx == nil || aprErr == nil || isUntrustedEventTurn(localCtx) {
+	if e == nil || localCtx == nil || aprErr == nil {
 		return "", false, nil
 	}
 	liveCfg := e.Config()
-	if !e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID) {
+	if !e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID, localCtx.UntrustedEvent, localCtx.UntrustedEventSet) {
 		return "", false, nil
 	}
 	localCtx.Config = liveCfg
@@ -4591,13 +4533,15 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 		ResumeRunID:         opts.ResumeRunID,
 		ResumeRunRound:      opts.ResumeRunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
+		UntrustedEvent:      opts.UntrustedEvent,
+		UntrustedEventSet:   opts.UntrustedEventSet,
 		DisableHostTools:    opts.DisableHostTools,
 	})
 }
 
 func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
 	liveCfg := e.Config()
-	if !opts.UntrustedEvent && e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource, ch.ID, opts.TopicID) {
+	if e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource, ch.ID, opts.TopicID, opts.UntrustedEvent, opts.UntrustedEventSet) {
 		return e.executeAutoApprovedPause(ctx, liveCfg, ch, model, widgets, aprErr, opts)
 	}
 	return e.pauseForApprovalLockedFallback(ctx, ch, model, usage, widgets, aprErr, opts)
@@ -4622,17 +4566,18 @@ func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel,
 		return err
 	}
 	apr, err := e.store.CreateApproval(Approval{
-		ChannelID:  ch.ID,
-		TopicID:    opts.TopicID,
-		MessageID:  msg.ID,
-		RunID:      opts.ResumeRunID,
-		RunRound:   opts.ResumeRunRound,
-		CallID:     aprErr.CallID,
-		ToolName:   aprErr.ToolName,
-		ServerName: aprErr.ServerName,
-		ArgsJSON:   aprErr.ArgsJSON,
-		Summary:    aprErr.Summary,
-		RiskLevel:  aprErr.RiskLevel,
+		ChannelID:     ch.ID,
+		TopicID:       opts.TopicID,
+		MessageID:     msg.ID,
+		RunID:         opts.ResumeRunID,
+		RunRound:      opts.ResumeRunRound,
+		CallID:        aprErr.CallID,
+		ToolName:      aprErr.ToolName,
+		ServerName:    aprErr.ServerName,
+		ArgsJSON:      aprErr.ArgsJSON,
+		Summary:       aprErr.Summary,
+		RiskLevel:     aprErr.RiskLevel,
+		UntrustedTurn: opts.UntrustedEvent,
 	})
 	if err != nil {
 		return err

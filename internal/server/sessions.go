@@ -79,11 +79,12 @@ func handleListProviders(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 func registerSessionRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	registerAgentConfigRoutes(mux, fleet, route)
 	registerAgentPathRoutes(mux, fleet, route)
-	registerSessionWatchRoutes(mux, fleet, route)
+	registerSessionWatchRoutes(mux, fleet, bridge, route)
 	registerSessionInteractionRoutes(mux, fleet, route)
 	registerSessionHandoffRoutes(mux, fleet, route)
 
@@ -535,7 +536,7 @@ func validateManagedWatcherSession(fleet *core.Fleet, callerName, watcherSess st
 	return nil
 }
 
-func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+func handleCreateSessionWatch(fleet *core.Fleet, bridge *AssistantBridge) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var raw struct {
 			Harness      string   `json:"harness"`
@@ -574,10 +575,10 @@ func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http
 		}
 		watchEvents := raw.Events
 		var explicitPtr *bool
-		if raw.Channel != "" && core.IsAdmin(c) && len(watchEvents) == 0 && fleet.Assistant != nil {
+		if raw.Channel != "" && core.IsAdmin(c) && len(watchEvents) == 0 && bridge != nil {
 			f := false
 			explicitPtr = &f
-			watchEvents = fleet.Assistant.ConfigView().Events.Proactive.AgentNotifyStates
+			watchEvents, _ = bridge.AgentNotifyStates(r.Context())
 			if len(watchEvents) == 0 {
 				watchEvents = []string{"note"}
 			}
@@ -605,10 +606,11 @@ func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http
 func registerSessionWatchRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/sessions/watches", route(false, handleListSessionWatches(fleet)))
-	mux.HandleFunc("POST /v1/sessions/watches", route(false, handleCreateSessionWatch(fleet)))
+	mux.HandleFunc("POST /v1/sessions/watches", route(false, handleCreateSessionWatch(fleet, bridge)))
 
 	mux.HandleFunc("DELETE /v1/sessions/watches/{id}", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		id := strings.TrimSpace(r.PathValue("id"))

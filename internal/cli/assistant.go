@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/server"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -27,6 +30,9 @@ func assistantUsageText() string {
 	return `usage: fleet assistant <subcommand> [options]
 
 Subcommands:
+  user            provision, inspect, grant ACLs, or remove the isolated assistant OS user
+  serve           (assistant user) run the assistant daemon on assistant.sock
+  open            launch (or print) the authenticated local Web Console session URL
   setup           configure OpenRouter, vault path, and models (--check runs doctor)
   doctor          verify OpenRouter, Decisions, Vault, obsidian-headless, 1Password, and MCP on lighthouse
   op-setup        send a 1Password Service Account token to the lighthouse (~/.fleet/op-service-account.token)
@@ -40,10 +46,7 @@ Subcommands:
   timers          list scheduled timers
   notify-test     send a test Discord webhook notification via 1Password ref
   discord-sync    auto-create/adopt Discord channels under Fleet Assistant and save mappings
-  sandbox-install (lighthouse) install & start gui/<uid> sandbox LaunchAgent bridge (Apple container + host_exec)
-  sandbox-uninstall (lighthouse) stop & remove sandbox LaunchAgent bridge
-  sandbox-build   build the sandbox OCI image and offline network on lighthouse
-  sandbox-reset   stop/remove a channel's sandbox micro-VM (optionally clearing /work/out)
+  sandbox-reset   clear a channel's local sandbox workspace (optionally clearing /work/out)
   node-install    (lighthouse) install & start gui/<uid> host fleet-node daemon
   node-uninstall  (lighthouse) stop & remove the lighthouse host fleet-node LaunchAgent
   mcp-auth        authorize or revoke OAuth 2.0/2.1 for an HTTP MCP server (e.g. Google Workspace)
@@ -57,28 +60,27 @@ func cmdAssistant(args []string, cio *IO) error {
 		return nil
 	}
 	handlers := map[string]func([]string, *IO) error{
-		"setup":             cmdAssistantSetup,
-		"doctor":            cmdAssistantDoctor,
-		"op-setup":          cmdAssistantOPSetup,
-		"sync-install":      cmdAssistantSyncInstall,
-		"sync-uninstall":    cmdAssistantSyncUninstall,
-		"status":            cmdAssistantStatus,
-		"ask":               cmdAssistantAsk,
-		"approvals":         cmdAssistantApprovals,
-		"approve":           func(a []string, c *IO) error { return cmdAssistantDecide(a, true, c) },
-		"deny":              func(a []string, c *IO) error { return cmdAssistantDecide(a, false, c) },
-		"timers":            cmdAssistantTimers,
-		"notify-test":       cmdAssistantNotifyTest,
-		"discord-sync":      cmdAssistantDiscordSync,
-		"sandbox-install":   cmdAssistantSandboxInstall,
-		"sandbox-uninstall": cmdAssistantSandboxUninstall,
-		"sandbox-agent":     cmdAssistantSandboxAgent,
-		"sandbox-build":     cmdAssistantSandboxBuild,
-		"sandbox-reset":     cmdAssistantSandboxReset,
-		"node-install":      cmdAssistantNodeInstall,
-		"node-uninstall":    cmdAssistantNodeUninstall,
-		"mcp-auth":          cmdAssistantMCPAuth,
-		"mcp-restart":       cmdAssistantMCPRestart,
+		"user":           cmdAssistantUser,
+		"serve":          cmdAssistantServe,
+		"open":           cmdAssistantOpen,
+		"setup":          cmdAssistantSetup,
+		"doctor":         cmdAssistantDoctor,
+		"op-setup":       cmdAssistantOPSetup,
+		"sync-install":   cmdAssistantSyncInstall,
+		"sync-uninstall": cmdAssistantSyncUninstall,
+		"status":         cmdAssistantStatus,
+		"ask":            cmdAssistantAsk,
+		"approvals":      cmdAssistantApprovals,
+		"approve":        func(a []string, c *IO) error { return cmdAssistantDecide(a, true, c) },
+		"deny":           func(a []string, c *IO) error { return cmdAssistantDecide(a, false, c) },
+		"timers":         cmdAssistantTimers,
+		"notify-test":    cmdAssistantNotifyTest,
+		"discord-sync":   cmdAssistantDiscordSync,
+		"sandbox-reset":  cmdAssistantSandboxReset,
+		"node-install":   cmdAssistantNodeInstall,
+		"node-uninstall": cmdAssistantNodeUninstall,
+		"mcp-auth":       cmdAssistantMCPAuth,
+		"mcp-restart":    cmdAssistantMCPRestart,
 	}
 	sub, rest := args[0], args[1:]
 	fn, ok := handlers[sub]
@@ -123,12 +125,8 @@ type assistantSetupFlags struct {
 	discordChPairs        []string
 	sandboxEnable         bool
 	sandboxDisable        bool
-	sandboxCPUs           int
-	sandboxMemory         int
-	sandboxIdle           int
-	sandboxMaxActive      int
-	sandboxProfiles       string
-	sandboxProfilesSet    bool
+	untrustedNetwork      bool
+	untrustedNetworkSet   bool
 	localLLMEnable        bool
 	localLLMDisable       bool
 	localLLMURL           string
@@ -297,34 +295,8 @@ func applySandboxSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) err
 	} else if opts.sandboxDisable {
 		cfg.Sandbox.Enabled = false
 	}
-	if opts.sandboxCPUs > 0 {
-		cfg.Sandbox.CPUs = opts.sandboxCPUs
-	}
-	if opts.sandboxMemory > 0 {
-		cfg.Sandbox.MemoryMB = opts.sandboxMemory
-	}
-	if opts.sandboxIdle > 0 {
-		cfg.Sandbox.IdleMinutes = opts.sandboxIdle
-	}
-	if opts.sandboxMaxActive > 0 {
-		cfg.Sandbox.MaxActive = opts.sandboxMaxActive
-	}
-	if opts.sandboxProfilesSet {
-		raw := strings.TrimSpace(opts.sandboxProfiles)
-		if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
-			cfg.Sandbox.Profiles = nil
-			return nil
-		}
-		var profiles []string
-		for p := range strings.SplitSeq(raw, ",") {
-			if clean := strings.TrimSpace(p); clean != "" {
-				profiles = append(profiles, clean)
-			}
-		}
-		if err := assistant.ValidateSandboxProfiles(profiles); err != nil {
-			return err
-		}
-		cfg.Sandbox.Profiles = profiles
+	if opts.untrustedNetworkSet {
+		cfg.Sandbox.UntrustedAllowNetwork = opts.untrustedNetwork
 	}
 	return nil
 }
@@ -517,13 +489,9 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 		opts.discordChPairs = append(opts.discordChPairs, v)
 		return nil
 	})
-	fs.BoolVar(&opts.sandboxEnable, "sandbox-enable", false, "enable the sandboxed computer runtime")
-	fs.BoolVar(&opts.sandboxDisable, "sandbox-disable", false, "disable the sandboxed computer runtime")
-	fs.IntVar(&opts.sandboxCPUs, "sandbox-cpus", 0, "sandbox VM CPUs (1-8)")
-	fs.IntVar(&opts.sandboxMemory, "sandbox-memory", 0, "sandbox VM memory in MB (256-8192)")
-	fs.IntVar(&opts.sandboxIdle, "sandbox-idle", 0, "sandbox idle auto-stop in minutes")
-	fs.IntVar(&opts.sandboxMaxActive, "sandbox-max-active", 0, "warm LRU sandbox VM pool capacity (1-3)")
-	fs.StringVar(&opts.sandboxProfiles, "sandbox-profiles", "", "comma-separated capability profiles (browser,office,media, or none)")
+	fs.BoolVar(&opts.sandboxEnable, "sandbox-enable", false, "enable the Seatbelt code runtime")
+	fs.BoolVar(&opts.sandboxDisable, "sandbox-disable", false, "disable the Seatbelt code runtime")
+	fs.BoolVar(&opts.untrustedNetwork, "untrusted-network", false, "allow outbound network during untrusted event runs (default false)")
 	fs.BoolVar(&opts.localLLMEnable, "local-llm", false, "enable local OpenAI-compatible/Ollama LLM endpoint for local/<model> routing")
 	fs.BoolVar(&opts.localLLMDisable, "local-llm-disable", false, "disable local LLM routing")
 	fs.StringVar(&opts.localLLMURL, "local-llm-url", "", "local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
@@ -572,8 +540,8 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 			opts.autoApproveSet = true
 		case "discord-auto-approve":
 			opts.discordAutoApproveSet = true
-		case "sandbox-profiles":
-			opts.sandboxProfilesSet = true
+		case "untrusted-network":
+			opts.untrustedNetworkSet = true
 		case "observer-idle-minutes":
 			opts.observerIdleSet = true
 		}
@@ -581,6 +549,10 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 	if *checkOnly {
 		return cmdAssistantDoctor(nil, cio)
 	}
+	return submitAssistantSetup(opts, *noTest, cio)
+}
+
+func submitAssistantSetup(opts assistantSetupFlags, noTest bool, cio *IO) error {
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
@@ -620,7 +592,7 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 		"discord":                    cfg.Discord,
 		"sandbox":                    cfg.Sandbox,
 		"host_access":                cfg.HostAccess,
-		"test":                       !*noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
+		"test":                       !noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
 	}
 	var out struct {
 		Config assistant.ConfigView `json:"config"`
@@ -629,6 +601,13 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 		return err
 	}
 	cio.info(fmt.Sprintf("assistant configured (enabled=%v model=%s vault=%s zdr=%v auto_approve=%v)", out.Config.Enabled, out.Config.Models.DefaultChat, out.Config.EffectiveVaultPath, out.Config.ZDR, out.Config.AutoApprove))
+	if opts.untrustedNetworkSet {
+		if err := client.Call(api, http.MethodPut, "/v1/assistant/permissions/untrusted-network", map[string]bool{
+			"allow": opts.untrustedNetwork,
+		}, 10*time.Second, nil, nil); err != nil {
+			return err
+		}
+	}
 	if out.Config.Discord.Enabled && (out.Config.Discord.AutoSyncChannels == nil || *out.Config.Discord.AutoSyncChannels) {
 		var syncOut struct {
 			OK   bool                        `json:"ok"`
@@ -879,11 +858,7 @@ func cmdAssistantStatus(args []string, cio *IO) error {
 	}
 	cio.printf("default model:     %s (fast=%s, heartbeat=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Fast, res.Config.Models.Heartbeat)
 	cio.printf("routing/memory:    %s (frontier=%s, decision=%s, observer=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Models.Decision, res.Config.Models.Observer, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
-	profiles := ""
-	if len(res.Config.Sandbox.Profiles) > 0 {
-		profiles = ", profiles=" + strings.Join(res.Config.Sandbox.Profiles, ",")
-	}
-	cio.printf("sandbox:           enabled=%v image=%s (%d CPU, %d MB, idle=%dm, max_active=%d%s)\n", res.Config.Sandbox.Enabled, res.Config.Sandbox.Image, res.Config.Sandbox.CPUs, res.Config.Sandbox.MemoryMB, res.Config.Sandbox.IdleMinutes, res.Config.Sandbox.MaxActive, profiles)
+	cio.printf("sandbox:           enabled=%v untrusted_allow_network=%v max_timeout=%ds max_file=%dMB\n", res.Config.Sandbox.Enabled, res.Config.Sandbox.UntrustedAllowNetwork, res.Config.Sandbox.MaxTimeoutSec, res.Config.Sandbox.MaxFileMB)
 	if res.Config.LocalLLM.Enabled {
 		cio.printf("local llm:         enabled=true model=%s (%s, num_ctx=%d)\n", res.Config.LocalLLM.Model, res.Config.LocalLLM.BaseURL, res.Config.LocalLLM.NumCtx)
 	}
@@ -1093,9 +1068,16 @@ func cmdAssistantDiscordSync(args []string, cio *IO) error {
 	return nil
 }
 
-func cmdAssistantSandboxBuild(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("assistant sandbox-build", flag.ContinueOnError)
-	rebuildBase := fs.Bool("rebuild-base", false, "rebuild the base image from scratch")
+func cmdAssistantServe(args []string, _ *IO) error {
+	fs := flag.NewFlagSet("assistant serve", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", paths.AssistantStateDirForUser(""), "assistant state directory")
+	runDir := paths.AssistantRunDir()
+	sockPath := fs.String("socket", paths.AssistantSocketPath(runDir), "assistant Unix socket path")
+	sockGroup := fs.String("socket-group", paths.DefaultAssistantGroup, "Unix socket group")
+	rpcSock := fs.String("rpc-socket", paths.FleetRPCSocketPath(runDir), "owner fleet-rpc.sock path")
+	rpcTokenPath := fs.String("rpc-token-path", "", "path to assistant rpc.token")
+	rpcToken := fs.String("rpc-token", "", "inline RPC bearer token")
+	quiet := fs.Bool("quiet", false, "suppress startup logs")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -1103,17 +1085,44 @@ func cmdAssistantSandboxBuild(args []string, cio *IO) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
-	api, err := client.ResolveAPI("")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return server.ServeAssistant(ctx, server.AssistantDaemonOpts{
+		StateRoot:      *stateDir,
+		SocketPath:     *sockPath,
+		SocketGroup:    *sockGroup,
+		FleetRPCSocket: *rpcSock,
+		RPCTokenPath:   *rpcTokenPath,
+		RPCToken:       *rpcToken,
+		Quiet:          *quiet,
+	})
+}
+
+func cmdAssistantOpen(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("assistant open", flag.ContinueOnError)
+	port := fs.Int("port", paths.APIPort(), "local fleet serve port")
+	printOnly := fs.Bool("print-only", false, "print the URL without launching a browser")
+	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	var out assistant.SandboxBuildResult
-	if err := client.Call(api, http.MethodPost, "/v1/assistant/sandbox/build", map[string]bool{
-		"rebuild_base": *rebuildBase,
-	}, 10*time.Minute, nil, &out); err != nil {
-		return err
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
-	cio.info(fmt.Sprintf("sandbox image ready: %s (base=%s rebuilt=%v net=%s)", out.Image, out.BaseImage, out.BaseRebuilt, out.Network))
+	tokPath := paths.AdminTokenPath(paths.StateDir())
+	raw, err := os.ReadFile(tokPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w (ensure fleet serve or `fleet assistant user create` has initialized admin.token)", tokPath, err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return fmt.Errorf("empty admin token in %s", tokPath)
+	}
+	authURL := fmt.Sprintf("http://127.0.0.1:%d/v1/auth/local?token=%s", *port, url.QueryEscape(tok))
+	cio.printf("%s\n", authURL)
+	if !*printOnly && runtime.GOOS == "darwin" {
+		_ = exec.Command("open", authURL).Start()
+	}
 	return nil
 }
 
@@ -1140,69 +1149,6 @@ func cmdAssistantSandboxReset(args []string, cio *IO) error {
 	}
 	cio.info(fmt.Sprintf("reset sandbox for #%s (clear_output=%v)", *ch, *clearOut))
 	return nil
-}
-
-func cmdAssistantSandboxInstall(args []string, cio *IO) error {
-	if err := parseFlagsNoPositional("assistant sandbox-install", args); err != nil {
-		return err
-	}
-	fleetBin := paths.InstalledBinaryPath()
-	if _, err := os.Stat(fleetBin); err != nil {
-		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
-			fleetBin = exe
-		}
-	}
-	stateDir := paths.StateDir()
-	sockPath := paths.SandboxSocketPath(stateDir)
-	logPath := filepath.Join(stateDir, "sandbox-agent.log")
-	if err := system.InstallUserAgent(system.AgentOpts{
-		Label:     paths.SandboxAgentLabel,
-		Args:      []string{fleetBin, "assistant", "sandbox-agent", "--socket", sockPath},
-		KeepAlive: true,
-		LogPath:   logPath,
-		WorkDir:   stateDir,
-	}); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		err := assistant.PingSandboxAgent(ctx, sockPath)
-		cancel()
-		if err == nil {
-			cio.info(fmt.Sprintf("installed & started %s (socket=%s)", paths.SandboxAgentLabel, sockPath))
-			return nil
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	return fmt.Errorf("installed %s, but %s did not become ready (check %s)", paths.SandboxAgentLabel, sockPath, logPath)
-}
-
-func cmdAssistantSandboxUninstall(args []string, cio *IO) error {
-	if err := parseFlagsNoPositional("assistant sandbox-uninstall", args); err != nil {
-		return err
-	}
-	if err := system.UninstallUserAgent(paths.SandboxAgentLabel); err != nil {
-		return err
-	}
-	_ = os.Remove(paths.SandboxSocketPath(paths.StateDir()))
-	cio.info("uninstalled " + paths.SandboxAgentLabel)
-	return nil
-}
-
-func cmdAssistantSandboxAgent(args []string, _ *IO) error {
-	fs := flag.NewFlagSet("assistant sandbox-agent", flag.ContinueOnError)
-	sock := fs.String("socket", paths.SandboxSocketPath(paths.StateDir()), "Unix socket path")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return assistant.RunSandboxAgent(ctx, *sock, nil)
 }
 
 func binExistsInPathEnv(name, pathEnv string) bool {

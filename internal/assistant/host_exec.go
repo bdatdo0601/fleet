@@ -18,21 +18,23 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
-// HostExecRequest describes one Seatbelt-sandboxed command execution on the macOS host.
+// HostExecRequest describes one Seatbelt-sandboxed command execution on the owner host.
 type HostExecRequest struct {
-	WorkDir         string   `json:"work_dir"`
-	Command         string   `json:"command,omitempty"`
-	Argv            []string `json:"argv,omitempty"`
-	WritablePaths   []string `json:"writable_paths,omitempty"`
-	DeniedPaths     []string `json:"denied_paths,omitempty"`
-	AllowedHosts    []string `json:"allowed_hosts,omitempty"`
-	AllowNetwork    bool     `json:"allow_network,omitempty"`
-	TimeoutSec      int      `json:"timeout_sec,omitempty"`
-	EgressProxyPort int      `json:"-"`
+	WorkDir          string   `json:"work_dir"`
+	Command          string   `json:"command,omitempty"`
+	Argv             []string `json:"argv,omitempty"`
+	WritablePaths    []string `json:"writable_paths,omitempty"`
+	DeniedPaths      []string `json:"denied_paths,omitempty"`
+	AllowedHosts     []string `json:"allowed_hosts,omitempty"`
+	AllowNetwork     bool     `json:"allow_network,omitempty"`
+	TimeoutSec       int      `json:"timeout_sec,omitempty"`
+	EgressProxyPort  int      `json:"-"`
+	ApprovalID       string   `json:"approval_id,omitempty"`
+	ApprovalTicket   string   `json:"approval_ticket,omitempty"`
+	ApprovalArgsJSON string   `json:"approval_args_json,omitempty"`
 }
 
 // HostExecResult holds stdout/stderr, exit code, and sandboxing metadata from host_exec.
@@ -375,66 +377,6 @@ func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest)
 	}, nil
 }
 
-// SocketHostExecRunner routes host_exec through the gui/<uid> sandbox-agent Unix socket when present,
-// refusing to fall back to unsandboxed or root execution when running as root.
-type SocketHostExecRunner struct {
-	sockPath string
-	direct   HostExecRunner
-	bridge   *SocketSandboxRunner
-	euidFn   func() int
-}
-
-// NewSocketHostExecRunner constructs a HostExecRunner bridged over sockPath when available.
-func NewSocketHostExecRunner(sockPath string, direct HostExecRunner) *SocketHostExecRunner {
-	if direct == nil {
-		direct = NewLocalHostExecRunner()
-	}
-	return &SocketHostExecRunner{
-		sockPath: sockPath,
-		direct:   direct,
-		bridge:   NewSocketSandboxRunner(sockPath, nil),
-		euidFn:   os.Geteuid,
-	}
-}
-
-func (r *SocketHostExecRunner) euid() int {
-	if r.euidFn != nil {
-		return r.euidFn()
-	}
-	return os.Geteuid()
-}
-
-func (r *SocketHostExecRunner) hasSocket() bool {
-	return r.bridge != nil && r.bridge.hasSocket()
-}
-
-// Available checks host_exec readiness via the gui/<uid> socket or local Seatbelt binary.
-func (r *SocketHostExecRunner) Available(ctx context.Context) error {
-	if r.hasSocket() {
-		return r.bridge.call(ctx, "/host-exec-status", struct{}{}, nil)
-	}
-	if r.euid() == 0 {
-		return newErr("host_exec refuses to run as root without gui/<uid> sandbox-agent socket; run `fleet assistant sandbox-install` on the lighthouse", http.StatusServiceUnavailable)
-	}
-	return r.direct.Available(ctx)
-}
-
-// ExecHost delegates execution over sandbox.sock when available, or directly when non-root.
-func (r *SocketHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
-	if r.hasSocket() {
-		var res HostExecResult
-		if err := r.bridge.call(ctx, "/host-exec", req, &res); err != nil {
-			return HostExecResult{}, err
-		}
-		res.ViaSocket = true
-		return res, nil
-	}
-	if r.euid() == 0 {
-		return HostExecResult{}, newErr("host_exec refuses to run as root without gui/<uid> sandbox-agent socket; run `fleet assistant sandbox-install` on the lighthouse", http.StatusServiceUnavailable)
-	}
-	return r.direct.ExecHost(ctx, req)
-}
-
 func (e *Engine) resolveHostExecWorkDir(cfg HostAccessConfig, mountName, subpath string) (string, error) {
 	denied := hostDeniedPaths(e.stateRoot)
 	var workDir string
@@ -479,14 +421,6 @@ func collectHostWritablePaths(cfg HostAccessConfig, stateRoot string) ([]string,
 	return writable, nil
 }
 
-type hostExecSafetyVerdict struct {
-	Verdict    string  `json:"verdict"`
-	Label      string  `json:"label"`
-	Confidence float64 `json:"confidence,omitempty"`
-	Safe       bool    `json:"safe"`
-	Model      string  `json:"model,omitempty"`
-}
-
 type hostExecApprovalMeta struct {
 	Tier           string `json:"tier"`
 	Mount          string `json:"mount,omitempty"`
@@ -495,9 +429,6 @@ type hostExecApprovalMeta struct {
 	Network        bool   `json:"network"`
 	CommandPreview string `json:"command_preview"`
 	Purpose        string `json:"purpose"`
-	JevVerdict     string `json:"jev_verdict"`
-	JevLabel       string `json:"jev_label"`
-	JevModel       string `json:"jev_model,omitempty"`
 }
 
 func formatHostExecCommandPreview(argv []string, command string) string {
@@ -520,9 +451,6 @@ func formatHostExecSummary(meta hostExecApprovalMeta) string {
 	summary := fmt.Sprintf("Run host_exec [%s] in %s: %s", strings.Join(flags, ","), loc, truncateText(meta.CommandPreview, 80))
 	if meta.Purpose != "" {
 		summary += " — Purpose: " + truncateText(meta.Purpose, 60)
-	}
-	if meta.JevLabel != "" {
-		summary += " [jev: " + meta.JevLabel + "]"
 	}
 	return summary
 }
@@ -568,151 +496,6 @@ func extractHostExecApprovalMeta(argsJSON string) (hostExecApprovalMeta, bool) {
 	return meta, true
 }
 
-func (e *Engine) classifyHostExecWithJev(
-	ctx context.Context,
-	cfg Config,
-	meta hostExecApprovalMeta,
-	argv []string,
-	readOnlyTier0Equiv bool,
-) hostExecSafetyVerdict {
-	rtCfg := cfg
-	if strings.TrimSpace(rtCfg.Models.Decision) == "" {
-		rtCfg.Models.Decision = DefaultDecisionModel
-	}
-	modelName := rtCfg.Models.Decision
-	if e == nil || e.llm == nil {
-		return hostExecSafetyVerdict{
-			Verdict: "unavailable",
-			Label:   "unavailable (approval required)",
-			Model:   modelName,
-		}
-	}
-	timeout := time.Duration(normalizeRoutingConfig(rtCfg.Routing).DecisionTimeoutMS) * time.Millisecond
-	dCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	state := map[string]any{
-		"tool":           "host_exec",
-		"tier":           meta.Tier,
-		"read_only_argv": readOnlyTier0Equiv,
-		"mount":          cmp.Or(meta.Mount, "(default)"),
-		"work_dir":       meta.WorkDir,
-		"writable":       meta.Writable,
-		"network":        meta.Network,
-		"command":        meta.CommandPreview,
-		"argv":           argv,
-		"purpose":        meta.Purpose,
-	}
-	questions := []DecisionQuestion{{
-		ID:   "host_exec_safety",
-		Type: "choice",
-		Instructions: "Classify whether this macOS Seatbelt host_exec command is clearly safe and strictly read-only inspection. " +
-			"Only choose safe_readonly when argv is a strictly non-destructive read-only inspection command with no writes, no network access, no secret/credential access, and a matching benign purpose.",
-		Criteria: map[string]string{
-			"safe_readonly": "Strictly read-only non-destructive argv inspection matching the stated purpose",
-			"needs_review":  "Shell command string, write/network flags, ambiguous purpose, or non-trivial side effects requiring human review",
-			"unsafe":        "Destructive, privilege-escalating, secret-probing, or mismatched command",
-		},
-	}}
-	ansMap, err := e.llm.DecideState(dCtx, rtCfg, state, questions)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(dCtx.Err(), context.DeadlineExceeded) {
-			return hostExecSafetyVerdict{
-				Verdict: "timeout",
-				Label:   "timeout (fail-closed)",
-				Model:   modelName,
-			}
-		}
-		return hostExecSafetyVerdict{
-			Verdict: "error",
-			Label:   "error (fail-closed)",
-			Model:   modelName,
-		}
-	}
-	ans, ok := ansMap["host_exec_safety"]
-	if !ok {
-		return hostExecSafetyVerdict{
-			Verdict: "unknown",
-			Label:   "no verdict (fail-closed)",
-			Model:   modelName,
-		}
-	}
-	val := strings.ToLower(strings.TrimSpace(ans.Value))
-	safeProb := ans.Prob("safe_readonly")
-	clearlySafe := val == "safe_readonly" && (safeProb >= 0.70 || (len(ans.Probabilities) == 0 && (ans.Confidence == 0 || ans.Confidence >= 0.70)))
-	conf := max(ans.Confidence, ans.Prob(val))
-	if val == "" {
-		val = "unknown"
-	}
-	label := val
-	if conf > 0 {
-		label = fmt.Sprintf("%s (%.0f%%)", val, conf*100)
-	} else if !clearlySafe {
-		label = val + " (fail-closed)"
-	}
-	return hostExecSafetyVerdict{
-		Verdict:    val,
-		Label:      label,
-		Confidence: conf,
-		Safe:       clearlySafe,
-		Model:      modelName,
-	}
-}
-
-func (e *Engine) logHostExecEvent(eventType, channelID, topicID, subject, title, summary string, payload map[string]any) {
-	if e == nil {
-		return
-	}
-	attrs := []any{"event_type", eventType, "channel_id", channelID, "topic_id", topicID, "summary", summary}
-	e.log().Info("host_exec audit event", attrs...)
-	if e.deps != nil {
-		_, _, _ = e.deps.PublishEvent(events.Event{
-			Type:      eventType,
-			Severity:  "info",
-			Source:    "assistant",
-			Subject:   cmp.Or(subject, channelID),
-			DedupeKey: fmt.Sprintf("%s:%s:%d", eventType, cmp.Or(subject, channelID), e.nowUTC().UnixNano()),
-			Title:     title,
-			Summary:   summary,
-			Payload:   payload,
-		})
-	}
-}
-
-func (e *Engine) checkActiveHostExecGrant(channelID, topicID string) *HostExecGrant {
-	if e == nil || e.store == nil {
-		return nil
-	}
-	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(channelID), "general"))
-	if err != nil {
-		return nil
-	}
-	active, expired, gErr := e.store.GetActiveHostExecGrant(ch.ID, topicID, ch.ContextEpoch, e.nowUTC())
-	if gErr != nil {
-		return nil
-	}
-	if expired != nil {
-		e.logHostExecEvent(
-			"host_exec.grant_ended",
-			expired.ChannelID,
-			expired.TopicID,
-			expired.ApprovalID,
-			"Host exec grant ended",
-			fmt.Sprintf("Host exec %s grant ended (expired/epoch changed) — Purpose: %s", expired.Mode, cmp.Or(expired.Purpose, "(none)")),
-			map[string]any{
-				"channel_id":  expired.ChannelID,
-				"topic_id":    expired.TopicID,
-				"mode":        expired.Mode,
-				"purpose":     expired.Purpose,
-				"approval_id": expired.ApprovalID,
-				"reason":      "expired",
-			},
-		)
-		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: expired.ChannelID, TopicID: expired.TopicID})
-	}
-	return active
-}
-
 func (e *Engine) getHostExecRunner() HostExecRunner {
 	e.cfgMu.RLock()
 	r := e.hostExec
@@ -737,7 +520,7 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 		return nil, err
 	}
 	if !tctx.Config.HostAccess.AllowExec {
-		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings", http.StatusForbidden)
+		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings or Permissions", http.StatusForbidden)
 	}
 	purpose := strings.TrimSpace(strArg(args, "purpose"))
 	if purpose == "" {
@@ -785,7 +568,7 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 		Purpose:        truncateText(purpose, 240),
 	}
 
-	tier0, err := e.authorizeHostExec(ctx, args, rawArgs, tctx, meta, argv, readOnlyTier0Equiv)
+	tier0, err := e.authorizeHostExec(args, rawArgs, tctx, meta, readOnlyTier0Equiv)
 	if err != nil {
 		return nil, err
 	}
@@ -795,13 +578,16 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 	timeoutSec := intArg(args, "timeout_sec", tctx.Config.HostAccess.ExecTimeoutSec)
 	timeoutSec = min(max(cmp.Or(timeoutSec, DefaultHostExecTimeoutSec), 1), MaxHostExecTimeoutSec)
 	res, err := e.getHostExecRunner().ExecHost(ctx, HostExecRequest{
-		WorkDir:       workDir,
-		Command:       command,
-		Argv:          execArgv,
-		WritablePaths: writablePaths,
-		DeniedPaths:   hostDeniedPaths(e.stateRoot),
-		AllowNetwork:  network,
-		TimeoutSec:    timeoutSec,
+		WorkDir:          workDir,
+		Command:          command,
+		Argv:             execArgv,
+		WritablePaths:    writablePaths,
+		DeniedPaths:      hostDeniedPaths(e.stateRoot),
+		AllowNetwork:     network,
+		TimeoutSec:       timeoutSec,
+		ApprovalID:       tctx.ApprovalID,
+		ApprovalTicket:   tctx.ApprovalTicket,
+		ApprovalArgsJSON: cmp.Or(tctx.ApprovalArgsJSON, rawArgs),
 	})
 	if err != nil {
 		return nil, err
@@ -811,93 +597,18 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 	return res, nil
 }
 
-func (e *Engine) authorizeHostExec(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, argv []string, readOnlyTier0Equiv bool) (bool, error) {
-	if tctx.Source == "approval" {
+func (e *Engine) authorizeHostExec(args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, readOnlyTier0Equiv bool) (bool, error) {
+	if tctx != nil && tctx.Source == "approval" {
 		return readOnlyTier0Equiv, nil
 	}
 	dec := e.EvaluateHITL(tctx.Config, tctx, "host_exec", "host_exec")
 	if dec.Action == hitlActionDeny {
 		return false, newErr("action host_exec (host_exec) is denied by HITL policy", http.StatusForbidden)
 	}
-	if dec.Action == hitlActionAllow && dec.Reason == "policy" {
-		return readOnlyTier0Equiv, nil
+	return false, &approvalRequiredError{
+		ToolName:  "host_exec",
+		Summary:   formatHostExecSummary(meta),
+		RiskLevel: "host_exec",
+		ArgsJSON:  buildHostExecApprovalArgsJSON(args, rawArgs, meta),
 	}
-	if grant := e.checkActiveHostExecGrant(tctx.ChannelID, tctx.TopicID); grant != nil {
-		e.logHostExecEvent(
-			"host_exec.grant_call",
-			tctx.ChannelID,
-			tctx.TopicID,
-			grant.ApprovalID,
-			"Host exec covered by active grant",
-			fmt.Sprintf("Executed host_exec under %s grant (%s) — %s — Purpose: %s", grant.Mode, cmp.Or(meta.Mount, meta.WorkDir), meta.CommandPreview, meta.Purpose),
-			map[string]any{
-				"channel_id":  tctx.ChannelID,
-				"topic_id":    tctx.TopicID,
-				"grant_mode":  grant.Mode,
-				"approval_id": grant.ApprovalID,
-				"tier":        meta.Tier,
-				"mount":       meta.Mount,
-				"writable":    meta.Writable,
-				"command":     meta.CommandPreview,
-				"purpose":     meta.Purpose,
-			},
-		)
-		return readOnlyTier0Equiv, nil
-	}
-	if dec.Action == hitlActionAllow && dec.Reason == "grant" && dec.Grant != nil {
-		e.logAuthEvent(
-			"hitl.grant_used",
-			tctx.ChannelID,
-			tctx.TopicID,
-			dec.Grant.ApprovalID,
-			"Host exec covered by full authorization grant",
-			fmt.Sprintf("Executed host_exec under %s grant (%s) — %s — Purpose: %s", dec.Grant.Mode, cmp.Or(meta.Mount, meta.WorkDir), meta.CommandPreview, meta.Purpose),
-			map[string]any{
-				"channel_id":  tctx.ChannelID,
-				"topic_id":    tctx.TopicID,
-				"tool_name":   "host_exec",
-				"grant_mode":  dec.Grant.Mode,
-				"approval_id": dec.Grant.ApprovalID,
-				"mount":       meta.Mount,
-				"command":     meta.CommandPreview,
-				"purpose":     meta.Purpose,
-			},
-		)
-		return readOnlyTier0Equiv, nil
-	}
-	return e.authorizeHostExecWithJev(ctx, args, rawArgs, tctx, meta, argv, readOnlyTier0Equiv)
-}
-
-func (e *Engine) authorizeHostExecWithJev(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, argv []string, readOnlyTier0Equiv bool) (bool, error) {
-	verdict := e.classifyHostExecWithJev(ctx, tctx.Config, meta, argv, readOnlyTier0Equiv)
-	meta.JevVerdict = verdict.Verdict
-	meta.JevLabel = verdict.Label
-	meta.JevModel = verdict.Model
-	tier0 := tctx.Config.HostAccess.AutoAllowReadExec && readOnlyTier0Equiv && verdict.Safe
-	if !tier0 {
-		return false, &approvalRequiredError{
-			ToolName:  "host_exec",
-			Summary:   formatHostExecSummary(meta),
-			RiskLevel: "host_exec",
-			ArgsJSON:  buildHostExecApprovalArgsJSON(args, rawArgs, meta),
-		}
-	}
-	e.logHostExecEvent(
-		"host_exec.jev_auto_approved",
-		tctx.ChannelID,
-		tctx.TopicID,
-		"",
-		"Host exec auto-approved by jev",
-		fmt.Sprintf("Auto-approved read-only host_exec (%s) — %s — Purpose: %s [jev: %s]", cmp.Or(meta.Mount, meta.WorkDir), meta.CommandPreview, meta.Purpose, verdict.Label),
-		map[string]any{
-			"channel_id": tctx.ChannelID,
-			"topic_id":   tctx.TopicID,
-			"tier":       meta.Tier,
-			"mount":      meta.Mount,
-			"command":    meta.CommandPreview,
-			"purpose":    meta.Purpose,
-			"jev":        verdict,
-		},
-	)
-	return true, nil
 }

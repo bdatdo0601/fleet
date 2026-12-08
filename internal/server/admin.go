@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -129,7 +130,7 @@ func buildDDNSSummary(cfg *ddns.Route53) map[string]any {
 	}
 }
 
-func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.Time, tlsMgr *tlsdns.Manager) (map[string]any, error) {
+func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.Device, startedAt time.Time, tlsMgr *tlsdns.Manager, bridge *AssistantBridge) (map[string]any, error) {
 	agentSummary, err := buildAgentSummary(fleet)
 	if err != nil {
 		return nil, err
@@ -182,10 +183,23 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 		"memory":  memStats,
 		"curator": curatorStatus,
 	}
+	var asstSummary map[string]any
+	if bridge != nil {
+		if s, sErr := bridge.Summary(ctx); sErr == nil && s != nil {
+			asstSummary = s
+		}
+	}
+	if asstSummary == nil {
+		asstSummary = map[string]any{"enabled": false, "configured": false}
+	}
+	payload["assistant"] = asstSummary
 	if !isAdmin {
 		return payload, nil
 	}
+	return appendAdminOverviewFields(payload, fleet, tlsMgr) //nolint:contextcheck // cached 2s launchctl probe uses independent timeout
+}
 
+func appendAdminOverviewFields(payload map[string]any, fleet *core.Fleet, tlsMgr *tlsdns.Manager) (map[string]any, error) {
 	pub, mErr := fleet.ReadRelease()
 	if mErr != nil {
 		return nil, mErr
@@ -240,7 +254,6 @@ func buildOverviewPayload(fleet *core.Fleet, c *registry.Device, startedAt time.
 	payload["slacker"] = slkSummary
 	payload["nodes"] = map[string]any{"online": onlineNodes, "total": len(nodes), "degraded": len(degraded)}
 	payload["degraded_devices"] = degraded
-	payload["assistant"] = buildAssistantSummary(fleet)
 	return payload, nil
 }
 
@@ -337,10 +350,11 @@ func registerAdminRoutes(
 	startedAt time.Time,
 	watchdog *NebulaWatchdog,
 	tlsMgr *tlsdns.Manager,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/overview", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
-		payload, err := buildOverviewPayload(fleet, c, startedAt, tlsMgr)
+	mux.HandleFunc("GET /v1/overview", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		payload, err := buildOverviewPayload(r.Context(), fleet, c, startedAt, tlsMgr, bridge)
 		if err != nil {
 			return err
 		}

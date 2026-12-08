@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +116,37 @@ func parseErrorMsg(statusCode int, statusText string, body []byte) string {
 	return fmt.Sprintf("%s (HTTP %d)", reason, statusCode)
 }
 
+func resolveLocalAdminToken(apiURL string) string {
+	u, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	isLocal := host == "localhost" || host == "127.0.0.1" || host == "::1" || host == paths.LighthouseIP
+	if addr, aErr := netip.ParseAddr(host); aErr == nil && addr.Unmap().IsLoopback() {
+		isLocal = true
+	}
+	if !isLocal {
+		return ""
+	}
+	if tok := strings.TrimSpace(os.Getenv("FLEET_ADMIN_TOKEN")); tok != "" {
+		return tok
+	}
+	if raw, err := os.ReadFile(paths.AdminTokenPath(paths.StateDir())); err == nil {
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			return tok
+		}
+	}
+	if nc, err := LoadNode(); err == nil && strings.TrimSpace(nc.StateDir) != "" {
+		if raw, err := os.ReadFile(paths.AdminTokenPath(nc.StateDir)); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
 // Call executes an HTTP JSON request against api+path and decodes the response into out (if non-nil).
 func Call(api, method, path string, body any, timeout time.Duration, headers map[string]string, out any) error {
 	return CallContext(context.Background(), api, method, path, body, timeout, headers, out)
@@ -143,6 +176,9 @@ func CallContext(ctx context.Context, api, method, path string, body any, timeou
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("X-Fleet-Client", version.ClientID())
+	if tok := resolveLocalAdminToken(api); tok != "" {
+		req.Header.Set("X-Fleet-Admin-Token", tok)
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -196,6 +232,9 @@ func DownloadContext(ctx context.Context, api, path, dstPath string, timeout tim
 		return "", 0, &APIError{Msg: fmt.Sprintf("can't reach the lighthouse at %s: %v", api, err)}
 	}
 	req.Header.Set("X-Fleet-Client", version.ClientID())
+	if tok := resolveLocalAdminToken(api); tok != "" {
+		req.Header.Set("X-Fleet-Admin-Token", tok)
+	}
 	resp, err := sharedClient.Do(req)
 	if err != nil {
 		return "", 0, &APIError{Msg: fmt.Sprintf("can't reach the lighthouse at %s: %v", api, err)}

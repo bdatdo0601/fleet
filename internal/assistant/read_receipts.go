@@ -647,9 +647,6 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 					if meta.CommandPreview != "" {
 						fields = append(fields, NotificationField{Name: "Command", Value: meta.CommandPreview, Inline: false})
 					}
-					if meta.JevLabel != "" {
-						fields = append(fields, NotificationField{Name: "jev Verdict", Value: meta.JevLabel, Inline: true})
-					}
 				}
 			}
 			_ = e.dispatchNotification(nCtx, Notification{

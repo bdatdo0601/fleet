@@ -15,23 +15,30 @@ import (
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
-type assistantDeps struct {
-	fleet *Fleet
+// AssistantDeps adapts core.Fleet into assistant.FleetDeps for owner-side RPC or direct wiring.
+type AssistantDeps struct {
+	fleet          *Fleet
+	OnGrantHostACL func(ctx context.Context, path, mode, reason, approvalID, ticket, argsJSON string) (assistant.POSIXPathGrant, error)
 }
 
-func (d *assistantDeps) ListProviders() (any, error) {
+// NewAssistantDeps constructs an AssistantDeps backed by fleet.
+func NewAssistantDeps(f *Fleet) *AssistantDeps {
+	return &AssistantDeps{fleet: f}
+}
+
+func (d *AssistantDeps) ListProviders() (any, error) {
 	return d.fleet.ListProviders()
 }
 
-func (d *assistantDeps) ListAgents(device, repo, harness, state string, includeStale bool) (any, error) {
+func (d *AssistantDeps) ListAgents(device, repo, harness, state string, includeStale bool) (any, error) {
 	return d.fleet.Agents.ListSessions(device, repo, harness, state, includeStale)
 }
 
-func (d *assistantDeps) InspectAgent(target string) (any, error) {
+func (d *AssistantDeps) InspectAgent(target string) (any, error) {
 	return d.fleet.Agents.GetSessionDetail(target, 30)
 }
 
-func (d *assistantDeps) ListSessionEvents(target string, kinds []string, limit int) (any, error) {
+func (d *AssistantDeps) ListSessionEvents(target string, kinds []string, limit int) (any, error) {
 	sess, evts, err := d.fleet.Agents.ListSessionEvents(target, kinds, limit)
 	if err != nil {
 		return nil, err
@@ -39,7 +46,7 @@ func (d *assistantDeps) ListSessionEvents(target string, kinds []string, limit i
 	return map[string]any{"session_id": sess.SessionID, "events": evts}, nil
 }
 
-func (d *assistantDeps) ListSessionArtifacts(target string) (any, error) {
+func (d *AssistantDeps) ListSessionArtifacts(target string) (any, error) {
 	sess, arts, err := d.fleet.Agents.ListSessionArtifacts(target)
 	if err != nil {
 		return nil, err
@@ -47,11 +54,11 @@ func (d *assistantDeps) ListSessionArtifacts(target string) (any, error) {
 	return map[string]any{"session_id": sess.SessionID, "git_diff_stat": sess.GitDiffStat, "artifacts": arts}, nil
 }
 
-func (d *assistantDeps) ReadSessionArtifact(ctx context.Context, target, kind, path string, finalOnly bool, lastN, maxChars int) (any, error) {
+func (d *AssistantDeps) ReadSessionArtifact(ctx context.Context, target, kind, path string, finalOnly bool, lastN, maxChars int) (any, error) {
 	return d.fleet.ReadSessionArtifact(ctx, InternalAdminCaller(), target, kind, path, finalOnly, lastN, maxChars)
 }
 
-func (d *assistantDeps) ListSessionNotes(target string, limit int) (any, error) {
+func (d *AssistantDeps) ListSessionNotes(target string, limit int) (any, error) {
 	sess, notes, err := d.fleet.Agents.ListSessionNotes(target, limit)
 	if err != nil {
 		return nil, err
@@ -59,20 +66,20 @@ func (d *assistantDeps) ListSessionNotes(target string, limit int) (any, error) 
 	return map[string]any{"session_id": sess.SessionID, "notes": notes}, nil
 }
 
-func (d *assistantDeps) AddSessionNote(target, author, body string) (any, error) {
+func (d *AssistantDeps) AddSessionNote(target, author, body string) (any, error) {
 	return d.fleet.Agents.AddSessionNote(target, author, body)
 }
 
-func (d *assistantDeps) FetchAgentTranscript(ctx context.Context, req assistant.AgentTranscriptRequest) (any, error) {
+func (d *AssistantDeps) FetchAgentTranscript(ctx context.Context, req assistant.AgentTranscriptRequest) (any, error) {
 	return d.fleet.ReadSessionArtifact(ctx, InternalAdminCaller(), req.Target, "transcript", "", req.FinalOnly, req.LastN, req.MaxChars)
 }
 
-func (d *assistantDeps) FollowUpAgent(ctx context.Context, fromChannel, to, message, mode string) (any, error) {
+func (d *AssistantDeps) FollowUpAgent(ctx context.Context, fromChannel, to, message, mode string) (any, error) {
 	from := agents.AssistantSessionID(fromChannel)
 	return d.fleet.FollowUpSession(ctx, InternalAdminCaller(), from, to, message, mode)
 }
 
-func (d *assistantDeps) RespondPendingAgent(ctx context.Context, fromChannel, target string, req assistant.AgentRespondRequest) (any, error) {
+func (d *AssistantDeps) RespondPendingAgent(ctx context.Context, fromChannel, target string, req assistant.AgentRespondRequest) (any, error) {
 	from := agents.AssistantSessionID(fromChannel)
 	return d.fleet.RespondPendingSession(ctx, InternalAdminCaller(), from, target, RespondPendingRequest{
 		ActionID:    req.ActionID,
@@ -83,12 +90,12 @@ func (d *assistantDeps) RespondPendingAgent(ctx context.Context, fromChannel, ta
 	})
 }
 
-func (d *assistantDeps) AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error) {
+func (d *AssistantDeps) AskAgent(ctx context.Context, fromChannel, to, question string, timeoutSec float64) (any, error) {
 	from := agents.AssistantSessionID(fromChannel)
 	return d.fleet.AskSession(ctx, InternalAdminCaller(), from, to, question, timeoutSec)
 }
 
-func (d *assistantDeps) ListPaths(device, query string, limit int) (any, error) {
+func (d *AssistantDeps) ListPaths(device, query string, limit int) (any, error) {
 	list, err := d.fleet.Agents.ListPaths(device, query)
 	if err != nil {
 		return nil, err
@@ -99,7 +106,7 @@ func (d *assistantDeps) ListPaths(device, query string, limit int) (any, error) 
 	return list, nil
 }
 
-func (d *assistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgentRequest) (assistant.SpawnAgentResult, error) {
+func (d *AssistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgentRequest) (assistant.SpawnAgentResult, error) {
 	res, err := d.fleet.SpawnAgent(ctx, InternalAdminCaller(), SpawnAgentRequest{
 		Source:   "assistant",
 		Harness:  req.Harness,
@@ -127,7 +134,7 @@ func (d *assistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgent
 	}, nil
 }
 
-func (d *assistantDeps) KillAgent(ctx context.Context, sessionID string) (any, error) {
+func (d *AssistantDeps) KillAgent(ctx context.Context, sessionID string) (any, error) {
 	return d.fleet.KillAgentContext(ctx, InternalAdminCaller(), sessionID)
 }
 
@@ -151,7 +158,7 @@ func toAssistantWatchInfo(w agents.Watch) assistant.AgentWatchInfo {
 	}
 }
 
-func (d *assistantDeps) WatchAgent(req assistant.AgentWatchRequest) (assistant.AgentWatchInfo, error) {
+func (d *AssistantDeps) WatchAgent(req assistant.AgentWatchRequest) (assistant.AgentWatchInfo, error) {
 	w, err := d.fleet.Agents.CreateWatch(agents.CreateWatchParams{
 		WatcherDevice:  agents.AssistantDevice,
 		WatcherSession: agents.AssistantSessionID(req.ChannelID),
@@ -169,7 +176,7 @@ func (d *assistantDeps) WatchAgent(req assistant.AgentWatchRequest) (assistant.A
 	return toAssistantWatchInfo(w), nil
 }
 
-func (d *assistantDeps) ListWatches(channelID string) ([]assistant.AgentWatchInfo, error) {
+func (d *AssistantDeps) ListWatches(channelID string) ([]assistant.AgentWatchInfo, error) {
 	ws := ""
 	if strings.TrimSpace(channelID) != "" {
 		ws = agents.AssistantSessionID(channelID)
@@ -185,7 +192,7 @@ func (d *assistantDeps) ListWatches(channelID string) ([]assistant.AgentWatchInf
 	return out, nil
 }
 
-func (d *assistantDeps) DeleteWatch(channelID, idOrTarget string) (int, error) {
+func (d *AssistantDeps) DeleteWatch(channelID, idOrTarget string) (int, error) {
 	ws := ""
 	if strings.TrimSpace(channelID) != "" {
 		ws = agents.AssistantSessionID(channelID)
@@ -197,13 +204,13 @@ func (d *assistantDeps) DeleteWatch(channelID, idOrTarget string) (int, error) {
 	return d.fleet.Agents.DeleteWatch(agents.AssistantDevice, true, "", ws, clean)
 }
 
-func (d *assistantDeps) SweepStaleAgents(now time.Time) {
+func (d *AssistantDeps) SweepStaleAgents(now time.Time) {
 	if d.fleet.Agents != nil {
 		d.fleet.Agents.SweepStaleSessions(now)
 	}
 }
 
-func (d *assistantDeps) SystemHealth() (map[string]any, error) {
+func (d *AssistantDeps) SystemHealth() (map[string]any, error) {
 	out := map[string]any{}
 	if devs, err := d.fleet.List(); err == nil {
 		cutoff := time.Now().UTC().Add(14 * 24 * time.Hour)
@@ -244,7 +251,7 @@ func (d *assistantDeps) SystemHealth() (map[string]any, error) {
 	return out, nil
 }
 
-func (d *assistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatus {
+func (d *AssistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatus {
 	lh, err := d.fleet.Registry.Lighthouse()
 	if err != nil || lh == nil || lh.Name == "" {
 		return assistant.LighthouseWorkerStatus{}
@@ -274,7 +281,7 @@ func (d *assistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatu
 	return st
 }
 
-func (d *assistantDeps) MemorySearch(query, scope, kind, tier string, limit int) (any, error) {
+func (d *AssistantDeps) MemorySearch(query, scope, kind, tier string, limit int) (any, error) {
 	if strings.EqualFold(strings.TrimSpace(scope), "all") {
 		scope = ""
 	}
@@ -287,11 +294,11 @@ func (d *assistantDeps) MemorySearch(query, scope, kind, tier string, limit int)
 	})
 }
 
-func (d *assistantDeps) MemoryGet(scope, key string) (any, error) {
+func (d *AssistantDeps) MemoryGet(scope, key string) (any, error) {
 	return d.fleet.Memory.Get(scope, key, false)
 }
 
-func (d *assistantDeps) MemorySet(scope, key, kind, tier, summary, body string) (any, error) {
+func (d *AssistantDeps) MemorySet(scope, key, kind, tier, summary, body string) (any, error) {
 	res, err := d.fleet.Memory.Upsert(memory.UpsertParams{
 		Scope:   cmp.Or(scope, "global"),
 		Key:     key,
@@ -312,7 +319,7 @@ func (d *assistantDeps) MemorySet(scope, key, kind, tier, summary, body string) 
 	return res, nil
 }
 
-func (d *assistantDeps) MemoryContext(repo, device string) (string, error) {
+func (d *AssistantDeps) MemoryContext(repo, device string) (string, error) {
 	res, err := d.fleet.Memory.RenderContext(repo, device)
 	if err != nil {
 		return "", err
@@ -320,11 +327,11 @@ func (d *assistantDeps) MemoryContext(repo, device string) (string, error) {
 	return res.Rendered, nil
 }
 
-func (d *assistantDeps) ListMemoryProposals(status string, limit int) (any, error) {
+func (d *AssistantDeps) ListMemoryProposals(status string, limit int) (any, error) {
 	return d.fleet.Memory.ListProposals(status, limit)
 }
 
-func (d *assistantDeps) DecideMemoryProposal(id int64, approve bool) (any, error) {
+func (d *AssistantDeps) DecideMemoryProposal(id int64, approve bool) (any, error) {
 	prop, item, err := d.fleet.Memory.ResolveProposal(id, approve, "assistant")
 	if err != nil {
 		return nil, err
@@ -332,14 +339,14 @@ func (d *assistantDeps) DecideMemoryProposal(id int64, approve bool) (any, error
 	return map[string]any{"proposal": prop, "memory": item}, nil
 }
 
-func (d *assistantDeps) slackClient() *slacker.SlackClient {
+func (d *AssistantDeps) slackClient() *slacker.SlackClient {
 	if d.fleet.SlackClient != nil {
 		return d.fleet.SlackClient
 	}
 	return &slacker.SlackClient{}
 }
 
-func (d *assistantDeps) SlackChannels(ctx context.Context, account string, includeAll bool, limit int) (any, error) {
+func (d *AssistantDeps) SlackChannels(ctx context.Context, account string, includeAll bool, limit int) (any, error) {
 	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
 	if err != nil {
 		return nil, err
@@ -370,7 +377,7 @@ func (d *assistantDeps) SlackChannels(ctx context.Context, account string, inclu
 	return res, nil
 }
 
-func (d *assistantDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
+func (d *AssistantDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
 	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
 	if err != nil {
 		return nil, err
@@ -391,7 +398,7 @@ func (d *assistantDeps) SlackRead(ctx context.Context, account, channel, threadT
 	})
 }
 
-func (d *assistantDeps) SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error) {
+func (d *AssistantDeps) SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error) {
 	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
 	if err != nil {
 		return nil, err
@@ -410,34 +417,55 @@ func (d *assistantDeps) SlackSend(ctx context.Context, account, channel, text, t
 	return d.slackClient().PostMessage(ctx, tok, channel, text, threadTS)
 }
 
-func (d *assistantDeps) ListEvents(f events.Filter) ([]events.Event, error) {
+func (d *AssistantDeps) ListEvents(f events.Filter) ([]events.Event, error) {
 	if d.fleet.Events == nil {
 		return nil, nil
 	}
 	return d.fleet.Events.List(f)
 }
 
-func (d *assistantDeps) PublishEvent(ev events.Event) (events.Event, bool, error) {
+func (d *AssistantDeps) ObservedEventCategories(limit int) ([]events.ObservedEventCategory, error) {
+	if d.fleet.Events == nil {
+		return nil, nil
+	}
+	return d.fleet.Events.ObservedEventCategories(limit)
+}
+
+func (d *AssistantDeps) OwnerPolicy() (assistant.OwnerPolicy, error) {
+	if d.fleet == nil || d.fleet.Root == "" {
+		return assistant.DefaultOwnerPolicy(), nil
+	}
+	return assistant.LoadOwnerPolicy(d.fleet.Root)
+}
+
+func (d *AssistantDeps) GrantHostPathACL(ctx context.Context, path, mode, reason, approvalID, ticket, argsJSON string) (assistant.POSIXPathGrant, error) {
+	if d.OnGrantHostACL != nil {
+		return d.OnGrantHostACL(ctx, path, mode, reason, approvalID, ticket, argsJSON)
+	}
+	return assistant.POSIXPathGrant{}, newFleetErr("POSIX ACL grant handler unavailable", 503)
+}
+
+func (d *AssistantDeps) PublishEvent(ev events.Event) (events.Event, bool, error) {
 	if d.fleet.Events == nil {
 		return events.Event{}, false, nil
 	}
 	return d.fleet.Events.Publish(ev)
 }
 
-func (d *assistantDeps) SubscribeEvents() chan events.Event {
+func (d *AssistantDeps) SubscribeEvents() chan events.Event {
 	if d.fleet.Events == nil {
 		return make(chan events.Event)
 	}
 	return d.fleet.Events.Subscribe()
 }
 
-func (d *assistantDeps) UnsubscribeEvents(ch chan events.Event) {
+func (d *AssistantDeps) UnsubscribeEvents(ch chan events.Event) {
 	if d.fleet.Events != nil {
 		d.fleet.Events.Unsubscribe(ch)
 	}
 }
 
-func (d *assistantDeps) ListDeviceNames() []string {
+func (d *AssistantDeps) ListDeviceNames() []string {
 	devs, err := d.fleet.List()
 	if err != nil || len(devs) == 0 {
 		return nil
