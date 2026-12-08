@@ -208,7 +208,14 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
     const steps = Array.isArray(data.steps) ? data.steps : [];
     const reasoning = typeof data.reasoning === "string" ? data.reasoning : "";
     const notes = Array.isArray(data.notes) ? data.notes : [];
-    return renderWorkTimeline({ steps, reasoning, notes, title: w.title || "" });
+    return renderWorkTimeline({
+      steps,
+      toolCalls: typeof data.tool_calls === "number" ? data.tool_calls : undefined,
+      innerToolCalls: typeof data.inner_tool_calls === "number" ? data.inner_tool_calls : undefined,
+      reasoning,
+      notes,
+      title: w.title || "",
+    });
   }
   if (kind === "reasoning") {
     const text = typeof data === "string" ? data : data.text || data.reasoning || "";
@@ -970,6 +977,10 @@ export function buildMessageBubble(m, deps) {
   const widgets = Array.isArray(m.widgets) ? m.widgets : [];
   const otherWidgets = [];
   let workSteps = [];
+  let workTopCalls = 0;
+  let workInnerCalls = 0;
+  let hasWorkTopCalls = false;
+  let hasWorkInnerCalls = false;
   const workSandboxRuns = [];
   let workReasoning = "";
   let workNotes = [];
@@ -993,6 +1004,18 @@ export function buildMessageBubble(m, deps) {
     if (!isUser && wKind === "tool_steps") {
       if (Array.isArray(wData.steps)) {
         workSteps = workSteps.concat(wData.steps);
+      }
+      if (typeof wData.tool_calls === "number") {
+        workTopCalls += wData.tool_calls;
+        hasWorkTopCalls = true;
+      } else if (Array.isArray(wData.steps)) {
+        workTopCalls += wData.steps.filter((s) => s && !s.inner).length;
+      }
+      if (typeof wData.inner_tool_calls === "number") {
+        workInnerCalls += wData.inner_tool_calls;
+        hasWorkInnerCalls = true;
+      } else if (Array.isArray(wData.steps)) {
+        workInnerCalls += wData.steps.filter((s) => s && s.inner).length;
       }
       if (typeof wData.reasoning === "string" && wData.reasoning.trim()) {
         workReasoning = workReasoning ? `${workReasoning}\n\n${wData.reasoning}` : wData.reasoning;
@@ -1021,6 +1044,8 @@ export function buildMessageBubble(m, deps) {
       steps: workSteps,
       sandboxRuns: workSandboxRuns,
       renderSandboxRun: renderSandboxRunCard,
+      toolCalls: hasWorkTopCalls ? workTopCalls : undefined,
+      innerToolCalls: hasWorkInnerCalls ? workInnerCalls : undefined,
       reasoning: workReasoning,
       notes: workNotes,
       visibility: detailVisibility,

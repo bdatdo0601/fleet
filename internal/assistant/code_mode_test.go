@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -417,13 +418,24 @@ print("done-from-py")
 		t.Fatalf("expected both key_value and sandbox_run widgets, got %+v", widgets)
 	}
 
-	// Verify tool_start and tool_done SSE events were emitted for bridged calls.
-	waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+	// Verify tool_start and tool_done SSE events were emitted for bridged calls with inner=true.
+	startEv := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
 		return ev.Type == "tool_start"
 	})
-	waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+	if startData, _ := startEv.Data.(map[string]any); startData["inner"] != true {
+		t.Fatalf("expected bridged tool_start inner=true, got %+v", startEv.Data)
+	}
+	doneEv := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
 		return ev.Type == "tool_done"
 	})
+	if doneData, _ := doneEv.Data.(map[string]any); doneData["inner"] != true {
+		t.Fatalf("expected bridged tool_done inner=true, got %+v", doneEv.Data)
+	}
+	for _, st := range steps {
+		if !st.Inner {
+			t.Fatalf("expected bridged ToolStep %q to have Inner=true", st.Name)
+		}
+	}
 
 	// Call budget enforcement (> 50 calls).
 	limitScript := `
@@ -831,5 +843,133 @@ func TestCodeBridgeWaitForLiveApprovalAutoApprovePrecedence(t *testing.T) {
 		ArgsJSON:  `{"mount":"work","path":"x.txt","content":"1"}`,
 	}, true, "web") {
 		t.Fatal("expected host_write inside code_bridge not to auto-approve")
+	}
+}
+
+func TestCodeBridgeAccountingSplitsTopLevelAndInnerCalls(t *testing.T) {
+	eng, _, _ := setupCodeModeTestEngine(t, false)
+	cfg := eng.Config()
+	cfg.AutoApprove = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	key := runKey("general", "topic-acc")
+	eng.runMu.Lock()
+	eng.activeRuns[key] = &activeRunEntry{
+		ActiveRun: ActiveRun{
+			EventID:   99,
+			ChannelID: "general",
+			TopicID:   "topic-acc",
+			Phase:     "tool",
+			Round:     1,
+			ToolCalls: 1, // simulates outer code_exec call
+		},
+	}
+	eng.runMu.Unlock()
+	defer func() {
+		eng.runMu.Lock()
+		delete(eng.activeRuns, key)
+		eng.runMu.Unlock()
+	}()
+
+	var steps []ToolStep
+	var stepsMu sync.Mutex
+	tctx := &toolExecContext{
+		ChannelID: "general",
+		TopicID:   "topic-acc",
+		Model:     DefaultChatModel,
+		Round:     1,
+		Config:    eng.Config(),
+		Steps:     &steps,
+		StepsMu:   &stepsMu,
+	}
+	bridge := &codeToolBridge{eng: eng, tctx: tctx}
+
+	bridge.recordToolStart("code_1", "vault.read", `{"path":"a.md"}`)
+	run := eng.ActiveRunForTopic("general", "topic-acc")
+	if run == nil || run.ToolCalls != 1 || run.InnerToolCalls != 1 {
+		t.Fatalf("expected ToolCalls=1, InnerToolCalls=1 during bridge start, got %+v", run)
+	}
+	if len(run.ActiveTools) != 1 || !run.ActiveTools[0].Inner {
+		t.Fatalf("expected active tool tagged Inner=true, got %+v", run.ActiveTools)
+	}
+
+	bridge.recordToolStart("code_2", "vault.read", `{"path":"b.md"}`)
+	step1 := bridge.recordToolDone("code_1", "vault.read", `{"path":"a.md"}`, `{"ok":true}`, 15, nil)
+	step2 := bridge.recordToolDone("code_2", "vault.read", `{"path":"b.md"}`, `{"ok":true}`, 20, nil)
+	if !step1.Inner || !step2.Inner {
+		t.Fatalf("expected completed bridge steps tagged Inner=true, got %+v %+v", step1, step2)
+	}
+
+	eng.finishToolRunMetrics(key, "general", "topic-acc", "call_code_exec", "code_exec", "python", "", ToolStep{
+		CallID: "call_code_exec",
+		Name:   "code_exec",
+		Status: "ok",
+		Round:  1,
+	}, "", 1, 1)
+
+	var seenInnerStart, seenInnerDone, seenOuterDone bool
+	for range 5 {
+		ev := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
+			return ev.Type == "tool_start" || ev.Type == "tool_done"
+		})
+		data, _ := ev.Data.(map[string]any)
+		switch ev.Type {
+		case "tool_start":
+			if data["inner"] == true && data["tool_calls"] == 1 {
+				seenInnerStart = true
+			}
+		case "tool_done":
+			if data["call_id"] == "call_code_exec" {
+				if _, hasInner := data["inner"]; hasInner {
+					t.Fatalf("expected outer code_exec tool_done not to set inner, got %+v", data)
+				}
+				if data["tool_calls"] != 1 || data["inner_tool_calls"] != 2 {
+					t.Fatalf("expected outer tool_done tool_calls=1 inner_tool_calls=2, got %+v", data)
+				}
+				seenOuterDone = true
+			} else if data["inner"] == true && data["tool_calls"] == 1 {
+				seenInnerDone = true
+			}
+		}
+	}
+	if !seenInnerStart || !seenInnerDone || !seenOuterDone {
+		t.Fatalf("missing expected telemetry events: innerStart=%v innerDone=%v outerDone=%v", seenInnerStart, seenInnerDone, seenOuterDone)
+	}
+
+	// buildToolStepsWidget preserves exact counts even when > maxRunStepsTracked steps are capped.
+	manySteps := make([]ToolStep, 0, 46)
+	for i := range 45 {
+		manySteps = append(manySteps, ToolStep{
+			CallID: fmt.Sprintf("code_%d", i),
+			Name:   "vault.read",
+			Status: "ok",
+			Inner:  true,
+		})
+	}
+	manySteps = append(manySteps, ToolStep{CallID: "outer_1", Name: "code_exec", Status: "ok"})
+	w := buildToolStepsWidget(manySteps, "", nil)
+	if w.Title != "1 tool · 45 inner calls" {
+		t.Fatalf("unexpected split tool_steps title: %q", w.Title)
+	}
+	wData, _ := w.Data.(map[string]any)
+	if wData["tool_calls"] != 1 || wData["inner_tool_calls"] != 45 {
+		t.Fatalf("expected tool_calls=1 inner_tool_calls=45 in widget data, got %+v", wData)
+	}
+	cappedSteps, _ := wData["steps"].([]ToolStep)
+	if len(cappedSteps) != maxRunStepsTracked {
+		t.Fatalf("expected widget steps capped at %d, got %d", maxRunStepsTracked, len(cappedSteps))
+	}
+
+	// Code-mode prompt includes parallel batching and tools_info reuse guidance.
+	promptSec := buildCodeModePromptSectionForTurn(eng.Config(), CodeModeOnly, false)
+	for _, want := range []string{"tools.parallel", "Promise.all", "tools_info"} {
+		if !strings.Contains(promptSec, want) {
+			t.Fatalf("expected code-mode prompt section to mention %q, got:\n%s", want, promptSec)
+		}
 	}
 }

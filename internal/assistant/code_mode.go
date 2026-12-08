@@ -20,7 +20,7 @@ func codeModeToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec(
 			"tools_search",
-			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints.",
+			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints. Skip if tool names and args are already known.",
 			schemaObj(map[string]any{
 				"query":     strProp("Optional search keywords (omit or empty to list top tools and namespace counts)"),
 				"namespace": strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui)"),
@@ -30,7 +30,7 @@ func codeModeToolSpecs() []ToolSpec {
 		),
 		makeToolSpec(
 			"tools_info",
-			"Get full typed Python TypedDict or TypeScript interfaces and parameter documentation for specific tools before calling them in code_exec.",
+			"Get full typed Python TypedDict or TypeScript interfaces and parameter documentation for specific tools before calling them in code_exec. Batch multiple tool names in one call and reuse returned schemas instead of re-querying.",
 			schemaObj(map[string]any{
 				"names": map[string]any{
 					"type":        "array",
@@ -42,7 +42,7 @@ func codeModeToolSpecs() []ToolSpec {
 		),
 		makeToolSpec(
 			"code_exec",
-			"Execute Python 3 or Bun TypeScript inside the channel's isolated sandbox micro-VM (/work) with direct programmatic access to Fleet, Vault, MCP, Host, Config, Skill, Credential, UI, and Sandbox file tools. Supports parallel calls (tools.parallel in Python; await Promise.all in TypeScript) and live human approval pause/resume.",
+			"Execute Python 3 or Bun TypeScript inside the channel's isolated sandbox micro-VM (/work) with direct programmatic access to Fleet, Vault, MCP, Host, Config, Skill, Credential, UI, and Sandbox file tools. Batch independent calls with tools.parallel (Python) or await Promise.all (TS) in one call instead of sequential loops or multiple round trips; supports live human approval pause/resume.",
 			schemaObj(map[string]any{
 				"code":        strProp("Python or TypeScript code to execute. In Python, the final expression (or RESULT variable) is returned; in TypeScript, use await and return ..."),
 				"lang":        strProp("Execution language: python (default) or ts"),
@@ -61,16 +61,16 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 	var b strings.Builder
 	b.WriteString("\n## Code Mode\n")
 	if mode == CodeModeOnly {
-		b.WriteString("- **Code-only mode:** only 5 top-level schemas are attached (`tools_search`, `tools_info`, `code_exec`, `sandbox_install_packages`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — discover with `tools_search`/`tools_info` and call inside `code_exec` (`python` default or `ts`). Call `sandbox_install_packages`/`sandbox_reset` top-level only.\n")
+		b.WriteString("- **Code-only:** 5 top-level tools (`tools_search`, `tools_info`, `code_exec`, `sandbox_install_packages`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — batch `tools_info` (reuse schemas, skip `tools_search`/`tools_info` if known) and run in `code_exec` (`python`/`ts`); `sandbox_install_packages`/`sandbox_reset` are top-level only.\n")
 	} else {
 		b.WriteString("- **Hybrid Code Mode:** call tools directly or batch workflows in `code_exec` (`python` or `ts`).\n")
 	}
+	hostNs := "`host.*`, "
 	if disableHostTools {
-		b.WriteString("- Namespaces: `fleet.*`, `vault.*`, `sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, or `tools.<name>(...)`. Hot-reloads (`config.update`, `mcp_admin.*`, `custom_admin.write`) apply on the next line.\n")
-	} else {
-		b.WriteString("- Namespaces: `fleet.*`, `vault.*`, `host.*`, `sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, or `tools.<name>(...)`. Hot-reloads (`config.update`, `mcp_admin.*`, `custom_admin.write`) apply on the next line.\n")
+		hostNs = ""
 	}
-	fmt.Fprintf(&b, "- Python is sync (`tools.parallel`, last expr/`RESULT`); TS is `await`/`return`. HITL pauses up to %ds.\n",
+	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
+	fmt.Fprintf(&b, "- Batch independent calls with `tools.parallel` (Py, sync, last expr/`RESULT`) or `Promise.all` (TS, `return`) in one `code_exec` instead of sequential round trips (HITL %ds).\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
 }

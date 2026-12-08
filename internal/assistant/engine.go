@@ -132,6 +132,7 @@ type ActiveToolCall struct {
 	Summary     string `json:"summary,omitempty"`
 	ArgsPreview string `json:"args_preview,omitempty"`
 	StartedAt   string `json:"started_at,omitempty"`
+	Inner       bool   `json:"inner,omitempty"`
 }
 
 // ToolStep records one completed (or paused) tool invocation inside a turn.
@@ -145,6 +146,7 @@ type ToolStep struct {
 	DurationMs    int64  `json:"duration_ms,omitempty"`
 	Error         string `json:"error,omitempty"`
 	Round         int    `json:"round,omitempty"`
+	Inner         bool   `json:"inner,omitempty"`
 }
 
 // ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
@@ -161,6 +163,7 @@ type ActiveRun struct {
 	Round          int              `json:"round,omitempty"`
 	MaxRounds      int              `json:"max_rounds,omitempty"`
 	ToolCalls      int              `json:"tool_calls,omitempty"`
+	InnerToolCalls int              `json:"inner_tool_calls,omitempty"`
 	ActiveTools    []ActiveToolCall `json:"active_tools,omitempty"`
 	Steps          []ToolStep       `json:"steps,omitempty"`
 	Reasoning      string           `json:"reasoning,omitempty"`
@@ -3744,12 +3747,21 @@ func buildToolStepsWidget(steps []ToolStep, reasoning string, notes []string) Wi
 	if len(capped) > maxRunStepsTracked {
 		capped = capped[len(capped)-maxRunStepsTracked:]
 	}
-	plural := "s"
-	if len(steps) == 1 {
-		plural = ""
+	topCount := 0
+	innerCount := 0
+	for _, st := range steps {
+		if st.Inner {
+			innerCount++
+		} else {
+			topCount++
+		}
 	}
 	data := map[string]any{
-		"steps": append([]ToolStep(nil), capped...),
+		"steps":      append([]ToolStep(nil), capped...),
+		"tool_calls": topCount,
+	}
+	if innerCount > 0 {
+		data["inner_tool_calls"] = innerCount
 	}
 	if r := strings.TrimSpace(reasoning); r != "" {
 		data["reasoning"] = r
@@ -3757,9 +3769,21 @@ func buildToolStepsWidget(steps []ToolStep, reasoning string, notes []string) Wi
 	if len(notes) > 0 {
 		data["notes"] = append([]string(nil), notes...)
 	}
+	plural := "s"
+	if topCount == 1 {
+		plural = ""
+	}
+	title := fmt.Sprintf("%d tool%s used", topCount, plural)
+	if innerCount > 0 {
+		innerPlural := "s"
+		if innerCount == 1 {
+			innerPlural = ""
+		}
+		title = fmt.Sprintf("%d tool%s · %d inner call%s", topCount, plural, innerCount, innerPlural)
+	}
 	return WidgetPayload{
 		Kind:  "tool_steps",
-		Title: fmt.Sprintf("%d tool%s used", len(steps), plural),
+		Title: title,
 		Data:  data,
 	}
 }
@@ -3777,13 +3801,14 @@ func (e *Engine) executeSingleToolCall(
 	callID := effectiveToolCallID(roundNum, idx, tc.ID)
 	summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
 	argsPreview := formatToolArgsPreview(tc.Function.Arguments)
-	var toolCount int
+	var toolCount, innerCount int
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Phase = "tool"
 		r.ToolName = tc.Function.Name
 		r.Round = roundNum
 		r.ToolCalls++
 		toolCount = r.ToolCalls
+		innerCount = r.InnerToolCalls
 		r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
 			CallID:      callID,
 			Name:        tc.Function.Name,
@@ -3797,17 +3822,18 @@ func (e *Engine) executeSingleToolCall(
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id":     topicID,
-			"call_id":      callID,
-			"name":         tc.Function.Name,
-			"summary":      summary,
-			"args_preview": argsPreview,
-			"model":        model,
-			"round":        roundNum,
-			"max_rounds":   e.effectiveMaxToolRounds(),
-			"tool_calls":   toolCount,
-			"batch_size":   batchSize,
-			"started_at":   startedISO,
+			"topic_id":         topicID,
+			"call_id":          callID,
+			"name":             tc.Function.Name,
+			"summary":          summary,
+			"args_preview":     argsPreview,
+			"model":            model,
+			"round":            roundNum,
+			"max_rounds":       e.effectiveMaxToolRounds(),
+			"tool_calls":       toolCount,
+			"inner_tool_calls": innerCount,
+			"batch_size":       batchSize,
+			"started_at":       startedISO,
 		},
 	})
 	var localWidgets []WidgetPayload
@@ -3924,12 +3950,7 @@ func (e *Engine) persistToolStepOutcome(
 	return formattedOut
 }
 
-func (e *Engine) finishToolRunMetrics(
-	activeKey, channelID, topicID, callID, toolName, summary, argsPreview string,
-	step ToolStep,
-	errPreview string,
-	roundNum, toolCount int,
-) {
+func (e *Engine) completeActiveToolRun(activeKey, callID string, step ToolStep) (toolCount, innerCount int) {
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
 		for _, at := range r.ActiveTools {
@@ -3949,24 +3970,40 @@ func (e *Engine) finishToolRunMetrics(
 		if len(r.Steps) > maxRunStepsTracked {
 			r.Steps = r.Steps[len(r.Steps)-maxRunStepsTracked:]
 		}
+		toolCount = r.ToolCalls
+		innerCount = r.InnerToolCalls
 	})
+	return toolCount, innerCount
+}
+
+func (e *Engine) finishToolRunMetrics(
+	activeKey, channelID, topicID, callID, toolName, summary, argsPreview string,
+	step ToolStep,
+	errPreview string,
+	roundNum, toolCount int,
+) {
+	runTools, innerCount := e.completeActiveToolRun(activeKey, callID, step)
+	if runTools > 0 {
+		toolCount = runTools
+	}
 	e.publishEvent(StreamEvent{
 		Type:      "tool_done",
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id":       topicID,
-			"call_id":        callID,
-			"name":           toolName,
-			"summary":        summary,
-			"args_preview":   argsPreview,
-			"output_preview": step.OutputPreview,
-			"status":         step.Status,
-			"duration_ms":    step.DurationMs,
-			"error":          errPreview,
-			"round":          roundNum,
-			"max_rounds":     e.effectiveMaxToolRounds(),
-			"tool_calls":     toolCount,
+			"topic_id":         topicID,
+			"call_id":          callID,
+			"name":             toolName,
+			"summary":          summary,
+			"args_preview":     argsPreview,
+			"output_preview":   step.OutputPreview,
+			"status":           step.Status,
+			"duration_ms":      step.DurationMs,
+			"error":            errPreview,
+			"round":            roundNum,
+			"max_rounds":       e.effectiveMaxToolRounds(),
+			"tool_calls":       toolCount,
+			"inner_tool_calls": innerCount,
 		},
 	})
 }
