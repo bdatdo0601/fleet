@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -100,5 +102,90 @@ func TestSynthesizeSpeechOpenAICompatibleAndUnavailable(t *testing.T) {
 	ae = nil
 	if _, err := synth.Synthesize(context.Background(), TTSConfig{Provider: "openai", BaseURL: srv.URL}, TTSRequest{Text: "```code```"}); !errors.As(err, &ae) || ae.Status != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty sanitized text, got err=%v", err)
+	}
+}
+
+func TestExtractSpokenTextAndWatchModality(t *testing.T) {
+	disp, spoken := ExtractSpokenText("<speak>All 3 nodes are healthy.</speak>\n\n- `office`: ok\n- `macbook`: ok")
+	if spoken != "All 3 nodes are healthy." {
+		t.Fatalf("unexpected spoken text: %q", spoken)
+	}
+	if disp != "- `office`: ok\n- `macbook`: ok" {
+		t.Fatalf("unexpected display text: %q", disp)
+	}
+
+	dispOnly, spokenOnly := ExtractSpokenText("<speak>Short reply only.</speak>")
+	if dispOnly != "Short reply only." || spokenOnly != "Short reply only." {
+		t.Fatalf("expected fallback display=spoken when stripped empty, got disp=%q spoken=%q", dispOnly, spokenOnly)
+	}
+
+	plainDisp, plainSpoken := ExtractSpokenText("Already brief.")
+	if plainDisp != "Already brief." || plainSpoken != "" {
+		t.Fatalf("unexpected plain output: disp=%q spoken=%q", plainDisp, plainSpoken)
+	}
+
+	line := formatClientContextLine(
+		ResolvedLocation{LocalTime: "2026-12-07 21:00", Timezone: "America/New_York", Status: "unset"},
+		"pw3-charm",
+		ClientModalityWatch,
+		"Fleet", "Nebula", "fleet",
+	)
+	if !strings.Contains(line, "modality=watch") || !strings.Contains(line, "<speak>") || !strings.Contains(line, "speech_vocabulary_add") {
+		t.Fatalf("expected watch mode instructions in %q", line)
+	}
+	if !strings.Contains(line, "[Speech vocabulary: Fleet, Nebula]") {
+		t.Fatalf("expected deduplicated speech vocabulary in %q", line)
+	}
+}
+
+func TestSpeechVocabularyAddAndFinishTurnSplit(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(
+		filepath.Join(tmp, "assistant.db"),
+		filepath.Join(tmp, "assistant.json"),
+		filepath.Join(tmp, "vault"),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = eng.Store().Close() }()
+
+	if _, _, err := eng.dispatchStandaloneTool(context.Background(), "speech_vocabulary_add", map[string]any{
+		"terms": []any{"Kokoro", "Nebula", "  WhisperCpp "},
+	}, &toolExecContext{ChannelID: "general"}); !errors.Is(err, nil) {
+		t.Fatalf("speech_vocabulary_add failed: %v", err)
+	}
+	hints := eng.SpeechHints()
+	if !slices.Contains(hints, "Kokoro") || !slices.Contains(hints, "WhisperCpp") || !slices.Contains(hints, "Charm") {
+		t.Fatalf("unexpected SpeechHints: %v", hints)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.finishTurnSuccess(context.Background(), eng.Config(), *ch, "test-model", "<speak>Ready.</speak>\n\n**Nodes:** all online", StreamUsage{}, nil, turnOptions{}); err != nil {
+		t.Fatalf("finishTurnSuccess failed: %v", err)
+	}
+
+	msgs, err := eng.Store().ListMessages("general", 5)
+	if err != nil || len(msgs) == 0 {
+		t.Fatalf("ListMessages failed: %v %v", msgs, err)
+	}
+	stored := msgs[len(msgs)-1]
+	if stored.Content != "**Nodes:** all online" {
+		t.Fatalf("expected clean stored content without <speak>, got %q", stored.Content)
+	}
+
+	ev := <-sub
+	for ev.Type != "message_done" {
+		ev = <-sub
+	}
+	doneMsg := ev.Data.(Message)
+	if doneMsg.Content != "**Nodes:** all online" || doneMsg.SpokenText != "Ready." {
+		t.Fatalf("unexpected SSE message_done payload: %+v", doneMsg)
 	}
 }

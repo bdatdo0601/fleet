@@ -52,6 +52,7 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "outbox_notify", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
 	{Name: "topic_resolve", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
 	{Name: "set_turn_alert", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
+	{Name: "speech_vocabulary_add", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
 
 	// Fleet agents, events, memory, slack
 	{Name: "fleet_providers", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},

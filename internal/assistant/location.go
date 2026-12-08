@@ -38,6 +38,7 @@ type UserLocation struct {
 const (
 	ClientModalityText  = "text"
 	ClientModalityVoice = "voice"
+	ClientModalityWatch = "watch"
 )
 
 // ClientContext carries per-request caller context (device, timezone, modality, optional opt-in location).
@@ -52,6 +53,8 @@ func normalizeClientModality(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case ClientModalityVoice:
 		return ClientModalityVoice
+	case ClientModalityWatch:
+		return ClientModalityWatch
 	case ClientModalityText:
 		return ClientModalityText
 	default:
@@ -583,8 +586,9 @@ func formatLocationSummary(resolved ResolvedLocation) string {
 	return strings.Join(meta, ", ")
 }
 
-func formatClientContextLine(resolved ResolvedLocation, device, modality string) string {
+func formatClientContextLine(resolved ResolvedLocation, device, modality string, speechHints ...string) string {
 	cleanModality := normalizeClientModality(modality)
+	audioFirst := cleanModality == ClientModalityVoice || cleanModality == ClientModalityWatch
 	parts := []string{
 		fmt.Sprintf("local_time=%s (%s)", resolved.LocalTime, resolved.Timezone),
 	}
@@ -598,13 +602,13 @@ func formatClientContextLine(resolved ResolvedLocation, device, modality string)
 	case "live", "cached", "home_default":
 		parts = append(parts, "location="+formatLocationSummary(resolved))
 	case "stale":
-		if cleanModality == ClientModalityVoice {
+		if audioFirst {
 			parts = append(parts, fmt.Sprintf("location=stale (%s — expired; ask the user for a fresh location if needed)", formatLocationSummary(resolved)))
 		} else {
 			parts = append(parts, fmt.Sprintf("location=stale (%s — expired; ask user & call render_card kind=location_opt_in if fresh location needed)", formatLocationSummary(resolved)))
 		}
 	default:
-		if cleanModality == ClientModalityVoice {
+		if audioFirst {
 			parts = append(parts, "location=unset (not enabled — ask the user for their location if needed for maps, local search, or flights)")
 		} else {
 			parts = append(parts, `location=unset (not enabled — if needed for maps, local search, or flights, ask the user and call render_card with kind=location_opt_in)`)
@@ -614,8 +618,16 @@ func formatClientContextLine(resolved ResolvedLocation, device, modality string)
 		parts = append(parts, "home_airports="+strings.Join(resolved.HomeAirports, ","))
 	}
 	line := "[Client context: " + strings.Join(parts, "; ") + "]"
-	if cleanModality == ClientModalityVoice {
+	switch cleanModality {
+	case ClientModalityVoice:
 		line += "\n[Voice mode: respond in concise, natural spoken prose for text-to-speech. Use short sentences. Do not use bullet points, numbered lists, Markdown formatting, tables, raw URLs, code blocks, or visual UI tools (render_card, render_a2ui, render_table, render_dashboard, render_ui, render_widget, ask_form).]"
+	case ClientModalityWatch:
+		line += "\n[Watch mode: user is on a smartwatch with both screen and voice output. Put a concise 1-2 sentence natural spoken summary inside <speak>...</speak> first when giving details, followed by short readable watch-screen text (or omit <speak> if the full reply is already 1-2 short spoken sentences). Avoid wide tables, huge code blocks, and desktop UI tools (render_card, render_a2ui, render_table, render_dashboard, render_ui, render_widget, ask_form). Interpret minor ASR mishearings using context and call speech_vocabulary_add when the user teaches or corrects domain terms or names.]"
+	}
+	if audioFirst {
+		if hints := normalizeVocabulary(speechHints, 40); len(hints) > 0 {
+			line += "\n[Speech vocabulary: " + strings.Join(hints, ", ") + "]"
+		}
 	}
 	return line
 }
@@ -691,5 +703,9 @@ func (e *Engine) buildTurnClientContextLine(source string, opts turnOptions) str
 		}
 		modality = normalizeClientModality(opts.ClientContext.Modality)
 	}
-	return formatClientContextLine(e.ResolveUserLocation(opts.ClientContext), clientDevice, modality)
+	var hints []string
+	if modality == ClientModalityWatch || modality == ClientModalityVoice {
+		hints = e.SpeechHints()
+	}
+	return formatClientContextLine(e.ResolveUserLocation(opts.ClientContext), clientDevice, modality, hints...)
 }

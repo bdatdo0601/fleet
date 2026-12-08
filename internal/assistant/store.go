@@ -341,6 +341,7 @@ type Message struct {
 	ReplyToID        int64           `json:"reply_to_id,omitempty"`
 	Role             string          `json:"role"`
 	Content          string          `json:"content"`
+	SpokenText       string          `json:"spoken_text,omitempty"`
 	Model            string          `json:"model,omitempty"`
 	PromptTokens     int             `json:"prompt_tokens,omitempty"`
 	CachedTokens     int             `json:"cached_tokens,omitempty"`

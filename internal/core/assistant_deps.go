@@ -434,3 +434,20 @@ func (d *assistantDeps) UnsubscribeEvents(ch chan events.Event) {
 		d.fleet.Events.Unsubscribe(ch)
 	}
 }
+
+func (d *assistantDeps) ListDeviceNames() []string {
+	devs, err := d.fleet.List()
+	if err != nil || len(devs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(devs))
+	for _, dev := range devs {
+		if dev.RevokedAt != nil && *dev.RevokedAt != "" {
+			continue
+		}
+		if clean := strings.TrimSpace(dev.Name); clean != "" {
+			names = append(names, clean)
+		}
+	}
+	return names
+}

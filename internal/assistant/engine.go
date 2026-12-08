@@ -4019,7 +4019,8 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	for _, w := range rescued {
 		appendWidget(&widgets, w)
 	}
-	trimmed := strings.TrimSpace(cleaned)
+	displayText, spokenText := ExtractSpokenText(cleaned)
+	trimmed := strings.TrimSpace(displayText)
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,
@@ -4037,6 +4038,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	if err != nil {
 		return err
 	}
+	msg.SpokenText = spokenText
 	if opts.TopicID != "" {
 		e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false), "topic_id", opts.TopicID)
 		top, topErr := e.store.GetTopic(opts.TopicID)

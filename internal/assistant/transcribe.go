@@ -183,6 +183,9 @@ func (t *LocalWhisperTranscriber) Transcribe(ctx context.Context, cfg Transcribe
 	if lang := strings.TrimSpace(cfg.Language); lang != "" && !strings.EqualFold(lang, "auto") {
 		args = append(args, "-l", lang)
 	}
+	if vocab := normalizeVocabulary(cfg.Vocabulary, 100); len(vocab) > 0 {
+		args = append(args, "--prompt", strings.Join(vocab, ", "))
+	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	stdout := &cappedBuffer{limit: transcribeOutputCapBytes}
 	var stderr bytes.Buffer
