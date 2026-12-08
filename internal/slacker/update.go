@@ -84,6 +84,12 @@ func applyAccountUpdate(prev AccountConfig, upd AccountUpdate) (AccountConfig, e
 	if upd.AuthorizedUser != nil {
 		next.AuthorizedUser = strings.TrimSpace(*upd.AuthorizedUser)
 	}
+	if upd.BotUserID != nil {
+		next.BotUserID = strings.TrimSpace(*upd.BotUserID)
+	}
+	if upd.BotUser != nil {
+		next.BotUser = strings.TrimSpace(*upd.BotUser)
+	}
 	if upd.TeamID != nil {
 		next.TeamID = strings.TrimSpace(*upd.TeamID)
 	}
@@ -104,7 +110,8 @@ func applyAccountUpdate(prev AccountConfig, upd AccountUpdate) (AccountConfig, e
 func hasInlineAccountFields(upd ConfigUpdate) bool {
 	return upd.Enabled != nil || upd.AppToken != nil || upd.UserToken != nil || upd.BotToken != nil ||
 		upd.AppTokenOPRef != nil || upd.UserTokenOPRef != nil || upd.BotTokenOPRef != nil ||
-		upd.AuthorizedUserID != nil || upd.AuthorizedUser != nil || upd.TeamID != nil || upd.TeamName != nil ||
+		upd.AuthorizedUserID != nil || upd.AuthorizedUser != nil || upd.BotUserID != nil || upd.BotUser != nil ||
+		upd.TeamID != nil || upd.TeamName != nil ||
 		upd.AllowUnmappedSend != nil || upd.AllowSelfEvents != nil
 }
 
@@ -219,6 +226,8 @@ func applyAccountsUpdate(next *Config, upd ConfigUpdate) error {
 			BotTokenOPRef:     upd.BotTokenOPRef,
 			AuthorizedUserID:  upd.AuthorizedUserID,
 			AuthorizedUser:    upd.AuthorizedUser,
+			BotUserID:         upd.BotUserID,
+			BotUser:           upd.BotUser,
 			TeamID:            upd.TeamID,
 			TeamName:          upd.TeamName,
 			AllowUnmappedSend: upd.AllowUnmappedSend,

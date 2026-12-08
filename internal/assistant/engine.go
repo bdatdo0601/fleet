@@ -4125,7 +4125,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "event_digest" || source == "heartbeat" || source == "timer" || source == "notify_job"
+	return source == "agent_watch" || source == "agent_handoff" || source == "slack_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "heartbeat" || source == "timer" || source == "notify_job"
 }
 
 func isSilentTurnContent(source, content string) bool {
@@ -4297,7 +4297,7 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
 	}
 	switch opts.TriggerSource {
-	case "agent_watch", "agent_handoff", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "slack_delegation", "heartbeat", "timer":
 		return hasActionableChoiceWidgets(widgets)
 	case "event", "event_digest":
 		if opts.TriggerSource == "event" && opts.EventType == "agent.transition" {

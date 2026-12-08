@@ -402,11 +402,12 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
    ```bash
    fleet slacker manifest
    ```
-   The manifest configures Socket Mode, `reaction_added`, and User OAuth scopes (`reactions:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `search:read`, `chat:write`). For each workspace/account you want to connect (e.g. `personal` and `work`):
+   The manifest configures Socket Mode, a Bot User (`Fleet Assistant` with `app_mention`, `app_mentions:read`, and `chat:write`), `reaction_added`, and User OAuth scopes (`reactions:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `search:read`, `chat:write`). For each workspace/account you want to connect (e.g. `personal` and `work`):
    - Open `https://api.slack.com/apps` -> **Create New App** -> **From a manifest** -> pick the workspace -> paste the manifest -> create.
    - Under **Basic Information -> App-Level Tokens**, generate a token with `connections:write` (`xapp-...`).
-   - Under **OAuth & Permissions**, install the app to the workspace and copy the **User OAuth Token** (`xoxp-...`) — and optionally a **Bot User OAuth Token** (`xoxb-...`) if you want agent-sent messages to post as the bot instead of your user.
-   - Store `app_token`, `user_token` (and optional `bot_token`) in a 1Password item (for example `Local/Fleet Slacker` or `Work/Fleet Slacker`).
+   - Under **OAuth & Permissions**, install (or reinstall) the app to the workspace and copy both the **User OAuth Token** (`xoxp-...`) and the **Bot User OAuth Token** (`xoxb-...`) so outbound messages post as the bot and `@bot` mentions identify the bot user (`bot_user_id`).
+   - Invite the bot into any channel where you want to `@`-mention it or send replies (`/invite @Fleet Assistant`).
+   - Store `app_token`, `user_token`, and `bot_token` in a 1Password item (for example `Local/Fleet Slacker` or `Work/Fleet Slacker`).
 4. **Configure accounts, channels, and emojis (any admin Mac, lighthouse, or Web UI `#slacker`):**
    ```bash
    # First / personal account
@@ -439,6 +440,7 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
 ### Agent & CLI Slack reading and messaging
 
 - **MCP tools (all Nebula devices):** `fleet_slack_channels` (lists configured accounts/mapped channels or Slack `users.conversations` when `include_all=true`), `fleet_slack_read` (reads channel history, a full thread via `thread_ts`, or `search.messages` queries during investigation), and `fleet_slack_send` (posts messages or thread replies using `bot_token` if configured, else `user_token`; restricted to mapped channels unless `allow_unmapped_send` is enabled on the account).
+- **Owner `@bot` delegation to assistant:** When the account's `authorized_user_id` `@`-mentions the bot (`@Fleet Assistant ...`) in a channel, Slacker emits a trusted `slack.delegation` event (`slack_delegation`) that wakes the always-on Fleet assistant directly (honoring `events.channel_routes`, defaulting to `#fleet-ops`). Enable `--allow-unmapped-send` if you want the assistant to reply in unmapped channels via `fleet_slack_send`.
 - **CLI / HTTP API:** `fleet slacker read [--account ID] [--channel ID] [--thread TS] [--query Q]` (`GET /v1/slacker/messages`), `GET /v1/slacker/channels`, and `fleet slacker send --channel ID [--account ID] [--thread TS] --text "..."` (`POST /v1/slacker/send`).
 
 ### Reliability & security

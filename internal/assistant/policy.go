@@ -259,6 +259,12 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 			}
 		}
 		return false, "default:untrusted_device"
+	case evType == "slack.delegation":
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Source)), "slack:socket:") &&
+			boolVal(ev.Payload["self"]) && boolVal(ev.Payload["bot_mention"]) {
+			return true, "default:authorized_slack_delegation"
+		}
+		return false, "default:external"
 	default:
 		return false, "default:external"
 	}

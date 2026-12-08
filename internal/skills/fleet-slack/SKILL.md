@@ -22,4 +22,6 @@ Use `fleet slacker` commands with `--json` when inspecting or posting to Slack v
 ## Notes
 
 - `--account` is optional when the target channel is mapped in Slacker or only one account is configured.
+- Outbound `fleet slacker send` / `fleet_slack_send` posts as the configured bot (`bot_token`) when present, or falls back to `user_token`.
 - Sending to unmapped channels requires `allow_unmapped_send` to be enabled on that Slack account.
+- Owner `@bot` mentions in Slack channels route directly to the Fleet assistant as `slack.delegation` events.

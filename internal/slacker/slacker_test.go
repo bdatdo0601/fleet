@@ -984,12 +984,12 @@ func TestSlackSocketModeEventForwardingAndManifest(t *testing.T) {
 		t.Fatalf("unexpected self mapped-channel event: %+v", selfPub[1])
 	}
 
-	// 7. Manifest includes message.* user events for Socket Mode inbox streaming.
+	// 7. Manifest includes bot_user, bot_events, bot scopes, and message.* user events.
 	yamlOut := ManifestYAML()
 	jsonOut := ManifestJSON()
-	for _, evName := range []string{"reaction_added", "message.im", "message.mpim", "message.channels", "message.groups"} {
-		if !strings.Contains(yamlOut, evName) || !strings.Contains(jsonOut, evName) {
-			t.Fatalf("expected manifests to include %q", evName)
+	for _, item := range []string{"bot_user", "bot_events", "app_mention", "app_mentions:read", "chat:write", "reaction_added", "message.im", "message.mpim", "message.channels", "message.groups"} {
+		if !strings.Contains(yamlOut, item) || !strings.Contains(jsonOut, item) {
+			t.Fatalf("expected manifests to include %q", item)
 		}
 	}
 }
@@ -1370,4 +1370,151 @@ func handleAccountEnvelope(
 
 func buildSlackSocketEvent(acct AccountConfig, cfg Config, p eventsAPIPayload) (events.Event, bool) {
 	return buildSlackSocketEventWithTracked(acct, cfg, p, nil)
+}
+
+func TestBotMentionDelegationDeduplicationAndEchoGuard(t *testing.T) {
+	acct := AccountConfig{
+		ID:               "work",
+		TeamID:           "T1",
+		AuthorizedUserID: "UADMIN",
+		BotUserID:        "UBOT",
+		BotToken:         "xoxb-work-token",
+		AllowSelfEvents:  false,
+	}
+	cfg := Config{
+		Channels: map[string]ChannelMapping{
+			"work:CMAPPED": {Account: "work", ChannelID: "CMAPPED", ChannelName: "eng-ops"},
+		},
+	}
+
+	makeEnv := func(evID string, ev map[string]any) socketEnvelope {
+		raw, _ := json.Marshal(map[string]any{"event_id": evID, "team_id": "T1", "event": ev})
+		return socketEnvelope{EnvelopeID: "env-" + evID, Type: "events_api", Payload: raw}
+	}
+
+	var published []events.Event
+	pubFn := func(_ context.Context, ev events.Event) (int, error) {
+		published = append(published, ev)
+		return 200, nil
+	}
+
+	// 1. Owner @bot via app_mention in unmapped channel (even with AllowSelfEvents=false) emits slack.delegation.
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("em1", map[string]any{
+		"type": "app_mention", "channel": "CUNMAPPED", "channel_type": "channel",
+		"user": "UADMIN", "text": "<@UBOT> check why CI failed on #42", "ts": "500.1",
+	}), nil, nil, pubFn)
+
+	// 2. Duplicate message event for same ts gets identical DedupeKey so events.db drops the duplicate.
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("em2", map[string]any{
+		"type": "message", "channel": "CUNMAPPED", "channel_type": "channel",
+		"user": "UADMIN", "text": "<@UBOT> check why CI failed on #42", "ts": "500.1",
+	}), nil, nil, pubFn)
+
+	if len(published) != 2 {
+		t.Fatalf("expected 2 events published from handler, got %d", len(published))
+	}
+	for i, ev := range published {
+		if ev.Type != "slack.delegation" || ev.Severity != "warn" {
+			t.Fatalf("event %d expected slack.delegation warn, got %+v", i, ev)
+		}
+		if ev.DedupeKey != "slack-sm:work:deleg:CUNMAPPED:500.1" {
+			t.Fatalf("event %d unexpected dedupe key %q", i, ev.DedupeKey)
+		}
+		if ev.Payload["self"] != true || ev.Payload["bot_mention"] != true {
+			t.Fatalf("event %d expected self=true and bot_mention=true, got %+v", i, ev.Payload)
+		}
+		if ev.Payload["request"] != "check why CI failed on #42" {
+			t.Fatalf("event %d expected stripped request, got %#v", i, ev.Payload["request"])
+		}
+		if ev.Payload["reply_thread_ts"] != "500.1" || ev.Payload["bot_user_id"] != "UBOT" {
+			t.Fatalf("event %d unexpected thread/bot payload: %+v", i, ev.Payload)
+		}
+	}
+
+	// 3. Owner @bot inside a tracked thread emits slack.delegation (not slack.self), while normal reply emits slack.self.
+	published = nil
+	tracked := newTrackedContextSet()
+	tracked.SetRemote([]TrackedContext{
+		{Account: "work", ChannelID: "CMAPPED", ChannelType: "channel", ThreadTS: "600.0", RootTS: "600.0"},
+	})
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("em3", map[string]any{
+		"type": "app_mention", "channel": "CMAPPED", "channel_type": "channel",
+		"user": "UADMIN", "text": "hey <@UBOT|fleet> summarize this thread", "ts": "600.2", "thread_ts": "600.0",
+	}), nil, nil, pubFn, tracked)
+	_, _ = handleAccountEnvelopeWithTracked(t.Context(), acct, cfg, makeEnv("em4", map[string]any{
+		"type": "message", "channel": "CMAPPED", "channel_type": "channel",
+		"user": "UADMIN", "text": "thanks all, closing out", "ts": "600.3", "thread_ts": "600.0",
+	}), nil, nil, pubFn, tracked)
+	if len(published) != 2 || published[0].Type != "slack.delegation" || published[0].Payload["request"] != "hey summarize this thread" || published[1].Type != "slack.self" {
+		t.Fatalf("expected [slack.delegation, slack.self], got %+v", published)
+	}
+
+	// 4. Non-owner @bot emits slack.mention (never slack.delegation) with deduplicated bot key.
+	published = nil
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("em5", map[string]any{
+		"type": "app_mention", "channel": "CUNMAPPED", "channel_type": "channel",
+		"user": "UBOB", "text": "<@UBOT> do something", "ts": "700.1",
+	}), nil, nil, pubFn)
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("em6", map[string]any{
+		"type": "message", "channel": "CUNMAPPED", "channel_type": "channel",
+		"user": "UBOB", "text": "<@UBOT> do something", "ts": "700.1",
+	}), nil, nil, pubFn)
+	if len(published) != 2 || published[0].Type != "slack.mention" || published[1].Type != "slack.mention" {
+		t.Fatalf("expected non-owner @bot to emit slack.mention, got %+v", published)
+	}
+	if published[0].DedupeKey != "slack-sm:work:bot:CUNMAPPED:700.1" || published[1].DedupeKey != published[0].DedupeKey {
+		t.Fatalf("expected matching bot dedupe keys, got %q vs %q", published[0].DedupeKey, published[1].DedupeKey)
+	}
+
+	// 5. Message authored by BotUserID (even with empty bot_id) is dropped as self-echo.
+	published = nil
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, makeEnv("em7", map[string]any{
+		"type": "message", "channel": "CMAPPED", "channel_type": "channel",
+		"user": "UBOT", "text": "Bot reply", "ts": "800.1",
+	}), nil, nil, pubFn)
+	if len(published) != 0 {
+		t.Fatalf("expected bot's own message to be dropped, got %+v", published)
+	}
+
+	// 6. External Slack Connect app_mention is dropped.
+	rawExt, _ := json.Marshal(map[string]any{
+		"event_id": "em8",
+		"team_id":  "TEXTERNAL",
+		"event": map[string]any{
+			"type": "app_mention", "channel": "C1", "user": "UADMIN", "text": "<@UBOT> hi", "ts": "900.1",
+		},
+	})
+	_, _ = handleAccountEnvelope(t.Context(), acct, cfg, socketEnvelope{EnvelopeID: "env-ext", Type: "events_api", Payload: rawExt}, nil, nil, pubFn)
+	if len(published) != 0 {
+		t.Fatalf("expected external team app_mention to be dropped, got %+v", published)
+	}
+}
+
+func TestListenerHubResolveAccountBotUserID(t *testing.T) {
+	var authCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth.test" {
+			authCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "user_id": "UBOT99", "user": "fleetbot"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	hub := &listenerHub{
+		slack:          &SlackClient{BaseURL: srv.URL},
+		botUserByToken: map[string]string{},
+	}
+	acct1 := AccountConfig{ID: "work", BotToken: "xoxb-cache-me"}
+	hub.resolveAccountBotUserID(t.Context(), &acct1)
+	if acct1.BotUserID != "UBOT99" || acct1.BotUser != "fleetbot" || authCalls != 1 {
+		t.Fatalf("unexpected first resolve: acct=%+v calls=%d", acct1, authCalls)
+	}
+
+	acct2 := AccountConfig{ID: "work", BotToken: "xoxb-cache-me"}
+	hub.resolveAccountBotUserID(t.Context(), &acct2)
+	if acct2.BotUserID != "UBOT99" || authCalls != 1 {
+		t.Fatalf("expected cached BotUserID without extra auth.test, got acct=%+v calls=%d", acct2, authCalls)
+	}
 }

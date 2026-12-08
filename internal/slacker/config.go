@@ -28,6 +28,8 @@ func normalizeAccounts(cfg *Config) {
 			BotTokenOPRef:    cfg.BotTokenOPRef,
 			AuthorizedUserID: cfg.AuthorizedUserID,
 			AuthorizedUser:   cfg.AuthorizedUser,
+			BotUserID:        cfg.BotUserID,
+			BotUser:          cfg.BotUser,
 			TeamID:           cfg.TeamID,
 			TeamName:         cfg.TeamName,
 		}
@@ -108,7 +110,7 @@ func SaveConfig(path string, cfg Config) error {
 	next.Enabled = false
 	next.AppToken, next.UserToken, next.BotToken = "", "", ""
 	next.AppTokenOPRef, next.UserTokenOPRef, next.BotTokenOPRef = "", "", ""
-	next.AuthorizedUserID, next.AuthorizedUser, next.TeamID, next.TeamName = "", "", "", ""
+	next.AuthorizedUserID, next.AuthorizedUser, next.BotUserID, next.BotUser, next.TeamID, next.TeamName = "", "", "", "", "", ""
 
 	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
@@ -212,6 +214,8 @@ func (c Config) View() ConfigView {
 		view.BotTokenOPRef = pv.BotTokenOPRef
 		view.AuthorizedUserID = pv.AuthorizedUserID
 		view.AuthorizedUser = pv.AuthorizedUser
+		view.BotUserID = pv.BotUserID
+		view.BotUser = pv.BotUser
 		view.TeamID = pv.TeamID
 		view.TeamName = pv.TeamName
 		view.AllowUnmappedSend = pv.AllowUnmappedSend
