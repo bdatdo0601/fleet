@@ -770,6 +770,9 @@ func TestExtractClaudeRemoteURLAndReconcileCapture(t *testing.T) {
 		t.Fatalf("expected non-claude-https URLs ignored, got %q", got)
 	}
 
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	stateDir := t.TempDir()
 	pid := os.Getpid()
 	d, err := New(Opts{

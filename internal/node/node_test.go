@@ -257,6 +257,8 @@ func testNodeSocketPath(t *testing.T) string {
 func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	// Keep the daemon away from this machine's real Antigravity data; a live session there would be
 	// discovered and break the exact session-count assertions below.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	hub, err := agents.Open(filepath.Join(t.TempDir(), "agents.db"))
 	if err != nil {
@@ -302,6 +304,7 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 		APIURL:            srv.URL,
 		SocketPath:        testNodeSocketPath(t),
 		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+		ListAgyAppFn:      func() []session.AgyAppSessionInfo { return nil },
 		ReconcileInterval: time.Hour,
 		CheckAgyStatusFn: func(_ string) (session.AgyConversationStatus, error) {
 			mu.Lock()
@@ -683,6 +686,8 @@ func TestDaemonDoesNotClobberActiveSocket(t *testing.T) {
 }
 
 func TestWaitingProcessTransitionsAcrossHarnesses(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	var mu sync.Mutex
 	agyStatus := session.AgyConversationStatus{IdleKnown: true, NotFullyIdle: true, RunState: "CASCADE_RUN_STATUS_IDLE"}
 	bgProcs := []string{}
@@ -692,6 +697,7 @@ func TestWaitingProcessTransitionsAcrossHarnesses(t *testing.T) {
 		Device:            "laptop",
 		APIURL:            "http://127.0.0.1:0",
 		ReconcileInterval: time.Hour,
+		ListAgyAppFn:      func() []session.AgyAppSessionInfo { return nil },
 		PIDAliveFn:        func(int) bool { return true },
 		CheckAgyStatusFn: func(string) (session.AgyConversationStatus, error) {
 			mu.Lock()
@@ -1313,6 +1319,7 @@ func TestClaudeStopLastAssistantFlushRetryIdlePromptStopFailureAndHookSeq(t *tes
 func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	pid := 42471
 	tp := filepath.Join(t.TempDir(), "rollout-codex.jsonl")
@@ -1330,6 +1337,7 @@ func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 			DisableCodexAppSrv:  true,
 			DisableStreamTailer: true,
 			ProbeProvidersFn:    agents.DefaultProviderProfiles,
+			ListAgyAppFn:        func() []session.AgyAppSessionInfo { return nil },
 			PIDAliveFn:          func(int) bool { return true },
 			CheckBgProcsFn:      func(string, int) []string { return nil },
 		})
