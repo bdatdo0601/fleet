@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -1188,4 +1189,46 @@ func TestServeDNSPacketConnDoesNotBlockOnSlowProvider(t *testing.T) {
 	cancel()
 	_ = pc.Close()
 	<-done
+}
+
+func TestCachedRecordProviderSendsEdgeAndAdminTokens(t *testing.T) {
+	stateDir := t.TempDir()
+	edgeTok := strings.Repeat("a", 64)
+	if err := os.WriteFile(paths.EdgeTokenPath(stateDir), []byte(edgeTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.AdminTokenPath(stateDir), []byte("admin-secret-xyz\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/dns/records" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get(HeaderEdgeToken) != edgeTok || r.Header.Get(HeaderClientIP) != "127.0.0.1" {
+			http.Error(w, "missing edge auth", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("X-Fleet-Admin-Token") != "admin-secret-xyz" {
+			http.Error(w, "missing admin token", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(DNSSnapshot{
+			Domain:       "fleet.example.com",
+			Enabled:      true,
+			LighthouseIP: "10.213.0.1",
+			Records:      map[string]string{"fleet.example.com": "10.213.0.1"},
+		})
+	}))
+	defer srv.Close()
+
+	prov := NewCachedRecordProvider(srv.URL, stateDir, srv.Client())
+	snap, err := prov(t.Context())
+	if err != nil {
+		t.Fatalf("NewCachedRecordProvider failed: %v", err)
+	}
+	if snap.Records["fleet.example.com"] != "10.213.0.1" {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
 }
