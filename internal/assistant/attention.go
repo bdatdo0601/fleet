@@ -461,14 +461,25 @@ func (e *Engine) PublishAttentionUpdated(kind, sessionID, state string) {
 		return
 	}
 	data := map[string]any{}
-	if cleanKind := strings.TrimSpace(kind); cleanKind != "" {
+	cleanKind := strings.TrimSpace(kind)
+	if cleanKind != "" {
 		data["kind"] = cleanKind
 	}
-	if cleanSID := strings.TrimSpace(sessionID); cleanSID != "" {
+	cleanSID := strings.TrimSpace(sessionID)
+	if cleanSID != "" {
 		data["session_id"] = cleanSID
 	}
-	if cleanState := strings.ToLower(strings.TrimSpace(state)); cleanState != "" {
+	cleanState := strings.ToLower(strings.TrimSpace(state))
+	if cleanState != "" {
 		data["state"] = cleanState
+	}
+	if cleanKind == "agent" && cleanSID != "" {
+		switch cleanState {
+		case "working", "waiting_permission", "waiting_question":
+			e.markSessionTurnActive(cleanSID)
+		case "closed":
+			e.clearIdleNotifyState(cleanSID)
+		}
 	}
 	e.publishEvent(StreamEvent{
 		Type: "attention_updated",

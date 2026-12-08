@@ -237,21 +237,38 @@ func (e *Engine) cancelStaleAgentRespondApprovals(sid, dev, name string) {
 	}
 }
 
+func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) bool {
+	if newState == "waiting_permission" || newState == "waiting_question" {
+		e.markSessionTurnActive(sid)
+		e.clearAttentionSessionAck(sid)
+		return false
+	}
+	if source == "assistant_sweep" {
+		return false
+	}
+	switch newState {
+	case "working":
+		e.markSessionTurnActive(sid)
+		e.cancelPendingBatchAgent(sid)
+		return true
+	case "waiting_process":
+		e.cancelPendingBatchAgent(sid)
+		return false
+	case "idle":
+		return true
+	case "closed":
+		e.clearIdleNotifyState(sid)
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.Event) {
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-	if sid == "" {
+	if sid == "" || !e.applyAgentTransitionStateForOps(sid, ev.Source, newState) {
 		return
-	}
-	if newState == "waiting_permission" || newState == "waiting_question" {
-		e.clearAttentionSessionAck(sid)
-		return
-	}
-	if ev.Source == "assistant_sweep" || (newState != "working" && newState != "idle" && newState != "closed") {
-		return
-	}
-	if newState == "working" {
-		e.cancelPendingBatchAgent(sid)
 	}
 	e.routerMu.Lock()
 	delete(e.waitingAlerted, sid)

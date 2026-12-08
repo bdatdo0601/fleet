@@ -22,7 +22,7 @@ tags: [fleet-ops, notifications, timers, topics, alerting]
   - Set `indefinite=true` for permanent rules, or `duration_hours` / `expires_at` / `session_id` so bounded jobs auto-retire cleanly.
 
 ## 3. Unified Event-to-Topic Triage & Agent Wakeups
-- Completed `agent.transition` turns (`working -> idle` or `closed` with substantive output), GitHub, Slack, and external events share the Lane-2 Jev triage flow (`sleep | attach_context | resolve | quiet_prep | fyi | suggest | escalate`) with cross-channel open-topic matching.
+- Completed `agent.transition` turns (transitioning into `idle` from a non-idle state, or `closed` with substantive output), GitHub, Slack, and external events share the Lane-2 Jev triage flow (`sleep | attach_context | resolve | quiet_prep | fyi | suggest | escalate`) with cross-channel open-topic matching.
 - On `[agent_watch]` wakeups where a session went `idle`: if `Last response` looks incomplete, call `fleet_agent_transcript(final_only=true)` before replying `NO_REPLY` or claiming it is still working. Reply `NO_REPLY` only when verified waiting on background work/CI with no user action needed; NEVER send status-check `fleet_follow_up` pokes.
 - On `[agent_handoff]` wakeups: continue the topic workflow or surface required decisions/approvals directly.
 - Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.

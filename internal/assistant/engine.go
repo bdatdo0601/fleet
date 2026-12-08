@@ -241,6 +241,7 @@ type Engine struct {
 	certAlerted           map[string]string
 	lastImmediateBySub    map[string]time.Time
 	lastHandoffAt         map[string]time.Time
+	idleNotifyBySession   map[string]idleNotifyRecord
 	notifyJobRecentEval   map[string]time.Time
 	pendingBatch          []events.Event
 	batchFirstAt          time.Time
@@ -348,6 +349,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		certAlerted:         make(map[string]string),
 		lastImmediateBySub:  make(map[string]time.Time),
 		lastHandoffAt:       make(map[string]time.Time),
+		idleNotifyBySession: make(map[string]idleNotifyRecord),
 		notifyJobRecentEval: make(map[string]time.Time),
 		opSecretCache:       make(map[string]opSecretCacheEntry),
 		inboxReloadCh:       make(chan struct{}, 1),
