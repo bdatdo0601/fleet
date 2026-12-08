@@ -409,6 +409,7 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	hbCh := make(chan agents.NodeHeartbeat, 4)
 	errCh := make(chan agents.NodeEventPush, 4)
+	readyCh := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/node/ws" {
@@ -430,6 +431,11 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 				continue
 			}
 			switch f.Type {
+			case "snapshot":
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
 			case "heartbeat":
 				// Drop heartbeats when the buffer is full: a blocked send here would stop this read loop
 				// and starve the tool_error frame the test waits for first.
@@ -461,6 +467,11 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _ = d.Run(t.Context()) }()
+	select {
+	case <-readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial node snapshot")
+	}
 
 	cwd := t.TempDir()
 	d.ProcessHook(t.Context(), HookEnvelope{

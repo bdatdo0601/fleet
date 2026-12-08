@@ -157,7 +157,7 @@ func registerSlackerAdminRoutes(
 
 	mux.HandleFunc("POST /v1/slacker/config", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var upd slacker.ConfigUpdate
-		if err := readJSONBody(r, &upd); err != nil {
+		if err := readJSONBody(w, r, &upd); err != nil {
 			return err
 		}
 		cfgMu.Lock()
@@ -368,7 +368,7 @@ func handleSlackerSend(fleet *core.Fleet) func(http.ResponseWriter, *http.Reques
 			Text     string `json:"text"`
 			ThreadTS string `json:"thread_ts"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		channelID := strings.TrimSpace(req.Channel)
@@ -390,7 +390,7 @@ func handleSlackerSend(fleet *core.Fleet) func(http.ResponseWriter, *http.Reques
 					Status: http.StatusForbidden,
 				}
 			}
-			if !deviceAuthorizedForSlackerChannel(cfg, c.Name, acct.ID, channelID) && !acct.AllowUnmappedSend {
+			if !deviceAuthorizedForSlackerChannel(cfg, c.Name, acct.ID, channelID) {
 				return &core.FleetError{
 					Msg:    fmt.Sprintf("%s is not authorized for Slack channel %q", c.Name, channelID),
 					Status: http.StatusForbidden,

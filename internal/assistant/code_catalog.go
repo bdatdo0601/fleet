@@ -54,6 +54,11 @@ func sanitizeCodeIdent(raw string) string {
 }
 
 func splitToolNamespace(name string) (ns, method, callPath string) {
+	if def, ok := builtInToolIndex[name]; ok && def.CodeNamespace != "" {
+		ns = def.CodeNamespace
+		method = cmp.Or(def.CodeMethod, defaultCodeMethod(ns, name))
+		return ns, method, ns + "." + method
+	}
 	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
 		if srv, tool, hasTool := strings.Cut(rest, "__"); hasTool {
 			sID := sanitizeCodeIdent(srv)
@@ -66,47 +71,20 @@ func splitToolNamespace(name string) (ns, method, callPath string) {
 		tID := sanitizeCodeIdent(rest)
 		return "custom", tID, "custom." + tID
 	}
-	prefixes := []struct {
-		prefix string
-		ns     string
-	}{
-		{"assistant_config_", "config"},
-		{"custom_tool_", "custom_admin"},
-		{"fleet_", "fleet"},
-		{"vault_", "vault"},
-		{"host_", "host"},
-		{"sandbox_", "sandbox"},
-		{"skill_", "skill"},
-		{"mcp_", "mcp_admin"},
-		{"timer_", "timer"},
-		{"onepassword_", "creds"},
-	}
-	for _, p := range prefixes {
+	for _, p := range toolNamespacePrefixes {
 		if rest, ok := strings.CutPrefix(name, p.prefix); ok && rest != "" {
 			return p.ns, rest, p.ns + "." + rest
 		}
 	}
-	switch name {
-	case "credential_list_aliases", "http_request_with_credential":
-		return "creds", name, "creds." + name
-	case "ask_form", "render_table", "render_dashboard", "render_ui", "render_card", "render_a2ui", "render_widget":
-		return "ui", name, "ui." + name
-	default:
-		return "util", name, "util." + name
-	}
+	return "util", name, "util." + name
 }
 
 func isExcludedFromCodeCatalog(name string) bool {
-	switch name {
-	case "code_exec", "tools_search", "tools_info", "sandbox_exec":
-		return true
-	default:
-		return false
-	}
+	return builtInToolIndex[name].CodeExcluded
 }
 
 func isDirectOnlyCodeTool(name string) bool {
-	return name == "sandbox_install_packages" || name == "sandbox_reset"
+	return builtInToolIndex[name].DirectOnly
 }
 
 func (e *Engine) buildCodeCatalog(ctx context.Context, channelID, topicID, sandboxMode string) []codeCatalogEntry {

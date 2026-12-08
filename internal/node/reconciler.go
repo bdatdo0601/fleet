@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -59,9 +60,12 @@ func cloneTrackedSession(ts *trackedSession) *trackedSession {
 		cp.pid = &pid
 	}
 	if len(ts.pendingAction) > 0 {
-		cp.pendingAction = make(map[string]string, len(ts.pendingAction))
-		maps.Copy(cp.pendingAction, ts.pendingAction)
+		cp.pendingAction = cloneStringMap(ts.pendingAction)
 	}
+	if len(ts.activeSubagents) > 0 {
+		cp.activeSubagents = cloneStringMap(ts.activeSubagents)
+	}
+	cp.lastDigest = cloneTurnDigest(ts.lastDigest)
 	return &cp
 }
 
@@ -78,15 +82,15 @@ func (d *Daemon) computeCapabilities(ts *trackedSession) agents.EffectiveCapabil
 }
 
 func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
-	arts := make([]agents.ArtifactInfo, 0, len(ts.artifacts))
-	for _, a := range ts.artifacts {
-		arts = append(arts, a)
+	arts := slices.Collect(maps.Values(ts.artifacts))
+	if arts == nil {
+		arts = []agents.ArtifactInfo{}
 	}
 	return agents.SessionSnapshot{
 		Harness:        ts.harness,
 		Backend:        ts.backend,
 		RawID:          ts.rawID,
-		PID:            ts.pid,
+		PID:            clonePIDPtr(ts.pid),
 		CWD:            ts.cwd,
 		Repo:           ts.repo,
 		Branch:         ts.branch,
@@ -95,13 +99,13 @@ func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
 		Title:          ts.title,
 		State:          ts.state,
 		StopReason:     ts.stopReason,
-		PendingAction:  ts.pendingAction,
+		PendingAction:  cloneStringMap(ts.pendingAction),
 		Capabilities:   d.computeCapabilities(ts),
 		GitStatus:      ts.gitStatus,
 		GitDiffStat:    ts.gitDiffStat,
 		TranscriptPath: ts.transcriptPath,
 		LiveProgress:   ts.snapshotLiveProgressLocked(),
-		LastDigest:     ts.lastDigest,
+		LastDigest:     cloneTurnDigest(ts.lastDigest),
 		Artifacts:      arts,
 		RemoteURL:      ts.remoteURL,
 		RexSession:     ts.rexSession,
@@ -175,35 +179,85 @@ func diffArtifacts(prev map[string]agents.ArtifactInfo, fresh []agents.ArtifactI
 	return updated, next
 }
 
-// Reconcile runs one authoritative reconciliation pass across Agy conversations, OS PIDs, Claude UDS sockets, and artifacts.
-func (d *Daemon) Reconcile(ctx context.Context) {
+type agyGitCandidate struct {
+	key string
+	cwd string
+}
+
+type agyGitResult struct {
+	key      string
+	cwd      string
+	repo     string
+	branch   string
+	status   string
+	diffStat string
+}
+
+func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
+	appSessions := d.listAgyAppSessions()
+	if len(appSessions) == 0 {
+		return
+	}
 	seeded := false
-	// 1. Seed any locally tracked Agy app sessions not yet in memory.
-	for _, info := range d.listAgyAppSessions() {
-		d.mu.Lock()
+	var candidates []agyGitCandidate
+
+	d.mu.Lock()
+	for _, info := range appSessions {
 		if _, ok := d.sessions[info.ConversationID]; !ok {
-			repo, branch, status, diffStat := CollectGitInfo(ctx, info.Directory)
 			d.sessions[info.ConversationID] = &trackedSession{
 				harness:      "antigravity",
 				backend:      agents.BackendApp,
 				rawID:        info.ConversationID,
 				cwd:          info.Directory,
-				repo:         repo,
-				branch:       branch,
 				name:         info.Name,
 				explicitName: info.Name != "",
 				state:        "idle",
-				gitStatus:    status,
-				gitDiffStat:  diffStat,
 				artifacts:    map[string]agents.ArtifactInfo{},
 			}
+			candidates = append(candidates, agyGitCandidate{key: info.ConversationID, cwd: info.Directory})
 			seeded = true
+		}
+	}
+	d.mu.Unlock()
+
+	if len(candidates) > 0 {
+		results := make([]agyGitResult, 0, len(candidates))
+		for _, cand := range candidates {
+			repo, branch, status, diffStat := CollectGitInfo(ctx, cand.cwd)
+			results = append(results, agyGitResult{
+				key:      cand.key,
+				cwd:      cand.cwd,
+				repo:     repo,
+				branch:   branch,
+				status:   status,
+				diffStat: diffStat,
+			})
+		}
+		d.mu.Lock()
+		for _, res := range results {
+			if cur, ok := d.sessions[res.key]; ok && cur.cwd == res.cwd {
+				if res.repo != "" {
+					cur.repo = res.repo
+				}
+				if res.branch != "" {
+					cur.branch = res.branch
+				}
+				cur.gitStatus = res.status
+				cur.gitDiffStat = res.diffStat
+			}
 		}
 		d.mu.Unlock()
 	}
+
 	if seeded {
 		d.persistSessions()
 	}
+}
+
+// Reconcile runs one authoritative reconciliation pass across Agy conversations, OS PIDs, Claude UDS sockets, and artifacts.
+func (d *Daemon) Reconcile(ctx context.Context) {
+	// 1. Seed any locally tracked Agy app sessions not yet in memory.
+	d.seedAgyAppSessions(ctx)
 
 	d.mu.Lock()
 	coalesced := false

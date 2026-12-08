@@ -64,7 +64,7 @@ while IFS= read -r f; do
 	internal/server/web/*.js)
 		printf '%s\n' "$f" >>"$TMPDIR_HOOK/web_js"
 		;;
-	shell/gauth.zsh | bin/ssh-harden | .githooks/*)
+	shell/gauth.zsh | bin/ssh-harden | .githooks/* | specs/tla/run.sh | specs/tla/run-per-property.sh)
 		printf '%s\n' "$f" >>"$TMPDIR_HOOK/shell_files"
 		;;
 	esac

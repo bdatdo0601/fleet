@@ -25,18 +25,25 @@ type connectedNode struct {
 	connected time.Time
 }
 
+type pendingRPC struct {
+	device string
+	method string
+	conn   NodeConn
+	ch     chan RPCResponse
+}
+
 // NodeBroker manages live `/v1/node/ws` connections and synchronous RPC calls to connected Macs.
 type NodeBroker struct {
 	mu      sync.Mutex
 	nodes   map[string]*connectedNode
-	pending map[string]chan RPCResponse
+	pending map[string]pendingRPC
 }
 
 // NewNodeBroker constructs an empty NodeBroker.
 func NewNodeBroker() *NodeBroker {
 	return &NodeBroker{
 		nodes:   map[string]*connectedNode{},
-		pending: map[string]chan RPCResponse{},
+		pending: map[string]pendingRPC{},
 	}
 }
 
@@ -44,6 +51,32 @@ func randomRPCID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return "rpc-" + hex.EncodeToString(b[:])
+}
+
+func (b *NodeBroker) failPendingForConnLocked(conn NodeConn) {
+	if conn == nil {
+		return
+	}
+	for id, p := range b.pending {
+		if p.conn != conn {
+			continue
+		}
+		delete(b.pending, id)
+		select {
+		case p.ch <- RPCResponse{
+			ID: id,
+			CapError: &CapabilityError{
+				Code:                  ErrCodeDeviceOffline,
+				Status:                http.StatusServiceUnavailable,
+				Device:                p.device,
+				Capability:            p.method,
+				Reason:                fmt.Sprintf("node %q disconnected before completing %s RPC", p.device, p.method),
+				SupportedAlternatives: []string{"fleet_providers"},
+			},
+		}:
+		default:
+		}
+	}
 }
 
 // Register attaches a live node connection, replacing and closing any previous connection for device.
@@ -55,6 +88,9 @@ func (b *NodeBroker) Register(device string, conn NodeConn, hello NodeHello) {
 		conn:      conn,
 		hello:     hello,
 		connected: time.Now().UTC(),
+	}
+	if old != nil && old.conn != conn {
+		b.failPendingForConnLocked(old.conn)
 	}
 	b.mu.Unlock()
 	if old != nil && old.conn != conn {
@@ -72,6 +108,7 @@ func (b *NodeBroker) Unregister(device string, conn NodeConn) bool {
 		return false
 	}
 	delete(b.nodes, device)
+	b.failPendingForConnLocked(conn)
 	return true
 }
 
@@ -120,12 +157,12 @@ func (b *NodeBroker) HandleRPCResponse(resp RPCResponse) {
 		return
 	}
 	b.mu.Lock()
-	ch := b.pending[resp.ID]
+	p := b.pending[resp.ID]
 	delete(b.pending, resp.ID)
 	b.mu.Unlock()
-	if ch != nil {
+	if p.ch != nil {
 		select {
-		case ch <- resp:
+		case p.ch <- resp:
 		default:
 		}
 	}
@@ -148,8 +185,13 @@ func (b *NodeBroker) Call(ctx context.Context, device, method string, params, ou
 	}
 	reqID := randomRPCID()
 	respCh := make(chan RPCResponse, 1)
-	b.pending[reqID] = respCh
 	conn := node.conn
+	b.pending[reqID] = pendingRPC{
+		device: device,
+		method: method,
+		conn:   conn,
+		ch:     respCh,
+	}
 	b.mu.Unlock()
 
 	defer func() {

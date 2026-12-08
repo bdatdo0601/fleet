@@ -210,7 +210,7 @@ func registerTLSRoutes(
 		var req struct {
 			Force bool `json:"force"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		mgr := tlsMgr

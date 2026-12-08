@@ -352,7 +352,7 @@ func registerAdminRoutes(
 		var req struct {
 			Block string `json:"block"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		decoded, err := fleet.DecodeJoinBlock(req.Block)
@@ -482,7 +482,7 @@ func registerNebulaRoutes(
 		var req struct {
 			Reason string `json:"reason"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		reason := cmp.Or(strings.TrimSpace(req.Reason), "manual")

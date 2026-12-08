@@ -257,7 +257,7 @@ func registerAssistantAdminRoutes(
 			ClearAPIKey bool  `json:"clear_api_key"`
 			Test        *bool `json:"test"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		view, err := fleet.Assistant.UpdateConfig(req.Config, req.ClearAPIKey)
@@ -296,7 +296,7 @@ func registerAssistantAdminRoutes(
 			Token string `json:"token"`
 			Clear bool   `json:"clear"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		tok := strings.TrimSpace(req.Token)
@@ -318,7 +318,7 @@ func registerAssistantAdminRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/location", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req assistant.UserLocation
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if req.Device == "" && caller != nil {
@@ -371,7 +371,7 @@ func registerAssistantWidgetRoutes(
 			ToolName    string         `json:"tool_name"`
 			Arguments   map[string]any `json:"arguments"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Assistant.CallWidgetMCPTool(r.Context(), req.ChannelID, req.MessageID, req.WidgetIndex, req.ToolName, req.Arguments)
@@ -407,7 +407,7 @@ func registerAssistantChatRoutes(
 			Description string `json:"description"`
 			Model       string `json:"model"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		ch, err := fleet.Assistant.UpsertChannel(r.Context(), req.ID, req.Title, req.Description, req.Model)
@@ -428,7 +428,7 @@ func registerAssistantChatRoutes(
 			Description *string `json:"description"`
 			Model       *string `json:"model"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		title := cur.Title
@@ -454,7 +454,7 @@ func registerAssistantChatRoutes(
 		var req struct {
 			ClearHistory *bool `json:"clear_history"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		clearHistory := true
@@ -478,7 +478,7 @@ func registerAssistantChatRoutes(
 			ClearQueued bool   `json:"clear_queued"`
 		}
 		if r.Body != nil && r.ContentLength != 0 {
-			if err := readJSONBody(r, &req); err != nil {
+			if err := readJSONBody(w, r, &req); err != nil {
 				return err
 			}
 		}
@@ -538,7 +538,7 @@ func registerAssistantMessageRoutes(
 			ForceNewTopic bool                     `json:"force_new_topic"`
 			ClientContext *assistant.ClientContext `json:"client_context,omitempty"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if caller != nil && caller.Name != "" {
@@ -588,7 +588,7 @@ func registerAssistantTopicRoutes(
 			Title   string `json:"title"`
 			Model   string `json:"model"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		top, err := fleet.Assistant.CreateChannelTopic(req.Channel, req.Title, req.Model)
@@ -606,7 +606,7 @@ func registerAssistantTopicRoutes(
 			Pinned    *bool   `json:"pinned"`
 			NeedsUser *bool   `json:"needs_user"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		patch := assistant.TopicPatch{
@@ -631,7 +631,7 @@ func registerAssistantTopicRoutes(
 		var req struct {
 			TargetTopicID string `json:"target_topic_id"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		merged, err := fleet.Assistant.MergeChannelTopics(r.Context(), r.PathValue("id"), req.TargetTopicID)
@@ -650,7 +650,7 @@ func registerAssistantTopicRoutes(
 			TopicID string `json:"topic_id"`
 			Split   bool   `json:"split"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		top, err := fleet.Assistant.ReassignMessageTopic(msgID, req.TopicID, req.Split)
@@ -673,7 +673,7 @@ func registerAssistantRoutingRoutes(
 			Prompt           string `json:"prompt"`
 			GrantTopic       bool   `json:"grant_topic"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		ev, err := fleet.Assistant.RetryWithFrontier(r.PathValue("id"), req.ReplaceMessageID, req.Prompt, req.GrantTopic)
@@ -698,7 +698,7 @@ func registerAssistantRoutingRoutes(
 			ChannelID string `json:"channel_id"`
 			TopicID   string `json:"topic_id"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		active := req.Visible
@@ -711,7 +711,7 @@ func registerAssistantRoutingRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/receipts", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req assistant.ReadReceiptInput
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		recorded, err := fleet.Assistant.RecordReadReceipt(req)
@@ -731,42 +731,59 @@ func registerAssistantRoutingRoutes(
 	}))
 }
 
+func serveAssistantSSE(
+	w http.ResponseWriter,
+	r *http.Request,
+	sub <-chan assistant.StreamEvent,
+	keepaliveInterval time.Duration,
+) error {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return &core.FleetError{Msg: "streaming unsupported", Status: http.StatusInternalServerError}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := fmt.Fprintf(w, "event: ready\ndata: {}\n\n"); err != nil {
+		return nil
+	}
+	flusher.Flush()
+
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return nil
+		case <-keepalive.C:
+			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
+				return nil
+			}
+			flusher.Flush()
+		case ev, ok := <-sub:
+			if !ok {
+				return nil
+			}
+			b, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b); err != nil {
+				return nil
+			}
+			flusher.Flush()
+		}
+	}
+}
+
 func handleAssistantSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			return &core.FleetError{Msg: "streaming unsupported", Status: http.StatusInternalServerError}
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-
 		sub := fleet.Assistant.Subscribe()
 		defer fleet.Assistant.Unsubscribe(sub)
-
-		_, _ = fmt.Fprintf(w, "event: ready\ndata: {}\n\n")
-		flusher.Flush()
-
-		keepalive := time.NewTicker(25 * time.Second)
-		defer keepalive.Stop()
-		for {
-			select {
-			case <-r.Context().Done():
-				return nil
-			case <-keepalive.C:
-				_, _ = fmt.Fprintf(w, ": keepalive\n\n")
-				flusher.Flush()
-			case ev := <-sub:
-				b, err := json.Marshal(ev)
-				if err != nil {
-					continue
-				}
-				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
-				flusher.Flush()
-			}
-		}
+		return serveAssistantSSE(w, r, sub, 25*time.Second)
 	}
 }
 
@@ -796,7 +813,7 @@ func registerAssistantActionRoutes(
 			Scope    string `json:"scope"`
 			Note     string `json:"note"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		dec := strings.ToLower(strings.TrimSpace(req.Decision))
@@ -827,7 +844,7 @@ func registerAssistantActionRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/timers", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req assistant.Timer
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Prompt) == "" {
@@ -907,7 +924,7 @@ func registerAssistantFeedRoutes(
 			StateChangedAt string `json:"state_changed_at"`
 		}
 		if r.ContentLength != 0 {
-			if err := readJSONBody(r, &req); err != nil {
+			if err := readJSONBody(w, r, &req); err != nil {
 				return err
 			}
 		}
@@ -983,7 +1000,7 @@ func registerAssistantNotifyJobRoutes(
 			DurationMinutes float64  `json:"duration_minutes"`
 			AutoExpire      *bool    `json:"auto_expire"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		intervalSec := req.IntervalSeconds
@@ -1029,7 +1046,7 @@ func registerAssistantNotifyJobRoutes(
 	}))
 	mux.HandleFunc("PATCH /v1/assistant/notify-jobs/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var patch assistant.NotifyJobPatch
-		if err := readJSONBody(r, &patch); err != nil {
+		if err := readJSONBody(w, r, &patch); err != nil {
 			return err
 		}
 		job, err := fleet.Assistant.UpdateNotifyJob(r.PathValue("id"), patch)
@@ -1054,7 +1071,7 @@ func handleAttentionTopicAction(fleet *core.Fleet) func(http.ResponseWriter, *ht
 			Action string `json:"action"`
 			Hours  int    `json:"hours"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if strings.TrimSpace(req.Action) == "" {
@@ -1103,7 +1120,7 @@ func registerAssistantSkillRoutes(
 			Slug      string `json:"slug"`
 			Overwrite bool   `json:"overwrite"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		sk, bundle, err := fleet.Assistant.InstallSkill(r.Context(), req.Source, req.Skill, req.Ref, req.Slug, req.Overwrite)
@@ -1148,7 +1165,7 @@ func registerAssistantSkillRoutes(
 		var req struct {
 			Content string `json:"content"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		v, err := fleet.Assistant.Vault()
@@ -1201,7 +1218,7 @@ func registerAssistantVaultRoutes(
 			Path    string `json:"path"`
 			Content string `json:"content"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		v, mount, err := fleet.Assistant.ResolveVault(req.Vault)
@@ -1240,7 +1257,7 @@ func registerAssistantVaultRoutes(
 			Channel string `json:"channel"`
 			Reflect bool   `json:"reflect"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if req.Reflect {
@@ -1296,7 +1313,7 @@ func registerAssistantVaultGitRoutes(
 			Vault string `json:"vault"`
 			SHA   string `json:"sha"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		v, mount, err := fleet.Assistant.ResolveVault(req.Vault)
@@ -1379,7 +1396,7 @@ func registerAssistantSandboxRoutes(
 		var req struct {
 			RebuildBase bool `json:"rebuild_base"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Assistant.BuildSandboxImages(r.Context(), req.RebuildBase)
@@ -1394,7 +1411,7 @@ func registerAssistantSandboxRoutes(
 			Channel     string `json:"channel"`
 			ClearOutput bool   `json:"clear_output"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		ch := cmp.Or(strings.TrimSpace(req.Channel), "general")
@@ -1457,7 +1474,7 @@ func registerAssistantSandboxWorkspaceRoutes(
 			Vault     string `json:"vault"`
 			VaultPath string `json:"vault_path"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		ch := cmp.Or(strings.TrimSpace(req.Channel), "general")
@@ -1475,7 +1492,7 @@ func registerAssistantSandboxWorkspaceRoutes(
 			TopicID       string `json:"topic_id"`
 			OlderThanDays int    `json:"older_than_days"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		ch := cmp.Or(strings.TrimSpace(req.Channel), "general")
@@ -1538,7 +1555,7 @@ func registerAssistantMCPRoutes(
 		var req struct {
 			RedirectURI string `json:"redirect_uri"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Assistant.StartMCPOAuth(r.Context(), r.PathValue("name"), req.RedirectURI)
@@ -1553,7 +1570,7 @@ func registerAssistantMCPRoutes(
 			State string `json:"state"`
 			Code  string `json:"code"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Assistant.CompleteMCPOAuth(r.Context(), r.PathValue("name"), req.State, req.Code)

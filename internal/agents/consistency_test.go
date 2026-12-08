@@ -102,3 +102,59 @@ func TestApplySpawnSnapshotKeepsNewerRow(t *testing.T) {
 		t.Fatalf("missing row: got %s %s, want laptop:claude:sp2 working", s.SessionID, s.State)
 	}
 }
+
+// F4 (progress_update state transitions): state-changing progress updates emit a session_events
+// row so EventID > 0 and watch keys do not collide on e0, while non-transition progress updates
+// still avoid bloating session_events.
+func TestProgressUpdateStateTransitionEmitsUniqueEventIDForWatches(t *testing.T) {
+	h := openTestHub(t)
+	var fired []StateTransition
+	h.SetOnWatchTriggered(func(_ Watch, ev StateTransition) { fired = append(fired, ev) })
+
+	pushState(t, h, EventStateUpdate, "pw1", "idle", nil)
+	if _, err := h.CreateWatch(CreateWatchParams{
+		WatcherDevice:  "laptop",
+		WatcherSession: "assistant:general",
+		Target:         "laptop:claude:pw1",
+		Events:         []string{"working"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for time.Now().Nanosecond() > 200_000_000 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// First idle -> working transition via EventProgressUpdate.
+	pushState(t, h, EventProgressUpdate, "pw1", "working", nil)
+	// Same-state progress update must NOT emit a session_events row.
+	if _, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventProgressUpdate,
+		Session: SessionSnapshot{
+			Harness:      "claude",
+			RawID:        "pw1",
+			State:        "working",
+			LiveProgress: &LiveProgress{Phase: "still working"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pushState(t, h, EventStateUpdate, "pw1", "idle", nil)
+	// Second idle -> working transition via EventProgressUpdate within the same second.
+	pushState(t, h, EventProgressUpdate, "pw1", "working", nil)
+
+	if len(fired) != 2 {
+		t.Fatalf("expected watch to fire twice across progress_update transitions, got %d: %+v", len(fired), fired)
+	}
+	if fired[0].EventID <= 0 || fired[1].EventID <= 0 || fired[0].EventID == fired[1].EventID {
+		t.Fatalf("expected distinct positive EventIDs, got %d and %d", fired[0].EventID, fired[1].EventID)
+	}
+
+	detail, err := h.GetSessionDetail("laptop:claude:pw1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expect 4 state_update events (initial seed + two idle->working from progress_update + one working->idle) and 0 progress_update bloat rows.
+	if len(detail.Events) != 4 {
+		t.Fatalf("expected 4 transition events (no non-transition progress bloat), got %+v", detail.Events)
+	}
+}

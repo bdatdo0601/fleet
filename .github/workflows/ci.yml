@@ -89,15 +89,58 @@ jobs:
       - name: Run tests
         run: make test
 
+  tla:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tla-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - id: tla-tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/tla
+          key: tla-tools-${{ runner.os }}-v1.8.0
+      - name: Install TLC
+        run: |
+          set -euo pipefail
+          TLA_DIR="$HOME/.cache/fleet-ci-tools/tla"
+          mkdir -p "$TLA_DIR"
+          if [[ ! -f "$TLA_DIR/tla2tools.jar" ]]; then
+            curl -sSfL -o /tmp/tla2tools.jar \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+            mv /tmp/tla2tools.jar "$TLA_DIR/tla2tools.jar"
+          fi
+          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $TLA_DIR/tla2tools.jar" | sha256sum -c -
+      - name: Run TLA+ model checks
+        run: |
+          set -euo pipefail
+          TLA_JAR="$HOME/.cache/fleet-ci-tools/tla/tla2tools.jar"
+          cd specs/tla
+          meta="$(mktemp -d)"
+          trap 'rm -rf "$meta"' EXIT
+          for cfg in *_current*.cfg; do
+            spec="${cfg%%_*}"
+            echo "=== Checking $cfg ($spec.tla) ==="
+            java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
+              -workers auto -metadir "$meta" -config "$cfg" "$spec.tla"
+          done
+
   check:
-    needs: [lint, test]
+    needs: [lint, test, tla]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Verify lint and test succeeded
+      - name: Verify lint, test, and tla succeeded
         run: |
-          if [[ "${{ needs.lint.result }}" != "success" || "${{ needs.test.result }}" != "success" ]]; then
-            echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }}" >&2
+          if [[ "${{ needs.lint.result }}" != "success" || "${{ needs.test.result }}" != "success" || "${{ needs.tla.result }}" != "success" ]]; then
+            echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} tla=${{ needs.tla.result }}" >&2
             exit 1
           fi
 

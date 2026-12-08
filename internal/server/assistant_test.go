@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -1804,5 +1806,94 @@ func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
 	}
 	if len(afterRes.Approvals) != 0 {
 		t.Fatalf("expected 0 pending approvals in general after decide, got %+v", afterRes.Approvals)
+	}
+}
+
+type failingSSEWriter struct {
+	hdr       http.Header
+	status    int
+	failAfter int
+	writes    int
+	flushes   int
+}
+
+func newFailingSSEWriter(failAfter int) *failingSSEWriter {
+	return &failingSSEWriter{hdr: make(http.Header), failAfter: failAfter}
+}
+
+func (f *failingSSEWriter) Header() http.Header        { return f.hdr }
+func (f *failingSSEWriter) WriteHeader(statusCode int) { f.status = statusCode }
+func (f *failingSSEWriter) Flush()                     { f.flushes++ }
+func (f *failingSSEWriter) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > f.failAfter {
+		return 0, errors.New("client disconnected")
+	}
+	return len(p), nil
+}
+
+func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
+	// 1. Closed subscriber channel returns immediately instead of busy-looping.
+	sub := make(chan assistant.StreamEvent)
+	close(sub)
+	fw := newFailingSSEWriter(100)
+	req := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- serveAssistantSSE(fw, req, sub, time.Hour)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil on closed sub, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serveAssistantSSE did not exit when sub closed")
+	}
+
+	// 2. Write error on initial ready event exits immediately.
+	sub2 := make(chan assistant.StreamEvent)
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil).WithContext(ctx2)
+	if err := serveAssistantSSE(newFailingSSEWriter(0), req2, sub2, time.Hour); err != nil {
+		t.Fatalf("expected nil on initial write error, got %v", err)
+	}
+
+	// 3. Write error on keepalive exits immediately.
+	sub3 := make(chan assistant.StreamEvent)
+	ctx3, cancel3 := context.WithCancel(t.Context())
+	defer cancel3()
+	req3 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil).WithContext(ctx3)
+	done3 := make(chan error, 1)
+	go func() {
+		done3 <- serveAssistantSSE(newFailingSSEWriter(1), req3, sub3, 10*time.Millisecond)
+	}()
+	select {
+	case err := <-done3:
+		if err != nil {
+			t.Fatalf("expected nil on keepalive write error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serveAssistantSSE did not exit on keepalive write error")
+	}
+
+	// 4. Write error on event write exits immediately.
+	sub4 := make(chan assistant.StreamEvent, 1)
+	sub4 <- assistant.StreamEvent{Type: "ping", Data: map[string]any{"ok": true}}
+	ctx4, cancel4 := context.WithCancel(t.Context())
+	defer cancel4()
+	req4 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil).WithContext(ctx4)
+	done4 := make(chan error, 1)
+	go func() {
+		done4 <- serveAssistantSSE(newFailingSSEWriter(1), req4, sub4, time.Hour)
+	}()
+	select {
+	case err := <-done4:
+		if err != nil {
+			t.Fatalf("expected nil on event write error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serveAssistantSSE did not exit on event write error")
 	}
 }

@@ -2,6 +2,7 @@ package agents
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -12,22 +13,23 @@ import (
 
 // SpawnReceipt records a completed, active, or pending spawn keyed by dedupe_key or message_key.
 type SpawnReceipt struct {
-	SessionID    string `json:"session_id,omitempty"`
-	TargetDevice string `json:"target_device"`
-	Harness      string `json:"harness"`
-	Backend      string `json:"backend,omitempty"`
-	SessionName  string `json:"session_name"`
-	RepoPath     string `json:"repo_path,omitempty"`
-	RawID        string `json:"raw_id,omitempty"`
-	Pending      bool   `json:"pending,omitempty"`
-	CreatedAt    string `json:"created_at,omitempty"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
+	SessionID      string   `json:"session_id,omitempty"`
+	TargetDevice   string   `json:"target_device"`
+	Harness        string   `json:"harness"`
+	Backend        string   `json:"backend,omitempty"`
+	SessionName    string   `json:"session_name"`
+	RepoPath       string   `json:"repo_path,omitempty"`
+	RawID          string   `json:"raw_id,omitempty"`
+	AllowedDevices []string `json:"allowed_devices,omitempty"`
+	Pending        bool     `json:"pending,omitempty"`
+	CreatedAt      string   `json:"created_at,omitempty"`
+	UpdatedAt      string   `json:"updated_at,omitempty"`
 }
 
 const (
 	spawnDedupPrefix     = "dedupe:"
 	spawnMessagePfx      = "message:"
-	spawnDedupSelects    = "kind, session_id, target_device, harness, backend, session_name, repo_path, raw_id, created_at, updated_at"
+	spawnDedupSelects    = "kind, session_id, target_device, harness, backend, session_name, repo_path, raw_id, allowed_devices_json, created_at, updated_at"
 	pendingSpawnTTL      = 5 * time.Minute
 	maxExplicitNameWords = 10
 	maxExplicitNameLen   = 64
@@ -50,7 +52,7 @@ func isPendingExpired(rec *SpawnReceipt) bool {
 
 func scanSpawnReceipt(scanner interface{ Scan(...any) error }) (SpawnReceipt, error) {
 	var rec SpawnReceipt
-	var kind string
+	var kind, allowedJSON string
 	err := scanner.Scan(
 		&kind,
 		&rec.SessionID,
@@ -60,11 +62,15 @@ func scanSpawnReceipt(scanner interface{ Scan(...any) error }) (SpawnReceipt, er
 		&rec.SessionName,
 		&rec.RepoPath,
 		&rec.RawID,
+		&allowedJSON,
 		&rec.CreatedAt,
 		&rec.UpdatedAt,
 	)
 	if err != nil {
 		return SpawnReceipt{}, err
+	}
+	if allowedJSON != "" {
+		_ = json.Unmarshal([]byte(allowedJSON), &rec.AllowedDevices)
 	}
 	rec.Pending = isPendingDedupKind(kind)
 	return rec, nil
@@ -169,9 +175,16 @@ func (h *Hub) recordSpawnDedupKinds(dedupeKey, messageKey, dedupeKind, msgKind s
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var allowedJSON string
+	if allowed := NormalizeDeviceList(rec.AllowedDevices); len(allowed) > 0 {
+		if b, mErr := json.Marshal(allowed); mErr == nil {
+			allowedJSON = string(b)
+		}
+	}
+
 	query := `INSERT INTO spawn_dedup(
-			   key, kind, session_id, target_device, harness, backend, session_name, repo_path, raw_id, created_at, updated_at
-			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			   key, kind, session_id, target_device, harness, backend, session_name, repo_path, raw_id, allowed_devices_json, created_at, updated_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(key) DO UPDATE SET
 			   kind = excluded.kind,
 			   session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE spawn_dedup.session_id END,
@@ -181,6 +194,7 @@ func (h *Hub) recordSpawnDedupKinds(dedupeKey, messageKey, dedupeKind, msgKind s
 			   session_name = excluded.session_name,
 			   repo_path = excluded.repo_path,
 			   raw_id = CASE WHEN excluded.raw_id != '' THEN excluded.raw_id ELSE spawn_dedup.raw_id END,
+			   allowed_devices_json = CASE WHEN excluded.allowed_devices_json != '' THEN excluded.allowed_devices_json ELSE spawn_dedup.allowed_devices_json END,
 			   updated_at = excluded.updated_at`
 	if pendingOnly {
 		query += ` WHERE spawn_dedup.kind IN ('dedupe_pending', 'message_pending')`
@@ -189,7 +203,7 @@ func (h *Hub) recordSpawnDedupKinds(dedupeKey, messageKey, dedupeKind, msgKind s
 	upsert := func(dbKey, kind string) error {
 		_, err := tx.Exec(
 			query,
-			dbKey, kind, rec.SessionID, rec.TargetDevice, rec.Harness, rec.Backend, rec.SessionName, rec.RepoPath, rec.RawID, nowISO, nowISO,
+			dbKey, kind, rec.SessionID, rec.TargetDevice, rec.Harness, rec.Backend, rec.SessionName, rec.RepoPath, rec.RawID, allowedJSON, nowISO, nowISO,
 		)
 		return err
 	}

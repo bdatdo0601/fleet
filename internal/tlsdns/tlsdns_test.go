@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1026,4 +1027,165 @@ func TestEdgeTLSConfigEnforcesPQAndTLS13(t *testing.T) {
 	if st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768 {
 		t.Fatalf("unexpected TLS state: version=%x curve=%v", st.Version, st.CurveID)
 	}
+}
+
+func TestCachedRecordProviderServesStaleAndDeduplicatesRefresh(t *testing.T) {
+	var hits atomic.Int32
+	gate := make(chan struct{})
+	firstDone := make(chan struct{})
+	var version atomic.Int32
+	version.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		if n == 2 {
+			close(firstDone)
+			<-gate
+		}
+		v := version.Load()
+		ip := "10.213.0.2"
+		if v > 1 {
+			ip = "10.213.0.3"
+		}
+		_ = json.NewEncoder(w).Encode(DNSSnapshot{
+			Domain:       "fleet.example.com",
+			Enabled:      true,
+			LighthouseIP: "10.213.0.1",
+			Records:      map[string]string{"laptop.fleet.example.com": ip},
+		})
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	prov := &cachedRecordProvider{
+		endpoint:   srv.URL + "/v1/dns/records",
+		httpClient: srv.Client(),
+		loadToken:  newEdgeTokenLoader(stateDir),
+	}
+
+	// Cold fetch populates cache synchronously.
+	snap1, err := prov.get(t.Context())
+	if err != nil || snap1.Records["laptop.fleet.example.com"] != "10.213.0.2" {
+		t.Fatalf("initial fetch failed: snap=%+v err=%v", snap1, err)
+	}
+
+	// Expire cache and update upstream version; gate blocks upstream #2.
+	prov.mu.Lock()
+	prov.fetchedAt = time.Now().Add(-2 * dnsCacheTTL)
+	prov.mu.Unlock()
+	version.Store(2)
+
+	// Multiple calls return stale cache immediately (<50ms) and trigger only 1 background refresh.
+	start := time.Now()
+	for range 5 {
+		snap, gErr := prov.get(t.Context())
+		if gErr != nil || snap.Records["laptop.fleet.example.com"] != "10.213.0.2" {
+			t.Fatalf("expected immediate stale snapshot, got %+v err=%v", snap, gErr)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected non-blocking stale return, took %v", elapsed)
+	}
+	<-firstDone
+	if hits.Load() != 2 {
+		t.Fatalf("expected exactly 1 background refresh (2 total hits), got %d", hits.Load())
+	}
+
+	// Unblock refresh and wait for updated snapshot to land in cache.
+	close(gate)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ := prov.get(t.Context())
+		if snap.Records["laptop.fleet.example.com"] == "10.213.0.3" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected background refresh to update cached snapshot")
+}
+
+func TestServeDNSPacketConnDoesNotBlockOnSlowProvider(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+
+	snap := DNSSnapshot{
+		Domain:       "fleet.example.com",
+		Enabled:      true,
+		LighthouseIP: "10.213.0.1",
+		Records:      map[string]string{"laptop.fleet.example.com": "10.213.0.2"},
+	}
+
+	var calls atomic.Int32
+	slowGate := make(chan struct{})
+	slowStarted := make(chan struct{})
+	prov := func(ctx context.Context) (DNSSnapshot, error) {
+		n := calls.Add(1)
+		if n == 2 {
+			close(slowStarted)
+			select {
+			case <-slowGate:
+			case <-ctx.Done():
+				return DNSSnapshot{}, ctx.Err()
+			}
+		}
+		return snap, nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveDNSPacketConn(ctx, pc, prov)
+	}()
+
+	uconn, err := net.Dial("udp4", pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = uconn.Close() }()
+
+	q := buildDNSQueryPacket(t, "laptop.fleet.example.com.", dnsmessage.TypeA)
+	// Query 1 populates asyncPacketProvider cache.
+	if _, err := uconn.Write(q); err != nil {
+		t.Fatal(err)
+	}
+	_ = uconn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 512)
+	if _, err := uconn.Read(buf); err != nil {
+		t.Fatalf("query 1 read failed: %v", err)
+	}
+
+	// Query 2 triggers slow provider (blocked on slowGate).
+	if _, err := uconn.Write(q); err != nil {
+		t.Fatal(err)
+	}
+	<-slowStarted
+
+	// Query 3 must be read and answered immediately from cached snapshot while query 2's provider is blocked!
+	uconn2, err := net.Dial("udp4", pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = uconn2.Close() }()
+	if _, err := uconn2.Write(q); err != nil {
+		t.Fatal(err)
+	}
+	_ = uconn2.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	n3, err := uconn2.Read(buf)
+	if err != nil {
+		t.Fatalf("query 3 blocked while provider was slow: %v", err)
+	}
+	var p dnsmessage.Parser
+	if hdr, pErr := p.Start(buf[:n3]); pErr != nil || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("unexpected query 3 DNS reply: hdr=%+v err=%v", hdr, pErr)
+	}
+
+	close(slowGate)
+	cancel()
+	_ = pc.Close()
+	<-done
 }

@@ -5,11 +5,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/ws"
+)
+
+const (
+	maxPreHelloNodeWSConns = 32
+	nodeWSPreHelloTimeout  = 10 * time.Second
 )
 
 func reconcileSnapshotDuplicates(ctx context.Context, fleet *core.Fleet, device string, snap *agents.NodeSnapshot) {
@@ -69,7 +75,32 @@ func registerNodeWSRoute(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
+	registerNodeWSRouteWithLimits(mux, fleet, route, maxPreHelloNodeWSConns, nodeWSPreHelloTimeout)
+}
+
+func registerNodeWSRouteWithLimits(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+	maxPreHello int,
+	preHelloTimeout time.Duration,
+) {
+	preHelloSem := make(chan struct{}, maxPreHello)
 	mux.HandleFunc("GET /v1/node/ws", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		select {
+		case preHelloSem <- struct{}{}:
+		default:
+			return &core.FleetError{Msg: "too many pending node handshakes", Status: http.StatusServiceUnavailable}
+		}
+		preHelloHeld := true
+		releasePreHello := func() {
+			if preHelloHeld {
+				preHelloHeld = false
+				<-preHelloSem
+			}
+		}
+		defer releasePreHello()
+
 		conn, err := ws.Upgrade(w, r)
 		if err != nil {
 			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
@@ -83,8 +114,16 @@ func registerNodeWSRoute(
 			}
 		}()
 
+		helloCtx, cancelHello := context.WithTimeout(r.Context(), preHelloTimeout)
+		defer cancelHello()
+		helloDone := false
+
 		for {
-			raw, err := conn.ReadText(r.Context())
+			readCtx := r.Context()
+			if !helloDone {
+				readCtx = helloCtx
+			}
+			raw, err := conn.ReadText(readCtx)
 			if err != nil {
 				return nil
 			}
@@ -93,6 +132,11 @@ func registerNodeWSRoute(
 				continue
 			}
 			handleNodeFrame(r.Context(), fleet, device, conn, frame)
+			if !helloDone && frame.Type == "hello" && frame.Hello != nil {
+				helloDone = true
+				cancelHello()
+				releasePreHello()
+			}
 		}
 	}))
 }

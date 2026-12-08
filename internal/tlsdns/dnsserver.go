@@ -23,6 +23,7 @@ const (
 	maxUDPPacketSize = 1232
 	maxTCPMsgSize    = 65535
 	maxDNSTCPConns   = 64
+	maxDNSUDPWorkers = 32
 )
 
 var meshPrefix = netip.MustParsePrefix(paths.MeshCIDR)
@@ -313,8 +314,73 @@ func bindDNSAddr(host string, port int) (net.PacketConn, net.Listener, error) {
 	return pc, ln, nil
 }
 
+type asyncPacketProvider struct {
+	provider RecordProvider
+
+	mu         sync.Mutex
+	hasSnap    bool
+	snap       DNSSnapshot
+	refreshing bool
+	done       chan struct{}
+}
+
+func (p *asyncPacketProvider) get(ctx context.Context) (DNSSnapshot, error) {
+	p.mu.Lock()
+	if p.refreshing {
+		if p.hasSnap {
+			snap := p.snap
+			p.mu.Unlock()
+			return snap, nil
+		}
+		done := p.done
+		p.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return DNSSnapshot{}, ctx.Err()
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.hasSnap {
+			return p.snap, nil
+		}
+		return DNSSnapshot{}, errors.New("record provider failed")
+	}
+	p.refreshing = true
+	done := make(chan struct{})
+	p.done = done
+	p.mu.Unlock()
+
+	snap, err := p.provider(ctx)
+
+	p.mu.Lock()
+	if err == nil {
+		p.snap = snap
+		p.hasSnap = true
+	}
+	hasSnap := p.hasSnap
+	cachedSnap := p.snap
+	p.refreshing = false
+	p.done = nil
+	close(done)
+	p.mu.Unlock()
+
+	if err != nil {
+		if hasSnap {
+			return cachedSnap, nil
+		}
+		return DNSSnapshot{}, err
+	}
+	return snap, nil
+}
+
 func serveDNSPacketConn(ctx context.Context, pc net.PacketConn, provider RecordProvider) {
 	buf := make([]byte, maxUDPPacketSize)
+	sem := make(chan struct{}, maxDNSUDPWorkers)
+	var workerWg sync.WaitGroup
+	defer workerWg.Wait()
+	ap := &asyncPacketProvider{provider: provider}
+
 	for {
 		n, peer, err := pc.ReadFrom(buf)
 		if err != nil {
@@ -326,15 +392,24 @@ func serveDNSPacketConn(ctx context.Context, pc net.PacketConn, provider RecordP
 		if !IsAllowedDNSPeer(peer) {
 			continue
 		}
-		snap, err := provider(ctx)
-		if err != nil {
-			continue
+		pkt := append([]byte(nil), buf[:n]...)
+		select {
+		case sem <- struct{}{}:
+			workerWg.Go(func() {
+				defer func() { <-sem }()
+				snap, pErr := ap.get(ctx)
+				if pErr != nil {
+					return
+				}
+				reply, hErr := HandleQuery(pkt, snap)
+				if hErr != nil || len(reply) == 0 {
+					return
+				}
+				_, _ = pc.WriteTo(reply, peer)
+			})
+		default:
+			// Shed excess packets when all workers are busy rather than blocking the UDP read loop.
 		}
-		reply, err := HandleQuery(buf[:n], snap)
-		if err != nil || len(reply) == 0 {
-			continue
-		}
-		_, _ = pc.WriteTo(reply, peer)
 	}
 }
 

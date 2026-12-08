@@ -226,10 +226,10 @@ func (m *MCPOAuthManager) validateOAuthURL(ctx context.Context, rawURL string, a
 	}
 	ips, lookupErr := m.resolveOAuthHostIPs(ctx, cleanHost)
 	if lookupErr != nil {
-		if m.lookupIP != nil {
-			return fmt.Errorf("OAuth DNS lookup failed for %q: %w", cleanHost, lookupErr)
-		}
-		return nil
+		return fmt.Errorf("OAuth DNS lookup failed for %q: %w", cleanHost, lookupErr)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("OAuth DNS lookup returned no IPs for %q", cleanHost)
 	}
 	for _, ip := range ips {
 		if allowLoopback && ip.Unmap().IsLoopback() {
@@ -301,6 +301,14 @@ func (m *MCPOAuthManager) oauthHTTPClient(allowLoopback bool) *http.Client {
 	return &cli
 }
 
+func (m *MCPOAuthManager) oauthTokenHTTPClient(allowLoopback bool) *http.Client {
+	cli := m.oauthHTTPClient(allowLoopback)
+	cli.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errors.New("OAuth token endpoint redirects are not allowed")
+	}
+	return cli
+}
+
 func (m *MCPOAuthManager) fetchJSON(ctx context.Context, targetURL string, allowLoopback bool, dst any) error {
 	if err := m.validateOAuthURL(ctx, targetURL, allowLoopback); err != nil {
 		return err
@@ -310,7 +318,7 @@ func (m *MCPOAuthManager) fetchJSON(ctx context.Context, targetURL string, allow
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := m.oauthHTTPClient(allowLoopback).Do(req)
+	resp, err := m.oauthTokenHTTPClient(allowLoopback).Do(req)
 	if err != nil {
 		return err
 	}
@@ -468,6 +476,29 @@ func (m *MCPOAuthManager) evictPendingCapLocked(now time.Time) {
 	}
 }
 
+func resolveStartAuthRedirectURI(configured, requested string) (string, error) {
+	configuredRedir := strings.TrimSpace(configured)
+	argRedir := strings.TrimSpace(requested)
+	if configuredRedir != "" && argRedir != "" && argRedir != configuredRedir {
+		return "", newErr("redirect_uri does not match configured oauth.redirect_uri", http.StatusBadRequest)
+	}
+	redir := cmp.Or(argRedir, configuredRedir)
+	if redir == "" {
+		return "", newErr("redirect_uri is required to start OAuth flow", http.StatusBadRequest)
+	}
+	if err := validateHTTPURLField(redir, "redirect_uri"); err != nil {
+		return "", err
+	}
+	ru, err := url.Parse(redir)
+	if err != nil {
+		return "", newErr("invalid redirect_uri", http.StatusBadRequest)
+	}
+	if !strings.EqualFold(ru.Scheme, "https") && (!strings.EqualFold(ru.Scheme, "http") || !isLoopbackHost(ru.Hostname())) {
+		return "", newErr("redirect_uri must use https:// (plaintext http:// is only allowed for loopback hosts)", http.StatusBadRequest)
+	}
+	return redir, nil
+}
+
 // StartAuth builds an OAuth 2.0/2.1 PKCE S256 authorization URL and tracks the pending state.
 func (m *MCPOAuthManager) StartAuth(ctx context.Context, srv MCPServerConfig, opReader OPReaderFunc, redirectURI string) (MCPOAuthStartResult, error) {
 	srv = NormalizeMCPServerConfig(srv)
@@ -477,11 +508,8 @@ func (m *MCPOAuthManager) StartAuth(ctx context.Context, srv MCPServerConfig, op
 	if err := ValidateMCPServerConfig(srv, false); err != nil {
 		return MCPOAuthStartResult{}, err
 	}
-	redir := cmp.Or(strings.TrimSpace(redirectURI), srv.OAuth.RedirectURI)
-	if redir == "" {
-		return MCPOAuthStartResult{}, newErr("redirect_uri is required to start OAuth flow", http.StatusBadRequest)
-	}
-	if err := validateHTTPURLField(redir, "redirect_uri"); err != nil {
+	redir, err := resolveStartAuthRedirectURI(srv.OAuth.RedirectURI, redirectURI)
+	if err != nil {
 		return MCPOAuthStartResult{}, err
 	}
 	authURL, tokenURL, err := m.resolveEndpoints(ctx, srv)
@@ -518,12 +546,23 @@ func (m *MCPOAuthManager) StartAuth(ctx context.Context, srv MCPServerConfig, op
 		q.Set("access_type", "offline")
 		q.Set("prompt", "consent")
 	}
+	reservedAuthParams := map[string]bool{
+		"response_type":         true,
+		"client_id":             true,
+		"redirect_uri":          true,
+		"state":                 true,
+		"code_challenge":        true,
+		"code_challenge_method": true,
+	}
 	keys := make([]string, 0, len(srv.OAuth.ExtraAuthParams))
 	for k := range srv.OAuth.ExtraAuthParams {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
+		if reservedAuthParams[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
 		q.Set(k, srv.OAuth.ExtraAuthParams[k])
 	}
 	u.RawQuery = q.Encode()
@@ -605,7 +644,7 @@ func (m *MCPOAuthManager) postTokenForm(ctx context.Context, tokenURL string, al
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := m.oauthHTTPClient(allowLoopback).Do(req)
+	resp, err := m.oauthTokenHTTPClient(allowLoopback).Do(req)
 	if err != nil {
 		return oauthTokenResponse{}, errors.New(scrubAllSecrets(err.Error(), secrets))
 	}

@@ -27,32 +27,14 @@ func effectiveToolCallID(roundNum, idx int, rawID string) string {
 }
 
 func toolReplayPolicy(name, rawArgs string) string {
-	switch strings.TrimSpace(name) {
-	case "tools_search", "tools_info", "tool_output_read", "transcribe_audio",
-		"fleet_providers", "fleet_list_agents", "fleet_inspect_agent",
-		"fleet_session_events", "fleet_session_artifacts", "fleet_agent_transcript",
-		"fleet_events_list", "fleet_system_health", "fleet_list_paths",
-		"fleet_memory_search", "fleet_memory_get", "fleet_slack_channels", "fleet_slack_read",
-		"skill_list", "skill_read", "skill_search", "skill_fetch",
-		"vault_search", "vault_read",
-		"timer_list", "credential_list_aliases",
-		"onepassword_list_vaults", "onepassword_list_items", "onepassword_get_item_meta",
-		"mcp_list", "mcp_test",
-		"assistant_config_get", "sandbox_list_files", "sandbox_read_file", "sandbox_view_media",
-		"host_list_dir", "host_read_file",
-		"custom_tool_list", "custom_tool_read",
-		"render_card", "render_a2ui", "render_table", "render_dashboard", "render_ui", "ask_form":
-		return ReplayPolicySafe
-	case "fleet_memory_proposals", "fleet_notify_job":
-		if args, err := decodeToolArgs(rawArgs); err == nil {
-			if strings.EqualFold(strArg(args, "action"), "list") {
-				return ReplayPolicySafe
-			}
-		}
-		return ReplayPolicyUnsafe
-	default:
+	def, ok := builtInToolIndex[strings.TrimSpace(name)]
+	if !ok {
 		return ReplayPolicyUnsafe
 	}
+	if def.ReplayFn != nil {
+		return def.ReplayFn(rawArgs)
+	}
+	return cmp.Or(def.ReplayPolicy, ReplayPolicyUnsafe)
 }
 
 type assistantCallsStepPayload struct {

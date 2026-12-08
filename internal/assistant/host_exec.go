@@ -21,14 +21,15 @@ import (
 
 // HostExecRequest describes one Seatbelt-sandboxed command execution on the macOS host.
 type HostExecRequest struct {
-	WorkDir       string   `json:"work_dir"`
-	Command       string   `json:"command,omitempty"`
-	Argv          []string `json:"argv,omitempty"`
-	WritablePaths []string `json:"writable_paths,omitempty"`
-	DeniedPaths   []string `json:"denied_paths,omitempty"`
-	DeniedSockets []string `json:"denied_sockets,omitempty"`
-	AllowNetwork  bool     `json:"allow_network,omitempty"`
-	TimeoutSec    int      `json:"timeout_sec,omitempty"`
+	WorkDir         string   `json:"work_dir"`
+	Command         string   `json:"command,omitempty"`
+	Argv            []string `json:"argv,omitempty"`
+	WritablePaths   []string `json:"writable_paths,omitempty"`
+	DeniedPaths     []string `json:"denied_paths,omitempty"`
+	AllowedHosts    []string `json:"allowed_hosts,omitempty"`
+	AllowNetwork    bool     `json:"allow_network,omitempty"`
+	TimeoutSec      int      `json:"timeout_sec,omitempty"`
+	EgressProxyPort int      `json:"-"`
 }
 
 // HostExecResult holds stdout/stderr, exit code, and sandboxing metadata from host_exec.
@@ -92,9 +93,10 @@ func appendCanonicalPathForms(dst []string, seen map[string]struct{}, p string) 
 	return dst
 }
 
-// BuildSeatbeltProfile generates a macOS Seatbelt (.sb) profile that denies writes by default,
-// allows writes only to /dev/null+/tmp+explicit WritablePaths, denies network unless AllowNetwork,
-// and places DeniedPaths last so macOS Seatbelt last-match-wins protects secrets even inside writable roots.
+// BuildSeatbeltProfile generates a deny-default macOS Seatbelt (.sb) profile for CLI tools:
+// allows minimal process/sysctl/Mach lookup and reads on non-denied paths, restricts writes to
+// /dev/{null,zero,tty,dtracehelper}, /tmp, /private/tmp, and WritablePaths, restricts outbound
+// network unless AllowNetwork is set, and denies DeniedPaths LAST (last-match-wins).
 func BuildSeatbeltProfile(req HostExecRequest) (string, error) {
 	for _, p := range req.WritablePaths {
 		if err := validateSBPLPath(p); err != nil {
@@ -106,11 +108,43 @@ func BuildSeatbeltProfile(req HostExecRequest) (string, error) {
 			return "", err
 		}
 	}
+	if req.AllowNetwork && (req.EgressProxyPort <= 0 || req.EgressProxyPort > 65535) {
+		return "", newErr("allow_network requires a valid local egress proxy port", http.StatusBadRequest)
+	}
 
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
-	b.WriteString("(allow default)\n")
-	b.WriteString("(deny file-write*)\n")
+	b.WriteString("(deny default)\n")
+	b.WriteString("(allow process-exec)\n")
+	b.WriteString("(allow process-fork)\n")
+	b.WriteString("(allow signal (target self))\n")
+	b.WriteString("(allow sysctl-read)\n")
+	b.WriteString("(allow file-ioctl\n")
+	for _, dev := range []string{"/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"} {
+		fmt.Fprintf(&b, "  (literal %s)\n", sbplQuote(dev))
+	}
+	b.WriteString(")\n")
+	// Minimal safe Mach/shm lookups for CLI tools; explicitly omit SecurityServer, launchd, and AppleEvents.
+	b.WriteString("(allow mach-lookup\n")
+	for _, svc := range []string{
+		"com.apple.system.logger",
+		"com.apple.system.notification_center",
+		"com.apple.system.opendirectoryd.libinfo",
+		"com.apple.system.DirectoryService.libinfo_v1",
+		"com.apple.bsd.dirhelper",
+		"com.apple.cfprefsd.agent",
+		"com.apple.cfprefsd.daemon",
+		"com.apple.logd",
+		"com.apple.diagnosticd",
+	} {
+		fmt.Fprintf(&b, "  (global-name %s)\n", sbplQuote(svc))
+	}
+	b.WriteString(")\n")
+	b.WriteString("(allow ipc-posix-shm-read*\n")
+	b.WriteString("  (ipc-posix-name \"apple.shm.notification_center\")\n")
+	b.WriteString("  (ipc-posix-name-prefix \"apple.cfprefs.\")\n")
+	b.WriteString(")\n")
+	b.WriteString("(allow file-read*)\n")
 	b.WriteString("(allow file-write*\n")
 	for _, dev := range []string{"/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"} {
 		fmt.Fprintf(&b, "  (literal %s)\n", sbplQuote(dev))
@@ -123,11 +157,10 @@ func BuildSeatbeltProfile(req HostExecRequest) (string, error) {
 	for _, wp := range req.WritablePaths {
 		writeForms = appendCanonicalPathForms(writeForms, writeSeen, wp)
 	}
-	for _, wf := range writeForms {
-		q := sbplQuote(wf)
-		fmt.Fprintf(&b, "  (literal %s)\n  (subpath %s)\n", q, q)
-	}
+	appendSBPLPathRules(&b, writeForms)
 	b.WriteString(")\n")
+
+	appendSBPLNetworkRules(&b, req)
 
 	denySeen := make(map[string]struct{}, len(req.DeniedPaths)*2)
 	var denyForms []string
@@ -136,49 +169,36 @@ func BuildSeatbeltProfile(req HostExecRequest) (string, error) {
 	}
 	if len(denyForms) > 0 {
 		b.WriteString("(deny file-read*\n")
-		for _, df := range denyForms {
-			q := sbplQuote(df)
-			fmt.Fprintf(&b, "  (literal %s)\n  (subpath %s)\n", q, q)
-		}
+		appendSBPLPathRules(&b, denyForms)
 		b.WriteString(")\n")
 		b.WriteString("(deny file-write*\n")
-		for _, df := range denyForms {
-			q := sbplQuote(df)
-			fmt.Fprintf(&b, "  (literal %s)\n  (subpath %s)\n", q, q)
-		}
-		b.WriteString(")\n")
-	}
-	if !req.AllowNetwork {
-		b.WriteString("(deny network*)\n")
-	} else {
-		sockList := append([]string(nil), req.DeniedSockets...)
-		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-			sockList = append(sockList, filepath.Join(home, ".fleet", "sandbox.sock"))
-		}
-		if cacheDir := strings.TrimSpace(paths.CacheDir()); cacheDir != "" {
-			sockList = append(sockList, filepath.Join(cacheDir, "node.sock"))
-		}
-		sockSeen := make(map[string]struct{}, len(sockList)*2)
-		var sockForms []string
-		for _, sp := range sockList {
-			if strings.TrimSpace(sp) == "" || validateSBPLPath(sp) != nil {
-				continue
-			}
-			sockForms = appendCanonicalPathForms(sockForms, sockSeen, sp)
-		}
-		b.WriteString("(deny network-outbound\n")
-		b.WriteString("  (remote ip \"localhost:*\")\n")
-		fmt.Fprintf(&b, "  (remote tcp %s)\n", sbplQuote("*:"+strconv.Itoa(paths.APIPort())))
-		for _, sf := range sockForms {
-			fmt.Fprintf(&b, "  (remote unix-socket (literal %s))\n", sbplQuote(sf))
-		}
+		appendSBPLPathRules(&b, denyForms)
 		b.WriteString(")\n")
 	}
 	return b.String(), nil
 }
 
+func appendSBPLPathRules(b *strings.Builder, pathsList []string) {
+	for _, p := range pathsList {
+		q := sbplQuote(p)
+		fmt.Fprintf(b, "  (literal %s)\n  (subpath %s)\n", q, q)
+	}
+}
+
+func appendSBPLNetworkRules(b *strings.Builder, req HostExecRequest) {
+	b.WriteString("(deny network*)\n")
+	if !req.AllowNetwork {
+		return
+	}
+	// Route all allowed host_exec outbound traffic exclusively through the ephemeral localhost EgressProxy,
+	// blocking 10.213.0.1:443, all mesh/private/direct IPs, other localhost ports, and Unix sockets.
+	fmt.Fprintf(b, "(allow network-outbound (remote tcp %s))\n", sbplQuote("localhost:"+strconv.Itoa(req.EgressProxyPort)))
+}
+
 // LocalHostExecRunner executes host_exec commands locally inside macOS sandbox-exec.
-type LocalHostExecRunner struct{}
+type LocalHostExecRunner struct {
+	proxyFactory func(allowedHosts []string) (*EgressProxy, error)
+}
 
 // NewLocalHostExecRunner returns a LocalHostExecRunner backed by /usr/bin/sandbox-exec.
 func NewLocalHostExecRunner() *LocalHostExecRunner { return &LocalHostExecRunner{} }
@@ -236,6 +256,42 @@ func buildSanitizedHostEnv() []string {
 	return env
 }
 
+func (r *LocalHostExecRunner) startEgressProxy(req HostExecRequest) (*EgressProxy, error) {
+	if !req.AllowNetwork {
+		return nil, nil
+	}
+	if r.proxyFactory != nil {
+		return r.proxyFactory(req.AllowedHosts)
+	}
+	return StartEgressProxy("127.0.0.1:0", req.AllowedHosts, nil)
+}
+
+func appendHostProxyEnv(env []string, proxyURL string) []string {
+	return append(env,
+		"HTTP_PROXY="+proxyURL,
+		"HTTPS_PROXY="+proxyURL,
+		"ALL_PROXY="+proxyURL,
+		"http_proxy="+proxyURL,
+		"https_proxy="+proxyURL,
+		"all_proxy="+proxyURL,
+		"NO_PROXY=",
+		"no_proxy=",
+	)
+}
+
+func scrubHostProxyToken(s string, px *EgressProxy) string {
+	if px == nil || s == "" {
+		return s
+	}
+	if u := px.ProxyURL(); u != "" {
+		s = strings.ReplaceAll(s, u, "[redacted-proxy-url]")
+	}
+	if px.token != "" {
+		s = strings.ReplaceAll(s, px.token, "[redacted]")
+	}
+	return s
+}
+
 // ExecHost runs req inside macOS Seatbelt with sanitized environment, timeout kill, and capped output.
 func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
 	if err := r.Available(ctx); err != nil {
@@ -244,6 +300,14 @@ func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest)
 	sbBin := findSeatbeltBinary()
 	if (req.Command == "" && len(req.Argv) == 0) || (req.Command != "" && len(req.Argv) > 0) {
 		return HostExecResult{}, newErr("exactly one of command or argv is required", http.StatusBadRequest)
+	}
+	px, err := r.startEgressProxy(req)
+	if err != nil {
+		return HostExecResult{}, fmt.Errorf("start host_exec egress proxy: %w", err)
+	}
+	if px != nil {
+		defer func() { _ = px.Close() }()
+		req.EgressProxyPort = px.Port()
 	}
 	profile, err := BuildSeatbeltProfile(req)
 	if err != nil {
@@ -272,6 +336,9 @@ func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest)
 	cmd.Dir = workDir
 	cmd.Stdin = nil
 	cmd.Env = buildSanitizedHostEnv()
+	if px != nil {
+		cmd.Env = appendHostProxyEnv(cmd.Env, px.ProxyURL())
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -297,8 +364,8 @@ func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest)
 	}
 	return HostExecResult{
 		ExitCode:  exitCode,
-		Stdout:    stdout.buf.String(),
-		Stderr:    stderr.buf.String(),
+		Stdout:    scrubHostProxyToken(stdout.buf.String(), px),
+		Stderr:    scrubHostProxyToken(stderr.buf.String(), px),
 		Truncated: stdout.truncated || stderr.truncated,
 		Sandboxed: true,
 	}, nil
@@ -446,17 +513,6 @@ func applyHostGitSafetyFlags(argv []string, tier0 bool) []string {
 	return append(out, argv[1:]...)
 }
 
-func defaultHostDeniedSockets(stateRoot string) []string {
-	var sockets []string
-	if stateRoot != "" {
-		sockets = append(sockets, filepath.Join(stateRoot, "sandbox.sock"))
-	}
-	if cacheDir := strings.TrimSpace(paths.CacheDir()); cacheDir != "" {
-		sockets = append(sockets, filepath.Join(cacheDir, "node.sock"))
-	}
-	return sockets
-}
-
 func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if !tctx.Config.HostAccess.AllowExec {
 		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings", http.StatusForbidden)
@@ -498,7 +554,6 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 	}
 
 	execArgv := applyHostGitSafetyFlags(argv, tier0)
-	deniedSockets := defaultHostDeniedSockets(e.stateRoot)
 
 	timeoutSec := intArg(args, "timeout_sec", tctx.Config.HostAccess.ExecTimeoutSec)
 	timeoutSec = min(max(cmp.Or(timeoutSec, DefaultHostExecTimeoutSec), 1), MaxHostExecTimeoutSec)
@@ -508,7 +563,6 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 		Argv:          execArgv,
 		WritablePaths: writablePaths,
 		DeniedPaths:   hostDeniedPaths(e.stateRoot),
-		DeniedSockets: deniedSockets,
 		AllowNetwork:  network,
 		TimeoutSec:    timeoutSec,
 	})

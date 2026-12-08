@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -557,6 +558,9 @@ func TestMCPOAuthDiscoverySSRFAndPendingCap(t *testing.T) {
 
 	// Verify pending map cap eviction and Revoke cleanup of serverLocks.
 	mgr := NewMCPOAuthManager(nil, nil)
+	mgr.lookupIP = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
 	for i := range maxPendingMCPOAuth + 10 {
 		srv := MCPServerConfig{
 			Name:      "srv",
@@ -591,6 +595,98 @@ func TestMCPOAuthDiscoverySSRFAndPendingCap(t *testing.T) {
 	mgr.mu.Unlock()
 	if hasLock || pendingAfterRevoke != 0 {
 		t.Fatalf("expected Revoke to clear serverLocks and pending, hasLock=%v pending=%d", hasLock, pendingAfterRevoke)
+	}
+}
+
+func TestMCPOAuthSecurityHardening(t *testing.T) {
+	// 1. validateOAuthURL fails closed on DNS lookup failure even when lookupIP is nil.
+	mgrNil := NewMCPOAuthManager(nil, nil)
+	if err := mgrNil.validateOAuthURL(t.Context(), "https://nonexistent.invalid.fleet.example/auth", false); err == nil {
+		t.Fatalf("expected validateOAuthURL to fail closed on DNS lookup error")
+	}
+
+	// 2. postTokenForm disallows redirects so client_secret/code cannot leak cross-origin.
+	var leakHit atomic.Bool
+	leakSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		leakHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer leakSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, leakSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	mgrRedir := NewMCPOAuthManager(nil, nil)
+	if _, err := mgrRedir.postTokenForm(t.Context(), redirSrv.URL+"/token", true, url.Values{"client_secret": {"sec"}}, []string{"sec"}); err == nil {
+		t.Fatalf("expected postTokenForm to reject redirect")
+	}
+	if leakHit.Load() {
+		t.Fatalf("expected redirect target never to be contacted during token POST")
+	}
+
+	// 3. StartAuth redirect_uri matching, https/loopback enforcement, and reserved ExtraAuthParams protection.
+	mgr := NewMCPOAuthManager(nil, nil)
+	mgr.lookupIP = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	baseSrv := MCPServerConfig{
+		Name:      "sec",
+		Transport: "http",
+		URL:       "https://mcp.example.com/mcp",
+		Enabled:   true,
+		OAuth: &MCPOAuthConfig{
+			Enabled:     true,
+			ClientID:    "real-cid",
+			AuthURL:     "https://auth.example.com/auth",
+			TokenURL:    "https://auth.example.com/token",
+			RedirectURI: "https://app.example.com/oauth/cb",
+			ExtraAuthParams: map[string]string{
+				"response_type":         "token",
+				"client_id":             "evil-cid",
+				"redirect_uri":          "https://evil.example.com/steal",
+				"state":                 "fixed-state",
+				"code_challenge":        "fixed-challenge",
+				"code_challenge_method": "plain",
+				"hd":                    "example.com",
+			},
+		},
+	}
+	if _, err := mgr.StartAuth(t.Context(), baseSrv, nil, "https://other.example.com/cb"); err == nil {
+		t.Fatalf("expected mismatched redirectURI to be rejected")
+	}
+
+	httpNonLoopback := baseSrv
+	httpNonLoopback.OAuth = copyMCPOAuthConfig(baseSrv.OAuth)
+	httpNonLoopback.OAuth.RedirectURI = "http://remote.example.com/cb"
+	if _, err := mgr.StartAuth(t.Context(), httpNonLoopback, nil, ""); err == nil {
+		t.Fatalf("expected plaintext non-loopback http:// redirect_uri to be rejected")
+	}
+
+	for _, loopbackRedir := range []string{"http://127.0.0.1:8080/cb", "http://localhost:8080/cb", "http://[::1]:8080/cb"} {
+		lbSrv := baseSrv
+		lbSrv.OAuth = copyMCPOAuthConfig(baseSrv.OAuth)
+		lbSrv.OAuth.RedirectURI = loopbackRedir
+		if _, err := mgr.StartAuth(t.Context(), lbSrv, nil, ""); err != nil {
+			t.Fatalf("expected loopback redirect_uri %q allowed, got %v", loopbackRedir, err)
+		}
+	}
+
+	res, err := mgr.StartAuth(t.Context(), baseSrv, nil, "")
+	if err != nil {
+		t.Fatalf("StartAuth failed: %v", err)
+	}
+	parsed, err := url.Parse(res.AuthorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := parsed.Query()
+	if q.Get("response_type") != "code" || q.Get("client_id") != "real-cid" ||
+		q.Get("redirect_uri") != "https://app.example.com/oauth/cb" || q.Get("state") != res.State ||
+		q.Get("code_challenge") == "fixed-challenge" || q.Get("code_challenge_method") != "S256" ||
+		q.Get("hd") != "example.com" {
+		t.Fatalf("unexpected authorize query params after ExtraAuthParams filtering: %v", q)
 	}
 }
 

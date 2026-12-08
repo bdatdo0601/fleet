@@ -1,11 +1,10 @@
-package assistant
+package uidsl
 
 import (
 	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,7 +12,6 @@ import (
 )
 
 const (
-	a2uiVersion        = "v0.9"
 	a2uiBasicCatalogID = "https://a2ui.org/specification/v0_9/basic_catalog.json"
 	a2uiFleetCatalogID = "https://fleet.local/a2ui/v0_9/fleet_catalog.json"
 	a2uiMaxComponents  = 120
@@ -60,11 +58,6 @@ var a2uiInputComponents = map[string]bool{
 
 var reA2UITemplateExpr = regexp.MustCompile(`\{\{\s*([^}]+?)\s*\}\}`)
 
-type a2uiActionButton struct {
-	Label  string
-	Prompt string
-}
-
 func normalizeA2UIComponentName(raw string) (string, bool) {
 	key := strings.ToLower(strings.TrimSpace(raw))
 	key = strings.ReplaceAll(key, "-", "_")
@@ -75,15 +68,6 @@ func normalizeA2UIComponentName(raw string) (string, bool) {
 func isAllowedA2UICatalogID(id string) bool {
 	trimmed := strings.TrimSpace(id)
 	return trimmed == "" || trimmed == a2uiFleetCatalogID || trimmed == a2uiBasicCatalogID
-}
-
-func firstNonEmptyString(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if s := strArg(m, k); s != "" {
-			return s
-		}
-	}
-	return ""
 }
 
 func unwrapA2UIArgs(args map[string]any) map[string]any {
@@ -113,14 +97,14 @@ func applyA2UIMessagesEnvelope(msgs []any, surfaceID, catalogID, rootID string, 
 	for _, item := range msgs {
 		msg, ok := item.(map[string]any)
 		if !ok {
-			return "", "", "", nil, newErr("a2ui messages entries must be JSON objects", http.StatusBadRequest)
+			return "", "", "", nil, newErr("a2ui messages entries must be JSON objects")
 		}
-		if cs, ok := mapField(msg, "createSurface", "beginRendering"); ok {
+		if cs, ok := MapField(msg, "createSurface", "beginRendering"); ok {
 			surfaceID = cmp.Or(firstNonEmptyString(cs, "surfaceId", "surface_id"), surfaceID)
 			catalogID = cmp.Or(firstNonEmptyString(cs, "catalogId", "catalog_id"), catalogID)
 			rootID = cmp.Or(strArg(cs, "root"), rootID)
 		}
-		if uc, ok := mapField(msg, "updateComponents", "surfaceUpdate"); ok {
+		if uc, ok := MapField(msg, "updateComponents", "surfaceUpdate"); ok {
 			if sid := firstNonEmptyString(uc, "surfaceId", "surface_id"); sid != "" && surfaceID == "surface-1" {
 				surfaceID = sid
 			}
@@ -128,7 +112,7 @@ func applyA2UIMessagesEnvelope(msgs []any, surfaceID, catalogID, rootID string, 
 				rawComponents = append(rawComponents, comps...)
 			}
 		}
-		if dm, ok := mapField(msg, "updateDataModel", "dataModelUpdate"); ok {
+		if dm, ok := MapField(msg, "updateDataModel", "dataModelUpdate"); ok {
 			applyA2UIDataModelUpdate(dataModel, dm)
 		}
 	}
@@ -142,20 +126,20 @@ func normalizeA2UIComponents(rawComponents []any, dataModel map[string]any) ([]m
 	for i, item := range rawComponents {
 		rawComp, ok := item.(map[string]any)
 		if !ok {
-			return nil, nil, "", newErr(fmt.Sprintf("a2ui component[%d] must be an object", i), http.StatusBadRequest)
+			return nil, nil, "", newErr(fmt.Sprintf("a2ui component[%d] must be an object", i))
 		}
 		comp := maps.Clone(rawComp)
 		id := strArg(comp, "id")
 		if id == "" {
-			return nil, nil, "", newErr(fmt.Sprintf("a2ui component[%d] is missing non-empty id", i), http.StatusBadRequest)
+			return nil, nil, "", newErr(fmt.Sprintf("a2ui component[%d] is missing non-empty id", i))
 		}
 		if _, dup := byID[id]; dup {
-			return nil, nil, "", newErr(fmt.Sprintf("duplicate a2ui component id %q", id), http.StatusBadRequest)
+			return nil, nil, "", newErr(fmt.Sprintf("duplicate a2ui component id %q", id))
 		}
 		rawType := firstNonEmptyString(comp, "component", "type")
 		canonType, ok := normalizeA2UIComponentName(rawType)
 		if !ok {
-			return nil, nil, "", newErr(fmt.Sprintf("unsupported a2ui component %q on %q", rawType, id), http.StatusBadRequest)
+			return nil, nil, "", newErr(fmt.Sprintf("unsupported a2ui component %q on %q", rawType, id))
 		}
 		comp["id"] = id
 		comp["component"] = canonType
@@ -174,7 +158,7 @@ func normalizeA2UIComponents(rawComponents []any, dataModel map[string]any) ([]m
 
 func validateA2UIGraph(rootID string, normalized []map[string]any, byID map[string]map[string]any) error {
 	if _, ok := byID[rootID]; !ok {
-		return newErr(fmt.Sprintf("a2ui root component %q not found in components", rootID), http.StatusBadRequest)
+		return newErr(fmt.Sprintf("a2ui root component %q not found in components", rootID))
 	}
 	adj := make(map[string][]string, len(normalized))
 	for _, comp := range normalized {
@@ -185,18 +169,19 @@ func validateA2UIGraph(rootID string, normalized []map[string]any, byID map[stri
 		}
 		for _, ref := range refs {
 			if _, exists := byID[ref]; !exists {
-				return newErr(fmt.Sprintf("a2ui component %q references missing child %q", id, ref), http.StatusBadRequest)
+				return newErr(fmt.Sprintf("a2ui component %q references missing child %q", id, ref))
 			}
 		}
 		adj[id] = refs
 	}
 	if cycle := findA2UICycle(rootID, adj, byID); cycle != "" {
-		return newErr(fmt.Sprintf("a2ui component cycle detected involving %q", cycle), http.StatusBadRequest)
+		return newErr(fmt.Sprintf("a2ui component cycle detected involving %q", cycle))
 	}
 	return nil
 }
 
-func buildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
+// BuildRenderA2UIPayload validates and normalizes an A2UI surface payload or DSL input into a WidgetPayload.
+func BuildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
 	args := unwrapA2UIArgs(rawArgs)
 	title := strArg(args, "title")
 	summary := strArg(args, "summary")
@@ -224,16 +209,16 @@ func buildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
 	}
 
 	if !isAllowedA2UICatalogID(catalogID) {
-		return WidgetPayload{}, newErr(fmt.Sprintf("unsupported a2ui catalogId %q", catalogID), http.StatusBadRequest)
+		return WidgetPayload{}, newErr(fmt.Sprintf("unsupported a2ui catalogId %q", catalogID))
 	}
 	if len(rawComponents) == 0 {
 		if dsl := strArg(args, "dsl"); dsl != "" {
-			return compileUIDSL(dsl, title, summary)
+			return CompileUIDSL(dsl, title, summary)
 		}
-		return WidgetPayload{}, newErr("render_a2ui requires a non-empty components array (or updateComponents message)", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("render_a2ui requires a non-empty components array (or updateComponents message)")
 	}
 	if len(rawComponents) > a2uiMaxComponents {
-		return WidgetPayload{}, newErr(fmt.Sprintf("render_a2ui exceeds max %d components (got %d)", a2uiMaxComponents, len(rawComponents)), http.StatusBadRequest)
+		return WidgetPayload{}, newErr(fmt.Sprintf("render_a2ui exceeds max %d components (got %d)", a2uiMaxComponents, len(rawComponents)))
 	}
 
 	normalized, byID, firstID, err := normalizeA2UIComponents(rawComponents, dataModel)
@@ -252,7 +237,7 @@ func buildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
 	}
 
 	surfaceData := map[string]any{
-		"version":    a2uiVersion,
+		"version":    A2UIVersion,
 		"surfaceId":  surfaceID,
 		"catalogId":  catalogID,
 		"root":       rootID,
@@ -261,7 +246,7 @@ func buildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
 	if len(dataModel) > 0 {
 		surfaceData["dataModel"] = dataModel
 	}
-	summary = cmp.Or(summary, summarizeA2UISurface(surfaceData))
+	summary = cmp.Or(summary, SummarizeA2UISurface(surfaceData))
 
 	return WidgetPayload{
 		Kind:    "a2ui",
@@ -271,7 +256,8 @@ func buildRenderA2UIPayload(rawArgs map[string]any) (WidgetPayload, error) {
 	}, nil
 }
 
-func mapField(m map[string]any, keys ...string) (map[string]any, bool) {
+// MapField returns the first map-valued field matching any of keys.
+func MapField(m map[string]any, keys ...string) (map[string]any, bool) {
 	for _, k := range keys {
 		if sub, ok := m[k].(map[string]any); ok {
 			return sub, true
@@ -476,7 +462,7 @@ func validateA2UIImageComponent(comp, dataModel map[string]any) error {
 		}
 	}
 	if !isSafeA2UIImageURL(resolved) {
-		return newErr(fmt.Sprintf("a2ui Image %q must use data:image/... or /v1/assistant/files/... (external URLs are blocked by offline CSP)", comp["id"]), http.StatusBadRequest)
+		return newErr(fmt.Sprintf("a2ui Image %q must use data:image/... or /v1/assistant/files/... (external URLs are blocked by offline CSP)", comp["id"]))
 	}
 	return nil
 }
@@ -495,18 +481,18 @@ func collectA2UIChildRefs(comp map[string]any) ([]string, error) {
 			for _, item := range v {
 				s, ok := item.(string)
 				if !ok || strings.TrimSpace(s) == "" {
-					return nil, newErr(fmt.Sprintf("a2ui component %q children must be component ID strings", id), http.StatusBadRequest)
+					return nil, newErr(fmt.Sprintf("a2ui component %q children must be component ID strings", id))
 				}
 				refs = append(refs, strings.TrimSpace(s))
 			}
 		case map[string]any:
 			cid := firstNonEmptyString(v, "componentId", "component_id")
 			if cid == "" {
-				return nil, newErr(fmt.Sprintf("a2ui component %q template children requires componentId", id), http.StatusBadRequest)
+				return nil, newErr(fmt.Sprintf("a2ui component %q template children requires componentId", id))
 			}
 			refs = append(refs, cid)
 		default:
-			return nil, newErr(fmt.Sprintf("a2ui component %q has invalid children field", id), http.StatusBadRequest)
+			return nil, newErr(fmt.Sprintf("a2ui component %q has invalid children field", id))
 		}
 	}
 	for _, key := range []string{"tabItems", "tabs"} {
@@ -514,7 +500,7 @@ func collectA2UIChildRefs(comp map[string]any) ([]string, error) {
 			for i, item := range rawTabs {
 				tab, ok := item.(map[string]any)
 				if !ok {
-					return nil, newErr(fmt.Sprintf("a2ui component %q %s[%d] must be an object", id, key, i), http.StatusBadRequest)
+					return nil, newErr(fmt.Sprintf("a2ui component %q %s[%d] must be an object", id, key, i))
 				}
 				if child := strArg(tab, "child"); child != "" {
 					refs = append(refs, child)
@@ -561,12 +547,14 @@ func findA2UICycle(rootID string, adj map[string][]string, byID map[string]map[s
 	return ""
 }
 
-func a2uiDataModelMap(data map[string]any) map[string]any {
+// A2UIDataModelMap extracts the dataModel map from an A2UI surface data object.
+func A2UIDataModelMap(data map[string]any) map[string]any {
 	dm, _ := data["dataModel"].(map[string]any)
 	return dm
 }
 
-func a2uiComponentList(data map[string]any) []map[string]any {
+// A2UIComponentList extracts the component object slice from an A2UI surface data object.
+func A2UIComponentList(data map[string]any) []map[string]any {
 	switch raw := data["components"].(type) {
 	case []map[string]any:
 		return raw
@@ -583,9 +571,10 @@ func a2uiComponentList(data map[string]any) []map[string]any {
 	}
 }
 
-func summarizeA2UISurface(data map[string]any) string {
-	dm := a2uiDataModelMap(data)
-	comps := a2uiComponentList(data)
+// SummarizeA2UISurface builds a concise plain-text summary of an A2UI surface's key components.
+func SummarizeA2UISurface(data map[string]any) string {
+	dm := A2UIDataModelMap(data)
+	comps := A2UIComponentList(data)
 	if len(comps) == 0 {
 		return ""
 	}
@@ -665,9 +654,10 @@ func summarizeA2UIKeyValue(rawItems any, dm map[string]any, addPart func(string)
 	}
 }
 
-func extractA2UIActionButtons(data map[string]any) ([]a2uiActionButton, bool) {
-	dm := a2uiDataModelMap(data)
-	comps := a2uiComponentList(data)
+// ExtractA2UIActionButtons returns resolved button actions and whether the surface contains interactive input components.
+func ExtractA2UIActionButtons(data map[string]any) ([]A2UIActionButton, bool) {
+	dm := A2UIDataModelMap(data)
+	comps := A2UIComponentList(data)
 	if len(comps) == 0 {
 		return nil, false
 	}
@@ -682,7 +672,7 @@ func extractA2UIActionButtons(data map[string]any) ([]a2uiActionButton, bool) {
 			hasInputs = true
 		}
 	}
-	var buttons []a2uiActionButton
+	var buttons []A2UIActionButton
 	for _, c := range comps {
 		if strArg(c, "component") != "Button" {
 			continue
@@ -695,7 +685,7 @@ func extractA2UIActionButtons(data map[string]any) ([]a2uiActionButton, bool) {
 		if label == "" {
 			label = truncateText(prompt, 40)
 		}
-		buttons = append(buttons, a2uiActionButton{Label: label, Prompt: prompt})
+		buttons = append(buttons, A2UIActionButton{Label: label, Prompt: prompt})
 	}
 	return buttons, hasInputs
 }
@@ -793,154 +783,4 @@ func formatA2UIEventFallbackPrompt(name string, rawCtx any, dm map[string]any) s
 		return "[A2UI: " + name + "]"
 	}
 	return fmt.Sprintf("[A2UI: %s] %s", name, strings.Join(parts, ", "))
-}
-
-func extractFencedUIWidgets(e *Engine, content string) (string, []WidgetPayload) {
-	if content == "" {
-		return "", nil
-	}
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(norm, "\n")
-	outLines := make([]string, 0, len(lines))
-	var extracted []WidgetPayload
-
-	for i := 0; i < len(lines); {
-		fenceChar, fenceLen, lang, ok := matchFencedUIBlockOpen(lines[i])
-		if !ok {
-			outLines = append(outLines, lines[i])
-			i++
-			continue
-		}
-		closeIdx := -1
-		for j := i + 1; j < len(lines); j++ {
-			if isClosingFenceLine(lines[j], fenceChar, fenceLen) {
-				closeIdx = j
-				break
-			}
-		}
-		if closeIdx == -1 {
-			outLines = append(outLines, lines[i])
-			i++
-			continue
-		}
-		body := strings.Join(lines[i+1:closeIdx], "\n")
-		if wp, parsed := parseRescuedFencedUI(e, lang, body); parsed {
-			extracted = append(extracted, wp)
-			i = closeIdx + 1
-			continue
-		}
-		outLines = append(outLines, lines[i:closeIdx+1]...)
-		i = closeIdx + 1
-	}
-
-	if len(extracted) == 0 {
-		return strings.TrimSpace(content), nil
-	}
-	cleaned := collapseExtraBlankLines(strings.Join(outLines, "\n"))
-	return strings.TrimSpace(cleaned), extracted
-}
-
-func matchFencedUIBlockOpen(line string) (fenceChar byte, fenceLen int, lang string, ok bool) {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 || len(trimmed) < 3 {
-		return 0, 0, "", false
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, "", false
-	}
-	count := 0
-	for count < len(trimmed) && trimmed[count] == ch {
-		count++
-	}
-	if count < 3 {
-		return 0, 0, "", false
-	}
-	info := strings.TrimSpace(trimmed[count:])
-	if ch == '`' && strings.Contains(info, "`") {
-		return 0, 0, "", false
-	}
-	fields := strings.Fields(info)
-	if len(fields) == 0 {
-		return 0, 0, "", false
-	}
-	tag := strings.ToLower(fields[0])
-	switch tag {
-	case "render_card", "render_a2ui", "a2ui", "render_widget", "ui", "openui":
-		return ch, count, tag, true
-	default:
-		return 0, 0, "", false
-	}
-}
-
-func isClosingFenceLine(line string, ch byte, minLen int) bool {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 || len(trimmed) < minLen {
-		return false
-	}
-	count := 0
-	for count < len(trimmed) && trimmed[count] == ch {
-		count++
-	}
-	return count >= minLen && strings.TrimSpace(trimmed[count:]) == ""
-}
-
-func parseRescuedFencedUI(e *Engine, lang, body string) (WidgetPayload, bool) {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return WidgetPayload{}, false
-	}
-	switch lang {
-	case "render_card":
-		var args map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-			return WidgetPayload{}, false
-		}
-		if e == nil {
-			return WidgetPayload{}, false
-		}
-		wp, err := e.buildRenderCardPayload(args)
-		return wp, err == nil
-	case "render_a2ui", "a2ui":
-		var args map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-			return WidgetPayload{}, false
-		}
-		wp, err := buildRenderA2UIPayload(args)
-		return wp, err == nil
-	case "render_widget":
-		var args map[string]any
-		if strings.HasPrefix(trimmed, "{") {
-			if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-				return WidgetPayload{}, false
-			}
-		} else {
-			args = map[string]any{"title": "Interactive Widget", "html": trimmed}
-		}
-		wp, err := buildRenderWidgetPayload(args)
-		return wp, err == nil
-	case "ui", "openui":
-		wp, err := compileUIDSL(trimmed, "Interactive View", "")
-		return wp, err == nil
-	default:
-		return WidgetPayload{}, false
-	}
-}
-
-func collapseExtraBlankLines(s string) string {
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	blanks := 0
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			blanks++
-			if blanks <= 1 {
-				out = append(out, "")
-			}
-			continue
-		}
-		blanks = 0
-		out = append(out, line)
-	}
-	return strings.Join(out, "\n")
 }

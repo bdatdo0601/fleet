@@ -2,6 +2,8 @@ package server
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -66,10 +68,20 @@ func registerMemoryRoutes(
 	mux.HandleFunc("POST /v1/memory", route(false, handleMemoryUpsert(fleet)))
 	mux.HandleFunc("DELETE /v1/memory/item", route(false, handleMemoryDelete(fleet)))
 	mux.HandleFunc("POST /v1/memory/sync", route(false, handleMemorySync(fleet)))
-	mux.HandleFunc("GET /v1/memory/scopes", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/memory/scopes", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
 		scopes, err := fleet.Memory.ListScopes()
 		if err != nil {
 			return err
+		}
+		if !core.IsAdmin(c) {
+			filtered := make([]string, 0, len(scopes))
+			for _, sc := range scopes {
+				if strings.HasPrefix(sc, "device:") && sc != "device:"+c.Name {
+					continue
+				}
+				filtered = append(filtered, sc)
+			}
+			scopes = filtered
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"scopes": scopes})
 		return nil
@@ -155,7 +167,7 @@ func handleMemoryGetItem(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 func handleMemoryUpsert(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req memory.UpsertParams
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if !core.IsAdmin(c) {
@@ -197,7 +209,7 @@ func handleMemorySync(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 		var req struct {
 			Items []memory.UpsertParams `json:"items"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if !core.IsAdmin(c) {
@@ -264,7 +276,7 @@ func handleMemoryDelete(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 				SessionID string `json:"session_id"`
 				Reason    string `json:"reason"`
 			}
-			if err := readJSONBody(r, &body); err != nil {
+			if err := readJSONBody(w, r, &body); err != nil {
 				return err
 			}
 			scope, key, hard = body.Scope, body.Key, body.Hard
@@ -335,7 +347,7 @@ func registerMemoryHistoryRoutes(
 			Key      string `json:"key"`
 			Revision int    `json:"revision"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		item, err := fleet.Memory.Revert(req.Scope, req.Key, req.Revision, c.Name)
@@ -356,7 +368,7 @@ func registerMemoryHistoryRoutes(
 			Summary   string `json:"summary"`
 			Lock      bool   `json:"lock"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		item, err := fleet.Memory.Promote(req.FromScope, req.FromKey, req.ToScope, req.ToKey, req.Tier, req.Summary, c.Name, req.Lock)
@@ -368,12 +380,29 @@ func registerMemoryHistoryRoutes(
 	}))
 }
 
+func proposalVisibleToCaller(fleet *core.Fleet, c *registry.Device, prop memory.Proposal) bool {
+	if core.IsAdmin(c) {
+		return true
+	}
+	if strings.HasPrefix(prop.TargetScope, "device:") && prop.TargetScope != "device:"+c.Name {
+		return false
+	}
+	if prop.SourceMemoryID > 0 {
+		if src, err := fleet.Memory.GetByID(prop.SourceMemoryID); err == nil && src != nil {
+			if strings.HasPrefix(src.Scope, "device:") && src.Scope != "device:"+c.Name {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func registerMemoryProposalRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/memory/proposals", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/memory/proposals", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if idStr := strings.TrimSpace(r.URL.Query().Get("id")); idStr != "" {
 			id, err := strconv.ParseInt(idStr, 10, 64)
 			if err != nil || id <= 0 {
@@ -383,6 +412,9 @@ func registerMemoryProposalRoutes(
 			if err != nil {
 				return err
 			}
+			if !proposalVisibleToCaller(fleet, c, prop) {
+				return &memory.MemoryError{Msg: "cannot access another device's memory proposal", Status: http.StatusForbidden}
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"proposal": prop})
 			return nil
 		}
@@ -390,6 +422,15 @@ func registerMemoryProposalRoutes(
 		props, err := fleet.Memory.ListProposals(q.Get("status"), queryInt(r, "limit"))
 		if err != nil {
 			return err
+		}
+		if !core.IsAdmin(c) {
+			filtered := make([]memory.Proposal, 0, len(props))
+			for _, prop := range props {
+				if proposalVisibleToCaller(fleet, c, prop) {
+					filtered = append(filtered, prop)
+				}
+			}
+			props = filtered
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"proposals": props})
 		return nil
@@ -400,7 +441,7 @@ func registerMemoryProposalRoutes(
 			ID       int64  `json:"id"`
 			Decision string `json:"decision"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		approve, err := parseProposalDecision(req.Decision)
@@ -421,7 +462,7 @@ func registerMemoryProposalRoutes(
 			AllPending bool    `json:"all_pending"`
 			Decision   string  `json:"decision"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		approve, err := parseProposalDecision(req.Decision)
@@ -459,6 +500,48 @@ func registerMemoryProposalRoutes(
 	}))
 }
 
+func handleMemoryServiceConfig[Cfg any, St any](
+	available func() bool,
+	unavailableMsg string,
+	disable func() (St, error),
+	configure func(context.Context, Cfg, bool) (St, error),
+) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if !available() {
+			return &memory.MemoryError{Msg: unavailableMsg, Status: http.StatusServiceUnavailable}
+		}
+		var raw json.RawMessage
+		if err := readJSONBody(w, r, &raw); err != nil {
+			return err
+		}
+		var meta struct {
+			Disable bool  `json:"disable"`
+			Test    *bool `json:"test"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			return &core.FleetError{Msg: "invalid JSON", Status: http.StatusBadRequest}
+		}
+		if meta.Disable {
+			st, err := disable()
+			if err != nil {
+				return err
+			}
+			writeJSON(w, http.StatusOK, st)
+			return nil
+		}
+		var cfg Cfg
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return &core.FleetError{Msg: "invalid JSON", Status: http.StatusBadRequest}
+		}
+		st, err := configure(r.Context(), cfg, optBoolDefaultTrue(meta.Test))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, st)
+		return nil
+	}
+}
+
 func registerMemoryCuratorRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
@@ -473,38 +556,25 @@ func registerMemoryCuratorRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/memory/curator", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			memory.CuratorConfig
-			Disable bool  `json:"disable"`
-			Test    *bool `json:"test"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		if req.Disable {
-			st, err := fleet.Curator.Disable()
-			if err != nil {
-				return err
-			}
-			writeJSON(w, http.StatusOK, st)
-			return nil
-		}
-		st, err := fleet.Curator.Configure(r.Context(), req.CuratorConfig, optBoolDefaultTrue(req.Test))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, st)
-		return nil
-	}))
+	mux.HandleFunc("POST /v1/memory/curator", route(true, handleMemoryServiceConfig(
+		func() bool { return fleet.Curator != nil },
+		"memory curator unavailable",
+		func() (memory.CuratorStatus, error) { return fleet.Curator.Disable() },
+		func(ctx context.Context, cfg memory.CuratorConfig, test bool) (memory.CuratorStatus, error) {
+			return fleet.Curator.Configure(ctx, cfg, test)
+		},
+	)))
 
 	mux.HandleFunc("POST /v1/memory/curator/run", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.Curator == nil {
+			return &memory.MemoryError{Msg: "memory curator unavailable", Status: http.StatusServiceUnavailable}
+		}
 		var req struct {
 			Limit      int  `json:"limit"`
 			DryRun     bool `json:"dry_run"`
 			IncludeAll bool `json:"include_all"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		reps, err := fleet.Curator.RunPending(r.Context(), req.Limit, req.DryRun, req.IncludeAll)
@@ -533,33 +603,14 @@ func registerMemoryEmbedRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/memory/embed", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if fleet.Embedder == nil {
-			return &memory.MemoryError{Msg: "memory embedder unavailable", Status: http.StatusServiceUnavailable}
-		}
-		var req struct {
-			memory.EmbedConfig
-			Disable bool  `json:"disable"`
-			Test    *bool `json:"test"`
-		}
-		if err := readJSONBody(r, &req); err != nil {
-			return err
-		}
-		if req.Disable {
-			st, err := fleet.Embedder.Disable()
-			if err != nil {
-				return err
-			}
-			writeJSON(w, http.StatusOK, st)
-			return nil
-		}
-		st, err := fleet.Embedder.Configure(r.Context(), req.EmbedConfig, optBoolDefaultTrue(req.Test))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, st)
-		return nil
-	}))
+	mux.HandleFunc("POST /v1/memory/embed", route(true, handleMemoryServiceConfig(
+		func() bool { return fleet.Embedder != nil },
+		"memory embedder unavailable",
+		func() (memory.EmbedStatus, error) { return fleet.Embedder.Disable() },
+		func(ctx context.Context, cfg memory.EmbedConfig, test bool) (memory.EmbedStatus, error) {
+			return fleet.Embedder.Configure(ctx, cfg, test)
+		},
+	)))
 
 	mux.HandleFunc("POST /v1/memory/embed/backfill", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if fleet.Embedder == nil {
@@ -568,7 +619,7 @@ func registerMemoryEmbedRoutes(
 		var req struct {
 			Limit int `json:"limit"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		embedded, err := fleet.Embedder.BackfillNow(r.Context(), req.Limit)

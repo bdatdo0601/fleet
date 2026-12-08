@@ -540,26 +540,43 @@ func (e *Engine) OpenSandboxFile(channelID, relPath string) (name, mimeType stri
 		return "", "", nil, newErr("sandbox unavailable", http.StatusServiceUnavailable)
 	}
 	ch := cmp.Or(strings.TrimSpace(channelID), "general")
-	absPath, _, err := e.sandbox.ResolveWorkPath(ch, relPath)
+	cleanRel, err := cleanWorkRelPath(relPath)
 	if err != nil {
 		return "", "", nil, err
 	}
-	info, err := os.Stat(absPath)
+	root, err := e.sandbox.openWorkRoot(ch)
+	if err != nil {
+		return "", "", nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(cleanRel)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", "", nil, newErr(fmt.Sprintf("sandbox file %q not found", relPath), http.StatusNotFound)
 		}
+		if strings.Contains(err.Error(), "escapes from") {
+			return "", "", nil, newErr("symlink escapes sandbox /work", http.StatusForbidden)
+		}
+		return "", "", nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
 		return "", "", nil, err
 	}
 	if info.IsDir() {
+		_ = f.Close()
 		return "", "", nil, newErr("cannot download a directory", http.StatusBadRequest)
 	}
-	f, err := os.Open(absPath)
-	if err != nil {
-		return "", "", nil, err
+	var headBuf [512]byte
+	n, _ := io.ReadFull(f, headBuf[:])
+	if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
+		_ = f.Close()
+		return "", "", nil, sErr
 	}
-	fileName := filepath.Base(absPath)
-	detected := detectFileMIME(fileName, "", readHeadSample(absPath, 512))
+	fileName := filepath.Base(cleanRel)
+	detected := detectFileMIME(fileName, "", headBuf[:n])
 	return fileName, detected, f, nil
 }
 

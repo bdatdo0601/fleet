@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
 
@@ -529,7 +530,7 @@ func (e *Engine) handleGatewayOp(
 		seqMu.Lock()
 		s := *lastSeq
 		seqMu.Unlock()
-		_ = sendGatewayFrame(conn, 1, s)
+		e.warnErr("discord gateway heartbeat reply failed", sendGatewayFrame(conn, 1, s))
 	case 7, 9: // Reconnect / Invalid Session
 		return true, nil
 	case 0: // Dispatch
@@ -611,7 +612,8 @@ func (e *Engine) handleDiscordDispatch(ctx context.Context, tok string, _ Discor
 func (e *Engine) handleDiscordReady(ctx context.Context, cfg DiscordConfig, tok string) {
 	if cfg.AutoSyncChannels == nil || *cfg.AutoSyncChannels {
 		syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_, _ = e.SyncDiscordChannels(syncCtx)
+		_, syncErr := e.SyncDiscordChannels(syncCtx)
+		e.warnErr("discord ready channel sync failed", syncErr)
 		cancel()
 		cfg = normalizeDiscordConfig(e.Config().Discord)
 	}
@@ -637,7 +639,8 @@ func (e *Engine) handleDiscordChannelCreate(ctx context.Context, cfg DiscordConf
 		return
 	}
 	e.spawnBG(ctx, 15*time.Second, func(syncCtx context.Context) {
-		_, _ = e.SyncDiscordChannels(syncCtx)
+		_, syncErr := e.SyncDiscordChannels(syncCtx)
+		e.warnErr("discord channel_create sync failed", syncErr, "discord_channel_id", dc.ID)
 	})
 }
 
@@ -747,7 +750,7 @@ func (e *Engine) handleDiscordMessageCreate(ctx context.Context, tok string, cfg
 	if !ok {
 		return
 	}
-	_ = e.store.SetDiscordCursor(fleetCh, msg.ChannelID, msg.ID)
+	e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, msg.ChannelID, msg.ID), "channel_id", fleetCh)
 	content := strings.TrimSpace(msg.Content)
 	if content == "" && len(msg.Attachments) == 0 {
 		return
@@ -790,10 +793,10 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 	}
 	api := e.discordClient()
 	if actorID == "" || actorID != cfg.AuthorizedUserID {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord unauthorized interaction reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Unauthorized Discord user.", "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_choice:"); ok {
@@ -813,10 +816,10 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 		return
 	}
 	if cfg.AllowApprovals != nil && !*cfg.AllowApprovals {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord disabled approvals reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Discord approvals are disabled; decide in Fleet Console.", "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_apr:")
@@ -839,19 +842,19 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 	if err != nil {
 		existing, gErr := e.store.GetApproval(aprID)
 		if gErr != nil || existing == nil {
-			_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+			e.warnErr("discord approval lookup error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 				"type": 4,
 				"data": map[string]any{"content": "Approval lookup failed: " + err.Error(), "flags": 64},
-			})
+			}), "interaction_id", inter.ID)
 			return
 		}
 		apr = *existing
 	}
 	deepLink := buildFleetMessageDeepLink(cfg.FleetBaseURL, apr.ChannelID, apr.TopicID, apr.MessageID)
-	_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+	e.warnErr("discord approval interaction reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 		"type": 7,
 		"data": buildDecidedApprovalDiscordPayload(apr, deepLink),
-	})
+	}), "interaction_id", inter.ID, "approval_id", apr.ID)
 }
 
 func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction, rest string) {
@@ -867,43 +870,43 @@ func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string,
 	}
 	msg, err := e.store.GetMessageByID(msgID)
 	if err != nil || msg == nil || wIdx >= len(msg.Widgets) {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord choice expired reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Choice expired or message not found.", "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	label, value, ok := lookupWidgetChoice(msg.Widgets[wIdx], cIdx)
 	if !ok {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord choice missing reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Choice option not found.", "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	if containsAutoApproveSlashDirective(value) {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord blocked choice reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Blocked privileged directive in choice.", "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	_, _, inserted, qErr := e.EnqueueExternalMessageReply(msg.ChannelID, value, "discord", "choice:"+inter.ID, nil, msg.ID)
 	if qErr != nil {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord choice enqueue error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Failed to send choice: " + qErr.Error(), "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	ack := "Sent: " + label
 	if cfg.PingChannelID != "" && inter.ChannelID == cfg.PingChannelID {
 		ack = fmt.Sprintf("Sent to #%s: %s", msg.ChannelID, label)
 	}
-	_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+	e.warnErr("discord choice ack reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 		"type": 4,
 		"data": map[string]any{"content": ack, "flags": 64},
-	})
+	}), "interaction_id", inter.ID)
 	if inserted {
 		if discID := cfg.Channels[msg.ChannelID]; discID != "" {
 			e.spawnBG(ctx, 5*time.Second, func(tCtx context.Context) {
@@ -921,17 +924,17 @@ func (e *Engine) handleDiscordDismissInteraction(ctx context.Context, tok string
 	done := TopicStatusDone
 	updated, err := e.UpdateChannelTopic(ctx, topicID, TopicPatch{Status: &done})
 	if err != nil {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord dismiss error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Item already dismissed or not found.", "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	deepLink := buildFleetMessageDeepLink(cfg.FleetBaseURL, updated.ChannelID, updated.ID, 0)
-	_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+	e.warnErr("discord dismiss reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 		"type": 7,
 		"data": buildDismissedTopicDiscordPayload(inter.Message, updated, deepLink),
-	})
+	}), "interaction_id", inter.ID, "topic_id", updated.ID)
 }
 
 func (e *Engine) handleDiscordTopicActionInteraction(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction, topicID, action string, hours int, label string) {
@@ -941,10 +944,10 @@ func (e *Engine) handleDiscordTopicActionInteraction(ctx context.Context, tok st
 	}
 	res, err := e.ActOnAttentionTopic(ctx, topicID, action, hours)
 	if err != nil {
-		_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		e.warnErr("discord topic action error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
 			"data": map[string]any{"content": "Item not found or action failed: " + err.Error(), "flags": 64},
-		})
+		}), "interaction_id", inter.ID)
 		return
 	}
 	top, _ := res["topic"].(Topic)
@@ -954,10 +957,10 @@ func (e *Engine) handleDiscordTopicActionInteraction(ctx context.Context, tok st
 		}
 	}
 	deepLink := buildFleetMessageDeepLink(cfg.FleetBaseURL, top.ChannelID, cmp.Or(top.ID, topicID), 0)
-	_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+	e.warnErr("discord topic action reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 		"type": 7,
 		"data": buildClosedTopicDiscordPayload(inter.Message, top, deepLink, label),
-	})
+	}), "interaction_id", inter.ID, "topic_id", topicID)
 }
 
 func buildDismissedTopicDiscordPayload(orig *discordInteractionMessage, top Topic, deepLink string) map[string]any {
@@ -1012,7 +1015,7 @@ func lookupWidgetChoice(w WidgetPayload, idx int) (label, value string, ok bool)
 	}
 	if w.Kind == "a2ui" {
 		dataMap, _ := w.Data.(map[string]any)
-		btns, hasInputs := extractA2UIActionButtons(dataMap)
+		btns, hasInputs := uidsl.ExtractA2UIActionButtons(dataMap)
 		if hasInputs || len(btns) > 4 || idx >= len(btns) {
 			return "", "", false
 		}
@@ -1194,10 +1197,10 @@ func widgetToDiscordEmbed(w WidgetPayload, hasChoiceButtons bool) (map[string]an
 	case "a2ui":
 		title := truncateText(cmp.Or(strings.TrimSpace(w.Title), "Interactive View"), 120)
 		dataMap, _ := w.Data.(map[string]any)
-		_, hasInputs := extractA2UIActionButtons(dataMap)
+		_, hasInputs := uidsl.ExtractA2UIActionButtons(dataMap)
 		desc := strings.TrimSpace(w.Summary)
 		if desc == "" {
-			desc = summarizeA2UISurface(dataMap)
+			desc = uidsl.SummarizeA2UISurface(dataMap)
 		}
 		if hasInputs {
 			note := "Interactive view — open in Fleet Console to view and interact."
@@ -1316,7 +1319,7 @@ func extractDiscordChoiceButtons(msgID int64, widgets []WidgetPayload) []map[str
 			}
 		case "a2ui":
 			dataMap, _ := w.Data.(map[string]any)
-			btns, hasInputs := extractA2UIActionButtons(dataMap)
+			btns, hasInputs := uidsl.ExtractA2UIActionButtons(dataMap)
 			if hasInputs || len(btns) == 0 || len(btns) > 4 {
 				continue
 			}
@@ -1749,7 +1752,7 @@ func shouldSilentMirror(cfg DiscordConfig, proactive EventProactiveConfig, opts 
 	if opts.ProactiveDecision == "quiet_prep" || opts.ProactiveDecision == "fyi" {
 		return true
 	}
-	if opts.TriggerSource == "heartbeat" {
+	if opts.TriggerSource == "heartbeat" || opts.TriggerSource == "event_digest" {
 		return proactive.DigestPing == nil || !*proactive.DigestPing
 	}
 	if opts.TriggerSource == "web" || opts.TriggerSource == "chat" || opts.TriggerSource == "approval" || opts.TriggerSource == "" {
@@ -1841,10 +1844,15 @@ func (e *Engine) mirrorWebUserPrompt(ctx context.Context, tok, fleetChID, discCh
 	if silent {
 		payload["flags"] = discordFlagSuppressNotifications
 	}
-	if msgID, err := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload); err == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(fleetChID, discChannelID, msgID)
+	msgID, err := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload)
+	if err != nil {
+		e.log().Warn("discord mirror web user prompt failed", "channel_id", fleetChID, "err", err)
+		return
+	}
+	if msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetChID, discChannelID, msgID), "channel_id", fleetChID)
 		if opts.UserMessageID > 0 {
-			_ = e.store.RecordExternalMessageRef("discord", msgID, opts.UserMessageID, fleetChID, opts.TopicID)
+			e.warnErr("record external message ref failed", e.store.RecordExternalMessageRef("discord", msgID, opts.UserMessageID, fleetChID, opts.TopicID), "channel_id", fleetChID)
 		}
 	}
 }
@@ -1896,7 +1904,7 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	switch opts.TriggerSource {
 	case "event_batch":
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
-	case "heartbeat", "agent_watch", "agent_handoff", "timer", "notify_job":
+	case "heartbeat", "event_digest", "agent_watch", "agent_handoff", "timer", "notify_job":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition"
@@ -1973,6 +1981,7 @@ func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, o
 		payload["components"] = components
 	}
 	_, err := e.discordClient().CreateMessage(ctx, tok, pingChannelID, payload)
+	e.warnErr("discord ping delivery failed", err, "channel_id", fleetChID, "ping_channel_id", pingChannelID)
 	return err == nil
 }
 
@@ -1996,10 +2005,15 @@ func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID,
 			}
 			chunkAtts = attachments
 		}
-		if msgID, pErr := e.sendDiscordMirrorChunk(ctx, api, tok, discChannelID, deepLink, payload, chunkAtts); pErr == nil && msgID != "" {
-			_ = e.store.SetDiscordCursor(fleetChID, discChannelID, msgID)
+		msgID, pErr := e.sendDiscordMirrorChunk(ctx, api, tok, discChannelID, deepLink, payload, chunkAtts)
+		if pErr != nil {
+			e.log().Warn("discord mirror chunk delivery failed", "channel_id", fleetChID, "chunk", i, "err", pErr)
+			continue
+		}
+		if msgID != "" {
+			e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetChID, discChannelID, msgID), "channel_id", fleetChID)
 			if assistantMsgID > 0 {
-				_ = e.store.RecordExternalMessageRef("discord", msgID, assistantMsgID, fleetChID, topicID)
+				e.warnErr("record external message ref failed", e.store.RecordExternalMessageRef("discord", msgID, assistantMsgID, fleetChID, topicID), "channel_id", fleetChID)
 			}
 		}
 	}
@@ -2023,10 +2037,11 @@ func (e *Engine) sendApprovalToDiscord(ctx context.Context, cfg Config, ch Chann
 	payload := buildApprovalDiscordPayload(apr, deepLink)
 	msgID, err := e.discordClient().CreateMessage(reqCtx, tok, discChannelID, payload)
 	if err != nil {
+		e.log().Warn("discord approval delivery failed", "channel_id", ch.ID, "approval_id", apr.ID, "err", err)
 		return false
 	}
 	if msgID != "" && discChannelID == cfg.Discord.Channels[ch.ID] {
-		_ = e.store.SetDiscordCursor(ch.ID, discChannelID, msgID)
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(ch.ID, discChannelID, msgID), "channel_id", ch.ID)
 	}
 	return true
 }
@@ -2072,10 +2087,11 @@ func (e *Engine) sendOutboxToDiscord(ctx context.Context, cfg Config, item Outbo
 	payload := buildOutboxDiscordPayload(item, deepLink)
 	msgID, err := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload)
 	if err != nil {
+		e.log().Warn("discord outbox delivery failed", "channel_id", item.ChannelID, "outbox_id", item.ID, "err", err)
 		return false
 	}
 	if msgID != "" && discChannelID == cfg.Discord.Channels[item.ChannelID] {
-		_ = e.store.SetDiscordCursor(item.ChannelID, discChannelID, msgID)
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(item.ChannelID, discChannelID, msgID), "channel_id", item.ChannelID)
 	}
 	return true
 }
@@ -2084,8 +2100,10 @@ func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, di
 	trimmed := strings.TrimSpace(content)
 	if strings.EqualFold(trimmed, "/new") || strings.EqualFold(trimmed, "/reset") {
 		if ch, err := e.resetChannelInternal(ctx, fleetCh, false, "discord"); err == nil {
-			if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, buildContextClearedDiscordPayload(ch, "discord", false)); pErr == nil && msgID != "" {
-				_ = e.store.SetDiscordCursor(ch.ID, discChannelID, msgID)
+			msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, buildContextClearedDiscordPayload(ch, "discord", false))
+			e.warnErr("discord context cleared reply failed", pErr, "channel_id", fleetCh)
+			if pErr == nil && msgID != "" {
+				e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(ch.ID, discChannelID, msgID), "channel_id", ch.ID)
 			}
 		}
 		return true
@@ -2170,8 +2188,10 @@ func (e *Engine) handleDiscordLocationCmd(ctx context.Context, tok, fleetCh, dis
 			}
 		}
 	}
-	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg}); pErr == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg})
+	e.warnErr("discord /loc reply failed", pErr, "channel_id", fleetCh)
+	if pErr == nil && msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, discChannelID, msgID), "channel_id", fleetCh)
 	}
 }
 
@@ -2192,8 +2212,10 @@ func (e *Engine) handleDiscordTopicsCmd(ctx context.Context, tok, fleetCh, discC
 		b.WriteString("Tip: start with `$slug` to continue a topic, `/new <prompt>` for a fresh one, `/done $slug` to close, or `/merge $src $dst` to combine.")
 		msg = b.String()
 	}
-	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg}); pErr == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": msg})
+	e.warnErr("discord /topics reply failed", pErr, "channel_id", fleetCh)
+	if pErr == nil && msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, discChannelID, msgID), "channel_id", fleetCh)
 	}
 }
 
@@ -2204,7 +2226,8 @@ func (e *Engine) handleDiscordDoneCmd(ctx context.Context, tok, fleetCh, discCha
 	}
 	topics, err := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
 	if err != nil || len(topics) == 0 {
-		_, _ = e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("No ongoing topics in `#%s`.", fleetCh)})
+		_, cErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("No ongoing topics in `#%s`.", fleetCh)})
+		e.warnErr("discord /done empty reply failed", cErr, "channel_id", fleetCh)
 		return
 	}
 	aliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
@@ -2215,15 +2238,18 @@ func (e *Engine) handleDiscordDoneCmd(ctx context.Context, tok, fleetCh, discCha
 		target = &topics[0]
 	}
 	if target == nil {
-		_, _ = e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("Topic %q not found in `#%s`.", arg, fleetCh)})
+		_, cErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": fmt.Sprintf("Topic %q not found in `#%s`.", arg, fleetCh)})
+		e.warnErr("discord /done not-found reply failed", cErr, "channel_id", fleetCh)
 		return
 	}
 	done := TopicStatusDone
 	if updated, uErr := e.UpdateChannelTopic(ctx, target.ID, TopicPatch{Status: &done}); uErr == nil {
-		if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{
+		msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{
 			"content": fmt.Sprintf("Marked `$%s` (%s) as done.", updated.Slug, updated.Title),
-		}); pErr == nil && msgID != "" {
-			_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+		})
+		e.warnErr("discord /done reply failed", pErr, "channel_id", fleetCh)
+		if pErr == nil && msgID != "" {
+			e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, discChannelID, msgID), "channel_id", fleetCh)
 		}
 	}
 }
@@ -2255,8 +2281,10 @@ func (e *Engine) handleDiscordMergeCmd(ctx context.Context, tok, fleetCh, discCh
 	} else {
 		outMsg = fmt.Sprintf("Merged `**$%s**` into `**$%s**` (%s).", src.Slug, merged.Slug, merged.Title)
 	}
-	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": outMsg}); pErr == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": outMsg})
+	e.warnErr("discord /merge reply failed", pErr, "channel_id", fleetCh)
+	if pErr == nil && msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, discChannelID, msgID), "channel_id", fleetCh)
 	}
 }
 
@@ -2365,8 +2393,10 @@ func (e *Engine) handleDiscordAutoApproveCmd(ctx context.Context, tok, fleetCh, 
 		return
 	}
 	payload := buildAutoApproveDiscordPayload(fleetCh, action, scope, view)
-	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload); pErr == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload)
+	e.warnErr("discord auto-approve reply failed", pErr, "channel_id", fleetCh)
+	if pErr == nil && msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, discChannelID, msgID), "channel_id", fleetCh)
 	}
 }
 
@@ -2451,8 +2481,10 @@ func (e *Engine) handleDiscordModelCmd(ctx context.Context, tok, fleetCh, discCh
 			payload = buildModelDiscordPayload(fleetCh, "Assistant Model Updated", fmt.Sprintf("Updated `%s` in `assistant.json`.", slot), 0x22C55E, view)
 		}
 	}
-	if msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload); pErr == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(fleetCh, discChannelID, msgID)
+	msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload)
+	e.warnErr("discord /model reply failed", pErr, "channel_id", fleetCh)
+	if pErr == nil && msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetCh, discChannelID, msgID), "channel_id", fleetCh)
 	}
 }
 
@@ -2493,8 +2525,10 @@ func (e *Engine) postDiscordContextCleared(ctx context.Context, cfg Config, ch C
 		return
 	}
 	payload := buildContextClearedDiscordPayload(ch, origin, clearHistory)
-	if msgID, pErr := e.discordClient().CreateMessage(postCtx, tok, discChannelID, payload); pErr == nil && msgID != "" {
-		_ = e.store.SetDiscordCursor(ch.ID, discChannelID, msgID)
+	msgID, pErr := e.discordClient().CreateMessage(postCtx, tok, discChannelID, payload)
+	e.warnErr("discord context cleared delivery failed", pErr, "channel_id", ch.ID)
+	if pErr == nil && msgID != "" {
+		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(ch.ID, discChannelID, msgID), "channel_id", ch.ID)
 	}
 }
 

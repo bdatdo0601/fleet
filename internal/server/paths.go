@@ -73,9 +73,15 @@ func resolvePathTargetDevice(fleet *core.Fleet, caller *registry.Device, request
 }
 
 func handleAgentPathsGet(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
 		dev := strings.TrimSpace(q.Get("device"))
+		if !core.IsAdmin(c) {
+			if dev != "" && dev != c.Name {
+				return &core.FleetError{Msg: fmt.Sprintf("%s cannot view paths on %s", c.Name, dev), Status: http.StatusForbidden}
+			}
+			dev = c.Name
+		}
 		list, err := fleet.Agents.ListPaths(dev, q.Get("q"))
 		if err != nil {
 			return err
@@ -109,7 +115,7 @@ func handleAgentPathsPost(fleet *core.Fleet) func(http.ResponseWriter, *http.Req
 			Path   string `json:"path"`
 			Repo   string `json:"repo"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		dev, err := resolvePathTargetDevice(fleet, c, req.Device, true)
@@ -158,7 +164,7 @@ func handleAgentPathsDelete(fleet *core.Fleet) func(http.ResponseWriter, *http.R
 				Device string `json:"device"`
 				Path   string `json:"path"`
 			}
-			if err := readJSONBody(r, &req); err != nil {
+			if err := readJSONBody(w, r, &req); err != nil {
 				return err
 			}
 			dev = cmp.Or(strings.TrimSpace(req.Device), dev)

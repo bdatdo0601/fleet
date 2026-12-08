@@ -195,84 +195,132 @@ func dnsBackoffDuration(failCount int) time.Duration {
 	return min(time.Second<<shift, dnsMaxBackoff)
 }
 
+type cachedRecordProvider struct {
+	endpoint   string
+	httpClient *http.Client
+	loadToken  func() string
+
+	mu          sync.Mutex
+	cached      DNSSnapshot
+	fetchedAt   time.Time
+	hasCached   bool
+	retryAfter  time.Time
+	failCount   int
+	lastErr     error
+	refreshing  bool
+	refreshDone chan struct{}
+}
+
+func (p *cachedRecordProvider) finishRefresh(snap DNSSnapshot, err error) (DNSSnapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		p.failCount++
+		p.retryAfter = time.Now().Add(dnsBackoffDuration(p.failCount))
+		p.lastErr = err
+	} else {
+		p.cached = snap
+		p.fetchedAt = time.Now()
+		p.hasCached = true
+		p.failCount = 0
+		p.retryAfter = time.Time{}
+		p.lastErr = nil
+	}
+	p.refreshing = false
+	if p.refreshDone != nil {
+		close(p.refreshDone)
+		p.refreshDone = nil
+	}
+	if err != nil {
+		if p.hasCached {
+			return p.cached, nil
+		}
+		return DNSSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func (p *cachedRecordProvider) fetchOnce(ctx context.Context) (DNSSnapshot, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpoint, nil)
+	if err != nil {
+		return p.finishRefresh(DNSSnapshot{}, err)
+	}
+	if tok := p.loadToken(); tok != "" {
+		req.Header.Set(HeaderEdgeToken, tok)
+		req.Header.Set(HeaderClientIP, "127.0.0.1")
+	}
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return p.finishRefresh(DNSSnapshot{}, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return p.finishRefresh(DNSSnapshot{}, fmt.Errorf("upstream DNS records HTTP %d", resp.StatusCode))
+	}
+	var snap DNSSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		return p.finishRefresh(DNSSnapshot{}, err)
+	}
+	return p.finishRefresh(snap, nil)
+}
+
+func (p *cachedRecordProvider) get(ctx context.Context) (DNSSnapshot, error) {
+	p.mu.Lock()
+	if p.hasCached {
+		snap := p.cached
+		shouldRefresh := time.Since(p.fetchedAt) >= dnsCacheTTL &&
+			!p.refreshing &&
+			(p.retryAfter.IsZero() || !time.Now().Before(p.retryAfter))
+		if shouldRefresh {
+			p.refreshing = true
+			p.refreshDone = make(chan struct{})
+			go func() {
+				bgCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				_, _ = p.fetchOnce(bgCtx)
+			}()
+		}
+		p.mu.Unlock()
+		return snap, nil
+	}
+	if !p.retryAfter.IsZero() && time.Now().Before(p.retryAfter) {
+		err := p.lastErr
+		p.mu.Unlock()
+		return DNSSnapshot{}, err
+	}
+	if p.refreshing {
+		done := p.refreshDone
+		p.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return DNSSnapshot{}, ctx.Err()
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.hasCached {
+			return p.cached, nil
+		}
+		return DNSSnapshot{}, p.lastErr
+	}
+	p.refreshing = true
+	p.refreshDone = make(chan struct{})
+	p.mu.Unlock()
+
+	return p.fetchOnce(ctx)
+}
+
 // NewCachedRecordProvider polls upstreamURL/v1/dns/records with TTL caching, failure backoff, and stale fallback.
 func NewCachedRecordProvider(upstreamURL, stateDir string, httpClient *http.Client) RecordProvider {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 3 * time.Second}
 	}
-	endpoint := strings.TrimRight(upstreamURL, "/") + "/v1/dns/records"
-	loadToken := newEdgeTokenLoader(stateDir)
-
-	var mu sync.Mutex
-	var cached DNSSnapshot
-	var fetchedAt time.Time
-	var hasCached bool
-	var retryAfter time.Time
-	var failCount int
-	var lastErr error
-
-	recordFailure := func(err error) (DNSSnapshot, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		failCount++
-		retryAfter = time.Now().Add(dnsBackoffDuration(failCount))
-		lastErr = err
-		if hasCached {
-			return cached, nil
-		}
-		return DNSSnapshot{}, err
+	p := &cachedRecordProvider{
+		endpoint:   strings.TrimRight(upstreamURL, "/") + "/v1/dns/records",
+		httpClient: httpClient,
+		loadToken:  newEdgeTokenLoader(stateDir),
 	}
-
-	return func(ctx context.Context) (DNSSnapshot, error) {
-		mu.Lock()
-		if hasCached && time.Since(fetchedAt) < dnsCacheTTL {
-			snap := cached
-			mu.Unlock()
-			return snap, nil
-		}
-		if !retryAfter.IsZero() && time.Now().Before(retryAfter) {
-			snap := cached
-			cachedOK := hasCached
-			err := lastErr
-			mu.Unlock()
-			if cachedOK {
-				return snap, nil
-			}
-			return DNSSnapshot{}, err
-		}
-		mu.Unlock()
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return DNSSnapshot{}, err
-		}
-		if tok := loadToken(); tok != "" {
-			req.Header.Set(HeaderEdgeToken, tok)
-			req.Header.Set(HeaderClientIP, "127.0.0.1")
-		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			return recordFailure(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			return recordFailure(fmt.Errorf("upstream DNS records HTTP %d", resp.StatusCode))
-		}
-		var snap DNSSnapshot
-		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-			return recordFailure(err)
-		}
-
-		mu.Lock()
-		cached = snap
-		fetchedAt = time.Now()
-		hasCached = true
-		failCount = 0
-		retryAfter = time.Time{}
-		lastErr = nil
-		mu.Unlock()
-		return snap, nil
-	}
+	return p.get
 }
 
 // EdgeOpts configures the root-owned `fleet edge` HTTPS + DNS daemon.

@@ -1,10 +1,9 @@
-package assistant
+package uidsl
 
 import (
 	"cmp"
 	"fmt"
 	"maps"
-	"net/http"
 	"strconv"
 	"strings"
 	"unicode"
@@ -119,7 +118,7 @@ func (b *uiGraphBuilder) buildSurface(rootID, title, summary string) (WidgetPayl
 	if len(b.dataModel) > 0 {
 		args["data_model"] = b.dataModel
 	}
-	return buildRenderA2UIPayload(args)
+	return BuildRenderA2UIPayload(args)
 }
 
 func stringSliceToAny(in []string) []any {
@@ -171,14 +170,15 @@ func buildActionButtonsRow(b *uiGraphBuilder, rawActions []any) (string, bool) {
 	return b.addRow(btnIDs), true
 }
 
-func buildAskFormPayload(args map[string]any) (WidgetPayload, error) {
+// BuildAskFormPayload compiles an ask_form schema into a validated A2UI WidgetPayload.
+func BuildAskFormPayload(args map[string]any) (WidgetPayload, error) {
 	title := strArg(args, "title")
 	if title == "" {
-		return WidgetPayload{}, newErr("ask_form requires a non-empty title", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("ask_form requires a non-empty title")
 	}
 	rawFields, ok := args["fields"].([]any)
 	if !ok || len(rawFields) == 0 {
-		return WidgetPayload{}, newErr("ask_form requires a non-empty fields array", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("ask_form requires a non-empty fields array")
 	}
 	b := newUIGraphBuilder()
 	var children []string
@@ -189,7 +189,7 @@ func buildAskFormPayload(args map[string]any) (WidgetPayload, error) {
 	for i, item := range rawFields {
 		fm, ok := item.(map[string]any)
 		if !ok {
-			return WidgetPayload{}, newErr(fmt.Sprintf("ask_form fields[%d] must be an object", i), http.StatusBadRequest)
+			return WidgetPayload{}, newErr(fmt.Sprintf("ask_form fields[%d] must be an object", i))
 		}
 		cid, name, err := compileFormFieldMap(b, fm, i)
 		if err != nil {
@@ -227,7 +227,7 @@ func buildAskFormPayload(args map[string]any) (WidgetPayload, error) {
 func compileFormFieldMap(b *uiGraphBuilder, fm map[string]any, idx int) (string, string, error) {
 	name := normalizeFieldSlug(firstNonEmptyString(fm, "name", "id", "key"))
 	if name == "" {
-		return "", "", newErr(fmt.Sprintf("ask_form fields[%d] requires a non-empty name", idx), http.StatusBadRequest)
+		return "", "", newErr(fmt.Sprintf("ask_form fields[%d] requires a non-empty name", idx))
 	}
 	label := cmp.Or(strArg(fm, "label"), name)
 	ftype := strings.ToLower(cmp.Or(strArg(fm, "type"), "text"))
@@ -258,7 +258,7 @@ func compileFormFieldMap(b *uiGraphBuilder, fm map[string]any, idx int) (string,
 	case "select", "choice", "radio", "multiselect", "multi_select", "choices":
 		opts, ok := fm["options"].([]any)
 		if !ok || len(opts) == 0 {
-			return "", "", newErr(fmt.Sprintf("ask_form field %q (%s) requires non-empty options", name, ftype), http.StatusBadRequest)
+			return "", "", newErr(fmt.Sprintf("ask_form field %q (%s) requires non-empty options", name, ftype))
 		}
 		multi := ftype == "multiselect" || ftype == "multi_select" || ftype == "choices"
 		variant := "singleSelection"
@@ -303,7 +303,7 @@ func compileFormFieldMap(b *uiGraphBuilder, fm map[string]any, idx int) (string,
 		}, name), name, nil
 
 	default:
-		return "", "", newErr(fmt.Sprintf("unsupported ask_form field type %q on %q", ftype, name), http.StatusBadRequest)
+		return "", "", newErr(fmt.Sprintf("unsupported ask_form field type %q on %q", ftype, name))
 	}
 }
 
@@ -328,10 +328,11 @@ func numOrDefault(raw any, fallback float64) float64 {
 	}
 }
 
-func buildRenderTablePayload(args map[string]any) (WidgetPayload, error) {
+// BuildRenderTablePayload compiles a render_table schema into a validated A2UI WidgetPayload.
+func BuildRenderTablePayload(args map[string]any) (WidgetPayload, error) {
 	cols, ok := args["columns"].([]any)
 	if !ok || len(cols) == 0 {
-		return WidgetPayload{}, newErr("render_table requires a non-empty columns array", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("render_table requires a non-empty columns array")
 	}
 	rows, _ := args["rows"].([]any)
 	if rows == nil {
@@ -358,11 +359,12 @@ func buildRenderTablePayload(args map[string]any) (WidgetPayload, error) {
 	return b.buildSurface(rootID, title, summary)
 }
 
-func buildRenderDashboardPayload(args map[string]any) (WidgetPayload, error) {
+// BuildRenderDashboardPayload compiles a render_dashboard schema into a validated A2UI WidgetPayload.
+func BuildRenderDashboardPayload(args map[string]any) (WidgetPayload, error) {
 	rawMetrics, _ := args["metrics"].([]any)
 	rawSections, _ := args["sections"].([]any)
 	if len(rawMetrics) == 0 && len(rawSections) == 0 {
-		return WidgetPayload{}, newErr("render_dashboard requires metrics or sections", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("render_dashboard requires metrics or sections")
 	}
 	title := cmp.Or(strArg(args, "title"), "Dashboard")
 	b := newUIGraphBuilder()
@@ -587,7 +589,7 @@ func scanDSLStep(src string, i, line int) (dslToken, int, int, bool, error) {
 		}
 		return dslToken{kind: dslTokIdent, val: src[i:j], line: line}, j, line, true, nil
 	}
-	return dslToken{}, 0, line, false, newErr(fmt.Sprintf("unexpected character %q in UI DSL on line %d", ch, line), http.StatusBadRequest)
+	return dslToken{}, 0, line, false, newErr(fmt.Sprintf("unexpected character %q in UI DSL on line %d", ch, line))
 }
 
 func dslPunctToken(ch byte, line int) (dslToken, bool) {
@@ -644,12 +646,12 @@ func scanDSLString(src string, start, line int) (string, int, error) {
 			continue
 		}
 		if ch == '\n' {
-			return "", 0, newErr(fmt.Sprintf("unterminated string literal in UI DSL on line %d", line), http.StatusBadRequest)
+			return "", 0, newErr(fmt.Sprintf("unterminated string literal in UI DSL on line %d", line))
 		}
 		out.WriteByte(ch)
 		i++
 	}
-	return "", 0, newErr(fmt.Sprintf("unterminated string literal in UI DSL on line %d", line), http.StatusBadRequest)
+	return "", 0, newErr(fmt.Sprintf("unterminated string literal in UI DSL on line %d", line))
 }
 
 func scanDSLNumber(src string, start int) (string, int) {
@@ -765,7 +767,7 @@ func (p *dslParser) parseProgram() ([]dslStmt, error) {
 		}
 		stmts = append(stmts, dslStmt{assign: assign, expr: expr})
 		if p.peek().kind != dslTokEOF && p.peek().kind != dslTokNewline && p.peek().kind != dslTokSemi {
-			return nil, newErr(fmt.Sprintf("unexpected token %q on line %d in UI DSL", p.peek().val, p.peek().line), http.StatusBadRequest)
+			return nil, newErr(fmt.Sprintf("unexpected token %q on line %d in UI DSL", p.peek().val, p.peek().line))
 		}
 	}
 	return stmts, nil
@@ -781,7 +783,7 @@ func (p *dslParser) parseExpr() (dslExpr, error) {
 		p.next()
 		f, err := strconv.ParseFloat(tok.val, 64)
 		if err != nil {
-			return nil, newErr(fmt.Sprintf("invalid number %q on line %d", tok.val, tok.line), http.StatusBadRequest)
+			return nil, newErr(fmt.Sprintf("invalid number %q on line %d", tok.val, tok.line))
 		}
 		return dslLiteralExpr{val: f}, nil
 	case dslTokLBracket:
@@ -804,7 +806,7 @@ func (p *dslParser) parseExpr() (dslExpr, error) {
 			return dslIdentExpr{name: tok.val}, nil
 		}
 	default:
-		return nil, newErr(fmt.Sprintf("unexpected token on line %d in UI DSL", tok.line), http.StatusBadRequest)
+		return nil, newErr(fmt.Sprintf("unexpected token on line %d in UI DSL", tok.line))
 	}
 }
 
@@ -818,7 +820,7 @@ func (p *dslParser) parseList() (dslExpr, error) {
 			return dslListExpr{items: items}, nil
 		}
 		if p.peek().kind == dslTokEOF {
-			return nil, newErr("unterminated list '[' in UI DSL", http.StatusBadRequest)
+			return nil, newErr("unterminated list '[' in UI DSL")
 		}
 		expr, err := p.parseExpr()
 		if err != nil {
@@ -842,14 +844,14 @@ func (p *dslParser) parseMap() (dslExpr, error) {
 			return dslMapExpr{entries: entries}, nil
 		}
 		if p.peek().kind == dslTokEOF {
-			return nil, newErr("unterminated map '{' in UI DSL", http.StatusBadRequest)
+			return nil, newErr("unterminated map '{' in UI DSL")
 		}
 		kt := p.next()
 		if kt.kind != dslTokString && kt.kind != dslTokIdent {
-			return nil, newErr(fmt.Sprintf("expected map key on line %d in UI DSL", kt.line), http.StatusBadRequest)
+			return nil, newErr(fmt.Sprintf("expected map key on line %d in UI DSL", kt.line))
 		}
 		if p.peek().kind != dslTokColon {
-			return nil, newErr(fmt.Sprintf("expected ':' after map key %q on line %d", kt.val, kt.line), http.StatusBadRequest)
+			return nil, newErr(fmt.Sprintf("expected ':' after map key %q on line %d", kt.val, kt.line))
 		}
 		p.next()
 		val, err := p.parseExpr()
@@ -874,7 +876,7 @@ func (p *dslParser) parseCall(name string) (dslExpr, error) {
 			return call, nil
 		}
 		if p.peek().kind == dslTokEOF {
-			return nil, newErr(fmt.Sprintf("unterminated call %s(...) in UI DSL", name), http.StatusBadRequest)
+			return nil, newErr(fmt.Sprintf("unterminated call %s(...) in UI DSL", name))
 		}
 		if p.peek().kind == dslTokIdent && p.peekAt(1).kind == dslTokEqual {
 			k := p.next().val
@@ -908,10 +910,11 @@ type dslTabSpec struct {
 	child string
 }
 
-func compileUIDSL(dsl, title, summary string) (WidgetPayload, error) {
+// CompileUIDSL parses and compiles OpenUI-style compact DSL source into a validated A2UI WidgetPayload.
+func CompileUIDSL(dsl, title, summary string) (WidgetPayload, error) {
 	trimmed := strings.TrimSpace(dsl)
 	if trimmed == "" {
-		return WidgetPayload{}, newErr("UI DSL source is empty", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("UI DSL source is empty")
 	}
 	toks, err := tokenizeUIDSL(trimmed)
 	if err != nil {
@@ -922,7 +925,7 @@ func compileUIDSL(dsl, title, summary string) (WidgetPayload, error) {
 		return WidgetPayload{}, err
 	}
 	if len(stmts) == 0 {
-		return WidgetPayload{}, newErr("UI DSL produced no statements", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("UI DSL produced no statements")
 	}
 	c := &dslCompiler{
 		b:    newUIGraphBuilder(),
@@ -944,7 +947,7 @@ func compileUIDSL(dsl, title, summary string) (WidgetPayload, error) {
 	}
 	rootID, ok := lastVal.(string)
 	if !ok || strings.TrimSpace(rootID) == "" {
-		return WidgetPayload{}, newErr("UI DSL root expression must resolve to a component", http.StatusBadRequest)
+		return WidgetPayload{}, newErr("UI DSL root expression must resolve to a component")
 	}
 	return c.b.buildSurface(rootID, cmp.Or(title, "Interactive View"), summary)
 }
@@ -957,7 +960,7 @@ func (c *dslCompiler) eval(expr dslExpr) (any, error) {
 		if v, ok := c.vars[e.name]; ok {
 			return v, nil
 		}
-		return nil, newErr(fmt.Sprintf("undefined identifier %q in UI DSL", e.name), http.StatusBadRequest)
+		return nil, newErr(fmt.Sprintf("undefined identifier %q in UI DSL", e.name))
 	case dslListExpr:
 		out := make([]any, 0, len(e.items))
 		for _, item := range e.items {
@@ -981,7 +984,7 @@ func (c *dslCompiler) eval(expr dslExpr) (any, error) {
 	case dslCallExpr:
 		return c.evalCall(e)
 	default:
-		return nil, newErr("unsupported UI DSL expression", http.StatusBadRequest)
+		return nil, newErr("unsupported UI DSL expression")
 	}
 }
 
@@ -1043,7 +1046,7 @@ func (c *dslCompiler) buildComponent(name string, pos []any, named map[string]an
 	case "form":
 		return c.buildForm(pos, named)
 	default:
-		return nil, newErr(fmt.Sprintf("unsupported UI DSL component %q", name), http.StatusBadRequest)
+		return nil, newErr(fmt.Sprintf("unsupported UI DSL component %q", name))
 	}
 }
 
@@ -1074,7 +1077,7 @@ func dslChildList(raw any) ([]string, error) {
 	switch v := raw.(type) {
 	case string:
 		if strings.TrimSpace(v) == "" {
-			return nil, newErr("empty child component ID in UI DSL", http.StatusBadRequest)
+			return nil, newErr("empty child component ID in UI DSL")
 		}
 		return []string{v}, nil
 	case []any:
@@ -1082,13 +1085,13 @@ func dslChildList(raw any) ([]string, error) {
 		for _, item := range v {
 			s, ok := item.(string)
 			if !ok || strings.TrimSpace(s) == "" {
-				return nil, newErr("children list must contain component expressions", http.StatusBadRequest)
+				return nil, newErr("children list must contain component expressions")
 			}
 			out = append(out, s)
 		}
 		return out, nil
 	default:
-		return nil, newErr("expected component or list of components in UI DSL", http.StatusBadRequest)
+		return nil, newErr("expected component or list of components in UI DSL")
 	}
 }
 
@@ -1110,7 +1113,7 @@ func (c *dslCompiler) buildContainer(name string, pos []any, named map[string]an
 func (c *dslCompiler) buildCard(pos []any, named map[string]any) (string, error) {
 	raw := dslPosOrNamed(pos, 0, named, "children", "child")
 	if raw == nil {
-		return "", newErr("Card requires child components", http.StatusBadRequest)
+		return "", newErr("Card requires child components")
 	}
 	children, err := dslChildList(raw)
 	if err != nil {
@@ -1123,7 +1126,7 @@ func (c *dslCompiler) buildTab(pos []any, named map[string]any) (dslTabSpec, err
 	tabTitle := dslStr(dslPosOrNamed(pos, 0, named, "title", "label"))
 	rawChild := dslPosOrNamed(pos, 1, named, "child", "children")
 	if tabTitle == "" || rawChild == nil {
-		return dslTabSpec{}, newErr("Tab(title, child) requires a title and child", http.StatusBadRequest)
+		return dslTabSpec{}, newErr("Tab(title, child) requires a title and child")
 	}
 	children, err := dslChildList(rawChild)
 	if err != nil {
@@ -1140,13 +1143,13 @@ func (c *dslCompiler) buildTabs(pos []any, named map[string]any) (string, error)
 	raw := dslPosOrNamed(pos, 0, named, "tabs", "tabitems")
 	list, ok := raw.([]any)
 	if !ok || len(list) == 0 {
-		return "", newErr("Tabs([...]) requires a non-empty list of Tab(...)", http.StatusBadRequest)
+		return "", newErr("Tabs([...]) requires a non-empty list of Tab(...)")
 	}
 	tabItems := make([]any, 0, len(list))
 	for _, item := range list {
 		tab, ok := item.(dslTabSpec)
 		if !ok {
-			return "", newErr("Tabs items must be created with Tab(title, child)", http.StatusBadRequest)
+			return "", newErr("Tabs items must be created with Tab(title, child)")
 		}
 		tabItems = append(tabItems, map[string]any{"title": tab.title, "child": tab.child})
 	}
@@ -1191,7 +1194,7 @@ func (c *dslCompiler) buildMetric(pos []any, named map[string]any) string {
 func (c *dslCompiler) buildKeyValue(pos []any, named map[string]any) (string, error) {
 	items := dslPosOrNamed(pos, 0, named, "items")
 	if items == nil {
-		return "", newErr("KeyValue requires items", http.StatusBadRequest)
+		return "", newErr("KeyValue requires items")
 	}
 	return c.b.add("KeyValue", map[string]any{"items": items}), nil
 }
@@ -1199,7 +1202,7 @@ func (c *dslCompiler) buildKeyValue(pos []any, named map[string]any) (string, er
 func (c *dslCompiler) buildTable(pos []any, named map[string]any) (string, error) {
 	cols, ok := dslPosOrNamed(pos, 0, named, "columns").([]any)
 	if !ok || len(cols) == 0 {
-		return "", newErr("Table requires non-empty columns", http.StatusBadRequest)
+		return "", newErr("Table requires non-empty columns")
 	}
 	rows, _ := dslPosOrNamed(pos, 1, named, "rows").([]any)
 	if rows == nil {
@@ -1215,7 +1218,7 @@ func (c *dslCompiler) buildTable(pos []any, named map[string]any) (string, error
 func (c *dslCompiler) buildTextField(name string, pos []any, named map[string]any) (string, error) {
 	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
 	if field == "" {
-		return "", newErr(name+" requires a field name", http.StatusBadRequest)
+		return "", newErr(name + " requires a field name")
 	}
 	variant := cmp.Or(dslStr(named["variant"]), "shortText")
 	if name == "textarea" || name == "text_area" {
@@ -1237,7 +1240,7 @@ func (c *dslCompiler) buildChoicePicker(name string, pos []any, named map[string
 	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
 	opts, ok := dslPosOrNamed(pos, 1, named, "options").([]any)
 	if field == "" || !ok || len(opts) == 0 {
-		return "", newErr(name+" requires field name and non-empty options", http.StatusBadRequest)
+		return "", newErr(name + " requires field name and non-empty options")
 	}
 	multi := name == "multiselect" || name == "multi_select" || boolArg(named, "multiple")
 	variant := "singleSelection"
@@ -1259,7 +1262,7 @@ func (c *dslCompiler) buildChoicePicker(name string, pos []any, named map[string
 func (c *dslCompiler) buildCheckBox(pos []any, named map[string]any) (string, error) {
 	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
 	if field == "" {
-		return "", newErr("CheckBox requires a field name", http.StatusBadRequest)
+		return "", newErr("CheckBox requires a field name")
 	}
 	setFieldDefault(c.b.dataModel, field, named["default"], false)
 	return c.b.add("CheckBox", map[string]any{
@@ -1271,7 +1274,7 @@ func (c *dslCompiler) buildCheckBox(pos []any, named map[string]any) (string, er
 func (c *dslCompiler) buildSlider(pos []any, named map[string]any) (string, error) {
 	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
 	if field == "" {
-		return "", newErr("Slider requires a field name", http.StatusBadRequest)
+		return "", newErr("Slider requires a field name")
 	}
 	minVal := numOrDefault(dslPosOrNamed(pos, 1, named, "min"), 0)
 	maxVal := numOrDefault(dslPosOrNamed(pos, 2, named, "max"), 100)
@@ -1289,7 +1292,7 @@ func (c *dslCompiler) buildSlider(pos []any, named map[string]any) (string, erro
 func (c *dslCompiler) buildDateInput(name string, pos []any, named map[string]any) (string, error) {
 	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
 	if field == "" {
-		return "", newErr(name+" requires a field name", http.StatusBadRequest)
+		return "", newErr(name + " requires a field name")
 	}
 	setFieldDefault(c.b.dataModel, field, named["default"], "")
 	enableTime := strings.Contains(name, "datetime") || boolArg(named, "time") || boolArg(named, "enabletime")
@@ -1304,7 +1307,7 @@ func (c *dslCompiler) buildDateInput(name string, pos []any, named map[string]an
 func (c *dslCompiler) buildButton(pos []any, named map[string]any) (string, error) {
 	label := dslStr(dslPosOrNamed(pos, 0, named, "label", "text"))
 	if label == "" {
-		return "", newErr("Button requires a label", http.StatusBadRequest)
+		return "", newErr("Button requires a label")
 	}
 	props := map[string]any{
 		"label":   label,
@@ -1338,7 +1341,7 @@ func (c *dslCompiler) buildForm(pos []any, named map[string]any) (string, error)
 	title := dslStr(dslPosOrNamed(pos, 0, named, "title"))
 	rawFields := dslPosOrNamed(pos, 1, named, "fields", "children")
 	if rawFields == nil {
-		return "", newErr("Form requires field components", http.StatusBadRequest)
+		return "", newErr("Form requires field components")
 	}
 	children, err := dslChildList(rawFields)
 	if err != nil {

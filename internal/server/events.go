@@ -68,7 +68,7 @@ func registerEventRoutes(
 			Summary     string         `json:"summary"`
 			Payload     map[string]any `json:"payload"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		title := strings.TrimSpace(req.Title)
@@ -115,50 +115,65 @@ func registerEventRoutes(
 	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet)))
 }
 
+func serveEventSSE(
+	w http.ResponseWriter,
+	r *http.Request,
+	c *registry.Device,
+	sub <-chan events.Event,
+	keepaliveInterval time.Duration,
+) error {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return &core.FleetError{Msg: "streaming unsupported", Status: http.StatusInternalServerError}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := fmt.Fprintf(w, "event: ready\ndata: {}\n\n"); err != nil {
+		return nil
+	}
+	flusher.Flush()
+
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return nil
+		case <-keepalive.C:
+			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
+				return nil
+			}
+			flusher.Flush()
+		case ev, open := <-sub:
+			if !open {
+				return nil
+			}
+			if !core.IsAdmin(c) && ev.Source != "device:"+c.Name {
+				continue
+			}
+			b, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: event\ndata: %s\n\n", b); err != nil {
+				return nil
+			}
+			flusher.Flush()
+		}
+	}
+}
+
 func handleEventSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			return &core.FleetError{Msg: "streaming unsupported", Status: http.StatusInternalServerError}
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-
 		sub := fleet.Events.Subscribe()
 		defer fleet.Events.Unsubscribe(sub)
-
-		_, _ = fmt.Fprintf(w, "event: ready\ndata: {}\n\n")
-		flusher.Flush()
-
-		keepalive := time.NewTicker(25 * time.Second)
-		defer keepalive.Stop()
-		for {
-			select {
-			case <-r.Context().Done():
-				return nil
-			case <-keepalive.C:
-				_, _ = fmt.Fprintf(w, ": keepalive\n\n")
-				flusher.Flush()
-			case ev, open := <-sub:
-				if !open {
-					return nil
-				}
-				if !core.IsAdmin(c) && ev.Source != "device:"+c.Name {
-					continue
-				}
-				b, err := json.Marshal(ev)
-				if err != nil {
-					continue
-				}
-				_, _ = fmt.Fprintf(w, "event: event\ndata: %s\n\n", b)
-				flusher.Flush()
-			}
-		}
+		return serveEventSSE(w, r, c, sub, 25*time.Second)
 	}
 }

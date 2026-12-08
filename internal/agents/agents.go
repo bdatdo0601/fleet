@@ -156,17 +156,18 @@ CREATE TABLE IF NOT EXISTS agent_dispatch_state (
 );
 
 CREATE TABLE IF NOT EXISTS spawn_dedup (
-  key           TEXT PRIMARY KEY,
-  kind          TEXT NOT NULL,
-  session_id    TEXT NOT NULL DEFAULT '',
-  target_device TEXT NOT NULL,
-  harness       TEXT NOT NULL,
-  backend       TEXT NOT NULL DEFAULT '',
-  session_name  TEXT NOT NULL,
-  repo_path     TEXT NOT NULL DEFAULT '',
-  raw_id        TEXT NOT NULL DEFAULT '',
-  created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
+  key                  TEXT PRIMARY KEY,
+  kind                 TEXT NOT NULL,
+  session_id           TEXT NOT NULL DEFAULT '',
+  target_device        TEXT NOT NULL,
+  harness              TEXT NOT NULL,
+  backend              TEXT NOT NULL DEFAULT '',
+  session_name         TEXT NOT NULL,
+  repo_path            TEXT NOT NULL DEFAULT '',
+  raw_id               TEXT NOT NULL DEFAULT '',
+  allowed_devices_json TEXT NOT NULL DEFAULT '',
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_spawn_dedup_updated
   ON spawn_dedup(updated_at);
@@ -317,8 +318,8 @@ func (h *Hub) SetOnlineDevicesFn(fn func() map[string]bool) {
 	h.mu.Unlock()
 }
 
-func ensureSessionsColumn(db *sql.DB, colName, colDef string) error {
-	rows, err := db.Query("PRAGMA table_info(sessions)")
+func ensureTableColumn(db *sql.DB, tableName, colName, colDef string) error {
+	rows, err := db.Query("PRAGMA table_info(" + tableName + ")")
 	if err != nil {
 		return err
 	}
@@ -339,7 +340,7 @@ func ensureSessionsColumn(db *sql.DB, colName, colDef string) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	_, err = db.Exec("ALTER TABLE sessions ADD COLUMN " + colName + " " + colDef)
+	_, err = db.Exec("ALTER TABLE " + tableName + " ADD COLUMN " + colName + " " + colDef)
 	return err
 }
 
@@ -375,10 +376,14 @@ func Open(path string) (*Hub, error) {
 		{"rex_block", "TEXT NOT NULL DEFAULT ''"},
 		{"tmux_pane", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		if err := ensureSessionsColumn(db, col.name, col.def); err != nil {
+		if err := ensureTableColumn(db, "sessions", col.name, col.def); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
+	}
+	if err := ensureTableColumn(db, "spawn_dedup", "allowed_devices_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	// On fresh lighthouse startup, mark previously persisted nodes offline until they reconnect over WS.
 	_, _ = db.Exec("UPDATE nodes SET online = 0")
