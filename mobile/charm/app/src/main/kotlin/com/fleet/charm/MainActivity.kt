@@ -1,0 +1,86 @@
+package com.fleet.charm
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.core.content.ContextCompat
+
+class MainActivity : ComponentActivity() {
+    private lateinit var controller: CharmController
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            controller.onTap(hasAudioPermission = true, onNeedPermission = {})
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        controller = CharmController(applicationContext)
+
+        setContent {
+            val uiState by controller.uiState.collectAsState()
+            val haptic = LocalHapticFeedback.current
+
+            LaunchedEffect(uiState.state) {
+                val keepOn = when (uiState.state) {
+                    CharmState.CONNECTING,
+                    CharmState.LISTENING,
+                    CharmState.THINKING,
+                    CharmState.SPEAKING,
+                    -> true
+                    else -> false
+                }
+                if (keepOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            AvatarScreen(
+                uiState = uiState,
+                onTap = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    controller.onTap(hasAudioPermission = hasMic) {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onLongPress = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    controller.onLongPress()
+                },
+            )
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        controller.onForeground()
+    }
+
+    override fun onStop() {
+        controller.onBackground()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        controller.shutdown()
+        super.onDestroy()
+    }
+}

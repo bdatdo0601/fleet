@@ -179,8 +179,17 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 	}
 
 	// Post message and wait until worker persists reply.
-	if st, _, body := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, nil, ""); st != http.StatusAccepted {
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi","client_context":{"modality":"voice"}}`, nil, "")
+	if st != http.StatusAccepted {
 		t.Fatalf("POST message expected 202, got %d: %s", st, string(body))
+	}
+	var postResp struct {
+		Event struct {
+			PayloadJSON string `json:"payload_json"`
+		} `json:"event"`
+	}
+	if err := json.Unmarshal(body, &postResp); err != nil || !strings.Contains(postResp.Event.PayloadJSON, `"modality":"voice"`) {
+		t.Fatalf("expected voice modality in queued event payload, got %s (err=%v)", string(body), err)
 	}
 	deadline := time.Now().Add(4 * time.Second)
 	var gotReply bool
