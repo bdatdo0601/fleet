@@ -364,12 +364,80 @@ export function canMergeTopics(source, target) {
   if (!source || !target || !source.id || !target.id || source.id === target.id) {
     return false;
   }
+  if (source.channel_id && target.channel_id && source.channel_id !== target.channel_id) {
+    return false;
+  }
   const sBusy = source.attention_state === "running";
   const tBusy = target.attention_state === "running";
   if (sBusy && tBusy) {
     return false;
   }
   return true;
+}
+
+/**
+ * Replace a single channel's snapshot inside the aggregated cross-channel topics array.
+ */
+export function mergeChannelTopicsSnapshot(allTopics, channelID, channelTopics) {
+  const ch = String(channelID || "").trim();
+  const kept = (Array.isArray(allTopics) ? allTopics : []).filter(
+    (t) => t && String(t.channel_id || "").trim() !== ch,
+  );
+  const next = (Array.isArray(channelTopics) ? channelTopics : [])
+    .filter(Boolean)
+    .map((t) => (t.channel_id ? t : { ...t, channel_id: ch }));
+  return [...kept, ...next];
+}
+
+/**
+ * Collect ordered per-channel summary chips from an aggregated topic list.
+ */
+export function collectDrawerChannelChips(topics, activeChannel = "") {
+  const active = String(activeChannel || "").trim();
+  const byCh = new Map();
+  for (const t of Array.isArray(topics) ? topics : []) {
+    if (!t) {
+      continue;
+    }
+    const ch = String(t.channel_id || "").trim();
+    if (!ch || ch === "events") {
+      continue;
+    }
+    let rec = byCh.get(ch);
+    if (!rec) {
+      rec = { channel: ch, ongoingCount: 0, hasNeeds: false, hasRunning: false, totalCount: 0 };
+      byCh.set(ch, rec);
+    }
+    rec.totalCount += 1;
+    if (t.status === "ongoing" || !t.status) {
+      rec.ongoingCount += 1;
+      if (t.attention_state === "needs_user") {
+        rec.hasNeeds = true;
+      }
+      if (t.attention_state === "running" || t.attention_state === "queued") {
+        rec.hasRunning = true;
+      }
+    }
+  }
+  const list = Array.from(byCh.values());
+  list.sort((a, b) => {
+    const aActive = a.channel === active ? 0 : 1;
+    const bActive = b.channel === active ? 0 : 1;
+    if (aActive !== bActive) {
+      return aActive - bActive;
+    }
+    if (a.hasNeeds !== b.hasNeeds) {
+      return a.hasNeeds ? -1 : 1;
+    }
+    if (a.hasRunning !== b.hasRunning) {
+      return a.hasRunning ? -1 : 1;
+    }
+    if (a.ongoingCount !== b.ongoingCount) {
+      return b.ongoingCount - a.ongoingCount;
+    }
+    return a.channel.localeCompare(b.channel);
+  });
+  return list;
 }
 
 /**
@@ -411,6 +479,7 @@ export function createTopicsDrawer({
   let isOpen = false;
   let showArchived = false;
   let filterText = "";
+  let channelFilter = "all";
   let currentChannel = "general";
   let currentTopics = [];
   let currentFocusedID = "";
@@ -420,6 +489,7 @@ export function createTopicsDrawer({
   let sessionsBadge = { count: 0, tone: "none" };
   let activeTab = sessionsPane && (hideTopicsTab || initialTab === "sessions") ? "sessions" : "topics";
 
+  const channelChipsEl = el("div", { className: "chips-row topics-channel-chips hidden" });
   const searchIn = el("input", {
     type: "search",
     className: "topics-search",
@@ -427,7 +497,7 @@ export function createTopicsDrawer({
     "aria-label": "Filter topics",
   });
   const titleEl = el("strong", { text: "Topics" });
-  const filterWrapEl = el("div", { className: "topics-drawer-filter" }, searchIn);
+  const filterWrapEl = el("div", { className: "topics-drawer-filter" }, channelChipsEl, searchIn);
   const bodyEl = el("div", { className: "topics-drawer-body" });
   const backdrop = el("div", {
     className: "topics-drawer-backdrop hidden",
@@ -590,8 +660,10 @@ export function createTopicsDrawer({
     sessionsPane ? sessionsPane.rootEl : null,
   );
 
-  const renderCard = (t) => {
-    const isFocused = currentFocusedID === t.id;
+  const renderCard = (t, hasMultipleChannels = false) => {
+    const topicChannel = String(t.channel_id || "").trim();
+    const isOtherChannel = Boolean(topicChannel && currentChannel && topicChannel !== currentChannel);
+    const isFocused = Boolean(currentFocusedID && currentFocusedID === t.id && !isOtherChannel);
     const isArchived = t.status === "archived" || t.status === "done";
     const statusText = formatTopicStatusText(t);
     const modelText = t.model ? (t.model === "auto" ? "Auto" : String(t.model).split("/").pop()) : "";
@@ -601,9 +673,12 @@ export function createTopicsDrawer({
       el("button", {
         type: "button",
         className: `btn btn-sm${isFocused ? " btn-primary" : ""}`,
-        text: isFocused ? "Focused" : "Focus",
+        text: isOtherChannel ? "Open" : isFocused ? "Focused" : "Focus",
+        title: isOtherChannel ? `Switch to #${topicChannel} and focus this topic` : "",
         onclick: () => {
-          onFocusTopic && onFocusTopic(isFocused ? "" : t.id);
+          if (onFocusTopic) {
+            onFocusTopic(isFocused ? "" : t.id, isFocused ? null : t);
+          }
         },
       }),
     );
@@ -613,7 +688,7 @@ export function createTopicsDrawer({
           type: "button",
           className: "btn btn-sm btn-danger",
           text: "Stop",
-          onclick: () => onStopTopic && onStopTopic(t.id),
+          onclick: () => onStopTopic && onStopTopic(t.id, t),
         }),
       );
     }
@@ -760,7 +835,7 @@ export function createTopicsDrawer({
         "div",
         {
           className: "topic-card-main",
-          onclick: () => onFocusTopic && onFocusTopic(t.id),
+          onclick: () => onFocusTopic && onFocusTopic(t.id, t),
         },
         el(
           "div",
@@ -773,6 +848,12 @@ export function createTopicsDrawer({
         el(
           "div",
           { className: "topic-card-meta small muted" },
+          topicChannel && (hasMultipleChannels || isOtherChannel)
+            ? el("span", {
+                className: `topic-channel-tag${isOtherChannel ? " topic-channel-tag-other" : ""}`,
+                text: `#${topicChannel}`,
+              })
+            : null,
           el("code", { className: "inline-code", text: `$${t.slug}` }),
           statusText ? el("span", { text: ` · ${statusText}` }) : null,
           modelText ? el("span", { className: "mono", text: ` · ${modelText}` }) : null,
@@ -829,30 +910,93 @@ export function createTopicsDrawer({
     return card;
   };
 
-  const render = () => {
-    titleEl.textContent = `Topics · #${currentChannel}`;
-    clear(bodyEl);
-    const allBtn = el(
-      "button",
-      {
+  const renderChannelChips = (channelChips) => {
+    clear(channelChipsEl);
+    if (channelChips.length <= 1) {
+      channelChipsEl.classList.add("hidden");
+      return;
+    }
+    channelChipsEl.classList.remove("hidden");
+    const totalOngoing = channelChips.reduce((sum, c) => sum + c.ongoingCount, 0);
+    channelChipsEl.appendChild(
+      el("button", {
         type: "button",
-        className: `topic-all-btn${currentFocusedID === "" ? " active" : ""}`,
-        onclick: () => onFocusTopic && onFocusTopic(""),
-      },
-      el("span", { text: "◉ All messages (unified stream)" }),
-      currentFocusedID === "" ? badge("active", "ok") : null,
+        className: `chip${channelFilter === "all" ? " active" : ""}`,
+        text: totalOngoing > 0 ? `All (${totalOngoing})` : "All",
+        onclick: () => {
+          channelFilter = "all";
+          render();
+        },
+      }),
     );
-    bodyEl.appendChild(allBtn);
+    for (const c of channelChips) {
+      const dotClass = c.hasNeeds
+        ? "topic-dot topic-dot-needs"
+        : c.hasRunning
+          ? "topic-dot topic-dot-running"
+          : "";
+      channelChipsEl.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: `chip${channelFilter === c.channel ? " active" : ""}`,
+            onclick: () => {
+              channelFilter = channelFilter === c.channel ? "all" : c.channel;
+              render();
+            },
+          },
+          dotClass ? el("span", { className: dotClass }) : null,
+          el("span", { text: c.ongoingCount > 0 ? `#${c.channel} (${c.ongoingCount})` : `#${c.channel}` }),
+        ),
+      );
+    }
+  };
+
+  const render = () => {
+    const channelChips = collectDrawerChannelChips(currentTopics, currentChannel);
+    if (channelFilter !== "all" && !channelChips.some((c) => c.channel === channelFilter)) {
+      channelFilter = "all";
+    }
+    const hasMultipleChannels = channelChips.length > 1;
+    renderChannelChips(channelChips);
+    if (channelFilter !== "all") {
+      titleEl.textContent = `Topics · #${channelFilter}`;
+    } else if (hasMultipleChannels) {
+      titleEl.textContent = "Topics · All channels";
+    } else {
+      titleEl.textContent = `Topics · #${currentChannel}`;
+    }
+    clear(bodyEl);
+    if (currentChannel !== "events") {
+      const allBtn = el(
+        "button",
+        {
+          type: "button",
+          className: `topic-all-btn${currentFocusedID === "" ? " active" : ""}`,
+          onclick: () => onFocusTopic && onFocusTopic("", null),
+        },
+        el("span", { text: `◉ All messages in #${currentChannel}` }),
+        currentFocusedID === "" ? badge("active", "ok") : null,
+      );
+      bodyEl.appendChild(allBtn);
+    }
 
     const q = filterText.trim().toLowerCase();
+    const byChannel =
+      channelFilter !== "all"
+        ? currentTopics.filter((t) => String((t && t.channel_id) || "").trim() === channelFilter)
+        : currentTopics;
     const filtered = q
-      ? currentTopics.filter(
+      ? byChannel.filter(
           (t) =>
             String(t.title || "").toLowerCase().includes(q) ||
             String(t.slug || "").toLowerCase().includes(q) ||
-            String(t.last_preview || "").toLowerCase().includes(q),
+            String(t.last_preview || "").toLowerCase().includes(q) ||
+            String(t.channel_id || "").toLowerCase().includes(q) ||
+            `#${String(t.channel_id || "").toLowerCase()}`.includes(q),
         )
-      : currentTopics;
+      : byChannel;
     const { ongoing, archived } = sortTopicsForDrawer(filtered);
 
     bodyEl.appendChild(el("div", { className: "topic-section-label small muted", text: `ONGOING (${ongoing.length})` }));
@@ -865,7 +1009,7 @@ export function createTopicsDrawer({
       );
     } else {
       for (const t of ongoing) {
-        bodyEl.appendChild(renderCard(t));
+        bodyEl.appendChild(renderCard(t, hasMultipleChannels));
       }
     }
 
@@ -882,7 +1026,7 @@ export function createTopicsDrawer({
       bodyEl.appendChild(archToggle);
       if (showArchived || q) {
         for (const t of archived) {
-          bodyEl.appendChild(renderCard(t));
+          bodyEl.appendChild(renderCard(t, hasMultipleChannels));
         }
       }
     }
@@ -950,6 +1094,7 @@ export function createTopicsDrawer({
     setOpen,
     toggle: () => setOpen(!isOpen),
     getActiveTab: () => activeTab,
+    getChannelFilter: () => channelFilter,
     setActiveTab,
     syncActionState: () => syncTabUI(),
     setSessionsBadge: (next) => {

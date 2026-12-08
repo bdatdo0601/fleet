@@ -888,13 +888,28 @@ func attentionRank(state string) int {
 	}
 }
 
-// ListChannelTopics returns enriched TopicViews for channelID ordered by attention state and recency.
-func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]TopicView, error) {
-	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
-	ch, err := e.store.GetChannel(cleanCh)
-	if err != nil {
-		return nil, err
-	}
+func sortTopicViews(out []TopicView) {
+	slices.SortStableFunc(out, func(a, b TopicView) int {
+		if c := cmp.Compare(attentionRank(a.AttentionState), attentionRank(b.AttentionState)); c != 0 {
+			return c
+		}
+		if a.Pinned != b.Pinned {
+			if a.Pinned {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(b.UpdatedAt, a.UpdatedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ChannelID, b.ChannelID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+}
+
+func (e *Engine) listTopicsForChannel(ch Channel, includeArchived bool) ([]TopicView, error) {
 	topics, err := e.store.ListTopics(ch.ID, ch.ContextEpoch, includeArchived)
 	if err != nil {
 		return nil, err
@@ -951,19 +966,42 @@ func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]To
 		}
 		out = append(out, tv)
 	}
+	return out, nil
+}
 
-	slices.SortStableFunc(out, func(a, b TopicView) int {
-		if c := cmp.Compare(attentionRank(a.AttentionState), attentionRank(b.AttentionState)); c != 0 {
-			return c
+// ListChannelTopics returns enriched TopicViews for channelID ordered by attention state and recency.
+func (e *Engine) ListChannelTopics(channelID string, includeArchived bool) ([]TopicView, error) {
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	ch, err := e.store.GetChannel(cleanCh)
+	if err != nil {
+		return nil, err
+	}
+	out, err := e.listTopicsForChannel(*ch, includeArchived)
+	if err != nil {
+		return nil, err
+	}
+	sortTopicViews(out)
+	return out, nil
+}
+
+// ListAllTopics returns enriched TopicViews across all writable channels ordered by attention state and recency.
+func (e *Engine) ListAllTopics(includeArchived bool) ([]TopicView, error) {
+	channels, err := e.store.ListChannels()
+	if err != nil {
+		return nil, err
+	}
+	var out []TopicView
+	for _, ch := range channels {
+		if ch.ID == "events" {
+			continue
 		}
-		if a.Pinned != b.Pinned {
-			if a.Pinned {
-				return -1
-			}
-			return 1
+		items, err := e.listTopicsForChannel(ch, includeArchived)
+		if err != nil {
+			return nil, err
 		}
-		return cmp.Compare(b.UpdatedAt, a.UpdatedAt)
-	})
+		out = append(out, items...)
+	}
+	sortTopicViews(out)
 	return out, nil
 }
 

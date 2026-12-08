@@ -98,12 +98,14 @@ import {
   TOPIC_COLOR_PALETTE,
   applyTopicTone,
   canMergeTopics,
+  collectDrawerChannelChips,
   createTopicsDrawer,
   filterTopicsForAutocomplete,
   findTopicTrigger,
   formatTopicStatusText,
   loadChatDrawerPrefs,
   loadTopicToneOverride,
+  mergeChannelTopicsSnapshot,
   parseSlashMerge,
   resolveTopicTone,
   saveChatDrawerOpen,
@@ -3138,6 +3140,9 @@ test("renderChat displays optimistic pending user bubble immediately, reconciles
       if (method === "GET" && url === "/v1/assistant/status") {
         return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
       }
+      if (method === "GET" && url.startsWith("/v1/assistant/topics")) {
+        return jsonResp(200, { channel: "all", topics: [] });
+      }
       if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
         return jsonResp(200, { channel: "general", messages: serverMessages.slice(), topics: [], active_runs: [], queued_count: 0 });
       }
@@ -3445,6 +3450,9 @@ test("renderChat applies deterministic topic tones across responses, pills, and 
       if (url === "/v1/assistant/status") {
         return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
       }
+      if (url.startsWith("/v1/assistant/topics")) {
+        return jsonResp(200, { channel: "all", topics });
+      }
       if (url.startsWith("/v1/assistant/messages")) {
         return jsonResp(200, { channel: "general", messages, topics, active_runs: [], queued_count: 0 });
       }
@@ -3613,6 +3621,9 @@ test("renderChat dismisses HITL approval prompt on Approve, 409 conflict, and SS
       }
       if (method === "GET" && url === "/v1/assistant/status") {
         return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/topics")) {
+        return jsonResp(200, { channel: "all", topics: [] });
       }
       if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
         if (failReload) {
@@ -4865,6 +4876,9 @@ test("requestWidgetPromptConfirmation gates sandboxed HTML widget prompts while 
       });
       if (method === "GET" && url === "/v1/assistant/channels") return jsonResp(200, { channels: [{ id: "general", title: "General" }] });
       if (method === "GET" && url === "/v1/assistant/status") return jsonResp(200, { config: { configured: true } });
+      if (method === "GET" && url.startsWith("/v1/assistant/topics")) {
+        return jsonResp(200, { channel: "all", topics: [] });
+      }
       if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
         return jsonResp(200, { channel: "general", messages: initialMsgs, topics: [], active_runs: [], queued_count: 0 });
       }
@@ -5580,5 +5594,218 @@ test("chat_permissions.js renders tabbed UI, filters observed events, handles AC
     const settingsJS = fs.readFileSync(new URL("./web/chat_settings.js", import.meta.url), "utf8");
     assert.ok(!settingsJS.includes("/v1/assistant/sandbox/build"), "chat_settings.js must not call removed /v1/assistant/sandbox/build");
     assert.ok(settingsJS.includes("openAssistantPermissionsModal"), "chat_settings.js must link to Permissions UI");
+  });
+});
+
+test("cross-channel helpers and createTopicsDrawer aggregate, filter, tag, and restrict merges per channel", async () => {
+  const gen1 = { id: "t-gen-1", channel_id: "general", slug: "dns", title: "DNS Fix", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:00:00Z" };
+  const gen2 = { id: "t-gen-2", channel_id: "general", slug: "ssl", title: "SSL Renewal", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T09:00:00Z" };
+  const work1 = { id: "t-work-1", channel_id: "work", slug: "deploy", title: "Prod Deploy", status: "ongoing", attention_state: "running", updated_at: "2026-12-08T11:00:00Z" };
+  const ops1 = { id: "t-ops-1", channel_id: "fleet-ops", slug: "ci", title: "CI Alert", status: "ongoing", attention_state: "needs_user", updated_at: "2026-12-08T12:00:00Z" };
+
+  assert.equal(canMergeTopics(gen1, gen2), true);
+  assert.equal(canMergeTopics(gen1, work1), false);
+
+  const mergedSnap = mergeChannelTopicsSnapshot([gen1, work1], "general", [{ id: "t-gen-2", slug: "ssl", title: "SSL Renewal" }]);
+  assert.deepEqual(
+    mergedSnap.map((t) => `${t.channel_id}:${t.id}`).sort(),
+    ["general:t-gen-2", "work:t-work-1"],
+  );
+
+  const chips = collectDrawerChannelChips([work1, gen1, ops1, { id: "ev", channel_id: "events", status: "ongoing" }], "general");
+  assert.deepEqual(
+    chips.map((c) => c.channel),
+    ["general", "fleet-ops", "work"],
+  );
+
+  await withMockDOM(() => {
+    const focusCalls = [];
+    const stopCalls = [];
+    const drawer = createTopicsDrawer({
+      onFocusTopic: (tid, topicObj) => focusCalls.push({ tid, ch: topicObj && topicObj.channel_id }),
+      onStopTopic: (tid, topicObj) => stopCalls.push({ tid, ch: topicObj && topicObj.channel_id }),
+      onMergeTopic: () => {},
+    });
+    drawer.update({
+      channel: "general",
+      topics: [gen1, gen2, work1, ops1],
+      focusedTopicID: "t-gen-1",
+    });
+
+    assert.match(drawer.drawerEl.textContent, /Topics · All channels/);
+    const cards = walkNodes(drawer.drawerEl, (n) => n.classList && n.classList.contains("topic-card"));
+    assert.equal(cards.length, 4);
+
+    // Other-channel cards show "Open" and #channel tag; active-channel focused card shows "Focused".
+    const workCard = cards.find((c) => c.textContent.includes("Prod Deploy"));
+    assert.ok(workCard && workCard.textContent.includes("#work"));
+    const openBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Open")[0];
+    assert.ok(openBtn, "expected Open button on non-active channel topic");
+    openBtn.click();
+    assert.deepEqual(focusCalls.pop(), { tid: "t-work-1", ch: "work" });
+
+    const stopBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Stop")[0];
+    assert.ok(stopBtn, "expected Stop button on running non-active channel topic");
+    stopBtn.click();
+    assert.deepEqual(stopCalls.pop(), { tid: "t-work-1", ch: "work" });
+
+    // Cross-channel Merge picker only offers same-channel targets (gen1 only merges with gen2, work1 has no merge button).
+    assert.equal(walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Merge ▾").length, 0);
+    const genCard = cards.find((c) => c.textContent.includes("DNS Fix"));
+    assert.equal(walkNodes(genCard, (n) => n.tagName === "BUTTON" && n.textContent === "Merge ▾").length, 1);
+
+    // Clicking channel chip filters drawer to that channel.
+    const workChip = walkNodes(drawer.drawerEl, (n) => n.classList && n.classList.contains("chip") && n.textContent.includes("#work"))[0];
+    assert.ok(workChip);
+    workChip.click();
+    assert.equal(drawer.getChannelFilter(), "work");
+    assert.match(drawer.drawerEl.textContent, /Topics · #work/);
+    assert.equal(walkNodes(drawer.drawerEl, (n) => n.classList && n.classList.contains("topic-card")).length, 1);
+  });
+});
+
+test("renderChat aggregates topics across channels, navigates on Open, stops remote runs, and refreshes on cross-channel SSE", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.documentElement.style.setProperty = () => {};
+    doc.body = doc.createElement("body");
+    doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    const listeners = new Map();
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { hash: "#chat/general" },
+      addEventListener: (t, fn) => {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      removeEventListener: () => {},
+      scrollTo: () => {},
+      navigator: {},
+    };
+
+    const genTopics = [
+      { id: "top-gen", channel_id: "general", slug: "gen-chat", title: "General Chat", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:00:00Z" },
+    ];
+    let allServerTopics = [
+      ...genTopics,
+      { id: "top-work", channel_id: "work", slug: "work-run", title: "Work Build", status: "ongoing", attention_state: "running", updated_at: "2026-12-08T10:05:00Z" },
+    ];
+    let msgFetchCount = 0;
+    let allTopicsFetchCount = 0;
+    const cancelCalls = [];
+    const navigations = [];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(body),
+      });
+      if (method === "GET" && url === "/v1/assistant/channels") {
+        return jsonResp(200, { channels: [{ id: "general", title: "General" }, { id: "work", title: "Work" }] });
+      }
+      if (method === "GET" && url === "/v1/assistant/status") {
+        return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      }
+      if (method === "GET" && url === "/v1/assistant/topics?channel=all") {
+        allTopicsFetchCount += 1;
+        return jsonResp(200, { channel: "all", topics: allServerTopics });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
+        msgFetchCount += 1;
+        return jsonResp(200, { channel: "general", messages: [], topics: genTopics, active_runs: [], queued_count: 0 });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/approvals")) {
+        return jsonResp(200, { approvals: [] });
+      }
+      if (method === "GET" && url === "/v1/assistant/location") {
+        return jsonResp(200, { available: false });
+      }
+      if (method === "POST" && url === "/v1/assistant/channels/work/cancel") {
+        cancelCalls.push(JSON.parse(init.body || "{}"));
+        return jsonResp(200, { ok: true, cancelled_run: true, cancelled_queued: 0 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const root = doc.createElement("div");
+      const ac = new AbortController();
+      await renderChat(root, { signal: ac.signal, navigate: (h) => navigations.push(h) }, "general");
+      await new Promise((r) => setTimeout(r, 0));
+
+      const drawer = root.querySelector(".topics-drawer");
+      assert.ok(drawer, "expected topics drawer");
+      assert.match(drawer.textContent, /Work Build/);
+      assert.match(drawer.textContent, /#work/);
+
+      // Combined badge reflects topics across both #general and #work (2 ongoing topics).
+      const topBtnCount = root.querySelector(".topics-btn-count");
+      assert.equal(topBtnCount && topBtnCount.textContent, "2");
+
+      // Stop button on #work topic posts to /v1/assistant/channels/work/cancel.
+      const workCard = walkNodes(drawer, (n) => n.classList && n.classList.contains("topic-card") && n.textContent.includes("Work Build"))[0];
+      assert.ok(workCard);
+      const stopBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Stop")[0];
+      assert.ok(stopBtn);
+      stopBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(cancelCalls, [{ topic_id: "top-work", clear_queued: false }]);
+
+      // Open button on #work topic navigates to #chat/work?topic=top-work.
+      const openBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Open")[0];
+      assert.ok(openBtn);
+      openBtn.click();
+      assert.equal(navigations[0], "#chat/work?topic=top-work");
+
+      // Cross-channel topics_updated SSE for #work refreshes topics?channel=all without reloading #general messages.
+      const msgCountBefore = msgFetchCount;
+      const allCountBefore = allTopicsFetchCount;
+      allServerTopics = [
+        ...allServerTopics,
+        { id: "top-work-2", channel_id: "work", slug: "work-new", title: "Work Followup", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:10:00Z" },
+      ];
+      for (const fn of listeners.get("fleet-sse") || []) {
+        fn({ detail: { type: "topics_updated", payload: { channel_id: "work", topic_id: "top-work-2" } } });
+      }
+      await new Promise((r) => setTimeout(r, 360));
+      assert.equal(msgFetchCount, msgCountBefore, "must not reload #general messages on #work SSE");
+      assert.ok(allTopicsFetchCount > allCountBefore, "expected /v1/assistant/topics?channel=all refresh on #work SSE");
+      assert.match(drawer.textContent, /Work Followup/);
+      ac.abort();
+    } finally {
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+        state.routeCleanup = null;
+      }
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+      globalThis.fetch = prevFetch;
+    }
   });
 });
