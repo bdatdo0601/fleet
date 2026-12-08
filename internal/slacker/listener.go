@@ -319,6 +319,9 @@ type listenerHub struct {
 	completed map[string]time.Time
 	sem       chan struct{}
 	wg        sync.WaitGroup
+
+	botUserMu      sync.Mutex
+	botUserByToken map[string]string
 }
 
 func defaultFetchTrackedFunc(apiBase string) func(ctx context.Context) ([]TrackedContext, error) {
@@ -660,6 +663,7 @@ func (h *listenerHub) serveAccountSocket(ctx context.Context, conn *WSConn, acct
 		if !ok || !acct.Enabled {
 			return "account disabled"
 		}
+		h.resolveAccountBotUserID(sockCtx, &acct)
 
 		select {
 		case h.sem <- struct{}{}:
@@ -745,6 +749,7 @@ func RunListener(ctx context.Context, opts ListenerOpts) error {
 		inFlight:       map[string]*eventFlight{},
 		completed:      map[string]time.Time{},
 		sem:            make(chan struct{}, maxEnvelopeWorkers),
+		botUserByToken: map[string]string{},
 	}
 	defer func() {
 		hub.stopAll()
@@ -895,7 +900,7 @@ func handleSlackMessageEventWithTracked(
 		}
 		return false, pubErr
 	}
-	if tracked != nil && (ev.Type == "slack.dm" || ev.Type == "slack.mention" || ev.Type == "slack.message") {
+	if tracked != nil && (ev.Type == "slack.dm" || ev.Type == "slack.mention" || ev.Type == "slack.message" || ev.Type == "slack.delegation") {
 		tracked.AddLocal(TrackedContext{
 			Account:     cmp.Or(acct.ID, DefaultAccountID),
 			ChannelID:   p.Event.Channel,
@@ -963,8 +968,69 @@ func buildSlackDeletedEventWithTracked(
 	}, true
 }
 
-func classifySlackSocketMessage(isSelf, isMention, isDM, isMapped, isTracked bool) (evType, sev, kindLabel string, ok bool) {
+func (h *listenerHub) resolveAccountBotUserID(ctx context.Context, acct *AccountConfig) {
+	if h == nil || acct == nil || acct.BotUserID != "" || acct.BotToken == "" || h.slack == nil {
+		return
+	}
+	h.botUserMu.Lock()
+	cached := h.botUserByToken[acct.BotToken]
+	h.botUserMu.Unlock()
+	if cached != "" {
+		acct.BotUserID = cached
+		return
+	}
+	aCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := h.slack.AuthTest(aCtx, acct.BotToken)
+	if err != nil || strings.TrimSpace(res.UserID) == "" {
+		return
+	}
+	uid := strings.TrimSpace(res.UserID)
+	h.botUserMu.Lock()
+	if h.botUserByToken == nil {
+		h.botUserByToken = map[string]string{}
+	}
+	h.botUserByToken[acct.BotToken] = uid
+	h.botUserMu.Unlock()
+	acct.BotUserID = uid
+	acct.BotUser = cmp.Or(acct.BotUser, res.User)
+}
+
+func stripSlackBotMention(text, botUserID string) string {
+	trimmed := strings.TrimSpace(text)
+	if botUserID == "" || trimmed == "" {
+		return trimmed
+	}
+	prefix := "<@" + botUserID
+	var out strings.Builder
+	rest := trimmed
+	for {
+		idx := strings.Index(rest, prefix)
+		if idx < 0 {
+			out.WriteString(rest)
+			break
+		}
+		afterPrefix := rest[idx+len(prefix):]
+		if len(afterPrefix) == 0 || (afterPrefix[0] != '>' && afterPrefix[0] != '|') {
+			out.WriteString(rest[:idx+len(prefix)])
+			rest = afterPrefix
+			continue
+		}
+		_, after, ok := strings.Cut(afterPrefix, ">")
+		if !ok {
+			out.WriteString(rest)
+			break
+		}
+		out.WriteString(rest[:idx])
+		rest = after
+	}
+	return strings.TrimSpace(strings.Join(strings.Fields(out.String()), " "))
+}
+
+func classifySlackSocketMessage(isSelf, isBotMention, isMention, isDM, isMapped, isTracked bool) (evType, sev, kindLabel string, ok bool) {
 	switch {
+	case isSelf && isBotMention:
+		return "slack.delegation", "warn", "bot delegation", true
 	case isSelf && (isMention || isDM || isMapped || isTracked):
 		return "slack.self", "info", "self-message", true
 	case isMention:
@@ -980,6 +1046,65 @@ func classifySlackSocketMessage(isSelf, isMention, isDM, isMapped, isTracked boo
 	}
 }
 
+func slackSocketEventDedupeKey(acctID, evType string, isBotMention bool, p eventsAPIPayload) string {
+	if p.Event.TS != "" {
+		switch {
+		case evType == "slack.delegation":
+			return fmt.Sprintf("slack-sm:%s:deleg:%s:%s", acctID, p.Event.Channel, p.Event.TS)
+		case isBotMention:
+			return fmt.Sprintf("slack-sm:%s:bot:%s:%s", acctID, p.Event.Channel, p.Event.TS)
+		}
+	}
+	dedupeID := cmp.Or(p.EventID, p.Event.Channel+":"+p.Event.TS)
+	return fmt.Sprintf("slack-sm:%s:%s", acctID, dedupeID)
+}
+
+func isIgnoredSlackSocketMessage(acct AccountConfig, p eventsAPIPayload) bool {
+	if (p.Event.Subtype != "" && p.Event.Subtype != "file_share") || p.Event.BotID != "" {
+		return true
+	}
+	if acct.BotUserID != "" && p.Event.User == acct.BotUserID {
+		return true
+	}
+	return strings.TrimSpace(p.Event.Text) == "" || p.Event.Channel == ""
+}
+
+func buildSlackSocketEventPayload(
+	acct AccountConfig,
+	acctID, evType string,
+	chMap ChannelMapping,
+	p eventsAPIPayload,
+	text, threadOrTS string,
+	isSelf, isTracked, isMention, isBotMention bool,
+) map[string]any {
+	payload := map[string]any{
+		"account":         acctID,
+		"team_id":         acct.TeamID,
+		"team_name":       acct.TeamName,
+		"channel_id":      p.Event.Channel,
+		"channel_name":    chMap.ChannelName,
+		"channel_type":    p.Event.ChannelType,
+		"user_id":         p.Event.User,
+		"self":            isSelf,
+		"ts":              p.Event.TS,
+		"thread_ts":       p.Event.ThreadTS,
+		"reply_thread_ts": threadOrTS,
+		"event_type":      p.Event.Type,
+		"tracked":         isTracked,
+		"direct_mention":  isMention,
+		"bot_mention":     isBotMention,
+		"is_broadcast":    hasSlackBroadcastMention(text),
+	}
+	if evType == "slack.delegation" {
+		payload["text"] = truncateSlackSummary(text, 4000)
+		payload["request"] = truncateSlackSummary(cmp.Or(stripSlackBotMention(text, acct.BotUserID), text), 4000)
+		if acct.BotUserID != "" {
+			payload["bot_user_id"] = acct.BotUserID
+		}
+	}
+	return payload
+}
+
 func buildSlackSocketEventWithTracked(acct AccountConfig, cfg Config, p eventsAPIPayload, tracked *trackedContextSet) (events.Event, bool) {
 	if isExternalSlackTeam(acct, p) {
 		return events.Event{}, false
@@ -991,57 +1116,39 @@ func buildSlackSocketEventWithTracked(acct AccountConfig, cfg Config, p eventsAP
 	if p.Event.Subtype == "message_deleted" {
 		return buildSlackDeletedEventWithTracked(acct, chMap, isMapped, isDM, p, tracked)
 	}
-
-	if (p.Event.Subtype != "" && p.Event.Subtype != "file_share") || p.Event.BotID != "" {
+	if isIgnoredSlackSocketMessage(acct, p) {
 		return events.Event{}, false
 	}
+
+	text := strings.TrimSpace(p.Event.Text)
+	isBotMention := p.Event.Type == "app_mention" ||
+		(acct.BotUserID != "" && strings.Contains(text, "<@"+acct.BotUserID+">"))
+	isUserMention := acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">")
+	isMention := isBotMention || isUserMention
+
 	isTracked := tracked.Matches(acctID, p.Event.Channel, p.Event.ThreadTS, p.Event.TS)
 	isSelf := acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID
-	if isSelf && !acct.AllowSelfEvents && !isTracked {
-		return events.Event{}, false
-	}
-	text := strings.TrimSpace(p.Event.Text)
-	if text == "" || p.Event.Channel == "" {
+	if isSelf && !isBotMention && !acct.AllowSelfEvents && !isTracked {
 		return events.Event{}, false
 	}
 
-	isMention := p.Event.Type == "app_mention" ||
-		(acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">"))
-
-	evType, sev, kindLabel, ok := classifySlackSocketMessage(isSelf, isMention, isDM, isMapped, isTracked)
+	evType, sev, kindLabel, ok := classifySlackSocketMessage(isSelf, isBotMention, isMention, isDM, isMapped, isTracked)
 	if !ok {
 		return events.Event{}, false
 	}
 
 	threadOrTS := cmp.Or(p.Event.ThreadTS, p.Event.TS)
-	dedupeID := cmp.Or(p.EventID, p.Event.Channel+":"+p.Event.TS)
 	chLabel := cmp.Or(chMap.ChannelName, p.Event.Channel)
-
 	return events.Event{
 		Type:      evType,
 		Severity:  sev,
 		Source:    "slack:socket:" + acctID,
 		Actor:     p.Event.User,
 		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
-		DedupeKey: fmt.Sprintf("slack-sm:%s:%s", acctID, dedupeID),
+		DedupeKey: slackSocketEventDedupeKey(acctID, evType, isBotMention, p),
 		Title:     fmt.Sprintf("Slack %s in %s (%s)", kindLabel, chLabel, acctID),
 		Summary:   truncateSlackSummary(text, 280),
-		Payload: map[string]any{
-			"account":        acctID,
-			"team_id":        acct.TeamID,
-			"team_name":      acct.TeamName,
-			"channel_id":     p.Event.Channel,
-			"channel_name":   chMap.ChannelName,
-			"channel_type":   p.Event.ChannelType,
-			"user_id":        p.Event.User,
-			"self":           isSelf,
-			"ts":             p.Event.TS,
-			"thread_ts":      p.Event.ThreadTS,
-			"event_type":     p.Event.Type,
-			"tracked":        isTracked,
-			"direct_mention": isMention,
-			"is_broadcast":   hasSlackBroadcastMention(text),
-		},
+		Payload:   buildSlackSocketEventPayload(acct, acctID, evType, chMap, p, text, threadOrTS, isSelf, isTracked, isMention, isBotMention),
 	}, true
 }
 

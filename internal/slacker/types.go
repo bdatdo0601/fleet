@@ -44,6 +44,8 @@ type AccountConfig struct {
 	BotTokenOPRef     string `json:"bot_token_op_ref,omitempty"`
 	AuthorizedUserID  string `json:"authorized_user_id"`
 	AuthorizedUser    string `json:"authorized_user,omitempty"`
+	BotUserID         string `json:"bot_user_id,omitempty"`
+	BotUser           string `json:"bot_user,omitempty"`
 	TeamID            string `json:"team_id,omitempty"`
 	TeamName          string `json:"team_name,omitempty"`
 	AllowUnmappedSend bool   `json:"allow_unmapped_send,omitempty"`
@@ -66,6 +68,8 @@ type AccountView struct {
 	BotTokenOPRef     string `json:"bot_token_op_ref,omitempty"`
 	AuthorizedUserID  string `json:"authorized_user_id"`
 	AuthorizedUser    string `json:"authorized_user,omitempty"`
+	BotUserID         string `json:"bot_user_id,omitempty"`
+	BotUser           string `json:"bot_user,omitempty"`
 	TeamID            string `json:"team_id,omitempty"`
 	TeamName          string `json:"team_name,omitempty"`
 	AllowUnmappedSend bool   `json:"allow_unmapped_send"`
@@ -83,6 +87,8 @@ type AccountUpdate struct {
 	BotTokenOPRef     *string `json:"bot_token_op_ref"`
 	AuthorizedUserID  *string `json:"authorized_user_id"`
 	AuthorizedUser    *string `json:"authorized_user"`
+	BotUserID         *string `json:"bot_user_id"`
+	BotUser           *string `json:"bot_user"`
 	TeamID            *string `json:"team_id"`
 	TeamName          *string `json:"team_name"`
 	AllowUnmappedSend *bool   `json:"allow_unmapped_send"`
@@ -127,6 +133,8 @@ type Config struct {
 	BotTokenOPRef    string                    `json:"bot_token_op_ref,omitempty"`
 	AuthorizedUserID string                    `json:"authorized_user_id,omitempty"`
 	AuthorizedUser   string                    `json:"authorized_user,omitempty"`
+	BotUserID        string                    `json:"bot_user_id,omitempty"`
+	BotUser          string                    `json:"bot_user,omitempty"`
 	TeamID           string                    `json:"team_id,omitempty"`
 	TeamName         string                    `json:"team_name,omitempty"`
 }
@@ -147,6 +155,8 @@ type ConfigView struct {
 	BotTokenOPRef     string                    `json:"bot_token_op_ref,omitempty"`
 	AuthorizedUserID  string                    `json:"authorized_user_id"`
 	AuthorizedUser    string                    `json:"authorized_user,omitempty"`
+	BotUserID         string                    `json:"bot_user_id,omitempty"`
+	BotUser           string                    `json:"bot_user,omitempty"`
 	TeamID            string                    `json:"team_id,omitempty"`
 	TeamName          string                    `json:"team_name,omitempty"`
 	AllowUnmappedSend bool                      `json:"allow_unmapped_send"`
@@ -170,6 +180,8 @@ type ConfigUpdate struct {
 	BotTokenOPRef     *string                   `json:"bot_token_op_ref"`
 	AuthorizedUserID  *string                   `json:"authorized_user_id"`
 	AuthorizedUser    *string                   `json:"authorized_user"`
+	BotUserID         *string                   `json:"bot_user_id"`
+	BotUser           *string                   `json:"bot_user"`
 	TeamID            *string                   `json:"team_id"`
 	TeamName          *string                   `json:"team_name"`
 	AllowUnmappedSend *bool                     `json:"allow_unmapped_send"`
@@ -293,6 +305,8 @@ func (a AccountConfig) View() AccountView {
 		BotTokenOPRef:     a.BotTokenOPRef,
 		AuthorizedUserID:  a.AuthorizedUserID,
 		AuthorizedUser:    a.AuthorizedUser,
+		BotUserID:         a.BotUserID,
+		BotUser:           a.BotUser,
 		TeamID:            a.TeamID,
 		TeamName:          a.TeamName,
 		AllowUnmappedSend: a.AllowUnmappedSend,

@@ -250,31 +250,47 @@ func mergeSetupMappings(curCfg slacker.ConfigView, acctID string, chanSpecs, emo
 	return channels, emojis, nil
 }
 
-func verifySetupTokens(cio *IO, slackAPI, userID string, toks resolvedTokens, prevUserID string) (authUserID, authUserName, teamID, teamName string, err error) {
-	authUserID = cmp.Or(userID, prevUserID)
+type verifiedSlackIdentity struct {
+	AuthUserID   string
+	AuthUserName string
+	BotUserID    string
+	BotUserName  string
+	TeamID       string
+	TeamName     string
+}
+
+func verifySetupTokens(cio *IO, slackAPI, userID string, toks resolvedTokens, prevUserID string) (verifiedSlackIdentity, error) {
+	id := verifiedSlackIdentity{AuthUserID: cmp.Or(userID, prevUserID)}
 	sc := slackClientForCLI(slackAPI)
 	if toks.userTok != "" {
 		authRes, aErr := sc.AuthTest(context.Background(), toks.userTok)
 		if aErr != nil {
-			return "", "", "", "", fmt.Errorf("slack auth.test failed: %w", aErr)
+			return id, fmt.Errorf("slack auth.test failed: %w", aErr)
 		}
-		authUserID = cmp.Or(userID, authRes.UserID, authUserID)
-		authUserName, teamID, teamName = authRes.User, authRes.TeamID, authRes.Team
-		cio.info(fmt.Sprintf("verified Slack user %s (%s) in workspace %s", authRes.User, authUserID, cmp.Or(teamName, teamID)))
+		id.AuthUserID = cmp.Or(userID, authRes.UserID, id.AuthUserID)
+		id.AuthUserName, id.TeamID, id.TeamName = authRes.User, authRes.TeamID, authRes.Team
+		cio.info(fmt.Sprintf("verified Slack user %s (%s) in workspace %s", authRes.User, id.AuthUserID, cmp.Or(id.TeamName, id.TeamID)))
 	}
 	if toks.botTok != "" {
-		if _, bErr := sc.AuthTest(context.Background(), toks.botTok); bErr != nil {
-			return "", "", "", "", fmt.Errorf("slack bot auth.test failed: %w", bErr)
+		botRes, bErr := sc.AuthTest(context.Background(), toks.botTok)
+		if bErr != nil {
+			return id, fmt.Errorf("slack bot auth.test failed: %w", bErr)
 		}
-		cio.info("verified Slack Bot OAuth token")
+		id.BotUserID = botRes.UserID
+		id.BotUserName = botRes.User
+		if id.BotUserID != "" {
+			cio.info(fmt.Sprintf("verified Slack Bot OAuth token (%s / %s)", cmp.Or(id.BotUserName, "bot"), id.BotUserID))
+		} else {
+			cio.info("verified Slack Bot OAuth token")
+		}
 	}
 	if toks.appTok != "" {
 		if _, oErr := sc.OpenSocketURL(context.Background(), toks.appTok); oErr != nil {
-			return "", "", "", "", fmt.Errorf("slack apps.connections.open failed: %w", oErr)
+			return id, fmt.Errorf("slack apps.connections.open failed: %w", oErr)
 		}
 		cio.info("verified Slack Socket Mode app-level token")
 	}
-	return authUserID, authUserName, teamID, teamName, nil
+	return id, nil
 }
 
 func cmdSlackerSetup(args []string, cio *IO) error {
@@ -327,10 +343,9 @@ func cmdSlackerSetup(args []string, cio *IO) error {
 		return err
 	}
 
-	authUserID := cmp.Or(*userID, curAcct.AuthorizedUserID)
-	var authUserName, teamID, teamName string
+	verifiedID := verifiedSlackIdentity{AuthUserID: cmp.Or(*userID, curAcct.AuthorizedUserID)}
 	if !*noVerify {
-		authUserID, authUserName, teamID, teamName, err = verifySetupTokens(cio, *slackAPI, *userID, toks, curAcct.AuthorizedUserID)
+		verifiedID, err = verifySetupTokens(cio, *slackAPI, *userID, toks, curAcct.AuthorizedUserID)
 		if err != nil {
 			return err
 		}
@@ -344,16 +359,18 @@ func cmdSlackerSetup(args []string, cio *IO) error {
 	payload := map[string]any{
 		"account":            acctID,
 		"enabled":            !*disable,
-		"authorized_user_id": authUserID,
+		"authorized_user_id": verifiedID.AuthUserID,
 		"channels":           channels,
 		"emojis":             emojis,
 		"verify":             false,
 		"app_token_op_ref":   toks.appRef,
 		"user_token_op_ref":  toks.userRef,
 		"bot_token_op_ref":   toks.botRef,
-		"authorized_user":    authUserName,
-		"team_id":            teamID,
-		"team_name":          teamName,
+		"authorized_user":    verifiedID.AuthUserName,
+		"bot_user_id":        cmp.Or(verifiedID.BotUserID, curAcct.BotUserID),
+		"bot_user":           cmp.Or(verifiedID.BotUserName, curAcct.BotUser),
+		"team_id":            verifiedID.TeamID,
+		"team_name":          verifiedID.TeamName,
 	}
 	if *allowUnmapped {
 		payload["allow_unmapped_send"] = true
@@ -388,9 +405,13 @@ func printSlackerConfig(cio *IO, cfg slacker.ConfigView) {
 	cio.printf("accounts:        %d\n", len(cfg.Accounts))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Accounts)) {
 		a := cfg.Accounts[id]
-		cio.printf("  [%s] enabled=%v configured=%v user=%s (%s) app=%s user_tok=%s bot=%s unmapped_send=%v self_events=%v\n",
+		botExtra := ""
+		if a.BotUserID != "" || a.BotUser != "" {
+			botExtra = " bot_user=" + cmp.Or(a.BotUserID, a.BotUser)
+		}
+		cio.printf("  [%s] enabled=%v configured=%v user=%s (%s) app=%s user_tok=%s bot=%s%s unmapped_send=%v self_events=%v\n",
 			id, a.Enabled, a.Configured, cmp.Or(a.AuthorizedUserID, "-"), cmp.Or(a.AuthorizedUser, a.TeamName, "-"),
-			cmp.Or(a.AppTokenHint, "-"), cmp.Or(a.UserTokenHint, "-"), cmp.Or(a.BotTokenHint, "-"), a.AllowUnmappedSend, a.AllowSelfEvents)
+			cmp.Or(a.AppTokenHint, "-"), cmp.Or(a.UserTokenHint, "-"), cmp.Or(a.BotTokenHint, "-"), botExtra, a.AllowUnmappedSend, a.AllowSelfEvents)
 	}
 	cio.printf("channels:        %d\n", len(cfg.Channels))
 	for _, k := range slices.Sorted(maps.Keys(cfg.Channels)) {

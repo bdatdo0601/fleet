@@ -116,6 +116,8 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 		case "/auth.test":
 			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			switch {
+			case strings.HasPrefix(tok, "xoxb-work"):
+				_, _ = w.Write([]byte(`{"ok":true,"user_id":"BWORKBOT","user":"fleetbot","team_id":"TWORK","team":"Work"}`))
 			case strings.Contains(tok, "work"):
 				_, _ = w.Write([]byte(`{"ok":true,"user_id":"UWORK","user":"dat-work","team_id":"TWORK","team":"Work"}`))
 			default:
@@ -178,8 +180,8 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 	}, 5*time.Second, nil, &cfgRes); err != nil {
 		t.Fatalf("save work account failed: %v", err)
 	}
-	if len(cfgRes.Config.Accounts) != 2 || !cfgRes.Config.Accounts["work"].HasBotToken {
-		t.Fatalf("expected 2 accounts with work bot token, got %+v", cfgRes.Config.Accounts)
+	if len(cfgRes.Config.Accounts) != 2 || !cfgRes.Config.Accounts["work"].HasBotToken || cfgRes.Config.Accounts["work"].BotUserID != "BWORKBOT" || cfgRes.Config.Accounts["work"].BotUser != "fleetbot" {
+		t.Fatalf("expected 2 accounts with work bot token and bot_user_id, got %+v", cfgRes.Config.Accounts)
 	}
 
 	// Managed device ("office") can list channels, read history/thread/search, and send to mapped channels.

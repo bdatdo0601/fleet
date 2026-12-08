@@ -125,7 +125,7 @@ func TestCLISlackerMultiAccountReadSend(t *testing.T) {
 	}, ioCfg); rc != 0 {
 		t.Fatalf("multi-account setup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
-	if !strings.Contains(out.String(), "[work]") || !strings.Contains(out.String(), "CWORK") {
+	if !strings.Contains(out.String(), "[work]") || !strings.Contains(out.String(), "CWORK") || !strings.Contains(out.String(), "bot_user=BWORK") {
 		t.Fatalf("unexpected setup output:\n%s", out.String())
 	}
 

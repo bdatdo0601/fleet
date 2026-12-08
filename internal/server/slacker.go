@@ -74,9 +74,12 @@ func verifyAccountTokens(ctx context.Context, sc *slacker.SlackClient, acct *sla
 		acct.TeamName = cmp.Or(acct.TeamName, authRes.Team)
 	}
 	if acct.BotToken != "" {
-		if _, err := sc.AuthTest(ctx, acct.BotToken); err != nil {
+		botRes, err := sc.AuthTest(ctx, acct.BotToken)
+		if err != nil {
 			return &core.FleetError{Msg: fmt.Sprintf("Slack[%s] bot auth.test failed: %s", acct.ID, err.Error()), Status: http.StatusBadGateway}
 		}
+		acct.BotUserID = cmp.Or(botRes.UserID, acct.BotUserID)
+		acct.BotUser = cmp.Or(botRes.User, acct.BotUser)
 	}
 	if acct.AppToken != "" {
 		if _, err := sc.OpenSocketURL(ctx, acct.AppToken); err != nil {
