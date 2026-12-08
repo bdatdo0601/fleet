@@ -54,10 +54,6 @@ func (e *Engine) buildCodeCatalog(ctx context.Context, channelID, topicID, sandb
 	return e.buildCodeCatalogForTurn(ctx, channelID, topicID, sandboxMode, false)
 }
 
-func buildCodeModePromptSection(cfg Config, mode string) string {
-	return buildCodeModePromptSectionForTurn(cfg, mode, false)
-}
-
 func buildToolRoutingPromptSection(cfg Config, lh LighthouseWorkerStatus) string {
 	return buildToolRoutingPromptSectionForTurn(cfg, lh, false)
 }

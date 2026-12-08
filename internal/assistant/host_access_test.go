@@ -441,7 +441,7 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 	}
 
 	// 5. Verify Engine host_exec Tier-0/Tier-1 approval & scrubbing.
-	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"answers":{"host_exec_safety":{"type":"choice","choice":"safe_readonly","confidence":0.95}}}`))
 	}))
