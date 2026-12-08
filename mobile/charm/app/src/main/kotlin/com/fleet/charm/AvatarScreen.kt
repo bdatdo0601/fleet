@@ -3,6 +3,7 @@ package com.fleet.charm
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -110,9 +111,8 @@ fun AvatarScreen(
                 if (page == 0) {
                     VoiceStagePage(
                         uiState = uiState,
-                        onTapOrb = onTap,
-                        onLongPressOrb = onLongPress,
-                        onToggleSound = onToggleSound,
+                        onTapStage = onTap,
+                        onLongPressStage = onLongPress,
                         onReplayLatest = onReplayLatest,
                         onOpenThread = {
                             scope.launch { pagerState.animateScrollToPage(1) }
@@ -127,7 +127,10 @@ fun AvatarScreen(
                         },
                         onToggleStt = onToggleStt,
                         onToggleSound = onToggleSound,
-                        onNewChat = onNewChat,
+                        onNewChat = {
+                            onNewChat()
+                            scope.launch { pagerState.animateScrollToPage(0) }
+                        },
                         onReplayTurn = onReplayTurn,
                     )
                 }
@@ -137,7 +140,7 @@ fun AvatarScreen(
                 currentPage = pagerState.currentPage,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 6.dp),
+                    .padding(top = 8.dp),
             )
         }
     }
@@ -157,7 +160,7 @@ private fun PageDots(
             val selected = idx == currentPage
             Box(
                 modifier = Modifier
-                    .size(if (selected) 6.dp else 4.dp)
+                    .size(if (selected) 5.dp else 4.dp)
                     .clip(CircleShape)
                     .background(if (selected) Color(0xFFE5E7EB) else Color(0xFF4B5563)),
             )
@@ -169,9 +172,8 @@ private fun PageDots(
 @Composable
 private fun VoiceStagePage(
     uiState: CharmUiState,
-    onTapOrb: () -> Unit,
-    onLongPressOrb: () -> Unit,
-    onToggleSound: () -> Unit,
+    onTapStage: () -> Unit,
+    onLongPressStage: () -> Unit,
     onReplayLatest: () -> Unit,
     onOpenThread: () -> Unit,
 ) {
@@ -187,12 +189,24 @@ private fun VoiceStagePage(
         captionScroll.scrollTo(0)
     }
 
-    val sttTag = if (uiState.sttMode == SttMode.ANDROID_SPEECH) "Watch" else "Whisper"
+    val compactOrb = uiState.caption.length > 24 &&
+        (uiState.state == CharmState.SPEAKING || uiState.state == CharmState.IDLE || uiState.state == CharmState.THINKING)
+    val orbSize by animateDpAsState(
+        targetValue = if (compactOrb) 52.dp else 84.dp,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "orbSize",
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 20.dp)
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onTapStage,
+                onLongClick = onLongPressStage,
+            )
+            .padding(start = 22.dp, end = 22.dp, top = 18.dp, bottom = 14.dp)
             .focusRequester(focusRequester)
             .focusable()
             .onRotaryScrollEvent { event ->
@@ -204,7 +218,7 @@ private fun VoiceStagePage(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = "${uiState.subStatus} · $sttTag",
+            text = uiState.subStatus,
             color = Color(0xFF9CA3AF),
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
@@ -212,81 +226,62 @@ private fun VoiceStagePage(
             overflow = TextOverflow.Ellipsis,
         )
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        Box(
-            modifier = Modifier
-                .size(66.dp)
-                .combinedClickable(
-                    interactionSource = interactionSource,
-                    indication = null,
-                    onClick = onTapOrb,
-                    onLongClick = onLongPressOrb,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            CharmAvatar(
-                state = uiState.state,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
+        CharmAvatar(
+            state = uiState.state,
+            modifier = Modifier.size(orbSize),
+        )
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF111317))
                 .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
                     enabled = uiState.state == CharmState.IDLE && uiState.lastSpokenText.isNotBlank(),
                     onClick = onReplayLatest,
                 )
-                .padding(horizontal = 10.dp, vertical = 6.dp)
                 .verticalScroll(captionScroll),
+            contentAlignment = if (compactOrb) Alignment.TopCenter else Alignment.Center,
         ) {
             Text(
                 text = uiState.caption,
                 color = when (uiState.state) {
                     CharmState.ERROR -> Color(0xFFFCA5A5)
-                    CharmState.IDLE -> Color(0xFFE5E7EB)
                     CharmState.LISTENING -> Color(0xFF67E8F9)
-                    else -> Color(0xFFF3F4F6)
+                    CharmState.IDLE -> Color(0xFFF3F4F6)
+                    else -> Color(0xFFE5E7EB)
                 },
-                fontSize = 12.sp,
-                lineHeight = 15.sp,
+                fontSize = 13.sp,
+                lineHeight = 17.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ActionPill(
-                label = when (uiState.state) {
-                    CharmState.LISTENING -> "Send"
-                    CharmState.SPEAKING -> "Stop"
-                    else -> "Talk"
-                },
-                accent = uiState.state == CharmState.LISTENING || uiState.state == CharmState.SPEAKING,
-                onClick = onTapOrb,
-            )
-            ActionPill(
-                label = if (uiState.soundEnabled) "Sound" else "Muted",
-                accent = uiState.soundEnabled,
-                onClick = onToggleSound,
-            )
-            ActionPill(
-                label = if (uiState.messages.isNotEmpty()) "Chat ${uiState.messages.size}" else "Chat",
-                accent = false,
-                onClick = onOpenThread,
-            )
+        val chatLabel = buildString {
+            if (!uiState.soundEnabled) append("Muted · ")
+            append("‹ Chat")
+            if (uiState.messages.isNotEmpty()) {
+                append(" (").append(uiState.messages.size).append(')')
+            }
         }
+        Text(
+            text = chatLabel,
+            color = if (!uiState.soundEnabled) Color(0xFFFCA5A5) else Color(0xFF6B7280),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onOpenThread)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -312,10 +307,10 @@ private fun ConversationThreadPage(
         }
     }
 
-    Column(
+    LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 18.dp, end = 18.dp, top = 20.dp, bottom = 16.dp)
             .focusRequester(focusRequester)
             .focusable()
             .onRotaryScrollEvent { event ->
@@ -324,73 +319,72 @@ private fun ConversationThreadPage(
                 }
                 true
             },
-        horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 30.dp, bottom = 42.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ActionPill(
-                label = if (uiState.sttMode == SttMode.ANDROID_SPEECH) "Watch" else "Mac",
-                accent = uiState.sttMode == SttMode.ANDROID_SPEECH,
-                onClick = onToggleStt,
-            )
-            ActionPill(
-                label = "New",
-                accent = false,
-                onClick = onNewChat,
-            )
-            ActionPill(
-                label = if (uiState.soundEnabled) "Sound" else "Mute",
-                accent = uiState.soundEnabled,
-                onClick = onToggleSound,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
         if (uiState.messages.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
+            item(key = "empty") {
                 Text(
-                    text = "No messages yet.\nTap Talk to start.",
+                    text = "No messages yet",
                     color = Color(0xFF9CA3AF),
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
                 )
             }
         } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(uiState.messages, key = { it.id }) { turn ->
-                    val isUser = turn.role == "user"
-                    Row(
+            items(uiState.messages, key = { it.id }) { turn ->
+                if (turn.role == "user") {
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+                        horizontalAlignment = Alignment.End,
+                    ) {
+                        Text(
+                            text = "You",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = turn.text,
+                            color = Color(0xFFE0F2FE),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            textAlign = TextAlign.End,
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onReplayTurn(turn) }
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.Top,
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(0.88f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isUser) Color(0xFF16324A) else Color(0xFF1A1D24))
-                                .clickable(enabled = !isUser) { onReplayTurn(turn) }
-                                .padding(horizontal = 9.dp, vertical = 6.dp),
-                        ) {
+                                .padding(top = 3.dp)
+                                .width(3.dp)
+                                .height(16.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFE65239)),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Fleet ▶",
+                                color = Color(0xFF9CA3AF),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                             Text(
                                 text = turn.text,
-                                color = if (isUser) Color(0xFFE0F2FE) else Color(0xFFE5E7EB),
-                                fontSize = 11.sp,
-                                lineHeight = 14.sp,
+                                color = Color(0xFFF3F4F6),
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
                             )
                         }
                     }
@@ -398,39 +392,63 @@ private fun ConversationThreadPage(
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
-
-        ActionPill(
-            label = if (uiState.state == CharmState.LISTENING) "Listening..." else "Mic · Talk",
-            accent = true,
-            onClick = onStartTalk,
-        )
+        item(key = "controls") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                WearControlChip(
+                    label = if (uiState.state == CharmState.LISTENING) "Listening..." else "Talk Now",
+                    accent = true,
+                    onClick = onStartTalk,
+                )
+                WearControlChip(
+                    label = if (uiState.soundEnabled) "Sound: On" else "Sound: Muted",
+                    accent = uiState.soundEnabled,
+                    onClick = onToggleSound,
+                )
+                WearControlChip(
+                    label = if (uiState.sttMode == SttMode.FLEET_WHISPER) "Input: Mac Whisper" else "Input: Watch STT",
+                    accent = false,
+                    onClick = onToggleStt,
+                )
+                WearControlChip(
+                    label = "New Chat",
+                    accent = false,
+                    onClick = onNewChat,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun ActionPill(
+private fun WearControlChip(
     label: String,
     accent: Boolean,
     onClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
+            .fillMaxWidth()
+            .height(38.dp)
             .clip(CircleShape)
-            .background(if (accent) Color(0xFF143142) else Color(0xFF181B22))
+            .background(if (accent) Color(0xFF143142) else Color(0xFF17191E))
             .border(
                 width = 1.dp,
-                color = if (accent) Color(0xFF38BDF8) else Color(0xFF374151),
+                color = if (accent) Color(0xFF38BDF8) else Color(0xFF2E323B),
                 shape = CircleShape,
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            color = if (accent) Color(0xFFBAE6FD) else Color(0xFFD1D5DB),
-            fontSize = 10.sp,
+            color = if (accent) Color(0xFFBAE6FD) else Color(0xFFE5E7EB),
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
