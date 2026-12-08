@@ -137,16 +137,17 @@ func toAssistantWatchInfo(w agents.Watch) assistant.AgentWatchInfo {
 		ch = "general"
 	}
 	return assistant.AgentWatchInfo{
-		ID:            w.ID,
-		ChannelID:     ch,
-		TopicID:       w.TopicID,
-		TargetSession: w.TargetSession,
-		TargetDevice:  w.TargetDevice,
-		TargetName:    w.TargetName,
-		Events:        w.Events,
-		Once:          w.Once,
-		CreatedAt:     w.CreatedAt,
-		UpdatedAt:     w.UpdatedAt,
+		ID:             w.ID,
+		ChannelID:      ch,
+		TopicID:        w.TopicID,
+		TargetSession:  w.TargetSession,
+		TargetDevice:   w.TargetDevice,
+		TargetName:     w.TargetName,
+		Events:         w.Events,
+		ExplicitEvents: w.ExplicitEvents,
+		Once:           w.Once,
+		CreatedAt:      w.CreatedAt,
+		UpdatedAt:      w.UpdatedAt,
 	}
 }
 
@@ -157,6 +158,7 @@ func (d *assistantDeps) WatchAgent(req assistant.AgentWatchRequest) (assistant.A
 		TopicID:        req.TopicID,
 		Target:         req.Target,
 		Events:         req.Events,
+		ExplicitEvents: req.ExplicitEvents,
 		Once:           req.Once,
 		AllowPending:   true,
 		PendingOnly:    req.PendingOnly,

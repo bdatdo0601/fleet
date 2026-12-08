@@ -16,7 +16,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-var defaultWatchEvents = []string{"idle", "waiting_permission", "waiting_question", "closed"}
+var defaultWatchEvents = []string{"idle", "waiting_permission", "waiting_question"}
 
 // StateTransition describes a lifecycle state change observed for a session.
 type StateTransition struct {
@@ -56,6 +56,7 @@ type Watch struct {
 	TargetDevice   string   `json:"target_device"`
 	TargetName     string   `json:"target_name"`
 	Events         []string `json:"events"`
+	ExplicitEvents bool     `json:"explicit_events,omitempty"`
 	Once           bool     `json:"once"`
 	CreatedAt      string   `json:"created_at"`
 	UpdatedAt      string   `json:"updated_at"`
@@ -70,6 +71,7 @@ type CreateWatchParams struct {
 	TargetDevice   string
 	TargetName     string
 	Events         []string
+	ExplicitEvents *bool
 	Once           bool
 	AllowPending   bool
 	PendingOnly    bool
@@ -222,20 +224,21 @@ type watchRow struct {
 	lastNotifiedKey string
 }
 
-const watchSelectCols = "id, watcher_session, watcher_device, topic_id, target_session, target_device, target_name, events_json, once, last_notified_key, created_at, updated_at"
+const watchSelectCols = "id, watcher_session, watcher_device, topic_id, target_session, target_device, target_name, events_json, explicit_events, once, last_notified_key, created_at, updated_at"
 
 func scanWatchRow(scanner interface{ Scan(...any) error }) (watchRow, error) {
 	var w watchRow
 	var eventsJSON string
-	var onceInt int
+	var explicitInt, onceInt int
 	err := scanner.Scan(
 		&w.ID, &w.WatcherSession, &w.WatcherDevice, &w.TopicID, &w.TargetSession, &w.TargetDevice,
-		&w.TargetName, &eventsJSON, &onceInt, &w.lastNotifiedKey, &w.CreatedAt, &w.UpdatedAt,
+		&w.TargetName, &eventsJSON, &explicitInt, &onceInt, &w.lastNotifiedKey, &w.CreatedAt, &w.UpdatedAt,
 	)
 	if err != nil {
 		return watchRow{}, err
 	}
 	w.Events = parseWatchEventsJSON(eventsJSON)
+	w.ExplicitEvents = explicitInt != 0
 	w.Once = onceInt != 0
 	return w, nil
 }
@@ -309,15 +312,13 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 		} else if w.TargetSession != ev.SessionID {
 			continue
 		}
-		if !slices.Contains(w.Events, ev.NewState) || w.lastNotifiedKey == notifyKey {
-			continue
-		}
-		shouldDelete := w.Once || (ev.NewState == "closed" && ev.CloseReason != closeReasonStale)
-		if shouldDelete {
+		shouldDelete := ev.NewState == "closed" && ev.CloseReason != closeReasonStale
+		matched := slices.Contains(w.Events, ev.NewState) && w.lastNotifiedKey != notifyKey
+		if shouldDelete || (matched && w.Once) {
 			if _, err := tx.Exec("DELETE FROM session_watches WHERE id = ?", w.ID); err != nil {
 				return nil, err
 			}
-		} else {
+		} else if matched {
 			if _, err := tx.Exec(
 				"UPDATE session_watches SET last_notified_key = ?, updated_at = ? WHERE id = ?",
 				notifyKey, nowISO, w.ID,
@@ -325,7 +326,9 @@ func (h *Hub) dispatchWatchesLocked(tx *sql.Tx, ev StateTransition, nowISO strin
 				return nil, err
 			}
 		}
-		fired = append(fired, watchTrigger{Watch: w.Watch, Event: ev})
+		if matched {
+			fired = append(fired, watchTrigger{Watch: w.Watch, Event: ev})
+		}
 	}
 	return fired, nil
 }
@@ -470,6 +473,20 @@ func (h *Hub) findExistingWatchLocked(watcherSession, targetSID, targetDev, targ
 	return &list[0], nil
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func resolveExplicitWatchEvents(p CreateWatchParams) bool {
+	if p.ExplicitEvents != nil {
+		return *p.ExplicitEvents
+	}
+	return len(p.Events) > 0
+}
+
 // CreateWatch creates a persistent watch subscription on a live or pending session, deduplicating matching watches.
 func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 	events, err := ParseWatchEvents(p.Events)
@@ -510,6 +527,7 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 	watcherDevice := strings.TrimSpace(p.WatcherDevice)
 	topicID := strings.TrimSpace(p.TopicID)
 	nowISO := registry.NowISO()
+	explicitEvents := resolveExplicitWatchEvents(p)
 
 	if existing, fErr := h.findExistingWatchLocked(watcherSession, targetSID, targetDev, targetName); fErr == nil && existing != nil {
 		mergedEvents := mergeWatchEvents(existing.Events, events)
@@ -517,20 +535,18 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 		if mErr != nil {
 			return Watch{}, mErr
 		}
+		mergedExplicit := existing.ExplicitEvents || explicitEvents
 		mergedOnce := existing.Once && p.Once
 		mergedTopic := cmp.Or(topicID, existing.TopicID)
-		onceInt := 0
-		if mergedOnce {
-			onceInt = 1
-		}
 		if _, uErr := h.db.Exec(
-			"UPDATE session_watches SET events_json = ?, once = ?, topic_id = ?, updated_at = ? WHERE id = ?",
-			string(mergedEventsJSON), onceInt, mergedTopic, nowISO, existing.ID,
+			"UPDATE session_watches SET events_json = ?, explicit_events = ?, once = ?, topic_id = ?, updated_at = ? WHERE id = ?",
+			string(mergedEventsJSON), boolToInt(mergedExplicit), boolToInt(mergedOnce), mergedTopic, nowISO, existing.ID,
 		); uErr != nil {
 			return Watch{}, uErr
 		}
 		updated := existing.Watch
 		updated.Events = mergedEvents
+		updated.ExplicitEvents = mergedExplicit
 		updated.Once = mergedOnce
 		updated.TopicID = mergedTopic
 		updated.UpdatedAt = nowISO
@@ -541,10 +557,6 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 	if err != nil {
 		return Watch{}, err
 	}
-	onceInt := 0
-	if p.Once {
-		onceInt = 1
-	}
 	w := Watch{
 		ID:             randomWatchID(),
 		WatcherSession: watcherSession,
@@ -554,15 +566,16 @@ func (h *Hub) CreateWatch(p CreateWatchParams) (Watch, error) {
 		TargetDevice:   targetDev,
 		TargetName:     targetName,
 		Events:         events,
+		ExplicitEvents: explicitEvents,
 		Once:           p.Once,
 		CreatedAt:      nowISO,
 		UpdatedAt:      nowISO,
 	}
 	if _, err := h.db.Exec(
-		`INSERT INTO session_watches(id, watcher_session, watcher_device, topic_id, target_session, target_device, target_name, events_json, once, last_notified_key, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+		`INSERT INTO session_watches(id, watcher_session, watcher_device, topic_id, target_session, target_device, target_name, events_json, explicit_events, once, last_notified_key, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
 		w.ID, w.WatcherSession, w.WatcherDevice, w.TopicID, w.TargetSession, w.TargetDevice,
-		w.TargetName, string(eventsJSON), onceInt, nowISO, nowISO,
+		w.TargetName, string(eventsJSON), boolToInt(explicitEvents), boolToInt(p.Once), nowISO, nowISO,
 	); err != nil {
 		return Watch{}, err
 	}

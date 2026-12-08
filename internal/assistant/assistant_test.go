@@ -114,13 +114,18 @@ func (f *fakeDeps) AskAgent(_ context.Context, fromChannel, to, question string,
 func (f *fakeDeps) WatchAgent(req AgentWatchRequest) (AgentWatchInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	explicit := len(req.Events) > 0
+	if req.ExplicitEvents != nil {
+		explicit = *req.ExplicitEvents
+	}
 	w := AgentWatchInfo{
-		ID:            fmt.Sprintf("w-%d", len(f.watches)+1),
-		ChannelID:     cmp.Or(req.ChannelID, "fleet-ops"),
-		TopicID:       req.TopicID,
-		TargetSession: req.Target,
-		Events:        req.Events,
-		Once:          req.Once,
+		ID:             fmt.Sprintf("w-%d", len(f.watches)+1),
+		ChannelID:      cmp.Or(req.ChannelID, "fleet-ops"),
+		TopicID:        req.TopicID,
+		TargetSession:  req.Target,
+		Events:         req.Events,
+		ExplicitEvents: explicit,
+		Once:           req.Once,
 	}
 	f.watches = append(f.watches, w)
 	return w, nil
@@ -3056,6 +3061,41 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 	}
 	if len(deps.watches) == 0 || deps.watches[0].TopicID != origTopic.ID {
 		t.Fatalf("expected watch with TopicID=%s, got %+v", origTopic.ID, deps.watches)
+	}
+	if slices.Contains(deps.watches[0].Events, "closed") {
+		t.Fatalf("expected spawn default watch not to include closed, got %+v", deps.watches[0].Events)
+	}
+	if deps.watches[0].ExplicitEvents {
+		t.Fatalf("expected spawn default watch ExplicitEvents=false, got %+v", deps.watches[0].ExplicitEvents)
+	}
+
+	// fleet_watch_agent without events uses configured agent_notify_states; explicit events overrides.
+	cfg := eng.Config()
+	cfg.Events.Proactive.AgentNotifyStates = []string{"idle", "closed"}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "wa-def",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "fleet_watch_agent", Arguments: `{"action":"create","target":"laptop/worker-def"}`},
+	}, tctx); err != nil {
+		t.Fatalf("fleet_watch_agent default failed: %v", err)
+	}
+	wDef := deps.watches[len(deps.watches)-1]
+	if !slices.Equal(wDef.Events, []string{"idle", "closed"}) || wDef.ExplicitEvents {
+		t.Fatalf("expected default fleet_watch_agent to use agent_notify_states with ExplicitEvents=false, got %+v", wDef)
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "wa-exp",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "fleet_watch_agent", Arguments: `{"action":"create","target":"laptop/worker-exp","events":["waiting_process"]}`},
+	}, tctx); err != nil {
+		t.Fatalf("fleet_watch_agent explicit failed: %v", err)
+	}
+	wExp := deps.watches[len(deps.watches)-1]
+	if !slices.Equal(wExp.Events, []string{"waiting_process"}) || !wExp.ExplicitEvents {
+		t.Fatalf("expected explicit fleet_watch_agent to preserve events with ExplicitEvents=true, got %+v", wExp)
 	}
 
 	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.

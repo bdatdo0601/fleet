@@ -284,14 +284,18 @@ func TestWatchesIgnoreWaitingProcessByDefaultAndFireOnExplicitOrIdle(t *testing.
 		}
 	})
 
-	// Default watch (events omitted -> idle, waiting_permission, waiting_question, closed).
-	if _, err := hub.CreateWatch(CreateWatchParams{
+	// Default watch (events omitted -> idle, waiting_permission, waiting_question) has ExplicitEvents=false.
+	defWatch, err := hub.CreateWatch(CreateWatchParams{
 		WatcherDevice:  AssistantDevice,
 		WatcherSession: AssistantSessionID("general"),
 		Target:         "laptop/bg-worker",
 		AllowPending:   true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if defWatch.ExplicitEvents {
+		t.Fatalf("expected default watch ExplicitEvents=false, got %+v", defWatch)
 	}
 
 	// Explicit watch for waiting_process.
@@ -364,5 +368,43 @@ func TestWatchesIgnoreWaitingProcessByDefaultAndFireOnExplicitOrIdle(t *testing.
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("default watch did not fire on waiting_process -> idle")
+	}
+
+	// Closing does NOT fire the default watch, while an explicit closed watch DOES fire.
+	explicitCloseFired := make(chan StateTransition, 4)
+	hub.SetOnWatchTriggered(func(w Watch, ev StateTransition) {
+		switch w.WatcherSession {
+		case AssistantSessionID("general"):
+			defaultFired <- ev
+		case AssistantSessionID("explicit-close"):
+			explicitCloseFired <- ev
+		}
+	})
+	if _, err := hub.CreateWatch(CreateWatchParams{
+		WatcherDevice:  AssistantDevice,
+		WatcherSession: AssistantSessionID("explicit-close"),
+		Target:         "laptop/bg-worker",
+		Events:         []string{"closed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.MarkSessionClosed("laptop:claude:raw-bg-1", "session_end_hook"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-explicitCloseFired:
+		if ev.NewState != "closed" || ev.CloseReason != "session_end_hook" {
+			t.Fatalf("expected explicit closed watch event, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("explicit closed watch did not fire")
+	}
+	select {
+	case ev := <-defaultFired:
+		t.Fatalf("default watch must not fire on closed, got %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if remaining, err := hub.ListWatches(AssistantDevice, AssistantSessionID("general"), ""); err != nil || len(remaining) != 0 {
+		t.Fatalf("expected default watch cleaned up on permanent close, got %+v err=%v", remaining, err)
 	}
 }

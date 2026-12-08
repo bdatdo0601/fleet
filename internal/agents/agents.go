@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS session_watches (
   target_device     TEXT NOT NULL DEFAULT '',
   target_name       TEXT NOT NULL DEFAULT '',
   events_json       TEXT NOT NULL,
+  explicit_events   INTEGER NOT NULL DEFAULT 0,
   once              INTEGER NOT NULL DEFAULT 0,
   last_notified_key TEXT NOT NULL DEFAULT '',
   created_at        TEXT NOT NULL,
@@ -382,6 +383,10 @@ func Open(path string) (*Hub, error) {
 		}
 	}
 	if err := ensureTableColumn(db, "spawn_dedup", "allowed_devices_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureTableColumn(db, "session_watches", "explicit_events", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

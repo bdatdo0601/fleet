@@ -380,10 +380,35 @@ func buildChannelPolicyPatch(args map[string]any) (map[string]any, error) {
 	return pol, nil
 }
 
+func buildProactiveAlertPatch(args map[string]any) map[string]any {
+	pro := map[string]any{}
+	if thresh, ok := args["salience_threshold"].(float64); ok && thresh > 0 {
+		pro["salience_threshold"] = thresh
+	}
+	if maxPings := intArg(args, "max_general_pings_per_hour", 0); maxPings > 0 {
+		pro["max_general_pings_per_hour"] = maxPings
+	}
+	if _, has := args["digest_ping"]; has {
+		pro["digest_ping"] = boolArg(args, "digest_ping")
+	}
+	if notes, has := args["triage_notes"].(string); has {
+		pro["triage_notes"] = strings.TrimSpace(notes)
+	}
+	if agentDeb := intArg(args, "agent_debounce_seconds", 0); agentDeb > 0 {
+		pro["agent_debounce_seconds"] = agentDeb
+	}
+	if rawWeights, ok := args["salience_weights"].(map[string]any); ok {
+		pro["salience_weights"] = rawWeights
+	}
+	if rawStates, has := args["agent_notify_states"]; has {
+		pro["agent_notify_states"] = rawStates
+	}
+	return pro
+}
+
 func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	patch := map[string]any{}
 	ev := map[string]any{}
-	pro := map[string]any{}
 	disc := map[string]any{}
 	alerting := map[string]any{}
 
@@ -414,25 +439,7 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawRoutes, ok := args["routes"].(map[string]any); ok {
 		ev["routes"] = rawRoutes
 	}
-	if thresh, ok := args["salience_threshold"].(float64); ok && thresh > 0 {
-		pro["salience_threshold"] = thresh
-	}
-	if maxPings := intArg(args, "max_general_pings_per_hour", 0); maxPings > 0 {
-		pro["max_general_pings_per_hour"] = maxPings
-	}
-	if _, has := args["digest_ping"]; has {
-		pro["digest_ping"] = boolArg(args, "digest_ping")
-	}
-	if notes, has := args["triage_notes"].(string); has {
-		pro["triage_notes"] = strings.TrimSpace(notes)
-	}
-	if agentDeb := intArg(args, "agent_debounce_seconds", 0); agentDeb > 0 {
-		pro["agent_debounce_seconds"] = agentDeb
-	}
-	if rawWeights, ok := args["salience_weights"].(map[string]any); ok {
-		pro["salience_weights"] = rawWeights
-	}
-	if len(pro) > 0 {
+	if pro := buildProactiveAlertPatch(args); len(pro) > 0 {
 		ev["proactive"] = pro
 	}
 	if len(ev) > 0 {

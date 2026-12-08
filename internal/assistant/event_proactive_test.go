@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -233,20 +235,70 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. agent.watch note, waiting_process & stale_timeout go to #events only (no LLM wake).
+	// 1. agent.watch note, waiting_process & default closed go to #events only (no LLM wake);
+	// explicit agent.watch closed (non-stale_timeout) wakes ops; agent.transition closed never wakes chat by default.
 	for _, tc := range []map[string]any{
 		{"session_id": "s1", "new_state": "note", "summary": "Working"},
 		{"session_id": "s1b", "new_state": "waiting_process", "summary": "Waiting on background task"},
 		{"session_id": "s2", "new_state": "closed", "close_reason": "stale_timeout"},
+		{"session_id": "s2a", "new_state": "closed", "close_reason": "session_end_hook"},
+		{"session_id": "s2s", "new_state": "closed", "close_reason": "stale_timeout", "explicit_watch": true},
 	} {
 		action, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: tc})
 		if action != routeEventsOnly {
 			t.Fatalf("expected agent.watch %+v -> events_only, got %s", tc, action)
 		}
 	}
+	actionWatchClose, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s2b", "new_state": "closed", "close_reason": "session_end_hook", "explicit_watch": true}})
+	if actionWatchClose != routeWakeOps {
+		t.Fatalf("expected explicit agent.watch closed -> wake_ops, got %s", actionWatchClose)
+	}
 	actionDone, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s3", "new_state": "idle"}})
 	if actionDone != routeWakeOps {
 		t.Fatalf("expected agent.watch idle -> wake_ops, got %s", actionDone)
+	}
+	for _, tc := range []map[string]any{
+		{"session_id": "s-tr-close", "old_state": "idle", "new_state": "closed", "close_reason": "session_end_hook", "last_assistant": "Done"},
+		{"session_id": "s-tr-close2", "old_state": "working", "new_state": "closed", "close_reason": "closed_by_fleet", "summary": "Stopped"},
+		{"session_id": "s-tr-stale", "old_state": "idle", "new_state": "closed", "close_reason": "stale_timeout", "last_assistant": "Old output"},
+	} {
+		ev := events.Event{ID: 100, Type: "agent.transition", Severity: "info", Source: "agents", Subject: strVal(tc["session_id"]), Title: "Agent closed", Payload: tc}
+		if isActionableAgentCompletion(cfg.Events.Proactive, ev) {
+			t.Fatalf("expected closed agent.transition non-actionable: %+v", tc)
+		}
+		if w := eventSalienceWeight(cfg.Events.Proactive, ev); w != 0 {
+			t.Fatalf("expected closed agent.transition salience 0, got %v for %+v", w, tc)
+		}
+		if action, _ := decideStage0Route(cfg.Events, ev); action != routeEventsOnly {
+			t.Fatalf("expected closed agent.transition -> events_only, got %s for %+v", action, tc)
+		}
+		eng.HandleBusEvent(t.Context(), ev)
+	}
+	eng.routerMu.Lock()
+	if len(eng.pendingBatch) != 0 {
+		t.Fatalf("expected closed agent.transition events excluded from pendingBatch, got %d", len(eng.pendingBatch))
+	}
+	eng.routerMu.Unlock()
+	if evMsgs, _ := eng.store.ListMessages("events", 20); len(evMsgs) < 3 {
+		t.Fatalf("expected closed agent.transition events logged to #events, got %d", len(evMsgs))
+	}
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected 0 chat inbox wakes for closed agent.transition, got %+v", inbox)
+	}
+	for _, oldSt := range []string{"working", "waiting_permission", "waiting_question"} {
+		evIdle := events.Event{
+			Type:     "agent.transition",
+			Severity: "info",
+			Source:   "agents",
+			Subject:  "s-tr-idle-" + oldSt,
+			Payload:  map[string]any{"session_id": "s-tr-idle-" + oldSt, "old_state": oldSt, "new_state": "idle", "last_assistant": "Finished turn"},
+		}
+		if !isActionableAgentCompletion(cfg.Events.Proactive, evIdle) {
+			t.Fatalf("expected %s -> idle agent.transition actionable", oldSt)
+		}
+		if action, _ := decideStage0Route(cfg.Events, evIdle); action != routeBatch {
+			t.Fatalf("expected %s -> idle agent.transition -> batch, got %s", oldSt, action)
+		}
 	}
 	actionHandoff, chHandoff := decideStage0Route(cfg.Events, events.Event{Type: "agent.handoff", ChannelHint: "general", Payload: map[string]any{"session_id": "s4"}})
 	if actionHandoff != routeWakeOps || chHandoff != "general" {
@@ -1108,5 +1160,110 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 	inbox5, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox5) != 4 {
 		t.Fatalf("expected agent.watch waiting_process -> idle flap to be suppressed, got %d", len(inbox5))
+	}
+}
+
+func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "assistant.db")
+	cfgPath := filepath.Join(tmp, "assistant.json")
+	vaultPath := filepath.Join(tmp, "vault")
+
+	eng, err := Open(dbPath, cfgPath, vaultPath, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default includes idle, waiting_permission, waiting_question (and excludes closed/working/waiting_process).
+	defStates := eng.Config().Events.Proactive.AgentNotifyStates
+	if !slices.Equal(defStates, []string{"idle", "waiting_permission", "waiting_question"}) {
+		t.Fatalf("unexpected default agent_notify_states: %+v", defStates)
+	}
+
+	// 2. Validation rejects unknown states.
+	badCfg := eng.Config()
+	badCfg.Events.Proactive.AgentNotifyStates = []string{"idle", "bogus"}
+	if _, err := eng.UpdateConfig(badCfg, false); err == nil {
+		t.Fatal("expected invalid agent_notify_states value to fail validation")
+	}
+
+	// 3. Enabling closed/working/waiting_process enables batch + default watch routing,
+	// while stale_timeout stays excluded.
+	cfg := eng.Config()
+	cfg.Events.Proactive.AgentNotifyStates = []string{"idle", "closed", "working", "waiting_process"}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatalf("UpdateConfig custom agent_notify_states failed: %v", err)
+	}
+	live := eng.Config()
+
+	closeEv := events.Event{
+		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:c1",
+		Payload: map[string]any{"session_id": "laptop:claude:c1", "old_state": "idle", "new_state": "closed", "close_reason": "session_end_hook", "last_assistant": "Wrapped up."},
+	}
+	if !isActionableAgentCompletion(live.Events.Proactive, closeEv) {
+		t.Fatal("expected non-stale_timeout closed actionable when closed is enabled")
+	}
+	if action, _ := decideStage0Route(live.Events, closeEv); action != routeBatch {
+		t.Fatalf("expected closed transition -> batch when enabled, got %s", action)
+	}
+	staleEv := events.Event{
+		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:c2",
+		Payload: map[string]any{"session_id": "laptop:claude:c2", "old_state": "idle", "new_state": "closed", "close_reason": "stale_timeout", "last_assistant": "Old."},
+	}
+	if isActionableAgentCompletion(live.Events.Proactive, staleEv) {
+		t.Fatal("expected stale_timeout closed non-actionable even when closed is enabled")
+	}
+	if action, _ := decideStage0Route(live.Events, staleEv); action != routeEventsOnly {
+		t.Fatalf("expected stale_timeout transition -> events_only, got %s", action)
+	}
+	for _, st := range []string{"working", "waiting_process"} {
+		ev := events.Event{
+			Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:" + st,
+			Payload: map[string]any{"session_id": "laptop:claude:" + st, "old_state": "idle", "new_state": st, "title": "State " + st},
+		}
+		if action, _ := decideStage0Route(live.Events, ev); action != routeBatch {
+			t.Fatalf("expected %s transition -> batch when enabled, got %s", st, action)
+		}
+		if wAction, _ := decideStage0Route(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": st}}); wAction != routeWakeOps {
+			t.Fatalf("expected default agent.watch %s -> wake_ops when enabled, got %s", st, wAction)
+		}
+	}
+	// waiting_permission was dropped -> dwell error and default watch go to events_only; explicit watch still wakes.
+	if action, _ := decideStage0Route(live.Events, events.Event{
+		Type: "agent.transition", Severity: "error", Source: "assistant_sweep",
+		Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"},
+	}); action != routeEventsOnly {
+		t.Fatalf("expected disabled waiting_permission dwell -> events_only, got %s", action)
+	}
+	if wAction, _ := decideStage0Route(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"}}); wAction != routeEventsOnly {
+		t.Fatalf("expected disabled default agent.watch waiting_permission -> events_only, got %s", wAction)
+	}
+	if wExp, _ := decideStage0Route(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission", "explicit_watch": true}}); wExp != routeWakeOps {
+		t.Fatalf("expected explicit agent.watch waiting_permission -> wake_ops even when disabled globally, got %s", wExp)
+	}
+
+	// 4. Empty slice [] persists across assistant.json reload (not reset to defaults).
+	emptyCfg := eng.Config()
+	emptyCfg.Events.Proactive.AgentNotifyStates = []string{}
+	if _, err := eng.UpdateConfig(emptyCfg, false); err != nil {
+		t.Fatalf("UpdateConfig empty agent_notify_states failed: %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eng2, err := Open(dbPath, cfgPath, vaultPath, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close() }()
+	reloaded := eng2.Config().Events.Proactive.AgentNotifyStates
+	if reloaded == nil || len(reloaded) != 0 {
+		t.Fatalf("expected empty agent_notify_states [] to persist across reload, got %#v", reloaded)
+	}
+	if action, _ := decideStage0Route(eng2.Config().Events, events.Event{
+		Type: "agent.transition", Severity: "info", Source: "agents",
+		Payload: map[string]any{"session_id": "s", "old_state": "working", "new_state": "idle", "last_assistant": "Done"},
+	}); action != routeEventsOnly {
+		t.Fatalf("expected idle transition -> events_only when agent_notify_states=[], got %s", action)
 	}
 }

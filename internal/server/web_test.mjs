@@ -1139,11 +1139,25 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       }
       assert.equal(localBody.classList.contains("hidden"), false);
 
-      // Switch to Alerts & Discord and edit shared Fleet Console Base URL.
+      // Switch to Alerts & Discord, edit shared Fleet Console Base URL and toggle Agent Transition Notifications.
       navBtns[4].click();
       const baseURLInput = walkNodes(panels[4], (n) => n.tagName === "INPUT" && n.value === "https://old.example")[0];
       assert.ok(baseURLInput);
       baseURLInput.value = "https://fleet.new.example";
+      const notifyStateChks = walkNodes(panels[4], (n) => n.tagName === "INPUT" && n.getAttribute("type") === "checkbox" && n.dataset.agentNotifyState);
+      assert.deepEqual(
+        notifyStateChks.map((c) => [c.dataset.agentNotifyState, Boolean(c.checked)]),
+        [
+          ["idle", true],
+          ["waiting_permission", true],
+          ["waiting_question", true],
+          ["working", false],
+          ["waiting_process", false],
+          ["closed", false],
+        ],
+      );
+      const closedNotifyChk = notifyStateChks.find((c) => c.dataset.agentNotifyState === "closed");
+      closedNotifyChk.checked = true;
 
       // Edit Location & Travel Defaults on General tab.
       const homeLabelInput = walkNodes(panels[0], (n) => n.tagName === "INPUT" && n.getAttribute("placeholder") === "e.g. Boston, MA")[0];
@@ -1197,6 +1211,7 @@ test("openAssistantSettingsModal renders 6 tabs, collapses disabled features, de
       assert.equal(postConfigBodies[0].location.reverse_geocode, true);
       assert.equal(postConfigBodies[0].location.home_label, "Boston, MA");
       assert.deepEqual(postConfigBodies[0].location.home_airports, ["BOS", "PVD"]);
+      assert.deepEqual(postConfigBodies[0].events.proactive.agent_notify_states, ["idle", "waiting_permission", "waiting_question", "closed"]);
       assert.equal(state.modalOpen, false);
     } finally {
       globalThis.fetch = prevFetch;

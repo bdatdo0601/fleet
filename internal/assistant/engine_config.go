@@ -88,7 +88,7 @@ func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
 	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.BatchMaxWaitMinutes == 0 &&
 		p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 && p.MaxWakesPerHour == 0 &&
 		p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil && p.DigestPing == nil &&
-		p.DigestTimes == nil && len(p.SalienceWeights) == 0
+		p.DigestTimes == nil && p.AgentNotifyStates == nil && len(p.SalienceWeights) == 0
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {

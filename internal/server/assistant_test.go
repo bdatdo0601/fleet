@@ -668,7 +668,8 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Spawned ui-agy-srv1.\"}}]}\n\n"))
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
 			default:
-				if strings.Contains(string(bodyBytes), "office:antigravity:conv-srv-123") && strings.Contains(string(bodyBytes), "closed") {
+				if strings.Contains(string(bodyBytes), "closed") &&
+					(strings.Contains(string(bodyBytes), "office:antigravity:conv-srv-123") || strings.Contains(string(bodyBytes), "office:antigravity:conv-srv-exp")) {
 					gotExitWakeup.Store(true)
 				}
 				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Watched session exited.\"}}]}\n\n"))
@@ -750,12 +751,9 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 		t.Fatalf("MarkSessionClosed failed: %v", err)
 	}
 
-	dl2 := time.Now().Add(4 * time.Second)
-	for time.Now().Before(dl2) && !gotExitWakeup.Load() {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !gotExitWakeup.Load() {
-		t.Fatalf("expected assistant to wake up on MarkSessionClosed via agent.watch")
+	time.Sleep(150 * time.Millisecond)
+	if gotExitWakeup.Load() {
+		t.Fatalf("expected default spawn watch NOT to wake assistant on MarkSessionClosed")
 	}
 
 	var watchesAfterExit struct {
@@ -766,6 +764,46 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	}
 	if len(watchesAfterExit.Watches) != 0 {
 		t.Fatalf("expected closed watch to be cleaned up, got %+v", watchesAfterExit.Watches)
+	}
+
+	// Explicit watch for "closed" still wakes assistant on MarkSessionClosed and cleans up.
+	explicitSess, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness:      "antigravity",
+			Backend:      agents.BackendApp,
+			RawID:        "conv-srv-exp",
+			Name:         "ui-agy-srv-explicit",
+			ExplicitName: true,
+			State:        "working",
+			CWD:          "/tmp/repo",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyNodeEvent explicit working failed: %v", err)
+	}
+	if _, err := f.Agents.CreateWatch(agents.CreateWatchParams{
+		WatcherDevice:  agents.AssistantDevice,
+		WatcherSession: agents.AssistantSessionID("general"),
+		Target:         explicitSess.SessionID,
+		Events:         []string{"closed"},
+	}); err != nil {
+		t.Fatalf("CreateWatch explicit closed failed: %v", err)
+	}
+	if err := f.Agents.MarkSessionClosed(explicitSess.SessionID, "archived_in_ui"); err != nil {
+		t.Fatalf("MarkSessionClosed explicit failed: %v", err)
+	}
+	dl2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl2) && !gotExitWakeup.Load() {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !gotExitWakeup.Load() {
+		t.Fatalf("expected explicit closed watch to wake assistant on MarkSessionClosed")
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterExit); err != nil {
+		t.Fatalf("GET /v1/sessions/watches after explicit close failed: %v", err)
+	}
+	if len(watchesAfterExit.Watches) != 0 {
+		t.Fatalf("expected explicit closed watch to be cleaned up, got %+v", watchesAfterExit.Watches)
 	}
 }
 

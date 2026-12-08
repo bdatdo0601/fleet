@@ -358,6 +358,7 @@ func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
 		"action":                 "set_global",
 		"triage_notes":           "Always wake on staging deploy failures.",
 		"agent_debounce_seconds": 15,
+		"agent_notify_states":    []string{"idle", "closed"},
 	}, "", chatCtx)
 	if err != nil {
 		t.Fatalf("assistant_config_alerts set_global failed: %v", err)
@@ -369,5 +370,8 @@ func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
 	live := eng.Config()
 	if live.Events.Proactive.TriageNotes != "Always wake on staging deploy failures." || live.Events.Proactive.AgentDebounceSeconds != 15 {
 		t.Fatalf("unexpected proactive config after set_global: %+v", live.Events.Proactive)
+	}
+	if len(live.Events.Proactive.AgentNotifyStates) != 2 || live.Events.Proactive.AgentNotifyStates[0] != "idle" || live.Events.Proactive.AgentNotifyStates[1] != "closed" {
+		t.Fatalf("unexpected agent_notify_states after set_global: %+v", live.Events.Proactive.AgentNotifyStates)
 	}
 }

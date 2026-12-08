@@ -35,6 +35,29 @@ func (f *Fleet) publishAgentProgress(sess agents.Session) {
 	}
 }
 
+func transitionEventPayload(trusted bool, ev agents.StateTransition) map[string]any {
+	return map[string]any{
+		"origin_trusted": trusted,
+		"session_id":     ev.SessionID,
+		"device":         ev.Device,
+		"harness":        ev.Harness,
+		"backend":        ev.Backend,
+		"name":           ev.Name,
+		"repo":           ev.Repo,
+		"branch":         ev.Branch,
+		"cwd":            ev.CWD,
+		"old_state":      ev.OldState,
+		"new_state":      ev.NewState,
+		"close_reason":   ev.CloseReason,
+		"pending_action": ev.PendingAction,
+		"summary":        ev.Summary,
+		"git_status":     ev.GitStatus,
+		"git_diff_stat":  ev.GitDiffStat,
+		"last_assistant": ev.LastAssistant,
+		"live_progress":  ev.LiveProgress,
+	}
+}
+
 func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 	if !ev.StateChanged {
 		return
@@ -57,6 +80,9 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 	if ev.Summary != "" {
 		summary += " — " + ev.Summary
 	}
+	payload := transitionEventPayload(isTrustedAdminDevice(f.Registry, ev.Device), ev)
+	payload["title"] = ev.Title
+	payload["changed_at"] = ev.ChangedAt
 	_, _, _ = f.Events.Publish(events.Event{
 		Type:      "agent.transition",
 		Severity:  sev,
@@ -66,28 +92,7 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 		DedupeKey: fmt.Sprintf("tr:%s:%s:%s:%d", ev.SessionID, ev.NewState, ev.ChangedAt, time.Now().UTC().UnixNano()),
 		Title:     fmt.Sprintf("Agent %s: %s", label, ev.NewState),
 		Summary:   summary,
-		Payload: map[string]any{
-			"origin_trusted": isTrustedAdminDevice(f.Registry, ev.Device),
-			"session_id":     ev.SessionID,
-			"device":         ev.Device,
-			"harness":        ev.Harness,
-			"backend":        ev.Backend,
-			"name":           ev.Name,
-			"title":          ev.Title,
-			"repo":           ev.Repo,
-			"branch":         ev.Branch,
-			"cwd":            ev.CWD,
-			"old_state":      ev.OldState,
-			"new_state":      ev.NewState,
-			"close_reason":   ev.CloseReason,
-			"pending_action": ev.PendingAction,
-			"summary":        ev.Summary,
-			"git_status":     ev.GitStatus,
-			"git_diff_stat":  ev.GitDiffStat,
-			"last_assistant": ev.LastAssistant,
-			"live_progress":  ev.LiveProgress,
-			"changed_at":     ev.ChangedAt,
-		},
+		Payload:   payload,
 	})
 }
 
@@ -104,27 +109,9 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		sev = "warn"
 	}
 	label := cmp.Or(ev.Name, ev.SessionID)
-	payload := map[string]any{
-		"origin_trusted": isTrustedAdminDevice(f.Registry, ev.Device),
-		"watch_id":       w.ID,
-		"session_id":     ev.SessionID,
-		"device":         ev.Device,
-		"harness":        ev.Harness,
-		"backend":        ev.Backend,
-		"name":           ev.Name,
-		"repo":           ev.Repo,
-		"branch":         ev.Branch,
-		"cwd":            ev.CWD,
-		"old_state":      ev.OldState,
-		"new_state":      ev.NewState,
-		"close_reason":   ev.CloseReason,
-		"pending_action": ev.PendingAction,
-		"summary":        ev.Summary,
-		"git_status":     ev.GitStatus,
-		"git_diff_stat":  ev.GitDiffStat,
-		"last_assistant": ev.LastAssistant,
-		"live_progress":  ev.LiveProgress,
-	}
+	payload := transitionEventPayload(isTrustedAdminDevice(f.Registry, ev.Device), ev)
+	payload["watch_id"] = w.ID
+	payload["explicit_watch"] = w.ExplicitEvents
 	if w.TopicID != "" {
 		payload["topic_id"] = w.TopicID
 	}
