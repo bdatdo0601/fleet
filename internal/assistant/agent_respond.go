@@ -199,8 +199,13 @@ func (e *Engine) execFleetRespondTool(ctx context.Context, args map[string]any, 
 		return nil, newErr("fleet_respond_agent auto-approval is forbidden for untrusted devices during event turns", http.StatusForbidden)
 	}
 
-	needsHITL := tctx.Source != "approval" && (!originTrusted || (risk != "low" && (!tctx.BypassHITL || isUntrustedEventTurn(tctx))))
-	if needsHITL {
+	dec := e.EvaluateHITL(tctx.Config, tctx, "agent_permission", "fleet_respond_agent")
+	if dec.Action == hitlActionDeny {
+		return nil, newErr("action fleet_respond_agent (agent_permission) is denied by HITL policy", http.StatusForbidden)
+	}
+	lowAutoAllowed := originTrusted && risk == "low" && dec.Rule != hitlActionAsk
+	grantOrPolicyAllowed := dec.Action == hitlActionAllow && (dec.Reason == "approval_replay" || dec.Reason == "grant" || dec.Reason == "policy" || (originTrusted && dec.Reason == "auto_approve"))
+	if tctx.Source != "approval" && !lowAutoAllowed && !grantOrPolicyAllowed {
 		label := cmp.Or(meta.Name, meta.SessionID, target)
 		toolLabel := cmp.Or(meta.PendingAction["tool"], meta.PendingAction["kind"], "action")
 		detail := truncateText(strings.TrimSpace(meta.PendingAction["detail"]), 120)

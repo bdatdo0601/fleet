@@ -4,11 +4,46 @@ import { filterTopicsForAutocomplete, findTopicTrigger, topicDotClass, applyTopi
 export const SLASH_COMMANDS = [
   { command: "/new", description: "Start a fresh topic for this message" },
   { command: "/merge", description: "Merge topics (/merge $target or /merge $src $dst)" },
+  { command: "/grant", description: "Grant Full authorization (/grant [15m|30m|2h|topic|session] [purpose])" },
+  { command: "/revoke", description: "Revoke active Full authorization grant" },
   { command: "/haiku", description: "Route this message with Claude Haiku" },
   { command: "/sol", description: "Route this message with GPT-6.2 Sol" },
   { command: "/sonnet", description: "Route this message with Claude Sonnet" },
   { command: "/opus", description: "Route this message with Claude Opus" },
 ];
+
+export function parseSlashGrant(text) {
+  const trimmed = String(text || "").trim();
+  const m = trimmed.match(/^\/grant(?:\s+(.*))?$/i);
+  if (!m) {
+    return null;
+  }
+  const rest = String(m[1] || "").trim();
+  if (!rest) {
+    return { mode: "ttl_30m", purpose: "" };
+  }
+  const sp = rest.match(/^(\S+)(?:\s+(.*))?$/);
+  const first = (sp ? sp[1] : rest).toLowerCase();
+  const tail = sp && sp[2] ? sp[2].trim() : "";
+  const modeAliases = {
+    "15m": "ttl_15m",
+    ttl_15m: "ttl_15m",
+    "30m": "ttl_30m",
+    ttl_30m: "ttl_30m",
+    "2h": "ttl_2h",
+    ttl_2h: "ttl_2h",
+    topic: "topic",
+    session: "session",
+  };
+  if (modeAliases[first]) {
+    return { mode: modeAliases[first], purpose: tail };
+  }
+  return { mode: "ttl_30m", purpose: rest };
+}
+
+export function isSlashRevoke(text) {
+  return /^\/revoke(?:\s+.*)?$/i.test(String(text || "").trim());
+}
 
 /**
  * Detect a leading slash-command autocomplete trigger at the caret position.

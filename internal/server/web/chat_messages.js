@@ -611,12 +611,22 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
           ? decision === "approve"
             ? "Confirmed — resuming"
             : "Declined"
+        : apr.risk_level === "hitl_policy"
+          ? decision === "approve"
+            ? "Policy confirmed — resuming"
+            : "Declined"
           : decision === "approve"
-            ? scope === "ttl_30m"
-              ? "Approved for 30 minutes — resuming"
-              : scope === "session"
-                ? "Approved for session — resuming"
-                : "Approved — resuming"
+            ? scope === "ttl_15m"
+              ? "Full authorization granted for 15 minutes — resuming"
+              : scope === "ttl_30m"
+                ? "Full authorization granted for 30 minutes — resuming"
+                : scope === "ttl_2h"
+                  ? "Full authorization granted for 2 hours — resuming"
+                  : scope === "topic"
+                    ? "Full authorization granted for this topic — resuming"
+                    : scope === "session"
+                      ? "Full authorization granted for session — resuming"
+                      : "Approved — resuming"
             : "Denied";
       await finishDecided(msg, decision === "approve" ? "ok" : "info");
     } catch (err) {
@@ -750,22 +760,26 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
     card.appendChild(el("div", { className: "approval-status" }, badge(apr.status, apr.status === "executed" || apr.status === "approved" ? "ok" : "danger")));
     return card;
   }
-  if (isHostExec) {
+  if (apr.risk_level === "hitl_policy") {
     actionsRow = el(
       "div",
       { className: "actions-row" },
-      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve", "once") }),
-      el("button", { type: "button", className: "btn btn-sm", text: "Allow for 30 minutes", onclick: () => decide("approve", "ttl_30m") }),
-      el("button", { type: "button", className: "btn btn-sm", text: "Allow for session", onclick: () => decide("approve", "session") }),
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Confirm", onclick: () => decide("approve", "once") }),
       el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
     );
   } else {
-    actionsRow = el(
-      "div",
-      { className: "actions-row" },
-      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve") }),
+    const btns = [
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve", "once") }),
+      el("button", { type: "button", className: "btn btn-sm", text: "Allow for 30 minutes", onclick: () => decide("approve", "ttl_30m") }),
+    ];
+    if (apr.topic_id) {
+      btns.push(el("button", { type: "button", className: "btn btn-sm", text: "Allow for topic", onclick: () => decide("approve", "topic") }));
+    }
+    btns.push(
+      el("button", { type: "button", className: "btn btn-sm", text: "Allow for session", onclick: () => decide("approve", "session") }),
       el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
     );
+    actionsRow = el("div", { className: "actions-row" }, ...btns);
   }
   setButtonsDisabled(deciding);
   card.appendChild(actionsRow);

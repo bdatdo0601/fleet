@@ -120,6 +120,12 @@ func isZeroLocationConfig(l LocationConfig) bool {
 		len(l.HomeAirports) == 0 && l.DefaultTimezone == ""
 }
 
+func isZeroHITLPolicyConfig(h HITLPolicyConfig) bool {
+	return h.DefaultGrantDuration == "" &&
+		len(h.DefaultPolicy.Domains) == 0 && len(h.DefaultPolicy.Risks) == 0 && h.DefaultPolicy.Notes == "" &&
+		len(h.ChannelPolicies) == 0
+}
+
 func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 	if !clearAPIKey && strings.TrimSpace(next.APIKey) == "" && strings.TrimSpace(next.APIKeyOPRef) == "" {
 		next.APIKey = cur.APIKey
@@ -189,6 +195,9 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	}
 	if isZeroLocationConfig(next.Location) {
 		next.Location = cur.Location
+	}
+	if isZeroHITLPolicyConfig(next.HITL) {
+		next.HITL = cur.HITL
 	}
 }
 
@@ -295,6 +304,9 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 		return ConfigView{}, err
 	}
 	if err := ValidateTTSConfig(next.TTS); err != nil {
+		return ConfigView{}, err
+	}
+	if err := ValidateHITLPolicyConfig(next.HITL); err != nil {
 		return ConfigView{}, err
 	}
 	vaultRoot := ResolveVaultRoot(next.VaultPath, e.vaultDir)

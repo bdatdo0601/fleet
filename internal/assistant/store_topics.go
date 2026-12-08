@@ -1479,6 +1479,166 @@ func (s *Store) DeleteTopicHostExecGrant(channelID, topicID string) (*HostExecGr
 	return &g, nil
 }
 
+func isAuthGrantExpired(g AuthGrant, epoch int, now time.Time) bool {
+	if g.ContextEpoch != epoch || g.Scope != AuthGrantScopeFull {
+		return true
+	}
+	switch g.Mode {
+	case AuthGrantModeTTL15m, AuthGrantModeTTL30m, AuthGrantModeTTL2h:
+		exp, err := time.Parse(time.RFC3339, g.ExpiresAt)
+		return err != nil || !now.Before(exp)
+	case AuthGrantModeTopic:
+		return strings.TrimSpace(g.TopicID) == ""
+	case AuthGrantModeSession:
+		return strings.TrimSpace(g.TopicID) != ""
+	default:
+		return true
+	}
+}
+
+func scanAuthGrant(row interface{ Scan(...any) error }) (AuthGrant, error) {
+	var g AuthGrant
+	err := row.Scan(
+		&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Scope,
+		&g.Purpose, &g.ApprovalID, &g.GrantedBy, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt,
+	)
+	return g, err
+}
+
+// UpsertAuthGrant stores or refreshes a unified Full authorization grant.
+func (s *Store) UpsertAuthGrant(g AuthGrant) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("assistant store is closed")
+	}
+	now := registry.NowISO()
+	chID := cmp.Or(strings.TrimSpace(g.ChannelID), "general")
+	topID := strings.TrimSpace(g.TopicID)
+	scope := cmp.Or(strings.TrimSpace(g.Scope), AuthGrantScopeFull)
+	_, err := s.db.Exec(
+		`INSERT INTO assistant_auth_grants(
+			channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(channel_id, topic_id) DO UPDATE SET
+			context_epoch = excluded.context_epoch,
+			mode = excluded.mode,
+			scope = excluded.scope,
+			purpose = excluded.purpose,
+			approval_id = excluded.approval_id,
+			granted_by = excluded.granted_by,
+			expires_at = excluded.expires_at,
+			updated_at = excluded.updated_at`,
+		chID, topID, g.ContextEpoch, strings.TrimSpace(g.Mode), scope, strings.TrimSpace(g.Purpose),
+		strings.TrimSpace(g.ApprovalID), strings.TrimSpace(g.GrantedBy), strings.TrimSpace(g.ExpiresAt), now, now,
+	)
+	return err
+}
+
+// GetActiveAuthGrant checks topic-scoped then channel-wide Full grants for (channelID, topicID, epoch) at now,
+// pruning and returning any expired grants in expiredOut so callers can emit termination events.
+func (s *Store) GetActiveAuthGrant(channelID, topicID string, epoch int, now time.Time) (active *AuthGrant, expiredOut []AuthGrant, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	keys := []string{""}
+	if cleanTop != "" {
+		keys = []string{cleanTop, ""}
+	}
+	for _, k := range keys {
+		row := s.db.QueryRow(
+			`SELECT channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+			 FROM assistant_auth_grants
+			 WHERE channel_id = ? AND topic_id = ?`,
+			cleanCh, k,
+		)
+		g, qErr := scanAuthGrant(row)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			continue
+		}
+		if qErr != nil {
+			return nil, expiredOut, qErr
+		}
+		if isAuthGrantExpired(g, epoch, now) {
+			_, _ = s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, k)
+			expiredOut = append(expiredOut, g)
+			continue
+		}
+		return &g, expiredOut, nil
+	}
+	return nil, expiredOut, nil
+}
+
+// ListChannelAuthGrants returns currently valid grants for channelID at epoch, deleting any expired rows.
+func (s *Store) ListChannelAuthGrants(channelID string, epoch int, now time.Time) (active, expiredOut []AuthGrant, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	rows, qErr := s.db.Query(
+		`SELECT channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+		 FROM assistant_auth_grants
+		 WHERE channel_id = ?`,
+		cleanCh,
+	)
+	if qErr != nil {
+		return nil, nil, qErr
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		g, sErr := scanAuthGrant(rows)
+		if sErr != nil {
+			return nil, expiredOut, sErr
+		}
+		if isAuthGrantExpired(g, epoch, now) {
+			expiredOut = append(expiredOut, g)
+		} else {
+			active = append(active, g)
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, expiredOut, rErr
+	}
+	for _, ex := range expiredOut {
+		_, _ = s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, ex.ChannelID, ex.TopicID)
+	}
+	return active, expiredOut, nil
+}
+
+// DeleteAuthGrant removes a unified grant for (channelID, topicID) and returns the removed row if present.
+func (s *Store) DeleteAuthGrant(channelID, topicID string) (*AuthGrant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	row := s.db.QueryRow(
+		`SELECT channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+		 FROM assistant_auth_grants
+		 WHERE channel_id = ? AND topic_id = ?`,
+		cleanCh, cleanTop,
+	)
+	g, qErr := scanAuthGrant(row)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if qErr != nil {
+		return nil, qErr
+	}
+	if _, err := s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, cleanTop); err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
 // CancelPendingTopicApprovalsByTool cancels pending approvals for toolName in (channelID, topicID), or channel-wide when topicID is empty.
 func (s *Store) CancelPendingTopicApprovalsByTool(channelID, topicID, toolName string) error {
 	s.mu.Lock()
@@ -1649,6 +1809,9 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		return Topic{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, dst.ChannelID, src.ID); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, dst.ChannelID, src.ID); err != nil {
 		return Topic{}, err
 	}
 	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {

@@ -557,6 +557,7 @@ func registerAssistantMessageRoutes(
 			"topics":          topics,
 			"grant":           fleet.Assistant.ActiveTopicFrontierGrant(ch, topicID),
 			"host_exec_grant": fleet.Assistant.ActiveTopicHostExecGrant(ch, topicID),
+			"auth_grant":      fleet.Assistant.ActiveAuthGrant(ch, topicID),
 			"active_run":      fleet.Assistant.ActiveRun(ch),
 			"active_runs":     fleet.Assistant.ActiveRunsForChannel(ch),
 			"queued_count":    fleet.Assistant.Store().CountQueuedInbox(ch),
@@ -733,6 +734,55 @@ func registerAssistantRoutingRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/channels/{id}/auth-grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			TopicID string `json:"topic_id"`
+			Mode    string `json:"mode"`
+			Purpose string `json:"purpose"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		grant, err := fleet.Assistant.GrantAuth(r.PathValue("id"), req.TopicID, req.Mode, req.Purpose, "", "web")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": grant})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/channels/{id}/auth-grant", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if err := fleet.Assistant.RevokeAuthGrant(r.PathValue("id"), r.URL.Query().Get("topic_id"), "revoked"); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/hitl", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		cfg := fleet.Assistant.ConfigView()
+		ch := strings.TrimSpace(r.URL.Query().Get("channel"))
+		out := map[string]any{
+			"hitl":                 cfg.HITL,
+			"auto_approve":         cfg.AutoApprove,
+			"discord_auto_approve": cfg.Discord.AutoApprove,
+		}
+		if ch != "" {
+			out["active_grants"] = fleet.Assistant.ListActiveAuthGrants(ch)
+		}
+		writeJSON(w, http.StatusOK, out)
+		return nil
+	}))
+	mux.HandleFunc("PUT /v1/assistant/hitl", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var patch map[string]any
+		if err := readJSONBody(w, r, &patch); err != nil {
+			return err
+		}
+		view, changes, err := fleet.Assistant.PatchConfig(r.Context(), map[string]any{"hitl": patch}, false)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"hitl": view.HITL, "changes": changes})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/presence", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

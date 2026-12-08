@@ -765,7 +765,7 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 	curApr := aprErr
 	for range maxMCPElicitationAutoRound {
 		liveCfg := b.eng.Config()
-		if !isUntrustedEventTurn(localCtx) && b.eng.canAutoApprovePendingChallenge(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
+		if !isUntrustedEventTurn(localCtx) && b.eng.canAutoApprovePendingChallengeInScope(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID) {
 			autoCtx := *localCtx
 			autoCtx.Config = liveCfg
 			autoCtx.BypassHITL = true

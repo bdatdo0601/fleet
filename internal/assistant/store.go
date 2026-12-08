@@ -160,6 +160,21 @@ CREATE TABLE IF NOT EXISTS assistant_host_exec_grants (
   PRIMARY KEY (channel_id, topic_id)
 );
 
+CREATE TABLE IF NOT EXISTS assistant_auth_grants (
+  channel_id    TEXT NOT NULL,
+  topic_id      TEXT NOT NULL DEFAULT '',
+  context_epoch INTEGER NOT NULL,
+  mode          TEXT NOT NULL,
+  scope         TEXT NOT NULL DEFAULT 'full',
+  purpose       TEXT NOT NULL DEFAULT '',
+  approval_id   TEXT NOT NULL DEFAULT '',
+  granted_by    TEXT NOT NULL DEFAULT '',
+  expires_at    TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (channel_id, topic_id)
+);
+
 CREATE TABLE IF NOT EXISTS assistant_topics (
   id                    TEXT PRIMARY KEY,
   channel_id            TEXT NOT NULL,
@@ -474,6 +489,30 @@ type HostExecGrant struct {
 	UpdatedAt    string `json:"updated_at"`
 }
 
+const (
+	AuthGrantScopeFull   = "full"
+	AuthGrantModeTTL15m  = "ttl_15m"
+	AuthGrantModeTTL30m  = "ttl_30m"
+	AuthGrantModeTTL2h   = "ttl_2h"
+	AuthGrantModeTopic   = "topic"
+	AuthGrantModeSession = "session"
+)
+
+// AuthGrant represents a unified scoped authorization grant across all HITL domains.
+type AuthGrant struct {
+	ChannelID    string `json:"channel_id"`
+	TopicID      string `json:"topic_id,omitempty"`
+	ContextEpoch int    `json:"context_epoch"`
+	Mode         string `json:"mode"`
+	Scope        string `json:"scope"`
+	Purpose      string `json:"purpose,omitempty"`
+	ApprovalID   string `json:"approval_id,omitempty"`
+	GrantedBy    string `json:"granted_by,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
 // SummaryCounts reports live assistant queue/approval counts for overview UI.
 type SummaryCounts struct {
 	Channels         int            `json:"channels"`
@@ -742,6 +781,9 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 		return Channel{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ?`, cleanID); err != nil {
+		return Channel{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ?`, cleanID); err != nil {
 		return Channel{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_timers WHERE channel_id = ? AND topic_id != ''`, cleanID); err != nil {

@@ -815,6 +815,13 @@ func (e *Engine) authorizeHostExec(ctx context.Context, args map[string]any, raw
 	if tctx.Source == "approval" {
 		return readOnlyTier0Equiv, nil
 	}
+	dec := e.EvaluateHITL(tctx.Config, tctx, "host_exec", "host_exec")
+	if dec.Action == hitlActionDeny {
+		return false, newErr("action host_exec (host_exec) is denied by HITL policy", http.StatusForbidden)
+	}
+	if dec.Action == hitlActionAllow && dec.Reason == "policy" {
+		return readOnlyTier0Equiv, nil
+	}
 	if grant := e.checkActiveHostExecGrant(tctx.ChannelID, tctx.TopicID); grant != nil {
 		e.logHostExecEvent(
 			"host_exec.grant_call",
@@ -837,6 +844,31 @@ func (e *Engine) authorizeHostExec(ctx context.Context, args map[string]any, raw
 		)
 		return readOnlyTier0Equiv, nil
 	}
+	if dec.Action == hitlActionAllow && dec.Reason == "grant" && dec.Grant != nil {
+		e.logAuthEvent(
+			"hitl.grant_used",
+			tctx.ChannelID,
+			tctx.TopicID,
+			dec.Grant.ApprovalID,
+			"Host exec covered by full authorization grant",
+			fmt.Sprintf("Executed host_exec under %s grant (%s) — %s — Purpose: %s", dec.Grant.Mode, cmp.Or(meta.Mount, meta.WorkDir), meta.CommandPreview, meta.Purpose),
+			map[string]any{
+				"channel_id":  tctx.ChannelID,
+				"topic_id":    tctx.TopicID,
+				"tool_name":   "host_exec",
+				"grant_mode":  dec.Grant.Mode,
+				"approval_id": dec.Grant.ApprovalID,
+				"mount":       meta.Mount,
+				"command":     meta.CommandPreview,
+				"purpose":     meta.Purpose,
+			},
+		)
+		return readOnlyTier0Equiv, nil
+	}
+	return e.authorizeHostExecWithJev(ctx, args, rawArgs, tctx, meta, argv, readOnlyTier0Equiv)
+}
+
+func (e *Engine) authorizeHostExecWithJev(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, argv []string, readOnlyTier0Equiv bool) (bool, error) {
 	verdict := e.classifyHostExecWithJev(ctx, tctx.Config, meta, argv, readOnlyTier0Equiv)
 	meta.JevVerdict = verdict.Verdict
 	meta.JevLabel = verdict.Label

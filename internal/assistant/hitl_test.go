@@ -1,0 +1,402 @@
+package assistant
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestHITLConfigValidationAndDomainMapping(t *testing.T) {
+	cases := map[string]string{
+		"vault_write":      "vault",
+		"vault_delete":     "vault",
+		"sandbox_exec":     "sandbox",
+		"sandbox_internet": "sandbox",
+		"sandbox_packages": "sandbox",
+		"custom_tool_exec": "sandbox",
+		"agent_spawn":      "agents",
+		"agent_kill":       "agents",
+		"agent_permission": "agents",
+		"external":         "external_mcp",
+		"external_write":   "external_mcp",
+		"mcp_elicitation":  "external_mcp",
+		"personal_mcp":     "external_mcp",
+		"credential_http":  "external_mcp",
+		"assistant_config": "config_tools",
+		"mcp_config":       "config_tools",
+		"credential_write": "config_tools",
+		"custom_tool":      "config_tools",
+		"skill_install":    "config_tools",
+		"skill_remove":     "config_tools",
+		"host_exec":        "host",
+		"host_write":       "host",
+		"lighthouse_spawn": "host",
+		"hitl_policy":      "",
+		"model":            "",
+	}
+	for risk, want := range cases {
+		if got := hitlDomainForRisk(risk); got != want {
+			t.Fatalf("hitlDomainForRisk(%q) = %q, want %q", risk, got, want)
+		}
+	}
+
+	okCfg := HITLPolicyConfig{
+		DefaultGrantDuration: "ttl_2h",
+		DefaultPolicy: HITLDomainPolicy{
+			Domains: map[string]string{"VAULT": "AUTO"},
+			Risks:   map[string]string{"host_write": "ask"},
+		},
+		ChannelPolicies: map[string]HITLDomainPolicy{
+			"General": {Domains: map[string]string{"agents": "deny"}},
+		},
+	}
+	if err := ValidateHITLPolicyConfig(okCfg); err != nil {
+		t.Fatalf("expected valid HITL config, got %v", err)
+	}
+	if err := ValidateHITLPolicyConfig(HITLPolicyConfig{DefaultGrantDuration: "100h"}); err == nil {
+		t.Fatal("expected invalid default_grant_duration error")
+	}
+	if err := ValidateHITLPolicyConfig(HITLPolicyConfig{
+		DefaultPolicy: HITLDomainPolicy{Domains: map[string]string{"unknown": "auto"}},
+	}); err == nil {
+		t.Fatal("expected invalid domain error")
+	}
+	if err := ValidateHITLPolicyConfig(HITLPolicyConfig{
+		DefaultPolicy: HITLDomainPolicy{Domains: map[string]string{"vault": "yolo"}},
+	}); err == nil {
+		t.Fatal("expected invalid mode error")
+	}
+}
+
+func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	rwDir := filepath.Join(tmp, "rw")
+	if err := os.MkdirAll(rwDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deps := &fakeDeps{
+		lhWorker: LighthouseWorkerStatus{WorkerOnline: true, Device: "mac-mini"},
+	}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	eng.SetHostExecRunner(&mockHostExecRunner{
+		fn: func(_ HostExecRequest) (HostExecResult, error) {
+			return HostExecResult{ExitCode: 0, Stdout: "ok\n", Sandboxed: true}, nil
+		},
+	})
+
+	nowVal := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	eng.SetNowFunc(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return nowVal
+	})
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		nowVal = nowVal.Add(d)
+		nowMu.Unlock()
+	}
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoApprove = true
+	cfg.HostAccess = HostAccessConfig{
+		Enabled:   true,
+		AllowExec: true,
+		Paths:     []HostPathMount{{Name: "rw", Path: rwDir, Mode: HostPathModeReadWrite}},
+	}
+	cfg.HITL = HITLPolicyConfig{
+		DefaultGrantDuration: AuthGrantModeTTL30m,
+		DefaultPolicy: HITLDomainPolicy{
+			Domains: map[string]string{
+				"vault": "ask", // overrides AutoApprove=true
+			},
+			Risks: map[string]string{
+				"agent_kill": "deny",
+			},
+		},
+		ChannelPolicies: map[string]HITLDomainPolicy{
+			"ops": {Domains: map[string]string{"agents": "auto"}},
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.UpsertChannel(t.Context(), "ops", "#ops", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	topA, err := eng.Store().CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic A", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topB, err := eng.Store().CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic B", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctxTopA := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "chat", BypassHITL: true, Config: eng.Config()}
+	ctxTopB := &toolExecContext{ChannelID: "general", TopicID: topB.ID, Source: "chat", BypassHITL: true, Config: eng.Config()}
+	ctxOps := &toolExecContext{ChannelID: "ops", Source: "chat", BypassHITL: false, Config: eng.Config()}
+	ctxBg := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "event", BypassHITL: true, Config: eng.Config()}
+
+	// 1. Explicit ask overrides global AutoApprove=true.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "vault_write", "vault_write"); dec.Action != hitlActionAsk || dec.Reason != "policy" {
+		t.Fatalf("expected explicit ask to override AutoApprove, got %+v", dec)
+	}
+	// 2. Explicit deny blocks even when BypassHITL=true.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "agent_kill", "fleet_kill_agent"); dec.Action != hitlActionDeny {
+		t.Fatalf("expected explicit deny to block, got %+v", dec)
+	}
+	// 3. Explicit auto on #ops works even when BypassHITL=false.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxOps, "agent_spawn", "fleet_spawn_agent"); dec.Action != hitlActionAllow || dec.Reason != "policy" {
+		t.Fatalf("expected explicit channel auto policy to allow, got %+v", dec)
+	}
+	// 4. hitl_policy is never bypassed even on approval replay? Only Source=="approval" replays.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "hitl_policy", "assistant_hitl_policy"); dec.Action != hitlActionAsk {
+		t.Fatalf("expected hitl_policy always to require confirmation, got %+v", dec)
+	}
+
+	// 5. Grant Full Authorization for topic topA via DecideApprovalWithScope("topic") on vault_write.
+	aprVault, err := eng.Store().CreateApproval(Approval{
+		ChannelID: "general",
+		TopicID:   topA.ID,
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Notes/test.md"}`,
+		Summary:   "Write protected note",
+		RiskLevel: "vault_write",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.DecideApprovalWithScope(aprVault.ID, true, AuthGrantModeTopic, ""); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveAuthGrant("general", topA.ID); g == nil || g.Mode != AuthGrantModeTopic || g.Scope != AuthGrantScopeFull {
+		t.Fatalf("expected topic Full grant on topA, got %+v", g)
+	}
+
+	// Full grant covers host_exec, host_write, lighthouse_spawn, and vault_write inside topA!
+	for _, tc := range []struct{ risk, tool string }{
+		{"host_exec", "host_exec"},
+		{"host_write", "host_write_file"},
+		{"lighthouse_spawn", "fleet_spawn_agent"},
+		{"vault_write", "vault_write"},
+	} {
+		if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, tc.risk, tc.tool); dec.Action != hitlActionAllow || dec.Reason != "grant" {
+			t.Fatalf("expected Full grant to cover %s/%s in topA, got %+v", tc.tool, tc.risk, dec)
+		}
+	}
+	// Real tool execution under Full grant succeeds for host_write_file and lighthouse fleet_spawn_agent without prompting.
+	if _, err := eng.execHostWriteFileTool(map[string]any{
+		"mount":   "rw",
+		"path":    "granted.txt",
+		"content": "hello",
+	}, `{}`, ctxTopA); err != nil {
+		t.Fatalf("expected host_write_file under Full grant to succeed, got %v", err)
+	}
+	if _, err := eng.execFleetSpawnTool(t.Context(), map[string]any{
+		"device": "mac-mini",
+		"prompt": "check status",
+	}, `{}`, ctxTopA); err != nil {
+		t.Fatalf("expected lighthouse fleet_spawn_agent under Full grant to succeed, got %v", err)
+	}
+
+	// Explicit deny STILL overrides Full grant!
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "agent_kill", "fleet_kill_agent"); dec.Action != hitlActionDeny {
+		t.Fatalf("expected explicit deny to override Full grant, got %+v", dec)
+	}
+	// Topic B does NOT inherit Topic A's grant.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopB, "host_write", "host_write_file"); dec.Action != hitlActionAsk {
+		t.Fatalf("expected topB not to inherit topA grant, got %+v", dec)
+	}
+	// Background/untrusted turns NEVER use Full grants and hitl_policy stays locked.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
+		t.Fatalf("expected background turn not to use Full grant, got %+v", dec)
+	}
+
+	// Closing topA revokes the topic-scoped Full grant.
+	done := TopicStatusDone
+	if _, err := eng.UpdateChannelTopic(t.Context(), topA.ID, TopicPatch{Status: &done}); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveAuthGrant("general", topA.ID); g != nil {
+		t.Fatalf("expected topic Full grant revoked on close, got %+v", g)
+	}
+
+	// 6. Channel-wide session + TTL expiry check.
+	if _, err := eng.GrantAuth("general", topB.ID, AuthGrantModeTTL15m, "short deploy window", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveAuthGrant("general", topB.ID); g == nil || g.Mode != AuthGrantModeTTL15m {
+		t.Fatalf("expected ttl_15m grant active, got %+v", g)
+	}
+	advance(16 * time.Minute)
+	if g := eng.ActiveAuthGrant("general", topB.ID); g != nil {
+		t.Fatalf("expected ttl_15m grant expired after 16m, got %+v", g)
+	}
+
+	if _, err := eng.GrantAuth("general", topB.ID, AuthGrantModeSession, "session work", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveAuthGrant("general", topA.ID); g == nil || g.Mode != AuthGrantModeSession {
+		t.Fatalf("expected session grant to apply channel-wide, got %+v", g)
+	}
+	if _, err := eng.ResetChannel("general", false); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveAuthGrant("general", topB.ID); g != nil {
+		t.Fatalf("expected session grant cleared on channel reset, got %+v", g)
+	}
+}
+
+func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// Seed default vault=auto so we can test immediate tightening vs paused relaxation.
+	cfg := DefaultConfig()
+	cfg.AutoApprove = true
+	cfg.HITL = HITLPolicyConfig{
+		DefaultGrantDuration: AuthGrantModeTTL30m,
+		DefaultPolicy:        HITLDomainPolicy{Domains: map[string]string{"vault": "auto"}},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", BypassHITL: true, Config: eng.Config()}
+	bgCtx := &toolExecContext{ChannelID: "general", Source: "timer", BypassHITL: true, Config: eng.Config()}
+
+	// 1. assistant_config_update cannot directly mutate hitl.
+	_, cfgUpdErr := eng.execAssistantConfigUpdateTool(t.Context(), map[string]any{"hitl": map[string]any{}}, `{"hitl":{}}`, chatCtx)
+	var astErr *AssistantError
+	if !errors.As(cfgUpdErr, &astErr) || astErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 blocking hitl via assistant_config_update, got %v", cfgUpdErr)
+	}
+
+	// 2. Background turn can inspect (get) but cannot write via assistant_hitl_policy.
+	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{"action": "get"}, "{}", bgCtx); err != nil {
+		t.Fatalf("expected assistant_hitl_policy get to succeed, got %v", err)
+	}
+	_, bgWriteErr := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
+		"action":     "set_policy",
+		"channel_id": "general",
+		"domains":    map[string]any{"vault": "ask"},
+	}, `{}`, bgCtx)
+	if !errors.As(bgWriteErr, &astErr) || astErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 for background assistant_hitl_policy write, got %v", bgWriteErr)
+	}
+
+	// 3. Direct chat tightening (auto -> ask) applies IMMEDIATELY without confirmation pause.
+	resTight, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
+		"action":     "set_policy",
+		"channel_id": "general",
+		"domains":    map[string]any{"vault": "ask"},
+		"notes":      "ask on vault writes in general",
+	}, `{}`, chatCtx)
+	if err != nil {
+		t.Fatalf("expected tightening to apply immediately, got %v", err)
+	}
+	resTightJSON, _ := json.Marshal(resTight)
+	if !strings.Contains(string(resTightJSON), `"saved"`) {
+		t.Fatalf("expected saved status on tightening, got %s", resTightJSON)
+	}
+	if rule := effectiveHITLRule(eng.Config().HITL, "general", "vault_write"); rule != "ask" {
+		t.Fatalf("expected general vault rule=ask, got %q", rule)
+	}
+
+	// 4. Direct chat relaxation (ask -> auto) ALWAYS pauses for hitl_policy confirmation even with AutoApprove=true!
+	relaxArgs := `{"action":"set_policy","channel_id":"general","domains":{"vault":"auto"}}`
+	_, relaxErr := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
+		"action":     "set_policy",
+		"channel_id": "general",
+		"domains":    map[string]any{"vault": "auto"},
+	}, relaxArgs, chatCtx)
+	aprRelax, isApr := errors.AsType[*approvalRequiredError](relaxErr)
+	if !isApr || aprRelax.RiskLevel != "hitl_policy" {
+		t.Fatalf("expected hitl_policy confirmation for relaxation, got %v", relaxErr)
+	}
+	if eng.canAutoApprovePendingChallengeInScope(eng.Config(), aprRelax, true, "chat", "general", "") {
+		t.Fatal("hitl_policy challenge must NEVER be auto-approved")
+	}
+
+	// Replay with Source="approval" saves it.
+	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", BypassHITL: true, Config: eng.Config()}
+	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
+		"action":     "set_policy",
+		"channel_id": "general",
+		"domains":    map[string]any{"vault": "auto"},
+	}, relaxArgs, aprCtx); err != nil {
+		t.Fatalf("expected approval replay of policy relaxation to succeed, got %v", err)
+	}
+	if rule := effectiveHITLRule(eng.Config().HITL, "general", "vault_write"); rule != "auto" {
+		t.Fatalf("expected general vault rule=auto after confirm, got %q", rule)
+	}
+
+	// 5. request_grant requires hitl_policy confirmation, executes on approval replay, and revoke_grant applies immediately.
+	_, grantReqErr := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
+		"action":  "request_grant",
+		"mode":    "ttl_2h",
+		"purpose": "multi-repo migration",
+	}, `{}`, chatCtx)
+	aprGrant, isApr := errors.AsType[*approvalRequiredError](grantReqErr)
+	if !isApr || aprGrant.RiskLevel != "hitl_policy" {
+		t.Fatalf("expected hitl_policy confirmation for request_grant, got %v", grantReqErr)
+	}
+	var grantReplayArgs map[string]any
+	if err := json.Unmarshal([]byte(aprGrant.ArgsJSON), &grantReplayArgs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", grantReplayArgs, aprGrant.ArgsJSON, aprCtx); err != nil {
+		t.Fatalf("expected confirmed request_grant to succeed, got %v", err)
+	}
+	if g := eng.ActiveAuthGrant("general", ""); g == nil || g.Mode != AuthGrantModeTTL2h || g.Purpose != "multi-repo migration" {
+		t.Fatalf("expected ttl_2h grant activated, got %+v", g)
+	}
+	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{"action": "revoke_grant"}, `{}`, chatCtx); err != nil {
+		t.Fatalf("expected immediate revoke_grant to succeed, got %v", err)
+	}
+	if g := eng.ActiveAuthGrant("general", ""); g != nil {
+		t.Fatalf("expected grant revoked, got %+v", g)
+	}
+
+	// 6. Verify Discord button payloads for standard approvals vs hitl_policy confirmations.
+	stdPayload, _ := json.Marshal(buildApprovalDiscordPayload(Approval{
+		ID:        "apr-1",
+		ChannelID: "general",
+		TopicID:   "top-1",
+		ToolName:  "vault_write",
+		RiskLevel: "vault_write",
+		Summary:   "Write README",
+	}, "https://fleet.test/#chat/general"))
+	for _, want := range []string{"Allow 30m", "Allow topic", "Deny"} {
+		if !strings.Contains(string(stdPayload), want) {
+			t.Fatalf("expected standard Discord approval payload to contain %q, got %s", want, stdPayload)
+		}
+	}
+	polPayload, _ := json.Marshal(buildApprovalDiscordPayload(Approval{
+		ID:        "apr-2",
+		ChannelID: "general",
+		ToolName:  "assistant_hitl_policy",
+		RiskLevel: "hitl_policy",
+		Summary:   "Confirm Full Auth",
+	}, ""))
+	if !strings.Contains(string(polPayload), `"Confirm"`) || strings.Contains(string(polPayload), "Allow 30m") {
+		t.Fatalf("expected hitl_policy Discord payload to have Confirm/Deny without grant buttons, got %s", polPayload)
+	}
+}

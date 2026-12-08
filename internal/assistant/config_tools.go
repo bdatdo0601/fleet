@@ -50,6 +50,7 @@ var allowedConfigPatchKeys = map[string]bool{
 	"notifications":              true,
 	"discord":                    true,
 	"sandbox":                    true,
+	"hitl":                       true,
 }
 
 type preparedConfigPatch struct {
@@ -297,7 +298,7 @@ func mergeJSONMaps(dst, src map[string]any, deleteEmptyMaps bool) {
 			if !exists || dstMap == nil {
 				dstMap = map[string]any{}
 			}
-			isStringMap := k == "aliases" || k == "routes" || k == "channels" || k == "discord_channel_op_refs" || k == "channel_policies" || k == "salience_weights"
+			isStringMap := k == "aliases" || k == "routes" || k == "channels" || k == "discord_channel_op_refs" || k == "channel_policies" || k == "salience_weights" || k == "domains" || k == "risks"
 			mergeJSONMaps(dstMap, srcMap, isStringMap)
 			dst[k] = dstMap
 			continue
@@ -425,7 +426,10 @@ func (e *Engine) validatePatchedConfig(next Config, rawPatch map[string]any) err
 			return newErr("_tools cannot be added to auto_write_dirs; manage custom tools via custom_tool_write", http.StatusBadRequest)
 		}
 	}
-	return ValidateEventsConfig(next.Events)
+	if err := ValidateEventsConfig(next.Events); err != nil {
+		return err
+	}
+	return ValidateHITLPolicyConfig(next.HITL)
 }
 
 func resolvePatchedChannelModel(cur Config, rawPatch, modelsPatch map[string]any, localEnabled bool) (*string, error) {
@@ -743,6 +747,7 @@ func configToolSpecs() []ToolSpec {
 				"routes":                      map[string]any{"type": "object", "description": "Event type -> static stage-0 route overrides (null removes)"},
 			}),
 		),
+		hitlPolicyToolSpec(),
 	}
 }
 
@@ -754,6 +759,8 @@ func (e *Engine) dispatchConfigTool(ctx context.Context, name string, args map[s
 		return e.execAssistantConfigUpdateTool(ctx, args, rawArgs, tctx)
 	case "assistant_config_alerts":
 		return e.execAssistantConfigAlertsTool(ctx, args, tctx)
+	case "assistant_hitl_policy":
+		return e.execAssistantHITLPolicyTool(ctx, args, rawArgs, tctx)
 	default:
 		return nil, newErr("unknown assistant config tool "+name, http.StatusBadRequest)
 	}
@@ -812,6 +819,9 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("assistant_config_update is only allowed during direct user chat", http.StatusForbidden)
 	}
+	if _, hasHITL := args["hitl"]; hasHITL {
+		return nil, newErr("hitl cannot be modified via assistant_config_update; use assistant_hitl_policy or Assistant Settings", http.StatusForbidden)
+	}
 	prep, err := e.prepareConfigPatch(e.Config(), args)
 	if err != nil {
 		return nil, err
@@ -820,13 +830,8 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 	if v, ok := args["verify_models"].(bool); ok {
 		verifyModels = v
 	}
-	if !tctx.BypassHITL {
-		return nil, &approvalRequiredError{
-			ToolName:  "assistant_config_update",
-			Summary:   "Update assistant config (" + strings.Join(prep.changes, ", ") + ")",
-			RiskLevel: "assistant_config",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	if err := e.checkToolHITL(tctx, "assistant_config", "assistant_config_update", "Update assistant config ("+strings.Join(prep.changes, ", ")+")", cmp.Or(rawArgs, "{}")); err != nil {
+		return nil, err
 	}
 
 	var view ConfigView
