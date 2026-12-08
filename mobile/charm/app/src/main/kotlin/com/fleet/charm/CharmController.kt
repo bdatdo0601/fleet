@@ -2,6 +2,8 @@ package com.fleet.charm
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.VibrationEffect
@@ -10,10 +12,13 @@ import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +26,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import nebulanet.Client
 import nebulanet.Nebulanet
 import nebulanet.SSEHandler
@@ -31,6 +38,8 @@ import java.io.File
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 enum class CharmState {
     UNCONFIGURED,
@@ -44,8 +53,8 @@ enum class CharmState {
 }
 
 enum class SttMode {
-    ANDROID_SPEECH,
     FLEET_WHISPER,
+    ANDROID_SPEECH,
 }
 
 data class PendingApproval(
@@ -64,6 +73,8 @@ data class ChatTurn(
     val text: String,
     val spokenText: String = "",
     val topicId: String = "",
+    val serverId: Long = Long.MAX_VALUE,
+    val orderKey: Long = 0L,
 )
 
 data class CharmUiState(
@@ -74,7 +85,7 @@ data class CharmUiState(
     val localIp: String = "",
     val publicKeyShort: String = "",
     val pendingApproval: PendingApproval? = null,
-    val sttMode: SttMode = SttMode.ANDROID_SPEECH,
+    val sttMode: SttMode = SttMode.FLEET_WHISPER,
     val soundEnabled: Boolean = true,
     val liveTranscript: String = "",
     val lastSpokenText: String = "",
@@ -85,8 +96,10 @@ data class CharmUiState(
 class CharmController(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val recorder = VoiceRecorder(appContext)
     private val speechInput = OnDeviceSpeechInput(appContext)
+    private val orderSeq = AtomicLong(1L)
 
     private val _uiState = MutableStateFlow(
         CharmUiState(
@@ -111,8 +124,14 @@ class CharmController(private val appContext: Context) {
     private var pendingAutoListen = false
 
     private var mediaPlayer: MediaPlayer? = null
+    private var audioFocusReq: AudioFocusRequest? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+
+    private val speechAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
 
     init {
         initTts()
@@ -124,17 +143,19 @@ class CharmController(private val appContext: Context) {
     }
 
     private fun loadSavedSttMode(): SttMode {
-        val raw = prefs.getString(KEY_STT_MODE, SttMode.ANDROID_SPEECH.name)
-        return runCatching { SttMode.valueOf(raw ?: SttMode.ANDROID_SPEECH.name) }
-            .getOrDefault(SttMode.ANDROID_SPEECH)
+        val raw = prefs.getString(KEY_STT_MODE, SttMode.FLEET_WHISPER.name)
+        return runCatching { SttMode.valueOf(raw ?: SttMode.FLEET_WHISPER.name) }
+            .getOrDefault(SttMode.FLEET_WHISPER)
     }
 
     private fun initTts() {
         tts = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.US
-                tts?.setSpeechRate(1.06f)
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                val engine = tts
+                engine?.setAudioAttributes(speechAudioAttributes)
+                engine?.language = Locale.US
+                engine?.setSpeechRate(1.04f)
+                engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
                         scope.launch { finishSpeaking() }
@@ -142,14 +163,19 @@ class CharmController(private val appContext: Context) {
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
+                        Log.w(TAG, "Android TTS error (legacy) for $utteranceId")
                         onDone(utteranceId)
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
+                        Log.w(TAG, "Android TTS error code=$errorCode for $utteranceId")
                         onDone(utteranceId)
                     }
                 })
                 ttsReady = true
+                Log.i(TAG, "Android TextToSpeech ready")
+            } else {
+                Log.w(TAG, "Android TextToSpeech init failed: status=$status")
             }
         }
     }
@@ -176,7 +202,7 @@ class CharmController(private val appContext: Context) {
 
         _uiState.value = _uiState.value.copy(
             state = CharmState.IDLE,
-            caption = "Tap mic or orb to talk",
+            caption = "Tap to talk",
             subStatus = cfg.deviceName,
             publicKeyShort = keyHint,
         )
@@ -243,18 +269,18 @@ class CharmController(private val appContext: Context) {
     }
 
     fun toggleSttMode() {
-        val next = if (_uiState.value.sttMode == SttMode.ANDROID_SPEECH) {
-            SttMode.FLEET_WHISPER
-        } else {
+        val next = if (_uiState.value.sttMode == SttMode.FLEET_WHISPER) {
             SttMode.ANDROID_SPEECH
+        } else {
+            SttMode.FLEET_WHISPER
         }
         prefs.edit().putString(KEY_STT_MODE, next.name).apply()
         _uiState.value = _uiState.value.copy(
             sttMode = next,
-            caption = if (next == SttMode.ANDROID_SPEECH) {
-                "Watch Speech active"
+            caption = if (next == SttMode.FLEET_WHISPER) {
+                "Mac Whisper · Tap to record"
             } else {
-                "Fleet Whisper active"
+                "Watch STT · Tap to talk"
             },
         )
     }
@@ -420,7 +446,7 @@ class CharmController(private val appContext: Context) {
             pendingApproval = null,
             liveTranscript = "",
             caption = "Listening...",
-            subStatus = "Watch STT · Tap to send",
+            subStatus = "Tap screen to send",
         )
 
         val started = speechInput.start(
@@ -454,7 +480,7 @@ class CharmController(private val appContext: Context) {
                 _uiState.value = _uiState.value.copy(
                     state = CharmState.ERROR,
                     liveTranscript = "",
-                    caption = "$errMsg · Try Mac Whisper",
+                    caption = errMsg,
                     subStatus = statusTag(),
                 )
             },
@@ -484,8 +510,8 @@ class CharmController(private val appContext: Context) {
             state = CharmState.LISTENING,
             pendingApproval = null,
             liveTranscript = "",
-            caption = "Recording...",
-            subStatus = "Mac Whisper · Tap to send",
+            caption = "Tap screen when done",
+            subStatus = "Recording · Mac Whisper",
         )
         armRecordTimeout()
     }
@@ -517,7 +543,7 @@ class CharmController(private val appContext: Context) {
         if (audioBytes.size < 256) {
             _uiState.value = _uiState.value.copy(
                 state = CharmState.IDLE,
-                caption = "Tap mic or orb to talk",
+                caption = "Tap to talk",
                 subStatus = statusTag(),
             )
             return
@@ -526,6 +552,16 @@ class CharmController(private val appContext: Context) {
         val cfg = config ?: return
         val kp = keypair ?: return
         streamingBuffer.clear()
+        appendChatTurn(
+            ChatTurn(
+                id = "local-voice-${orderSeq.getAndIncrement()}",
+                role = "user",
+                text = "Voice note",
+                topicId = activeTopicId,
+                serverId = Long.MAX_VALUE,
+                orderKey = orderSeq.getAndIncrement(),
+            ),
+        )
         _uiState.value = _uiState.value.copy(
             state = CharmState.CONNECTING,
             caption = if (client == null) "Connecting..." else "Sending audio...",
@@ -541,7 +577,7 @@ class CharmController(private val appContext: Context) {
                 }
                 _uiState.value = _uiState.value.copy(
                     state = CharmState.THINKING,
-                    caption = "Uploading voice...",
+                    caption = "Transcribing on Mac...",
                     localIp = activeClient.localIP(),
                 )
 
@@ -568,10 +604,12 @@ class CharmController(private val appContext: Context) {
         streamingBuffer.clear()
         appendChatTurn(
             ChatTurn(
-                id = "local-${System.currentTimeMillis()}",
+                id = "local-${orderSeq.getAndIncrement()}",
                 role = "user",
                 text = transcript,
                 topicId = activeTopicId,
+                serverId = Long.MAX_VALUE,
+                orderKey = orderSeq.getAndIncrement(),
             ),
         )
         _uiState.value = _uiState.value.copy(
@@ -637,13 +675,15 @@ class CharmController(private val appContext: Context) {
         }
         val msgId = msgObj?.optLong("id", 0L) ?: 0L
         val msgContent = msgObj?.optString("content", "").orEmpty().trim()
-        if (msgId > 0L && msgContent.isNotEmpty()) {
+        if (msgId > 0L) {
             appendChatTurn(
                 ChatTurn(
                     id = msgId.toString(),
                     role = "user",
-                    text = msgContent,
+                    text = msgContent.ifEmpty { "Voice note" },
                     topicId = activeTopicId,
+                    serverId = msgId,
+                    orderKey = orderSeq.getAndIncrement(),
                 ),
             )
         }
@@ -719,9 +759,13 @@ class CharmController(private val appContext: Context) {
     }
 
     private fun refreshHistoryInternal(activeClient: Client, channel: String) {
-        val raw = runCatching {
-            activeClient.get("/v1/assistant/messages?channel=$channel&limit=25")
-        }.getOrNull() ?: return
+        val query = buildString {
+            append("/v1/assistant/messages?channel=").append(channel).append("&limit=25")
+            if (activeTopicId.isNotEmpty()) {
+                append("&topic_id=").append(activeTopicId)
+            }
+        }
+        val raw = runCatching { activeClient.get(query) }.getOrNull() ?: return
         val arr = runCatching { JSONObject(raw).optJSONArray("messages") }.getOrNull() ?: return
         val history = buildList {
             for (i in 0 until arr.length()) {
@@ -730,13 +774,16 @@ class CharmController(private val appContext: Context) {
                 if (role != "user" && role != "assistant") continue
                 val content = stripSpeakTags(obj.optString("content", ""))
                 if (content.isBlank()) continue
-                val id = obj.optLong("id", 0L).let { if (it > 0L) it.toString() else "hist-$i" }
+                val numId = obj.optLong("id", 0L)
+                val id = if (numId > 0L) numId.toString() else "hist-$i"
                 add(
                     ChatTurn(
                         id = id,
                         role = role,
                         text = content,
                         topicId = obj.optString("topic_id", ""),
+                        serverId = if (numId > 0L) numId else i.toLong(),
+                        orderKey = i.toLong(),
                     ),
                 )
             }
@@ -838,13 +885,23 @@ class CharmController(private val appContext: Context) {
             "message_done" -> {
                 val msg = ev.optJSONObject("data") ?: return
                 val role = msg.optString("role", "")
-                val msgId = msg.optLong("id", 0L).let { if (it > 0L) it.toString() else "sse-${System.currentTimeMillis()}" }
+                val numId = msg.optLong("id", 0L)
+                val msgId = if (numId > 0L) numId.toString() else "sse-${orderSeq.getAndIncrement()}"
                 val msgTopic = msg.optString("topic_id", evTopic)
                 if (role == "user") {
                     val userText = msg.optString("content", "").trim()
                     if (userText.isNotEmpty()) {
                         scope.launch {
-                            appendChatTurn(ChatTurn(id = msgId, role = "user", text = userText, topicId = msgTopic))
+                            appendChatTurn(
+                                ChatTurn(
+                                    id = msgId,
+                                    role = "user",
+                                    text = userText,
+                                    topicId = msgTopic,
+                                    serverId = if (numId > 0L) numId else Long.MAX_VALUE - 1L,
+                                    orderKey = orderSeq.getAndIncrement(),
+                                ),
+                            )
                         }
                     }
                     return
@@ -866,6 +923,8 @@ class CharmController(private val appContext: Context) {
                                 text = displayReply,
                                 spokenText = spokenReply,
                                 topicId = activeTopicId,
+                                serverId = if (numId > 0L) numId else Long.MAX_VALUE - 1L,
+                                orderKey = orderSeq.getAndIncrement(),
                             ),
                         )
                     }
@@ -880,6 +939,13 @@ class CharmController(private val appContext: Context) {
                             subStatus = statusTag(),
                         )
                         scheduleIdleDisconnect()
+                    }
+                    client?.let { active ->
+                        config?.let { cfg ->
+                            scope.launch(Dispatchers.IO) {
+                                refreshHistoryInternal(active, cfg.channel)
+                            }
+                        }
                     }
                 }
             }
@@ -901,7 +967,7 @@ class CharmController(private val appContext: Context) {
                     _uiState.value = _uiState.value.copy(
                         state = CharmState.IDLE,
                         pendingApproval = null,
-                        caption = "Tap mic or orb to talk",
+                        caption = "Tap to talk",
                         subStatus = statusTag(),
                     )
                 }
@@ -954,7 +1020,9 @@ class CharmController(private val appContext: Context) {
             scheduleIdleDisconnect()
             return
         }
+
         stopSpeaking()
+        requestSpeechAudioFocus()
         _uiState.value = _uiState.value.copy(
             state = CharmState.SPEAKING,
             topicId = activeTopicId,
@@ -969,15 +1037,42 @@ class CharmController(private val appContext: Context) {
             return
         }
 
-        speakJob = scope.launch(Dispatchers.IO) {
-            val payload = JSONObject().put("text", cleanSpoken).toString()
-            val audioBytes = runCatching { activeClient.postJSONBytes("/v1/assistant/tts", payload) }.getOrNull()
-            if (!isActive) return@launch
-            if (audioBytes != null && audioBytes.isNotEmpty()) {
-                val started = playServerTtsAudio(audioBytes)
-                if (started) return@launch
-            }
-            scope.launch {
+        val chunks = splitSpokenSentences(cleanSpoken, MAX_TTS_CHUNK_CHARS)
+        speakJob = scope.launch {
+            try {
+                val prefetched = ArrayList<Deferred<ByteArray?>>(chunks.size)
+                for (chunk in chunks) {
+                    prefetched.add(
+                        async(Dispatchers.IO) {
+                            fetchServerTtsChunk(activeClient, chunk)
+                        },
+                    )
+                }
+
+                for (idx in chunks.indices) {
+                    if (!isActive) return@launch
+                    val bytes = prefetched[idx].await()
+                    if (bytes == null || bytes.isEmpty()) {
+                        val remaining = chunks.subList(idx, chunks.size).joinToString(" ")
+                        Log.i(TAG, "Server TTS unavailable for chunk $idx, using Android TTS")
+                        speakOfflineFallback(remaining)
+                        return@launch
+                    }
+                    val played = withContext(Dispatchers.IO) {
+                        playAudioBytesSuspend(bytes, idx)
+                    }
+                    if (!played) {
+                        val remaining = chunks.subList(idx, chunks.size).joinToString(" ")
+                        Log.w(TAG, "MediaPlayer failed for chunk $idx, using Android TTS")
+                        speakOfflineFallback(remaining)
+                        return@launch
+                    }
+                }
+                finishSpeaking()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Log.w(TAG, "Streaming TTS playback failed, falling back to Android TTS", err)
                 if (_uiState.value.state == CharmState.SPEAKING) {
                     speakOfflineFallback(cleanSpoken)
                 }
@@ -985,52 +1080,84 @@ class CharmController(private val appContext: Context) {
         }
     }
 
-    private fun playServerTtsAudio(audioBytes: ByteArray): Boolean {
-        return runCatching {
-            val outFile = File(appContext.cacheDir, "charm_tts.mp3")
-            outFile.writeBytes(audioBytes)
+    private fun fetchServerTtsChunk(activeClient: Client, text: String): ByteArray? {
+        val payload = JSONObject().put("text", text).toString()
+        return runCatching { activeClient.postJSONBytes("/v1/assistant/tts", payload) }
+            .onFailure { err -> Log.w(TAG, "POST /v1/assistant/tts failed: ${err.message}") }
+            .getOrNull()
+    }
 
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                setDataSource(outFile.absolutePath)
-                setOnCompletionListener {
-                    scope.launch { finishSpeaking() }
+    private suspend fun playAudioBytesSuspend(audioBytes: ByteArray, chunkIndex: Int): Boolean {
+        val outFile = File(appContext.cacheDir, "charm_tts_${chunkIndex % 2}.mp3")
+        outFile.writeBytes(audioBytes)
+        return suspendCancellableCoroutine { cont ->
+            val player = MediaPlayer()
+            mediaPlayer = player
+            cont.invokeOnCancellation {
+                runCatching {
+                    if (player.isPlaying) {
+                        player.stop()
+                    }
                 }
-                setOnErrorListener { _, _, _ ->
-                    scope.launch { finishSpeaking() }
+                runCatching { player.release() }
+                if (mediaPlayer === player) {
+                    mediaPlayer = null
+                }
+            }
+            runCatching {
+                player.setAudioAttributes(speechAudioAttributes)
+                player.setDataSource(outFile.absolutePath)
+                player.setOnCompletionListener {
+                    runCatching { player.release() }
+                    if (mediaPlayer === player) {
+                        mediaPlayer = null
+                    }
+                    if (cont.isActive) cont.resume(true)
+                }
+                player.setOnErrorListener { _, what, extra ->
+                    Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
+                    runCatching { player.release() }
+                    if (mediaPlayer === player) {
+                        mediaPlayer = null
+                    }
+                    if (cont.isActive) cont.resume(false)
                     true
                 }
-                prepare()
-                start()
+                player.prepare()
+                player.start()
+            }.onFailure { err ->
+                Log.w(TAG, "MediaPlayer prepare/start failed", err)
+                runCatching { player.release() }
+                if (mediaPlayer === player) {
+                    mediaPlayer = null
+                }
+                if (cont.isActive) cont.resume(false)
             }
-            mediaPlayer = player
-            true
-        }.onFailure { err ->
-            Log.w(TAG, "Server TTS playback failed, falling back to Android TTS", err)
-            releaseMediaPlayer()
-        }.getOrDefault(false)
+        }
     }
 
     private fun speakOfflineFallback(reply: String) {
         if (_uiState.value.state != CharmState.SPEAKING) return
         if (ttsReady) {
             val utteranceId = UUID.randomUUID().toString()
-            tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        } else {
-            scope.launch {
-                delay(3000L)
-                finishSpeaking()
+            Log.i(TAG, "Speaking via Android TextToSpeech (${reply.length} chars)")
+            val res = tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (res == TextToSpeech.SUCCESS) {
+                return
             }
+            Log.w(TAG, "Android TextToSpeech.speak returned $res")
+        } else {
+            Log.w(TAG, "Android TextToSpeech not ready")
+        }
+        scope.launch {
+            delay(2500L)
+            finishSpeaking()
         }
     }
 
     private fun finishSpeaking() {
         releaseMediaPlayer()
+        abandonSpeechAudioFocus()
         if (_uiState.value.state == CharmState.SPEAKING) {
             _uiState.value = _uiState.value.copy(
                 state = CharmState.IDLE,
@@ -1044,6 +1171,7 @@ class CharmController(private val appContext: Context) {
         speakJob?.cancel()
         speakJob = null
         releaseMediaPlayer()
+        abandonSpeechAudioFocus()
         runCatching { tts?.stop() }
     }
 
@@ -1059,25 +1187,52 @@ class CharmController(private val appContext: Context) {
         mediaPlayer = null
     }
 
+    private fun requestSpeechAudioFocus() {
+        val mgr = audioManager ?: return
+        runCatching {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(speechAudioAttributes)
+                .build()
+            audioFocusReq = req
+            mgr.requestAudioFocus(req)
+        }
+    }
+
+    private fun abandonSpeechAudioFocus() {
+        val mgr = audioManager ?: return
+        val req = audioFocusReq ?: return
+        audioFocusReq = null
+        runCatching { mgr.abandonAudioFocusRequest(req) }
+    }
+
     private fun appendChatTurn(turn: ChatTurn) {
         val current = _uiState.value.messages.toMutableList()
         val existingIdx = current.indexOfFirst { it.id == turn.id }
         if (existingIdx >= 0) {
-            current[existingIdx] = turn
+            val old = current[existingIdx]
+            current[existingIdx] = turn.copy(
+                spokenText = turn.spokenText.ifEmpty { old.spokenText },
+                serverId = minOf(turn.serverId, old.serverId),
+                orderKey = if (old.orderKey > 0L) old.orderKey else turn.orderKey,
+            )
         } else {
             if (turn.role == "user" && !turn.id.startsWith("local-")) {
-                val localIdx = current.indexOfLast {
-                    it.id.startsWith("local-") && it.role == "user" && it.text == turn.text
+                val localIdx = current.indexOfFirst {
+                    it.id.startsWith("local-") && it.role == "user"
                 }
                 if (localIdx >= 0) {
                     current[localIdx] = turn
-                    _uiState.value = _uiState.value.copy(messages = current.takeLast(MAX_HISTORY_TURNS))
+                    _uiState.value = _uiState.value.copy(
+                        messages = current.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS),
+                    )
                     return
                 }
             }
             current.add(turn)
         }
-        _uiState.value = _uiState.value.copy(messages = current.takeLast(MAX_HISTORY_TURNS))
+        _uiState.value = _uiState.value.copy(
+            messages = current.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS),
+        )
     }
 
     private fun mergeHistoryTurns(existing: List<ChatTurn>, fetched: List<ChatTurn>): List<ChatTurn> {
@@ -1086,14 +1241,17 @@ class CharmController(private val appContext: Context) {
             byId[t.id] = t
         }
         for (t in existing) {
+            if (t.id.startsWith("local-") && fetched.any { it.role == "user" && it.text == t.text }) {
+                continue
+            }
             val prev = byId[t.id]
-            byId[t.id] = if (prev != null && t.spokenText.isNotEmpty() && prev.spokenText.isEmpty()) {
-                prev.copy(spokenText = t.spokenText)
+            byId[t.id] = if (prev != null) {
+                prev.copy(spokenText = prev.spokenText.ifEmpty { t.spokenText })
             } else {
-                prev ?: t
+                t
             }
         }
-        return byId.values.toList().takeLast(MAX_HISTORY_TURNS)
+        return byId.values.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS)
     }
 
     private fun scheduleIdleDisconnect(delayMs: Long = IDLE_DISCONNECT_MS) {
@@ -1127,6 +1285,27 @@ class CharmController(private val appContext: Context) {
             .trim()
     }
 
+    private fun splitSpokenSentences(text: String, maxChunkChars: Int): List<String> {
+        val parts = SENTENCE_SPLIT_REGEX.split(text.trim())
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return listOf(text)
+        val out = ArrayList<String>()
+        val cur = StringBuilder()
+        for (part in parts) {
+            if (cur.isNotEmpty() && cur.length + 1 + part.length > maxChunkChars) {
+                out.add(cur.toString())
+                cur.clear()
+            }
+            if (cur.isNotEmpty()) cur.append(' ')
+            cur.append(part)
+        }
+        if (cur.isNotEmpty()) {
+            out.add(cur.toString())
+        }
+        return out
+    }
+
     private data class ParsedApproval(val approval: PendingApproval, val status: String)
 
     private fun parseApproval(obj: JSONObject): ParsedApproval? {
@@ -1148,12 +1327,15 @@ class CharmController(private val appContext: Context) {
     companion object {
         private const val TAG = "FleetCharm"
         private const val PREFS_NAME = "charm_prefs"
-        private const val KEY_STT_MODE = "stt_mode"
-        private const val KEY_SOUND_ENABLED = "sound_enabled"
-        private const val MAX_RECORD_MS = 60_000L
+        private const val KEY_STT_MODE = "stt_mode_v2"
+        private const val KEY_SOUND_ENABLED = "sound_enabled_v2"
+        private const val MAX_RECORD_MS = 120_000L
         private const val IDLE_DISCONNECT_MS = 120_000L
         private const val MAX_HISTORY_TURNS = 40
+        private const val MAX_TTS_CHUNK_CHARS = 180
         private val SPEAK_START_REGEX = Regex("(?is)<speak>")
         private val SPEAK_END_REGEX = Regex("(?is)</speak>")
+        private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?])\\s+")
+        private val TURN_COMPARATOR = compareBy<ChatTurn>({ it.serverId }, { it.orderKey })
     }
 }

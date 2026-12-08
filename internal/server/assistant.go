@@ -353,15 +353,11 @@ func registerAssistantVoiceRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		audio, err := fleet.Assistant.SynthesizeSpeech(r.Context(), req)
-		if err != nil {
-			return err
-		}
-		w.Header().Set("Content-Type", cmp.Or(audio.ContentType, "audio/mpeg"))
-		w.Header().Set("X-Fleet-TTS-Provider", audio.Provider)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(audio.Data)
-		return nil
+		return fleet.Assistant.StreamSpeech(r.Context(), req, w, func(ct, prov string) {
+			w.Header().Set("Content-Type", cmp.Or(ct, "audio/mpeg"))
+			w.Header().Set("X-Fleet-TTS-Provider", prov)
+			w.WriteHeader(http.StatusOK)
+		})
 	}))
 	mux.HandleFunc("GET /v1/assistant/speech-hints", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		writeJSON(w, http.StatusOK, map[string]any{"vocabulary": fleet.Assistant.SpeechHints()})

@@ -189,3 +189,40 @@ func TestSpeechVocabularyAddAndFinishTurnSplit(t *testing.T) {
 		t.Fatalf("unexpected SSE message_done payload: %+v", doneMsg)
 	}
 }
+
+func TestSynthesizeStreamFlushesChunks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/audio/speech" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("chunk-1-"))
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte("chunk-2"))
+	}))
+	defer srv.Close()
+
+	synth := &DefaultAudioSynthesizer{httpClient: srv.Client()}
+	rec := httptest.NewRecorder()
+	var gotCT, gotProv string
+	err := synth.SynthesizeStream(context.Background(), TTSConfig{
+		Provider: "openai",
+		BaseURL:  srv.URL,
+	}, TTSRequest{Text: "Stream check."}, rec, func(ct, prov string) {
+		gotCT = ct
+		gotProv = prov
+	})
+	if err != nil {
+		t.Fatalf("SynthesizeStream failed: %v", err)
+	}
+	if gotCT != "audio/mpeg" || gotProv != "openai" || !rec.Flushed {
+		t.Fatalf("expected flushed stream headers, got ct=%q prov=%q flushed=%v", gotCT, gotProv, rec.Flushed)
+	}
+	if rec.Body.String() != "chunk-1-chunk-2" {
+		t.Fatalf("unexpected streamed body: %q", rec.Body.String())
+	}
+}

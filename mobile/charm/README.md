@@ -39,10 +39,10 @@ Optional Fleet server TTS configuration (`~/.fleet/assistant.json`):
   }
   ```
 
-## Watch V3 Features
-- **Dual STT Toggle**: Uses Pixel Watch `SpeechRecognizer` with live streaming captions by default (`STT: Watch`), and lets you switch to Fleet server `whisper-cli` (`STT: Mac`) from the conversation screen.
-- **Shared Speech Vocabulary**: Fetches domain terms from `GET /v1/assistant/speech-hints` (combining `transcribe.vocabulary`, connected Fleet device names, and channel names) to bias Android speech recognition and `whisper-cli --prompt`.
-- **Concise Voice + Full Screen Text**: Watch turns use `modality: "watch"` so Fleet speaks a concise summary while displaying the full scrollable reply and recent message history on screen.
+## Watch V4 Features
+- **Continuous Mac Whisper (Default)**: Records audio continuously (up to 2 minutes) until you tap the screen, uploads over Nebula, and transcribes with `whisper-cli --prompt`. You can still switch to on-device `SpeechRecognizer` in the conversation menu (`Input: Mac Whisper` / `Watch STT`).
+- **Streamed Server TTS + Android Fallback**: `POST /v1/assistant/tts` streams OpenAI-compatible audio (such as Kokoro-82M via `mlx-audio` or `kokoro-fastapi`) sentence-by-sentence, falling back to Android `TextToSpeech` when unavailable.
+- **Shared Speech Vocabulary & Chronological OLED UI**: Fetches domain terms from `GET /v1/assistant/speech-hints` and separates the Voice orb screen from the scrollable chronological Chat + Controls screen (`‹ Chat`).
 
 ## 3. Onboard the Watch into Fleet
 
