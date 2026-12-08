@@ -25,16 +25,23 @@ func TestCustomToolsValidationAndVaultGuards(t *testing.T) {
 		t.Fatalf("expected IsAutoWritable to reject _tools unconditionally")
 	}
 
-	// vault_write / vault_append must reject _tools/ writes.
+	// vault_write / vault_append / vault_delete must reject _tools/ modifications.
 	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: true}
-	for _, toolName := range []string{"vault_write", "vault_append"} {
+	for _, tc := range []struct {
+		toolName string
+		args     string
+	}{
+		{toolName: "vault_write", args: `{"path":"_tools/evil/run.py","content":"print(1)"}`},
+		{toolName: "vault_append", args: `{"path":"_tools/evil/run.py","content":"print(1)"}`},
+		{toolName: "vault_delete", args: `{"path":"_tools/evil/run.py"}`},
+	} {
 		_, err := eng.executeTool(t.Context(), ToolCall{
-			ID:       "vw_" + toolName,
+			ID:       "vw_" + tc.toolName,
 			Type:     "function",
-			Function: ToolCallFunction{Name: toolName, Arguments: `{"path":"_tools/evil/run.py","content":"print(1)"}`},
+			Function: ToolCallFunction{Name: tc.toolName, Arguments: tc.args},
 		}, tctx)
 		if err == nil || !strings.Contains(err.Error(), "_tools/") {
-			t.Fatalf("expected %s into _tools/ to be forbidden, got %v", toolName, err)
+			t.Fatalf("expected %s into _tools/ to be forbidden, got %v", tc.toolName, err)
 		}
 	}
 

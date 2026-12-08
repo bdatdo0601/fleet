@@ -247,13 +247,13 @@ func TestCodeModeCatalogSearchAndInfo(t *testing.T) {
 	}
 
 	// tools_info produces Python TypedDict and TS interface.
-	pyInfo, err := eng.execToolsInfo(t.Context(), map[string]any{"names": []string{"vault.write", "mcp.gmail.search_messages"}, "lang": "python"}, tctx)
+	pyInfo, err := eng.execToolsInfo(t.Context(), map[string]any{"names": []string{"vault.write", "vault.delete", "mcp.gmail.search_messages"}, "lang": "python"}, tctx)
 	if err != nil {
 		t.Fatalf("tools_info python failed: %v", err)
 	}
 	pyJSON, _ := json.Marshal(pyInfo)
-	if !strings.Contains(string(pyJSON), "TypedDict") || !strings.Contains(string(pyJSON), "mcp.gmail.search_messages") {
-		t.Fatalf("expected TypedDict and mcp.gmail.search_messages in python info, got %s", pyJSON)
+	if !strings.Contains(string(pyJSON), "TypedDict") || !strings.Contains(string(pyJSON), "vault.delete") || !strings.Contains(string(pyJSON), "mcp.gmail.search_messages") {
+		t.Fatalf("expected TypedDict, vault.delete, and mcp.gmail.search_messages in python info, got %s", pyJSON)
 	}
 
 	tsInfo, err := eng.execToolsInfo(t.Context(), map[string]any{"names": []string{"config.update"}, "lang": "ts"}, tctx)

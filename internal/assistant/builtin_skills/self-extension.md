@@ -20,7 +20,7 @@ tags: [self-mod, custom-tools, runtime, code-mode]
   - Call any Fleet/MCP/Vault/UI/Credential API inside your tool (`fleet.*`, `vault.*`, `mcp.*`, `creds.*`, `ui.*`, `custom.*`).
   - Companion helper modules passed via `files={"helper.py": "..."}` are importable from `$FLEET_CUSTOM_TOOL_DIR` (`sys.path[0]` in Python).
 - **Security & Approval:**
-  - `_tools/` is never auto-writable via `vault_write`. Every `custom_tool_write` or `custom_tool_approve` stores a cryptographic SHA-256 digest of all bundle files in local `assistant.db`.
+  - `_tools/` is never auto-writable or deletable via `vault_write` / `vault_delete`. Every `custom_tool_write` or `custom_tool_approve` stores a cryptographic SHA-256 digest of all bundle files in local `assistant.db`.
   - If a file in `_tools/<name>/` is edited externally (e.g. via Obsidian Sync), execution fails closed until you inspect with `custom_tool_read` and re-approve with `custom_tool_approve`.
   - Set `internet=true` only if external HTTP egress proxy access is required; set `allow_background=true` only when safe for unattended timer/heartbeat/event runs.
   - Pre-installed micro-VM toolkit: Python 3 (`pypdf`, `pdfplumber`, `pymupdf`, `weasyprint`, `reportlab`, `python-docx`, `openpyxl`, `python-pptx`, `pandas`, `duckdb`, `matplotlib`, `pillow`, `tabulate`), Bun TypeScript (`bun`), `pandoc`, `poppler-utils`, `tesseract`, `sqlite3`, `jq`, `ripgrep`, `uv` (add more via `sandbox_install_packages`).

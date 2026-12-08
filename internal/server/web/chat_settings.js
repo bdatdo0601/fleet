@@ -621,7 +621,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
       field(
         "Extra Vaults (JSON)",
         extraVaultsIn,
-        el("div", { className: "small muted", text: "Extra vaults are never scaffolded; writes outside auto_write_dirs require approval." }),
+        el("div", { className: "small muted", text: "Extra vaults are never scaffolded; writes/deletes outside auto_write_dirs require approval." }),
       ),
     ),
   );
