@@ -21,13 +21,13 @@ go test -race -count=1 ./...
 
 ## Build the Android `.aar` for Wear OS
 
-Install `gomobile` and Android NDK, then bind an `.aar` targeting 64-bit Wear OS (`arm64`, API 30+):
+Install `gomobile` and Android NDK, then bind an `.aar` targeting both 32-bit Wear OS (`armeabi-v7a`, e.g., Pixel Watch 3) and 64-bit Android (`arm64-v8a`):
 
 ```sh
 go install golang.org/x/mobile/cmd/gomobile@latest
 gomobile init
 cd mobile/nebulanet
-gomobile bind -target=android/arm64 -androidapi 30 -o nebulanet.aar .
+gomobile bind -target=android/arm,android/arm64 -androidapi 30 -o nebulanet.aar .
 ```
 
 The exported `nebulanet.Client` exposes `Get`, `PostJSON`, `UploadFile`, and `StartSSE` using `gomobile`-compatible types.
