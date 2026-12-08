@@ -46,7 +46,8 @@ func Start(configYAML string) (*Tunnel, error) {
 	var dev *netstackDevice
 	factory := func(c *config.C, _ *slog.Logger, vpnNetworks []netip.Prefix, _ int) (overlay.Device, error) {
 		mtu := c.GetInt("tun.mtu", 1300)
-		d, err := newNetstackDevice(vpnNetworks, mtu)
+		dnsServers := parseDNSServers(c.GetStringSlice("lighthouse.hosts", nil))
+		d, err := newNetstackDevice(vpnNetworks, dnsServers, mtu)
 		if err != nil {
 			return nil, err
 		}
@@ -96,6 +97,23 @@ func (t *Tunnel) ListenTCPAddrPort(addr netip.AddrPort) (net.Listener, error) {
 		return nil, errors.New("tunnel is closed")
 	}
 	return t.dev.Net().ListenTCPAddrPort(addr)
+}
+
+func parseDNSServers(hosts []string) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(hosts))
+	var out []netip.Addr
+	for _, raw := range hosts {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil || !addr.IsValid() {
+			continue
+		}
+		if _, ok := seen[addr]; ok {
+			continue
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+	return out
 }
 
 // HTTPClient returns an *http.Client routed through the Nebula netstack tunnel.

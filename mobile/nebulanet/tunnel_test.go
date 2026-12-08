@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type testEvent struct {
@@ -208,6 +209,65 @@ func TestGenerateKeypair(t *testing.T) {
 	}
 }
 
+func TestParseDNSServers(t *testing.T) {
+	got := parseDNSServers([]string{" 10.213.0.1", "invalid", "10.213.0.1", "10.213.0.1", "10.213.0.2"})
+	// " 10.213.0.1" is invalid because netip.ParseAddr rejects whitespace; valid ones are deduped.
+	if len(got) != 2 || got[0] != netip.MustParseAddr("10.213.0.1") || got[1] != netip.MustParseAddr("10.213.0.2") {
+		t.Fatalf("unexpected parseDNSServers output: %+v", got)
+	}
+}
+
+func startTestMeshDNS(t *testing.T, lhTun *Tunnel) {
+	t.Helper()
+	pc, err := lhTun.dev.Net().ListenUDPAddrPort(netip.MustParseAddrPort("10.99.0.1:53"))
+	if err != nil {
+		t.Fatalf("listen UDP 53 on lighthouse netstack: %v", err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = pc.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			respHdr := dnsmessage.Header{
+				ID:            hdr.ID,
+				Response:      true,
+				Authoritative: true,
+			}
+			b := dnsmessage.NewBuilder(make([]byte, 0, 128), respHdr)
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			if q.Name.String() == "fleet.test." && q.Type == dnsmessage.TypeA {
+				_ = b.AResource(
+					dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					dnsmessage.AResource{A: [4]byte{10, 99, 0, 1}},
+				)
+			}
+			out, err := b.Finish()
+			if err == nil {
+				_, _ = pc.WriteTo(out, addr)
+			}
+		}
+	}()
+}
+
 func TestNebulaNetstackEndToEndHTTPAndSSE(t *testing.T) {
 	caPEM, lhCert, lhKey, cliCert, cliKey := issueTestCerts(t)
 
@@ -230,6 +290,8 @@ func TestNebulaNetstackEndToEndHTTPAndSSE(t *testing.T) {
 	if lhTun.LocalIP() != "10.99.0.1" {
 		t.Fatalf("expected lighthouse IP 10.99.0.1, got %q", lhTun.LocalIP())
 	}
+
+	startTestMeshDNS(t, lhTun)
 
 	ln, err := lhTun.ListenTCPAddrPort(netip.MustParseAddrPort("10.99.0.1:8080"))
 	if err != nil {
@@ -318,6 +380,11 @@ func TestNebulaNetstackEndToEndHTTPAndSSE(t *testing.T) {
 	gotStatus, err := cli.Get("/v1/assistant/status")
 	if err != nil || gotStatus != `{"ok":true}` {
 		t.Fatalf("GET status failed: body=%q err=%v", gotStatus, err)
+	}
+
+	gotDNSStatus, err := cli.Get("http://fleet.test:8080/v1/assistant/status")
+	if err != nil || gotDNSStatus != `{"ok":true}` {
+		t.Fatalf("GET status via mesh DNS failed: body=%q err=%v", gotDNSStatus, err)
 	}
 
 	gotMsg, err := cli.PostJSON("/v1/assistant/messages", `{"channel":"general","content":"status","client_context":{"device":"pw3-charm","modality":"voice"}}`)

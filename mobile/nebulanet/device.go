@@ -27,7 +27,7 @@ type netstackDevice struct {
 	closeErr  error
 }
 
-func newNetstackDevice(vpnNetworks []netip.Prefix, mtu int) (*netstackDevice, error) {
+func newNetstackDevice(vpnNetworks []netip.Prefix, dnsServers []netip.Addr, mtu int) (*netstackDevice, error) {
 	if len(vpnNetworks) == 0 {
 		return nil, errors.New("nebula config missing overlay network prefix")
 	}
@@ -38,7 +38,7 @@ func newNetstackDevice(vpnNetworks []netip.Prefix, mtu int) (*netstackDevice, er
 	if mtu <= 0 {
 		mtu = 1300
 	}
-	tunDev, tnet, err := netstack.CreateNetTUN(addrs, nil, mtu)
+	tunDev, tnet, err := netstack.CreateNetTUN(addrs, dnsServers, mtu)
 	if err != nil {
 		return nil, fmt.Errorf("create userspace netstack tun: %w", err)
 	}
