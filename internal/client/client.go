@@ -144,7 +144,31 @@ func resolveLocalAdminToken(apiURL string) string {
 			}
 		}
 	}
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		if home := paths.HomeForUser(sudoUser); home != "" {
+			if raw, err := os.ReadFile(paths.AdminTokenPath(filepath.Join(home, ".fleet"))); err == nil {
+				if tok := strings.TrimSpace(string(raw)); tok != "" {
+					return tok
+				}
+			}
+		}
+	}
 	return ""
+}
+
+// LocalAdminToken returns the local lighthouse admin token when apiURL targets localhost or the lighthouse mesh IP.
+func LocalAdminToken(apiURL string) string {
+	return resolveLocalAdminToken(apiURL)
+}
+
+// AttachLocalAdminToken attaches X-Fleet-Admin-Token on local-host or lighthouse mesh HTTP requests when available.
+func AttachLocalAdminToken(req *http.Request) {
+	if req == nil || req.URL == nil || req.Header.Get("X-Fleet-Admin-Token") != "" {
+		return
+	}
+	if tok := resolveLocalAdminToken(req.URL.String()); tok != "" {
+		req.Header.Set("X-Fleet-Admin-Token", tok)
+	}
 }
 
 // Call executes an HTTP JSON request against api+path and decodes the response into out (if non-nil).

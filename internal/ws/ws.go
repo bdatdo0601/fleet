@@ -109,7 +109,7 @@ func wsDialTarget(rawURL string) (u *url.URL, host, hostname string, err error) 
 	return u, net.JoinHostPort(hostname, port), hostname, nil
 }
 
-func performHandshake(ctx context.Context, conn net.Conn, u *url.URL) (*bufio.Reader, error) {
+func performHandshake(ctx context.Context, conn net.Conn, u *url.URL, headers map[string]string) (*bufio.Reader, error) {
 	var keyRaw [16]byte
 	if _, err := rand.Read(keyRaw[:]); err != nil {
 		return nil, err
@@ -120,9 +120,17 @@ func performHandshake(ctx context.Context, conn net.Conn, u *url.URL) (*bufio.Re
 	if path == "" {
 		path = "/"
 	}
+	var hdrBuf strings.Builder
+	for k, v := range headers {
+		ck := strings.TrimSpace(k)
+		if ck == "" || strings.ContainsAny(ck, "\r\n:") || strings.ContainsAny(v, "\r\n") {
+			continue
+		}
+		fmt.Fprintf(&hdrBuf, "%s: %s\r\n", ck, v)
+	}
 	reqStr := fmt.Sprintf(
-		"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		path, u.Host, wsKey,
+		"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s\r\n",
+		path, u.Host, wsKey, hdrBuf.String(),
 	)
 	hsDeadline := time.Now().Add(handshakeTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(hsDeadline) {
@@ -164,6 +172,11 @@ func performHandshake(ctx context.Context, conn net.Conn, u *url.URL) (*bufio.Re
 
 // DialWS connects to a ws:// or wss:// endpoint using ctx for dial timeout/cancellation.
 func DialWS(ctx context.Context, rawURL string, tlsCfg *tls.Config) (*WSConn, error) {
+	return DialWSWithHeaders(ctx, rawURL, tlsCfg, nil)
+}
+
+// DialWSWithHeaders connects to a ws:// or wss:// endpoint with optional HTTP upgrade headers.
+func DialWSWithHeaders(ctx context.Context, rawURL string, tlsCfg *tls.Config, headers map[string]string) (*WSConn, error) {
 	u, host, hostname, err := wsDialTarget(rawURL)
 	if err != nil {
 		return nil, err
@@ -187,7 +200,7 @@ func DialWS(ctx context.Context, rawURL string, tlsCfg *tls.Config) (*WSConn, er
 		return nil, err
 	}
 
-	br, err := performHandshake(ctx, conn, u)
+	br, err := performHandshake(ctx, conn, u, headers)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -203,7 +216,7 @@ func DialUnixWS(ctx context.Context, socketPath string) (*WSConn, error) {
 		return nil, err
 	}
 	u := &url.URL{Scheme: "ws", Host: "localhost", Path: "/"}
-	br, err := performHandshake(ctx, conn, u)
+	br, err := performHandshake(ctx, conn, u, nil)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
