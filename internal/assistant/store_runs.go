@@ -361,6 +361,30 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 	return run, false, nil
 }
 
+// GetRunOriginSource returns the inbox event source attached to runID, if present.
+func (s *Store) GetRunOriginSource(runID string) string {
+	cleanID := strings.TrimSpace(runID)
+	if cleanID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ""
+	}
+	var src string
+	err := s.db.QueryRow(
+		`SELECT i.source FROM assistant_runs r
+		 JOIN assistant_inbox i ON i.id = r.inbox_event_id
+		 WHERE r.id = ?`,
+		cleanID,
+	).Scan(&src)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(src)
+}
+
 // GetRunOriginPayload returns the JSON payload of the inbox event attached to runID, if present.
 func (s *Store) GetRunOriginPayload(runID string) (map[string]any, bool) {
 	cleanID := strings.TrimSpace(runID)

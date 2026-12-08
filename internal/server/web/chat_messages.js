@@ -481,6 +481,27 @@ export function renderWidgetNode(w, sendPromptFn, onRetryFrontier, msgID, onTopi
   return card;
 }
 
+export function parseHostExecApprovalDetails(argsJSON) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(argsJSON || "{}").trim() || "{}");
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const meta = parsed._host_exec_meta && typeof parsed._host_exec_meta === "object" ? parsed._host_exec_meta : {};
+  const cmd = meta.command_preview || (Array.isArray(parsed.argv) && parsed.argv.length > 0 ? parsed.argv.join(" ") : String(parsed.command || ""));
+  const loc = meta.mount || (parsed.mount ? `${parsed.mount}${parsed.subpath ? `:${parsed.subpath}` : ""}` : meta.work_dir || "(default workdir)");
+  const writable = typeof meta.writable === "boolean" ? meta.writable : Boolean(parsed.writable);
+  const network = typeof meta.network === "boolean" ? meta.network : Boolean(parsed.network);
+  const tier = meta.tier || "tier1";
+  const purpose = String(meta.purpose || parsed.purpose || parsed.reason || "").trim();
+  const jevLabel = String(meta.jev_label || meta.jev_verdict || "").trim();
+  return { cmd, loc, writable, network, tier, purpose, jevLabel };
+}
+
 function formatApprovalArgs(toolName, argsJSON) {
   const raw = String(argsJSON || "{}").trim() || "{}";
   let parsed = null;
@@ -506,11 +527,19 @@ function formatApprovalArgs(toolName, argsJSON) {
       return `${header}\n\n${preview}`;
     }
     if (toolName === "host_exec") {
-      const cmd = Array.isArray(parsed.argv) && parsed.argv.length > 0 ? parsed.argv.join(" ") : String(parsed.command || "");
-      const loc = parsed.mount ? `${parsed.mount}${parsed.subpath ? `:${parsed.subpath}` : ""}` : "(default workdir)";
-      const flags = [parsed.writable ? "writable" : "read-only", parsed.network ? "network" : "offline"].join(", ");
-      const header = parsed.reason ? `[${flags}] ${loc} — ${parsed.reason}` : `[${flags}] ${loc}`;
-      return `${header}\n$ ${cmd}`;
+      const info = parseHostExecApprovalDetails(argsJSON);
+      if (info) {
+        const flags = [info.tier, info.writable ? "writable" : "read-only", info.network ? "network" : "offline"].join(", ");
+        const lines = [`[${flags}] ${info.loc}`];
+        if (info.purpose) {
+          lines.push(`Purpose: ${info.purpose}`);
+        }
+        if (info.jevLabel) {
+          lines.push(`jev: ${info.jevLabel}`);
+        }
+        lines.push(`$ ${info.cmd}`);
+        return lines.join("\n");
+      }
     }
   }
   return `${toolName}(${JSON.stringify(parsed, null, 2)})`;
@@ -583,7 +612,11 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
             ? "Confirmed — resuming"
             : "Declined"
           : decision === "approve"
-            ? "Approved — resuming"
+            ? scope === "ttl_30m"
+              ? "Approved for 30 minutes — resuming"
+              : scope === "session"
+                ? "Approved for session — resuming"
+                : "Approved — resuming"
             : "Denied";
       await finishDecided(msg, decision === "approve" ? "ok" : "info");
     } catch (err) {
@@ -688,6 +721,8 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
     card.appendChild(actionsRow);
     return card;
   }
+  const isHostExec = apr.tool_name === "host_exec";
+  const hostInfo = isHostExec ? parseHostExecApprovalDetails(apr.args_json) : null;
   const card = el(
     "div",
     { className: "approval-card" },
@@ -697,18 +732,41 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
       badge(apr.risk_level || "approval", "warn"),
       el("strong", { text: apr.summary || apr.tool_name }),
     ),
+    hostInfo
+      ? el("div", {
+          className: "small muted approval-meta",
+          text: [
+            hostInfo.tier,
+            hostInfo.writable ? "writable" : "read-only",
+            hostInfo.loc,
+            hostInfo.purpose ? `Purpose: ${hostInfo.purpose}` : "",
+            hostInfo.jevLabel ? `jev: ${hostInfo.jevLabel}` : "",
+          ].filter(Boolean).join(" · "),
+        })
+      : null,
     el("pre", { className: "code-block small approval-args" }, el("code", { text: formatApprovalArgs(apr.tool_name, apr.args_json) })),
   );
   if (apr.status !== "pending") {
     card.appendChild(el("div", { className: "approval-status" }, badge(apr.status, apr.status === "executed" || apr.status === "approved" ? "ok" : "danger")));
     return card;
   }
-  actionsRow = el(
-    "div",
-    { className: "actions-row" },
-    el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve") }),
-    el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
-  );
+  if (isHostExec) {
+    actionsRow = el(
+      "div",
+      { className: "actions-row" },
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve", "once") }),
+      el("button", { type: "button", className: "btn btn-sm", text: "Allow for 30 minutes", onclick: () => decide("approve", "ttl_30m") }),
+      el("button", { type: "button", className: "btn btn-sm", text: "Allow for session", onclick: () => decide("approve", "session") }),
+      el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
+    );
+  } else {
+    actionsRow = el(
+      "div",
+      { className: "actions-row" },
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve") }),
+      el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
+    );
+  }
   setButtonsDisabled(deciding);
   card.appendChild(actionsRow);
   return card;

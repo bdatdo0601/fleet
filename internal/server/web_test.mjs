@@ -2400,6 +2400,13 @@ test("inbox approval actions, waiting-session buttons, and SSE/badge sync", () =
     { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
   ]);
 
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "host_exec" }), [
+    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+    { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
+    { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
   assert.deepEqual(
     buildApprovalCardActions({
       tool_name: "mcp_elicitation",
@@ -5101,12 +5108,31 @@ test("chat_messages helpers build message bubbles, keys, and approval cards", as
       id: "apr-9",
       tool_name: "host_exec",
       summary: "Run tests",
-      risk_level: "exec",
+      risk_level: "host_exec",
       status: "pending",
-      args_json: JSON.stringify({ command: "make check", writable: false, network: false }),
+      args_json: JSON.stringify({
+        command: "make check",
+        writable: false,
+        network: false,
+        purpose: "verify repo checks",
+        _host_exec_meta: {
+          tier: "tier1",
+          mount: "repo",
+          writable: false,
+          network: false,
+          command_preview: "make check",
+          purpose: "verify repo checks",
+          jev_verdict: "needs_review",
+          jev_label: "needs_review (91%)",
+        },
+      }),
     });
     assert.ok(aprCard.classList.contains("approval-card"));
     assert.match(aprCard.textContent, /make check/);
+    assert.match(aprCard.textContent, /verify repo checks/);
+    assert.match(aprCard.textContent, /needs_review \(91%\)/);
+    assert.match(aprCard.textContent, /Allow for 30 minutes/);
+    assert.match(aprCard.textContent, /Allow for session/);
   });
 });
 

@@ -147,6 +147,19 @@ CREATE TABLE IF NOT EXISTS assistant_frontier_grants (
   PRIMARY KEY (channel_id, topic_id)
 );
 
+CREATE TABLE IF NOT EXISTS assistant_host_exec_grants (
+  channel_id    TEXT NOT NULL,
+  topic_id      TEXT NOT NULL DEFAULT '',
+  context_epoch INTEGER NOT NULL,
+  mode          TEXT NOT NULL,
+  purpose       TEXT NOT NULL DEFAULT '',
+  approval_id   TEXT NOT NULL DEFAULT '',
+  expires_at    TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (channel_id, topic_id)
+);
+
 CREATE TABLE IF NOT EXISTS assistant_topics (
   id                    TEXT PRIMARY KEY,
   channel_id            TEXT NOT NULL,
@@ -441,6 +454,26 @@ type FrontierGrant struct {
 	UpdatedAt    string  `json:"updated_at"`
 }
 
+const (
+	HostExecScopeOnce    = "once"
+	HostExecScopeTTL30m  = "ttl_30m"
+	HostExecScopeSession = "session"
+	HostExecGrantTTL     = 30 * time.Minute
+)
+
+// HostExecGrant represents a time-based or session-scoped approval grant for host_exec.
+type HostExecGrant struct {
+	ChannelID    string `json:"channel_id"`
+	TopicID      string `json:"topic_id,omitempty"`
+	ContextEpoch int    `json:"context_epoch"`
+	Mode         string `json:"mode"`
+	Purpose      string `json:"purpose,omitempty"`
+	ApprovalID   string `json:"approval_id,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
 // SummaryCounts reports live assistant queue/approval counts for overview UI.
 type SummaryCounts struct {
 	Channels         int            `json:"channels"`
@@ -542,6 +575,7 @@ func ensureV2Schema(db *sql.DB) error {
 		"DROP TABLE IF EXISTS assistant_approvals",
 		"DROP TABLE IF EXISTS assistant_timers",
 		"DROP TABLE IF EXISTS assistant_frontier_grants",
+		"DROP TABLE IF EXISTS assistant_host_exec_grants",
 		"DROP TABLE IF EXISTS assistant_files",
 		"DROP TABLE IF EXISTS assistant_sandbox_files",
 		"DROP TABLE IF EXISTS assistant_discord_state",
@@ -705,6 +739,9 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 		return Channel{}, newErr(fmt.Sprintf("channel %q not found", id), http.StatusNotFound)
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ?`, cleanID); err != nil {
+		return Channel{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ?`, cleanID); err != nil {
 		return Channel{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_timers WHERE channel_id = ? AND topic_id != ''`, cleanID); err != nil {

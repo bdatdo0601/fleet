@@ -160,28 +160,29 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 }
 
 type toolExecContext struct {
-	ChannelID       string
-	TopicID         string
-	Source          string
-	TriggerSource   string
-	Model           string
-	Round           int
-	RunID           string
-	RunRound        int
-	ParentCallID    string
-	Config          Config
-	BypassHITL      bool
-	SandboxMode     string
-	CustomToolDepth int
-	CodeTimers      []*pausableTimer
-	Widgets         *[]WidgetPayload
-	PendingMedia    *[]ContentPart
-	Steps           *[]ToolStep
-	StepsMu         *sync.Mutex
-	Published       *publishedPathTracker
-	ToolsDirty      *atomic.Bool
-	TopicResolved   *bool
-	TurnAlert       **TurnAlertOverride
+	ChannelID        string
+	TopicID          string
+	Source           string
+	TriggerSource    string
+	Model            string
+	Round            int
+	RunID            string
+	RunRound         int
+	ParentCallID     string
+	Config           Config
+	BypassHITL       bool
+	DisableHostTools bool
+	SandboxMode      string
+	CustomToolDepth  int
+	CodeTimers       []*pausableTimer
+	Widgets          *[]WidgetPayload
+	PendingMedia     *[]ContentPart
+	Steps            *[]ToolStep
+	StepsMu          *sync.Mutex
+	Published        *publishedPathTracker
+	ToolsDirty       *atomic.Bool
+	TopicResolved    *bool
+	TurnAlert        **TurnAlertOverride
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -233,7 +234,20 @@ func makeToolSpec(name, desc string, params map[string]any) ToolSpec {
 	}
 }
 
-func (e *Engine) buildToolSpecsForMode(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
+func isDirectChatSource(source string) bool {
+	return source == "chat" || source == "approval"
+}
+
+func isBackgroundTurnSource(source string) bool {
+	clean := strings.TrimSpace(source)
+	return clean != "" && !isDirectChatSource(clean)
+}
+
+func toolCtxDisablesHostTools(tctx *toolExecContext) bool {
+	return tctx != nil && (tctx.DisableHostTools || isBackgroundTurnSource(tctx.Source))
+}
+
+func (e *Engine) buildToolSpecsForTurn(ctx context.Context, channelID, topicID, sandboxMode string, disableHostTools bool) []ToolSpec {
 	cfg := e.Config()
 	mode := effectiveCodeMode(cfg, sandboxMode)
 	switch mode {
@@ -241,14 +255,14 @@ func (e *Engine) buildToolSpecsForMode(ctx context.Context, channelID, topicID, 
 		specs := codeModeToolSpecs()
 		return append(specs, sandboxLifecycleToolSpecs()...)
 	case CodeModeHybrid:
-		specs := e.buildDirectToolSpecs(ctx, channelID, topicID, sandboxMode)
+		specs := e.buildDirectToolSpecsForTurn(ctx, channelID, topicID, sandboxMode, disableHostTools)
 		return append(specs, codeModeToolSpecs()...)
 	default:
-		return e.buildDirectToolSpecs(ctx, channelID, topicID, sandboxMode)
+		return e.buildDirectToolSpecsForTurn(ctx, channelID, topicID, sandboxMode, disableHostTools)
 	}
 }
 
-func (e *Engine) buildDirectToolSpecs(ctx context.Context, channelID, topicID, sandboxMode string) []ToolSpec {
+func (e *Engine) buildDirectToolSpecsForTurn(ctx context.Context, channelID, topicID, sandboxMode string, disableHostTools bool) []ToolSpec {
 	cfg := e.Config()
 	specs := fleetToolSpecs()
 	specs = append(specs, configToolSpecs()...)
@@ -259,7 +273,7 @@ func (e *Engine) buildDirectToolSpecs(ctx context.Context, channelID, topicID, s
 		specs = append(specs, sandboxToolSpecs()...)
 		specs = append(specs, e.approvedCustomToolSpecs()...)
 	}
-	if cfg.HostAccess.Enabled {
+	if cfg.HostAccess.Enabled && !disableHostTools {
 		if len(cfg.HostAccess.Paths) > 0 {
 			specs = append(specs, hostFileToolSpecs()...)
 		}

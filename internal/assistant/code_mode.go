@@ -54,7 +54,7 @@ func codeModeToolSpecs() []ToolSpec {
 	}
 }
 
-func buildCodeModePromptSection(cfg Config, mode string) string {
+func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools bool) string {
 	if mode == CodeModeOff {
 		return ""
 	}
@@ -65,7 +65,11 @@ func buildCodeModePromptSection(cfg Config, mode string) string {
 	} else {
 		b.WriteString("- **Hybrid Code Mode:** call tools directly or batch workflows in `code_exec` (`python` or `ts`).\n")
 	}
-	b.WriteString("- Namespaces: `fleet.*`, `vault.*`, `host.*`, `sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, or `tools.<name>(...)`. Hot-reloads (`config.update`, `mcp_admin.*`, `custom_admin.write`) apply on the next line.\n")
+	if disableHostTools {
+		b.WriteString("- Namespaces: `fleet.*`, `vault.*`, `sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, or `tools.<name>(...)`. Hot-reloads (`config.update`, `mcp_admin.*`, `custom_admin.write`) apply on the next line.\n")
+	} else {
+		b.WriteString("- Namespaces: `fleet.*`, `vault.*`, `host.*`, `sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, or `tools.<name>(...)`. Hot-reloads (`config.update`, `mcp_admin.*`, `custom_admin.write`) apply on the next line.\n")
+	}
 	fmt.Fprintf(&b, "- Python is sync (`tools.parallel`, last expr/`RESULT`); TS is `await`/`return`. HITL pauses up to %ds.\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()

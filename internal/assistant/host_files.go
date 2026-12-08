@@ -149,15 +149,25 @@ func resolveHostMountPath(cfg HostAccessConfig, stateRoot, mountName, rawRel str
 	return m, cleanRel, full, nil
 }
 
+func ensureDirectChatHostTool(tctx *toolExecContext) error {
+	if tctx == nil || tctx.DisableHostTools || !isDirectChatSource(tctx.Source) {
+		return newErr("host tools are not available in background turns", http.StatusForbidden)
+	}
+	return nil
+}
+
 func (e *Engine) dispatchHostTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+	if err := ensureDirectChatHostTool(tctx); err != nil {
+		return nil, err
+	}
 	if !tctx.Config.HostAccess.Enabled {
 		return nil, newErr("host_access is disabled; enable it in Assistant Settings", http.StatusForbidden)
 	}
 	switch name {
 	case "host_list_dir":
-		return e.execHostListDirTool(args, rawArgs, tctx)
+		return e.execHostListDirTool(args, tctx)
 	case "host_read_file":
-		return e.execHostReadFileTool(args, rawArgs, tctx)
+		return e.execHostReadFileTool(args, tctx)
 	case "host_edit_file":
 		return e.execHostEditFileTool(args, rawArgs, tctx)
 	case "host_write_file":
@@ -169,18 +179,13 @@ func (e *Engine) dispatchHostTool(ctx context.Context, name string, args map[str
 	}
 }
 
-func (e *Engine) execHostListDirTool(args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+func (e *Engine) execHostListDirTool(args map[string]any, tctx *toolExecContext) (any, error) {
+	if err := ensureDirectChatHostTool(tctx); err != nil {
+		return nil, err
+	}
 	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), false, true)
 	if err != nil {
 		return nil, err
-	}
-	if !tctx.BypassHITL && tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, &approvalRequiredError{
-			ToolName:  "host_list_dir",
-			Summary:   fmt.Sprintf("List host directory %s:%s during %s run", m.Name, cleanRel, cmp.Or(tctx.Source, "background")),
-			RiskLevel: "host_read",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
 	}
 	info, err := os.Stat(full)
 	if err != nil {
@@ -258,18 +263,13 @@ func sliceTextLines(text string, startLine, endLine int) (string, int, int, int,
 	return strings.Join(lines[startLine-1:endLine], "\n"), startLine, endLine, total, nil
 }
 
-func (e *Engine) execHostReadFileTool(args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+func (e *Engine) execHostReadFileTool(args map[string]any, tctx *toolExecContext) (any, error) {
+	if err := ensureDirectChatHostTool(tctx); err != nil {
+		return nil, err
+	}
 	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), false, false)
 	if err != nil {
 		return nil, err
-	}
-	if !tctx.BypassHITL && tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, &approvalRequiredError{
-			ToolName:  "host_read_file",
-			Summary:   fmt.Sprintf("Read host file %s:%s during %s run", m.Name, cleanRel, cmp.Or(tctx.Source, "background")),
-			RiskLevel: "host_read",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
 	}
 	info, err := os.Stat(full)
 	if err != nil {
@@ -346,8 +346,8 @@ func readEditableHostFile(full string) (string, os.FileMode, error) {
 }
 
 func (e *Engine) execHostEditFileTool(args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, newErr("host_edit_file is only allowed during direct user chat", http.StatusForbidden)
+	if err := ensureDirectChatHostTool(tctx); err != nil {
+		return nil, err
 	}
 	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), true, false)
 	if err != nil {
@@ -403,8 +403,8 @@ func (e *Engine) execHostEditFileTool(args map[string]any, rawArgs string, tctx 
 }
 
 func (e *Engine) execHostWriteFileTool(args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, newErr("host_write_file is only allowed during direct user chat", http.StatusForbidden)
+	if err := ensureDirectChatHostTool(tctx); err != nil {
+		return nil, err
 	}
 	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), true, false)
 	if err != nil {

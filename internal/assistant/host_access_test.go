@@ -11,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -438,6 +441,12 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 	}
 
 	// 5. Verify Engine host_exec Tier-0/Tier-1 approval & scrubbing.
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"host_exec_safety":{"type":"choice","choice":"safe_readonly","confidence":0.95}}}`))
+	}))
+	defer jevSrv.Close()
+
 	stateRoot := filepath.Join(tmp, "state")
 	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -454,6 +463,7 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.Enabled = true
+	cfg.BaseURL = jevSrv.URL + "/api/v1"
 	cfg.APIKey = "sk-exec-secret"
 	cfg.AutoApprove = true // Must NOT bypass Tier-1 host_exec!
 	cfg.HostAccess = HostAccessConfig{
@@ -473,14 +483,14 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 
 	// Background run rejected.
 	if _, err := eng.executeTool(context.Background(), ToolCall{
-		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro"}`},
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro","purpose":"list files"}`},
 	}, bgCtx); err == nil {
 		t.Fatalf("expected background host_exec to be forbidden")
 	}
 
-	// Tier-0 read-only argv auto-allows and scrubs secrets.
+	// Tier-0 read-only argv auto-allows (when jev classifies safe_readonly) and scrubs secrets.
 	tier0Out, err := eng.executeTool(context.Background(), ToolCall{
-		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls","-la"],"mount":"ro"}`},
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls","-la"],"mount":"ro","purpose":"inspect files"}`},
 	}, chatCtx)
 	if err != nil {
 		t.Fatalf("Tier-0 host_exec failed: %v", err)
@@ -491,16 +501,16 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 
 	// writable=true with no read_write mounts returns 400.
 	if _, err := eng.executeTool(context.Background(), ToolCall{
-		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro","writable":true}`},
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro","writable":true,"purpose":"write test"}`},
 	}, chatCtx); err == nil {
 		t.Fatalf("expected error when writable=true with no read_write mounts")
 	}
 
-	// Shell command or network=true always pauses for HITL approval even with BypassHITL=true.
+	// Shell command or network=true always pauses for HITL approval even with BypassHITL=true and jev safe.
 	for _, argsJSON := range []string{
-		`{"command":"ls -la","mount":"ro"}`,
-		`{"argv":["ls"],"mount":"ro","network":true}`,
-		`{"argv":["rm","-f","foo"],"mount":"ro"}`,
+		`{"command":"ls -la","mount":"ro","purpose":"shell ls"}`,
+		`{"argv":["ls"],"mount":"ro","network":true,"purpose":"net probe"}`,
+		`{"argv":["rm","-f","foo"],"mount":"ro","purpose":"delete temp"}`,
 	} {
 		_, gErr := eng.executeTool(context.Background(), ToolCall{
 			Function: ToolCallFunction{Name: "host_exec", Arguments: argsJSON},
@@ -514,7 +524,7 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 	// Approved Tier-1 executes cleanly.
 	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
 	resJSON, err := eng.executeTool(context.Background(), ToolCall{
-		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo hi","mount":"ro","network":true}`},
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo hi","mount":"ro","network":true,"purpose":"approved echo"}`},
 	}, aprCtx)
 	if err != nil {
 		t.Fatalf("approved host_exec failed: %v", err)
@@ -894,6 +904,392 @@ func TestHostExecSecurityHardening(t *testing.T) {
 		}
 		if !strings.Contains(envRes.Stdout, "HTTP_PROXY=[redacted-proxy-url]") {
 			t.Fatalf("expected scrubbed HTTP_PROXY in env output, got:\n%s", envRes.Stdout)
+		}
+	}
+}
+
+func TestBackgroundTurnsExcludeAndRejectHostTools(t *testing.T) {
+	tmp := t.TempDir()
+	roDir := filepath.Join(tmp, "ro")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roDir, "note.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	type llmCapture struct {
+		Tools  []string
+		System string
+	}
+	var capMu sync.Mutex
+	var captures []llmCapture
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
+		case "/api/v1/chat/completions":
+			var req struct {
+				Messages []json.RawMessage `json:"messages"`
+				Tools    []ToolSpec        `json:"tools"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			names := make([]string, 0, len(req.Tools))
+			for _, sp := range req.Tools {
+				names = append(names, sp.Function.Name)
+			}
+			sysStr := ""
+			if len(req.Messages) > 0 {
+				sysStr = string(req.Messages[0])
+			}
+			capMu.Lock()
+			captures = append(captures, llmCapture{Tools: names, System: sysStr})
+			capMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	stateRoot := filepath.Join(tmp, "state")
+	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL + "/api/v1"
+	cfg.APIKey = "sk-test-bg"
+	cfg.Sandbox.CodeMode = CodeModeHybrid
+	cfg.HostAccess = HostAccessConfig{
+		Enabled:   true,
+		AllowExec: true,
+		Paths:     []HostPathMount{{Name: "ro", Path: roDir, Mode: HostPathModeReadOnly}},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Tool specs & code catalog include host tools for interactive turns, exclude them for background turns.
+	interactiveSpecs := eng.buildToolSpecsForTurn(t.Context(), "general", "", "", false)
+	if !slices.ContainsFunc(interactiveSpecs, func(s ToolSpec) bool { return s.Function.Name == "host_exec" }) {
+		t.Fatalf("expected interactive toolset to include host_exec")
+	}
+	if !slices.ContainsFunc(interactiveSpecs, func(s ToolSpec) bool { return s.Function.Name == "host_read_file" }) {
+		t.Fatalf("expected interactive toolset to include host_read_file")
+	}
+
+	bgSpecs := eng.buildToolSpecsForTurn(t.Context(), "briefing", "", "", true)
+	for _, s := range bgSpecs {
+		if strings.HasPrefix(s.Function.Name, "host_") {
+			t.Fatalf("unexpected host tool %q in background toolset", s.Function.Name)
+		}
+	}
+
+	for _, bgSrc := range []string{"heartbeat", "event_digest", "event", "event_batch", "timer"} {
+		tctxBG := &toolExecContext{ChannelID: "briefing", Source: bgSrc, Config: eng.Config(), BypassHITL: false}
+		searchRes, sErr := eng.execToolsSearch(t.Context(), map[string]any{"query": "host"}, tctxBG)
+		if sErr != nil {
+			t.Fatalf("tools_search for %s failed: %v", bgSrc, sErr)
+		}
+		b, _ := json.Marshal(searchRes)
+		if strings.Contains(string(b), "host_exec") || strings.Contains(string(b), "host_read_file") {
+			t.Fatalf("tools_search(%s) must exclude host tools, got %s", bgSrc, b)
+		}
+
+		// Direct calls to every host_* tool must fail fast without triggering approvalRequiredError.
+		for _, tc := range []ToolCall{
+			{Function: ToolCallFunction{Name: "host_list_dir", Arguments: `{"mount":"ro"}`}},
+			{Function: ToolCallFunction{Name: "host_read_file", Arguments: `{"mount":"ro","path":"note.txt"}`}},
+			{Function: ToolCallFunction{Name: "host_edit_file", Arguments: `{"mount":"ro","path":"note.txt","old_text":"hello","new_text":"bye"}`}},
+			{Function: ToolCallFunction{Name: "host_write_file", Arguments: `{"mount":"ro","path":"note.txt","content":"bye"}`}},
+			{Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro","purpose":"check"}`}},
+		} {
+			_, execErr := eng.executeTool(t.Context(), tc, tctxBG)
+			if execErr == nil {
+				t.Fatalf("expected %s to fail in background source %q", tc.Function.Name, bgSrc)
+			}
+			if _, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
+				t.Fatalf("%s in background source %q must fail fast, not raise approvalRequiredError: %v", tc.Function.Name, bgSrc, execErr)
+			}
+			if !strings.Contains(execErr.Error(), "host tools are not available in background turns") {
+				t.Fatalf("unexpected error for %s in %q: %v", tc.Function.Name, bgSrc, execErr)
+			}
+		}
+
+		// code_bridge must also reject host.* / host_* in background turns.
+		bridge := &codeToolBridge{eng: eng, tctx: tctxBG}
+		for _, ref := range []string{"host.exec", "host.read_file", "host_exec"} {
+			if _, bErr := bridge.resolveBridgeToolName(t.Context(), ref); bErr == nil || !strings.Contains(bErr.message, "host tools are not available in background turns") {
+				t.Fatalf("expected bridge rejection for %s in %q, got %+v", ref, bgSrc, bErr)
+			}
+		}
+	}
+
+	// 2. End-to-end runAgentTurn: background event_digest omits host tools & host prompt sections; chat turn keeps them.
+	briefCh, err := eng.Store().GetChannel("briefing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.runAgentTurn(t.Context(), eng.Config(), *briefCh, "event_digest", "Produce briefing digest", "", turnOptions{TriggerSource: "event_digest"}); err != nil {
+		t.Fatalf("background runAgentTurn failed: %v", err)
+	}
+	genCh, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.runAgentTurn(t.Context(), eng.Config(), *genCh, "chat", "Check host", cfg.Models.DefaultChat, turnOptions{TriggerSource: "web"}); err != nil {
+		t.Fatalf("interactive runAgentTurn failed: %v", err)
+	}
+
+	capMu.Lock()
+	defer capMu.Unlock()
+	if len(captures) != 2 {
+		t.Fatalf("expected 2 LLM captures, got %d", len(captures))
+	}
+	bgCap, chatCap := captures[0], captures[1]
+	for _, name := range bgCap.Tools {
+		if strings.HasPrefix(name, "host_") {
+			t.Fatalf("background LLM request unexpectedly included %q", name)
+		}
+	}
+	if strings.Contains(bgCap.System, "Scoped Host File & Seatbelt Shell Access") {
+		t.Fatalf("background system prompt must omit host access section")
+	}
+	if !strings.Contains(bgCap.System, "custom.briefing_snapshot") {
+		t.Fatalf("briefing system prompt should reference custom.briefing_snapshot")
+	}
+	if !slices.Contains(chatCap.Tools, "host_exec") || !slices.Contains(chatCap.Tools, "host_read_file") {
+		t.Fatalf("interactive chat LLM request missing host tools: %v", chatCap.Tools)
+	}
+}
+
+func TestHostExecPurposeJevAndGrants(t *testing.T) {
+	tmp := t.TempDir()
+	roDir := filepath.Join(tmp, "ro")
+	rwDir := filepath.Join(tmp, "rw")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rwDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var jevMode atomic.Int32 // 0=safe_readonly, 1=needs_review, 2=timeout
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch jevMode.Load() {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"host_exec_safety":{"type":"choice","choice":"needs_review","confidence":0.91}}}`))
+		case 2:
+			select {
+			case <-time.After(700 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"host_exec_safety":{"type":"choice","choice":"safe_readonly","confidence":0.99}}}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"host_exec_safety":{"type":"choice","choice":"safe_readonly","confidence":0.96}}}`))
+		}
+	}))
+	defer jevSrv.Close()
+
+	stateRoot := filepath.Join(tmp, "state")
+	deps := &fakeDeps{}
+	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	mockExec := &mockHostExecRunner{
+		fn: func(_ HostExecRequest) (HostExecResult, error) {
+			return HostExecResult{ExitCode: 0, Stdout: "ok\n", Sandboxed: true}, nil
+		},
+	}
+	eng.SetHostExecRunner(mockExec)
+
+	nowVal := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	eng.SetNowFunc(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return nowVal
+	})
+	advanceTime := func(d time.Duration) {
+		nowMu.Lock()
+		nowVal = nowVal.Add(d)
+		nowMu.Unlock()
+	}
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = jevSrv.URL + "/api/v1"
+	cfg.APIKey = "sk-test-jev"
+	cfg.Routing.DecisionTimeoutMS = 50
+	cfg.HostAccess = HostAccessConfig{
+		Enabled:           true,
+		AllowExec:         true,
+		AutoAllowReadExec: true,
+		Paths: []HostPathMount{
+			{Name: "ro", Path: roDir, Mode: HostPathModeReadOnly},
+			{Name: "rw", Path: rwDir, Mode: HostPathModeReadWrite},
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	topA, err := eng.Store().CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic A", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topB, err := eng.Store().CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic B", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxA := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "chat", Config: eng.Config()}
+	ctxB := &toolExecContext{ChannelID: "general", TopicID: topB.ID, Source: "chat", Config: eng.Config()}
+
+	// 1. Missing purpose is rejected.
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro"}`},
+	}, ctxA); err == nil || !strings.Contains(err.Error(), "purpose is required") {
+		t.Fatalf("expected missing purpose error, got %v", err)
+	}
+
+	// 2. jev safe_readonly + read-only Tier-0 argv => auto-approves.
+	jevMode.Store(0)
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls","-la"],"mount":"ro","purpose":"check workspace logs"}`},
+	}, ctxA); err != nil {
+		t.Fatalf("expected jev safe read-only Tier-0 to auto-approve, got %v", err)
+	}
+
+	// 3. jev safe_readonly on writable/shell Tier-1 => STILL requires approval, displays purpose + jev verdict.
+	_, tier1Err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"touch test.txt","mount":"rw","writable":true,"purpose":"create scratch file"}`},
+	}, ctxA)
+	aprTier1, isApr := errors.AsType[*approvalRequiredError](tier1Err)
+	if !isApr || !strings.Contains(aprTier1.Summary, "Purpose: create scratch file") || !strings.Contains(aprTier1.Summary, "jev: safe_readonly") {
+		t.Fatalf("expected Tier-1 approval with purpose and jev verdict, got %v", tier1Err)
+	}
+	discPayload := buildApprovalDiscordPayload(Approval{
+		ID:        "apr-disc-1",
+		ChannelID: "general",
+		ToolName:  aprTier1.ToolName,
+		ArgsJSON:  aprTier1.ArgsJSON,
+		Summary:   aprTier1.Summary,
+		RiskLevel: aprTier1.RiskLevel,
+	}, "https://fleet.test/#chat/general")
+	discJSON, _ := json.Marshal(discPayload)
+	for _, want := range []string{"Allow 30m", "Allow session", "create scratch file", "safe_readonly", "touch test.txt"} {
+		if !strings.Contains(string(discJSON), want) {
+			t.Fatalf("expected Discord approval payload to include %q, got %s", want, discJSON)
+		}
+	}
+
+	// 4. jev timeout => fail-closed (approval required even for read-only Tier-0 argv).
+	jevMode.Store(2)
+	_, timeoutErr := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["ls"],"mount":"ro","purpose":"list after timeout"}`},
+	}, ctxA)
+	aprTimeout, isApr := errors.AsType[*approvalRequiredError](timeoutErr)
+	if !isApr || !strings.Contains(aprTimeout.Summary, "timeout (fail-closed)") {
+		t.Fatalf("expected jev timeout to fail closed with approvalRequiredError, got %v", timeoutErr)
+	}
+
+	// 5. Grant "ttl_30m": approves subsequent Tier-1 calls, logs start/call, expires after 30 minutes.
+	jevMode.Store(1) // needs_review
+	_, needRevErr := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo one","mount":"rw","writable":true,"purpose":"run build check"}`},
+	}, ctxA)
+	aprNeedRev, _ := errors.AsType[*approvalRequiredError](needRevErr)
+	aprRow, err := eng.Store().CreateApproval(Approval{
+		ChannelID: "general",
+		TopicID:   topA.ID,
+		ToolName:  aprNeedRev.ToolName,
+		ArgsJSON:  aprNeedRev.ArgsJSON,
+		Summary:   aprNeedRev.Summary,
+		RiskLevel: aprNeedRev.RiskLevel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.DecideApprovalWithScope(aprRow.ID, true, HostExecScopeTTL30m, ""); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveTopicHostExecGrant("general", topA.ID); g == nil || g.Mode != HostExecScopeTTL30m || g.Purpose != "run build check" {
+		t.Fatalf("expected active ttl_30m grant with purpose, got %+v", g)
+	}
+	// Covered call executes without approval while within 30m.
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo two","mount":"rw","writable":true,"purpose":"second check"}`},
+	}, ctxA); err != nil {
+		t.Fatalf("expected ttl_30m grant to cover second call, got %v", err)
+	}
+	// Topic B must NOT inherit Topic A's grant.
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo other","mount":"rw","writable":true,"purpose":"other topic"}`},
+	}, ctxB); !errors.As(err, new(*approvalRequiredError)) {
+		t.Fatalf("expected Topic B not to inherit Topic A grant, got %v", err)
+	}
+	// Advance 31 minutes -> grant expires, logs grant_ended, and requires approval again.
+	advanceTime(31 * time.Minute)
+	if g := eng.ActiveTopicHostExecGrant("general", topA.ID); g != nil {
+		t.Fatalf("expected ttl_30m grant expired after 31m, got %+v", g)
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo three","mount":"rw","writable":true,"purpose":"after expiry"}`},
+	}, ctxA); !errors.As(err, new(*approvalRequiredError)) {
+		t.Fatalf("expected approval required after ttl_30m expiry, got %v", err)
+	}
+
+	// 6. Grant "session": lasts across time until topic closed / revoked / reset.
+	aprSess, err := eng.Store().CreateApproval(Approval{
+		ChannelID: "general",
+		TopicID:   topA.ID,
+		ToolName:  "host_exec",
+		ArgsJSON:  aprNeedRev.ArgsJSON,
+		Summary:   aprNeedRev.Summary,
+		RiskLevel: "host_exec",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.DecideApprovalWithScope(aprSess.ID, true, HostExecScopeSession, ""); err != nil {
+		t.Fatal(err)
+	}
+	advanceTime(2 * time.Hour)
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo sess","mount":"rw","writable":true,"purpose":"session work"}`},
+	}, ctxA); err != nil {
+		t.Fatalf("expected session grant to remain active across hours, got %v", err)
+	}
+	// Closing the topic ends the session grant.
+	closedStatus := TopicStatusDone
+	if _, err := eng.UpdateChannelTopic(t.Context(), topA.ID, TopicPatch{Status: &closedStatus}); err != nil {
+		t.Fatal(err)
+	}
+	if g := eng.ActiveTopicHostExecGrant("general", topA.ID); g != nil {
+		t.Fatalf("expected session grant revoked when topic closed, got %+v", g)
+	}
+
+	// Verify audit events were logged for grant_started, grant_call, and grant_ended.
+	evTypes := map[string]bool{}
+	for _, ev := range deps.events {
+		evTypes[ev.Type] = true
+	}
+	for _, wantEv := range []string{"host_exec.grant_started", "host_exec.grant_call", "host_exec.grant_ended"} {
+		if !evTypes[wantEv] {
+			t.Fatalf("expected audit event %q in %+v", wantEv, evTypes)
 		}
 	}
 }

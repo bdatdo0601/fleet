@@ -335,7 +335,11 @@ func (b *codeToolBridge) resolveBridgeToolName(ctx context.Context, toolRef stri
 	if isDirectOnlyCodeTool(clean) {
 		return "", &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q stops or rebuilds the sandbox container and must be called directly outside code_exec", clean)}
 	}
-	catalog := b.eng.buildCodeCatalog(ctx, b.tctx.ChannelID, b.tctx.TopicID, b.tctx.SandboxMode)
+	disableHost := toolCtxDisablesHostTools(b.tctx)
+	if disableHost && (strings.HasPrefix(clean, "host_") || strings.HasPrefix(clean, "host.")) {
+		return "", &codeBridgeErr{status: http.StatusForbidden, code: "forbidden_tool", message: "host tools are not available in background turns"}
+	}
+	catalog := b.eng.buildCodeCatalogForTurn(ctx, b.tctx.ChannelID, b.tctx.TopicID, b.tctx.SandboxMode, disableHost)
 	if ent, ok := resolveCatalogEntry(catalog, clean); ok {
 		if ent.DirectOnly {
 			return "", &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q must be called directly outside code_exec", ent.Name)}
