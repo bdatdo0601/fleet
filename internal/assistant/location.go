@@ -35,11 +35,28 @@ type UserLocation struct {
 	CapturedAt string   `json:"captured_at,omitempty"`
 }
 
-// ClientContext carries per-request caller context (device, timezone, optional opt-in location).
+const (
+	ClientModalityText  = "text"
+	ClientModalityVoice = "voice"
+)
+
+// ClientContext carries per-request caller context (device, timezone, modality, optional opt-in location).
 type ClientContext struct {
 	Device   string        `json:"device,omitempty"`
 	Timezone string        `json:"timezone,omitempty"`
+	Modality string        `json:"modality,omitempty"`
 	Location *UserLocation `json:"location,omitempty"`
+}
+
+func normalizeClientModality(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ClientModalityVoice:
+		return ClientModalityVoice
+	case ClientModalityText:
+		return ClientModalityText
+	default:
+		return ""
+	}
 }
 
 // ResolvedLocation is the normalized, 3-tier location view returned to prompts, APIs, and personal MCP tools.
@@ -357,6 +374,7 @@ func (e *Engine) enrichClientContext(ctx context.Context, cc *ClientContext) *Cl
 	cp := *cc
 	cp.Device = strings.TrimSpace(cp.Device)
 	cp.Timezone = normalizeIANATimezone(cp.Timezone)
+	cp.Modality = normalizeClientModality(cp.Modality)
 	if cp.Location == nil {
 		return &cp
 	}
@@ -565,25 +583,41 @@ func formatLocationSummary(resolved ResolvedLocation) string {
 	return strings.Join(meta, ", ")
 }
 
-func formatClientContextLine(resolved ResolvedLocation, device string) string {
+func formatClientContextLine(resolved ResolvedLocation, device, modality string) string {
+	cleanModality := normalizeClientModality(modality)
 	parts := []string{
 		fmt.Sprintf("local_time=%s (%s)", resolved.LocalTime, resolved.Timezone),
 	}
 	if cleanDev := strings.TrimSpace(device); cleanDev != "" {
 		parts = append(parts, "device="+cleanDev)
 	}
+	if cleanModality != "" {
+		parts = append(parts, "modality="+cleanModality)
+	}
 	switch resolved.Status {
 	case "live", "cached", "home_default":
 		parts = append(parts, "location="+formatLocationSummary(resolved))
 	case "stale":
-		parts = append(parts, fmt.Sprintf("location=stale (%s — expired; ask user & call render_card kind=location_opt_in if fresh location needed)", formatLocationSummary(resolved)))
+		if cleanModality == ClientModalityVoice {
+			parts = append(parts, fmt.Sprintf("location=stale (%s — expired; ask the user for a fresh location if needed)", formatLocationSummary(resolved)))
+		} else {
+			parts = append(parts, fmt.Sprintf("location=stale (%s — expired; ask user & call render_card kind=location_opt_in if fresh location needed)", formatLocationSummary(resolved)))
+		}
 	default:
-		parts = append(parts, `location=unset (not enabled — if needed for maps, local search, or flights, ask the user and call render_card with kind=location_opt_in)`)
+		if cleanModality == ClientModalityVoice {
+			parts = append(parts, "location=unset (not enabled — ask the user for their location if needed for maps, local search, or flights)")
+		} else {
+			parts = append(parts, `location=unset (not enabled — if needed for maps, local search, or flights, ask the user and call render_card with kind=location_opt_in)`)
+		}
 	}
 	if len(resolved.HomeAirports) > 0 {
 		parts = append(parts, "home_airports="+strings.Join(resolved.HomeAirports, ","))
 	}
-	return "[Client context: " + strings.Join(parts, "; ") + "]"
+	line := "[Client context: " + strings.Join(parts, "; ") + "]"
+	if cleanModality == ClientModalityVoice {
+		line += "\n[Voice mode: respond in concise, natural spoken prose for text-to-speech. Use short sentences. Do not use bullet points, numbered lists, Markdown formatting, tables, raw URLs, code blocks, or visual UI tools (render_card, render_a2ui, render_table, render_dashboard, render_ui, render_widget, ask_form).]"
+	}
+	return line
 }
 
 // ParseLocationString parses either "lat,lng" coordinates or a free-form place label.
@@ -628,6 +662,7 @@ func (e *Engine) sanitizeClientContextForPayload(in *ClientContext) *ClientConte
 	cc := ClientContext{
 		Device:   strings.TrimSpace(in.Device),
 		Timezone: normalizeIANATimezone(in.Timezone),
+		Modality: normalizeClientModality(in.Modality),
 	}
 	if in.Location != nil {
 		loc := *in.Location
@@ -641,7 +676,7 @@ func (e *Engine) sanitizeClientContextForPayload(in *ClientContext) *ClientConte
 			cc.Location = &q
 		}
 	}
-	if cc.Device == "" && cc.Timezone == "" && cc.Location == nil {
+	if cc.Device == "" && cc.Timezone == "" && cc.Modality == "" && cc.Location == nil {
 		return nil
 	}
 	return &cc
@@ -649,8 +684,12 @@ func (e *Engine) sanitizeClientContextForPayload(in *ClientContext) *ClientConte
 
 func (e *Engine) buildTurnClientContextLine(source string, opts turnOptions) string {
 	clientDevice := cmp.Or(opts.TriggerSource, source)
-	if opts.ClientContext != nil && strings.TrimSpace(opts.ClientContext.Device) != "" {
-		clientDevice = strings.TrimSpace(opts.ClientContext.Device)
+	modality := ""
+	if opts.ClientContext != nil {
+		if strings.TrimSpace(opts.ClientContext.Device) != "" {
+			clientDevice = strings.TrimSpace(opts.ClientContext.Device)
+		}
+		modality = normalizeClientModality(opts.ClientContext.Modality)
 	}
-	return formatClientContextLine(e.ResolveUserLocation(opts.ClientContext), clientDevice)
+	return formatClientContextLine(e.ResolveUserLocation(opts.ClientContext), clientDevice, modality)
 }
