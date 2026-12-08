@@ -443,7 +443,16 @@ func TestCodeModeTypeScriptCommandAndBunExecution(t *testing.T) {
 	if !strings.Contains(wrapped, `import path from "node:path";`) || strings.Index(wrapped, `import path from "node:path";`) > strings.Index(wrapped, "const __fleet_main") {
 		t.Fatalf("expected leading import hoisted above __fleet_main:\n%s", wrapped)
 	}
-	cmdArgs, cleanup, err := prepareLocalSandboxCommand(t.TempDir(), DefaultConfig().Sandbox, workDir, SandboxExecRequest{Script: wrapped, Lang: "ts"})
+	_, realBunErr := exec.LookPath("bun")
+	sbCfg := DefaultConfig().Sandbox
+	if realBunErr != nil {
+		fakeBun := filepath.Join(t.TempDir(), "bun")
+		if wErr := os.WriteFile(fakeBun, []byte("#!/bin/sh\nexit 0\n"), 0o755); wErr != nil {
+			t.Fatal(wErr)
+		}
+		sbCfg.BunBin = fakeBun
+	}
+	cmdArgs, cleanup, err := prepareLocalSandboxCommand(t.TempDir(), sbCfg, workDir, SandboxExecRequest{Script: wrapped, Lang: "ts"})
 	if err != nil {
 		t.Fatalf("prepareLocalSandboxCommand ts failed: %v", err)
 	}
@@ -452,7 +461,7 @@ func TestCodeModeTypeScriptCommandAndBunExecution(t *testing.T) {
 		t.Fatalf("expected [bun run ...], got %v", cmdArgs)
 	}
 
-	if _, err := exec.LookPath("bun"); err != nil {
+	if realBunErr != nil {
 		t.Skip("bun not available in PATH")
 	}
 

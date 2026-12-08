@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -332,6 +333,16 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	f, eng, bridge, srv, tmp := setupTestAssistantServer(t)
 	if cur, err := user.Current(); err == nil && cur != nil && cur.Username != "" {
 		bridge.AssistantUser = cur.Username
+	}
+	if runtime.GOOS != "darwin" {
+		bridge.ACL = &system.ACLManager{
+			Run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+				if name == "ls" {
+					return []byte("drwxr-xr-x 2 user group 64 Dec 8 15:00 shared-notes\n"), nil
+				}
+				return nil, nil
+			},
+		}
 	}
 	aclGrantDir := filepath.Join(tmp, "shared-notes")
 	if err := os.MkdirAll(aclGrantDir, 0o755); err != nil {

@@ -155,8 +155,12 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	for _, c := range rep.Checks {
 		if c.Name == "sandbox" {
 			foundSB = true
-			if c.Status != "ok" {
-				t.Fatalf("expected sandbox doctor ok, got %+v", c)
+			if ResolveBunBinary(cfg.Sandbox.BunBin) != "" {
+				if c.Status != "ok" {
+					t.Fatalf("expected sandbox doctor ok, got %+v", c)
+				}
+			} else if c.Status != "warn" || !strings.Contains(c.Detail, "bun=missing") {
+				t.Fatalf("expected sandbox doctor warn with bun=missing, got %+v", c)
 			}
 		}
 	}

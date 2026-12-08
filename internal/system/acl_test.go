@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -99,6 +100,9 @@ func TestACLManagerGrantInspectRevoke(t *testing.T) {
 }
 
 func TestACLManagerRealRoundTripOnTmp(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS BSD POSIX ACLs require darwin")
+	}
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "owner")
 	stateRoot := filepath.Join(home, ".fleet")
