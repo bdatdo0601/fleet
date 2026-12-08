@@ -927,7 +927,11 @@ func (d *Daemon) probeProviders() []agents.ProviderProfile {
 }
 
 func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
-	conn, err := ws.DialWS(ctx, wsURL, client.PQClientTLSConfig(""))
+	var wsHeaders map[string]string
+	if tok := client.LocalAdminToken(wsURL); tok != "" {
+		wsHeaders = map[string]string{"X-Fleet-Admin-Token": tok}
+	}
+	conn, err := ws.DialWSWithHeaders(ctx, wsURL, client.PQClientTLSConfig(""), wsHeaders)
 	if err != nil {
 		return err
 	}

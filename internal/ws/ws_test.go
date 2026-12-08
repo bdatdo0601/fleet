@@ -435,3 +435,41 @@ func TestRFC6455UpgradeVersionUnmaskedFragmentedAndControlSize(t *testing.T) {
 		t.Fatalf("expected 1 coalesced Write call, got %d", writeCalls)
 	}
 }
+
+func TestDialWSWithHeaders(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	gotHeader := make(chan string, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		br := bufio.NewReader(conn)
+		req, rErr := http.ReadRequest(br)
+		if rErr != nil {
+			return
+		}
+		gotHeader <- req.Header.Get("X-Fleet-Admin-Token") + "|" + req.Header.Get("X-Bad")
+		key := req.Header.Get("Sec-WebSocket-Key")
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+AcceptHash(key)+"\r\n\r\n")
+	}()
+
+	c, err := DialWSWithHeaders(t.Context(), "ws://"+ln.Addr().String()+"/v1/node/ws", nil, map[string]string{
+		"X-Fleet-Admin-Token": "tok-123",
+		"X-Bad":               "evil\r\nInjected: yes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	if got := <-gotHeader; got != "tok-123|" {
+		t.Fatalf("expected sanitized header tok-123|, got %q", got)
+	}
+}

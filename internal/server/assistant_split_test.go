@@ -28,14 +28,20 @@ func TestLoopbackAdminTokenHardeningAndLocalAuthCookie(t *testing.T) {
 	f, _, _, srv, _ := setupTestAssistantServer(t)
 	f.AdminToken = "test-admin-secret-0123456789abcdef"
 
-	// 1. Missing token on loopback /v1/* returns 401.
-	st, _, _ := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
-	if st != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without admin token, got %d", st)
+	// 1. Bootstrap health route GET /v1/sync stays reachable on loopback without admin token,
+	// while admin/daemon /v1/* routes return 401 without admin token.
+	if stSync, _, _ := doRawReq(t, srv.URL+"/v1/sync", http.MethodGet, "", nil, ""); stSync != http.StatusOK {
+		t.Fatalf("expected 200 for GET /v1/sync without admin token, got %d", stSync)
+	}
+	for _, protectedPath := range []string{"/v1/overview", "/v1/node/ws", "/v1/slacker/tracked", "/v1/events/stream"} {
+		st, _, _ := doRawReq(t, srv.URL+protectedPath, http.MethodGet, "", nil, "")
+		if st != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without admin token on %s, got %d", protectedPath, st)
+		}
 	}
 
 	// 2. X-Fleet-Admin-Token header unlocks /v1/overview (client package auto-attaches FLEET_ADMIN_TOKEN too).
-	st, _, _ = doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", map[string]string{
+	st, _, _ := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", map[string]string{
 		adminTokenHeader: f.AdminToken,
 	}, "")
 	if st != http.StatusOK {
