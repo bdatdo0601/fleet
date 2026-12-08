@@ -5,6 +5,8 @@ import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
+import android.speech.RecognitionService
+import android.speech.SpeechRecognizer
 
 class CharmVoiceInteractionService : VoiceInteractionService() {
     override fun onLaunchVoiceAssistFromKeyguard() {
@@ -18,16 +20,24 @@ class CharmVoiceInteractionSessionService : VoiceInteractionSessionService() {
     }
 }
 
+class CharmRecognitionService : RecognitionService() {
+    override fun onStartListening(recognizerIntent: Intent, listener: Callback) {
+        listener.error(SpeechRecognizer.ERROR_CLIENT)
+    }
+
+    override fun onCancel(listener: Callback) {}
+
+    override fun onStopListening(listener: Callback) {}
+}
+
 private class CharmVoiceInteractionSession(
     private val serviceContext: VoiceInteractionSessionService,
 ) : VoiceInteractionSession(serviceContext) {
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        serviceContext.startActivity(
-            MainActivity.autoListenIntent(serviceContext).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            },
-        )
+        val launchIntent = MainActivity.autoListenIntent(serviceContext)
+        runCatching { startAssistantActivity(launchIntent) }
+            .onFailure { serviceContext.startActivity(launchIntent) }
         hide()
         finish()
     }
