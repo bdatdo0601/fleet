@@ -52,11 +52,17 @@ type DoctorProbes struct {
 
 // FindOBBinary locates `ob` (obsidian-headless) across PATH, Homebrew, npm/nvm/fnm/volta/mise/pnpm, and login shell PATH.
 func FindOBBinary() string {
+	home, _ := os.UserHomeDir()
+	return FindOBBinaryCtx(context.Background(), home)
+}
+
+// FindOBBinaryCtx locates `ob` (obsidian-headless) checking standard paths and nvm/npm/volta/mise/login-shell dirs under home.
+func FindOBBinaryCtx(ctx context.Context, home string) string {
 	if p, err := exec.LookPath("ob"); err == nil {
 		return p
 	}
 	cands := []string{"/opt/homebrew/bin/ob", "/usr/local/bin/ob"}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home = strings.TrimSpace(home); home != "" {
 		cands = append(cands,
 			filepath.Join(home, ".volta", "bin", "ob"),
 			filepath.Join(home, ".local", "share", "mise", "shims", "ob"),
@@ -74,7 +80,7 @@ func FindOBBinary() string {
 				cands = append(cands, matches[len(matches)-1])
 			}
 		}
-		if shellPath, pErr := paths.LoginShellPath(context.Background(), "", home, ""); pErr == nil && shellPath != "" {
+		if shellPath, pErr := paths.LoginShellPath(ctx, "", home, ""); pErr == nil && shellPath != "" {
 			for dir := range strings.SplitSeq(shellPath, string(os.PathListSeparator)) {
 				if dir != "" {
 					cands = append(cands, filepath.Join(dir, "ob"))
@@ -90,9 +96,11 @@ func FindOBBinary() string {
 	return ""
 }
 
-func defaultOBRunningFor(name, vaultPath string) bool {
+// DefaultOBRunningFor reports whether obsidian-headless sync is running for the named vault.
+func DefaultOBRunningFor(name, vaultPath string) bool {
 	label := paths.ObsidianSyncLabelFor(name)
-	if exec.Command("launchctl", "print", fmt.Sprintf("gui/%d/%s", os.Getuid(), label)).Run() == nil {
+	if exec.Command("launchctl", "print", "system/"+label).Run() == nil ||
+		exec.Command("launchctl", "print", fmt.Sprintf("gui/%d/%s", os.Getuid(), label)).Run() == nil {
 		return true
 	}
 	if name == "" || name == PrimaryVaultName {
@@ -301,9 +309,16 @@ func (e *Engine) checkObsidianSyncForDoctor(name, vaultPath string) DoctorCheck 
 	case (cleanName == "" || cleanName == PrimaryVaultName) && e.Probes.OBRunning != nil:
 		running = e.Probes.OBRunning()
 	default:
-		running = defaultOBRunningFor(cleanName, vaultPath)
+		running = DefaultOBRunningFor(cleanName, vaultPath)
 	}
 	obBin := findOB()
+	if running {
+		return DoctorCheck{
+			Name:   checkName,
+			Status: "ok",
+			Detail: fmt.Sprintf("ob sync running (%s -> %s)", cmp.Or(obBin, "external"), vaultPath),
+		}
+	}
 	if obBin == "" {
 		return DoctorCheck{
 			Name:   checkName,
@@ -321,18 +336,11 @@ func (e *Engine) checkObsidianSyncForDoctor(name, vaultPath string) DoctorCheck 
 			Hint:   fmt.Sprintf("Run `cd %s && ob login && ob sync-setup --vault \"<Name>\" && %s`", vaultPath, installCmd),
 		}
 	}
-	if !running {
-		return DoctorCheck{
-			Name:   checkName,
-			Status: "warn",
-			Detail: fmt.Sprintf("vault linked at %s, but `ob sync --continuous` is not running", vaultPath),
-			Hint:   fmt.Sprintf("Run `%s` on the lighthouse to run continuous Obsidian Sync", installCmd),
-		}
-	}
 	return DoctorCheck{
 		Name:   checkName,
-		Status: "ok",
-		Detail: fmt.Sprintf("ob sync running (%s -> %s)", obBin, vaultPath),
+		Status: "warn",
+		Detail: fmt.Sprintf("vault linked at %s, but `ob sync --continuous` is not running", vaultPath),
+		Hint:   fmt.Sprintf("Run `%s` on the lighthouse to run continuous Obsidian Sync", installCmd),
 	}
 }
 
