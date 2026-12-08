@@ -162,6 +162,49 @@ func RemoteOPVaultLister(c *FleetRPCClient) func(ctx context.Context, _ string) 
 	}
 }
 
+// NewRemoteOPClient returns an OPClient that runs metadata and store operations on the owner daemon via fleet-rpc.sock.
+func NewRemoteOPClient(c *FleetRPCClient) OPClient {
+	return OPClient{
+		ListItems: func(ctx context.Context, vault string) ([]OPItemMeta, error) {
+			var out []OPItemMeta
+			if err := c.call(ctx, "/rpc/v1/op/items", map[string]string{"vault": vault}, &out); err != nil {
+				return nil, err
+			}
+			if out == nil {
+				return []OPItemMeta{}, nil
+			}
+			return out, nil
+		},
+		GetItemMeta: func(ctx context.Context, item, vault string) (OPItemDetailMeta, error) {
+			var out OPItemDetailMeta
+			if err := c.call(ctx, "/rpc/v1/op/item-meta", map[string]string{"item": item, "vault": vault}, &out); err != nil {
+				return OPItemDetailMeta{}, err
+			}
+			return out, nil
+		},
+		StoreItem: func(ctx context.Context, vault, title, category, itemURL string, fields map[string]string) (OPItemDetailMeta, error) {
+			var out OPItemDetailMeta
+			req := struct {
+				Vault    string            `json:"vault"`
+				Title    string            `json:"title"`
+				Category string            `json:"category,omitempty"`
+				URL      string            `json:"url,omitempty"`
+				Fields   map[string]string `json:"fields,omitempty"`
+			}{
+				Vault:    vault,
+				Title:    title,
+				Category: category,
+				URL:      itemURL,
+				Fields:   fields,
+			}
+			if err := c.call(ctx, "/rpc/v1/op/store", req, &out); err != nil {
+				return OPItemDetailMeta{}, err
+			}
+			return out, nil
+		},
+	}
+}
+
 // RemoteOBFinder locates obsidian-headless (`ob`) locally or via the owner daemon's fleet-rpc.sock.
 func RemoteOBFinder(c *FleetRPCClient) func() string {
 	return func() string {

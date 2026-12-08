@@ -197,6 +197,7 @@ type Engine struct {
 
 	opMu     sync.RWMutex
 	opReader OPReaderFunc
+	opClient OPClient
 
 	configWriteMu sync.Mutex
 	memoryMu      sync.Mutex
@@ -804,6 +805,24 @@ func (e *Engine) SetOPReader(fn OPReaderFunc) {
 	if e.mcp != nil {
 		e.mcp.SetOPReader(fn)
 	}
+}
+
+// SetOPClient overrides 1Password metadata and store callbacks (e.g. via owner fleet-rpc.sock).
+func (e *Engine) SetOPClient(c OPClient) {
+	if e == nil {
+		return
+	}
+	e.opMu.Lock()
+	if c.ListItems != nil {
+		e.opClient.ListItems = c.ListItems
+	}
+	if c.GetItemMeta != nil {
+		e.opClient.GetItemMeta = c.GetItemMeta
+	}
+	if c.StoreItem != nil {
+		e.opClient.StoreItem = c.StoreItem
+	}
+	e.opMu.Unlock()
 }
 
 // UserSpaceMode reports whether the Engine runs inside the isolated fleet-assistant OS user space.

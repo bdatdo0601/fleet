@@ -26,20 +26,23 @@ import (
 
 // AssistantRPCOpts configures the owner-side fleet-rpc.sock server.
 type AssistantRPCOpts struct {
-	Fleet         *core.Fleet
-	SocketPath    string
-	RPCToken      string
-	PolicyDir     string
-	Signer        *assistant.ApprovalTicketSigner
-	ACL           *system.ACLManager
-	HostExec      assistant.HostExecRunner
-	OPReader      assistant.OPReaderFunc
-	OPCheckFn     func(ctx context.Context, tokenPath string) (string, bool, string, error)
-	OPVaultsFn    func(ctx context.Context, tokenPath string) ([]assistant.OPVaultMeta, error)
-	Owner         string
-	OwnerHome     string
-	AssistantUser string
-	SocketGroup   string
+	Fleet           *core.Fleet
+	SocketPath      string
+	RPCToken        string
+	PolicyDir       string
+	Signer          *assistant.ApprovalTicketSigner
+	ACL             *system.ACLManager
+	HostExec        assistant.HostExecRunner
+	OPReader        assistant.OPReaderFunc
+	OPCheckFn       func(ctx context.Context, tokenPath string) (string, bool, string, error)
+	OPVaultsFn      func(ctx context.Context, tokenPath string) ([]assistant.OPVaultMeta, error)
+	OPListItemsFn   func(ctx context.Context, tokenPath, vault string) ([]assistant.OPItemMeta, error)
+	OPGetItemMetaFn func(ctx context.Context, tokenPath, item, vault string) (assistant.OPItemDetailMeta, error)
+	OPStoreItemFn   func(ctx context.Context, tokenPath, vault, title, category, itemURL string, fields map[string]string) (assistant.OPItemDetailMeta, error)
+	Owner           string
+	OwnerHome       string
+	AssistantUser   string
+	SocketGroup     string
 }
 
 // AssistantRPCServer exposes scoped FleetDeps, in-memory OP resolution, and HMAC-ticket-gated
@@ -70,6 +73,15 @@ func NewAssistantRPCServer(opts AssistantRPCOpts) *AssistantRPCServer {
 	}
 	if opts.OPVaultsFn == nil {
 		opts.OPVaultsFn = assistant.ListOPVaults
+	}
+	if opts.OPListItemsFn == nil {
+		opts.OPListItemsFn = assistant.ListOPItems
+	}
+	if opts.OPGetItemMetaFn == nil {
+		opts.OPGetItemMetaFn = assistant.GetOPItemMeta
+	}
+	if opts.OPStoreItemFn == nil {
+		opts.OPStoreItemFn = assistant.StoreOPItem
 	}
 	opts.OwnerHome = cmp.Or(strings.TrimSpace(opts.OwnerHome), paths.HomeForUser(opts.Owner))
 	opts.AssistantUser = cmp.Or(strings.TrimSpace(opts.AssistantUser), paths.DefaultAssistantUser)
@@ -198,8 +210,31 @@ func (s *AssistantRPCServer) registerOPRoutes(mux *http.ServeMux, auth func(func
 			"error":   errStr,
 		}, nil
 	})
-	registerRPC(mux, s, auth, "/rpc/v1/op/vaults", "", nil, func(ctx context.Context, _ struct{}) ([]assistant.OPVaultMeta, error) {
+	registerRPC(mux, s, auth, "/rpc/v1/op/vaults", "op_resolve", capOP, func(ctx context.Context, _ struct{}) ([]assistant.OPVaultMeta, error) {
 		return s.opts.OPVaultsFn(ctx, paths.OPServiceAccountTokenPath(s.opts.Fleet.Root))
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/op/items", "op_resolve", capOP, func(ctx context.Context, req struct {
+		Vault string `json:"vault"`
+	},
+	) ([]assistant.OPItemMeta, error) {
+		return s.opts.OPListItemsFn(ctx, paths.OPServiceAccountTokenPath(s.opts.Fleet.Root), req.Vault)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/op/item-meta", "op_resolve", capOP, func(ctx context.Context, req struct {
+		Item  string `json:"item"`
+		Vault string `json:"vault"`
+	},
+	) (assistant.OPItemDetailMeta, error) {
+		return s.opts.OPGetItemMetaFn(ctx, paths.OPServiceAccountTokenPath(s.opts.Fleet.Root), req.Item, req.Vault)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/op/store", "op_resolve", capOP, func(ctx context.Context, req struct {
+		Vault    string            `json:"vault"`
+		Title    string            `json:"title"`
+		Category string            `json:"category"`
+		URL      string            `json:"url"`
+		Fields   map[string]string `json:"fields"`
+	},
+	) (assistant.OPItemDetailMeta, error) {
+		return s.opts.OPStoreItemFn(ctx, paths.OPServiceAccountTokenPath(s.opts.Fleet.Root), req.Vault, req.Title, req.Category, req.URL, req.Fields)
 	})
 	registerRPC(mux, s, auth, "/rpc/v1/doctor/obsidian", "", nil, func(ctx context.Context, req struct {
 		Name      string `json:"name"`

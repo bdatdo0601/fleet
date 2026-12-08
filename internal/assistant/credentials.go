@@ -24,6 +24,22 @@ import (
 // OPReaderFunc resolves a 1Password op:// reference without persisting plaintext.
 type OPReaderFunc func(ctx context.Context, ref string) (string, error)
 
+// OPListItemsFunc lists 1Password item metadata without any secret values.
+type OPListItemsFunc func(ctx context.Context, vault string) ([]OPItemMeta, error)
+
+// OPGetItemMetaFunc returns 1Password item field metadata and op:// references without secrets.
+type OPGetItemMetaFunc func(ctx context.Context, item, vault string) (OPItemDetailMeta, error)
+
+// OPStoreItemFunc stores a 1Password item and returns metadata without secret values.
+type OPStoreItemFunc func(ctx context.Context, vault, title, category, itemURL string, fields map[string]string) (OPItemDetailMeta, error)
+
+// OPClient overrides 1Password metadata and store operations (e.g. via owner fleet-rpc.sock).
+type OPClient struct {
+	ListItems   OPListItemsFunc
+	GetItemMeta OPGetItemMetaFunc
+	StoreItem   OPStoreItemFunc
+}
+
 // CredentialHTTPRequest defines an outbound HTTP call authenticated via a 1Password alias, op:// ref, or OAuth Bearer token.
 type CredentialHTTPRequest struct {
 	Alias            string            `json:"alias,omitempty"`
