@@ -84,6 +84,15 @@ type EgressProxy struct {
 
 // StartEgressProxy binds an authenticating HTTP/CONNECT proxy on listenAddr.
 func StartEgressProxy(listenAddr string, allowedHosts []string, lookupFn func(context.Context, string) ([]netip.Addr, error)) (*EgressProxy, error) {
+	return startEgressProxyWithDial(listenAddr, allowedHosts, lookupFn, nil)
+}
+
+func startEgressProxyWithDial(
+	listenAddr string,
+	allowedHosts []string,
+	lookupFn func(context.Context, string) ([]netip.Addr, error),
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) (*EgressProxy, error) {
 	var rawTok [16]byte
 	if _, err := rand.Read(rawTok[:]); err != nil {
 		return nil, err
@@ -102,6 +111,7 @@ func StartEgressProxy(listenAddr string, allowedHosts []string, lookupFn func(co
 		token:        hex.EncodeToString(rawTok[:]),
 		allowedHosts: append([]string(nil), allowedHosts...),
 		lookupIP:     lookupFn,
+		dialTCP:      dialFn,
 		contacted:    make(map[string]struct{}),
 		conns:        make(map[net.Conn]struct{}),
 	}
@@ -124,6 +134,17 @@ func StartEgressProxy(listenAddr string, allowedHosts []string, lookupFn func(co
 // ProxyURL returns the authenticated http://fleet:<token>@host:port URL for sandbox env injection.
 func (p *EgressProxy) ProxyURL() string {
 	return fmt.Sprintf("http://fleet:%s@%s", p.token, p.listener.Addr().String())
+}
+
+// Port returns the TCP port the ephemeral proxy is listening on.
+func (p *EgressProxy) Port() int {
+	if p == nil || p.listener == nil {
+		return 0
+	}
+	if addr, ok := p.listener.Addr().(*net.TCPAddr); ok {
+		return addr.Port
+	}
+	return 0
 }
 
 // ContactedHosts returns the sorted list of remote hostnames dialed through this proxy.

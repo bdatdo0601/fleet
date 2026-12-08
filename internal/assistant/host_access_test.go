@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -694,25 +698,27 @@ func TestHostExecSecurityHardening(t *testing.T) {
 		}
 	}
 
+	if _, err := BuildSeatbeltProfile(HostExecRequest{AllowNetwork: true}); err == nil {
+		t.Fatalf("expected BuildSeatbeltProfile(AllowNetwork) without EgressProxyPort to fail closed")
+	}
+
 	prof, err := BuildSeatbeltProfile(HostExecRequest{
-		AllowNetwork: true,
-		DeniedSockets: []string{
-			"/tmp/sandbox.sock",
-		},
+		AllowNetwork:    true,
+		EgressProxyPort: 43210,
 	})
 	if err != nil {
 		t.Fatalf("BuildSeatbeltProfile(AllowNetwork) failed: %v", err)
 	}
 	for _, want := range []string{
-		"(deny network-outbound",
-		`(remote ip "localhost:*")`,
-		`(remote tcp "*:`,
-		`(remote unix-socket)`,
-		`(literal "/tmp/sandbox.sock")`,
+		"(deny network*)",
+		`(allow network-outbound (remote tcp "localhost:43210"))`,
 	} {
 		if !strings.Contains(prof, want) {
 			t.Fatalf("expected Seatbelt profile to contain %q, got:\n%s", want, prof)
 		}
+	}
+	if strings.Contains(prof, "(allow network-outbound)\n") {
+		t.Fatalf("expected Seatbelt profile NOT to emit unrestricted (allow network-outbound), got:\n%s", prof)
 	}
 	if !strings.Contains(prof, "(deny default)") || strings.Contains(prof, "(allow default)") {
 		t.Fatalf("expected deny-default Seatbelt profile, got:\n%s", prof)
@@ -810,6 +816,84 @@ func TestHostExecSecurityHardening(t *testing.T) {
 		})
 		if err != nil || osaRes.ExitCode == 0 {
 			t.Fatalf("expected osascript AppleEvents IPC to be denied, got err=%v exit=%d stdout=%q stderr=%q", err, osaRes.ExitCode, osaRes.Stdout, osaRes.Stderr)
+		}
+
+		// End-to-end AllowNetwork routing through EgressProxy under Seatbelt.
+		upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("proxied:" + r.URL.Path))
+		}))
+		defer upSrv.Close()
+		upAddr := upSrv.Listener.Addr().String()
+
+		directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("direct-bypass"))
+		}))
+		defer directSrv.Close()
+
+		var lastProxyToken string
+		netRunner := &LocalHostExecRunner{
+			proxyFactory: func(allowedHosts []string) (*EgressProxy, error) {
+				px, pErr := startEgressProxyWithDial(
+					"127.0.0.1:0",
+					allowedHosts,
+					func(_ context.Context, host string) ([]netip.Addr, error) {
+						if strings.EqualFold(host, "10.213.0.1") {
+							return []netip.Addr{netip.MustParseAddr("10.213.0.1")}, nil
+						}
+						return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+					},
+					func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, upAddr)
+					},
+				)
+				if pErr != nil {
+					return nil, pErr
+				}
+				lastProxyToken = px.token
+				return px, nil
+			},
+		}
+
+		okRes, err := netRunner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir:      workDir,
+			Argv:         []string{"curl", "-fsS", "http://api.example.com/ok"},
+			AllowNetwork: true,
+		})
+		if err != nil || okRes.ExitCode != 0 || okRes.Stdout != "proxied:/ok" {
+			t.Fatalf("expected proxied curl to succeed, got err=%v exit=%d stdout=%q stderr=%q", err, okRes.ExitCode, okRes.Stdout, okRes.Stderr)
+		}
+
+		bypassRes, err := netRunner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir:      workDir,
+			Argv:         []string{"curl", "-sS", "--max-time", "3", "--noproxy", "*", directSrv.URL + "/direct"},
+			AllowNetwork: true,
+		})
+		if err != nil || bypassRes.ExitCode == 0 || strings.Contains(bypassRes.Stdout, "direct-bypass") {
+			t.Fatalf("expected direct localhost bypass to be denied by Seatbelt, got err=%v exit=%d stdout=%q stderr=%q", err, bypassRes.ExitCode, bypassRes.Stdout, bypassRes.Stderr)
+		}
+
+		meshRes, err := netRunner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir:      workDir,
+			Argv:         []string{"curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "http://10.213.0.1/v1/status"},
+			AllowNetwork: true,
+		})
+		if err != nil || strings.TrimSpace(meshRes.Stdout) != "403" {
+			t.Fatalf("expected mesh IP request to receive 403 from EgressProxy, got err=%v exit=%d stdout=%q stderr=%q", err, meshRes.ExitCode, meshRes.Stdout, meshRes.Stderr)
+		}
+
+		envRes, err := netRunner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir:      workDir,
+			Argv:         []string{"/usr/bin/env"},
+			AllowNetwork: true,
+		})
+		if err != nil || envRes.ExitCode != 0 {
+			t.Fatalf("env under AllowNetwork failed: err=%v exit=%d stderr=%q", err, envRes.ExitCode, envRes.Stderr)
+		}
+		if lastProxyToken == "" || strings.Contains(envRes.Stdout, lastProxyToken) {
+			t.Fatalf("expected proxy token to be scrubbed from stdout")
+		}
+		if !strings.Contains(envRes.Stdout, "HTTP_PROXY=[redacted-proxy-url]") {
+			t.Fatalf("expected scrubbed HTTP_PROXY in env output, got:\n%s", envRes.Stdout)
 		}
 	}
 }
