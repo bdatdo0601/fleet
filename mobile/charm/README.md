@@ -22,6 +22,8 @@ Optional Wear OS 5 setup:
 - Set Fleet Charm as the default digital assistant for side-button push-to-talk (if allowed by the watch ROM):
   ```sh
   adb shell cmd role add-role-holder android.app.role.ASSISTANT com.fleet.charm
+  adb shell settings put secure assistant com.fleet.charm/com.fleet.charm.CharmVoiceInteractionService
+  adb shell settings put secure voice_interaction_service com.fleet.charm/com.fleet.charm.CharmVoiceInteractionService
   ```
 - Select the **Fleet Charm** watch face on your watch (uses Watch Face Format v2 with an embedded **Fleet Charm** complication that starts voice listening on tap).
 
