@@ -36,16 +36,15 @@ class MainActivity : ComponentActivity() {
             val uiState by controller.uiState.collectAsState()
             val haptic = LocalHapticFeedback.current
 
-            LaunchedEffect(uiState.state) {
+            LaunchedEffect(uiState.state, uiState.pendingApprovals.size) {
                 val keepOn = when (uiState.state) {
                     CharmState.CONNECTING,
                     CharmState.LISTENING,
                     CharmState.THINKING,
                     CharmState.SPEAKING,
-                    CharmState.NEEDS_APPROVAL,
                     -> true
                     else -> false
-                }
+                } || uiState.pendingApprovals.isNotEmpty()
                 if (keepOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
@@ -65,13 +64,24 @@ class MainActivity : ComponentActivity() {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     controller.onLongPress()
                 },
-                onApprove = {
+                onFinishListening = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    controller.decideApproval(approve = true)
+                    controller.finishListeningAndSend()
                 },
-                onDeny = {
+                onCancelListening = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    controller.decideApproval(approve = false)
+                    controller.cancelListening()
+                },
+                onApprove = { approvalId ->
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    controller.decideApproval(approvalId = approvalId, approve = true)
+                },
+                onDeny = { approvalId ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller.decideApproval(approvalId = approvalId, approve = false)
+                },
+                onRefreshApprovals = {
+                    controller.refreshApprovals()
                 },
                 onToggleStt = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)

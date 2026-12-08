@@ -39,10 +39,13 @@ Optional Fleet server TTS configuration (`~/.fleet/assistant.json`):
   }
   ```
 
-## Watch V4 Features
-- **Continuous Mac Whisper (Default)**: Records audio continuously (up to 2 minutes) until you tap the screen, uploads over Nebula, and transcribes with `whisper-cli --prompt`. You can still switch to on-device `SpeechRecognizer` in the conversation menu (`Input: Mac Whisper` / `Watch STT`).
+## Watch UX Features
+- **Continuous Mac Whisper & Safe Send Controls**: Records audio continuously (up to 2 minutes) while ignoring accidental single-taps; tap **Send ✓** (or double-tap the orb) to send, or **✕** to cancel. Switch to on-device `SpeechRecognizer` anytime (`Input: Mac Whisper` / `Watch STT`).
 - **Streamed Server TTS + Android Fallback**: `POST /v1/assistant/tts` streams OpenAI-compatible audio (such as Kokoro-82M via `mlx-audio` or `kokoro-fastapi`) sentence-by-sentence, falling back to Android `TextToSpeech` when unavailable.
-- **Shared Speech Vocabulary & Chronological OLED UI**: Fetches domain terms from `GET /v1/assistant/speech-hints` and separates the Voice orb screen from the scrollable chronological Chat + Controls screen (`‹ Chat`).
+- **3-Page Round OLED Layout**:
+  - **Page 1 (Voice)**: Expressive orb, Markdown-rendered scrollable response, and a pending approvals badge when action is needed.
+  - **Page 2 (Approvals)**: Lists all outstanding Fleet approvals across channels with `Refresh`, `Deny`, and `Approve` controls.
+  - **Page 3 (Chat & Settings)**: Chronological message history (`renderCharmMarkdown`, tap Fleet replies to replay TTS) plus stadium control pills (`Talk Now`, `Sound`, `Input`, `New Chat`).
 
 ## 3. Onboard the Watch into Fleet
 

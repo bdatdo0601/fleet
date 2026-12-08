@@ -48,7 +48,6 @@ enum class CharmState {
     LISTENING,
     THINKING,
     SPEAKING,
-    NEEDS_APPROVAL,
     ERROR,
 }
 
@@ -65,6 +64,7 @@ data class PendingApproval(
     val riskLevel: String = "",
     val channelId: String = "",
     val topicId: String = "",
+    val argsPreview: String = "",
 )
 
 data class ChatTurn(
@@ -84,7 +84,9 @@ data class CharmUiState(
     val topicId: String = "",
     val localIp: String = "",
     val publicKeyShort: String = "",
-    val pendingApproval: PendingApproval? = null,
+    val pendingApprovals: List<PendingApproval> = emptyList(),
+    val approvalsLoading: Boolean = false,
+    val approvalNoticeSeq: Int = 0,
     val sttMode: SttMode = SttMode.FLEET_WHISPER,
     val soundEnabled: Boolean = true,
     val liveTranscript: String = "",
@@ -202,7 +204,7 @@ class CharmController(private val appContext: Context) {
 
         _uiState.value = _uiState.value.copy(
             state = CharmState.IDLE,
-            caption = "Tap to talk",
+            caption = "Tap orb to talk",
             subStatus = cfg.deviceName,
             publicKeyShort = keyHint,
         )
@@ -235,7 +237,6 @@ class CharmController(private val appContext: Context) {
             CharmState.CONNECTING,
             CharmState.LISTENING,
             CharmState.THINKING,
-            CharmState.NEEDS_APPROVAL,
             -> Unit
         }
     }
@@ -255,7 +256,8 @@ class CharmController(private val appContext: Context) {
                 }
                 startListening()
             }
-            CharmState.LISTENING -> stopListeningAndSend()
+            // Prevent accidental butter-finger single-tap from cutting off recording early.
+            CharmState.LISTENING -> Unit
             CharmState.SPEAKING -> {
                 stopSpeaking()
                 if (!hasAudioPermission) {
@@ -264,8 +266,28 @@ class CharmController(private val appContext: Context) {
                 }
                 startListening()
             }
-            CharmState.CONNECTING, CharmState.THINKING, CharmState.NEEDS_APPROVAL -> Unit
+            CharmState.CONNECTING, CharmState.THINKING -> Unit
         }
+    }
+
+    fun finishListeningAndSend() {
+        if (_uiState.value.state == CharmState.LISTENING) {
+            stopListeningAndSend()
+        }
+    }
+
+    fun cancelListening() {
+        if (_uiState.value.state != CharmState.LISTENING) return
+        recordTimeoutJob?.cancel()
+        speechInput.cancel()
+        recorder.cancel()
+        activeSttSession = null
+        _uiState.value = _uiState.value.copy(
+            state = CharmState.IDLE,
+            liveTranscript = "",
+            caption = "Recording cancelled",
+            subStatus = statusTag(),
+        )
     }
 
     fun toggleSttMode() {
@@ -278,9 +300,9 @@ class CharmController(private val appContext: Context) {
         _uiState.value = _uiState.value.copy(
             sttMode = next,
             caption = if (next == SttMode.FLEET_WHISPER) {
-                "Mac Whisper · Tap to record"
+                "Mac Whisper · Tap orb to talk"
             } else {
-                "Watch STT · Tap to talk"
+                "Watch STT · Tap orb to talk"
             },
         )
     }
@@ -309,7 +331,6 @@ class CharmController(private val appContext: Context) {
         _uiState.value = _uiState.value.copy(
             state = CharmState.IDLE,
             topicId = "",
-            pendingApproval = null,
             liveTranscript = "",
             lastSpokenText = "",
             caption = "New conversation",
@@ -342,37 +363,47 @@ class CharmController(private val appContext: Context) {
         }
     }
 
-    fun decideApproval(approve: Boolean) {
-        val approval = _uiState.value.pendingApproval ?: return
+    fun refreshApprovals() {
+        val cfg = config ?: return
+        val kp = keypair ?: return
+        _uiState.value = _uiState.value.copy(approvalsLoading = true)
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val activeClient = ensureConnected(cfg, kp)
+                refreshPendingApprovals(activeClient)
+            }.onFailure { err ->
+                Log.w(TAG, "Approval refresh failed", err)
+                _uiState.value = _uiState.value.copy(approvalsLoading = false)
+            }
+        }
+    }
+
+    fun decideApproval(approvalId: String, approve: Boolean) {
         val activeClient = client
         val cfg = config
         if (activeClient == null || cfg == null) {
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.ERROR,
-                pendingApproval = null,
-                caption = "Not connected",
-            )
+            refreshApprovals()
             return
         }
 
         val decision = if (approve) "approve" else "deny"
+        val remaining = _uiState.value.pendingApprovals.filterNot { it.id == approvalId }
         _uiState.value = _uiState.value.copy(
-            state = CharmState.THINKING,
-            pendingApproval = null,
-            caption = if (approve) "Approved" else "Denied",
-            subStatus = approval.toolName.ifBlank { statusTag() },
+            pendingApprovals = remaining,
+            subStatus = if (approve) "Approved" else "Denied",
         )
 
         scope.launch(Dispatchers.IO) {
             runCatching {
                 activeClient.postJSON(
-                    "/v1/assistant/approvals/${approval.id}/decide",
+                    "/v1/assistant/approvals/$approvalId/decide",
                     JSONObject().put("decision", decision).toString(),
                 )
             }.onSuccess {
-                refreshPendingApprovals(activeClient, cfg.channel)
+                refreshPendingApprovals(activeClient)
             }.onFailure { err ->
                 Log.e(TAG, "Approval decide failed", err)
+                refreshPendingApprovals(activeClient)
                 _uiState.value = _uiState.value.copy(
                     state = CharmState.ERROR,
                     caption = err.message?.take(80) ?: "Approval failed",
@@ -392,10 +423,9 @@ class CharmController(private val appContext: Context) {
             return
         }
         val activeClient = client
-        val cfg = config
-        if (activeClient != null && cfg != null && _uiState.value.state != CharmState.LISTENING) {
+        if (activeClient != null && _uiState.value.state != CharmState.LISTENING) {
             scope.launch(Dispatchers.IO) {
-                refreshPendingApprovals(activeClient, cfg.channel)
+                refreshPendingApprovals(activeClient)
             }
         }
     }
@@ -443,10 +473,9 @@ class CharmController(private val appContext: Context) {
         activeSttSession = SttMode.ANDROID_SPEECH
         _uiState.value = _uiState.value.copy(
             state = CharmState.LISTENING,
-            pendingApproval = null,
             liveTranscript = "",
-            caption = "Listening...",
-            subStatus = "Tap screen to send",
+            caption = "Listening... Tap Send when done",
+            subStatus = "Watch STT",
         )
 
         val started = speechInput.start(
@@ -508,9 +537,8 @@ class CharmController(private val appContext: Context) {
 
         _uiState.value = _uiState.value.copy(
             state = CharmState.LISTENING,
-            pendingApproval = null,
             liveTranscript = "",
-            caption = "Tap screen when done",
+            caption = "Tap Send or double-tap orb",
             subStatus = "Recording · Mac Whisper",
         )
         armRecordTimeout()
@@ -543,7 +571,7 @@ class CharmController(private val appContext: Context) {
         if (audioBytes.size < 256) {
             _uiState.value = _uiState.value.copy(
                 state = CharmState.IDLE,
-                caption = "Tap to talk",
+                caption = "Tap orb to talk",
                 subStatus = statusTag(),
             )
             return
@@ -591,7 +619,7 @@ class CharmController(private val appContext: Context) {
                 val fileId = JSONObject(uploadResp).getJSONObject("file").getString("id")
                 val postResp = postAssistantMessage(activeClient, cfg, content = "", fileIds = listOf(fileId))
                 handlePostedTurnResponse(postResp)
-                refreshPendingApprovals(activeClient, cfg.channel)
+                refreshPendingApprovals(activeClient)
             }.onFailure { err ->
                 handleTurnFailure(err)
             }
@@ -633,7 +661,7 @@ class CharmController(private val appContext: Context) {
                 }
                 val postResp = postAssistantMessage(activeClient, cfg, content = transcript, fileIds = emptyList())
                 handlePostedTurnResponse(postResp)
-                refreshPendingApprovals(activeClient, cfg.channel)
+                refreshPendingApprovals(activeClient)
             }.onFailure { err ->
                 handleTurnFailure(err)
             }
@@ -740,6 +768,7 @@ class CharmController(private val appContext: Context) {
 
     private fun syncConnectedContext(activeClient: Client, channel: String) {
         refreshSpeechHints(activeClient)
+        refreshPendingApprovals(activeClient)
         refreshHistoryInternal(activeClient, channel)
     }
 
@@ -798,14 +827,40 @@ class CharmController(private val appContext: Context) {
     private fun handleSseEvent(expectedChannel: String, eventType: String, rawData: String) {
         if (eventType == "ready" || rawData.isBlank()) return
         val ev = runCatching { JSONObject(rawData) }.getOrNull() ?: return
+
+        when (eventType) {
+            "approval" -> {
+                val aprObj = ev.optJSONObject("data") ?: return
+                val apr = parseApproval(aprObj) ?: return
+                if (apr.status == "pending") {
+                    scope.launch { addPendingApproval(apr.approval) }
+                }
+                return
+            }
+            "approval_decided" -> {
+                val aprObj = ev.optJSONObject("data") ?: return
+                val decidedId = aprObj.optString("id", "")
+                scope.launch {
+                    if (decidedId.isNotEmpty()) {
+                        val updated = _uiState.value.pendingApprovals.filterNot { it.id == decidedId }
+                        _uiState.value = _uiState.value.copy(pendingApprovals = updated)
+                    }
+                }
+                client?.let { active ->
+                    scope.launch(Dispatchers.IO) {
+                        refreshPendingApprovals(active)
+                    }
+                }
+                return
+            }
+        }
+
         val evChannel = ev.optString("channel_id", "")
         if (evChannel.isNotEmpty() && evChannel != expectedChannel) return
 
         val evTopic = ev.optString("topic_id", "")
-        if (eventType != "approval" && eventType != "approval_decided") {
-            if (activeTopicId.isNotEmpty() && evTopic.isNotEmpty() && evTopic != activeTopicId) {
-                return
-            }
+        if (activeTopicId.isNotEmpty() && evTopic.isNotEmpty() && evTopic != activeTopicId) {
+            return
         }
 
         when (eventType) {
@@ -815,25 +870,21 @@ class CharmController(private val appContext: Context) {
                 }
                 streamingBuffer.clear()
                 scope.launch {
-                    if (_uiState.value.state != CharmState.NEEDS_APPROVAL) {
-                        _uiState.value = _uiState.value.copy(
-                            state = CharmState.THINKING,
-                            topicId = activeTopicId,
-                            caption = "Thinking...",
-                        )
-                    }
+                    _uiState.value = _uiState.value.copy(
+                        state = CharmState.THINKING,
+                        topicId = activeTopicId,
+                        caption = "Thinking...",
+                    )
                 }
             }
             "tool_start" -> {
                 val toolName = ev.optJSONObject("data")?.optString("name", "").orEmpty()
                 if (toolName.isNotEmpty()) {
                     scope.launch {
-                        if (_uiState.value.state != CharmState.NEEDS_APPROVAL) {
-                            _uiState.value = _uiState.value.copy(
-                                state = CharmState.THINKING,
-                                subStatus = toolName,
-                            )
-                        }
+                        _uiState.value = _uiState.value.copy(
+                            state = CharmState.THINKING,
+                            subStatus = toolName,
+                        )
                     }
                 }
             }
@@ -844,41 +895,11 @@ class CharmController(private val appContext: Context) {
                     val preview = stripSpeakTags(streamingBuffer.toString())
                     if (preview.isNotEmpty()) {
                         scope.launch {
-                            if (_uiState.value.state != CharmState.NEEDS_APPROVAL) {
-                                _uiState.value = _uiState.value.copy(
-                                    state = CharmState.THINKING,
-                                    caption = preview,
-                                )
-                            }
+                            _uiState.value = _uiState.value.copy(
+                                state = CharmState.THINKING,
+                                caption = preview,
+                            )
                         }
-                    }
-                }
-            }
-            "approval" -> {
-                val aprObj = ev.optJSONObject("data") ?: return
-                val apr = parseApproval(aprObj) ?: return
-                if (apr.status == "pending") {
-                    scope.launch { showPendingApproval(apr.approval) }
-                }
-            }
-            "approval_decided" -> {
-                val aprObj = ev.optJSONObject("data") ?: return
-                val decidedId = aprObj.optString("id", "")
-                scope.launch {
-                    val cur = _uiState.value.pendingApproval
-                    if (cur != null && (decidedId.isEmpty() || cur.id == decidedId)) {
-                        _uiState.value = _uiState.value.copy(
-                            pendingApproval = null,
-                            state = if (_uiState.value.state == CharmState.NEEDS_APPROVAL) CharmState.THINKING else _uiState.value.state,
-                            caption = "Resuming...",
-                        )
-                    }
-                }
-                val activeClient = client
-                val cfg = config
-                if (activeClient != null && cfg != null) {
-                    scope.launch(Dispatchers.IO) {
-                        refreshPendingApprovals(activeClient, cfg.channel)
                     }
                 }
             }
@@ -952,46 +973,50 @@ class CharmController(private val appContext: Context) {
         }
     }
 
-    private fun refreshPendingApprovals(activeClient: Client, channel: String) {
+    private fun refreshPendingApprovals(activeClient: Client) {
         val raw = runCatching {
-            activeClient.get("/v1/assistant/approvals?channel=$channel&status=pending&active_only=1&limit=1")
-        }.getOrNull() ?: return
-
-        val first = runCatching {
-            JSONObject(raw).optJSONArray("approvals")?.optJSONObject(0)
+            activeClient.get("/v1/assistant/approvals?status=pending&active_only=1&limit=20")
         }.getOrNull()
 
-        scope.launch {
-            if (first == null) {
-                if (_uiState.value.state == CharmState.NEEDS_APPROVAL) {
-                    _uiState.value = _uiState.value.copy(
-                        state = CharmState.IDLE,
-                        pendingApproval = null,
-                        caption = "Tap to talk",
-                        subStatus = statusTag(),
-                    )
+        if (raw == null) {
+            scope.launch { _uiState.value = _uiState.value.copy(approvalsLoading = false) }
+            return
+        }
+
+        val parsedList = buildList {
+            val arr = runCatching { JSONObject(raw).optJSONArray("approvals") }.getOrNull()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val parsed = parseApproval(obj) ?: continue
+                    if (parsed.status == "pending") {
+                        add(parsed.approval)
+                    }
                 }
-                return@launch
             }
-            val parsed = parseApproval(first) ?: return@launch
-            if (parsed.status == "pending") {
-                showPendingApproval(parsed.approval)
+        }
+
+        scope.launch {
+            val prevIds = _uiState.value.pendingApprovals.map { it.id }.toSet()
+            val hasNew = parsedList.any { it.id !in prevIds }
+            if (hasNew) {
+                vibrateApprovalPrompt()
             }
+            _uiState.value = _uiState.value.copy(
+                pendingApprovals = parsedList,
+                approvalsLoading = false,
+                approvalNoticeSeq = if (hasNew) _uiState.value.approvalNoticeSeq + 1 else _uiState.value.approvalNoticeSeq,
+            )
         }
     }
 
-    private fun showPendingApproval(approval: PendingApproval) {
-        if (_uiState.value.pendingApproval?.id == approval.id && _uiState.value.state == CharmState.NEEDS_APPROVAL) {
-            return
-        }
+    private fun addPendingApproval(approval: PendingApproval) {
+        val cur = _uiState.value.pendingApprovals
+        if (cur.any { it.id == approval.id }) return
         vibrateApprovalPrompt()
-        val label = approval.toolName.ifBlank { approval.serverName.ifBlank { "Approval" } }
-        val desc = approval.summary.ifBlank { "Approve $label?" }
         _uiState.value = _uiState.value.copy(
-            state = CharmState.NEEDS_APPROVAL,
-            pendingApproval = approval,
-            subStatus = label,
-            caption = desc,
+            pendingApprovals = listOf(approval) + cur,
+            approvalNoticeSeq = _uiState.value.approvalNoticeSeq + 1,
         )
     }
 
@@ -1312,6 +1337,12 @@ class CharmController(private val appContext: Context) {
         val id = obj.optString("id", "").trim()
         if (id.isEmpty()) return null
         val status = obj.optString("status", "pending").lowercase(Locale.US)
+        val rawArgs = obj.optString("args_json", "").trim()
+        val argsPreview = if (rawArgs.isNotEmpty() && rawArgs != "{}" && rawArgs != "null") {
+            rawArgs.replace('\n', ' ').take(100)
+        } else {
+            ""
+        }
         val approval = PendingApproval(
             id = id,
             toolName = obj.optString("tool_name", "").ifBlank { obj.optString("server_name", "tool") },
@@ -1320,6 +1351,7 @@ class CharmController(private val appContext: Context) {
             riskLevel = obj.optString("risk_level", ""),
             channelId = obj.optString("channel_id", ""),
             topicId = obj.optString("topic_id", ""),
+            argsPreview = argsPreview,
         )
         return ParsedApproval(approval, status)
     }
