@@ -4540,6 +4540,42 @@ html.view-chat .toast-container {
 .topics-drawer-filter {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.topics-channel-chips {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.topics-channel-chips .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.topic-channel-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-right: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.topic-channel-tag-other {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .topics-search {

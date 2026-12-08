@@ -1157,6 +1157,46 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 		t.Fatalf("expected done topic excluded when include_archived=0, got %d (%s)", st, string(b))
 	}
 
+	// Create #work channel, add a topic in #work, and verify channel=all aggregates across channels.
+	if st, _, bCh := doRawReq(t, srv.URL+"/v1/assistant/channels", http.MethodPost, `{"id":"work","title":"Work"}`, nil, ""); st != http.StatusOK && st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/channels (#work) expected 200/201, got %d (%s)", st, string(bCh))
+	}
+	st, _, bWork := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost, `{"channel":"work","title":"Work Migration"}`, nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/topics (#work) expected 201, got %d (%s)", st, string(bWork))
+	}
+	var cWork struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	_ = json.Unmarshal(bWork, &cWork)
+
+	st, _, bAll := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=all", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/topics?channel=all expected 200, got %d (%s)", st, string(bAll))
+	}
+	var allRes struct {
+		Channel string                `json:"channel"`
+		Topics  []assistant.TopicView `json:"topics"`
+	}
+	_ = json.Unmarshal(bAll, &allRes)
+	if allRes.Channel != "all" {
+		t.Fatalf("expected channel=all, got %q", allRes.Channel)
+	}
+	byID := make(map[string]assistant.TopicView, len(allRes.Topics))
+	for _, tv := range allRes.Topics {
+		byID[tv.ID] = tv
+	}
+	if byID[c1.Topic.ID].ChannelID != "general" || byID[c2.Topic.ID].ChannelID != "general" || byID[cWork.Topic.ID].ChannelID != "work" {
+		t.Fatalf("expected topics from both general and work in channel=all, got %+v", byID)
+	}
+
+	if st, _, bAllOngoing := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=all&include_archived=0", http.MethodGet, "", nil, ""); st != http.StatusOK ||
+		strings.Contains(string(bAllOngoing), c1.Topic.ID) ||
+		!strings.Contains(string(bAllOngoing), c2.Topic.ID) ||
+		!strings.Contains(string(bAllOngoing), cWork.Topic.ID) {
+		t.Fatalf("expected channel=all&include_archived=0 to exclude done topic and keep ongoing across channels, got %d (%s)", st, string(bAllOngoing))
+	}
+
 	// Merge c1 into c2 and verify c1 disappears while $c1-slug alias still routes to c2.
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(c1.Topic.ID)+"/merge", http.MethodPost, fmt.Sprintf(`{"target_topic_id":%q}`, c2.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), c2.Topic.ID) {
 		t.Fatalf("POST merge failed: %d (%s)", st, string(b))

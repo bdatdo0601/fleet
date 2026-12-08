@@ -10,6 +10,7 @@ import {
   createTopicsDrawer,
   loadChatDrawerPrefs,
   loadTopicToneOverride,
+  mergeChannelTopicsSnapshot,
   parseSlashMerge,
   resolveTopicTone,
   saveChatDrawerOpen,
@@ -605,6 +606,9 @@ export async function renderChat(main, ctx, sub) {
   const activityStripEl = el("div", { className: "chat-activity-strip hidden", role: "status", "aria-live": "polite" });
 
   let channelTopics = [];
+  let allTopics = [];
+  let allTopicsLoaded = false;
+  let allTopicsLoadSeq = 0;
   let topicByID = new Map();
   let focusedTopicID = resolveInitialFocusedTopic({
     isEventsFeed,
@@ -1179,14 +1183,21 @@ export async function renderChat(main, ctx, sub) {
     await loadChannelData({ forceScrollBottom: true });
   };
 
-  const patchTopic = async (topicID, patch) => {
+  const patchTopic = async (topicID, patch, topicChannel = activeChannel) => {
     try {
       await api("PATCH", `/v1/assistant/topics/${encodeURIComponent(topicID)}`, patch);
+      const isActiveChannel = !topicChannel || topicChannel === activeChannel;
+      if (!isActiveChannel) {
+        await loadAllTopics();
+        void streamCtrl.refreshChannelsNow();
+        return;
+      }
       if (patch.status && patch.status !== "ongoing" && focusedTopicID === topicID) {
         focusedTopicID = "";
         localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
       }
       await loadChannelData();
+      void loadAllTopics();
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1194,24 +1205,49 @@ export async function renderChat(main, ctx, sub) {
 
   const openCreateTopicModal = () => {
     const titleIn = el("input", { type: "text", placeholder: "e.g. TLS cert renewal" });
+    const writableChannels = channels.filter((c) => c && c.id && c.id !== "events");
+    const channelChoices = writableChannels.length > 0 ? writableChannels : [{ id: "general", title: "General" }];
+    const drawerChFilter = typeof topicsDrawer.getChannelFilter === "function" ? topicsDrawer.getChannelFilter() : "all";
+    const defaultCh =
+      drawerChFilter && drawerChFilter !== "all" && channelChoices.some((c) => c.id === drawerChFilter)
+        ? drawerChFilter
+        : channelChoices.some((c) => c.id === activeChannel)
+          ? activeChannel
+          : channelChoices[0].id;
+    const chSel = el(
+      "select",
+      { "aria-label": "Channel" },
+      ...channelChoices.map((c) =>
+        el("option", { value: c.id, text: `#${c.id}`, selected: c.id === defaultCh }),
+      ),
+    );
+    chSel.value = defaultCh;
     openModal(
       "New Topic",
       el(
         "div",
         { className: "stack" },
+        field("Channel", chSel),
         field("Topic Title", titleIn),
         el("button", {
           type: "button",
           className: "btn btn-primary",
           text: "Create & Focus",
           onclick: async () => {
+            const targetCh = chSel.value || activeChannel || "general";
             try {
-              const res = await api("POST", "/v1/assistant/topics", { channel: activeChannel, title: titleIn.value.trim() });
+              const res = await api("POST", "/v1/assistant/topics", { channel: targetCh, title: titleIn.value.trim() });
               closeModal();
               if (res && res.topic) {
+                if (targetCh !== activeChannel && ctx && typeof ctx.navigate === "function") {
+                  ctx.navigate(`#chat/${encodeURIComponent(targetCh)}?topic=${encodeURIComponent(res.topic.id)}`);
+                  return;
+                }
                 await setFocusedTopic(res.topic.id);
+                void loadAllTopics();
               } else {
                 await loadChannelData();
+                void loadAllTopics();
               }
             } catch (err) {
               toast(err.message, "error");
@@ -1222,7 +1258,7 @@ export async function renderChat(main, ctx, sub) {
     );
   };
 
-  const mergeTopics = async (sourceID, targetID) => {
+  const mergeTopics = async (sourceID, targetID, topicChannel = activeChannel) => {
     if (!sourceID || !targetID || sourceID === targetID) {
       return;
     }
@@ -1231,12 +1267,18 @@ export async function renderChat(main, ctx, sub) {
         target_topic_id: targetID,
       });
       const merged = res && res.topic;
-      if (focusedTopicID === sourceID) {
+      const isActiveChannel = !topicChannel || topicChannel === activeChannel;
+      if (isActiveChannel && focusedTopicID === sourceID) {
         focusedTopicID = (merged && merged.id) || targetID;
         localStorage.setItem(`fleet_chat_topic:${activeChannel}`, focusedTopicID);
       }
       toast(`Merged into "${(merged && merged.title) || targetID}"`, "ok");
+      if (!isActiveChannel) {
+        await loadAllTopics();
+        return;
+      }
       await loadChannelData();
+      void loadAllTopics();
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1376,11 +1418,41 @@ export async function renderChat(main, ctx, sub) {
     );
   };
 
+  const getDrawerTopics = () => {
+    const base = allTopicsLoaded ? allTopics : channelTopics;
+    if (pendingTopicModelPatch.size === 0) {
+      return base;
+    }
+    return base.map((t) => {
+      if (!t || !pendingTopicModelPatch.has(t.id)) {
+        return t;
+      }
+      return { ...t, model: pendingTopicModelPatch.get(t.id).model };
+    });
+  };
+
+  const stopOtherChannelTopic = async (topicID, targetChannel) => {
+    try {
+      const res = await api("POST", `/v1/assistant/channels/${encodeURIComponent(targetChannel)}/cancel`, {
+        topic_id: topicID,
+        clear_queued: false,
+      });
+      if (res && (res.cancelled_run || res.cancelled_queued > 0)) {
+        toast("Stopping run…", "info");
+      } else {
+        toast("Run already finished", "info");
+      }
+      void loadAllTopics();
+    } catch (err) {
+      toast((err && err.message) || "Failed stopping run", "error");
+    }
+  };
+
   let sessionsListCache = null;
   let lastDrawerSummary = null;
   let lastTopicsNeeds = false;
   const syncDrawerCombinedBadge = () => {
-    const activeTopics = isEventsFeed ? [] : channelTopics;
+    const activeTopics = getDrawerTopics();
     lastTopicsNeeds = activeTopics.some(
       (t) => t && (t.status === "ongoing" || !t.status) && t.attention_state === "needs_user",
     );
@@ -1442,17 +1514,34 @@ export async function renderChat(main, ctx, sub) {
   });
 
   const topicsDrawer = createTopicsDrawer({
-    onFocusTopic: (tid) => void setFocusedTopic(tid),
+    onFocusTopic: (tid, topicObj) => {
+      const targetCh = (topicObj && topicObj.channel_id) || "";
+      if (tid && targetCh && targetCh !== activeChannel && ctx && typeof ctx.navigate === "function") {
+        if (typeof window !== "undefined" && window.innerWidth <= 900) {
+          topicsDrawer.setOpen(false);
+        }
+        ctx.navigate(`#chat/${encodeURIComponent(targetCh)}?topic=${encodeURIComponent(tid)}`);
+        return;
+      }
+      void setFocusedTopic(tid);
+    },
     onCreateTopic: openCreateTopicModal,
-    onToggleStatus: (t, nextStatus) => void patchTopic(t.id, { status: nextStatus }),
-    onTogglePin: (t) => void patchTopic(t.id, { pinned: !t.pinned }),
-    onStopTopic: (tid) => void streamCtrl.cancelStreamRun(tid, null),
-    onMergeTopic: (src, dst) => void mergeTopics(src.id, dst.id),
-    onRenameTopic: (t, title) => void patchTopic(t.id, { title }),
+    onToggleStatus: (t, nextStatus) => void patchTopic(t.id, { status: nextStatus }, t.channel_id),
+    onTogglePin: (t) => void patchTopic(t.id, { pinned: !t.pinned }, t.channel_id),
+    onStopTopic: (tid, topicObj) => {
+      const targetCh = (topicObj && topicObj.channel_id) || "";
+      if (targetCh && targetCh !== activeChannel) {
+        void stopOtherChannelTopic(tid, targetCh);
+        return;
+      }
+      void streamCtrl.cancelStreamRun(tid, null);
+    },
+    onMergeTopic: (src, dst) => void mergeTopics(src.id, dst.id, src.channel_id),
+    onRenameTopic: (t, title) => void patchTopic(t.id, { title }, t.channel_id),
     onClose: () => syncTopicsToggleUI(),
     sessionsPane,
     initialTab: drawerPrefs.tab,
-    hideTopicsTab: isEventsFeed,
+    hideTopicsTab: false,
     onTabChange: (tab) => {
       saveChatDrawerTab(tab);
       syncTopicsToggleUI();
@@ -1462,7 +1551,7 @@ export async function renderChat(main, ctx, sub) {
 
   const syncFocusAndDrawerUI = () => {
     syncDrawerCombinedBadge();
-    topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+    topicsDrawer.update({ channel: activeChannel, topics: getDrawerTopics(), focusedTopicID });
     if (state.activeChatTopic !== focusedTopicID) {
       state.activeChatTopic = focusedTopicID;
       syncWebPresence();
@@ -1523,6 +1612,27 @@ export async function renderChat(main, ctx, sub) {
     syncTopicsToggleUI();
   });
 
+  const loadAllTopics = async () => {
+    const seq = ++allTopicsLoadSeq;
+    try {
+      const res = await api("GET", "/v1/assistant/topics?channel=all", undefined, { signal });
+      if (seq !== allTopicsLoadSeq || (signal && signal.aborted)) {
+        return;
+      }
+      allTopics = Array.isArray(res && res.topics) ? res.topics : [];
+      allTopicsLoaded = true;
+      for (const [tid, pending] of pendingTopicModelPatch) {
+        const idx = allTopics.findIndex((t) => t && t.id === tid);
+        if (idx >= 0) {
+          allTopics[idx] = { ...allTopics[idx], model: pending.model };
+        }
+      }
+      syncFocusAndDrawerUI();
+    } catch {
+      // non-fatal fallback to active channel topics
+    }
+  };
+
   const loadChannelData = async (opts = {}) => {
     const seq = ++channelLoadSeq;
     try {
@@ -1541,6 +1651,9 @@ export async function renderChat(main, ctx, sub) {
         if (top) {
           top.model = pending.model;
         }
+      }
+      if (allTopicsLoaded) {
+        allTopics = mergeChannelTopicsSnapshot(allTopics, activeChannel, channelTopics);
       }
       if (focusedTopicID && !topicByID.has(focusedTopicID)) {
         focusedTopicID = "";
@@ -1605,6 +1718,7 @@ export async function renderChat(main, ctx, sub) {
     setFocusedTopic,
     syncStatusBarVisibility,
     loadChannelData,
+    refreshAllTopics: loadAllTopics,
     renderChannelAttentionUI,
     fetchLocationStatus: locCtrl.fetchLocationStatus,
     onLocationUpdated: locCtrl.handleLocationUpdated,
@@ -1693,7 +1807,7 @@ export async function renderChat(main, ctx, sub) {
       pendingTopicModelPatch.set(tid, { seq, model: nextModel });
       if (topicByID.has(tid)) {
         topicByID.get(tid).model = nextModel;
-        topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+        topicsDrawer.update({ channel: activeChannel, topics: getDrawerTopics(), focusedTopicID });
       }
       try {
         const res = await api("PATCH", `/v1/assistant/topics/${encodeURIComponent(tid)}`, { model: nextModel });
@@ -1702,7 +1816,10 @@ export async function renderChat(main, ctx, sub) {
           pendingTopicModelPatch.delete(tid);
           if (res && res.topic && topicByID.has(tid)) {
             topicByID.get(tid).model = res.topic.model || "";
-            topicsDrawer.update({ channel: activeChannel, topics: channelTopics, focusedTopicID });
+            if (allTopicsLoaded) {
+              allTopics = allTopics.map((t) => (t && t.id === tid ? { ...t, model: res.topic.model || "" } : t));
+            }
+            topicsDrawer.update({ channel: activeChannel, topics: getDrawerTopics(), focusedTopicID });
           }
           if (focusedTopicID === tid) {
             syncModelSelectForActiveView();
@@ -1865,6 +1982,7 @@ export async function renderChat(main, ctx, sub) {
     syncTopicsToggleUI();
   }
 
+  void loadAllTopics();
   await loadChannelData({ skipScroll: Boolean(parsedSub.msgId) });
   if (signal && signal.aborted) {
     return;

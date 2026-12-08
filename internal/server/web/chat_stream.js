@@ -302,6 +302,7 @@ export function createChatStreamController(deps) {
     setFocusedTopic,
     syncStatusBarVisibility,
     loadChannelData,
+    refreshAllTopics = null,
     renderChannelAttentionUI,
     fetchLocationStatus,
     onLocationUpdated,
@@ -319,6 +320,7 @@ export function createChatStreamController(deps) {
   let liveActivityRefs = [];
   let queuedCount = 0;
   let channelAttentionTimer = null;
+  let allTopicsTimer = null;
   let lastStreamStatus = state.sseStatus || "connecting";
 
   const streamKeyOf = (topicID) => String(topicID || "").trim();
@@ -833,6 +835,16 @@ export function createChatStreamController(deps) {
     }, 400);
   };
 
+  const scheduleAllTopicsRefresh = () => {
+    if (typeof refreshAllTopics !== "function" || allTopicsTimer) {
+      return;
+    }
+    allTopicsTimer = setTimeout(() => {
+      allTopicsTimer = null;
+      void refreshAllTopics();
+    }, 300);
+  };
+
   const onFleetSSE = (ev) => {
     const detail = ev.detail || {};
     const type = detail.type;
@@ -849,11 +861,15 @@ export function createChatStreamController(deps) {
       if (wasDisconnected) {
         void loadChannelData();
         void refreshChannelsNow();
+        if (typeof refreshAllTopics === "function") {
+          void refreshAllTopics();
+        }
       }
       return;
     }
     if (type === "run_start") {
       if (d.channel_id !== activeChannel) {
+        scheduleAllTopicsRefresh();
         return;
       }
       const sd = d.data || {};
@@ -1105,6 +1121,7 @@ export function createChatStreamController(deps) {
     }
     if (type === "channels_updated") {
       void refreshChannelsNow();
+      scheduleAllTopicsRefresh();
       return;
     }
     if (type === "session_progress" || type === "attention_updated") {
@@ -1113,11 +1130,14 @@ export function createChatStreamController(deps) {
       if (type === "session_progress") {
         return;
       }
+      scheduleAllTopicsRefresh();
     }
     if (type === "topics_updated") {
       scheduleChannelAttentionRefresh();
       if (d.channel_id === activeChannel) {
         void loadChannelData();
+      } else {
+        scheduleAllTopicsRefresh();
       }
       return;
     }
@@ -1135,6 +1155,9 @@ export function createChatStreamController(deps) {
       const dismissedLocally = decidedID ? dismissPendingApproval(decidedID) : false;
       if (type === "channel_reset" && d.channel_id === activeChannel) {
         onChannelReset();
+      }
+      if (d.channel_id !== activeChannel && type !== "grant_updated") {
+        scheduleAllTopicsRefresh();
       }
       if (d.channel_id === activeChannel || dismissedLocally) {
         const tid = streamKeyOf(d.topic_id || (d.data && d.data.topic_id));
@@ -1178,6 +1201,9 @@ export function createChatStreamController(deps) {
   const onFleetOnline = () => {
     void loadChannelData();
     void refreshChannelsNow();
+    if (typeof refreshAllTopics === "function") {
+      void refreshAllTopics();
+    }
   };
 
   if (typeof window !== "undefined") {
@@ -1207,6 +1233,10 @@ export function createChatStreamController(deps) {
       if (channelAttentionTimer) {
         clearTimeout(channelAttentionTimer);
         channelAttentionTimer = null;
+      }
+      if (allTopicsTimer) {
+        clearTimeout(allTopicsTimer);
+        allTopicsTimer = null;
       }
       stopActivityTicker();
       clearAllStreams();

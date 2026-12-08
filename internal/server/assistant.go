@@ -629,8 +629,18 @@ func registerAssistantTopicRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/assistant/topics", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
+		rawCh := strings.TrimSpace(r.URL.Query().Get("channel"))
+		allFlag := strings.TrimSpace(r.URL.Query().Get("all")) == "1"
 		includeArchived := strings.TrimSpace(r.URL.Query().Get("include_archived")) != "0"
+		if allFlag || strings.EqualFold(rawCh, "all") || rawCh == "*" {
+			topics, err := eng.ListAllTopics(includeArchived)
+			if err != nil {
+				return err
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"channel": "all", "topics": topics})
+			return nil
+		}
+		ch := cmp.Or(rawCh, "general")
 		topics, err := eng.ListChannelTopics(ch, includeArchived)
 		if err != nil {
 			return err

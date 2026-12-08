@@ -1287,3 +1287,109 @@ func TestTopicTitleLengthLimitsAndUTF8(t *testing.T) {
 func parseTopicInput(text string, topics []Topic, aliases map[string]string) parsedTopicInput {
 	return parseTopicInputWithAliases(text, topics, nil, aliases)
 }
+
+func TestListAllTopicsAcrossChannels(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	if _, err := eng.store.UpsertChannel("work", "Work", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.UpsertChannel("events", "Events", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-reset general topic in epoch 1 should be excluded after ResetChannel bumps epoch to 2.
+	oldEpochTop, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Old Epoch Topic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ResetChannel("general", true); err != nil {
+		t.Fatal(err)
+	}
+	genCh, err := eng.store.GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	genOpen, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: genCh.ContextEpoch,
+		Title:        "General Open",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genDone, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: genCh.ContextEpoch,
+		Title:        "General Done",
+		Status:       TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workNeeds, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "work",
+		ContextEpoch: 1,
+		Title:        "Work Action Needed",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workPinned, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "work",
+		ContextEpoch: 1,
+		Title:        "Work Pinned",
+		Status:       TopicStatusOngoing,
+		Pinned:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "events",
+		ContextEpoch: 1,
+		Title:        "Events Ignored",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ongoing, err := eng.ListAllTopics(false)
+	if err != nil {
+		t.Fatalf("ListAllTopics(false) failed: %v", err)
+	}
+	if len(ongoing) != 3 {
+		t.Fatalf("expected 3 ongoing topics across general+work, got %d (%+v)", len(ongoing), ongoing)
+	}
+	if ongoing[0].ID != workNeeds.ID || ongoing[1].ID != workPinned.ID || ongoing[2].ID != genOpen.ID {
+		t.Fatalf("unexpected ordering in ListAllTopics(false): [%s, %s, %s]", ongoing[0].ID, ongoing[1].ID, ongoing[2].ID)
+	}
+
+	allWithArchived, err := eng.ListAllTopics(true)
+	if err != nil {
+		t.Fatalf("ListAllTopics(true) failed: %v", err)
+	}
+	seen := make(map[string]bool, len(allWithArchived))
+	for _, tv := range allWithArchived {
+		seen[tv.ID] = true
+	}
+	if !seen[genDone.ID] {
+		t.Fatalf("expected archived/done topic %s in ListAllTopics(true)", genDone.ID)
+	}
+	if seen[oldEpochTop.ID] {
+		t.Fatalf("expected pre-reset epoch topic %s excluded from ListAllTopics", oldEpochTop.ID)
+	}
+	if seen[eventsTop.ID] {
+		t.Fatalf("expected #events topic %s excluded from ListAllTopics", eventsTop.ID)
+	}
+}
