@@ -1,0 +1,902 @@
+package assistant
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+)
+
+func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
+	var decisionCalls int
+	nextDecision := "suggest"
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			decisionCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": nextDecision, "prob": 0.9},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive = EventProactiveConfig{
+		BatchDebounceSeconds: 60,
+		BatchMaxWaitMinutes:  10,
+		SalienceThreshold:    5.0,
+		MaxWakesPerHour:      1,
+		MaxGeneralPingsHour:  1,
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Now()
+
+	// Two medium-salience GitHub events arrive (3.0 + 3.5 = 6.5 >= 5.0).
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 10, Type: "github.pr.review_requested", Severity: "warn", Source: "github",
+		Subject: "github:org/repo#42", Title: "Review requested on PR #42", Summary: "Add event inbox",
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 11, Type: "github.ci.failed", Severity: "error", Source: "github",
+		Subject: "github:org/repo#42", Title: "CI failed on PR #42", Summary: "TestRouter failed",
+	})
+
+	// Before debounce window expires, flush does not fire yet.
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0, false); flushed {
+		t.Fatal("expected batch flush to wait for debounce window")
+	}
+
+	// After debounce window, flush fires one System-1 batch triage and enqueues one #fleet-ops turn.
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(90*time.Second), false); !flushed {
+		t.Fatal("expected batch flush after debounce window")
+	}
+	if decisionCalls != 1 {
+		t.Fatalf("expected 1 System-1 batch decision call, got %d", decisionCalls)
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].ChannelID != "fleet-ops" || inbox[0].Source != "event_batch" {
+		t.Fatalf("expected 1 event_batch inbox item in #fleet-ops, got %+v", inbox)
+	}
+
+	// Another burst within the same hour (above threshold, reaching max_wait) hits MaxWakesPerHour=1 and is deferred without calling System-1.
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 12, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#99", Title: "CI failed #99",
+	}, t0.Add(2*time.Minute))
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 13, Type: "slack.mention", Severity: "warn", Subject: "github:org/repo#99", Title: "Mentioned on #99",
+	}, t0.Add(2*time.Minute))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
+		t.Fatal("expected budget check flush to drain pending batch")
+	}
+	if decisionCalls != 1 {
+		t.Fatalf("expected hourly wake budget to skip extra System-1 call, got calls=%d", decisionCalls)
+	}
+}
+
+func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	// Create an ongoing topic mentioning github:org/repo#42 so subject matching resumes it.
+	ch, _ := eng.store.GetChannel("fleet-ops")
+	topic, err := eng.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "PR 42 Investigation",
+		Summary:      "Checking github:org/repo#42",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topic.ID,
+		Role:         "assistant",
+		Content:      "Investigating github:org/repo#42 CI logs.",
+	})
+
+	if gotTID := eng.resolveEventTopicID(*ch, events.Event{Type: "github.ci.failed", Subject: "github:org/repo#42"}); gotTID != topic.ID {
+		t.Fatalf("expected subject-matched topic %q, got %q", topic.ID, gotTID)
+	}
+
+	// Mute github.push via fleet_events_mute tool and verify matching events are suppressed from pendingBatch.
+	res, err := eng.execEventsMuteTool(map[string]any{
+		"action":  "snooze",
+		"pattern": "github.push",
+		"hours":   4,
+		"reason":  "noisy branch",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := res.(map[string]any); m["status"] != "snoozed" {
+		t.Fatalf("unexpected mute result: %+v", res)
+	}
+
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 50, Type: "github.push", Severity: "info", Subject: "github:org/repo@main",
+	}, time.Now())
+	eng.routerMu.Lock()
+	pendingLen := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected snoozed github.push excluded from pending batch, got len=%d", pendingLen)
+	}
+
+	unmuteRes, err := eng.execEventsMuteTool(map[string]any{"action": "unmute", "pattern": "github.push"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := unmuteRes.(map[string]any); m["removed"] != 1 {
+		t.Fatalf("expected 1 unmuted rule, got %+v", unmuteRes)
+	}
+}
+
+func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	// Default scaffold has only comments in HEARTBEAT.md and 0 events -> skips heartbeat and digest (0 tokens).
+	if _, ok := eng.buildHeartbeatChecklistPrompt(); ok {
+		t.Fatal("expected heartbeat checklist skipped when HEARTBEAT.md is comments-only")
+	}
+	if _, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
+		t.Fatal("expected digest skipped when 0 unread events exist")
+	}
+
+	// Publish an event -> digest includes unread event and advances cursor; handled/muted/slack.self events are skipped.
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "github.pr.merged", Severity: "info", Source: "github", Subject: "github:org/repo#15", Title: "PR #15 merged",
+	})
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "slack.self", Severity: "info", Source: "slack:socket:work", Subject: "slack:C1", Title: "Own Slack message",
+	})
+	prompt, maxID, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
+	if !ok || maxID != 2 || !strings.Contains(prompt, "Unread Event Digest") || !strings.Contains(prompt, "PR #15 merged") {
+		t.Fatalf("unexpected digest prompt: ok=%v maxID=%d prompt=%q", ok, maxID, prompt)
+	}
+	if strings.Contains(prompt, "Own Slack message") {
+		t.Fatalf("expected slack.self excluded from digest highlights, got %q", prompt)
+	}
+	_ = eng.store.SetMeta(metaKeyDigestCursor, "2")
+	if _, _, ok2 := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok2 {
+		t.Fatal("expected digest skipped once digest cursor caught up")
+	}
+
+	// Handled event is skipped by scheduled digest.
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:org/repo#16", Title: "CI failed #16",
+	})
+	eng.markEventsHandled(3)
+	if _, maxSkipped, ok3 := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok3 || maxSkipped != 3 {
+		t.Fatalf("expected handled event skipped with maxID=3, got ok=%v maxID=%d", ok3, maxSkipped)
+	}
+
+	// Verify action-biased instructions and output clarity contract are included in system prompt.
+	ch, _ := eng.store.GetChannel("general")
+	msgs := eng.buildPromptMessages(t.Context(), *ch, nil, nil)
+	rawSys, _ := json.Marshal(msgs)
+	if len(msgs) == 0 || !strings.Contains(string(rawSys), "Bias to Action") || !strings.Contains(string(rawSys), "Output Format") {
+		t.Fatalf("expected Bias to Action and Output Format sections in system prompt")
+	}
+}
+
+func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
+	var decisionCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			decisionCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "escalate", "prob": 0.95},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.DigestTimes = []string{"08:30", "17:30"}
+	cfg.Events.Proactive.BatchMaxWaitMinutes = 10
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. agent.watch note, waiting_process & stale_timeout go to #events only (no LLM wake).
+	for _, tc := range []map[string]any{
+		{"session_id": "s1", "new_state": "note", "summary": "Working"},
+		{"session_id": "s1b", "new_state": "waiting_process", "summary": "Waiting on background task"},
+		{"session_id": "s2", "new_state": "closed", "close_reason": "stale_timeout"},
+	} {
+		action, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: tc})
+		if action != routeEventsOnly {
+			t.Fatalf("expected agent.watch %+v -> events_only, got %s", tc, action)
+		}
+	}
+	actionDone, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s3", "new_state": "idle"}})
+	if actionDone != routeWakeOps {
+		t.Fatalf("expected agent.watch idle -> wake_ops, got %s", actionDone)
+	}
+	actionHandoff, chHandoff := decideStage0Route(cfg.Events, events.Event{Type: "agent.handoff", ChannelHint: "general", Payload: map[string]any{"session_id": "s4"}})
+	if actionHandoff != routeWakeOps || chHandoff != "general" {
+		t.Fatalf("expected agent.handoff -> wake_ops/general, got %s/%s", actionHandoff, chHandoff)
+	}
+	actionDeg, chDeg := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_degraded", Severity: "warn"})
+	if actionDeg != routeOpsNotify || chDeg != "fleet-ops" {
+		t.Fatalf("expected infra.device_degraded -> ops_notify/fleet-ops, got %s/%s", actionDeg, chDeg)
+	}
+	actionRec, _ := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_recovered", Severity: "info"})
+	if actionRec != routeEventsOnly {
+		t.Fatalf("expected infra.device_recovered -> events_only, got %s", actionRec)
+	}
+	if eng.shouldDebounceImmediate(cfg.Events, routeWakeOps, events.Event{Type: "agent.handoff", Subject: "s4"}, time.Now()) {
+		t.Fatal("expected agent.handoff never debounced")
+	}
+	if !shouldSendDiscordPingForTurn(DiscordConfig{PingChannelID: "123"}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now()) {
+		t.Fatal("expected shouldSendDiscordPingForTurn true for agent_handoff")
+	}
+
+	// 2. slack.self and github.push have 0.0 weight -> never enter pending batch.
+	eng.HandleBusEvent(t.Context(), events.Event{ID: 1, Type: "slack.self", Severity: "info", Subject: "slack:C1"})
+	eng.HandleBusEvent(t.Context(), events.Event{ID: 2, Type: "github.push", Severity: "info", Subject: "github:org/repo@main"})
+	eng.routerMu.Lock()
+	if len(eng.pendingBatch) != 0 {
+		t.Fatalf("expected 0 weight events skipped from pendingBatch, got %d", len(eng.pendingBatch))
+	}
+	eng.routerMu.Unlock()
+
+	// 3. Low-salience batch expires silently on maxWait without waking System-1.
+	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	eng.enqueueProactiveBatch(events.Event{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3"}, t0)
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); flushed {
+		t.Fatal("expected low-salience batch to expire silently without waking LLM")
+	}
+	if decisionCalls != 0 {
+		t.Fatalf("expected 0 System-1 calls for low-salience expiration, got %d", decisionCalls)
+	}
+
+	// 4. escalate decision wakes #fleet-ops once and does NOT double-escalate to #general.
+	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "fleet-ops"}, t0)
+	genMsgs, _ := eng.store.ListMessages("general", 10)
+	if len(genMsgs) != 0 {
+		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)
+	}
+
+	// 5. Fixed digest_times slot triggers once per slot.
+	slot1, ok1 := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 8, 35, 0, 0, time.UTC), "")
+	if !ok1 || slot1 != "2026-11-30@08:30" {
+		t.Fatalf("expected 08:30 slot due, got ok=%v slot=%q", ok1, slot1)
+	}
+	if _, okRepeat := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), slot1); okRepeat {
+		t.Fatal("expected same digest slot not to repeat")
+	}
+	slot2, ok2 := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 17, 30, 0, 0, time.UTC), slot1)
+	if !ok2 || slot2 != "2026-11-30@17:30" {
+		t.Fatalf("expected 17:30 slot due, got ok=%v slot=%q", ok2, slot2)
+	}
+
+	// 6. NO_REPLY is suppressed for heartbeat, event_batch, and handoff turns.
+	for _, src := range []string{"agent_watch", "agent_handoff", "event", "event_batch", "heartbeat"} {
+		if !isSilentTurnContent(src, "NO_REPLY") {
+			t.Fatalf("expected NO_REPLY recognized for source %q", src)
+		}
+	}
+}
+
+func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
+	var decisionCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			decisionCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "suggest", "prob": 0.9},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 30
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-terminal GitHub CI events and repo-less advisories carry 0.0 weight and stay out of batch/digest.
+	noisy := []events.Event{
+		{Type: "github.workflow_job", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Job queued"},
+		{Type: "github.workflow_run.in_progress", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Run in progress"},
+		{Type: "github.check_run.created", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Check created"},
+		{Type: "github.check_suite.requested", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Suite requested"},
+		{Type: "github.security_advisory", Severity: "warn", Source: "github:webhook", Title: "Advisory missing repo", Payload: map[string]any{"repo": ""}},
+	}
+	for _, ev := range noisy {
+		stored, _, _ := deps.PublishEvent(ev)
+		eng.HandleBusEvent(t.Context(), stored)
+	}
+	eng.routerMu.Lock()
+	if len(eng.pendingBatch) != 0 {
+		t.Fatalf("expected noisy GitHub events skipped from pendingBatch, got %d", len(eng.pendingBatch))
+	}
+	eng.routerMu.Unlock()
+	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
+		t.Fatalf("expected noisy GitHub events excluded from briefing digest, got %q", prompt)
+	}
+
+	// Repo-bearing security advisory IS retained for briefing digest.
+	advStored, _, _ := deps.PublishEvent(events.Event{
+		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
+		Subject: "github:org/repo", Title: "Dependabot alert", Payload: map[string]any{"repo": "org/repo"},
+	})
+	eng.markEventsHandled(advStored.ID)
+	// Unhandled copy triggers digest:
+	_, _, _ = deps.PublishEvent(events.Event{
+		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
+		Subject: "github:org/repo", Title: "Advisory for org/repo", Payload: map[string]any{"repo": "org/repo"},
+	})
+	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); !ok || !strings.Contains(prompt, "Advisory for org/repo") {
+		t.Fatalf("expected repo-bearing advisory in digest, got ok=%v prompt=%q", ok, prompt)
+	}
+
+	// Solo slack.dm clears salience_threshold=5.0 on its own and triggers triage after debounce.
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 91, Type: "slack.dm", Severity: "warn", Subject: "slack:D1:1", Title: "Slack DM from teammate",
+	}, t0)
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false) {
+		t.Fatal("expected solo slack.dm to flush after debounce")
+	}
+	if decisionCalls != 1 {
+		t.Fatalf("expected 1 System-1 call for solo slack.dm, got %d", decisionCalls)
+	}
+
+	// Solo github.ci.failed clears salience_threshold=5.0 on its own as well.
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 92, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed on main",
+	}, t0.Add(2*time.Minute))
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false) {
+		t.Fatal("expected solo github.ci.failed to flush after debounce")
+	}
+	if decisionCalls != 2 {
+		t.Fatalf("expected 2nd System-1 call for solo github.ci.failed, got %d", decisionCalls)
+	}
+}
+
+func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	opsCh, err := eng.store.GetChannel("fleet-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	suggestTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Martin Kess DM",
+		Summary:      "Martin asked about MTO review time",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quietTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Quiet Log Check",
+		Summary:      "Silent inspection",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// suggest turn marks needs_user=true; quiet_prep never sets needs_user.
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *opsCh, "model", "DM needs your reply.", StreamUsage{}, []WidgetPayload{{
+		Kind: "choices",
+		Data: map[string]any{"choices": []any{map[string]any{"label": "Draft reply", "value": "Draft reply"}}},
+	}}, turnOptions{
+		TopicID:           suggestTop.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "suggest",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *opsCh, "model", "Checked logs.", StreamUsage{}, nil, turnOptions{
+		TopicID:           quietTop.ID,
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "quiet_prep",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotSuggest, _ := eng.store.GetTopic(suggestTop.ID)
+	gotQuiet, _ := eng.store.GetTopic(quietTop.ID)
+	if !gotSuggest.NeedsUser {
+		t.Fatalf("expected suggest topic to have NeedsUser=true")
+	}
+	if gotQuiet.NeedsUser {
+		t.Fatalf("expected quiet_prep topic to have NeedsUser=false")
+	}
+
+	views, err := eng.ListChannelTopics("fleet-ops", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawNeedsUser bool
+	for _, tv := range views {
+		if tv.ID == suggestTop.ID {
+			if tv.AttentionState != "needs_user" {
+				t.Fatalf("expected AttentionState=needs_user, got %q", tv.AttentionState)
+			}
+			sawNeedsUser = true
+		}
+	}
+	if !sawNeedsUser {
+		t.Fatalf("missing suggestTop in ListChannelTopics")
+	}
+
+	sc := eng.store.Summary()
+	if sc.NeedsUserTopics != 1 || sc.ChannelAttention["fleet-ops"] != 1 {
+		t.Fatalf("unexpected Summary attention counts: %+v", sc)
+	}
+
+	// Fresh needs_user topic is protected from 60m auto-archive; >24h old topic is not.
+	if !eng.isTopicBlockedForArchive(*gotSuggest) {
+		t.Fatal("expected fresh needs_user topic blocked from auto-archive")
+	}
+	staleTopic := *gotSuggest
+	staleTopic.UpdatedAt = time.Now().UTC().Add(-25 * time.Hour).Format(time.RFC3339)
+	if eng.isTopicBlockedForArchive(staleTopic) {
+		t.Fatal("expected >24h needs_user topic not blocked from auto-archive")
+	}
+
+	// #briefing rolls up open unacted #fleet-ops topics even when 0 unhandled events exist.
+	prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
+	if !ok || !strings.Contains(prompt, "Open Unacted #fleet-ops Items") || !strings.Contains(prompt, "Martin Kess DM") {
+		t.Fatalf("expected open #fleet-ops rollup in briefing prompt, got ok=%v prompt=%q", ok, prompt)
+	}
+
+	// User reply clears needs_user=false.
+	if _, _, err := eng.EnqueueUserMessageWithTopic("fleet-ops", "Handle this now", UserMessageOptions{TopicID: suggestTop.ID}); err != nil {
+		t.Fatal(err)
+	}
+	afterReply, _ := eng.store.GetTopic(suggestTop.ID)
+	if afterReply.NeedsUser {
+		t.Fatal("expected user reply to clear NeedsUser")
+	}
+	if sc2 := eng.store.Summary(); sc2.NeedsUserTopics != 0 {
+		t.Fatalf("expected NeedsUserTopics=0 after reply, got %+v", sc2)
+	}
+
+	// Marking status=done also clears needs_user=false.
+	tr := true
+	if _, err := eng.UpdateChannelTopic(t.Context(), suggestTop.ID, TopicPatch{NeedsUser: &tr}); err != nil {
+		t.Fatal(err)
+	}
+	done := TopicStatusDone
+	updatedDone, err := eng.UpdateChannelTopic(t.Context(), suggestTop.ID, TopicPatch{Status: &done})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedDone.NeedsUser {
+		t.Fatal("expected status=done to clear NeedsUser")
+	}
+}
+
+func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
+	// 1. formatEventLogLine appends truncated last_assistant excerpt without duplicating summary.
+	line := formatEventLogLine(events.Event{
+		Type:     "agent.transition",
+		Severity: "warn",
+		Source:   "agents",
+		Title:    "Agent codex-1: waiting_permission",
+		Summary:  "codex-1 (codex on laptop) -> waiting_permission",
+		Payload:  map[string]any{"last_assistant": "Need approval to push branch\nwith 2 commits"},
+	})
+	if !strings.Contains(line, "> Need approval to push branch with 2 commits") {
+		t.Fatalf("expected last_assistant excerpt in #events line, got %q", line)
+	}
+
+	// 2. Broadcast-without-direct-mention and bot Slack messages stay below wake threshold (5.0).
+	bcastWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
+		Type:    "slack.mention",
+		Payload: map[string]any{"is_broadcast": true, "direct_mention": false},
+	})
+	if bcastWeight != 1.0 {
+		t.Fatalf("expected broadcast Slack mention weight 1.0, got %v", bcastWeight)
+	}
+	botWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
+		Type:    "slack.dm",
+		Payload: map[string]any{"bot_id": "B123"},
+	})
+	if botWeight != 1.5 {
+		t.Fatalf("expected Slack bot message weight 1.5, got %v", botWeight)
+	}
+
+	// 3. Wildcard subject and actor mute rules.
+	rules := []EventMuteRule{
+		{ID: "m1", Subject: "slack:work:C42*"},
+		{ID: "m2", Pattern: "slack.", Actor: "U_NOISY"},
+	}
+	if !eventMatchesMutes(events.Event{Type: "slack.dm", Subject: "slack:work:C42:100.1"}, rules) {
+		t.Fatal("expected wildcard subject mute to match")
+	}
+	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C99:1.1", Actor: "u_noisy"}, rules) {
+		t.Fatal("expected pattern+actor mute to match case-insensitively")
+	}
+	if eventMatchesMutes(events.Event{Type: "github.pr.opened", Subject: "github:org/repo#1", Actor: "u_noisy"}, rules) {
+		t.Fatal("did not expect slack.+actor rule to match github event")
+	}
+
+	// 4. Default dwell is 2m and sweepWaitingAgents includes last_assistant & pending_action.
+	defCfg := DefaultEventsConfig()
+	if defCfg.WaitingDwellMinutes != 2 {
+		t.Fatalf("expected DefaultEventsWaitingDwellMins=2, got %d", defCfg.WaitingDwellMinutes)
+	}
+	oldStamp := time.Now().UTC().Add(-3 * time.Minute).Format(time.RFC3339)
+	deps := &attentionTestDeps{
+		fakeDeps: &fakeDeps{},
+		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
+			return []attentionAgentSnapshot{{
+				SessionID:      "laptop:codex:dwell1",
+				Device:         "laptop",
+				Harness:        "codex",
+				Name:           "stuck-job",
+				Repo:           "fleet",
+				Branch:         "feat/x",
+				State:          "waiting_question",
+				StateChangedAt: oldStamp,
+				UpdatedAt:      oldStamp,
+				PendingAction:  map[string]string{"kind": "question", "detail": "Pick deploy target"},
+				LastDigest: &struct {
+					FinalAssistant string `json:"final_assistant"`
+				}{FinalAssistant: "Should I deploy to staging or prod?"},
+			}}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	eng.sweepWaitingAgents(defCfg, time.Now().UTC())
+	if len(deps.events) != 1 {
+		t.Fatalf("expected 1 dwell event after 3m with 2m default dwell, got %d", len(deps.events))
+	}
+	if deps.events[0].Payload["last_assistant"] != "Should I deploy to staging or prod?" {
+		t.Fatalf("expected last_assistant in dwell payload, got %+v", deps.events[0].Payload)
+	}
+
+	// 5. fyi batch decision does not set NeedsUser.
+	ch, _ := eng.store.GetChannel("fleet-ops")
+	fyiTop, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "FYI item"})
+	if turnRequiresUserAttention(*ch, turnOptions{TopicID: fyiTop.ID, TriggerSource: "event_batch", ProactiveDecision: "fyi"}, nil) {
+		t.Fatal("expected fyi proactive decision not to require user attention")
+	}
+	if !turnRequiresUserAttention(*ch, turnOptions{TopicID: fyiTop.ID, TriggerSource: "event", EventType: "agent.transition"}, nil) {
+		t.Fatal("expected agent.transition event turn to require user attention")
+	}
+}
+
+func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
+	var mu sync.Mutex
+	var decCalls int
+	var lastReqState map[string]any
+	nextAction := "attach_context"
+	nextTopicID := ""
+	nextTopicProb := 0.90
+	nextNoneProb := 0.05
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			State map[string]any `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		decCalls++
+		lastReqState = req.State
+		act := nextAction
+		tid := nextTopicID
+		tp := nextTopicProb
+		np := nextNoneProb
+		mu.Unlock()
+
+		answers := map[string]any{
+			"action": map[string]any{"choice": act, "probabilities": map[string]float64{act: 0.92}},
+		}
+		if tid != "" {
+			answers["matched_topic"] = map[string]any{
+				"choice": tid,
+				"probabilities": map[string]float64{
+					tid:    tp,
+					"none": np,
+				},
+			}
+		} else {
+			answers["matched_topic"] = map[string]any{
+				"choice": "none",
+				"probabilities": map[string]float64{
+					"none": 0.95,
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 120
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.TriageNotes = "Treat auth-api PR updates as urgent."
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	genCh, _ := eng.store.GetChannel("general")
+	authTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    genCh.ID,
+		ContextEpoch: genCh.ContextEpoch,
+		Title:        "Auth API Refresh Token Fix",
+		Summary:      "Fix JWT refresh rotation in auth-api",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    opsCh.ID,
+		ContextEpoch: opsCh.ContextEpoch,
+		Title:        "Billing Worker Migration",
+		Summary:      "Run migration on billing-worker",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Completed agent.transition enters Lane-2, flushes at 30s (faster than 120s), matches #general topic,
+	// binds session, attaches silent context note without waking System-2, and passes triage_notes.
+	mu.Lock()
+	nextAction = "attach_context"
+	nextTopicID = authTop.ID
+	mu.Unlock()
+
+	t0 := time.Now()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       701,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  "laptop:codex:auth-1",
+		Title:    "Agent auth-fix: idle",
+		Summary:  "auth-fix (codex on laptop) -> idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:codex:auth-1",
+			"device":         "laptop",
+			"name":           "auth-fix",
+			"repo":           "auth-api",
+			"branch":         "fix/jwt-refresh",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"git_diff_stat":  "2 files changed, 24 insertions(+)",
+			"last_assistant": "Implemented refresh token rotation and unit tests pass.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Second), false); flushed {
+		t.Fatal("expected agent completion batch to wait for 30s agent_debounce_seconds")
+	}
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(35*time.Second), false); !flushed {
+		t.Fatal("expected agent completion batch to flush at 35s (< 120s default)")
+	}
+	mu.Lock()
+	calls1 := decCalls
+	reqState1 := lastReqState
+	mu.Unlock()
+	if calls1 != 1 {
+		t.Fatalf("expected 1 Jev call, got %d", calls1)
+	}
+	if reqState1["triage_notes"] != "Treat auth-api PR updates as urgent." {
+		t.Fatalf("expected triage_notes passed to Jev state, got %+v", reqState1["triage_notes"])
+	}
+	openTopicsRaw, _ := reqState1["open_topics"].([]any)
+	if len(openTopicsRaw) < 2 {
+		t.Fatalf("expected open_topics from #general and #fleet-ops, got %+v", reqState1["open_topics"])
+	}
+	reloadedAuth, _ := eng.store.GetTopic(authTop.ID)
+	if !strings.Contains(strings.Join(reloadedAuth.ActiveSessions, ","), "laptop:codex:auth-1") {
+		t.Fatalf("expected session bound to matched topic, got %+v", reloadedAuth.ActiveSessions)
+	}
+	authMsgs, _ := eng.store.ListMessagesByTopic(genCh.ID, authTop.ID, 10)
+	if len(authMsgs) != 1 || !strings.Contains(authMsgs[0].Content, "Implemented refresh token rotation") {
+		t.Fatalf("expected silent context note appended to #general topic, got %+v", authMsgs)
+	}
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected attach_context not to wake System-2, got %+v", inbox)
+	}
+
+	// 2. Subsequent update from bound session skips open_topics search and can suggest -> wakes #general topic directly.
+	mu.Lock()
+	nextAction = "suggest"
+	nextTopicID = ""
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       702,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  "laptop:codex:auth-1",
+		Title:    "Agent auth-fix: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:codex:auth-1",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"last_assistant": "CI failed on lint check — ready for your decision.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
+		t.Fatal("expected second bound session completion to flush")
+	}
+	mu.Lock()
+	reqState2 := lastReqState
+	mu.Unlock()
+	if reqState2["bound_topic"] == nil {
+		t.Fatalf("expected bound_topic in state for already-bound session, got %+v", reqState2)
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].TopicID != authTop.ID || inbox[0].Source != "event_batch" {
+		t.Fatalf("expected suggest decision to wake #general authTop, got %+v", inbox)
+	}
+
+	// 3. resolve decision marks #fleet-ops topic done without waking System-2.
+	mu.Lock()
+	nextAction = "resolve"
+	nextTopicID = opsTop.ID
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       703,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  "laptop:claude:billing-1",
+		Title:    "Agent billing: idle",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"session_id":     "laptop:claude:billing-1",
+			"old_state":      "working",
+			"new_state":      "idle",
+			"summary":        "Migration finished cleanly.",
+		},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(115*time.Second), false); !flushed {
+		t.Fatal("expected resolve batch to flush")
+	}
+	reloadedOps, _ := eng.store.GetTopic(opsTop.ID)
+	if reloadedOps.Status != TopicStatusDone || reloadedOps.NeedsUser {
+		t.Fatalf("expected resolve decision to close #fleet-ops topic, got %+v", reloadedOps)
+	}
+
+	// 4. Rapid working -> idle -> working cancels buffered idle transition before flush (0 extra Jev calls).
+	mu.Lock()
+	callsBeforeCancel := decCalls
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 704, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
+		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "working", "new_state": "idle", "last_assistant": "Step 1 done."},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 705, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
+		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "idle", "new_state": "working"},
+	})
+	eng.routerMu.Lock()
+	pendingAfterWorking := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterWorking != 0 {
+		t.Fatalf("expected working transition to cancel buffered idle event, got %d", pendingAfterWorking)
+	}
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(200*time.Second), false); flushed {
+		t.Fatal("expected no batch flush after cancellation")
+	}
+	mu.Lock()
+	callsAfterCancel := decCalls
+	mu.Unlock()
+	if callsAfterCancel != callsBeforeCancel {
+		t.Fatalf("expected 0 Jev calls after rapid working resume, got %d -> %d", callsBeforeCancel, callsAfterCancel)
+	}
+
+	// 5. agent.watch idle cancels buffered agent.transition idle AND suppresses follow-on agent.transition idle.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 706, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
+		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 707, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1", ChannelHint: "fleet-ops",
+		Payload: map[string]any{"origin_trusted": true, "session_id": "laptop:claude:watch-1", "new_state": "idle", "last_assistant": "Done."},
+	})
+	eng.routerMu.Lock()
+	pendingAfterWatch := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterWatch != 0 {
+		t.Fatalf("expected agent.watch idle to cancel buffered agent.transition idle, got %d", pendingAfterWatch)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 708, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
+		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
+	})
+	eng.routerMu.Lock()
+	pendingAfterSuppress := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfterSuppress != 0 {
+		t.Fatalf("expected immediate agent.transition idle after watch/handoff to be suppressed, got %d", pendingAfterSuppress)
+	}
+
+	// 6. Unmatched info agent.transition with matched_topic=none is downgraded to sleep (no inbox spam).
+	mu.Lock()
+	nextAction = "suggest"
+	nextTopicID = ""
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 709, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:unrelated",
+		Payload: map[string]any{"session_id": "laptop:codex:unrelated", "old_state": "working", "new_state": "idle", "last_assistant": "Edited local scratch file."},
+	})
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(250*time.Second), false); !flushed {
+		t.Fatal("expected flush to run")
+	}
+	inboxAfterUnmatched, _ := eng.store.ListInbox("queued", 10)
+	if len(inboxAfterUnmatched) != 2 { // 1 from suggest (#general) + 1 from agent.watch (#fleet-ops)
+		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
+	}
+}

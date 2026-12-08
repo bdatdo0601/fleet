@@ -1,0 +1,47 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.3)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 14 workers on 14 cores with 0MB heap and 0MB offheap memory (everystate 0.4.3, Rust, HashFPSet, MemStateQueue).
+Parsing file specs/tla/NodePidLock.tla
+Semantic processing of module NodePidLock
+Starting... (2026-11-30 05:26:42)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 05:26:42.
+Error: Invariant MutualExclusion is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = "none"
+/\ pc = (n1 :> "start" @@ n2 :> "start" @@ n3 :> "start")
+
+State 2: <ReadLock(n1) line 43, col 5 to line 46, col 21 of module NodePidLock>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = "none"
+/\ pc = (n1 :> "check" @@ n2 :> "start" @@ n3 :> "start")
+
+State 3: <CheckLock(n1) line 50, col 5 to line 52, col 31 of module NodePidLock>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = "none"
+/\ pc = (n1 :> "write" @@ n2 :> "start" @@ n3 :> "start")
+
+State 4: <ReadLock(n2) line 43, col 5 to line 46, col 21 of module NodePidLock>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = "none"
+/\ pc = (n1 :> "write" @@ n2 :> "check" @@ n3 :> "start")
+
+State 5: <WriteLock(n1) line 56, col 5 to line 59, col 21 of module NodePidLock>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = n1
+/\ pc = (n1 :> "running" @@ n2 :> "check" @@ n3 :> "start")
+
+State 6: <CheckLock(n2) line 50, col 5 to line 52, col 31 of module NodePidLock>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = n1
+/\ pc = (n1 :> "running" @@ n2 :> "write" @@ n3 :> "start")
+
+State 7: <WriteLock(n2) line 56, col 5 to line 59, col 21 of module NodePidLock>
+/\ seen = (n1 :> "none" @@ n2 :> "none" @@ n3 :> "none")
+/\ file = n2
+/\ pc = (n1 :> "running" @@ n2 :> "running" @@ n3 :> "start")
+
+138 states generated, 93 distinct states found, 43 states left on queue.
+The depth of the complete state graph search is 7.
+Finished in 00s at (2026-11-30 05:26:42)

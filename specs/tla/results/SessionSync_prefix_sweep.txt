@@ -1,0 +1,167 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.3)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 14 workers on 14 cores with 0MB heap and 0MB offheap memory (everystate 0.4.3, Rust, HashFPSet, MemStateQueue).
+Parsing file specs/tla/SessionSync.tla
+Semantic processing of module SessionSync
+Starting... (2026-11-30 05:26:43)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 05:26:43.
+Error: Invariant QuiescentConsistent is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = TRUE
+/\ pc = (p1 :> "free")
+/\ nodeState = "none"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "none")
+/\ hubState = "none"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 2
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<>>
+/\ nodeTracked = FALSE
+/\ staleClosed = FALSE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+State 2: <StartHook(p1,"working") line 132, col 5 to line 142, col 70 of module SessionSync>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = TRUE
+/\ pc = (p1 :> "build")
+/\ nodeState = "working"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "none")
+/\ hubState = "none"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 1
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<>>
+/\ nodeTracked = TRUE
+/\ staleClosed = FALSE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+State 3: <BuildSnap(p1) line 154, col 5 to line 166, col 49 of module SessionSync>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = TRUE
+/\ pc = (p1 :> "send")
+/\ nodeState = "working"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "working")
+/\ hubState = "none"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 1
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<>>
+/\ nodeTracked = TRUE
+/\ staleClosed = FALSE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+State 4: <SendHook(p1) line 170, col 5 to line 174, col 59 of module SessionSync>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = TRUE
+/\ pc = (p1 :> "free")
+/\ nodeState = "working"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "working")
+/\ hubState = "none"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 1
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<[t |-> "event", st |-> "working"]>>
+/\ nodeTracked = TRUE
+/\ staleClosed = FALSE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+State 5: <HubRecv line 239, col 5 to line 256, col 69 of module SessionSync>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = TRUE
+/\ pc = (p1 :> "free")
+/\ nodeState = "working"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "working")
+/\ hubState = "working"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 1
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<>>
+/\ nodeTracked = TRUE
+/\ staleClosed = FALSE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+State 6: <Tick line 264, col 5 to line 269, col 93 of module SessionSync>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = FALSE
+/\ pc = (p1 :> "free")
+/\ nodeState = "working"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "working")
+/\ hubState = "working"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 1
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<>>
+/\ nodeTracked = TRUE
+/\ staleClosed = FALSE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+State 7: <Sweep line 273, col 5 to line 278, col 80 of module SessionSync>
+/\ hookExists = (p1 :> FALSE)
+/\ hubFresh = FALSE
+/\ pc = (p1 :> "free")
+/\ nodeState = "working"
+/\ recPc = "free"
+/\ snapSt = (p1 :> "working")
+/\ hubState = "closed"
+/\ hubSawClose = FALSE
+/\ hooksLeft = 1
+/\ recSnap = "none"
+/\ online = TRUE
+/\ chan = <<>>
+/\ nodeTracked = TRUE
+/\ staleClosed = TRUE
+/\ closePc = "free"
+/\ hookSt = (p1 :> "working")
+/\ hookPrev = (p1 :> "none")
+/\ disconnects = 0
+/\ recLeft = 0
+/\ ended = FALSE
+
+355 states generated, 247 distinct states found, 126 states left on queue.
+The depth of the complete state graph search is 7.
+Finished in 00s at (2026-11-30 05:26:43)

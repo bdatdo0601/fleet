@@ -1,0 +1,504 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/session"
+)
+
+type trackedSession struct {
+	harness               string
+	backend               string
+	rawID                 string
+	pid                   *int
+	cwd                   string
+	repo                  string
+	branch                string
+	name                  string
+	explicitName          bool
+	title                 string
+	state                 string
+	stopReason            string
+	pendingAction         map[string]string
+	activeSubagents       map[string]string
+	gitStatus             string
+	gitDiffStat           string
+	transcriptPath        string
+	claudeSocket          string
+	claudeToken           string
+	agyLSAddress          string
+	agyCSRFToken          string
+	rexSession            string
+	rexBlock              string
+	tmuxPane              string
+	remoteURL             string
+	actionSeq             uint64
+	hookSeq               uint64
+	turnStartedAt         time.Time
+	pendingTurnCompleteAt time.Time
+	pendingFinalAssistant string
+	progress              *progressTracker
+	lastDigest            *agents.TurnDigest
+	turnCount             int
+	artifacts             map[string]agents.ArtifactInfo
+}
+
+func cloneTrackedSession(ts *trackedSession) *trackedSession {
+	if ts == nil {
+		return nil
+	}
+	cp := *ts
+	if ts.pid != nil {
+		pid := *ts.pid
+		cp.pid = &pid
+	}
+	if len(ts.pendingAction) > 0 {
+		cp.pendingAction = make(map[string]string, len(ts.pendingAction))
+		maps.Copy(cp.pendingAction, ts.pendingAction)
+	}
+	return &cp
+}
+
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func (d *Daemon) computeCapabilities(ts *trackedSession) agents.EffectiveCapabilities {
+	return d.driverFor(ts.harness).Capabilities(ts)
+}
+
+func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
+	arts := make([]agents.ArtifactInfo, 0, len(ts.artifacts))
+	for _, a := range ts.artifacts {
+		arts = append(arts, a)
+	}
+	return agents.SessionSnapshot{
+		Harness:        ts.harness,
+		Backend:        ts.backend,
+		RawID:          ts.rawID,
+		PID:            ts.pid,
+		CWD:            ts.cwd,
+		Repo:           ts.repo,
+		Branch:         ts.branch,
+		Name:           ts.name,
+		ExplicitName:   ts.explicitName,
+		Title:          ts.title,
+		State:          ts.state,
+		StopReason:     ts.stopReason,
+		PendingAction:  ts.pendingAction,
+		Capabilities:   d.computeCapabilities(ts),
+		GitStatus:      ts.gitStatus,
+		GitDiffStat:    ts.gitDiffStat,
+		TranscriptPath: ts.transcriptPath,
+		LiveProgress:   ts.snapshotLiveProgressLocked(),
+		LastDigest:     ts.lastDigest,
+		Artifacts:      arts,
+		RemoteURL:      ts.remoteURL,
+		RexSession:     ts.rexSession,
+		RexBlock:       ts.rexBlock,
+		TmuxPane:       ts.tmuxPane,
+	}
+}
+
+func (d *Daemon) lookupClaudeSocket(rawID string, pid *int) (socket, token string, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ts, exists := d.sessions[rawID]; exists && ts.claudeSocket != "" {
+		if d.socketLive(ts.claudeSocket) {
+			return ts.claudeSocket, ts.claudeToken, true
+		}
+	}
+	if pid != nil && *pid > 0 {
+		for _, ts := range d.sessions {
+			if ts.harness == "claude" && ts.pid != nil && *ts.pid == *pid && ts.claudeSocket != "" && d.socketLive(ts.claudeSocket) {
+				return ts.claudeSocket, ts.claudeToken, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (d *Daemon) socketLive(path string) bool {
+	if d.opts.ProbeSocketFn != nil {
+		return d.opts.ProbeSocketFn(path)
+	}
+	return ProbeSocketLive(path)
+}
+
+func (d *Daemon) isPIDAlive(pid int) bool {
+	if d.opts.PIDAliveFn != nil {
+		return d.opts.PIDAliveFn(pid)
+	}
+	return pidAlive(pid)
+}
+
+func (d *Daemon) checkAgyStatus(convID string) (session.AgyConversationStatus, error) {
+	if d.opts.CheckAgyStatusFn != nil {
+		return d.opts.CheckAgyStatusFn(convID)
+	}
+	return session.CheckAgyConversationStatus(convID)
+}
+
+func (d *Daemon) listAgyAppSessions() []session.AgyAppSessionInfo {
+	if d.opts.ListAgyAppFn != nil {
+		return d.opts.ListAgyAppFn()
+	}
+	return session.ListAgyAppSessions()
+}
+
+func (d *Daemon) collectArtifacts(harness, rawID, cwd string) []agents.ArtifactInfo {
+	if d.opts.CollectArtifactsFn != nil {
+		return d.opts.CollectArtifactsFn(harness, rawID, cwd)
+	}
+	return CollectSessionArtifacts(harness, rawID, cwd)
+}
+
+func diffArtifacts(prev map[string]agents.ArtifactInfo, fresh []agents.ArtifactInfo) (updated []agents.ArtifactInfo, next map[string]agents.ArtifactInfo) {
+	next = make(map[string]agents.ArtifactInfo, len(fresh))
+	for _, a := range fresh {
+		next[a.Path] = a
+		old, existed := prev[a.Path]
+		if !existed || old.SHA256 != a.SHA256 {
+			updated = append(updated, a)
+		}
+	}
+	return updated, next
+}
+
+// Reconcile runs one authoritative reconciliation pass across Agy conversations, OS PIDs, Claude UDS sockets, and artifacts.
+func (d *Daemon) Reconcile(ctx context.Context) {
+	seeded := false
+	// 1. Seed any locally tracked Agy app sessions not yet in memory.
+	for _, info := range d.listAgyAppSessions() {
+		d.mu.Lock()
+		if _, ok := d.sessions[info.ConversationID]; !ok {
+			repo, branch, status, diffStat := CollectGitInfo(ctx, info.Directory)
+			d.sessions[info.ConversationID] = &trackedSession{
+				harness:      "antigravity",
+				backend:      agents.BackendApp,
+				rawID:        info.ConversationID,
+				cwd:          info.Directory,
+				repo:         repo,
+				branch:       branch,
+				name:         info.Name,
+				explicitName: info.Name != "",
+				state:        "idle",
+				gitStatus:    status,
+				gitDiffStat:  diffStat,
+				artifacts:    map[string]agents.ArtifactInfo{},
+			}
+			seeded = true
+		}
+		d.mu.Unlock()
+	}
+	if seeded {
+		d.persistSessions()
+	}
+
+	d.mu.Lock()
+	coalesced := false
+	for id, ts := range d.sessions {
+		if !strings.HasPrefix(id, "pid-") {
+			if d.coalescePIDPlaceholdersLocked(ts, nil, "") {
+				coalesced = true
+			}
+		}
+	}
+	var cSeq uint64
+	var cData []byte
+	if coalesced {
+		cSeq, cData = d.snapshotPersistLocked()
+	}
+	ids := make([]string, 0, len(d.sessions))
+	for id := range d.sessions {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(cSeq, cData)
+
+	for _, id := range ids {
+		d.reconcileOne(ctx, id)
+	}
+}
+
+func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *int) (bool, *session.AgyConversationStatus) {
+	if harness == "antigravity" && backend == agents.BackendApp {
+		st, err := d.checkAgyStatus(rawID)
+		if err != nil {
+			return false, nil
+		}
+		if st.IsSubagent {
+			session.ForgetAgyAppSessionByID(rawID)
+			d.closeTrackedSession(rawID, "subagent")
+			return true, nil
+		}
+		if st.Archived || st.NotFound {
+			reason := "archived_in_ui"
+			if st.NotFound {
+				reason = "deleted_in_ui"
+			}
+			session.ForgetAgyAppSessionByID(rawID)
+			d.closeTrackedSession(rawID, reason)
+			return true, nil
+		}
+		if st.Title != "" {
+			var persistSeq uint64
+			var persistData []byte
+			d.mu.Lock()
+			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
+				cur.title = st.Title
+				persistSeq, persistData = d.snapshotPersistLocked()
+			}
+			d.mu.Unlock()
+			d.writePersistedSessions(persistSeq, persistData)
+		}
+		return false, &st
+	}
+	if pid != nil && *pid > 1 && !d.isPIDAlive(*pid) {
+		d.closeTrackedSession(rawID, "process_exited")
+		return true, nil
+	}
+	return false, nil
+}
+
+func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, state string, pid *int, agyStatus *session.AgyConversationStatus) {
+	switch harness {
+	case "antigravity":
+		if state != "waiting_process" && state != "idle" {
+			return
+		}
+		st := agyStatus
+		if st == nil {
+			fetched, err := d.checkAgyStatus(rawID)
+			if err != nil {
+				return
+			}
+			st = &fetched
+		}
+		if !st.IdleKnown {
+			return
+		}
+		running := st.RunState == "RUN_STATE_RUNNING" || st.RunState == "CASCADE_RUN_STATUS_RUNNING"
+		if running {
+			return
+		}
+		d.mu.Lock()
+		cur, ok := d.sessions[rawID]
+		if !ok {
+			d.mu.Unlock()
+			return
+		}
+		changed := false
+		switch {
+		case cur.state == "waiting_process" && !st.NotFullyIdle:
+			cur.state = "idle"
+			cur.pendingAction = nil
+			changed = true
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(cur),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state":   "waiting_process",
+					"new_state":   "idle",
+					"stop_reason": cur.stopReason,
+				},
+			})
+		case cur.state == "idle" && st.NotFullyIdle:
+			cur.state = "waiting_process"
+			cur.pendingAction = map[string]string{
+				"kind":   "process",
+				"detail": "Waiting on background task",
+				"event":  "reconcile",
+			}
+			changed = true
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(cur),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state": "idle",
+					"new_state": "waiting_process",
+				},
+			})
+		}
+		var persistSeq uint64
+		var persistData []byte
+		if changed {
+			persistSeq, persistData = d.snapshotPersistLocked()
+		}
+		d.mu.Unlock()
+		d.writePersistedSessions(persistSeq, persistData)
+
+	case "claude", "codex":
+		if state != "waiting_process" {
+			return
+		}
+		bgProcs := d.checkBackgroundProcesses(ctx, harness, pid)
+		d.mu.Lock()
+		cur, ok := d.sessions[rawID]
+		if !ok || cur.state != "waiting_process" {
+			d.mu.Unlock()
+			return
+		}
+		if len(cur.activeSubagents) == 0 && len(bgProcs) == 0 {
+			cur.state = "idle"
+			cur.pendingAction = nil
+			d.enqueueEventLocked(agents.NodeEventPush{
+				Session:   d.toSnapshot(cur),
+				EventKind: agents.EventStateUpdate,
+				Payload: map[string]any{
+					"old_state":   "waiting_process",
+					"new_state":   "idle",
+					"stop_reason": cur.stopReason,
+				},
+			})
+		} else {
+			cur.pendingAction = buildWaitingProcessAction(cur.activeSubagents, bgProcs, "reconcile")
+		}
+		persistSeq, persistData := d.snapshotPersistLocked()
+		d.mu.Unlock()
+		d.writePersistedSessions(persistSeq, persistData)
+	}
+}
+
+func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
+	d.mu.Lock()
+	ts, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	harness, backend, cwd, pid, state := ts.harness, ts.backend, ts.cwd, ts.pid, ts.state
+	var claudeProbeTarget *trackedSession
+	if harness == "claude" && ts.remoteURL == "" {
+		claudeProbeTarget = cloneTrackedSession(ts)
+	}
+	d.mu.Unlock()
+
+	closed, agyStatus := d.reconcileSessionLiveness(rawID, harness, backend, pid)
+	if closed {
+		return
+	}
+	d.reconcileBackgroundState(ctx, rawID, harness, state, pid, agyStatus)
+
+	// Refresh artifacts & git diff stat and emit filtered updates on changes.
+	freshArts := d.collectArtifacts(harness, rawID, cwd)
+	_, branch, status, diffStat := CollectGitInfo(ctx, cwd)
+	probedRemoteURL := d.probeClaudeRemoteURL(ctx, claudeProbeTarget)
+
+	d.mu.Lock()
+	cur, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	prevDiff := cur.gitDiffStat
+	remoteURLChanged := false
+	if probedRemoteURL != "" && cur.remoteURL == "" {
+		cur.remoteURL = probedRemoteURL
+		remoteURLChanged = true
+	}
+	if branch != "" {
+		cur.branch = branch
+	}
+	cur.gitStatus = status
+	cur.gitDiffStat = diffStat
+	changedArts, nextMap := diffArtifacts(cur.artifacts, freshArts)
+	cur.artifacts = nextMap
+
+	snap := d.toSnapshot(cur)
+	if remoteURLChanged {
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventStateUpdate,
+			Summary:   "remote_url -> " + probedRemoteURL,
+			Payload:   map[string]any{"remote_url": probedRemoteURL},
+		})
+	}
+	for _, a := range changedArts {
+		kind := agents.EventArtifactUpdate
+		if a.Kind == "plan" {
+			kind = agents.EventPlanUpdate
+		}
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: kind,
+			Summary:   "Updated " + a.Path + " (" + a.Title + ")",
+			Payload:   map[string]any{"path": a.Path, "kind": a.Kind, "title": a.Title, "size_bytes": a.SizeBytes},
+		})
+	}
+	if diffStat != "" && diffStat != prevDiff {
+		d.enqueueEventLocked(agents.NodeEventPush{
+			Session:   snap,
+			EventKind: agents.EventDiffSummary,
+			Summary:   agents.TruncateRunes(diffStat, 200),
+			Payload:   map[string]any{"branch": branch, "diff_stat": diffStat},
+		})
+	}
+	var persistSeq uint64
+	var persistData []byte
+	if remoteURLChanged {
+		persistSeq, persistData = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	if remoteURLChanged {
+		d.writePersistedSessions(persistSeq, persistData)
+	}
+}
+
+func (d *Daemon) closeTrackedSession(rawID, reason string) {
+	d.mu.Lock()
+	ts, ok := d.sessions[rawID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	snap := d.toSnapshot(ts)
+	snap.State = "closed"
+	snap.CloseReason = reason
+	delete(d.sessions, rawID)
+	d.enqueueEventLocked(agents.NodeEventPush{
+		Session:   snap,
+		EventKind: agents.EventStateUpdate,
+		Summary:   "state -> closed (" + reason + ")",
+		Payload:   map[string]any{"new_state": "closed", "close_reason": reason},
+	})
+	seq, data := d.snapshotPersistLocked()
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+}
+
+func (d *Daemon) removeTrackedByTarget(rawID, name string) {
+	d.mu.Lock()
+	removed := false
+	if rawID != "" {
+		if _, ok := d.sessions[rawID]; ok {
+			delete(d.sessions, rawID)
+			removed = true
+		}
+	}
+	if name != "" {
+		for k, ts := range d.sessions {
+			if strings.EqualFold(ts.name, name) {
+				delete(d.sessions, k)
+				removed = true
+			}
+		}
+	}
+	var seq uint64
+	var data []byte
+	if removed {
+		seq, data = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+}

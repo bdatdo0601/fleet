@@ -1,0 +1,217 @@
+package agents
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+)
+
+// NodeConn is the minimal write/close interface implemented by *ws.WSConn.
+type NodeConn interface {
+	WriteText(data []byte) error
+	Close() error
+}
+
+type connectedNode struct {
+	device    string
+	conn      NodeConn
+	hello     NodeHello
+	connected time.Time
+}
+
+// NodeBroker manages live `/v1/node/ws` connections and synchronous RPC calls to connected Macs.
+type NodeBroker struct {
+	mu      sync.Mutex
+	nodes   map[string]*connectedNode
+	pending map[string]chan RPCResponse
+}
+
+// NewNodeBroker constructs an empty NodeBroker.
+func NewNodeBroker() *NodeBroker {
+	return &NodeBroker{
+		nodes:   map[string]*connectedNode{},
+		pending: map[string]chan RPCResponse{},
+	}
+}
+
+func randomRPCID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "rpc-" + hex.EncodeToString(b[:])
+}
+
+// Register attaches a live node connection, replacing and closing any previous connection for device.
+func (b *NodeBroker) Register(device string, conn NodeConn, hello NodeHello) {
+	b.mu.Lock()
+	old := b.nodes[device]
+	b.nodes[device] = &connectedNode{
+		device:    device,
+		conn:      conn,
+		hello:     hello,
+		connected: time.Now().UTC(),
+	}
+	b.mu.Unlock()
+	if old != nil && old.conn != conn {
+		_ = old.conn.Close()
+	}
+}
+
+// Unregister detaches conn if it is still the active connection for device.
+// Returns true if device is now offline.
+func (b *NodeBroker) Unregister(device string, conn NodeConn) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.nodes[device]
+	if cur == nil || cur.conn != conn {
+		return false
+	}
+	delete(b.nodes, device)
+	return true
+}
+
+// UpdateHello updates the advertised NodeHello metadata for a connected device.
+func (b *NodeBroker) UpdateHello(device string, hello NodeHello) {
+	b.mu.Lock()
+	if cur := b.nodes[device]; cur != nil {
+		cur.hello = hello
+	}
+	b.mu.Unlock()
+}
+
+// IsOnline reports whether device currently has an active WS connection.
+func (b *NodeBroker) IsOnline(device string) bool {
+	b.mu.Lock()
+	_, ok := b.nodes[device]
+	b.mu.Unlock()
+	return ok
+}
+
+// OnlineDevices returns a map of currently connected device names.
+func (b *NodeBroker) OnlineDevices() map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]bool, len(b.nodes))
+	for dev := range b.nodes {
+		out[dev] = true
+	}
+	return out
+}
+
+// NodeProviders returns the advertised provider profiles for a connected device.
+func (b *NodeBroker) NodeProviders(device string) ([]ProviderProfile, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.nodes[device]
+	if cur == nil {
+		return nil, false
+	}
+	return slices.Clone(cur.hello.Providers), true
+}
+
+// HandleRPCResponse delivers an incoming node RPC reply to its waiting Call.
+func (b *NodeBroker) HandleRPCResponse(resp RPCResponse) {
+	if resp.ID == "" {
+		return
+	}
+	b.mu.Lock()
+	ch := b.pending[resp.ID]
+	delete(b.pending, resp.ID)
+	b.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- resp:
+		default:
+		}
+	}
+}
+
+// Call invokes an RPC method on device over its persistent WS stream, failing fast with device_offline if disconnected.
+func (b *NodeBroker) Call(ctx context.Context, device, method string, params, out any) error {
+	b.mu.Lock()
+	node := b.nodes[device]
+	if node == nil {
+		b.mu.Unlock()
+		return &CapabilityError{
+			Code:                  ErrCodeDeviceOffline,
+			Status:                http.StatusServiceUnavailable,
+			Device:                device,
+			Capability:            method,
+			Reason:                fmt.Sprintf("node %q is offline or asleep (no active fleet node connection)", device),
+			SupportedAlternatives: []string{"fleet_providers"},
+		}
+	}
+	reqID := randomRPCID()
+	respCh := make(chan RPCResponse, 1)
+	b.pending[reqID] = respCh
+	conn := node.conn
+	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		delete(b.pending, reqID)
+		b.mu.Unlock()
+	}()
+
+	var rawParams json.RawMessage
+	if params != nil {
+		data, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = data
+	}
+	frameBytes, err := json.Marshal(NodeFrame{
+		Type: "rpc_req",
+		RPCReq: &RPCRequest{
+			ID:     reqID,
+			Method: method,
+			Params: rawParams,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if err := conn.WriteText(frameBytes); err != nil {
+		return &CapabilityError{
+			Code:       ErrCodeDeviceOffline,
+			Status:     http.StatusServiceUnavailable,
+			Device:     device,
+			Capability: method,
+			Reason:     fmt.Sprintf("failed writing RPC to node %q: %v", device, err),
+		}
+	}
+
+	select {
+	case resp := <-respCh:
+		if resp.CapError != nil {
+			return resp.CapError
+		}
+		if resp.Error != "" {
+			status := resp.ErrorStatus
+			if status == 0 {
+				status = http.StatusBadGateway
+			}
+			return newAgentErr(resp.Error, status)
+		}
+		if out != nil && len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, out); err != nil {
+				return fmt.Errorf("decode %s result from %s: %w", method, device, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		return &CapabilityError{
+			Code:       ErrCodeDeviceOffline,
+			Status:     http.StatusGatewayTimeout,
+			Device:     device,
+			Capability: method,
+			Reason:     fmt.Sprintf("timed out waiting for %s response from node %q", method, device),
+		}
+	}
+}

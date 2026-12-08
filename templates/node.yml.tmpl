@@ -1,0 +1,74 @@
+# Roaming Mac (laptop, office machine, ...). Rendered by `fleet serve` from the registry.
+
+pki:
+  ca: @NEBULA_ETC@/ca.crt
+  cert: @NEBULA_ETC@/host.crt
+  key: @NEBULA_ETC@/host.key
+@BLOCKLIST@
+
+# LAN address first so home Wi-Fi devices stay on the LAN instead of hairpinning
+# through a cloud proxy or router NAT. Away from home, LAN fails fast/harmlessly
+# and traffic uses the public host.
+static_host_map:
+  "@LIGHTHOUSE_IP@":
+    - "@LIGHTHOUSE_LAN_IP@:@LIGHTHOUSE_PORT@"
+    - "@LIGHTHOUSE_HOST@:@LIGHTHOUSE_PORT@"
+
+static_map:
+  cadence: 30s # re-resolve DDNS so a home IP change is picked up quickly
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "@LIGHTHOUSE_IP@"
+
+listen:
+  host: "::"
+  port: 0 # random port: recommended for roaming nodes
+
+punchy:
+  punch: true
+  respond: true # if a peer can't punch in, punch back out to it
+
+relay:
+  # Peers that can't reach me directly (cellular, hotel/office NAT) go via the lighthouse.
+  relays:
+    - "@LIGHTHOUSE_IP@"
+  am_relay: false
+  use_relays: true
+
+tun:
+  disabled: false
+  drop_local_broadcast: false
+  drop_multicast: false
+  mtu: 1300
+
+tunnels:
+  drop_inactive: true
+  inactivity_timeout: 12h
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  conntrack:
+    tcp_timeout: 12m
+    udp_timeout: 3m
+    default_timeout: 10m
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - proto: icmp
+      host: any
+    - port: 22 # SSH
+      proto: tcp
+      group: admin
+    - port: 5900 # Screen Sharing (only listens if enabled in System Settings)
+      proto: tcp
+      group: admin

@@ -1,0 +1,206 @@
+package assistant
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
+	eng := openTestAssistantEngine(t, nil)
+	var widgets []WidgetPayload
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), Widgets: &widgets}
+
+	// 1. ask_form covering all supported field types, defaults, and cancel button.
+	formArgs := map[string]any{
+		"title":        "Deploy Service",
+		"description":  "Configure release parameters.",
+		"submit_label": "Deploy Now",
+		"cancel_label": "Skip",
+		"action_name":  "deploy_service",
+		"fields": []any{
+			map[string]any{"name": "service_name", "label": "Service", "type": "text", "default": "api"},
+			map[string]any{"name": "notes", "label": "Notes", "type": "textarea", "rows": 4},
+			map[string]any{"name": "port", "label": "Port", "type": "number", "default": 8080},
+			map[string]any{"name": "token", "label": "Token", "type": "password"},
+			map[string]any{"name": "env", "label": "Environment", "type": "select", "options": []any{"staging", "prod"}, "default": "staging"},
+			map[string]any{"name": "regions", "label": "Regions", "type": "multiselect", "options": []any{"us-east", "eu-west"}},
+			map[string]any{"name": "dry_run", "label": "Dry Run", "type": "checkbox", "default": true},
+			map[string]any{"name": "replicas", "label": "Replicas", "type": "slider", "min": 1, "max": 10, "step": 1, "default": 3},
+			map[string]any{"name": "ship_date", "label": "Date", "type": "date"},
+			map[string]any{"name": "ship_time", "label": "Time", "type": "time"},
+			map[string]any{"name": "window", "label": "Window", "type": "datetime"},
+		},
+	}
+	rawForm, _ := json.Marshal(formArgs)
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "tc_form",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "ask_form", Arguments: string(rawForm)},
+	}, tctx); err != nil {
+		t.Fatalf("ask_form failed: %v", err)
+	}
+	if len(widgets) != 1 || widgets[0].Kind != "a2ui" {
+		t.Fatalf("expected 1 a2ui widget from ask_form, got %+v", widgets)
+	}
+	dataMap, _ := widgets[0].Data.(map[string]any)
+	dm := a2uiDataModelMap(dataMap)
+	if dm["service_name"] != "api" || dm["dry_run"] != true {
+		t.Fatalf("expected initialized dataModel defaults, got %+v", dm)
+	}
+	btns, hasInputs := extractA2UIActionButtons(dataMap)
+	if !hasInputs || len(btns) != 2 || btns[0].Label != "Deploy Now" || btns[1].Label != "Skip" {
+		t.Fatalf("expected submit+cancel buttons and inputs, got hasInputs=%v btns=%+v", hasInputs, btns)
+	}
+	if !strings.Contains(btns[0].Prompt, "[A2UI: deploy_service]") || !strings.Contains(btns[0].Prompt, "env=staging") {
+		t.Fatalf("expected bound context in submit prompt, got %q", btns[0].Prompt)
+	}
+
+	// ask_form error cases.
+	for _, bad := range []map[string]any{
+		{"fields": []any{map[string]any{"name": "x"}}},
+		{"title": "Empty"},
+		{"title": "NoOpts", "fields": []any{map[string]any{"name": "env", "type": "select"}}},
+		{"title": "BadType", "fields": []any{map[string]any{"name": "x", "type": "hex_color"}}},
+	} {
+		if _, err := buildAskFormPayload(bad); err == nil {
+			t.Fatalf("expected ask_form error for %+v", bad)
+		}
+	}
+
+	// 2. render_table.
+	rawTable, _ := json.Marshal(map[string]any{
+		"title":             "Active PRs",
+		"columns":           []any{"PR", "Status"},
+		"rows":              []any{[]any{"#36", "Merged"}, []any{"#37", "Open"}},
+		"row_action_prompt": "Inspect PR {{0}}",
+		"actions":           []any{map[string]any{"label": "Refresh", "prompt": "Refresh PR list"}},
+	})
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "tc_table",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "render_table", Arguments: string(rawTable)},
+	}, tctx); err != nil {
+		t.Fatalf("render_table failed: %v", err)
+	}
+	if len(widgets) != 2 || widgets[1].Kind != "a2ui" || !strings.Contains(widgets[1].Summary, "2 rows") {
+		t.Fatalf("unexpected render_table widget: %+v", widgets[1])
+	}
+	if _, err := buildRenderTablePayload(map[string]any{"title": "NoCols"}); err == nil {
+		t.Fatalf("expected render_table without columns to fail")
+	}
+
+	// 3. render_dashboard (stacked and tabbed modes).
+	for _, tabbed := range []bool{false, true} {
+		rawDash, _ := json.Marshal(map[string]any{
+			"title":   "Ops Overview",
+			"tabs":    tabbed,
+			"metrics": []any{map[string]any{"label": "Nodes", "value": "4/4", "tone": "ok"}},
+			"sections": []any{
+				map[string]any{"title": "Alerts", "tone": "warn", "badges": []any{"1 warning"}, "markdown": "Check CI"},
+				map[string]any{"title": "Host", "items": map[string]any{"CPU": "18%", "Mem": "42%"}, "table": map[string]any{"columns": []any{"Svc", "State"}, "rows": []any{[]any{"fleet", "up"}}}},
+			},
+		})
+		if _, err := eng.executeTool(t.Context(), ToolCall{
+			ID:       "tc_dash",
+			Type:     "function",
+			Function: ToolCallFunction{Name: "render_dashboard", Arguments: string(rawDash)},
+		}, tctx); err != nil {
+			t.Fatalf("render_dashboard (tabs=%v) failed: %v", tabbed, err)
+		}
+	}
+	lastDash, _ := widgets[len(widgets)-1].Data.(map[string]any)
+	comps := a2uiComponentList(lastDash)
+	hasTabs := false
+	for _, c := range comps {
+		if strArg(c, "component") == "Tabs" {
+			hasTabs = true
+		}
+	}
+	if !hasTabs {
+		t.Fatalf("expected Tabs component in tabbed render_dashboard, got %+v", comps)
+	}
+	if _, err := buildRenderDashboardPayload(map[string]any{"title": "Empty"}); err == nil {
+		t.Fatalf("expected empty render_dashboard to fail")
+	}
+}
+
+func TestOpenUIDSLCompilerRescueAndCatalog(t *testing.T) {
+	dsl := `
+# Header metrics and interactive form
+hdr = Row([Metric("Open PRs", 2, delta="+1", tone="info"), Badge("Healthy", tone="ok")])
+details = Tab("Summary", [KeyValue([{"key": "Branch", "value": "main"}]), Divider(), Text("Ready to ship", variant="caption", markdown=true)])
+tbl = Tab("Checks", Table(["Job", "Result"], [["lint", "pass"], ["test", "pass"]], row_action="Inspect job"))
+tabs = Tabs([details, tbl])
+form = Form("Approve Release", [
+  Select("env", ["staging", "prod"], label="Target", default="prod"),
+  MultiSelect("checks", ["lint", "race"], label="Run", default=["lint"]),
+  CheckBox("notify", label="Notify Discord", default=true),
+  Slider("rollout", 10, 100, label="Rollout %", default=50, step=10),
+  DateInput("date", label="Release Date", default="2026-12-07"),
+  TextArea("notes", label="Notes", default="Ship it")
+], submit="Ship", cancel="Hold", action="release_ship")
+root = Column([hdr, tabs, form, Button("Refresh", prompt="Refresh release status", variant="ghost")])
+`
+	wp, err := compileUIDSL(dsl, "Release Console", "")
+	if err != nil {
+		t.Fatalf("compileUIDSL failed: %v", err)
+	}
+	if wp.Kind != "a2ui" || wp.Title != "Release Console" {
+		t.Fatalf("unexpected widget payload: %+v", wp)
+	}
+	dmMap, _ := wp.Data.(map[string]any)
+	btns, hasInputs := extractA2UIActionButtons(dmMap)
+	if !hasInputs || len(btns) != 3 {
+		t.Fatalf("expected 3 buttons (Ship, Hold, Refresh) + inputs, got hasInputs=%v btns=%+v", hasInputs, btns)
+	}
+	if !strings.Contains(btns[0].Prompt, "[A2UI: release_ship]") || !strings.Contains(btns[0].Prompt, "env=prod") || !strings.Contains(btns[0].Prompt, "rollout=50") {
+		t.Fatalf("expected Form macro to auto-collect input fields into Submit context, got %q", btns[0].Prompt)
+	}
+
+	// render_a2ui with dsl parameter.
+	wpDirect, err := buildRenderA2UIPayload(map[string]any{
+		"title":   "Quick Status",
+		"summary": "All green.",
+		"dsl":     `Column([Text("Status OK"), Button("Ping", prompt="Ping")])`,
+	})
+	if err != nil || wpDirect.Kind != "a2ui" {
+		t.Fatalf("render_a2ui dsl failed: wp=%+v err=%v", wpDirect, err)
+	}
+
+	// Rescue ```ui and ```openui fences in Markdown output.
+	md := "Summary text.\n\n```ui\nColumn([Badge(\"Ready\", tone=\"ok\"), Button(\"Go\", prompt=\"Go\")])\n```\n\n```openui\nText(\"Second view\")\n```\n"
+	cleaned, rescued := extractFencedUIWidgets(nil, md)
+	if len(rescued) != 2 || rescued[0].Kind != "a2ui" || rescued[1].Kind != "a2ui" {
+		t.Fatalf("expected 2 rescued DSL widgets, got %+v", rescued)
+	}
+	if strings.Contains(cleaned, "```ui") || strings.Contains(cleaned, "```openui") {
+		t.Fatalf("expected DSL fences stripped from markdown, got:\n%s", cleaned)
+	}
+
+	// Error cases.
+	for _, bad := range []string{
+		"",
+		`UnknownWidget("hi")`,
+		`Column([undefinedVar])`,
+		`Text("unterminated`,
+		`Column([Text("ok")`,
+	} {
+		if _, err := compileUIDSL(bad, "Bad", ""); err == nil {
+			t.Fatalf("expected compileUIDSL(%q) to fail", bad)
+		}
+	}
+
+	// Code Mode catalog exposes ui.ask_form, ui.render_table, ui.render_dashboard, ui.render_ui.
+	eng := openTestAssistantEngine(t, nil)
+	cat := eng.buildCodeCatalog(t.Context(), "general", "", "auto")
+	seen := map[string]bool{}
+	for _, ent := range cat {
+		seen[ent.CallPath] = true
+	}
+	for _, want := range []string{"ui.ask_form", "ui.render_table", "ui.render_dashboard", "ui.render_ui"} {
+		if !seen[want] {
+			t.Fatalf("expected %s in Code Mode catalog", want)
+		}
+	}
+}

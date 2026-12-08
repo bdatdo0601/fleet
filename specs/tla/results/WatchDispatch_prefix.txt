@@ -1,0 +1,48 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.3)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 14 workers on 14 cores with 0MB heap and 0MB offheap memory (everystate 0.4.3, Rust, HashFPSet, MemStateQueue).
+Parsing file specs/tla/WatchDispatch.tla
+Semantic processing of module WatchDispatch
+Starting... (2026-11-30 05:26:43)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 05:26:43.
+Error: Invariant NoLostNotification is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ pending = "none"
+/\ state = "working"
+/\ now = 0
+/\ lastKey = <<"", 0>>
+/\ watchActive = TRUE
+/\ changedAt = 0
+/\ steps = 0
+/\ seq = 0
+/\ owed = 0
+/\ delivered = 0
+
+State 2: <Upsert("waiting_permission","pa1") line 68, col 5 to line 84, col 20 of module WatchDispatch>
+/\ pending = "pa1"
+/\ state = "waiting_permission"
+/\ now = 0
+/\ lastKey = <<"waiting_permission", 0>>
+/\ watchActive = TRUE
+/\ changedAt = 0
+/\ steps = 1
+/\ seq = 1
+/\ owed = 1
+/\ delivered = 1
+
+State 3: <Upsert("waiting_permission","pa2") line 68, col 5 to line 84, col 20 of module WatchDispatch>
+/\ pending = "pa2"
+/\ state = "waiting_permission"
+/\ now = 0
+/\ lastKey = <<"waiting_permission", 0>>
+/\ watchActive = TRUE
+/\ changedAt = 0
+/\ steps = 2
+/\ seq = 2
+/\ owed = 2
+/\ delivered = 1
+
+14 states generated, 10 distinct states found, 7 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 00s at (2026-11-30 05:26:43)

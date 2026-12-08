@@ -1,0 +1,63 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.3)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 14 workers on 14 cores with 0MB heap and 0MB offheap memory (everystate 0.4.3, Rust, HashFPSet, MemStateQueue).
+Parsing file specs/tla/TurnWait.tla
+Semantic processing of module TurnWait
+Starting... (2026-11-30 05:26:43)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-11-30 05:26:43.
+Progress(10) at 2026-11-30 05:26:43: 1,204 states generated, 397 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 397 total distinct states at (2026-11-30 05:26:43)
+Error: Temporal properties were violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ state = "working"
+/\ chFull = FALSE
+/\ lock = "free"
+/\ subscribed = FALSE
+/\ wpc = "start"
+/\ turn = 0
+/\ writes = 0
+
+State 2: <WStart line 48, col 5 to line 52, col 48 of module TurnWait>
+/\ state = "working"
+/\ chFull = FALSE
+/\ lock = "waiter"
+/\ subscribed = FALSE
+/\ wpc = "check"
+/\ turn = 0
+/\ writes = 0
+
+State 3: <WCheck line 56, col 5 to line 61, col 60 of module TurnWait>
+/\ state = "working"
+/\ chFull = FALSE
+/\ lock = "free"
+/\ subscribed = FALSE
+/\ wpc = "lateSub"
+/\ turn = 0
+/\ writes = 0
+
+State 4: <Write("waiting_permission",FALSE) line 86, col 5 to line 93, col 42 of module TurnWait>
+/\ state = "waiting_permission"
+/\ chFull = FALSE
+/\ lock = "free"
+/\ subscribed = FALSE
+/\ wpc = "lateSub"
+/\ turn = 0
+/\ writes = 1
+
+State 5: <WLateSub line 65, col 5 to line 68, col 54 of module TurnWait>
+/\ state = "waiting_permission"
+/\ chFull = FALSE
+/\ lock = "free"
+/\ subscribed = TRUE
+/\ wpc = "wait"
+/\ turn = 0
+/\ writes = 1
+
+State 6: Stuttering
+Finished checking temporal properties in 00s at 2026-11-30 05:26:43
+1204 states generated, 397 distinct states found, 0 states left on queue.
+Finished in 00s at (2026-11-30 05:26:43)

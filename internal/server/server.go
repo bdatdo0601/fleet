@@ -1,0 +1,627 @@
+// Package server implements `fleet serve`: the lighthouse's mesh-only HTTP API.
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/tlsdns"
+)
+
+const MaxBody = 256 * 1024
+
+type statusError interface {
+	error
+	HTTPStatus() int
+}
+
+type payloadStatusError interface {
+	statusError
+	ErrorPayload() map[string]any
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, `{"error":"internal encode error"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func readJSONBody(r *http.Request, dst any) error {
+	return readJSONBodyLimit(r, dst, MaxBody)
+}
+
+func readJSONBodyLimit(r *http.Request, dst any, maxBytes int64) error {
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || !strings.EqualFold(mediaType, "application/json") {
+			return &core.FleetError{Msg: "Content-Type must be application/json", Status: http.StatusUnsupportedMediaType}
+		}
+	}
+	if r.ContentLength > maxBytes {
+		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return &core.FleetError{Msg: "failed to read body", Status: http.StatusBadRequest}
+	}
+	if int64(len(data)) > maxBytes {
+		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		data = []byte("{}")
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return &core.FleetError{Msg: "invalid JSON", Status: http.StatusBadRequest}
+	}
+	return nil
+}
+
+func clientIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return remoteAddr
+}
+
+func handleError(w http.ResponseWriter, r *http.Request, err error, quiet bool) {
+	if ce, ok := errors.AsType[*agents.CapabilityError](err); ok {
+		writeJSON(w, ce.HTTPStatus(), ce)
+		return
+	}
+	if pe, ok := errors.AsType[payloadStatusError](err); ok {
+		writeJSON(w, pe.HTTPStatus(), pe.ErrorPayload())
+		return
+	}
+	if se, ok := errors.AsType[statusError](err); ok {
+		writeJSON(w, se.HTTPStatus(), map[string]string{"error": se.Error()})
+		return
+	}
+	if !quiet {
+		_, _ = fmt.Fprintf(os.Stderr, "%s internal error: %v\n", clientIP(r.RemoteAddr), err)
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error (see serve log)"})
+}
+
+func optBoolDefaultTrue(p *bool) bool {
+	return p == nil || *p
+}
+
+func optFloat(p *float64, def float64) float64 {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func hostWithoutPort(rawHost string) string {
+	if h, _, err := net.SplitHostPort(rawHost); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(rawHost, "[]")
+}
+
+func allowedRequestHost(rawHost string, fleet *core.Fleet) bool {
+	host := strings.ToLower(strings.TrimSpace(hostWithoutPort(rawHost)))
+	if host == "" || host == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() {
+			return true
+		}
+		if meshPrefix, pErr := netip.ParsePrefix(paths.MeshCIDR); pErr == nil && meshPrefix.Contains(addr) {
+			return true
+		}
+	}
+	if settings, err := fleet.Settings(); err == nil {
+		for _, k := range []string{"lighthouse_host", "lighthouse_lan_ip", "tls_domain"} {
+			if v := strings.ToLower(strings.TrimSpace(settings[k])); v != "" && host == v {
+				return true
+			}
+		}
+	}
+	if lh, err := fleet.Registry.Lighthouse(); err == nil && lh != nil {
+		name := strings.ToLower(strings.TrimSpace(lh.Name))
+		if name != "" && (host == name || host == name+".local") {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBrowserOrigin(r *http.Request, fleet *core.Fleet) error {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+			return &core.FleetError{Msg: "cross-site request blocked", Status: http.StatusForbidden}
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		wantScheme := "http"
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			wantScheme = "https"
+		}
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, wantScheme) || !strings.EqualFold(u.Host, r.Host) {
+			return &core.FleetError{Msg: "cross-origin request blocked", Status: http.StatusForbidden}
+		}
+	}
+	if !allowedRequestHost(r.Host, fleet) {
+		return &core.FleetError{Msg: "disallowed Host header", Status: http.StatusForbidden}
+	}
+	return nil
+}
+
+func hasEdgeProxyHeaders(r *http.Request) bool {
+	return len(r.Header.Values(tlsdns.HeaderEdgeToken)) > 0 ||
+		len(r.Header.Values(tlsdns.HeaderClientIP)) > 0 ||
+		len(r.Header.Values("X-Forwarded-Proto")) > 0
+}
+
+func resolvePeerIP(r *http.Request, edgeToken string) (peerIP string, isLocal, viaEdge bool, err error) {
+	raw := clientIP(r.RemoteAddr)
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || !addr.Unmap().IsLoopback() {
+		if err == nil && addr.IsValid() {
+			return addr.Unmap().String(), false, false, nil
+		}
+		return raw, false, false, nil
+	}
+	if !hasEdgeProxyHeaders(r) {
+		return addr.Unmap().String(), true, false, nil
+	}
+	if edgeToken == "" {
+		return "", false, false, &core.FleetError{Msg: "edge proxy token is not configured", Status: http.StatusForbidden}
+	}
+	gotTok := r.Header.Get(tlsdns.HeaderEdgeToken)
+	if len(gotTok) != len(edgeToken) || subtle.ConstantTimeCompare([]byte(gotTok), []byte(edgeToken)) != 1 {
+		return "", false, false, &core.FleetError{Msg: "invalid edge proxy token", Status: http.StatusForbidden}
+	}
+	fwd := strings.TrimSpace(r.Header.Get(tlsdns.HeaderClientIP))
+	fwdAddr, fErr := netip.ParseAddr(fwd)
+	if fErr != nil || !fwdAddr.IsValid() {
+		return "", false, false, &core.FleetError{Msg: "invalid forwarded client IP", Status: http.StatusForbidden}
+	}
+	return fwdAddr.Unmap().String(), false, true, nil
+}
+
+func httpsReadyChecker(fleet *core.Fleet) func() (string, bool) {
+	const ttl = 2 * time.Second
+	var mu sync.Mutex
+	var checkedAt time.Time
+	var cachedDomain string
+	var cachedReady bool
+	return func() (string, bool) {
+		if fleet == nil {
+			return "", false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now().UTC()
+		if !checkedAt.IsZero() && now.Sub(checkedAt) < ttl {
+			return cachedDomain, cachedReady
+		}
+		checkedAt = now
+		cfg, err := fleet.TLSConfig()
+		if err != nil || cfg == nil || strings.TrimSpace(cfg.Domain) == "" {
+			cachedDomain = ""
+			cachedReady = false
+			return "", false
+		}
+		st := tlsdns.InspectCert(paths.TLSDir(fleet.Root), cfg.Domain, now)
+		cachedDomain = cfg.Domain
+		cachedReady = st.Exists && st.Error == ""
+		return cachedDomain, cachedReady
+	}
+}
+
+func isBootstrapMeshRoute(r *http.Request) bool {
+	return r.Method == http.MethodGet && (r.URL.Path == "/v1/sync" || r.URL.Path == "/v1/binary")
+}
+
+func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+	httpsReady := httpsReadyChecker(fleet)
+	return func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+
+			peerIP, isLocal, viaEdge, err := resolvePeerIP(r, fleet.EdgeToken)
+			if err != nil {
+				handleError(w, r, err, quiet)
+				return
+			}
+			if !quiet {
+				_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", peerIP, r.Method, r.URL.RequestURI())
+			}
+			caller, err := fleet.Identify(peerIP)
+			if err != nil {
+				handleError(w, r, err, quiet)
+				return
+			}
+			if caller == nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
+				return
+			}
+			if !isLocal && !viaEdge {
+				if domain, ready := httpsReady(); ready && !isBootstrapMeshRoute(r) {
+					writeJSON(w, http.StatusUpgradeRequired, map[string]string{
+						"error": fmt.Sprintf("plaintext mesh HTTP is disabled; use https://%s", domain),
+					})
+					return
+				}
+			}
+			if adminOnly && !core.IsAdmin(caller) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("%s is not an admin device", caller.Name)})
+				return
+			}
+			if err := checkBrowserOrigin(r, fleet); err != nil {
+				handleError(w, r, err, quiet)
+				return
+			}
+			if err := fn(w, r, caller); err != nil && !errors.Is(err, context.Canceled) {
+				handleError(w, r, err, quiet)
+			}
+		}
+	}
+}
+
+func registerDeviceRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/devices", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		devs, err := fleet.List()
+		if err != nil {
+			return err
+		}
+		caID, err := fleet.CAID()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"devices": devs, "ca_id": caID})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/approve", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req core.ApproveOpts
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.Approve(req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/revoke", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		if err := fleet.Revoke(req.Name); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/set-group", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Name       string `json:"name"`
+			Group      string `json:"group"`
+			Passphrase string `json:"passphrase"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.SetGroup(req.Name, req.Group, req.Passphrase)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/set-profile", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Name    string `json:"name"`
+			Profile string `json:"profile"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			return err
+		}
+		dev, err := fleet.SetProfile(req.Name, req.Profile)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":    dev.Name,
+			"profile": dev.Profile,
+			"group":   dev.Grp,
+			"kind":    dev.Kind,
+		})
+		return nil
+	}))
+}
+
+// NewHandler returns the HTTP handler for the lighthouse API.
+// Watchdogs and an optional *tlsdns.Manager may be passed via extras.
+func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
+	var watchdog *NebulaWatchdog
+	var tlsMgr *tlsdns.Manager
+	for _, x := range extras {
+		switch v := x.(type) {
+		case *NebulaWatchdog:
+			if v != nil {
+				watchdog = v
+			}
+		case *tlsdns.Manager:
+			if v != nil {
+				tlsMgr = v
+			}
+		}
+	}
+	startedAt := time.Now().UTC()
+	mux := http.NewServeMux()
+	route := makeAuthRoute(fleet, quiet)
+
+	mux.HandleFunc("GET /v1/sync", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		q := r.URL.Query()
+		res, err := fleet.Sync(c, r.Header.Get("X-Fleet-Client"), q.Get("os"), q.Get("arch"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/binary", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		binPath, shaHex, ver, err := fleet.BinaryForPlatform(q.Get("os"), q.Get("arch"))
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(binPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Fleet-SHA256", shaHex)
+		if ver != "" {
+			w.Header().Set("X-Fleet-Version", ver)
+		}
+		http.ServeContent(w, r, filepath.Base(binPath), info.ModTime(), f)
+		return nil
+	}))
+
+	registerNodeWSRoute(mux, fleet, route)
+	registerSessionRoutes(mux, fleet, route)
+	registerMemoryRoutes(mux, fleet, route)
+	registerSlackerRoutes(mux, fleet, route)
+	registerAssistantRoutes(mux, fleet, route)
+	registerStyleRoutes(mux, fleet, route)
+	registerEventRoutes(mux, fleet, route)
+	registerPersonalRoutes(mux, fleet, route)
+	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, route)
+	registerWebRoutes(mux, route)
+	registerDeviceRoutes(mux, fleet, route)
+
+	mux.HandleFunc("/", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return nil
+	}))
+	return mux
+}
+
+func handleUsagePost(w http.ResponseWriter, r *http.Request, fleet *core.Fleet, caller *registry.Device) error {
+	var raw json.RawMessage
+	if err := readJSONBody(r, &raw); err != nil {
+		return err
+	}
+	var batch struct {
+		Usage []agents.HarnessUsage `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &batch); err != nil {
+		return &core.FleetError{Msg: "invalid usage JSON", Status: http.StatusBadRequest}
+	}
+	items := batch.Usage
+	if items == nil {
+		var single agents.HarnessUsage
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return &core.FleetError{Msg: "invalid usage JSON", Status: http.StatusBadRequest}
+		}
+		if single.Harness == "" {
+			return &core.FleetError{Msg: "harness or usage list is required", Status: http.StatusBadRequest}
+		}
+		items = []agents.HarnessUsage{single}
+	}
+	isAdmin := core.IsAdmin(caller)
+	for _, u := range items {
+		if !isAdmin || u.Device == "" {
+			u.Device = caller.Name
+		}
+		if _, err := fleet.Agents.UpsertUsage(u); err != nil {
+			return err
+		}
+	}
+	list, err := fleet.Agents.ListUsage()
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"usage": list})
+	return nil
+}
+
+// NewServer constructs an *http.Server configured with safe mesh timeouts.
+// WriteTimeout is intentionally omitted so long-poll /v1/agents/wait and /v1/agents/ask
+// requests can stay open up to 120 seconds.
+func NewServer(fleet *core.Fleet, addr string, quiet bool, extras ...any) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           NewHandler(fleet, quiet, extras...),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    64 * 1024,
+	}
+}
+
+// Serve runs the lighthouse HTTP API server until SIGINT or SIGTERM.
+func Serve(port int, host string) error {
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	fleet, err := core.Open("")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fleet.Close() }()
+
+	tok, err := tlsdns.EnsureEdgeToken(fleet.Root)
+	if err != nil {
+		return fmt.Errorf("ensure edge token: %w", err)
+	}
+	fleet.EdgeToken = tok
+
+	addr := fmt.Sprintf("%s:%d", host, port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	watchdog := NewNebulaWatchdog(fleet.Root)
+	watchdog.OnTrigger = func(reason string) {
+		if fleet.Events == nil {
+			return
+		}
+		_, _, _ = fleet.Events.Publish(events.Event{
+			Type:      "infra.nebula_restart",
+			Severity:  "warn",
+			Source:    "infra",
+			Subject:   "nebula",
+			DedupeKey: fmt.Sprintf("nebula-restart:%d", time.Now().UTC().Unix()/60),
+			Title:     "Nebula relay restart queued",
+			Summary:   reason,
+			Payload:   map[string]any{"reason": reason},
+		})
+	}
+	tlsMgr := tlsdns.NewManager(fleet.Root, fleet.TLSConfig, tlsdns.ACMEDeps{
+		Logf: func(format string, args ...any) {
+			_, _ = fmt.Fprintf(os.Stderr, format+"\n", args...)
+		},
+		OnRenewalResult: func(domain string, renewed bool, cert tlsdns.CertStatus, rErr error) {
+			if fleet.Events == nil {
+				return
+			}
+			if rErr != nil {
+				_, _, _ = fleet.Events.Publish(events.Event{
+					Type:      "infra.tls_error",
+					Severity:  "error",
+					Source:    "infra",
+					Subject:   domain,
+					DedupeKey: fmt.Sprintf("tls-err:%s:%s", domain, time.Now().UTC().Format("2006-01-02")),
+					Title:     "TLS certificate renewal failed: " + domain,
+					Summary:   rErr.Error(),
+					Payload:   map[string]any{"domain": domain, "error": rErr.Error()},
+				})
+				return
+			}
+			if renewed {
+				_, _, _ = fleet.Events.Publish(events.Event{
+					Type:      "infra.tls_renewed",
+					Severity:  "info",
+					Source:    "infra",
+					Subject:   domain,
+					DedupeKey: fmt.Sprintf("tls-renewed:%s:%s", domain, cert.NotAfter),
+					Title:     "TLS certificate renewed: " + domain,
+					Summary:   fmt.Sprintf("Valid until %s (%d days remaining)", cert.NotAfter, cert.DaysRemaining),
+					Payload:   map[string]any{"domain": domain, "not_after": cert.NotAfter},
+				})
+			}
+		},
+	})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := NewServer(fleet, addr, false, watchdog, tlsMgr)
+	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
+
+	watchdog.Start(ctx)
+	defer watchdog.Stop()
+	tlsMgr.Start(ctx)
+	defer tlsMgr.Stop()
+	if fleet.Curator != nil {
+		fleet.Curator.Start(ctx)
+		defer fleet.Curator.Stop()
+	}
+	if fleet.Embedder != nil {
+		fleet.Embedder.Start(ctx)
+		defer fleet.Embedder.Stop()
+	}
+	if fleet.Assistant != nil {
+		fleet.Assistant.Start(ctx)
+		defer fleet.Assistant.Stop()
+	}
+
+	return serveUntilCanceled(ctx, srv, ln)
+}
+
+func serveUntilCanceled(ctx context.Context, srv *http.Server, ln net.Listener) error {
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close()
+		}
+		return <-errCh
+	case err := <-errCh:
+		return err
+	}
+}

@@ -1,0 +1,4557 @@
+package assistant
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/registry"
+)
+
+const (
+	maxToolRounds             = 1000
+	maxConcurrentWorkers      = 8
+	maxParallelToolCalls      = 12
+	maxConcurrentLocalCompute = 2
+
+	// FrontierEscalationTool is the synthetic HITL approval tool name used when gating frontier model escalation.
+	FrontierEscalationTool = "frontier_escalation"
+
+	// SilentTurnToken instructs an agent_watch or event turn to finish silently without posting to chat.
+	SilentTurnToken = "NO_REPLY"
+)
+
+var (
+	errRequeuedForBusyTopic = errors.New("requeued for busy topic")
+	errSplitDispatched      = errors.New("compound message split across topics")
+)
+
+// UserMessageOptions configures optional topic, reply, attachment, and directive overrides when enqueueing a user message.
+type UserMessageOptions struct {
+	ModelOverride string
+	FileIDs       []string
+	AutoApprove   bool
+	SandboxMode   string
+	TopicID       string
+	ReplyToID     int64
+	ForceNewTopic bool
+	Source        string
+	ExternalID    string
+	ClientContext *ClientContext
+}
+
+type frontierEscalationArgs struct {
+	OriginalPrompt string  `json:"original_prompt"`
+	FrontierModel  string  `json:"frontier_model"`
+	FallbackModel  string  `json:"fallback_model"`
+	Probability    float64 `json:"probability"`
+	TopicHint      string  `json:"topic_hint"`
+	DailySpendUSD  float64 `json:"daily_spend_usd,omitempty"`
+	GrantMaxTurns  int     `json:"grant_max_turns,omitempty"`
+	GrantMaxCost   float64 `json:"grant_max_cost,omitempty"`
+}
+
+type ephemeralToolResult struct {
+	CallID   string
+	ToolName string
+	ArgsJSON string
+	Content  string
+}
+
+type turnOptions struct {
+	EventID                 int64
+	TopicID                 string
+	ReplyToID               int64
+	UserMessageID           int64
+	ReferencedTopicIDs      []string
+	PrecomputedFrontierProb *float64
+	RetryReplaceMsgID       int64
+	TrackGrant              bool
+	AutoApprove             bool
+	SandboxMode             string
+	NotifyOnDone            bool
+	TriggerSource           string
+	EventType               string
+	TriggerUserText         string
+	ProactiveDecision       string
+	TurnStartedAt           time.Time
+	ReplyToExternalID       string
+	EphemeralUserPrompt     string
+	EphemeralToolResult     *ephemeralToolResult
+	InitialWidgets          []WidgetPayload
+	ClientContext           *ClientContext
+	TopicResolvedInTurn     bool
+	TurnAlert               *TurnAlertOverride
+	MatchedNotifyJobs       []MatchedNotifyJob
+	CriticalSystemAlert     bool
+	ResumeRunID             string
+	ResumeRunRound          int
+	ResumeSkipCallID        string
+}
+
+type turnRoute struct {
+	Model          string
+	CleanText      string
+	BypassHITL     bool
+	NotifyOnDone   bool
+	Escalate       *frontierEscalationArgs
+	BorderlineProb float64
+	UsedGrant      *FrontierGrant
+}
+
+// StreamEvent is pushed over SSE to open Fleet Console #chat sessions.
+type StreamEvent struct {
+	Type      string `json:"type"`
+	ChannelID string `json:"channel_id,omitempty"`
+	TopicID   string `json:"topic_id,omitempty"`
+	Data      any    `json:"data,omitempty"`
+}
+
+// ActiveToolCall describes a tool call currently executing inside an active turn.
+type ActiveToolCall struct {
+	CallID      string `json:"call_id,omitempty"`
+	Name        string `json:"name"`
+	Summary     string `json:"summary,omitempty"`
+	ArgsPreview string `json:"args_preview,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+}
+
+// ToolStep records one completed (or paused) tool invocation inside a turn.
+type ToolStep struct {
+	CallID        string `json:"call_id,omitempty"`
+	Name          string `json:"name"`
+	Summary       string `json:"summary,omitempty"`
+	ArgsPreview   string `json:"args_preview,omitempty"`
+	OutputPreview string `json:"output_preview,omitempty"`
+	Status        string `json:"status"`
+	DurationMs    int64  `json:"duration_ms,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Round         int    `json:"round,omitempty"`
+}
+
+// ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
+type ActiveRun struct {
+	EventID        int64            `json:"event_id"`
+	ChannelID      string           `json:"channel_id"`
+	TopicID        string           `json:"topic_id,omitempty"`
+	TopicTitle     string           `json:"topic_title,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Source         string           `json:"source,omitempty"`
+	TriggerPreview string           `json:"trigger_preview,omitempty"`
+	Phase          string           `json:"phase,omitempty"`
+	ToolName       string           `json:"tool_name,omitempty"`
+	Round          int              `json:"round,omitempty"`
+	MaxRounds      int              `json:"max_rounds,omitempty"`
+	ToolCalls      int              `json:"tool_calls,omitempty"`
+	ActiveTools    []ActiveToolCall `json:"active_tools,omitempty"`
+	Steps          []ToolStep       `json:"steps,omitempty"`
+	Reasoning      string           `json:"reasoning,omitempty"`
+	Notes          []string         `json:"notes,omitempty"`
+	StartedAt      string           `json:"started_at"`
+}
+
+type activeRunEntry struct {
+	ActiveRun
+	cancel context.CancelFunc
+}
+
+// Engine coordinates assistant storage, Vault, OpenRouter, Decisions, MCP, sandbox, timers, and SSE streaming.
+type Engine struct {
+	store       *Store
+	configPath  string
+	stateRoot   string
+	opTokenPath string
+	vaultDir    string
+	filesDir    string
+	deps        FleetDeps
+	llm         *openRouterClient
+	mcp         *MCPManager
+	skills      *SkillRegistry
+	sandbox     *SandboxManager
+	hostExec    HostExecRunner
+	transcriber AudioTranscriber
+	Probes      DoctorProbes
+
+	opMu     sync.RWMutex
+	opReader OPReaderFunc
+
+	configWriteMu sync.Mutex
+	memoryMu      sync.Mutex
+	observedMaxID map[string]int64
+	observerMu    sync.Mutex
+	observerRun   bool
+	observerErrAt time.Time
+	observerLogW  io.Writer
+	vaultSyncMu   sync.Mutex
+	lastEmbedSync map[string]time.Time
+
+	cfgMu      sync.RWMutex
+	cfg        Config
+	cachedKey  string
+	cachedRef  string
+	cachedAt   time.Time
+	opVaults   []OPVaultMeta
+	opVaultsAt time.Time
+	stopCh     chan struct{}
+	cancel     context.CancelFunc
+	stopped    bool
+
+	subMu       sync.Mutex
+	subscribers map[chan StreamEvent]struct{}
+
+	presenceMu        sync.Mutex
+	webPresenceSeen   bool
+	webPresenceActive bool
+	webLastVisibleAt  time.Time
+	webVisibleRoute   string
+	webVisibleChannel string
+	webVisibleTopic   string
+
+	receiptMu                sync.Mutex
+	receiptWaiters           map[string][]chan struct{}
+	readReceiptGraceOverride time.Duration
+
+	notifyMu sync.RWMutex
+	notifier Notifier
+
+	routerMu              sync.Mutex
+	lastEscalate          map[string]time.Time
+	lastSlackEscalate     map[string]time.Time
+	lastOpsReconcileAt    time.Time
+	waitingAlerted        map[string]string
+	certAlerted           map[string]string
+	lastImmediateBySub    map[string]time.Time
+	lastHandoffAt         map[string]time.Time
+	notifyJobRecentEval   map[string]time.Time
+	pendingBatch          []events.Event
+	batchFirstAt          time.Time
+	batchLastAt           time.Time
+	batchSalience         float64
+	proactiveWakes        []time.Time
+	proactiveGeneralPings []time.Time
+
+	inboxMu       sync.RWMutex
+	inboxStatus   InboxStatus
+	opSecretCache map[string]opSecretCacheEntry
+	inboxReloadCh chan struct{}
+	inboxHTTP     *http.Client
+	pullMu        sync.Mutex
+	pullLastRun   map[string]time.Time
+
+	discordMu             sync.RWMutex
+	discordSyncMu         sync.Mutex
+	discordConnected      bool
+	discordBotUserID      string
+	discordCategoryID     string
+	discordAPIBase        string
+	discordGatewayURL     string
+	discordMaxUploadBytes int64
+	discordReloadCh       chan struct{}
+
+	notifyCh                    chan struct{}
+	localSem                    chan struct{}
+	archiveMu                   sync.Mutex
+	archiveRun                  bool
+	titleMu                     sync.Mutex
+	titleRefining               map[string]bool
+	geoMu                       sync.Mutex
+	geoCache                    map[string]geoCacheEntry
+	runMu                       sync.Mutex
+	activeRuns                  map[string]*activeRunEntry
+	activeMCPMu                 sync.RWMutex
+	activeMCP                   map[string]map[string]bool
+	codeAprMu                   sync.Mutex
+	codeAprWaiters              map[string]chan codeApprovalDecision
+	codeApprovalTimeoutOverride time.Duration
+	maxToolRoundsOverride       int
+	maxRunRestartsOverride      int
+	credHTTPClient              *http.Client
+	wg                          sync.WaitGroup
+
+	trustedMu       sync.RWMutex
+	trustedDeviceFn func(string) bool
+}
+
+type codeApprovalDecision struct {
+	Approved bool
+	Scope    string
+	Choice   string
+	Note     string
+}
+
+// Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
+func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, error) {
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	vaultRoot := ResolveVaultRoot(cfg.VaultPath, defaultVaultDir)
+	if _, err := OpenVault(vaultRoot); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	opTokenPath := ""
+	stateRoot := filepath.Dir(defaultVaultDir)
+	if configPath != "" {
+		stateRoot = filepath.Dir(configPath)
+		opTokenPath = filepath.Join(stateRoot, "op-service-account.token")
+	}
+	opReader := NewOPReader(opTokenPath)
+	mcpMgr := NewMCPManager(cfg.MCPServers, opReader)
+	mcpMgr.SetOAuthStore(store)
+	e := &Engine{
+		store:               store,
+		configPath:          configPath,
+		stateRoot:           stateRoot,
+		opTokenPath:         opTokenPath,
+		vaultDir:            defaultVaultDir,
+		filesDir:            filepath.Join(stateRoot, "assistant-files"),
+		deps:                deps,
+		llm:                 newOpenRouterClient(),
+		mcp:                 mcpMgr,
+		skills:              NewSkillRegistry(),
+		sandbox:             NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
+		hostExec:            NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
+		transcriber:         NewLocalWhisperTranscriber(),
+		opReader:            opReader,
+		cfg:                 cfg,
+		observedMaxID:       make(map[string]int64),
+		subscribers:         make(map[chan StreamEvent]struct{}),
+		lastEscalate:        make(map[string]time.Time),
+		waitingAlerted:      make(map[string]string),
+		certAlerted:         make(map[string]string),
+		lastImmediateBySub:  make(map[string]time.Time),
+		lastHandoffAt:       make(map[string]time.Time),
+		notifyJobRecentEval: make(map[string]time.Time),
+		opSecretCache:       make(map[string]opSecretCacheEntry),
+		inboxReloadCh:       make(chan struct{}, 1),
+		pullLastRun:         make(map[string]time.Time),
+		discordReloadCh:     make(chan struct{}, 1),
+		notifyCh:            make(chan struct{}, 1),
+		localSem:            make(chan struct{}, maxConcurrentLocalCompute),
+		titleRefining:       make(map[string]bool),
+		activeRuns:          make(map[string]*activeRunEntry),
+		activeMCP:           make(map[string]map[string]bool),
+		codeAprWaiters:      make(map[string]chan codeApprovalDecision),
+		receiptWaiters:      make(map[string][]chan struct{}),
+	}
+	e.llm.acquireLocal = e.acquireLocalCompute
+	return e, nil
+}
+
+// Start launches the inbox worker, event bus router, 30s scheduler, and optional Discord gateway.
+func (e *Engine) Start(parent context.Context) {
+	e.cfgMu.Lock()
+	if e.cancel != nil {
+		e.cfgMu.Unlock()
+		return
+	}
+	_, _ = e.store.RecoverRunningInbox()
+	ctx, cancel := context.WithCancel(parent)
+	e.cancel = cancel
+	e.stopCh = make(chan struct{})
+	e.stopped = false
+	e.wg.Add(5)
+	e.cfgMu.Unlock()
+
+	go e.runWorker(ctx)
+	go e.runEventRouter(ctx)
+	go e.runScheduler(ctx)
+	go e.runDiscordGateway(ctx)
+	go e.runInboxPoller(ctx)
+}
+
+func (e *Engine) trackWG(fn func()) {
+	e.cfgMu.RLock()
+	if e.stopped {
+		e.cfgMu.RUnlock()
+		return
+	}
+	e.wg.Add(1)
+	e.cfgMu.RUnlock()
+	go func() {
+		defer e.wg.Done()
+		fn()
+	}()
+}
+
+func (e *Engine) spawnBG(fallbackCtx context.Context, timeout time.Duration, fn func(context.Context)) {
+	e.cfgMu.RLock()
+	if e.stopped {
+		e.cfgMu.RUnlock()
+		return
+	}
+	stopCh := e.stopCh
+	e.wg.Add(1)
+	e.cfgMu.RUnlock()
+
+	base := context.WithoutCancel(fallbackCtx)
+	var bgCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		bgCtx, cancel = context.WithTimeout(base, timeout)
+	} else {
+		bgCtx, cancel = context.WithCancel(base)
+	}
+	var watchWG sync.WaitGroup
+	if stopCh != nil {
+		watchWG.Go(func() {
+			select {
+			case <-stopCh:
+				cancel()
+			case <-bgCtx.Done():
+			}
+		})
+	}
+	go func() {
+		defer e.wg.Done()
+		defer watchWG.Wait()
+		defer cancel()
+		fn(bgCtx)
+	}()
+}
+
+// Stop stops background goroutines and waits for them to exit.
+func (e *Engine) Stop() {
+	e.cfgMu.Lock()
+	e.stopped = true
+	cancel := e.cancel
+	e.cancel = nil
+	stopCh := e.stopCh
+	e.stopCh = nil
+	e.cfgMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	e.wg.Wait()
+	if e.mcp != nil {
+		e.mcp.Close()
+	}
+	if e.sandbox != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		e.sandbox.Close(stopCtx)
+	}
+}
+
+// Close stops workers and closes assistant.db.
+func (e *Engine) Close() error {
+	e.Stop()
+	if e.store != nil {
+		return e.store.Close()
+	}
+	return nil
+}
+
+func (e *Engine) isStopping() bool {
+	if e == nil {
+		return false
+	}
+	e.cfgMu.RLock()
+	stopped := e.stopped
+	e.cfgMu.RUnlock()
+	return stopped
+}
+
+// Store exposes the backing Store for HTTP/CLI reads.
+func (e *Engine) Store() *Store { return e.store }
+
+// Vault returns the active path-jailed Vault instance.
+func (e *Engine) Vault() (*Vault, error) { return e.vault() }
+
+func (e *Engine) vault() (*Vault, error) {
+	cfg := e.Config()
+	return OpenVault(ResolveVaultRoot(cfg.VaultPath, e.vaultDir))
+}
+
+// ResolveVault opens either the primary "agent" vault (default) or a mounted extra vault without scaffolding it.
+func (e *Engine) ResolveVault(name string) (*Vault, VaultMount, error) {
+	cfg := e.Config()
+	target := strings.ToLower(strings.TrimSpace(name))
+	if target == "" || target == PrimaryVaultName {
+		v, err := e.vault()
+		if err != nil {
+			return nil, VaultMount{}, err
+		}
+		return v, VaultMount{
+			Name:          PrimaryVaultName,
+			Path:          v.Root,
+			AutoWriteDirs: append([]string(nil), cfg.AutoWriteDirs...),
+		}, nil
+	}
+	for _, m := range cfg.ExtraVaults {
+		if m.Name == target {
+			resolved := ResolveVaultRoot(m.Path, "")
+			v, err := OpenVaultNoScaffold(resolved)
+			if err != nil {
+				return nil, VaultMount{}, err
+			}
+			return v, VaultMount{
+				Name:          m.Name,
+				Path:          v.Root,
+				ReadOnly:      m.ReadOnly,
+				AutoWriteDirs: append([]string(nil), m.AutoWriteDirs...),
+			}, nil
+		}
+	}
+	return nil, VaultMount{}, newErr(fmt.Sprintf("unknown vault %q", name), http.StatusNotFound)
+}
+
+// SearchVaults searches Markdown notes across a specific vault or all mounted vaults ("all" or empty).
+func (e *Engine) SearchVaults(vaultName, query string, limit int) ([]VaultSearchHit, error) {
+	return e.SearchVaultsContext(context.Background(), vaultName, query, limit)
+}
+
+// SearchVaultsContext searches Markdown notes with caller context across one or all mounted vaults.
+func (e *Engine) SearchVaultsContext(ctx context.Context, vaultName, query string, limit int) ([]VaultSearchHit, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	target := strings.ToLower(strings.TrimSpace(vaultName))
+	if target != "" && target != "all" {
+		v, mount, err := e.ResolveVault(target)
+		if err != nil {
+			return nil, err
+		}
+		idxCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		e.maybeSyncVaultIndex(idxCtx, mount.Name)
+		hits, iErr := e.SearchVaultIndex(idxCtx, mount.Name, query, limit, e.Config().Embeddings)
+		cancel()
+		if iErr == nil && len(hits) > 0 {
+			return hits, nil
+		}
+		hits, err = v.Search(query, limit)
+		if err != nil {
+			return nil, err
+		}
+		for i := range hits {
+			hits[i].Vault = mount.Name
+		}
+		return hits, nil
+	}
+	idxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	e.maybeSyncVaultIndex(idxCtx, "all")
+	idxHits, iErr := e.SearchVaultIndex(idxCtx, "all", query, limit, e.Config().Embeddings)
+	cancel()
+	if iErr == nil && len(idxHits) > 0 {
+		return idxHits, nil
+	}
+	var out []VaultSearchHit
+	if pv, err := e.vault(); err == nil {
+		if hits, sErr := pv.Search(query, limit); sErr == nil {
+			for i := range hits {
+				hits[i].Vault = PrimaryVaultName
+			}
+			out = append(out, hits...)
+		}
+	}
+	for _, m := range e.Config().ExtraVaults {
+		if len(out) >= limit {
+			break
+		}
+		v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, ""))
+		if err != nil {
+			continue
+		}
+		hits, sErr := v.Search(query, limit-len(out))
+		if sErr != nil {
+			continue
+		}
+		for i := range hits {
+			hits[i].Vault = m.Name
+		}
+		out = append(out, hits...)
+	}
+	return out, nil
+}
+
+// ListVaultFiles lists files across a specific mounted vault or all mounted vaults ("all" or empty).
+func (e *Engine) ListVaultFiles(vaultName, query string, limit int) ([]VaultFileInfo, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	target := strings.ToLower(strings.TrimSpace(vaultName))
+	if target != "" && target != "all" {
+		v, mount, err := e.ResolveVault(target)
+		if err != nil {
+			return nil, err
+		}
+		files, err := v.ListFiles(query, limit)
+		if err != nil {
+			return nil, err
+		}
+		for i := range files {
+			files[i].Vault = mount.Name
+		}
+		return files, nil
+	}
+	var out []VaultFileInfo
+	if pv, err := e.vault(); err == nil {
+		if files, lErr := pv.ListFiles(query, limit); lErr == nil {
+			for i := range files {
+				files[i].Vault = PrimaryVaultName
+			}
+			out = append(out, files...)
+		}
+	}
+	for _, m := range e.Config().ExtraVaults {
+		v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, ""))
+		if err != nil {
+			continue
+		}
+		files, lErr := v.ListFiles(query, limit)
+		if lErr != nil {
+			continue
+		}
+		for i := range files {
+			files[i].Vault = m.Name
+		}
+		out = append(out, files...)
+	}
+	slices.SortFunc(out, func(a, b VaultFileInfo) int {
+		if a.ModTimeNs != b.ModTimeNs {
+			return cmp.Compare(b.ModTimeNs, a.ModTimeNs)
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// Subscribe registers an SSE subscriber channel.
+func (e *Engine) Subscribe() chan StreamEvent {
+	ch := make(chan StreamEvent, 64)
+	e.subMu.Lock()
+	e.subscribers[ch] = struct{}{}
+	e.subMu.Unlock()
+	return ch
+}
+
+// Unsubscribe removes an SSE subscriber channel.
+func (e *Engine) Unsubscribe(ch chan StreamEvent) {
+	e.subMu.Lock()
+	delete(e.subscribers, ch)
+	e.subMu.Unlock()
+}
+
+func (e *Engine) hasSubscribers() bool {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	return len(e.subscribers) > 0
+}
+
+// RecordWebPresence tracks whether an authenticated Fleet Console tab is actively visible.
+func (e *Engine) RecordWebPresence(visible bool, channelID string) {
+	e.RecordWebPresenceDetail(visible, visible, "", channelID, "")
+}
+
+// RecordWebPresenceDetail tracks Fleet Console tab visibility, user activity, route, channel, and focused topic.
+func (e *Engine) RecordWebPresenceDetail(visible, active bool, route, channelID, topicID string) {
+	if e == nil {
+		return
+	}
+	e.presenceMu.Lock()
+	e.webPresenceSeen = true
+	if visible {
+		e.webLastVisibleAt = time.Now()
+		e.webPresenceActive = active
+		e.webVisibleRoute = strings.ToLower(strings.TrimSpace(route))
+		e.webVisibleChannel = strings.TrimSpace(channelID)
+		e.webVisibleTopic = strings.TrimSpace(topicID)
+	} else {
+		e.webLastVisibleAt = time.Time{}
+		e.webPresenceActive = false
+		e.webVisibleRoute = ""
+		e.webVisibleChannel = ""
+		e.webVisibleTopic = ""
+	}
+	e.presenceMu.Unlock()
+}
+
+// IsWebUserViewing reports whether an open Fleet Console tab was recently reported visible and active.
+func (e *Engine) IsWebUserViewing(now time.Time) bool {
+	if e == nil || !e.hasSubscribers() {
+		return false
+	}
+	e.presenceMu.Lock()
+	seen := e.webPresenceSeen
+	active := e.webPresenceActive
+	last := e.webLastVisibleAt
+	e.presenceMu.Unlock()
+	if !seen {
+		return true
+	}
+	return active && !last.IsZero() && now.Sub(last) <= webPresenceTTLSeconds*time.Second
+}
+
+// SetTrustedDeviceFunc registers a callback reporting whether device is an active admin/lighthouse node.
+func (e *Engine) SetTrustedDeviceFunc(fn func(string) bool) {
+	if e == nil {
+		return
+	}
+	e.trustedMu.Lock()
+	e.trustedDeviceFn = fn
+	e.trustedMu.Unlock()
+}
+
+func (e *Engine) isTrustedDevice(device string) (known bool, trusted bool) {
+	if e == nil {
+		return false, false
+	}
+	e.trustedMu.RLock()
+	fn := e.trustedDeviceFn
+	e.trustedMu.RUnlock()
+	if fn == nil {
+		return false, false
+	}
+	return true, fn(device)
+}
+
+// PublishSessionProgress broadcasts a zero-token live session progress snapshot to SSE subscribers.
+func (e *Engine) PublishSessionProgress(sess any) {
+	if e == nil || sess == nil {
+		return
+	}
+	e.publishEvent(StreamEvent{
+		Type: "session_progress",
+		Data: sess,
+	})
+}
+
+func (e *Engine) publishEvent(ev StreamEvent) {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	for ch := range e.subscribers {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (e *Engine) notify() {
+	select {
+	case e.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+// EnqueueUserMessage stores a user message, queues a wakeup, and wakes the worker.
+func (e *Engine) EnqueueUserMessage(channelID, content, modelOverride string) (Message, InboxEvent, error) {
+	return e.EnqueueUserMessageWithOptions(channelID, content, modelOverride, nil, false)
+}
+
+// EnqueueExternalMessage idempotently ingests a user message from an external bridge (e.g. Discord).
+func (e *Engine) EnqueueExternalMessage(channelID, content, source, externalID string, fileIDs []string) (Message, InboxEvent, bool, error) {
+	return e.EnqueueExternalMessageReply(channelID, content, source, externalID, fileIDs, 0)
+}
+
+// EnqueueExternalMessageReply idempotently ingests an external message with an optional parent replyToID.
+func (e *Engine) EnqueueExternalMessageReply(channelID, content, source, externalID string, fileIDs []string, replyToID int64) (Message, InboxEvent, bool, error) {
+	return e.enqueueMessageInternal(channelID, content, UserMessageOptions{
+		FileIDs:    fileIDs,
+		Source:     source,
+		ExternalID: externalID,
+		ReplyToID:  replyToID,
+	})
+}
+
+// EnqueueUserMessageWithFiles stores a user message with optional uploaded file attachments and wakes the worker.
+func (e *Engine) EnqueueUserMessageWithFiles(channelID, content, modelOverride string, fileIDs []string) (Message, InboxEvent, error) {
+	return e.EnqueueUserMessageWithOptions(channelID, content, modelOverride, fileIDs, false)
+}
+
+// EnqueueUserMessageWithOptions stores a user message with optional attachments and per-turn auto-approve override.
+func (e *Engine) EnqueueUserMessageWithOptions(channelID, content, modelOverride string, fileIDs []string, autoApprove bool) (Message, InboxEvent, error) {
+	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, UserMessageOptions{
+		ModelOverride: modelOverride,
+		FileIDs:       fileIDs,
+		AutoApprove:   autoApprove,
+		Source:        "web",
+	})
+	return msg, ev, err
+}
+
+// EnqueueUserMessageWithTopic stores a user message with explicit topic, reply, or new-topic options.
+func (e *Engine) EnqueueUserMessageWithTopic(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, error) {
+	if strings.TrimSpace(opts.Source) == "" {
+		opts.Source = "web"
+	}
+	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, opts)
+	return msg, ev, err
+}
+
+func (e *Engine) buildAttachmentWidgets(channelID string, cleanIDs []string, content string) ([]WidgetPayload, string, error) {
+	if len(cleanIDs) == 0 {
+		return nil, content, nil
+	}
+	entries := make([]any, 0, len(cleanIDs))
+	for _, id := range cleanIDs {
+		f, fErr := e.store.GetFile(id)
+		if fErr != nil {
+			return nil, content, fErr
+		}
+		if f.ChannelID != channelID {
+			return nil, content, newErr(fmt.Sprintf("file %q belongs to channel #%s", id, f.ChannelID), http.StatusBadRequest)
+		}
+		entries = append(entries, fileWidgetEntry(*f))
+	}
+	widgets := []WidgetPayload{{
+		Kind: "files",
+		Data: map[string]any{"files": entries},
+	}}
+	if content == "" {
+		content = "Please inspect the attached file(s)."
+	}
+	return widgets, content, nil
+}
+
+func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessageOptions) (string, string, []string, error) {
+	if ch.ID == "events" {
+		return "", content, nil, nil
+	}
+	allTopics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
+	slugAliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
+	parsed := parseTopicInputWithAliases(content, allTopics, slugAliases, e.Config().Models.Aliases)
+	content = parsed.CleanedText
+	referencedIDs := parsed.ReferencedIDs
+	replyToID := opts.ReplyToID
+
+	switch {
+	case strings.TrimSpace(opts.TopicID) != "":
+		top, err := e.store.GetTopic(opts.TopicID)
+		if err != nil {
+			return "", content, referencedIDs, err
+		}
+		if top.ChannelID != ch.ID {
+			return "", content, referencedIDs, newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
+		}
+		_ = e.store.TouchTopic(top.ID, "", true)
+		return top.ID, content, referencedIDs, nil
+	case replyToID > 0:
+		parent, err := e.store.GetMessageByID(replyToID)
+		if err != nil {
+			return "", content, referencedIDs, err
+		}
+		if parent.ChannelID != ch.ID {
+			return "", content, referencedIDs, newErr(fmt.Sprintf("reply target message %d belongs to #%s", replyToID, parent.ChannelID), http.StatusBadRequest)
+		}
+		if parent.TopicID != "" {
+			_ = e.store.TouchTopic(parent.TopicID, "", true)
+			return parent.TopicID, content, referencedIDs, nil
+		}
+		if created, cErr := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        makeInitialTopicTitle(parent.Content, e.Config().Models.Aliases),
+			Summary:      truncateText(parent.Content, 160),
+			Model:        strings.TrimSpace(opts.ModelOverride),
+			Status:       TopicStatusOngoing,
+		}); cErr == nil {
+			_ = e.store.SetMessageTopic(parent.ID, created.ID)
+			return created.ID, content, referencedIDs, nil
+		}
+		return "", content, referencedIDs, nil
+	case parsed.TargetTopic != nil:
+		_ = e.store.TouchTopic(parsed.TargetTopic.ID, "", true)
+		return parsed.TargetTopic.ID, content, referencedIDs, nil
+	case opts.ForceNewTopic || parsed.ForceNew:
+		created, err := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        makeInitialTopicTitle(content, e.Config().Models.Aliases),
+			Summary:      truncateText(content, 160),
+			Model:        strings.TrimSpace(opts.ModelOverride),
+			Status:       TopicStatusOngoing,
+		})
+		if err != nil {
+			return "", content, referencedIDs, err
+		}
+		return created.ID, content, referencedIDs, nil
+	default:
+		return "", content, referencedIDs, nil
+	}
+}
+
+func normalizeSandboxMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "", nil
+	case "force", "off":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", newErr(fmt.Sprintf("invalid sandbox_mode %q (expected auto, force, or off)", raw), http.StatusBadRequest)
+	}
+}
+
+func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, bool, error) {
+	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
+	content = strings.TrimSpace(content)
+	sandboxMode, sbErr := normalizeSandboxMode(opts.SandboxMode)
+	if sbErr != nil {
+		return Message{}, InboxEvent{}, false, sbErr
+	}
+	source := cmp.Or(strings.TrimSpace(opts.Source), "web")
+	externalID := strings.TrimSpace(opts.ExternalID)
+	cleanIDs := normalizeStringListOrdered(opts.FileIDs)
+	if content == "" && len(cleanIDs) == 0 {
+		return Message{}, InboxEvent{}, false, newErr("message content is required", http.StatusBadRequest)
+	}
+	if externalID != "" && e.store.HasExternalMessage(source, externalID) {
+		return Message{}, InboxEvent{}, false, nil
+	}
+	ch, err := e.store.GetChannel(channelID)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+	widgets, content, err := e.buildAttachmentWidgets(channelID, cleanIDs, content)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+
+	replyToID := opts.ReplyToID
+	topicID, content, referencedIDs, err := e.resolveEnqueueTopic(ch, content, opts)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+
+	msg, err := e.store.AppendMessage(Message{
+		ChannelID:    channelID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		ReplyToID:    replyToID,
+		Role:         "user",
+		Content:      content,
+		Widgets:      widgets,
+		Source:       source,
+		ExternalID:   externalID,
+	})
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+	if err := e.attachMessageFiles(channelID, topicID, msg.ID, cleanIDs); err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+	if topicID != "" {
+		_ = e.store.TouchTopic(topicID, truncateText(content, 160), true)
+		e.clearTopicNeedsUser(topicID)
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
+	}
+	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, TopicID: topicID, Data: msg})
+	e.recordImplicitEnqueueReadReceipt(channelID, topicID, source, replyToID, msg.ID)
+	if topicID != "" {
+		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, topicID, FrontierEscalationTool)
+	} else {
+		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, "", FrontierEscalationTool)
+	}
+
+	dedupe := ""
+	if externalID != "" {
+		dedupe = source + ":" + externalID
+	}
+	payload := map[string]any{
+		"message_id": msg.ID,
+		"content":    content,
+		"source":     source,
+	}
+	if externalID != "" {
+		payload["external_id"] = externalID
+	}
+	if len(cleanIDs) > 0 {
+		payload["file_ids"] = cleanIDs
+	}
+	if opts.AutoApprove {
+		payload["auto_approve"] = true
+	}
+	if sandboxMode != "" {
+		payload["sandbox_mode"] = sandboxMode
+	}
+	if replyToID > 0 {
+		payload["reply_to_id"] = replyToID
+	}
+	if len(referencedIDs) > 0 {
+		payload["referenced_topic_ids"] = referencedIDs
+	}
+	if cc := e.sanitizeClientContextForPayload(opts.ClientContext); cc != nil {
+		payload["client_context"] = cc
+	}
+	ev, _, err := e.store.EnqueueInboxTopic(channelID, topicID, "chat", dedupe, payload, opts.ModelOverride)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+	e.notify()
+	return msg, ev, true, nil
+}
+
+func (e *Engine) attachMessageFiles(channelID, topicID string, msgID int64, fileIDs []string) error {
+	if err := e.store.AttachFilesToMessage(channelID, msgID, fileIDs); err != nil {
+		return err
+	}
+	if topicID != "" && len(fileIDs) > 0 {
+		_ = e.store.AssignSandboxFilesTopicByFileIDs(channelID, fileIDs, topicID)
+	}
+	return nil
+}
+
+func normalizeStringListOrdered(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	var out []string
+	for _, raw := range items {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func (e *Engine) registerCodeApprovalWaiter(approvalID string) <-chan codeApprovalDecision {
+	ch := make(chan codeApprovalDecision, 1)
+	e.codeAprMu.Lock()
+	if e.codeAprWaiters == nil {
+		e.codeAprWaiters = make(map[string]chan codeApprovalDecision)
+	}
+	e.codeAprWaiters[approvalID] = ch
+	e.codeAprMu.Unlock()
+	return ch
+}
+
+func (e *Engine) unregisterCodeApprovalWaiter(approvalID string) {
+	e.codeAprMu.Lock()
+	delete(e.codeAprWaiters, approvalID)
+	e.codeAprMu.Unlock()
+}
+
+func (e *Engine) deliverCodeApprovalDecision(approvalID string, dec codeApprovalDecision) bool {
+	e.codeAprMu.Lock()
+	ch, ok := e.codeAprWaiters[approvalID]
+	if ok {
+		delete(e.codeAprWaiters, approvalID)
+	}
+	e.codeAprMu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- dec:
+	default:
+	}
+	return true
+}
+
+// DecideApproval resolves a pending HITL approval and queues worker resumption.
+func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval, error) {
+	return e.DecideApprovalWithScope(id, approve, "", note)
+}
+
+// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once" or "topic") or elicitation choice.
+func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
+	rawChoice := strings.TrimSpace(scope)
+	cleanScope := strings.ToLower(rawChoice)
+	if cleanScope != "topic" {
+		cleanScope = "once"
+	}
+	storedNote := strings.TrimSpace(note)
+	if storedNote == "" {
+		if approve && cleanScope == "topic" {
+			storedNote = "scope:topic"
+		} else if rawChoice != "" && cleanScope != "once" && cleanScope != "topic" {
+			storedNote = "choice:" + rawChoice
+		}
+	}
+	apr, err := e.store.DecideApproval(id, approve, storedNote)
+	if err != nil {
+		return Approval{}, err
+	}
+	receiptSource := "web"
+	if strings.Contains(strings.ToLower(storedNote), "discord") {
+		receiptSource = "discord"
+	}
+	_, _ = e.RecordReadReceipt(ReadReceiptInput{
+		Source:      receiptSource,
+		ChannelID:   apr.ChannelID,
+		TopicID:     apr.TopicID,
+		ApprovalIDs: []string{apr.ID},
+	})
+	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	e.PublishAttentionUpdated("approval", "", "")
+	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
+		Approved: approve,
+		Scope:    cleanScope,
+		Choice:   rawChoice,
+		Note:     storedNote,
+	}) {
+		return apr, nil
+	}
+	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, map[string]any{
+		"approval_id": apr.ID,
+		"approved":    approve,
+		"scope":       cleanScope,
+		"choice":      rawChoice,
+	}, "")
+	if err != nil {
+		return Approval{}, err
+	}
+	e.notify()
+	return apr, nil
+}
+
+func (e *Engine) cancelPendingApprovals(aprs []Approval, note string) {
+	if e == nil || len(aprs) == 0 {
+		return
+	}
+	for _, apr := range aprs {
+		e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
+			Approved: false,
+			Note:     note,
+		})
+		e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	}
+	e.PublishAttentionUpdated("approval", "", "")
+}
+
+// ActiveFrontierGrant returns the currently valid frontier topic grant for channelID, if any.
+func (e *Engine) ActiveFrontierGrant(channelID string) *FrontierGrant {
+	return e.ActiveTopicFrontierGrant(channelID, "")
+}
+
+// ActiveTopicFrontierGrant returns the currently valid frontier topic grant for (channelID, topicID), if any.
+func (e *Engine) ActiveTopicFrontierGrant(channelID, topicID string) *FrontierGrant {
+	ch, err := e.store.GetChannel(cmp.Or(strings.TrimSpace(channelID), "general"))
+	if err != nil {
+		return nil
+	}
+	g, err := e.store.GetActiveTopicFrontierGrant(ch.ID, topicID, ch.ContextEpoch, time.Now().UTC())
+	if err != nil {
+		return nil
+	}
+	return g
+}
+
+// RevokeFrontierGrant clears any active frontier topic grants on channelID and notifies SSE clients.
+func (e *Engine) RevokeFrontierGrant(channelID string) error {
+	return e.RevokeTopicFrontierGrant(channelID, "")
+}
+
+// RevokeTopicFrontierGrant clears the frontier grant for (channelID, topicID) (or all in channelID if topicID is empty).
+func (e *Engine) RevokeTopicFrontierGrant(channelID, topicID string) error {
+	clean := cmp.Or(strings.TrimSpace(channelID), "general")
+	if err := e.store.DeleteTopicFrontierGrant(clean, topicID); err != nil {
+		return err
+	}
+	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: clean, TopicID: strings.TrimSpace(topicID)})
+	return nil
+}
+
+// RetryWithFrontier re-runs a borderline prompt directly on the configured frontier model, optionally granting the topic.
+func (e *Engine) RetryWithFrontier(channelID string, replaceMsgID int64, prompt string, grantTopic bool) (InboxEvent, error) {
+	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return InboxEvent{}, newErr("prompt is required", http.StatusBadRequest)
+	}
+	ch, err := e.store.GetChannel(channelID)
+	if err != nil {
+		return InboxEvent{}, err
+	}
+	var topicID string
+	var replyToID int64
+	if replaceMsgID > 0 {
+		if orig, mErr := e.store.GetMessageByID(replaceMsgID); mErr == nil && orig != nil && orig.ChannelID == ch.ID {
+			topicID = orig.TopicID
+			replyToID = orig.ReplyToID
+		}
+	}
+	_ = e.store.CancelPendingTopicApprovalsByTool(ch.ID, topicID, FrontierEscalationTool)
+	cfg := e.Config()
+	if grantTopic {
+		exp := time.Now().UTC().Add(time.Duration(cfg.Routing.GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
+		if _, gErr := e.store.UpsertFrontierGrant(FrontierGrant{
+			ChannelID:    ch.ID,
+			TopicID:      topicID,
+			ContextEpoch: ch.ContextEpoch,
+			TopicSummary: truncateText(prompt, 160),
+			TurnsUsed:    0,
+			MaxTurns:     cfg.Routing.GrantMaxTurns,
+			CostUSD:      0,
+			MaxCostUSD:   cfg.Routing.GrantMaxCostUSD,
+			ExpiresAt:    exp,
+		}); gErr != nil {
+			return InboxEvent{}, gErr
+		}
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID, TopicID: topicID})
+	}
+	payload := map[string]any{
+		"content":              prompt,
+		"retry_replace_msg_id": replaceMsgID,
+		"use_grant":            grantTopic,
+	}
+	if replyToID > 0 {
+		payload["reply_to_id"] = replyToID
+	}
+	ev, _, err := e.store.EnqueueInboxTopic(ch.ID, topicID, "chat", "", payload, cfg.Models.Frontier)
+	if err != nil {
+		return InboxEvent{}, err
+	}
+	e.notify()
+	return ev, nil
+}
+
+// UpsertChannel creates or updates a Fleet channel and triggers Discord auto-sync if needed.
+func (e *Engine) UpsertChannel(ctx context.Context, id, title, description, model string) (Channel, error) {
+	ch, err := e.store.UpsertChannel(id, title, description, model)
+	if err != nil {
+		return Channel{}, err
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "channels_updated",
+		ChannelID: ch.ID,
+		Data:      map[string]any{"channel": ch},
+	})
+	d := e.Config().Discord
+	if d.Enabled && (d.AutoSyncChannels == nil || *d.AutoSyncChannels) && d.Channels[ch.ID] == "" {
+		e.spawnBG(ctx, 10*time.Second, func(syncCtx context.Context) {
+			_, _ = e.SyncDiscordChannels(syncCtx)
+		})
+	}
+	return ch, nil
+}
+
+// ResetChannel starts a fresh context epoch and optionally clears channel message history,
+// leaving long-term Vault Observational Memory and Fleet shared memory untouched.
+func (e *Engine) ResetChannel(id string, clearHistory bool) (Channel, error) {
+	return e.resetChannelInternal(context.Background(), id, clearHistory, "web")
+}
+
+func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHistory bool, origin string) (Channel, error) {
+	_, _, _ = e.CancelChannelRun(id, true)
+	var pendingMsgs []Message
+	if msgs, err := e.store.ListUnobservedMessages(id, 200); err == nil {
+		pendingMsgs = msgs
+	}
+	ch, err := e.store.ResetChannelContext(id, clearHistory)
+	if err != nil {
+		return Channel{}, err
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "channel_reset",
+		ChannelID: ch.ID,
+		Data:      map[string]any{"channel": ch, "cleared": clearHistory},
+	})
+	e.publishEvent(StreamEvent{
+		Type:      "attention_updated",
+		ChannelID: ch.ID,
+		Data:      map[string]any{"kind": "channel", "channel_id": ch.ID},
+	})
+	e.flushObserverOnReset(ctx, ch.ID, pendingMsgs, clearHistory)
+	e.clearActiveMCPServers(ch.ID, "")
+	if origin != "discord" {
+		cfg := e.Config()
+		if cfg.Discord.Enabled && cfg.Discord.Channels[ch.ID] != "" {
+			e.spawnBG(ctx, 15*time.Second, func(postCtx context.Context) {
+				e.postDiscordContextCleared(postCtx, cfg, ch, origin, clearHistory)
+			})
+		}
+	}
+	return ch, nil
+}
+
+func cloneActiveRun(r ActiveRun) ActiveRun {
+	r.ActiveTools = slices.Clone(r.ActiveTools)
+	r.Steps = slices.Clone(r.Steps)
+	r.Notes = slices.Clone(r.Notes)
+	return r
+}
+
+// ActiveRuns returns a sorted snapshot of all currently running topic/channel turns.
+func (e *Engine) ActiveRuns() []ActiveRun {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	if len(e.activeRuns) == 0 {
+		return []ActiveRun{}
+	}
+	out := make([]ActiveRun, 0, len(e.activeRuns))
+	for _, entry := range e.activeRuns {
+		out = append(out, cloneActiveRun(entry.ActiveRun))
+	}
+	slices.SortFunc(out, func(a, b ActiveRun) int {
+		if c := cmp.Compare(a.ChannelID, b.ChannelID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EventID, b.EventID)
+	})
+	return out
+}
+
+// ActiveRunsForChannel returns all currently running turns in channelID.
+func (e *Engine) ActiveRunsForChannel(channelID string) []ActiveRun {
+	clean := cmp.Or(strings.TrimSpace(channelID), "general")
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	var out []ActiveRun
+	for _, entry := range e.activeRuns {
+		if entry.ChannelID == clean {
+			out = append(out, cloneActiveRun(entry.ActiveRun))
+		}
+	}
+	slices.SortFunc(out, func(a, b ActiveRun) int {
+		return cmp.Compare(a.EventID, b.EventID)
+	})
+	return out
+}
+
+// ActiveRun returns a snapshot of the first currently running turn for channelID, or nil if idle.
+func (e *Engine) ActiveRun(channelID string) *ActiveRun {
+	runs := e.ActiveRunsForChannel(channelID)
+	if len(runs) == 0 {
+		return nil
+	}
+	cp := runs[0]
+	return &cp
+}
+
+// ActiveRunForTopic returns a snapshot of the currently running turn for (channelID, topicID), or nil if idle.
+func (e *Engine) ActiveRunForTopic(channelID, topicID string) *ActiveRun {
+	key := runKey(channelID, topicID)
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	entry, ok := e.activeRuns[key]
+	if !ok {
+		return nil
+	}
+	cp := cloneActiveRun(entry.ActiveRun)
+	return &cp
+}
+
+func (e *Engine) updateActiveRun(key string, fn func(*ActiveRun)) {
+	e.runMu.Lock()
+	if entry, ok := e.activeRuns[key]; ok {
+		fn(&entry.ActiveRun)
+	}
+	e.runMu.Unlock()
+}
+
+func (e *Engine) clearActiveRunByEvent(eventID int64) (string, bool) {
+	if eventID <= 0 {
+		return "", false
+	}
+	var finalTopicID string
+	var removed bool
+	e.runMu.Lock()
+	for k, cur := range e.activeRuns {
+		if cur.EventID == eventID {
+			finalTopicID = cur.TopicID
+			delete(e.activeRuns, k)
+			removed = true
+		}
+	}
+	e.runMu.Unlock()
+	return finalTopicID, removed
+}
+
+func (e *Engine) rekeyActiveRunByEvent(eventID int64, channelID, topicID, topicTitle, triggerPreview, phase string) {
+	if eventID <= 0 {
+		return
+	}
+	newKey := runKey(channelID, topicID)
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	var oldKey string
+	var entry *activeRunEntry
+	for k, cur := range e.activeRuns {
+		if cur.EventID == eventID {
+			oldKey = k
+			entry = cur
+			break
+		}
+	}
+	if entry == nil {
+		return
+	}
+	if topicID != "" {
+		entry.TopicID = topicID
+	}
+	if topicTitle != "" {
+		entry.TopicTitle = topicTitle
+	}
+	if triggerPreview != "" {
+		entry.TriggerPreview = triggerPreview
+	}
+	if phase != "" {
+		entry.Phase = phase
+	}
+	if oldKey != newKey {
+		delete(e.activeRuns, oldKey)
+		e.activeRuns[newKey] = entry
+	}
+}
+
+// CancelChannelRun cancels all active turns in channelID and optionally cancels queued inbox items.
+func (e *Engine) CancelChannelRun(channelID string, clearQueued bool) (bool, int64, error) {
+	return e.CancelTopicRun(channelID, "", clearQueued)
+}
+
+// CancelTopicRun cancels active turn(s) for topicID in channelID (or all turns in channelID if topicID is empty).
+func (e *Engine) CancelTopicRun(channelID, topicID string, clearQueued bool) (bool, int64, error) {
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	e.runMu.Lock()
+	var cancels []context.CancelFunc
+	if cleanTop != "" {
+		if entry, ok := e.activeRuns[runKey(cleanCh, cleanTop)]; ok && entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
+	} else {
+		for _, entry := range e.activeRuns {
+			if entry.ChannelID == cleanCh && entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
+			}
+		}
+	}
+	e.runMu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	ok := len(cancels) > 0
+	var cancelledQueued int64
+	if clearQueued {
+		var err error
+		cancelledQueued, err = e.store.CancelTopicQueuedInbox(cleanCh, cleanTop, "cancelled by user")
+		if err != nil {
+			return ok, 0, err
+		}
+	}
+	if ok || cancelledQueued > 0 {
+		e.publishEvent(StreamEvent{
+			Type:      "run_cancelled",
+			ChannelID: cleanCh,
+			TopicID:   cleanTop,
+			Data: map[string]any{
+				"topic_id":         cleanTop,
+				"cancelled_run":    ok,
+				"cancelled_queued": cancelledQueued,
+			},
+		})
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: cleanCh, TopicID: cleanTop})
+	}
+	return ok, cancelledQueued, nil
+}
+
+func (e *Engine) busyRunKeysSnapshot() (map[string]struct{}, int) {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	busy := make(map[string]struct{}, len(e.activeRuns))
+	for k := range e.activeRuns {
+		busy[k] = struct{}{}
+	}
+	return busy, len(e.activeRuns)
+}
+
+func (e *Engine) runWorker(ctx context.Context) {
+	defer e.wg.Done()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		busy, activeCount := e.busyRunKeysSnapshot()
+		if activeCount >= maxConcurrentWorkers {
+			e.waitWorkerWake(ctx)
+			continue
+		}
+		ev, err := e.store.ClaimNextInbox(busy)
+		if err != nil || ev == nil {
+			e.waitWorkerWake(ctx)
+			continue
+		}
+		e.launchInboxTurn(ctx, *ev)
+	}
+}
+
+func (e *Engine) waitWorkerWake(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-e.notifyCh:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
+	turnCtx, turnCancel := context.WithCancel(parent)
+	initKey := runKey(ev.ChannelID, ev.TopicID)
+	topicTitle := ""
+	if ev.TopicID != "" {
+		if t, err := e.store.GetTopic(ev.TopicID); err == nil && t != nil {
+			topicTitle = t.Title
+		}
+	}
+	var triggerPayload map[string]any
+	_ = json.Unmarshal([]byte(ev.PayloadJSON), &triggerPayload)
+	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"))), 90)
+	e.runMu.Lock()
+	e.activeRuns[initKey] = &activeRunEntry{
+		EventID:        ev.ID,
+		ChannelID:      ev.ChannelID,
+		TopicID:        ev.TopicID,
+		TopicTitle:     topicTitle,
+		Source:         ev.Source,
+		TriggerPreview: triggerPreview,
+		Phase:          "routing",
+		MaxRounds:      e.effectiveMaxToolRounds(),
+		StartedAt:      registry.NowISO(),
+		cancel:         turnCancel,
+	}
+	e.runMu.Unlock()
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID})
+
+	e.wg.Go(func() {
+		defer func() {
+			turnCancel()
+			finalTopicID, removed := e.clearActiveRunByEvent(ev.ID)
+			if removed {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopicID})
+			}
+			e.notify()
+		}()
+
+		runErr := e.processInboxEvent(turnCtx, ev)
+		switch {
+		case errors.Is(runErr, errRequeuedForBusyTopic):
+			return
+		case runErr == nil || errors.Is(runErr, errSplitDispatched):
+			_ = e.store.FinishInbox(ev.ID, "done", "")
+		case parent.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)):
+			// Graceful daemon shutdown interrupted this turn: keep status='running'
+			// so RecoverRunningInbox() requeues and completes it on restart.
+			return
+		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
+			_ = e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user")
+			_ = e.store.FinishRunByInboxEvent(ev.ID, RunStatusCancelled)
+			e.publishEvent(StreamEvent{
+				Type:      "run_cancelled",
+				ChannelID: ev.ChannelID,
+				TopicID:   ev.TopicID,
+				Data:      map[string]any{"event_id": ev.ID, "topic_id": ev.TopicID},
+			})
+		default:
+			_ = e.store.FinishInbox(ev.ID, "failed", runErr.Error())
+			_ = e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed)
+			e.publishEvent(StreamEvent{
+				Type:      "error",
+				ChannelID: ev.ChannelID,
+				TopicID:   ev.TopicID,
+				Data:      map[string]string{"error": runErr.Error()},
+			})
+		}
+	})
+}
+
+func (e *Engine) runScheduler(ctx context.Context) {
+	defer e.wg.Done()
+	lastHeartbeat := time.Now().Add(-time.Hour)
+	lastObserverCheck := time.Now().Add(-observerCheckInterval)
+	var tickCount int
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			tickCount++
+			e.runSchedulerTick(ctx, now, tickCount, &lastHeartbeat, &lastObserverCheck)
+		}
+	}
+}
+
+// PruneSandboxWorkspaces removes sandbox /work/in and /work/out files older than the configured retention period.
+func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
+	if e.sandbox == nil {
+		return SandboxCleanupStats{}
+	}
+	days := effectiveSandboxRetentionDays(e.Config().Sandbox)
+	if days <= 0 {
+		return SandboxCleanupStats{}
+	}
+	stats, removed := e.sandbox.PruneOldFiles(now, time.Duration(days)*24*time.Hour, "")
+	for ch, rels := range removed {
+		_ = e.store.DeleteSandboxFileMeta(ch, rels...)
+	}
+	return stats
+}
+
+func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastHeartbeat, lastObserverCheck *time.Time) {
+	cfg := e.Config()
+	if e.sandbox != nil {
+		e.sandbox.ReapIdle(ctx, cfg.Sandbox.IdleMinutes)
+		if tickCount%120 == 2 {
+			e.PruneSandboxWorkspaces(now)
+		}
+	}
+	if tickCount%120 == 3 && e.store != nil {
+		stepCut := now.UTC().Add(-runStepRetention).Format(time.RFC3339)
+		runCut := now.UTC().Add(-runRowRetention).Format(time.RFC3339)
+		_, _ = e.store.PruneOldRuns(stepCut, runCut)
+	}
+	if tickCount%10 == 1 {
+		e.SyncAllVaultIndexes(ctx)
+	}
+	if !cfg.Enabled || (strings.TrimSpace(cfg.APIKey) == "" && strings.TrimSpace(cfg.APIKeyOPRef) == "" && !cfg.LocalLLM.Enabled) {
+		if e.deps != nil {
+			e.deps.SweepStaleAgents(now)
+		}
+		return
+	}
+	e.runEventSweeps(ctx, now, tickCount)
+	e.runPullSources(ctx, cfg.Events.Inbox, now)
+	e.FlushProactiveBatchIfReady(ctx, now, false)
+	e.dispatchDueTimers(now)
+	e.sweepNotifyJobs(ctx, now, tickCount)
+	e.dispatchDueNotifyJobs(now)
+	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
+		*lastObserverCheck = now
+		e.maybeScheduleIdleObserve(ctx, cfg, now)
+	}
+	if tickCount%4 == 0 {
+		e.maybeScheduleTopicAutoArchive(ctx, cfg, now)
+	}
+	e.maybeScheduleHeartbeatAndDigest(ctx, cfg, now, lastHeartbeat)
+}
+
+// UpsertTimer validates any topic binding, persists a scheduled timer, and broadcasts topic updates.
+func (e *Engine) UpsertTimer(t Timer) (Timer, error) {
+	if cleanTopic := strings.TrimSpace(t.TopicID); cleanTopic != "" {
+		top, err := e.store.GetTopic(cleanTopic)
+		if err != nil {
+			return Timer{}, err
+		}
+		if cleanCh := strings.TrimSpace(t.ChannelID); cleanCh != "" && cleanCh != top.ChannelID {
+			return Timer{}, newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
+		}
+		t.ChannelID = top.ChannelID
+		t.TopicID = top.ID
+	}
+	saved, err := e.store.UpsertTimer(t)
+	if err != nil {
+		return Timer{}, err
+	}
+	if saved.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: saved.ChannelID, TopicID: saved.TopicID})
+	}
+	return saved, nil
+}
+
+// DeleteTimer removes a scheduled timer by ID and updates any bound topic.
+func (e *Engine) DeleteTimer(id string) error {
+	tmr, _ := e.store.GetTimer(id)
+	if err := e.store.DeleteTimer(id); err != nil {
+		return err
+	}
+	if tmr != nil && tmr.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: tmr.ChannelID, TopicID: tmr.TopicID})
+	}
+	return nil
+}
+
+func (e *Engine) timerTopicValid(t Timer) bool {
+	if t.TopicID == "" {
+		return true
+	}
+	top, tErr := e.store.GetTopic(t.TopicID)
+	ch, cErr := e.store.GetChannel(t.ChannelID)
+	if tErr != nil || cErr != nil || top == nil || ch == nil {
+		return false
+	}
+	return top.ChannelID == ch.ID && top.ContextEpoch == ch.ContextEpoch && top.Status == TopicStatusOngoing
+}
+
+func buildTimerInboxPrompt(t Timer, now time.Time, finalRun bool) string {
+	runNum := t.RunCount + 1
+	runInfo := fmt.Sprintf("run %d", runNum)
+	if t.MaxRuns > 0 {
+		runInfo = fmt.Sprintf("run %d/%d", runNum, t.MaxRuns)
+	}
+	meta := []string{
+		fmt.Sprintf("Scheduled timer %q (id=%s, kind=%s, %s, now=%s)", t.Name, t.ID, t.ScheduleKind, runInfo, now.UTC().Format(time.RFC3339)),
+	}
+	if t.ExpiresAt != "" {
+		meta = append(meta, "expires_at="+t.ExpiresAt)
+	}
+	if finalRun && t.ScheduleKind != "once" {
+		meta = append(meta, "final_run=true (timer will auto-disable after this turn)")
+	}
+	var b strings.Builder
+	b.WriteString(strings.Join(meta, "; "))
+	b.WriteString("\nTask: ")
+	b.WriteString(t.Prompt)
+	b.WriteString("\nInstructions: ")
+	switch {
+	case t.ScheduleKind == "once":
+		b.WriteString("Execute the check/reminder and report concisely. Call `set_turn_alert(level=\"ping\", reason=\"...\")` if user attention is needed.")
+	case finalRun:
+		b.WriteString("This is the final scheduled run (run limit or TTL reached). Execute the check and report concisely; if the condition is still unmet, let the user know the scheduled check ended. Call `set_turn_alert(level=\"ping\", reason=\"...\")` if user attention is needed.")
+	case t.TopicID != "" || t.MaxRuns > 0 || t.ExpiresAt != "" || t.ScheduleKind == "interval":
+		fmt.Fprintf(&b, "If the condition is not yet met and nothing urgent changed, reply exact `%s` (suppressed silently). When the condition is met or needs user action, call `timer_cancel(id=%q)` to stop further checks, report concisely, and call `set_turn_alert(level=\"ping\", reason=\"...\")` if the user should be pinged.", SilentTurnToken, t.ID)
+	default:
+		fmt.Fprintf(&b, "Execute the scheduled task concisely, or reply exact `%s` if everything is routine.", SilentTurnToken)
+	}
+	return b.String()
+}
+
+func (e *Engine) dispatchDueTimers(now time.Time) {
+	nowISO := formatTimerUTC(now)
+	due, err := e.store.DueTimers(nowISO)
+	if err != nil {
+		return
+	}
+	for _, t := range due {
+		if (t.ExpiresAt != "" && nowISO > t.ExpiresAt) || (t.MaxRuns > 0 && t.RunCount >= t.MaxRuns) {
+			_ = e.store.DisableTimer(t.ID)
+			if t.TopicID != "" {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
+			}
+			continue
+		}
+		if !e.timerTopicValid(t) {
+			_ = e.store.DisableTimer(t.ID)
+			continue
+		}
+		_, keepGoing := nextTimerRunAfter(t, now)
+		finalRun := !keepGoing
+		dedupe := fmt.Sprintf("tmr:%s:%s", t.ID, nowISO)
+		payload := map[string]any{
+			"timer_id":   t.ID,
+			"timer_name": t.Name,
+			"prompt":     buildTimerInboxPrompt(t, now, finalRun),
+		}
+		if _, ins, qErr := e.store.EnqueueInboxTopic(t.ChannelID, t.TopicID, "timer", dedupe, payload, t.Model); qErr == nil && ins {
+			_ = e.store.MarkTimerRun(t, now)
+			if t.TopicID != "" && finalRun {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
+			}
+			e.notify()
+		}
+	}
+}
+
+func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config, now time.Time, lastHeartbeat *time.Time) {
+	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
+		*lastHeartbeat = now
+		if prompt, ok := e.buildHeartbeatChecklistPrompt(); ok {
+			dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
+			if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+				e.notify()
+			}
+		}
+	}
+	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
+		dedupe := "digest:" + slotKey
+		if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+			if maxDigestID > 0 {
+				_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID))
+			}
+			_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
+			e.notify()
+		}
+	}
+}
+
+func mergeTopicRefIDs(existing, autoRefs []string) []string {
+	if len(autoRefs) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(autoRefs))
+	out := make([]string, 0, min(3, len(existing)+len(autoRefs)))
+	for _, id := range existing {
+		if id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	for _, id := range autoRefs {
+		if len(out) >= 3 {
+			break
+		}
+		if id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) resolveChatOrNonChatTopic(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	ev InboxEvent,
+	payload map[string]any,
+	userText string,
+	msgID int64,
+) (resolvedID, resolvedTitle string, refs []string, pFrontier *float64, split bool) {
+	if ev.Source != "chat" {
+		if userText == "" {
+			return "", "", nil, nil, false
+		}
+		title := makeInitialTopicTitle(fmt.Sprintf("[%s] %s", ev.Source, userText), cfg.Models.Aliases)
+		if created, err := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        title,
+			Summary:      truncateText(userText, 160),
+			Status:       TopicStatusOngoing,
+		}); err == nil {
+			return created.ID, created.Title, nil, nil, false
+		}
+		return "", "", nil, nil, false
+	}
+
+	ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+	_, _, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
+	wantsFrontier := cfg.Routing.Mode != RoutingModeOff && strings.TrimSpace(ev.ModelOverride) == "" && strings.TrimSpace(ch.Model) == ""
+	allowCompound := msgID > 0 && int64Arg(payload, "reply_to_id") == 0
+	cls := e.classifyTurnWithTopics(ctx, cfg, ch, cleanText, ongoing, wantsFrontier, allowCompound)
+	if cls.IsCompoundSplit && allowCompound {
+		if e.dispatchCompoundSplit(ctx, cfg, ch, ev, payload, userText, msgID, ongoing) {
+			return "", "", nil, nil, true
+		}
+	}
+	resolvedID = cls.TopicID
+	if resolvedID != "" {
+		for _, t := range ongoing {
+			if t.ID == resolvedID {
+				resolvedTitle = t.Title
+				break
+			}
+		}
+		_ = e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true)
+		return resolvedID, resolvedTitle, cls.ReferencedTopicIDs, cls.FrontierProb, false
+	}
+	if created, err := e.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        makeInitialTopicTitle(userText, cfg.Models.Aliases),
+		Summary:      truncateText(cleanText, 160),
+		Model:        strings.TrimSpace(ev.ModelOverride),
+		Status:       TopicStatusOngoing,
+	}); err == nil {
+		return created.ID, created.Title, cls.ReferencedTopicIDs, cls.FrontierProb, false
+	}
+	return "", "", cls.ReferencedTopicIDs, cls.FrontierProb, false
+}
+
+func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Channel, ev InboxEvent, payload map[string]any, userText string, msgID int64) (string, []string, *float64, error) {
+	topicID := strings.TrimSpace(ev.TopicID)
+	if ch.ID == "events" || topicID != "" {
+		return topicID, nil, nil, nil
+	}
+	resolvedID, resolvedTitle, refs, pFrontier, split := e.resolveChatOrNonChatTopic(ctx, cfg, ch, ev, payload, userText, msgID)
+	if split {
+		return "", nil, nil, errSplitDispatched
+	}
+	if resolvedID == "" {
+		return "", refs, pFrontier, nil
+	}
+	if ev.Source == "chat" {
+		e.clearTopicNeedsUser(resolvedID)
+	}
+	if msgID > 0 {
+		_ = e.store.SetMessageTopic(msgID, resolvedID)
+	}
+	newKey := runKey(ch.ID, resolvedID)
+	e.runMu.Lock()
+	if existing, busy := e.activeRuns[newKey]; busy && existing.EventID != ev.ID {
+		if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
+			delete(e.activeRuns, ch.ID)
+		}
+		e.runMu.Unlock()
+		_ = e.store.RequeueInboxWithTopic(ev.ID, resolvedID)
+		if msgID > 0 {
+			e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
+		}
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
+		return "", nil, nil, errRequeuedForBusyTopic
+	}
+	if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
+		delete(e.activeRuns, ch.ID)
+		cur.TopicID = resolvedID
+		cur.TopicTitle = resolvedTitle
+		e.activeRuns[newKey] = cur
+	}
+	e.runMu.Unlock()
+	_ = e.store.SetInboxTopic(ev.ID, resolvedID)
+	if msgID > 0 {
+		e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
+	}
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
+	e.notify()
+	return resolvedID, refs, pFrontier, nil
+}
+
+func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText string, inboxID int64) int64 {
+	if source == "chat" || userText == "" {
+		return 0
+	}
+	extID := ""
+	if inboxID > 0 {
+		extID = fmt.Sprintf("inbox:%d", inboxID)
+		if existing, err := e.store.FindMessageByExternalID(source, extID); err == nil && existing != nil && existing.ID > 0 {
+			return existing.ID
+		}
+	}
+	appended, _ := e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		Role:         "user",
+		Content:      fmt.Sprintf("[%s] %s", source, userText),
+		Source:       source,
+		ExternalID:   extID,
+	})
+	if appended.ID > 0 {
+		e.publishEvent(StreamEvent{Type: "message_created", ChannelID: ch.ID, TopicID: topicID, Data: appended})
+	}
+	return appended.ID
+}
+
+func int64Arg(args map[string]any, key string) int64 {
+	if raw, ok := args[key].(float64); ok && raw > 0 {
+		return int64(raw)
+	}
+	return 0
+}
+
+func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
+	cfg, err := e.resolveRuntimeConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled {
+		return newErr("assistant API key is not configured", http.StatusBadRequest)
+	}
+	ch, err := e.store.GetChannel(ev.ChannelID)
+	if err != nil {
+		return err
+	}
+	var payload map[string]any
+	_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+
+	if ev.Source == "approval" {
+		return e.handleApprovalResume(ctx, cfg, *ch, ev.ID, payload)
+	}
+	userText := cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
+	if ev.Source == "chat" {
+		userText = e.autoTranscribeAttachments(ctx, cfg, *ch, payload, userText)
+	}
+	msgID := int64Arg(payload, "message_id")
+	replyToID := int64Arg(payload, "reply_to_id")
+	referencedIDs := extractFileIDsFromPayloadKey(payload, "referenced_topic_ids")
+
+	topicID, autoRefs, precomputedFrontierProb, err := e.resolveTurnTopicAndLock(ctx, cfg, *ch, ev, payload, userText, msgID)
+	if err != nil {
+		return err
+	}
+	if topicID != "" {
+		e.bindTopicSlackContextsFromPayload(topicID, payload)
+		e.bindTopicOpsContextsFromPayload(topicID, payload)
+	}
+	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
+	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
+		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
+	}
+	ephemeralUserPrompt := ""
+	if isSilentTurnSource(ev.Source) {
+		if strings.TrimSpace(userText) != "" {
+			ephemeralUserPrompt = fmt.Sprintf("[%s] %s", ev.Source, userText)
+		}
+	} else if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText, ev.ID); nonChatID > 0 {
+		msgID = nonChatID
+	}
+	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
+	useGrant, _ := payload["use_grant"].(bool)
+	autoApprove, _ := payload["auto_approve"].(bool)
+	sandboxMode, _ := normalizeSandboxMode(strArg(payload, "sandbox_mode"))
+	notifyOnDone, _ := payload["notify_on_done"].(bool)
+	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
+	eventType := strArg(payload, "event_type")
+	proactiveDecision := strArg(payload, "decision")
+	matchedJobs := extractMatchedNotifyJobs(payload)
+	criticalAlert, _ := payload["critical_system_alert"].(bool)
+	replyToExt := strArg(payload, "external_id")
+	clientCtx := extractClientContextFromPayload(payload)
+	if ev.Source == "chat" {
+		clientCtx = e.enrichClientContext(ctx, clientCtx)
+	}
+	var resumeRunID string
+	if ev.Source == "chat" && isContinueAfterLimitPrompt(userText) && e.store != nil {
+		if paused, pErr := e.store.GetLatestPausedLimitRun(ch.ID, topicID, ch.ContextEpoch); pErr == nil && paused != nil {
+			resumeRunID = paused.ID
+		}
+	}
+	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
+		EventID:                 ev.ID,
+		TopicID:                 topicID,
+		ReplyToID:               cmp.Or(replyToID, msgID),
+		UserMessageID:           msgID,
+		ReferencedTopicIDs:      referencedIDs,
+		PrecomputedFrontierProb: precomputedFrontierProb,
+		RetryReplaceMsgID:       retryReplaceID,
+		TrackGrant:              useGrant,
+		AutoApprove:             autoApprove,
+		SandboxMode:             sandboxMode,
+		NotifyOnDone:            notifyOnDone,
+		TriggerSource:           trigSource,
+		EventType:               eventType,
+		TriggerUserText:         userText,
+		ProactiveDecision:       proactiveDecision,
+		MatchedNotifyJobs:       matchedJobs,
+		CriticalSystemAlert:     criticalAlert,
+		TurnStartedAt:           time.Now(),
+		ReplyToExternalID:       replyToExt,
+		EphemeralUserPrompt:     ephemeralUserPrompt,
+		ClientContext:           clientCtx,
+		ResumeRunID:             resumeRunID,
+	})
+}
+
+func (e *Engine) acquireLocalCompute(ctx context.Context) (func(), error) {
+	if e.localSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case e.localSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-e.localSem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (e *Engine) getTranscriber() AudioTranscriber {
+	e.cfgMu.RLock()
+	tr := e.transcriber
+	e.cfgMu.RUnlock()
+	if tr != nil {
+		return tr
+	}
+	return NewLocalWhisperTranscriber()
+}
+
+func extractFileIDsFromPayload(payload map[string]any) []string {
+	return extractFileIDsFromPayloadKey(payload, "file_ids")
+}
+
+func extractFileIDsFromPayloadKey(payload map[string]any, key string) []string {
+	raw, ok := payload[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (e *Engine) autoTranscribeAttachments(ctx context.Context, cfg Config, ch Channel, payload map[string]any, userText string) string {
+	tcfg := normalizeTranscribeConfig(cfg.Transcribe)
+	if !tcfg.Enabled || (tcfg.AutoTranscribe != nil && !*tcfg.AutoTranscribe) {
+		return userText
+	}
+	fileIDs := extractFileIDsFromPayload(payload)
+	if len(fileIDs) == 0 {
+		return userText
+	}
+	tr := e.getTranscriber()
+	var sections []string
+	for _, id := range fileIDs {
+		f, err := e.store.GetFile(id)
+		if err != nil || f == nil || !IsAudioFile(f.Name, f.MimeType) {
+			continue
+		}
+		release, acqErr := e.acquireLocalCompute(ctx)
+		if acqErr != nil {
+			sections = append(sections, fmt.Sprintf("[Audio transcription unavailable for %s: %v]", f.Name, acqErr))
+			continue
+		}
+		text, tErr := tr.Transcribe(ctx, tcfg, f.StoragePath)
+		release()
+		if tErr != nil {
+			sections = append(sections, fmt.Sprintf("[Audio transcription unavailable for %s: %v]", f.Name, tErr))
+			continue
+		}
+		if strings.TrimSpace(text) == "" {
+			sections = append(sections, fmt.Sprintf("[Voice transcript (%s): (empty/silence)]", f.Name))
+			continue
+		}
+		sections = append(sections, fmt.Sprintf("[Voice transcript (%s)]:\n%s", f.Name, strings.TrimSpace(text)))
+	}
+	if len(sections) == 0 {
+		return userText
+	}
+	joined := strings.Join(sections, "\n\n")
+	updated := joined
+	if trimmed := strings.TrimSpace(userText); trimmed != "" && trimmed != "Please inspect the attached file(s)." {
+		updated = trimmed + "\n\n" + joined
+	}
+	if rawID, ok := payload["message_id"].(float64); ok && rawID > 0 {
+		msgID := int64(rawID)
+		if err := e.store.UpdateMessageContent(msgID, updated); err == nil {
+			e.publishEvent(StreamEvent{
+				Type:      "message_updated",
+				ChannelID: ch.ID,
+				Data: map[string]any{
+					"id":         msgID,
+					"channel_id": ch.ID,
+					"content":    updated,
+				},
+			})
+		}
+	}
+	return updated
+}
+
+func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channel, eventID int64, payload map[string]any) error {
+	aprID, _ := payload["approval_id"].(string)
+	apr, err := e.store.GetApproval(aprID)
+	if err != nil {
+		return err
+	}
+	originTrigger, originAA := e.resolveApprovalOriginContext(apr, payload, cfg)
+	resumeAutoApprove := originAA || (strings.EqualFold(originTrigger, "discord") && cfg.Discord.AutoApprove)
+	topicTitle := ""
+	if apr.TopicID != "" {
+		if t, err := e.store.GetTopic(apr.TopicID); err == nil && t != nil {
+			topicTitle = t.Title
+		}
+	}
+	e.rekeyActiveRunByEvent(eventID, ch.ID, apr.TopicID, topicTitle, "Approval: "+apr.ToolName, "thinking")
+	if apr.ToolName == FrontierEscalationTool {
+		return e.handleFrontierEscalationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
+	}
+	if apr.ToolName == MCPElicitationApprovalTool {
+		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
+	}
+	var toolSummary string
+	var widgets []WidgetPayload
+	var ephemeral *ephemeralToolResult
+	if apr.Status == "approved" {
+		res, execErr := e.executeTool(ctx, ToolCall{
+			ID:       apr.ID,
+			Type:     "function",
+			Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
+		}, &toolExecContext{ChannelID: ch.ID, TopicID: apr.TopicID, Source: "approval", Config: cfg, BypassHITL: true, Widgets: &widgets})
+		if execErr != nil {
+			_ = e.store.SetApprovalResult(apr.ID, "failed", execErr.Error())
+			toolSummary = fmt.Sprintf("Approved action `%s` failed: %s", apr.ToolName, truncateText(execErr.Error(), 600))
+		} else {
+			_ = e.store.SetApprovalResult(apr.ID, "executed", res)
+			shaped := e.formatToolResultForLLM(ch.ID, apr.TopicID, apr.ToolName, res)
+			toolSummary = fmt.Sprintf("Approved action `%s` executed (%s; approval %s).", apr.ToolName, formatByteSize(int64(len(res))), apr.ID)
+			ephemeral = &ephemeralToolResult{
+				CallID:   apr.ID,
+				ToolName: apr.ToolName,
+				ArgsJSON: cmp.Or(apr.ArgsJSON, "{}"),
+				Content:  shaped,
+			}
+		}
+	} else {
+		toolSummary = fmt.Sprintf("Action `%s` was denied by user (%s).", apr.ToolName, cmp.Or(apr.DecisionNote, "no note"))
+	}
+	_, _ = e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      apr.TopicID,
+		ReplyToID:    apr.MessageID,
+		Role:         "user",
+		Content:      "[approval_result] " + toolSummary,
+	})
+	if apr.ServerName != "" {
+		e.activateMCPServers(ch.ID, apr.TopicID, []string{apr.ServerName})
+	}
+	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
+	resumeModel := e.store.GetMessageModel(apr.MessageID)
+	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+		EventID:             eventID,
+		TopicID:             apr.TopicID,
+		ReplyToID:           apr.MessageID,
+		AutoApprove:         resumeAutoApprove,
+		TriggerSource:       "approval",
+		TriggerUserText:     toolSummary,
+		EphemeralToolResult: ephemeral,
+		InitialWidgets:      widgets,
+		ResumeRunID:         apr.RunID,
+		ResumeRunRound:      apr.RunRound,
+		ResumeSkipCallID:    resumeSkipCallID,
+	})
+}
+
+func (e *Engine) completeMCPElicitationApproval(ctx context.Context, cfg Config, challenge MCPElicitationChallenge, choice string, bypassHITL bool) (any, error) {
+	selected := cmp.Or(choice, PickAutoAllowElicitationChoice(challenge.Options))
+	if selected == "" {
+		return nil, newErr(fmt.Sprintf("no allow choice available for %s", challenge.FullToolName), http.StatusBadRequest)
+	}
+	res, err := e.mcp.CallToolWithElicitation(ctx, challenge.FullToolName, challenge.Arguments, challenge.RequestState, BuildMCPElicitationResponses(challenge.RequestKey, challenge.FieldName, "accept", selected))
+	if cfg.AutoApprove || bypassHITL {
+		for range maxMCPElicitationAutoRound - 1 {
+			eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err)
+			if !ok {
+				break
+			}
+			next := PickAutoAllowElicitationChoice(eligErr.Challenge.Options)
+			if next == "" {
+				break
+			}
+			res, err = e.mcp.CallToolWithElicitation(ctx, eligErr.Challenge.FullToolName, eligErr.Challenge.Arguments, eligErr.Challenge.RequestState, BuildMCPElicitationResponses(eligErr.Challenge.RequestKey, eligErr.Challenge.FieldName, "accept", next))
+		}
+	}
+	return res, err
+}
+
+func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any, resumeAutoApprove bool) error {
+	var challenge MCPElicitationChallenge
+	_ = json.Unmarshal([]byte(apr.ArgsJSON), &challenge)
+	choice := strings.TrimSpace(strArg(payload, "choice"))
+	if choice == "" {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(apr.DecisionNote), "choice:"); ok {
+			choice = strings.TrimSpace(after)
+		}
+	}
+	resumeModel := e.store.GetMessageModel(apr.MessageID)
+	var toolSummary string
+	var ephemeral *ephemeralToolResult
+
+	if apr.Status == "approved" && !strings.HasPrefix(strings.ToUpper(choice), "DENY_") {
+		if e.mcp == nil {
+			err := errors.New("MCP manager unavailable")
+			_ = e.store.SetApprovalResult(apr.ID, "failed", err.Error())
+			toolSummary = fmt.Sprintf("Confirmed action `%s` failed: %s", challenge.FullToolName, err.Error())
+		} else {
+			res, execErr := e.completeMCPElicitationApproval(ctx, cfg, challenge, choice, resumeAutoApprove)
+			if eligErr, ok := errors.AsType[*MCPElicitationRequiredError](execErr); ok {
+				rawCh, mErr := json.Marshal(eligErr.Challenge)
+				if mErr == nil {
+					_ = e.store.SetApprovalResult(apr.ID, "executed", "chained confirmation")
+					return e.pauseForApproval(ctx, ch, resumeModel, StreamUsage{}, nil, &approvalRequiredError{
+						ToolName:   MCPElicitationApprovalTool,
+						ServerName: eligErr.Challenge.ServerName,
+						Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
+						RiskLevel:  "mcp_elicitation",
+						ArgsJSON:   string(rawCh),
+						CallID:     apr.CallID,
+					}, turnOptions{
+						EventID:          eventID,
+						TopicID:          apr.TopicID,
+						ReplyToID:        apr.MessageID,
+						AutoApprove:      resumeAutoApprove,
+						ResumeRunID:      apr.RunID,
+						ResumeRunRound:   apr.RunRound,
+						ResumeSkipCallID: apr.CallID,
+					})
+				}
+			}
+			if execErr != nil {
+				_ = e.store.SetApprovalResult(apr.ID, "failed", execErr.Error())
+				toolSummary = fmt.Sprintf("Confirmed action `%s` failed: %s", cmp.Or(challenge.FullToolName, apr.ToolName), truncateText(execErr.Error(), 600))
+			} else {
+				resJSON, _ := json.Marshal(res)
+				resStr := string(resJSON)
+				_ = e.store.SetApprovalResult(apr.ID, "executed", resStr)
+				shaped := e.formatToolResultForLLM(ch.ID, apr.TopicID, challenge.FullToolName, resStr)
+				toolSummary = fmt.Sprintf("Confirmed action `%s` executed (%s; approval %s).", cmp.Or(challenge.FullToolName, apr.ToolName), formatByteSize(int64(len(resStr))), apr.ID)
+				argsJSON, _ := json.Marshal(cmp.Or[any](challenge.Arguments, map[string]any{}))
+				ephemeral = &ephemeralToolResult{
+					CallID:   apr.ID,
+					ToolName: challenge.FullToolName,
+					ArgsJSON: string(argsJSON),
+					Content:  shaped,
+				}
+			}
+		}
+	} else {
+		if e.mcp != nil && challenge.FullToolName != "" && challenge.RequestState != "" {
+			denyAction, denyVal := "cancel", ""
+			if strings.HasPrefix(strings.ToUpper(choice), "DENY_") {
+				denyAction, denyVal = "accept", choice
+			} else {
+				for _, opt := range challenge.Options {
+					if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(opt.Value)), "DENY_") {
+						denyAction, denyVal = "accept", opt.Value
+						break
+					}
+				}
+			}
+			dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _ = e.mcp.CallToolWithElicitation(dCtx, challenge.FullToolName, challenge.Arguments, challenge.RequestState, BuildMCPElicitationResponses(challenge.RequestKey, challenge.FieldName, denyAction, denyVal))
+			cancel()
+		}
+		toolSummary = fmt.Sprintf("Action `%s` was denied by user (%s).", cmp.Or(challenge.FullToolName, apr.ToolName), cmp.Or(apr.DecisionNote, choice, "declined"))
+	}
+
+	_, _ = e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      apr.TopicID,
+		ReplyToID:    apr.MessageID,
+		Role:         "user",
+		Content:      "[approval_result] " + toolSummary,
+	})
+	if srvName := cmp.Or(challenge.ServerName, apr.ServerName); srvName != "" {
+		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
+	}
+	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
+	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+		EventID:             eventID,
+		TopicID:             apr.TopicID,
+		ReplyToID:           apr.MessageID,
+		AutoApprove:         resumeAutoApprove,
+		TriggerSource:       "approval",
+		TriggerUserText:     toolSummary,
+		EphemeralToolResult: ephemeral,
+		ResumeRunID:         apr.RunID,
+		ResumeRunRound:      apr.RunRound,
+		ResumeSkipCallID:    resumeSkipCallID,
+	})
+}
+
+func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config, ch Channel, eventID int64, apr *Approval, payload map[string]any, resumeAutoApprove bool) error {
+	var args frontierEscalationArgs
+	_ = json.Unmarshal([]byte(apr.ArgsJSON), &args)
+	fallback := cmp.Or(args.FallbackModel, concreteDefaultChat(cfg))
+	if apr.Status != "approved" {
+		return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, fallback, turnOptions{
+			EventID:         eventID,
+			TopicID:         apr.TopicID,
+			ReplyToID:       apr.MessageID,
+			AutoApprove:     resumeAutoApprove,
+			TriggerSource:   "approval",
+			TriggerUserText: args.OriginalPrompt,
+		})
+	}
+	scope, _ := payload["scope"].(string)
+	isTopic := strings.EqualFold(scope, "topic") || strings.Contains(apr.DecisionNote, "scope:topic")
+	frontierModel := cmp.Or(args.FrontierModel, cfg.Models.Frontier)
+	if isTopic {
+		exp := time.Now().UTC().Add(time.Duration(cfg.Routing.GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
+		_, _ = e.store.UpsertFrontierGrant(FrontierGrant{
+			ChannelID:    ch.ID,
+			TopicID:      apr.TopicID,
+			ContextEpoch: ch.ContextEpoch,
+			TopicSummary: cmp.Or(args.TopicHint, truncateText(args.OriginalPrompt, 160)),
+			TurnsUsed:    0,
+			MaxTurns:     cfg.Routing.GrantMaxTurns,
+			CostUSD:      0,
+			MaxCostUSD:   cfg.Routing.GrantMaxCostUSD,
+			ExpiresAt:    exp,
+		})
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID, TopicID: apr.TopicID})
+	}
+	_ = e.store.SetApprovalResult(apr.ID, "executed", "Approved model: "+frontierModel)
+	return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, frontierModel, turnOptions{
+		EventID:         eventID,
+		TopicID:         apr.TopicID,
+		ReplyToID:       apr.MessageID,
+		TrackGrant:      isTopic,
+		AutoApprove:     resumeAutoApprove,
+		TriggerSource:   "approval",
+		TriggerUserText: args.OriginalPrompt,
+	})
+}
+
+func (e *Engine) loadTurnTail(ch Channel, opts turnOptions) ([]Message, error) {
+	tail, err := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, 40)
+	if err != nil {
+		return nil, err
+	}
+	if opts.RetryReplaceMsgID <= 0 {
+		return tail, nil
+	}
+	filtered := make([]Message, 0, len(tail))
+	for _, m := range tail {
+		if m.ID < opts.RetryReplaceMsgID {
+			filtered = append(filtered, m)
+		}
+	}
+	return filtered, nil
+}
+
+const (
+	maxRunStepsTracked        = 40
+	maxToolArgsPreviewBytes   = 1200
+	maxToolOutputPreviewBytes = 1600
+	maxReasoningStoredBytes   = 4000
+	maxTurnNotesTracked       = 6
+	maxTurnNoteBytes          = 400
+)
+
+var reDataURIBase64 = regexp.MustCompile(`(?i)data:[a-z0-9.+/-]+;base64,[A-Za-z0-9+/=_-]+`)
+
+func appendBoundedText(cur, addition string, maxBytes int) string {
+	if addition == "" {
+		return cur
+	}
+	return truncateText(cur+addition, maxBytes)
+}
+
+func (e *Engine) buildRunStartData(chID, model string, route turnRoute, opts turnOptions) map[string]any {
+	startedAt := registry.NowISO()
+	if cur := e.ActiveRunForTopic(chID, opts.TopicID); cur != nil && cur.StartedAt != "" {
+		startedAt = cur.StartedAt
+	}
+	startData := map[string]any{
+		"model":      model,
+		"phase":      "thinking",
+		"started_at": startedAt,
+	}
+	if opts.TopicID != "" {
+		startData["topic_id"] = opts.TopicID
+	}
+	if trig := truncateText(strings.Join(strings.Fields(opts.TriggerUserText), " "), 90); trig != "" {
+		startData["trigger_preview"] = trig
+	}
+	grantForMeta := route.UsedGrant
+	if grantForMeta == nil && opts.TrackGrant {
+		grantForMeta = e.ActiveTopicFrontierGrant(chID, opts.TopicID)
+	}
+	if grantForMeta != nil {
+		startData["grant_turn"] = grantForMeta.TurnsUsed + 1
+		startData["grant_max_turns"] = grantForMeta.MaxTurns
+	}
+	return startData
+}
+
+func (e *Engine) prepareTurnMessages(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	tail []Message,
+	source, userText string,
+	opts turnOptions,
+) []ChatMessage {
+	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
+	clientCtxLine := e.buildTurnClientContextLine(source, opts)
+	if opts.TopicID != "" && e.store != nil {
+		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
+			sessLine := "[Active Fleet sessions bound to this topic: " + strings.Join(top.ActiveSessions, ", ") + "]"
+			if clientCtxLine != "" {
+				clientCtxLine += "\n" + sessLine
+			} else {
+				clientCtxLine = sessLine
+			}
+		}
+	}
+	if opts.SandboxMode == "force" {
+		forceLine := "[Sandbox mode: FORCE — use `sandbox_exec` / `sandbox_*` tools to analyze files, perform calculations, or verify outputs.]"
+		if clientCtxLine != "" {
+			clientCtxLine += "\n" + forceLine
+		} else {
+			clientCtxLine = forceLine
+		}
+	}
+	hasEphemeralUser := strings.TrimSpace(opts.EphemeralUserPrompt) != ""
+	msgs := e.buildPromptMessagesWithMemory(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode, hasEphemeralUser)
+	if opts.RetryReplaceMsgID > 0 && (len(msgs) <= 1 || msgs[len(msgs)-1].Role != "user") && strings.TrimSpace(userText) != "" {
+		retryTxt := userText
+		if clientCtxLine != "" {
+			retryTxt += "\n" + clientCtxLine
+		}
+		if !hasEphemeralUser {
+			if memBlock := e.buildTurnMemoryBlock(ctx, userText); memBlock != "" {
+				retryTxt += "\n" + memBlock
+			}
+		}
+		msgs = append(msgs, ChatMessage{Role: "user", Content: retryTxt})
+	}
+	if hasEphemeralUser {
+		ephem := opts.EphemeralUserPrompt
+		if clientCtxLine != "" {
+			ephem += "\n" + clientCtxLine
+		}
+		if memBlock := e.buildTurnMemoryBlock(ctx, opts.EphemeralUserPrompt); memBlock != "" {
+			ephem += "\n" + memBlock
+		}
+		msgs = append(msgs, ChatMessage{Role: "user", Content: ephem})
+	}
+	if ar := opts.EphemeralToolResult; ar != nil {
+		msgs = append(msgs,
+			ChatMessage{
+				Role: "assistant",
+				ToolCalls: []ToolCall{{
+					ID:   ar.CallID,
+					Type: "function",
+					Function: ToolCallFunction{
+						Name:      ar.ToolName,
+						Arguments: cmp.Or(ar.ArgsJSON, "{}"),
+					},
+				}},
+			},
+			ChatMessage{
+				Role:       "tool",
+				ToolCallID: ar.CallID,
+				Content:    ar.Content,
+			},
+		)
+	}
+	return msgs
+}
+
+func (e *Engine) streamTurnRound(
+	ctx context.Context,
+	cfg Config,
+	chID, topicID, activeKey, model string,
+	roundNum int,
+	msgs []ChatMessage,
+	tools []ToolSpec,
+	canBeSilent bool,
+) (ChatTurnResult, error) {
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Round = roundNum
+		r.Phase = "thinking"
+		r.ToolName = ""
+		r.ActiveTools = nil
+	})
+	streamed := false
+	streamingOpen := !canBeSilent
+	var deltaBuf strings.Builder
+	onDelta := func(delta string) {
+		if delta == "" {
+			return
+		}
+		if !streamingOpen {
+			deltaBuf.WriteString(delta)
+			cur := deltaBuf.String()
+			if len(cur) <= 24 && couldMatchSilentPrefix(cur) {
+				return
+			}
+			streamingOpen = true
+			delta = cur
+			deltaBuf.Reset()
+		}
+		if !streamed {
+			streamed = true
+			e.updateActiveRun(activeKey, func(r *ActiveRun) {
+				r.Phase = "streaming"
+			})
+		}
+		e.publishEvent(StreamEvent{
+			Type:      "delta",
+			ChannelID: chID,
+			TopicID:   topicID,
+			Data: map[string]any{
+				"delta":    delta,
+				"topic_id": topicID,
+				"round":    roundNum,
+			},
+		})
+	}
+	onReasoning := func(rDelta string) {
+		if rDelta == "" {
+			return
+		}
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Reasoning = appendBoundedText(r.Reasoning, rDelta, maxReasoningStoredBytes)
+		})
+		e.publishEvent(StreamEvent{
+			Type:      "reasoning_delta",
+			ChannelID: chID,
+			TopicID:   topicID,
+			Data: map[string]any{
+				"delta":    rDelta,
+				"topic_id": topicID,
+				"round":    roundNum,
+			},
+		})
+	}
+	return e.llm.StreamChat(ctx, cfg, model, msgs, tools, onDelta, onReasoning)
+}
+
+func (e *Engine) finishSilentTurn(cfg Config, chID string, totalUsage StreamUsage, route turnRoute, opts turnOptions) {
+	e.recordTurnGrantUsage(cfg, chID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
+	e.publishEvent(StreamEvent{Type: "run_silent", ChannelID: chID, TopicID: opts.TopicID})
+	if opts.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: opts.TopicID})
+	}
+}
+
+func (e *Engine) effectiveMaxRunRestarts() int {
+	if e != nil && e.maxRunRestartsOverride > 0 {
+		return e.maxRunRestartsOverride
+	}
+	return defaultMaxRunRestarts
+}
+
+func (e *Engine) acquireTurnRun(ch Channel, opts turnOptions) (*AssistantRun, bool, error) {
+	if e == nil || e.store == nil || (opts.EventID <= 0 && opts.ResumeRunID == "") {
+		return nil, false, nil
+	}
+	if opts.ResumeRunID != "" {
+		run, crashRequeued, err := e.store.ReopenRunForResume(opts.ResumeRunID, opts.EventID)
+		if err != nil {
+			return nil, false, err
+		}
+		return &run, crashRequeued, nil
+	}
+	run, resumed, err := e.store.CreateOrResumeRun(opts.EventID, ch.ID, opts.TopicID, ch.ContextEpoch, "")
+	if err != nil {
+		return nil, false, err
+	}
+	return &run, resumed, nil
+}
+
+func (e *Engine) recordCodeApprovalOutcome(apr *Approval, ephemeral *ephemeralToolResult, toolSummary string) string {
+	if apr == nil || apr.RunID == "" || !strings.Contains(apr.CallID, ":") {
+		return apr.CallID
+	}
+	parentCallID, _, _ := strings.Cut(apr.CallID, ":")
+	if e != nil && e.store != nil {
+		var shaped, errCode, errMsg string
+		var statusCode int
+		stepStatus := "ok"
+		if ephemeral != nil {
+			shaped = ephemeral.Content
+		} else {
+			stepStatus = "denied"
+			if apr.Status == "approved" {
+				stepStatus = "error"
+				errCode = "tool_error"
+			} else {
+				errCode = "approval_denied"
+			}
+			errMsg = toolSummary
+			statusCode = http.StatusForbidden
+		}
+		if b, err := json.Marshal(codeCallResultPayload{
+			ToolName:   apr.ToolName,
+			Arguments:  apr.ArgsJSON,
+			Shaped:     shaped,
+			Step:       ToolStep{CallID: apr.CallID, Name: apr.ToolName, Status: stepStatus, Round: apr.RunRound},
+			ErrCode:    errCode,
+			ErrMessage: errMsg,
+			ErrStatus:  statusCode,
+			ApprovalID: apr.ID,
+		}); err == nil {
+			_ = e.store.RecordRunStep(RunStep{
+				RunID:        apr.RunID,
+				Round:        apr.RunRound,
+				Kind:         RunStepCodeCallResult,
+				CallID:       apr.CallID,
+				ToolName:     apr.ToolName,
+				ReplayPolicy: ReplayPolicyUnsafe,
+				PayloadJSON:  string(b),
+			})
+		}
+	}
+	return parentCallID
+}
+
+func (e *Engine) checkpointRoundIntents(run *AssistantRun, roundNum int, model, topicID string, turn ChatTurnResult, totalUsage StreamUsage, turnNotes []string, reasoning string, widgets []WidgetPayload, lastUIText string, topicResolved bool) {
+	if run == nil || run.ID == "" || e.store == nil {
+		return
+	}
+	run.Model = model
+	run.TopicID = topicID
+	run.Round = roundNum
+	run.Usage = totalUsage
+	run.Notes = append([]string(nil), turnNotes...)
+	run.Reasoning = reasoning
+	run.Widgets = append([]WidgetPayload(nil), widgets...)
+	run.LastUIText = lastUIText
+	run.TopicResolved = topicResolved
+
+	normCalls := make([]ToolCall, len(turn.ToolCalls))
+	intents := make([]RunStep, len(turn.ToolCalls))
+	for i, tc := range turn.ToolCalls {
+		cid := effectiveToolCallID(roundNum, i, tc.ID)
+		tc.ID = cid
+		normCalls[i] = tc
+		argBytes, _ := json.Marshal(toolIntentStepPayload{Arguments: tc.Function.Arguments})
+		intents[i] = RunStep{
+			CallID:         cid,
+			ToolName:       tc.Function.Name,
+			ReplayPolicy:   toolReplayPolicy(tc.Function.Name, tc.Function.Arguments),
+			PayloadJSON:    string(argBytes),
+			IdempotencyKey: fmt.Sprintf("%s:%d:%s", run.ID, roundNum, cid),
+		}
+	}
+	callsBytes, err := json.Marshal(assistantCallsStepPayload{Content: turn.Content, ToolCalls: normCalls})
+	if err != nil {
+		return
+	}
+	_ = e.store.RecordRoundIntents(run.ID, roundNum, string(callsBytes), intents, *run)
+}
+
+func (e *Engine) saveRunState(run *AssistantRun, status, model, topicID string, roundNum int, totalUsage StreamUsage, turnNotes []string, reasoning string, widgets []WidgetPayload, lastUIText string, topicResolved bool) {
+	if run == nil || run.ID == "" || e.store == nil {
+		return
+	}
+	run.Status = status
+	run.Model = model
+	run.TopicID = topicID
+	run.Round = roundNum
+	run.Usage = totalUsage
+	run.Notes = append([]string(nil), turnNotes...)
+	run.Reasoning = reasoning
+	run.Widgets = append([]WidgetPayload(nil), widgets...)
+	run.LastUIText = lastUIText
+	run.TopicResolved = topicResolved
+	_ = e.store.UpdateRunState(*run)
+}
+
+func (e *Engine) resolveInterruptedRound(
+	ctx context.Context,
+	chID, topicID, model, runID string,
+	roundNum int,
+	calls assistantCallsStepPayload,
+	completedByCallID map[string]toolResultStepPayload,
+	intentsByCallID map[string]RunStep,
+	existingSteps []RunStep,
+	tctx *toolExecContext,
+) ([]ChatMessage, []ToolStep, []WidgetPayload, *approvalRequiredError, error) {
+	toolMsgs := make([]ChatMessage, 0, len(calls.ToolCalls)+1)
+	var batchSteps []ToolStep
+	var addedWidgets []WidgetPayload
+	var batchMedia []ContentPart
+
+	for idx, tc := range calls.ToolCalls {
+		cid := effectiveToolCallID(roundNum, idx, tc.ID)
+		tc.ID = cid
+		if cached, ok := completedByCallID[cid]; ok {
+			batchSteps = append(batchSteps, cached.Step)
+			if len(cached.Widgets) > 0 {
+				addedWidgets = append(addedWidgets, cached.Widgets...)
+			}
+			toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: cached.Content})
+			continue
+		}
+		intent, hasIntent := intentsByCallID[cid]
+		storedPolicy := ReplayPolicyUnsafe
+		if hasIntent && intent.ReplayPolicy != "" {
+			storedPolicy = intent.ReplayPolicy
+		}
+		currentPolicy := toolReplayPolicy(tc.Function.Name, tc.Function.Arguments)
+		if storedPolicy == ReplayPolicySafe && currentPolicy == ReplayPolicySafe {
+			res := e.executeSingleToolCall(ctx, chID, topicID, model, roundNum, len(calls.ToolCalls), idx, tc, tctx)
+			if ctx.Err() != nil {
+				return nil, nil, nil, nil, ctx.Err()
+			}
+			if len(res.bridgedSteps) > 0 {
+				batchSteps = append(batchSteps, res.bridgedSteps...)
+			}
+			batchSteps = append(batchSteps, res.step)
+			if len(res.widgets) > 0 {
+				addedWidgets = append(addedWidgets, res.widgets...)
+			}
+			if len(res.media) > 0 {
+				appendVisionMediaParts(&batchMedia, res.media)
+			}
+			if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
+				return nil, batchSteps, addedWidgets, aprErr, nil
+			}
+			toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: res.formattedOut})
+			continue
+		}
+
+		// Unsafe tool cut off mid-execution: settle as interrupted without re-executing side effects.
+		interruptedOut := fmt.Sprintf(`{"error":"tool %s was interrupted by a daemon restart before completion and may have partially run"}`, tc.Function.Name)
+		if tc.Function.Name == "code_exec" {
+			interruptedOut = buildInterruptedCodeExecSummary(existingSteps, roundNum, cid)
+		}
+		step := ToolStep{
+			CallID:      cid,
+			Name:        tc.Function.Name,
+			Summary:     summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments),
+			ArgsPreview: formatToolArgsPreview(tc.Function.Arguments),
+			Status:      "error",
+			Error:       "interrupted by daemon restart",
+			Round:       roundNum,
+		}
+		if resPayload, mErr := json.Marshal(toolResultStepPayload{
+			Content:     interruptedOut,
+			Step:        step,
+			IsError:     true,
+			Interrupted: true,
+		}); mErr == nil && e.store != nil {
+			_ = e.store.RecordRunStep(RunStep{
+				RunID:        runID,
+				Round:        roundNum,
+				Seq:          idx + 1,
+				Kind:         RunStepToolResult,
+				CallID:       cid,
+				ToolName:     tc.Function.Name,
+				ReplayPolicy: ReplayPolicyUnsafe,
+				PayloadJSON:  string(resPayload),
+			})
+		}
+		batchSteps = append(batchSteps, step)
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: interruptedOut})
+	}
+	if len(batchMedia) > 0 {
+		parts := make([]ContentPart, 0, 1+len(batchMedia))
+		parts = append(parts, ContentPart{Type: "text", Text: "[Visual media loaded from tools/sandbox for inspection:]"})
+		parts = append(parts, batchMedia...)
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "user", Content: parts})
+	}
+	return toolMsgs, batchSteps, addedWidgets, nil, nil
+}
+
+func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, source, userText, explicitModel string, opts turnOptions) error {
+	run, crashRequeued, runErr := e.acquireTurnRun(ch, opts)
+	if runErr != nil {
+		return runErr
+	}
+	if run != nil && run.Status == RunStatusCompleted {
+		return nil
+	}
+
+	var skills []Skill
+	if v, err := e.vault(); err == nil && v != nil {
+		skills, _ = v.ListSkills()
+	}
+	tail, err := e.loadTurnTail(ch, opts)
+	if err != nil {
+		return err
+	}
+
+	directCrashResume := run != nil && crashRequeued && opts.ResumeRunID == ""
+	route, escalated, err := e.resolveTurnRouteForRun(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts, run, directCrashResume)
+	if err != nil || escalated {
+		return err
+	}
+	if route.NotifyOnDone {
+		opts.NotifyOnDone = true
+	}
+	model := route.Model
+	if opts.TurnStartedAt.IsZero() {
+		opts.TurnStartedAt = time.Now()
+	}
+
+	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
+	tools := e.buildToolSpecsForMode(ctx, ch.ID, opts.TopicID, opts.SandboxMode)
+	activeKey := runKey(ch.ID, opts.TopicID)
+	toolLimit := e.effectiveMaxToolRounds()
+
+	ts := &turnExecState{
+		cfg:                 cfg,
+		ch:                  ch,
+		source:              source,
+		route:               route,
+		model:               model,
+		opts:                opts,
+		run:                 run,
+		msgs:                msgs,
+		tools:               tools,
+		activeKey:           activeKey,
+		toolLimit:           toolLimit,
+		widgets:             append([]WidgetPayload(nil), opts.InitialWidgets...),
+		lastUIToolRoundText: "",
+	}
+	if ts.run != nil {
+		if ts.run.RestartCount >= e.effectiveMaxRunRestarts() {
+			_ = e.store.FinishRun(ts.run.ID, RunStatusFailed)
+			stopMsg := fmt.Sprintf("Stopped after %d interrupted restarts to prevent a crash loop. Send a new message to retry.", ts.run.RestartCount)
+			return e.finalizeAgentTurn(ctx, cfg, ch, model, stopMsg, ts.run.Usage, ts.widgets, ts.steps, ts.run.Reasoning, ts.run.Notes, route, opts, ts.run.TopicResolved, ts.turnAlert)
+		}
+		ts.opts.ResumeRunID = ts.run.ID
+		if ts.run.Model == "" {
+			ts.run.Model = model
+		}
+	}
+
+	tctx := &toolExecContext{
+		ChannelID:     ch.ID,
+		TopicID:       opts.TopicID,
+		Source:        source,
+		TriggerSource: opts.TriggerSource,
+		Config:        cfg,
+		BypassHITL:    route.BypassHITL,
+		SandboxMode:   opts.SandboxMode,
+		Widgets:       &ts.widgets,
+		Published:     &publishedPathTracker{},
+		ToolsDirty:    &ts.toolsDirty,
+		TopicResolved: &ts.topicResolved,
+		TurnAlert:     &ts.turnAlert,
+	}
+	if ts.run != nil {
+		tctx.RunID = ts.run.ID
+	}
+
+	paused, err := e.restoreDurableRunState(ctx, ts, tctx, crashRequeued, directCrashResume)
+	if err != nil || paused {
+		return err
+	}
+
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Model = model
+		r.TopicID = ts.opts.TopicID
+		r.Phase = "thinking"
+		r.Round = ts.startRound + 1
+		r.MaxRounds = ts.startRound + toolLimit
+		r.ToolName = ""
+		r.ActiveTools = nil
+	})
+	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: ts.opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, ts.opts)})
+
+	return e.runTurnRoundsLoop(ctx, ts, tctx)
+}
+
+type turnExecState struct {
+	cfg                 Config
+	ch                  Channel
+	source              string
+	route               turnRoute
+	model               string
+	opts                turnOptions
+	run                 *AssistantRun
+	msgs                []ChatMessage
+	tools               []ToolSpec
+	activeKey           string
+	toolLimit           int
+	startRound          int
+	widgets             []WidgetPayload
+	steps               []ToolStep
+	reasoning           strings.Builder
+	notes               []string
+	toolsDirty          atomic.Bool
+	topicResolved       bool
+	turnAlert           *TurnAlertOverride
+	totalUsage          StreamUsage
+	lastUIToolRoundText string
+}
+
+func (e *Engine) resolveTurnRouteForRun(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	source, userText, explicitModel string,
+	tail []Message,
+	skills []Skill,
+	opts turnOptions,
+	run *AssistantRun,
+	directCrashResume bool,
+) (turnRoute, bool, error) {
+	if directCrashResume && strings.TrimSpace(run.Model) != "" {
+		_, bypassHITL, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
+		return turnRoute{
+			Model:      run.Model,
+			CleanText:  cleanText,
+			BypassHITL: effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
+		}, false, nil
+	}
+	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
+	if route.NotifyOnDone {
+		opts.NotifyOnDone = true
+	}
+	if route.Escalate != nil {
+		liveCfg := e.Config()
+		if effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
+			route.Model = cmp.Or(route.Escalate.FrontierModel, liveCfg.Models.Frontier)
+			route.BypassHITL = true
+			route.Escalate = nil
+			return route, false, nil
+		}
+		if run != nil && e.store != nil {
+			_ = e.store.FinishRun(run.ID, RunStatusWaitingApproval)
+		}
+		return route, true, e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
+	}
+	return route, false, nil
+}
+
+func (e *Engine) restoreDurableRunState(
+	ctx context.Context,
+	ts *turnExecState,
+	tctx *toolExecContext,
+	crashRequeued, directCrashResume bool,
+) (bool, error) {
+	if ts.run == nil || e.store == nil {
+		return false, nil
+	}
+	existingSteps, _ := e.store.ListRunSteps(ts.run.ID)
+	isPausedLimitResume := !crashRequeued && ts.opts.ResumeRunRound == 0 && len(existingSteps) > 0
+	if !isPausedLimitResume && (directCrashResume || ts.opts.ResumeRunRound > 0) {
+		ts.totalUsage = ts.run.Usage
+		ts.notes = append([]string(nil), ts.run.Notes...)
+		if ts.run.Reasoning != "" {
+			ts.reasoning.WriteString(ts.run.Reasoning)
+		}
+		for _, w := range ts.run.Widgets {
+			appendWidget(&ts.widgets, w)
+		}
+		ts.lastUIToolRoundText = ts.run.LastUIText
+		ts.topicResolved = ts.run.TopicResolved
+	}
+
+	switch {
+	case ts.opts.ResumeRunRound > 0:
+		rec := reconstructRunHistory(existingSteps, ts.opts.ResumeRunRound, ts.opts.ResumeSkipCallID)
+		ts.appendRecoveredParts(rec)
+		ts.msgs = insertHistoryBeforeMarker(ts.msgs, rec.Msgs, "Paused awaiting your approval:")
+		ts.startRound = ts.run.Round
+	case isPausedLimitResume:
+		rec := reconstructRunHistory(existingSteps, ts.run.Round, "")
+		bounded := boundHistoryForReplay(rec.Msgs, maxReplayRoundsOnContinue, maxReplayPayloadBytes)
+		ts.msgs = insertHistoryBeforeMarker(ts.msgs, bounded, "Stopped after reaching max tool rounds")
+		ts.startRound = ts.run.Round
+	case directCrashResume && len(existingSteps) > 0:
+		return e.restoreDirectCrashRun(ctx, ts, tctx, existingSteps)
+	}
+	return false, nil
+}
+
+func (ts *turnExecState) appendRecoveredParts(rec reconstructedRun) {
+	ts.steps = append(ts.steps, rec.Steps...)
+	for _, w := range rec.Widgets {
+		appendWidget(&ts.widgets, w)
+	}
+}
+
+func (e *Engine) restoreDirectCrashRun(
+	ctx context.Context,
+	ts *turnExecState,
+	tctx *toolExecContext,
+	existingSteps []RunStep,
+) (bool, error) {
+	rec := reconstructRunHistory(existingSteps, 0, "")
+	ts.appendRecoveredParts(rec)
+	ts.msgs = append(ts.msgs, rec.Msgs...)
+	if rec.IncompleteRound <= 0 {
+		ts.startRound = ts.run.Round
+		return false, nil
+	}
+	pendingAprs, _ := e.store.ListPendingApprovalsForRun(ts.run.ID, rec.IncompleteRound)
+	if len(pendingAprs) > 0 {
+		_ = e.store.FinishRun(ts.run.ID, RunStatusWaitingApproval)
+		return true, nil
+	}
+	tctx.RunRound = rec.IncompleteRound
+	rMsgs, rSteps, rWidgets, aprErr, rErr := e.resolveInterruptedRound(
+		ctx, ts.ch.ID, ts.opts.TopicID, ts.model, ts.run.ID,
+		rec.IncompleteRound, rec.IncompleteCalls, rec.CompletedByCallID, rec.IntentsByCallID,
+		existingSteps, tctx,
+	)
+	if rErr != nil {
+		return false, rErr
+	}
+	ts.steps = append(ts.steps, rSteps...)
+	for _, w := range rWidgets {
+		appendWidget(&ts.widgets, w)
+	}
+	if aprErr != nil {
+		ts.widgets = appendTurnWorkWidgets(ts.widgets, ts.steps, ts.reasoning.String(), ts.notes)
+		ts.opts.ResumeRunRound = rec.IncompleteRound
+		e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, rec.IncompleteRound, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+		return true, e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
+	}
+	normCalls := make([]ToolCall, len(rec.IncompleteCalls.ToolCalls))
+	for idx, tc := range rec.IncompleteCalls.ToolCalls {
+		tc.ID = effectiveToolCallID(rec.IncompleteRound, idx, tc.ID)
+		normCalls[idx] = tc
+	}
+	ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: rec.IncompleteCalls.Content, ToolCalls: normCalls})
+	ts.msgs = append(ts.msgs, rMsgs...)
+	ts.startRound = rec.IncompleteRound
+	e.saveRunState(ts.run, RunStatusRunning, ts.model, ts.opts.TopicID, ts.startRound, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+	return false, nil
+}
+
+func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx *toolExecContext) error {
+	canBeSilent := isSilentTurnSource(ts.source)
+	for offset := range ts.toolLimit {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		roundNum := ts.startRound + offset + 1
+		tctx.RunRound = roundNum
+		turn, err := e.streamTurnRound(ctx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, ts.msgs, ts.tools, canBeSilent)
+		if err != nil {
+			return err
+		}
+		ts.totalUsage.PromptTokens += turn.Usage.PromptTokens
+		ts.totalUsage.CachedTokens += turn.Usage.CachedTokens
+		ts.totalUsage.CompletionTokens += turn.Usage.CompletionTokens
+		ts.totalUsage.CostUSD += turn.Usage.CostUSD
+		appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
+
+		if len(turn.ToolCalls) == 0 {
+			return e.finishTurnResponse(ctx, ts, turn.Content)
+		}
+		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, roundNum, turn.Content, ts.notes)
+		ts.lastUIToolRoundText = nextUIToolRoundText(turn, ts.lastUIToolRoundText)
+		e.checkpointRoundIntents(ts.run, roundNum, ts.model, ts.opts.TopicID, turn, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
+		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ts.ch.ID, ts.opts.TopicID, ts.model, roundNum, turn.ToolCalls, tctx)
+		ts.steps = append(ts.steps, batchSteps...)
+		if batchErr != nil {
+			return batchErr
+		}
+		if aprErr != nil {
+			ts.widgets = appendTurnWorkWidgets(ts.widgets, ts.steps, ts.reasoning.String(), ts.notes)
+			ts.opts.ResumeRunRound = roundNum
+			e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, roundNum, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+			return e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
+		}
+		ts.msgs = append(ts.msgs, toolMsgs...)
+		if ts.toolsDirty.Swap(false) {
+			ts.tools = e.buildToolSpecsForMode(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode)
+		}
+	}
+	stopMsg := buildMaxToolRoundsStopContent(ts.toolLimit, ts.steps, ts.notes)
+	ts.widgets = append(ts.widgets, buildMaxToolRoundsChoiceWidget())
+	e.saveRunState(ts.run, RunStatusPausedLimit, ts.model, ts.opts.TopicID, ts.startRound+ts.toolLimit, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+	return e.finalizeAgentTurn(ctx, ts.cfg, ts.ch, ts.model, stopMsg, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert)
+}
+
+func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turnContent string) error {
+	finalContent := resolveFinalTurnContent(turnContent, ts.lastUIToolRoundText)
+	if isSilentTurnContent(ts.source, finalContent) {
+		if ts.run != nil && e.store != nil {
+			_ = e.store.FinishRun(ts.run.ID, RunStatusCompleted)
+		}
+		e.finishSilentTurn(ts.cfg, ts.ch.ID, ts.totalUsage, ts.route, ts.opts)
+		return nil
+	}
+	if ts.route.BorderlineProb > 0 {
+		ts.widgets = append(ts.widgets, buildFrontierRetryWidget(ts.route.CleanText, ts.cfg.Models.Frontier, ts.route.BorderlineProb))
+	}
+	if err := e.finalizeAgentTurn(ctx, ts.cfg, ts.ch, ts.model, finalContent, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert); err != nil {
+		return err
+	}
+	if ts.run != nil && e.store != nil {
+		_ = e.store.FinishRun(ts.run.ID, RunStatusCompleted)
+	}
+	return nil
+}
+
+func (e *Engine) effectiveMaxToolRounds() int {
+	if e != nil && e.maxToolRoundsOverride > 0 {
+		return e.maxToolRoundsOverride
+	}
+	return maxToolRounds
+}
+
+func buildMaxToolRoundsChoiceWidget() WidgetPayload {
+	return WidgetPayload{
+		Kind:  "choices",
+		Title: "Resume",
+		Data: map[string]any{
+			"choices": []map[string]string{
+				{
+					"label": "Continue",
+					"value": "Continue from where you stopped after reaching the tool-round limit.",
+				},
+			},
+		},
+	}
+}
+
+func buildMaxToolRoundsStopContent(limit int, steps []ToolStep, notes []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Stopped after reaching max tool rounds (%d; %d tool call(s) executed).", limit, len(steps))
+	if len(notes) > 0 {
+		b.WriteString("\n\nRecent progress notes:")
+		start := max(0, len(notes)-3)
+		for _, n := range notes[start:] {
+			fmt.Fprintf(&b, "\n- %s", truncateText(strings.TrimSpace(n), 200))
+		}
+	}
+	if len(steps) > 0 {
+		b.WriteString("\n\nLast tool calls:")
+		start := max(0, len(steps)-5)
+		for _, s := range steps[start:] {
+			detail := cmp.Or(s.Error, s.Summary)
+			if detail != "" {
+				fmt.Fprintf(&b, "\n- round %d `%s` (%s): %s", s.Round, s.Name, s.Status, truncateText(detail, 160))
+			} else {
+				fmt.Fprintf(&b, "\n- round %d `%s` (%s)", s.Round, s.Name, s.Status)
+			}
+		}
+	}
+	b.WriteString("\n\nReply \"continue\" (or click Continue below) to resume with recent tool history preserved.")
+	return b.String()
+}
+
+func appendBoundedReasoning(b *strings.Builder, raw string) {
+	rText := strings.TrimSpace(raw)
+	if rText == "" || b.Len() >= maxReasoningStoredBytes {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteString("\n\n")
+	}
+	if b.Len() >= maxReasoningStoredBytes {
+		return
+	}
+	b.WriteString(truncateText(rText, maxReasoningStoredBytes-b.Len()))
+}
+
+func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, roundNum int, rawContent string, turnNotes []string) []string {
+	note := strings.TrimSpace(rawContent)
+	if note == "" {
+		if rawContent != "" {
+			e.publishEvent(StreamEvent{
+				Type:      "turn_round",
+				ChannelID: channelID,
+				TopicID:   topicID,
+				Data: map[string]any{
+					"topic_id": topicID,
+					"round":    roundNum,
+				},
+			})
+		}
+		return turnNotes
+	}
+	boundedNote := truncateText(note, maxTurnNoteBytes)
+	if len(turnNotes) < maxTurnNotesTracked {
+		turnNotes = append(turnNotes, boundedNote)
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Notes = append(r.Notes, boundedNote)
+		})
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "turn_round",
+		ChannelID: channelID,
+		TopicID:   topicID,
+		Data: map[string]any{
+			"topic_id": topicID,
+			"round":    roundNum,
+			"note":     boundedNote,
+		},
+	})
+	return turnNotes
+}
+
+func appendTurnWorkWidgets(widgets []WidgetPayload, steps []ToolStep, reasoning string, notes []string) []WidgetPayload {
+	if len(steps) > 0 {
+		return append(widgets, buildToolStepsWidget(steps, reasoning, notes))
+	}
+	if r := strings.TrimSpace(reasoning); r != "" {
+		return append(widgets, WidgetPayload{
+			Kind:  "reasoning",
+			Title: "Reasoning",
+			Data: map[string]any{
+				"text": r,
+			},
+		})
+	}
+	return widgets
+}
+
+func (e *Engine) finalizeAgentTurn(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	model, content string,
+	totalUsage StreamUsage,
+	widgets []WidgetPayload,
+	turnSteps []ToolStep,
+	turnReasoning string,
+	turnNotes []string,
+	route turnRoute,
+	opts turnOptions,
+	topicResolved bool,
+	turnAlert *TurnAlertOverride,
+) error {
+	widgets = appendTurnWorkWidgets(widgets, turnSteps, turnReasoning, turnNotes)
+	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+	opts.TopicResolvedInTurn = topicResolved
+	opts.TurnAlert = turnAlert
+	return e.finishTurnSuccess(ctx, cfg, ch, model, content, totalUsage, widgets, opts)
+}
+
+type toolBatchOutcome struct {
+	outStr       string
+	formattedOut string
+	execErr      error
+	widgets      []WidgetPayload
+	media        []ContentPart
+	bridgedSteps []ToolStep
+	step         ToolStep
+}
+
+func isSensitiveArgKey(key string) bool {
+	low := strings.ToLower(strings.TrimSpace(key))
+	for _, tok := range []string{"password", "passwd", "secret", "token", "api_key", "apikey", "auth", "cookie", "credential", "private_key", "bearer"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func scalarArgString(v any) (string, bool) {
+	switch val := v.(type) {
+	case string:
+		s := strings.Join(strings.Fields(val), " ")
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	case float64:
+		return fmt.Sprintf("%g", val), true
+	case int:
+		return fmt.Sprintf("%d", val), true
+	case int64:
+		return fmt.Sprintf("%d", val), true
+	case bool:
+		return fmt.Sprintf("%t", val), true
+	default:
+		return "", false
+	}
+}
+
+func cleanToolArgSummary(s string) string {
+	return truncateText(strings.Join(strings.Fields(s), " "), 80)
+}
+
+func summarizeExecToolArgs(parsed map[string]any) string {
+	var cmd string
+	if rawArgv, ok := parsed["argv"].([]any); ok && len(rawArgv) > 0 {
+		parts := make([]string, 0, len(rawArgv))
+		for _, it := range rawArgv {
+			if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+				parts = append(parts, s)
+			}
+		}
+		cmd = strings.Join(parts, " ")
+	}
+	if cmd == "" {
+		cmd = cmp.Or(strArg(parsed, "command"), strArg(parsed, "cmd"))
+	}
+	if cmd == "" {
+		return ""
+	}
+	if mount := strArg(parsed, "mount"); mount != "" {
+		return cleanToolArgSummary(mount + ": " + cmd)
+	}
+	return cleanToolArgSummary(cmd)
+}
+
+func summarizeFileToolArgs(parsed map[string]any) (string, bool) {
+	p := cmp.Or(strArg(parsed, "path"), strArg(parsed, "file_path"))
+	mount := strArg(parsed, "mount")
+	switch {
+	case mount != "" && p != "":
+		return cleanToolArgSummary(mount + ":" + p), true
+	case p != "":
+		return cleanToolArgSummary(p), true
+	case mount != "":
+		return cleanToolArgSummary(mount), true
+	default:
+		return "", false
+	}
+}
+
+func summarizeGenericToolArgs(parsed map[string]any) string {
+	priorityKeys := []string{
+		"query", "q", "term", "search", "url", "uri", "restaurant",
+		"name", "title", "location", "city", "channel", "topic",
+		"session_id", "device", "server", "action", "path",
+		"command", "prompt", "message", "id", "date",
+	}
+	var vals []string
+	seen := make(map[string]struct{})
+	for _, k := range priorityKeys {
+		if isSensitiveArgKey(k) {
+			continue
+		}
+		if s, ok := scalarArgString(parsed[k]); ok {
+			seen[k] = struct{}{}
+			vals = append(vals, s)
+			if len(vals) >= 2 {
+				return cleanToolArgSummary(strings.Join(vals, ", "))
+			}
+		}
+	}
+	if len(vals) > 0 {
+		return cleanToolArgSummary(strings.Join(vals, ", "))
+	}
+
+	keys := make([]string, 0, len(parsed))
+	for k := range parsed {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if _, ok := seen[k]; ok || isSensitiveArgKey(k) {
+			continue
+		}
+		if s, ok := scalarArgString(parsed[k]); ok {
+			vals = append(vals, fmt.Sprintf("%s=%s", k, s))
+			if len(vals) >= 2 {
+				break
+			}
+		}
+	}
+	return cleanToolArgSummary(strings.Join(vals, ", "))
+}
+
+func summarizeToolCallArgs(toolName, argsJSON string) string {
+	raw := strings.TrimSpace(argsJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return ""
+	}
+	switch toolName {
+	case "host_exec", "sandbox_exec", "exec":
+		return summarizeExecToolArgs(parsed)
+	case "code_exec":
+		lang := normalizeCodeLang(strArg(parsed, "lang"))
+		firstLine := ""
+		for line := range strings.SplitSeq(strings.ReplaceAll(strArg(parsed, "code"), "\r\n", "\n"), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				firstLine = trimmed
+				break
+			}
+		}
+		if firstLine == "" {
+			return lang
+		}
+		return cleanToolArgSummary(lang + ": " + firstLine)
+	case "host_read_file", "host_write_file", "host_edit_file", "read_file", "write_file", "list_files":
+		if s, ok := summarizeFileToolArgs(parsed); ok {
+			return s
+		}
+	}
+	return summarizeGenericToolArgs(parsed)
+}
+
+func redactSensitiveValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			if isSensitiveArgKey(k) {
+				out[k] = "[redacted]"
+				continue
+			}
+			out[k] = redactSensitiveValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactSensitiveValue(item)
+		}
+		return out
+	case string:
+		cleaned := reDataURIBase64.ReplaceAllString(val, "[base64 omitted]")
+		return truncateText(cleaned, 600)
+	default:
+		return v
+	}
+}
+
+func formatToolArgsPreview(argsJSON string) string {
+	raw := strings.TrimSpace(argsJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		cleaned := reDataURIBase64.ReplaceAllString(raw, "[base64 omitted]")
+		return truncateText(cleaned, maxToolArgsPreviewBytes)
+	}
+	redacted := redactSensitiveValue(parsed)
+	formatted, err := json.MarshalIndent(redacted, "", "  ")
+	if err != nil {
+		return truncateText(raw, maxToolArgsPreviewBytes)
+	}
+	text := strings.TrimSpace(string(formatted))
+	if text == "" || text == "{}" || text == "null" {
+		return ""
+	}
+	return truncateText(text, maxToolArgsPreviewBytes)
+}
+
+func formatToolOutputPreview(outStr string) string {
+	raw := strings.TrimSpace(outStr)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			redacted := redactSensitiveValue(parsed)
+			if formatted, mErr := json.MarshalIndent(redacted, "", "  "); mErr == nil {
+				return truncateText(strings.TrimSpace(string(formatted)), maxToolOutputPreviewBytes)
+			}
+		}
+	}
+	cleaned := reDataURIBase64.ReplaceAllString(raw, "[base64 omitted]")
+	return truncateText(cleaned, maxToolOutputPreviewBytes)
+}
+
+func buildToolStepsWidget(steps []ToolStep, reasoning string, notes []string) WidgetPayload {
+	capped := steps
+	if len(capped) > maxRunStepsTracked {
+		capped = capped[len(capped)-maxRunStepsTracked:]
+	}
+	plural := "s"
+	if len(steps) == 1 {
+		plural = ""
+	}
+	data := map[string]any{
+		"steps": append([]ToolStep(nil), capped...),
+	}
+	if r := strings.TrimSpace(reasoning); r != "" {
+		data["reasoning"] = r
+	}
+	if len(notes) > 0 {
+		data["notes"] = append([]string(nil), notes...)
+	}
+	return WidgetPayload{
+		Kind:  "tool_steps",
+		Title: fmt.Sprintf("%d tool%s used", len(steps), plural),
+		Data:  data,
+	}
+}
+
+func (e *Engine) executeSingleToolCall(
+	ctx context.Context,
+	channelID, topicID, model string,
+	roundNum, batchSize, idx int,
+	tc ToolCall,
+	tctx *toolExecContext,
+) toolBatchOutcome {
+	activeKey := runKey(channelID, topicID)
+	startedAt := time.Now()
+	startedISO := startedAt.UTC().Format(time.RFC3339)
+	callID := effectiveToolCallID(roundNum, idx, tc.ID)
+	summary := summarizeToolCallArgs(tc.Function.Name, tc.Function.Arguments)
+	argsPreview := formatToolArgsPreview(tc.Function.Arguments)
+	var toolCount int
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Phase = "tool"
+		r.ToolName = tc.Function.Name
+		r.Round = roundNum
+		r.ToolCalls++
+		toolCount = r.ToolCalls
+		r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
+			CallID:      callID,
+			Name:        tc.Function.Name,
+			Summary:     summary,
+			ArgsPreview: argsPreview,
+			StartedAt:   startedISO,
+		})
+	})
+	e.publishEvent(StreamEvent{
+		Type:      "tool_start",
+		ChannelID: channelID,
+		TopicID:   topicID,
+		Data: map[string]any{
+			"topic_id":     topicID,
+			"call_id":      callID,
+			"name":         tc.Function.Name,
+			"summary":      summary,
+			"args_preview": argsPreview,
+			"model":        model,
+			"round":        roundNum,
+			"max_rounds":   e.effectiveMaxToolRounds(),
+			"tool_calls":   toolCount,
+			"batch_size":   batchSize,
+			"started_at":   startedISO,
+		},
+	})
+	var localWidgets []WidgetPayload
+	var localMedia []ContentPart
+	var localSteps []ToolStep
+	var localStepsMu sync.Mutex
+	localCtx := *tctx
+	localCtx.Model = model
+	localCtx.Round = roundNum
+	localCtx.RunRound = roundNum
+	localCtx.ParentCallID = callID
+	localCtx.Widgets = &localWidgets
+	localCtx.PendingMedia = &localMedia
+	localCtx.Steps = &localSteps
+	localCtx.StepsMu = &localStepsMu
+	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
+	if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
+		if autoOut, handled, autoErr := e.tryAutoApproveToolError(ctx, tc, &localCtx, aprErr); handled {
+			outStr, execErr = autoOut, autoErr
+		}
+	}
+	durMs := time.Since(startedAt).Milliseconds()
+	step, errPreview := buildCompletedToolStep(callID, tc, roundNum, summary, argsPreview, outStr, durMs, execErr)
+	var formattedOut string
+	if step.Status != "approval" && ctx.Err() == nil {
+		formattedOut = e.persistToolStepOutcome(channelID, topicID, roundNum, idx, callID, tc, step, outStr, execErr, localWidgets, &localMedia, tctx)
+	}
+	e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount)
+	return toolBatchOutcome{outStr: outStr, formattedOut: formattedOut, execErr: execErr, widgets: localWidgets, media: localMedia, bridgedSteps: localSteps, step: step}
+}
+
+func buildCompletedToolStep(
+	callID string,
+	tc ToolCall,
+	roundNum int,
+	summary, argsPreview, outStr string,
+	durMs int64,
+	execErr error,
+) (ToolStep, string) {
+	status := "ok"
+	errPreview := ""
+	if aprErr, isApr := errors.AsType[*approvalRequiredError](execErr); isApr {
+		status = "approval"
+		aprErr.CallID = callID
+	} else if execErr != nil {
+		status = "error"
+		errPreview = truncateText(strings.Join(strings.Fields(execErr.Error()), " "), 120)
+	}
+	step := ToolStep{
+		CallID:        callID,
+		Name:          tc.Function.Name,
+		Summary:       summary,
+		ArgsPreview:   argsPreview,
+		OutputPreview: formatToolOutputPreview(outStr),
+		Status:        status,
+		DurationMs:    durMs,
+		Error:         errPreview,
+		Round:         roundNum,
+	}
+	return step, errPreview
+}
+
+func (e *Engine) persistToolStepOutcome(
+	channelID, topicID string,
+	roundNum, idx int,
+	callID string,
+	tc ToolCall,
+	step ToolStep,
+	outStr string,
+	execErr error,
+	localWidgets []WidgetPayload,
+	localMedia *[]ContentPart,
+	tctx *toolExecContext,
+) string {
+	var formattedOut string
+	if execErr != nil {
+		formattedOut = fmt.Sprintf(`{"error":%q}`, execErr.Error())
+	} else {
+		formattedOut = e.formatToolResultForLLMWithMedia(channelID, topicID, tc.Function.Name, outStr, localMedia)
+	}
+	if tctx != nil && tctx.RunID != "" && e.store != nil {
+		if resPayload, mErr := json.Marshal(toolResultStepPayload{
+			Content: formattedOut,
+			Step:    step,
+			Widgets: localWidgets,
+			IsError: execErr != nil,
+		}); mErr == nil {
+			_ = e.store.RecordRunStep(RunStep{
+				RunID:        tctx.RunID,
+				Round:        roundNum,
+				Seq:          idx + 1,
+				Kind:         RunStepToolResult,
+				CallID:       callID,
+				ToolName:     tc.Function.Name,
+				ReplayPolicy: toolReplayPolicy(tc.Function.Name, tc.Function.Arguments),
+				PayloadJSON:  string(resPayload),
+			})
+		}
+	}
+	return formattedOut
+}
+
+func (e *Engine) finishToolRunMetrics(
+	activeKey, channelID, topicID, callID, toolName, summary, argsPreview string,
+	step ToolStep,
+	errPreview string,
+	roundNum, toolCount int,
+) {
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
+		for _, at := range r.ActiveTools {
+			if at.CallID != callID {
+				nextActive = append(nextActive, at)
+			}
+		}
+		r.ActiveTools = nextActive
+		if len(nextActive) > 0 {
+			r.Phase = "tool"
+			r.ToolName = nextActive[0].Name
+		} else {
+			r.Phase = "thinking"
+			r.ToolName = ""
+		}
+		r.Steps = append(r.Steps, step)
+		if len(r.Steps) > maxRunStepsTracked {
+			r.Steps = r.Steps[len(r.Steps)-maxRunStepsTracked:]
+		}
+	})
+	e.publishEvent(StreamEvent{
+		Type:      "tool_done",
+		ChannelID: channelID,
+		TopicID:   topicID,
+		Data: map[string]any{
+			"topic_id":       topicID,
+			"call_id":        callID,
+			"name":           toolName,
+			"summary":        summary,
+			"args_preview":   argsPreview,
+			"output_preview": step.OutputPreview,
+			"status":         step.Status,
+			"duration_ms":    step.DurationMs,
+			"error":          errPreview,
+			"round":          roundNum,
+			"max_rounds":     e.effectiveMaxToolRounds(),
+			"tool_calls":     toolCount,
+		},
+	})
+}
+
+func (e *Engine) executeToolBatch(
+	ctx context.Context,
+	channelID, topicID, model string,
+	roundNum int,
+	calls []ToolCall,
+	tctx *toolExecContext,
+) ([]ChatMessage, []ToolStep, *approvalRequiredError, error) {
+	outcomes := make([]toolBatchOutcome, len(calls))
+	if len(calls) == 1 {
+		outcomes[0] = e.executeSingleToolCall(ctx, channelID, topicID, model, roundNum, 1, 0, calls[0], tctx)
+	} else {
+		sem := make(chan struct{}, min(maxParallelToolCalls, len(calls)))
+		var wg sync.WaitGroup
+		for i, tc := range calls {
+			if ctx.Err() != nil {
+				break
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(idx int, call ToolCall) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				outcomes[idx] = e.executeSingleToolCall(ctx, channelID, topicID, model, roundNum, len(calls), idx, call, tctx)
+			}(i, tc)
+		}
+		wg.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	toolMsgs := make([]ChatMessage, 0, len(calls)+1)
+	batchSteps := make([]ToolStep, 0, len(calls))
+	var batchMedia []ContentPart
+	for i, tc := range calls {
+		res := outcomes[i]
+		if len(res.bridgedSteps) > 0 {
+			batchSteps = append(batchSteps, res.bridgedSteps...)
+		}
+		batchSteps = append(batchSteps, res.step)
+		if len(res.widgets) > 0 && tctx.Widgets != nil {
+			*tctx.Widgets = append(*tctx.Widgets, res.widgets...)
+		}
+		if len(res.media) > 0 {
+			appendVisionMediaParts(&batchMedia, res.media)
+		}
+		if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
+			return nil, batchSteps, aprErr, nil
+		}
+		outStr := res.formattedOut
+		if outStr == "" {
+			if res.execErr != nil {
+				outStr = fmt.Sprintf(`{"error":%q}`, res.execErr.Error())
+			} else {
+				outStr = e.formatToolResultForLLMWithMedia(channelID, topicID, tc.Function.Name, res.outStr, &batchMedia)
+			}
+		}
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: effectiveToolCallID(roundNum, i, tc.ID), Content: outStr})
+	}
+	if len(batchMedia) > 0 {
+		parts := make([]ContentPart, 0, 1+len(batchMedia))
+		parts = append(parts, ContentPart{Type: "text", Text: "[Visual media loaded from tools/sandbox for inspection:]"})
+		parts = append(parts, batchMedia...)
+		toolMsgs = append(toolMsgs, ChatMessage{Role: "user", Content: parts})
+	}
+	return toolMsgs, batchSteps, nil, nil
+}
+
+func buildFrontierRetryWidget(prompt, frontierModel string, prob float64) WidgetPayload {
+	return WidgetPayload{
+		Kind:  "frontier_retry",
+		Title: fmt.Sprintf("Borderline complexity (%.0f%%)", prob*100),
+		Data: map[string]any{
+			"prompt":         prompt,
+			"frontier_model": frontierModel,
+			"probability":    prob,
+		},
+	}
+}
+
+func (e *Engine) recordTurnGrantUsage(cfg Config, channelID, topicID string, costUSD float64, track bool) {
+	if !track {
+		return
+	}
+	exp := time.Now().UTC().Add(time.Duration(normalizeRoutingConfig(cfg.Routing).GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
+	if err := e.store.RecordTopicFrontierGrantUsage(channelID, topicID, costUSD, exp); err == nil {
+		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: channelID, TopicID: topicID})
+	}
+}
+
+func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc *frontierEscalationArgs, opts turnOptions) error {
+	liveCfg := e.Config()
+	if effectiveAutoApprove(liveCfg, opts.AutoApprove, false, opts.TriggerSource) {
+		return e.runAgentTurn(ctx, liveCfg, ch, "chat", esc.OriginalPrompt, cmp.Or(esc.FrontierModel, liveCfg.Models.Frontier), turnOptions{
+			EventID:         opts.EventID,
+			TopicID:         opts.TopicID,
+			ReplyToID:       opts.ReplyToID,
+			UserMessageID:   opts.UserMessageID,
+			AutoApprove:     true,
+			TriggerSource:   opts.TriggerSource,
+			TriggerUserText: esc.OriginalPrompt,
+		})
+	}
+	rawArgs, err := json.Marshal(esc)
+	if err != nil {
+		return err
+	}
+	apr, err := e.store.CreateApproval(Approval{
+		ChannelID: ch.ID,
+		TopicID:   opts.TopicID,
+		MessageID: opts.UserMessageID,
+		ToolName:  FrontierEscalationTool,
+		ArgsJSON:  string(rawArgs),
+		Summary:   fmt.Sprintf("Escalate to %s (%.0f%% complex)", esc.FrontierModel, esc.Probability*100),
+		RiskLevel: "model",
+	})
+	if err != nil {
+		return err
+	}
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
+	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
+	e.dispatchApprovalNotification(ctx, ch, apr, opts.TriggerSource, false)
+	return nil
+}
+
+func isSilentTurnSource(source string) bool {
+	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat" || source == "timer" || source == "notify_job"
+}
+
+func isSilentTurnContent(source, content string) bool {
+	if !isSilentTurnSource(source) {
+		return false
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || strings.EqualFold(trimmed, SilentTurnToken) {
+		return true
+	}
+	cleaned := strings.Trim(trimmed, "`*_ \t\r\n.")
+	return strings.EqualFold(cleaned, SilentTurnToken)
+}
+
+func couldMatchSilentPrefix(raw string) bool {
+	cleaned := strings.Trim(strings.TrimSpace(raw), "`*_.")
+	if cleaned == "" {
+		return true
+	}
+	low := strings.ToLower(cleaned)
+	tok := strings.ToLower(SilentTurnToken)
+	return strings.HasPrefix(tok, low) || low == tok
+}
+
+func resolveFinalTurnContent(content, lastUIToolRoundText string) string {
+	finalContent := strings.TrimSpace(content)
+	if lastUIToolRoundText != "" && (finalContent == "" || isUIToolStubReply(finalContent)) {
+		return lastUIToolRoundText
+	}
+	return finalContent
+}
+
+func nextUIToolRoundText(turn ChatTurnResult, prev string) string {
+	if !allUIToolCalls(turn.ToolCalls) {
+		return ""
+	}
+	if txt := strings.TrimSpace(turn.Content); txt != "" {
+		return txt
+	}
+	return prev
+}
+
+func isUIToolName(name string) bool {
+	return name == "render_card" || name == "render_a2ui" || name == "render_widget"
+}
+
+func allUIToolCalls(calls []ToolCall) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	for _, tc := range calls {
+		if !isUIToolName(tc.Function.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func isUIToolStubReply(text string) bool {
+	clean := strings.TrimSpace(text)
+	if len(clean) > 220 {
+		return false
+	}
+	low := strings.ToLower(clean)
+	for _, marker := range []string{
+		"brief is above",
+		"brief sent",
+		"card attached",
+		"card is attached",
+		"on the card above",
+		"buttons are attached above",
+		"choose an action on the card",
+		"choose a card button",
+		"pick a next action on the card",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, model, content string, usage StreamUsage, widgets []WidgetPayload, opts turnOptions) error {
+	cleaned, rescued := extractFencedUIWidgets(e, content)
+	for _, w := range rescued {
+		appendWidget(&widgets, w)
+	}
+	trimmed := strings.TrimSpace(cleaned)
+	msg, err := e.store.AppendMessage(Message{
+		ChannelID:        ch.ID,
+		ContextEpoch:     ch.ContextEpoch,
+		TopicID:          opts.TopicID,
+		ReplyToID:        opts.ReplyToID,
+		Role:             "assistant",
+		Content:          trimmed,
+		Model:            model,
+		PromptTokens:     usage.PromptTokens,
+		CachedTokens:     usage.CachedTokens,
+		CompletionTokens: usage.CompletionTokens,
+		CostUSD:          usage.CostUSD,
+		Widgets:          widgets,
+	})
+	if err != nil {
+		return err
+	}
+	if opts.TopicID != "" {
+		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
+		top, topErr := e.store.GetTopic(opts.TopicID)
+		isClosed := topErr == nil && top != nil && top.Status != TopicStatusOngoing
+		if !opts.TopicResolvedInTurn && !isClosed && turnRequiresUserAttention(ch, opts, widgets) {
+			needsUser := true
+			_, _ = e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
+		}
+		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, false)
+	}
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
+	if opts.TopicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
+	}
+	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
+	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
+		pingSent := e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		e.finalizeMatchedNotifyJobs(bgCtx, cfg, ch, opts, msg, pingSent)
+		e.maybeAutoObserve(bgCtx, cfg, ch.ID)
+	})
+	return nil
+}
+
+func (e *Engine) clearTopicNeedsUser(topicID string) {
+	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" {
+		return
+	}
+	top, err := e.store.GetTopic(topicID)
+	if err != nil || top == nil || !top.NeedsUser {
+		return
+	}
+	cleared := false
+	_, _ = e.store.UpdateTopic(top.ID, TopicPatch{NeedsUser: &cleared})
+}
+
+func hasActionableChoiceWidgets(widgets []WidgetPayload) bool {
+	for _, w := range widgets {
+		switch w.Kind {
+		case "choices":
+			if _, _, ok := lookupWidgetChoice(w, 0); ok {
+				return true
+			}
+		case "a2ui":
+			dataMap, _ := w.Data.(map[string]any)
+			if btns, _ := extractA2UIActionButtons(dataMap); len(btns) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPayload) bool {
+	if opts.TopicResolvedInTurn || ch.ID == "events" || strings.TrimSpace(opts.TopicID) == "" || opts.ProactiveDecision == "quiet_prep" {
+		return false
+	}
+	if opts.TriggerSource == "event_batch" {
+		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
+	}
+	switch opts.TriggerSource {
+	case "agent_watch", "agent_handoff", "heartbeat", "timer":
+		return hasActionableChoiceWidgets(widgets)
+	case "event":
+		if opts.EventType == "agent.transition" {
+			return true
+		}
+		return hasActionableChoiceWidgets(widgets)
+	default:
+		return false
+	}
+}
+
+func effectiveAutoApprove(cfg Config, turnAutoApprove, slashAutoApprove bool, triggerSource string) bool {
+	if cfg.AutoApprove || turnAutoApprove || slashAutoApprove {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(triggerSource), "discord") && cfg.Discord.AutoApprove
+}
+
+func isMandatoryHITLRiskLevel(riskLevel string) bool {
+	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
+	case "host_write", "host_exec", "lighthouse_spawn":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string) bool {
+	lowSrc := strings.ToLower(strings.TrimSpace(triggerSource))
+	if lowSrc == "event" || lowSrc == "event_batch" {
+		return false
+	}
+	if e == nil || e.deps == nil {
+		return false
+	}
+	var args map[string]any
+	if json.Unmarshal([]byte(argsJSON), &args) != nil {
+		return false
+	}
+	target := cmp.Or(strArg(args, "agent_id"), strArg(args, "to"), strArg(args, "session_id"))
+	if target == "" {
+		return false
+	}
+	meta, err := inspectAgentMeta(e.deps, target)
+	if err != nil {
+		return false
+	}
+	return e.resolveRespondOriginTrust(meta, &toolExecContext{Source: triggerSource, TriggerSource: triggerSource})
+}
+
+func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource string) bool {
+	if aprErr == nil || isMandatoryHITLRiskLevel(aprErr.RiskLevel) {
+		return false
+	}
+	if !effectiveAutoApprove(cfg, turnAutoApprove, false, triggerSource) {
+		return false
+	}
+	if aprErr.ToolName == MCPElicitationApprovalTool {
+		var challenge MCPElicitationChallenge
+		if json.Unmarshal([]byte(aprErr.ArgsJSON), &challenge) != nil {
+			return false
+		}
+		return PickAutoAllowElicitationChoice(challenge.Options) != ""
+	}
+	if strings.EqualFold(strings.TrimSpace(aprErr.RiskLevel), "agent_permission") {
+		return e.isAgentPermissionAutoApprovable(aprErr.ArgsJSON, triggerSource)
+	}
+	return true
+}
+
+func (e *Engine) effectiveCtxAutoApprove(cfg Config, tctx *toolExecContext) bool {
+	if tctx == nil {
+		return cfg.AutoApprove
+	}
+	return effectiveAutoApprove(cfg, tctx.BypassHITL, false, cmp.Or(tctx.TriggerSource, tctx.Source))
+}
+
+func mergeOriginPayloadHints(payload map[string]any, aliases map[string]string, triggerSource *string, autoApprove *bool) {
+	if payload == nil {
+		return
+	}
+	if aa, ok := payload["auto_approve"].(bool); ok && aa {
+		*autoApprove = true
+	}
+	if *triggerSource == "" {
+		*triggerSource = cmp.Or(strings.TrimSpace(strArg(payload, "trigger_source")), strings.TrimSpace(strArg(payload, "source")))
+	}
+	if !*autoApprove {
+		content := cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
+		_, slashAA, _ := parseTurnDirectives(content, aliases)
+		*autoApprove = slashAA
+	}
+}
+
+func (e *Engine) lookupOriginUserMessage(msgID int64) *Message {
+	if e == nil || e.store == nil || msgID <= 0 {
+		return nil
+	}
+	msg, err := e.store.GetMessageByID(msgID)
+	if err != nil || msg == nil {
+		return nil
+	}
+	if msg.Role == "user" {
+		return msg
+	}
+	if msg.ReplyToID <= 0 {
+		return nil
+	}
+	orig, oErr := e.store.GetMessageByID(msg.ReplyToID)
+	if oErr != nil {
+		return nil
+	}
+	return orig
+}
+
+func (e *Engine) resolveApprovalOriginContext(apr *Approval, payload map[string]any, cfg Config) (triggerSource string, autoApprove bool) {
+	if apr == nil {
+		return "", false
+	}
+	mergeOriginPayloadHints(payload, cfg.Models.Aliases, &triggerSource, &autoApprove)
+	if e != nil && e.store != nil && apr.RunID != "" {
+		if origPayload, ok := e.store.GetRunOriginPayload(apr.RunID); ok {
+			mergeOriginPayloadHints(origPayload, cfg.Models.Aliases, &triggerSource, &autoApprove)
+		}
+	}
+	if triggerSource == "" || !autoApprove {
+		if userMsg := e.lookupOriginUserMessage(apr.MessageID); userMsg != nil {
+			if triggerSource == "" {
+				triggerSource = strings.TrimSpace(userMsg.Source)
+			}
+			if !autoApprove {
+				_, slashAA, _ := parseTurnDirectives(userMsg.Content, cfg.Models.Aliases)
+				autoApprove = slashAA
+			}
+		}
+	}
+	return triggerSource, autoApprove
+}
+
+func (e *Engine) completeMCPElicitationChallenge(ctx context.Context, cfg Config, rawArgs string, bypassHITL bool) (string, error) {
+	if e.mcp == nil {
+		return "", newErr("MCP manager unavailable", http.StatusServiceUnavailable)
+	}
+	var challenge MCPElicitationChallenge
+	if err := json.Unmarshal([]byte(rawArgs), &challenge); err != nil {
+		return "", err
+	}
+	res, err := e.completeMCPElicitationApproval(ctx, cfg, challenge, "", bypassHITL)
+	if err != nil {
+		if eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err); ok {
+			rawCh, mErr := json.Marshal(eligErr.Challenge)
+			if mErr == nil {
+				return "", &approvalRequiredError{
+					ToolName:   MCPElicitationApprovalTool,
+					ServerName: eligErr.Challenge.ServerName,
+					Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
+					RiskLevel:  "mcp_elicitation",
+					ArgsJSON:   string(rawCh),
+				}
+			}
+		}
+		return "", err
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func (e *Engine) tryAutoApproveToolError(ctx context.Context, tc ToolCall, localCtx *toolExecContext, aprErr *approvalRequiredError) (string, bool, error) {
+	if e == nil || localCtx == nil || aprErr == nil {
+		return "", false, nil
+	}
+	liveCfg := e.Config()
+	if !e.canAutoApprovePendingChallenge(liveCfg, aprErr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
+		return "", false, nil
+	}
+	localCtx.Config = liveCfg
+	localCtx.BypassHITL = true
+	if aprErr.ToolName == MCPElicitationApprovalTool {
+		outStr, err := e.completeMCPElicitationChallenge(ctx, liveCfg, aprErr.ArgsJSON, true)
+		return outStr, true, err
+	}
+	outStr, err := e.executeTool(ctx, tc, localCtx)
+	return outStr, true, err
+}
+
+func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, ch Channel, model string, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
+	var extraWidgets []WidgetPayload
+	extraWidgets = append(extraWidgets, widgets...)
+	var res string
+	var execErr error
+	toolName := aprErr.ToolName
+	argsJSON := cmp.Or(aprErr.ArgsJSON, "{}")
+	if aprErr.ToolName == MCPElicitationApprovalTool {
+		var challenge MCPElicitationChallenge
+		_ = json.Unmarshal([]byte(argsJSON), &challenge)
+		if challenge.FullToolName != "" {
+			toolName = challenge.FullToolName
+			if b, mErr := json.Marshal(cmp.Or[any](challenge.Arguments, map[string]any{})); mErr == nil {
+				argsJSON = string(b)
+			}
+		}
+		res, execErr = e.completeMCPElicitationChallenge(ctx, liveCfg, aprErr.ArgsJSON, true)
+	} else {
+		res, execErr = e.executeTool(ctx, ToolCall{
+			ID:       cmp.Or(aprErr.CallID, randomHexID("auto")),
+			Type:     "function",
+			Function: ToolCallFunction{Name: aprErr.ToolName, Arguments: aprErr.ArgsJSON},
+		}, &toolExecContext{
+			ChannelID:     ch.ID,
+			TopicID:       opts.TopicID,
+			Source:        "approval",
+			TriggerSource: opts.TriggerSource,
+			Config:        liveCfg,
+			BypassHITL:    true,
+			Widgets:       &extraWidgets,
+		})
+	}
+	if nestedApr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
+		return e.pauseForApprovalLockedFallback(ctx, ch, model, StreamUsage{}, extraWidgets, nestedApr, opts)
+	}
+	var toolSummary string
+	var ephemeral *ephemeralToolResult
+	callID := cmp.Or(aprErr.CallID, randomHexID("auto"))
+	if execErr != nil {
+		toolSummary = fmt.Sprintf("Auto-approved action `%s` failed: %s", toolName, truncateText(execErr.Error(), 600))
+	} else {
+		shaped := e.formatToolResultForLLM(ch.ID, opts.TopicID, toolName, res)
+		toolSummary = fmt.Sprintf("Auto-approved action `%s` executed (%s).", toolName, formatByteSize(int64(len(res))))
+		ephemeral = &ephemeralToolResult{
+			CallID:   callID,
+			ToolName: toolName,
+			ArgsJSON: argsJSON,
+			Content:  shaped,
+		}
+	}
+	if aprErr.ServerName != "" {
+		e.activateMCPServers(ch.ID, opts.TopicID, []string{aprErr.ServerName})
+	}
+	resumeSkipCallID := cmp.Or(opts.ResumeSkipCallID, aprErr.CallID)
+	if opts.ResumeRunID != "" && e.store != nil {
+		_ = e.store.FinishRun(opts.ResumeRunID, RunStatusRunning)
+	}
+	return e.runAgentTurn(ctx, liveCfg, ch, "approval", toolSummary, model, turnOptions{
+		EventID:             opts.EventID,
+		TopicID:             opts.TopicID,
+		ReplyToID:           opts.ReplyToID,
+		AutoApprove:         true,
+		TriggerSource:       "approval",
+		TriggerUserText:     toolSummary,
+		EphemeralToolResult: ephemeral,
+		InitialWidgets:      extraWidgets,
+		ResumeRunID:         opts.ResumeRunID,
+		ResumeRunRound:      opts.ResumeRunRound,
+		ResumeSkipCallID:    resumeSkipCallID,
+	})
+}
+
+func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
+	liveCfg := e.Config()
+	if e.canAutoApprovePendingChallenge(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource) {
+		return e.executeAutoApprovedPause(ctx, liveCfg, ch, model, widgets, aprErr, opts)
+	}
+	return e.pauseForApprovalLockedFallback(ctx, ch, model, usage, widgets, aprErr, opts)
+}
+
+func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
+	msg, err := e.store.AppendMessage(Message{
+		ChannelID:        ch.ID,
+		ContextEpoch:     ch.ContextEpoch,
+		TopicID:          opts.TopicID,
+		ReplyToID:        opts.ReplyToID,
+		Role:             "assistant",
+		Content:          "Paused awaiting your approval: " + aprErr.Summary,
+		Model:            model,
+		PromptTokens:     usage.PromptTokens,
+		CachedTokens:     usage.CachedTokens,
+		CompletionTokens: usage.CompletionTokens,
+		CostUSD:          usage.CostUSD,
+		Widgets:          widgets,
+	})
+	if err != nil {
+		return err
+	}
+	apr, err := e.store.CreateApproval(Approval{
+		ChannelID:  ch.ID,
+		TopicID:    opts.TopicID,
+		MessageID:  msg.ID,
+		RunID:      opts.ResumeRunID,
+		RunRound:   opts.ResumeRunRound,
+		CallID:     aprErr.CallID,
+		ToolName:   aprErr.ToolName,
+		ServerName: aprErr.ServerName,
+		ArgsJSON:   aprErr.ArgsJSON,
+		Summary:    aprErr.Summary,
+		RiskLevel:  aprErr.RiskLevel,
+	})
+	if err != nil {
+		return err
+	}
+	if opts.EventID > 0 {
+		e.clearActiveRunByEvent(opts.EventID)
+	}
+	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
+	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
+	e.dispatchApprovalNotification(ctx, ch, apr, opts.TriggerSource, true)
+	return nil
+}
+
+func (e *Engine) activeNotifier(cfg NotificationsConfig) Notifier {
+	e.notifyMu.RLock()
+	custom := e.notifier
+	e.notifyMu.RUnlock()
+	if custom != nil {
+		return custom
+	}
+	return NewDiscordWebhookNotifier(cfg, e.getOPReader(), nil)
+}
+
+func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error {
+	if e.IsNotificationRead(n) {
+		return nil
+	}
+	cfg := e.Config()
+	if !cfg.Notifications.Enabled {
+		return nil
+	}
+	return e.activeNotifier(cfg.Notifications).Send(ctx, n)
+}
+
+func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem) {
+	cfg := e.Config()
+	reqCtx, cancel := context.WithTimeout(ctx, e.readReceiptGraceDuration(cfg)+15*time.Second)
+	defer cancel()
+	if e.waitForOutboxReadReceipt(reqCtx, cfg, item) {
+		_ = e.store.MarkOutboxDelivered(item.ID)
+		return
+	}
+	if e.sendOutboxToDiscord(reqCtx, cfg, item) {
+		_ = e.store.MarkOutboxDelivered(item.ID)
+		return
+	}
+	if !cfg.Notifications.Enabled {
+		return
+	}
+	if err := e.dispatchNotification(reqCtx, Notification{
+		Category:  "outbox",
+		ChannelID: item.ChannelID,
+		OutboxID:  item.ID,
+		Priority:  item.Priority,
+		Title:     cmp.Or(item.Title, "Assistant Notification"),
+		Summary:   item.Body,
+	}); err == nil {
+		_ = e.store.MarkOutboxDelivered(item.ID)
+	}
+}
+
+// TestNotification verifies that configured Discord Webhook notifications resolve and deliver cleanly.
+func (e *Engine) TestNotification(ctx context.Context) error {
+	cfg := e.Config()
+	return e.activeNotifier(cfg.Notifications).Send(ctx, Notification{
+		Category:  "test",
+		ChannelID: "general",
+		Priority:  "normal",
+		Title:     "Fleet Assistant Test Alert",
+		Summary:   "Outbound-only Discord webhook notifications are connected and working.",
+		Fields: []NotificationField{
+			{Name: "Status", Value: "OK", Inline: true},
+		},
+	})
+}
+
+func (e *Engine) activeMCPServerSet(channelID, topicID string) map[string]bool {
+	key := runKey(channelID, topicID)
+	e.activeMCPMu.RLock()
+	set, ok := e.activeMCP[key]
+	if ok {
+		out := make(map[string]bool, len(set))
+		for k, v := range set {
+			if v {
+				out[k] = true
+			}
+		}
+		e.activeMCPMu.RUnlock()
+		return out
+	}
+	e.activeMCPMu.RUnlock()
+
+	cleanTop := strings.TrimSpace(topicID)
+	if cleanTop == "" || e.store == nil {
+		return nil
+	}
+	topic, err := e.store.GetTopic(cleanTop)
+	if err != nil {
+		return nil
+	}
+	e.activeMCPMu.Lock()
+	defer e.activeMCPMu.Unlock()
+	if existing, exists := e.activeMCP[key]; exists {
+		out := make(map[string]bool, len(existing))
+		for k, v := range existing {
+			if v {
+				out[k] = true
+			}
+		}
+		return out
+	}
+	hydrated := make(map[string]bool, len(topic.ActiveMCPServers))
+	for _, s := range topic.ActiveMCPServers {
+		clean := strings.ToLower(strings.TrimSpace(s))
+		if clean != "" {
+			hydrated[clean] = true
+		}
+	}
+	e.activeMCP[key] = hydrated
+	out := make(map[string]bool, len(hydrated))
+	maps.Copy(out, hydrated)
+	return out
+}
+
+func (e *Engine) activateMCPServers(channelID, topicID string, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	enabled := make(map[string]bool)
+	for _, raw := range e.Config().MCPServers {
+		srv := NormalizeMCPServerConfig(raw)
+		if srv.Name != "" && srv.Enabled {
+			enabled[srv.Name] = true
+		}
+	}
+	var valid []string
+	seen := make(map[string]bool, len(names))
+	for _, raw := range names {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		if clean == "" || seen[clean] || !enabled[clean] {
+			continue
+		}
+		seen[clean] = true
+		valid = append(valid, clean)
+	}
+	if len(valid) == 0 {
+		return
+	}
+
+	// Ensure existing persisted topic state is hydrated before unioning.
+	_ = e.activeMCPServerSet(channelID, topicID)
+
+	key := runKey(channelID, topicID)
+	e.activeMCPMu.Lock()
+	set := e.activeMCP[key]
+	if set == nil {
+		set = make(map[string]bool, len(valid))
+		e.activeMCP[key] = set
+	}
+	changed := false
+	for _, name := range valid {
+		if !set[name] {
+			set[name] = true
+			changed = true
+		}
+	}
+	var all []string
+	if changed {
+		all = make([]string, 0, len(set))
+		for name, ok := range set {
+			if ok {
+				all = append(all, name)
+			}
+		}
+		slices.Sort(all)
+	}
+	e.activeMCPMu.Unlock()
+
+	if changed {
+		if cleanTop := strings.TrimSpace(topicID); cleanTop != "" && e.store != nil {
+			_, _ = e.store.UpdateTopic(cleanTop, TopicPatch{ActiveMCPServers: &all})
+		}
+	}
+}
+
+func (e *Engine) clearActiveMCPServers(channelID, topicID string) {
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	e.activeMCPMu.Lock()
+	defer e.activeMCPMu.Unlock()
+	if cleanTop != "" {
+		delete(e.activeMCP, runKey(cleanCh, cleanTop))
+		return
+	}
+	delete(e.activeMCP, cleanCh)
+	prefix := cleanCh + ":"
+	for k := range e.activeMCP {
+		if strings.HasPrefix(k, prefix) {
+			delete(e.activeMCP, k)
+		}
+	}
+}

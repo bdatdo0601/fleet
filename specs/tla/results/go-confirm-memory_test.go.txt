@@ -1,0 +1,24 @@
+package memory
+
+import "testing"
+
+// F5: replays the CurationQueue counterexample against the pre-fix Store (66d6d1d).
+func TestTLAConfirmCompleteDropsReenqueue(t *testing.T) {
+	st := openTestStore(t)
+	up := func(body string) {
+		if _, err := st.Upsert(UpsertParams{Scope: "global", Key: "tla-k", Kind: "preference", Tier: "always", Summary: "s", Body: body, Source: "fleet"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	up("rev1")
+	job, err := st.ClaimNextJob()
+	if err != nil || job == nil {
+		t.Fatalf("claim: %v %v", job, err)
+	}
+	up("rev2") // user edits while the curator's LLM call is in flight
+	p0, _, _, _ := st.JobCounts()
+	_ = st.CompleteJob(job.ID) // worker finishes the rev1 run
+	p1, _, _, _ := st.JobCounts()
+	next, _ := st.ClaimNextJob()
+	t.Logf("queued before CompleteJob=%d, after=%d, next claim=%v", p0, p1, next)
+}

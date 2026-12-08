@@ -1,0 +1,1799 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/registry"
+)
+
+func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Fleet assistant ready.\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":6,\"cost\":0.0001}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// Start assistant worker for this test.
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-or-test"
+	personalDir := filepath.Join(tmp, "personal-vault")
+	roDir := filepath.Join(tmp, "ref-vault")
+	if err := os.MkdirAll(filepath.Join(personalDir, "Notes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(personalDir, "Notes", "Travel.md"), []byte("# Japan Trip\nKyoto itinerary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ExtraVaults = []assistant.VaultMount{
+		{Name: "personal", Path: personalDir, AutoWriteDirs: []string{"Inbox"}},
+		{Name: "ref", Path: roDir, ReadOnly: true},
+	}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin can load skills, create skill, schedule timer, and chat.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/skills/daily-check", http.MethodPut, `{"content":"---\nname: daily-check\ndescription: Check waiting agents\nsync_to_fleet: true\n---\nRun check.\n"}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("PUT skill expected 200, got %d", st)
+	}
+	if syncRes, sErr := f.Sync(office, "test", "", ""); sErr != nil || len(syncRes.SyncedSkills) != 1 || syncRes.SyncedSkills[0].Name != "daily-check" {
+		t.Fatalf("expected SyncResult.SyncedSkills to include daily-check, got %+v (err=%v)", syncRes.SyncedSkills, sErr)
+	}
+
+	// Admin can search and install multi-file skill bundles via registry HTTP routes.
+	mockSkillReg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"skills": []map[string]any{{"id": "anthropics/skills/pdf", "source": "anthropics/skills", "skillId": "pdf", "name": "pdf", "installs": 99}},
+			})
+		case "/repos/anthropics/skills/commits/HEAD":
+			_, _ = w.Write([]byte("0123456789abcdef0123456789abcdef01234567"))
+		case "/repos/anthropics/skills/git/trees/0123456789abcdef0123456789abcdef01234567":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tree": []map[string]any{
+					{"path": "skills/pdf/SKILL.md", "mode": "100644", "type": "blob", "size": 80},
+					{"path": "skills/pdf/REFERENCE.md", "mode": "100644", "type": "blob", "size": 30},
+				},
+			})
+		case "/anthropics/skills/0123456789abcdef0123456789abcdef01234567/skills/pdf/SKILL.md":
+			_, _ = w.Write([]byte("---\nname: pdf\ndescription: PDF helper\nsync_to_fleet: true\n---\nUse sandbox.\n"))
+		case "/anthropics/skills/0123456789abcdef0123456789abcdef01234567/skills/pdf/REFERENCE.md":
+			_, _ = w.Write([]byte("PDF ref doc\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSkillReg.Close()
+	f.Assistant.SetSkillRegistry(&assistant.SkillRegistry{
+		RegistryBaseURL:  mockSkillReg.URL,
+		GitHubAPIBaseURL: mockSkillReg.URL,
+		GitHubRawBaseURL: mockSkillReg.URL,
+		AllowPrivateURLs: true,
+	})
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/skills/search?q=pdf", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "anthropics/skills@pdf") {
+		t.Fatalf("GET /v1/assistant/skills/search expected 200 with pdf match, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/skills/install", http.MethodPost, `{"source":"anthropics/skills@pdf"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"sync_to_fleet_stripped":true`) {
+		t.Fatalf("POST /v1/assistant/skills/install expected 200, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/skills/pdf/file?path=REFERENCE.md", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "PDF ref doc") {
+		t.Fatalf("GET /v1/assistant/skills/pdf/file expected 200, got %d (%s)", st, string(b))
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/skills/pdf", http.MethodDelete, "", nil, ""); st != http.StatusOK {
+		t.Fatalf("DELETE /v1/assistant/skills/pdf expected 200, got %d", st)
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/search?vault=all&q=Kyoto", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"vault":"personal"`) {
+		t.Fatalf("GET /v1/assistant/vault/search?vault=all expected personal hit, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file?vault=personal&path=Notes/Travel.md", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "Kyoto itinerary") {
+		t.Fatalf("GET /v1/assistant/vault/file?vault=personal expected 200, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file", http.MethodPut, `{"vault":"personal","path":"Inbox/Trip.md","content":"Packed"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"vault":"personal"`) {
+		t.Fatalf("PUT /v1/assistant/vault/file personal expected 200, got %d (%s)", st, string(b))
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/vault/file", http.MethodPut, `{"vault":"ref","path":"Readme.md","content":"nope"}`, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("PUT /v1/assistant/vault/file read-only expected 403, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/vault/file?path=../bad.md", http.MethodGet, "", nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("vault traversal expected 400, got %d", st)
+	}
+	if st, hdr, wb := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", nil, ""); st != http.StatusOK || hdr.Get("X-Frame-Options") != "" || !strings.Contains(hdr.Get("Content-Security-Policy"), "default-src 'none'") || !strings.Contains(hdr.Get("Content-Security-Policy"), "frame-ancestors 'self'") || !strings.Contains(string(wb), `"fleet-widget-rendered"`) || !strings.Contains(string(wb), `"DOMContentLoaded"`) || !strings.Contains(string(wb), `"theme"`) || !strings.Contains(string(wb), "root.scrollHeight") {
+		t.Fatalf("widget frame expected 200 + no X-Frame-Options + strict CSP (frame-ancestors 'self') + rendered/DOMContentLoaded/theme/root.scrollHeight, got %d %+v (%s)", st, hdr, string(wb))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/doctor", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"checks"`) {
+		t.Fatalf("GET /v1/assistant/doctor expected 200 with checks, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/op-token", http.MethodPost, `{"token":"ops_test_token"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"check"`) {
+		t.Fatalf("POST /v1/assistant/op-token expected 200, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/outbox", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"items"`) {
+		t.Fatalf("GET /v1/assistant/outbox expected 200, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/delegations", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"delegations"`) {
+		t.Fatalf("GET /v1/assistant/delegations expected 200, got %d (%s)", st, string(b))
+	}
+	cleanEnv := func() []string {
+		var env []string
+		for _, entry := range os.Environ() {
+			k, _, _ := strings.Cut(entry, "=")
+			switch k {
+			case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+				"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX":
+				continue
+			}
+			env = append(env, entry)
+		}
+		return env
+	}()
+	if v, vErr := f.Assistant.Vault(); vErr == nil {
+		for _, args := range [][]string{
+			{"-C", v.Root, "init"},
+			{"-C", v.Root, "config", "user.email", "test@fleet.local"},
+			{"-C", v.Root, "config", "user.name", "Fleet Test"},
+			{"-C", v.Root, "add", "-A"},
+			{"-C", v.Root, "commit", "-m", "seed"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Env = cleanEnv
+			_ = cmd.Run()
+		}
+		if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/history?vault=agent", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"commits"`) {
+			t.Fatalf("GET /v1/assistant/vault/history expected 200, got %d (%s)", st, string(b))
+		}
+	}
+
+	// Post message and wait until worker persists reply.
+	if st, _, body := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST message expected 202, got %d: %s", st, string(body))
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	var gotReply bool
+	for time.Now().Before(deadline) {
+		var res struct {
+			Messages []assistant.Message `json:"messages"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &res); err == nil {
+			for _, m := range res.Messages {
+				if m.Role == "assistant" && strings.Contains(m.Content, "Fleet assistant ready.") {
+					gotReply = true
+					break
+				}
+			}
+		}
+		if gotReply {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !gotReply {
+		t.Fatalf("expected persisted assistant reply")
+	}
+
+	// Default POST reset clears channel messages while preserving long-term memory.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/reset", http.MethodPost, `{}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"cleared_history":true`) || !strings.Contains(string(b), `"long_term_memory_preserved":true`) {
+		t.Fatalf("POST /v1/assistant/channels/general/reset failed: %d (%s)", st, string(b))
+	}
+	var afterReset struct {
+		Messages []assistant.Message `json:"messages"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &afterReset); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterReset.Messages) != 0 {
+		t.Fatalf("expected #general history cleared after reset, got %+v", afterReset.Messages)
+	}
+
+	// Managed device must get 403 on assistant endpoints.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/status"},
+		{http.MethodGet, "/v1/assistant/doctor"},
+		{http.MethodPost, "/v1/assistant/op-token"},
+		{http.MethodGet, "/v1/assistant/skills"},
+		{http.MethodPost, "/v1/assistant/messages"},
+	} {
+		st, _, b := doRawReq(t, srv.URL+tc.path, tc.method, "{}", nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d (%s)", tc.method, tc.path, st, string(b))
+		}
+		var errBody map[string]string
+		_ = json.Unmarshal(b, &errBody)
+	}
+}
+
+func TestAssistantRoutingEndpoints(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.93}}}`))
+		case "/chat/completions":
+			var req struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"model=" + req.Model + "\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"cost\":0.01}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-or-test"
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"design system"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST message expected 202, got %d: %s", st, string(b))
+	}
+
+	var aprID string
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && aprID == "" {
+		var res struct {
+			Approvals []assistant.Approval `json:"approvals"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/approvals?status=pending", nil, 3*time.Second, nil, &res); err == nil && len(res.Approvals) > 0 {
+			aprID = res.Approvals[0].ID
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if aprID == "" {
+		t.Fatalf("expected pending frontier_escalation approval")
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+aprID+"/decide", http.MethodPost, `{"decision":"approve","scope":"topic"}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("POST approve scope=topic failed: %d (%s)", st, string(b))
+	}
+
+	var hasGrant bool
+	deadline2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline2) && !hasGrant {
+		var msgRes struct {
+			Messages []assistant.Message      `json:"messages"`
+			Grant    *assistant.FrontierGrant `json:"grant"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &msgRes); err == nil {
+			if msgRes.Grant != nil && msgRes.Grant.TurnsUsed >= 1 {
+				hasGrant = true
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !hasGrant {
+		t.Fatalf("expected active grant returned by GET /v1/assistant/messages")
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/grant", http.MethodDelete, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"ok":true`) {
+		t.Fatalf("DELETE grant failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/retry-frontier", http.MethodPost, `{"replace_message_id":0,"prompt":"retry me","grant_topic":true}`, nil, ""); st != http.StatusAccepted || !strings.Contains(string(b), `"event"`) {
+		t.Fatalf("POST retry-frontier failed: %d (%s)", st, string(b))
+	}
+}
+
+func uploadMultipartTestFile(t *testing.T, urlStr, channel, filename string, data []byte) (int, []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("channel", channel); err != nil {
+		t.Fatal(err)
+	}
+	fw, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, urlStr, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out bytes.Buffer
+	_, _ = out.ReadFrom(resp.Body)
+	return resp.StatusCode, out.Bytes()
+}
+
+func TestAssistantFilesAndSandboxRoutes(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"File inspected.\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":3,\"cost\":0.0001}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-or-test"
+	cfg.Routing.Mode = assistant.RoutingModeOff
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upload PNG and verify inline + attachment headers.
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	st, body := uploadMultipartTestFile(t, srv.URL+"/v1/assistant/files", "general", "chart.png", pngBytes)
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/files PNG expected 201, got %d (%s)", st, string(body))
+	}
+	var upResp struct {
+		File assistant.AssistantFile `json:"file"`
+	}
+	if err := json.Unmarshal(body, &upResp); err != nil || upResp.File.ID == "" || !upResp.File.IsImage {
+		t.Fatalf("unexpected upload response: %s (err=%v)", string(body), err)
+	}
+
+	if st, hdr, _ := doRawReq(t, srv.URL+"/v1/assistant/files/"+upResp.File.ID, http.MethodGet, "", nil, ""); st != http.StatusOK || hdr.Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(hdr.Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("GET file download expected 200 + nosniff + attachment, got %d %+v", st, hdr)
+	}
+	if st, hdr, _ := doRawReq(t, srv.URL+"/v1/assistant/files/"+upResp.File.ID+"?inline=1", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.HasPrefix(hdr.Get("Content-Disposition"), "inline;") {
+		t.Fatalf("GET file inline PNG expected inline disposition, got %d %+v", st, hdr)
+	}
+
+	// SVG must never be served inline (XSS safety).
+	stSVG, bodySVG := uploadMultipartTestFile(t, srv.URL+"/v1/assistant/files", "general", "evil.svg", []byte("<svg onload=alert(1)/>"))
+	if stSVG != http.StatusCreated {
+		t.Fatalf("POST SVG expected 201, got %d", stSVG)
+	}
+	var svgResp struct {
+		File assistant.AssistantFile `json:"file"`
+	}
+	_ = json.Unmarshal(bodySVG, &svgResp)
+	if svgResp.File.IsImage {
+		t.Fatalf("SVG must not be marked is_image=true")
+	}
+	if st, hdr, _ := doRawReq(t, srv.URL+"/v1/assistant/files/"+svgResp.File.ID+"?inline=1", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.HasPrefix(hdr.Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("SVG ?inline=1 must still force attachment, got %d %+v", st, hdr)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/files?channel=general", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "chart.png") {
+		t.Fatalf("GET /v1/assistant/files expected chart.png, got %d (%s)", st, string(b))
+	}
+
+	// Send message with file_ids and empty text -> 202 and attaches files widget.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"","file_ids":["`+upResp.File.ID+`"]}`, nil, ""); st != http.StatusAccepted || !strings.Contains(string(b), `"kind":"files"`) {
+		t.Fatalf("POST message with file_ids expected 202 + files widget, got %d (%s)", st, string(b))
+	}
+
+	// Non-admin managed device must be rejected.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/files"},
+		{http.MethodGet, "/v1/assistant/files/" + upResp.File.ID},
+		{http.MethodPost, "/v1/assistant/sandbox/reset"},
+	} {
+		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, "{}", nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d", tc.method, tc.path, st)
+		}
+	}
+}
+
+func TestAssistantMCPOAuthRoutes(t *testing.T) {
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "srv-access-tok",
+				"refresh_token": "srv-refresh-tok",
+				"expires_in":    3600,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer oauthSrv.Close()
+
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer srv-access-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2025-03-26"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": []map[string]any{{"name": "list_events"}}}})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	f, srv, _ := setupTestServer(t)
+	cfg := assistant.DefaultConfig()
+	cfg.MCPServers = []assistant.MCPServerConfig{{
+		Name:      "gcal",
+		Transport: "http",
+		URL:       mcpSrv.URL,
+		Enabled:   true,
+		OAuth: &assistant.MCPOAuthConfig{
+			Enabled:      true,
+			Provider:     "google",
+			AuthURL:      oauthSrv.URL + "/auth",
+			TokenURL:     oauthSrv.URL + "/token",
+			ClientID:     "test-client-id",
+			ClientSecret: "test-client-secret",
+			Scopes:       []string{"https://www.googleapis.com/auth/calendar"},
+		},
+	}}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"oauth_enabled":true`) || strings.Contains(string(b), `"oauth_authorized":true`) {
+		t.Fatalf("GET /v1/assistant/mcp unexpected: %d %s", st, string(b))
+	}
+
+	// Start -> Callback (via browser redirect) -> Authorized.
+	st, _, startBody := doRawReq(t, srv.URL+"/v1/assistant/mcp/gcal/oauth/start", http.MethodPost, `{"redirect_uri":"`+srv.URL+`/v1/assistant/mcp/oauth/callback"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /oauth/start expected 200, got %d (%s)", st, string(startBody))
+	}
+	var startRes assistant.MCPOAuthStartResult
+	if err := json.Unmarshal(startBody, &startRes); err != nil || startRes.State == "" {
+		t.Fatalf("unexpected start response: %s", string(startBody))
+	}
+
+	cbURL := srv.URL + "/v1/assistant/mcp/oauth/callback?state=" + url.QueryEscape(startRes.State) + "&code=good-code"
+	if st, hdr, cbBody := doRawReq(t, cbURL, http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(hdr.Get("Content-Type"), "text/html") || !strings.Contains(string(cbBody), "fleet-mcp-oauth-done") || !strings.Contains(string(cbBody), `BroadcastChannel("fleet-mcp-oauth")`) || !strings.Contains(string(cbBody), "Authorized gcal (1 tool(s) ready)") {
+		t.Fatalf("GET /oauth/callback unexpected: %d %+v %s", st, hdr, string(cbBody))
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"oauth_authorized":true`) || !strings.Contains(string(b), `"list_events"`) {
+		t.Fatalf("GET /v1/assistant/mcp after auth unexpected: %d %s", st, string(b))
+	}
+
+	// Callback escapes HTML in error parameter.
+	errCB := srv.URL + "/v1/assistant/mcp/oauth/callback?error=" + url.QueryEscape("<script>alert(1)</script>")
+	if st, _, b := doRawReq(t, errCB, http.MethodGet, "", nil, ""); st != http.StatusBadRequest || strings.Contains(string(b), "<script>alert(1)</script>") || !strings.Contains(string(b), "&lt;script&gt;") {
+		t.Fatalf("expected escaped HTML error on callback, got %d %s", st, string(b))
+	}
+
+	// Start + manual /oauth/exchange endpoint.
+	_, _, startBody2 := doRawReq(t, srv.URL+"/v1/assistant/mcp/gcal/oauth/start", http.MethodPost, `{"redirect_uri":"http://127.0.0.1:8765/oauth2callback"}`, nil, "")
+	var startRes2 assistant.MCPOAuthStartResult
+	_ = json.Unmarshal(startBody2, &startRes2)
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/mcp/gcal/oauth/exchange", http.MethodPost, `{"state":"`+startRes2.State+`","code":"manual-code"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"authorized":true`) {
+		t.Fatalf("POST /oauth/exchange expected 200, got %d %s", st, string(b))
+	}
+
+	// DELETE revokes token.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/mcp/gcal/oauth", http.MethodDelete, "", nil, ""); st != http.StatusOK {
+		t.Fatalf("DELETE /oauth expected 200, got %d", st)
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), `"oauth_authorized":true`) {
+		t.Fatalf("GET /v1/assistant/mcp after revoke unexpected: %d %s", st, string(b))
+	}
+}
+
+func TestAssistantAutoApproveRoutes(t *testing.T) {
+	var step atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.95}}}`))
+		case "/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			if step.Add(1) == 1 {
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_srv\",\"type\":\"function\",\"function\":{\"name\":\"vault_write\",\"arguments\":\"{\\\"path\\\":\\\"Projects/ServerAuto.md\\\",\\\"content\\\":\\\"ok\\\"}\"}}]}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			} else {
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"server auto-approve done\"}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	// Persist auto_approve via POST /v1/assistant/config and verify /v1/overview reflects it.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":true,"discord":{"auto_approve":true}}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"auto_approve":true`) {
+		t.Fatalf("POST /v1/assistant/config failed: %d (%s)", st, string(b))
+	}
+	var ov map[string]any
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, nil, &ov); err != nil {
+		t.Fatal(err)
+	}
+	asstMap := ov["assistant"].(map[string]any)
+	if asstMap["auto_approve"] != true {
+		t.Fatalf("expected overview assistant.auto_approve=true, got %+v", asstMap)
+	}
+
+	// Disable global auto_approve, then verify per-message auto_approve:true bypasses HITL once.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":false,"discord":{"auto_approve":false}}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"auto_approve":false`) {
+		t.Fatalf("POST /v1/assistant/config disable failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"write Projects/ServerAuto.md","auto_approve":true}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST /v1/assistant/messages expected 202, got %d (%s)", st, string(b))
+	}
+
+	dl := time.Now().Add(4 * time.Second)
+	var done bool
+	for time.Now().Before(dl) && !done {
+		var msgRes struct {
+			Messages []assistant.Message `json:"messages"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &msgRes); err == nil {
+			for _, m := range msgRes.Messages {
+				if m.Role == "assistant" && strings.Contains(m.Content, "server auto-approve done") {
+					done = true
+					break
+				}
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !done {
+		t.Fatalf("expected per-message auto_approve=true turn to complete without HITL")
+	}
+	var aprRes struct {
+		Approvals []assistant.Approval `json:"approvals"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/approvals?status=pending", nil, 3*time.Second, nil, &aprRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(aprRes.Approvals) != 0 {
+		t.Fatalf("expected 0 pending approvals for auto_approve:true message, got %+v", aprRes.Approvals)
+	}
+}
+
+type fakeServerNodeConn struct {
+	broker  *agents.NodeBroker
+	handler func(agents.RPCRequest) agents.RPCResponse
+}
+
+func (c *fakeServerNodeConn) WriteText(data []byte) error {
+	var f agents.NodeFrame
+	if json.Unmarshal(data, &f) == nil && f.Type == "rpc_req" && f.RPCReq != nil && c.handler != nil {
+		go func(req agents.RPCRequest) {
+			resp := c.handler(req)
+			resp.ID = req.ID
+			c.broker.HandleRPCResponse(resp)
+		}(*f.RPCReq)
+	}
+	return nil
+}
+
+func (c *fakeServerNodeConn) Close() error { return nil }
+
+func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
+	var step atomic.Int32
+	var gotExitWakeup atomic.Bool
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
+		case "/chat/completions":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch step.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_sp\",\"type\":\"function\",\"function\":{\"name\":\"fleet_spawn_agent\",\"arguments\":\"{\\\"harness\\\":\\\"agy\\\",\\\"device\\\":\\\"office\\\",\\\"name\\\":\\\"ui-agy-srv1\\\",\\\"repo_path\\\":\\\"/tmp/repo\\\",\\\"prompt\\\":\\\"check\\\"}\"}}]}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			case 2:
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Spawned ui-agy-srv1.\"}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			default:
+				if strings.Contains(string(bodyBytes), "office:antigravity:conv-srv-123") && strings.Contains(string(bodyBytes), "closed") {
+					gotExitWakeup.Store(true)
+				}
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Watched session exited.\"}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	f.Broker.Register("office", &fakeServerNodeConn{
+		broker: f.Broker,
+		handler: func(req agents.RPCRequest) agents.RPCResponse {
+			if req.Method == agents.RPCNodeSpawn {
+				b, _ := json.Marshal(agents.NodeSpawnResult{
+					Backend: agents.BackendApp,
+					RawID:   "conv-srv-123",
+					Name:    "ui-agy-srv1",
+				})
+				return agents.RPCResponse{Result: b}
+			}
+			return agents.RPCResponse{Result: json.RawMessage(`{"ok":true}`)}
+		},
+	}, agents.NodeHello{Device: "office", Providers: agents.DefaultProviderProfiles()})
+	_ = office
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/config", http.MethodPost, `{"enabled":true,"base_url":"`+mockLLM.URL+`","api_key":"sk-or-test","auto_approve":true}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/config failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"spawn task","auto_approve":true}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST /v1/assistant/messages failed: %d (%s)", st, string(b))
+	}
+
+	var watch agents.Watch
+	dl := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl) {
+		var res struct {
+			Watches []agents.Watch `json:"watches"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &res); err == nil && len(res.Watches) > 0 {
+			watch = res.Watches[0]
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if watch.ID == "" || watch.TargetName != "ui-agy-srv1" {
+		t.Fatalf("expected created assistant watch, got %+v", watch)
+	}
+
+	if _, err := f.Agents.ApplyNodeEvent("office", agents.NodeEventPush{
+		Session: agents.SessionSnapshot{
+			Harness:      "antigravity",
+			Backend:      agents.BackendApp,
+			RawID:        "conv-srv-123",
+			Name:         "ui-agy-srv1",
+			ExplicitName: true,
+			State:        "working",
+			CWD:          "/tmp/repo",
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeEvent working failed: %v", err)
+	}
+
+	var watchesAfterHB struct {
+		Watches []agents.Watch `json:"watches"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterHB); err != nil || len(watchesAfterHB.Watches) == 0 {
+		t.Fatalf("GET /v1/sessions/watches failed: %v", err)
+	}
+	if watchesAfterHB.Watches[0].TargetSession != "office:antigravity:conv-srv-123" {
+		t.Fatalf("expected node event to bind target_session=office:antigravity:conv-srv-123, got %+v", watchesAfterHB.Watches[0])
+	}
+
+	if err := f.Agents.MarkSessionClosed("office:antigravity:conv-srv-123", "archived_in_ui"); err != nil {
+		t.Fatalf("MarkSessionClosed failed: %v", err)
+	}
+
+	dl2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl2) && !gotExitWakeup.Load() {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !gotExitWakeup.Load() {
+		t.Fatalf("expected assistant to wake up on MarkSessionClosed via agent.watch")
+	}
+
+	var watchesAfterExit struct {
+		Watches []agents.Watch `json:"watches"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/watches?watcher=assistant", nil, 3*time.Second, nil, &watchesAfterExit); err != nil {
+		t.Fatalf("GET /v1/sessions/watches after close failed: %v", err)
+	}
+	if len(watchesAfterExit.Watches) != 0 {
+		t.Fatalf("expected closed watch to be cleaned up, got %+v", watchesAfterExit.Watches)
+	}
+}
+
+func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Got it, I will track the Q4 launch date.\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "- 🔴 Q4 launch date targeted for December 15."}}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfgReq := map[string]any{
+		"enabled":                   true,
+		"base_url":                  mockLLM.URL,
+		"api_key":                   "sk-or-test",
+		"observer_threshold_tokens": 2500,
+		"observer_idle_minutes":     20,
+		"git_auto_commit":           false,
+	}
+	var cfgResp struct {
+		Config assistant.ConfigView `json:"config"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/assistant/config", cfgReq, 5*time.Second, nil, &cfgResp); err != nil {
+		t.Fatalf("POST /v1/assistant/config failed: %v", err)
+	}
+	if cfgResp.Config.ObserverThresholdTokens != 2500 || cfgResp.Config.ObserverIdleMinutes != 20 {
+		t.Fatalf("expected observer_threshold_tokens=2500 observer_idle_minutes=20, got %+v", cfgResp.Config)
+	}
+
+	// Send one chat turn, wait for assistant reply, then reset with clear_history=true.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"Remember our Q4 launch date is December 15."}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST /v1/assistant/messages expected 202, got %d (%s)", st, string(b))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var msgResp struct {
+			Messages []assistant.Message `json:"messages"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general&limit=20", nil, 3*time.Second, nil, &msgResp); err == nil && len(msgResp.Messages) >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/reset", http.MethodPost, `{"clear_history":true}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/channels/general/reset expected 200, got %d (%s)", st, string(b))
+	}
+
+	obsDeadline := time.Now().Add(5 * time.Second)
+	var obsBody string
+	for time.Now().Before(obsDeadline) {
+		st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file?path=_agent/memory/OBSERVATIONS.md", http.MethodGet, "", nil, "")
+		obsBody = string(b)
+		if st == http.StatusOK && strings.Contains(obsBody, "December 15") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(obsBody, "December 15") {
+		t.Fatalf("expected OBSERVATIONS.md to capture pre-reset turn, got: %s", obsBody)
+	}
+}
+
+func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
+	started := make(chan struct{}, 1)
+	stopMock := make(chan struct{})
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stopMock:
+		}
+	}))
+	defer func() {
+		close(stopMock)
+		mockLLM.Close()
+	}()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = assistant.RoutingModeOff
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"long task"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST message expected 202, got %d (%s)", st, string(b))
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for LLM stream to start")
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"queued followup"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("POST second message expected 202, got %d (%s)", st, string(b))
+	}
+
+	type msgPollResp struct {
+		ActiveRun   *assistant.ActiveRun  `json:"active_run"`
+		ActiveRuns  []assistant.ActiveRun `json:"active_runs"`
+		QueuedCount int                   `json:"queued_count"`
+		Topics      []assistant.TopicView `json:"topics"`
+	}
+	var msgResp msgPollResp
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		msgResp = msgPollResp{}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general", nil, 3*time.Second, nil, &msgResp); err != nil {
+			t.Fatalf("GET /v1/assistant/messages failed: %v", err)
+		}
+		topicQueued := false
+		for _, top := range msgResp.Topics {
+			if top.QueuedCount == 1 {
+				topicQueued = true
+				break
+			}
+		}
+		if msgResp.ActiveRun != nil && msgResp.ActiveRun.ChannelID == "general" && len(msgResp.ActiveRuns) == 1 && msgResp.QueuedCount == 1 && topicQueued {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if msgResp.ActiveRun == nil || msgResp.ActiveRun.ChannelID != "general" {
+		t.Fatalf("expected active_run for general, got %+v", msgResp.ActiveRun)
+	}
+	if msgResp.QueuedCount != 1 {
+		t.Fatalf("expected queued_count=1, got %d", msgResp.QueuedCount)
+	}
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/channels/general/cancel", http.MethodPost, `{"clear_queued":true}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"cancelled_run":true`) || !strings.Contains(string(b), `"cancelled_queued":1`) {
+		t.Fatalf("POST cancel unexpected response: %d %s", st, string(b))
+	}
+}
+
+func TestAssistantTopicEndpoints(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"topic-reply\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	f, srv, _ := setupTestServer(t)
+	f.Assistant.Start(t.Context())
+	defer f.Assistant.Stop()
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = assistant.RoutingModeOff
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two topics via HTTP.
+	st, _, b1 := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost, `{"channel":"general","title":"DNS Issue"}`, nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/topics expected 201, got %d (%s)", st, string(b1))
+	}
+	var c1 struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	_ = json.Unmarshal(b1, &c1)
+
+	st, _, b2 := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost, `{"channel":"general","title":"Flight Search"}`, nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST second topic expected 201, got %d (%s)", st, string(b2))
+	}
+	var c2 struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	_ = json.Unmarshal(b2, &c2)
+
+	// Send message explicitly into Topic 1.
+	st, _, msgRaw := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost,
+		fmt.Sprintf(`{"channel":"general","topic_id":%q,"content":"check cert"}`, c1.Topic.ID), nil, "")
+	if st != http.StatusAccepted {
+		t.Fatalf("POST message with topic_id expected 202, got %d (%s)", st, string(msgRaw))
+	}
+	var postMsg struct {
+		Message assistant.Message `json:"message"`
+	}
+	_ = json.Unmarshal(msgRaw, &postMsg)
+
+	// Wait for assistant reply on Topic 1.
+	deadline := time.Now().Add(4 * time.Second)
+	var filteredCount int
+	for time.Now().Before(deadline) {
+		var res struct {
+			Messages []assistant.Message   `json:"messages"`
+			Topics   []assistant.TopicView `json:"topics"`
+		}
+		if err := client.Call(srv.URL, http.MethodGet, "/v1/assistant/messages?channel=general&topic_id="+url.QueryEscape(c1.Topic.ID), nil, 3*time.Second, nil, &res); err == nil {
+			filteredCount = len(res.Messages)
+			if filteredCount >= 2 && len(res.Topics) >= 2 {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if filteredCount < 2 {
+		t.Fatalf("expected >= 2 messages in topic-filtered query, got %d", filteredCount)
+	}
+
+	// Move message to Topic 2, then split into new topic.
+	if st, _, b := doRawReq(t, fmt.Sprintf("%s/v1/assistant/messages/%d/topic", srv.URL, postMsg.Message.ID), http.MethodPost, fmt.Sprintf(`{"topic_id":%q}`, c2.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), c2.Topic.ID) {
+		t.Fatalf("move message topic failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, fmt.Sprintf("%s/v1/assistant/messages/%d/topic", srv.URL, postMsg.Message.ID), http.MethodPost, `{"split":true}`, nil, ""); st != http.StatusOK || strings.Contains(string(b), c2.Topic.ID) {
+		t.Fatalf("split message topic failed: %d (%s)", st, string(b))
+	}
+
+	// PATCH topic pin + done status, and verify GET /v1/assistant/topics?include_archived=0 hides done topic.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(c1.Topic.ID), http.MethodPatch, `{"pinned":true,"status":"done"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"status":"done"`) {
+		t.Fatalf("PATCH topic failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=0", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
+		t.Fatalf("expected done topic excluded when include_archived=0, got %d (%s)", st, string(b))
+	}
+
+	// Merge c1 into c2 and verify c1 disappears while $c1-slug alias still routes to c2.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(c1.Topic.ID)+"/merge", http.MethodPost, fmt.Sprintf(`{"target_topic_id":%q}`, c2.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), c2.Topic.ID) {
+		t.Fatalf("POST merge failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=1", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
+		t.Fatalf("expected merged source topic removed, got %d (%s)", st, string(b))
+	}
+}
+
+func TestAssistantMCPRestartEndpoint(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	var mu sync.Mutex
+	toolsList := []string{"ping"}
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			mu.Lock()
+			list := append([]string(nil), toolsList...)
+			mu.Unlock()
+			items := make([]map[string]any, 0, len(list))
+			for _, name := range list {
+				items = append(items, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": items}})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	cfg := assistant.DefaultConfig()
+	cfg.MCPServers = []assistant.MCPServerConfig{
+		{Name: "ext", Transport: "http", URL: mcpSrv.URL, Enabled: true},
+		{Name: "disabled_ext", Transport: "http", URL: mcpSrv.URL, Enabled: false},
+	}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm initial connection so tools/list caches ["ping"].
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"ping"`) {
+		t.Fatalf("GET /v1/assistant/mcp unexpected: %d %s", st, string(b))
+	}
+
+	// Expose a new capability and restart via POST /v1/assistant/mcp/ext/restart.
+	mu.Lock()
+	toolsList = []string{"ping", "new_tool"}
+	mu.Unlock()
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/mcp/ext/restart", http.MethodPost, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/mcp/ext/restart expected 200, got %d (%s)", st, string(body))
+	}
+	var res assistant.MCPRestartResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode restart response: %v (%s)", err, string(body))
+	}
+	if res.Status != "restarted" || !res.WasConnected || res.ToolCount != 2 || len(res.AddedTools) != 1 || res.AddedTools[0] != "new_tool" {
+		t.Fatalf("unexpected restart result: %+v", res)
+	}
+
+	// Unknown server returns 404; disabled server returns 400.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/mcp/missing/restart", http.MethodPost, "", nil, ""); st != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown server, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/mcp/disabled_ext/restart", http.MethodPost, "", nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disabled server, got %d", st)
+	}
+}
+
+func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	v, _, err := f.Assistant.ResolveVault("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("Inbox/sample.md", "# Sample\nhello\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// List vault files.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/vault/files?vault=all&q=sample", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"Inbox/sample.md"`) {
+		t.Fatalf("GET /v1/assistant/vault/files unexpected: %d %s", st, string(body))
+	}
+
+	// Import vault file into sandbox /work/in/.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/vault-import", http.MethodPost, `{"channel":"general","vault":"agent","vault_path":"Inbox/sample.md"}`, nil, "")
+	if st != http.StatusCreated || !strings.Contains(string(body), `"sample.md"`) {
+		t.Fatalf("POST /v1/assistant/sandbox/vault-import unexpected: %d %s", st, string(body))
+	}
+
+	// List sandbox /work files.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/files?channel=general", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"in/sample.md"`) {
+		t.Fatalf("GET /v1/assistant/sandbox/files unexpected: %d %s", st, string(body))
+	}
+
+	// Download sandbox file and reject path traversal.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=in/sample.md", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), "# Sample") {
+		t.Fatalf("GET /v1/assistant/sandbox/file unexpected: %d %s", st, string(body))
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=../../etc/passwd", http.MethodGet, "", nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 on sandbox file traversal, got %d", st)
+	}
+
+	// Delete sandbox file inside in/; reject root deletion.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=in/sample.md", http.MethodDelete, "", nil, ""); st != http.StatusOK {
+		t.Fatalf("DELETE /v1/assistant/sandbox/file expected 200, got %d", st)
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/file?channel=general&path=root.txt", http.MethodDelete, "", nil, ""); st != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting outside in/out, got %d", st)
+	}
+
+	// Reject invalid sandbox_mode on POST /v1/assistant/messages.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi","sandbox_mode":"bad"}`, nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid sandbox_mode, got %d", st)
+	}
+
+	// Topic-linked upload, topic filtering, and POST /v1/assistant/sandbox/cleanup.
+	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Invoice Audit",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upBuf bytes.Buffer
+	mw := multipart.NewWriter(&upBuf)
+	_ = mw.WriteField("channel", "general")
+	_ = mw.WriteField("topic_id", top.ID)
+	fw, err := mw.CreateFormFile("file", "invoice.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write([]byte("id,amount\n1,50\n"))
+	_ = mw.Close()
+	upReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/assistant/files", &upBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upRes, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upRes.Body.Close()
+	if upRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/files with topic_id expected 201, got %d", upRes.StatusCode)
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/files?channel=general&topic_id="+top.ID, http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"in/invoice.csv"`) || !strings.Contains(string(body), `"retention_days":7`) {
+		t.Fatalf("GET /v1/assistant/sandbox/files topic filter unexpected: %d %s", st, string(body))
+	}
+
+	// Invalid cleanup scope -> 400.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/sandbox/cleanup", http.MethodPost, `{"channel":"general","scope":"bogus"}`, nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid cleanup scope, got %d", st)
+	}
+	// Cleanup by topic removes invoice.csv.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/sandbox/cleanup", http.MethodPost, `{"channel":"general","scope":"topic","topic_id":"`+top.ID+`"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"removed_files":1`) {
+		t.Fatalf("POST /v1/assistant/sandbox/cleanup topic unexpected: %d %s", st, string(body))
+	}
+}
+
+func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    "fleet-ops",
+		ContextEpoch: 1,
+		Title:        "CI triage item",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PATCH needs_user=true updates topic, /v1/overview, and /v1/assistant/channels attention_count.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/topics/"+top.ID, http.MethodPatch, `{"needs_user":true}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"needs_user":true`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} needs_user=true unexpected: %d %s", st, string(body))
+	}
+
+	st, _, ovBody := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/overview unexpected: %d", st)
+	}
+	var ov struct {
+		Assistant struct {
+			NeedsUserTopics  int            `json:"needs_user_topics"`
+			ChannelAttention map[string]int `json:"channel_attention"`
+		} `json:"assistant"`
+	}
+	if err := json.Unmarshal(ovBody, &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.Assistant.NeedsUserTopics != 1 || ov.Assistant.ChannelAttention["fleet-ops"] != 1 {
+		t.Fatalf("expected needs_user_topics=1 and fleet-ops attention=1, got %+v", ov.Assistant)
+	}
+
+	st, _, chBody := doRawReq(t, srv.URL+"/v1/assistant/channels", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/channels unexpected: %d", st)
+	}
+	var chRes struct {
+		Channels []assistant.Channel `json:"channels"`
+	}
+	if err := json.Unmarshal(chBody, &chRes); err != nil {
+		t.Fatal(err)
+	}
+	var opsCount int
+	for _, ch := range chRes.Channels {
+		if ch.ID == "fleet-ops" {
+			opsCount = ch.AttentionCount
+		}
+	}
+	if opsCount != 1 {
+		t.Fatalf("expected fleet-ops attention_count=1, got %d (%+v)", opsCount, chRes.Channels)
+	}
+
+	// PATCH status=done clears needs_user and drops attention counts back to 0.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics/"+top.ID, http.MethodPatch, `{"status":"done"}`, nil, "")
+	if st != http.StatusOK || strings.Contains(string(body), `"needs_user":true`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} status=done unexpected: %d %s", st, string(body))
+	}
+	st, _, ovBody2 := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatal(st)
+	}
+	var ov2 struct {
+		Assistant struct {
+			NeedsUserTopics int `json:"needs_user_topics"`
+		} `json:"assistant"`
+	}
+	_ = json.Unmarshal(ovBody2, &ov2)
+	if ov2.Assistant.NeedsUserTopics != 0 {
+		t.Fatalf("expected needs_user_topics=0 after done, got %+v", ov2.Assistant)
+	}
+}
+
+func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	seedTestSession(t, f, "laptop", "codex", "att1", "waiting_permission")
+	top, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+		ChannelID:    "fleet-ops",
+		ContextEpoch: 1,
+		Title:        "Slack alert",
+		Status:       assistant.TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+		TopicID:   top.ID,
+		Provider:  "slack",
+		Account:   "work",
+		ChannelID: "C700",
+		RootTS:    "10.1",
+		LastTS:    "10.1",
+	})
+
+	// 1. GET /v1/assistant/attention returns waiting agent and needs_user topic.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/attention unexpected: %d %s", st, string(body))
+	}
+	var feed assistant.AttentionFeed
+	if err := json.Unmarshal(body, &feed); err != nil {
+		t.Fatal(err)
+	}
+	if feed.Counts.WaitingAgents != 1 || feed.Counts.Topics != 1 || feed.Counts.Total != 2 {
+		t.Fatalf("unexpected attention counts: %+v", feed.Counts)
+	}
+
+	// 2. POST ack hides waiting session.
+	sid := feed.Agents[0].SessionID
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/attention/sessions/"+url.PathEscape(sid)+"/ack", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST session ack unexpected: %d", st)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatal(st)
+	}
+	_ = json.Unmarshal(body, &feed)
+	if feed.Counts.WaitingAgents != 0 {
+		t.Fatalf("expected acked session hidden, got %+v", feed.Counts)
+	}
+
+	// 3. POST investigate queues a #fleet-ops turn.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention/sessions/"+url.PathEscape(sid)+"/investigate", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"queued":true`) {
+		t.Fatalf("POST session investigate unexpected: %d %s", st, string(body))
+	}
+
+	// 4. POST topic snooze creates a mute rule; DELETE removes it.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention/topics/"+top.ID+"/action", http.MethodPost, `{"action":"snooze","hours":4}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"action":"snooze"`) {
+		t.Fatalf("POST topic snooze unexpected: %d %s", st, string(body))
+	}
+	var actRes struct {
+		Rule assistant.EventMuteRule `json:"rule"`
+	}
+	_ = json.Unmarshal(body, &actRes)
+	if actRes.Rule.ID == "" {
+		t.Fatalf("expected created mute rule ID, got %s", string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/mutes/"+actRes.Rule.ID, http.MethodDelete, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"removed":1`) {
+		t.Fatalf("DELETE /v1/assistant/mutes/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 5. Managed device gets 403 on all new endpoints.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/attention"},
+		{http.MethodPost, "/v1/assistant/attention/sessions/s1/ack"},
+		{http.MethodPost, "/v1/assistant/attention/sessions/s1/investigate"},
+		{http.MethodPost, "/v1/assistant/attention/topics/t1/action"},
+		{http.MethodDelete, "/v1/assistant/mutes/m1"},
+	} {
+		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, `{}`, nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d", tc.method, tc.path, st)
+		}
+	}
+}
+
+func TestApprovalDecidePayloads(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	stStore := f.Assistant.Store()
+
+	mkApr := func(id string) string {
+		apr, err := stStore.CreateApproval(assistant.Approval{
+			ID:        id,
+			ChannelID: "general",
+			ToolName:  "write_file",
+			ArgsJSON:  `{"path":"foo.txt"}`,
+			Summary:   "Write foo.txt",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return apr.ID
+	}
+
+	cases := []struct {
+		name       string
+		payload    string
+		wantStatus int
+		wantState  string
+	}{
+		{name: "decision approve", payload: `{"decision":"approve"}`, wantStatus: http.StatusOK, wantState: "approved"},
+		{name: "decision deny", payload: `{"decision":"deny"}`, wantStatus: http.StatusOK, wantState: "denied"},
+		{name: "legacy approve true", payload: `{"approve":true}`, wantStatus: http.StatusOK, wantState: "approved"},
+		{name: "legacy approve false", payload: `{"approve":false}`, wantStatus: http.StatusOK, wantState: "denied"},
+		{name: "empty body", payload: `{}`, wantStatus: http.StatusBadRequest},
+	}
+
+	for i, tc := range cases {
+		id := mkApr(fmt.Sprintf("apr-decide-%d", i))
+		st, _, body := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+id+"/decide", http.MethodPost, tc.payload, nil, "")
+		if st != tc.wantStatus {
+			t.Fatalf("%s: expected status %d, got %d (%s)", tc.name, tc.wantStatus, st, string(body))
+		}
+		if tc.wantState != "" {
+			var res struct {
+				Approval assistant.Approval `json:"approval"`
+			}
+			if err := json.Unmarshal(body, &res); err != nil {
+				t.Fatalf("%s: decode response: %v", tc.name, err)
+			}
+			if res.Approval.Status != tc.wantState {
+				t.Fatalf("%s: expected approval status %q, got %q", tc.name, tc.wantState, res.Approval.Status)
+			}
+		}
+	}
+}
+
+func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// 1. Create a NotifyJob via POST.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/notify-jobs", http.MethodPost,
+		`{"title":"Shaw packets","description":"Keep me posted on Shaw packets","mode":"hybrid","sources":["external"],"interval_minutes":10,"duration_hours":3}`,
+		nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/notify-jobs expected 201, got %d (%s)", st, string(body))
+	}
+	var createdResp struct {
+		Job assistant.NotifyJob `json:"job"`
+	}
+	if err := json.Unmarshal(body, &createdResp); err != nil {
+		t.Fatal(err)
+	}
+	if createdResp.Job.ID == "" || createdResp.Job.IntervalSeconds != 600 || createdResp.Job.ExpiresAt == "" {
+		t.Fatalf("unexpected created job: %+v", createdResp.Job)
+	}
+
+	// 2. GET /v1/assistant/notify-jobs and GET /v1/assistant/attention include the job without inflating inbox badge count.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), createdResp.Job.ID) || !strings.Contains(string(body), `"default_ping_policy":"opt_in"`) {
+		t.Fatalf("GET /v1/assistant/notify-jobs unexpected: %d %s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/attention expected 200, got %d", st)
+	}
+	var feed assistant.AttentionFeed
+	if err := json.Unmarshal(body, &feed); err != nil {
+		t.Fatal(err)
+	}
+	if len(feed.NotifyJobs) != 1 || feed.NotifyJobs[0].ID != createdResp.Job.ID {
+		t.Fatalf("expected 1 notify job in AttentionFeed, got %+v", feed.NotifyJobs)
+	}
+	if feed.Counts.Total != 0 {
+		t.Fatalf("expected notify jobs not to inflate AttentionFeed counts.total, got %d", feed.Counts.Total)
+	}
+
+	// 3. PATCH updates job.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs/"+createdResp.Job.ID, http.MethodPatch,
+		`{"priority":"urgent","indefinite":true}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"priority":"urgent"`) || !strings.Contains(string(body), `"indefinite":true`) {
+		t.Fatalf("PATCH /v1/assistant/notify-jobs/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 4. DELETE removes job.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs/"+createdResp.Job.ID, http.MethodDelete, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("DELETE /v1/assistant/notify-jobs/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 5. Managed device gets 403 on all notify-job routes.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/notify-jobs"},
+		{http.MethodPost, "/v1/assistant/notify-jobs"},
+		{http.MethodPatch, "/v1/assistant/notify-jobs/nj-1"},
+		{http.MethodDelete, "/v1/assistant/notify-jobs/nj-1"},
+	} {
+		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, `{}`, nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d", tc.method, tc.path, st)
+		}
+	}
+}
+
+func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// POST /v1/assistant/topics with optional model persists it.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost,
+		`{"channel":"general","title":"Model Topic","model":"anthropic/claude-sonnet-5.5"}`, nil, "")
+	if st != http.StatusCreated || !strings.Contains(string(body), `"model":"anthropic/claude-sonnet-5.5"`) {
+		t.Fatalf("POST /v1/assistant/topics with model unexpected: %d %s", st, string(body))
+	}
+	var created struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// PATCH /v1/assistant/topics/{id} updates model and surfaces in GET /topics and GET /messages.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(created.Topic.ID), http.MethodPatch,
+		`{"model":"google/gemini-4-neon"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"model":"google/gemini-4-neon"`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} model unexpected: %d %s", st, string(body))
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"model":"google/gemini-4-neon"`) {
+		t.Fatalf("GET /v1/assistant/topics missing persisted model: %d %s", st, string(body))
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"model":"google/gemini-4-neon"`) {
+		t.Fatalf("GET /v1/assistant/messages missing persisted topic model: %d %s", st, string(body))
+	}
+
+	// PATCH {"model":""} clears persisted topic model.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(created.Topic.ID), http.MethodPatch,
+		`{"model":""}`, nil, "")
+	if st != http.StatusOK || strings.Contains(string(body), `"model":`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} clear model unexpected: %d %s", st, string(body))
+	}
+}
+
+func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64          `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "ping_ro",
+							"description": "Read-only ping",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+						{
+							"name":        "mutate_rw",
+							"description": "Write tool",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": false},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"pong": true, "args": req.Params["arguments"]},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	f, srv, _ := setupTestServer(t)
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.MCPServers = []assistant.MCPServerConfig{{
+		Name:           "bridge",
+		Transport:      "http",
+		URL:            mcpSrv.URL,
+		Enabled:        true,
+		ApprovalPolicy: assistant.MCPApprovalPolicyWritesOnly,
+	}}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// /assistant-widget includes window.fleet bridge and MCP Apps lifecycle events.
+	st, _, wb := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /assistant-widget expected 200, got %d", st)
+	}
+	wbStr := string(wb)
+	for _, want := range []string{"window.fleet", "fleet-widget-submit", "ui/notifications/tool-input", "ui/notifications/tool-result"} {
+		if !strings.Contains(wbStr, want) {
+			t.Fatalf("expected /assistant-widget HTML to contain %q", want)
+		}
+	}
+
+	msg, err := f.Assistant.Store().AppendMessage(assistant.Message{
+		ChannelID: "general",
+		Role:      "assistant",
+		Content:   "MCP App",
+		Widgets: []assistant.WidgetPayload{{
+			Kind:  "html",
+			Title: "Ping App",
+			HTML:  "<div>hi</div>",
+			Data:  map[string]any{"mcp_app": true, "server": "bridge", "resource_uri": "ui://bridge/ping"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid read-only tool call returns 200.
+	callBody := fmt.Sprintf(`{"channel_id":"general","message_id":%d,"widget_index":0,"tool_name":"ping_ro","arguments":{"q":"ok"}}`, msg.ID)
+	st, _, respBody := doRawReq(t, srv.URL+"/v1/assistant/widget/mcp-call", http.MethodPost, callBody, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(respBody), `"pong":true`) {
+		t.Fatalf("POST /v1/assistant/widget/mcp-call read-only expected 200, got %d (%s)", st, string(respBody))
+	}
+
+	// Write tool call returns 403.
+	badBody := fmt.Sprintf(`{"channel_id":"general","message_id":%d,"widget_index":0,"tool_name":"mutate_rw","arguments":{}}`, msg.ID)
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/widget/mcp-call", http.MethodPost, badBody, nil, ""); st != http.StatusForbidden {
+		t.Fatalf("POST /v1/assistant/widget/mcp-call write tool expected 403, got %d", st)
+	}
+}
+
+func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+
+	// 1. Extended POST /v1/assistant/presence accepts visible, active, route, channel_id, topic_id.
+	presBody := `{"visible":true,"active":true,"route":"chat","channel_id":"general","topic_id":"t-1"}`
+	st, _, rawPres := doRawReq(t, srv.URL+"/v1/assistant/presence", http.MethodPost, presBody, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPres), `"ok":true`) {
+		t.Fatalf("POST /v1/assistant/presence failed: %d %s", st, string(rawPres))
+	}
+
+	// 2. POST /v1/assistant/receipts records channel watermark, messages, approvals, and outbox items.
+	recBody := `{"source":"web","channel_id":"general","up_to_message_id":42,"approval_ids":["apr-http-1"],"outbox_ids":[9]}`
+	st, _, rawRec := doRawReq(t, srv.URL+"/v1/assistant/receipts", http.MethodPost, recBody, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRec), `"recorded":3`) {
+		t.Fatalf("POST /v1/assistant/receipts expected recorded:3, got %d %s", st, string(rawRec))
+	}
+	if !f.Assistant.IsMessageRead("general", 42) || !f.Assistant.IsApprovalReadOrDecided("apr-http-1") || !f.Assistant.IsOutboxRead(9) {
+		t.Fatal("expected receipts recorded via HTTP to be readable from Engine")
+	}
+
+	// Record another receipt in fleet-ops and verify GET filtering.
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/receipts", http.MethodPost, `{"channel_id":"fleet-ops","approval_ids":["apr-http-2"]}`, nil, ""); st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/receipts fleet-ops failed: %d", st)
+	}
+	st, _, rawList := doRawReq(t, srv.URL+"/v1/assistant/receipts?channel=fleet-ops&limit=10", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/receipts failed: %d %s", st, string(rawList))
+	}
+	var listRes struct {
+		Receipts []assistant.ReadReceipt `json:"receipts"`
+	}
+	if err := json.Unmarshal(rawList, &listRes); err != nil {
+		t.Fatalf("unmarshal receipts failed: %v", err)
+	}
+	if len(listRes.Receipts) != 1 || listRes.Receipts[0].ItemID != "apr-http-2" {
+		t.Fatalf("expected 1 receipt for fleet-ops filter, got %+v", listRes.Receipts)
+	}
+}
+
+func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
+	f, srv, _ := setupTestServer(t)
+	stStore := f.Assistant.Store()
+
+	doneTopic, err := stStore.CreateTopic(assistant.Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Closed Topic",
+		Status:       assistant.TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openTopic, err := stStore.CreateTopic(assistant.Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Open Topic",
+		Status:       assistant.TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aprOpen, err := stStore.CreateApproval(assistant.Approval{
+		ID:        "apr-http-open",
+		ChannelID: "general",
+		TopicID:   openTopic.ID,
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Projects/Open.md"}`,
+		Summary:   "Write Open.md",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.CreateApproval(assistant.Approval{
+		ID:        "apr-http-closed",
+		ChannelID: "general",
+		TopicID:   doneTopic.ID,
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Projects/Closed.md"}`,
+		Summary:   "Closed topic approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.CreateApproval(assistant.Approval{
+		ID:        "apr-http-ops",
+		ChannelID: "fleet-ops",
+		ToolName:  "vault_write",
+		ArgsJSON:  `{"path":"Projects/Ops.md"}`,
+		Summary:   "Ops approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Filtered active_only + channel returns only general's ongoing approval.
+	st, _, rawFiltered := doRawReq(t, srv.URL+"/v1/assistant/approvals?status=pending&channel=general&active_only=1&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET filtered approvals failed: %d %s", st, string(rawFiltered))
+	}
+	var filteredRes struct {
+		Approvals []assistant.Approval `json:"approvals"`
+	}
+	if err := json.Unmarshal(rawFiltered, &filteredRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(filteredRes.Approvals) != 1 || filteredRes.Approvals[0].ID != aprOpen.ID {
+		t.Fatalf("expected only %s in filtered general active pending approvals, got %+v", aprOpen.ID, filteredRes.Approvals)
+	}
+
+	// Subscribe to SSE before deciding so we verify connected clients receive approval_decided and attention_updated.
+	sub := f.Assistant.Subscribe()
+	defer f.Assistant.Unsubscribe(sub)
+
+	st, _, rawDecide := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+aprOpen.ID+"/decide", http.MethodPost, `{"decision":"approve"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST decide failed: %d %s", st, string(rawDecide))
+	}
+	var decideRes struct {
+		Approval assistant.Approval `json:"approval"`
+	}
+	if err := json.Unmarshal(rawDecide, &decideRes); err != nil || decideRes.Approval.Status != "approved" {
+		t.Fatalf("expected approved status in decide response, got %s (%v)", string(rawDecide), err)
+	}
+
+	var gotDecided, gotAttention bool
+	dl := time.After(2 * time.Second)
+	for !gotDecided || !gotAttention {
+		select {
+		case ev := <-sub:
+			if ev.Type == "approval_decided" {
+				if apr, ok := ev.Data.(assistant.Approval); ok && apr.ID == aprOpen.ID && apr.Status == "approved" {
+					gotDecided = true
+				}
+			}
+			if ev.Type == "attention_updated" {
+				gotAttention = true
+			}
+		case <-dl:
+			t.Fatalf("timed out waiting for SSE broadcast (gotDecided=%v gotAttention=%v)", gotDecided, gotAttention)
+		}
+	}
+
+	// Subsequent filtered GET returns 0 pending approvals for general.
+	st, _, rawAfter := doRawReq(t, srv.URL+"/v1/assistant/approvals?status=pending&channel=general&active_only=1&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET approvals after decide failed: %d %s", st, string(rawAfter))
+	}
+	var afterRes struct {
+		Approvals []assistant.Approval `json:"approvals"`
+	}
+	if err := json.Unmarshal(rawAfter, &afterRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterRes.Approvals) != 0 {
+		t.Fatalf("expected 0 pending approvals in general after decide, got %+v", afterRes.Approvals)
+	}
+}
