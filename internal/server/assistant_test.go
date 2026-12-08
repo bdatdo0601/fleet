@@ -2133,4 +2133,12 @@ func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
 	if strings.Contains(string(rawMsgsAfter), `"deploy fixes"`) {
 		t.Fatalf("expected auth_grant revoked from /v1/assistant/messages, got %s", string(rawMsgsAfter))
 	}
+
+	// 4. DELETE /v1/assistant/channels/{id} removes briefing and rejects system channels.
+	if stBad, _, _ := doRawReq(t, srv.URL+"/v1/assistant/channels/general", http.MethodDelete, "", nil, ""); stBad != http.StatusBadRequest {
+		t.Fatalf("DELETE /v1/assistant/channels/general expected 400, got %d", stBad)
+	}
+	if stDelCh, _, delBody := doRawReq(t, srv.URL+"/v1/assistant/channels/briefing", http.MethodDelete, "", nil, ""); stDelCh != http.StatusOK || !strings.Contains(string(delBody), `"deleted":"briefing"`) {
+		t.Fatalf("DELETE /v1/assistant/channels/briefing expected 200, got %d (%s)", stDelCh, string(delBody))
+	}
 }

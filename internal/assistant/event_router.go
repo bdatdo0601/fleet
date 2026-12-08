@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -163,9 +164,76 @@ func (e *Engine) appendSystemChannelNotice(channelID, source, content string) {
 	}
 }
 
-func defaultEventTargetChannel(ev events.Event) string {
-	if ch := strings.TrimSpace(ev.ChannelHint); ch != "" {
+func extractEventRepoCandidates(ev events.Event) []string {
+	var cands []string
+	if r := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["repo"]))); r != "" {
+		cands = append(cands, r)
+	}
+	if cwd := strings.TrimSpace(strVal(ev.Payload["cwd"])); cwd != "" {
+		if base := strings.ToLower(filepath.Base(filepath.Clean(cwd))); base != "" && base != "." && base != string(filepath.Separator) {
+			cands = append(cands, base)
+		}
+	}
+	if subj := strings.ToLower(strings.TrimSpace(ev.Subject)); strings.HasPrefix(subj, "github:") {
+		rest := strings.TrimPrefix(subj, "github:")
+		if idx := strings.IndexAny(rest, "#@"); idx >= 0 {
+			rest = rest[:idx]
+		}
+		if rest != "" {
+			cands = append(cands, rest)
+		}
+	}
+	return cands
+}
+
+func channelRouteRepoMatches(cands []string, want string) bool {
+	if want == "" {
+		return true
+	}
+	for _, c := range cands {
+		if c == want {
+			return true
+		}
+		if !strings.Contains(want, "/") && strings.HasSuffix(c, "/"+want) {
+			return true
+		}
+		if strings.Contains(want, "/") && !strings.Contains(c, "/") && strings.HasSuffix(want, "/"+c) {
+			return true
+		}
+	}
+	return false
+}
+
+func channelRouteMatches(r EventChannelRoute, ev events.Event) bool {
+	if r.ChannelID == "" {
+		return false
+	}
+	if r.EventPrefix != "" {
+		prefix := strings.TrimSuffix(r.EventPrefix, "*")
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Type)), prefix) {
+			return false
+		}
+	}
+	if r.Source != "" && !muteSubjectMatches(strings.ToLower(strings.TrimSpace(ev.Source)), r.Source) {
+		return false
+	}
+	if r.Subject != "" && !muteSubjectMatches(strings.ToLower(strings.TrimSpace(ev.Subject)), r.Subject) {
+		return false
+	}
+	if r.Repo != "" && !channelRouteRepoMatches(extractEventRepoCandidates(ev), r.Repo) {
+		return false
+	}
+	return r.EventPrefix != "" || r.Source != "" || r.Subject != "" || r.Repo != ""
+}
+
+func resolveEventTargetChannel(cfg EventsConfig, ev events.Event) string {
+	if ch := strings.TrimSpace(ev.ChannelHint); ch != "" && ch != "events" {
 		return ch
+	}
+	for _, r := range cfg.ChannelRoutes {
+		if channelRouteMatches(r, ev) {
+			return r.ChannelID
+		}
 	}
 	return "fleet-ops"
 }
@@ -202,11 +270,11 @@ func decideAgentTransitionStage0Route(cfg EventsConfig, ev events.Event, targetC
 	if ev.Severity == "info" && proactiveEnabled(cfg) && isActionableAgentCompletion(cfg.Proactive, ev) {
 		return routeBatch, targetChannel
 	}
-	return routeBySeverity(ev.Severity, false)
+	return routeBySeverity(ev.Severity, false, targetChannel)
 }
 
 func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel string) {
-	targetChannel = defaultEventTargetChannel(ev)
+	targetChannel = resolveEventTargetChannel(cfg, ev)
 	if override, ok := cfg.Routes[strings.ToLower(strings.TrimSpace(ev.Type))]; ok && override != "" {
 		return override, targetChannel
 	}
@@ -221,7 +289,7 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		if ev.Severity == "critical" {
 			return routeEscalateGeneral, "general"
 		}
-		return routeOpsNotify, "fleet-ops"
+		return routeOpsNotify, targetChannel
 	case "agent.watch":
 		return decideAgentWatchStage0Route(cfg, ev, targetChannel)
 	case "agent.handoff":
@@ -230,10 +298,10 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		if ev.Severity == "critical" {
 			return routeEscalateGeneral, "general"
 		}
-		return routeOpsNotify, "fleet-ops"
+		return routeOpsNotify, targetChannel
 	case "agent.job", "slacker.job":
 		if status, _ := ev.Payload["status"].(string); ev.Severity == "error" || status == "failed" {
-			return routeTriage, "fleet-ops"
+			return routeTriage, targetChannel
 		}
 		return routeEventsOnly, "events"
 	case "agent.transition":
@@ -245,7 +313,7 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		if proactiveEnabled(cfg) && isProactiveBatchCandidate(ev) {
 			return routeBatch, targetChannel
 		}
-		return routeBySeverity(ev.Severity, true)
+		return routeBySeverity(ev.Severity, true, targetChannel)
 	}
 }
 
@@ -257,15 +325,16 @@ func isProactiveBatchCandidate(ev events.Event) bool {
 	return ev.Severity == "warn" || ev.Severity == "error"
 }
 
-func routeBySeverity(severity string, triageWarn bool) (string, string) {
+func routeBySeverity(severity string, triageWarn bool, targetChannel string) (string, string) {
+	ch := cmp.Or(strings.TrimSpace(targetChannel), "fleet-ops")
 	switch severity {
 	case "critical":
 		return routeEscalateGeneral, "general"
 	case "error":
-		return routeTriage, "fleet-ops"
+		return routeTriage, ch
 	case "warn":
 		if triageWarn {
-			return routeTriage, "fleet-ops"
+			return routeTriage, ch
 		}
 	}
 	return routeEventsOnly, "events"
@@ -479,6 +548,21 @@ func (e *Engine) findTopicBySessionRef(ch Channel, refs ...string) string {
 	return ""
 }
 
+func isSpecificTopicSubject(subj string) bool {
+	clean := strings.ToLower(strings.TrimSpace(subj))
+	if len(clean) < 4 {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(clean, "github:"):
+		return strings.Contains(clean, "#")
+	case strings.HasPrefix(clean, "slack:"):
+		return strings.Count(clean, ":") >= 3
+	default:
+		return strings.ContainsAny(clean, ":#")
+	}
+}
+
 func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 	if ch.ID == "events" {
 		return ""
@@ -512,7 +596,10 @@ func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 				return tid
 			}
 		}
-		return e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj))
+		if isSpecificTopicSubject(subj) {
+			return e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj))
+		}
+		return ""
 	}
 	if tid := e.resolveSlackEventTopicID(ch, ev); tid != "" {
 		return tid

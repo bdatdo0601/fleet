@@ -1400,6 +1400,31 @@ func (e *Engine) UpsertChannel(ctx context.Context, id, title, description, mode
 	return ch, nil
 }
 
+// DeleteChannel cancels active work in id, deletes the channel, removes any Discord mapping, and broadcasts channels_updated.
+func (e *Engine) DeleteChannel(ctx context.Context, id string) error {
+	cleanID := normalizeChannelIDValue(id)
+	if cleanID == "" {
+		return newErr("channel id is required", http.StatusBadRequest)
+	}
+	if cleanID == "general" || cleanID == "events" {
+		return newErr(fmt.Sprintf("system channel %q cannot be deleted", cleanID), http.StatusBadRequest)
+	}
+	_, _, _ = e.CancelChannelRun(cleanID, true)
+	if err := e.store.DeleteChannel(cleanID); err != nil {
+		return err
+	}
+	if e.removeDeletedChannelConfig(cleanID) {
+		e.notifyDiscordReload()
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "channels_updated",
+		ChannelID: cleanID,
+		Data:      map[string]any{"deleted": true, "channel_id": cleanID},
+	})
+	_ = ctx
+	return nil
+}
+
 // ResetChannel starts a fresh context epoch and optionally clears channel message history,
 // leaving long-term Vault Observational Memory and Fleet shared memory untouched.
 func (e *Engine) ResetChannel(id string, clearHistory bool) (Channel, error) {
@@ -1962,19 +1987,32 @@ func (e *Engine) dispatchDueTimers(now time.Time) {
 	}
 }
 
+func (e *Engine) defaultDigestChannel(cfg Config) string {
+	if ch := normalizeChannelIDValue(cfg.Events.Proactive.DigestChannel); ch != "" && ch != "events" {
+		if existing, err := e.store.GetChannel(ch); err == nil && existing != nil {
+			return existing.ID
+		}
+	}
+	if existing, err := e.store.GetChannel("briefing"); err == nil && existing != nil {
+		return existing.ID
+	}
+	return "general"
+}
+
 func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config, now time.Time, lastHeartbeat *time.Time) {
+	digestCh := e.defaultDigestChannel(cfg)
 	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
 		*lastHeartbeat = now
 		if prompt, ok := e.buildHeartbeatChecklistPrompt(); ok {
 			dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
-			if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+			if _, ins, qErr := e.store.EnqueueInbox(digestCh, "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
 				e.notify()
 			}
 		}
 	}
 	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
 		dedupe := "digest:" + slotKey
-		if _, ins, qErr := e.store.EnqueueInbox("briefing", "event_digest", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+		if _, ins, qErr := e.store.EnqueueInbox(digestCh, "event_digest", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
 			if maxDigestID > 0 {
 				e.warnErr("set digest cursor meta failed", e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID)))
 			}

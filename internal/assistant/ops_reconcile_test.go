@@ -202,3 +202,51 @@ func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
 		t.Fatalf("expected periodic ops reconcile to resolve closed session topic, got %+v", gotLive2)
 	}
 }
+
+func TestOpsReconcileSupportsWorkChannel(t *testing.T) {
+	deps := &opsReconcileDeps{
+		fakeDeps: &fakeDeps{},
+		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
+			return []opsAgentSnapshot{
+				{SessionID: "mbpppf2:codex:work-1", Device: "mbpppf2", Name: "work-1", State: "idle"},
+			}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	workCh, err := eng.store.UpsertChannel("work", "#work", "Work Slack and iron-fillet", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	topAgent, _ := eng.store.CreateTopic(Topic{
+		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch,
+		Title: "Work Codex Session", Status: TopicStatusOngoing, NeedsUser: true,
+		ActiveSessions: []string{"mbpppf2:codex:work-1"},
+	})
+	topCI, _ := eng.store.CreateTopic(Topic{
+		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch,
+		Title: "iron-fillet PR #15801 CI", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID: topCI.ID, Provider: "github", Account: "purplefish-ai/iron-fillet",
+		ChannelID: "github:purplefish-ai/iron-fillet#15801", ChannelType: "ci",
+		Subject: "github:purplefish-ai/iron-fillet#15801",
+	})
+
+	// 1. Periodic sweep picks up #work waiting/session topics, not only #fleet-ops.
+	eng.maybeReconcileOpenOpsTopics(t.Context(), time.Now().UTC())
+	gotAgent, _ := eng.store.GetTopic(topAgent.ID)
+	if gotAgent.Status != TopicStatusDone || gotAgent.NeedsUser {
+		t.Fatalf("expected #work agent topic resolved by periodic sweep, got %+v", gotAgent)
+	}
+
+	// 2. github.ci.succeeded resolves #work CI topic.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 501, Type: "github.ci.succeeded", Severity: "info", Source: "github",
+		Subject: "github:purplefish-ai/iron-fillet#15801", Title: "CI green",
+	})
+	gotCI, _ := eng.store.GetTopic(topCI.ID)
+	if gotCI.Status != TopicStatusDone || gotCI.NeedsUser {
+		t.Fatalf("expected #work CI topic resolved on github.ci.succeeded, got %+v", gotCI)
+	}
+}
