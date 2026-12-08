@@ -28,14 +28,14 @@ adb shell am start -n com.fleet.charm/.MainActivity
    fleet approve-mobile pw3-charm
    ```
 3. Paste the `BEGIN NEBULA X25519 PUBLIC KEY` block when prompted.
-4. Create `charm_config.json` with your Fleet URL (`http://10.x.x.x:<port>` or `https://...`) and Nebula YAML (`key: __PRIVATE_KEY__` lets the watch inject its local private key):
+4. Create `charm_config.json` with your Fleet URL (`https://fleet.<your-domain>` — resolved automatically via the lighthouse's private mesh DNS on port 53) and Nebula YAML (`key: __PRIVATE_KEY__` lets the watch inject its local private key):
    ```json
    {
      "device_name": "pw3-charm",
-     "base_url": "https://<fleet-lighthouse-hostname>:<port>",
+     "base_url": "https://fleet.<your-domain>",
      "channel": "general",
      "tls_ca_pem": "",
-     "nebula_config_yaml": "pki:\n  ca: |\n    ...\n  cert: |\n    ...\n  key: __PRIVATE_KEY__\nstatic_host_map:\n  \"10.x.x.1\": [\"<wan-ip>:<udp-port>\"]\nlighthouse:\n  am_lighthouse: false\n  hosts:\n    - \"10.x.x.1\"\nlisten:\n  host: 0.0.0.0\n  port: 0\nfirewall:\n  outbound:\n    - port: any\n      proto: any\n      host: any\n  inbound:\n    - port: any\n      proto: any\n      host: any\n"
+     "nebula_config_yaml": "pki:\n  ca: |\n    ...\n  cert: |\n    ...\n  key: __PRIVATE_KEY__\nstatic_host_map:\n  \"10.213.0.1\": [\"<lan-ip>:443\", \"<lighthouse-host>:443\"]\nlighthouse:\n  am_lighthouse: false\n  interval: 60\n  hosts:\n    - \"10.213.0.1\"\nrelay:\n  relays:\n    - \"10.213.0.1\"\n  am_relay: false\n  use_relays: true\npunchy:\n  punch: true\n  respond: true\nlisten:\n  host: \"::\"\n  port: 0\ntun:\n  mtu: 1300\nfirewall:\n  outbound:\n    - port: any\n      proto: any\n      host: any\n  inbound:\n    - port: any\n      proto: any\n      host: any\n"
    }
    ```
 5. Push the config to the watch without root and tap the avatar:
