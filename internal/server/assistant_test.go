@@ -1897,3 +1897,53 @@ func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
 		t.Fatal("serveAssistantSSE did not exit on event write error")
 	}
 }
+
+func TestAssistantTTSEndpoint(t *testing.T) {
+	mockTTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/audio/speech" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode upstream tts payload: %v", err)
+		}
+		if req["input"] != "Hello from Fleet." {
+			t.Fatalf("unexpected upstream tts text: %v", req["input"])
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("MP3-AUDIO-BYTES"))
+	}))
+	defer mockTTS.Close()
+
+	f, srv, _ := setupTestServer(t)
+	cfg := assistant.DefaultConfig()
+	cfg.TTS = assistant.TTSConfig{
+		Provider: "openai",
+		BaseURL:  mockTTS.URL,
+		APIKey:   "sk-test-tts",
+		Voice:    "alloy",
+	}
+	if _, err := f.Assistant.UpdateConfig(cfg, false); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	st, hdr, raw := doRawReq(t, srv.URL+"/v1/assistant/tts", http.MethodPost, `{"text":"**Hello** from [Fleet](https://example.com)."}`, map[string]string{"Content-Type": "application/json"}, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/tts failed: %d %s", st, string(raw))
+	}
+	if ct := hdr.Get("Content-Type"); ct != "audio/mpeg" {
+		t.Fatalf("expected audio/mpeg Content-Type, got %q", ct)
+	}
+	if prov := hdr.Get("X-Fleet-TTS-Provider"); prov != "openai" {
+		t.Fatalf("expected openai provider header, got %q", prov)
+	}
+	if string(raw) != "MP3-AUDIO-BYTES" {
+		t.Fatalf("unexpected audio body: %q", string(raw))
+	}
+
+	stErr, _, _ := doRawReq(t, srv.URL+"/v1/assistant/tts", http.MethodPost, `{"text":""}`, map[string]string{"Content-Type": "application/json"}, "")
+	if stErr != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty tts text, got %d", stErr)
+	}
+}

@@ -1,0 +1,246 @@
+package assistant
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const ttsHTTPTimeout = 45 * time.Second
+
+var (
+	ttsCodeBlockRe  = regexp.MustCompile("(?s)```.*?```")
+	ttsInlineCodeRe = regexp.MustCompile("`([^`]*)`")
+	ttsMDLinkRe     = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
+	ttsHeadingRe    = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s+`)
+	ttsListMarkerRe = regexp.MustCompile(`(?m)^\s{0,3}(?:[-*+]|\d+\.)\s+`)
+	ttsEmphasisRe   = regexp.MustCompile(`(\*{1,3}|_{1,3}|~~)`)
+	ttsWhitespaceRe = regexp.MustCompile(`\s+`)
+)
+
+// TTSRequest specifies text and optional overrides for speech synthesis.
+type TTSRequest struct {
+	Text  string  `json:"text"`
+	Voice string  `json:"voice,omitempty"`
+	Speed float64 `json:"speed,omitempty"`
+}
+
+// TTSAudio holds synthesized audio bytes and their MIME content type.
+type TTSAudio struct {
+	Data        []byte
+	ContentType string
+	Provider    string
+}
+
+// AudioSynthesizer converts text to spoken audio.
+type AudioSynthesizer interface {
+	Synthesize(ctx context.Context, cfg TTSConfig, req TTSRequest) (TTSAudio, error)
+}
+
+// DefaultAudioSynthesizer supports OpenAI-compatible /audio/speech endpoints and macOS say + ffmpeg.
+type DefaultAudioSynthesizer struct {
+	httpClient *http.Client
+	sayPath    string
+	ffmpegPath string
+}
+
+// NewDefaultAudioSynthesizer creates the standard Fleet speech synthesizer.
+func NewDefaultAudioSynthesizer() *DefaultAudioSynthesizer {
+	return &DefaultAudioSynthesizer{
+		httpClient: &http.Client{Timeout: ttsHTTPTimeout},
+	}
+}
+
+// SanitizeTTSText strips markdown formatting and truncates text on a word boundary for speech.
+func SanitizeTTSText(raw string, maxChars int) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+	text = ttsCodeBlockRe.ReplaceAllString(text, " ")
+	text = ttsInlineCodeRe.ReplaceAllString(text, "$1")
+	text = ttsMDLinkRe.ReplaceAllString(text, "$1")
+	text = ttsHeadingRe.ReplaceAllString(text, "")
+	text = ttsListMarkerRe.ReplaceAllString(text, "")
+	text = ttsEmphasisRe.ReplaceAllString(text, "")
+	text = strings.ReplaceAll(text, ">", " ")
+	text = ttsWhitespaceRe.ReplaceAllString(text, " ")
+	text = strings.TrimSpace(text)
+	if maxChars <= 0 {
+		maxChars = DefaultTTSMaxChars
+	}
+	runes := []rune(text)
+	if len(runes) <= maxChars {
+		return text
+	}
+	cut := strings.TrimSpace(string(runes[:maxChars]))
+	if idx := strings.LastIndexAny(cut, ".!? "); idx > maxChars/2 {
+		cut = strings.TrimSpace(cut[:idx])
+	}
+	return cut
+}
+
+// Synthesize generates MP3 audio using configured OpenAI-compatible TTS or macOS say + ffmpeg.
+func (s *DefaultAudioSynthesizer) Synthesize(ctx context.Context, cfg TTSConfig, req TTSRequest) (TTSAudio, error) {
+	norm := normalizeTTSConfig(cfg)
+	if !*norm.Enabled || norm.Provider == "disabled" {
+		return TTSAudio{}, newErr("text-to-speech is disabled", http.StatusServiceUnavailable)
+	}
+	spoken := SanitizeTTSText(req.Text, norm.MaxChars)
+	if spoken == "" {
+		return TTSAudio{}, newErr("tts text is required", http.StatusBadRequest)
+	}
+
+	switch norm.Provider {
+	case "openai":
+		return s.synthesizeOpenAI(ctx, norm, req, spoken)
+	case "say":
+		return s.synthesizeMacOSSay(ctx, norm, req, spoken)
+	default:
+		if norm.BaseURL != "" {
+			return s.synthesizeOpenAI(ctx, norm, req, spoken)
+		}
+		return s.synthesizeMacOSSay(ctx, norm, req, spoken)
+	}
+}
+
+func (s *DefaultAudioSynthesizer) synthesizeOpenAI(ctx context.Context, cfg TTSConfig, req TTSRequest, spoken string) (TTSAudio, error) {
+	if cfg.BaseURL == "" {
+		return TTSAudio{}, newErr("tts.base_url is not configured", http.StatusServiceUnavailable)
+	}
+	payload := map[string]any{
+		"model":           cfg.Model,
+		"input":           spoken,
+		"voice":           cmp.Or(strings.TrimSpace(req.Voice), cfg.Voice),
+		"response_format": "mp3",
+	}
+	speed := req.Speed
+	if speed <= 0 {
+		speed = cfg.Speed
+	}
+	if speed > 0 {
+		payload["speed"] = min(max(speed, 0.25), 4.0)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/audio/speech"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if cfg.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
+
+	client := s.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: ttsHTTPTimeout}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return TTSAudio{}, newErr(fmt.Sprintf("tts provider request failed: %v", err), http.StatusBadGateway)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return TTSAudio{}, newErr(fmt.Sprintf("tts provider returned %d: %s", resp.StatusCode, truncateTailText(string(body), 240)), http.StatusBadGateway)
+	}
+	if len(body) == 0 {
+		return TTSAudio{}, newErr("tts provider returned empty audio", http.StatusBadGateway)
+	}
+	ct := cmp.Or(strings.TrimSpace(resp.Header.Get("Content-Type")), "audio/mpeg")
+	return TTSAudio{Data: body, ContentType: ct, Provider: "openai"}, nil
+}
+
+func (s *DefaultAudioSynthesizer) resolveSayBinary() string {
+	if s.sayPath != "" {
+		return s.sayPath
+	}
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	return findExecutable([]string{"say"}, []string{"/usr/bin/say"})
+}
+
+func (s *DefaultAudioSynthesizer) resolveFFmpegBinary() string {
+	if s.ffmpegPath != "" {
+		return s.ffmpegPath
+	}
+	return findExecutable([]string{"ffmpeg"}, []string{
+		"/opt/homebrew/bin/ffmpeg",
+		"/usr/local/bin/ffmpeg",
+	})
+}
+
+func (s *DefaultAudioSynthesizer) synthesizeMacOSSay(ctx context.Context, cfg TTSConfig, req TTSRequest, spoken string) (TTSAudio, error) {
+	sayBin := s.resolveSayBinary()
+	if sayBin == "" {
+		return TTSAudio{}, newErr("tts unavailable (no tts.base_url configured and macOS say binary not found)", http.StatusServiceUnavailable)
+	}
+	ffmpegBin := s.resolveFFmpegBinary()
+	if ffmpegBin == "" {
+		return TTSAudio{}, newErr("ffmpeg not found (install ffmpeg or configure tts.base_url)", http.StatusServiceUnavailable)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, ttsHTTPTimeout)
+	defer cancel()
+
+	tmpDir, err := os.MkdirTemp("", "fleet-tts-*")
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	aiffPath := filepath.Join(tmpDir, "speech.aiff")
+	mp3Path := filepath.Join(tmpDir, "speech.mp3")
+
+	args := make([]string, 0, 7)
+	voice := cmp.Or(strings.TrimSpace(req.Voice), cfg.SayVoice)
+	if voice != "" && voice != DefaultTTSVoice {
+		args = append(args, "-v", voice)
+	}
+	args = append(args, "-f", "-", "-o", aiffPath)
+
+	sayCmd := exec.CommandContext(runCtx, sayBin, args...)
+	sayCmd.Stdin = strings.NewReader(spoken)
+	if out, err := sayCmd.CombinedOutput(); err != nil {
+		return TTSAudio{}, newErr(fmt.Sprintf("macOS say failed: %v (%s)", err, truncateTailText(string(out), 240)), http.StatusInternalServerError)
+	}
+
+	ffOut, ffErr := exec.CommandContext(runCtx, ffmpegBin, "-y", "-i", aiffPath, "-ac", "1", "-ar", "24000", "-b:a", "48k", mp3Path).CombinedOutput()
+	if ffErr != nil {
+		return TTSAudio{}, newErr(fmt.Sprintf("ffmpeg tts encoding failed: %v (%s)", ffErr, truncateTailText(string(ffOut), 240)), http.StatusInternalServerError)
+	}
+	mp3Data, err := os.ReadFile(mp3Path)
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	return TTSAudio{Data: mp3Data, ContentType: "audio/mpeg", Provider: "say"}, nil
+}
+
+// SynthesizeSpeech converts text to speech using the Engine's configured TTS backend.
+func (e *Engine) SynthesizeSpeech(ctx context.Context, req TTSRequest) (TTSAudio, error) {
+	synth := e.synthesizer
+	if synth == nil {
+		synth = NewDefaultAudioSynthesizer()
+	}
+	return synth.Synthesize(ctx, e.Config().TTS, req)
+}

@@ -365,6 +365,32 @@ type TranscribeConfig struct {
 	AutoTranscribe *bool  `json:"auto_transcribe,omitempty"`
 }
 
+// TTSConfig configures server-side text-to-speech synthesis for voice clients.
+type TTSConfig struct {
+	Enabled  *bool   `json:"enabled,omitempty"`
+	Provider string  `json:"provider,omitempty"` // "auto" (default), "openai", "say", "disabled"
+	BaseURL  string  `json:"base_url,omitempty"`
+	APIKey   string  `json:"api_key,omitempty"`
+	Model    string  `json:"model,omitempty"`
+	Voice    string  `json:"voice,omitempty"`
+	Speed    float64 `json:"speed,omitempty"`
+	SayVoice string  `json:"say_voice,omitempty"`
+	MaxChars int     `json:"max_chars,omitempty"`
+}
+
+// TTSConfigView exposes non-secret TTS configuration to API clients.
+type TTSConfigView struct {
+	Enabled    bool    `json:"enabled"`
+	Provider   string  `json:"provider"`
+	BaseURL    string  `json:"base_url,omitempty"`
+	APIKeyHint string  `json:"api_key_hint,omitempty"`
+	Model      string  `json:"model"`
+	Voice      string  `json:"voice"`
+	Speed      float64 `json:"speed,omitempty"`
+	SayVoice   string  `json:"say_voice,omitempty"`
+	MaxChars   int     `json:"max_chars"`
+}
+
 // SandboxConfig configures the assistant's disposable Apple container micro-VM sandbox.
 type SandboxConfig struct {
 	Enabled                bool     `json:"enabled"`
@@ -453,6 +479,7 @@ type Config struct {
 	LocalLLM                 LocalLLMConfig      `json:"local_llm"`
 	Embeddings               memory.EmbedConfig  `json:"embeddings"`
 	Transcribe               TranscribeConfig    `json:"transcribe"`
+	TTS                      TTSConfig           `json:"tts,omitzero"`
 	Routing                  RoutingConfig       `json:"routing"`
 	Topics                   TopicsConfig        `json:"topics"`
 	Events                   EventsConfig        `json:"events"`
@@ -500,6 +527,7 @@ type ConfigView struct {
 	LocalLLM                 LocalLLMConfig      `json:"local_llm"`
 	Embeddings               memory.EmbedConfig  `json:"embeddings"`
 	Transcribe               TranscribeConfig    `json:"transcribe"`
+	TTS                      TTSConfigView       `json:"tts"`
 	Routing                  RoutingConfig       `json:"routing"`
 	Topics                   TopicsConfig        `json:"topics"`
 	Events                   EventsConfig        `json:"events"`
@@ -1041,6 +1069,7 @@ func DefaultConfig() Config {
 		LocalLLM:   normalizeLocalLLMConfig(LocalLLMConfig{}),
 		Embeddings: normalizeAssistantEmbedConfig(memory.EmbedConfig{}),
 		Transcribe: normalizeTranscribeConfig(TranscribeConfig{}),
+		TTS:        normalizeTTSConfig(TTSConfig{}),
 		Routing:    normalizeRoutingConfig(RoutingConfig{Mode: DefaultRoutingMode}),
 		Topics:     normalizeTopicsConfig(TopicsConfig{}),
 		Events:     DefaultEventsConfig(),
@@ -1186,6 +1215,7 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.LocalLLM = normalizeLocalLLMConfig(cfg.LocalLLM)
 	cfg.Embeddings = normalizeAssistantEmbedConfig(cfg.Embeddings)
 	cfg.Transcribe = normalizeTranscribeConfig(cfg.Transcribe)
+	cfg.TTS = normalizeTTSConfig(cfg.TTS)
 	cfg.Routing = normalizeRoutingConfig(cfg.Routing)
 	cfg.Topics = normalizeTopicsConfig(cfg.Topics)
 	cfg.Events = normalizeEventsConfig(cfg.Events)
@@ -1208,6 +1238,77 @@ func normalizeTranscribeConfig(t TranscribeConfig) TranscribeConfig {
 		t.AutoTranscribe = &on
 	}
 	return t
+}
+
+const (
+	// DefaultTTSModel is the default OpenAI-compatible speech model.
+	DefaultTTSModel = "tts-1"
+	// DefaultTTSVoice is the default OpenAI-compatible speech voice.
+	DefaultTTSVoice = "alloy"
+	// DefaultTTSMaxChars caps synthesized speech input length per request.
+	DefaultTTSMaxChars = 1200
+)
+
+func normalizeTTSConfig(t TTSConfig) TTSConfig {
+	if t.Enabled == nil {
+		on := true
+		t.Enabled = &on
+	}
+	provider := strings.ToLower(strings.TrimSpace(t.Provider))
+	switch provider {
+	case "", "auto", "openai", "say", "disabled":
+	default:
+		provider = "auto"
+	}
+	t.Provider = cmp.Or(provider, "auto")
+	t.BaseURL = strings.TrimRight(strings.TrimSpace(t.BaseURL), "/")
+	t.APIKey = strings.TrimSpace(t.APIKey)
+	t.Model = cmp.Or(strings.TrimSpace(t.Model), DefaultTTSModel)
+	t.Voice = cmp.Or(strings.TrimSpace(t.Voice), DefaultTTSVoice)
+	t.SayVoice = strings.TrimSpace(t.SayVoice)
+	if t.Speed < 0 {
+		t.Speed = 0
+	} else if t.Speed > 4.0 {
+		t.Speed = 4.0
+	}
+	if t.MaxChars <= 0 {
+		t.MaxChars = DefaultTTSMaxChars
+	} else {
+		t.MaxChars = min(max(t.MaxChars, 64), 4000)
+	}
+	return t
+}
+
+// ValidateTTSConfig validates normalized TTS settings.
+func ValidateTTSConfig(t TTSConfig) error {
+	norm := normalizeTTSConfig(t)
+	if !*norm.Enabled || norm.Provider == "disabled" {
+		return nil
+	}
+	if norm.BaseURL != "" {
+		if err := validateHTTPURLField(norm.BaseURL, "tts.base_url"); err != nil {
+			return err
+		}
+	}
+	if norm.Provider == "openai" && norm.BaseURL == "" {
+		return newErr("tts.base_url is required when tts.provider is \"openai\"", http.StatusBadRequest)
+	}
+	return nil
+}
+
+func (t TTSConfig) view() TTSConfigView {
+	norm := normalizeTTSConfig(t)
+	return TTSConfigView{
+		Enabled:    *norm.Enabled && norm.Provider != "disabled",
+		Provider:   norm.Provider,
+		BaseURL:    norm.BaseURL,
+		APIKeyHint: maskSecret(norm.APIKey),
+		Model:      norm.Model,
+		Voice:      norm.Voice,
+		Speed:      norm.Speed,
+		SayVoice:   norm.SayVoice,
+		MaxChars:   norm.MaxChars,
+	}
 }
 
 func normalizeLocalLLMConfig(l LocalLLMConfig) LocalLLMConfig {
@@ -2014,6 +2115,7 @@ func (c Config) View(effectiveVault string) ConfigView {
 		LocalLLM:                 normalizeLocalLLMConfig(c.LocalLLM),
 		Embeddings:               embView,
 		Transcribe:               normalizeTranscribeConfig(c.Transcribe),
+		TTS:                      c.TTS.view(),
 		Routing:                  normalizeRoutingConfig(c.Routing),
 		Topics:                   copyTopicsConfig(c.Topics),
 		Events:                   copyEventsConfig(c.Events),

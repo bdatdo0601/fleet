@@ -153,6 +153,11 @@ func (c *Client) PostJSON(path, bodyJSON string) (string, error) {
 	return c.doRequest(http.MethodPost, path, "application/json", strings.NewReader(bodyJSON))
 }
 
+// PostJSONBytes sends an HTTP POST request with an application/json body and returns raw response bytes.
+func (c *Client) PostJSONBytes(path, bodyJSON string) ([]byte, error) {
+	return c.doRequestBytes(http.MethodPost, path, "application/json", strings.NewReader(bodyJSON))
+}
+
 // UploadFile uploads a binary payload as multipart/form-data to path relative to baseURL.
 func (c *Client) UploadFile(path, fieldName, fileName, mimeType string, data []byte) (string, error) {
 	if strings.TrimSpace(fieldName) == "" {
@@ -259,34 +264,42 @@ func (c *Client) resolveURL(path string) string {
 }
 
 func (c *Client) doRequest(method, path, contentType string, body io.Reader) (string, error) {
+	raw, err := c.doRequestBytes(method, path, contentType, body)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func (c *Client) doRequestBytes(method, path, contentType string, body io.Reader) ([]byte, error) {
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
 	if closed {
-		return "", errors.New("client is closed")
+		return nil, errors.New("client is closed")
 	}
 
 	req, err := http.NewRequest(method, c.resolveURL(path), body)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.reqClient.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return string(raw), nil
+	return raw, nil
 }
 
 func readSSEStream(r io.Reader, handler SSEHandler) error {

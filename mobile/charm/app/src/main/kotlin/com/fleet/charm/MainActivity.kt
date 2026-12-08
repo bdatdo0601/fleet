@@ -1,6 +1,8 @@
 package com.fleet.charm
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
@@ -28,6 +30,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller = CharmController(applicationContext)
+        handleLaunchIntent(intent)
 
         setContent {
             val uiState by controller.uiState.collectAsState()
@@ -39,6 +42,7 @@ class MainActivity : ComponentActivity() {
                     CharmState.LISTENING,
                     CharmState.THINKING,
                     CharmState.SPEAKING,
+                    CharmState.NEEDS_APPROVAL,
                     -> true
                     else -> false
                 }
@@ -53,11 +57,7 @@ class MainActivity : ComponentActivity() {
                 uiState = uiState,
                 onTap = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    val hasMic = ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        Manifest.permission.RECORD_AUDIO,
-                    ) == PackageManager.PERMISSION_GRANTED
-                    controller.onTap(hasAudioPermission = hasMic) {
+                    controller.onTap(hasAudioPermission = hasAudioPermission()) {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 },
@@ -65,8 +65,22 @@ class MainActivity : ComponentActivity() {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     controller.onLongPress()
                 },
+                onApprove = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    controller.decideApproval(approve = true)
+                },
+                onDeny = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller.decideApproval(approve = false)
+                },
             )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
     }
 
     override fun onStart() {
@@ -82,5 +96,35 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         controller.shutdown()
         super.onDestroy()
+    }
+
+    private fun handleLaunchIntent(launchIntent: Intent?) {
+        val shouldListen = launchIntent?.action == Intent.ACTION_ASSIST ||
+            launchIntent?.getBooleanExtra(EXTRA_AUTO_LISTEN, false) == true
+        if (!shouldListen) return
+        controller.requestAutoListen(hasAudioPermission = hasAudioPermission()) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    companion object {
+        const val EXTRA_AUTO_LISTEN = "com.fleet.charm.EXTRA_AUTO_LISTEN"
+
+        fun autoListenIntent(context: Context): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                action = Intent.ACTION_ASSIST
+                putExtra(EXTRA_AUTO_LISTEN, true)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
     }
 }
