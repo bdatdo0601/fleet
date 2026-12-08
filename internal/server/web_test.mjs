@@ -5467,10 +5467,11 @@ test("tool call accounting separates top-level tools from inner bridge calls in 
   });
 });
 
-test("chat_permissions.js renders observed events, ACL grants, active grants, and wires action handlers", async () => {
+test("chat_permissions.js renders tabbed UI, filters observed events, handles ACL/grant actions, and applies batch suggestions", async () => {
   await withMockDOM(async (doc) => {
     const root = doc.createElement("div");
     const calls = [];
+    const uiState = { activeTab: "events", filterMode: "all", searchQuery: "", suggestions: null };
     renderPermissionsContent(
       root,
       {
@@ -5489,14 +5490,19 @@ test("chat_permissions.js renders observed events, ACL grants, active grants, an
       {
         onToggleUntrustedNetwork: (allow) => calls.push(["net", allow]),
         onSuggestEventTrust: async () => ({
-          suggestions: [{ source: "slacker", type: "slack.message", actor: "alice", recommended_trust: "trusted", reason: "teammate" }],
+          suggestions: [
+            { source: "slacker", type: "slack.message", actor: "alice", suggested_trust: "trusted", reason: "teammate" },
+            { source: "webhook", type: "ext.hook", actor: "bot", suggested_trust: "untrusted", reason: "external" },
+          ],
         }),
         onUpsertEventTrust: (rule) => calls.push(["upsert_trust", rule]),
+        onApplyEventTrustBatch: (rules) => calls.push(["batch_trust", rules]),
         onDeleteEventTrust: (rule) => calls.push(["del_trust", rule]),
         onGrantPathACL: (req) => calls.push(["grant_acl", req]),
         onRevokePathACL: (path) => calls.push(["revoke_acl", path]),
         onRevokeGrant: (g) => calls.push(["revoke_grant", g]),
       },
+      uiState,
     );
 
     assert.match(root.textContent, /fleet-assistant/);
@@ -5505,7 +5511,27 @@ test("chat_permissions.js renders observed events, ACL grants, active grants, an
     assert.match(root.textContent, /organize notes/);
 
     const buttons = root.querySelectorAll("button");
-    const markTrustedBtn = buttons.find((b) => b.textContent === "Mark Trusted");
+
+    // 1. Tab switching updates active class and panel hidden classes.
+    const aclsTabBtn = buttons.find((b) => b.textContent.includes("Host ACLs"));
+    const eventsTabBtn = buttons.find((b) => b.textContent.includes("Event Trust"));
+    assert.ok(aclsTabBtn && eventsTabBtn);
+    aclsTabBtn.click();
+    assert.equal(uiState.activeTab, "acls");
+    assert.ok(aclsTabBtn.classList.contains("active"));
+    eventsTabBtn.click();
+    assert.equal(uiState.activeTab, "events");
+
+    // 2. Filtering observed events narrows visible rows.
+    const untrustedFilterBtn = buttons.find((b) => b.textContent === "Untrusted (1)");
+    const allFilterBtn = buttons.find((b) => b.textContent === "All (2)");
+    assert.ok(untrustedFilterBtn && allFilterBtn);
+    untrustedFilterBtn.click();
+    assert.equal(uiState.filterMode, "untrusted");
+    allFilterBtn.click();
+
+    // 3. Single toggle, ACL revoke, and Grant revoke handlers fire cleanly.
+    const markTrustedBtn = root.querySelectorAll("button").find((b) => b.textContent === "Mark Trusted");
     assert.ok(markTrustedBtn, "expected Mark Trusted button");
     markTrustedBtn.click();
     assert.deepEqual(calls.pop(), [
@@ -5523,11 +5549,33 @@ test("chat_permissions.js renders observed events, ACL grants, active grants, an
     revokeGrantBtn.click();
     assert.equal(calls.pop()[0], "revoke_grant");
 
+    // 4. Scan & Suggest renders Apply Trusted + Apply All and handles partial + full batch apply.
     const suggestBtn = buttons.find((b) => b.textContent === "Scan & Suggest (jev)");
     assert.ok(suggestBtn, "expected Scan & Suggest button");
     suggestBtn.click();
     await new Promise((r) => setTimeout(r, 0));
     assert.match(root.textContent, /teammate/);
+    assert.match(root.textContent, /external/);
+
+    const applyTrustedBtn = root.querySelectorAll("button").find((b) => b.textContent === "Apply Trusted (1)");
+    assert.ok(applyTrustedBtn, "expected Apply Trusted (1) button");
+    applyTrustedBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(calls.pop(), [
+      "batch_trust",
+      [{ source: "slacker", type: "slack.message", actor: "alice", trust: "trusted", note: "teammate" }],
+    ]);
+    assert.equal(uiState.suggestions.length, 1);
+
+    const applyAllBtn = root.querySelectorAll("button").find((b) => b.textContent === "Apply All (1)");
+    assert.ok(applyAllBtn, "expected Apply All (1) button");
+    applyAllBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(calls.pop(), [
+      "batch_trust",
+      [{ source: "webhook", type: "ext.hook", actor: "bot", trust: "untrusted", note: "external" }],
+    ]);
+    assert.equal(uiState.suggestions, null);
 
     const settingsJS = fs.readFileSync(new URL("./web/chat_settings.js", import.meta.url), "utf8");
     assert.ok(!settingsJS.includes("/v1/assistant/sandbox/build"), "chat_settings.js must not call removed /v1/assistant/sandbox/build");

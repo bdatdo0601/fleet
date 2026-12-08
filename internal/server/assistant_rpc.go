@@ -201,6 +201,16 @@ func (s *AssistantRPCServer) registerOPRoutes(mux *http.ServeMux, auth func(func
 	registerRPC(mux, s, auth, "/rpc/v1/op/vaults", "", nil, func(ctx context.Context, _ struct{}) ([]assistant.OPVaultMeta, error) {
 		return s.opts.OPVaultsFn(ctx, paths.OPServiceAccountTokenPath(s.opts.Fleet.Root))
 	})
+	registerRPC(mux, s, auth, "/rpc/v1/doctor/obsidian", "", nil, func(ctx context.Context, req struct {
+		Name      string `json:"name"`
+		VaultPath string `json:"vault_path"`
+	},
+	) (map[string]any, error) {
+		return map[string]any{
+			"bin":     assistant.FindOBBinaryCtx(ctx, s.opts.OwnerHome),
+			"running": assistant.DefaultOBRunningFor(req.Name, req.VaultPath),
+		}, nil
+	})
 }
 
 func (s *AssistantRPCServer) registerHostTicketRoutes(mux *http.ServeMux, auth func(func(http.ResponseWriter, *http.Request) error) http.HandlerFunc) {

@@ -169,6 +169,12 @@ func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
 	if rec := doRPC(http.MethodGet, "/rpc/v1/health", "direct-secret-token", nil); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 with valid bearer token, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	if rec := doRPC(http.MethodPost, "/rpc/v1/doctor/obsidian", "direct-secret-token", map[string]string{
+		"name":       "personal",
+		"vault_path": "/tmp/nonexistent",
+	}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"running":`) {
+		t.Fatalf("expected 200 on /rpc/v1/doctor/obsidian, got %d (%s)", rec.Code, rec.Body.String())
+	}
 
 	// 2. OP resolution obeys OwnerCapabilities.OPResolve.
 	if rec := doRPC(http.MethodPost, "/rpc/v1/op/read", "direct-secret-token", map[string]string{"ref": "op://Private/Key/credential"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "resolved-secret-value") {

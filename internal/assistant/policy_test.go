@@ -3,6 +3,7 @@ package assistant
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,5 +129,18 @@ func TestOwnerPolicyRoundTrip(t *testing.T) {
 	}
 	if info, statErr := os.Stat(secPath); statErr != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("unexpected secret file mode: %v %v", info.Mode(), statErr)
+	}
+}
+
+func TestObsidianSyncDoctorRunningWithoutLocalBin(t *testing.T) {
+	eng := &Engine{
+		Probes: DoctorProbes{
+			FindOB:       func() string { return "" },
+			OBRunningFor: func(name, _ string) bool { return name == "personal" },
+		},
+	}
+	chk := eng.checkObsidianSyncForDoctor("personal", "/Users/owner/Notes")
+	if chk.Status != "ok" || !strings.Contains(chk.Detail, "external -> /Users/owner/Notes") {
+		t.Fatalf("expected ok external running check, got %+v", chk)
 	}
 }

@@ -162,6 +162,46 @@ func RemoteOPVaultLister(c *FleetRPCClient) func(ctx context.Context, _ string) 
 	}
 }
 
+// RemoteOBFinder locates obsidian-headless (`ob`) locally or via the owner daemon's fleet-rpc.sock.
+func RemoteOBFinder(c *FleetRPCClient) func() string {
+	return func() string {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		home, _ := os.UserHomeDir()
+		if local := FindOBBinaryCtx(ctx, home); local != "" {
+			return local
+		}
+		var res struct {
+			Bin string `json:"bin"`
+		}
+		if err := c.call(ctx, "/rpc/v1/doctor/obsidian", map[string]string{}, &res); err != nil {
+			return ""
+		}
+		return strings.TrimSpace(res.Bin)
+	}
+}
+
+// RemoteOBRunningChecker checks whether obsidian-headless sync is running under the assistant user or owner LaunchAgent.
+func RemoteOBRunningChecker(c *FleetRPCClient) func(name, vaultPath string) bool {
+	return func(name, vaultPath string) bool {
+		if DefaultOBRunningFor(name, vaultPath) {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var res struct {
+			Running bool `json:"running"`
+		}
+		if err := c.call(ctx, "/rpc/v1/doctor/obsidian", map[string]string{
+			"name":       name,
+			"vault_path": vaultPath,
+		}, &res); err != nil {
+			return false
+		}
+		return res.Running
+	}
+}
+
 // RemoteHostExecRunner forwards rare owner-approved host_exec calls over fleet-rpc.sock.
 type RemoteHostExecRunner struct {
 	client *FleetRPCClient
