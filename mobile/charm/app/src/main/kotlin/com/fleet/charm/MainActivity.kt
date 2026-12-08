@@ -73,6 +73,29 @@ class MainActivity : ComponentActivity() {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller.decideApproval(approve = false)
                 },
+                onToggleStt = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller.toggleSttMode()
+                },
+                onToggleSound = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller.toggleSound()
+                },
+                onNewChat = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    controller.startNewConversation()
+                },
+                onReplayTurn = { turn ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller.replayTurn(turn)
+                },
+                onReplayLatest = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller.replayLatest()
+                },
+                onRefreshHistory = {
+                    controller.refreshHistory()
+                },
             )
         }
     }

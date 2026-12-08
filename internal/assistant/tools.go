@@ -474,6 +474,9 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"level":  strProp("silent (quiet channel mirror, no ping), channel (audible in channel only, no #pings), ping (post concise alert in #pings), or urgent (red urgent #pings + @mention)"),
 			"reason": strProp("Short reason for choosing this alert level"),
 		}, "level")),
+		makeToolSpec("speech_vocabulary_add", "Save domain terms, project names, or proper nouns to shared speech-recognition vocabulary so watch voice input and whisper-cli recognize them accurately.", schemaObj(map[string]any{
+			"terms": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of domain words or short phrases to remember for voice recognition"},
+		}, "terms")),
 		makeToolSpec("vault_search", "Search Markdown notes across the primary agent vault and any mounted Obsidian vaults.", schemaObj(map[string]any{
 			"query": strProp("Search query terms"), "limit": intProp("Max results"),
 			"vault": strProp("Optional vault name (\"all\" searches agent + mounted vaults, or specify \"agent\" / mounted vault name)"),
@@ -786,6 +789,9 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 		return res, true, err
 	case "transcribe_audio":
 		res, err := e.execTranscribeAudioTool(ctx, args, tctx)
+		return res, true, err
+	case "speech_vocabulary_add":
+		res, err := e.execSpeechVocabularyAddTool(args)
 		return res, true, err
 	default:
 		return nil, false, nil
@@ -1315,6 +1321,18 @@ func (e *Engine) execVaultWriteTool(ctx context.Context, name string, args map[s
 	v.MaybeGitCommitContext(ctx, tctx.Config.GitAutoCommit, "assistant: update "+norm)
 	_ = e.SyncVaultIndex(ctx, mount.Name, v.Root, tctx.Config.Embeddings)
 	return map[string]string{"vault": mount.Name, "path": norm, "status": "saved"}, nil
+}
+
+func (e *Engine) execSpeechVocabularyAddTool(args map[string]any) (any, error) {
+	terms := strSliceArg(args, "terms")
+	if len(terms) == 0 {
+		return nil, newErr("terms is required", http.StatusBadRequest)
+	}
+	vocab, err := e.AddSpeechVocabulary(terms)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "added": terms, "vocabulary": vocab}, nil
 }
 
 func transcribeToolSpec() ToolSpec {

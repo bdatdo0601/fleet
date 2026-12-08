@@ -1946,4 +1946,13 @@ func TestAssistantTTSEndpoint(t *testing.T) {
 	if stErr != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty tts text, got %d", stErr)
 	}
+
+	stAdd, _, rawAdd := doRawReq(t, srv.URL+"/v1/assistant/speech-hints", http.MethodPost, `{"add":["OpenRouter","Kokoro"]}`, map[string]string{"Content-Type": "application/json"}, "")
+	if stAdd != http.StatusOK || !strings.Contains(string(rawAdd), "Kokoro") {
+		t.Fatalf("POST /v1/assistant/speech-hints failed: %d %s", stAdd, string(rawAdd))
+	}
+	stGet, _, rawGet := doRawReq(t, srv.URL+"/v1/assistant/speech-hints", http.MethodGet, "", nil, "")
+	if stGet != http.StatusOK || !strings.Contains(string(rawGet), "OpenRouter") || !strings.Contains(string(rawGet), "Charm") {
+		t.Fatalf("GET /v1/assistant/speech-hints failed: %d %s", stGet, string(rawGet))
+	}
 }

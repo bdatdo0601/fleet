@@ -358,11 +358,12 @@ type LocalLLMConfig struct {
 
 // TranscribeConfig configures local audio/voice-note transcription via whisper-cli and ffmpeg.
 type TranscribeConfig struct {
-	Enabled        bool   `json:"enabled"`
-	Command        string `json:"command,omitempty"`
-	ModelPath      string `json:"model_path,omitempty"`
-	Language       string `json:"language,omitempty"`
-	AutoTranscribe *bool  `json:"auto_transcribe,omitempty"`
+	Enabled        bool     `json:"enabled"`
+	Command        string   `json:"command,omitempty"`
+	ModelPath      string   `json:"model_path,omitempty"`
+	Language       string   `json:"language,omitempty"`
+	AutoTranscribe *bool    `json:"auto_transcribe,omitempty"`
+	Vocabulary     []string `json:"vocabulary,omitempty"`
 }
 
 // TTSConfig configures server-side text-to-speech synthesis for voice clients.
@@ -1237,7 +1238,35 @@ func normalizeTranscribeConfig(t TranscribeConfig) TranscribeConfig {
 		on := true
 		t.AutoTranscribe = &on
 	}
+	t.Vocabulary = normalizeVocabulary(t.Vocabulary, 200)
 	return t
+}
+
+func normalizeVocabulary(in []string, limit int) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 const (

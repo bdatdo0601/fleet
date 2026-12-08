@@ -230,6 +230,7 @@ func registerAssistantRoutes(
 		return
 	}
 	registerAssistantAdminRoutes(mux, fleet, route)
+	registerAssistantVoiceRoutes(mux, fleet, route)
 	registerAssistantWidgetRoutes(mux, fleet, route)
 	registerAssistantChatRoutes(mux, fleet, route)
 	registerAssistantSkillRoutes(mux, fleet, route)
@@ -340,6 +341,13 @@ func registerAssistantAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
 		return nil
 	}))
+}
+
+func registerAssistantVoiceRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("POST /v1/assistant/tts", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req assistant.TTSRequest
 		if err := readJSONBody(w, r, &req); err != nil {
@@ -353,6 +361,24 @@ func registerAssistantAdminRoutes(
 		w.Header().Set("X-Fleet-TTS-Provider", audio.Provider)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(audio.Data)
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/speech-hints", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		writeJSON(w, http.StatusOK, map[string]any{"vocabulary": fleet.Assistant.SpeechHints()})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/speech-hints", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Add []string `json:"add"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		vocab, err := fleet.Assistant.AddSpeechVocabulary(req.Add)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "vocabulary": vocab})
 		return nil
 	}))
 }

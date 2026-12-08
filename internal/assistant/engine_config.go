@@ -75,7 +75,7 @@ func isZeroEmbedConfig(e memory.EmbedConfig) bool {
 }
 
 func isZeroTranscribeConfig(t TranscribeConfig) bool {
-	return !t.Enabled && t.Command == "" && t.ModelPath == "" && t.Language == "" && t.AutoTranscribe == nil
+	return !t.Enabled && t.Command == "" && t.ModelPath == "" && t.Language == "" && t.AutoTranscribe == nil && len(t.Vocabulary) == 0
 }
 
 func isZeroTTSConfig(t TTSConfig) bool {
@@ -177,14 +177,7 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	} else if cur.Embeddings.APIKey != "" && (next.Embeddings.APIKey == "" || next.Embeddings.APIKey == maskSecret(cur.Embeddings.APIKey)) {
 		next.Embeddings.APIKey = cur.Embeddings.APIKey
 	}
-	if isZeroTranscribeConfig(next.Transcribe) {
-		next.Transcribe = cur.Transcribe
-	}
-	if isZeroTTSConfig(next.TTS) {
-		next.TTS = cur.TTS
-	} else if cur.TTS.APIKey != "" && (next.TTS.APIKey == "" || next.TTS.APIKey == maskSecret(cur.TTS.APIKey)) {
-		next.TTS.APIKey = cur.TTS.APIKey
-	}
+	mergeAudioSubconfigs(cur, next)
 	if isZeroSandboxConfig(next.Sandbox) {
 		next.Sandbox = cur.Sandbox
 	}
@@ -196,6 +189,19 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	}
 	if isZeroLocationConfig(next.Location) {
 		next.Location = cur.Location
+	}
+}
+
+func mergeAudioSubconfigs(cur Config, next *Config) {
+	if isZeroTranscribeConfig(next.Transcribe) {
+		next.Transcribe = cur.Transcribe
+	} else if len(next.Transcribe.Vocabulary) == 0 && len(cur.Transcribe.Vocabulary) > 0 {
+		next.Transcribe.Vocabulary = append([]string(nil), cur.Transcribe.Vocabulary...)
+	}
+	if isZeroTTSConfig(next.TTS) {
+		next.TTS = cur.TTS
+	} else if cur.TTS.APIKey != "" && (next.TTS.APIKey == "" || next.TTS.APIKey == maskSecret(cur.TTS.APIKey)) {
+		next.TTS.APIKey = cur.TTS.APIKey
 	}
 }
 

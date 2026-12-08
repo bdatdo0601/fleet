@@ -27,7 +27,38 @@ var (
 	ttsListMarkerRe = regexp.MustCompile(`(?m)^\s{0,3}(?:[-*+]|\d+\.)\s+`)
 	ttsEmphasisRe   = regexp.MustCompile(`(\*{1,3}|_{1,3}|~~)`)
 	ttsWhitespaceRe = regexp.MustCompile(`\s+`)
+	ttsSpeakBlockRe = regexp.MustCompile(`(?is)<speak>(.*?)</speak>`)
 )
+
+// ExtractSpokenText splits an optional <speak>...</speak> block from assistant markdown output.
+// The returned displayText has <speak> wrappers stripped; spokenText is empty when no wrapper was used.
+func ExtractSpokenText(raw string) (displayText, spokenText string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	matches := ttsSpeakBlockRe.FindAllStringSubmatch(trimmed, -1)
+	if len(matches) == 0 {
+		return trimmed, ""
+	}
+	spokenParts := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) > 1 {
+			if clean := strings.TrimSpace(m[1]); clean != "" {
+				spokenParts = append(spokenParts, clean)
+			}
+		}
+	}
+	spokenText = strings.TrimSpace(strings.Join(spokenParts, " "))
+	stripped := strings.TrimSpace(ttsSpeakBlockRe.ReplaceAllString(trimmed, ""))
+	for strings.Contains(stripped, "\n\n\n") {
+		stripped = strings.ReplaceAll(stripped, "\n\n\n", "\n\n")
+	}
+	if stripped == "" {
+		return spokenText, spokenText
+	}
+	return stripped, spokenText
+}
 
 // TTSRequest specifies text and optional overrides for speech synthesis.
 type TTSRequest struct {
@@ -243,4 +274,48 @@ func (e *Engine) SynthesizeSpeech(ctx context.Context, req TTSRequest) (TTSAudio
 		synth = NewDefaultAudioSynthesizer()
 	}
 	return synth.Synthesize(ctx, e.Config().TTS, req)
+}
+
+var defaultSpeechVocabulary = []string{"Fleet", "Charm", "Nebula", "Rex"}
+
+// SpeechHints returns a deduplicated vocabulary list for STT biasing (custom terms, defaults, devices, channels).
+func (e *Engine) SpeechHints() []string {
+	var raw []string
+	raw = append(raw, e.Config().Transcribe.Vocabulary...)
+	raw = append(raw, defaultSpeechVocabulary...)
+	if dl, ok := e.deps.(interface{ ListDeviceNames() []string }); ok && dl != nil {
+		raw = append(raw, dl.ListDeviceNames()...)
+	}
+	if e.store != nil {
+		if channels, err := e.store.ListChannels(); err == nil {
+			for _, ch := range channels {
+				if title := strings.TrimSpace(ch.Title); title != "" {
+					raw = append(raw, title)
+				}
+				if id := strings.TrimSpace(ch.ID); id != "" {
+					raw = append(raw, id)
+				}
+			}
+		}
+	}
+	return normalizeVocabulary(raw, 100)
+}
+
+// AddSpeechVocabulary appends custom domain terms to assistant transcribe vocabulary config.
+func (e *Engine) AddSpeechVocabulary(terms []string) ([]string, error) {
+	clean := normalizeVocabulary(terms, 50)
+	if len(clean) == 0 {
+		return e.SpeechHints(), nil
+	}
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
+	cfg := e.Config()
+	merged := make([]string, 0, len(cfg.Transcribe.Vocabulary)+len(clean))
+	merged = append(merged, cfg.Transcribe.Vocabulary...)
+	merged = append(merged, clean...)
+	cfg.Transcribe.Vocabulary = normalizeVocabulary(merged, 200)
+	if _, err := e.updateConfigLocked(cfg, false); err != nil {
+		return nil, err
+	}
+	return e.SpeechHints(), nil
 }
