@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,8 +74,11 @@ fun AvatarScreen(
     uiState: CharmUiState,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
-    onApprove: () -> Unit = {},
-    onDeny: () -> Unit = {},
+    onFinishListening: () -> Unit = {},
+    onCancelListening: () -> Unit = {},
+    onApprove: (String) -> Unit = {},
+    onDeny: (String) -> Unit = {},
+    onRefreshApprovals: () -> Unit = {},
     onToggleStt: () -> Unit = {},
     onToggleSound: () -> Unit = {},
     onNewChat: () -> Unit = {},
@@ -82,12 +86,19 @@ fun AvatarScreen(
     onReplayLatest: () -> Unit = {},
     onRefreshHistory: () -> Unit = {},
 ) {
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(pagerState.currentPage) {
-        if (pagerState.currentPage == 1) {
-            onRefreshHistory()
+        when (pagerState.currentPage) {
+            1 -> onRefreshApprovals()
+            2 -> onRefreshHistory()
+        }
+    }
+
+    LaunchedEffect(uiState.approvalNoticeSeq) {
+        if (uiState.approvalNoticeSeq > 0 && uiState.state == CharmState.THINKING && pagerState.currentPage == 0) {
+            pagerState.animateScrollToPage(1)
         }
     }
 
@@ -96,59 +107,62 @@ fun AvatarScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        if (uiState.state == CharmState.NEEDS_APPROVAL && uiState.pendingApproval != null) {
-            ApprovalPrompt(
-                subStatus = uiState.subStatus,
-                caption = uiState.caption,
-                onApprove = onApprove,
-                onDeny = onDeny,
-            )
-        } else {
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxSize(),
-            ) { page ->
-                if (page == 0) {
-                    VoiceStagePage(
-                        uiState = uiState,
-                        onTapStage = onTap,
-                        onLongPressStage = onLongPress,
-                        onReplayLatest = onReplayLatest,
-                        onOpenThread = {
-                            scope.launch { pagerState.animateScrollToPage(1) }
-                        },
-                    )
-                } else {
-                    ConversationThreadPage(
-                        uiState = uiState,
-                        onStartTalk = {
-                            scope.launch { pagerState.animateScrollToPage(0) }
-                            onTap()
-                        },
-                        onToggleStt = onToggleStt,
-                        onToggleSound = onToggleSound,
-                        onNewChat = {
-                            onNewChat()
-                            scope.launch { pagerState.animateScrollToPage(0) }
-                        },
-                        onReplayTurn = onReplayTurn,
-                    )
-                }
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            when (page) {
+                0 -> VoiceStagePage(
+                    uiState = uiState,
+                    onTapStage = onTap,
+                    onLongPressStage = onLongPress,
+                    onFinishListening = onFinishListening,
+                    onCancelListening = onCancelListening,
+                    onReplayLatest = onReplayLatest,
+                    onOpenApprovals = {
+                        scope.launch { pagerState.animateScrollToPage(1) }
+                    },
+                    onOpenThread = {
+                        scope.launch { pagerState.animateScrollToPage(2) }
+                    },
+                )
+                1 -> ApprovalsPage(
+                    uiState = uiState,
+                    onRefresh = onRefreshApprovals,
+                    onApprove = onApprove,
+                    onDeny = onDeny,
+                )
+                else -> ConversationThreadPage(
+                    uiState = uiState,
+                    onStartTalk = {
+                        scope.launch { pagerState.animateScrollToPage(0) }
+                        onTap()
+                    },
+                    onToggleStt = onToggleStt,
+                    onToggleSound = onToggleSound,
+                    onNewChat = {
+                        onNewChat()
+                        scope.launch { pagerState.animateScrollToPage(0) }
+                    },
+                    onReplayTurn = onReplayTurn,
+                )
             }
-
-            PageDots(
-                currentPage = pagerState.currentPage,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp),
-            )
         }
+
+        PageDots(
+            currentPage = pagerState.currentPage,
+            hasPendingApprovals = uiState.pendingApprovals.isNotEmpty(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 8.dp),
+        )
     }
 }
 
 @Composable
 private fun PageDots(
     currentPage: Int,
+    hasPendingApprovals: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -156,13 +170,18 @@ private fun PageDots(
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        repeat(2) { idx ->
+        repeat(3) { idx ->
             val selected = idx == currentPage
+            val color = when {
+                idx == 1 && hasPendingApprovals -> Color(0xFFFBBF24)
+                selected -> Color(0xFFE5E7EB)
+                else -> Color(0xFF4B5563)
+            }
             Box(
                 modifier = Modifier
                     .size(if (selected) 5.dp else 4.dp)
                     .clip(CircleShape)
-                    .background(if (selected) Color(0xFFE5E7EB) else Color(0xFF4B5563)),
+                    .background(color),
             )
         }
     }
@@ -174,7 +193,10 @@ private fun VoiceStagePage(
     uiState: CharmUiState,
     onTapStage: () -> Unit,
     onLongPressStage: () -> Unit,
+    onFinishListening: () -> Unit,
+    onCancelListening: () -> Unit,
     onReplayLatest: () -> Unit,
+    onOpenApprovals: () -> Unit,
     onOpenThread: () -> Unit,
 ) {
     val captionScroll = rememberScrollState()
@@ -189,11 +211,16 @@ private fun VoiceStagePage(
         captionScroll.scrollTo(0)
     }
 
-    val compactOrb = uiState.caption.length > 24 &&
+    val isListening = uiState.state == CharmState.LISTENING
+    val compactOrb = !isListening && uiState.caption.length > 24 &&
         (uiState.state == CharmState.SPEAKING || uiState.state == CharmState.IDLE || uiState.state == CharmState.THINKING)
     val orbSize by animateDpAsState(
-        targetValue = if (compactOrb) 52.dp else 84.dp,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        targetValue = when {
+            isListening -> 74.dp
+            compactOrb -> 50.dp
+            else -> 84.dp
+        },
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
         label = "orbSize",
     )
 
@@ -203,8 +230,9 @@ private fun VoiceStagePage(
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = onTapStage,
-                onLongClick = onLongPressStage,
+                onClick = { if (!isListening) onTapStage() },
+                onDoubleClick = { if (isListening) onFinishListening() },
+                onLongClick = { if (!isListening) onLongPressStage() },
             )
             .padding(start = 22.dp, end = 22.dp, top = 18.dp, bottom = 14.dp)
             .focusRequester(focusRequester)
@@ -226,6 +254,26 @@ private fun VoiceStagePage(
             overflow = TextOverflow.Ellipsis,
         )
 
+        if (!isListening && uiState.pendingApprovals.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color(0xFF3A280A))
+                    .border(1.dp, Color(0xFFFBBF24), CircleShape)
+                    .clickable(onClick = onOpenApprovals)
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+            ) {
+                val n = uiState.pendingApprovals.size
+                Text(
+                    text = if (n == 1) "1 Approval ›" else "$n Approvals ›",
+                    color = Color(0xFFFDE68A),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(8.dp))
 
         CharmAvatar(
@@ -233,7 +281,11 @@ private fun VoiceStagePage(
             modifier = Modifier.size(orbSize),
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        val useMarkdown = uiState.state != CharmState.LISTENING &&
+            uiState.state != CharmState.ERROR &&
+            uiState.state != CharmState.UNCONFIGURED
 
         Box(
             modifier = Modifier
@@ -248,40 +300,265 @@ private fun VoiceStagePage(
                 .verticalScroll(captionScroll),
             contentAlignment = if (compactOrb) Alignment.TopCenter else Alignment.Center,
         ) {
-            Text(
-                text = uiState.caption,
-                color = when (uiState.state) {
-                    CharmState.ERROR -> Color(0xFFFCA5A5)
-                    CharmState.LISTENING -> Color(0xFF67E8F9)
-                    CharmState.IDLE -> Color(0xFFF3F4F6)
-                    else -> Color(0xFFE5E7EB)
-                },
-                fontSize = 13.sp,
-                lineHeight = 17.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        val chatLabel = buildString {
-            if (!uiState.soundEnabled) append("Muted · ")
-            append("‹ Chat")
-            if (uiState.messages.isNotEmpty()) {
-                append(" (").append(uiState.messages.size).append(')')
+            if (useMarkdown) {
+                Text(
+                    text = renderCharmMarkdown(uiState.caption),
+                    color = if (uiState.state == CharmState.IDLE) Color(0xFFF3F4F6) else Color(0xFFE5E7EB),
+                    fontSize = 13.sp,
+                    lineHeight = 17.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Text(
+                    text = uiState.caption,
+                    color = when (uiState.state) {
+                        CharmState.ERROR -> Color(0xFFFCA5A5)
+                        CharmState.LISTENING -> Color(0xFF67E8F9)
+                        else -> Color(0xFF9CA3AF)
+                    },
+                    fontSize = 13.sp,
+                    lineHeight = 17.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
-        Text(
-            text = chatLabel,
-            color = if (!uiState.soundEnabled) Color(0xFFFCA5A5) else Color(0xFF6B7280),
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onOpenThread)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-        )
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        if (isListening) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF3B1518))
+                        .border(1.dp, Color(0xFFEF4444), CircleShape)
+                        .clickable(onClick = onCancelListening),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "✕",
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .height(44.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF103747))
+                        .border(1.5.dp, Color(0xFF22D3EE), CircleShape)
+                        .clickable(onClick = onFinishListening)
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Send ✓",
+                        color = Color(0xFFE0F2FE),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        } else {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (!uiState.soundEnabled) "Muted" else "Approvals",
+                    color = if (uiState.pendingApprovals.isNotEmpty()) Color(0xFFFBBF24) else Color(0xFF6B7280),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenApprovals)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+                Text(
+                    text = if (uiState.messages.isNotEmpty()) "Chat (${uiState.messages.size})" else "Chat",
+                    color = Color(0xFF6B7280),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenThread)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApprovalsPage(
+    uiState: CharmUiState,
+    onRefresh: () -> Unit,
+    onApprove: (String) -> Unit,
+    onDeny: (String) -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .focusRequester(focusRequester)
+            .focusable()
+            .onRotaryScrollEvent { event ->
+                scope.launch {
+                    listState.scrollBy(event.verticalScrollPixels)
+                }
+                true
+            },
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 42.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val count = uiState.pendingApprovals.size
+                Text(
+                    text = if (count > 0) "Approvals ($count)" else "Approvals",
+                    color = if (count > 0) Color(0xFFFBBF24) else Color(0xFFE5E7EB),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = if (uiState.approvalsLoading) "..." else "Refresh",
+                    color = Color(0xFF7DD3FC),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color(0xFF142230))
+                        .clickable(enabled = !uiState.approvalsLoading, onClick = onRefresh)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        if (uiState.pendingApprovals.isEmpty()) {
+            item(key = "empty") {
+                Text(
+                    text = if (uiState.approvalsLoading) "Checking pending approvals..." else "No pending approvals",
+                    color = Color(0xFF9CA3AF),
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 26.dp),
+                )
+            }
+        } else {
+            items(uiState.pendingApprovals, key = { it.id }) { apr ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF14161C))
+                        .border(1.dp, Color(0xFF3F2E12), RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                ) {
+                    val meta = buildList {
+                        if (apr.channelId.isNotBlank()) add("#${apr.channelId}")
+                        if (apr.riskLevel.isNotBlank()) add(apr.riskLevel)
+                    }.joinToString(" · ")
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            text = meta,
+                            color = Color(0xFF9CA3AF),
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                    }
+                    Text(
+                        text = apr.toolName,
+                        color = Color(0xFFFBBF24),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (apr.summary.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = renderCharmMarkdown(apr.summary),
+                            color = Color(0xFFF3F4F6),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
+                    if (apr.argsPreview.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = apr.argsPreview,
+                            color = Color(0xFF93C5FD),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF3F1D1D))
+                                .border(1.5.dp, Color(0xFFEF4444), CircleShape)
+                                .clickable { onDeny(apr.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "✕",
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF143825))
+                                .border(1.5.dp, Color(0xFF22C55E), CircleShape)
+                                .clickable { onApprove(apr.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "✓",
+                                color = Color(0xFF86EFAC),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -381,7 +658,7 @@ private fun ConversationThreadPage(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = turn.text,
+                                text = renderCharmMarkdown(turn.text),
                                 color = Color(0xFFF3F4F6),
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp,
@@ -456,85 +733,6 @@ private fun WearControlChip(
 }
 
 @Composable
-private fun ApprovalPrompt(
-    subStatus: String,
-    caption: String,
-    onApprove: () -> Unit,
-    onDeny: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 22.dp, vertical = 18.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        CharmAvatar(
-            state = CharmState.NEEDS_APPROVAL,
-            modifier = Modifier.size(52.dp),
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = subStatus,
-            color = Color(0xFFFBBF24),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = caption,
-            color = Color(0xFFE5E7EB),
-            fontSize = 12.sp,
-            lineHeight = 15.sp,
-            textAlign = TextAlign.Center,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth(0.92f),
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(22.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF3F1D1D))
-                    .border(1.5.dp, Color(0xFFEF4444), CircleShape)
-                    .clickable(onClick = onDeny),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "✕",
-                    color = Color(0xFFFCA5A5),
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF143825))
-                    .border(1.5.dp, Color(0xFF22C55E), CircleShape)
-                    .clickable(onClick = onApprove),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "✓",
-                    color = Color(0xFF86EFAC),
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun CharmAvatar(
     state: CharmState,
     modifier: Modifier = Modifier,
@@ -582,7 +780,6 @@ private fun CharmAvatar(
         CharmState.LISTENING -> Color(0xFF22D3EE)
         CharmState.THINKING -> Color(0xFFF59E0B)
         CharmState.SPEAKING -> Color(0xFFE65239)
-        CharmState.NEEDS_APPROVAL -> Color(0xFFFBBF24)
         CharmState.ERROR -> Color(0xFFEF4444)
     }
 
@@ -610,7 +807,7 @@ private fun CharmAvatar(
                     style = Stroke(width = ringStroke, cap = StrokeCap.Round),
                 )
             }
-            CharmState.LISTENING, CharmState.SPEAKING, CharmState.NEEDS_APPROVAL -> {
+            CharmState.LISTENING, CharmState.SPEAKING -> {
                 val expand = 1f + pulse * 0.08f
                 drawCircle(
                     color = ringColor.copy(alpha = 0.28f + 0.45f * pulse),
@@ -632,7 +829,6 @@ private fun CharmAvatar(
         val eyeColor = when (state) {
             CharmState.UNCONFIGURED -> Color(0xFF9CA3AF)
             CharmState.ERROR -> Color(0xFFFCA5A5)
-            CharmState.NEEDS_APPROVAL -> Color(0xFFFEF08A)
             else -> Color(0xFFFAFAFA)
         }
         val eyeOffsetX = baseRadius * 0.34f
@@ -676,9 +872,9 @@ private fun CharmAvatar(
                     cornerRadius = CornerRadius(amp, amp),
                 )
             }
-            CharmState.IDLE, CharmState.NEEDS_APPROVAL -> {
+            CharmState.IDLE -> {
                 drawArc(
-                    color = if (state == CharmState.NEEDS_APPROVAL) Color(0xFFFBBF24) else Color(0xFF9CA3AF),
+                    color = Color(0xFF9CA3AF),
                     startAngle = 20f,
                     sweepAngle = 140f,
                     useCenter = false,
