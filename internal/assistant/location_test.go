@@ -403,3 +403,176 @@ func TestLocationPromptInjectionAndDiscordCommands(t *testing.T) {
 		t.Fatalf("expected unset after /loc clear, got %+v", res)
 	}
 }
+
+func TestClientModalityUnit(t *testing.T) {
+	if got := normalizeClientModality(" VOICE "); got != ClientModalityVoice {
+		t.Fatalf("expected voice, got %q", got)
+	}
+	if got := normalizeClientModality("Text"); got != ClientModalityText {
+		t.Fatalf("expected text, got %q", got)
+	}
+	if got := normalizeClientModality("video"); got != "" {
+		t.Fatalf("expected empty for unknown modality, got %q", got)
+	}
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	voiceOnly := eng.sanitizeClientContextForPayload(&ClientContext{Modality: " voice "})
+	if voiceOnly == nil || voiceOnly.Modality != ClientModalityVoice {
+		t.Fatalf("expected voice-only ClientContext retained, got %+v", voiceOnly)
+	}
+	if stripped := eng.sanitizeClientContextForPayload(&ClientContext{Modality: "hologram"}); stripped != nil {
+		t.Fatalf("expected unknown-modality-only ClientContext dropped, got %+v", stripped)
+	}
+
+	unsetLoc := ResolvedLocation{LocalTime: "2026-12-07 20:00", Timezone: "America/New_York", Status: "unset"}
+	staleLoc := ResolvedLocation{LocalTime: "2026-12-07 20:00", Timezone: "America/New_York", Status: "stale", AgeMinutes: 180, Location: &UserLocation{Label: "Boston, MA"}}
+
+	voiceUnset := formatClientContextLine(unsetLoc, "pw3-charm", ClientModalityVoice)
+	if !strings.Contains(voiceUnset, "modality=voice") || !strings.Contains(voiceUnset, "[Voice mode:") {
+		t.Fatalf("expected voice directives in %q", voiceUnset)
+	}
+	if strings.Contains(voiceUnset, "location_opt_in") {
+		t.Fatalf("voice unset line should not suggest render_card location_opt_in, got %q", voiceUnset)
+	}
+
+	voiceStale := formatClientContextLine(staleLoc, "pw3-charm", ClientModalityVoice)
+	if strings.Contains(voiceStale, "location_opt_in") {
+		t.Fatalf("voice stale line should not suggest render_card location_opt_in, got %q", voiceStale)
+	}
+
+	textUnset := formatClientContextLine(unsetLoc, "laptop", ClientModalityText)
+	if !strings.Contains(textUnset, "modality=text") || strings.Contains(textUnset, "[Voice mode:") || !strings.Contains(textUnset, "render_card") {
+		t.Fatalf("unexpected text line: %q", textUnset)
+	}
+
+	defaultUnset := formatClientContextLine(unsetLoc, "laptop", "")
+	if strings.Contains(defaultUnset, "modality=") || strings.Contains(defaultUnset, "[Voice mode:") || !strings.Contains(defaultUnset, "render_card") {
+		t.Fatalf("unexpected default line: %q", defaultUnset)
+	}
+}
+
+func TestVoiceModalityPerTurnInjection(t *testing.T) {
+	var mu sync.Mutex
+	var capturedRequests [][]ChatMessage
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Stream   bool          `json:"stream"`
+			Messages []ChatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"Watch Chat"}}]}`)
+			return
+		}
+		mu.Lock()
+		capturedRequests = append(capturedRequests, req.Messages)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"All nodes are healthy.\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer llmSrv.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "sk-or-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+
+	msg, _, err := eng.EnqueueUserMessageWithTopic("general", "how is the fleet", UserMessageOptions{
+		Source: "web",
+		ClientContext: &ClientContext{
+			Device:   "pw3-charm",
+			Modality: "voice",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(msg.Content, "[Voice mode:") || strings.Contains(msg.Content, "modality=voice") {
+		t.Fatalf("stored user message must not contain voice directive: %q", msg.Content)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(capturedRequests)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	mu.Lock()
+	if len(capturedRequests) < 1 {
+		mu.Unlock()
+		t.Fatalf("expected first LLM request captured")
+	}
+	firstReq := capturedRequests[0]
+	mu.Unlock()
+
+	sysBytes, _ := json.Marshal(firstReq[0].Content)
+	if strings.Contains(string(sysBytes), "[Voice mode:") || strings.Contains(string(sysBytes), "modality=voice") {
+		t.Fatalf("system prompt must stay cache-stable, got %s", string(sysBytes))
+	}
+	firstLast, _ := firstReq[len(firstReq)-1].Content.(string)
+	if !strings.Contains(firstLast, "device=pw3-charm") || !strings.Contains(firstLast, "modality=voice") || !strings.Contains(firstLast, "[Voice mode:") {
+		t.Fatalf("expected voice client context on user turn, got %q", firstLast)
+	}
+
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "show details", UserMessageOptions{
+		Source:  "web",
+		TopicID: msg.TopicID,
+		ClientContext: &ClientContext{
+			Device: "laptop",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(capturedRequests)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	mu.Lock()
+	if len(capturedRequests) < 2 {
+		mu.Unlock()
+		t.Fatalf("expected second LLM request captured")
+	}
+	secondLast, _ := capturedRequests[1][len(capturedRequests[1])-1].Content.(string)
+	mu.Unlock()
+	if strings.Contains(secondLast, "[Voice mode:") || strings.Contains(secondLast, "modality=voice") {
+		t.Fatalf("voice modality leaked into subsequent non-voice turn: %q", secondLast)
+	}
+}
