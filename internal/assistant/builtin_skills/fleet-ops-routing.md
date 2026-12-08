@@ -6,9 +6,9 @@ tags: [fleet-ops, notifications, timers, topics, alerting]
 # Fleet Ops, Channels, Timers & Alerting Playbook
 
 ## 1. Channel Discipline
-- `#general`: calm user chat and high-signal alerts; call `escalate_to_general` from `#fleet-ops` or `#briefing` ONLY when prompt user action or urgent awareness is needed.
-- `#fleet-ops`: live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.
-- `#briefing`: scheduled heartbeats and digests.
+- `#general`: personal assistant chat, errands, career/brag, and urgent escalations; call `escalate_to_general` from `#work`, `#fleet-ops`, or `#briefing` ONLY when prompt user action or urgent awareness is needed.
+- `#work`: PurpleFish Slack triage, `iron-fillet` PRs/issues, and work coding sessions (1 topic per thread/PR).
+- `#fleet-ops`: `bdatdo0601/fleet` PRs/CI, lighthouse/Nebula infra, live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.
 - `#events`: zero-token raw event feed (never needs replies).
 
 ## 2. Sacred Opt-In Notifications & Custom Event Rules (`fleet_notify_job`)
@@ -29,6 +29,6 @@ tags: [fleet-ops, notifications, timers, topics, alerting]
 - Load `skill_read("fleet-session-supervisor")` whenever summarizing running work across Macs or triaging pending permissions.
 
 ## 4. Topic Completion, In-Topic Timers & Smart Alerting
-- **Topic completion (`topic_resolve` / `util.topic_resolve`):** Call `topic_resolve(status="done", reason="...")` in the same turn when a self-contained question/config task is complete, a `#briefing` digest is purely informational, or a `#fleet-ops` investigation is already resolved. Use `status="ongoing", needs_user=false` when waiting on someone else.
+- **Topic completion (`topic_resolve` / `util.topic_resolve`):** Call `topic_resolve(status="done", reason="...")` in the same turn when a self-contained question/config task is complete, a scheduled summary is purely informational, or a `#work`/`#fleet-ops` investigation is already resolved. Use `status="ongoing", needs_user=false` when waiting on someone else.
 - **Timers (`timer_schedule` / `timer_list` / `timer_cancel`):** Inside a topic, `timer_schedule` defaults to `scope="topic"` (pass `scope="channel"` for channel-wide crons). Supports `delay_seconds`, `interval_seconds` (>= 30s), `cron_expr`, `max_runs`, and `ttl_seconds`/`expires_at`. Prefer `fleet_watch_agent` for coding sessions.
 - **Smart alerting (`set_turn_alert`, `assistant_config_alerts`):** Call `set_turn_alert(level="silent|channel|ping|urgent", reason="...")` on proactive/watch/briefing turns. Call `assistant_config_alerts` directly in chat (no approval prompt) to inspect or update channel policies, `notes` for the Smart Ping Gate, `triage_notes` and `agent_debounce_seconds` for built-in Jev event-to-topic triage, quiet hours, dwell minutes, or salience thresholds.

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -654,8 +655,73 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+const metaKeyDeletedChannels = "deleted_channels"
+
+func deletedChannelsQuery(qr interface {
+	QueryRow(string, ...any) *sql.Row
+},
+) map[string]bool {
+	out := make(map[string]bool)
+	var raw string
+	err := qr.QueryRow(`SELECT value FROM assistant_meta WHERE key = ?`, metaKeyDeletedChannels).Scan(&raw)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return out
+	}
+	var ids []string
+	if json.Unmarshal([]byte(raw), &ids) != nil {
+		return out
+	}
+	for _, id := range ids {
+		if clean := normalizeChannelIDValue(id); clean != "" && clean != "general" && clean != "events" {
+			out[clean] = true
+		}
+	}
+	return out
+}
+
+func (s *Store) deletedChannelsLocked() map[string]bool {
+	return deletedChannelsQuery(s.db)
+}
+
+func saveDeletedChannelsExec(exec interface {
+	Exec(string, ...any) (sql.Result, error)
+}, deleted map[string]bool,
+) error {
+	keys := make([]string, 0, len(deleted))
+	for k, ok := range deleted {
+		if ok && k != "" && k != "general" && k != "events" {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	b, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	_, err = exec.Exec(
+		`INSERT INTO assistant_meta(key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		metaKeyDeletedChannels, string(b),
+	)
+	return err
+}
+
+// IsChannelDeleted reports whether id was explicitly deleted by the user.
+func (s *Store) IsChannelDeleted(id string) bool {
+	clean := normalizeChannelIDValue(id)
+	if clean == "" || clean == "general" || clean == "events" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deletedChannelsLocked()[clean]
+}
+
 func (s *Store) seedDefaultChannels() error {
 	now := registry.NowISO()
+	s.mu.Lock()
+	deleted := s.deletedChannelsLocked()
+	s.mu.Unlock()
 	defaults := []Channel{
 		{ID: "general", Title: "#general", Description: "Personal assistant conversation and high-signal alerts"},
 		{ID: "fleet-ops", Title: "#fleet-ops", Description: "Live Fleet coding agents, sessions, memory, and Slack triage"},
@@ -663,6 +729,9 @@ func (s *Store) seedDefaultChannels() error {
 		{ID: "events", Title: "#events", Description: "Live zero-token Fleet & assistant event feed"},
 	}
 	for _, ch := range defaults {
+		if deleted[ch.ID] {
+			continue
+		}
 		if _, err := s.db.Exec(
 			`INSERT OR IGNORE INTO assistant_channels(id, title, description, model, context_epoch, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, 1, ?, ?)`,
@@ -674,13 +743,13 @@ func (s *Store) seedDefaultChannels() error {
 	return nil
 }
 
-// ListChannels returns all channels sorted with general, fleet-ops, briefing, events first.
+// ListChannels returns all channels sorted with general, work, fleet-ops, briefing, events first.
 func (s *Store) ListChannels() ([]Channel, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`SELECT id, title, description, model, context_epoch, created_at, updated_at
 		FROM assistant_channels
-		ORDER BY CASE id WHEN 'general' THEN 0 WHEN 'fleet-ops' THEN 1 WHEN 'briefing' THEN 2 WHEN 'events' THEN 3 ELSE 4 END, id ASC`)
+		ORDER BY CASE id WHEN 'general' THEN 0 WHEN 'work' THEN 1 WHEN 'fleet-ops' THEN 2 WHEN 'briefing' THEN 3 WHEN 'events' THEN 4 ELSE 5 END, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -751,7 +820,69 @@ func (s *Store) UpsertChannel(id, title, description, model string) (Channel, er
 	).Scan(&ch.ID, &ch.Title, &ch.Description, &ch.Model, &ch.ContextEpoch, &ch.CreatedAt, &ch.UpdatedAt); err != nil {
 		return Channel{}, err
 	}
+	deleted := s.deletedChannelsLocked()
+	if deleted[id] {
+		delete(deleted, id)
+		if err := saveDeletedChannelsExec(s.db, deleted); err != nil {
+			return Channel{}, err
+		}
+	}
 	return ch, nil
+}
+
+// DeleteChannel removes a custom or non-core channel, cleans active queue/grant state, and records it as deleted so seedDefaultChannels does not recreate it.
+func (s *Store) DeleteChannel(id string) error {
+	cleanID := normalizeChannelIDValue(id)
+	if cleanID == "" {
+		return newErr("channel id is required", http.StatusBadRequest)
+	}
+	if cleanID == "general" || cleanID == "events" {
+		return newErr(fmt.Sprintf("system channel %q cannot be deleted", cleanID), http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := registry.NowISO()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`DELETE FROM assistant_channels WHERE id = ?`, cleanID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return newErr(fmt.Sprintf("channel %q not found", cleanID), http.StatusNotFound)
+	}
+	for _, stmt := range []string{
+		`DELETE FROM assistant_inbox WHERE channel_id = ? AND status = 'queued'`,
+		`DELETE FROM assistant_frontier_grants WHERE channel_id = ?`,
+		`DELETE FROM assistant_auth_grants WHERE channel_id = ?`,
+		`DELETE FROM assistant_timers WHERE channel_id = ?`,
+	} {
+		if _, err := tx.Exec(stmt, cleanID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_approvals SET status = 'cancelled', decided_at = ? WHERE channel_id = ? AND status = 'pending'`,
+		now, cleanID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_runs SET status = 'cancelled', updated_at = ? WHERE channel_id = ? AND status IN ('running', 'waiting_approval', 'paused_limit')`,
+		now, cleanID,
+	); err != nil {
+		return err
+	}
+	deleted := deletedChannelsQuery(tx)
+	deleted[cleanID] = true
+	if err := saveDeletedChannelsExec(tx, deleted); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ResetChannelContext increments context_epoch so active LLM context starts fresh,

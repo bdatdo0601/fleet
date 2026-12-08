@@ -425,6 +425,19 @@ func registerAssistantChatRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
+	registerAssistantChannelRoutes(mux, fleet, route)
+	registerAssistantMessageRoutes(mux, fleet, route)
+	registerAssistantTopicRoutes(mux, fleet, route)
+	mux.HandleFunc("GET /v1/assistant/stream", route(true, handleAssistantSSE(fleet)))
+	registerAssistantRoutingRoutes(mux, fleet, route)
+	registerAssistantActionRoutes(mux, fleet, route)
+}
+
+func registerAssistantChannelRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/assistant/channels", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		chs, err := fleet.Assistant.Store().ListChannels()
 		if err != nil {
@@ -487,6 +500,14 @@ func registerAssistantChatRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"channel": ch})
 		return nil
 	}))
+	mux.HandleFunc("DELETE /v1/assistant/channels/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id := r.PathValue("id")
+		if err := fleet.Assistant.DeleteChannel(r.Context(), id); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
+		return nil
+	}))
 	mux.HandleFunc("POST /v1/assistant/channels/{id}/reset", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			ClearHistory *bool `json:"clear_history"`
@@ -530,11 +551,6 @@ func registerAssistantChatRoutes(
 		})
 		return nil
 	}))
-	registerAssistantMessageRoutes(mux, fleet, route)
-	registerAssistantTopicRoutes(mux, fleet, route)
-	mux.HandleFunc("GET /v1/assistant/stream", route(true, handleAssistantSSE(fleet)))
-	registerAssistantRoutingRoutes(mux, fleet, route)
-	registerAssistantActionRoutes(mux, fleet, route)
 }
 
 func registerAssistantMessageRoutes(

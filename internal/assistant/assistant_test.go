@@ -4642,3 +4642,70 @@ func TestVaultDeleteTool(t *testing.T) {
 		t.Fatalf("expected system prompt to list vault_delete")
 	}
 }
+
+func TestDeleteChannelAndDigestFallback(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "assistant.db")
+	cfgPath := filepath.Join(tmp, "assistant.json")
+	vaultPath := filepath.Join(tmp, "vault")
+
+	eng, err := Open(dbPath, cfgPath, vaultPath, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// Cannot delete system channels general or events.
+	for _, sysCh := range []string{"general", "events"} {
+		if err := eng.DeleteChannel(t.Context(), sysCh); err == nil {
+			t.Fatalf("expected error deleting system channel %q", sysCh)
+		}
+	}
+
+	// Default digest channel uses briefing while briefing exists.
+	if got := eng.defaultDigestChannel(eng.Config()); got != "briefing" {
+		t.Fatalf("expected defaultDigestChannel=briefing when present, got %q", got)
+	}
+
+	// Deleting briefing succeeds, drops it from ListChannels, and falls back digest channel to general.
+	if err := eng.DeleteChannel(t.Context(), "briefing"); err != nil {
+		t.Fatalf("DeleteChannel(briefing) failed: %v", err)
+	}
+	if _, err := eng.store.GetChannel("briefing"); err == nil {
+		t.Fatalf("expected briefing channel deleted")
+	}
+	if got := eng.defaultDigestChannel(eng.Config()); got != "general" {
+		t.Fatalf("expected defaultDigestChannel fallback to general after deleting briefing, got %q", got)
+	}
+
+	// DigestChannel config override routes to an existing channel (e.g. work).
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng.Config()
+	cfg.Events.Proactive.DigestChannel = "work"
+	if got := eng.defaultDigestChannel(cfg); got != "work" {
+		t.Fatalf("expected configured DigestChannel=work, got %q", got)
+	}
+
+	// Reopening store must NOT re-seed deleted briefing channel.
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eng2, err := Open(dbPath, cfgPath, vaultPath, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close() }()
+	if _, err := eng2.store.GetChannel("briefing"); err == nil {
+		t.Fatalf("expected deleted briefing not to be re-seeded on Open")
+	}
+
+	// Recreating briefing via UpsertChannel clears the deleted tombstone.
+	if _, err := eng2.UpsertChannel(t.Context(), "briefing", "#briefing", "Restored", ""); err != nil {
+		t.Fatalf("UpsertChannel(briefing) failed: %v", err)
+	}
+	if eng2.store.IsChannelDeleted("briefing") {
+		t.Fatalf("expected deleted tombstone cleared after UpsertChannel")
+	}
+}

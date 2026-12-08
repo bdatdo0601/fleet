@@ -14,6 +14,11 @@ import (
 
 const opsReconcileInterval = 5 * time.Minute
 
+func isOpsChannel(channelID string) bool {
+	clean := normalizeChannelIDValue(channelID)
+	return clean != "" && clean != "general" && clean != "events" && clean != "briefing"
+}
+
 type opsAgentSnapshot struct {
 	SessionID string `json:"session_id"`
 	Device    string `json:"device"`
@@ -294,7 +299,7 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 				break
 			}
 		}
-		closeDone := hasWaitingBinding || (newState == "closed" && top.ChannelID == "fleet-ops")
+		closeDone := hasWaitingBinding || (newState == "closed" && isOpsChannel(top.ChannelID))
 		verb := "cleared attention"
 		if closeDone {
 			verb = "resolved"
@@ -325,7 +330,7 @@ func (e *Engine) isCITopicMatch(top Topic) bool {
 			hasNonCI = true
 		}
 	}
-	return hasCI || (top.ChannelID == "fleet-ops" && !hasNonCI)
+	return hasCI || (isOpsChannel(top.ChannelID) && !hasNonCI)
 }
 
 func (e *Engine) finishOpsRecoveryBatch(ev events.Event, handledIDs []int64, maxRemovedID int64) {
@@ -442,7 +447,7 @@ func (e *Engine) resolveAgentTopicRefs(top Topic) (refs []string, isWaitingOps b
 			hasNonAgent = true
 		}
 	}
-	if len(refs) == 0 && !hasSlack && !hasNonAgent && top.ChannelID == "fleet-ops" {
+	if len(refs) == 0 && !hasSlack && !hasNonAgent && isOpsChannel(top.ChannelID) {
 		for _, ref := range top.ActiveSessions {
 			if clean := strings.TrimSpace(ref); clean != "" {
 				refs = appendUniqueString(refs, clean)
@@ -517,7 +522,7 @@ func (e *Engine) maybeReconcileOpenOpsTopics(ctx context.Context, now time.Time)
 	e.lastOpsReconcileAt = now
 	e.routerMu.Unlock()
 
-	openOps, err := e.store.ListNeedsUserTopics("fleet-ops", 20)
+	openOps, err := e.store.ListNeedsUserTopics("", 20)
 	if err != nil || len(openOps) == 0 {
 		return
 	}

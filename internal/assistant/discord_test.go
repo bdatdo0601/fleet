@@ -2415,3 +2415,26 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 		t.Fatalf("expected snooze to clear NeedsUser and add mute rule, got topic=%+v mutes=%+v", gotTop, eng.ListEventMutes(time.Now().UTC()))
 	}
 }
+
+func TestSyncDiscordSkipsDeletedChannel(t *testing.T) {
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	if err := eng.DeleteChannel(t.Context(), "briefing"); err != nil {
+		t.Fatalf("DeleteChannel(briefing) failed: %v", err)
+	}
+	nextMap := map[string]string{}
+	res := &DiscordSyncResult{}
+	eng.syncDiscordToFleet("cat-1", "ping-1", "pings", []discordChannel{
+		{ID: "disc-brief", Name: "briefing", Type: 0, ParentID: "cat-1", Topic: "Old briefing"},
+		{ID: "disc-work", Name: "work", Type: 0, ParentID: "cat-1", Topic: "Work triage"},
+	}, nextMap, res)
+
+	if nextMap["briefing"] != "" {
+		t.Fatalf("expected deleted briefing skipped from Discord import, got %+v", nextMap)
+	}
+	if _, err := eng.store.GetChannel("briefing"); err == nil {
+		t.Fatalf("expected briefing not recreated in assistant store")
+	}
+	if nextMap["work"] != "disc-work" {
+		t.Fatalf("expected non-deleted work channel imported from Discord, got %+v", nextMap)
+	}
+}
