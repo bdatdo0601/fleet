@@ -8,3 +8,11 @@
 .DS_Store
 /fleet
 *.test
+mobile/nebulanet/*.aar
+mobile/nebulanet/*-sources.jar
+mobile/charm/.gradle/
+mobile/charm/build/
+mobile/charm/app/build/
+mobile/charm/local.properties
+mobile/charm/app/libs/*.aar
+mobile/charm/app/libs/*-sources.jar
