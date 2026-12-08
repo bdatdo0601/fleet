@@ -4524,3 +4524,67 @@ test("sw.js precaches chat_sessions.js and app.css includes drawer-kb-active rul
   assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*\.session-reply-input\s*\{[^}]*font-size:\s*16px;/);
   assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*\.session-reply-send\s*\{[^}]*min-height:\s*40px;/);
 });
+
+test("A2UI KeyValue renders string items, tuples, single-key objects, and empty fallback", async () => {
+  await withMockDOM(() => {
+    const surface = {
+      version: "v0.9",
+      root: "root",
+      dataModel: { host: "laptop", state: "online" },
+      components: [
+        { id: "root", component: "Column", children: ["kvStr", "kvObj", "kvEmpty"] },
+        {
+          id: "kvStr",
+          component: "KeyValue",
+          items: [
+            "Antigravity: 40 sessions",
+            "Claude (mbpppf2, Opus 5.5): context 52%, resets 2026-12-10T01:00Z",
+            "{{ /host }}: {{ /state }}",
+            "4 of 7 registered devices not reporting nodes",
+            ["Codex", "6 sessions"],
+            { mbpppf2: "1 live session" },
+            { label: "Errors", value: 0 },
+          ],
+        },
+        { id: "kvObj", component: "KeyValue", items: { laptop: "43", mbpppf2: "7" } },
+        { id: "kvEmpty", component: "KeyValue", items: [] },
+      ],
+    };
+
+    const node = renderA2UISurface(surface, "Fleet session statistics");
+    const kvLists = [];
+    const walk = (n) => {
+      if (n.classList && n.classList.contains("kv-list")) kvLists.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(node);
+    assert.equal(kvLists.length, 3);
+
+    const labels0 = [];
+    const values0 = [];
+    const fullSpans0 = [];
+    for (const child of kvLists[0].children) {
+      if (child.classList.contains("kv-label")) labels0.push(child.textContent);
+      if (child.classList.contains("kv-value")) values0.push(child.textContent);
+      if (child.classList.contains("kv-span-full")) fullSpans0.push(child.textContent);
+    }
+    assert.deepEqual(labels0, ["Antigravity", "Claude (mbpppf2, Opus 5.5)", "laptop", "Codex", "mbpppf2", "Errors"]);
+    assert.deepEqual(values0, [
+      "40 sessions",
+      "context 52%, resets 2026-12-10T01:00Z",
+      "online",
+      "4 of 7 registered devices not reporting nodes",
+      "6 sessions",
+      "1 live session",
+      "0",
+    ]);
+    assert.deepEqual(fullSpans0, ["4 of 7 registered devices not reporting nodes"]);
+
+    assert.match(kvLists[1].textContent, /laptop43|laptop.*43/);
+    assert.ok(kvLists[2].querySelector(".a2ui-empty"));
+    assert.equal(kvLists[2].textContent, "No details");
+  });
+
+  const css = fs.readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.kv-span-full\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;/);
+});

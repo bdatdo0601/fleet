@@ -627,23 +627,42 @@ func summarizeA2UISurface(data map[string]any) string {
 				addPart(truncateText(txt, 90))
 			}
 		case "KeyValue":
-			if items, ok := c["items"].([]any); ok {
-				for _, item := range items {
-					if m, ok := item.(map[string]any); ok {
-						k := resolveA2UIString(cmp.Or(m["key"], m["label"]), dm)
-						v := resolveA2UIString(m["value"], dm)
-						if k != "" && v != "" {
-							addPart(k + ": " + v)
-							if len(parts) >= 4 {
-								break
-							}
-						}
-					}
+			summarizeA2UIKeyValue(c["items"], dm, func(s string) {
+				if len(parts) < 4 {
+					addPart(s)
 				}
-			}
+			})
 		}
 	}
 	return truncateText(strings.Join(parts, " · "), 240)
+}
+
+func summarizeA2UIKeyValue(rawItems any, dm map[string]any, addPart func(string)) {
+	switch items := rawItems.(type) {
+	case []any:
+		for _, item := range items {
+			switch it := item.(type) {
+			case map[string]any:
+				k := resolveA2UIString(cmp.Or(it["key"], it["label"], it["name"]), dm)
+				v := resolveA2UIString(it["value"], dm)
+				if k != "" && v != "" {
+					addPart(k + ": " + v)
+				} else if txt := cmp.Or(k, v); txt != "" {
+					addPart(truncateText(txt, 90))
+				}
+			default:
+				if txt := resolveA2UIString(item, dm); txt != "" {
+					addPart(truncateText(txt, 90))
+				}
+			}
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(items)) {
+			if v := resolveA2UIString(items[k], dm); v != "" {
+				addPart(k + ": " + v)
+			}
+		}
+	}
 }
 
 func extractA2UIActionButtons(data map[string]any) ([]a2uiActionButton, bool) {

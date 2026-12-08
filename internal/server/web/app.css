@@ -800,6 +800,10 @@ input:focus, select:focus, textarea:focus {
   margin: 0;
 }
 
+.kv-span-full {
+  grid-column: 1 / -1;
+}
+
 .alerts-stack {
   display: flex;
   flex-direction: column;

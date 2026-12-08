@@ -321,3 +321,20 @@ func TestTurnProsePreservationAndHistoryMarkers(t *testing.T) {
 		t.Fatalf("expected [Attached UI: ...] marker in conversation history, got %+v", promptMsgs)
 	}
 }
+
+func TestSummarizeA2UIKeyValueVariants(t *testing.T) {
+	wp, err := buildRenderA2UIPayload(map[string]any{
+		"title": "Session Stats",
+		"components": []any{
+			map[string]any{"id": "col", "component": "Column", "children": []any{"kv1", "kv2"}},
+			map[string]any{"id": "kv1", "component": "KeyValue", "items": []any{"Antigravity: 40 sessions", "Claude: 6 sessions"}},
+			map[string]any{"id": "kv2", "component": "KeyValue", "items": map[string]any{"laptop": "43", "mbpppf2": "7"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildRenderA2UIPayload failed: %v", err)
+	}
+	if !strings.Contains(wp.Summary, "Antigravity: 40 sessions") || !strings.Contains(wp.Summary, "laptop: 43") {
+		t.Fatalf("expected string and map KeyValue items in summary, got %q", wp.Summary)
+	}
+}

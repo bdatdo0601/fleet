@@ -35,7 +35,7 @@ When building a bespoke multi-section layout or interactive HTML visualization, 
 ## 4. `render_a2ui` (Low-Level A2UI v0.9 JSON)
 Use for raw A2UI v0.9 surfaces (`title`, `summary`, `root`, `data_model`, `components`) when needed.
 - **Layout:** `Column` (`children`), `Row` (`children`), `Card` (`child`, `tone`: `ok|warn|danger|info`), `List` (`children` array or `{"componentId":"row","path":"/items"}` template), `Tabs` (`tabItems:[{"title":"...","child":"..."}]`), `Divider`, `Modal` (`entryPointChild`, `contentChild`).
-- **Display:** `Text` (`text`, `variant`: `h1..h5|body|caption|code`, `markdown`), `Badge` (`text`, `tone`), `Metric` (`label`, `value`, `delta`, `tone`), `Table` (`columns`, `rows`, `rowAction`), `KeyValue` (`items:[{"key":"...","value":"..."}]`), `Icon` (`name`), `Image` (`url` using `data:image/...` or `/v1/assistant/files/...` only).
+- **Display:** `Text` (`text`, `variant`: `h1..h5|body|caption|code`, `markdown`), `Badge` (`text`, `tone`), `Metric` (`label`, `value`, `delta`, `tone`), `Table` (`columns`, `rows`, `rowAction`), `KeyValue` (`items:[{"key":"...","value":"..."}]`, `{"key":"..."}`, or `["label: value"]`), `Icon` (`name`), `Image` (`url` using `data:image/...` or `/v1/assistant/files/...` only).
 - **Interactive:** `Button` (`label` or `child`, `variant`: `primary|secondary|danger|ghost`, `action`: `{"event":{"name":"...","context":{"prompt":"..."}}}` or `{"prompt":"..."}`), `TextField` (`label`, `value` path, `variant`), `CheckBox` (`label`, `value` path), `ChoicePicker` (`label`, `options`, `value` path, `variant`), `Slider` (`label`, `value` path, `min`, `max`), `DateTimeInput` (`label`, `value` path).
 - **Reactive `data_model` bindings:** `{"path":"/x"}`, `"@ /x"`, or `"{{ /x }}"`.
 

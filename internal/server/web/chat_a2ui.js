@@ -613,23 +613,73 @@ export function renderA2UISurface(surfaceData, title, sendPromptFn) {
 
       case "KeyValue": {
         const kv = el("div", { className: "kv-list" });
+        const appendRow = (k, v) => {
+          const kText = scalarText(k).trim();
+          const vText = scalarText(v).trim();
+          if (!kText && !vText) return;
+          if (kText) {
+            kv.appendChild(el("div", { className: "kv-label", text: kText }));
+            kv.appendChild(el("div", { className: "kv-value", text: vText }));
+          } else {
+            kv.appendChild(el("div", { className: "kv-value kv-span-full", text: vText }));
+          }
+        };
+        const appendScalar = (rawVal) => {
+          const txt = scalarText(rawVal).trim();
+          if (!txt) return;
+          const sep = txt.indexOf(": ");
+          if (sep > 0 && sep <= 48) {
+            const k = txt.slice(0, sep).trim();
+            const v = txt.slice(sep + 2).trim();
+            if (k && v) {
+              appendRow(k, v);
+              return;
+            }
+          }
+          appendRow("", txt);
+        };
         registerBinding(() => {
           while (kv.firstChild) kv.removeChild(kv.firstChild);
           const resolvedItems = resolveA2UIValue(comp.items, dataModel, scopeItem);
           if (Array.isArray(resolvedItems)) {
-            for (const item of resolvedItems) {
-              if (!item || typeof item !== "object") continue;
-              const k = scalarText(resolveA2UIValue(item.key ?? item.label, dataModel, scopeItem));
-              const v = scalarText(resolveA2UIValue(item.value, dataModel, scopeItem));
-              if (!k && !v) continue;
-              kv.appendChild(el("div", { className: "kv-label", text: k }));
-              kv.appendChild(el("div", { className: "kv-value", text: v }));
+            for (const rawItem of resolvedItems) {
+              const item = resolveA2UIValue(rawItem, dataModel, scopeItem);
+              if (item === null || item === undefined) continue;
+              if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
+                appendScalar(item);
+              } else if (Array.isArray(item)) {
+                if (item.length >= 2) {
+                  appendRow(
+                    resolveA2UIValue(item[0], dataModel, scopeItem),
+                    resolveA2UIValue(item[1], dataModel, scopeItem),
+                  );
+                } else if (item.length === 1) {
+                  appendScalar(resolveA2UIValue(item[0], dataModel, scopeItem));
+                }
+              } else if (typeof item === "object") {
+                if (
+                  item.key !== undefined ||
+                  item.label !== undefined ||
+                  item.name !== undefined ||
+                  item.value !== undefined
+                ) {
+                  appendRow(
+                    resolveA2UIValue(item.key ?? item.label ?? item.name, dataModel, scopeItem),
+                    resolveA2UIValue(item.value, dataModel, scopeItem),
+                  );
+                } else {
+                  for (const [k, v] of Object.entries(item)) {
+                    appendRow(k, resolveA2UIValue(v, dataModel, scopeItem));
+                  }
+                }
+              }
             }
           } else if (resolvedItems && typeof resolvedItems === "object") {
             for (const [k, v] of Object.entries(resolvedItems)) {
-              kv.appendChild(el("div", { className: "kv-label", text: k }));
-              kv.appendChild(el("div", { className: "kv-value", text: scalarText(resolveA2UIValue(v, dataModel, scopeItem)) }));
+              appendRow(k, resolveA2UIValue(v, dataModel, scopeItem));
             }
+          } else if (resolvedItems !== undefined && resolvedItems !== null) {
+            appendScalar(resolvedItems);
           }
           if (!kv.firstChild) {
             kv.appendChild(el("div", { className: "a2ui-empty", text: "No details" }));

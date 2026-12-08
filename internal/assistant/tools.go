@@ -537,7 +537,7 @@ func uiToolSpecs() []ToolSpec {
 			"summary":     strProp("1-2 sentence plain-text takeaway"),
 			"description": strProp("Optional subtitle"),
 			"metrics":     map[string]any{"type": "array", "description": "Array of {label, value, delta?, tone?}"},
-			"sections":    map[string]any{"type": "array", "description": "Array of {title, tone?, markdown?, items?, table?, badges?}"},
+			"sections":    map[string]any{"type": "array", "description": "Array of {title, tone?, markdown?, items?, table?, badges?} (items accepts [{key, value}], {key: value}, or [\"label: value\"])"},
 			"tabs":        map[string]any{"type": "boolean", "description": "Render sections as tabs when true and >=2 sections exist"},
 			"actions":     map[string]any{"type": "array", "description": "Optional [{label, prompt, variant?}] footer buttons"},
 		}, "title")),
