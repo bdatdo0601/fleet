@@ -17,9 +17,13 @@ import (
 
 func newOutboxTestDaemon(t *testing.T) *Daemon {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	d, err := New(Opts{
 		Device:             "lighthouse",
 		APIURL:             "http://127.0.0.1:1",
+		ListAgyAppFn:       func() []session.AgyAppSessionInfo { return nil },
 		CollectArtifactsFn: func(string, string, string) []agents.ArtifactInfo { return nil },
 	})
 	if err != nil {

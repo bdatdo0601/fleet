@@ -95,6 +95,7 @@ func newSessionEnv(t *testing.T) *sessionEnv {
 	t.Setenv("FLEET_SESSION_NAME", "")
 	t.Setenv("FLEET_SESSION_POLICY", "")
 	t.Setenv("FLEET_SESSION_STATE_FILE", "")
+	t.Setenv("FLEET_SESSION_WORKTREE", "")
 	t.Setenv("AGY_SESSION_TARGET", "")
 	t.Setenv("AGY_SESSION_NAME", "")
 	t.Setenv("AGY_SESSION_STATE_FILE", "")
