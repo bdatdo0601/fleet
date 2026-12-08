@@ -132,6 +132,7 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "assistant_config_get", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "config"},
 	{Name: "assistant_config_update", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "config"},
 	{Name: "assistant_config_alerts", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "config"},
+	{Name: "assistant_hitl_policy", ReplayFn: summarizeHITLPolicyReplayPolicy, CodeNamespace: "config"},
 
 	// Custom tool administration
 	{Name: "custom_tool_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "custom_admin"},

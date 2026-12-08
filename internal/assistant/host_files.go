@@ -370,18 +370,12 @@ func (e *Engine) execHostEditFileTool(args map[string]any, rawArgs string, tctx 
 	if count > 1 && !replaceAll {
 		return nil, newErr(fmt.Sprintf("old_text matched %d times; provide more context or set replace_all=true", count), http.StatusConflict)
 	}
-	// Always require explicit HITL approval (never bypassed by auto_approve).
-	if tctx.Source != "approval" {
-		summary := fmt.Sprintf("Edit host file %s:%s (%d replacement(s))", m.Name, cleanRel, count)
-		if reason := strArg(args, "reason"); reason != "" {
-			summary += " — " + truncateText(reason, 80)
-		}
-		return nil, &approvalRequiredError{
-			ToolName:  "host_edit_file",
-			Summary:   summary,
-			RiskLevel: "host_write",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	summary := fmt.Sprintf("Edit host file %s:%s (%d replacement(s))", m.Name, cleanRel, count)
+	if reason := strArg(args, "reason"); reason != "" {
+		summary += " — " + truncateText(reason, 80)
+	}
+	if err := e.checkToolHITL(tctx, "host_write", "host_edit_file", summary, cmp.Or(rawArgs, "{}")); err != nil {
+		return nil, err
 	}
 	var updated string
 	if replaceAll {
@@ -432,22 +426,16 @@ func (e *Engine) execHostWriteFileTool(args map[string]any, rawArgs string, tctx
 	} else if !os.IsNotExist(sErr) {
 		return nil, sErr
 	}
-	// Always require explicit HITL approval (never bypassed by auto_approve).
-	if tctx.Source != "approval" {
-		verb := "Write"
-		if !existed {
-			verb = "Create"
-		}
-		summary := fmt.Sprintf("%s host file %s:%s (%d bytes)", verb, m.Name, cleanRel, len(content))
-		if reason := strArg(args, "reason"); reason != "" {
-			summary += " — " + truncateText(reason, 80)
-		}
-		return nil, &approvalRequiredError{
-			ToolName:  "host_write_file",
-			Summary:   summary,
-			RiskLevel: "host_write",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	verb := "Write"
+	if !existed {
+		verb = "Create"
+	}
+	summary := fmt.Sprintf("%s host file %s:%s (%d bytes)", verb, m.Name, cleanRel, len(content))
+	if reason := strArg(args, "reason"); reason != "" {
+		summary += " — " + truncateText(reason, 80)
+	}
+	if err := e.checkToolHITL(tctx, "host_write", "host_write_file", summary, cmp.Or(rawArgs, "{}")); err != nil {
+		return nil, err
 	}
 	if _, err := paths.WriteFileAtomic(full, []byte(content), perm, nil, nil); err != nil {
 		return nil, err

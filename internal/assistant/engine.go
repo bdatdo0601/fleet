@@ -1106,18 +1106,38 @@ func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval,
 	return e.DecideApprovalWithScope(id, approve, "", note)
 }
 
-// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_30m", or "session") or elicitation choice.
+func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote string) {
+	if apr.RiskLevel == "model" || apr.RiskLevel == "hitl_policy" || cleanScope == HostExecScopeOnce {
+		return
+	}
+	grantedBy := "web"
+	if strings.Contains(strings.ToLower(storedNote), "discord") {
+		grantedBy = "discord"
+	}
+	grantPurpose := truncateText(apr.Summary, 160)
+	if apr.ToolName == "host_exec" {
+		if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok && meta.Purpose != "" {
+			grantPurpose = meta.Purpose
+		}
+		if cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession {
+			e.activateHostExecGrant(apr, cleanScope)
+		}
+	}
+	_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, cleanScope, grantPurpose, apr.ID, grantedBy)
+}
+
+// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_15m", "ttl_30m", "ttl_2h", or "session") or elicitation choice.
 func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
 	rawChoice := strings.TrimSpace(scope)
 	cleanScope := strings.ToLower(rawChoice)
 	switch cleanScope {
-	case "topic", HostExecScopeTTL30m, HostExecScopeSession:
+	case "topic", AuthGrantModeTTL15m, AuthGrantModeTTL30m, AuthGrantModeTTL2h, AuthGrantModeSession:
 	default:
 		cleanScope = HostExecScopeOnce
 	}
 	storedNote := strings.TrimSpace(note)
 	if storedNote == "" {
-		if approve && (cleanScope == "topic" || cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession) {
+		if approve && cleanScope != HostExecScopeOnce {
 			storedNote = "scope:" + cleanScope
 		} else if rawChoice != "" && cleanScope == HostExecScopeOnce && !strings.EqualFold(rawChoice, HostExecScopeOnce) {
 			storedNote = "choice:" + rawChoice
@@ -1127,8 +1147,8 @@ func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note st
 	if err != nil {
 		return Approval{}, err
 	}
-	if approve && apr.ToolName == "host_exec" && (cleanScope == HostExecScopeTTL30m || cleanScope == HostExecScopeSession) {
-		e.activateHostExecGrant(apr, cleanScope)
+	if approve {
+		e.activateApprovedScopeGrant(apr, cleanScope, storedNote)
 	}
 	receiptSource := "web"
 	if strings.Contains(strings.ToLower(storedNote), "discord") {
@@ -1390,8 +1410,10 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 		pendingMsgs = msgs
 	}
 	var existingGrants []HostExecGrant
+	var existingAuthGrants []AuthGrant
 	if e.store != nil {
 		existingGrants, _ = e.store.ListChannelHostExecGrants(id)
+		existingAuthGrants = e.ListActiveAuthGrants(id)
 	}
 	ch, err := e.store.ResetChannelContext(id, clearHistory)
 	if err != nil {
@@ -1411,6 +1433,25 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 				"mode":        g.Mode,
 				"purpose":     g.Purpose,
 				"approval_id": g.ApprovalID,
+				"reason":      "channel_reset",
+			},
+		)
+	}
+	for _, ag := range existingAuthGrants {
+		e.logAuthEvent(
+			"hitl.grant_ended",
+			ag.ChannelID,
+			ag.TopicID,
+			cmp.Or(ag.ApprovalID, ag.ChannelID),
+			"Full authorization grant ended",
+			fmt.Sprintf("Full authorization %s grant ended (channel reset) — Purpose: %s", ag.Mode, cmp.Or(ag.Purpose, "(none)")),
+			map[string]any{
+				"channel_id":  ag.ChannelID,
+				"topic_id":    ag.TopicID,
+				"mode":        ag.Mode,
+				"scope":       ag.Scope,
+				"purpose":     ag.Purpose,
+				"approval_id": ag.ApprovalID,
 				"reason":      "channel_reset",
 			},
 		)
@@ -4286,10 +4327,27 @@ func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string)
 }
 
 func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource string) bool {
-	if aprErr == nil || isMandatoryHITLRiskLevel(aprErr.RiskLevel) {
+	return e.canAutoApprovePendingChallengeInScope(cfg, aprErr, turnAutoApprove, triggerSource, "", "")
+}
+
+func (e *Engine) canAutoApprovePendingChallengeInScope(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource, channelID, topicID string) bool {
+	if aprErr == nil {
 		return false
 	}
-	if !effectiveAutoApprove(cfg, turnAutoApprove, false, triggerSource) {
+	src := strings.TrimSpace(triggerSource)
+	if src == "" || strings.EqualFold(src, "approval") {
+		src = "chat"
+	}
+	evalCtx := &toolExecContext{
+		ChannelID:     channelID,
+		TopicID:       topicID,
+		Source:        src,
+		TriggerSource: triggerSource,
+		BypassHITL:    turnAutoApprove,
+		Config:        cfg,
+	}
+	dec := e.EvaluateHITL(cfg, evalCtx, aprErr.RiskLevel, aprErr.ToolName)
+	if dec.Action != hitlActionAllow {
 		return false
 	}
 	if aprErr.ToolName == MCPElicitationApprovalTool {
@@ -4299,7 +4357,7 @@ func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequ
 		}
 		return PickAutoAllowElicitationChoice(challenge.Options) != ""
 	}
-	if strings.EqualFold(strings.TrimSpace(aprErr.RiskLevel), "agent_permission") {
+	if strings.EqualFold(strings.TrimSpace(aprErr.RiskLevel), "agent_permission") && dec.Reason == "auto_approve" {
 		return e.isAgentPermissionAutoApprovable(aprErr.ArgsJSON, triggerSource)
 	}
 	return true
@@ -4413,7 +4471,7 @@ func (e *Engine) tryAutoApproveToolError(ctx context.Context, tc ToolCall, local
 		return "", false, nil
 	}
 	liveCfg := e.Config()
-	if !e.canAutoApprovePendingChallenge(liveCfg, aprErr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
+	if !e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID) {
 		return "", false, nil
 	}
 	localCtx.Config = liveCfg
@@ -4502,7 +4560,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 
 func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
 	liveCfg := e.Config()
-	if !opts.UntrustedEvent && e.canAutoApprovePendingChallenge(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource) {
+	if !opts.UntrustedEvent && e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource, ch.ID, opts.TopicID) {
 		return e.executeAutoApprovedPause(ctx, liveCfg, ch, model, widgets, aprErr, opts)
 	}
 	return e.pauseForApprovalLockedFallback(ctx, ch, model, usage, widgets, aprErr, opts)

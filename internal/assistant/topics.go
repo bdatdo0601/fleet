@@ -1011,7 +1011,7 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	}
 	if before.Status == TopicStatusOngoing && updated.Status != TopicStatusOngoing {
 		_ = e.store.DeleteTopicFrontierGrant(updated.ChannelID, updated.ID)
-		_ = e.RevokeTopicHostExecGrant(updated.ChannelID, updated.ID)
+		_ = e.RevokeAuthGrant(updated.ChannelID, updated.ID, "topic_closed")
 		_ = e.store.DeleteTimersForTopic(updated.ID)
 		if cancelled, cErr := e.store.CancelPendingTopicApprovals(updated.ChannelID, updated.ID, "topic closed"); cErr == nil {
 			e.cancelPendingApprovals(cancelled, "topic closed")
@@ -1454,7 +1454,7 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 	empty := []string{}
 	if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &status, ClosedAt: &nowISO, ActiveMCPServers: &empty}); uErr == nil {
 		_ = e.store.DeleteTopicFrontierGrant(t.ChannelID, t.ID)
-		_ = e.RevokeTopicHostExecGrant(t.ChannelID, t.ID)
+		_ = e.RevokeAuthGrant(t.ChannelID, t.ID, "topic_closed")
 		_ = e.store.DeleteTimersForTopic(t.ID)
 		e.clearActiveMCPServers(t.ChannelID, t.ID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})

@@ -49,7 +49,9 @@ import {
   computeComposerHeight,
   createChatComposer,
   formatSandboxModeLabel,
+  isSlashRevoke,
   nextSandboxMode,
+  parseSlashGrant,
 } from "./chat_composer.js";
 import {
   buildMessageBubble,
@@ -680,20 +682,29 @@ export async function renderChat(main, ctx, sub) {
     syncStatusBarVisibility();
   };
 
-  const updateHostExecGrantPill = (grant) => {
-    if (!grant) {
+  const updateHostExecGrantPill = (grant, legacyHostGrant = null) => {
+    const active = grant || legacyHostGrant;
+    if (!active) {
       hostExecGrantPill.classList.add("hidden");
       hostExecGrantPill.textContent = "";
       syncStatusBarVisibility();
       return;
     }
-    let scopeLabel = "session";
-    if (grant.mode === "ttl_30m" && grant.expires_at) {
-      const remMin = Math.max(1, Math.ceil((Date.parse(grant.expires_at) - Date.now()) / 60000));
-      scopeLabel = Number.isFinite(remMin) ? `${remMin}m` : "30m";
+    let scopeLabel = active.mode || "session";
+    if (scopeLabel === "session") {
+      scopeLabel = "Session";
+    } else if (scopeLabel === "topic") {
+      scopeLabel = "Topic";
+    } else if (active.expires_at) {
+      const remMin = Math.max(1, Math.ceil((Date.parse(active.expires_at) - Date.now()) / 60000));
+      scopeLabel = Number.isFinite(remMin) ? `${remMin}m left` : scopeLabel.replace("ttl_", "");
+    } else {
+      scopeLabel = scopeLabel.replace("ttl_", "");
     }
-    const purposePart = grant.purpose ? `: ${grant.purpose}` : "";
-    hostExecGrantPill.textContent = `Host exec (${scopeLabel}${purposePart}) ×`;
+    const prefix = grant ? "Full Auth" : "Host Exec";
+    const purposePart = active.purpose ? `: ${active.purpose}` : "";
+    hostExecGrantPill.title = `Active ${prefix} grant${purposePart} — click to revoke`;
+    hostExecGrantPill.textContent = `${prefix} · ${scopeLabel} ×`;
     hostExecGrantPill.classList.remove("hidden");
     syncStatusBarVisibility();
   };
@@ -1253,6 +1264,40 @@ export async function renderChat(main, ctx, sub) {
       await mergeTopics(srcTop.id, dstTop.id);
       return;
     }
+    const grantCmd = parseSlashGrant(text);
+    if (grantCmd) {
+      const grantTopicID = focusedTopicID || (prevReply && prevReply.topicId) || "";
+      if (isComposer) {
+        composer.clearReplyAndInput();
+      }
+      try {
+        await api("POST", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant`, {
+          topic_id: grantTopicID,
+          mode: grantCmd.mode,
+          purpose: grantCmd.purpose || "manual slash grant",
+        });
+        toast(`Full authorization granted (${grantCmd.mode})`, "ok");
+        await loadChannelData();
+      } catch (err) {
+        toast((err && err.message) || "Failed to activate grant", "error");
+      }
+      return;
+    }
+    if (isSlashRevoke(text)) {
+      const revokeTopicID = focusedTopicID || (prevReply && prevReply.topicId) || "";
+      if (isComposer) {
+        composer.clearReplyAndInput();
+      }
+      try {
+        const q = revokeTopicID ? `?topic_id=${encodeURIComponent(revokeTopicID)}` : "";
+        await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant${q}`);
+        toast("Full authorization grant revoked", "info");
+        await loadChannelData();
+      } catch (err) {
+        toast((err && err.message) || "Failed to revoke grant", "error");
+      }
+      return;
+    }
     if (isComposer) {
       composer.clearAfterSend();
     }
@@ -1485,7 +1530,7 @@ export async function renderChat(main, ctx, sub) {
       syncFocusAndDrawerUI();
       syncModelSelectForActiveView();
       updateGrantPill(msgRes.grant || null);
-      updateHostExecGrantPill(msgRes.host_exec_grant || null);
+      updateHostExecGrantPill(msgRes.auth_grant || null, msgRes.host_exec_grant || null);
       lastLoadedMsgs = msgRes.messages || [];
       for (const m of lastLoadedMsgs) {
         if (m && typeof m.id === "number") {
@@ -1684,8 +1729,8 @@ export async function renderChat(main, ctx, sub) {
   hostExecGrantPill.addEventListener("click", async () => {
     try {
       const q = focusedTopicID ? `?topic_id=${encodeURIComponent(focusedTopicID)}` : "";
-      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/host-exec-grant${q}`);
-      toast("Host exec grant revoked", "info");
+      await api("DELETE", `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/auth-grant${q}`);
+      toast("Full authorization grant revoked", "info");
       await loadChannelData();
     } catch (err) {
       toast(err.message, "error");

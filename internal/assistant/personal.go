@@ -51,6 +51,9 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 	rawArgs := string(rawArgsBytes)
 
 	cfg := e.Config()
+	if dec := e.EvaluateHITL(cfg, &toolExecContext{ChannelID: "fleet-ops", Source: "personal", TriggerSource: "personal", Config: cfg}, "personal_mcp", ext.FullName); dec.Action == hitlActionDeny {
+		return nil, newErr("action "+ext.FullName+" (personal_mcp) is denied by HITL policy", http.StatusForbidden)
+	}
 	if ext.RequireApproval && !e.canAutoApprovePendingChallenge(cfg, &approvalRequiredError{
 		ToolName:   ext.FullName,
 		ServerName: ext.ServerName,

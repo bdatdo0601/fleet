@@ -83,6 +83,8 @@ import {
   createChatComposer,
   filterSlashCommands,
   findSlashTrigger,
+  isSlashRevoke,
+  parseSlashGrant,
 } from "./web/chat_composer.js";
 import { buildMessageBubble, messageDOMKey, messageRenderKey, renderApprovalCard } from "./web/chat_messages.js";
 import { renderDevices } from "./web/devices.js";
@@ -2390,7 +2392,22 @@ test("live_progress and remote_approve capability helpers", () => {
 
 test("inbox approval actions, waiting-session buttons, and SSE/badge sync", () => {
   assert.deepEqual(buildApprovalCardActions({ tool_name: "write_file" }), [
-    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "" },
+    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+    { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
+    { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "vault_write", topic_id: "top_1" }), [
+    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+    { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
+    { label: "Allow for topic", className: "btn btn-sm", decision: "approve", scope: "topic" },
+    { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  ]);
+
+  assert.deepEqual(buildApprovalCardActions({ tool_name: "assistant_hitl_policy", risk_level: "hitl_policy" }), [
+    { label: "Confirm", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
     { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
   ]);
 
@@ -5133,6 +5150,25 @@ test("chat_messages helpers build message bubbles, keys, and approval cards", as
     assert.match(aprCard.textContent, /needs_review \(91%\)/);
     assert.match(aprCard.textContent, /Allow for 30 minutes/);
     assert.match(aprCard.textContent, /Allow for session/);
+
+    // Verify slash grant parsing & hitl_policy card rendering.
+    assert.deepEqual(parseSlashGrant("/grant"), { mode: "ttl_30m", purpose: "" });
+    assert.deepEqual(parseSlashGrant("/grant 2h deploy checks"), { mode: "ttl_2h", purpose: "deploy checks" });
+    assert.deepEqual(parseSlashGrant("/grant topic refactor"), { mode: "topic", purpose: "refactor" });
+    assert.equal(isSlashRevoke("/revoke"), true);
+    assert.equal(isSlashRevoke("/new"), false);
+
+    const policyCard = renderApprovalCard({
+      id: "apr_pol_1",
+      channel_id: "general",
+      tool_name: "assistant_hitl_policy",
+      risk_level: "hitl_policy",
+      summary: "Relax HITL policy",
+      status: "pending",
+      args_json: JSON.stringify({ action: "set_policy", domains: { vault: "auto" } }),
+    });
+    assert.match(policyCard.textContent, /Confirm/);
+    assert.doesNotMatch(policyCard.textContent, /Allow for 30 minutes/);
   });
 });
 

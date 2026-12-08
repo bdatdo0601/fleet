@@ -211,18 +211,24 @@ export function buildApprovalCardActions(apr) {
       { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
     ];
   }
-  if (toolName === "host_exec") {
+  if (apr && apr.risk_level === "hitl_policy") {
     return [
-      { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
-      { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
-      { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+      { label: "Confirm", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
       { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
     ];
   }
-  return [
-    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "" },
-    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  const actions = [
+    { label: "Approve", className: "btn btn-sm btn-primary", decision: "approve", scope: "once" },
+    { label: "Allow for 30 minutes", className: "btn btn-sm", decision: "approve", scope: "ttl_30m" },
   ];
+  if (apr && apr.topic_id) {
+    actions.push({ label: "Allow for topic", className: "btn btn-sm", decision: "approve", scope: "topic" });
+  }
+  actions.push(
+    { label: "Allow for session", className: "btn btn-sm", decision: "approve", scope: "session" },
+    { label: "Deny", className: "btn btn-sm btn-danger", decision: "deny", scope: "" },
+  );
+  return actions;
 }
 
 function setCardButtonsDisabled(actionsEl, disabled) {

@@ -167,30 +167,29 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 	if req.Script == "" && req.Command == "" {
 		return nil, newErr("either script or command is required", http.StatusBadRequest)
 	}
-	if !tctx.BypassHITL {
-		if req.Internet {
-			hosts := "public internet (ports 80/443)"
-			if len(req.AllowedHosts) > 0 {
-				hosts = strings.Join(req.AllowedHosts, ", ")
-			}
-			summary := fmt.Sprintf("Run sandbox command with internet access (%s)", hosts)
-			if req.Reason != "" {
-				summary += ": " + truncateText(req.Reason, 100)
-			}
-			return nil, &approvalRequiredError{
-				ToolName:  "sandbox_exec",
-				Summary:   summary,
-				RiskLevel: "sandbox_internet",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
+	switch {
+	case req.Internet:
+		hosts := "public internet (ports 80/443)"
+		if len(req.AllowedHosts) > 0 {
+			hosts = strings.Join(req.AllowedHosts, ", ")
+		}
+		summary := fmt.Sprintf("Run sandbox command with internet access (%s)", hosts)
+		if req.Reason != "" {
+			summary += ": " + truncateText(req.Reason, 100)
+		}
+		if err := e.checkToolHITL(tctx, "sandbox_internet", "sandbox_exec", summary, cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
+		}
+	case tctx.Source == "chat":
+		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
+		if rule == hitlActionDeny || rule == hitlActionAsk {
+			if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", "Run sandbox command", cmp.Or(rawArgs, "{}")); err != nil {
+				return nil, err
 			}
 		}
-		if tctx.Source != "chat" && tctx.Source != "approval" {
-			return nil, &approvalRequiredError{
-				ToolName:  "sandbox_exec",
-				Summary:   fmt.Sprintf("Run sandbox command during %s run", cmp.Or(tctx.Source, "background")),
-				RiskLevel: "sandbox_exec",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
-			}
+	case tctx.Source != "approval":
+		if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", fmt.Sprintf("Run sandbox command during %s run", cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 	}
 	started := time.Now()
@@ -610,24 +609,19 @@ func (e *Engine) execSandboxInstallPackagesTool(ctx context.Context, args map[st
 			return nil, err
 		}
 	}
-	if !tctx.BypassHITL {
-		var parts []string
-		if len(aptPkgs) > 0 {
-			parts = append(parts, "apt: "+strings.Join(aptPkgs, ", "))
-		}
-		if len(pipPkgs) > 0 {
-			parts = append(parts, "pip: "+strings.Join(pipPkgs, ", "))
-		}
-		summary := "Install sandbox packages (" + strings.Join(parts, "; ") + ")"
-		if reason := strArg(args, "reason"); reason != "" {
-			summary += " — " + truncateText(reason, 100)
-		}
-		return nil, &approvalRequiredError{
-			ToolName:  "sandbox_install_packages",
-			Summary:   summary,
-			RiskLevel: "sandbox_packages",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	var parts []string
+	if len(aptPkgs) > 0 {
+		parts = append(parts, "apt: "+strings.Join(aptPkgs, ", "))
+	}
+	if len(pipPkgs) > 0 {
+		parts = append(parts, "pip: "+strings.Join(pipPkgs, ", "))
+	}
+	summary := "Install sandbox packages (" + strings.Join(parts, "; ") + ")"
+	if reason := strArg(args, "reason"); reason != "" {
+		summary += " — " + truncateText(reason, 100)
+	}
+	if err := e.checkToolHITL(tctx, "sandbox_packages", "sandbox_install_packages", summary, cmp.Or(rawArgs, "{}")); err != nil {
+		return nil, err
 	}
 
 	e.configWriteMu.Lock()

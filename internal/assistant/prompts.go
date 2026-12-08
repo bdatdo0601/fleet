@@ -777,7 +777,7 @@ func buildAssistantConfigPromptSection(cfg Config) string {
 	b.WriteString("\n## Assistant Configuration & Models\n")
 	fmt.Fprintf(&b, "- Models: `default_chat=%s`, `fast=%s`, `heartbeat=%s`, `frontier=%s`, `decision=%s`, `observer=%s`, `routing.mode=%s` (zdr=%v).\n",
 		cfg.Models.DefaultChat, cfg.Models.Fast, cfg.Models.Heartbeat, cfg.Models.Frontier, cfg.Models.Decision, cfg.Models.Observer, cfg.Routing.Mode, cfg.ZDR)
-	b.WriteString("- Use `assistant_config_get`/`assistant_config_update` for settings/models (`host_access`, `extra_vaults`, `auto_approve` are Settings/CLI-only) and `assistant_config_alerts` for live alerting.\n")
+	b.WriteString("- Config: `assistant_config_get`/`assistant_config_update` (`host_access`/`auto_approve` Settings/CLI-only), `assistant_config_alerts`, `assistant_hitl_policy` (`ask_form`).\n")
 	return b.String()
 }
 

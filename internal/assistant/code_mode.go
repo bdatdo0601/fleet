@@ -118,12 +118,16 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if err != nil {
 		return nil, err
 	}
-	if !tctx.BypassHITL && tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, &approvalRequiredError{
-			ToolName:  "code_exec",
-			Summary:   fmt.Sprintf("Run %s code_exec during %s run", lang, cmp.Or(tctx.Source, "background")),
-			RiskLevel: "sandbox_exec",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+	if tctx.Source == "chat" {
+		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
+		if rule == hitlActionDeny || rule == hitlActionAsk {
+			if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", fmt.Sprintf("Run %s code_exec", lang), cmp.Or(rawArgs, "{}")); err != nil {
+				return nil, err
+			}
+		}
+	} else if tctx.Source != "approval" {
+		if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", fmt.Sprintf("Run %s code_exec during %s run", lang, cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 	}
 

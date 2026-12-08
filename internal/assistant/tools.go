@@ -844,7 +844,7 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if isMCPManageTool(name) {
 		return e.dispatchMCPManageTool(ctx, name, args, rawArgs, tctx)
 	}
-	if strings.HasPrefix(name, "assistant_config_") {
+	if strings.HasPrefix(name, "assistant_config_") || name == "assistant_hitl_policy" {
 		return e.dispatchConfigTool(ctx, name, args, rawArgs, tctx)
 	}
 	if strings.HasPrefix(name, "sandbox_") {
@@ -935,16 +935,17 @@ func (e *Engine) dispatchExternalMCPTool(ctx context.Context, name string, args 
 	if !ok {
 		return nil, newErr(fmt.Sprintf("external MCP tool %q not found", name), http.StatusNotFound)
 	}
-	if ext.RequireApproval && !tctx.BypassHITL {
-		return nil, &approvalRequiredError{
-			ToolName:   name,
-			ServerName: ext.ServerName,
-			Summary:    fmt.Sprintf("Execute external MCP tool %s", name),
-			RiskLevel:  "external",
-			ArgsJSON:   cmp.Or(rawArgs, "{}"),
+	if ext.RequireApproval {
+		if err := e.checkToolHITL(tctx, "external", name, fmt.Sprintf("Execute external MCP tool %s", name), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
+		}
+	} else if dec := e.EvaluateHITL(tctx.Config, tctx, "external", name); dec.Action == hitlActionDeny || dec.Rule == hitlActionAsk {
+		if err := e.checkToolHITL(tctx, "external", name, fmt.Sprintf("Execute external MCP tool %s", name), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 	}
-	res, err := e.callExternalMCPWithElicitation(ctx, name, args, tctx.BypassHITL)
+	elicitDec := e.EvaluateHITL(tctx.Config, tctx, "mcp_elicitation", MCPElicitationApprovalTool)
+	res, err := e.callExternalMCPWithElicitation(ctx, name, args, tctx.BypassHITL || elicitDec.Action == hitlActionAllow)
 	if err == nil {
 		e.maybeAttachMCPAppWidget(ctx, ext, args, res, tctx)
 	}
@@ -1079,13 +1080,8 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 	case "fleet_slack_read":
 		return e.deps.SlackRead(ctx, strArg(args, "account"), strArg(args, "channel"), strArg(args, "thread_ts"), strArg(args, "query"), strArg(args, "oldest"), intArg(args, "limit", 20))
 	case "fleet_slack_send":
-		if !tctx.BypassHITL {
-			return nil, &approvalRequiredError{
-				ToolName:  name,
-				Summary:   fmt.Sprintf("Send Slack message to %s", strArg(args, "channel")),
-				RiskLevel: "external_write",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
-			}
+		if err := e.checkToolHITL(tctx, "external_write", name, fmt.Sprintf("Send Slack message to %s", strArg(args, "channel")), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 		return e.deps.SlackSend(ctx, strArg(args, "account"), strArg(args, "channel"), strArg(args, "text"), strArg(args, "thread_ts"))
 	default:
@@ -1330,13 +1326,12 @@ func (e *Engine) execVaultWriteTool(ctx context.Context, name string, args map[s
 	if err != nil {
 		return nil, err
 	}
-	if !tctx.BypassHITL && !IsAutoWritable(norm, mount.AutoWriteDirs) {
-		return nil, &approvalRequiredError{
-			ToolName:  name,
-			Summary:   fmt.Sprintf("Modify protected note %s:%s", mount.Name, norm),
-			RiskLevel: "vault_write",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+	if !IsAutoWritable(norm, mount.AutoWriteDirs) {
+		if err := e.checkToolHITL(tctx, "vault_write", name, fmt.Sprintf("Modify protected note %s:%s", mount.Name, norm), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
+	} else if effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "vault_write") == hitlActionDeny {
+		return nil, newErr("action "+name+" (vault_write) is denied by HITL policy", http.StatusForbidden)
 	}
 	var wErr error
 	if name == "vault_append" {
@@ -1360,13 +1355,12 @@ func (e *Engine) execVaultDeleteTool(ctx context.Context, args map[string]any, r
 	if err := checkDeletableFile(norm, full); err != nil {
 		return nil, err
 	}
-	if !tctx.BypassHITL && !IsAutoWritable(norm, mount.AutoWriteDirs) {
-		return nil, &approvalRequiredError{
-			ToolName:  "vault_delete",
-			Summary:   fmt.Sprintf("Delete protected note %s:%s", mount.Name, norm),
-			RiskLevel: "vault_delete",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+	if !IsAutoWritable(norm, mount.AutoWriteDirs) {
+		if err := e.checkToolHITL(tctx, "vault_delete", "vault_delete", fmt.Sprintf("Delete protected note %s:%s", mount.Name, norm), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
+	} else if effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "vault_delete") == hitlActionDeny {
+		return nil, newErr("action vault_delete (vault_delete) is denied by HITL policy", http.StatusForbidden)
 	}
 	deletedPath, err := v.DeleteFile(norm)
 	if err != nil {
@@ -1980,13 +1974,8 @@ func (e *Engine) dispatchCredentialTool(ctx context.Context, name string, args m
 	case "onepassword_get_item_meta":
 		return GetOPItemMeta(ctx, e.opTokenPath, strArg(args, "item"), strArg(args, "vault"))
 	case "onepassword_store_item":
-		if !tctx.BypassHITL {
-			return nil, &approvalRequiredError{
-				ToolName:  name,
-				Summary:   fmt.Sprintf("Create 1Password item %q in vault %q", strArg(args, "title"), strArg(args, "vault")),
-				RiskLevel: "credential_write",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
-			}
+		if err := e.checkToolHITL(tctx, "credential_write", name, fmt.Sprintf("Create 1Password item %q in vault %q", strArg(args, "title"), strArg(args, "vault")), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 		fields := map[string]string{}
 		if rawFields, ok := args["fields"].(map[string]any); ok {
@@ -2031,13 +2020,12 @@ func (e *Engine) prepareOAuthCredentialRequest(ctx context.Context, oauthServer,
 	method := strings.ToUpper(req.Method)
 	isRead := method == http.MethodGet || method == http.MethodHead
 	canAutoRead := srv.ApprovalPolicy == MCPApprovalPolicyWritesOnly || srv.ApprovalPolicy == MCPApprovalPolicyNone
-	if (!isRead || !canAutoRead) && !tctx.BypassHITL {
-		return CredentialHTTPRequest{}, nil, &approvalRequiredError{
-			ToolName:  "http_request_with_credential",
-			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (OAuth %s)", method, req.URL, srv.Name),
-			RiskLevel: "credential_http",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+	if !isRead || !canAutoRead {
+		if err := e.checkToolHITL(tctx, "credential_http", "http_request_with_credential", fmt.Sprintf("Authenticated HTTP %s %s (OAuth %s)", method, req.URL, srv.Name), cmp.Or(rawArgs, "{}")); err != nil {
+			return CredentialHTTPRequest{}, nil, err
 		}
+	} else if effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "credential_http") == hitlActionDeny {
+		return CredentialHTTPRequest{}, nil, newErr("action http_request_with_credential (credential_http) is denied by HITL policy", http.StatusForbidden)
 	}
 	var allowed []string
 	if isGoogleMCPOAuth(srv) {
@@ -2064,13 +2052,8 @@ func (e *Engine) prepareOPRefCredentialRequest(ctx context.Context, opRef string
 	if item == "" {
 		return CredentialHTTPRequest{}, newErr("item is required when using op_ref", http.StatusBadRequest)
 	}
-	if !tctx.BypassHITL {
-		return CredentialHTTPRequest{}, &approvalRequiredError{
-			ToolName:  "http_request_with_credential",
-			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (1Password ref %s)", req.Method, req.URL, opRef),
-			RiskLevel: "credential_http",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	if err := e.checkToolHITL(tctx, "credential_http", "http_request_with_credential", fmt.Sprintf("Authenticated HTTP %s %s (1Password ref %s)", req.Method, req.URL, opRef), cmp.Or(rawArgs, "{}")); err != nil {
+		return CredentialHTTPRequest{}, err
 	}
 	meta, err := GetOPItemMeta(ctx, e.opTokenPath, item, strArg(args, "vault"))
 	if err != nil {
@@ -2100,18 +2083,17 @@ func (e *Engine) prepareOPRefCredentialRequest(ctx context.Context, opRef string
 	return req, nil
 }
 
-func prepareAliasCredentialRequest(alias, rawArgs string, req CredentialHTTPRequest, tctx *toolExecContext) (CredentialHTTPRequest, error) {
+func (e *Engine) prepareAliasCredentialRequest(alias, rawArgs string, req CredentialHTTPRequest, tctx *toolExecContext) (CredentialHTTPRequest, error) {
 	cp, ok := findCredentialPolicy(tctx.Config, alias)
 	if !ok {
 		return CredentialHTTPRequest{}, newErr(fmt.Sprintf("unknown credential alias %q", alias), http.StatusNotFound)
 	}
-	if cp.RequireApproval && !tctx.BypassHITL {
-		return CredentialHTTPRequest{}, &approvalRequiredError{
-			ToolName:  "http_request_with_credential",
-			Summary:   fmt.Sprintf("Authenticated HTTP %s %s (credential %s)", req.Method, req.URL, alias),
-			RiskLevel: "credential_http",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+	if cp.RequireApproval {
+		if err := e.checkToolHITL(tctx, "credential_http", "http_request_with_credential", fmt.Sprintf("Authenticated HTTP %s %s (credential %s)", req.Method, req.URL, alias), cmp.Or(rawArgs, "{}")); err != nil {
+			return CredentialHTTPRequest{}, err
 		}
+	} else if effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "credential_http") == hitlActionDeny {
+		return CredentialHTTPRequest{}, newErr("action http_request_with_credential (credential_http) is denied by HITL policy", http.StatusForbidden)
 	}
 	req.Alias = alias
 	return req, nil
@@ -2143,7 +2125,7 @@ func (e *Engine) prepareCredentialHTTPRequest(ctx context.Context, args map[stri
 		out, err := e.prepareOPRefCredentialRequest(ctx, opRef, args, rawArgs, req, tctx)
 		return out, nil, err
 	}
-	out, err := prepareAliasCredentialRequest(alias, rawArgs, req, tctx)
+	out, err := e.prepareAliasCredentialRequest(alias, rawArgs, req, tctx)
 	return out, nil, err
 }
 
@@ -2264,39 +2246,28 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		}
 		req.Harness = cmp.Or(req.Harness, "agy")
 		req.RepoPath = cmp.Or(req.RepoPath, "~")
-		// Lighthouse host spawns always require explicit HITL approval (cannot be bypassed by auto_approve).
-		if tctx.Source != "approval" {
-			summary := fmt.Sprintf("Spawn %s worker on lighthouse %s (%s)", req.Harness, lh.Device, req.RepoPath)
-			if p := truncateText(req.Prompt, 100); p != "" {
-				summary += ": " + p
-			}
-			return nil, &approvalRequiredError{
-				ToolName:  "fleet_spawn_agent",
-				Summary:   summary,
-				RiskLevel: "lighthouse_spawn",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
-			}
+		summary := fmt.Sprintf("Spawn %s worker on lighthouse %s (%s)", req.Harness, lh.Device, req.RepoPath)
+		if p := truncateText(req.Prompt, 100); p != "" {
+			summary += ": " + p
+		}
+		if err := e.checkToolHITL(tctx, "lighthouse_spawn", "fleet_spawn_agent", summary, cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 	} else {
 		if req.Harness == "" {
 			return nil, newErr("harness is required for non-lighthouse devices (expected claude, agy, or codex)", http.StatusBadRequest)
 		}
-		if !tctx.BypassHITL {
-			target := cmp.Or(req.Device, "auto")
-			repoDisplay := req.RepoPath
-			if repoDisplay == "" {
-				if req.Name != "" {
-					repoDisplay = "~/workspace/" + req.Name
-				} else {
-					repoDisplay = "~/workspace/<session-name>"
-				}
+		target := cmp.Or(req.Device, "auto")
+		repoDisplay := req.RepoPath
+		if repoDisplay == "" {
+			if req.Name != "" {
+				repoDisplay = "~/workspace/" + req.Name
+			} else {
+				repoDisplay = "~/workspace/<session-name>"
 			}
-			return nil, &approvalRequiredError{
-				ToolName:  "fleet_spawn_agent",
-				Summary:   fmt.Sprintf("Spawn %s session on %s (%s)", req.Harness, target, repoDisplay),
-				RiskLevel: "agent_spawn",
-				ArgsJSON:  cmp.Or(rawArgs, "{}"),
-			}
+		}
+		if err := e.checkToolHITL(tctx, "agent_spawn", "fleet_spawn_agent", fmt.Sprintf("Spawn %s session on %s (%s)", req.Harness, target, repoDisplay), cmp.Or(rawArgs, "{}")); err != nil {
+			return nil, err
 		}
 	}
 	res, err := e.deps.SpawnAgent(ctx, req)
@@ -2332,13 +2303,8 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 
 func (e *Engine) execFleetKillTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	sid := strArg(args, "session_id")
-	if !tctx.BypassHITL {
-		return nil, &approvalRequiredError{
-			ToolName:  "fleet_kill_agent",
-			Summary:   fmt.Sprintf("Terminate Fleet agent session %s", sid),
-			RiskLevel: "agent_kill",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
-		}
+	if err := e.checkToolHITL(tctx, "agent_kill", "fleet_kill_agent", fmt.Sprintf("Terminate Fleet agent session %s", sid), cmp.Or(rawArgs, "{}")); err != nil {
+		return nil, err
 	}
 	res, err := e.deps.KillAgent(ctx, sid)
 	if err != nil {
@@ -2837,19 +2803,16 @@ func (e *Engine) execMCPConfigureTool(ctx context.Context, args map[string]any, 
 	if err := ValidateMCPServerConfig(srv, true); err != nil {
 		return nil, err
 	}
-	if !tctx.BypassHITL {
-		target := cmp.Or(srv.URL, strings.TrimSpace(srv.Command+" "+strings.Join(srv.Args, " ")))
-		verb := "Configure"
-		if existing != nil {
-			verb = "Update"
+	target := cmp.Or(srv.URL, strings.TrimSpace(srv.Command+" "+strings.Join(srv.Args, " ")))
+	verb := "Configure"
+	if existing != nil {
+		verb = "Update"
+	}
+	if err := e.checkToolHITL(tctx, "mcp_config", "mcp_configure", fmt.Sprintf("%s %s MCP server %q (%s, load_mode=%s)", verb, srv.Transport, srv.Name, target, srv.LoadMode), cmp.Or(rawArgs, "{}")); err != nil {
+		if aprErr, ok := errors.AsType[*approvalRequiredError](err); ok {
+			aprErr.ServerName = srv.Name
 		}
-		return nil, &approvalRequiredError{
-			ToolName:   "mcp_configure",
-			ServerName: srv.Name,
-			Summary:    fmt.Sprintf("%s %s MCP server %q (%s, load_mode=%s)", verb, srv.Transport, srv.Name, target, srv.LoadMode),
-			RiskLevel:  "mcp_config",
-			ArgsJSON:   cmp.Or(rawArgs, "{}"),
-		}
+		return nil, err
 	}
 	e.configWriteMu.Lock()
 	cur = e.Config()
@@ -2915,14 +2878,11 @@ func (e *Engine) execMCPRemoveTool(args map[string]any, rawArgs string, tctx *to
 	if name == "" {
 		return nil, newErr("MCP server name is required", http.StatusBadRequest)
 	}
-	if !tctx.BypassHITL {
-		return nil, &approvalRequiredError{
-			ToolName:   "mcp_remove",
-			ServerName: name,
-			Summary:    fmt.Sprintf("Remove MCP server %q", name),
-			RiskLevel:  "mcp_config",
-			ArgsJSON:   cmp.Or(rawArgs, "{}"),
+	if err := e.checkToolHITL(tctx, "mcp_config", "mcp_remove", fmt.Sprintf("Remove MCP server %q", name), cmp.Or(rawArgs, "{}")); err != nil {
+		if aprErr, ok := errors.AsType[*approvalRequiredError](err); ok {
+			aprErr.ServerName = name
 		}
+		return nil, err
 	}
 	e.configWriteMu.Lock()
 	cur := e.Config()
@@ -2968,44 +2928,40 @@ func (e *Engine) execSkillInstallTool(ctx context.Context, args map[string]any, 
 	if !overwrite && exists {
 		return nil, newErr(fmt.Sprintf("skill %q already exists; set overwrite=true to update", bundle.Slug), http.StatusConflict)
 	}
-	if !tctx.BypassHITL {
-		pinnedRef := cmp.Or(bundle.Provenance.CommitSHA, ref)
-		pinnedArgs := map[string]any{
-			"source":    source,
-			"overwrite": overwrite,
-			"slug":      bundle.Slug,
+	pinnedRef := cmp.Or(bundle.Provenance.CommitSHA, ref)
+	pinnedArgs := map[string]any{
+		"source":    source,
+		"overwrite": overwrite,
+		"slug":      bundle.Slug,
+	}
+	if skill != "" {
+		pinnedArgs["skill"] = skill
+	}
+	if pinnedRef != "" {
+		pinnedArgs["ref"] = pinnedRef
+	}
+	rawPinned, _ := json.Marshal(pinnedArgs)
+	verb := "Install"
+	if exists {
+		verb = "Update"
+	}
+	var meta []string
+	if bundle.Provenance.CommitSHA != "" {
+		shortSHA := bundle.Provenance.CommitSHA
+		if len(shortSHA) > 7 {
+			shortSHA = shortSHA[:7]
 		}
-		if skill != "" {
-			pinnedArgs["skill"] = skill
+		meta = append(meta, "commit "+shortSHA)
+	}
+	meta = append(meta, fmt.Sprintf("%d file(s)", len(bundle.Files)+1))
+	if bundle.HasScripts {
+		meta = append(meta, "includes scripts — sandbox only")
+	}
+	if err := e.checkToolHITL(tctx, "skill_install", "skill_install", fmt.Sprintf("%s skill %q from %s (%s)", verb, bundle.Slug, bundle.Provenance.Source, strings.Join(meta, ", ")), string(rawPinned)); err != nil {
+		if aprErr, ok := errors.AsType[*approvalRequiredError](err); ok {
+			aprErr.ServerName = bundle.Slug
 		}
-		if pinnedRef != "" {
-			pinnedArgs["ref"] = pinnedRef
-		}
-		rawPinned, _ := json.Marshal(pinnedArgs)
-
-		verb := "Install"
-		if exists {
-			verb = "Update"
-		}
-		var meta []string
-		if bundle.Provenance.CommitSHA != "" {
-			shortSHA := bundle.Provenance.CommitSHA
-			if len(shortSHA) > 7 {
-				shortSHA = shortSHA[:7]
-			}
-			meta = append(meta, "commit "+shortSHA)
-		}
-		meta = append(meta, fmt.Sprintf("%d file(s)", len(bundle.Files)+1))
-		if bundle.HasScripts {
-			meta = append(meta, "includes scripts — sandbox only")
-		}
-		return nil, &approvalRequiredError{
-			ToolName:   "skill_install",
-			ServerName: bundle.Slug,
-			Summary:    fmt.Sprintf("%s skill %q from %s (%s)", verb, bundle.Slug, bundle.Provenance.Source, strings.Join(meta, ", ")),
-			RiskLevel:  "skill_install",
-			ArgsJSON:   string(rawPinned),
-		}
+		return nil, err
 	}
 
 	sk, err := v.SaveSkillBundle(bundle.Slug, bundle.Content, bundle.ExtraFiles, &bundle.Provenance)
@@ -3038,14 +2994,11 @@ func (e *Engine) execSkillRemoveTool(ctx context.Context, args map[string]any, r
 	if _, err := v.GetSkill(name); err != nil {
 		return nil, err
 	}
-	if !tctx.BypassHITL {
-		return nil, &approvalRequiredError{
-			ToolName:   "skill_remove",
-			ServerName: name,
-			Summary:    fmt.Sprintf("Remove skill %q from _skills/", name),
-			RiskLevel:  "skill_remove",
-			ArgsJSON:   cmp.Or(rawArgs, "{}"),
+	if err := e.checkToolHITL(tctx, "skill_remove", "skill_remove", fmt.Sprintf("Remove skill %q from _skills/", name), cmp.Or(rawArgs, "{}")); err != nil {
+		if aprErr, ok := errors.AsType[*approvalRequiredError](err); ok {
+			aprErr.ServerName = name
 		}
+		return nil, err
 	}
 	if err := v.DeleteSkill(name); err != nil {
 		return nil, err

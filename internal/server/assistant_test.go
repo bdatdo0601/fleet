@@ -2056,3 +2056,43 @@ func TestAssistantTTSEndpoint(t *testing.T) {
 		t.Fatalf("GET /v1/assistant/speech-hints failed: %d %s", stGet, string(rawGet))
 	}
 }
+
+func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
+	_, srv, _ := setupTestServer(t)
+
+	// 1. Grant Full authorization via POST /v1/assistant/channels/general/auth-grant and see it in /v1/assistant/messages.
+	stGrant, _, rawGrant := doRawReq(t, srv.URL+"/v1/assistant/channels/general/auth-grant", http.MethodPost, `{"mode":"ttl_30m","purpose":"deploy fixes"}`, map[string]string{"Content-Type": "application/json"}, "")
+	if stGrant != http.StatusOK || !strings.Contains(string(rawGrant), `"ttl_30m"`) || !strings.Contains(string(rawGrant), `"deploy fixes"`) {
+		t.Fatalf("POST auth-grant failed: %d %s", stGrant, string(rawGrant))
+	}
+
+	stMsgs, _, rawMsgs := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general", http.MethodGet, "", nil, "")
+	if stMsgs != http.StatusOK || !strings.Contains(string(rawMsgs), `"auth_grant"`) || !strings.Contains(string(rawMsgs), `"deploy fixes"`) {
+		t.Fatalf("GET /v1/assistant/messages missing auth_grant: %d %s", stMsgs, string(rawMsgs))
+	}
+
+	// 2. Inspect and update HITL policy via GET/PUT /v1/assistant/hitl.
+	stPut, _, rawPut := doRawReq(t, srv.URL+"/v1/assistant/hitl", http.MethodPut, `{
+		"default_grant_duration": "ttl_2h",
+		"default_policy": {"domains": {"vault": "auto"}},
+		"channel_policies": {"general": {"domains": {"agents": "ask"}}}
+	}`, map[string]string{"Content-Type": "application/json"}, "")
+	if stPut != http.StatusOK || !strings.Contains(string(rawPut), `"ttl_2h"`) {
+		t.Fatalf("PUT /v1/assistant/hitl failed: %d %s", stPut, string(rawPut))
+	}
+
+	stHitl, _, rawHitl := doRawReq(t, srv.URL+"/v1/assistant/hitl?channel=general", http.MethodGet, "", nil, "")
+	if stHitl != http.StatusOK || !strings.Contains(string(rawHitl), `"ttl_2h"`) || !strings.Contains(string(rawHitl), `"deploy fixes"`) {
+		t.Fatalf("GET /v1/assistant/hitl failed: %d %s", stHitl, string(rawHitl))
+	}
+
+	// 3. Revoke via DELETE /v1/assistant/channels/general/auth-grant.
+	stDel, _, _ := doRawReq(t, srv.URL+"/v1/assistant/channels/general/auth-grant", http.MethodDelete, "", nil, "")
+	if stDel != http.StatusOK {
+		t.Fatalf("DELETE auth-grant failed: %d", stDel)
+	}
+	_, _, rawMsgsAfter := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general", http.MethodGet, "", nil, "")
+	if strings.Contains(string(rawMsgsAfter), `"deploy fixes"`) {
+		t.Fatalf("expected auth_grant revoked from /v1/assistant/messages, got %s", string(rawMsgsAfter))
+	}
+}

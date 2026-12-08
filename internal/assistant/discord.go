@@ -1543,35 +1543,41 @@ func buildApprovalDiscordPayload(apr Approval, deepLink string) map[string]any {
 		{"name": "Risk", "value": cmp.Or(apr.RiskLevel, "write"), "inline": true},
 	}
 	var buttons []map[string]any
-	if apr.ToolName == "host_exec" {
+	if apr.RiskLevel == "hitl_policy" {
 		buttons = []map[string]any{
-			{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
-			{"type": 2, "style": 1, "label": "Allow 30m", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeTTL30m},
-			{"type": 2, "style": 1, "label": "Allow session", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeSession},
+			{"type": 2, "style": 3, "label": "Confirm", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
 			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
-		}
-		if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
-			perm := "read-only"
-			if meta.Writable {
-				perm = "writable"
-			}
-			fields = append(fields,
-				map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true},
-			)
-			if meta.Purpose != "" {
-				fields = append(fields, map[string]any{"name": "Purpose", "value": truncateText(meta.Purpose, 200), "inline": false})
-			}
-			if meta.CommandPreview != "" {
-				fields = append(fields, map[string]any{"name": "Command", "value": "`" + truncateText(meta.CommandPreview, 180) + "`", "inline": false})
-			}
-			if meta.JevLabel != "" {
-				fields = append(fields, map[string]any{"name": "jev Verdict", "value": meta.JevLabel, "inline": true})
-			}
 		}
 	} else {
+		scopeBtn := map[string]any{"type": 2, "style": 1, "label": "Allow session", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeSession}
+		if apr.TopicID != "" {
+			scopeBtn = map[string]any{"type": 2, "style": 1, "label": "Allow topic", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeTopic}
+		}
 		buttons = []map[string]any{
-			{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID},
+			{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
+			{"type": 2, "style": 1, "label": "Allow 30m", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeTTL30m},
+			scopeBtn,
 			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
+		}
+		if apr.ToolName == "host_exec" {
+			if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
+				perm := "read-only"
+				if meta.Writable {
+					perm = "writable"
+				}
+				fields = append(fields,
+					map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true},
+				)
+				if meta.Purpose != "" {
+					fields = append(fields, map[string]any{"name": "Purpose", "value": truncateText(meta.Purpose, 200), "inline": false})
+				}
+				if meta.CommandPreview != "" {
+					fields = append(fields, map[string]any{"name": "Command", "value": "`" + truncateText(meta.CommandPreview, 180) + "`", "inline": false})
+				}
+				if meta.JevLabel != "" {
+					fields = append(fields, map[string]any{"name": "jev Verdict", "value": meta.JevLabel, "inline": true})
+				}
+			}
 		}
 	}
 	if deepLink != "" {
