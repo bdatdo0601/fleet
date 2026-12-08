@@ -182,13 +182,27 @@ var staticStage0Routes = map[string]string{
 	"mcp.restarted":          routeEventsOnly,
 }
 
-func decideAgentWatchStage0Route(ev events.Event, targetChannel string) (string, string) {
+func decideAgentWatchStage0Route(cfg EventsConfig, ev events.Event, targetChannel string) (string, string) {
 	newState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
 	closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
-	if newState == "note" || newState == "waiting_process" || (newState == "closed" && closeReason == "stale_timeout") {
+	if newState == "note" || (newState == "closed" && closeReason == "stale_timeout") {
+		return routeEventsOnly, "events"
+	}
+	if !boolVal(ev.Payload["explicit_watch"]) && !agentNotifyStateEnabled(cfg.Proactive, newState) {
 		return routeEventsOnly, "events"
 	}
 	return routeWakeOps, targetChannel
+}
+
+func decideAgentTransitionStage0Route(cfg EventsConfig, ev events.Event, targetChannel string) (string, string) {
+	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
+	if newState != "" && !agentNotifyStateEnabled(cfg.Proactive, newState) {
+		return routeEventsOnly, "events"
+	}
+	if ev.Severity == "info" && proactiveEnabled(cfg) && isActionableAgentCompletion(cfg.Proactive, ev) {
+		return routeBatch, targetChannel
+	}
+	return routeBySeverity(ev.Severity, false)
 }
 
 func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel string) {
@@ -209,7 +223,7 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		}
 		return routeOpsNotify, "fleet-ops"
 	case "agent.watch":
-		return decideAgentWatchStage0Route(ev, targetChannel)
+		return decideAgentWatchStage0Route(cfg, ev, targetChannel)
 	case "agent.handoff":
 		return routeWakeOps, targetChannel
 	case "usage.threshold":
@@ -223,10 +237,7 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 		}
 		return routeEventsOnly, "events"
 	case "agent.transition":
-		if ev.Severity == "info" && proactiveEnabled(cfg) && isActionableAgentCompletion(ev) {
-			return routeBatch, targetChannel
-		}
-		return routeBySeverity(ev.Severity, false)
+		return decideAgentTransitionStage0Route(cfg, ev, targetChannel)
 	default:
 		if ev.Severity == "critical" {
 			return routeEscalateGeneral, "general"

@@ -572,13 +572,24 @@ func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http
 			}
 			watcherSess = resolved
 		}
+		watchEvents := raw.Events
+		var explicitPtr *bool
+		if raw.Channel != "" && core.IsAdmin(c) && len(watchEvents) == 0 && fleet.Assistant != nil {
+			f := false
+			explicitPtr = &f
+			watchEvents = fleet.Assistant.ConfigView().Events.Proactive.AgentNotifyStates
+			if len(watchEvents) == 0 {
+				watchEvents = []string{"note"}
+			}
+		}
 		watch, err := fleet.Agents.CreateWatch(agents.CreateWatchParams{
 			WatcherDevice:  watcherDev,
 			WatcherSession: watcherSess,
 			Target:         raw.Target,
 			TargetDevice:   raw.TargetDevice,
 			TargetName:     raw.TargetName,
-			Events:         raw.Events,
+			Events:         watchEvents,
+			ExplicitEvents: explicitPtr,
 			Once:           raw.Once,
 			AllowPending:   raw.AllowPending,
 			RestrictDevice: watchRestrictDevice(c),

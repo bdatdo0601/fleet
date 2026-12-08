@@ -339,7 +339,7 @@ var Tools = []ToolDef{
 				"target":          {Type: "string", Description: "Target session name, device/name, or session_id."},
 				"target_device":   {Type: "string", Description: "Optional target device name for pending watch."},
 				"target_name":     {Type: "string", Description: "Optional target session name for pending watch."},
-				"events":          {Type: "array", Items: map[string]string{"type": "string"}, Description: "States to watch (default: idle, waiting_permission, waiting_question, closed)."},
+				"events":          {Type: "array", Items: map[string]string{"type": "string"}, Description: "States to watch (default: idle, waiting_permission, waiting_question)."},
 				"once":            {Type: "boolean", Description: "Remove watch automatically after first trigger."},
 				"allow_pending":   {Type: "boolean", Description: "Allow watching a session name before it starts reporting."},
 				"include_current": {Type: "boolean", Description: "For action='wait', match immediately if current state already qualifies."},

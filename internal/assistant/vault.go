@@ -256,7 +256,7 @@ Know these before calling ` + "`host_exec`" + `:
 - Keep scope minimal and ask for a concise summary of what changed.
 
 ### After Completion & Cleanup
-- When the watch wakes you on ` + "`idle`" + `/` + "`closed`" + `, call ` + "`fleet_session_artifacts(kind=\"transcript\", final_only=true)`" + ` (or ` + "`fleet_inspect_agent`" + `) if you need the full untruncated report.
+- When the watch wakes you on ` + "`idle`" + `, call ` + "`fleet_session_artifacts(kind=\"transcript\", final_only=true)`" + ` (or ` + "`fleet_inspect_agent`" + `) if you need the full untruncated report.
 - For newly installed or upgraded stdio MCP binaries, ` + "`MCPManager`" + ` automatically searches ` + "`/opt/homebrew/bin`" + `, ` + "`~/.local/bin`" + `, and common Node/Python shims — call ` + "`mcp_restart`" + ` (for an already-configured server to pick up new capabilities), ` + "`mcp_test`" + `, or ` + "`mcp_configure`" + ` directly without restarting ` + "`fleet serve`" + `.
 - Once the work is verified and no follow-up is needed, clean up the spawned session via ` + "`fleet_kill_agent`" + ` (requires user approval).
 

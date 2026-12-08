@@ -203,19 +203,23 @@ type MCPServerConfig struct {
 
 // EventProactiveConfig controls the 3-lane batched event router, salience threshold, and wake/ping budgets.
 type EventProactiveConfig struct {
-	Enabled              *bool              `json:"enabled,omitempty"`
-	BatchDebounceSeconds int                `json:"batch_debounce_seconds,omitempty"`
-	AgentDebounceSeconds int                `json:"agent_debounce_seconds,omitempty"`
-	BatchMaxWaitMinutes  int                `json:"batch_max_wait_minutes,omitempty"`
-	SalienceThreshold    float64            `json:"salience_threshold,omitempty"`
-	ImmediateDebounceSec int                `json:"immediate_debounce_seconds,omitempty"`
-	MaxWakesPerHour      int                `json:"max_wakes_per_hour,omitempty"`
-	MaxGeneralPingsHour  int                `json:"max_general_pings_per_hour,omitempty"`
-	DigestEnabled        *bool              `json:"digest_enabled,omitempty"`
-	DigestTimes          []string           `json:"digest_times,omitempty"`
-	DigestPing           *bool              `json:"digest_ping,omitempty"`
-	TriageNotes          string             `json:"triage_notes,omitempty"`
-	SalienceWeights      map[string]float64 `json:"salience_weights,omitempty"`
+	Enabled              *bool    `json:"enabled,omitempty"`
+	BatchDebounceSeconds int      `json:"batch_debounce_seconds,omitempty"`
+	AgentDebounceSeconds int      `json:"agent_debounce_seconds,omitempty"`
+	BatchMaxWaitMinutes  int      `json:"batch_max_wait_minutes,omitempty"`
+	SalienceThreshold    float64  `json:"salience_threshold,omitempty"`
+	ImmediateDebounceSec int      `json:"immediate_debounce_seconds,omitempty"`
+	MaxWakesPerHour      int      `json:"max_wakes_per_hour,omitempty"`
+	MaxGeneralPingsHour  int      `json:"max_general_pings_per_hour,omitempty"`
+	DigestEnabled        *bool    `json:"digest_enabled,omitempty"`
+	DigestTimes          []string `json:"digest_times,omitempty"`
+	DigestPing           *bool    `json:"digest_ping,omitempty"`
+	TriageNotes          string   `json:"triage_notes,omitempty"`
+	// AgentNotifyStates lists agent.transition target states that wake chat/triage by default
+	// (valid: working, idle, waiting_permission, waiting_question, waiting_process, closed;
+	// default: idle, waiting_permission, waiting_question).
+	AgentNotifyStates []string           `json:"agent_notify_states"`
+	SalienceWeights   map[string]float64 `json:"salience_weights,omitempty"`
 }
 
 // InboxSourceConfig configures one push webhook source received via AWS HTTP API v2 -> SQS.
@@ -608,6 +612,50 @@ func ValidateExposure(raw, label string) error {
 	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices), http.StatusBadRequest)
 }
 
+var validAgentNotifyStates = []string{
+	"working",
+	"idle",
+	"waiting_permission",
+	"waiting_question",
+	"waiting_process",
+	"closed",
+}
+
+func defaultAgentNotifyStates() []string {
+	return []string{"idle", "waiting_permission", "waiting_question"}
+}
+
+func normalizeAgentNotifyStates(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, s := range raw {
+		clean := strings.ToLower(strings.TrimSpace(s))
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+func agentNotifyStateEnabled(p EventProactiveConfig, state string) bool {
+	clean := strings.ToLower(strings.TrimSpace(state))
+	if clean == "" {
+		return false
+	}
+	states := p.AgentNotifyStates
+	if states == nil {
+		states = defaultAgentNotifyStates()
+	}
+	for _, st := range states {
+		if strings.EqualFold(strings.TrimSpace(st), clean) {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultProactiveDigestTimes() []string {
 	return []string{"08:30", "17:30"}
 }
@@ -629,6 +677,7 @@ func DefaultEventProactiveConfig() EventProactiveConfig {
 		DigestEnabled:        &digest,
 		DigestTimes:          defaultProactiveDigestTimes(),
 		DigestPing:           &digestPing,
+		AgentNotifyStates:    defaultAgentNotifyStates(),
 	}
 }
 
@@ -730,6 +779,11 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 		p.DigestTimes = defaultProactiveDigestTimes()
 	} else if len(p.DigestTimes) > 0 {
 		p.DigestTimes = normalizeStringList(p.DigestTimes)
+	}
+	if p.AgentNotifyStates == nil {
+		p.AgentNotifyStates = defaultAgentNotifyStates()
+	} else {
+		p.AgentNotifyStates = normalizeAgentNotifyStates(p.AgentNotifyStates)
 	}
 	if p.BatchDebounceSeconds <= 0 {
 		p.BatchDebounceSeconds = def.BatchDebounceSeconds
@@ -879,6 +933,9 @@ func copyEventsConfig(e EventsConfig) EventsConfig {
 	if cp.Proactive.DigestTimes != nil {
 		cp.Proactive.DigestTimes = slices.Clone(cp.Proactive.DigestTimes)
 	}
+	if cp.Proactive.AgentNotifyStates != nil {
+		cp.Proactive.AgentNotifyStates = slices.Clone(cp.Proactive.AgentNotifyStates)
+	}
 	if len(cp.Proactive.SalienceWeights) > 0 {
 		cp.Proactive.SalienceWeights = maps.Clone(cp.Proactive.SalienceWeights)
 	}
@@ -988,6 +1045,28 @@ func validateEventInboxConfig(in EventInboxConfig) error {
 	return nil
 }
 
+func validateEventProactiveConfig(p EventProactiveConfig) error {
+	for k, w := range p.SalienceWeights {
+		if math.IsNaN(w) || math.IsInf(w, 0) || w < 0 || w > 100 {
+			return newErr(fmt.Sprintf("events.proactive.salience_weights[%q] must be between 0 and 100", k), http.StatusBadRequest)
+		}
+	}
+	if p.SalienceThreshold < 0.1 || p.SalienceThreshold > 100 {
+		return newErr("events.proactive.salience_threshold must be between 0.1 and 100", http.StatusBadRequest)
+	}
+	for _, slot := range p.DigestTimes {
+		if _, ok := parseHHMM(slot); !ok {
+			return newErr(fmt.Sprintf("events.proactive.digest_times entry %q must be HH:MM (00:00-23:59)", slot), http.StatusBadRequest)
+		}
+	}
+	for _, st := range p.AgentNotifyStates {
+		if !slices.Contains(validAgentNotifyStates, st) {
+			return newErr(fmt.Sprintf("events.proactive.agent_notify_states invalid state %q (expected %s)", st, strings.Join(validAgentNotifyStates, ", ")), http.StatusBadRequest)
+		}
+	}
+	return nil
+}
+
 // ValidateEventsConfig validates EventsConfig fields.
 func ValidateEventsConfig(e EventsConfig) error {
 	if e.Proactive.AgentDebounceSeconds < 0 || e.Proactive.AgentDebounceSeconds > 600 {
@@ -1012,18 +1091,8 @@ func ValidateEventsConfig(e EventsConfig) error {
 			return newErr(fmt.Sprintf("events.routes[%q] invalid action %q (expected events_only, ops_notify, batch, triage, wake_ops, or escalate_general)", evType, route), http.StatusBadRequest)
 		}
 	}
-	for k, w := range e.Proactive.SalienceWeights {
-		if math.IsNaN(w) || math.IsInf(w, 0) || w < 0 || w > 100 {
-			return newErr(fmt.Sprintf("events.proactive.salience_weights[%q] must be between 0 and 100", k), http.StatusBadRequest)
-		}
-	}
-	if e.Proactive.SalienceThreshold < 0.1 || e.Proactive.SalienceThreshold > 100 {
-		return newErr("events.proactive.salience_threshold must be between 0.1 and 100", http.StatusBadRequest)
-	}
-	for _, slot := range e.Proactive.DigestTimes {
-		if _, ok := parseHHMM(slot); !ok {
-			return newErr(fmt.Sprintf("events.proactive.digest_times entry %q must be HH:MM (00:00-23:59)", slot), http.StatusBadRequest)
-		}
+	if err := validateEventProactiveConfig(e.Proactive); err != nil {
+		return err
 	}
 	if err := validateAlertingConfig(e.Alerting); err != nil {
 		return err

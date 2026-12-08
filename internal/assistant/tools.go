@@ -58,26 +58,28 @@ type LighthouseWorkerStatus struct {
 
 // AgentWatchRequest describes a watch subscription created by the assistant.
 type AgentWatchRequest struct {
-	ChannelID   string   `json:"channel_id"`
-	TopicID     string   `json:"topic_id,omitempty"`
-	Target      string   `json:"target"`
-	Events      []string `json:"events,omitempty"`
-	Once        bool     `json:"once,omitempty"`
-	PendingOnly bool     `json:"pending_only,omitempty"`
+	ChannelID      string   `json:"channel_id"`
+	TopicID        string   `json:"topic_id,omitempty"`
+	Target         string   `json:"target"`
+	Events         []string `json:"events,omitempty"`
+	ExplicitEvents *bool    `json:"explicit_events,omitempty"`
+	Once           bool     `json:"once,omitempty"`
+	PendingOnly    bool     `json:"pending_only,omitempty"`
 }
 
 // AgentWatchInfo summarizes an active watch owned by an assistant channel.
 type AgentWatchInfo struct {
-	ID            string   `json:"id"`
-	ChannelID     string   `json:"channel_id"`
-	TopicID       string   `json:"topic_id,omitempty"`
-	TargetSession string   `json:"target_session,omitempty"`
-	TargetDevice  string   `json:"target_device,omitempty"`
-	TargetName    string   `json:"target_name,omitempty"`
-	Events        []string `json:"events"`
-	Once          bool     `json:"once"`
-	CreatedAt     string   `json:"created_at"`
-	UpdatedAt     string   `json:"updated_at"`
+	ID             string   `json:"id"`
+	ChannelID      string   `json:"channel_id"`
+	TopicID        string   `json:"topic_id,omitempty"`
+	TargetSession  string   `json:"target_session,omitempty"`
+	TargetDevice   string   `json:"target_device,omitempty"`
+	TargetName     string   `json:"target_name,omitempty"`
+	Events         []string `json:"events"`
+	ExplicitEvents bool     `json:"explicit_events,omitempty"`
+	Once           bool     `json:"once"`
+	CreatedAt      string   `json:"created_at"`
+	UpdatedAt      string   `json:"updated_at"`
 }
 
 // AgentTranscriptRequest describes a full agent transcript fetch request from the assistant.
@@ -355,11 +357,11 @@ func fleetAgentToolSpecs() []ToolSpec {
 		makeToolSpec("fleet_watch_agent", "Subscribe, list, or delete an authoritative Fleet agent state watch that wakes this channel on transitions.", schemaObj(map[string]any{
 			"action":   strProp("create, list, or delete (default create)"),
 			"target":   strProp("Target session ID or device/name (required for create)"),
-			"events":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "States to watch (default [idle, waiting_permission, waiting_question, closed])"},
+			"events":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "States to watch (defaults to events.proactive.agent_notify_states, initially [idle, waiting_permission, waiting_question]; explicit list overrides for this watch)"},
 			"once":     boolProp("Automatically remove watch after firing once"),
 			"watch_id": strProp("Watch ID or target to delete"),
 		})),
-		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an online Mac node (`fleet node`); spawned sessions automatically wake you on blockers, completion, milestone notes, or close (approval-gated). Check fleet_providers and fleet_list_agents first to reuse existing sessions or pick the best provider/backend (`auto`, `app`, `rex`, `tmux`). Never silently substitute a different device when the user explicitly named one that is not in fleet_providers — ask them to confirm first. Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
+		makeToolSpec("fleet_spawn_agent", "Spawn a Claude, Codex, or Antigravity session on an online Mac node (`fleet node`); spawned sessions automatically wake you on blockers, completion, or milestone notes (approval-gated). Check fleet_providers and fleet_list_agents first to reuse existing sessions or pick the best provider/backend (`auto`, `app`, `rex`, `tmux`). Never silently substitute a different device when the user explicitly named one that is not in fleet_providers — ask them to confirm first. Target workstation Macs (e.g. laptop, office) for software repo coding, PRs, or remote-Mac tasks. Target the lighthouse device ONLY for host ops outside Seatbelt host_access (installing/upgrading brew/uv/node/python packages, LaunchAgent/service fixes, stdio MCP binary setup; defaults to agy, always requires explicit approval; read skill_read(\"lighthouse-self-config\") first). Do NOT spawn for assistant config/models (use assistant_config_update), MCP config (use mcp_configure), quick lighthouse log/file reads or small mount edits (use host_*), or document/data tasks (use sandbox_*).", schemaObj(map[string]any{
 			"harness": strProp("agy | claude | codex (defaults to agy when targeting the lighthouse unless another harness is specified)"), "device": strProp("Optional target Mac (e.g. laptop, office)"),
 			"backend":   strProp("Optional backend: auto (default), app (agy desktop), rex, or tmux"),
 			"repo_path": strProp("Optional path (~/path, absolute path, or workspace subpath) for an existing repo; omit for standalone/new tasks unrelated to an existing repo so Fleet creates a dedicated folder ~/workspace/<session_name> on the target Mac (or uses ~ on the lighthouse) — never reuse an unrelated repo path"), "prompt": strProp("Task prompt for the spawned coding agent"),
@@ -2278,12 +2280,16 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 	if res.TargetDevice != "" && res.SessionName != "" {
 		watchTarget = res.TargetDevice + "/" + res.SessionName
 	}
+	notifyStates := normalizeEventProactiveConfig(e.Config().Events.Proactive).AgentNotifyStates
+	watchEvents := append(slices.Clone(notifyStates), "note")
+	explicitFalse := false
 	watch, wErr := e.deps.WatchAgent(AgentWatchRequest{
-		ChannelID:   tctx.ChannelID,
-		TopicID:     tctx.TopicID,
-		Target:      watchTarget,
-		Events:      []string{"idle", "waiting_permission", "waiting_question", "note", "closed"},
-		PendingOnly: true,
+		ChannelID:      tctx.ChannelID,
+		TopicID:        tctx.TopicID,
+		Target:         watchTarget,
+		Events:         watchEvents,
+		ExplicitEvents: &explicitFalse,
+		PendingOnly:    true,
 	})
 	if wErr == nil {
 		e.publishEvent(StreamEvent{Type: "watch_created", ChannelID: tctx.ChannelID, Data: watch})
@@ -2352,12 +2358,24 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 		if target == "" {
 			return nil, newErr("target is required for watch creation", http.StatusBadRequest)
 		}
+		rawEvents := strSliceArg(args, "events")
+		explicit := len(rawEvents) > 0
+		watchEvents := rawEvents
+		if !explicit {
+			notifyStates := normalizeEventProactiveConfig(e.Config().Events.Proactive).AgentNotifyStates
+			if len(notifyStates) > 0 {
+				watchEvents = slices.Clone(notifyStates)
+			} else {
+				watchEvents = []string{"note"}
+			}
+		}
 		return e.deps.WatchAgent(AgentWatchRequest{
-			ChannelID: chID,
-			TopicID:   tctx.TopicID,
-			Target:    target,
-			Events:    strSliceArg(args, "events"),
-			Once:      boolArg(args, "once"),
+			ChannelID:      chID,
+			TopicID:        tctx.TopicID,
+			Target:         target,
+			Events:         watchEvents,
+			ExplicitEvents: &explicit,
+			Once:           boolArg(args, "once"),
 		})
 	default:
 		return nil, newErr(fmt.Sprintf("unsupported fleet_watch_agent action %q", action), http.StatusBadRequest)

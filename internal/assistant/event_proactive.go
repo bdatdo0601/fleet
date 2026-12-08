@@ -96,22 +96,29 @@ func proactiveEnabled(cfg EventsConfig) bool {
 	return *cfg.Proactive.Enabled
 }
 
-func isActionableAgentCompletion(ev events.Event) bool {
+func isActionableAgentCompletion(cfg EventProactiveConfig, ev events.Event) bool {
 	if !strings.EqualFold(strings.TrimSpace(ev.Type), "agent.transition") || ev.Source == "assistant_sweep" {
 		return false
 	}
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	oldState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
 	closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
+	if !agentNotifyStateEnabled(cfg, newState) {
+		return false
+	}
 	switch newState {
-	case "idle":
-		if oldState == "idle" {
+	case "idle", "working", "waiting_process":
+		if oldState == newState {
 			return false
 		}
 	case "closed":
 		if closeReason == "stale_timeout" {
 			return false
 		}
+	case "waiting_permission", "waiting_question":
+		// Waiting states wake immediately via agent.watch or after dwell via assistant_sweep,
+		// rather than entering the Lane-2 completion batch.
+		return false
 	default:
 		return false
 	}
@@ -135,7 +142,7 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 		return 0.0
 	}
 	if evType == "agent.transition" {
-		if isActionableAgentCompletion(ev) {
+		if isActionableAgentCompletion(cfg, ev) {
 			return 5.0
 		}
 		return 0.0
@@ -397,8 +404,10 @@ func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev eve
 	return false
 }
 
-func batchHasActionableAgentCompletion(batch []events.Event) bool {
-	return slices.ContainsFunc(batch, isActionableAgentCompletion)
+func batchHasActionableAgentCompletion(cfg EventProactiveConfig, batch []events.Event) bool {
+	return slices.ContainsFunc(batch, func(ev events.Event) bool {
+		return isActionableAgentCompletion(cfg, ev)
+	})
 }
 
 func batchIsOnlyInfoAgentCompletions(batch []events.Event) bool {
@@ -489,7 +498,7 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 		return false
 	}
 	debounce := time.Duration(max(pCfg.BatchDebounceSeconds, 1)) * time.Second
-	if batchHasActionableAgentCompletion(e.pendingBatch) {
+	if batchHasActionableAgentCompletion(pCfg, e.pendingBatch) {
 		agentDeb := time.Duration(max(pCfg.AgentDebounceSeconds, 1)) * time.Second
 		if agentDeb < debounce {
 			debounce = agentDeb

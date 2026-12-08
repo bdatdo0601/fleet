@@ -352,9 +352,32 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
   const embedKeepAliveIn = el("input", { type: "text", value: embedCfg.keep_alive || "", placeholder: "5m" });
 
   const evCfg = cfg.events || {};
+  const evProactiveCfg = evCfg.proactive || {};
   const evAlertCfg = evCfg.alerting || {};
   const evDefaultPolicy = evAlertCfg.default_policy || {};
   const evEnabledChk = el("input", { type: "checkbox", checked: evCfg.enabled !== false });
+  const evAgentNotifySelected = new Set(
+    Array.isArray(evProactiveCfg.agent_notify_states)
+      ? evProactiveCfg.agent_notify_states.map((s) => String(s).trim().toLowerCase())
+      : ["idle", "waiting_permission", "waiting_question"],
+  );
+  const evAgentNotifyOptions = [
+    { value: "idle", label: "Idle (turn completed)" },
+    { value: "waiting_permission", label: "Waiting Permission" },
+    { value: "waiting_question", label: "Waiting Question" },
+    { value: "working", label: "Working" },
+    { value: "waiting_process", label: "Waiting Process (background)" },
+    { value: "closed", label: "Closed" },
+  ];
+  const evAgentNotifyChecks = evAgentNotifyOptions.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+    chk: el("input", {
+      type: "checkbox",
+      checked: evAgentNotifySelected.has(opt.value),
+      dataset: { agentNotifyState: opt.value },
+    }),
+  }));
   const evDefaultPingSel = el(
     "select",
     null,
@@ -760,6 +783,22 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         field("Timezone (Local, UTC, IANA)", evTZIn),
         field("Waiting Dwell Alert (mins)", evDwellIn),
         field("Escalation Cooldown (mins)", evCooldownIn),
+      ),
+      field(
+        "Agent Transition Notifications",
+        el(
+          "div",
+          { className: "stack-sm" },
+          el(
+            "div",
+            { className: "grid-2" },
+            ...evAgentNotifyChecks.map((item) => el("label", { className: "check-row" }, item.chk, el("span", { text: item.label }))),
+          ),
+          el("div", {
+            className: "small muted",
+            text: "Actionable states for proactive triage and default watches. Explicit per-session watches override this list.",
+          }),
+        ),
       ),
       el(
         "div",
@@ -1192,6 +1231,10 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
           timezone: evTZIn.value.trim() || "Local",
           waiting_dwell_minutes: Math.max(1, Number.parseInt(evDwellIn.value || "2", 10) || 2),
           escalation_cooldown_minutes: Math.max(1, Number.parseInt(evCooldownIn.value || "30", 10) || 30),
+          proactive: {
+            ...evProactiveCfg,
+            agent_notify_states: evAgentNotifyChecks.filter((item) => item.chk.checked).map((item) => item.value),
+          },
           alerting: {
             ...evAlertCfg,
             smart_ping_gate: evSmartPingChk.checked,
