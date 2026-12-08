@@ -32,7 +32,7 @@ type edgeAuthInfo struct {
 	token  string
 }
 
-func newEdgeTokenLoader(stateDir string) func() string {
+func newCachedTokenLoader(readFn func() (string, error)) func() string {
 	var mu sync.Mutex
 	var cachedTok string
 	var tokenChecked time.Time
@@ -43,13 +43,36 @@ func newEdgeTokenLoader(stateDir string) func() string {
 			return cachedTok
 		}
 		tokenChecked = time.Now()
-		if tok, err := ReadEdgeToken(stateDir); err == nil {
+		if tok, err := readFn(); err == nil {
 			cachedTok = tok
 		} else {
 			cachedTok = ""
 		}
 		return cachedTok
 	}
+}
+
+func newEdgeTokenLoader(stateDir string) func() string {
+	return newCachedTokenLoader(func() (string, error) {
+		return ReadEdgeToken(stateDir)
+	})
+}
+
+func newAdminTokenLoader(stateDir string) func() string {
+	return newCachedTokenLoader(func() (string, error) {
+		if strings.TrimSpace(stateDir) == "" {
+			return "", os.ErrNotExist
+		}
+		raw, err := os.ReadFile(paths.AdminTokenPath(stateDir))
+		if err != nil {
+			return "", err
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", os.ErrNotExist
+		}
+		return tok, nil
+	})
 }
 
 type fileStamp struct {
@@ -196,9 +219,10 @@ func dnsBackoffDuration(failCount int) time.Duration {
 }
 
 type cachedRecordProvider struct {
-	endpoint   string
-	httpClient *http.Client
-	loadToken  func() string
+	endpoint       string
+	httpClient     *http.Client
+	loadToken      func() string
+	loadAdminToken func() string
 
 	mu          sync.Mutex
 	cached      DNSSnapshot
@@ -248,6 +272,11 @@ func (p *cachedRecordProvider) fetchOnce(ctx context.Context) (DNSSnapshot, erro
 	if tok := p.loadToken(); tok != "" {
 		req.Header.Set(HeaderEdgeToken, tok)
 		req.Header.Set(HeaderClientIP, "127.0.0.1")
+	}
+	if p.loadAdminToken != nil {
+		if adminTok := p.loadAdminToken(); adminTok != "" {
+			req.Header.Set("X-Fleet-Admin-Token", adminTok)
+		}
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -316,9 +345,10 @@ func NewCachedRecordProvider(upstreamURL, stateDir string, httpClient *http.Clie
 		httpClient = &http.Client{Timeout: 3 * time.Second}
 	}
 	p := &cachedRecordProvider{
-		endpoint:   strings.TrimRight(upstreamURL, "/") + "/v1/dns/records",
-		httpClient: httpClient,
-		loadToken:  newEdgeTokenLoader(stateDir),
+		endpoint:       strings.TrimRight(upstreamURL, "/") + "/v1/dns/records",
+		httpClient:     httpClient,
+		loadToken:      newEdgeTokenLoader(stateDir),
+		loadAdminToken: newAdminTokenLoader(stateDir),
 	}
 	return p.get
 }
