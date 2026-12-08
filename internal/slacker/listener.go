@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -172,6 +173,7 @@ func defaultSpawnFunc(apiBase string) SpawnFunc {
 			return 0, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		client.AttachLocalAdminToken(req)
 		resp, err := hc.Do(req)
 		if err != nil {
 			return 0, err
@@ -332,6 +334,7 @@ func defaultFetchTrackedFunc(apiBase string) func(ctx context.Context) ([]Tracke
 		if err != nil {
 			return nil, err
 		}
+		client.AttachLocalAdminToken(req)
 		resp, err := hc.Do(req)
 		if err != nil {
 			return nil, err
@@ -364,6 +367,7 @@ func defaultEventPublishFunc(apiBase string) EventPublishFunc {
 			return 0, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		client.AttachLocalAdminToken(req)
 		resp, err := hc.Do(req)
 		if err != nil {
 			return 0, err

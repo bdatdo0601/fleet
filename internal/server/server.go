@@ -324,7 +324,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
 				return
 			}
-			if fleet.AdminToken != "" && strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/auth/local" {
+			if fleet.AdminToken != "" && strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/auth/local" && !isBootstrapMeshRoute(r) {
 				if isLocal || peerIP == paths.LighthouseIP || caller.Kind == "lighthouse" {
 					if !validAdminRequestToken(r, fleet.AdminToken) {
 						writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or invalid admin token"})
