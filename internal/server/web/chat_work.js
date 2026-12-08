@@ -297,10 +297,12 @@ export function renderToolStepItem(step, { running = false, elapsedText = "", is
     return null;
   }
   const status = String(step.status || "ok");
+  const isInner = Boolean(step.inner);
   const argsPreview = String(step.args_preview || "").trim();
   const outputPreview = String(step.output_preview || "").trim();
   const errText = String(step.error || "").trim();
   const durLabel = running ? elapsedText : Number(step.duration_ms) > 0 ? formatToolDuration(step.duration_ms) : "";
+  const innerTag = isInner ? el("span", { className: "tool-step-inner-tag mono", text: "inner" }) : null;
 
   const durEl = running || durLabel
     ? el("span", { className: "tool-step-dur mono muted", text: durLabel })
@@ -313,7 +315,7 @@ export function renderToolStepItem(step, { running = false, elapsedText = "", is
   if (!hasDrawer) {
     return el(
       "div",
-      { className: `tool-step-entry${running ? " is-running" : ""}` },
+      { className: `tool-step-entry${running ? " is-running" : ""}${isInner ? " is-inner" : ""}` },
       el(
         "div",
         { className: `tool-step-row${running ? " is-running" : ""}` },
@@ -322,6 +324,7 @@ export function renderToolStepItem(step, { running = false, elapsedText = "", is
         step.summary
           ? el("span", { className: "tool-step-summary muted", text: step.summary, title: step.summary })
           : el("span", { className: "tool-step-summary" }),
+        innerTag,
         durEl,
       ),
       errText ? el("div", { className: "tool-step-error small", text: errText }) : null,
@@ -336,6 +339,7 @@ export function renderToolStepItem(step, { running = false, elapsedText = "", is
     step.summary
       ? el("span", { className: "tool-step-summary muted", text: step.summary, title: step.summary })
       : el("span", { className: "tool-step-summary" }),
+    innerTag,
     durEl,
     iconOrGlyph(["M9 18l6-6-6-6"], "tool-step-chevron"),
   );
@@ -371,12 +375,12 @@ export function renderToolStepItem(step, { running = false, elapsedText = "", is
   if (errText) {
     return el(
       "div",
-      { className: "tool-step-entry" },
+      { className: `tool-step-entry${isInner ? " is-inner" : ""}` },
       details,
       el("div", { className: "tool-step-error small", text: errText }),
     );
   }
-  return el("div", { className: "tool-step-entry" }, details);
+  return el("div", { className: `tool-step-entry${isInner ? " is-inner" : ""}` }, details);
 }
 
 /**
@@ -387,6 +391,8 @@ export function renderWorkTimeline({
   activeTools = [],
   sandboxRuns = [],
   renderSandboxRun = null,
+  toolCalls = null,
+  innerToolCalls = null,
   reasoning = "",
   notes = [],
   isLive = false,
@@ -425,16 +431,45 @@ export function renderWorkTimeline({
   }
   const durLabel = !isLive && totalMs > 0 ? formatToolDuration(totalMs) : "";
 
+  const topSteps = visSteps.filter((s) => !s.inner);
+  const innerSteps = visSteps.filter((s) => Boolean(s.inner));
+  const topCount = showTools && typeof toolCalls === "number" && toolCalls >= 0 ? toolCalls : topSteps.length;
+  const innerFromRuns = visSandboxRuns.reduce((acc, r) => acc + Number((r.data && r.data.tool_calls) || 0), 0);
+  const innerCount = showTools
+    ? typeof innerToolCalls === "number" && innerToolCalls >= 0
+      ? innerToolCalls
+      : innerSteps.length > 0
+        ? innerSteps.length
+        : topCount === 0
+          ? innerFromRuns
+          : 0
+    : 0;
+
   let summaryText = title;
   if (!summaryText) {
     if (isLive) {
       summaryText = headline || summarizeToolSteps(visSteps, visActive) || (visReasoning ? "Thinking…" : "Working…");
-    } else if (visSteps.length > 0) {
-      const semantic = summarizeToolSteps(visSteps);
-      const countLabel = `${visSteps.length} tool${visSteps.length === 1 ? "" : "s"}`;
-      summaryText = semantic ? `${semantic} · ${countLabel}` : `${countLabel} used`;
+    } else if (topCount > 0 || visSteps.length > 0) {
+      if (innerCount > 0 || visSandboxRuns.length > 0) {
+        const parts = [];
+        if (topCount > 0) {
+          parts.push(`${topCount} tool${topCount === 1 ? "" : "s"}`);
+        }
+        if (visSandboxRuns.length > 0) {
+          parts.push(`${visSandboxRuns.length} sandbox run${visSandboxRuns.length === 1 ? "" : "s"}`);
+        }
+        if (innerCount > 0) {
+          parts.push(`${innerCount} inner call${innerCount === 1 ? "" : "s"}`);
+        }
+        summaryText = parts.join(" · ");
+      } else {
+        const semantic = summarizeToolSteps(topSteps);
+        const countLabel = `${topCount} tool${topCount === 1 ? "" : "s"}`;
+        summaryText = semantic ? `${semantic} · ${countLabel}` : `${countLabel} used`;
+      }
     } else if (visSandboxRuns.length > 0) {
-      summaryText = summarizeSandboxRuns(visSandboxRuns);
+      const base = summarizeSandboxRuns(visSandboxRuns);
+      summaryText = innerCount > 0 ? `${base} · ${innerCount} inner call${innerCount === 1 ? "" : "s"}` : base;
     } else {
       summaryText = "Thought process";
     }

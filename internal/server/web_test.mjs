@@ -5305,3 +5305,147 @@ test("view modules (usage.js, overview.js, devices.js, system.js, slacker.js) re
     }
   });
 });
+
+test("tool call accounting separates top-level tools from inner bridge calls in timeline, widgets, and stream", async () => {
+  const now = Date.parse("2026-12-08T16:00:05Z");
+  assert.equal(
+    formatActivityHeadline(
+      {
+        phase: "streaming",
+        has_text: true,
+        model: "anthropic/claude-haiku-5.5",
+        tool_calls: 1,
+        inner_tool_calls: 40,
+        steps: [{ name: "code_exec", status: "ok" }],
+      },
+      0,
+      now,
+    ),
+    "Writing (claude-haiku-5.5) · 1 tool · 40 inner calls",
+  );
+  assert.equal(
+    formatActivityHeadline(
+      {
+        phase: "thinking",
+        model: "anthropic/claude-haiku-5.5",
+        tool_calls: 3,
+        inner_tool_calls: 12,
+      },
+      0,
+      now,
+    ),
+    "Thinking (claude-haiku-5.5) · 3 tools · 12 inner calls",
+  );
+
+  await withMockDOM((doc) => {
+    const innerStep = renderToolStepItem({
+      name: "mcp.gmail.search",
+      summary: "inbox",
+      status: "ok",
+      duration_ms: 45,
+      inner: true,
+    });
+    assert.ok(innerStep.classList.contains("is-inner"));
+    assert.ok(innerStep.textContent.includes("inner"));
+
+    // Split counts with sandbox run and inner calls (without double counting).
+    const splitTimeline = renderWorkTimeline({
+      steps: [
+        { name: "mcp.gmail.search", status: "ok", duration_ms: 45, inner: true },
+        { name: "mcp.gmail.read", status: "ok", duration_ms: 30, inner: true },
+        { name: "code_exec", status: "ok", duration_ms: 120 },
+      ],
+      sandboxRuns: [{ data: { lang: "python", exit_code: 0, duration_ms: 120, tool_calls: 2 } }],
+      renderSandboxRun: renderSandboxRunCard,
+      toolCalls: 1,
+      innerToolCalls: 40,
+      visibility: "all",
+    });
+    const titleText = splitTimeline.querySelector(".work-timeline-title").textContent;
+    assert.equal(titleText, "1 tool · 1 sandbox run · 40 inner calls");
+
+    // Legacy tool_steps widget without inner flag or explicit counts remains backward compatible.
+    const legacyTimeline = renderWorkTimeline({
+      steps: [
+        { name: "vault_search", status: "ok", duration_ms: 20 },
+        { name: "vault_read", status: "ok", duration_ms: 15 },
+      ],
+      visibility: "all",
+    });
+    assert.ok(legacyTimeline.querySelector(".work-timeline-title").textContent.includes("2 tools"));
+
+    // Thought-only visibility does not leak tool counts even when explicit counts are passed.
+    const thoughtOnly = renderWorkTimeline({
+      steps: [{ name: "code_exec", status: "ok" }],
+      toolCalls: 3,
+      innerToolCalls: 40,
+      reasoning: "Checking state.",
+      visibility: "thought",
+    });
+    assert.equal(thoughtOnly.querySelector(".work-timeline-title").textContent, "Thought process");
+
+    // renderWidgetNode forwards tool_calls / inner_tool_calls from tool_steps widget data.
+    const widgetNode = renderWidgetNode({
+      kind: "tool_steps",
+      data: {
+        steps: [
+          { name: "vault.read", status: "ok", inner: true },
+          { name: "code_exec", status: "ok" },
+        ],
+        tool_calls: 1,
+        inner_tool_calls: 45,
+      },
+    });
+    assert.equal(widgetNode.querySelector(".work-timeline-title").textContent, "1 tool · 45 inner calls");
+
+    // Stream controller keeps tool_calls at 1 while inner bridge tool_start/tool_done increment inner_tool_calls.
+    const prevWin = globalThis.window;
+    globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+    try {
+      const streamsBox = doc.createElement("div");
+      const activityStripEl = doc.createElement("div");
+      const statusDot = doc.createElement("span");
+      const connectionBannerPill = doc.createElement("span");
+      const autoApprovePill = doc.createElement("span");
+      const ctrl = createChatStreamController({
+        signal: null,
+        activeChannel: "general",
+        isEventsFeed: false,
+        streamsBox,
+        activityStripEl,
+        statusDot,
+        connectionBannerPill,
+        autoApprovePill,
+        getFocusedTopicID: () => "",
+        getTopicByID: () => new Map(),
+        getDetailVisibility: () => "all",
+        isNearBottom: () => false,
+        scrollMessagesToBottom: () => {},
+        setFocusedTopic: () => {},
+        syncStatusBarVisibility: () => {},
+        loadChannelData: async () => {},
+        renderChannelAttentionUI: () => {},
+        fetchLocationStatus: () => {},
+        onLocationUpdated: () => {},
+        sessionsPane: null,
+        syncDrawerCombinedBadge: () => {},
+        dismissPendingApproval: () => {},
+        onChannelReset: () => {},
+      });
+      try {
+        ctrl.handleSSE({ detail: { type: "run_start", payload: { channel_id: "general", topic_id: "t1", data: { model: "anthropic/claude-haiku-5.5" } } } });
+        ctrl.handleSSE({ detail: { type: "tool_start", payload: { channel_id: "general", topic_id: "t1", data: { call_id: "top1", name: "code_exec" } } } });
+        ctrl.handleSSE({ detail: { type: "tool_start", payload: { channel_id: "general", topic_id: "t1", data: { call_id: "in1", name: "mcp.gmail.search", inner: true } } } });
+        ctrl.handleSSE({ detail: { type: "tool_done", payload: { channel_id: "general", topic_id: "t1", data: { call_id: "in1", name: "mcp.gmail.search", inner: true, status: "ok", duration_ms: 12 } } } });
+        ctrl.handleSSE({ detail: { type: "tool_start", payload: { channel_id: "general", topic_id: "t1", data: { call_id: "in2", name: "mcp.gmail.read", inner: true } } } });
+        ctrl.handleSSE({ detail: { type: "tool_done", payload: { channel_id: "general", topic_id: "t1", data: { call_id: "in2", name: "mcp.gmail.read", inner: true, status: "ok", duration_ms: 15 } } } });
+        ctrl.handleSSE({ detail: { type: "tool_done", payload: { channel_id: "general", topic_id: "t1", data: { call_id: "top1", name: "code_exec", status: "ok", duration_ms: 50 } } } });
+        assert.match(streamsBox.textContent, /1 tool · 2 inner calls/);
+      } finally {
+        ctrl.destroy();
+      }
+    } finally {
+      globalThis.window = prevWin;
+    }
+  });
+});

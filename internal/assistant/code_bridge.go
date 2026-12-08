@@ -580,18 +580,20 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 	summary := summarizeToolCallArgs(toolName, argsJSON)
 	argsPreview := formatToolArgsPreview(argsJSON)
 	startedISO := time.Now().UTC().Format(time.RFC3339)
-	var toolCount int
+	var toolCount, innerCount int
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Phase = "tool"
 		r.ToolName = toolName
-		r.ToolCalls++
+		r.InnerToolCalls++
 		toolCount = r.ToolCalls
+		innerCount = r.InnerToolCalls
 		r.ActiveTools = append(r.ActiveTools, ActiveToolCall{
 			CallID:      callID,
 			Name:        toolName,
 			Summary:     summary,
 			ArgsPreview: argsPreview,
 			StartedAt:   startedISO,
+			Inner:       true,
 		})
 	})
 	b.eng.publishEvent(StreamEvent{
@@ -599,16 +601,18 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data: map[string]any{
-			"topic_id":     b.tctx.TopicID,
-			"call_id":      callID,
-			"name":         toolName,
-			"summary":      summary,
-			"args_preview": argsPreview,
-			"model":        b.tctx.Model,
-			"round":        b.tctx.Round,
-			"max_rounds":   maxToolRounds,
-			"tool_calls":   toolCount,
-			"started_at":   startedISO,
+			"topic_id":         b.tctx.TopicID,
+			"call_id":          callID,
+			"name":             toolName,
+			"summary":          summary,
+			"args_preview":     argsPreview,
+			"model":            b.tctx.Model,
+			"round":            b.tctx.Round,
+			"max_rounds":       maxToolRounds,
+			"tool_calls":       toolCount,
+			"inner_tool_calls": innerCount,
+			"inner":            true,
+			"started_at":       startedISO,
 		},
 	})
 }
@@ -642,48 +646,30 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 		DurationMs:    durMs,
 		Error:         errPreview,
 		Round:         b.tctx.Round,
+		Inner:         true,
 	}
 	b.tctx.appendStep(step)
 
-	var toolCount int
-	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
-		nextActive := make([]ActiveToolCall, 0, len(r.ActiveTools))
-		for _, at := range r.ActiveTools {
-			if at.CallID != callID {
-				nextActive = append(nextActive, at)
-			}
-		}
-		r.ActiveTools = nextActive
-		if len(nextActive) > 0 {
-			r.Phase = "tool"
-			r.ToolName = nextActive[0].Name
-		} else {
-			r.Phase = "thinking"
-			r.ToolName = ""
-		}
-		r.Steps = append(r.Steps, step)
-		if len(r.Steps) > maxRunStepsTracked {
-			r.Steps = r.Steps[len(r.Steps)-maxRunStepsTracked:]
-		}
-		toolCount = r.ToolCalls
-	})
+	toolCount, innerCount := b.eng.completeActiveToolRun(activeKey, callID, step)
 	b.eng.publishEvent(StreamEvent{
 		Type:      "tool_done",
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data: map[string]any{
-			"topic_id":       b.tctx.TopicID,
-			"call_id":        callID,
-			"name":           toolName,
-			"summary":        summary,
-			"args_preview":   argsPreview,
-			"output_preview": outputPreview,
-			"status":         status,
-			"duration_ms":    durMs,
-			"error":          errPreview,
-			"round":          b.tctx.Round,
-			"max_rounds":     maxToolRounds,
-			"tool_calls":     toolCount,
+			"topic_id":         b.tctx.TopicID,
+			"call_id":          callID,
+			"name":             toolName,
+			"summary":          summary,
+			"args_preview":     argsPreview,
+			"output_preview":   outputPreview,
+			"status":           status,
+			"duration_ms":      durMs,
+			"error":            errPreview,
+			"round":            b.tctx.Round,
+			"max_rounds":       maxToolRounds,
+			"tool_calls":       toolCount,
+			"inner_tool_calls": innerCount,
+			"inner":            true,
 		},
 	})
 	return step

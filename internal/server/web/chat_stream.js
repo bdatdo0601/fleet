@@ -185,7 +185,19 @@ export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now())
     return "Stopping…";
   }
   const activeTools = Array.isArray(run.active_tools) ? run.active_tools : [];
-  const stepsCount = Array.isArray(run.steps) ? run.steps.length : Number(run.tool_calls || 0);
+  const steps = Array.isArray(run.steps) ? run.steps : [];
+  const stepTopCount = steps.filter((s) => s && !s.inner).length;
+  const stepInnerCount = steps.filter((s) => s && s.inner).length;
+  const topCount = typeof run.tool_calls === "number" ? Math.max(run.tool_calls, stepTopCount) : stepTopCount;
+  const innerCount = typeof run.inner_tool_calls === "number" ? Math.max(run.inner_tool_calls, stepInnerCount) : stepInnerCount;
+  const toolsSummary =
+    innerCount > 0
+      ? topCount > 0
+        ? `${topCount} tool${topCount === 1 ? "" : "s"} · ${innerCount} inner call${innerCount === 1 ? "" : "s"}`
+        : `${innerCount} inner call${innerCount === 1 ? "" : "s"}`
+      : topCount > 0
+        ? `${topCount} tool${topCount === 1 ? "" : "s"} used`
+        : "";
   const modelLabel = run.model ? shortModelName(run.model) : "";
   const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : "";
 
@@ -216,7 +228,7 @@ export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now())
     const elapsed = formatElapsedSince(run.started_at, nowMs);
     base = `Calling ${run.tool_name}${elapsed ? ` · ${elapsed}` : ""}`;
   } else if (run.phase === "streaming" || run.has_text) {
-    const toolsPart = stepsCount > 0 ? ` · ${stepsCount} tool${stepsCount === 1 ? "" : "s"} used` : "";
+    const toolsPart = toolsSummary ? ` · ${toolsSummary}` : "";
     base = `Writing (${modelLabel || "assistant"}${gt})${toolsPart}`;
   } else if (!run.model || run.phase === "routing") {
     base = "Routing…";
@@ -225,8 +237,8 @@ export function formatActivityHeadline(run, queuedCount = 0, nowMs = Date.now())
     if (run.round > 1) {
       parts.push(`round ${run.round}/${run.max_rounds || 60}`);
     }
-    if (stepsCount > 0) {
-      parts.push(`${stepsCount} tool${stepsCount === 1 ? "" : "s"} used`);
+    if (toolsSummary) {
+      parts.push(toolsSummary);
     }
     const ts = run.started_at ? Date.parse(run.started_at) : NaN;
     if (Number.isFinite(ts) && nowMs - ts >= 2000) {
@@ -510,6 +522,8 @@ export function createChatStreamController(deps) {
       const timeline = renderWorkTimeline({
         steps,
         activeTools,
+        toolCalls: r.tool_calls,
+        innerToolCalls: r.inner_tool_calls,
         reasoning: entry.reasoning,
         notes: entry.notes,
         isLive: true,
@@ -700,6 +714,7 @@ export function createChatStreamController(deps) {
         round: 0,
         max_rounds: 60,
         tool_calls: 0,
+        inner_tool_calls: 0,
         tool_name: "",
         active_tools: [],
         steps: [],
@@ -874,6 +889,7 @@ export function createChatStreamController(deps) {
         round: 1,
         max_rounds: 60,
         tool_calls: 0,
+        inner_tool_calls: 0,
         tool_name: "",
         active_tools: [],
         steps: [],
@@ -892,7 +908,8 @@ export function createChatStreamController(deps) {
         const tid = streamKeyOf(d.topic_id || td.topic_id);
         const entry = ensureStreamEntry(tid);
         entry.routingRevealed = true;
-        const callID = td.call_id || `${td.name || "tool"}-${td.round || 0}-${td.tool_calls || 0}`;
+        const isInner = Boolean(td.inner);
+        const callID = td.call_id || `${td.name || "tool"}-${td.round || 0}-${td.tool_calls || 0}-${td.inner_tool_calls || 0}`;
         const prevActive = Array.isArray(entry.run.active_tools) ? entry.run.active_tools : [];
         const nextActive = prevActive.filter((a) => a.call_id !== callID);
         nextActive.push({
@@ -901,6 +918,7 @@ export function createChatStreamController(deps) {
           summary: td.summary || "",
           args_preview: td.args_preview || "",
           started_at: td.started_at || new Date().toISOString(),
+          inner: isInner,
         });
         entry.run = {
           ...entry.run,
@@ -909,7 +927,18 @@ export function createChatStreamController(deps) {
           tool_name: td.name || "tool",
           round: td.round || entry.run.round || 0,
           max_rounds: td.max_rounds || entry.run.max_rounds || 60,
-          tool_calls: td.tool_calls || (entry.run.tool_calls || 0) + 1,
+          tool_calls:
+            typeof td.tool_calls === "number"
+              ? td.tool_calls
+              : isInner
+                ? entry.run.tool_calls || 0
+                : (entry.run.tool_calls || 0) + 1,
+          inner_tool_calls:
+            typeof td.inner_tool_calls === "number"
+              ? td.inner_tool_calls
+              : isInner
+                ? (entry.run.inner_tool_calls || 0) + 1
+                : entry.run.inner_tool_calls || 0,
           active_tools: nextActive,
         };
         const nearBottom = isNearBottom();
@@ -947,6 +976,7 @@ export function createChatStreamController(deps) {
             duration_ms: td.duration_ms || 0,
             error: td.error || "",
             round: td.round || entry.run.round || 0,
+            inner: Boolean(td.inner),
           };
           const deduped = td.call_id ? prevSteps.filter((s) => s.call_id !== td.call_id) : prevSteps;
           const nextSteps = [...deduped, stepObj].slice(-40);
@@ -956,7 +986,9 @@ export function createChatStreamController(deps) {
             tool_name: nextActive.length > 0 ? nextActive[0].name : "",
             round: td.round || entry.run.round,
             max_rounds: td.max_rounds || entry.run.max_rounds,
-            tool_calls: td.tool_calls || entry.run.tool_calls,
+            tool_calls: typeof td.tool_calls === "number" ? td.tool_calls : entry.run.tool_calls,
+            inner_tool_calls:
+              typeof td.inner_tool_calls === "number" ? td.inner_tool_calls : entry.run.inner_tool_calls,
             active_tools: nextActive,
             steps: nextSteps,
           };
