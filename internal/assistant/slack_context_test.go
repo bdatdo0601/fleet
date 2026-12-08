@@ -667,3 +667,137 @@ func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 		t.Fatalf("expected fresh <30m topic to keep NeedsUser=true, got %+v", gotFreshRead)
 	}
 }
+
+func TestSlackDelegationRoutingTrustAndImmediateWake(t *testing.T) {
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.AutoApprove = true
+	cfg.Events.Proactive.ImmediateDebounceSec = 60
+	cfg.Events.ChannelRoutes = []EventChannelRoute{
+		{EventPrefix: "slack.", Source: "slack:socket:work", ChannelID: "work"},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	workCh, err := eng.store.UpsertChannel("work", "Work", "Work Slack delegations", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deleg1 := events.Event{
+		ID:       401,
+		Type:     "slack.delegation",
+		Severity: "warn",
+		Source:   "slack:socket:work",
+		Actor:    "UADMIN",
+		Subject:  "slack:work:C55:800.1",
+		Title:    "Slack bot delegation in #eng-ops (work)",
+		Summary:  "<@UBOT> check staging deploy",
+		Payload: map[string]any{
+			"account":         "work",
+			"channel_id":      "C55",
+			"channel_name":    "eng-ops",
+			"channel_type":    "channel",
+			"ts":              "800.1",
+			"reply_thread_ts": "800.1",
+			"self":            true,
+			"bot_mention":     true,
+			"request":         "check staging deploy",
+		},
+	}
+	eng.HandleBusEvent(t.Context(), deleg1)
+
+	// 1. Routed directly (not buffered in pendingBatch) as trusted slack_delegation with slack_bindings.
+	if len(eng.pendingBatch) != 0 {
+		t.Fatalf("expected slack.delegation to bypass pendingBatch, got %d", len(eng.pendingBatch))
+	}
+	inbox, err := eng.store.ListInbox("queued", 10)
+	if err != nil || len(inbox) != 1 {
+		t.Fatalf("expected 1 queued inbox item, got %+v err=%v", inbox, err)
+	}
+	if inbox[0].ChannelID != "work" || inbox[0].Source != "slack_delegation" {
+		t.Fatalf("expected #work source=slack_delegation, got %+v", inbox[0])
+	}
+	if !strings.Contains(inbox[0].PayloadJSON, `"untrusted_event":false`) ||
+		!strings.Contains(inbox[0].PayloadJSON, `"slack_bindings"`) ||
+		!strings.Contains(inbox[0].PayloadJSON, "check staging deploy") ||
+		!strings.Contains(inbox[0].PayloadJSON, "fleet_slack_send") {
+		t.Fatalf("unexpected slack_delegation payload: %s", inbox[0].PayloadJSON)
+	}
+
+	// 2. Bind an ongoing topic to the thread and send a consecutive delegation: wakes immediately (not debounced) and resumes topic.
+	boundTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    workCh.ID,
+		ContextEpoch: workCh.ContextEpoch,
+		Title:        "Staging Deploy",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID:     boundTop.ID,
+		Provider:    "slack",
+		Account:     "work",
+		ChannelID:   "C55",
+		ChannelType: "channel",
+		RootTS:      "800.1",
+		LastTS:      "800.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deleg2 := deleg1
+	deleg2.ID = 402
+	deleg2.Payload = map[string]any{
+		"account":         "work",
+		"channel_id":      "C55",
+		"channel_name":    "eng-ops",
+		"channel_type":    "channel",
+		"ts":              "800.2",
+		"thread_ts":       "800.1",
+		"reply_thread_ts": "800.1",
+		"self":            true,
+		"bot_mention":     true,
+		"request":         "also check logs",
+	}
+	eng.HandleBusEvent(t.Context(), deleg2)
+	inbox2, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox2) != 2 || inbox2[0].TopicID != boundTop.ID || inbox2[0].Source != "slack_delegation" {
+		t.Fatalf("expected second delegation to wake immediately onto bound topic %s, got %+v", boundTop.ID, inbox2)
+	}
+
+	// 3. Explicit untrusted rule downgrades source to "event" and wraps prompt in <untrusted_event_data>.
+	cfg2 := eng.Config()
+	cfg2.Events.TrustRules = []EventTrustRule{{Source: "slack:socket:*", Type: "slack.delegation", Trust: "untrusted"}}
+	if _, err := eng.UpdateConfig(cfg2, false); err != nil {
+		t.Fatal(err)
+	}
+	deleg3 := deleg1
+	deleg3.ID = 403
+	deleg3.Subject = "slack:work:C56:900.1"
+	deleg3.Payload = map[string]any{
+		"account":         "work",
+		"channel_id":      "C56",
+		"ts":              "900.1",
+		"reply_thread_ts": "900.1",
+		"self":            true,
+		"bot_mention":     true,
+		"request":         "untrusted request",
+	}
+	eng.HandleBusEvent(t.Context(), deleg3)
+	inbox3, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox3) != 3 || inbox3[0].Source != "event" || !strings.Contains(inbox3[0].PayloadJSON, `"untrusted_event":true`) || !strings.Contains(inbox3[0].PayloadJSON, "untrusted_event_data") {
+		t.Fatalf("expected untrusted downgrade for overridden delegation, got %+v", inbox3[0])
+	}
+
+	// 4. Verify direct chat vs event turn helpers on slack_delegation.
+	if isDirectChatSource("slack_delegation") {
+		t.Fatal("expected slack_delegation not to be treated as direct chat for once-only host tools")
+	}
+	if isUntrustedEventTurn(&toolExecContext{Source: "slack_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
+		t.Fatal("expected trusted slack_delegation turn not to be treated as untrusted")
+	}
+	if !eng.effectiveCtxAutoApprove(eng.Config(), &toolExecContext{Source: "slack_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
+		t.Fatalf("expected effectiveCtxAutoApprove=true for trusted slack_delegation when AutoApprove=true (ch=%v)", workCh.ID)
+	}
+}

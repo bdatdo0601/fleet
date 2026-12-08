@@ -72,7 +72,7 @@ func effectiveChannelAlertPolicy(cfg AlertingConfig, channelID string) ChannelAl
 
 func isProactiveSmartGateSource(source string) bool {
 	switch source {
-	case "agent_watch", "agent_handoff", "event", "event_batch", "event_digest", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "slack_delegation", "event", "event_batch", "event_digest", "heartbeat", "timer":
 		return true
 	default:
 		return false

@@ -96,7 +96,7 @@ function renderAccountsCard(cfg, runtimes, ctx) {
           null,
           cell("Account", { className: "mono cell-primary", text: a.id }),
           cell("Workspace / User", { className: "small", text: `${a.team_name || a.team_id || "-"} · ${a.authorized_user || a.authorized_user_id || "-"}` }),
-          cell("Tokens", { className: "mono small", text: `app:${a.app_token_hint || "-"} · user:${a.user_token_hint || "-"}${a.bot_token_hint ? ` · bot:${a.bot_token_hint}` : ""}` }),
+          cell("Tokens", { className: "mono small", text: `app:${a.app_token_hint || "-"} · user:${a.user_token_hint || "-"}${a.bot_token_hint ? ` · bot:${a.bot_token_hint}${a.bot_user || a.bot_user_id ? ` (${a.bot_user || a.bot_user_id})` : ""}` : ""}` }),
           cell("Status", null, stBadge, a.allow_unmapped_send ? " unmapped-send" : "", a.allow_self_events ? " self-events" : ""),
           cell(
             "Actions",

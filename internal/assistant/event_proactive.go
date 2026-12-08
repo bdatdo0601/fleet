@@ -41,6 +41,7 @@ var defaultSalienceWeights = map[string]float64{
 	"github.pr.review_requested":      5.0,
 	"github.pr.changes_requested":     5.0,
 	"slack.mention":                   5.0,
+	"slack.delegation":                5.0,
 	"slack.dm":                        5.0,
 	"slack.self":                      0.0,
 	"slack.reply":                     0.0,
@@ -383,7 +384,7 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 }
 
 func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev events.Event, now time.Time) bool {
-	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Severity == "critical" {
+	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "slack.delegation" || ev.Severity == "critical" {
 		return false
 	}
 	if action != routeWakeOps && action != routeTriage {

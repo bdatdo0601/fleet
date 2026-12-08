@@ -342,7 +342,7 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 	var b strings.Builder
 	b.WriteString("\n## Output Format & Notification Clarity\n")
 	switch {
-	case source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || (source == "timer" && channelID != "briefing"):
+	case source == "agent_watch" || source == "agent_handoff" || source == "slack_delegation" || source == "event" || source == "event_batch" || (source == "timer" && channelID != "briefing"):
 		b.WriteString("- **Line 1:** One plain-text headline (<= 80 chars) stating the outcome and subject (no `#` headings or `[tags]`; this line appears verbatim on phone/watch notifications).\n")
 		b.WriteString("- **Body:** At most 3 short bullets (<= 350 chars total). Summarize root cause and next action; never paste raw logs or long tool output.\n")
 		if proactiveDecision == "quiet_prep" {

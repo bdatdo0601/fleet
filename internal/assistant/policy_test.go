@@ -64,6 +64,30 @@ func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
 	if EvaluateBatchTrust(rules, nil, nil) != false {
 		t.Fatalf("expected empty batch to fail closed")
 	}
+
+	// Owner @bot delegation over Socket Mode is trusted by default; non-socket, non-self, or missing bot_mention stay untrusted.
+	delegOK := events.Event{
+		Source:  "slack:socket:work",
+		Type:    "slack.delegation",
+		Actor:   "UADMIN",
+		Payload: map[string]any{"self": true, "bot_mention": true},
+	}
+	if tr, src := EvaluateEventTrust(nil, delegOK, nil); !tr || src != "default:authorized_slack_delegation" {
+		t.Fatalf("expected owner socket slack.delegation trusted, got tr=%v src=%q", tr, src)
+	}
+	for _, bad := range []events.Event{
+		{Source: "slack:webhook", Type: "slack.delegation", Actor: "UADMIN", Payload: map[string]any{"self": true, "bot_mention": true}},
+		{Source: "slack:socket:work", Type: "slack.delegation", Actor: "UOTHER", Payload: map[string]any{"self": false, "bot_mention": true}},
+		{Source: "slack:socket:work", Type: "slack.delegation", Actor: "UADMIN", Payload: map[string]any{"self": true, "bot_mention": false}},
+	} {
+		if tr, _ := EvaluateEventTrust(nil, bad, nil); tr {
+			t.Fatalf("expected non-matching slack.delegation untrusted: %+v", bad)
+		}
+	}
+	overrideRules := []EventTrustRule{{Source: "slack:socket:*", Type: "slack.delegation", Trust: "untrusted"}}
+	if tr, _ := EvaluateEventTrust(overrideRules, delegOK, nil); tr {
+		t.Fatalf("expected explicit untrusted rule to override default slack.delegation trust")
+	}
 }
 
 func TestApprovalTicketSignerVerifyConsumeTamperExpiry(t *testing.T) {
