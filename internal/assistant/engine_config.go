@@ -78,6 +78,12 @@ func isZeroTranscribeConfig(t TranscribeConfig) bool {
 	return !t.Enabled && t.Command == "" && t.ModelPath == "" && t.Language == "" && t.AutoTranscribe == nil
 }
 
+func isZeroTTSConfig(t TTSConfig) bool {
+	return t.Enabled == nil && t.Provider == "" && t.BaseURL == "" &&
+		t.APIKey == "" && t.Model == "" && t.Voice == "" &&
+		t.Speed == 0 && t.SayVoice == "" && t.MaxChars == 0
+}
+
 func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
 	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.BatchMaxWaitMinutes == 0 &&
 		p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 && p.MaxWakesPerHour == 0 &&
@@ -173,6 +179,11 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	}
 	if isZeroTranscribeConfig(next.Transcribe) {
 		next.Transcribe = cur.Transcribe
+	}
+	if isZeroTTSConfig(next.TTS) {
+		next.TTS = cur.TTS
+	} else if cur.TTS.APIKey != "" && (next.TTS.APIKey == "" || next.TTS.APIKey == maskSecret(cur.TTS.APIKey)) {
+		next.TTS.APIKey = cur.TTS.APIKey
 	}
 	if isZeroSandboxConfig(next.Sandbox) {
 		next.Sandbox = cur.Sandbox
@@ -275,6 +286,9 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 		return ConfigView{}, err
 	}
 	if err := ValidateLocationConfig(next.Location); err != nil {
+		return ConfigView{}, err
+	}
+	if err := ValidateTTSConfig(next.TTS); err != nil {
 		return ConfigView{}, err
 	}
 	vaultRoot := ResolveVaultRoot(next.VaultPath, e.vaultDir)

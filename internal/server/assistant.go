@@ -340,6 +340,21 @@ func registerAssistantAdminRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/tts", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req assistant.TTSRequest
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		audio, err := fleet.Assistant.SynthesizeSpeech(r.Context(), req)
+		if err != nil {
+			return err
+		}
+		w.Header().Set("Content-Type", cmp.Or(audio.ContentType, "audio/mpeg"))
+		w.Header().Set("X-Fleet-TTS-Provider", audio.Provider)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(audio.Data)
+		return nil
+	}))
 }
 
 func registerAssistantWidgetRoutes(

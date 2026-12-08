@@ -33,3 +33,4 @@ plugins {
 rootProject.name = "Fleet Charm"
 
 include(":app")
+include(":watchface")

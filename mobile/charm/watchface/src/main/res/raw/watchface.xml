@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WatchFace width="450" height="450">
+    <Scene backgroundColor="#ff000000">
+        <DigitalClock x="125" y="42" width="200" height="56">
+            <TimeText format="HH:mm" align="CENTER" x="0" y="0" width="200" height="56">
+                <Font family="SYNC_TO_DEVICE" size="40" weight="MEDIUM" color="#ff6b7280" />
+            </TimeText>
+        </DigitalClock>
+
+        <ComplicationSlot
+            x="145"
+            y="145"
+            width="160"
+            height="160"
+            slotId="0"
+            supportedTypes="SHORT_TEXT MONOCHROMATIC_IMAGE"
+            isCustomizable="TRUE">
+            <DefaultProviderPolicy
+                defaultSystemProvider="APP_SHORTCUT"
+                defaultSystemProviderType="MONOCHROMATIC_IMAGE"
+                primaryProvider="com.fleet.charm/com.fleet.charm.CharmComplicationService"
+                primaryProviderType="MONOCHROMATIC_IMAGE" />
+            <BoundingOval x="0" y="0" width="160" height="160" />
+            <Complication type="MONOCHROMATIC_IMAGE">
+                <PartImage x="20" y="20" width="120" height="120" alpha="255">
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+            </Complication>
+            <Complication type="SHORT_TEXT">
+                <PartImage x="48" y="20" width="64" height="64">
+                    <Image resource="[COMPLICATION.MONOCHROMATIC_IMAGE]" />
+                </PartImage>
+                <PartText x="10" y="96" width="140" height="36">
+                    <Text align="CENTER" ellipsis="TRUE">
+                        <Font family="SYNC_TO_DEVICE" size="20" color="#ffe5e7eb">
+                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                        </Font>
+                    </Text>
+                </PartText>
+            </Complication>
+        </ComplicationSlot>
+
+        <PartText x="115" y="346" width="220" height="36">
+            <Text align="CENTER">
+                <Font family="SYNC_TO_DEVICE" size="16" weight="NORMAL" color="#ff52525b">
+                    <Template>FLEET CHARM</Template>
+                </Font>
+            </Text>
+        </PartText>
+    </Scene>
+</WatchFace>

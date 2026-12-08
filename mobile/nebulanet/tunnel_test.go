@@ -347,6 +347,15 @@ func TestNebulaNetstackEndToEndHTTPAndSSE(t *testing.T) {
 		flusher.Flush()
 		<-r.Context().Done()
 	})
+	mux.HandleFunc("POST /v1/assistant/tts", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !strings.Contains(string(body), `"text"`) {
+			http.Error(w, "bad tts payload", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte{0x49, 0x44, 0x33, 0x00, 0x01})
+	})
 
 	srv := &http.Server{Handler: mux}
 	srvDone := make(chan struct{})
@@ -395,6 +404,11 @@ func TestNebulaNetstackEndToEndHTTPAndSSE(t *testing.T) {
 	gotUpload, err := cli.UploadFile("/v1/assistant/files", "file", "clip.ogg", "audio/ogg", []byte("opus-bytes"))
 	if err != nil || gotUpload != `{"file":{"id":"f_1"}}` {
 		t.Fatalf("UploadFile failed: body=%q err=%v", gotUpload, err)
+	}
+
+	gotTTS, err := cli.PostJSONBytes("/v1/assistant/tts", `{"text":"hello"}`)
+	if err != nil || len(gotTTS) != 5 || gotTTS[0] != 0x49 || gotTTS[4] != 0x01 {
+		t.Fatalf("PostJSONBytes failed: bytes=%v err=%v", gotTTS, err)
 	}
 
 	sseRec := newRecordingSSEHandler()

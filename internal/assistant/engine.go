@@ -188,6 +188,7 @@ type Engine struct {
 	sandbox     *SandboxManager
 	hostExec    HostExecRunner
 	transcriber AudioTranscriber
+	synthesizer AudioSynthesizer
 	Probes      DoctorProbes
 
 	opMu     sync.RWMutex
@@ -337,6 +338,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		sandbox:             NewSandboxManager(filepath.Join(stateRoot, "sandbox"), NewSocketSandboxRunner(paths.SandboxSocketPath(stateRoot), NewAppleContainerRunner())),
 		hostExec:            NewSocketHostExecRunner(paths.SandboxSocketPath(stateRoot), NewLocalHostExecRunner()),
 		transcriber:         NewLocalWhisperTranscriber(),
+		synthesizer:         NewDefaultAudioSynthesizer(),
 		opReader:            opReader,
 		cfg:                 cfg,
 		observedMaxID:       make(map[string]int64),

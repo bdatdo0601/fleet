@@ -8,14 +8,34 @@ Standalone Wear OS voice-first avatar app for Pixel Watch 3 LTE. Connects native
 ./scripts/build-aar.sh
 ```
 
-## 2. Build and Sideload APK
+## 2. Build and Sideload APKs
 
 ```sh
-./gradlew assembleDebug
+./gradlew :app:assembleDebug :watchface:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r watchface/build/outputs/apk/debug/watchface-debug.apk
 adb shell pm grant com.fleet.charm android.permission.RECORD_AUDIO
 adb shell am start -n com.fleet.charm/.MainActivity
 ```
+
+Optional Wear OS 5 setup:
+- Set Fleet Charm as the default digital assistant for side-button push-to-talk (if allowed by the watch ROM):
+  ```sh
+  adb shell cmd role add-role-holder android.app.role.ASSISTANT com.fleet.charm
+  ```
+- Select the **Fleet Charm** watch face on your watch (uses Watch Face Format v2 with an embedded **Fleet Charm** complication that starts voice listening on tap).
+
+Optional Fleet server TTS configuration (`~/.fleet/assistant.json`):
+- By default on macOS, `POST /v1/assistant/tts` synthesizes MP3 audio via `/usr/bin/say` and `ffmpeg`.
+- To use an OpenAI-compatible speech endpoint (such as Kokoro or OpenAI `/audio/speech`):
+  ```json
+  "tts": {
+    "provider": "openai",
+    "base_url": "http://127.0.0.1:8880/v1",
+    "model": "kokoro",
+    "voice": "af_heart"
+  }
+  ```
 
 ## 3. Onboard the Watch into Fleet
 
