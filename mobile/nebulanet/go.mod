@@ -1,6 +1,6 @@
 module github.com/bdatdo0601/fleet/mobile/nebulanet
 
-go 1.27.4
+go 1.27.3
 
 require (
 	github.com/slackhq/nebula v1.12.0
