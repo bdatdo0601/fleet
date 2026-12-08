@@ -22,6 +22,18 @@ has_go_files() {
 	return 1
 }
 
+find_go_mod_root() {
+	_d="$1"
+	while [ "$_d" != "." ] && [ "$_d" != "/" ] && [ -n "$_d" ]; do
+		if [ -f "$_d/go.mod" ]; then
+			printf '%s\n' "$_d"
+			return 0
+		fi
+		_d=$(dirname -- "$_d")
+	done
+	printf '.\n'
+}
+
 git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR >"$TMPDIR_HOOK/staged_existing"
 git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD >"$TMPDIR_HOOK/staged_all"
 
@@ -31,11 +43,10 @@ fi
 
 : >"$TMPDIR_HOOK/go_clean"
 : >"$TMPDIR_HOOK/go_partial"
-: >"$TMPDIR_HOOK/go_pkgs_raw"
+: >"$TMPDIR_HOOK/go_mod_pkgs_raw"
 : >"$TMPDIR_HOOK/web_js"
 : >"$TMPDIR_HOOK/shell_files"
 
-run_all_go_pkgs=0
 has_unstaged_go=0
 run_web_test=0
 
@@ -62,17 +73,34 @@ done <"$TMPDIR_HOOK/staged_existing"
 while IFS= read -r f; do
 	[ -n "$f" ] || continue
 	case "$f" in
-	go.mod | go.sum | .golangci.yml)
-		run_all_go_pkgs=1
+	go.mod | go.sum)
+		printf '.\t./...\n' >>"$TMPDIR_HOOK/go_mod_pkgs_raw"
+		;;
+	.golangci.yml)
+		printf '.\t./...\n' >>"$TMPDIR_HOOK/go_mod_pkgs_raw"
+		for _gm in */go.mod */*/go.mod; do
+			[ -f "$_gm" ] || continue
+			printf '%s\t./...\n' "$(dirname -- "$_gm")" >>"$TMPDIR_HOOK/go_mod_pkgs_raw"
+		done
+		;;
+	*/go.mod | */go.sum)
+		mod_root=$(dirname -- "$f")
+		if [ -f "$mod_root/go.mod" ]; then
+			printf '%s\t./...\n' "$mod_root" >>"$TMPDIR_HOOK/go_mod_pkgs_raw"
+		fi
 		;;
 	*.go)
 		dir=$(dirname -- "$f")
 		if has_go_files "$dir"; then
-			if [ "$dir" = "." ]; then
-				printf '.\n' >>"$TMPDIR_HOOK/go_pkgs_raw"
+			mod_root=$(find_go_mod_root "$dir")
+			if [ "$dir" = "$mod_root" ]; then
+				rel_pkg="."
+			elif [ "$mod_root" = "." ]; then
+				rel_pkg="./$dir"
 			else
-				printf './%s\n' "$dir" >>"$TMPDIR_HOOK/go_pkgs_raw"
+				rel_pkg="./${dir#"$mod_root"/}"
 			fi
+			printf '%s\t%s\n' "$mod_root" "$rel_pkg" >>"$TMPDIR_HOOK/go_mod_pkgs_raw"
 		fi
 		if [ -e "$f" ] && ! git diff --quiet -- "$f"; then
 			has_unstaged_go=1
@@ -93,7 +121,7 @@ if [ -s "$TMPDIR_HOOK/go_clean" ]; then
 	while IFS= read -r f; do
 		set -- "$@" "$f"
 	done <"$TMPDIR_HOOK/go_clean"
-	fmt_diff=$(run_without_git_env golangci-lint fmt --diff "$@")
+	fmt_diff=$(run_without_git_env golangci-lint fmt --config "$REPO_ROOT/.golangci.yml" --diff "$@")
 	if [ -n "$fmt_diff" ]; then
 		printf '%s\n' "$fmt_diff"
 		printf "Run 'make fmt' to fix formatting.\n" >&2
@@ -104,7 +132,7 @@ fi
 if [ -s "$TMPDIR_HOOK/go_partial" ]; then
 	while IFS= read -r f; do
 		git show ":$f" >"$TMPDIR_HOOK/staged.go"
-		run_without_git_env golangci-lint fmt --stdin <"$TMPDIR_HOOK/staged.go" >"$TMPDIR_HOOK/formatted.go"
+		run_without_git_env golangci-lint fmt --config "$REPO_ROOT/.golangci.yml" --stdin <"$TMPDIR_HOOK/staged.go" >"$TMPDIR_HOOK/formatted.go"
 		if ! cmp -s "$TMPDIR_HOOK/staged.go" "$TMPDIR_HOOK/formatted.go"; then
 			printf 'Formatting diff for staged %s:\n' "$f" >&2
 			diff -u --label "a/$f" --label "b/$f" "$TMPDIR_HOOK/staged.go" "$TMPDIR_HOOK/formatted.go" || true
@@ -114,29 +142,47 @@ if [ -s "$TMPDIR_HOOK/go_partial" ]; then
 	done <"$TMPDIR_HOOK/go_partial"
 fi
 
-if [ "$run_all_go_pkgs" = "1" ] || [ -s "$TMPDIR_HOOK/go_pkgs_raw" ]; then
+if [ -s "$TMPDIR_HOOK/go_mod_pkgs_raw" ]; then
 	require_tool go "install Go (see go.mod)"
 	require_tool golangci-lint "brew install golangci-lint"
 	if [ "$has_unstaged_go" = "1" ]; then
 		printf 'Note: package-level Go checks include unstaged working-tree edits.\n' >&2
 	fi
-	if [ "$run_all_go_pkgs" = "1" ]; then
-		set -- ./...
-	else
-		sort -u "$TMPDIR_HOOK/go_pkgs_raw" >"$TMPDIR_HOOK/go_pkgs"
+	sort -u "$TMPDIR_HOOK/go_mod_pkgs_raw" >"$TMPDIR_HOOK/go_mod_pkgs"
+	cut -f1 "$TMPDIR_HOOK/go_mod_pkgs" | sort -u >"$TMPDIR_HOOK/go_mods"
+	while IFS= read -r mod_root; do
+		[ -n "$mod_root" ] || continue
+		run_all_mod=0
+		: >"$TMPDIR_HOOK/mod_pkgs"
+		while IFS='	' read -r row_mod row_pkg; do
+			[ "$row_mod" = "$mod_root" ] || continue
+			if [ "$row_pkg" = "./..." ]; then
+				run_all_mod=1
+				break
+			fi
+			printf '%s\n' "$row_pkg" >>"$TMPDIR_HOOK/mod_pkgs"
+		done <"$TMPDIR_HOOK/go_mod_pkgs"
 		set --
-		while IFS= read -r pkg; do
-			set -- "$@" "$pkg"
-		done <"$TMPDIR_HOOK/go_pkgs"
-	fi
-	run_without_git_env go vet "$@"
-	fix_diff=$(run_without_git_env go fix -diff "$@")
-	if [ -n "$fix_diff" ]; then
-		printf '%s\n' "$fix_diff"
-		printf "Run 'go fix ./...' to apply fixes.\n" >&2
-		exit 1
-	fi
-	run_without_git_env golangci-lint run "$@"
+		if [ "$run_all_mod" = "1" ]; then
+			set -- ./...
+		else
+			while IFS= read -r pkg; do
+				[ -n "$pkg" ] || continue
+				set -- "$@" "$pkg"
+			done <"$TMPDIR_HOOK/mod_pkgs"
+		fi
+		(
+			cd "$mod_root"
+			run_without_git_env go vet "$@"
+			fix_diff=$(run_without_git_env go fix -diff "$@")
+			if [ -n "$fix_diff" ]; then
+				printf '%s\n' "$fix_diff"
+				printf "Run 'go fix ./...' in %s to apply fixes.\n" "$mod_root" >&2
+				exit 1
+			fi
+			run_without_git_env golangci-lint run --config "$REPO_ROOT/.golangci.yml" "$@"
+		)
+	done <"$TMPDIR_HOOK/go_mods"
 fi
 
 if [ -s "$TMPDIR_HOOK/web_js" ] || [ "$run_web_test" = "1" ]; then
