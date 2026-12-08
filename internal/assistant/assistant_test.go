@@ -4375,3 +4375,230 @@ func TestEngineLoggerLogsWarnOnCriticalErrors(t *testing.T) {
 		t.Fatalf("expected structured WARN logs for critical durability errors, got:\n%s", out)
 	}
 }
+
+func TestVaultDeleteTool(t *testing.T) {
+	tmp := t.TempDir()
+	agentDir := filepath.Join(tmp, "agent-vault")
+	personalDir := filepath.Join(tmp, "personal-vault")
+	roDir := filepath.Join(tmp, "ref-vault")
+	outsideDir := filepath.Join(tmp, "outside")
+
+	for _, dir := range []string{
+		filepath.Join(personalDir, "Inbox"),
+		filepath.Join(personalDir, "Notes"),
+		filepath.Join(roDir, "Handbook"),
+		outsideDir,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.md")
+	if err := os.WriteFile(outsideFile, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(personalDir, "Inbox", "Capture.md"), []byte("# Capture\ntemp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(personalDir, "Notes", "Idea.md"), []byte("# Idea\nkeep until approved\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roDir, "Handbook", "Policy.md"), []byte("# Policy\nimmutable\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), agentDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.ExtraVaults = []VaultMount{
+		{Name: "personal", Path: personalDir, AutoWriteDirs: []string{"Inbox"}},
+		{Name: "ref", Path: roDir, ReadOnly: true},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err := eng.Vault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		rel     string
+		content string
+	}{
+		{"Inbox/DeleteMe.md", "# Ephemeral\nzxqdeletetoken987\n"},
+		{"Daily/2026-12-07.md", "# Daily\ntemp daily\n"},
+		{"_agent/scratch.md", "# Scratch\ntemp agent\n"},
+		{"_skills/tmp-skill/SKILL.md", "---\nname: tmp-skill\n---\nbody\n"},
+		{"Projects/Protected.md", "# Protected\nrequires approval\n"},
+	} {
+		if _, err := v.WriteFile(tc.rel, tc.content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := eng.SyncVaultIndex(t.Context(), PrimaryVaultName, v.Root, eng.Config().Embeddings); err != nil {
+		t.Fatal(err)
+	}
+
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
+
+	// 1. Auto-write folders in primary agent vault delete without HITL approval and update search index.
+	for _, rel := range []string{"Inbox/DeleteMe.md", "Daily/2026-12-07.md", "_agent/scratch.md", "_skills/tmp-skill/SKILL.md"} {
+		out, dErr := eng.executeTool(t.Context(), ToolCall{
+			ID:       "del-auto-" + rel,
+			Type:     "function",
+			Function: ToolCallFunction{Name: "vault_delete", Arguments: fmt.Sprintf(`{"path":%q}`, rel)},
+		}, tctx)
+		if dErr != nil || !strings.Contains(out, `"status":"deleted"`) {
+			t.Fatalf("expected auto-write vault_delete for %q to succeed, got out=%q err=%v", rel, out, dErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(agentDir, filepath.FromSlash(rel))); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %q to be removed from disk, statErr=%v", rel, statErr)
+		}
+	}
+	if hits, hErr := eng.SearchVaults(PrimaryVaultName, "zxqdeletetoken987", 10); hErr != nil || len(hits) != 0 {
+		t.Fatalf("expected deleted note removed from search index, got hits=%+v err=%v", hits, hErr)
+	}
+
+	// 2. Protected path outside auto_write_dirs requires HITL approval and deletes on resume.
+	_, protErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-prot",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"path":"Projects/Protected.md"}`},
+	}, tctx)
+	aprErr, ok := errors.AsType[*approvalRequiredError](protErr)
+	if !ok || aprErr.ToolName != "vault_delete" || aprErr.RiskLevel != "vault_delete" || !strings.Contains(aprErr.Summary, "agent:Projects/Protected.md") {
+		t.Fatalf("expected approvalRequiredError for agent:Projects/Protected.md, got %v", protErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(agentDir, "Projects", "Protected.md")); statErr != nil {
+		t.Fatalf("protected file should still exist before approval: %v", statErr)
+	}
+	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	if out, dErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-prot-ok",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: aprErr.ArgsJSON},
+	}, tctxApproved); dErr != nil || !strings.Contains(out, `"status":"deleted"`) {
+		t.Fatalf("expected approved vault_delete to succeed, got out=%q err=%v", out, dErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(agentDir, "Projects", "Protected.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected Projects/Protected.md to be deleted after approval")
+	}
+
+	// 3. Extra vault mirrors write policy: Inbox auto-deletes, Notes requires approval, read-only rejects.
+	if out, dErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-pers-inbox",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"personal","path":"Inbox/Capture.md"}`},
+	}, tctx); dErr != nil || !strings.Contains(out, `"vault":"personal"`) {
+		t.Fatalf("expected Inbox delete in personal vault without approval, got out=%q err=%v", out, dErr)
+	}
+	_, persProtErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-pers-notes",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"personal","path":"Notes/Idea.md"}`},
+	}, tctx)
+	persApr, ok := errors.AsType[*approvalRequiredError](persProtErr)
+	if !ok || !strings.Contains(persApr.Summary, "personal:Notes/Idea.md") {
+		t.Fatalf("expected approvalRequiredError for personal:Notes/Idea.md, got %v", persProtErr)
+	}
+	if _, dErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-pers-notes-ok",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: persApr.ArgsJSON},
+	}, tctxApproved); dErr != nil {
+		t.Fatalf("expected approved personal vault_delete to succeed, got %v", dErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(personalDir, "Notes", "Idea.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected personal Notes/Idea.md to be deleted")
+	}
+
+	if _, roErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-ro",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"ref","path":"Handbook/Policy.md"}`},
+	}, tctxApproved); roErr == nil || !strings.Contains(roErr.Error(), "read-only") {
+		t.Fatalf("expected read-only vault error, got %v", roErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(roDir, "Handbook", "Policy.md")); statErr != nil {
+		t.Fatalf("read-only vault file must remain untouched: %v", statErr)
+	}
+	if _, unkErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-unk",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"nonexistent","path":"Note.md"}`},
+	}, tctxApproved); unkErr == nil || !strings.Contains(unkErr.Error(), "unknown vault") {
+		t.Fatalf("expected unknown vault error, got %v", unkErr)
+	}
+
+	// 4. Safety: refuse directories (including symlink-to-dir), missing files, traversal, and symlink escapes without prompting for approval.
+	if err := os.MkdirAll(filepath.Join(agentDir, "Projects", "NestedDir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(agentDir, "Projects"), filepath.Join(agentDir, "Inbox", "DirLink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(agentDir, "Inbox", "EscapeLink.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "missing.md"), filepath.Join(agentDir, "Inbox", "BrokenEscape.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badPath := range []string{
+		"Inbox",
+		"Projects",
+		"Projects/NestedDir",
+		"Inbox/DirLink",
+		"Inbox/Missing.md",
+		"../outside/secret.md",
+		"Inbox/../../outside/secret.md",
+		outsideFile,
+		"",
+		".",
+		"Inbox/EscapeLink.md",
+		"Inbox/BrokenEscape.md",
+	} {
+		_, badErr := eng.executeTool(t.Context(), ToolCall{
+			ID:       "del-bad",
+			Type:     "function",
+			Function: ToolCallFunction{Name: "vault_delete", Arguments: fmt.Sprintf(`{"path":%q}`, badPath)},
+		}, tctx)
+		if badErr == nil {
+			t.Fatalf("expected vault_delete(%q) to fail", badPath)
+		}
+		if _, isApr := errors.AsType[*approvalRequiredError](badErr); isApr {
+			t.Fatalf("expected unsafe/invalid vault_delete(%q) to fail directly, not request approval", badPath)
+		}
+	}
+	if data, rErr := os.ReadFile(outsideFile); rErr != nil || string(data) != "keep me" {
+		t.Fatalf("outside file must never be deleted or modified: data=%q err=%v", string(data), rErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(agentDir, "Projects", "NestedDir")); statErr != nil {
+		t.Fatalf("directory must remain intact: %v", statErr)
+	}
+
+	// 5. Untrusted event turns cannot delete _agent/ or _skills/ even inside auto_write_dirs.
+	if _, err := v.WriteFile("_agent/SOUL_TMP.md", "keep"); err != nil {
+		t.Fatal(err)
+	}
+	evCtx := &toolExecContext{ChannelID: "general", Source: "event", Config: eng.Config()}
+	if _, evErr := eng.executeTool(t.Context(), ToolCall{
+		ID:       "del-ev",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"path":"_agent/SOUL_TMP.md"}`},
+	}, evCtx); evErr == nil || !strings.Contains(evErr.Error(), "event") {
+		t.Fatalf("expected event turn vault_delete of _agent/ to be blocked, got %v", evErr)
+	}
+
+	// 6. System prompt advertises vault_delete alongside the other vault tools.
+	msgs := eng.buildPromptMessages(t.Context(), Channel{ID: "general"}, nil, DefaultAliases())
+	rawPrompt, _ := json.Marshal(msgs[0])
+	if !strings.Contains(string(rawPrompt), "vault_delete") {
+		t.Fatalf("expected system prompt to list vault_delete")
+	}
+}

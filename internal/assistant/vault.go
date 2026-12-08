@@ -363,6 +363,43 @@ func (v *Vault) AppendFile(rel, addition string) (string, error) {
 	return norm, nil
 }
 
+func checkDeletableFile(norm, full string) error {
+	info, err := os.Lstat(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return newErr(fmt.Sprintf("file %q not found", norm), http.StatusNotFound)
+		}
+		return err
+	}
+	if info.IsDir() {
+		return newErr(fmt.Sprintf("%q is a directory", norm), http.StatusBadRequest)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if st, sErr := os.Stat(full); sErr == nil && st.IsDir() {
+			return newErr(fmt.Sprintf("%q is a directory", norm), http.StatusBadRequest)
+		}
+	}
+	return nil
+}
+
+// DeleteFile removes one non-directory file inside the vault.
+func (v *Vault) DeleteFile(rel string) (string, error) {
+	norm, full, err := v.ResolveRel(rel)
+	if err != nil {
+		return "", err
+	}
+	if err := checkDeletableFile(norm, full); err != nil {
+		return "", err
+	}
+	if err := os.Remove(full); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", newErr(fmt.Sprintf("file %q not found", norm), http.StatusNotFound)
+		}
+		return "", err
+	}
+	return norm, nil
+}
+
 func appendUniqueString(dst []string, item string) []string {
 	if item == "" || slices.Contains(dst, item) {
 		return dst

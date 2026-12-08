@@ -2734,6 +2734,7 @@ test("chat_work semantic grouping, detail visibility storage, and two-level tool
   assert.equal(classifyToolKind("vault_search"), "search");
   assert.equal(classifyToolKind("host_read_file"), "read");
   assert.equal(classifyToolKind("vault_write"), "write");
+  assert.equal(classifyToolKind("vault_delete"), "write");
   assert.equal(classifyToolKind("host_exec"), "command");
   assert.equal(classifyToolKind("web_fetch"), "fetch");
   assert.equal(classifyToolKind("fleet_spawn_agent"), "agent");

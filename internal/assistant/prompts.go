@@ -663,7 +663,7 @@ func (e *Engine) buildVaultsPromptSection() string {
 		}
 		fmt.Fprintf(&b, "- %s (%s): %s\n", m.Name, m.Path, policy)
 	}
-	b.WriteString("Use `vault_search` (`vault`: \"all\"|\"agent\"|<name>), `vault_read`, `vault_write`, and `vault_append`.\n")
+	b.WriteString("Use `vault_search` (`vault`: \"all\"|\"agent\"|<name>), `vault_read`, `vault_write`, `vault_append`, and `vault_delete`.\n")
 	return b.String()
 }
 
