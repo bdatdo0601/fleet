@@ -20,46 +20,24 @@ import (
 
 type localProcessSandboxRunner struct {
 	*mockSandboxRunner
-	workDirByContainer map[string]string
-	mu                 sync.Mutex
 }
 
 func newLocalProcessSandboxRunner() *localProcessSandboxRunner {
 	return &localProcessSandboxRunner{
-		mockSandboxRunner:  newMockSandboxRunner(),
-		workDirByContainer: make(map[string]string),
+		mockSandboxRunner: newMockSandboxRunner(),
 	}
 }
 
-func (r *localProcessSandboxRunner) StartContainer(ctx context.Context, opts SandboxStartOpts) error {
+func (r *localProcessSandboxRunner) ExecLocal(ctx context.Context, opts LocalExecOpts) (SandboxRawResult, error) {
 	r.mu.Lock()
-	r.workDirByContainer[opts.Name] = opts.WorkDir
+	r.execCalls = append(r.execCalls, opts)
 	r.mu.Unlock()
-	return r.mockSandboxRunner.StartContainer(ctx, opts)
-}
 
-func (r *localProcessSandboxRunner) ExecContainer(ctx context.Context, opts SandboxExecOpts) (SandboxRawResult, error) {
-	r.mu.Lock()
-	workDir := r.workDirByContainer[opts.Name]
-	r.mu.Unlock()
-	if workDir == "" {
-		return SandboxRawResult{}, newErr("missing container workDir for "+opts.Name, http.StatusInternalServerError)
-	}
-
-	rewrite := func(s string) string {
-		return strings.ReplaceAll(s, "/work/", workDir+"/")
-	}
-
-	args := make([]string, len(opts.Command))
-	for i, a := range opts.Command {
-		args[i] = rewrite(a)
-	}
+	args := opts.Command
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Dir = workDir
+	cmd.Dir = opts.WorkDir
 	env := append([]string{}, os.Environ()...)
-	for _, kv := range opts.Env {
-		env = append(env, rewrite(kv))
-	}
+	env = append(env, opts.Env...)
 	cmd.Env = env
 
 	var stdout, stderr bytes.Buffer
@@ -161,10 +139,6 @@ func TestCodeModeConfigDefaultsValidationAndFallback(t *testing.T) {
 	if got := eng.Config().Sandbox; got.CodeMode != CodeModeHybrid || got.CodeApprovalTimeoutSec != 180 {
 		t.Fatalf("expected sandbox code mode preserved, got %+v", got)
 	}
-
-	if !strings.Contains(DefaultSandboxContainerfile, "BUN_INSTALL=/usr/local") {
-		t.Fatalf("expected Bun installation in DefaultSandboxContainerfile")
-	}
 }
 
 func TestCodeModeCatalogSearchAndInfo(t *testing.T) {
@@ -195,13 +169,13 @@ func TestCodeModeCatalogSearchAndInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// code_only exposes exact 5 tools.
+	// code_only exposes exact 4 tools.
 	onlySpecs := eng.buildToolSpecsForMode(t.Context(), "general", "", "")
 	var onlyNames []string
 	for _, s := range onlySpecs {
 		onlyNames = append(onlyNames, s.Function.Name)
 	}
-	wantOnly := []string{"tools_search", "tools_info", "code_exec", "sandbox_install_packages", "sandbox_reset"}
+	wantOnly := []string{"tools_search", "tools_info", "code_exec", "sandbox_reset"}
 	if !slices.Equal(onlyNames, wantOnly) {
 		t.Fatalf("code_only tool names mismatch:\ngot:  %v\nwant: %v", onlyNames, wantOnly)
 	}
@@ -355,7 +329,7 @@ par = tools.parallel(
 ui.render_card(kind="key_value", title="Summary", data={"status": "ok"})
 
 errors_seen = {}
-for bad_name in ("code_exec", "sandbox_exec", "sandbox_install_packages", "sandbox_reset"):
+for bad_name in ("code_exec", "sandbox_exec", "sandbox_reset"):
     try:
         tools.call(bad_name, {})
     except ToolError as exc:
@@ -395,7 +369,7 @@ print("done-from-py")
 		t.Fatalf("unexpected python result: %+v", out.Result)
 	}
 	errMap, _ := out.Result["errors"].(map[string]any)
-	if errMap["code_exec"] != "forbidden_tool" || errMap["sandbox_install_packages"] != "direct_only_tool" {
+	if errMap["code_exec"] != "forbidden_tool" || errMap["sandbox_reset"] != "direct_only_tool" {
 		t.Fatalf("expected guard errors, got %+v", errMap)
 	}
 	if !slices.Contains(out.ToolsUsed, "mcp__ondemand_echo__ping") || !slices.Contains(out.ToolsUsed, "assistant_config_get") {
@@ -469,16 +443,25 @@ func TestCodeModeTypeScriptCommandAndBunExecution(t *testing.T) {
 	if !strings.Contains(wrapped, `import path from "node:path";`) || strings.Index(wrapped, `import path from "node:path";`) > strings.Index(wrapped, "const __fleet_main") {
 		t.Fatalf("expected leading import hoisted above __fleet_main:\n%s", wrapped)
 	}
-	cmdArgs, cleanup, err := prepareSandboxCommand(workDir, SandboxExecRequest{Script: wrapped, Lang: "ts"})
+	_, realBunErr := exec.LookPath("bun")
+	sbCfg := DefaultConfig().Sandbox
+	if realBunErr != nil {
+		fakeBun := filepath.Join(t.TempDir(), "bun")
+		if wErr := os.WriteFile(fakeBun, []byte("#!/bin/sh\nexit 0\n"), 0o755); wErr != nil {
+			t.Fatal(wErr)
+		}
+		sbCfg.BunBin = fakeBun
+	}
+	cmdArgs, cleanup, err := prepareLocalSandboxCommand(t.TempDir(), sbCfg, workDir, SandboxExecRequest{Script: wrapped, Lang: "ts"})
 	if err != nil {
-		t.Fatalf("prepareSandboxCommand ts failed: %v", err)
+		t.Fatalf("prepareLocalSandboxCommand ts failed: %v", err)
 	}
 	defer cleanup()
-	if len(cmdArgs) != 3 || cmdArgs[0] != "bun" || cmdArgs[1] != "run" {
+	if len(cmdArgs) != 3 || filepath.Base(cmdArgs[0]) != "bun" || cmdArgs[1] != "run" {
 		t.Fatalf("expected [bun run ...], got %v", cmdArgs)
 	}
 
-	if _, err := exec.LookPath("bun"); err != nil {
+	if realBunErr != nil {
 		t.Skip("bun not available in PATH")
 	}
 

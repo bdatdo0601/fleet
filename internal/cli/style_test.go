@@ -23,7 +23,7 @@ func runCLIWithIO(stdin io.Reader, args ...string) (int, string, string) {
 }
 
 func TestCLIStyleFlowAndConflictResolution(t *testing.T) {
-	_, _, _ = setupCLIServer(t)
+	_, _, _, _ = setupCLIAssistantServer(t)
 	home := t.TempDir()
 
 	// Seed detected harnesses (.claude, .codex, .gemini) inside isolated temp home.

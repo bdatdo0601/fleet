@@ -2,6 +2,7 @@ package system
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -389,6 +390,50 @@ func InstallSlackerDaemon(binPath, username, stateDir, workDir string) error {
 		KeepAlive: true,
 		LogPath:   filepath.Join(stateDir, "slacker.log"),
 		WorkDir:   workDir,
+	})
+}
+
+// InstallAssistantDaemon installs/updates the isolated `fleet assistant serve` LaunchDaemon
+// running under the non-admin assistant OS user (default `fleet-assistant`).
+func InstallAssistantDaemon(binPath, assistantUser, assistantStateDir, workDir string) error {
+	if binPath == "" {
+		binPath = paths.InstalledBinaryPath()
+	}
+	assistantUser = cmp.Or(strings.TrimSpace(assistantUser), paths.DefaultAssistantUser)
+	if assistantStateDir == "" {
+		assistantStateDir = paths.AssistantStateDirForUser(assistantUser)
+	}
+	if workDir == "" {
+		workDir = assistantStateDir
+	}
+	return InstallDaemon(DaemonOpts{
+		Label:     paths.AssistantLabel,
+		Args:      []string{binPath, "assistant", "serve", "--state-dir", assistantStateDir},
+		User:      assistantUser,
+		KeepAlive: true,
+		LogPath:   filepath.Join(assistantStateDir, "assistant.log"),
+		WorkDir:   workDir,
+	})
+}
+
+// InstallAssistantObsidianSyncDaemon installs a LaunchDaemon running `ob sync --continuous` under assistantUser.
+func InstallAssistantObsidianSyncDaemon(obBin, vaultName, vaultDir, assistantUser, assistantStateDir string) error {
+	assistantUser = cmp.Or(strings.TrimSpace(assistantUser), paths.DefaultAssistantUser)
+	if assistantStateDir == "" {
+		assistantStateDir = paths.AssistantStateDirForUser(assistantUser)
+	}
+	label := paths.ObsidianSyncLabelFor(vaultName)
+	logName := "obsidian-sync.log"
+	if clean := strings.ToLower(strings.TrimSpace(vaultName)); clean != "" && clean != "primary" {
+		logName = "obsidian-sync-" + clean + ".log"
+	}
+	return InstallDaemon(DaemonOpts{
+		Label:     label,
+		Args:      []string{obBin, "sync", "--continuous"},
+		User:      assistantUser,
+		KeepAlive: true,
+		LogPath:   filepath.Join(assistantStateDir, logName),
+		WorkDir:   vaultDir,
 	})
 }
 

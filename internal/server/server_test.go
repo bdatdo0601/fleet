@@ -48,7 +48,112 @@ import (
 
 const testPass = "correct horse battery staple"
 
-func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
+func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Engine, *AssistantBridge, *AssistantRPCServer) {
+	t.Helper()
+	sockDir, err := os.MkdirTemp("", "fltsock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	t.Setenv("FLEET_ASSISTANT_RUN_DIR", sockDir)
+
+	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
+	rpcSock := filepath.Join(sockDir, "fleet-rpc.sock")
+	asstSock := filepath.Join(sockDir, "assistant.sock")
+
+	checkOP := func(_ context.Context, tokenPath string) (string, bool, string, error) {
+		if assistant.ResolveOPToken(tokenPath) == "" {
+			return "/usr/bin/op", false, "", errors.New("OP_SERVICE_ACCOUNT_TOKEN not configured")
+		}
+		return "/usr/bin/op", true, "test-service-account", nil
+	}
+	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
+		Fleet:         f,
+		SocketPath:    rpcSock,
+		RPCToken:      "test-rpc-token",
+		PolicyDir:     f.Root,
+		Signer:        signer,
+		OwnerHome:     tmp,
+		AssistantUser: paths.DefaultAssistantUser,
+		OPCheckFn:     checkOP,
+		OPVaultsFn: func(_ context.Context, _ string) ([]assistant.OPVaultMeta, error) {
+			return nil, nil
+		},
+		OPReader: func(_ context.Context, ref string) (string, error) {
+			return "", fmt.Errorf("mock op reader: unexpected ref %s", ref)
+		},
+	})
+	rpcLn, err := net.Listen("unix", rpcSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcHTTP := &http.Server{Handler: rpcSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = rpcHTTP.Serve(rpcLn) }()
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = rpcHTTP.Shutdown(shutCtx)
+	})
+
+	rpcClient := assistant.NewFleetRPCClient(rpcSock, "test-rpc-token")
+	remoteDeps := assistant.NewRemoteFleetDeps(rpcClient)
+
+	asstRoot := filepath.Join(tmp, "assistant-state")
+	eng, err := assistant.Open(
+		filepath.Join(asstRoot, "assistant.db"),
+		filepath.Join(asstRoot, "assistant.json"),
+		filepath.Join(asstRoot, "assistant-vault"),
+		remoteDeps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.SetUserSpaceMode(true)
+	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
+	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
+	eng.Probes.CheckOP = assistant.RemoteOPChecker(rpcClient)
+	eng.Probes.ListVaults = assistant.RemoteOPVaultLister(rpcClient)
+	eng.SetTrustedDeviceFunc(remoteDeps.IsTrustedDevice)
+	if sb := eng.Sandbox(); sb != nil {
+		sb.SetPaths(asstRoot, rpcSock)
+	}
+
+	asstLn, err := net.Listen("unix", asstSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asstHTTP := &http.Server{Handler: NewAssistantDaemonHandler(eng, true), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = asstHTTP.Serve(asstLn) }()
+	t.Cleanup(func() {
+		eng.Stop()
+		_ = eng.Close()
+		remoteDeps.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = asstHTTP.Shutdown(shutCtx)
+	})
+
+	bridge := NewAssistantBridge(AssistantBridgeOpts{
+		SocketPath:    asstSock,
+		Fleet:         f,
+		Signer:        signer,
+		PolicyDir:     f.Root,
+		OwnerHome:     tmp,
+		AssistantUser: paths.DefaultAssistantUser,
+		OPCheckFn:     checkOP,
+	})
+	f.OnAgentProgress = func(s agents.Session) { bridge.PublishProgress(s) }
+	f.OnAgentAttention = func(source, id, state string) { bridge.PublishAttention(source, id, state) }
+	f.SyncedSkillsProvider = func() []core.SyncedSkill {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		skills, _ := bridge.SyncedSkills(ctx)
+		return skills
+	}
+	return eng, bridge, rpcSrv
+}
+
+func setupTestAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *AssistantBridge, *httptest.Server, string) {
 	t.Helper()
 	if _, err := exec.LookPath("nebula-cert"); err != nil {
 		t.Skip("nebula-cert not installed")
@@ -77,23 +182,16 @@ func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
-	if f.Assistant != nil {
-		f.Assistant.Probes.CheckOP = func(_ context.Context, tokenPath string) (string, bool, string, error) {
-			if assistant.ResolveOPToken(tokenPath) == "" {
-				return "/usr/bin/op", false, "", errors.New("OP_SERVICE_ACCOUNT_TOKEN not configured")
-			}
-			return "/usr/bin/op", true, "test-service-account", nil
-		}
-		f.Assistant.Probes.ListVaults = func(_ context.Context, _ string) ([]assistant.OPVaultMeta, error) {
-			return nil, nil
-		}
-		f.Assistant.SetOPReader(func(_ context.Context, ref string) (string, error) {
-			return "", fmt.Errorf("mock op reader: unexpected ref %s", ref)
-		})
-	}
+	eng, bridge, _ := startTestAssistant(t, f, tmp)
 
-	srv := httptest.NewServer(NewHandler(f, true))
+	srv := httptest.NewServer(NewHandler(f, true, bridge))
 	t.Cleanup(srv.Close)
+	return f, eng, bridge, srv, tmp
+}
+
+func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
+	t.Helper()
+	f, _, _, srv, tmp := setupTestAssistantServer(t)
 	return f, srv, tmp
 }
 
@@ -497,7 +595,7 @@ func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T
 	})
 	lhDev, _ := f.Registry.Get("lighthouse")
 	tlsMgr := tlsdns.NewManager(f.Root, f.TLSConfig, tlsdns.ACMEDeps{})
-	payload, err := buildOverviewPayload(f, lhDev, time.Now().UTC(), tlsMgr)
+	payload, err := buildOverviewPayload(t.Context(), f, lhDev, time.Now().UTC(), tlsMgr, nil)
 	if err != nil {
 		t.Fatalf("buildOverviewPayload with nil Memory/Curator failed: %v", err)
 	}

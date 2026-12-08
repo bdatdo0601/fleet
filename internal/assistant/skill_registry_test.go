@@ -219,12 +219,12 @@ func TestSkillToolsSearchFetchInstallRemove(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	eng.SetSkillRegistry(&SkillRegistry{
+	eng.Probes.SkillRegistry = &SkillRegistry{
 		RegistryBaseURL:  mockSrv.URL,
 		GitHubAPIBaseURL: mockSrv.URL,
 		GitHubRawBaseURL: mockSrv.URL,
 		AllowPrivateURLs: true,
-	})
+	}
 
 	tctxChat := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
 	tctxHeartbeat := &toolExecContext{ChannelID: "briefing", Source: "heartbeat", Config: eng.Config()}

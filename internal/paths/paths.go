@@ -25,20 +25,25 @@ const (
 	AgentOnlineActiveSeconds  = 14400
 	AgentRetentionSeconds     = 172800
 
-	LabelPrefix        = "io.github.bdatdo0601.fleet"
-	ServeLabel         = LabelPrefix + ".serve"
-	SyncLabel          = LabelPrefix + ".sync"
-	DDNSLabel          = LabelPrefix + ".ddns"
-	SlackerLabel       = LabelPrefix + ".slacker"
-	SlackerWorkerLabel = LabelPrefix + ".slacker-worker"
-	NodeLabel          = LabelPrefix + ".node"
-	AgentWorkerLabel   = LabelPrefix + ".agent-worker"
-	AgentRelayLabel    = LabelPrefix + ".agent-relay"
-	ObsidianSyncLabel  = LabelPrefix + ".obsidian-sync"
-	SandboxAgentLabel  = LabelPrefix + ".sandbox-agent"
-	EdgeLabel          = LabelPrefix + ".edge"
-	ProxyLabel         = LabelPrefix + ".proxy"
-	NebulaLabel        = LabelPrefix + ".nebula"
+	LabelPrefix             = "io.github.bdatdo0601.fleet"
+	ServeLabel              = LabelPrefix + ".serve"
+	SyncLabel               = LabelPrefix + ".sync"
+	DDNSLabel               = LabelPrefix + ".ddns"
+	SlackerLabel            = LabelPrefix + ".slacker"
+	SlackerWorkerLabel      = LabelPrefix + ".slacker-worker"
+	NodeLabel               = LabelPrefix + ".node"
+	AgentWorkerLabel        = LabelPrefix + ".agent-worker"
+	AgentRelayLabel         = LabelPrefix + ".agent-relay"
+	ObsidianSyncLabel       = LabelPrefix + ".obsidian-sync"
+	LegacySandboxAgentLabel = LabelPrefix + ".sandbox-agent"
+	AssistantLabel          = LabelPrefix + ".assistant"
+	EdgeLabel               = LabelPrefix + ".edge"
+	ProxyLabel              = LabelPrefix + ".proxy"
+	NebulaLabel             = LabelPrefix + ".nebula"
+
+	DefaultAssistantUser   = "fleet-assistant"
+	DefaultAssistantGroup  = "fleet-assistant"
+	DefaultAssistantRunDir = "/var/run/fleet-assistant"
 
 	SyncIntervalSeconds = 300
 
@@ -114,9 +119,63 @@ func ProxyConfigPath(stateDir string) string {
 	return filepath.Join(stateDir, "proxy.json")
 }
 
-// SandboxSocketPath returns the Unix domain socket path for the gui/<uid> sandbox LaunchAgent bridge.
-func SandboxSocketPath(stateDir string) string {
-	return filepath.Join(stateDir, "sandbox.sock")
+// AdminTokenPath returns the shared secret file authenticating local-host admin requests to `fleet serve`.
+func AdminTokenPath(stateDir string) string {
+	return filepath.Join(stateDir, "admin.token")
+}
+
+// AssistantPolicyPath returns the owner-controlled assistant policy file (capabilities, POSIX ACLs, event trust).
+func AssistantPolicyPath(stateDir string) string {
+	return filepath.Join(stateDir, "assistant-policy.json")
+}
+
+// AssistantOwnerRPCTokenPath returns the owner's copy of the assistant RPC bearer token.
+func AssistantOwnerRPCTokenPath(stateDir string) string {
+	return filepath.Join(stateDir, "assistant-rpc.token")
+}
+
+// AssistantApprovalKeyPath returns the HMAC key path used to sign single-use owner approval tickets.
+func AssistantApprovalKeyPath(stateDir string) string {
+	return filepath.Join(stateDir, "assistant-approval.key")
+}
+
+// AssistantStateDirForUser returns FLEET_ASSISTANT_STATE_DIR if set, otherwise <user_home>/.fleet-assistant.
+func AssistantStateDirForUser(username string) string {
+	if v := os.Getenv("FLEET_ASSISTANT_STATE_DIR"); v != "" {
+		return v
+	}
+	if h := HomeForUser(username); h != "" {
+		return filepath.Join(h, ".fleet-assistant")
+	}
+	return filepath.Join(homeDir(), ".fleet-assistant")
+}
+
+// AssistantRunDir returns FLEET_ASSISTANT_RUN_DIR if set, otherwise DefaultAssistantRunDir.
+func AssistantRunDir() string {
+	if v := os.Getenv("FLEET_ASSISTANT_RUN_DIR"); v != "" {
+		return v
+	}
+	return DefaultAssistantRunDir
+}
+
+// OPServiceAccountTokenPath returns the owner's 1Password service-account token path inside stateDir.
+func OPServiceAccountTokenPath(stateDir string) string {
+	return filepath.Join(stateDir, "op-service-account.token")
+}
+
+// AssistantRPCTokenPath returns the assistant user's copy of the RPC bearer token.
+func AssistantRPCTokenPath(assistantStateDir string) string {
+	return filepath.Join(assistantStateDir, "rpc.token")
+}
+
+// AssistantSocketPath returns the Unix domain socket path where `fleet assistant serve` listens.
+func AssistantSocketPath(runDir string) string {
+	return filepath.Join(runDir, "assistant.sock")
+}
+
+// FleetRPCSocketPath returns the Unix domain socket path where `fleet serve` exposes scoped FleetDeps/OP/owner RPCs.
+func FleetRPCSocketPath(runDir string) string {
+	return filepath.Join(runDir, "fleet-rpc.sock")
 }
 
 func homeDir() string {

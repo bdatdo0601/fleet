@@ -263,7 +263,7 @@ func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, payload core.S
 }
 
 func uninstallLegacyOwnerAgents(cio *IO, stamp, owner string) {
-	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel} {
+	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel, paths.LegacySandboxAgentLabel} {
 		if removed, uErr := system.UninstallUserAgentForOwner(owner, legacyLabel); uErr != nil {
 			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, legacyLabel, uErr)
 		} else if removed {
@@ -312,7 +312,7 @@ func rotateOwnerLogs(cio *IO, stamp string, node client.NodeConfig) {
 	}
 	if strings.HasPrefix(node.API, "http://127.0.0.1") {
 		stateDir := cmp.Or(node.StateDir, paths.StateDir())
-		for _, name := range []string{"serve.log", "ddns.log", "slacker.log", "sandbox-agent.log", "proxy.log", "obsidian-sync.log"} {
+		for _, name := range []string{"serve.log", "ddns.log", "slacker.log", "proxy.log", "obsidian-sync.log"} {
 			logPaths = append(logPaths, filepath.Join(stateDir, name))
 		}
 		if extras, gErr := filepath.Glob(filepath.Join(stateDir, "obsidian-sync-*.log")); gErr == nil {
@@ -399,7 +399,6 @@ func restartStaleOwnerAgents(cio *IO, stamp, owner string) bool {
 	}{
 		{paths.NodeLabel, "fleet-node"},
 		{paths.SlackerWorkerLabel, "slacker-worker"},
-		{paths.SandboxAgentLabel, "sandbox-agent"},
 	} {
 		if restarted, rErr := system.RestartStaleUserAgent(owner, item.label, paths.InstalledBinaryPath()); rErr != nil {
 			cio.printf("%s %s restart warning: %v\n", stamp, item.name, rErr)
@@ -616,7 +615,7 @@ func ensureLighthousePublishedRelease(cio *IO, stamp string, node client.NodeCon
 // restartStaleLighthouseDaemons restarts lighthouse daemons that still run a replaced fleet binary.
 func restartStaleLighthouseDaemons(cio *IO, stamp string) {
 	restarted, err := system.RestartStaleDaemons(paths.InstalledBinaryPath(),
-		paths.ServeLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel)
+		paths.ServeLabel, paths.AssistantLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel)
 	if len(restarted) > 0 {
 		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
 	}
@@ -678,7 +677,7 @@ func cmdStatus(args []string, cio *IO) error {
 			}
 		}
 	}
-	for _, label := range []string{paths.NodeLabel, paths.SlackerWorkerLabel, paths.SandboxAgentLabel} {
+	for _, label := range []string{paths.NodeLabel, paths.SlackerWorkerLabel, paths.LegacySandboxAgentLabel} {
 		if _, err := os.Stat(system.LaunchAgentPath(label)); err == nil {
 			st := "NOT loaded"
 			if system.UserAgentLoaded(label) {

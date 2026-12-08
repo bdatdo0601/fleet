@@ -695,7 +695,7 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`internal/server/web/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
-		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside micro-VM (SHA-256 verified).\n")
+		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside Seatbelt Code Mode (SHA-256 verified).\n")
 	}
 	var pending []string
 	for _, ct := range customTools {
@@ -738,7 +738,7 @@ func buildToolRoutingPromptSectionForTurn(cfg Config, lh LighthouseWorkerStatus,
 	}
 	b.WriteString("- **Remote Mac coding (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents`, and `fleet_list_paths` first; ask before substituting a mismatched device name.\n")
 	if cfg.Sandbox.Enabled {
-		b.WriteString("- **Files & micro-VM (`sandbox_*`):** `/work` for uploads/docs/media and `sandbox_install_packages` for VM packages; use `render_widget`/`render_a2ui` for inline UI.\n")
+		b.WriteString("- **Files & Seatbelt (`sandbox_*`):** `/work` (online chat, offline events), `host_request_path_access` (ACLs), and `render_widget`/`render_a2ui` for UI.\n")
 	}
 	return b.String()
 }

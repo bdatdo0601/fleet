@@ -108,16 +108,6 @@ func (m *MCPOAuthManager) SetStore(store MCPOAuthTokenStore) {
 	m.mu.Unlock()
 }
 
-// SetHTTPClient replaces the HTTP client used for discovery and token requests.
-func (m *MCPOAuthManager) SetHTTPClient(cli *http.Client) {
-	if cli == nil {
-		return
-	}
-	m.mu.Lock()
-	m.httpClient = cli
-	m.mu.Unlock()
-}
-
 func (m *MCPOAuthManager) client() *http.Client {
 	m.mu.Lock()
 	cli := m.httpClient

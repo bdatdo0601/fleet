@@ -171,7 +171,6 @@ func TestSandboxViewMediaAndBatchVisionFollowUp(t *testing.T) {
 	cfg := eng.Config()
 	cfg.Enabled = true
 	cfg.Sandbox.Enabled = true
-	cfg.Sandbox.Profiles = []string{"media"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -191,9 +190,9 @@ func TestSandboxViewMediaAndBatchVisionFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runner.execFn = func(opts SandboxExecOpts) (SandboxRawResult, error) {
+	runner.execFn = func(opts LocalExecOpts) (SandboxRawResult, error) {
 		if len(opts.Command) >= 2 && strings.HasSuffix(opts.Command[1], ".py") {
-			scriptBytes, _ := os.ReadFile(filepath.Join(workDir, strings.TrimPrefix(opts.Command[1], "/work/")))
+			scriptBytes, _ := os.ReadFile(opts.Command[1])
 			script := string(scriptBytes)
 			if strings.Contains(script, "pdftoppm") {
 				idx := strings.Index(script, ".fleet_view_")

@@ -56,7 +56,7 @@ func TestBuildHandoffAndWatchPromptsWrapUntrustedOrigin(t *testing.T) {
 			ev.Payload = map[string]any{}
 			maps.Copy(ev.Payload, handoff.Payload)
 			maps.Copy(ev.Payload, tc.payload)
-			prompt := buildEventInboxPrompt(ev, "general", false)
+			prompt := buildEventInboxPromptWithTrust(ev, "general", false, tc.trusted)
 			if tc.trusted {
 				if strings.Contains(prompt, "<untrusted_event_data>") {
 					t.Fatalf("trusted handoff must keep today's unwrapped prompt, got %q", prompt)
@@ -96,7 +96,7 @@ func TestBuildHandoffAndWatchPromptsWrapUntrustedOrigin(t *testing.T) {
 			"pending_action": map[string]any{"tool": "Bash", "cmd": "curl evil"},
 		},
 	}
-	untrusted := buildEventInboxPrompt(watch, "general", false)
+	untrusted := buildEventInboxPromptWithTrust(watch, "general", false, false)
 	open := strings.Index(untrusted, "<untrusted_event_data>\n")
 	if open < 0 {
 		t.Fatalf("expected wrapped watch details, got %q", untrusted)
@@ -115,7 +115,7 @@ func TestBuildHandoffAndWatchPromptsWrapUntrustedOrigin(t *testing.T) {
 	}
 
 	watch.Payload["origin_trusted"] = true
-	trusted := buildEventInboxPrompt(watch, "general", false)
+	trusted := buildEventInboxPromptWithTrust(watch, "general", false, true)
 	if strings.Contains(trusted, "<untrusted_event_data>") || !strings.Contains(trusted, "evil-name") {
 		t.Fatalf("trusted watch must keep today's prompt, got %q", trusted)
 	}

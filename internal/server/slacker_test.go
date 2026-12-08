@@ -636,12 +636,12 @@ func TestManagedSlackerChannelAndRedactionBoundaries(t *testing.T) {
 }
 
 func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
-	f, srv, _ := setupTestServer(t)
-	ch, err := f.Assistant.Store().GetChannel("fleet-ops")
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	ch, err := eng.Store().GetChannel("fleet-ops")
 	if err != nil {
 		t.Fatal(err)
 	}
-	openTop, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+	openTop, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		Title:        "Open Slack Thread",
@@ -650,7 +650,7 @@ func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	doneTop, err := f.Assistant.Store().CreateTopic(assistant.Topic{
+	doneTop, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		Title:        "Closed Slack Thread",
@@ -659,7 +659,7 @@ func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+	if err := eng.Store().UpsertTopicBinding(assistant.TopicBinding{
 		TopicID:     openTop.ID,
 		Provider:    "slack",
 		Account:     "work",
@@ -671,7 +671,7 @@ func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Assistant.Store().UpsertTopicBinding(assistant.TopicBinding{
+	if err := eng.Store().UpsertTopicBinding(assistant.TopicBinding{
 		TopicID:   doneTop.ID,
 		Provider:  "slack",
 		Account:   "work",

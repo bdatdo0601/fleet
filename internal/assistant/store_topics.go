@@ -139,6 +139,8 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_messages", "reply_to_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_inbox", "topic_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "domain", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "untrusted_turn", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
@@ -156,49 +158,8 @@ func migrateTopicsSchema(db *sql.DB) error {
 		}
 	}
 
-	hasGrantTopic, err := hasTableColumn(db, "assistant_frontier_grants", "topic_id")
-	if err != nil {
+	if err := migrateFrontierAndAuthTables(db); err != nil {
 		return err
-	}
-	if !hasGrantTopic {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback() }()
-		stmts := []string{
-			`CREATE TABLE assistant_frontier_grants_new (
-				channel_id    TEXT NOT NULL,
-				topic_id      TEXT NOT NULL DEFAULT '',
-				context_epoch INTEGER NOT NULL,
-				topic_summary TEXT NOT NULL DEFAULT '',
-				turns_used    INTEGER NOT NULL DEFAULT 0,
-				max_turns     INTEGER NOT NULL DEFAULT 5,
-				cost_usd      REAL NOT NULL DEFAULT 0,
-				max_cost_usd  REAL NOT NULL DEFAULT 0.25,
-				expires_at    TEXT NOT NULL,
-				created_at    TEXT NOT NULL,
-				updated_at    TEXT NOT NULL,
-				PRIMARY KEY (channel_id, topic_id)
-			)`,
-			`INSERT INTO assistant_frontier_grants_new(
-				channel_id, topic_id, context_epoch, topic_summary, turns_used, max_turns,
-				cost_usd, max_cost_usd, expires_at, created_at, updated_at
-			)
-			SELECT channel_id, '', context_epoch, topic_summary, turns_used, max_turns,
-			       cost_usd, max_cost_usd, expires_at, created_at, updated_at
-			FROM assistant_frontier_grants`,
-			`DROP TABLE assistant_frontier_grants`,
-			`ALTER TABLE assistant_frontier_grants_new RENAME TO assistant_frontier_grants`,
-		}
-		for _, stmt := range stmts {
-			if _, err := tx.Exec(stmt); err != nil {
-				return err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
 	}
 
 	stmts := []string{
@@ -246,6 +207,89 @@ func migrateTopicsSchema(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func migrateFrontierAndAuthTables(db *sql.DB) error {
+	hasGrantTopic, err := hasTableColumn(db, "assistant_frontier_grants", "topic_id")
+	if err != nil {
+		return err
+	}
+	if !hasGrantTopic {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, stmt := range []string{
+			`CREATE TABLE assistant_frontier_grants_new (
+				channel_id    TEXT NOT NULL,
+				topic_id      TEXT NOT NULL DEFAULT '',
+				context_epoch INTEGER NOT NULL,
+				topic_summary TEXT NOT NULL DEFAULT '',
+				turns_used    INTEGER NOT NULL DEFAULT 0,
+				max_turns     INTEGER NOT NULL DEFAULT 5,
+				cost_usd      REAL NOT NULL DEFAULT 0,
+				max_cost_usd  REAL NOT NULL DEFAULT 0.25,
+				expires_at    TEXT NOT NULL,
+				created_at    TEXT NOT NULL,
+				updated_at    TEXT NOT NULL,
+				PRIMARY KEY (channel_id, topic_id)
+			)`,
+			`INSERT INTO assistant_frontier_grants_new(
+				channel_id, topic_id, context_epoch, topic_summary, turns_used, max_turns,
+				cost_usd, max_cost_usd, expires_at, created_at, updated_at
+			)
+			SELECT channel_id, '', context_epoch, topic_summary, turns_used, max_turns,
+			       cost_usd, max_cost_usd, expires_at, created_at, updated_at
+			FROM assistant_frontier_grants`,
+			`DROP TABLE assistant_frontier_grants`,
+			`ALTER TABLE assistant_frontier_grants_new RENAME TO assistant_frontier_grants`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
+	if _, err := db.Exec(`DROP TABLE IF EXISTS assistant_host_exec_grants`); err != nil {
+		return err
+	}
+
+	hasAuthDomain, err := hasTableColumn(db, "assistant_auth_grants", "domain")
+	if err != nil || hasAuthDomain {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS assistant_auth_grants`,
+		`CREATE TABLE assistant_auth_grants (
+			channel_id    TEXT NOT NULL,
+			topic_id      TEXT NOT NULL DEFAULT '',
+			domain        TEXT NOT NULL DEFAULT '',
+			context_epoch INTEGER NOT NULL,
+			mode          TEXT NOT NULL,
+			scope         TEXT NOT NULL DEFAULT 'domain',
+			purpose       TEXT NOT NULL DEFAULT '',
+			approval_id   TEXT NOT NULL DEFAULT '',
+			granted_by    TEXT NOT NULL DEFAULT '',
+			expires_at    TEXT NOT NULL DEFAULT '',
+			created_at    TEXT NOT NULL,
+			updated_at    TEXT NOT NULL,
+			PRIMARY KEY (channel_id, topic_id, domain)
+		)`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, summary, model,
@@ -1355,132 +1399,8 @@ func (s *Store) DeleteTopicFrontierGrant(channelID, topicID string) error {
 	return err
 }
 
-// UpsertHostExecGrant stores or refreshes a time-limited or session-scoped host_exec grant.
-func (s *Store) UpsertHostExecGrant(g HostExecGrant) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return errors.New("assistant store is closed")
-	}
-	now := registry.NowISO()
-	chID := cmp.Or(strings.TrimSpace(g.ChannelID), "general")
-	topID := strings.TrimSpace(g.TopicID)
-	_, err := s.db.Exec(
-		`INSERT INTO assistant_host_exec_grants(
-			channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(channel_id, topic_id) DO UPDATE SET
-			context_epoch = excluded.context_epoch,
-			mode = excluded.mode,
-			purpose = excluded.purpose,
-			approval_id = excluded.approval_id,
-			expires_at = excluded.expires_at,
-			updated_at = excluded.updated_at`,
-		chID, topID, g.ContextEpoch, strings.TrimSpace(g.Mode), strings.TrimSpace(g.Purpose),
-		strings.TrimSpace(g.ApprovalID), strings.TrimSpace(g.ExpiresAt), now, now,
-	)
-	return err
-}
-
-// GetActiveHostExecGrant returns an active host_exec grant for (channelID, topicID, epoch) at now,
-// deleting and returning any expired/stale grant in expiredOut so callers can log its termination.
-func (s *Store) GetActiveHostExecGrant(channelID, topicID string, epoch int, now time.Time) (active, expiredOut *HostExecGrant, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil, nil, errors.New("assistant store is closed")
-	}
-	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
-	cleanTop := strings.TrimSpace(topicID)
-	var g HostExecGrant
-	qErr := s.db.QueryRow(
-		`SELECT channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
-		 FROM assistant_host_exec_grants
-		 WHERE channel_id = ? AND topic_id = ?`,
-		cleanCh, cleanTop,
-	).Scan(&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Purpose, &g.ApprovalID, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt)
-	if errors.Is(qErr, sql.ErrNoRows) {
-		return nil, nil, nil
-	}
-	if qErr != nil {
-		return nil, nil, qErr
-	}
-	isExpired := g.ContextEpoch != epoch
-	if !isExpired && g.Mode == HostExecScopeTTL30m {
-		exp, pErr := time.Parse(time.RFC3339, g.ExpiresAt)
-		if pErr != nil || !now.Before(exp) {
-			isExpired = true
-		}
-	}
-	if !isExpired && g.Mode != HostExecScopeTTL30m && g.Mode != HostExecScopeSession {
-		isExpired = true
-	}
-	if isExpired {
-		_, _ = s.db.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, cleanTop)
-		return nil, &g, nil
-	}
-	return &g, nil, nil
-}
-
-// ListChannelHostExecGrants returns all host_exec grants currently stored for channelID.
-func (s *Store) ListChannelHostExecGrants(channelID string) ([]HostExecGrant, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil, errors.New("assistant store is closed")
-	}
-	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
-	rows, err := s.db.Query(
-		`SELECT channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
-		 FROM assistant_host_exec_grants
-		 WHERE channel_id = ?`,
-		cleanCh,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []HostExecGrant
-	for rows.Next() {
-		var g HostExecGrant
-		if sErr := rows.Scan(&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Purpose, &g.ApprovalID, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt); sErr != nil {
-			return nil, sErr
-		}
-		out = append(out, g)
-	}
-	return out, rows.Err()
-}
-
-// DeleteTopicHostExecGrant removes a host_exec grant for (channelID, topicID) and returns the deleted row if present.
-func (s *Store) DeleteTopicHostExecGrant(channelID, topicID string) (*HostExecGrant, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil, errors.New("assistant store is closed")
-	}
-	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
-	cleanTop := strings.TrimSpace(topicID)
-	var g HostExecGrant
-	qErr := s.db.QueryRow(
-		`SELECT channel_id, topic_id, context_epoch, mode, purpose, approval_id, expires_at, created_at, updated_at
-		 FROM assistant_host_exec_grants
-		 WHERE channel_id = ? AND topic_id = ?`,
-		cleanCh, cleanTop,
-	).Scan(&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Purpose, &g.ApprovalID, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt)
-	if errors.Is(qErr, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if qErr != nil {
-		return nil, qErr
-	}
-	if _, err := s.db.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, cleanTop); err != nil {
-		return nil, err
-	}
-	return &g, nil
-}
-
 func isAuthGrantExpired(g AuthGrant, epoch int, now time.Time) bool {
-	if g.ContextEpoch != epoch || g.Scope != AuthGrantScopeFull {
+	if g.ContextEpoch != epoch || g.Scope != AuthGrantScopeDomain || strings.TrimSpace(g.Domain) == "" || g.Domain == "host" {
 		return true
 	}
 	switch g.Mode {
@@ -1499,28 +1419,32 @@ func isAuthGrantExpired(g AuthGrant, epoch int, now time.Time) bool {
 func scanAuthGrant(row interface{ Scan(...any) error }) (AuthGrant, error) {
 	var g AuthGrant
 	err := row.Scan(
-		&g.ChannelID, &g.TopicID, &g.ContextEpoch, &g.Mode, &g.Scope,
+		&g.ChannelID, &g.TopicID, &g.Domain, &g.ContextEpoch, &g.Mode, &g.Scope,
 		&g.Purpose, &g.ApprovalID, &g.GrantedBy, &g.ExpiresAt, &g.CreatedAt, &g.UpdatedAt,
 	)
 	return g, err
 }
 
-// UpsertAuthGrant stores or refreshes a unified Full authorization grant.
+// UpsertAuthGrant stores or refreshes a domain-scoped authorization grant.
 func (s *Store) UpsertAuthGrant(g AuthGrant) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("assistant store is closed")
 	}
+	dom := strings.ToLower(strings.TrimSpace(g.Domain))
+	if dom == "" || dom == "host" {
+		return newErr("grant domain must be a non-host HITL domain", http.StatusBadRequest)
+	}
 	now := registry.NowISO()
 	chID := cmp.Or(strings.TrimSpace(g.ChannelID), "general")
 	topID := strings.TrimSpace(g.TopicID)
-	scope := cmp.Or(strings.TrimSpace(g.Scope), AuthGrantScopeFull)
+	scope := cmp.Or(strings.TrimSpace(g.Scope), AuthGrantScopeDomain)
 	_, err := s.db.Exec(
 		`INSERT INTO assistant_auth_grants(
-			channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(channel_id, topic_id) DO UPDATE SET
+			channel_id, topic_id, domain, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(channel_id, topic_id, domain) DO UPDATE SET
 			context_epoch = excluded.context_epoch,
 			mode = excluded.mode,
 			scope = excluded.scope,
@@ -1529,19 +1453,23 @@ func (s *Store) UpsertAuthGrant(g AuthGrant) error {
 			granted_by = excluded.granted_by,
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at`,
-		chID, topID, g.ContextEpoch, strings.TrimSpace(g.Mode), scope, strings.TrimSpace(g.Purpose),
+		chID, topID, dom, g.ContextEpoch, strings.TrimSpace(g.Mode), scope, strings.TrimSpace(g.Purpose),
 		strings.TrimSpace(g.ApprovalID), strings.TrimSpace(g.GrantedBy), strings.TrimSpace(g.ExpiresAt), now, now,
 	)
 	return err
 }
 
-// GetActiveAuthGrant checks topic-scoped then channel-wide Full grants for (channelID, topicID, epoch) at now,
+// GetActiveAuthGrant checks topic-scoped then channel-wide domain grants for (channelID, topicID, domain, epoch) at now,
 // pruning and returning any expired grants in expiredOut so callers can emit termination events.
-func (s *Store) GetActiveAuthGrant(channelID, topicID string, epoch int, now time.Time) (active *AuthGrant, expiredOut []AuthGrant, err error) {
+func (s *Store) GetActiveAuthGrant(channelID, topicID, domain string, epoch int, now time.Time) (active *AuthGrant, expiredOut []AuthGrant, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return nil, nil, errors.New("assistant store is closed")
+	}
+	cleanDom := strings.ToLower(strings.TrimSpace(domain))
+	if cleanDom == "" || cleanDom == "host" {
+		return nil, nil, nil
 	}
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	cleanTop := strings.TrimSpace(topicID)
@@ -1551,10 +1479,10 @@ func (s *Store) GetActiveAuthGrant(channelID, topicID string, epoch int, now tim
 	}
 	for _, k := range keys {
 		row := s.db.QueryRow(
-			`SELECT channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+			`SELECT channel_id, topic_id, domain, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
 			 FROM assistant_auth_grants
-			 WHERE channel_id = ? AND topic_id = ?`,
-			cleanCh, k,
+			 WHERE channel_id = ? AND topic_id = ? AND domain = ?`,
+			cleanCh, k, cleanDom,
 		)
 		g, qErr := scanAuthGrant(row)
 		if errors.Is(qErr, sql.ErrNoRows) {
@@ -1564,7 +1492,7 @@ func (s *Store) GetActiveAuthGrant(channelID, topicID string, epoch int, now tim
 			return nil, expiredOut, qErr
 		}
 		if isAuthGrantExpired(g, epoch, now) {
-			_, _ = s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, k)
+			_, _ = s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ? AND domain = ?`, cleanCh, k, cleanDom)
 			expiredOut = append(expiredOut, g)
 			continue
 		}
@@ -1582,7 +1510,7 @@ func (s *Store) ListChannelAuthGrants(channelID string, epoch int, now time.Time
 	}
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	rows, qErr := s.db.Query(
-		`SELECT channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+		`SELECT channel_id, topic_id, domain, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
 		 FROM assistant_auth_grants
 		 WHERE channel_id = ?`,
 		cleanCh,
@@ -1606,13 +1534,14 @@ func (s *Store) ListChannelAuthGrants(channelID string, epoch int, now time.Time
 		return nil, expiredOut, rErr
 	}
 	for _, ex := range expiredOut {
-		_, _ = s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, ex.ChannelID, ex.TopicID)
+		_, _ = s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ? AND domain = ?`, ex.ChannelID, ex.TopicID, ex.Domain)
 	}
 	return active, expiredOut, nil
 }
 
-// DeleteAuthGrant removes a unified grant for (channelID, topicID) and returns the removed row if present.
-func (s *Store) DeleteAuthGrant(channelID, topicID string) (*AuthGrant, error) {
+// DeleteAuthGrant removes domain grant(s) for (channelID, topicID, domain) and returns the removed rows.
+// When domain is empty, all grants matching (channelID, topicID) are removed.
+func (s *Store) DeleteAuthGrant(channelID, topicID, domain string) ([]AuthGrant, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -1620,23 +1549,43 @@ func (s *Store) DeleteAuthGrant(channelID, topicID string) (*AuthGrant, error) {
 	}
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	cleanTop := strings.TrimSpace(topicID)
-	row := s.db.QueryRow(
-		`SELECT channel_id, topic_id, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
-		 FROM assistant_auth_grants
-		 WHERE channel_id = ? AND topic_id = ?`,
-		cleanCh, cleanTop,
-	)
-	g, qErr := scanAuthGrant(row)
-	if errors.Is(qErr, sql.ErrNoRows) {
-		return nil, nil
+	cleanDom := strings.ToLower(strings.TrimSpace(domain))
+	query := `SELECT channel_id, topic_id, domain, context_epoch, mode, scope, purpose, approval_id, granted_by, expires_at, created_at, updated_at
+		 FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`
+	args := []any{cleanCh, cleanTop}
+	if cleanDom != "" {
+		query += ` AND domain = ?`
+		args = append(args, cleanDom)
 	}
-	if qErr != nil {
-		return nil, qErr
-	}
-	if _, err := s.db.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, cleanCh, cleanTop); err != nil {
+	removed, err := queryAuthGrants(s.db, query, args...)
+	if err != nil || len(removed) == 0 {
 		return nil, err
 	}
-	return &g, nil
+	delQuery := `DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`
+	if cleanDom != "" {
+		delQuery += ` AND domain = ?`
+	}
+	if _, err := s.db.Exec(delQuery, args...); err != nil {
+		return nil, err
+	}
+	return removed, nil
+}
+
+func queryAuthGrants(db *sql.DB, query string, args ...any) ([]AuthGrant, error) {
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []AuthGrant
+	for rows.Next() {
+		g, sErr := scanAuthGrant(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
 }
 
 // CancelPendingTopicApprovalsByTool cancels pending approvals for toolName in (channelID, topicID), or channel-wide when topicID is empty.
@@ -1806,9 +1755,6 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		}
 	}
 	if err := mergeFrontierGrantsTx(tx, dst.ChannelID, src.ID, dst.ID); err != nil {
-		return Topic{}, err
-	}
-	if _, err := tx.Exec(`DELETE FROM assistant_host_exec_grants WHERE channel_id = ? AND topic_id = ?`, dst.ChannelID, src.ID); err != nil {
 		return Topic{}, err
 	}
 	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, dst.ChannelID, src.ID); err != nil {

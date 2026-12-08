@@ -134,6 +134,9 @@ type FleetDeps interface {
 	SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error)
 	SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error)
 	ListEvents(f events.Filter) ([]events.Event, error)
+	ObservedEventCategories(limit int) ([]events.ObservedEventCategory, error)
+	OwnerPolicy() (OwnerPolicy, error)
+	GrantHostPathACL(ctx context.Context, path, mode, reason, approvalID, ticket, argsJSON string) (POSIXPathGrant, error)
 	PublishEvent(ev events.Event) (events.Event, bool, error)
 	SubscribeEvents() chan events.Event
 	UnsubscribeEvents(ch chan events.Event)
@@ -162,29 +165,34 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 }
 
 type toolExecContext struct {
-	ChannelID        string
-	TopicID          string
-	Source           string
-	TriggerSource    string
-	Model            string
-	Round            int
-	RunID            string
-	RunRound         int
-	ParentCallID     string
-	Config           Config
-	BypassHITL       bool
-	DisableHostTools bool
-	SandboxMode      string
-	CustomToolDepth  int
-	CodeTimers       []*pausableTimer
-	Widgets          *[]WidgetPayload
-	PendingMedia     *[]ContentPart
-	Steps            *[]ToolStep
-	StepsMu          *sync.Mutex
-	Published        *publishedPathTracker
-	ToolsDirty       *atomic.Bool
-	TopicResolved    *bool
-	TurnAlert        **TurnAlertOverride
+	ChannelID         string
+	TopicID           string
+	Source            string
+	TriggerSource     string
+	Model             string
+	Round             int
+	RunID             string
+	RunRound          int
+	ParentCallID      string
+	Config            Config
+	BypassHITL        bool
+	DisableHostTools  bool
+	UntrustedEvent    bool
+	UntrustedEventSet bool
+	ApprovalID        string
+	ApprovalTicket    string
+	ApprovalArgsJSON  string
+	SandboxMode       string
+	CustomToolDepth   int
+	CodeTimers        []*pausableTimer
+	Widgets           *[]WidgetPayload
+	PendingMedia      *[]ContentPart
+	Steps             *[]ToolStep
+	StepsMu           *sync.Mutex
+	Published         *publishedPathTracker
+	ToolsDirty        *atomic.Bool
+	TopicResolved     *bool
+	TurnAlert         **TurnAlertOverride
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -274,6 +282,9 @@ func (e *Engine) buildDirectToolSpecsForTurn(ctx context.Context, channelID, top
 	if cfg.Sandbox.Enabled && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
 		specs = append(specs, sandboxToolSpecs()...)
 		specs = append(specs, e.approvedCustomToolSpecs()...)
+	}
+	if !disableHostTools {
+		specs = append(specs, hostRequestPathAccessToolSpec())
 	}
 	if cfg.HostAccess.Enabled && !disableHostTools {
 		if len(cfg.HostAccess.Paths) > 0 {
@@ -964,7 +975,13 @@ func isUntrustedEventSource(source string) bool {
 }
 
 func isUntrustedEventTurn(tctx *toolExecContext) bool {
-	return tctx != nil && isUntrustedEventSource(tctx.Source)
+	if tctx == nil {
+		return false
+	}
+	if tctx.UntrustedEventSet {
+		return tctx.UntrustedEvent
+	}
+	return isUntrustedEventSource(tctx.Source)
 }
 
 func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

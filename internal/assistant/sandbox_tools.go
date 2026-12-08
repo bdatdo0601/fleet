@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -18,37 +17,14 @@ func buildSandboxPromptSection(cfg Config) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n## Sandboxed Computer (/work)\n")
-	b.WriteString("- Use `sandbox_*` for `/work/in/` uploads, doc/media conversion, `sandbox_view_media`, and `sandbox_publish_file` (`/work/out/` deliverables). Offline by default (`internet=true` or `sandbox_install_packages` triggers approval; see `skill_read(\"self-extension\")` for pre-installed tools).\n")
-	if len(cfg.Sandbox.Profiles) > 0 {
-		fmt.Fprintf(&b, "- Enabled sandbox profiles: [%s]\n", strings.Join(cfg.Sandbox.Profiles, ", "))
-		for _, p := range cfg.Sandbox.Profiles {
-			switch p {
-			case "browser":
-				b.WriteString("  - `browser`: `/usr/bin/chromium` + `playwright` installed (always launch Chromium with `--no-sandbox --disable-dev-shm-usage`).\n")
-			case "office":
-				b.WriteString("  - `office`: LibreOffice installed (`libreoffice --headless --convert-to pdf` for `.docx`/`.xlsx`/`.pptx`).\n")
-			case "media":
-				b.WriteString("  - `media`: `ffmpeg` installed for audio/video conversion and frame extraction.\n")
-			}
-		}
-	}
-	if len(cfg.Sandbox.ExtraAptPackages) > 0 || len(cfg.Sandbox.ExtraPipPackages) > 0 {
-		fmt.Fprintf(&b, "- Extra installed packages: apt=[%s] pip=[%s]\n",
-			strings.Join(cfg.Sandbox.ExtraAptPackages, ", "),
-			strings.Join(cfg.Sandbox.ExtraPipPackages, ", "))
-	}
+	b.WriteString("\n## Assistant Workspace & Code Mode (/work)\n")
+	b.WriteString("- Use `sandbox_*` for `/work/in/` uploads, doc/media conversion, `sandbox_view_media`, and `sandbox_publish_file` (`/work/out/` deliverables). Trusted runs have full workspace access and internet enabled by default; untrusted event runs use an isolated ephemeral `/work` directory (offline unless `untrusted_allow_network` is enabled).\n")
 	return b.String()
 }
 
 func sandboxLifecycleToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("sandbox_install_packages", "Request one-time human approval to permanently add Debian apt or Python pip packages to the isolated Linux sandbox micro-VM image and rebuild it (for sandbox_exec/code_exec tasks only — NOT for macOS host CLI/package installs, which require fleet_spawn_agent on the lighthouse).", schemaObj(map[string]any{
-			"apt_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Debian apt package names"},
-			"pip_packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "PyPI package specifiers"},
-			"reason":       strProp("Why these packages are needed"),
-		})),
-		makeToolSpec("sandbox_reset", "Destroy and reset the channel sandbox micro-VM back to a clean state.", schemaObj(map[string]any{
+		makeToolSpec("sandbox_reset", "Reset the channel workspace directory back to a clean state.", schemaObj(map[string]any{
 			"clear_output": boolProp("Also clear /work/out/"),
 		})),
 	}
@@ -56,7 +32,7 @@ func sandboxLifecycleToolSpecs() []ToolSpec {
 
 func sandboxToolSpecs() []ToolSpec {
 	specs := []ToolSpec{
-		makeToolSpec("sandbox_exec", "Run a Python or shell script/command inside the channel's isolated sandbox micro-VM (/work). Offline by default; internet=true triggers human approval.", schemaObj(map[string]any{
+		makeToolSpec("sandbox_exec", "Run a Python or shell script/command inside the channel's isolated workspace (/work). Online by default in trusted turns; untrusted event turns run offline in an ephemeral /work unless configured otherwise.", schemaObj(map[string]any{
 			"script":        strProp("Inline script body to execute (preferred for multi-line Python/sh)"),
 			"command":       strProp("Shell command to execute via sh -c (alternative to script)"),
 			"lang":          strProp("python (default) or sh"),
@@ -140,8 +116,6 @@ func (e *Engine) dispatchSandboxTool(ctx context.Context, name string, args map[
 		return map[string]any{"published": true, "file": f}, nil
 	case "sandbox_vault_bridge":
 		return e.execSandboxVaultBridgeTool(ctx, args, tctx)
-	case "sandbox_install_packages":
-		return e.execSandboxInstallPackagesTool(ctx, args, rawArgs, tctx)
 	case "sandbox_reset":
 		clearOutput := boolArg(args, "clear_output")
 		if err := e.ResetSandbox(ctx, tctx.ChannelID, clearOutput); err != nil {
@@ -167,18 +141,23 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 	if req.Script == "" && req.Command == "" {
 		return nil, newErr("either script or command is required", http.StatusBadRequest)
 	}
+	untrusted := isUntrustedEventTurn(tctx)
+	untrustedAllowNet := e.effectiveUntrustedAllowNetwork(tctx.Config)
 	switch {
 	case req.Internet:
-		hosts := "public internet (ports 80/443)"
-		if len(req.AllowedHosts) > 0 {
-			hosts = strings.Join(req.AllowedHosts, ", ")
-		}
-		summary := fmt.Sprintf("Run sandbox command with internet access (%s)", hosts)
-		if req.Reason != "" {
-			summary += ": " + truncateText(req.Reason, 100)
-		}
-		if err := e.checkToolHITL(tctx, "sandbox_internet", "sandbox_exec", summary, cmp.Or(rawArgs, "{}")); err != nil {
-			return nil, err
+		internetRule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_internet")
+		if (untrusted && !untrustedAllowNet) || internetRule == hitlActionAsk || internetRule == hitlActionDeny {
+			hosts := "public internet (ports 80/443)"
+			if len(req.AllowedHosts) > 0 {
+				hosts = strings.Join(req.AllowedHosts, ", ")
+			}
+			summary := fmt.Sprintf("Run sandbox command with internet access (%s)", hosts)
+			if req.Reason != "" {
+				summary += ": " + truncateText(req.Reason, 100)
+			}
+			if err := e.checkToolHITL(tctx, "sandbox_internet", "sandbox_exec", summary, cmp.Or(rawArgs, "{}")); err != nil {
+				return nil, err
+			}
 		}
 	case tctx.Source == "chat":
 		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
@@ -191,6 +170,10 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 		if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", fmt.Sprintf("Run sandbox command during %s run", cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}
+	}
+	if untrusted {
+		req.Offline = !untrustedAllowNet && (tctx.Source != "approval" || !req.Internet)
+		req.Ephemeral = true
 	}
 	started := time.Now()
 	res, err := e.sandbox.Exec(ctx, tctx.Config.Sandbox, tctx.ChannelID, req)
@@ -353,11 +336,15 @@ func (e *Engine) viewSandboxPDFPages(ctx context.Context, cleanRel string, args 
 	}
 	defer cleanupSandboxViewArtifacts(workDir, tag)
 
+	resolvedWork := workDir
+	if r, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+		resolvedWork = r
+	}
 	payloadJSON, _ := json.Marshal(map[string]any{
-		"pdf":    "/work/" + cleanRel,
+		"pdf":    filepath.Join(resolvedWork, filepath.FromSlash(cleanRel)),
 		"pages":  pages,
 		"dpi":    dpi,
-		"prefix": "/work/.fleet_view_" + tag,
+		"prefix": filepath.Join(resolvedWork, ".fleet_view_"+tag),
 	})
 	script := fmt.Sprintf(`import json, subprocess, sys
 cfg = json.loads(%q)
@@ -452,9 +439,6 @@ func (e *Engine) attachRenderedViewPNGs(
 }
 
 func (e *Engine) viewSandboxVideoFrames(ctx context.Context, cleanRel, mimeType string, args map[string]any, tctx *toolExecContext) (any, error) {
-	if !slices.Contains(tctx.Config.Sandbox.Profiles, "media") {
-		return nil, newErr("video frame extraction requires the \"media\" sandbox profile (ffmpeg)", http.StatusFailedDependency)
-	}
 	timestamps, err := validateVideoTimestamps(strSliceArg(args, "timestamps"), maxVisionVideoFrames)
 	if err != nil {
 		return nil, err
@@ -466,10 +450,14 @@ func (e *Engine) viewSandboxVideoFrames(ctx context.Context, cleanRel, mimeType 
 	}
 	defer cleanupSandboxViewArtifacts(workDir, tag)
 
+	resolvedWork := workDir
+	if r, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+		resolvedWork = r
+	}
 	payloadJSON, _ := json.Marshal(map[string]any{
-		"video":      "/work/" + cleanRel,
+		"video":      filepath.Join(resolvedWork, filepath.FromSlash(cleanRel)),
 		"timestamps": timestamps,
-		"prefix":     "/work/.fleet_view_" + tag,
+		"prefix":     filepath.Join(resolvedWork, ".fleet_view_"+tag),
 	})
 	script := fmt.Sprintf(`import json, subprocess, sys
 cfg = json.loads(%q)
@@ -588,62 +576,4 @@ func (e *Engine) execSandboxVaultBridgeTool(ctx context.Context, args map[string
 	default:
 		return nil, newErr("action must be \"import\" or \"export\"", http.StatusBadRequest)
 	}
-}
-
-func (e *Engine) execSandboxInstallPackagesTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	if tctx.Source != "chat" && tctx.Source != "approval" {
-		return nil, newErr("sandbox_install_packages is only allowed during direct user chat", http.StatusForbidden)
-	}
-	aptPkgs := normalizeStringList(strSliceArg(args, "apt_packages"))
-	pipPkgs := normalizeStringList(strSliceArg(args, "pip_packages"))
-	if len(aptPkgs) == 0 && len(pipPkgs) == 0 {
-		return nil, newErr("at least one apt_packages or pip_packages entry is required", http.StatusBadRequest)
-	}
-	for _, pkg := range aptPkgs {
-		if err := ValidateAptPackageName(pkg); err != nil {
-			return nil, err
-		}
-	}
-	for _, spec := range pipPkgs {
-		if err := ValidatePipPackageSpec(spec); err != nil {
-			return nil, err
-		}
-	}
-	var parts []string
-	if len(aptPkgs) > 0 {
-		parts = append(parts, "apt: "+strings.Join(aptPkgs, ", "))
-	}
-	if len(pipPkgs) > 0 {
-		parts = append(parts, "pip: "+strings.Join(pipPkgs, ", "))
-	}
-	summary := "Install sandbox packages (" + strings.Join(parts, "; ") + ")"
-	if reason := strArg(args, "reason"); reason != "" {
-		summary += " — " + truncateText(reason, 100)
-	}
-	if err := e.checkToolHITL(tctx, "sandbox_packages", "sandbox_install_packages", summary, cmp.Or(rawArgs, "{}")); err != nil {
-		return nil, err
-	}
-
-	e.configWriteMu.Lock()
-	cur := e.Config()
-	cur.Sandbox.ExtraAptPackages = normalizeStringList(append(cur.Sandbox.ExtraAptPackages, aptPkgs...))
-	cur.Sandbox.ExtraPipPackages = normalizeStringList(append(cur.Sandbox.ExtraPipPackages, pipPkgs...))
-	view, err := e.updateConfigLocked(cur, false)
-	e.configWriteMu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	tctx.Config = e.Config()
-	buildCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	res, err := e.sandbox.BuildImages(buildCtx, tctx.Config.Sandbox, false)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"status":             "installed",
-		"image":              res.Image,
-		"extra_apt_packages": view.Sandbox.ExtraAptPackages,
-		"extra_pip_packages": view.Sandbox.ExtraPipPackages,
-	}, nil
 }

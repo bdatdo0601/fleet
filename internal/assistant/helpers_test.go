@@ -30,6 +30,11 @@ func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, i
 	return e.buildBriefingDigestPromptWithContext(context.Background(), cfg, now)
 }
 
+func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg Config, now time.Time) (string, int64, bool) {
+	prompt, maxID, _, ok := e.buildBriefingDigestPromptWithTrust(ctx, cfg, now)
+	return prompt, maxID, ok
+}
+
 func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string) []ChatMessage {
 	return e.buildPromptMessagesWithTurnContext(ctx, ch, tail, slashAliases, "", "", "", "")
 }
@@ -67,4 +72,94 @@ func (e *Engine) SetNowFunc(fn func() time.Time) {
 	e.cfgMu.Lock()
 	e.nowFn = fn
 	e.cfgMu.Unlock()
+}
+
+// SetSandboxRunner overrides the container runtime backend (used in tests).
+func (e *Engine) SetSandboxRunner(r SandboxRunner) {
+	if e.sandbox != nil {
+		e.sandbox.setRunner(r)
+	}
+}
+
+func (m *SandboxManager) setRunner(r SandboxRunner) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r != nil {
+		m.runner = r
+	}
+}
+
+// SetHTTPClient replaces the HTTP client used for discovery and token requests.
+func (m *MCPOAuthManager) SetHTTPClient(cli *http.Client) {
+	if cli == nil {
+		return
+	}
+	m.mu.Lock()
+	m.httpClient = cli
+	m.mu.Unlock()
+}
+
+// SetHTTPClient sets the HTTP client used for HTTP MCP calls and OAuth exchanges.
+func (m *MCPManager) SetHTTPClient(cli *http.Client) {
+	if cli == nil {
+		return
+	}
+	m.mu.Lock()
+	m.httpClient = cli
+	m.customHTTPClient = true
+	for _, conn := range m.conns {
+		conn.mu.Lock()
+		conn.httpClient = cli
+		conn.mu.Unlock()
+	}
+	m.mu.Unlock()
+	if m.oauth != nil {
+		m.oauth.SetHTTPClient(cli)
+	}
+}
+
+// RecordWebPresence tracks whether an authenticated Fleet Console tab is actively visible.
+func (e *Engine) RecordWebPresence(visible bool, channelID string) {
+	e.RecordWebPresenceDetail(visible, visible, "", channelID, "")
+}
+
+// EnqueueUserMessage stores a user message, queues a wakeup, and wakes the worker.
+func (e *Engine) EnqueueUserMessage(channelID, content, modelOverride string) (Message, InboxEvent, error) {
+	return e.EnqueueUserMessageWithOptions(channelID, content, modelOverride, nil, false)
+}
+
+// EnqueueExternalMessage idempotently ingests a user message from an external bridge (e.g. Discord).
+func (e *Engine) EnqueueExternalMessage(channelID, content, source, externalID string, fileIDs []string) (Message, InboxEvent, bool, error) {
+	return e.EnqueueExternalMessageReply(channelID, content, source, externalID, fileIDs, 0)
+}
+
+// EnqueueUserMessageWithFiles stores a user message with optional uploaded file attachments and wakes the worker.
+func (e *Engine) EnqueueUserMessageWithFiles(channelID, content, modelOverride string, fileIDs []string) (Message, InboxEvent, error) {
+	return e.EnqueueUserMessageWithOptions(channelID, content, modelOverride, fileIDs, false)
+}
+
+// EnqueueUserMessageWithOptions stores a user message with optional attachments and per-turn auto-approve override.
+func (e *Engine) EnqueueUserMessageWithOptions(channelID, content, modelOverride string, fileIDs []string, autoApprove bool) (Message, InboxEvent, error) {
+	msg, ev, _, err := e.enqueueMessageInternal(channelID, content, UserMessageOptions{
+		ModelOverride: modelOverride,
+		FileIDs:       fileIDs,
+		AutoApprove:   autoApprove,
+		Source:        "web",
+	})
+	return msg, ev, err
+}
+
+// DecideApproval resolves a pending HITL approval and queues worker resumption.
+func (e *Engine) DecideApproval(id string, approve bool, note string) (Approval, error) {
+	return e.DecideApprovalWithScope(id, approve, "", note)
+}
+
+// ActiveFrontierGrant returns the currently valid frontier topic grant for channelID, if any.
+func (e *Engine) ActiveFrontierGrant(channelID string) *FrontierGrant {
+	return e.ActiveTopicFrontierGrant(channelID, "")
+}
+
+// RevokeFrontierGrant clears any active frontier topic grants on channelID and notifies SSE clients.
+func (e *Engine) RevokeFrontierGrant(channelID string) error {
+	return e.RevokeTopicFrontierGrant(channelID, "")
 }

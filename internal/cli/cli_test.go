@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"flag"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,8 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/core"
@@ -53,6 +56,98 @@ func setupCLIServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 	nodeBytes, _ := json.Marshal(client.NodeConfig{Name: "lighthouse", API: srv.URL})
 	_ = os.WriteFile(filepath.Join(pkiDir, "fleet.json"), nodeBytes, 0o644)
 	return f, srv, tmp
+}
+
+func setupCLIAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *httptest.Server, string) {
+	t.Helper()
+	if _, err := exec.LookPath("nebula-cert"); err != nil {
+		t.Skip("nebula-cert not installed")
+	}
+	tmp := t.TempDir()
+	pkiDir := filepath.Join(tmp, "etc")
+	_ = os.MkdirAll(pkiDir, 0o755)
+	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
+	t.Setenv("FLEET_STATE_DIR", filepath.Join(tmp, "state"))
+
+	sockDir, err := os.MkdirTemp("", "fltclisock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	t.Setenv("FLEET_ASSISTANT_RUN_DIR", sockDir)
+
+	pubFile := filepath.Join(tmp, "lighthouse.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
+		t.Fatal(err)
+	}
+	lhPub, _ := os.ReadFile(pubFile)
+	f, err := core.Initialize(core.InitOpts{
+		Root: filepath.Join(tmp, "state"), Host: "home.example.com", Port: 443,
+		LanIP: "192.168.1.50", Passphrase: testPass, LighthousePubkey: string(lhPub),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+
+	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
+	rpcSock := filepath.Join(sockDir, "fleet-rpc.sock")
+	asstSock := filepath.Join(sockDir, "assistant.sock")
+	rpcSrv := server.NewAssistantRPCServer(server.AssistantRPCOpts{
+		Fleet:      f,
+		SocketPath: rpcSock,
+		RPCToken:   "cli-test-rpc-token",
+		PolicyDir:  f.Root,
+		Signer:     signer,
+		OwnerHome:  tmp,
+	})
+	rpcLn, err := net.Listen("unix", rpcSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcHTTP := &http.Server{Handler: rpcSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = rpcHTTP.Serve(rpcLn) }()
+	t.Cleanup(func() { _ = rpcHTTP.Close() })
+
+	rpcClient := assistant.NewFleetRPCClient(rpcSock, "cli-test-rpc-token")
+	remoteDeps := assistant.NewRemoteFleetDeps(rpcClient)
+	asstRoot := filepath.Join(tmp, "assistant-state")
+	eng, err := assistant.Open(
+		filepath.Join(asstRoot, "assistant.db"),
+		filepath.Join(asstRoot, "assistant.json"),
+		filepath.Join(asstRoot, "assistant-vault"),
+		remoteDeps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.SetUserSpaceMode(true)
+	asstLn, err := net.Listen("unix", asstSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asstHTTP := &http.Server{Handler: server.NewAssistantDaemonHandler(eng, true), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = asstHTTP.Serve(asstLn) }()
+	t.Cleanup(func() {
+		eng.Stop()
+		_ = eng.Close()
+		remoteDeps.Close()
+		_ = asstHTTP.Close()
+	})
+
+	bridge := server.NewAssistantBridge(server.AssistantBridgeOpts{
+		SocketPath: asstSock,
+		Fleet:      f,
+		Signer:     signer,
+		PolicyDir:  f.Root,
+		OwnerHome:  tmp,
+	})
+	srv := httptest.NewServer(server.NewHandler(f, true, bridge))
+	t.Cleanup(srv.Close)
+
+	nodeBytes, _ := json.Marshal(client.NodeConfig{Name: "lighthouse", API: srv.URL})
+	_ = os.WriteFile(filepath.Join(pkiDir, "fleet.json"), nodeBytes, 0o644)
+	return f, eng, srv, tmp
 }
 
 func TestParseFlagsInterspersed(t *testing.T) {
@@ -214,7 +309,7 @@ func TestCLIUsageAndStatusLine(t *testing.T) {
 }
 
 func TestCLIAssistantAutoApproveFlags(t *testing.T) {
-	f, _, _ := setupCLIServer(t)
+	_, eng, _, _ := setupCLIAssistantServer(t)
 
 	var out, errBuf bytes.Buffer
 	// Enable global auto-approve via CLI.
@@ -222,7 +317,7 @@ func TestCLIAssistantAutoApproveFlags(t *testing.T) {
 	if rc != 0 || !strings.Contains(out.String(), "auto_approve=true") {
 		t.Fatalf("assistant setup --auto-approve failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
-	if !f.Assistant.Config().AutoApprove {
+	if !eng.Config().AutoApprove {
 		t.Fatalf("expected Config.AutoApprove=true after CLI setup")
 	}
 
@@ -237,14 +332,14 @@ func TestCLIAssistantAutoApproveFlags(t *testing.T) {
 	// Enable Discord auto-approve without clobbering global auto-approve, then disable both explicitly.
 	out.Reset()
 	rc = Run([]string{"assistant", "setup", "--discord-auto-approve", "--no-test"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !f.Assistant.Config().AutoApprove || !f.Assistant.Config().Discord.AutoApprove {
-		t.Fatalf("assistant setup --discord-auto-approve failed: rc=%d cfg=%+v err=%q", rc, f.Assistant.Config(), errBuf.String())
+	if rc != 0 || !eng.Config().AutoApprove || !eng.Config().Discord.AutoApprove {
+		t.Fatalf("assistant setup --discord-auto-approve failed: rc=%d cfg=%+v err=%q", rc, eng.Config(), errBuf.String())
 	}
 
 	out.Reset()
 	rc = Run([]string{"assistant", "setup", "--no-auto-approve", "--discord-no-auto-approve", "--no-test"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || f.Assistant.Config().AutoApprove || f.Assistant.Config().Discord.AutoApprove {
-		t.Fatalf("assistant setup --no-auto-approve/--discord-no-auto-approve failed: rc=%d cfg=%+v err=%q", rc, f.Assistant.Config(), errBuf.String())
+	if rc != 0 || eng.Config().AutoApprove || eng.Config().Discord.AutoApprove {
+		t.Fatalf("assistant setup --no-auto-approve/--discord-no-auto-approve failed: rc=%d cfg=%+v err=%q", rc, eng.Config(), errBuf.String())
 	}
 
 	// Conflicting flags must fail cleanly.
@@ -264,7 +359,7 @@ func TestCLIAssistantAutoApproveFlags(t *testing.T) {
 	if rc != 0 || !strings.Contains(out.String(), "queued message") {
 		t.Fatalf("assistant ask --auto-approve failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
-	ev, err := f.Assistant.Store().ClaimNextInbox()
+	ev, err := eng.Store().ClaimNextInbox()
 	if err != nil || ev == nil || !strings.Contains(ev.PayloadJSON, `"auto_approve":true`) {
 		t.Fatalf("expected queued inbox payload with auto_approve=true, got %+v (err=%v)", ev, err)
 	}
@@ -325,15 +420,15 @@ func TestCLIJoinRejectsTraversalAndHelpPrintsDefaults(t *testing.T) {
 }
 
 func TestCLIAssistantSetupPreservesEnableZDRAndRejectsSandboxConflict(t *testing.T) {
-	f, _, _ := setupCLIServer(t)
+	_, eng, _, _ := setupCLIAssistantServer(t)
 
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{"assistant", "setup", "--enable=false", "--zdr=false", "--no-test"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
 	if rc != 0 {
 		t.Fatalf("initial setup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
-	if f.Assistant.Config().Enabled || f.Assistant.Config().ZDR {
-		t.Fatalf("expected Enabled=false and ZDR=false, got %+v", f.Assistant.Config())
+	if eng.Config().Enabled || eng.Config().ZDR {
+		t.Fatalf("expected Enabled=false and ZDR=false, got %+v", eng.Config())
 	}
 
 	// Partial update must not clobber enable or zdr back to true.
@@ -343,7 +438,7 @@ func TestCLIAssistantSetupPreservesEnableZDRAndRejectsSandboxConflict(t *testing
 	if rc != 0 {
 		t.Fatalf("partial setup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
-	cfg := f.Assistant.Config()
+	cfg := eng.Config()
 	if cfg.Enabled || cfg.ZDR || cfg.Models.DefaultChat != "openai/gpt-4o-mini" {
 		t.Fatalf("partial setup clobbered enable/zdr or missed model: %+v", cfg)
 	}
@@ -357,13 +452,12 @@ func TestCLIAssistantSetupPreservesEnableZDRAndRejectsSandboxConflict(t *testing
 }
 
 func TestCLIAssistant16GBAndMemoryEmbedCommands(t *testing.T) {
-	f, _, _ := setupCLIServer(t)
+	_, eng, _, _ := setupCLIAssistantServer(t)
 
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{
 		"assistant", "setup",
-		"--sandbox-max-active", "3",
-		"--sandbox-profiles", "browser,media",
+		"--untrusted-network",
 		"--local-llm", "--local-llm-url", "http://127.0.0.1:11434/v1", "--local-llm-model", "qwen3:8b",
 		"--embed", "--embed-url", "http://127.0.0.1:11434", "--embed-model", "nomic-embed-text",
 		"--transcribe", "--transcribe-lang", "en",
@@ -372,15 +466,15 @@ func TestCLIAssistant16GBAndMemoryEmbedCommands(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("assistant setup 16GB flags failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
-	cfg := f.Assistant.Config()
-	if cfg.Sandbox.MaxActive != 3 || len(cfg.Sandbox.Profiles) != 2 || !cfg.LocalLLM.Enabled || !cfg.Embeddings.Enabled || !cfg.Transcribe.Enabled || cfg.Transcribe.Language != "en" {
+	cfg := eng.Config()
+	if !cfg.Sandbox.UntrustedAllowNetwork || !cfg.LocalLLM.Enabled || !cfg.Embeddings.Enabled || !cfg.Transcribe.Enabled || cfg.Transcribe.Language != "en" {
 		t.Fatalf("unexpected 16GB config after CLI setup: %+v", cfg)
 	}
 
 	out.Reset()
 	errBuf.Reset()
 	rc = Run([]string{"assistant", "status"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "max_active=3") || !strings.Contains(out.String(), "local llm:") || !strings.Contains(out.String(), "vault embeddings:") || !strings.Contains(out.String(), "transcribe:") {
+	if rc != 0 || !strings.Contains(out.String(), "untrusted_allow_network=true") || !strings.Contains(out.String(), "local llm:") || !strings.Contains(out.String(), "vault embeddings:") || !strings.Contains(out.String(), "transcribe:") {
 		t.Fatalf("unexpected assistant status output: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 

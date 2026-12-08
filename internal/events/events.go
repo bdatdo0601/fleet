@@ -75,6 +75,16 @@ type Filter struct {
 	Limit      int
 }
 
+// ObservedEventCategory summarizes one distinct (source, type) pair stored in events.db.
+type ObservedEventCategory struct {
+	Source      string `json:"source"`
+	Type        string `json:"type"`
+	Count       int    `json:"count"`
+	LastSeen    string `json:"last_seen"`
+	SampleTitle string `json:"sample_title,omitempty"`
+	SampleActor string `json:"sample_actor,omitempty"`
+}
+
 // Bus persists authoritative events in SQLite and fans out new events to live subscribers.
 type Bus struct {
 	Path      string
@@ -322,6 +332,55 @@ func (b *Bus) List(f Filter) ([]Event, error) {
 			return nil, sErr
 		}
 		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// ObservedEventCategories returns distinct (source, type) event categories seen in events.db, newest first.
+func (b *Bus) ObservedEventCategories(limit int) ([]ObservedEventCategory, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	limit = min(limit, 500)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return nil, errBusClosed
+	}
+	rows, err := b.db.Query(
+		`SELECT
+			e.source,
+			e.type,
+			COUNT(*) AS cnt,
+			MAX(e.created_at) AS last_seen,
+			COALESCE((
+				SELECT s.title FROM fleet_events s
+				WHERE s.source = e.source AND s.type = e.type
+				ORDER BY s.id DESC LIMIT 1
+			), '') AS sample_title,
+			COALESCE((
+				SELECT s.actor FROM fleet_events s
+				WHERE s.source = e.source AND s.type = e.type AND s.actor != ''
+				ORDER BY s.id DESC LIMIT 1
+			), '') AS sample_actor
+		 FROM fleet_events e
+		 GROUP BY e.source, e.type
+		 ORDER BY last_seen DESC, cnt DESC
+		 LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []ObservedEventCategory{}
+	for rows.Next() {
+		var cat ObservedEventCategory
+		if err := rows.Scan(&cat.Source, &cat.Type, &cat.Count, &cat.LastSeen, &cat.SampleTitle, &cat.SampleActor); err != nil {
+			return nil, err
+		}
+		out = append(out, cat)
 	}
 	return out, rows.Err()
 }

@@ -767,6 +767,16 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
     card.appendChild(el("div", { className: "approval-status" }, badge(apr.status, apr.status === "executed" || apr.status === "approved" ? "ok" : "danger")));
     return card;
   }
+  const isOnceOnly =
+    apr.risk_level === "host_exec" ||
+    apr.risk_level === "host_acl_grant" ||
+    apr.risk_level === "host_write" ||
+    apr.risk_level === "lighthouse_spawn" ||
+    apr.tool_name === "host_exec" ||
+    apr.tool_name === "host_request_path_access" ||
+    Boolean(apr.web_only) ||
+    Boolean(apr.untrusted_turn);
+
   if (apr.risk_level === "hitl_policy") {
     actionsRow = el(
       "div",
@@ -774,16 +784,24 @@ export function renderApprovalCard(apr, onDecided, opts = {}) {
       el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Confirm", onclick: () => decide("approve", "once") }),
       el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
     );
+  } else if (isOnceOnly) {
+    actionsRow = el(
+      "div",
+      { className: "actions-row" },
+      el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve once", onclick: () => decide("approve", "once") }),
+      el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
+    );
   } else {
+    const dom = apr.domain ? `${apr.domain} ` : "";
     const btns = [
       el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Approve", onclick: () => decide("approve", "once") }),
-      el("button", { type: "button", className: "btn btn-sm", text: "Allow for 30 minutes", onclick: () => decide("approve", "ttl_30m") }),
+      el("button", { type: "button", className: "btn btn-sm", text: dom ? `Allow ${apr.domain} (30m)` : "Allow for 30 minutes", onclick: () => decide("approve", "ttl_30m") }),
     ];
     if (apr.topic_id) {
-      btns.push(el("button", { type: "button", className: "btn btn-sm", text: "Allow for topic", onclick: () => decide("approve", "topic") }));
+      btns.push(el("button", { type: "button", className: "btn btn-sm", text: dom ? `Allow ${apr.domain} (topic)` : "Allow for topic", onclick: () => decide("approve", "topic") }));
     }
     btns.push(
-      el("button", { type: "button", className: "btn btn-sm", text: "Allow for session", onclick: () => decide("approve", "session") }),
+      el("button", { type: "button", className: "btn btn-sm", text: dom ? `Allow ${apr.domain} (session)` : "Allow for session", onclick: () => decide("approve", "session") }),
       el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Deny", onclick: () => decide("deny") }),
     );
     actionsRow = el("div", { className: "actions-row" }, ...btns);

@@ -1211,12 +1211,14 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		decision = "fyi"
 	}
 
-	prompt := buildBatchInboxPrompt(batch, salience, decision, chID)
+	trusted := e.isBatchTrusted(batch)
+	prompt := buildBatchInboxPromptWithTrust(batch, salience, decision, chID, trusted)
 	dedupe := fmt.Sprintf("evbatch:%d:%d", maxEventID(batch), now.UTC().UnixNano())
 	payload := map[string]any{
-		"event_count": len(batch),
-		"decision":    decision,
-		"prompt":      prompt,
+		"event_count":     len(batch),
+		"decision":        decision,
+		"untrusted_event": !trusted,
+		"prompt":          prompt,
 	}
 	if len(bindings) > 0 {
 		payload["slack_bindings"] = bindings
@@ -1235,10 +1237,14 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	}
 }
 
-func buildBatchInboxPrompt(batch []events.Event, salience float64, decision, channelID string) string {
+func buildBatchInboxPromptWithTrust(batch []events.Event, salience float64, decision, channelID string, trusted bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Proactive Event Batch (%d events, salience %.1f, triage=%s):\n", len(batch), salience, decision)
-	b.WriteString(wrapUntrustedEventData(formatBatchSummaryLines(batch)))
+	summaryLines := formatBatchSummaryLines(batch)
+	if !trusted {
+		summaryLines = wrapUntrustedEventData(summaryLines)
+	}
+	b.WriteString(summaryLines)
 	b.WriteString("\n")
 	switch decision {
 	case "quiet_prep":
@@ -1381,35 +1387,35 @@ func (e *Engine) buildHeartbeatChecklistPrompt() (string, bool) {
 	return strings.TrimSpace(raw), true
 }
 
-func (e *Engine) buildScheduledDigestPrompt(ctx context.Context, cfg Config, now time.Time) (string, int64, string, bool) {
+func (e *Engine) buildScheduledDigestPrompt(ctx context.Context, cfg Config, now time.Time) (string, int64, string, bool, bool) {
 	if e == nil || e.store == nil {
-		return "", 0, "", false
+		return "", 0, "", false, false
 	}
 	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
-		return "", 0, "", false
+		return "", 0, "", false, false
 	}
 	lastSlot, _, _ := e.store.GetMeta(metaKeyDigestLastSlot)
 	slotKey, due := dueDigestSlot(cfg.Events, now, lastSlot)
 	if !due {
-		return "", 0, "", false
+		return "", 0, "", false, false
 	}
-	prompt, maxID, ok := e.buildBriefingDigestPromptWithContext(ctx, cfg, now)
+	prompt, maxID, trusted, ok := e.buildBriefingDigestPromptWithTrust(ctx, cfg, now)
 	if !ok {
 		if maxID > 0 {
 			_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxID))
 		}
 		_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
-		return "", 0, "", false
+		return "", 0, "", false, false
 	}
-	return prompt, maxID, slotKey, true
+	return prompt, maxID, slotKey, trusted, true
 }
 
-func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg Config, now time.Time) (string, int64, bool) {
+func (e *Engine) buildBriefingDigestPromptWithTrust(ctx context.Context, cfg Config, now time.Time) (string, int64, bool, bool) {
 	if e == nil || e.deps == nil {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	var openOpsTopics []Topic
 	if e.store != nil {
@@ -1441,13 +1447,14 @@ func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg C
 		filtered = append(filtered, ev)
 	}
 	if len(filtered) == 0 && len(openOpsTopics) == 0 {
-		return "", maxDigestID, false
+		return "", maxDigestID, false, false
 	}
+	trusted := len(filtered) == 0 || e.isBatchTrusted(filtered)
 	prompt := formatEventDigestPrompt(filtered, openOpsTopics)
 	if prompt == "" {
-		return "", maxDigestID, false
+		return "", maxDigestID, trusted, false
 	}
-	return prompt, maxDigestID, true
+	return prompt, maxDigestID, trusted, true
 }
 
 func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) string {

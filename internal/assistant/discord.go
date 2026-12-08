@@ -799,20 +799,7 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 		}), "interaction_id", inter.ID)
 		return
 	}
-	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_choice:"); ok {
-		e.handleDiscordChoiceInteraction(ctx, tok, cfg, api, inter, rest)
-		return
-	}
-	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_dismiss:"); ok {
-		e.handleDiscordDismissInteraction(ctx, tok, cfg, api, inter, rest)
-		return
-	}
-	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_snooze:"); ok {
-		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, rest, "snooze", 4, "Snoozed 4h")
-		return
-	}
-	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_mute:"); ok {
-		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, rest, "mute", 0, "Muted")
+	if e.dispatchDiscordCustomID(ctx, tok, cfg, api, inter) {
 		return
 	}
 	if cfg.AllowApprovals != nil && !*cfg.AllowApprovals {
@@ -822,10 +809,31 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 		}), "interaction_id", inter.ID)
 		return
 	}
-	rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_apr:")
-	if !ok {
-		return
+	if rest, ok := strings.CutPrefix(inter.Data.CustomID, "fleet_apr:"); ok {
+		e.handleDiscordApprovalInteraction(ctx, tok, cfg, api, inter, rest)
 	}
+}
+
+func (e *Engine) dispatchDiscordCustomID(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction) bool {
+	switch {
+	case strings.HasPrefix(inter.Data.CustomID, "fleet_choice:"):
+		e.handleDiscordChoiceInteraction(ctx, tok, cfg, api, inter, strings.TrimPrefix(inter.Data.CustomID, "fleet_choice:"))
+		return true
+	case strings.HasPrefix(inter.Data.CustomID, "fleet_dismiss:"):
+		e.handleDiscordDismissInteraction(ctx, tok, cfg, api, inter, strings.TrimPrefix(inter.Data.CustomID, "fleet_dismiss:"))
+		return true
+	case strings.HasPrefix(inter.Data.CustomID, "fleet_snooze:"):
+		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, strings.TrimPrefix(inter.Data.CustomID, "fleet_snooze:"), "snooze", 4, "Snoozed 4h")
+		return true
+	case strings.HasPrefix(inter.Data.CustomID, "fleet_mute:"):
+		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, strings.TrimPrefix(inter.Data.CustomID, "fleet_mute:"), "mute", 0, "Muted")
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) handleDiscordApprovalInteraction(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction, rest string) {
 	parts := strings.SplitN(rest, ":", 3)
 	if len(parts) < 2 {
 		return
@@ -837,6 +845,18 @@ func (e *Engine) handleDiscordInteraction(ctx context.Context, tok string, cfg D
 	}
 	if (action != "approve" && action != "deny") || aprID == "" {
 		return
+	}
+	if action == "approve" {
+		if existing, gErr := e.store.GetApproval(aprID); gErr == nil && existing != nil && isWebOnlyApprovalRiskLevel(existing.RiskLevel) {
+			_ = api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+				"type": 4,
+				"data": map[string]any{
+					"content": fmt.Sprintf("%s approvals must be confirmed in Fleet Console or CLI (`fleet assistant approve %s`).", existing.ToolName, existing.ID),
+					"flags":   64,
+				},
+			})
+			return
+		}
 	}
 	note := "decided via Discord"
 	if choice != "" {
@@ -1543,40 +1563,48 @@ func buildApprovalDiscordPayload(apr Approval, deepLink string) map[string]any {
 		{"name": "Risk", "value": cmp.Or(apr.RiskLevel, "write"), "inline": true},
 	}
 	var buttons []map[string]any
-	if apr.RiskLevel == "hitl_policy" {
+	switch {
+	case isWebOnlyApprovalRiskLevel(apr.RiskLevel):
+		buttons = []map[string]any{
+			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
+		}
+	case apr.RiskLevel == "hitl_policy":
 		buttons = []map[string]any{
 			{"type": 2, "style": 3, "label": "Confirm", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
 			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
 		}
-	} else {
-		scopeBtn := map[string]any{"type": 2, "style": 1, "label": "Allow session", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeSession}
+	case apr.UntrustedTurn || isOnceOnlyRiskLevel(apr.RiskLevel):
+		buttons = []map[string]any{
+			{"type": 2, "style": 3, "label": "Approve (once)", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
+			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
+		}
+	default:
+		domLabel := cmp.Or(apr.Domain, hitlDomainForRisk(apr.RiskLevel), "domain")
+		scopeBtn := map[string]any{"type": 2, "style": 1, "label": fmt.Sprintf("Allow %s (session)", domLabel), "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeSession}
 		if apr.TopicID != "" {
-			scopeBtn = map[string]any{"type": 2, "style": 1, "label": "Allow topic", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeTopic}
+			scopeBtn = map[string]any{"type": 2, "style": 1, "label": fmt.Sprintf("Allow %s (topic)", domLabel), "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeTopic}
 		}
 		buttons = []map[string]any{
 			{"type": 2, "style": 3, "label": "Approve", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + HostExecScopeOnce},
-			{"type": 2, "style": 1, "label": "Allow 30m", "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeTTL30m},
+			{"type": 2, "style": 1, "label": fmt.Sprintf("Allow %s (30m)", domLabel), "custom_id": "fleet_apr:approve:" + apr.ID + ":" + AuthGrantModeTTL30m},
 			scopeBtn,
 			{"type": 2, "style": 4, "label": "Deny", "custom_id": "fleet_apr:deny:" + apr.ID},
 		}
-		if apr.ToolName == "host_exec" {
-			if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
-				perm := "read-only"
-				if meta.Writable {
-					perm = "writable"
-				}
-				fields = append(fields,
-					map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true},
-				)
-				if meta.Purpose != "" {
-					fields = append(fields, map[string]any{"name": "Purpose", "value": truncateText(meta.Purpose, 200), "inline": false})
-				}
-				if meta.CommandPreview != "" {
-					fields = append(fields, map[string]any{"name": "Command", "value": "`" + truncateText(meta.CommandPreview, 180) + "`", "inline": false})
-				}
-				if meta.JevLabel != "" {
-					fields = append(fields, map[string]any{"name": "jev Verdict", "value": meta.JevLabel, "inline": true})
-				}
+	}
+	if apr.ToolName == "host_exec" {
+		if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
+			perm := "read-only"
+			if meta.Writable {
+				perm = "writable"
+			}
+			fields = append(fields,
+				map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true},
+			)
+			if meta.Purpose != "" {
+				fields = append(fields, map[string]any{"name": "Purpose", "value": truncateText(meta.Purpose, 200), "inline": false})
+			}
+			if meta.CommandPreview != "" {
+				fields = append(fields, map[string]any{"name": "Command", "value": "`" + truncateText(meta.CommandPreview, 180) + "`", "inline": false})
 			}
 		}
 	}

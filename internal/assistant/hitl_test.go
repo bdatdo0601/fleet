@@ -167,7 +167,7 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 		t.Fatalf("expected hitl_policy always to require confirmation, got %+v", dec)
 	}
 
-	// 5. Grant Full Authorization for topic topA via DecideApprovalWithScope("topic") on vault_write.
+	// 5. Grant domain-scoped Authorization for topic topA via DecideApprovalWithScope("topic") on vault_write.
 	aprVault, err := eng.Store().CreateApproval(Approval{
 		ChannelID: "general",
 		TopicID:   topA.ID,
@@ -175,6 +175,7 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 		ArgsJSON:  `{"path":"Notes/test.md"}`,
 		Summary:   "Write protected note",
 		RiskLevel: "vault_write",
+		Domain:    "vault",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -182,80 +183,78 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 	if _, err := eng.DecideApprovalWithScope(aprVault.ID, true, AuthGrantModeTopic, ""); err != nil {
 		t.Fatal(err)
 	}
-	if g := eng.ActiveAuthGrant("general", topA.ID); g == nil || g.Mode != AuthGrantModeTopic || g.Scope != AuthGrantScopeFull {
-		t.Fatalf("expected topic Full grant on topA, got %+v", g)
+	if g := eng.ActiveAuthGrantForDomain("general", topA.ID, "vault"); g == nil || g.Mode != AuthGrantModeTopic || g.Scope != AuthGrantScopeDomain || g.Domain != "vault" {
+		t.Fatalf("expected topic domain=vault grant on topA, got %+v", g)
 	}
 
-	// Full grant covers host_exec, host_write, lighthouse_spawn, and vault_write inside topA!
-	for _, tc := range []struct{ risk, tool string }{
-		{"host_exec", "host_exec"},
-		{"host_write", "host_write_file"},
-		{"lighthouse_spawn", "fleet_spawn_agent"},
-		{"vault_write", "vault_write"},
+	// Domain grant covers vault_write in topA, does NOT elevate host_exec/host_write/lighthouse_spawn,
+	// and host_exec stays once-only HITL (direct-chat only).
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "vault_write", "vault_write"); dec.Action != hitlActionAllow || dec.Reason != "grant" {
+		t.Fatalf("expected vault grant to cover vault_write in topA, got %+v", dec)
+	}
+	for _, tc := range []struct{ risk, tool, wantReason string }{
+		{"host_exec", "host_exec", "once_only_mandatory"},
+		{"host_acl_grant", "host_request_path_access", "once_only_mandatory"},
+		{"host_write", "host_write_file", "once_only_mandatory"},
+		{"lighthouse_spawn", "fleet_spawn_agent", "once_only_mandatory"},
 	} {
-		if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, tc.risk, tc.tool); dec.Action != hitlActionAllow || dec.Reason != "grant" {
-			t.Fatalf("expected Full grant to cover %s/%s in topA, got %+v", tc.tool, tc.risk, dec)
+		if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, tc.risk, tc.tool); dec.Action != hitlActionAsk || dec.Reason != tc.wantReason {
+			t.Fatalf("expected %s/%s NOT covered by vault grant (want ask/%s), got %+v", tc.tool, tc.risk, tc.wantReason, dec)
 		}
 	}
-	// Real tool execution under Full grant succeeds for host_write_file and lighthouse fleet_spawn_agent without prompting.
-	if _, err := eng.execHostWriteFileTool(map[string]any{
-		"mount":   "rw",
-		"path":    "granted.txt",
-		"content": "hello",
-	}, `{}`, ctxTopA); err != nil {
-		t.Fatalf("expected host_write_file under Full grant to succeed, got %v", err)
-	}
-	if _, err := eng.execFleetSpawnTool(t.Context(), map[string]any{
-		"device": "mac-mini",
-		"prompt": "check status",
-	}, `{}`, ctxTopA); err != nil {
-		t.Fatalf("expected lighthouse fleet_spawn_agent under Full grant to succeed, got %v", err)
+	// Granting domain="host" is forbidden (host actions are once-only / non-grantable).
+	if _, err := eng.GrantAuth("general", topA.ID, "host", AuthGrantModeTopic, "forbidden host grant", "", "user"); err == nil {
+		t.Fatalf("expected domain=host grant to be rejected")
 	}
 
-	// Explicit deny STILL overrides Full grant!
+	// Explicit deny STILL overrides domain grant!
 	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "agent_kill", "fleet_kill_agent"); dec.Action != hitlActionDeny {
-		t.Fatalf("expected explicit deny to override Full grant, got %+v", dec)
+		t.Fatalf("expected explicit deny to override grant, got %+v", dec)
 	}
 	// Topic B does NOT inherit Topic A's grant.
-	if dec := eng.EvaluateHITL(eng.Config(), ctxTopB, "host_write", "host_write_file"); dec.Action != hitlActionAsk {
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopB, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
 		t.Fatalf("expected topB not to inherit topA grant, got %+v", dec)
 	}
-	// Background/untrusted turns NEVER use Full grants and hitl_policy stays locked.
+	// code_exec / sandbox_exec runs with zero HITL even on untrusted event turns (ephemeral Seatbelt), while
+	// other risks stay gated.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAllow {
+		t.Fatalf("expected sandbox_exec allowed in user space even in background, got %+v", dec)
+	}
 	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
-		t.Fatalf("expected background turn not to use Full grant, got %+v", dec)
+		t.Fatalf("expected background turn not to use vault grant, got %+v", dec)
 	}
 
-	// Closing topA revokes the topic-scoped Full grant.
+	// Closing topA revokes the topic-scoped grant.
 	done := TopicStatusDone
 	if _, err := eng.UpdateChannelTopic(t.Context(), topA.ID, TopicPatch{Status: &done}); err != nil {
 		t.Fatal(err)
 	}
-	if g := eng.ActiveAuthGrant("general", topA.ID); g != nil {
-		t.Fatalf("expected topic Full grant revoked on close, got %+v", g)
+	if g := eng.ActiveAuthGrantForDomain("general", topA.ID, "vault"); g != nil {
+		t.Fatalf("expected topic grant revoked on close, got %+v", g)
 	}
 
 	// 6. Channel-wide session + TTL expiry check.
-	if _, err := eng.GrantAuth("general", topB.ID, AuthGrantModeTTL15m, "short deploy window", "", "user"); err != nil {
+	if _, err := eng.GrantAuth("general", topB.ID, "vault", AuthGrantModeTTL15m, "short deploy window", "", "user"); err != nil {
 		t.Fatal(err)
 	}
-	if g := eng.ActiveAuthGrant("general", topB.ID); g == nil || g.Mode != AuthGrantModeTTL15m {
+	if g := eng.ActiveAuthGrantForDomain("general", topB.ID, "vault"); g == nil || g.Mode != AuthGrantModeTTL15m {
 		t.Fatalf("expected ttl_15m grant active, got %+v", g)
 	}
 	advance(16 * time.Minute)
-	if g := eng.ActiveAuthGrant("general", topB.ID); g != nil {
+	if g := eng.ActiveAuthGrantForDomain("general", topB.ID, "vault"); g != nil {
 		t.Fatalf("expected ttl_15m grant expired after 16m, got %+v", g)
 	}
 
-	if _, err := eng.GrantAuth("general", topB.ID, AuthGrantModeSession, "session work", "", "user"); err != nil {
+	if _, err := eng.GrantAuth("general", topB.ID, "vault", AuthGrantModeSession, "session work", "", "user"); err != nil {
 		t.Fatal(err)
 	}
-	if g := eng.ActiveAuthGrant("general", topA.ID); g == nil || g.Mode != AuthGrantModeSession {
+	if g := eng.ActiveAuthGrantForDomain("general", topA.ID, "vault"); g == nil || g.Mode != AuthGrantModeSession {
 		t.Fatalf("expected session grant to apply channel-wide, got %+v", g)
 	}
 	if _, err := eng.ResetChannel("general", false); err != nil {
 		t.Fatal(err)
 	}
-	if g := eng.ActiveAuthGrant("general", topB.ID); g != nil {
+	if g := eng.ActiveAuthGrantForDomain("general", topB.ID, "vault"); g != nil {
 		t.Fatalf("expected session grant cleared on channel reset, got %+v", g)
 	}
 }
@@ -331,7 +330,7 @@ func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
 	if !isApr || aprRelax.RiskLevel != "hitl_policy" {
 		t.Fatalf("expected hitl_policy confirmation for relaxation, got %v", relaxErr)
 	}
-	if eng.canAutoApprovePendingChallengeInScope(eng.Config(), aprRelax, true, "chat", "general", "") {
+	if eng.canAutoApprovePendingChallengeInScope(eng.Config(), aprRelax, true, "chat", "general", "", false, false) {
 		t.Fatal("hitl_policy challenge must NEVER be auto-approved")
 	}
 
@@ -351,6 +350,7 @@ func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
 	// 5. request_grant requires hitl_policy confirmation, executes on approval replay, and revoke_grant applies immediately.
 	_, grantReqErr := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
 		"action":  "request_grant",
+		"domain":  "vault",
 		"mode":    "ttl_2h",
 		"purpose": "multi-repo migration",
 	}, `{}`, chatCtx)
@@ -365,13 +365,13 @@ func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
 	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", grantReplayArgs, aprGrant.ArgsJSON, aprCtx); err != nil {
 		t.Fatalf("expected confirmed request_grant to succeed, got %v", err)
 	}
-	if g := eng.ActiveAuthGrant("general", ""); g == nil || g.Mode != AuthGrantModeTTL2h || g.Purpose != "multi-repo migration" {
+	if g := eng.ActiveAuthGrantForDomain("general", "", "vault"); g == nil || g.Mode != AuthGrantModeTTL2h || g.Purpose != "multi-repo migration" {
 		t.Fatalf("expected ttl_2h grant activated, got %+v", g)
 	}
-	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{"action": "revoke_grant"}, `{}`, chatCtx); err != nil {
+	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{"action": "revoke_grant", "domain": "vault"}, `{}`, chatCtx); err != nil {
 		t.Fatalf("expected immediate revoke_grant to succeed, got %v", err)
 	}
-	if g := eng.ActiveAuthGrant("general", ""); g != nil {
+	if g := eng.ActiveAuthGrantForDomain("general", "", "vault"); g != nil {
 		t.Fatalf("expected grant revoked, got %+v", g)
 	}
 
@@ -384,7 +384,7 @@ func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
 		RiskLevel: "vault_write",
 		Summary:   "Write README",
 	}, "https://fleet.test/#chat/general"))
-	for _, want := range []string{"Allow 30m", "Allow topic", "Deny"} {
+	for _, want := range []string{"Allow vault (30m)", "Allow vault (topic)", "Deny"} {
 		if !strings.Contains(string(stdPayload), want) {
 			t.Fatalf("expected standard Discord approval payload to contain %q, got %s", want, stdPayload)
 		}

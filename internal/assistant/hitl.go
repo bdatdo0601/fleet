@@ -65,8 +65,8 @@ var hitlDomainsCatalog = []struct {
 	{
 		Domain:      "host",
 		Label:       "Host Machine & Lighthouse",
-		Description: "Host shell execution, editing/writing host paths, and spawning lighthouse workers",
-		RiskLevels:  []string{"host_exec", "host_write", "lighthouse_spawn"},
+		Description: "Host shell execution, editing/writing host paths, POSIX ACL path requests, and spawning lighthouse workers",
+		RiskLevels:  []string{"host_exec", "host_write", "host_acl_grant", "lighthouse_spawn"},
 	},
 }
 
@@ -82,10 +82,28 @@ func hitlDomainForRisk(riskLevel string) string {
 		return "external_mcp"
 	case "assistant_config", "mcp_config", "credential_write", "custom_tool", "skill_install", "skill_remove":
 		return "config_tools"
-	case "host_exec", "host_write", "lighthouse_spawn":
+	case "host_exec", "host_write", "host_acl_grant", "lighthouse_spawn":
 		return "host"
 	default:
 		return ""
+	}
+}
+
+func isOnceOnlyRiskLevel(riskLevel string) bool {
+	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
+	case "host_exec", "host_write", "host_acl_grant", "lighthouse_spawn", "hitl_policy":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWebOnlyApprovalRiskLevel(riskLevel string) bool {
+	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
+	case "host_exec", "host_acl_grant":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -180,38 +198,55 @@ func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, _ st
 	if cleanRisk == "hitl_policy" {
 		return HITLDecision{Action: hitlActionAsk, Reason: "mandatory_policy_confirm", Domain: dom}
 	}
-	chID := ""
-	topicID := ""
+	chID, topicID := "", ""
 	if tctx != nil {
 		chID = tctx.ChannelID
 		topicID = tctx.TopicID
 	}
 	rule := effectiveHITLRule(cfg.HITL, chID, cleanRisk)
-	if isUntrustedEventTurn(tctx) {
-		if rule == hitlActionDeny {
-			return HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: rule}
-		}
-		return HITLDecision{Action: hitlActionAsk, Reason: "untrusted_turn", Domain: dom, Rule: rule}
-	}
 	if rule == hitlActionDeny {
 		return HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: rule}
 	}
-	if tctx != nil && isDirectChatSource(tctx.Source) && !toolCtxDisablesHostTools(tctx) && cleanRisk != "model" {
-		if grant := e.ActiveAuthGrant(chID, topicID); grant != nil && grant.Scope == AuthGrantScopeFull {
+	if dec, handled := evaluateSpecialTurnHITL(tctx, cleanRisk, dom, rule); handled {
+		return dec
+	}
+	return e.evaluateTrustedTurnHITL(cfg, tctx, chID, topicID, cleanRisk, dom, rule)
+}
+
+func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, dom, rule string) (HITLDecision, bool) {
+	if isOnceOnlyRiskLevel(cleanRisk) {
+		if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) || toolCtxDisablesHostTools(tctx) {
+			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: rule}, true
+		}
+		return HITLDecision{Action: hitlActionAsk, Reason: "once_only_mandatory", Domain: dom, Rule: rule}, true
+	}
+	// Inside the assistant's own OS user space, code_exec is allowed unless explicitly overridden to ask/deny.
+	if cleanRisk == "sandbox_exec" {
+		if rule == hitlActionAsk {
+			return HITLDecision{Action: hitlActionAsk, Reason: "policy", Domain: dom, Rule: rule}, true
+		}
+		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}, true
+	}
+	if cleanRisk == "custom_tool_exec" && !isUntrustedEventTurn(tctx) && rule != hitlActionAsk {
+		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}, true
+	}
+	if isUntrustedEventTurn(tctx) {
+		return HITLDecision{Action: hitlActionAsk, Reason: "untrusted_turn", Domain: dom, Rule: rule}, true
+	}
+	return HITLDecision{}, false
+}
+
+func (e *Engine) evaluateTrustedTurnHITL(cfg Config, tctx *toolExecContext, chID, topicID, cleanRisk, dom, rule string) HITLDecision {
+	if tctx != nil && isDirectChatSource(tctx.Source) && !toolCtxDisablesHostTools(tctx) && dom != "" && dom != "host" && cleanRisk != "model" {
+		if grant := e.ActiveAuthGrantForDomain(chID, topicID, dom); grant != nil {
 			return HITLDecision{Action: hitlActionAllow, Reason: "grant", Domain: dom, Rule: rule, Grant: grant}
 		}
 	}
 	if rule == "auto" {
-		if dom == "host" && toolCtxDisablesHostTools(tctx) {
-			return HITLDecision{Action: hitlActionAsk, Reason: "background_host_blocked", Domain: dom, Rule: rule}
-		}
 		return HITLDecision{Action: hitlActionAllow, Reason: "policy", Domain: dom, Rule: rule}
 	}
 	if rule == hitlActionAsk {
 		return HITLDecision{Action: hitlActionAsk, Reason: "policy", Domain: dom, Rule: rule}
-	}
-	if isMandatoryHITLRiskLevel(cleanRisk) {
-		return HITLDecision{Action: hitlActionAsk, Reason: "mandatory_hitl", Domain: dom, Rule: rule}
 	}
 	if e.effectiveCtxAutoApprove(cfg, tctx) {
 		return HITLDecision{Action: hitlActionAllow, Reason: "auto_approve", Domain: dom}
@@ -279,10 +314,14 @@ func (e *Engine) logAuthEvent(eventType, channelID, topicID, subject, title, sum
 	}
 }
 
-// GrantAuth activates a unified Full authorization grant for (channelID, topicID).
-func (e *Engine) GrantAuth(channelID, topicID, mode, purpose, approvalID, grantedBy string) (AuthGrant, error) {
+// GrantAuth activates a domain-scoped authorization grant for (channelID, topicID, domain).
+func (e *Engine) GrantAuth(channelID, topicID, domain, mode, purpose, approvalID, grantedBy string) (AuthGrant, error) {
 	if e == nil || e.store == nil {
 		return AuthGrant{}, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	cleanDom := strings.ToLower(strings.TrimSpace(domain))
+	if cleanDom == "" || !isValidHITLDomain(cleanDom) || cleanDom == "host" {
+		return AuthGrant{}, newErr(fmt.Sprintf("invalid grant domain %q (host domain cannot be granted)", domain), http.StatusBadRequest)
 	}
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	cleanTop := strings.TrimSpace(topicID)
@@ -314,9 +353,10 @@ func (e *Engine) GrantAuth(channelID, topicID, mode, purpose, approvalID, grante
 	g := AuthGrant{
 		ChannelID:    ch.ID,
 		TopicID:      storedTopic,
+		Domain:       cleanDom,
 		ContextEpoch: ch.ContextEpoch,
 		Mode:         cleanMode,
-		Scope:        AuthGrantScopeFull,
+		Scope:        AuthGrantScopeDomain,
 		Purpose:      truncateText(strings.TrimSpace(purpose), 240),
 		ApprovalID:   strings.TrimSpace(approvalID),
 		GrantedBy:    cmp.Or(strings.TrimSpace(grantedBy), "user"),
@@ -334,11 +374,12 @@ func (e *Engine) GrantAuth(channelID, topicID, mode, purpose, approvalID, grante
 		g.ChannelID,
 		g.TopicID,
 		cmp.Or(g.ApprovalID, g.ChannelID),
-		"Full authorization grant started",
-		fmt.Sprintf("Started full authorization grant (%s) — Purpose: %s", scopeDesc, cmp.Or(g.Purpose, "(none)")),
+		"Domain authorization grant started",
+		fmt.Sprintf("Started %s grant (%s) — Purpose: %s", g.Domain, scopeDesc, cmp.Or(g.Purpose, "(none)")),
 		map[string]any{
 			"channel_id":  g.ChannelID,
 			"topic_id":    g.TopicID,
+			"domain":      g.Domain,
 			"mode":        g.Mode,
 			"scope":       g.Scope,
 			"purpose":     g.Purpose,
@@ -351,8 +392,8 @@ func (e *Engine) GrantAuth(channelID, topicID, mode, purpose, approvalID, grante
 	return g, nil
 }
 
-// ActiveAuthGrant returns the currently valid Full authorization grant for (channelID, topicID), if any.
-func (e *Engine) ActiveAuthGrant(channelID, topicID string) *AuthGrant {
+// ActiveAuthGrantForDomain returns the currently valid authorization grant for (channelID, topicID, domain), if any.
+func (e *Engine) ActiveAuthGrantForDomain(channelID, topicID, domain string) *AuthGrant {
 	if e == nil || e.store == nil {
 		return nil
 	}
@@ -360,7 +401,7 @@ func (e *Engine) ActiveAuthGrant(channelID, topicID string) *AuthGrant {
 	if err != nil || ch == nil {
 		return nil
 	}
-	active, expired, gErr := e.store.GetActiveAuthGrant(ch.ID, topicID, ch.ContextEpoch, e.nowUTC())
+	active, expired, gErr := e.store.GetActiveAuthGrant(ch.ID, topicID, domain, ch.ContextEpoch, e.nowUTC())
 	if gErr != nil {
 		return nil
 	}
@@ -370,11 +411,12 @@ func (e *Engine) ActiveAuthGrant(channelID, topicID string) *AuthGrant {
 			ex.ChannelID,
 			ex.TopicID,
 			cmp.Or(ex.ApprovalID, ex.ChannelID),
-			"Full authorization grant expired",
-			fmt.Sprintf("Full authorization %s grant ended (expired/epoch changed) — Purpose: %s", ex.Mode, cmp.Or(ex.Purpose, "(none)")),
+			"Domain authorization grant expired",
+			fmt.Sprintf("%s %s grant ended (expired/epoch changed) — Purpose: %s", ex.Domain, ex.Mode, cmp.Or(ex.Purpose, "(none)")),
 			map[string]any{
 				"channel_id":  ex.ChannelID,
 				"topic_id":    ex.TopicID,
+				"domain":      ex.Domain,
 				"mode":        ex.Mode,
 				"scope":       ex.Scope,
 				"purpose":     ex.Purpose,
@@ -387,7 +429,7 @@ func (e *Engine) ActiveAuthGrant(channelID, topicID string) *AuthGrant {
 	return active
 }
 
-// ListActiveAuthGrants returns all active unified grants for channelID.
+// ListActiveAuthGrants returns all active domain grants for channelID.
 func (e *Engine) ListActiveAuthGrants(channelID string) []AuthGrant {
 	if e == nil || e.store == nil {
 		return nil
@@ -406,55 +448,53 @@ func (e *Engine) ListActiveAuthGrants(channelID string) []AuthGrant {
 			ex.ChannelID,
 			ex.TopicID,
 			cmp.Or(ex.ApprovalID, ex.ChannelID),
-			"Full authorization grant expired",
-			fmt.Sprintf("Full authorization %s grant ended (expired) — Purpose: %s", ex.Mode, cmp.Or(ex.Purpose, "(none)")),
-			map[string]any{"channel_id": ex.ChannelID, "topic_id": ex.TopicID, "mode": ex.Mode, "reason": "expired"},
+			"Domain authorization grant expired",
+			fmt.Sprintf("%s %s grant ended (expired) — Purpose: %s", ex.Domain, ex.Mode, cmp.Or(ex.Purpose, "(none)")),
+			map[string]any{"channel_id": ex.ChannelID, "topic_id": ex.TopicID, "domain": ex.Domain, "mode": ex.Mode, "reason": "expired"},
 		)
 	}
 	return active
 }
 
-// RevokeAuthGrant revokes an active unified grant for (channelID, topicID) and cleans up legacy host_exec grants.
-func (e *Engine) RevokeAuthGrant(channelID, topicID, reason string) error {
+// RevokeAuthGrant revokes active domain grant(s) for (channelID, topicID, domain). If domain is empty, all domains for that scope are revoked.
+func (e *Engine) RevokeAuthGrant(channelID, topicID, domain, reason string) error {
 	if e == nil || e.store == nil {
 		return nil
 	}
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	cleanTop := strings.TrimSpace(topicID)
+	cleanDom := strings.ToLower(strings.TrimSpace(domain))
 	cleanReason := cmp.Or(strings.TrimSpace(reason), "revoked")
 
-	removed, err := e.store.DeleteAuthGrant(cleanCh, cleanTop)
+	removed, err := e.store.DeleteAuthGrant(cleanCh, cleanTop, cleanDom)
 	if err != nil {
 		return err
 	}
-	if removed == nil && cleanTop != "" && cleanReason != "topic_closed" {
-		removed, err = e.store.DeleteAuthGrant(cleanCh, "")
+	if len(removed) == 0 && cleanTop != "" && cleanReason != "topic_closed" {
+		removed, err = e.store.DeleteAuthGrant(cleanCh, "", cleanDom)
 		if err != nil {
 			return err
 		}
 	}
-	if removed != nil {
+	for _, rm := range removed {
 		e.logAuthEvent(
 			"hitl.grant_ended",
-			removed.ChannelID,
-			removed.TopicID,
-			cmp.Or(removed.ApprovalID, removed.ChannelID),
-			"Full authorization grant ended",
-			fmt.Sprintf("Full authorization %s grant ended (%s) — Purpose: %s", removed.Mode, cleanReason, cmp.Or(removed.Purpose, "(none)")),
+			rm.ChannelID,
+			rm.TopicID,
+			cmp.Or(rm.ApprovalID, rm.ChannelID),
+			"Domain authorization grant ended",
+			fmt.Sprintf("%s %s grant ended (%s) — Purpose: %s", rm.Domain, rm.Mode, cleanReason, cmp.Or(rm.Purpose, "(none)")),
 			map[string]any{
-				"channel_id":  removed.ChannelID,
-				"topic_id":    removed.TopicID,
-				"mode":        removed.Mode,
-				"scope":       removed.Scope,
-				"purpose":     removed.Purpose,
-				"approval_id": removed.ApprovalID,
+				"channel_id":  rm.ChannelID,
+				"topic_id":    rm.TopicID,
+				"domain":      rm.Domain,
+				"mode":        rm.Mode,
+				"scope":       rm.Scope,
+				"purpose":     rm.Purpose,
+				"approval_id": rm.ApprovalID,
 				"reason":      cleanReason,
 			},
 		)
-	}
-	_ = e.RevokeTopicHostExecGrant(cleanCh, cleanTop)
-	if cleanTop != "" && cleanReason != "topic_closed" {
-		_ = e.RevokeTopicHostExecGrant(cleanCh, "")
 	}
 	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: cleanCh, TopicID: cleanTop})
 	return nil

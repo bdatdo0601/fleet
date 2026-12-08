@@ -24,12 +24,31 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
+
+const (
+	adminTokenHeader   = "X-Fleet-Admin-Token"
+	adminSessionCookie = "fleet_admin_session"
+)
+
+func validAdminRequestToken(r *http.Request, want string) bool {
+	if want == "" || r == nil {
+		return false
+	}
+	got := strings.TrimSpace(r.Header.Get(adminTokenHeader))
+	if got == "" {
+		if c, err := r.Cookie(adminSessionCookie); err == nil {
+			got = strings.TrimSpace(c.Value)
+		}
+	}
+	return len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
 
 const MaxBody = 256 * 1024
 
@@ -305,6 +324,14 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
 				return
 			}
+			if fleet.AdminToken != "" && strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/auth/local" {
+				if isLocal || peerIP == paths.LighthouseIP || caller.Kind == "lighthouse" {
+					if !validAdminRequestToken(r, fleet.AdminToken) {
+						writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or invalid admin token"})
+						return
+					}
+				}
+			}
 			if !isLocal && !viaEdge {
 				if domain, ready := httpsReady(); ready && !isBootstrapMeshRoute(r) {
 					writeJSON(w, http.StatusUpgradeRequired, map[string]string{
@@ -409,10 +436,11 @@ func registerDeviceRoutes(
 }
 
 // NewHandler returns the HTTP handler for the lighthouse API.
-// Watchdogs and an optional *tlsdns.Manager may be passed via extras.
+// Watchdogs, *tlsdns.Manager, and *AssistantBridge may be passed via extras.
 func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	var watchdog *NebulaWatchdog
 	var tlsMgr *tlsdns.Manager
+	var bridge *AssistantBridge
 	for _, x := range extras {
 		switch v := x.(type) {
 		case *NebulaWatchdog:
@@ -423,11 +451,36 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 			if v != nil {
 				tlsMgr = v
 			}
+		case *AssistantBridge:
+			if v != nil {
+				bridge = v
+			}
 		}
 	}
 	startedAt := time.Now().UTC()
 	mux := http.NewServeMux()
 	route := makeAuthRoute(fleet, quiet)
+
+	mux.HandleFunc("GET /v1/auth/local", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.AdminToken == "" {
+			return &core.FleetError{Msg: "admin token not configured", Status: http.StatusServiceUnavailable}
+		}
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
+		if len(tok) != len(fleet.AdminToken) || subtle.ConstantTimeCompare([]byte(tok), []byte(fleet.AdminToken)) != 1 {
+			return &core.FleetError{Msg: "invalid admin token", Status: http.StatusUnauthorized}
+		}
+		_, _, viaEdge, _ := resolvePeerIP(r, fleet.EdgeToken)
+		http.SetCookie(w, &http.Cookie{
+			Name:     adminSessionCookie,
+			Value:    fleet.AdminToken,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   viaEdge || r.TLS != nil,
+		})
+		http.Redirect(w, r, "/", http.StatusFound)
+		return nil
+	}))
 
 	mux.HandleFunc("GET /v1/sync", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
@@ -463,14 +516,13 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	}))
 
 	registerNodeWSRoute(mux, fleet, route)
-	registerSessionRoutes(mux, fleet, route)
+	registerSessionRoutes(mux, fleet, bridge, route)
 	registerMemoryRoutes(mux, fleet, route)
-	registerSlackerRoutes(mux, fleet, route)
-	registerAssistantRoutes(mux, fleet, route)
-	registerStyleRoutes(mux, fleet, route)
+	registerSlackerRoutes(mux, fleet, bridge, route)
+	registerAssistantProxyRoutes(mux, bridge, route)
+	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, route)
-	registerPersonalRoutes(mux, fleet, route)
-	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, route)
+	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	registerWebRoutes(mux, route)
 	registerDeviceRoutes(mux, fleet, route)
 
@@ -550,6 +602,11 @@ func Serve(port int, host string) error {
 	}
 	fleet.EdgeToken = tok
 
+	bridge, rpcSrv, err := setupAssistantSplit(fleet)
+	if err != nil {
+		return err
+	}
+
 	addr := fmt.Sprintf("%s:%d", host, port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -606,30 +663,73 @@ func Serve(port int, host string) error {
 			}
 		},
 	})
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := NewServer(fleet, addr, false, watchdog, tlsMgr)
+	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
-	watchdog.Start(ctx)
+	go func() {
+		if rErr := rpcSrv.Start(serveCtx); rErr != nil && !errors.Is(rErr, context.Canceled) {
+			_, _ = fmt.Fprintf(os.Stderr, "fleet-rpc server error: %v\n", rErr)
+		}
+	}()
+
+	watchdog.Start(serveCtx)
 	defer watchdog.Stop()
-	tlsMgr.Start(ctx)
+	tlsMgr.Start(serveCtx)
 	defer tlsMgr.Stop()
 	if fleet.Curator != nil {
-		fleet.Curator.Start(ctx)
+		fleet.Curator.Start(serveCtx)
 		defer fleet.Curator.Stop()
 	}
 	if fleet.Embedder != nil {
-		fleet.Embedder.Start(ctx)
+		fleet.Embedder.Start(serveCtx)
 		defer fleet.Embedder.Stop()
 	}
-	if fleet.Assistant != nil {
-		fleet.Assistant.Start(ctx)
-		defer fleet.Assistant.Stop()
-	}
 
-	return serveUntilCanceled(ctx, srv, ln)
+	return serveUntilCanceled(serveCtx, srv, ln)
+}
+
+func setupAssistantSplit(fleet *core.Fleet) (*AssistantBridge, *AssistantRPCServer, error) {
+	adminTok, err := assistant.EnsureSecretFile(paths.AdminTokenPath(fleet.Root), 0o600, nil, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ensure admin token: %w", err)
+	}
+	fleet.AdminToken = adminTok
+
+	ownerRPCTok, err := assistant.EnsureSecretFile(paths.AssistantOwnerRPCTokenPath(fleet.Root), 0o600, nil, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ensure owner rpc token: %w", err)
+	}
+	approvalKey, err := assistant.EnsureSecretFile(paths.AssistantApprovalKeyPath(fleet.Root), 0o600, nil, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ensure approval signing key: %w", err)
+	}
+	signer := assistant.NewApprovalTicketSigner([]byte(approvalKey))
+
+	bridge := NewAssistantBridge(AssistantBridgeOpts{
+		SocketPath: paths.AssistantSocketPath(paths.AssistantRunDir()),
+		Fleet:      fleet,
+		Signer:     signer,
+		PolicyDir:  fleet.Root,
+	})
+	fleet.OnAgentProgress = func(s agents.Session) { go bridge.PublishProgress(s) }
+	fleet.OnAgentAttention = func(source, id, state string) { go bridge.PublishAttention(source, id, state) }
+	fleet.SyncedSkillsProvider = func() []core.SyncedSkill {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		skills, _ := bridge.SyncedSkills(ctx)
+		return skills
+	}
+	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
+		Fleet:      fleet,
+		SocketPath: paths.FleetRPCSocketPath(paths.AssistantRunDir()),
+		RPCToken:   ownerRPCTok,
+		PolicyDir:  fleet.Root,
+		Signer:     signer,
+	})
+	return bridge, rpcSrv, nil
 }
 
 func serveUntilCanceled(ctx context.Context, srv *http.Server, ln net.Listener) error {

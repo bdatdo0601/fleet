@@ -709,12 +709,14 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 		"If user confirmation or action is still needed, summarize in #%s (1-line headline <=80 chars + <=3 short bullets) and call `render_card` (`choices`) with `Mark done`, `Still needs my action`, and `Check Slack thread`.",
 		cmp.Or(decision, "ambiguous"), pAmbig, topProb, top.ChannelID, top.ChannelID)
 
+	trusted := e.isEventTrusted(ev)
 	payload := map[string]any{
-		"event_id":       ev.ID,
-		"event_type":     cmp.Or(ev.Type, "slack.ambiguous"),
-		"subject":        cmp.Or(ev.Subject, binding.Subject),
-		"prompt":         b.String(),
-		"slack_bindings": []TopicBinding{binding},
+		"event_id":        ev.ID,
+		"event_type":      cmp.Or(ev.Type, "slack.ambiguous"),
+		"subject":         cmp.Or(ev.Subject, binding.Subject),
+		"untrusted_event": !trusted,
+		"prompt":          b.String(),
+		"slack_bindings":  []TopicBinding{binding},
 	}
 	if _, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
 		e.routerMu.Lock()

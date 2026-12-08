@@ -160,6 +160,9 @@ func (e *Engine) dispatchHostTool(ctx context.Context, name string, args map[str
 	if err := ensureDirectChatHostTool(tctx); err != nil {
 		return nil, err
 	}
+	if name == "host_request_path_access" {
+		return e.execHostRequestPathAccessTool(ctx, args, rawArgs, tctx)
+	}
 	if !tctx.Config.HostAccess.Enabled {
 		return nil, newErr("host_access is disabled; enable it in Assistant Settings", http.StatusForbidden)
 	}

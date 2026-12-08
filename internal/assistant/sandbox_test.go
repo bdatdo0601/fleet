@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -21,71 +20,18 @@ import (
 
 type mockSandboxRunner struct {
 	mu           sync.Mutex
-	binPath      string
-	statusErr    error
-	networkReady bool
-	imageExists  map[string]bool
-	started      []SandboxStartOpts
-	execCalls    []SandboxExecOpts
-	stopped      []string
-	built        []string
-	buildCPUs    []int
-	buildMemMB   []int
-	buildNoCache []bool
-	execFn       func(SandboxExecOpts) (SandboxRawResult, error)
+	availableErr error
+	execCalls    []LocalExecOpts
+	execFn       func(LocalExecOpts) (SandboxRawResult, error)
 }
 
 func newMockSandboxRunner() *mockSandboxRunner {
-	return &mockSandboxRunner{
-		binPath:      "/opt/homebrew/bin/container",
-		networkReady: true,
-		imageExists: map[string]bool{
-			DefaultSandboxBaseImage: true,
-			DefaultSandboxImage:     true,
-		},
-	}
+	return &mockSandboxRunner{}
 }
 
-func (m *mockSandboxRunner) FindBinary() string { return m.binPath }
+func (m *mockSandboxRunner) Available(_ context.Context) error { return m.availableErr }
 
-func (m *mockSandboxRunner) SystemStatus(_ context.Context) error { return m.statusErr }
-
-func (m *mockSandboxRunner) NetworkExists(_ context.Context, _ string) bool { return m.networkReady }
-
-func (m *mockSandboxRunner) EnsureNetwork(_ context.Context, _ string, _ string) (string, error) {
-	m.networkReady = true
-	return "127.0.0.1", nil
-}
-
-func (m *mockSandboxRunner) ImageExists(_ context.Context, image string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.imageExists[image]
-}
-
-func (m *mockSandboxRunner) BuildImage(_ context.Context, tag, containerfilePath, _ string, cpus, memoryMB int, noCache bool) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	b, _ := os.ReadFile(containerfilePath)
-	m.built = append(m.built, tag+"::"+string(b))
-	m.buildCPUs = append(m.buildCPUs, cpus)
-	m.buildMemMB = append(m.buildMemMB, memoryMB)
-	m.buildNoCache = append(m.buildNoCache, noCache)
-	if m.imageExists == nil {
-		m.imageExists = make(map[string]bool)
-	}
-	m.imageExists[tag] = true
-	return "built " + tag, nil
-}
-
-func (m *mockSandboxRunner) StartContainer(_ context.Context, opts SandboxStartOpts) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.started = append(m.started, opts)
-	return nil
-}
-
-func (m *mockSandboxRunner) ExecContainer(_ context.Context, opts SandboxExecOpts) (SandboxRawResult, error) {
+func (m *mockSandboxRunner) ExecLocal(_ context.Context, opts LocalExecOpts) (SandboxRawResult, error) {
 	m.mu.Lock()
 	m.execCalls = append(m.execCalls, opts)
 	fn := m.execFn
@@ -94,50 +40,6 @@ func (m *mockSandboxRunner) ExecContainer(_ context.Context, opts SandboxExecOpt
 		return fn(opts)
 	}
 	return SandboxRawResult{ExitCode: 0, Stdout: "ok\n"}, nil
-}
-
-func (m *mockSandboxRunner) StopRemoveContainer(_ context.Context, name string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.stopped = append(m.stopped, name)
-	return nil
-}
-
-func TestSandboxPackageValidationAndContainerfile(t *testing.T) {
-	for _, okApt := range []string{"poppler-utils", "tesseract-ocr", "g++", "python3.13"} {
-		if err := ValidateAptPackageName(okApt); err != nil {
-			t.Fatalf("expected valid apt package %q, got %v", okApt, err)
-		}
-	}
-	for _, badApt := range []string{"", "-y", "BadPkg", "foo;rm", "pkg/bar", "pkg name"} {
-		if err := ValidateAptPackageName(badApt); err == nil {
-			t.Fatalf("expected invalid apt package %q to fail", badApt)
-		}
-	}
-
-	for _, okPip := range []string{"weasyprint", "pandas>=2.2.0", "pymupdf[all]", "reportlab==4.1.0"} {
-		if err := ValidatePipPackageSpec(okPip); err != nil {
-			t.Fatalf("expected valid pip spec %q, got %v", okPip, err)
-		}
-	}
-	for _, badPip := range []string{"", "--index-url=http://x", "-r", "https://evil.com/a.whl", "pkg@https://x", "pkg;whoami", "pkg name"} {
-		if err := ValidatePipPackageSpec(badPip); err == nil {
-			t.Fatalf("expected invalid pip spec %q to fail", badPip)
-		}
-	}
-
-	cf, err := RenderCustomContainerfile("fleet-sandbox:base", nil, []string{"graphviz"}, []string{"seaborn>=0.13"})
-	if err != nil {
-		t.Fatalf("RenderCustomContainerfile failed: %v", err)
-	}
-	if !strings.Contains(cf, "FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim") ||
-		strings.Contains(cf, "FROM fleet-sandbox:base") ||
-		!strings.Contains(cf, "BUN_INSTALL=/usr/local") ||
-		!strings.Contains(cf, "apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::Retries=3 --no-install-recommends graphviz") ||
-		!strings.Contains(cf, `uv pip install --system --no-cache "seaborn>=0.13"`) ||
-		!strings.HasSuffix(cf, "ENV HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib BUN_INSTALL_CACHE_DIR=/tmp/bun-cache TMPDIR=/tmp\n") {
-		t.Fatalf("unexpected containerfile output:\n%s", cf)
-	}
 }
 
 func TestEgressProxySSRFAndAuth(t *testing.T) {
@@ -235,7 +137,6 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	cfg.Enabled = true
 	cfg.APIKey = "sk-test"
 	cfg.Sandbox.Enabled = true
-	cfg.Sandbox.IdleMinutes = 1
 	extraDir := filepath.Join(tmp, "extra-vault")
 	if err := os.MkdirAll(filepath.Join(extraDir, "Notes"), 0o755); err != nil {
 		t.Fatal(err)
@@ -254,8 +155,12 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	for _, c := range rep.Checks {
 		if c.Name == "sandbox" {
 			foundSB = true
-			if c.Status != "ok" {
-				t.Fatalf("expected sandbox doctor ok, got %+v", c)
+			if ResolveBunBinary(cfg.Sandbox.BunBin) != "" {
+				if c.Status != "ok" {
+					t.Fatalf("expected sandbox doctor ok, got %+v", c)
+				}
+			} else if c.Status != "warn" || !strings.Contains(c.Detail, "bun=missing") {
+				t.Fatalf("expected sandbox doctor warn with bun=missing, got %+v", c)
 			}
 		}
 	}
@@ -285,9 +190,9 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 		t.Fatalf("expected prompt attachment hint, got %#v", promptMsgs[len(promptMsgs)-1].Content)
 	}
 
-	// Execute sandbox_exec offline in chat -> succeeds, starts container lazily, detects new /work/out/ file.
+	// Execute sandbox_exec in chat -> succeeds, runs in persistent workDir, detects new /work/out/ file.
 	workGeneral, _ := eng.sandbox.WorkDir("general")
-	runner.execFn = func(_ SandboxExecOpts) (SandboxRawResult, error) {
+	runner.execFn = func(_ LocalExecOpts) (SandboxRawResult, error) {
 		_ = os.WriteFile(filepath.Join(workGeneral, "out", "report.pdf"), []byte("%PDF-1.4\nmock"), 0o644)
 		return SandboxRawResult{ExitCode: 0, Stdout: "generated report.pdf\n"}, nil
 	}
@@ -340,16 +245,9 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 		t.Fatalf("expected HITL approval for protected vault export, got %v", err)
 	}
 
-	// Internet exec must require HITL approval; when approved, injects proxy env vars.
-	if _, err := eng.executeTool(t.Context(), ToolCall{
-		ID: "tc6", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_exec", Arguments: `{"command":"curl https://example.com","internet":true,"allowed_hosts":["example.com"],"reason":"fetch ref"}`},
-	}, tctx); err == nil || !strings.Contains(err.Error(), "approval required") {
-		t.Fatalf("expected HITL approval for internet=true, got %v", err)
-	}
-
+	// In trusted direct chat, internet=true with explicit allowed_hosts injects egress proxy env vars without pausing.
 	var seenProxyEnv bool
-	runner.execFn = func(opts SandboxExecOpts) (SandboxRawResult, error) {
+	runner.execFn = func(opts LocalExecOpts) (SandboxRawResult, error) {
 		for _, kv := range opts.Env {
 			if strings.HasPrefix(kv, "HTTPS_PROXY=http://fleet:") {
 				seenProxyEnv = true
@@ -357,270 +255,25 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 		}
 		return SandboxRawResult{ExitCode: 0, Stdout: "proxied"}, nil
 	}
-	approvedCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, Widgets: &[]WidgetPayload{}}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "tc7", Type: "function",
 		Function: ToolCallFunction{Name: "sandbox_exec", Arguments: `{"command":"curl https://example.com","internet":true,"allowed_hosts":["example.com"]}`},
-	}, approvedCtx); err != nil || !seenProxyEnv {
-		t.Fatalf("expected approved internet exec to inject HTTPS_PROXY, err=%v seenProxy=%v", err, seenProxyEnv)
+	}, tctx); err != nil || !seenProxyEnv {
+		t.Fatalf("expected trusted internet exec with allowlist to inject HTTPS_PROXY, err=%v seenProxy=%v", err, seenProxyEnv)
 	}
 
-	// Background heartbeat offline sandbox_exec also requires HITL approval.
-	hbCtx := &toolExecContext{ChannelID: "briefing", Source: "heartbeat", Config: eng.Config(), Widgets: &[]WidgetPayload{}}
+	// Untrusted event turn runs in ephemeral + offline mode by default, and toggles online when UntrustedAllowNetwork is enabled.
+	runner.execFn = nil
+	evCtx := &toolExecContext{ChannelID: "events", Source: "event", UntrustedEvent: true, UntrustedEventSet: true, Config: eng.Config(), Widgets: &[]WidgetPayload{}}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "tc8", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_exec", Arguments: `{"command":"echo hi"}`},
-	}, hbCtx); err == nil || !strings.Contains(err.Error(), "approval required") {
-		t.Fatalf("expected heartbeat sandbox_exec to require HITL approval, got %v", err)
+		Function: ToolCallFunction{Name: "code_exec", Arguments: `{"code":"print(1)","lang":"python"}`},
+	}, evCtx); err != nil {
+		t.Fatalf("expected untrusted code_exec to run zero-HITL in ephemeral offline mode, got %v", err)
 	}
-
-	// Switching channel with MaxActive=1 evicts the previous active container.
-	cfgOne := eng.Config()
-	cfgOne.Sandbox.MaxActive = 1
-	if _, err := eng.UpdateConfig(cfgOne, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.executeTool(t.Context(), ToolCall{
-		ID: "tc9", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_exec", Arguments: `{"command":"echo briefing"}`},
-	}, &toolExecContext{ChannelID: "briefing", Source: "chat", Config: eng.Config(), Widgets: &[]WidgetPayload{}}); err != nil {
-		t.Fatalf("briefing sandbox_exec failed: %v", err)
-	}
-	if len(runner.stopped) == 0 || runner.stopped[0] != "fleet-sb-general" {
-		t.Fatalf("expected fleet-sb-general to be stopped on channel switch, stopped=%+v", runner.stopped)
-	}
-
-	// Idle reap stops active container.
-	eng.sandbox.mu.Lock()
-	eng.sandbox.active["briefing"].lastUsed = time.Now().Add(-5 * time.Minute)
-	eng.sandbox.mu.Unlock()
-	eng.sandbox.ReapIdle(t.Context(), 1)
-	eng.sandbox.mu.Lock()
-	remaining := len(eng.sandbox.active)
-	eng.sandbox.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("expected active sandbox to be reaped when idle, remaining=%d", remaining)
-	}
-
-	// sandbox_install_packages: validates upfront, gates with HITL, persists & rebuilds on approval.
-	if _, err := eng.executeTool(t.Context(), ToolCall{
-		ID: "tc10", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_install_packages", Arguments: `{"pip_packages":["https://evil.com/x.whl"]}`},
-	}, tctx); err == nil || strings.Contains(err.Error(), "approval required") {
-		t.Fatalf("expected invalid pip spec to fail upfront without approval, got %v", err)
-	}
-	if _, err := eng.executeTool(t.Context(), ToolCall{
-		ID: "tc11", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_install_packages", Arguments: `{"apt_packages":["graphviz"],"pip_packages":["seaborn>=0.13"],"reason":"render flowcharts"}`},
-	}, tctx); err == nil || !strings.Contains(err.Error(), "approval required") {
-		t.Fatalf("expected HITL approval for sandbox_install_packages, got %v", err)
-	}
-	instRaw, err := eng.executeTool(t.Context(), ToolCall{
-		ID: "tc12", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_install_packages", Arguments: `{"apt_packages":["graphviz"],"pip_packages":["seaborn>=0.13"]}`},
-	}, approvedCtx)
-	if err != nil {
-		t.Fatalf("approved sandbox_install_packages failed: %v", err)
-	}
-	var instRes map[string]any
-	_ = json.Unmarshal([]byte(instRaw), &instRes)
-	if instRes["status"] != "installed" || len(eng.Config().Sandbox.ExtraAptPackages) != 1 || len(eng.Config().Sandbox.ExtraPipPackages) != 1 {
-		t.Fatalf("expected persisted custom packages & rebuild, got %s cfg=%+v", instRaw, eng.Config().Sandbox)
-	}
-	if len(runner.built) != 1 || runner.buildCPUs[0] < 4 || runner.buildMemMB[0] < 4096 {
-		t.Fatalf("expected single 4-CPU/4GB build, got built=%d cpus=%v mem=%v", len(runner.built), runner.buildCPUs, runner.buildMemMB)
-	}
-}
-
-func TestSocketSandboxRunnerBridge(t *testing.T) {
-	tmp := t.TempDir()
-	sockDir := tmp
-	if len(filepath.Join(sockDir, "sandbox.sock")) > 96 {
-		var mkErr error
-		sockDir, mkErr = os.MkdirTemp("", "fsb-")
-		if mkErr != nil {
-			t.Fatal(mkErr)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	}
-	sockPath := filepath.Join(sockDir, "sandbox.sock")
-
-	directFail := newMockSandboxRunner()
-	directFail.binPath = ""
-	directFail.statusErr = newErr("container system is not running: apiserver is not running and not registered with launchd", http.StatusServiceUnavailable)
-	directFail.networkReady = false
-	directFail.imageExists = map[string]bool{}
-
-	// 1. Without socket, SystemStatus falls back to direct and appends sandbox-install guidance.
-	sockRunner := NewSocketSandboxRunner(sockPath, directFail)
-	if err := sockRunner.SystemStatus(t.Context()); err == nil || !strings.Contains(err.Error(), "sandbox-install") {
-		t.Fatalf("expected sandbox-install hint when direct fails with launchd mismatch, got %v", err)
-	}
-
-	// 2. Start RunSandboxAgent with a healthy gui/<uid> runner and verify all 8 methods route over the 0600 socket.
-	guiRunner := newMockSandboxRunner()
-	guiRunner.execFn = func(opts SandboxExecOpts) (SandboxRawResult, error) {
-		return SandboxRawResult{ExitCode: 0, Stdout: "via-socket:" + strings.Join(opts.Command, " ")}, nil
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- RunSandboxAgent(ctx, sockPath, guiRunner)
-	}()
-
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		select {
-		case aErr := <-errCh:
-			t.Fatalf("RunSandboxAgent exited early (sock=%s): %v", sockPath, aErr)
-		default:
-		}
-		if err := PingSandboxAgent(t.Context(), sockPath); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("sandbox agent socket %s did not become ready", sockPath)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	info, err := os.Stat(sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 socket permissions, got %o", perm)
-	}
-
-	if err := sockRunner.SystemStatus(t.Context()); err != nil {
-		t.Fatalf("expected SystemStatus via socket to succeed even though direct fails: %v", err)
-	}
-	if !sockRunner.NetworkExists(t.Context(), DefaultSandboxNetwork) {
-		t.Fatalf("expected NetworkExists true via socket")
-	}
-	if gw, err := sockRunner.EnsureNetwork(t.Context(), DefaultSandboxNetwork, DefaultSandboxSubnet); err != nil || gw == "" {
-		t.Fatalf("expected EnsureNetwork via socket to succeed, gw=%q err=%v", gw, err)
-	}
-	if !sockRunner.ImageExists(t.Context(), DefaultSandboxImage) {
-		t.Fatalf("expected ImageExists true via socket")
-	}
-	cfPath := filepath.Join(tmp, "Containerfile")
-	_ = os.WriteFile(cfPath, []byte("FROM scratch\n"), 0o644)
-	if out, err := sockRunner.BuildImage(t.Context(), "test:latest", cfPath, tmp, 4, 4096, false); err != nil || !strings.Contains(out, "built test:latest") {
-		t.Fatalf("BuildImage via socket failed: out=%q err=%v", out, err)
-	}
-	if err := sockRunner.StartContainer(t.Context(), SandboxStartOpts{Name: "sb-test", Image: DefaultSandboxImage}); err != nil {
-		t.Fatalf("StartContainer via socket failed: %v", err)
-	}
-	execRes, err := sockRunner.ExecContainer(t.Context(), SandboxExecOpts{Name: "sb-test", Command: []string{"echo", "hi"}})
-	if err != nil || execRes.Stdout != "via-socket:echo hi" {
-		t.Fatalf("ExecContainer via socket unexpected: res=%+v err=%v", execRes, err)
-	}
-	if err := sockRunner.StopRemoveContainer(t.Context(), "sb-test"); err != nil {
-		t.Fatalf("StopRemoveContainer via socket failed: %v", err)
-	}
-
-	cancel()
-	if aErr := <-errCh; aErr != nil {
-		t.Fatalf("RunSandboxAgent returned unexpected error on shutdown: %v", aErr)
-	}
-}
-
-func TestAppleContainerRunnerBuildImageDNSRecoveryAndTailError(t *testing.T) {
-	if got := truncateTailText("short text", 20); got != "short text" {
-		t.Fatalf("truncateTailText short = %q", got)
-	}
-	if got := truncateTailText("alpha-beta-gamma-tail", 10); got != "...gamma-tail" {
-		t.Fatalf("truncateTailText long = %q", got)
-	}
-
-	tmp := t.TempDir()
-	logFile := filepath.Join(tmp, "calls.log")
-	stateFile := filepath.Join(tmp, "state")
-	fakeBin := filepath.Join(tmp, "container")
-
-	script := `#!/bin/sh
-echo "$*" >> "` + logFile + `"
-cmd="$1"
-sub="$2"
-if [ "$cmd" = "builder" ] && [ "$sub" = "status" ]; then
-  if [ -f "` + stateFile + `.running" ]; then
-    echo "builder is running"
-    exit 0
-  fi
-  echo "builder is not running"
-  exit 0
-fi
-if [ "$cmd" = "builder" ] && [ "$sub" = "start" ]; then
-  touch "` + stateFile + `.running"
-  exit 0
-fi
-if [ "$cmd" = "builder" ] && [ "$sub" = "delete" ]; then
-  rm -f "` + stateFile + `.running"
-  exit 0
-fi
-if [ "$cmd" = "build" ]; then
-  if [ -f "` + stateFile + `.fail_tail" ]; then
-    python3 -c 'print("PREFIX " + "x"*2000 + " FATAL_END_MARKER")'
-    exit 1
-  fi
-  if [ ! -f "` + stateFile + `.dns_retried" ] && [ -f "` + stateFile + `.fail_dns_once" ]; then
-    touch "` + stateFile + `.dns_retried"
-    echo "Temporary failure resolving 'deb.debian.org'" >&2
-    exit 1
-  fi
-  echo "build ok"
-  exit 0
-fi
-exit 0
-`
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	runner := &AppleContainerRunner{bin: fakeBin}
-	cfPath := filepath.Join(tmp, "Containerfile")
-	if err := os.WriteFile(cfPath, []byte("FROM scratch\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Case 1: builder not running initially -> started with explicit --dns before build, and build itself passes --dns.
-	if out, err := runner.BuildImage(t.Context(), "test:c1", cfPath, tmp, 4, 4096, false); err != nil || !strings.Contains(out, "build ok") {
-		t.Fatalf("Case 1 BuildImage failed: out=%q err=%v", out, err)
-	}
-	calls1Bytes, _ := os.ReadFile(logFile)
-	calls1 := string(calls1Bytes)
-	startIdx := strings.Index(calls1, "builder start --cpus 4 --memory 4096M --dns 1.1.1.1 --dns 8.8.8.8")
-	buildIdx := strings.Index(calls1, "build -t test:c1")
-	if startIdx == -1 || buildIdx == -1 || startIdx > buildIdx {
-		t.Fatalf("expected builder start with DNS before build, got log:\n%s", calls1)
-	}
-	if !strings.Contains(calls1, "-c 4 -m 4096M --dns 1.1.1.1 --dns 8.8.8.8") {
-		t.Fatalf("expected container build command to include --dns flags, got log:\n%s", calls1)
-	}
-
-	// Case 2: already-running builder hits DNS failure -> deleted, restarted with DNS, retried cleanly.
-	_ = os.WriteFile(logFile, nil, 0o644)
-	_ = os.WriteFile(stateFile+".fail_dns_once", []byte("1"), 0o644)
-	if out, err := runner.BuildImage(t.Context(), "test:c2", cfPath, tmp, 4, 4096, false); err != nil || !strings.Contains(out, "build ok") {
-		t.Fatalf("Case 2 BuildImage DNS recovery failed: out=%q err=%v", out, err)
-	}
-	calls2Bytes, _ := os.ReadFile(logFile)
-	calls2 := string(calls2Bytes)
-	delIdx := strings.Index(calls2, "builder delete --force")
-	restartIdx := strings.Index(calls2, "builder start --cpus 4 --memory 4096M --dns 1.1.1.1 --dns 8.8.8.8")
-	if delIdx == -1 || restartIdx == -1 || delIdx > restartIdx {
-		t.Fatalf("expected builder delete then DNS start, got log:\n%s", calls2)
-	}
-
-	// Case 3: persistent non-DNS failure keeps the tail of build output.
-	_ = os.WriteFile(stateFile+".fail_tail", []byte("1"), 0o644)
-	_, err := runner.BuildImage(t.Context(), "test:c3", cfPath, tmp, 4, 4096, false)
-	if err == nil {
-		t.Fatal("Case 3 expected BuildImage error")
-	}
-	if !strings.Contains(err.Error(), "FATAL_END_MARKER") || strings.Contains(err.Error(), "PREFIX ") {
-		t.Fatalf("expected error to preserve tail and drop prefix, got:\n%s", err.Error())
+	lastCall := runner.execCalls[len(runner.execCalls)-1]
+	if !lastCall.Offline || !lastCall.Ephemeral {
+		t.Fatalf("expected untrusted code_exec Offline=true Ephemeral=true, got %+v", lastCall)
 	}
 }
 
@@ -703,111 +356,72 @@ func TestEgressProxyCloseTerminatesActiveTunnels(t *testing.T) {
 	}
 }
 
-func TestSandboxWarmLRUPoolAndProfiles(t *testing.T) {
-	if err := ValidateSandboxProfiles([]string{"browser", "office", "media"}); err != nil {
-		t.Fatalf("ValidateSandboxProfiles failed: %v", err)
+func TestLocalSeatbeltRunnerSecretShieldAndEphemeral(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {
+		t.Skip("sandbox-exec unavailable on non-macOS host")
 	}
-	if err := ValidateSandboxProfiles([]string{"invalid-profile"}); err == nil {
-		t.Fatalf("expected invalid sandbox profile to be rejected")
+	tmp := t.TempDir()
+	stateRoot := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(stateRoot, 0o755); err != nil {
+		t.Fatal(err)
 	}
-
-	cf, err := RenderCustomContainerfile("", []string{"browser", "office", "media"}, nil, nil)
-	if err != nil {
-		t.Fatalf("RenderCustomContainerfile with profiles failed: %v", err)
-	}
-	for _, want := range []string{"chromium", "playwright", "libreoffice-writer", "ffmpeg"} {
-		if !strings.Contains(cf, want) {
-			t.Fatalf("expected profile package %q in Containerfile:\n%s", want, cf)
-		}
+	rpcTok := filepath.Join(stateRoot, "rpc.token")
+	if err := os.WriteFile(rpcTok, []byte("secret-rpc-token\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	runner := newMockSandboxRunner()
-	mgr := NewSandboxManager(t.TempDir(), runner)
+	outsideDir := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := NewLocalSeatbeltRunner()
+	mgr := NewSandboxManager(filepath.Join(stateRoot, "sandbox"), runner)
+	sockPath := filepath.Join(tmp, "run", "fleet-rpc.sock")
+	mgr.SetPaths(stateRoot, sockPath)
+
 	cfg := DefaultConfig().Sandbox
 	cfg.Enabled = true
-	if cfg.CPUs != 4 || cfg.MemoryMB != 4096 || cfg.IdleMinutes != 20 || cfg.MaxFileMB != 50 || cfg.MaxActive != 3 {
-		t.Fatalf("unexpected 16GB default sandbox config: %+v", cfg)
-	}
-	cfg.MaxActive = 2
 
-	// Start two channels concurrently -> both remain warm in pool.
-	if _, err := mgr.Exec(t.Context(), cfg, "ch1", SandboxExecRequest{Command: "echo 1"}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(15 * time.Millisecond)
-	if _, err := mgr.Exec(t.Context(), cfg, "ch2", SandboxExecRequest{Command: "echo 2"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(runner.stopped) != 0 {
-		t.Fatalf("expected 0 evictions for MaxActive=2 with 2 channels, got %v", runner.stopped)
-	}
-
-	// Third channel evicts LRU ("ch1"), keeping "ch2" and "ch3".
-	if _, err := mgr.Exec(t.Context(), cfg, "ch3", SandboxExecRequest{Command: "echo 3"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(runner.stopped) != 1 || runner.stopped[0] != "fleet-sb-ch1" {
-		t.Fatalf("expected LRU fleet-sb-ch1 to be evicted, got stopped=%v", runner.stopped)
-	}
-
-	// Reset removes only target channel.
-	if err := mgr.Reset(t.Context(), "ch2", false); err != nil {
-		t.Fatal(err)
-	}
-	mgr.mu.Lock()
-	_, hasCH2 := mgr.active["ch2"]
-	_, hasCH3 := mgr.active["ch3"]
-	mgr.mu.Unlock()
-	if hasCH2 || !hasCH3 {
-		t.Fatalf("expected only ch2 removed on Reset, hasCH2=%v hasCH3=%v", hasCH2, hasCH3)
-	}
-
-	// Selective idle reap only removes expired entries.
-	if _, err := mgr.Exec(t.Context(), cfg, "ch4", SandboxExecRequest{Command: "echo 4"}); err != nil {
-		t.Fatal(err)
-	}
-	mgr.mu.Lock()
-	mgr.active["ch3"].lastUsed = time.Now().Add(-30 * time.Minute)
-	mgr.active["ch4"].lastUsed = time.Now()
-	mgr.mu.Unlock()
-	mgr.ReapIdle(t.Context(), 20)
-	mgr.mu.Lock()
-	_, hasCH3After := mgr.active["ch3"]
-	_, hasCH4After := mgr.active["ch4"]
-	mgr.mu.Unlock()
-	if hasCH3After || !hasCH4After {
-		t.Fatalf("expected selective reap to drop ch3 and keep ch4, hasCH3=%v hasCH4=%v", hasCH3After, hasCH4After)
-	}
-
-	// BuildImages flushes active containers and allocates 6144 MB floor for browser/office profiles.
-	cfg.Profiles = []string{"browser"}
-	res, err := mgr.BuildImages(t.Context(), cfg, false)
+	// 1. Secret shield blocks reading rpc.token even in trusted mode.
+	resSec, err := mgr.Exec(t.Context(), cfg, "ch1", SandboxExecRequest{
+		Command: "cat " + rpcTok,
+	})
 	if err != nil {
-		t.Fatalf("BuildImages failed: %v", err)
+		t.Fatalf("Exec returned error: %v", err)
 	}
-	if len(res.Profiles) != 1 || res.Profiles[0] != "browser" {
-		t.Fatalf("expected browser profile in build result: %+v", res)
-	}
-	if len(runner.buildMemMB) == 0 || runner.buildMemMB[len(runner.buildMemMB)-1] < 6144 {
-		t.Fatalf("expected >=6144 MB build memory for browser profile, got %v", runner.buildMemMB)
-	}
-	mgr.mu.Lock()
-	activeAfterBuild := len(mgr.active)
-	mgr.mu.Unlock()
-	if activeAfterBuild != 0 {
-		t.Fatalf("expected active pool flushed after BuildImages, got %d", activeAfterBuild)
+	if resSec.ExitCode == 0 || strings.Contains(resSec.Stdout, "secret-rpc-token") {
+		t.Fatalf("expected Seatbelt secret shield to block reading %s, got exit=%d stdout=%q stderr=%q", rpcTok, resSec.ExitCode, resSec.Stdout, resSec.Stderr)
 	}
 
-	// Close stops all remaining warm containers.
-	if _, err := mgr.Exec(t.Context(), cfg, "ch5", SandboxExecRequest{Command: "echo 5"}); err != nil {
+	// 2. Ephemeral offline run writes inside its temp workdir, blocks writing to outsideDir, and cleans up after exit.
+	resEph, err := mgr.Exec(t.Context(), cfg, "ch1", SandboxExecRequest{
+		Command:   "echo ok > ./local.txt && cat ./local.txt && touch " + filepath.Join(outsideDir, "escaped") + " 2>/dev/null; echo escaped=$?",
+		Offline:   true,
+		Ephemeral: true,
+	})
+	if err != nil {
+		t.Fatalf("Ephemeral Exec failed: %v", err)
+	}
+	if !strings.Contains(resEph.Stdout, "ok") || !strings.Contains(resEph.Stdout, "escaped=1") {
+		t.Fatalf("expected ephemeral write allowed and outside write blocked, got stdout=%q stderr=%q", resEph.Stdout, resEph.Stderr)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "escaped")); !os.IsNotExist(err) {
+		t.Fatalf("expected outside write blocked by ephemeral Seatbelt jail")
+	}
+	ephemLeft, _ := filepath.Glob(filepath.Join(stateRoot, "sandbox", ".ephemeral", "*"))
+	if len(ephemLeft) != 0 {
+		t.Fatalf("expected ephemeral dir removed on exit, got %v", ephemLeft)
+	}
+
+	// 3. Startup sweep cleans stale .ephemeral dirs.
+	stale := filepath.Join(stateRoot, "sandbox", ".ephemeral", "run-stale")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mgr.Close(t.Context())
-	mgr.mu.Lock()
-	activeAfterClose := len(mgr.active)
-	mgr.mu.Unlock()
-	if activeAfterClose != 0 {
-		t.Fatalf("expected 0 active after Close, got %d", activeAfterClose)
+	mgr.CleanupStaleEphemeralWorkDirs()
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("expected CleanupStaleEphemeralWorkDirs to remove stale dir")
 	}
 }
 
@@ -834,7 +448,7 @@ func TestSandboxAutoPublishRunWidgetAndMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	pngBytes := makeTestPNGBytes(t, 20, 20)
-	runner.execFn = func(_ SandboxExecOpts) (SandboxRawResult, error) {
+	runner.execFn = func(_ LocalExecOpts) (SandboxRawResult, error) {
 		_ = os.WriteFile(filepath.Join(workDir, "out", "plot.png"), pngBytes, 0o644)
 		return SandboxRawResult{ExitCode: 0, Stdout: "plotted\n"}, nil
 	}
@@ -1134,7 +748,7 @@ func TestSandboxTopicLinkageAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	pngBytes := makeTestPNGBytes(t, 12, 12)
-	runner.execFn = func(_ SandboxExecOpts) (SandboxRawResult, error) {
+	runner.execFn = func(_ LocalExecOpts) (SandboxRawResult, error) {
 		subDir := filepath.Join(workDir, "out", "charts")
 		if mkErr := os.MkdirAll(subDir, 0o755); mkErr != nil {
 			return SandboxRawResult{}, mkErr
