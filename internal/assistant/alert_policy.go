@@ -72,7 +72,7 @@ func effectiveChannelAlertPolicy(cfg AlertingConfig, channelID string) ChannelAl
 
 func isProactiveSmartGateSource(source string) bool {
 	switch source {
-	case "agent_watch", "agent_handoff", "event", "event_batch", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "event", "event_batch", "event_digest", "heartbeat", "timer":
 		return true
 	default:
 		return false
@@ -280,7 +280,7 @@ func initialResolvedPingState(cfg Config, opts turnOptions, content string, widg
 			opts.ProactiveDecision == "suggest" ||
 			opts.ProactiveDecision == "escalate" ||
 			hasActionableChoiceWidgets(widgets) ||
-			(opts.TriggerSource == "heartbeat" && isBriefingTurnActionable(content, widgets)),
+			((opts.TriggerSource == "heartbeat" || opts.TriggerSource == "event_digest") && isBriefingTurnActionable(content, widgets)),
 		urgent: opts.ProactiveDecision == "escalate" || hasUrgentMatchedJob(opts.MatchedNotifyJobs) || opts.CriticalSystemAlert,
 		reason: "default",
 	}

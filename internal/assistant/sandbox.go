@@ -1383,10 +1383,20 @@ func (m *SandboxManager) ClearWorkSubdirs(channelID string, clearIn, clearOut bo
 	if !clearIn && !clearOut {
 		return stats, nil
 	}
-	workDir, err := m.WorkDir(channelID)
+	safeCh := SanitizeFileName(cmp.Or(strings.TrimSpace(channelID), "general"))
+	workDir := filepath.Join(m.rootDir, safeCh, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return stats, err
+	}
+	if realWork, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
+		workDir = realWork
+	}
+	root, err := os.OpenRoot(workDir)
 	if err != nil {
 		return stats, err
 	}
+	defer func() { _ = root.Close() }()
+
 	targets := make([]string, 0, 2)
 	if clearIn {
 		targets = append(targets, "in")
@@ -1395,11 +1405,7 @@ func (m *SandboxManager) ClearWorkSubdirs(channelID string, clearIn, clearOut bo
 		targets = append(targets, "out")
 	}
 	for _, sub := range targets {
-		subDir := filepath.Join(workDir, sub)
-		if err := removeDirContents(subDir, &stats); err != nil {
-			return stats, err
-		}
-		if err := os.MkdirAll(subDir, 0o755); err != nil {
+		if err := clearWorkSubdirInRoot(root, sub, &stats); err != nil {
 			return stats, err
 		}
 	}
@@ -1407,27 +1413,68 @@ func (m *SandboxManager) ClearWorkSubdirs(channelID string, clearIn, clearOut bo
 	return stats, nil
 }
 
-func removeDirContents(dir string, stats *SandboxCleanupStats) error {
-	entries, err := os.ReadDir(dir)
+func clearWorkSubdirInRoot(root *os.Root, sub string, stats *SandboxCleanupStats) error {
+	fi, err := root.Lstat(sub)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return root.Mkdir(sub, 0o755)
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		if rmErr := root.Remove(sub); rmErr != nil && !os.IsNotExist(rmErr) {
+			return rmErr
+		}
+		return root.Mkdir(sub, 0o755)
+	}
+	if err := removeDirContents(root, sub, stats); err != nil {
+		return err
+	}
+	if err := root.Mkdir(sub, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+func removeDirContents(root *os.Root, relDir string, stats *SandboxCleanupStats) error {
+	fi, err := root.Lstat(relDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		if rmErr := root.Remove(relDir); rmErr != nil && !os.IsNotExist(rmErr) {
+			return rmErr
+		}
+		return nil
+	}
+	f, err := root.Open(relDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
 	for _, ent := range entries {
-		p := filepath.Join(dir, ent.Name())
+		childRel := filepath.Join(relDir, ent.Name())
 		if ent.Type()&os.ModeSymlink != 0 {
-			if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+			if rmErr := root.Remove(childRel); rmErr != nil && !os.IsNotExist(rmErr) {
 				return rmErr
 			}
 			continue
 		}
 		if ent.IsDir() {
-			if err := removeDirContents(p, stats); err != nil {
+			if err := removeDirContents(root, childRel, stats); err != nil {
 				return err
 			}
-			if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+			if rmErr := root.Remove(childRel); rmErr != nil && !os.IsNotExist(rmErr) {
 				return rmErr
 			}
 			stats.RemovedDirs++
@@ -1437,7 +1484,7 @@ func removeDirContents(dir string, stats *SandboxCleanupStats) error {
 		if info, iErr := ent.Info(); iErr == nil && info.Mode().IsRegular() {
 			sz = info.Size()
 		}
-		if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+		if rmErr := root.Remove(childRel); rmErr != nil && !os.IsNotExist(rmErr) {
 			return rmErr
 		}
 		stats.RemovedFiles++

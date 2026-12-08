@@ -116,6 +116,8 @@ export function resolveA2UIPointer(dataModel, pointer, scopeItem = undefined) {
   return cur;
 }
 
+const UNSAFE_POINTER_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
  * Mutate a JSON Pointer path in dataModel, creating intermediate objects as needed.
  */
@@ -127,10 +129,13 @@ export function setA2UIPointer(dataModel, pointer, value) {
   if (!segs || segs.length === 0) {
     return false;
   }
+  if (segs.some((seg) => UNSAFE_POINTER_SEGMENTS.has(seg))) {
+    return false;
+  }
   let cur = dataModel;
   for (let i = 0; i < segs.length - 1; i++) {
     const seg = segs[i];
-    if (!cur[seg] || typeof cur[seg] !== "object" || Array.isArray(cur[seg])) {
+    if (!Object.prototype.hasOwnProperty.call(cur, seg) || !cur[seg] || typeof cur[seg] !== "object" || Array.isArray(cur[seg])) {
       cur[seg] = {};
     }
     cur = cur[seg];

@@ -27,7 +27,7 @@ lint:
 		done; \
 	fi
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh; \
+		shellcheck shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh; \
 	fi
 
 test:

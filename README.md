@@ -13,7 +13,7 @@ into it from anywhere. No third-party servers are involved.
  phone    (admin)   ─┘   tunnels   ├─ ~/.fleet/fleet.db  registry (SQLite): devices, IPs, certs, revocations
                                    ├─ /usr/local/libexec/fleet/release/  signed release mirror (root-owned)
                                    └─ fleet serve :7443  API reachable only from inside the mesh
- GitHub CI:  every push to main builds darwin/arm64 + darwin/amd64 and signs manifest.json (ed25519)
+ GitHub CI:  every push to main builds darwin/arm64 + darwin/amd64 and signs manifest.json (ed25519 + mldsa87)
  lighthouse: `fleet sync` downloads the latest signed release, verifies it, checks `fleet serve` health,
              and mirrors it to the other Macs
  every Mac:  `fleet sync` (launchd, every 5 min) pulls its config, cert, revocations, and the signed `fleet`
@@ -52,14 +52,22 @@ into it from anywhere. No third-party servers are involved.
 | Admin device | `fleet ls` | Lists devices: IP, group, last check-in, cert expiry, client runtime, status |
 | Admin device | `fleet revoke NAME` | Cuts a device off everywhere within about 5 minutes |
 | Admin device | `fleet set NAME --group G` | Moves a device to another group (re-signs its cert, also used to renew one) |
-| Any Mac | `fleet agents [--all] [--waiting]` | Lists live AI agent sessions (`claude`, `codex`, `antigravity`), including sessions blocked on permission or question prompts |
+| Any Mac | `fleet node [install\|start\|stop\|status\|logs]` | Runs the per-Mac `fleet node` daemon (persistent WS control plane, provider drivers, and ACP-shaped telemetry collector) |
+| Any Mac | `fleet agents [providers\|ls\|inspect\|events\|artifacts\|note\|follow-up\|handoff\|ask\|spawn\|close\|watch\|...]` | Lists, inspects, follows up on, spawns, or watches AI agent sessions (`claude`, `codex`, `antigravity`) across the fleet |
 | Any Mac | `fleet usage [--cached\|--local] [--json] [--harness H]` | Shows quota windows and usage status across `claude`, `codex`, and `antigravity` |
-| Any Mac | `fleet session <setup\|claude\|agy\|codex> ...` | Manages persistent Rex/tmux agent sessions (`start`, `start-attach`, `start-task`, `resume`, `attach`, `list`, `kill`, `kill-all`, `upgrade`) |
+| Any Mac | `fleet session <setup\|claude\|agy\|codex> ...` | Manages persistent Rex/tmux/app agent sessions (`start`, `start-attach`, `start-task`, `resume`, `attach`, `list`, `kill`, `kill-all`, `upgrade`) |
+| Any Mac / Admin | `fleet events [ls\|tail\|emit\|inbox-deploy\|inbox-policy\|inbox-configure\|inbox-status]` | Queries, streams, or emits authoritative Fleet Event Bus events and manages the SQS webhook inbox |
+| Lighthouse / Any Mac | `fleet assistant <setup\|doctor\|status\|ask\|approvals\|approve\|deny\|timers\|sandbox-*\|node-install\|mcp-*>` | Manages the always-on lighthouse assistant, Obsidian skills, HITL approvals, micro-VM sandbox, and external MCP OAuth |
 | Lighthouse / Any Mac | `fleet slacker <manifest\|setup\|listen\|worker\|...>` | Lighthouse-hosted Slack Socket Mode reaction dispatcher and per-Mac pull workers |
 | Any Mac / Admin | `fleet memory ...` | Manages shared agent memory (`ls`, `search`, `set`, `import`, `promote`, `review`, `curator setup`) |
-| Any Mac | `fleet mcp status\|install\|uninstall` | Checks or manages MCP + lifecycle hook configs for installed agent harnesses |
+| Any Mac | `fleet mcp status\|install\|uninstall\|serve` | Checks or manages MCP + lifecycle hook configs for installed agent harnesses, or runs the `stdio` MCP server |
 | Any Mac | `fleet status` | Shows the services, whether the lighthouse is reachable, and this device's IP |
 | Any Mac | `fleet version` | Prints the compiled binary version, git commit, and platform |
+
+**Design docs:**
+- [Always-On Assistant Design](docs/assistant-design.md) — sleep-wake assistant architecture, System 1/2 routing, Obsidian vault skills, Apple `container` micro-VM sandbox, Event Bus, and proactive ingestion
+- [Chat Sessions Drawer Design](docs/chat-sessions-drawer-design.md) — unified `Topics | Sessions` drawer in `#chat` and ACP-shaped session projection/control over `/v1/node/ws`
+- [Durable Turns Design](docs/durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
 
 ## Setup
 
@@ -85,19 +93,31 @@ rm "/tmp/fleet-darwin-$arch"
 ln -s /usr/local/libexec/fleet/fleet /opt/homebrew/bin/fleet
 ```
 `fleet init` / `fleet join` download the pinned Nebula release and install it root-owned. After that, `fleet sync`
-on the lighthouse fetches the latest GitHub release, verifies `manifest.json.sig` against the public key compiled into
-the running binary, installs it, checks `fleet serve` health (rolling back on failure), and mirrors the release to the
-other Macs (`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies the signature again before it installs anything.
+on the lighthouse fetches the latest GitHub release, verifies both `manifest.json.sig` (Ed25519) and
+`manifest.json.mldsa.sig` (ML-DSA-87) against the public keys compiled into the running binary, installs it,
+checks `fleet serve` health (rolling back on failure), and mirrors the release to the other Macs
+(`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies both signatures again before it installs anything.
 `sudo fleet sync --force-update` re-downloads and republishes the latest release.
 
 #### Release signing (once per fork)
 
-1. `fleet release keygen --out ~/fleet-release.key` prints the public key.
-2. Put the public key in `internal/release/trust.json` (`"keys"`), and set `"repo"` to your fork.
-3. `gh secret set FLEET_RELEASE_SIGNING_KEY < ~/fleet-release.key`, store the key in your password manager, and delete the file.
+Dual signing with both **Ed25519** and **ML-DSA-87** is mandatory (`internal/release/sign.go`); `fleet sync` rejects any release unless both signatures verify against `internal/release/trust.json`.
 
-CI signs every push to `main` (`.github/workflows/ci.yml`, job `release`). To rotate, add the new public key next to the
-old one, let one signed release roll out, then switch the secret and remove the old key.
+1. Generate both signing keys:
+   ```bash
+   fleet release keygen --alg ed25519 --out ~/fleet-release.key
+   fleet release keygen --alg mldsa87 --out ~/fleet-release-mldsa.key
+   ```
+   Each command prints its public key to stdout and writes the private key (`0600`) to `--out`.
+2. Put the Ed25519 public key in `internal/release/trust.json` under `"keys"`, put the ML-DSA-87 public key under `"mldsa_keys"`, and set `"repo"` to your fork.
+3. Upload both private keys as GitHub Actions secrets, back them up in your password manager, and delete the local key files:
+   ```bash
+   gh secret set FLEET_RELEASE_SIGNING_KEY < ~/fleet-release.key
+   gh secret set FLEET_RELEASE_SIGNING_KEY_MLDSA < ~/fleet-release-mldsa.key
+   rm -f ~/fleet-release.key ~/fleet-release-mldsa.key
+   ```
+
+CI signs every push to `main` with both keys (`.github/workflows/ci.yml`, job `release`). To rotate either algorithm, add the new public key next to the old one in `"keys"` or `"mldsa_keys"`, let one signed release roll out, then switch the GitHub secret and remove the old key.
 
 ### 3. DNS updates (Route 53, optional)
 
@@ -268,37 +288,21 @@ To install the Web UI as a PWA on macOS and iOS/iPadOS, browsers require `https:
 4. **Install PWA on iPhone/iPad/Mac:** Connect Mobile Nebula (optionally configure DNS `10.213.0.1` / match domain `fleet.example.com` if on a DNS-rebinding network), open `https://fleet.example.com/` in Safari or Chrome, and choose **Add to Home Screen** / **Install Fleet**.
 5. **Inspect or renew anytime:** `fleet tls status`, `fleet tls renew [--force]`, or `fleet tls disable`.
 
-## Agent sessions (MCP)
+## Agent sessions & `fleet node` (MCP)
 
-`fleet serve` also brokers live session discovery, transcript/git inspection, and peer messaging in `~/.fleet/agents.db`
-on the lighthouse across all active Macs (`admin` and `managed` alike).
+`fleet serve` brokers live session discovery, ACP v2-shaped filtered events, on-demand artifact/transcript reads, watches, and capability-checked control in `~/.fleet/agents.db` on the lighthouse across all active Macs (`admin` and `managed` alike).
 
-- **Auto-configured everywhere:** `fleet init`, `fleet join`, and `fleet sync` automatically register `fleet` as a local
-  `stdio` MCP server and lifecycle hook handler for whichever harnesses exist on each Mac (**Claude Code**, **Codex CLI**,
-  and **Antigravity**). Run `fleet mcp status` or `fleet mcp install` to inspect or refresh manually. In Codex CLI, approve
-  new hook entries once via `/hooks` when prompted.
-- **Friendly session names & titles:** Sessions automatically pick up harness titles (Claude `customTitle`/`aiTitle`,
-  Codex `thread_name`, Antigravity `conversation_summaries`) and derive short handles (`name`), or can be renamed anytime
-  with `fleet_set_name` / `fleet agents rename`. Peer tools accept `name`, `device/name`, `title`, short ID, or `session_id`.
-- **Permission & question tracking:** Sessions report `waiting_permission` or `waiting_question` alongside
-  `state_changed_at`, `waiting_seconds`, and structured `pending_action` metadata (`kind`, `tool`, `detail`, `event`), and
-  stay live for 60 minutes while waiting (vs. 5 minutes for normal activity). Claude Code and Codex detect both permission
-  and user-input prompts via `PermissionRequest`, `PreToolUse`, and `Notification`; Antigravity tracks explicit
-  `ask_question` and `ask_permission` calls via `PreToolUse` (Antigravity does not yet expose an implicit tool-approval
-  hook).
-- **Real-time delivery & availability:** Every session reports `listening` and a `delivery` status (`immediate`,
-  `next_hook`, `waiting_user`, `queued_idle`, or `offline`), and `fleet_send_message` / `fleet_ask_agent` report delivery
-  state immediately (`fleet_ask_agent` fails fast on `queued_idle` and `waiting_user` unless `wait_if_idle=true`). Codex
-  listens automatically inside its MCP server via `codex queue`; Claude Code listens automatically inside its MCP server
-  via Claude's local messaging socket (`CLAUDE_CODE_MESSAGING_SOCKET`, with `fleet mcp install` / `fleet sync` defaulting
-  `crossSessionInbound` to `"accept"` when unset); and Antigravity App runs a single global `fleet`
-  sidecar (`fleet agents relay --harness antigravity`) that pushes messages via `agentapi`, with lifecycle hooks and
-  manual `fleet agents wait` as fallbacks.
-- **Tools exposed to agents:** `fleet_list_agents` (supports `state="waiting"`), `fleet_inspect_agent`, `fleet_send_message`,
-  `fleet_check_inbox`, `fleet_ask_agent`, `fleet_set_name`, and `fleet_listen`.
-- **CLI inspection:** Run `fleet agents` (or `fleet agents --waiting` / `--state ...`) from any Mac to view active
-  sessions, names, listener status, wait durations, pending prompts, titles, and repos; `fleet agents rename <target> <name>`
-  to rename a session; or `fleet agents wait --session <id>` to block until unread messages arrive.
+- **`fleet node` per-Mac daemon:** Each Mac runs `fleet node` (`fleet node install`, per-user `gui/<uid>` LaunchAgent `io.github.bdatdo0601.fleet.node`) maintaining a persistent WebSocket control plane (`/v1/node/ws`) to the lighthouse, receiving local UDS lifecycle hooks (`fleet agent-hook`), reconciling live provider state (`claude`, `codex`, `antigravity` across `app`, `rex`, and `tmux` backends), and serving on-demand diff/artifact/transcript RPCs (`node.read_artifact`, `node.follow_up`, `node.respond_pending`, `node.spawn`, `node.close`).
+- **Auto-configured everywhere:** `fleet init`, `fleet join`, and `fleet sync` automatically register `fleet mcp serve` as a local `stdio` MCP server and lifecycle hook handler for whichever harnesses exist on each Mac (**Claude Code**, **Codex CLI**, and **Antigravity**). Run `fleet mcp status` or `fleet mcp install` to inspect or refresh manually. In Codex CLI, approve new hook entries once via `/hooks` when prompted.
+- **Friendly session names & titles:** Sessions automatically pick up harness titles (Claude `customTitle`/`aiTitle`, Codex `thread_name`, Antigravity `conversation_summaries`) and derive short handles (`name`), or can be renamed anytime with `fleet_set_name` / `fleet agents rename`. Peer tools accept `name`, `device/name`, `title`, short ID, or `session_id`.
+- **Permission, question & capability tracking:** Sessions report `working`, `waiting_permission`, `waiting_question`, `waiting_process`, `idle`, or `closed`, alongside `pending_action` metadata, last `TurnDigest`, and `effective_capabilities` (`follow_up_idle`, `queue_while_busy`, `steer_mid_turn`, `remote_approve`, `live_stream`, `turn_reply_capture`). Follow-ups (`fleet_follow_up` with `mode`: `auto|wake_idle|queue_next|steer`) validate against live provider capabilities upfront and return structured error JSON (`capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, `session_closed`, `action_already_resolved`) when a path is unavailable.
+- **ACP-shaped MCP tools exposed to agents (`internal/mcp/`):**
+  - **Session & node control:** `fleet_providers`, `fleet_list_agents`, `fleet_inspect_agent`, `fleet_session_events`, `fleet_session_artifacts`, `fleet_session_note`, `fleet_follow_up`, `fleet_handoff`, `fleet_ask_agent`, `fleet_spawn_agent`, `fleet_kill_agent`, `fleet_set_name`, `fleet_watch_agent`
+  - **Shared memory:** `fleet_memory_search`, `fleet_memory_get`, `fleet_memory_set`, `fleet_memory_delete`
+  - **Slack:** `fleet_slack_channels`, `fleet_slack_read`, `fleet_slack_send`
+  - **Event Bus:** `fleet_events_emit`, `fleet_events_list`
+  - **Personal trust profile (`fleet mcp serve --profile personal`, personal devices only):** `personal_vault_search`, `personal_vault_read`, `personal_vault_capture`, `personal_user_location`, plus external MCP tools marked `exposure: "personal_devices"`
+- **CLI inspection & control:** Run `fleet agents providers` to check node/backend capabilities, `fleet agents ls [--waiting] [--state ...]` to list sessions, `fleet agents inspect TARGET` / `fleet agents events TARGET` / `fleet agents artifacts TARGET` to inspect state and transcripts, `fleet agents follow-up TARGET "..."` or `fleet agents handoff "..."` to send follow-ups or hand off back to `assistant`, `fleet agents ask TARGET "..."` to wait on a `TurnDigest` reply, `fleet agents rename [TARGET] NAME` to rename a session, or `fleet agents watch TARGET [--wait]` to subscribe or block on lifecycle transitions.
 
 ## Shared agent memory
 
@@ -446,11 +450,7 @@ Cleanup removes slacker services, local receipts/locks, and terminal DB job reco
   each approval and is used only in memory.
 - **Paste channels:** both ends show a **request id** and a **CA id**. Compare them to detect a block
   that was swapped in transit. `fleet join` also refuses a response whose API is not the lighthouse mesh address.
-- **Code updates run as root, and only signed code.** CI signs each release with a key held only as a GitHub
-  Actions secret. Every Mac (the lighthouse included) installs a `fleet` binary only when the manifest verifies
-  against the public key compiled into the binary it already runs, and never installs an older release than it
-  runs. The lighthouse is a mirror: a compromised lighthouse user cannot push code to other Macs. Anyone who can
-  push to `main` still gets root on every Mac, so protect the repo with 2FA and branch protection.
+- **Code updates run as root, and only signed code.** CI signs each release with dual Ed25519 and ML-DSA-87 keys (`FLEET_RELEASE_SIGNING_KEY` and `FLEET_RELEASE_SIGNING_KEY_MLDSA`) held only as GitHub Actions secrets. Every Mac (the lighthouse included) installs a `fleet` binary only when both `manifest.json.sig` and `manifest.json.mldsa.sig` verify against the `keys` and `mldsa_keys` compiled into the binary it already runs (`internal/release/trust.json`), and never installs an older release than it runs. The lighthouse is a mirror: a compromised lighthouse user cannot push code to other Macs. Anyone who can push to `main` still gets root on every Mac, so protect the repo with 2FA and branch protection.
 - **Root never trusts user-writable paths.** Root `fleet` processes use `PATH=/usr/bin:/bin:/usr/sbin:/sbin`.
   Nebula runs from root-owned `/usr/local/libexec/fleet/nebula` with config in `/etc/fleet/nebula/`, not from the
   Homebrew prefix. Work in the owner's home directory (agent configs, skills, memory harvest, usage) runs in a

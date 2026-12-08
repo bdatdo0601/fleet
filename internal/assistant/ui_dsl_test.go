@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 )
 
 func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
@@ -44,11 +46,11 @@ func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
 		t.Fatalf("expected 1 a2ui widget from ask_form, got %+v", widgets)
 	}
 	dataMap, _ := widgets[0].Data.(map[string]any)
-	dm := a2uiDataModelMap(dataMap)
+	dm := uidsl.A2UIDataModelMap(dataMap)
 	if dm["service_name"] != "api" || dm["dry_run"] != true {
 		t.Fatalf("expected initialized dataModel defaults, got %+v", dm)
 	}
-	btns, hasInputs := extractA2UIActionButtons(dataMap)
+	btns, hasInputs := uidsl.ExtractA2UIActionButtons(dataMap)
 	if !hasInputs || len(btns) != 2 || btns[0].Label != "Deploy Now" || btns[1].Label != "Skip" {
 		t.Fatalf("expected submit+cancel buttons and inputs, got hasInputs=%v btns=%+v", hasInputs, btns)
 	}
@@ -63,7 +65,7 @@ func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
 		{"title": "NoOpts", "fields": []any{map[string]any{"name": "env", "type": "select"}}},
 		{"title": "BadType", "fields": []any{map[string]any{"name": "x", "type": "hex_color"}}},
 	} {
-		if _, err := buildAskFormPayload(bad); err == nil {
+		if _, err := uidsl.BuildAskFormPayload(bad); err == nil {
 			t.Fatalf("expected ask_form error for %+v", bad)
 		}
 	}
@@ -86,7 +88,7 @@ func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
 	if len(widgets) != 2 || widgets[1].Kind != "a2ui" || !strings.Contains(widgets[1].Summary, "2 rows") {
 		t.Fatalf("unexpected render_table widget: %+v", widgets[1])
 	}
-	if _, err := buildRenderTablePayload(map[string]any{"title": "NoCols"}); err == nil {
+	if _, err := uidsl.BuildRenderTablePayload(map[string]any{"title": "NoCols"}); err == nil {
 		t.Fatalf("expected render_table without columns to fail")
 	}
 
@@ -110,7 +112,7 @@ func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
 		}
 	}
 	lastDash, _ := widgets[len(widgets)-1].Data.(map[string]any)
-	comps := a2uiComponentList(lastDash)
+	comps := uidsl.A2UIComponentList(lastDash)
 	hasTabs := false
 	for _, c := range comps {
 		if strArg(c, "component") == "Tabs" {
@@ -120,7 +122,7 @@ func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
 	if !hasTabs {
 		t.Fatalf("expected Tabs component in tabbed render_dashboard, got %+v", comps)
 	}
-	if _, err := buildRenderDashboardPayload(map[string]any{"title": "Empty"}); err == nil {
+	if _, err := uidsl.BuildRenderDashboardPayload(map[string]any{"title": "Empty"}); err == nil {
 		t.Fatalf("expected empty render_dashboard to fail")
 	}
 }
@@ -142,7 +144,7 @@ form = Form("Approve Release", [
 ], submit="Ship", cancel="Hold", action="release_ship")
 root = Column([hdr, tabs, form, Button("Refresh", prompt="Refresh release status", variant="ghost")])
 `
-	wp, err := compileUIDSL(dsl, "Release Console", "")
+	wp, err := uidsl.CompileUIDSL(dsl, "Release Console", "")
 	if err != nil {
 		t.Fatalf("compileUIDSL failed: %v", err)
 	}
@@ -150,7 +152,7 @@ root = Column([hdr, tabs, form, Button("Refresh", prompt="Refresh release status
 		t.Fatalf("unexpected widget payload: %+v", wp)
 	}
 	dmMap, _ := wp.Data.(map[string]any)
-	btns, hasInputs := extractA2UIActionButtons(dmMap)
+	btns, hasInputs := uidsl.ExtractA2UIActionButtons(dmMap)
 	if !hasInputs || len(btns) != 3 {
 		t.Fatalf("expected 3 buttons (Ship, Hold, Refresh) + inputs, got hasInputs=%v btns=%+v", hasInputs, btns)
 	}
@@ -159,7 +161,7 @@ root = Column([hdr, tabs, form, Button("Refresh", prompt="Refresh release status
 	}
 
 	// render_a2ui with dsl parameter.
-	wpDirect, err := buildRenderA2UIPayload(map[string]any{
+	wpDirect, err := uidsl.BuildRenderA2UIPayload(map[string]any{
 		"title":   "Quick Status",
 		"summary": "All green.",
 		"dsl":     `Column([Text("Status OK"), Button("Ping", prompt="Ping")])`,
@@ -186,7 +188,7 @@ root = Column([hdr, tabs, form, Button("Refresh", prompt="Refresh release status
 		`Text("unterminated`,
 		`Column([Text("ok")`,
 	} {
-		if _, err := compileUIDSL(bad, "Bad", ""); err == nil {
+		if _, err := uidsl.CompileUIDSL(bad, "Bad", ""); err == nil {
 			t.Fatalf("expected compileUIDSL(%q) to fail", bad)
 		}
 	}

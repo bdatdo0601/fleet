@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -185,8 +186,34 @@ func apiToNodeWSURL(rawAPI string) (string, error) {
 	return u.String(), nil
 }
 
+const (
+	initialReconnectBackoff = 1 * time.Second
+	maxReconnectBackoff     = 15 * time.Second
+	healthyConnResetAge     = 30 * time.Second
+	maxConcurrentNodeRPCs   = 32
+)
+
+func nextReconnectBackoff(curBackoff, connDuration time.Duration) (delay, nextBackoff time.Duration) {
+	if connDuration >= healthyConnResetAge {
+		curBackoff = initialReconnectBackoff
+	}
+	jitterBound := min(curBackoff/4, 250*time.Millisecond)
+	var jitter time.Duration
+	if jitterBound > 0 {
+		jitter = rand.N(jitterBound + 1)
+	}
+	delay = curBackoff + jitter
+	nextBackoff = min(curBackoff*2, maxReconnectBackoff)
+	return delay, nextBackoff
+}
+
 // Run starts the local UDS hook receiver, reconciler loop, and persistent Lighthouse WS loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
+	wsURL, err := apiToNodeWSURL(d.apiURL)
+	if err != nil {
+		return err
+	}
+
 	sockPath := cmp.Or(strings.TrimSpace(d.opts.SocketPath), paths.NodeSocketPath())
 	udsSrv, sockInfo, err := d.startLocalUDSServer(sockPath)
 	if err != nil {
@@ -203,39 +230,41 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 
-	go d.runReconcileLoop(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer bgWG.Wait()
+	defer cancelRun()
+
+	bgWG.Go(func() { d.runReconcileLoop(runCtx) })
 	if !d.opts.DisableStreamTailer {
-		go d.runStreamTailLoop(ctx)
+		bgWG.Go(func() { d.runStreamTailLoop(runCtx) })
 	}
 	if !d.opts.DisableCodexAppSrv && d.codexAS != nil {
-		go d.codexAS.run(ctx)
+		bgWG.Go(func() { d.codexAS.run(runCtx) })
 	}
 
-	wsURL, err := apiToNodeWSURL(d.apiURL)
-	if err != nil {
-		return err
-	}
-
-	backoff := 1 * time.Second
+	backoff := initialReconnectBackoff
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
+		startedAt := time.Now()
 		connErr := d.runWSConnection(ctx, wsURL)
 		if ctx.Err() != nil {
 			return nil
 		}
+		delay, next := nextReconnectBackoff(backoff, time.Since(startedAt))
+		backoff = next
 		if connErr != nil {
-			_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node (%s) disconnected: %v; reconnecting in %s\n", d.device, connErr, backoff)
+			_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node (%s) disconnected: %v; reconnecting in %s\n", d.device, connErr, delay)
 		}
-		t := time.NewTimer(backoff)
+		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return nil
 		case <-t.C:
 		}
-		backoff = min(backoff*2, 15*time.Second)
 	}
 }
 
@@ -902,6 +931,9 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	if err != nil {
 		return err
 	}
+	var connWG sync.WaitGroup
+	defer connWG.Wait()
+
 	d.connMu.Lock()
 	d.conn = conn
 	d.connMu.Unlock()
@@ -914,11 +946,13 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		_ = conn.Close()
 	}()
 
-	// Open the outbox before hello/Reconcile so concurrent hooks are buffered immediately,
-	// then prepend the reconciled FullSync snapshot before starting drainOutbox.
-	gen, wake := d.beginOutbox()
-	defer d.closeOutbox(gen)
-
+	// Reconcile and send hello while the outbox is still closed (outGen == 0), then
+	// atomically open the outbox with the initial FullSync snapshot at index 0 so no
+	// concurrent hook/event can be queued ahead of it (SessionSync.tla Reconnect).
+	d.Reconcile(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	hello := agents.NodeHello{
 		Device:         d.device,
 		Version:        version.Version,
@@ -929,17 +963,17 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	if err := writeFrame(conn, agents.NodeFrame{Type: "hello", Hello: &hello}); err != nil {
 		return err
 	}
-	d.Reconcile(ctx)
-	d.prependFullSnapshot(gen)
+	gen, wake := d.openOutboxWithSnapshot()
+	defer d.closeOutbox(gen)
 
 	pingCtx, cancelPing := context.WithCancel(ctx)
 	defer cancelPing()
-	go func() {
+	connWG.Go(func() {
 		if err := d.drainOutbox(pingCtx, conn, gen, wake); err != nil {
 			_ = conn.Close()
 		}
-	}()
-	go func() {
+	})
+	connWG.Go(func() {
 		t := time.NewTicker(25 * time.Second)
 		hb := time.NewTicker(d.opts.HeartbeatInterval)
 		defer t.Stop()
@@ -954,8 +988,9 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 				d.sendHeartbeat()
 			}
 		}
-	}()
+	})
 
+	rpcSem := make(chan struct{}, maxConcurrentNodeRPCs)
 	for {
 		raw, err := conn.ReadText(ctx)
 		if err != nil {
@@ -966,7 +1001,16 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 			continue
 		}
 		if frame.Type == "rpc_req" && frame.RPCReq != nil {
-			go d.handleRPC(ctx, gen, *frame.RPCReq)
+			req := *frame.RPCReq
+			select {
+			case rpcSem <- struct{}{}:
+				connWG.Go(func() {
+					defer func() { <-rpcSem }()
+					d.handleRPC(pingCtx, gen, req)
+				})
+			case <-pingCtx.Done():
+				return pingCtx.Err()
+			}
 		}
 	}
 }

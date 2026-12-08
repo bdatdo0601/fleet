@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/styleguide"
 )
 
@@ -106,7 +107,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 		slashModel, slashAutoApprove, cleanText = dirs.Model, dirs.AutoApprove, dirs.Cleaned
 		notifyOnDone = dirs.NotifyOnDone
 	}
-	bypassHITL := effectiveAutoApprove(cfg, opts.AutoApprove, slashAutoApprove, opts.TriggerSource)
+	bypassHITL := !isUntrustedEventSource(source) && effectiveAutoApprove(cfg, opts.AutoApprove, slashAutoApprove, opts.TriggerSource)
 	notifyOnDone = opts.NotifyOnDone || notifyOnDone
 	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit), e.resolveTopicModelOverride(source, opts.TopicID))
 	if chosen == "" {
@@ -122,7 +123,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 	}
 	if chosen == "" {
 		switch {
-		case source == "heartbeat":
+		case source == "heartbeat" || source == "event_digest":
 			chosen = cfg.Models.Heartbeat
 		case source == "chat" && cfg.Routing.Mode != RoutingModeOff:
 			chosen = "auto"
@@ -336,7 +337,7 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 		} else {
 			b.WriteString("- Reply exact `NO_REPLY` if no user awareness or action is needed.\n")
 		}
-	case source == "heartbeat" || channelID == "briefing":
+	case source == "heartbeat" || source == "event_digest" || channelID == "briefing":
 		b.WriteString("- **Line 1:** One plain-text summary headline (<= 80 chars, e.g. `Morning briefing: 2 PRs need review`).\n")
 		b.WriteString("- **Body:** At most 8 single-line bullets grouped by topic; omit empty sections. Reply exact `NO_REPLY` if everything is routine.\n")
 	default:
@@ -360,9 +361,10 @@ func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, 
 	cfg := e.Config()
 	codeMode := effectiveCodeMode(cfg, sandboxMode)
 	customTools, _ := e.listCustomToolSummaries()
+	nowUTC := time.Now().UTC()
 	var sysStatic strings.Builder
 	sysStatic.WriteString(readSoulAndStyle(v))
-	sysStatic.WriteString("\nCurrent UTC time: " + time.Now().UTC().Format(time.RFC3339) + "\n")
+	sysStatic.WriteString("\nCurrent UTC date: " + nowUTC.Format("2006-01-02") + "\n")
 	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
 	sysStatic.WriteString(buildSelfModPromptSection(codeMode, customTools))
 	if codeMode == CodeModeOnly && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
@@ -435,6 +437,10 @@ func (e *Engine) buildPromptMessagesWithMemory(ctx context.Context, ch Channel, 
 	} else {
 		parts[0].CacheControl = map[string]any{"type": "ephemeral"}
 	}
+	parts = append(parts, PromptPart{
+		Type: "text",
+		Text: "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n",
+	})
 	out := []ChatMessage{{Role: "system", Content: parts}}
 	return append(out, e.buildChatTurnMessages(ctx, tail, slashAliases, refContext, clientCtxLine, !skipTailMemory)...)
 }
@@ -569,7 +575,7 @@ func formatAssistantWidgetsHistoryHint(widgets []WidgetPayload) string {
 			continue
 		case "a2ui":
 			dataMap, _ := w.Data.(map[string]any)
-			sum := cmp.Or(strings.TrimSpace(w.Summary), summarizeA2UISurface(dataMap))
+			sum := cmp.Or(strings.TrimSpace(w.Summary), uidsl.SummarizeA2UISurface(dataMap))
 			title := cmp.Or(strings.TrimSpace(w.Title), "A2UI surface")
 			if sum != "" {
 				parts = append(parts, fmt.Sprintf("[Attached UI: a2ui %q — %s]", title, truncateText(sum, 140)))

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 )
 
 const (
@@ -28,7 +30,7 @@ func (e *Engine) execRenderUITool(ctx context.Context, args map[string]any, tctx
 	}
 	summary := strArg(args, "summary")
 	if dsl := strArg(args, "dsl"); dsl != "" {
-		return compileUIDSL(dsl, title, summary)
+		return wrapUIDSLResult(uidsl.CompileUIDSL(dsl, title, summary))
 	}
 	intent := firstNonEmptyString(args, "intent", "goal", "description")
 	if intent == "" {
@@ -128,7 +130,7 @@ func compileUISubagentResponse(raw, title, summaryFallback, mode string) (Widget
 			if mode == "html" {
 				return WidgetPayload{}, newErr("render_ui mode=\"html\" requires HTML output, got DSL", http.StatusBadRequest)
 			}
-			return compileUIDSL(body, title, summaryFallback)
+			return wrapUIDSLResult(uidsl.CompileUIDSL(body, title, summaryFallback))
 		case "html":
 			if mode == "a2ui" {
 				return WidgetPayload{}, newErr("render_ui mode=\"a2ui\" requires DSL output, got HTML", http.StatusBadRequest)
@@ -172,7 +174,7 @@ func compileUISubagentResponse(raw, title, summaryFallback, mode string) (Widget
 	summary := cmp.Or(strings.TrimSpace(out.Summary), summaryFallback)
 	switch fmtKind {
 	case "dsl", "a2ui", "ui", "openui":
-		return compileUIDSL(out.DSL, title, summary)
+		return wrapUIDSLResult(uidsl.CompileUIDSL(out.DSL, title, summary))
 	case "html", "widget":
 		return buildRenderWidgetPayload(map[string]any{
 			"title":   title,

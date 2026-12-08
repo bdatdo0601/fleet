@@ -16,10 +16,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +34,8 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/node"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
@@ -39,6 +43,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
+	"github.com/bdatdo0601/fleet/internal/ws"
 )
 
 const testPass = "correct horse battery staple"
@@ -544,7 +549,7 @@ func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "admin")
 	f.EdgeToken = "edge-secret-token"
 
-	domain := "fleet.example.com"
+	domain := "home.example.com"
 	if err := f.SetTLS(tlsdns.Config{
 		Domain:     domain,
 		ZoneID:     "Z123",
@@ -628,5 +633,439 @@ func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
 	h.ServeHTTP(recLAN, reqLAN)
 	if recLAN.Code != http.StatusForbidden || strings.Contains(recLAN.Body.String(), domain) {
 		t.Fatalf("expected 403 without domain leak for non-member LAN probe, got %d: %s", recLAN.Code, recLAN.Body.String())
+	}
+}
+
+func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
+	admin := &registry.Device{Name: "lighthouse", Grp: "admin"}
+
+	// Closed sub returns immediately.
+	sub := make(chan events.Event)
+	close(sub)
+	done := make(chan error, 1)
+	go func() {
+		done <- serveEventSSE(newFailingSSEWriter(10), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, sub, time.Hour)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil on closed sub, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serveEventSSE did not exit when sub closed")
+	}
+
+	// Write error on initial ready exits immediately.
+	if err := serveEventSSE(newFailingSSEWriter(0), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), time.Hour); err != nil {
+		t.Fatalf("expected nil on initial write error, got %v", err)
+	}
+
+	// Write error on keepalive exits immediately.
+	doneKA := make(chan error, 1)
+	go func() {
+		doneKA <- serveEventSSE(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), 10*time.Millisecond)
+	}()
+	select {
+	case err := <-doneKA:
+		if err != nil {
+			t.Fatalf("expected nil on keepalive write error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serveEventSSE did not exit on keepalive write error")
+	}
+
+	// Write error on event write exits immediately.
+	evSub := make(chan events.Event, 1)
+	evSub <- events.Event{ID: 1, Type: "test", Source: "device:lighthouse"}
+	doneEv := make(chan error, 1)
+	go func() {
+		doneEv <- serveEventSSE(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, evSub, time.Hour)
+	}()
+	select {
+	case err := <-doneEv:
+		if err != nil {
+			t.Fatalf("expected nil on event write error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serveEventSSE did not exit on event write error")
+	}
+}
+
+func TestCuratorNilGuardAndManagedDeviceIsolation(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	_, studio := approveTestDevice(t, f, tmp, "studio", "mac", "managed")
+
+	// 1. fleet.Curator == nil returns 503 on POST /v1/memory/curator and /v1/memory/curator/run.
+	origCurator := f.Curator
+	f.Curator = nil
+	t.Cleanup(func() { f.Curator = origCurator })
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/v1/memory/curator", map[string]any{"disable": true}},
+		{"/v1/memory/curator/run", map[string]any{"limit": 1}},
+	} {
+		err := client.Call(srv.URL, http.MethodPost, tc.path, tc.body, 5*time.Second, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("expected 503 on %s with nil curator, got %v", tc.path, err)
+		}
+	}
+
+	// 2. Seed memories & proposals across global, repo, office, studio.
+	if _, err := f.Memory.Upsert(memory.UpsertParams{Scope: "global", Key: "g1", Kind: "preference", Body: "global", Source: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Memory.Upsert(memory.UpsertParams{Scope: "repo:fleet", Key: "r1", Kind: "preference", Body: "repo", Device: "office"}); err != nil {
+		t.Fatal(err)
+	}
+	offMem, err := f.Memory.Upsert(memory.UpsertParams{Scope: "device:office", Key: "o1", Kind: "reference", Body: "office note", Device: "office"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuMem, err := f.Memory.Upsert(memory.UpsertParams{Scope: "device:studio", Key: "s1", Kind: "reference", Body: "studio secret", Device: "studio"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	propOffice, err := f.Memory.CreateProposal(memory.ProposalParams{
+		Action: "update", SourceMemoryID: offMem.Item.ID, TargetScope: "device:office", TargetKey: "o1",
+		Kind: "reference", Tier: "searchable", Summary: "off", Body: "office", Reason: "r",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	propStudioTarget, err := f.Memory.CreateProposal(memory.ProposalParams{
+		Action: "update", SourceMemoryID: stuMem.Item.ID, TargetScope: "device:studio", TargetKey: "s1",
+		Kind: "reference", Tier: "searchable", Summary: "stu", Body: "studio", Reason: "r",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	propStudioPromote, err := f.Memory.CreateProposal(memory.ProposalParams{
+		Action: "promote_global", SourceMemoryID: stuMem.Item.ID, TargetScope: "global", TargetKey: "leak-check",
+		Kind: "reference", Tier: "always", Summary: "from studio", Body: "studio secret", Reason: "r",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed paths, repos, and node/routing config for office and studio.
+	if err := f.Agents.RecordPath("office", "/Users/off/workspace/fleet", "fleet", "manual", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Agents.RecordPath("studio", "/Users/stu/workspace/secret", "secret", "manual", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
+		"devices": map[string]any{
+			"office": map[string]any{"workspace_dir": "/Users/off/workspace"},
+			"studio": map[string]any{"workspace_dir": "/Users/stu/workspace"},
+		},
+		"default_devices": []string{"office", "studio"},
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Agents.UpsertNode(agents.NodeHello{Device: "office", Version: "1.0"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Agents.UpsertNode(agents.NodeHello{Device: "studio", Version: "1.0"}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch caller to managed device "office".
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	t.Cleanup(func() { f.IdentifyOverride = nil })
+
+	// 2a. GET /v1/memory/scopes excludes device:studio.
+	var scopesRes struct {
+		Scopes []string `json:"scopes"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/scopes", nil, 5*time.Second, nil, &scopesRes); err != nil {
+		t.Fatalf("GET /v1/memory/scopes failed: %v", err)
+	}
+	for _, sc := range scopesRes.Scopes {
+		if sc == "device:studio" {
+			t.Fatalf("managed office should not see device:studio in scopes: %v", scopesRes.Scopes)
+		}
+	}
+
+	// 2b. GET /v1/memory/proposals excludes studio-targeted and studio-sourced proposals, and rejects ?id= for studio.
+	var propsRes struct {
+		Proposals []memory.Proposal `json:"proposals"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/proposals", nil, 5*time.Second, nil, &propsRes); err != nil {
+		t.Fatalf("GET /v1/memory/proposals failed: %v", err)
+	}
+	if len(propsRes.Proposals) != 1 || propsRes.Proposals[0].ID != propOffice.ID {
+		t.Fatalf("expected only office proposal %d, got %+v", propOffice.ID, propsRes.Proposals)
+	}
+	for _, forbiddenID := range []int64{propStudioTarget.ID, propStudioPromote.ID} {
+		err := client.Call(srv.URL, http.MethodGet, fmt.Sprintf("/v1/memory/proposals?id=%d", forbiddenID), nil, 5*time.Second, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected 403 for studio proposal %d, got %v", forbiddenID, err)
+		}
+	}
+
+	// 2c. GET /v1/agents/paths forbids ?device=studio and scopes default query to office only.
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/paths?device=studio", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected 403 for GET /v1/agents/paths?device=studio, got %v", err)
+	}
+	var pathsRes struct {
+		Paths      []agents.TrackedPath `json:"paths"`
+		Repos      []string             `json:"repos"`
+		Workspaces map[string][]string  `json:"workspaces"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/agents/paths", nil, 5*time.Second, nil, &pathsRes); err != nil {
+		t.Fatalf("GET /v1/agents/paths failed: %v", err)
+	}
+	if len(pathsRes.Paths) == 0 {
+		t.Fatal("expected office paths, got none")
+	}
+	for _, p := range pathsRes.Paths {
+		if p.Device != "office" || strings.Contains(p.Path, "/Users/stu") {
+			t.Fatalf("expected only office paths, got %+v", pathsRes.Paths)
+		}
+	}
+	if len(pathsRes.Repos) != 1 || pathsRes.Repos[0] != "fleet" {
+		t.Fatalf("expected only office repos, got %+v", pathsRes.Repos)
+	}
+	if _, hasStudioWS := pathsRes.Workspaces["studio"]; hasStudioWS {
+		t.Fatalf("expected studio workspaces excluded, got %+v", pathsRes.Workspaces)
+	}
+
+	// 2d. GET /v1/providers returns only office for managed caller.
+	var provRes core.ProvidersResult
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
+		t.Fatalf("GET /v1/providers failed: %v", err)
+	}
+	if len(provRes.Nodes) != 1 || provRes.Nodes[0].Device != "office" {
+		t.Fatalf("expected only office node in /v1/providers, got %+v", provRes.Nodes)
+	}
+	if _, hasStudioCfg := provRes.Config.Devices["studio"]; hasStudioCfg {
+		t.Fatalf("expected studio excluded from Config.Devices, got %+v", provRes.Config.Devices)
+	}
+	if len(provRes.Config.DefaultDevices) != 1 || provRes.Config.DefaultDevices[0] != "office" {
+		t.Fatalf("expected only office in DefaultDevices, got %+v", provRes.Config.DefaultDevices)
+	}
+
+	// Admin still sees both devices in /v1/providers, /v1/memory/scopes, and /v1/memory/proposals.
+	f.IdentifyOverride = nil
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(provRes.Nodes) < 2 {
+		t.Fatalf("expected admin to see all nodes, got %+v", provRes.Nodes)
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/proposals", nil, 5*time.Second, nil, &propsRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(propsRes.Proposals) != 3 {
+		t.Fatalf("expected admin to see all 3 proposals, got %d", len(propsRes.Proposals))
+	}
+	_ = studio
+}
+
+func TestHardenedOriginLoggingBodyLimitAndAssetETag(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	f.EdgeToken = "edge-secret-token"
+	domain := "home.example.com"
+	h := NewHandler(f, true)
+
+	// 1. checkBrowserOrigin trusts X-Forwarded-Proto: https ONLY when viaEdge == true.
+	reqNonEdge := httptest.NewRequest(http.MethodPost, "http://"+domain+"/v1/usage", strings.NewReader(`{"harness":"claude"}`))
+	reqNonEdge.RemoteAddr = "127.0.0.1:1234"
+	reqNonEdge.Host = domain
+	reqNonEdge.Header.Set("Origin", "https://"+domain)
+	if err := checkBrowserOrigin(reqNonEdge, f, false); err == nil {
+		t.Fatal("expected checkBrowserOrigin with viaEdge=false and https Origin on plain HTTP to fail")
+	}
+	reqNonEdgeSpoof := httptest.NewRequest(http.MethodPost, "http://"+domain+"/v1/usage", nil)
+	reqNonEdgeSpoof.Host = domain
+	reqNonEdgeSpoof.Header.Set("Origin", "https://"+domain)
+	reqNonEdgeSpoof.Header.Set("X-Forwarded-Proto", "https")
+	if err := checkBrowserOrigin(reqNonEdgeSpoof, f, false); err == nil {
+		t.Fatal("expected spoofed X-Forwarded-Proto with viaEdge=false to be ignored and blocked")
+	}
+	if err := checkBrowserOrigin(reqNonEdgeSpoof, f, true); err != nil {
+		t.Fatalf("expected viaEdge=true with X-Forwarded-Proto: https and matching Origin to pass, got %v", err)
+	}
+
+	// End-to-end check: edge proxy headers + Origin: https://... succeeds.
+	reqEdge := httptest.NewRequest(http.MethodGet, "/v1/overview", nil)
+	reqEdge.RemoteAddr = "127.0.0.1:54321"
+	reqEdge.Host = "127.0.0.1"
+	reqEdge.Header.Set(tlsdns.HeaderEdgeToken, f.EdgeToken)
+	reqEdge.Header.Set(tlsdns.HeaderClientIP, office.IP)
+	reqEdge.Header.Set("X-Forwarded-Proto", "https")
+	reqEdge.Header.Set("Origin", "https://127.0.0.1")
+	recEdge := httptest.NewRecorder()
+	h.ServeHTTP(recEdge, reqEdge)
+	if recEdge.Code != http.StatusOK {
+		t.Fatalf("expected 200 for viaEdge https Origin, got %d: %s", recEdge.Code, recEdge.Body.String())
+	}
+
+	// 2. makeAuthRoute scrubs sensitive query parameters from logs.
+	u, _ := url.Parse("/v1/assistant/mcp/oauth/callback?code=sec123&state=st456&token=tok789&access_token=at000&os=darwin")
+	redacted := redactedRequestURI(u)
+	for _, secret := range []string{"sec123", "st456", "tok789", "at000"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("expected %q scrubbed from %q", secret, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "os=darwin") || !strings.Contains(redacted, "code=REDACTED") {
+		t.Fatalf("unexpected redacted URI: %q", redacted)
+	}
+
+	// Capture stderr from non-quiet handler to verify request log uses redacted URI.
+	origStderr := os.Stderr
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = pw
+	noisyHandler := NewHandler(f, false)
+	reqLog := httptest.NewRequest(http.MethodGet, "/v1/sync?token=topsecret123&os=darwin", nil)
+	reqLog.RemoteAddr = "127.0.0.1:1111"
+	noisyHandler.ServeHTTP(httptest.NewRecorder(), reqLog)
+	_ = pw.Close()
+	os.Stderr = origStderr
+	loggedBytes, _ := io.ReadAll(pr)
+	_ = pr.Close()
+	if strings.Contains(string(loggedBytes), "topsecret123") || !strings.Contains(string(loggedBytes), "token=REDACTED") {
+		t.Fatalf("expected token scrubbed from stderr log, got %q", string(loggedBytes))
+	}
+
+	// 3. readJSONBodyLimit enforces MaxBytesReader and returns 413 even when ContentLength is -1 (chunked/unknown).
+	bigBody := fmt.Sprintf(`{"data":%q}`, strings.Repeat("a", 200))
+	reqChunked := httptest.NewRequest(http.MethodPost, "/v1/usage", strings.NewReader(bigBody))
+	reqChunked.ContentLength = -1
+	reqChunked.Header.Set("Content-Type", "application/json")
+	var dst map[string]any
+	errLimit := readJSONBodyLimit(httptest.NewRecorder(), reqChunked, &dst, 64)
+	var fe *core.FleetError
+	if !errors.As(errLimit, &fe) || fe.HTTPStatus() != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 FleetError for oversized unknown-length JSON, got %v", errLimit)
+	}
+
+	// End-to-end chunked oversized request over HTTP server returns 413.
+	prBody, pwBody := io.Pipe()
+	go func() {
+		_, _ = pwBody.Write([]byte(`{"harness":"claude","padding":"`))
+		_, _ = pwBody.Write(bytes.Repeat([]byte("x"), MaxBody+64))
+		_, _ = pwBody.Write([]byte(`"}`))
+		_ = pwBody.Close()
+	}()
+	httpReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/usage", prBody)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp413, err := srv.Client().Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp413.Body.Close()
+	if resp413.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected HTTP 413 on streamed oversized body, got %d", resp413.StatusCode)
+	}
+
+	// 4. serveEmbeddedAsset sets ETag and returns 304 Not Modified on matching If-None-Match.
+	st, hdr, body := doRawReq(t, srv.URL+"/assets/app.js", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || len(body) == 0 {
+		t.Fatalf("expected 200 with body for /assets/app.js, got %d", st)
+	}
+	etag := hdr.Get("ETag")
+	if etag == "" {
+		t.Fatal("expected ETag header on /assets/app.js")
+	}
+	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag} {
+		st304, hdr304, body304 := doRawReq(t, srv.URL+"/assets/app.js", http.MethodGet, "", map[string]string{"If-None-Match": inm}, "")
+		if st304 != http.StatusNotModified || len(body304) != 0 || hdr304.Get("ETag") != etag {
+			t.Fatalf("If-None-Match=%q expected 304 empty body + ETag %q, got status=%d len=%d etag=%q", inm, etag, st304, len(body304), hdr304.Get("ETag"))
+		}
+	}
+	st404, _, _ := doRawReq(t, srv.URL+"/assets/does-not-exist.js", http.MethodGet, "", nil, "")
+	if st404 != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing asset, got %d", st404)
+	}
+}
+
+func TestNodeWSPreHelloCapAndTimeout(t *testing.T) {
+	f, _, _ := setupTestServer(t)
+	mux := http.NewServeMux()
+	route := makeAuthRoute(f, true)
+	registerNodeWSRouteWithLimits(mux, f, route, 2, 100*time.Millisecond)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
+
+	// 1. Open 2 connections without sending hello -> 3rd connection is rejected with 503.
+	c1, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer func() { _ = c1.Close() }()
+	c2, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+
+	resp3, err := srv.Client().Get(srv.URL + "/v1/node/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when pre-hello cap (2) is reached, got %d", resp3.StatusCode)
+	}
+
+	// 2. Sending hello on c1 frees its pre-hello slot immediately and keeps c1 alive past preHelloTimeout.
+	helloRaw, _ := json.Marshal(agents.NodeFrame{
+		Type:  "hello",
+		Hello: &agents.NodeHello{Device: "lighthouse", Version: "1.0"},
+	})
+	if err := c1.WriteText(helloRaw); err != nil {
+		t.Fatalf("c1 write hello: %v", err)
+	}
+
+	// Poll briefly for server to process hello and release slot, then c3 can connect!
+	var c3 *ws.WSConn
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c3, err = ws.DialWS(t.Context(), wsURL, nil)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("expected pre-hello slot freed after c1 hello, got dial error: %v", err)
+	}
+	defer func() { _ = c3.Close() }()
+
+	// 3. c2 never sends hello -> server closes c2 after ~100ms preHelloTimeout.
+	readDone := make(chan error, 1)
+	go func() {
+		_, rErr := c2.ReadText(t.Context())
+		readDone <- rErr
+	}()
+	select {
+	case rErr := <-readDone:
+		if rErr == nil {
+			t.Fatal("expected c2 read error after pre-hello timeout")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected c2 to be closed after pre-hello timeout")
+	}
+
+	// 4. c1 (which completed hello) remains open past preHelloTimeout and accepts heartbeat frames.
+	time.Sleep(150 * time.Millisecond)
+	hbRaw, _ := json.Marshal(agents.NodeFrame{
+		Type:      "heartbeat",
+		Heartbeat: &agents.NodeHeartbeat{RawIDs: []string{}},
+	})
+	if err := c1.WriteText(hbRaw); err != nil {
+		t.Fatalf("expected authenticated c1 to stay open past pre-hello timeout, got write err: %v", err)
 	}
 }

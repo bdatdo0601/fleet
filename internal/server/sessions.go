@@ -46,6 +46,36 @@ func watchRestrictDevice(c *registry.Device) string {
 	return c.Name
 }
 
+func handleListProviders(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
+		res, err := fleet.ListProviders()
+		if err != nil {
+			return err
+		}
+		if !core.IsAdmin(c) {
+			nodes := make([]agents.NodeInfo, 0, 1)
+			for _, n := range res.Nodes {
+				if n.Device == c.Name {
+					nodes = append(nodes, n)
+				}
+			}
+			res.Nodes = nodes
+			devs := make(map[string]agents.DeviceWorkspace, 1)
+			if dc, ok := res.Config.Devices[c.Name]; ok {
+				devs[c.Name] = dc
+			}
+			res.Config.Devices = devs
+			defaultDevs := make([]string, 0, 1)
+			if slices.Contains(res.Config.DefaultDevices, c.Name) {
+				defaultDevs = append(defaultDevs, c.Name)
+			}
+			res.Config.DefaultDevices = defaultDevs
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}
+}
+
 func registerSessionRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
@@ -57,14 +87,7 @@ func registerSessionRoutes(
 	registerSessionInteractionRoutes(mux, fleet, route)
 	registerSessionHandoffRoutes(mux, fleet, route)
 
-	mux.HandleFunc("GET /v1/providers", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		res, err := fleet.ListProviders()
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
+	mux.HandleFunc("GET /v1/providers", route(false, handleListProviders(fleet)))
 
 	mux.HandleFunc("GET /v1/sessions", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
@@ -87,7 +110,7 @@ func registerSessionRoutes(
 
 	mux.HandleFunc("POST /v1/sessions/spawn", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req core.SpawnAgentRequest
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.SpawnAgent(r.Context(), caller, req)
@@ -103,7 +126,7 @@ func registerSessionRoutes(
 			Harness string `json:"harness"`
 			Device  string `json:"device"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.KillAllAgents(r.Context(), caller, req.Harness, req.Device)
@@ -131,7 +154,7 @@ func registerSessionRoutes(
 		var req struct {
 			Name string `json:"name"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		sid, slug, err := fleet.Agents.RenameSession(c.Name, core.IsAdmin(c), decodedSessionPathParam(r), req.Name)
@@ -210,7 +233,7 @@ func registerSessionInteractionRoutes(
 			Author string `json:"author"`
 			Body   string `json:"body"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		target := decodedSessionPathParam(r)
@@ -259,7 +282,7 @@ func registerSessionReplyRoutes(
 			Mode    string `json:"mode"`
 			From    string `json:"from"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.FollowUpSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req.Message, req.Mode)
@@ -272,7 +295,7 @@ func registerSessionReplyRoutes(
 
 	mux.HandleFunc("POST /v1/sessions/{id}/respond", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req core.RespondPendingRequest
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.RespondPendingSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req)
@@ -289,7 +312,7 @@ func registerSessionReplyRoutes(
 			Timeout  *float64 `json:"timeout"`
 			From     string   `json:"from"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.AskSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req.Question, optFloat(req.Timeout, 30.0))
@@ -328,7 +351,7 @@ func registerDeviceHealthRoutes(
 	}))
 	mux.HandleFunc("POST /v1/device/health", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req agents.DeviceHealthReport
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if !core.IsAdmin(c) || strings.TrimSpace(req.Device) == "" {
@@ -377,7 +400,7 @@ func registerSessionHandoffRoutes(
 			Channel   string `json:"channel"`
 			TopicID   string `json:"topic_id"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		target := strings.TrimSpace(req.SessionID)
@@ -404,7 +427,7 @@ func registerSessionHandoffRoutes(
 
 	mux.HandleFunc("POST /v1/sessions/{id}/handoff", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req core.HandoffRequest
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.HandoffSession(r.Context(), c, decodedSessionPathParam(r), req)
@@ -434,7 +457,7 @@ func registerAgentConfigRoutes(
 
 	mux.HandleFunc("POST /v1/agents/config", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var upd agents.RoutingConfigUpdate
-		if err := readJSONBody(r, &upd); err != nil {
+		if err := readJSONBody(w, r, &upd); err != nil {
 			return err
 		}
 		cfgMu.Lock()
@@ -526,7 +549,7 @@ func handleCreateSessionWatch(fleet *core.Fleet) func(http.ResponseWriter, *http
 			Once         bool     `json:"once"`
 			AllowPending bool     `json:"allow_pending"`
 		}
-		if err := readJSONBody(r, &raw); err != nil {
+		if err := readJSONBody(w, r, &raw); err != nil {
 			return err
 		}
 		watcherDev := c.Name
@@ -599,7 +622,7 @@ func registerSessionWatchRoutes(
 			IncludeCurrent bool     `json:"include_current"`
 			AllowPending   bool     `json:"allow_pending"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Agents.WaitForSessionEvent(r.Context(), agents.WatchWaitParams{

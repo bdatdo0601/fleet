@@ -172,7 +172,8 @@ type Fleet struct {
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor    *release.TrustAnchor
 	approveMu        sync.Mutex
-	spawnMu          sync.Mutex
+	spawnLocksMu     sync.Mutex
+	spawnLocks       map[string]*spawnKeyLock
 	dupKillMu        sync.Mutex
 	dupKilling       map[string]bool
 	spawnRPCTimeout  time.Duration

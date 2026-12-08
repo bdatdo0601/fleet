@@ -62,7 +62,7 @@ func registerPersonalRoutes(
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		fullName := cmp.Or(req.Tool, req.Name)
@@ -113,7 +113,7 @@ func registerPersonalRoutes(
 			Content string `json:"content"`
 			Append  bool   `json:"append"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Assistant.PersonalVaultCapture(r.Context(), req.Vault, req.Path, req.Content, req.Append)
@@ -145,7 +145,7 @@ func registerPersonalLocationRoutes(
 			return err
 		}
 		var req assistant.UserLocation
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if req.Device == "" && c != nil {

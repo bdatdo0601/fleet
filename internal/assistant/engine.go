@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -101,6 +103,7 @@ type turnOptions struct {
 	ResumeRunID             string
 	ResumeRunRound          int
 	ResumeSkipCallID        string
+	UntrustedEvent          bool
 }
 
 type turnRoute struct {
@@ -172,6 +175,7 @@ type activeRunEntry struct {
 // Engine coordinates assistant storage, Vault, OpenRouter, Decisions, MCP, sandbox, timers, and SSE streaming.
 type Engine struct {
 	store       *Store
+	logger      *slog.Logger
 	configPath  string
 	stateRoot   string
 	opTokenPath string
@@ -320,6 +324,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	mcpMgr.SetOAuthStore(store)
 	e := &Engine{
 		store:               store,
+		logger:              slog.Default(),
 		configPath:          configPath,
 		stateRoot:           stateRoot,
 		opTokenPath:         opTokenPath,
@@ -358,6 +363,23 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	return e, nil
 }
 
+func (e *Engine) log() *slog.Logger {
+	if e != nil && e.logger != nil {
+		return e.logger
+	}
+	return slog.Default()
+}
+
+func (e *Engine) warnErr(msg string, err error, attrs ...any) {
+	if err == nil {
+		return
+	}
+	all := make([]any, 0, len(attrs)+2)
+	all = append(all, "err", err)
+	all = append(all, attrs...)
+	e.log().Warn(msg, all...)
+}
+
 // Start launches the inbox worker, event bus router, 30s scheduler, and optional Discord gateway.
 func (e *Engine) Start(parent context.Context) {
 	e.cfgMu.Lock()
@@ -365,7 +387,9 @@ func (e *Engine) Start(parent context.Context) {
 		e.cfgMu.Unlock()
 		return
 	}
-	_, _ = e.store.RecoverRunningInbox()
+	if _, err := e.store.RecoverRunningInbox(); err != nil {
+		e.log().Warn("recover running inbox failed", "err", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
@@ -850,7 +874,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 		if top.ChannelID != ch.ID {
 			return "", content, referencedIDs, newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
 		}
-		_ = e.store.TouchTopic(top.ID, "", true)
+		e.warnErr("touch topic failed", e.store.TouchTopic(top.ID, "", true), "topic_id", top.ID)
 		return top.ID, content, referencedIDs, nil
 	case replyToID > 0:
 		parent, err := e.store.GetMessageByID(replyToID)
@@ -861,7 +885,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 			return "", content, referencedIDs, newErr(fmt.Sprintf("reply target message %d belongs to #%s", replyToID, parent.ChannelID), http.StatusBadRequest)
 		}
 		if parent.TopicID != "" {
-			_ = e.store.TouchTopic(parent.TopicID, "", true)
+			e.warnErr("touch parent topic failed", e.store.TouchTopic(parent.TopicID, "", true), "topic_id", parent.TopicID)
 			return parent.TopicID, content, referencedIDs, nil
 		}
 		if created, cErr := e.store.CreateTopic(Topic{
@@ -872,12 +896,12 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 			Model:        strings.TrimSpace(opts.ModelOverride),
 			Status:       TopicStatusOngoing,
 		}); cErr == nil {
-			_ = e.store.SetMessageTopic(parent.ID, created.ID)
+			e.warnErr("set parent message topic failed", e.store.SetMessageTopic(parent.ID, created.ID), "message_id", parent.ID, "topic_id", created.ID)
 			return created.ID, content, referencedIDs, nil
 		}
 		return "", content, referencedIDs, nil
 	case parsed.TargetTopic != nil:
-		_ = e.store.TouchTopic(parsed.TargetTopic.ID, "", true)
+		e.warnErr("touch parsed target topic failed", e.store.TouchTopic(parsed.TargetTopic.ID, "", true), "topic_id", parsed.TargetTopic.ID)
 		return parsed.TargetTopic.ID, content, referencedIDs, nil
 	case opts.ForceNewTopic || parsed.ForceNew:
 		created, err := e.store.CreateTopic(Topic{
@@ -957,16 +981,16 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 		return Message{}, InboxEvent{}, false, err
 	}
 	if topicID != "" {
-		_ = e.store.TouchTopic(topicID, truncateText(content, 160), true)
+		e.warnErr("touch topic failed on enqueue", e.store.TouchTopic(topicID, truncateText(content, 160), true), "topic_id", topicID)
 		e.clearTopicNeedsUser(topicID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
 	}
 	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, TopicID: topicID, Data: msg})
 	e.recordImplicitEnqueueReadReceipt(channelID, topicID, source, replyToID, msg.ID)
 	if topicID != "" {
-		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, topicID, FrontierEscalationTool)
+		e.warnErr("cancel pending topic approvals failed", e.store.CancelPendingTopicApprovalsByTool(channelID, topicID, FrontierEscalationTool), "channel_id", channelID, "topic_id", topicID)
 	} else {
-		_ = e.store.CancelPendingTopicApprovalsByTool(channelID, "", FrontierEscalationTool)
+		e.warnErr("cancel pending channel approvals failed", e.store.CancelPendingTopicApprovalsByTool(channelID, "", FrontierEscalationTool), "channel_id", channelID)
 	}
 
 	dedupe := ""
@@ -1553,14 +1577,14 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		case errors.Is(runErr, errRequeuedForBusyTopic):
 			return
 		case runErr == nil || errors.Is(runErr, errSplitDispatched):
-			_ = e.store.FinishInbox(ev.ID, "done", "")
+			e.warnErr("finish inbox done failed", e.store.FinishInbox(ev.ID, "done", ""), "event_id", ev.ID)
 		case parent.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)):
 			// Graceful daemon shutdown interrupted this turn: keep status='running'
 			// so RecoverRunningInbox() requeues and completes it on restart.
 			return
 		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
-			_ = e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user")
-			_ = e.store.FinishRunByInboxEvent(ev.ID, RunStatusCancelled)
+			e.warnErr("finish inbox cancelled failed", e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user"), "event_id", ev.ID)
+			e.warnErr("finish run cancelled failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusCancelled), "event_id", ev.ID)
 			e.publishEvent(StreamEvent{
 				Type:      "run_cancelled",
 				ChannelID: ev.ChannelID,
@@ -1568,8 +1592,8 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 				Data:      map[string]any{"event_id": ev.ID, "topic_id": ev.TopicID},
 			})
 		default:
-			_ = e.store.FinishInbox(ev.ID, "failed", runErr.Error())
-			_ = e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed)
+			e.warnErr("finish inbox failed", e.store.FinishInbox(ev.ID, "failed", runErr.Error()), "event_id", ev.ID)
+			e.warnErr("finish run failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed), "event_id", ev.ID)
 			e.publishEvent(StreamEvent{
 				Type:      "error",
 				ChannelID: ev.ChannelID,
@@ -1626,7 +1650,8 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	if tickCount%120 == 3 && e.store != nil {
 		stepCut := now.UTC().Add(-runStepRetention).Format(time.RFC3339)
 		runCut := now.UTC().Add(-runRowRetention).Format(time.RFC3339)
-		_, _ = e.store.PruneOldRuns(stepCut, runCut)
+		_, pruneErr := e.store.PruneOldRuns(stepCut, runCut)
+		e.warnErr("prune old runs failed", pruneErr)
 	}
 	if tickCount%10 == 1 {
 		e.SyncAllVaultIndexes(ctx)
@@ -1760,7 +1785,7 @@ func (e *Engine) dispatchDueTimers(now time.Time) {
 			"prompt":     buildTimerInboxPrompt(t, now, finalRun),
 		}
 		if _, ins, qErr := e.store.EnqueueInboxTopic(t.ChannelID, t.TopicID, "timer", dedupe, payload, t.Model); qErr == nil && ins {
-			_ = e.store.MarkTimerRun(t, now)
+			e.warnErr("mark timer run failed", e.store.MarkTimerRun(t, now), "timer_id", t.ID)
 			if t.TopicID != "" && finalRun {
 				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
 			}
@@ -1781,11 +1806,11 @@ func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config
 	}
 	if prompt, maxDigestID, slotKey, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
 		dedupe := "digest:" + slotKey
-		if _, ins, qErr := e.store.EnqueueInbox("briefing", "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
+		if _, ins, qErr := e.store.EnqueueInbox("briefing", "event_digest", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
 			if maxDigestID > 0 {
-				_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID))
+				e.warnErr("set digest cursor meta failed", e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID)))
 			}
-			_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
+			e.warnErr("set digest last slot meta failed", e.store.SetMeta(metaKeyDigestLastSlot, slotKey))
 			e.notify()
 		}
 	}
@@ -1863,7 +1888,7 @@ func (e *Engine) resolveChatOrNonChatTopic(
 				break
 			}
 		}
-		_ = e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true)
+		e.warnErr("touch resolved topic failed", e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true), "topic_id", resolvedID)
 		return resolvedID, resolvedTitle, cls.ReferencedTopicIDs, cls.FrontierProb, false
 	}
 	if created, err := e.store.CreateTopic(Topic{
@@ -1895,7 +1920,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 		e.clearTopicNeedsUser(resolvedID)
 	}
 	if msgID > 0 {
-		_ = e.store.SetMessageTopic(msgID, resolvedID)
+		e.warnErr("set message topic failed", e.store.SetMessageTopic(msgID, resolvedID), "message_id", msgID, "topic_id", resolvedID)
 	}
 	newKey := runKey(ch.ID, resolvedID)
 	e.runMu.Lock()
@@ -1904,7 +1929,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 			delete(e.activeRuns, ch.ID)
 		}
 		e.runMu.Unlock()
-		_ = e.store.RequeueInboxWithTopic(ev.ID, resolvedID)
+		e.warnErr("requeue inbox with topic failed", e.store.RequeueInboxWithTopic(ev.ID, resolvedID), "event_id", ev.ID, "topic_id", resolvedID)
 		if msgID > 0 {
 			e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
 		}
@@ -1918,7 +1943,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 		e.activeRuns[newKey] = cur
 	}
 	e.runMu.Unlock()
-	_ = e.store.SetInboxTopic(ev.ID, resolvedID)
+	e.warnErr("set inbox topic failed", e.store.SetInboxTopic(ev.ID, resolvedID), "event_id", ev.ID, "topic_id", resolvedID)
 	if msgID > 0 {
 		e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
 	}
@@ -2192,10 +2217,10 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 			Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
 		}, &toolExecContext{ChannelID: ch.ID, TopicID: apr.TopicID, Source: "approval", Config: cfg, BypassHITL: true, Widgets: &widgets})
 		if execErr != nil {
-			_ = e.store.SetApprovalResult(apr.ID, "failed", execErr.Error())
+			e.warnErr("set approval result failed", e.store.SetApprovalResult(apr.ID, "failed", execErr.Error()), "approval_id", apr.ID)
 			toolSummary = fmt.Sprintf("Approved action `%s` failed: %s", apr.ToolName, truncateText(execErr.Error(), 600))
 		} else {
-			_ = e.store.SetApprovalResult(apr.ID, "executed", res)
+			e.warnErr("set approval result executed failed", e.store.SetApprovalResult(apr.ID, "executed", res), "approval_id", apr.ID)
 			shaped := e.formatToolResultForLLM(ch.ID, apr.TopicID, apr.ToolName, res)
 			toolSummary = fmt.Sprintf("Approved action `%s` executed (%s; approval %s).", apr.ToolName, formatByteSize(int64(len(res))), apr.ID)
 			ephemeral = &ephemeralToolResult{
@@ -2208,7 +2233,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	} else {
 		toolSummary = fmt.Sprintf("Action `%s` was denied by user (%s).", apr.ToolName, cmp.Or(apr.DecisionNote, "no note"))
 	}
-	_, _ = e.store.AppendMessage(Message{
+	_, appErr := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		TopicID:      apr.TopicID,
@@ -2216,6 +2241,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		Role:         "user",
 		Content:      "[approval_result] " + toolSummary,
 	})
+	e.warnErr("append approval result message failed", appErr, "channel_id", ch.ID, "approval_id", apr.ID)
 	if apr.ServerName != "" {
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{apr.ServerName})
 	}
@@ -2274,14 +2300,14 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 	if apr.Status == "approved" && !strings.HasPrefix(strings.ToUpper(choice), "DENY_") {
 		if e.mcp == nil {
 			err := errors.New("MCP manager unavailable")
-			_ = e.store.SetApprovalResult(apr.ID, "failed", err.Error())
+			e.warnErr("set approval result failed", e.store.SetApprovalResult(apr.ID, "failed", err.Error()), "approval_id", apr.ID)
 			toolSummary = fmt.Sprintf("Confirmed action `%s` failed: %s", challenge.FullToolName, err.Error())
 		} else {
 			res, execErr := e.completeMCPElicitationApproval(ctx, cfg, challenge, choice, resumeAutoApprove)
 			if eligErr, ok := errors.AsType[*MCPElicitationRequiredError](execErr); ok {
 				rawCh, mErr := json.Marshal(eligErr.Challenge)
 				if mErr == nil {
-					_ = e.store.SetApprovalResult(apr.ID, "executed", "chained confirmation")
+					e.warnErr("set approval result chained failed", e.store.SetApprovalResult(apr.ID, "executed", "chained confirmation"), "approval_id", apr.ID)
 					return e.pauseForApproval(ctx, ch, resumeModel, StreamUsage{}, nil, &approvalRequiredError{
 						ToolName:   MCPElicitationApprovalTool,
 						ServerName: eligErr.Challenge.ServerName,
@@ -2301,12 +2327,12 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 				}
 			}
 			if execErr != nil {
-				_ = e.store.SetApprovalResult(apr.ID, "failed", execErr.Error())
+				e.warnErr("set approval result failed", e.store.SetApprovalResult(apr.ID, "failed", execErr.Error()), "approval_id", apr.ID)
 				toolSummary = fmt.Sprintf("Confirmed action `%s` failed: %s", cmp.Or(challenge.FullToolName, apr.ToolName), truncateText(execErr.Error(), 600))
 			} else {
 				resJSON, _ := json.Marshal(res)
 				resStr := string(resJSON)
-				_ = e.store.SetApprovalResult(apr.ID, "executed", resStr)
+				e.warnErr("set approval result executed failed", e.store.SetApprovalResult(apr.ID, "executed", resStr), "approval_id", apr.ID)
 				shaped := e.formatToolResultForLLM(ch.ID, apr.TopicID, challenge.FullToolName, resStr)
 				toolSummary = fmt.Sprintf("Confirmed action `%s` executed (%s; approval %s).", cmp.Or(challenge.FullToolName, apr.ToolName), formatByteSize(int64(len(resStr))), apr.ID)
 				argsJSON, _ := json.Marshal(cmp.Or[any](challenge.Arguments, map[string]any{}))
@@ -2338,7 +2364,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		toolSummary = fmt.Sprintf("Action `%s` was denied by user (%s).", cmp.Or(challenge.FullToolName, apr.ToolName), cmp.Or(apr.DecisionNote, choice, "declined"))
 	}
 
-	_, _ = e.store.AppendMessage(Message{
+	_, appErr := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		TopicID:      apr.TopicID,
@@ -2346,6 +2372,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		Role:         "user",
 		Content:      "[approval_result] " + toolSummary,
 	})
+	e.warnErr("append elicitation result message failed", appErr, "channel_id", ch.ID, "approval_id", apr.ID)
 	if srvName := cmp.Or(challenge.ServerName, apr.ServerName); srvName != "" {
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
 	}
@@ -2383,7 +2410,7 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 	frontierModel := cmp.Or(args.FrontierModel, cfg.Models.Frontier)
 	if isTopic {
 		exp := time.Now().UTC().Add(time.Duration(cfg.Routing.GrantIdleMinutes) * time.Minute).Format(time.RFC3339)
-		_, _ = e.store.UpsertFrontierGrant(FrontierGrant{
+		_, grantErr := e.store.UpsertFrontierGrant(FrontierGrant{
 			ChannelID:    ch.ID,
 			TopicID:      apr.TopicID,
 			ContextEpoch: ch.ContextEpoch,
@@ -2394,9 +2421,10 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 			MaxCostUSD:   cfg.Routing.GrantMaxCostUSD,
 			ExpiresAt:    exp,
 		})
+		e.warnErr("upsert frontier grant failed", grantErr, "channel_id", ch.ID, "topic_id", apr.TopicID)
 		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: ch.ID, TopicID: apr.TopicID})
 	}
-	_ = e.store.SetApprovalResult(apr.ID, "executed", "Approved model: "+frontierModel)
+	e.warnErr("set frontier approval result failed", e.store.SetApprovalResult(apr.ID, "executed", "Approved model: "+frontierModel), "approval_id", apr.ID)
 	return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, frontierModel, turnOptions{
 		EventID:         eventID,
 		TopicID:         apr.TopicID,
@@ -2683,7 +2711,7 @@ func (e *Engine) recordCodeApprovalOutcome(apr *Approval, ephemeral *ephemeralTo
 			ErrStatus:  statusCode,
 			ApprovalID: apr.ID,
 		}); err == nil {
-			_ = e.store.RecordRunStep(RunStep{
+			e.warnErr("record code approval run step failed", e.store.RecordRunStep(RunStep{
 				RunID:        apr.RunID,
 				Round:        apr.RunRound,
 				Kind:         RunStepCodeCallResult,
@@ -2691,7 +2719,7 @@ func (e *Engine) recordCodeApprovalOutcome(apr *Approval, ephemeral *ephemeralTo
 				ToolName:     apr.ToolName,
 				ReplayPolicy: ReplayPolicyUnsafe,
 				PayloadJSON:  string(b),
-			})
+			}), "run_id", apr.RunID, "call_id", apr.CallID)
 		}
 	}
 	return parentCallID
@@ -2730,7 +2758,7 @@ func (e *Engine) checkpointRoundIntents(run *AssistantRun, roundNum int, model, 
 	if err != nil {
 		return
 	}
-	_ = e.store.RecordRoundIntents(run.ID, roundNum, string(callsBytes), intents, *run)
+	e.warnErr("checkpoint round intents failed", e.store.RecordRoundIntents(run.ID, roundNum, string(callsBytes), intents, *run), "run_id", run.ID, "round", roundNum)
 }
 
 func (e *Engine) saveRunState(run *AssistantRun, status, model, topicID string, roundNum int, totalUsage StreamUsage, turnNotes []string, reasoning string, widgets []WidgetPayload, lastUIText string, topicResolved bool) {
@@ -2747,7 +2775,19 @@ func (e *Engine) saveRunState(run *AssistantRun, status, model, topicID string, 
 	run.Widgets = append([]WidgetPayload(nil), widgets...)
 	run.LastUIText = lastUIText
 	run.TopicResolved = topicResolved
-	_ = e.store.UpdateRunState(*run)
+	e.warnErr("update run state failed", e.store.UpdateRunState(*run), "run_id", run.ID, "status", status)
+}
+
+func mergeToolBatchOutcomeCtx(tctx *toolExecContext, res toolBatchOutcome) {
+	if tctx == nil {
+		return
+	}
+	if res.topicResolved && tctx.TopicResolved != nil {
+		*tctx.TopicResolved = true
+	}
+	if res.turnAlert != nil && tctx.TurnAlert != nil {
+		*tctx.TurnAlert = res.turnAlert
+	}
 }
 
 func (e *Engine) resolveInterruptedRound(
@@ -2787,6 +2827,7 @@ func (e *Engine) resolveInterruptedRound(
 			if ctx.Err() != nil {
 				return nil, nil, nil, nil, ctx.Err()
 			}
+			mergeToolBatchOutcomeCtx(tctx, res)
 			if len(res.bridgedSteps) > 0 {
 				batchSteps = append(batchSteps, res.bridgedSteps...)
 			}
@@ -2824,7 +2865,7 @@ func (e *Engine) resolveInterruptedRound(
 			IsError:     true,
 			Interrupted: true,
 		}); mErr == nil && e.store != nil {
-			_ = e.store.RecordRunStep(RunStep{
+			e.warnErr("record interrupted run step failed", e.store.RecordRunStep(RunStep{
 				RunID:        runID,
 				Round:        roundNum,
 				Seq:          idx + 1,
@@ -2833,7 +2874,7 @@ func (e *Engine) resolveInterruptedRound(
 				ToolName:     tc.Function.Name,
 				ReplayPolicy: ReplayPolicyUnsafe,
 				PayloadJSON:  string(resPayload),
-			})
+			}), "run_id", runID, "call_id", cid)
 		}
 		batchSteps = append(batchSteps, step)
 		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: interruptedOut})
@@ -2848,6 +2889,9 @@ func (e *Engine) resolveInterruptedRound(
 }
 
 func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, source, userText, explicitModel string, opts turnOptions) error {
+	if isUntrustedEventSource(source) {
+		opts.UntrustedEvent = true
+	}
 	run, crashRequeued, runErr := e.acquireTurnRun(ch, opts)
 	if runErr != nil {
 		return runErr
@@ -2900,7 +2944,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 	if ts.run != nil {
 		if ts.run.RestartCount >= e.effectiveMaxRunRestarts() {
-			_ = e.store.FinishRun(ts.run.ID, RunStatusFailed)
+			e.warnErr("finish crashed run failed", e.store.FinishRun(ts.run.ID, RunStatusFailed), "run_id", ts.run.ID)
 			stopMsg := fmt.Sprintf("Stopped after %d interrupted restarts to prevent a crash loop. Send a new message to retry.", ts.run.RestartCount)
 			return e.finalizeAgentTurn(ctx, cfg, ch, model, stopMsg, ts.run.Usage, ts.widgets, ts.steps, ts.run.Reasoning, ts.run.Notes, route, opts, ts.run.TopicResolved, ts.turnAlert)
 		}
@@ -2987,7 +3031,7 @@ func (e *Engine) resolveTurnRouteForRun(
 		return turnRoute{
 			Model:      run.Model,
 			CleanText:  cleanText,
-			BypassHITL: effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
+			BypassHITL: !isUntrustedEventSource(source) && effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
 		}, false, nil
 	}
 	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
@@ -2996,14 +3040,14 @@ func (e *Engine) resolveTurnRouteForRun(
 	}
 	if route.Escalate != nil {
 		liveCfg := e.Config()
-		if effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
+		if !isUntrustedEventSource(source) && effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
 			route.Model = cmp.Or(route.Escalate.FrontierModel, liveCfg.Models.Frontier)
 			route.BypassHITL = true
 			route.Escalate = nil
 			return route, false, nil
 		}
 		if run != nil && e.store != nil {
-			_ = e.store.FinishRun(run.ID, RunStatusWaitingApproval)
+			e.warnErr("finish run waiting approval failed", e.store.FinishRun(run.ID, RunStatusWaitingApproval), "run_id", run.ID)
 		}
 		return route, true, e.pauseForFrontierEscalation(ctx, ch, route.Escalate, opts)
 	}
@@ -3073,7 +3117,7 @@ func (e *Engine) restoreDirectCrashRun(
 	}
 	pendingAprs, _ := e.store.ListPendingApprovalsForRun(ts.run.ID, rec.IncompleteRound)
 	if len(pendingAprs) > 0 {
-		_ = e.store.FinishRun(ts.run.ID, RunStatusWaitingApproval)
+		e.warnErr("finish restored run waiting approval failed", e.store.FinishRun(ts.run.ID, RunStatusWaitingApproval), "run_id", ts.run.ID)
 		return true, nil
 	}
 	tctx.RunRound = rec.IncompleteRound
@@ -3158,7 +3202,7 @@ func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turn
 	finalContent := resolveFinalTurnContent(turnContent, ts.lastUIToolRoundText)
 	if isSilentTurnContent(ts.source, finalContent) {
 		if ts.run != nil && e.store != nil {
-			_ = e.store.FinishRun(ts.run.ID, RunStatusCompleted)
+			e.warnErr("finish silent run completed failed", e.store.FinishRun(ts.run.ID, RunStatusCompleted), "run_id", ts.run.ID)
 		}
 		e.finishSilentTurn(ts.cfg, ts.ch.ID, ts.totalUsage, ts.route, ts.opts)
 		return nil
@@ -3170,7 +3214,7 @@ func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turn
 		return err
 	}
 	if ts.run != nil && e.store != nil {
-		_ = e.store.FinishRun(ts.run.ID, RunStatusCompleted)
+		e.warnErr("finish run completed failed", e.store.FinishRun(ts.run.ID, RunStatusCompleted), "run_id", ts.run.ID)
 	}
 	return nil
 }
@@ -3312,13 +3356,15 @@ func (e *Engine) finalizeAgentTurn(
 }
 
 type toolBatchOutcome struct {
-	outStr       string
-	formattedOut string
-	execErr      error
-	widgets      []WidgetPayload
-	media        []ContentPart
-	bridgedSteps []ToolStep
-	step         ToolStep
+	outStr        string
+	formattedOut  string
+	execErr       error
+	widgets       []WidgetPayload
+	media         []ContentPart
+	bridgedSteps  []ToolStep
+	step          ToolStep
+	topicResolved bool
+	turnAlert     *TurnAlertOverride
 }
 
 func isSensitiveArgKey(key string) bool {
@@ -3447,25 +3493,8 @@ func summarizeToolCallArgs(toolName, argsJSON string) string {
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
 		return ""
 	}
-	switch toolName {
-	case "host_exec", "sandbox_exec", "exec":
-		return summarizeExecToolArgs(parsed)
-	case "code_exec":
-		lang := normalizeCodeLang(strArg(parsed, "lang"))
-		firstLine := ""
-		for line := range strings.SplitSeq(strings.ReplaceAll(strArg(parsed, "code"), "\r\n", "\n"), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed != "" {
-				firstLine = trimmed
-				break
-			}
-		}
-		if firstLine == "" {
-			return lang
-		}
-		return cleanToolArgSummary(lang + ": " + firstLine)
-	case "host_read_file", "host_write_file", "host_edit_file", "read_file", "write_file", "list_files":
-		if s, ok := summarizeFileToolArgs(parsed); ok {
+	if summarizer := lookupToolArgSummarizer(toolName); summarizer != nil {
+		if s, ok := summarizer(parsed); ok {
 			return s
 		}
 	}
@@ -3613,6 +3642,8 @@ func (e *Engine) executeSingleToolCall(
 	var localMedia []ContentPart
 	var localSteps []ToolStep
 	var localStepsMu sync.Mutex
+	var localTopicResolved bool
+	var localTurnAlert *TurnAlertOverride
 	localCtx := *tctx
 	localCtx.Model = model
 	localCtx.Round = roundNum
@@ -3622,6 +3653,8 @@ func (e *Engine) executeSingleToolCall(
 	localCtx.PendingMedia = &localMedia
 	localCtx.Steps = &localSteps
 	localCtx.StepsMu = &localStepsMu
+	localCtx.TopicResolved = &localTopicResolved
+	localCtx.TurnAlert = &localTurnAlert
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
 	if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
 		if autoOut, handled, autoErr := e.tryAutoApproveToolError(ctx, tc, &localCtx, aprErr); handled {
@@ -3635,7 +3668,17 @@ func (e *Engine) executeSingleToolCall(
 		formattedOut = e.persistToolStepOutcome(channelID, topicID, roundNum, idx, callID, tc, step, outStr, execErr, localWidgets, &localMedia, tctx)
 	}
 	e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount)
-	return toolBatchOutcome{outStr: outStr, formattedOut: formattedOut, execErr: execErr, widgets: localWidgets, media: localMedia, bridgedSteps: localSteps, step: step}
+	return toolBatchOutcome{
+		outStr:        outStr,
+		formattedOut:  formattedOut,
+		execErr:       execErr,
+		widgets:       localWidgets,
+		media:         localMedia,
+		bridgedSteps:  localSteps,
+		step:          step,
+		topicResolved: localTopicResolved,
+		turnAlert:     localTurnAlert,
+	}
 }
 
 func buildCompletedToolStep(
@@ -3694,7 +3737,7 @@ func (e *Engine) persistToolStepOutcome(
 			Widgets: localWidgets,
 			IsError: execErr != nil,
 		}); mErr == nil {
-			_ = e.store.RecordRunStep(RunStep{
+			e.warnErr("record tool result run step failed", e.store.RecordRunStep(RunStep{
 				RunID:        tctx.RunID,
 				Round:        roundNum,
 				Seq:          idx + 1,
@@ -3703,7 +3746,7 @@ func (e *Engine) persistToolStepOutcome(
 				ToolName:     tc.Function.Name,
 				ReplayPolicy: toolReplayPolicy(tc.Function.Name, tc.Function.Arguments),
 				PayloadJSON:  string(resPayload),
-			})
+			}), "run_id", tctx.RunID, "call_id", callID)
 		}
 	}
 	return formattedOut
@@ -3792,6 +3835,7 @@ func (e *Engine) executeToolBatch(
 	var batchMedia []ContentPart
 	for i, tc := range calls {
 		res := outcomes[i]
+		mergeToolBatchOutcomeCtx(tctx, res)
 		if len(res.bridgedSteps) > 0 {
 			batchSteps = append(batchSteps, res.bridgedSteps...)
 		}
@@ -3885,7 +3929,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "heartbeat" || source == "timer" || source == "notify_job"
+	return source == "agent_watch" || source == "agent_handoff" || source == "event" || source == "event_batch" || source == "event_digest" || source == "heartbeat" || source == "timer" || source == "notify_job"
 }
 
 func isSilentTurnContent(source, content string) bool {
@@ -3992,12 +4036,13 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		return err
 	}
 	if opts.TopicID != "" {
-		_ = e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false)
+		e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false), "topic_id", opts.TopicID)
 		top, topErr := e.store.GetTopic(opts.TopicID)
 		isClosed := topErr == nil && top != nil && top.Status != TopicStatusOngoing
 		if !opts.TopicResolvedInTurn && !isClosed && turnRequiresUserAttention(ch, opts, widgets) {
 			needsUser := true
-			_, _ = e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
+			_, uErr := e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
+			e.warnErr("mark topic needs_user failed", uErr, "topic_id", opts.TopicID)
 		}
 		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, false)
 	}
@@ -4025,7 +4070,8 @@ func (e *Engine) clearTopicNeedsUser(topicID string) {
 		return
 	}
 	cleared := false
-	_, _ = e.store.UpdateTopic(top.ID, TopicPatch{NeedsUser: &cleared})
+	_, uErr := e.store.UpdateTopic(top.ID, TopicPatch{NeedsUser: &cleared})
+	e.warnErr("clear topic needs_user failed", uErr, "topic_id", top.ID)
 }
 
 func hasActionableChoiceWidgets(widgets []WidgetPayload) bool {
@@ -4037,7 +4083,7 @@ func hasActionableChoiceWidgets(widgets []WidgetPayload) bool {
 			}
 		case "a2ui":
 			dataMap, _ := w.Data.(map[string]any)
-			if btns, _ := extractA2UIActionButtons(dataMap); len(btns) > 0 {
+			if btns, _ := uidsl.ExtractA2UIActionButtons(dataMap); len(btns) > 0 {
 				return true
 			}
 		}
@@ -4055,8 +4101,8 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 	switch opts.TriggerSource {
 	case "agent_watch", "agent_handoff", "heartbeat", "timer":
 		return hasActionableChoiceWidgets(widgets)
-	case "event":
-		if opts.EventType == "agent.transition" {
+	case "event", "event_digest":
+		if opts.TriggerSource == "event" && opts.EventType == "agent.transition" {
 			return true
 		}
 		return hasActionableChoiceWidgets(widgets)
@@ -4066,6 +4112,9 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 }
 
 func effectiveAutoApprove(cfg Config, turnAutoApprove, slashAutoApprove bool, triggerSource string) bool {
+	if isUntrustedEventSource(triggerSource) {
+		return false
+	}
 	if cfg.AutoApprove || turnAutoApprove || slashAutoApprove {
 		return true
 	}
@@ -4082,8 +4131,7 @@ func isMandatoryHITLRiskLevel(riskLevel string) bool {
 }
 
 func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string) bool {
-	lowSrc := strings.ToLower(strings.TrimSpace(triggerSource))
-	if lowSrc == "event" || lowSrc == "event_batch" {
+	if isUntrustedEventSource(triggerSource) {
 		return false
 	}
 	if e == nil || e.deps == nil {
@@ -4127,6 +4175,9 @@ func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequ
 func (e *Engine) effectiveCtxAutoApprove(cfg Config, tctx *toolExecContext) bool {
 	if tctx == nil {
 		return cfg.AutoApprove
+	}
+	if isUntrustedEventTurn(tctx) {
+		return false
 	}
 	return effectiveAutoApprove(cfg, tctx.BypassHITL, false, cmp.Or(tctx.TriggerSource, tctx.Source))
 }
@@ -4225,7 +4276,7 @@ func (e *Engine) completeMCPElicitationChallenge(ctx context.Context, cfg Config
 }
 
 func (e *Engine) tryAutoApproveToolError(ctx context.Context, tc ToolCall, localCtx *toolExecContext, aprErr *approvalRequiredError) (string, bool, error) {
-	if e == nil || localCtx == nil || aprErr == nil {
+	if e == nil || localCtx == nil || aprErr == nil || isUntrustedEventTurn(localCtx) {
 		return "", false, nil
 	}
 	liveCfg := e.Config()
@@ -4297,7 +4348,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 	}
 	resumeSkipCallID := cmp.Or(opts.ResumeSkipCallID, aprErr.CallID)
 	if opts.ResumeRunID != "" && e.store != nil {
-		_ = e.store.FinishRun(opts.ResumeRunID, RunStatusRunning)
+		e.warnErr("resume auto-approved run state failed", e.store.FinishRun(opts.ResumeRunID, RunStatusRunning), "run_id", opts.ResumeRunID)
 	}
 	return e.runAgentTurn(ctx, liveCfg, ch, "approval", toolSummary, model, turnOptions{
 		EventID:             opts.EventID,
@@ -4316,7 +4367,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 
 func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
 	liveCfg := e.Config()
-	if e.canAutoApprovePendingChallenge(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource) {
+	if !opts.UntrustedEvent && e.canAutoApprovePendingChallenge(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource) {
 		return e.executeAutoApprovedPause(ctx, liveCfg, ch, model, widgets, aprErr, opts)
 	}
 	return e.pauseForApprovalLockedFallback(ctx, ch, model, usage, widgets, aprErr, opts)
@@ -4392,11 +4443,11 @@ func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem
 	reqCtx, cancel := context.WithTimeout(ctx, e.readReceiptGraceDuration(cfg)+15*time.Second)
 	defer cancel()
 	if e.waitForOutboxReadReceipt(reqCtx, cfg, item) {
-		_ = e.store.MarkOutboxDelivered(item.ID)
+		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
 		return
 	}
 	if e.sendOutboxToDiscord(reqCtx, cfg, item) {
-		_ = e.store.MarkOutboxDelivered(item.ID)
+		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
 		return
 	}
 	if !cfg.Notifications.Enabled {
@@ -4410,7 +4461,9 @@ func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem
 		Title:     cmp.Or(item.Title, "Assistant Notification"),
 		Summary:   item.Body,
 	}); err == nil {
-		_ = e.store.MarkOutboxDelivered(item.ID)
+		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+	} else {
+		e.log().Warn("dispatch outbox notification failed", "outbox_id", item.ID, "channel_id", item.ChannelID, "err", err)
 	}
 }
 

@@ -2,13 +2,16 @@ package ws
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -337,5 +340,98 @@ func TestServerUpgradeBidirectionalAndPing(t *testing.T) {
 	}
 	if err := <-srvErr; err != nil {
 		t.Fatalf("server error: %v", err)
+	}
+}
+
+type writeCountingConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (c *writeCountingConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func TestRFC6455UpgradeVersionUnmaskedFragmentedAndControlSize(t *testing.T) {
+	// 1. Upgrade rejects missing or non-13 Sec-WebSocket-Version.
+	for _, ver := range []string{"", "8", "12"} {
+		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		if ver != "" {
+			req.Header.Set("Sec-WebSocket-Version", ver)
+		}
+		if _, err := Upgrade(httptest.NewRecorder(), req); err == nil || !strings.Contains(err.Error(), "Sec-WebSocket-Version") {
+			t.Fatalf("Upgrade(version=%q) err = %v, want Sec-WebSocket-Version error", ver, err)
+		}
+	}
+
+	// 2. Server-mode readFrame rejects unmasked client frames.
+	srvRaw, cliRaw := net.Pipe()
+	srvWS := &WSConn{conn: srvRaw, br: bufio.NewReader(srvRaw), serverMode: true}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = cliRaw.Write([]byte{0x81, 0x08, 'u', 'n', 'm', 'a', 's', 'k', 'e', 'd'})
+	})
+	if _, err := srvWS.ReadText(t.Context()); err == nil || !strings.Contains(err.Error(), "unmasked") {
+		t.Fatalf("expected unmasked client frame error, got %v", err)
+	}
+	_ = srvRaw.Close()
+	_ = cliRaw.Close()
+	wg.Wait()
+
+	// 3. Reject fragmented control frames and >125-byte control frames.
+	srvRaw2, cliRaw2 := net.Pipe()
+	cliWS := &WSConn{conn: cliRaw2, br: bufio.NewReader(cliRaw2), serverMode: false}
+	wg.Go(func() {
+		_, _ = srvRaw2.Write([]byte{0x09, 0x04, 'f', 'r', 'a', 'g'})
+	})
+	if _, err := cliWS.ReadText(t.Context()); err == nil || !strings.Contains(err.Error(), "fragmented control") {
+		t.Fatalf("expected fragmented control frame error, got %v", err)
+	}
+	_ = srvRaw2.Close()
+	_ = cliRaw2.Close()
+	wg.Wait()
+
+	srvRaw3, cliRaw3 := net.Pipe()
+	cliWS3 := &WSConn{conn: cliRaw3, br: bufio.NewReader(cliRaw3), serverMode: false}
+	wg.Go(func() {
+		hdr := []byte{0x89, 126, 0, 126}
+		_, _ = srvRaw3.Write(append(hdr, bytes.Repeat([]byte("x"), 126)...))
+	})
+	if _, err := cliWS3.ReadText(t.Context()); err == nil || !strings.Contains(err.Error(), "control frame too large") {
+		t.Fatalf("expected oversized control frame error, got %v", err)
+	}
+	if err := cliWS3.WritePing(bytes.Repeat([]byte("p"), 126)); err == nil || !strings.Contains(err.Error(), "control frame too large") {
+		t.Fatalf("expected WritePing >125B error, got %v", err)
+	}
+	_ = srvRaw3.Close()
+	_ = cliRaw3.Close()
+	wg.Wait()
+
+	// 4. WriteText coalesces header + mask + payload into a single net.Conn.Write call.
+	srvRaw4, cliRaw4 := net.Pipe()
+	defer func() { _ = srvRaw4.Close(); _ = cliRaw4.Close() }()
+	counting := &writeCountingConn{Conn: cliRaw4}
+	wConn := &WSConn{conn: counting, br: bufio.NewReader(counting), serverMode: false}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _, _, _ = readServerFrame(t, srvRaw4)
+	}()
+	if err := wConn.WriteText([]byte("coalesced-payload")); err != nil {
+		t.Fatalf("WriteText: %v", err)
+	}
+	<-readDone
+	counting.mu.Lock()
+	writeCalls := len(counting.writes)
+	counting.mu.Unlock()
+	if writeCalls != 1 {
+		t.Fatalf("expected 1 coalesced Write call, got %d", writeCalls)
 	}
 }

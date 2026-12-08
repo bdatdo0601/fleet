@@ -77,7 +77,6 @@ func TestHostAccessConfigValidationAndDenylist(t *testing.T) {
 		{"git", "remote", "-v"},
 		{"brew", "list"},
 		{"brew", "services", "list"},
-		{"launchctl", "list"},
 		{"rg", "needle", "."},
 		{"find", ".", "-name", "*.go"},
 		{"/usr/bin/uname", "-a"},
@@ -98,7 +97,9 @@ func TestHostAccessConfigValidationAndDenylist(t *testing.T) {
 		{"git", "branch", "-D", "main"},
 		{"git", "remote", "add", "origin", "https://evil"},
 		{"brew", "install", "wget"},
+		{"launchctl", "list"},
 		{"launchctl", "bootout", "gui/501"},
+		{"ps", "-ef"},
 		{"find", ".", "-exec", "rm", "{}", ";"},
 		{"find", ".", "-delete"},
 		{"rg", "--pre", "sh", "foo"},
@@ -706,10 +707,109 @@ func TestHostExecSecurityHardening(t *testing.T) {
 		"(deny network-outbound",
 		`(remote ip "localhost:*")`,
 		`(remote tcp "*:`,
+		`(remote unix-socket)`,
 		`(literal "/tmp/sandbox.sock")`,
 	} {
 		if !strings.Contains(prof, want) {
 			t.Fatalf("expected Seatbelt profile to contain %q, got:\n%s", want, prof)
+		}
+	}
+	if !strings.Contains(prof, "(deny default)") || strings.Contains(prof, "(allow default)") {
+		t.Fatalf("expected deny-default Seatbelt profile, got:\n%s", prof)
+	}
+	for _, forbidden := range []string{"com.apple.SecurityServer", "launchd", "appleevent"} {
+		if strings.Contains(strings.ToLower(prof), strings.ToLower(forbidden)) {
+			t.Fatalf("expected Seatbelt profile NOT to allow %q, got:\n%s", forbidden, prof)
+		}
+	}
+
+	// proxy.json must be in hostDeniedPaths, and macOS APFS path checks must be case-insensitive.
+	tmp := t.TempDir()
+	stateRoot := filepath.Join(tmp, ".fleet")
+	denied := hostDeniedPaths(stateRoot)
+	if !isDeniedHostPath(filepath.Join(stateRoot, "proxy.json"), denied) {
+		t.Fatalf("expected proxy.json to be denied in hostDeniedPaths")
+	}
+	if runtime.GOOS == "darwin" {
+		if !isDeniedHostPath(filepath.Join(stateRoot, "PROXY.JSON"), denied) {
+			t.Fatalf("expected case-insensitive APFS check to deny PROXY.JSON")
+		}
+		home, _ := os.UserHomeDir()
+		if home != "" {
+			if !isDeniedHostPath(filepath.Join(home, ".SSH", "id_rsa"), denied) {
+				t.Fatalf("expected case-insensitive APFS check to deny ~/.SSH/id_rsa")
+			}
+			if !isDeniedHostPath(filepath.Join(home, ".Fleet", "assistant.json"), denied) {
+				t.Fatalf("expected case-insensitive APFS check to deny ~/.Fleet/assistant.json")
+			}
+		}
+	}
+
+	// Real /usr/bin/sandbox-exec integration tests on macOS.
+	if runtime.GOOS == "darwin" {
+		runner := NewLocalHostExecRunner()
+		if err := runner.Available(context.Background()); err != nil {
+			t.Skipf("sandbox-exec unavailable: %v", err)
+		}
+		workDir := filepath.Join(tmp, "work")
+		secretDir := filepath.Join(tmp, "secrets")
+		outsideDir := filepath.Join(tmp, "outside")
+		for _, d := range []string{workDir, secretDir, outsideDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		secretFile := filepath.Join(secretDir, "secret.txt")
+		if err := os.WriteFile(secretFile, []byte("top-secret-apfs"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, argv := range [][]string{
+			{"ls", workDir},
+			{"git", "--version"},
+			{"/bin/sh", "-c", "echo ok"},
+		} {
+			res, execErr := runner.ExecHost(context.Background(), HostExecRequest{
+				WorkDir:     workDir,
+				Argv:        argv,
+				DeniedPaths: []string{secretDir},
+			})
+			if execErr != nil || res.ExitCode != 0 {
+				t.Fatalf("expected %v to succeed under deny-default Seatbelt, got err=%v exit=%d stderr=%q", argv, execErr, res.ExitCode, res.Stderr)
+			}
+			if argv[0] == "/bin/sh" && strings.TrimSpace(res.Stdout) != "ok" {
+				t.Fatalf("expected 'ok' from /bin/sh, got %q", res.Stdout)
+			}
+		}
+
+		// Denied path read must fail.
+		readRes, err := runner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir:     workDir,
+			Argv:        []string{"cat", secretFile},
+			DeniedPaths: []string{secretDir},
+		})
+		if err != nil || readRes.ExitCode == 0 || strings.Contains(readRes.Stdout, "top-secret-apfs") {
+			t.Fatalf("expected denied path read to fail, got err=%v exit=%d stdout=%q", err, readRes.ExitCode, readRes.Stdout)
+		}
+
+		// Write outside mounts/tmp must fail.
+		writeTarget := filepath.Join(outsideDir, "blocked.txt")
+		writeRes, err := runner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir:       workDir,
+			Command:       "touch " + writeTarget,
+			WritablePaths: []string{workDir},
+		})
+		if err != nil || writeRes.ExitCode == 0 {
+			t.Fatalf("expected write outside mounts to fail, got err=%v exit=%d", err, writeRes.ExitCode)
+		}
+
+		// osascript AppleEvents IPC must be denied under deny-default Seatbelt.
+		osaRes, err := runner.ExecHost(context.Background(), HostExecRequest{
+			WorkDir: workDir,
+			Argv:    []string{"osascript", "-e", `tell application "System Events" to count processes`},
+		})
+		if err != nil || osaRes.ExitCode == 0 {
+			t.Fatalf("expected osascript AppleEvents IPC to be denied, got err=%v exit=%d stdout=%q stderr=%q", err, osaRes.ExitCode, osaRes.Stdout, osaRes.Stderr)
 		}
 	}
 }

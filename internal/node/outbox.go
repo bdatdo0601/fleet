@@ -20,10 +20,20 @@ func (d *Daemon) enqueueLocked(frame agents.NodeFrame) {
 		return
 	}
 	if len(d.out) >= maxOutboxFrames {
-		d.out = d.out[:0]
-		frame = d.fullSnapshotFrameLocked()
+		collapsed := make([]agents.NodeFrame, 1, maxOutboxFrames)
+		collapsed[0] = d.fullSnapshotFrameLocked()
+		for _, f := range d.out {
+			if f.Type == "rpc_resp" {
+				collapsed = append(collapsed, f)
+			}
+		}
+		if frame.Type == "rpc_resp" {
+			collapsed = append(collapsed, frame)
+		}
+		d.out = collapsed
+	} else {
+		d.out = append(d.out, frame)
 	}
-	d.out = append(d.out, frame)
 	select {
 	case d.outWake <- struct{}{}:
 	default:
@@ -43,37 +53,21 @@ func (d *Daemon) fullSnapshotFrameLocked() agents.NodeFrame {
 	return agents.NodeFrame{Type: "snapshot", Snapshot: &snap}
 }
 
-// beginOutbox starts a new connection generation without queueing the initial snapshot yet
-// so concurrent hooks arriving during hello and initial Reconcile are buffered until
-// prependFullSnapshot places the reconciled FullSync snapshot at the head of the stream.
-func (d *Daemon) beginOutbox() (uint64, chan struct{}) {
+// openOutboxWithSnapshot atomically starts a new connection generation and queues the
+// initial FullSync snapshot at the head of the outbox so no concurrent hook or event can
+// land ahead of it or be superseded out of order (specs/tla/SessionSync.tla, Reconnect).
+func (d *Daemon) openOutboxWithSnapshot() (uint64, chan struct{}) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.outSeq++
 	d.outGen = d.outSeq
 	d.outWake = make(chan struct{}, 1)
-	d.out = nil
-	return d.outGen, d.outWake
-}
-
-// prependFullSnapshot places the current reconciled FullSync snapshot at the front of gen's
-// outbox and wakes drainOutbox.
-func (d *Daemon) prependFullSnapshot(gen uint64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.outGen != gen {
-		return
-	}
-	snap := d.fullSnapshotFrameLocked()
-	if len(d.out) > 0 && d.out[0].Type == "snapshot" {
-		d.out[0] = snap
-	} else {
-		d.out = append([]agents.NodeFrame{snap}, d.out...)
-	}
+	d.out = []agents.NodeFrame{d.fullSnapshotFrameLocked()}
 	select {
 	case d.outWake <- struct{}{}:
 	default:
 	}
+	return d.outGen, d.outWake
 }
 
 func (d *Daemon) closeOutbox(gen uint64) {

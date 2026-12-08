@@ -257,7 +257,7 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 		t.Fatalf("expected personal user_token fallback, got %+v auth=%q", postRes, lastPostAuth)
 	}
 
-	// Admin enables allow_unmapped_send + allow_self_events on personal -> unmapped send now succeeds; deleting work cleans its mappings.
+	// Admin enables allow_unmapped_send + allow_self_events on personal -> admin unmapped send succeeds, managed stays 403; deleting work cleans its mappings.
 	f.IdentifyOverride = nil
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
 		"account": "personal", "allow_unmapped_send": true, "allow_self_events": true,
@@ -269,9 +269,15 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 	}
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/send", map[string]any{
-		"account": "personal", "channel": "CUNMAPPED", "text": "allowed now",
+		"account": "personal", "channel": "CUNMAPPED", "text": "still blocked for managed",
+	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected 403 for managed unmapped send even when allow_unmapped_send=true, got %v", err)
+	}
+	f.IdentifyOverride = nil
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/send", map[string]any{
+		"account": "personal", "channel": "CUNMAPPED", "text": "allowed for admin",
 	}, 5*time.Second, nil, &postRes); err != nil {
-		t.Fatalf("expected unmapped send to succeed when allowed: %v", err)
+		t.Fatalf("expected admin unmapped send to succeed when allow_unmapped_send=true: %v", err)
 	}
 
 	f.IdentifyOverride = nil

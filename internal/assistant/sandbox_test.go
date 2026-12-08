@@ -1223,3 +1223,152 @@ func TestSandboxTopicLinkageAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 1 input file removed by scope=in, got %+v", inStats)
 	}
 }
+
+func TestSandboxSymlinkHardeningAndEgressProxySecurity(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// 1. ClearWorkSubdirs unlinks symlinks at /work/in and nested paths without traversing outside /work.
+	outsideDir := filepath.Join(tmp, "outside-victim")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepFile := filepath.Join(outsideDir, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	workDir, err := eng.sandbox.WorkDir("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(workDir, "in")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(workDir, "in")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(workDir, "out", "nested-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "out", "ok.txt"), []byte("hello-sandbox"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// OpenSandboxFile rejects symlink escapes and opens regular files from offset 0.
+	if _, _, _, oErr := eng.OpenSandboxFile("general", "out/nested-link/keep.txt"); oErr == nil {
+		t.Fatalf("expected OpenSandboxFile to reject symlink escaping /work")
+	}
+	name, _, fh, oErr := eng.OpenSandboxFile("general", "out/ok.txt")
+	if oErr != nil {
+		t.Fatalf("expected OpenSandboxFile regular file to succeed: %v", oErr)
+	}
+	rawOK, _ := io.ReadAll(fh)
+	_ = fh.Close()
+	if name != "ok.txt" || string(rawOK) != "hello-sandbox" {
+		t.Fatalf("unexpected OpenSandboxFile output: name=%q body=%q", name, string(rawOK))
+	}
+
+	if _, cErr := eng.sandbox.ClearWorkSubdirs("general", true, true); cErr != nil {
+		t.Fatalf("ClearWorkSubdirs failed: %v", cErr)
+	}
+	if data, rErr := os.ReadFile(keepFile); rErr != nil || string(data) != "precious" {
+		t.Fatalf("ClearWorkSubdirs traversed outside symlink target! data=%q err=%v", string(data), rErr)
+	}
+	if fi, lErr := os.Lstat(filepath.Join(workDir, "in")); lErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		t.Fatalf("expected /work/in recreated as real directory, got fi=%v err=%v", fi, lErr)
+	}
+
+	// 2. readCodeResultFile rejects symlinks and oversized files.
+	outsideRes := filepath.Join(tmp, "outside-res.json")
+	if err := os.WriteFile(outsideRes, []byte(`{"has_result":true,"result":"leaked"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideRes, filepath.Join(workDir, ".fleet_res_sym.json")); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := readCodeResultFile(workDir, []string{"FLEET_CODE_RESULT_PATH=/work/.fleet_res_sym.json"}); has {
+		t.Fatalf("expected readCodeResultFile to reject symlink")
+	}
+	oversized := `{"has_result":true,"result":"` + strings.Repeat("a", maxBridgeRequestBytes+64) + `"}`
+	if err := os.WriteFile(filepath.Join(workDir, ".fleet_res_big.json"), []byte(oversized), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := readCodeResultFile(workDir, []string{"FLEET_CODE_RESULT_PATH=/work/.fleet_res_big.json"}); has {
+		t.Fatalf("expected readCodeResultFile to reject oversized file")
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".fleet_res_ok.json"), []byte(`{"has_result":true,"result":"ok"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if has, val := readCodeResultFile(workDir, []string{"FLEET_CODE_RESULT_PATH=/work/.fleet_res_ok.json"}); !has || val != "ok" {
+		t.Fatalf("expected valid result, got has=%v val=%#v", has, val)
+	}
+
+	// 3. EgressProxy forces outReq.Host = outReq.URL.Host and sanitizes blocked private/mesh IPs.
+	var seenHostMu sync.Mutex
+	var seenHost string
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHostMu.Lock()
+		seenHost = r.Host
+		seenHostMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstreamSrv.Close()
+	upURL, _ := url.Parse(upstreamSrv.URL)
+
+	px, err := StartEgressProxy("127.0.0.1:0", []string{"api.example.com", "nebula.internal"}, func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "nebula.internal" {
+			return []netip.Addr{netip.MustParseAddr("10.213.42.9")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = px.Close() }()
+	px.dialTCP = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, upURL.Host)
+	}
+
+	proxyParsed, _ := url.Parse(px.ProxyURL())
+	// Send a raw HTTP proxy request with mismatched Host header (like curl -H "Host: evil.cdn.internal").
+	rawConn, err := net.DialTimeout("tcp", proxyParsed.Host, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := base64.StdEncoding.EncodeToString([]byte("fleet:" + px.token))
+	rawReq := "GET http://api.example.com/hello HTTP/1.1\r\nHost: evil.cdn.internal\r\nProxy-Authorization: Basic " + tok + "\r\nConnection: close\r\n\r\n"
+	if _, err := io.WriteString(rawConn, rawReq); err != nil {
+		_ = rawConn.Close()
+		t.Fatal(err)
+	}
+	rawResp, err := io.ReadAll(rawConn)
+	_ = rawConn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(rawResp), "HTTP/1.1 200 OK") {
+		t.Fatalf("expected 200 OK from proxy, got:\n%s", string(rawResp))
+	}
+	seenHostMu.Lock()
+	gotHost := seenHost
+	seenHostMu.Unlock()
+	if gotHost != "api.example.com" {
+		t.Fatalf("expected proxy to override Host header to URL.Host (api.example.com), got %q", gotHost)
+	}
+
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyParsed)}}
+
+	blockedResp, err := client.Get("http://nebula.internal/secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockedBody, _ := io.ReadAll(blockedResp.Body)
+	_ = blockedResp.Body.Close()
+	if blockedResp.StatusCode != http.StatusForbidden || strings.Contains(string(blockedBody), "10.213.42.9") {
+		t.Fatalf("expected 403 without leaked resolved IP, got %d body=%q", blockedResp.StatusCode, string(blockedBody))
+	}
+}

@@ -570,9 +570,9 @@ func (h *Hub) recordSessionEventAndWatchesLocked(
 	var eventID int64
 	var err error
 	switch {
-	case eventKind == EventProgressUpdate:
-		// Progress updates stay on sessions.live_progress_json without bloating session_events.
-	case eventKind != "":
+	case eventKind == EventProgressUpdate && !stateChanged:
+		// Progress updates without a state transition stay on sessions.live_progress_json without bloating session_events.
+	case eventKind != "" && eventKind != EventProgressUpdate:
 		evSum := buildEventSummary(NodeEventPush{EventKind: eventKind, Summary: eventSummary}, sess)
 		if eventID, err = h.appendEventLocked(tx, row.sessionID, eventKind, evSum, eventPayload, nowISO); err != nil {
 			return nil, nil, err

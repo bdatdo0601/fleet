@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
@@ -926,8 +927,17 @@ func (e *Engine) dispatchExternalMCPTool(ctx context.Context, name string, args 
 	return res, err
 }
 
+func isUntrustedEventSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "event", "event_batch", "event_digest":
+		return true
+	default:
+		return false
+	}
+}
+
 func isUntrustedEventTurn(tctx *toolExecContext) bool {
-	return tctx != nil && (tctx.Source == "event" || tctx.Source == "event_batch")
+	return tctx != nil && isUntrustedEventSource(tctx.Source)
 }
 
 func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
@@ -1804,7 +1814,7 @@ func (e *Engine) buildRenderCardPayload(args map[string]any) (WidgetPayload, err
 	data := args["data"]
 	switch kind {
 	case "a2ui":
-		return buildRenderA2UIPayload(args)
+		return wrapUIDSLResult(uidsl.BuildRenderA2UIPayload(args))
 	case "choices":
 		norm, err := normalizeChoicesCardData(data)
 		if err != nil {
@@ -1860,17 +1870,17 @@ func (e *Engine) dispatchUITool(ctx context.Context, name string, args map[strin
 	)
 	switch name {
 	case "ask_form":
-		wp, err = buildAskFormPayload(args)
+		wp, err = wrapUIDSLResult(uidsl.BuildAskFormPayload(args))
 	case "render_table":
-		wp, err = buildRenderTablePayload(args)
+		wp, err = wrapUIDSLResult(uidsl.BuildRenderTablePayload(args))
 	case "render_dashboard":
-		wp, err = buildRenderDashboardPayload(args)
+		wp, err = wrapUIDSLResult(uidsl.BuildRenderDashboardPayload(args))
 	case "render_ui":
 		wp, err = e.execRenderUITool(ctx, args, tctx)
 	case "render_card":
 		wp, err = e.buildRenderCardPayload(args)
 	case "render_a2ui":
-		wp, err = buildRenderA2UIPayload(args)
+		wp, err = wrapUIDSLResult(uidsl.BuildRenderA2UIPayload(args))
 	default:
 		wp, err = buildRenderWidgetPayload(args)
 	}

@@ -1,49 +1,49 @@
 :root {
   color-scheme: light dark;
-  --bg: #c5cdde;
-  --surface: #fafafa;
-  --surface-alt: #eeeeff;
-  --border: #9bb0bf;
-  --border-strong: #7394a4;
-  --border-subtle: rgba(115, 148, 164, 0.34);
+  --bg: light-dark(#c5cdde, #292029);
+  --surface: light-dark(#fafafa, #352d35);
+  --surface-alt: light-dark(#eeeeff, #413941);
+  --border: light-dark(#9bb0bf, #525252);
+  --border-strong: light-dark(#7394a4, #6b5e6b);
+  --border-subtle: light-dark(rgba(115, 148, 164, 0.34), rgba(166, 150, 166, 0.24));
   --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
-  --text: #395252;
-  --text-muted: #476363;
-  --text-soft: #547075;
-  --accent: #e65239;
-  --accent-hover: #cc4129;
+  --text: light-dark(#395252, #fafafa);
+  --text-muted: light-dark(#476363, #d4c8d4);
+  --text-soft: light-dark(#547075, #a696a6);
+  --accent: light-dark(#e65239, #bd527b);
+  --accent-hover: light-dark(#cc4129, #a64268);
   --accent-fg: #fafafa;
-  --accent-soft: rgba(230, 82, 57, 0.14);
-  --accent-text: #c43d26;
-  --secondary: #7b8bac;
-  --ok: #41835a;
-  --ok-bg: rgba(90, 180, 106, 0.22);
-  --ok-text: #255a39;
-  --warn: #d97706;
-  --warn-bg: rgba(247, 201, 74, 0.28);
-  --warn-text: #854d0e;
-  --danger-bg: rgba(201, 50, 43, 0.16);
-  --danger-text: #9e241c;
-  --danger: #c9322b;
-  --danger-hover: #a8241e;
+  --accent-soft: light-dark(rgba(230, 82, 57, 0.14), rgba(189, 82, 123, 0.20));
+  --accent-text: light-dark(#c43d26, #e588ac);
+  --secondary: light-dark(#7b8bac, #395a9c);
+  --ok: light-dark(#41835a, #19994f);
+  --ok-bg: light-dark(rgba(90, 180, 106, 0.22), rgba(25, 153, 79, 0.20));
+  --ok-text: light-dark(#255a39, #5ee092);
+  --warn: light-dark(#d97706, #f7c94a);
+  --warn-bg: light-dark(rgba(247, 201, 74, 0.28), rgba(247, 201, 74, 0.18));
+  --warn-text: light-dark(#854d0e, #f7c94a);
+  --danger-bg: light-dark(rgba(201, 50, 43, 0.16), rgba(233, 61, 61, 0.20));
+  --danger-text: light-dark(#9e241c, #ff8a8a);
+  --danger: light-dark(#c9322b, #e93d3d);
+  --danger-hover: light-dark(#a8241e, #cc2c2c);
   --danger-fg: #fafafa;
-  --neutral-bg: #d7deeb;
-  --neutral-text: #395252;
-  --code-bg: #eeeeff;
-  --bubble-user-bg: #e65239;
-  --bubble-user-text: #ffffff;
-  --bubble-user-muted: rgba(255, 255, 255, 0.82);
-  --bubble-assistant-bg: #fafafa;
-  --bubble-assistant-text: #395252;
+  --neutral-bg: light-dark(#d7deeb, #413941);
+  --neutral-text: light-dark(#395252, #d4c8d4);
+  --code-bg: light-dark(#eeeeff, #201820);
+  --bubble-user-bg: light-dark(#e65239, #8b2962);
+  --bubble-user-text: light-dark(#ffffff, #fafafa);
+  --bubble-user-muted: light-dark(rgba(255, 255, 255, 0.82), rgba(250, 250, 250, 0.78));
+  --bubble-assistant-bg: light-dark(#fafafa, #413941);
+  --bubble-assistant-text: light-dark(#395252, #fafafa);
   --bubble-shadow: 0 1px 3px rgba(57, 82, 82, 0.16);
-  --toast-bg: #fafafa;
-  --toast-border: #7394a4;
-  --toast-ok-bg: #edf8ef;
-  --toast-ok-border: #5ab46a;
-  --toast-warn-bg: #fdf6dc;
-  --toast-warn-border: #e5b73b;
-  --toast-error-bg: #fdeceb;
-  --toast-error-border: #e65239;
+  --toast-bg: light-dark(#fafafa, #413941);
+  --toast-border: light-dark(#7394a4, #6b5e6b);
+  --toast-ok-bg: light-dark(#edf8ef, #1b3025);
+  --toast-ok-border: light-dark(#5ab46a, #19994f);
+  --toast-warn-bg: light-dark(#fdf6dc, #352d19);
+  --toast-warn-border: light-dark(#e5b73b, #f7c94a);
+  --toast-error-bg: light-dark(#fdeceb, #3b1c22);
+  --toast-error-border: light-dark(#e65239, #e93d3d);
   --shadow: 0 10px 25px rgba(57, 82, 82, 0.18);
   --shadow-sm: 0 1px 2px rgba(57, 82, 82, 0.08), 0 4px 12px rgba(57, 82, 82, 0.07);
   --shadow-md: 0 4px 14px rgba(57, 82, 82, 0.12), 0 1px 3px rgba(57, 82, 82, 0.08);
@@ -51,112 +51,38 @@
   --focus-ring: 0 0 0 3px var(--accent-soft);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: "Inconsolata", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --z-sticky: 25;
+  --z-nav: 30;
+  --z-floating: 35;
+  --z-popover: 40;
+  --z-overlay: 50;
+  --z-drawer-backdrop: 55;
+  --z-drawer: 60;
+  --z-toast: 80;
+  --z-skip: 100;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #292029;
-    --surface: #352d35;
-    --surface-alt: #413941;
-    --border: #525252;
-    --border-strong: #6b5e6b;
-    --border-subtle: rgba(166, 150, 166, 0.24);
-    --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
-    --text: #fafafa;
-    --text-muted: #d4c8d4;
-    --text-soft: #a696a6;
-    --accent: #bd527b;
-    --accent-hover: #a64268;
-    --accent-fg: #fafafa;
-    --accent-soft: rgba(189, 82, 123, 0.20);
-    --accent-text: #e588ac;
-    --secondary: #395a9c;
-    --ok: #19994f;
-    --ok-bg: rgba(25, 153, 79, 0.20);
-    --ok-text: #5ee092;
-    --warn: #f7c94a;
-    --warn-bg: rgba(247, 201, 74, 0.18);
-    --warn-text: #f7c94a;
-    --danger-bg: rgba(233, 61, 61, 0.20);
-    --danger-text: #ff8a8a;
-    --danger: #e93d3d;
-    --danger-hover: #cc2c2c;
-    --danger-fg: #fafafa;
-    --neutral-bg: #413941;
-    --neutral-text: #d4c8d4;
-    --code-bg: #201820;
-    --bubble-user-bg: #8b2962;
-    --bubble-user-text: #fafafa;
-    --bubble-user-muted: rgba(250, 250, 250, 0.78);
-    --bubble-assistant-bg: #413941;
-    --bubble-assistant-text: #fafafa;
     --bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-    --toast-bg: #413941;
-    --toast-border: #6b5e6b;
-    --toast-ok-bg: #1b3025;
-    --toast-ok-border: #19994f;
-    --toast-warn-bg: #352d19;
-    --toast-warn-border: #f7c94a;
-    --toast-error-bg: #3b1c22;
-    --toast-error-border: #e93d3d;
     --shadow: 0 16px 36px rgba(15, 8, 15, 0.55);
     --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24), 0 8px 20px rgba(0, 0, 0, 0.16);
     --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
     --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
-    --focus-ring: 0 0 0 3px var(--accent-soft);
   }
 }
 
 :root[data-theme="dark"] {
-  --bg: #292029;
-  --surface: #352d35;
-  --surface-alt: #413941;
-  --border: #525252;
-  --border-strong: #6b5e6b;
-  --border-subtle: rgba(166, 150, 166, 0.24);
-  --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
-  --text: #fafafa;
-  --text-muted: #d4c8d4;
-  --text-soft: #a696a6;
-  --accent: #bd527b;
-  --accent-hover: #a64268;
-  --accent-fg: #fafafa;
-  --accent-soft: rgba(189, 82, 123, 0.20);
-  --accent-text: #e588ac;
-  --secondary: #395a9c;
-  --ok: #19994f;
-  --ok-bg: rgba(25, 153, 79, 0.20);
-  --ok-text: #5ee092;
-  --warn: #f7c94a;
-  --warn-bg: rgba(247, 201, 74, 0.18);
-  --warn-text: #f7c94a;
-  --danger-bg: rgba(233, 61, 61, 0.20);
-  --danger-text: #ff8a8a;
-  --danger: #e93d3d;
-  --danger-hover: #cc2c2c;
-  --danger-fg: #fafafa;
-  --neutral-bg: #413941;
-  --neutral-text: #d4c8d4;
-  --code-bg: #201820;
-  --bubble-user-bg: #8b2962;
-  --bubble-user-text: #fafafa;
-  --bubble-user-muted: rgba(250, 250, 250, 0.78);
-  --bubble-assistant-bg: #413941;
-  --bubble-assistant-text: #fafafa;
+  color-scheme: dark;
   --bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-  --toast-bg: #413941;
-  --toast-border: #6b5e6b;
-  --toast-ok-bg: #1b3025;
-  --toast-ok-border: #19994f;
-  --toast-warn-bg: #352d19;
-  --toast-warn-border: #f7c94a;
-  --toast-error-bg: #3b1c22;
-  --toast-error-border: #e93d3d;
   --shadow: 0 16px 36px rgba(15, 8, 15, 0.55);
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24), 0 8px 20px rgba(0, 0, 0, 0.16);
   --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
   --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
-  --focus-ring: 0 0 0 3px var(--accent-soft);
 }
 
 *, *::before, *::after {
@@ -194,7 +120,7 @@ a:hover {
   position: fixed;
   left: -9999px;
   top: 8px;
-  z-index: 100;
+  z-index: var(--z-skip);
   padding: 8px 12px;
   border-radius: 6px;
   background: var(--accent);
@@ -232,7 +158,7 @@ a:hover {
 .topbar {
   position: sticky;
   top: 0;
-  z-index: 25;
+  z-index: var(--z-sticky);
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
@@ -267,7 +193,7 @@ a:hover {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  z-index: 35;
+  z-index: var(--z-floating);
   width: 260px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -1054,7 +980,7 @@ tr.row-clickable:hover td {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: var(--z-overlay);
   background: rgba(20, 14, 20, 0.56);
   backdrop-filter: blur(4px);
   display: flex;
@@ -1117,7 +1043,7 @@ tr.row-clickable:hover td {
   position: fixed;
   right: 16px;
   bottom: 16px;
-  z-index: 80;
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1336,7 +1262,7 @@ tr.row-clickable:hover td {
     left: 0;
     right: 0;
     width: auto;
-    z-index: 30;
+    z-index: var(--z-nav);
     background: var(--surface);
     border: none;
     border-radius: 0;
@@ -1370,7 +1296,7 @@ tr.row-clickable:hover td {
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 30;
+    z-index: var(--z-nav);
     display: flex;
     align-items: stretch;
     justify-content: space-around;
@@ -1676,7 +1602,7 @@ tr.row-clickable:hover td {
 .nav-drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: var(--z-drawer);
   background: rgba(20, 14, 20, 0.62);
   display: flex;
   justify-content: flex-start;
@@ -1796,7 +1722,7 @@ html.view-chat .main-content {
 
 .chat-topbar {
   position: relative;
-  z-index: 25;
+  z-index: var(--z-sticky);
   flex: 0 0 auto;
   display: flex;
   flex-wrap: nowrap;
@@ -1955,7 +1881,7 @@ html.view-chat .main-content {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  z-index: 50;
+  z-index: var(--z-overlay);
   width: min(260px, calc(100vw - 20px));
   padding: 8px;
   border-radius: 10px;
@@ -2099,7 +2025,7 @@ html.view-chat .main-content {
 }
 
 .chat-msg:has(.topic-popover) {
-  z-index: 30;
+  z-index: var(--z-nav);
 }
 
 .chat-msg-first:not(:first-child) {
@@ -2748,6 +2674,37 @@ html.view-chat .main-content {
   border: 0;
   border-radius: 8px;
   background: transparent;
+}
+
+.gen-widget-confirm-slot {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
+}
+
+.gen-widget-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gen-widget-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.gen-widget-confirm-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
 }
 
 .gen-mini-row {
@@ -4431,7 +4388,7 @@ html.view-chat .toast-container {
   position: absolute;
   top: 24px;
   left: 0;
-  z-index: 40;
+  z-index: var(--z-popover);
   min-width: 180px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -4502,7 +4459,7 @@ html.view-chat .toast-container {
   border-radius: 10px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
   padding: 4px;
-  z-index: 50;
+  z-index: var(--z-overlay);
 }
 
 .topic-ac-divider {
@@ -4543,7 +4500,7 @@ html.view-chat .toast-container {
   position: absolute;
   inset: 0;
   background: rgba(0, 0, 0, 0.25);
-  z-index: 55;
+  z-index: var(--z-drawer-backdrop);
 }
 
 .topics-drawer {
@@ -4555,7 +4512,7 @@ html.view-chat .toast-container {
   background: var(--surface);
   border-left: 1px solid var(--border-strong);
   box-shadow: -8px 0 28px rgba(0, 0, 0, 0.2);
-  z-index: 60;
+  z-index: var(--z-drawer);
   display: flex;
   flex-direction: column;
   visibility: hidden;
@@ -6680,7 +6637,7 @@ textarea.session-reply-input,
   position: fixed;
   right: 0;
   bottom: 96px;
-  z-index: 35;
+  z-index: var(--z-floating);
   display: inline-flex;
   align-items: center;
   gap: 5px;

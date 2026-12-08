@@ -744,17 +744,16 @@ func formatEventContextNote(batch []events.Event, ruleTitle string) string {
 	if len(batch) == 0 {
 		return ""
 	}
-	var b strings.Builder
+	header := "**Matched Event Update**\n"
 	if ruleTitle != "" {
-		fmt.Fprintf(&b, "**Event Context** _(rule: %s)_\n", ruleTitle)
-	} else {
-		b.WriteString("**Matched Event Update**\n")
+		header = fmt.Sprintf("**Event Context** _(rule: %s)_\n", ruleTitle)
 	}
+	var lines strings.Builder
 	for _, ev := range batch[:min(len(batch), 4)] {
-		b.WriteString(formatSingleEventContextLine(ev))
-		b.WriteByte('\n')
+		lines.WriteString(formatSingleEventContextLine(ev))
+		lines.WriteByte('\n')
 	}
-	return strings.TrimSpace(b.String())
+	return header + wrapUntrustedEventData(strings.TrimSpace(lines.String()))
 }
 
 func formatEventResolveNote(batch []events.Event, ruleTitle string) string {
@@ -766,11 +765,12 @@ func formatEventResolveNote(batch []events.Event, ruleTitle string) string {
 	if strings.HasPrefix(strings.ToLower(last.Type), "agent.") && !eventOriginTrusted(last) {
 		label = cmp.Or(strVal(last.Payload["session_id"]), last.Subject, last.Type)
 	}
-	note := fmt.Sprintf("Auto-resolved from `%s` (`%s`): %s", last.Type, label, truncateText(cmp.Or(last.Summary, last.Title, "completed"), 160))
+	body := fmt.Sprintf("`%s` (`%s`): %s", last.Type, label, truncateText(cmp.Or(last.Summary, last.Title, "completed"), 160))
+	header := "Auto-resolved from matched event"
 	if ruleTitle != "" {
-		note += fmt.Sprintf(" _(rule: %s)_", ruleTitle)
+		header += fmt.Sprintf(" _(rule: %s)_", ruleTitle)
 	}
-	return note
+	return header + ":\n" + wrapUntrustedEventData(body)
 }
 
 func (e *Engine) prepareTriageTopicState(batch []events.Event, state map[string]any) (*Topic, map[string]Topic, map[string]string) {
@@ -1241,10 +1241,13 @@ func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) strin
 	var b strings.Builder
 	if len(openOpsTopics) > 0 {
 		fmt.Fprintf(&b, "## Open Unacted #fleet-ops Items (%d awaiting your action)\n", len(openOpsTopics))
+		var opsBuf strings.Builder
 		for _, t := range openOpsTopics {
 			summary := truncateText(cmp.Or(t.Summary, t.Title), 140)
-			fmt.Fprintf(&b, "- $%s (%s, updated %s): %s\n", t.Slug, t.Title, t.UpdatedAt, summary)
+			fmt.Fprintf(&opsBuf, "- $%s (%s, updated %s): %s\n", t.Slug, t.Title, t.UpdatedAt, summary)
 		}
+		b.WriteString(wrapUntrustedEventData(strings.TrimSpace(opsBuf.String())))
+		b.WriteByte('\n')
 	}
 	if len(noteworthy) > 0 {
 		var types []string
@@ -1259,9 +1262,12 @@ func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) strin
 		}
 		b.WriteString(strings.Join(parts, ", ") + "\n")
 		b.WriteString("Highlights:\n")
+		var hlBuf strings.Builder
 		for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
-			fmt.Fprintf(&b, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
+			fmt.Fprintf(&hlBuf, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
 		}
+		b.WriteString(wrapUntrustedEventData(strings.TrimSpace(hlBuf.String())))
+		b.WriteByte('\n')
 	}
 	b.WriteString("Produce a `#briefing` digest (1-line summary + max 8 single-line bullets, omit empty sections). ")
 	b.WriteString("If open unacted `#fleet-ops` items or new actionable events need user action, group them under `Needs your attention` and attach `render_card` (`choices`) with concrete next steps. ")

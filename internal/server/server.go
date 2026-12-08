@@ -2,6 +2,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -55,11 +56,11 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_, _ = w.Write(data)
 }
 
-func readJSONBody(r *http.Request, dst any) error {
-	return readJSONBodyLimit(r, dst, MaxBody)
+func readJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	return readJSONBodyLimit(w, r, dst, MaxBody)
 }
 
-func readJSONBodyLimit(r *http.Request, dst any, maxBytes int64) error {
+func readJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
 		mediaType, _, err := mime.ParseMediaType(ct)
 		if err != nil || !strings.EqualFold(mediaType, "application/json") {
@@ -69,12 +70,17 @@ func readJSONBodyLimit(r *http.Request, dst any, maxBytes int64) error {
 	if r.ContentLength > maxBytes {
 		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil {
-		return &core.FleetError{Msg: "failed to read body", Status: http.StatusBadRequest}
-	}
-	if int64(len(data)) > maxBytes {
-		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
+	var data []byte
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		var err error
+		data, err = io.ReadAll(r.Body)
+		if err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
+			}
+			return &core.FleetError{Msg: "failed to read body", Status: http.StatusBadRequest}
+		}
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
 		data = []byte("{}")
@@ -160,7 +166,7 @@ func allowedRequestHost(rawHost string, fleet *core.Fleet) bool {
 	return false
 }
 
-func checkBrowserOrigin(r *http.Request, fleet *core.Fleet) error {
+func checkBrowserOrigin(r *http.Request, fleet *core.Fleet, viaEdge bool) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
 			return &core.FleetError{Msg: "cross-site request blocked", Status: http.StatusForbidden}
@@ -169,7 +175,7 @@ func checkBrowserOrigin(r *http.Request, fleet *core.Fleet) error {
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
 		wantScheme := "http"
-		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		if r.TLS != nil || (viaEdge && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")) {
 			wantScheme = "https"
 		}
 		if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, wantScheme) || !strings.EqualFold(u.Host, r.Host) {
@@ -249,6 +255,31 @@ func isBootstrapMeshRoute(r *http.Request) bool {
 	return r.Method == http.MethodGet && (r.URL.Path == "/v1/sync" || r.URL.Path == "/v1/binary")
 }
 
+func redactedRequestURI(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.RawQuery == "" {
+		return u.RequestURI()
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return cmp.Or(u.EscapedPath(), "/") + "?REDACTED"
+	}
+	changed := false
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "code", "state", "token", "access_token":
+			q.Set(k, "REDACTED")
+			changed = true
+		}
+	}
+	if !changed {
+		return u.RequestURI()
+	}
+	return cmp.Or(u.EscapedPath(), "/") + "?" + q.Encode()
+}
+
 func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
 	httpsReady := httpsReadyChecker(fleet)
 	return func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
@@ -263,7 +294,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				return
 			}
 			if !quiet {
-				_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", peerIP, r.Method, r.URL.RequestURI())
+				_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", peerIP, r.Method, redactedRequestURI(r.URL))
 			}
 			caller, err := fleet.Identify(peerIP)
 			if err != nil {
@@ -286,7 +317,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("%s is not an admin device", caller.Name)})
 				return
 			}
-			if err := checkBrowserOrigin(r, fleet); err != nil {
+			if err := checkBrowserOrigin(r, fleet, viaEdge); err != nil {
 				handleError(w, r, err, quiet)
 				return
 			}
@@ -316,7 +347,7 @@ func registerDeviceRoutes(
 	}))
 	mux.HandleFunc("POST /v1/approve", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req core.ApproveOpts
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.Approve(req)
@@ -330,7 +361,7 @@ func registerDeviceRoutes(
 		var req struct {
 			Name string `json:"name"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		if err := fleet.Revoke(req.Name); err != nil {
@@ -345,7 +376,7 @@ func registerDeviceRoutes(
 			Group      string `json:"group"`
 			Passphrase string `json:"passphrase"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		res, err := fleet.SetGroup(req.Name, req.Group, req.Passphrase)
@@ -360,7 +391,7 @@ func registerDeviceRoutes(
 			Name    string `json:"name"`
 			Profile string `json:"profile"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		dev, err := fleet.SetProfile(req.Name, req.Profile)
@@ -452,7 +483,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 
 func handleUsagePost(w http.ResponseWriter, r *http.Request, fleet *core.Fleet, caller *registry.Device) error {
 	var raw json.RawMessage
-	if err := readJSONBody(r, &raw); err != nil {
+	if err := readJSONBody(w, r, &raw); err != nil {
 		return err
 	}
 	var batch struct {

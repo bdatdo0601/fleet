@@ -453,7 +453,7 @@ func (b *codeToolBridge) prepareDurableBridgedCall(canonicalName, argsJSON strin
 		return seq, stepKey, decodeCodeToolOutputValue(cached.Shaped), nil, true
 	}
 	if intentBytes, mErr := json.Marshal(codeCallIntentPayload{ToolName: canonicalName, Arguments: argsJSON}); mErr == nil {
-		_ = b.eng.store.RecordRunStep(RunStep{
+		b.eng.warnErr("record code call intent failed", b.eng.store.RecordRunStep(RunStep{
 			RunID:          b.tctx.RunID,
 			Round:          b.tctx.RunRound,
 			Seq:            seq,
@@ -463,7 +463,7 @@ func (b *codeToolBridge) prepareDurableBridgedCall(canonicalName, argsJSON strin
 			ReplayPolicy:   toolReplayPolicy(canonicalName, argsJSON),
 			PayloadJSON:    string(intentBytes),
 			IdempotencyKey: fmt.Sprintf("%s:%d:%s", b.tctx.RunID, b.tctx.RunRound, stepKey),
-		})
+		}), "run_id", b.tctx.RunID, "call_id", stepKey)
 	}
 	return seq, stepKey, nil, nil, false
 }
@@ -544,7 +544,7 @@ func (b *codeToolBridge) persistCodeCallResult(seq int, stepKey, toolName, argsJ
 	if err != nil {
 		return
 	}
-	_ = b.eng.store.RecordRunStep(RunStep{
+	b.eng.warnErr("record code call result failed", b.eng.store.RecordRunStep(RunStep{
 		RunID:          b.tctx.RunID,
 		Round:          b.tctx.RunRound,
 		Seq:            seq,
@@ -554,7 +554,7 @@ func (b *codeToolBridge) persistCodeCallResult(seq int, stepKey, toolName, argsJ
 		ReplayPolicy:   toolReplayPolicy(toolName, argsJSON),
 		PayloadJSON:    string(raw),
 		IdempotencyKey: fmt.Sprintf("%s:%d:%s", b.tctx.RunID, b.tctx.RunRound, stepKey),
-	})
+	}), "run_id", b.tctx.RunID, "call_id", stepKey)
 }
 
 func decodeCodeToolOutputValue(shaped string) any {
@@ -761,7 +761,7 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 	curApr := aprErr
 	for range maxMCPElicitationAutoRound {
 		liveCfg := b.eng.Config()
-		if b.eng.canAutoApprovePendingChallenge(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
+		if !isUntrustedEventTurn(localCtx) && b.eng.canAutoApprovePendingChallenge(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source)) {
 			autoCtx := *localCtx
 			autoCtx.Config = liveCfg
 			autoCtx.BypassHITL = true
@@ -910,7 +910,7 @@ func (b *codeToolBridge) executeApprovedChallenge(
 	}, &approvedCtx)
 	if err != nil {
 		if apr.ID != "" {
-			_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+			b.eng.warnErr("set code approval failed result failed", b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error()), "approval_id", apr.ID)
 		}
 		return "", nil, &codeBridgeErr{
 			status:     http.StatusBadRequest,
@@ -920,7 +920,7 @@ func (b *codeToolBridge) executeApprovedChallenge(
 		}
 	}
 	if apr.ID != "" {
-		_ = b.eng.store.SetApprovalResult(apr.ID, "executed", res)
+		b.eng.warnErr("set code approval executed result failed", b.eng.store.SetApprovalResult(apr.ID, "executed", res), "approval_id", apr.ID)
 	}
 	if apr.ServerName != "" {
 		b.eng.activateMCPServers(b.tctx.ChannelID, b.tctx.TopicID, []string{apr.ServerName})
@@ -931,7 +931,7 @@ func (b *codeToolBridge) executeApprovedChallenge(
 func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr Approval, dec codeApprovalDecision) (string, *approvalRequiredError, *codeBridgeErr) {
 	if b.eng.mcp == nil {
 		err := errors.New("MCP manager unavailable")
-		_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+		b.eng.warnErr("set code elicitation failed result failed", b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error()), "approval_id", apr.ID)
 		return "", nil, &codeBridgeErr{status: http.StatusServiceUnavailable, code: "tool_error", approvalID: apr.ID, message: err.Error()}
 	}
 	var challenge MCPElicitationChallenge
@@ -942,7 +942,7 @@ func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr 
 		rawCh, mErr := json.Marshal(eligErr.Challenge)
 		if mErr == nil {
 			if apr.ID != "" {
-				_ = b.eng.store.SetApprovalResult(apr.ID, "executed", "chained confirmation")
+				b.eng.warnErr("set code elicitation chained result failed", b.eng.store.SetApprovalResult(apr.ID, "executed", "chained confirmation"), "approval_id", apr.ID)
 			}
 			return "", &approvalRequiredError{
 				ToolName:   MCPElicitationApprovalTool,
@@ -955,14 +955,14 @@ func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr 
 	}
 	if err != nil {
 		if apr.ID != "" {
-			_ = b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error())
+			b.eng.warnErr("set code elicitation failed result failed", b.eng.store.SetApprovalResult(apr.ID, "failed", err.Error()), "approval_id", apr.ID)
 		}
 		return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "tool_error", approvalID: apr.ID, message: err.Error()}
 	}
 	resJSON, _ := json.Marshal(res)
 	resStr := string(resJSON)
 	if apr.ID != "" {
-		_ = b.eng.store.SetApprovalResult(apr.ID, "executed", resStr)
+		b.eng.warnErr("set code elicitation executed result failed", b.eng.store.SetApprovalResult(apr.ID, "executed", resStr), "approval_id", apr.ID)
 	}
 	if apr.ServerName != "" {
 		b.eng.activateMCPServers(b.tctx.ChannelID, b.tctx.TopicID, []string{apr.ServerName})
@@ -1049,9 +1049,30 @@ func readCodeResultFile(workDir string, extraEnv []string) (hasResult bool, resu
 	if containerPath == "" {
 		return false, nil
 	}
-	rel := strings.TrimPrefix(containerPath, "/work/")
-	raw, err := os.ReadFile(filepath.Join(workDir, rel))
+	rel, err := cleanWorkRelPath(containerPath)
+	if err != nil || rel == "." {
+		return false, nil
+	}
+	rootDir := workDir
+	if realWork, rErr := filepath.EvalSymlinks(rootDir); rErr == nil {
+		rootDir = realWork
+	}
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
+		return false, nil
+	}
+	defer func() { _ = root.Close() }()
+	fi, err := root.Lstat(rel)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return false, nil
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return false, nil
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBridgeRequestBytes+1))
+	if err != nil || len(raw) > maxBridgeRequestBytes {
 		return false, nil
 	}
 	var env struct {

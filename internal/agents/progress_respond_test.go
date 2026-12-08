@@ -68,6 +68,18 @@ func TestLiveProgressMigrationZeroEventBloatAndRespondCapability(t *testing.T) {
 
 	caps := ComputeEffectiveCapabilities(ProfileFor("codex", BackendRex), true, "")
 	if _, err := h.ApplyNodeEvent("laptop", NodeEventPush{
+		EventKind: EventStateUpdate,
+		Session: SessionSnapshot{
+			Harness:      "codex",
+			Backend:      BackendRex,
+			RawID:        "cdx-1",
+			State:        "working",
+			Capabilities: caps,
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeEvent seed working failed: %v", err)
+	}
+	if _, err := h.ApplyNodeEvent("laptop", NodeEventPush{
 		EventKind: EventProgressUpdate,
 		Summary:   "Editing driver",
 		Session: SessionSnapshot{
@@ -88,8 +100,8 @@ func TestLiveProgressMigrationZeroEventBloatAndRespondCapability(t *testing.T) {
 	mu.Lock()
 	cbCount := len(progressCallbacks)
 	mu.Unlock()
-	if cbCount != 1 {
-		t.Fatalf("expected 1 SetOnProgress callback, got %d", cbCount)
+	if cbCount != 2 {
+		t.Fatalf("expected 2 SetOnProgress callbacks, got %d", cbCount)
 	}
 
 	detail, err := h.GetSessionDetail("laptop:codex:cdx-1", 30)
@@ -99,8 +111,8 @@ func TestLiveProgressMigrationZeroEventBloatAndRespondCapability(t *testing.T) {
 	if detail.LiveProgress == nil || detail.LiveProgress.Phase != "Editing driver" {
 		t.Fatalf("expected persisted LiveProgress on session, got %+v", detail.LiveProgress)
 	}
-	if len(detail.Events) != 0 {
-		t.Fatalf("expected progress_update NOT to insert into session_events, got %+v", detail.Events)
+	if len(detail.Events) != 1 || detail.Events[0].Kind != EventStateUpdate {
+		t.Fatalf("expected progress_update NOT to insert extra event into session_events, got %+v", detail.Events)
 	}
 
 	// EvaluateRespondPendingCapability enforces waiting state & matching action_id.

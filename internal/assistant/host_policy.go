@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -17,8 +18,8 @@ func DefaultHostReadCommands() []string {
 	return []string{
 		"ls", "stat", "file", "wc", "head", "tail",
 		"rg", "grep", "find", "git", "which",
-		"uname", "sw_vers", "df", "du", "ps",
-		"brew", "launchctl",
+		"uname", "sw_vers", "df", "du",
+		"brew",
 	}
 }
 
@@ -36,6 +37,7 @@ func hostDeniedPaths(stateRoot string) []string {
 			"assistant.db-shm",
 			"assistant.db-journal",
 			"assistant.json",
+			"proxy.json",
 			"edge.token",
 			"agents.json",
 			"slacker.json",
@@ -139,6 +141,10 @@ func isPathEqualOrUnder(candidate, root string) bool {
 	if candidate == "" || root == "" {
 		return false
 	}
+	if runtime.GOOS == "darwin" {
+		candidate = strings.ToLower(candidate)
+		root = strings.ToLower(root)
+	}
 	if candidate == root {
 		return true
 	}
@@ -231,8 +237,6 @@ func isSafeReadOnlyArgv(argv, configuredAllowed []string) bool {
 		return isSafeReadOnlyGitArgs(rest)
 	case "brew":
 		return isSafeReadOnlyBrewArgs(rest)
-	case "launchctl":
-		return isSafeReadOnlyLaunchctlArgs(rest)
 	case "find":
 		return isSafeReadOnlyFindArgs(rest)
 	case "rg":
@@ -348,13 +352,6 @@ func isSafeReadOnlyBrewArgs(args []string) bool {
 	default:
 		return false
 	}
-}
-
-func isSafeReadOnlyLaunchctlArgs(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	return args[0] == "list" || args[0] == "print"
 }
 
 func isSafeReadOnlyFindArgs(args []string) bool {

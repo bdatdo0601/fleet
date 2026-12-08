@@ -60,6 +60,9 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
 	if key == "" {
 		return nil, errors.New("missing Sec-WebSocket-Key")
 	}
+	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) != "13" {
+		return nil, errors.New("unsupported Sec-WebSocket-Version")
+	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		return nil, errors.New("response writer does not support hijacking")
@@ -225,6 +228,9 @@ func (c *WSConn) WritePing(data []byte) error {
 }
 
 func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
+	if (opcode&0x08) != 0 && len(payload) > 125 {
+		return fmt.Errorf("control frame too large: %d", len(payload))
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -248,30 +254,28 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
 		hdrLen = 10
 	}
-	outPayload := payload
+	var mask [4]byte
 	if !c.serverMode {
-		var mask [4]byte
 		if _, err := rand.Read(mask[:]); err != nil {
 			return err
 		}
 		copy(hdr[hdrLen:hdrLen+4], mask[:])
 		hdrLen += 4
-		masked := make([]byte, n)
-		for i := range n {
-			masked[i] = payload[i] ^ mask[i%4]
+	}
+	frame := make([]byte, hdrLen+n)
+	copy(frame[:hdrLen], hdr[:hdrLen])
+	if n > 0 {
+		dst := frame[hdrLen:]
+		copy(dst, payload)
+		if !c.serverMode {
+			for i := range dst {
+				dst[i] ^= mask[i%4]
+			}
 		}
-		outPayload = masked
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-	if _, err := c.conn.Write(hdr[:hdrLen]); err != nil {
-		return err
-	}
-	if n > 0 {
-		if _, err := c.conn.Write(outPayload); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := c.conn.Write(frame)
+	return err
 }
 
 // ReadText reads the next complete text message, answering pings transparently.
@@ -334,6 +338,18 @@ func (c *WSConn) readFrame() (bool, byte, []byte, error) {
 	opcode := b2[0] & 0x0f
 	masked := (b2[1] & 0x80) != 0
 	length := uint64(b2[1] & 0x7f)
+
+	if c.serverMode && !masked {
+		return false, 0, nil, errors.New("unmasked client frame")
+	}
+	if (opcode & 0x08) != 0 {
+		if !fin {
+			return false, 0, nil, errors.New("fragmented control frame")
+		}
+		if length > 125 {
+			return false, 0, nil, fmt.Errorf("control frame too large: %d", length)
+		}
+	}
 
 	switch length {
 	case 126:

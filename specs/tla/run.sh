@@ -12,8 +12,14 @@ cd "$(dirname "$0")" || exit 1
 ES=${EVERYSTATE:-everystate}
 mkdir -p results
 
-configs=${*:-$(ls ./*.cfg | sed 's|^\./||; s|\.cfg$||')}
-for cfg in $configs; do
+if [ "$#" -eq 0 ]; then
+	for path in ./*.cfg; do
+		[ -e "$path" ] || continue
+		cfg=${path#./}
+		set -- "$@" "${cfg%.cfg}"
+	done
+fi
+for cfg in "$@"; do
 	spec=${cfg%%_*}
 	"$ES" -workers auto -config "$cfg.cfg" "$spec.tla" >"results/$cfg.txt" 2>&1
 	code=$?

@@ -231,10 +231,8 @@ func (p *EgressProxy) dialVerified(ctx context.Context, _, addr string) (net.Con
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no IP addresses resolved for %q", cleanHost)
 	}
-	for _, ip := range ips {
-		if IsBlockedEgressAddr(ip) {
-			return nil, fmt.Errorf("egress to %q (%s) blocked: private/internal/mesh IP", cleanHost, ip)
-		}
+	if slices.ContainsFunc(ips, IsBlockedEgressAddr) {
+		return nil, fmt.Errorf("egress to %q blocked: private/internal/mesh IP", cleanHost)
 	}
 	p.mu.Lock()
 	p.contacted[strings.ToLower(cleanHost)] = struct{}{}
@@ -253,7 +251,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	upstream, err := p.dialVerified(r.Context(), "tcp", target)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		http.Error(w, sanitizeProxyError(err), http.StatusForbidden)
 		return
 	}
 	hj, ok := w.(http.Hijacker)
@@ -307,18 +305,21 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
+	outReq.Host = outReq.URL.Host
 	stripHopHeaders(outReq.Header)
 	outReq.Header.Del("Proxy-Authorization")
 
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		status := http.StatusBadGateway
+		msg := sanitizeProxyError(err)
 		if errors.Is(err, context.Canceled) {
 			status = http.StatusRequestTimeout
+			msg = "request canceled"
 		} else if strings.Contains(err.Error(), "blocked") || strings.Contains(err.Error(), "allowed_hosts") {
 			status = http.StatusForbidden
 		}
-		http.Error(w, err.Error(), status)
+		http.Error(w, msg, status)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -332,6 +333,20 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	stripHopHeaders(dstHdr)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func sanitizeProxyError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "blocked") || strings.Contains(msg, "allowed_hosts") || strings.Contains(msg, "invalid target address") {
+		return msg
+	}
+	if strings.Contains(msg, "dns lookup failed") || strings.Contains(msg, "no IP addresses resolved") {
+		return "dns lookup failed"
+	}
+	return "upstream connection failed"
 }
 
 func stripHopHeaders(h http.Header) {

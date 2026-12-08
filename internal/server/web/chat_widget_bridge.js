@@ -1,7 +1,46 @@
+import { clear, confirmDialog, el } from "./lib.js";
+
 const MAX_SUBMISSION_CHARS = 3500;
+const PRIVILEGED_WIDGET_DIRECTIVES = new Set(["auto-approve", "autoapprove", "yolo"]);
 
 export function shouldHandleWidgetBridgeMessage(ev) {
   return Boolean(ev && ev.origin === "null" && ev.data && typeof ev.data === "object");
+}
+
+export function shouldHandleWidgetActionMessage(ev) {
+  return Boolean(
+    ev &&
+      ev.data &&
+      ev.data.type === "fleet-widget-action" &&
+      ev.data.action &&
+      ev.origin === "null"
+  );
+}
+
+/**
+ * Classify an action string sent from an interactive widget iframe.
+ * Privileged directives like /auto-approve or /yolo are blocked; other leading slash commands require confirmation.
+ */
+export function classifyWidgetAction(action) {
+  const trimmed = String(action || "").trim();
+  if (!trimmed) {
+    return { kind: "empty" };
+  }
+  const tokens = trimmed.split(/\s+/);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok.startsWith("/")) {
+      break;
+    }
+    const key = tok.slice(1).toLowerCase();
+    if (PRIVILEGED_WIDGET_DIRECTIVES.has(key)) {
+      return { kind: "block", directive: `/${key}` };
+    }
+  }
+  if (trimmed.startsWith("/")) {
+    return { kind: "confirm", action: trimmed };
+  }
+  return { kind: "allow", action: trimmed };
 }
 
 function clampWidgetHeight(raw) {
@@ -81,21 +120,135 @@ function extractUIMessageText(params) {
   return "";
 }
 
+/**
+ * Require explicit parent-side user confirmation before forwarding a sandboxed widget prompt.
+ * Renders an inline confirmation bar in frame._fleetConfirmSlot when available, or falls back to confirmDialog.
+ */
+export function requestWidgetPromptConfirmation(frame, rawText, opts = {}) {
+  const verdict = classifyWidgetAction(rawText);
+  if (verdict.kind === "empty" || verdict.kind === "block") {
+    return Promise.resolve(false);
+  }
+  const promptText = verdict.action;
+  const slot = frame && frame._fleetConfirmSlot;
+  if (!slot) {
+    if (typeof document !== "undefined" && document.getElementById("modal-backdrop")) {
+      return confirmDialog(
+        "Confirm Widget Prompt",
+        `A widget requested sending a message:\n\n${promptText}`,
+        "Send",
+        false,
+      );
+    }
+    return Promise.resolve(false);
+  }
+
+  if (typeof frame._fleetCancelPendingConfirm === "function") {
+    frame._fleetCancelPendingConfirm();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (accepted) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (frame._fleetCancelPendingConfirm === cancelFn) {
+        frame._fleetCancelPendingConfirm = null;
+      }
+      clear(slot);
+      slot.classList.add("hidden");
+      resolve(Boolean(accepted));
+    };
+    const cancelFn = () => finish(false);
+    frame._fleetCancelPendingConfirm = cancelFn;
+
+    const labelText =
+      verdict.kind === "confirm"
+        ? "Widget requests sending a slash command:"
+        : opts.source === "ui/message"
+          ? "Widget requests sending a message:"
+          : "Widget wants to send prompt:";
+
+    clear(slot);
+    slot.classList.remove("hidden");
+    slot.appendChild(
+      el(
+        "div",
+        { className: "gen-widget-confirm", role: "region", "aria-label": "Confirm widget prompt" },
+        el(
+          "div",
+          { className: "gen-widget-confirm-body" },
+          el("span", { className: "small muted", text: labelText }),
+          el("span", { className: "gen-widget-confirm-text mono small", text: truncateText(promptText, 180), title: promptText }),
+        ),
+        el(
+          "div",
+          { className: "actions-row" },
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-primary",
+            text: "Send",
+            onclick: () => finish(true),
+          }),
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-ghost",
+            text: "Dismiss",
+            onclick: () => finish(false),
+          }),
+        ),
+      ),
+    );
+  });
+}
+
+async function gateAndDispatchWidgetPrompt(frame, rawText, source, deps) {
+  const verdict = classifyWidgetAction(rawText);
+  if (verdict.kind === "empty") {
+    return { status: "empty" };
+  }
+  if (verdict.kind === "block") {
+    if (typeof deps.onBlocked === "function") {
+      deps.onBlocked(verdict.directive);
+    }
+    return { status: "blocked", directive: verdict.directive };
+  }
+  const confirmFn = typeof deps.confirmPrompt === "function" ? deps.confirmPrompt : null;
+  if (!confirmFn) {
+    return { status: "unconfirmed" };
+  }
+  const approved = await confirmFn(verdict.action, { source, frame, verdict });
+  if (!approved) {
+    return { status: "dismissed" };
+  }
+  if (typeof deps.handleWidgetAction === "function") {
+    await deps.handleWidgetAction(verdict.action);
+  }
+  return { status: "sent", text: verdict.action };
+}
+
 export async function handleWidgetBridgeMessage(ev, frame, deps = {}) {
   if (!shouldHandleWidgetBridgeMessage(ev) || !frame) {
     return false;
   }
   const data = ev.data;
-  const handleAction = typeof deps.handleWidgetAction === "function" ? deps.handleWidgetAction : null;
   const getTheme = typeof deps.getTheme === "function" ? deps.getTheme : () => "light";
   const onResize = typeof deps.onResize === "function" ? deps.onResize : null;
   const callTool = typeof deps.callWidgetMCPTool === "function" ? deps.callWidgetMCPTool : null;
 
+  if (data.type === "fleet-widget-action") {
+    if (!shouldHandleWidgetActionMessage(ev)) {
+      return false;
+    }
+    await gateAndDispatchWidgetPrompt(frame, data.action, "action", deps);
+    return true;
+  }
+
   if (data.type === "fleet-widget-submit") {
     const text = formatStructuredWidgetSubmission(data.action, data.payload, data.label, frame._fleetModelContext || null);
-    if (text && handleAction) {
-      await handleAction(text);
-    }
+    await gateAndDispatchWidgetPrompt(frame, text, "submit", deps);
     return true;
   }
 
@@ -126,8 +279,14 @@ export async function handleWidgetBridgeMessage(ev, frame, deps = {}) {
         postRPCError(frame, id, -32602, "ui/message requires non-empty text content");
         return true;
       }
-      if (handleAction) {
-        await handleAction(text);
+      const outcome = await gateAndDispatchWidgetPrompt(frame, text, "ui/message", deps);
+      if (outcome.status === "blocked") {
+        postRPCError(frame, id, -32001, `Blocked privileged widget directive (${outcome.directive})`);
+        return true;
+      }
+      if (outcome.status !== "sent") {
+        postRPCError(frame, id, -32001, "Widget message requires user confirmation");
+        return true;
       }
       postRPCResult(frame, id, { ok: true });
       return true;

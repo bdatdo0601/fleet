@@ -45,7 +45,7 @@ func registerStyleRoutes(
 		var req struct {
 			Content string `json:"content"`
 		}
-		if err := readJSONBody(r, &req); err != nil {
+		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
 		norm, err := styleguide.Normalize(req.Content)

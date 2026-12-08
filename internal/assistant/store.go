@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -329,13 +330,7 @@ type Channel struct {
 }
 
 // WidgetPayload represents either a typed native UI card or a sandboxed generative HTML widget.
-type WidgetPayload struct {
-	Kind    string `json:"kind"`
-	Title   string `json:"title,omitempty"`
-	Summary string `json:"summary,omitempty"`
-	HTML    string `json:"html,omitempty"`
-	Data    any    `json:"data,omitempty"`
-}
+type WidgetPayload = uidsl.WidgetPayload
 
 // Message represents one stored user, assistant, or tool message.
 type Message struct {

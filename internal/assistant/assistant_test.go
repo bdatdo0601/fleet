@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -4248,5 +4250,128 @@ func TestAutoApprovePrecedenceOverHITLSurfacing(t *testing.T) {
 		ArgsJSON:  `{"path":"Projects/WebBlocked.md","content":"no"}`,
 	}, false, "web") {
 		t.Fatalf("expected web turn NOT to auto-approve when only Discord.AutoApprove=true")
+	}
+}
+
+func TestExecuteToolBatchParallelTopicResolvedAndTurnAlertDeterministic(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Parallel batch race test",
+		Status:       TopicStatusOngoing,
+		NeedsUser:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var widgets []WidgetPayload
+	var topicResolved bool
+	var turnAlert *TurnAlertOverride
+	tctx := &toolExecContext{
+		ChannelID:     ch.ID,
+		TopicID:       top.ID,
+		Source:        "chat",
+		TriggerSource: "web",
+		Config:        eng.Config(),
+		Widgets:       &widgets,
+		Published:     &publishedPathTracker{},
+		TopicResolved: &topicResolved,
+		TurnAlert:     &turnAlert,
+	}
+
+	calls := []ToolCall{
+		{ID: "c0", Type: "function", Function: ToolCallFunction{Name: "set_turn_alert", Arguments: `{"level":"silent","reason":"first"}`}},
+		{ID: "c1", Type: "function", Function: ToolCallFunction{Name: "topic_resolve", Arguments: `{"status":"done","reason":"resolved"}`}},
+		{ID: "c2", Type: "function", Function: ToolCallFunction{Name: "set_turn_alert", Arguments: `{"level":"ping","reason":"second"}`}},
+		{ID: "c3", Type: "function", Function: ToolCallFunction{Name: "set_turn_alert", Arguments: `{"level":"channel","reason":"final-in-order"}`}},
+	}
+	msgs, steps, aprErr, batchErr := eng.executeToolBatch(t.Context(), ch.ID, top.ID, DefaultChatModel, 1, calls, tctx)
+	if batchErr != nil || aprErr != nil {
+		t.Fatalf("unexpected batch errors: batchErr=%v aprErr=%v", batchErr, aprErr)
+	}
+	if len(msgs) != len(calls) || len(steps) != len(calls) {
+		t.Fatalf("expected %d msgs/steps, got %d/%d", len(calls), len(msgs), len(steps))
+	}
+	if !topicResolved {
+		t.Fatalf("expected TopicResolved=true after parallel batch")
+	}
+	if turnAlert == nil || turnAlert.Level != "channel" || turnAlert.Reason != "final-in-order" {
+		t.Fatalf("expected deterministic last-index TurnAlert, got %+v", turnAlert)
+	}
+}
+
+func TestBuildPromptMessagesSeparatesCachedPrefixFromDynamicTimestamp(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	v, _ := eng.vault()
+	_, _ = v.WriteFile("_agent/memory/OBSERVATIONS.md", "- 🟡 Observation line")
+
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := []Message{{Role: "user", Content: "hello"}}
+	msgs1 := eng.buildPromptMessages(t.Context(), *ch, tail, DefaultAliases())
+	time.Sleep(1100 * time.Millisecond)
+	msgs2 := eng.buildPromptMessages(t.Context(), *ch, tail, DefaultAliases())
+
+	parts1, ok1 := msgs1[0].Content.([]PromptPart)
+	parts2, ok2 := msgs2[0].Content.([]PromptPart)
+	if !ok1 || !ok2 || len(parts1) < 3 || len(parts1) != len(parts2) {
+		t.Fatalf("expected >=3 PromptParts in system message, got %d and %d", len(parts1), len(parts2))
+	}
+	if parts1[0].Text != parts2[0].Text || parts1[1].Text != parts2[1].Text {
+		t.Fatalf("expected cached system prefix parts to remain byte-identical across turns")
+	}
+	if !strings.Contains(parts1[0].Text, "Current UTC date: ") || strings.Contains(parts1[0].Text, "Current UTC time:") {
+		t.Fatalf("expected static date without per-second timestamp in sysStatic, got:\n%s", parts1[0].Text)
+	}
+	if parts1[1].CacheControl == nil {
+		t.Fatalf("expected cache_control breakpoint on observations prefix part")
+	}
+	dyn := parts1[len(parts1)-1]
+	if dyn.CacheControl != nil || !strings.Contains(dyn.Text, "Current UTC time: ") {
+		t.Fatalf("expected uncached trailing dynamic timestamp part, got %+v", dyn)
+	}
+	if dyn.Text == parts2[len(parts2)-1].Text {
+		t.Fatalf("expected trailing timestamp to advance across seconds, got identical %q", dyn.Text)
+	}
+}
+
+func TestEngineLoggerLogsWarnOnCriticalErrors(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	// Close underlying store so durability/DB checkpoint calls fail and trigger structured Warn logs.
+	_ = eng.store.Close()
+	eng.checkpointRoundIntents(&AssistantRun{ID: "run-1"}, 1, DefaultChatModel, "top-1", ChatTurnResult{Content: "hi"}, StreamUsage{}, nil, "", nil, "", false)
+	eng.saveRunState(&AssistantRun{ID: "run-1"}, RunStatusRunning, DefaultChatModel, "top-1", 1, StreamUsage{}, nil, "", nil, "", false)
+	_ = eng.Close()
+
+	out := logBuf.String()
+	if !strings.Contains(out, `"level":"WARN"`) || !strings.Contains(out, "checkpoint round intents failed") || !strings.Contains(out, "update run state failed") {
+		t.Fatalf("expected structured WARN logs for critical durability errors, got:\n%s", out)
 	}
 }

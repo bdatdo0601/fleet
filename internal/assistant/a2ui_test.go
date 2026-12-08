@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 )
 
 func openTestAssistantEngine(t *testing.T, handler http.HandlerFunc) *Engine {
@@ -72,7 +74,7 @@ func TestRenderA2UIValidationAndNormalization(t *testing.T) {
 		t.Fatalf("expected 1 a2ui widget, got %+v", widgets)
 	}
 	dm, _ := widgets[0].Data.(map[string]any)
-	if dm["version"] != a2uiVersion || dm["root"] != "root" {
+	if dm["version"] != uidsl.A2UIVersion || dm["root"] != "root" {
 		t.Fatalf("unexpected canonical a2ui metadata: %+v", dm)
 	}
 
@@ -323,7 +325,7 @@ func TestTurnProsePreservationAndHistoryMarkers(t *testing.T) {
 }
 
 func TestSummarizeA2UIKeyValueVariants(t *testing.T) {
-	wp, err := buildRenderA2UIPayload(map[string]any{
+	wp, err := uidsl.BuildRenderA2UIPayload(map[string]any{
 		"title": "Session Stats",
 		"components": []any{
 			map[string]any{"id": "col", "component": "Column", "children": []any{"kv1", "kv2"}},

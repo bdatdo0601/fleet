@@ -5,6 +5,8 @@
 *.db-shm
 *.out
 .chunkhound/
+.claude/
 .DS_Store
 /fleet
 *.test
+specs/tla/results/

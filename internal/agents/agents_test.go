@@ -463,3 +463,90 @@ func TestRecordSessionFollowUp(t *testing.T) {
 		t.Fatalf("expected persisted EventFollowUp, got %+v err=%v", evts, err)
 	}
 }
+
+func TestNodeBrokerFastFailsPendingRPCsOnDisconnect(t *testing.T) {
+	broker := NewNodeBroker()
+
+	// 1. Unregister detaching active conn fails pending RPCs immediately.
+	conn1 := &mockNodeConn{broker: broker}
+	broker.Register("laptop", conn1, NodeHello{Device: "laptop"})
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		errCh1 <- broker.Call(ctx, "laptop", RPCNodeSpawn, NodeSpawnParams{Name: "s1"}, nil)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		broker.mu.Lock()
+		nPending := len(broker.pending)
+		broker.mu.Unlock()
+		if nPending == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if !broker.Unregister("laptop", conn1) {
+		t.Fatal("expected Unregister to return true")
+	}
+	select {
+	case err := <-errCh1:
+		var capErr *CapabilityError
+		if !errors.As(err, &capErr) || capErr.Code != ErrCodeDeviceOffline {
+			t.Fatalf("expected device_offline CapabilityError on Unregister, got %T %v", err, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending RPC blocked instead of fast-failing on Unregister")
+	}
+
+	// 2. Register replacing an older conn fails pending RPCs on the old conn without affecting new conn.
+	conn2 := &mockNodeConn{broker: broker}
+	broker.Register("laptop", conn2, NodeHello{Device: "laptop"})
+
+	errCh2 := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		errCh2 <- broker.Call(ctx, "laptop", RPCNodeFollowUp, NodeFollowUpParams{Message: "hi"}, nil)
+	}()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		broker.mu.Lock()
+		nPending := len(broker.pending)
+		broker.mu.Unlock()
+		if nPending == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	conn3 := &mockNodeConn{
+		broker: broker,
+		handler: func(_ RPCRequest) RPCResponse {
+			return RPCResponse{Result: json.RawMessage(`{"accepted":true,"via":"agentapi","mode":"wake_idle"}`)}
+		},
+	}
+	broker.Register("laptop", conn3, NodeHello{Device: "laptop"})
+
+	select {
+	case err := <-errCh2:
+		var capErr *CapabilityError
+		if !errors.As(err, &capErr) || capErr.Code != ErrCodeDeviceOffline {
+			t.Fatalf("expected device_offline CapabilityError on Register replacement, got %T %v", err, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending RPC blocked instead of fast-failing on Register replacement")
+	}
+
+	var out NodeFollowUpResult
+	if err := broker.Call(context.Background(), "laptop", RPCNodeFollowUp, NodeFollowUpParams{Message: "ok"}, &out); err != nil {
+		t.Fatalf("Call on replacement conn3 failed: %v", err)
+	}
+	if !out.Accepted {
+		t.Fatalf("expected accepted response on conn3, got %+v", out)
+	}
+}
