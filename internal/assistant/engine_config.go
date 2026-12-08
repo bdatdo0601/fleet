@@ -86,7 +86,8 @@ func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
 	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.BatchMaxWaitMinutes == 0 &&
 		p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 && p.MaxWakesPerHour == 0 &&
 		p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil && p.DigestPing == nil &&
-		p.DigestTimes == nil && p.AgentNotifyStates == nil && len(p.SalienceWeights) == 0
+		p.DigestTimes == nil && p.AgentNotifyStates == nil && len(p.SalienceWeights) == 0 &&
+		p.DigestChannel == ""
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {
@@ -105,7 +106,8 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
-		len(ev.Routes) == 0 && isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
+		len(ev.Routes) == 0 && len(ev.ChannelRoutes) == 0 &&
+		isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
 }
 
 func isZeroTopicsConfig(t TopicsConfig) bool {
@@ -385,6 +387,30 @@ func (e *Engine) persistDiscordMapping(guildID, pingChannelID string, channels m
 	}
 	e.cfg = next
 	return nil
+}
+
+func (e *Engine) removeDeletedChannelConfig(id string) bool {
+	cleanID := normalizeChannelIDValue(id)
+	if cleanID == "" {
+		return false
+	}
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
+
+	e.cfgMu.Lock()
+	defer e.cfgMu.Unlock()
+	if e.cfg.Discord.Channels == nil || e.cfg.Discord.Channels[cleanID] == "" {
+		return false
+	}
+	next := e.cfg
+	next.Discord.Channels = maps.Clone(e.cfg.Discord.Channels)
+	delete(next.Discord.Channels, cleanID)
+	next = NormalizeConfig(next)
+	if err := SaveConfig(e.configPath, next); err != nil {
+		return false
+	}
+	e.cfg = next
+	return true
 }
 
 // SaveOPServiceAccountToken persists or clears the 1Password service account token on disk (0600).

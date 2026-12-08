@@ -403,6 +403,9 @@ func buildProactiveAlertPatch(args map[string]any) map[string]any {
 	if rawStates, has := args["agent_notify_states"]; has {
 		pro["agent_notify_states"] = rawStates
 	}
+	if digestCh, has := args["digest_channel"].(string); has {
+		pro["digest_channel"] = strings.TrimSpace(digestCh)
+	}
 	return pro
 }
 
@@ -439,6 +442,9 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawRoutes, ok := args["routes"].(map[string]any); ok {
 		ev["routes"] = rawRoutes
 	}
+	if rawChannelRoutes, has := args["channel_routes"]; has {
+		ev["channel_routes"] = rawChannelRoutes
+	}
 	if pro := buildProactiveAlertPatch(args); len(pro) > 0 {
 		ev["proactive"] = pro
 	}
@@ -470,6 +476,7 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 			"escalation_cooldown_minutes": cfg.Events.EscalationCooldownMinutes,
 			"proactive":                   cfg.Events.Proactive,
 			"routes":                      cfg.Events.Routes,
+			"channel_routes":              cfg.Events.ChannelRoutes,
 			"discord_alerting": map[string]any{
 				"enabled":                cfg.Discord.Enabled,
 				"ping_channel_id":        cfg.Discord.PingChannelID,

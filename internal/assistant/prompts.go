@@ -299,6 +299,19 @@ func readSoulAndStyle(v *Vault) string {
 	return soul
 }
 
+func (e *Engine) formatChannelsPromptLine() string {
+	if e != nil && e.store != nil {
+		if channels, err := e.store.ListChannels(); err == nil && len(channels) > 0 {
+			parts := make([]string, 0, len(channels))
+			for _, item := range channels {
+				parts = append(parts, "`#"+item.ID+"`")
+			}
+			return "- Channels: " + strings.Join(parts, ", ") + " (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
+		}
+	}
+	return "- Channels: `#general`, `#fleet-ops`, `#events` (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
+}
+
 func writeSkillsCatalogSection(b *strings.Builder, cfg Config, skills []Skill) {
 	b.WriteString("\n## Skills Catalog\n")
 	if len(skills) > 0 {
@@ -374,7 +387,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 		}
 	}
 	sysStatic.WriteString("\n## Channel & Alerting\n")
-	sysStatic.WriteString("- Channels: `#general` (calm user chat), `#fleet-ops` (agent/usage/curator triage), `#briefing` (digests), `#events` (raw feed, no reply).\n")
+	sysStatic.WriteString(e.formatChannelsPromptLine())
 	sysStatic.WriteString("- Alerts are `opt_in`: call `fleet_notify_job` when asked to watch/notify; load `skill_read(\"fleet-ops-routing\")` for watch/handoff, `topic_resolve`, `timer_schedule`, `set_turn_alert`, and `assistant_config_alerts`.\n")
 	sysStatic.WriteString("- You ARE the lighthouse coordinator: call `fleet_agent_transcript(final_only=true)` on ambiguous `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` when summarizing active work.\n" +
 		buildBiasToActionPromptSection())

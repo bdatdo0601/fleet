@@ -1497,7 +1497,10 @@ func (e *Engine) resolveTimerScheduleTarget(args map[string]any, tctx *toolExecC
 		return "", "", newErr(fmt.Sprintf("unsupported timer scope %q (expected topic or channel)", scope), http.StatusBadRequest)
 	}
 	if !useTopic {
-		return cmp.Or(explicitCh, "briefing"), "", nil
+		if explicitCh != "" {
+			return explicitCh, "", nil
+		}
+		return e.defaultDigestChannel(e.Config()), "", nil
 	}
 	targetTopic := cmp.Or(explicitTopic, activeTopic)
 	if targetTopic == "" {

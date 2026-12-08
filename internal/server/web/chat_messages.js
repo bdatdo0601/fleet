@@ -1083,7 +1083,7 @@ export function buildMessageBubble(m, deps) {
     const canDismissTopic = Boolean(
       m.topic_id &&
         (!msgTopic || msgTopic.status === "ongoing") &&
-        (Boolean(msgTopic && msgTopic.needs_user) || activeChannel === "fleet-ops" || activeChannel === "briefing"),
+        (Boolean(msgTopic && msgTopic.needs_user) || (activeChannel !== "general" && activeChannel !== "events")),
     );
     const onDismissTopic = canDismissTopic ? () => void patchTopic(m.topic_id, { status: "done" }) : null;
     const onTopicWidgetAction = (action, idA, idB) => {

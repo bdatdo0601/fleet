@@ -2838,7 +2838,7 @@ func (e *Engine) syncDiscordToFleet(
 			continue
 		}
 		slug := sanitizeFleetChannelID(dc.Name)
-		if slug == "" || slug == "events" || slug == pingChannelName || nextMap[slug] != "" {
+		if slug == "" || slug == "events" || slug == pingChannelName || nextMap[slug] != "" || e.store.IsChannelDeleted(slug) {
 			continue
 		}
 		if _, uErr := e.store.UpsertChannel(slug, "#"+slug, dc.Topic, ""); uErr != nil {

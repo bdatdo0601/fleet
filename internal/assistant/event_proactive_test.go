@@ -1267,3 +1267,242 @@ func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
 		t.Fatalf("expected idle transition -> events_only when agent_notify_states=[], got %s", action)
 	}
 }
+
+func TestChannelRoutesAndDigestChannelValidation(t *testing.T) {
+	cfg := DefaultEventsConfig()
+	cfg.ChannelRoutes = []EventChannelRoute{
+		{EventPrefix: "slack.", ChannelID: "work"},
+		{Repo: "iron-fillet", ChannelID: "work"},
+		{Repo: "bdatdo0601/fleet", ChannelID: "fleet-ops"},
+	}
+	cfg.Proactive.DigestChannel = "#general"
+	if err := ValidateEventsConfig(cfg); err != nil {
+		t.Fatalf("expected valid config, got %v", err)
+	}
+	norm := normalizeEventsConfig(cfg)
+	if norm.Proactive.DigestChannel != "general" {
+		t.Fatalf("expected normalized DigestChannel=general, got %q", norm.Proactive.DigestChannel)
+	}
+
+	slackEv := events.Event{Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish", Subject: "slack:purplefish:C123:1700.1"}
+	if act, ch := decideStage0Route(norm, slackEv); act != routeBatch || ch != "work" {
+		t.Fatalf("expected slack.mention -> batch/work, got %s/%s", act, ch)
+	}
+
+	workPR := events.Event{Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:purplefish-ai/iron-fillet#15801"}
+	if act, ch := decideStage0Route(norm, workPR); act != routeBatch || ch != "work" {
+		t.Fatalf("expected iron-fillet PR -> batch/work, got %s/%s", act, ch)
+	}
+
+	workAgent := events.Event{
+		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "mbpppf2:codex:1",
+		Payload: map[string]any{"session_id": "mbpppf2:codex:1", "old_state": "working", "new_state": "idle", "repo": "iron-fillet", "last_assistant": "Done"},
+	}
+	if act, ch := decideStage0Route(norm, workAgent); act != routeBatch || ch != "work" {
+		t.Fatalf("expected iron-fillet agent -> batch/work, got %s/%s", act, ch)
+	}
+
+	fleetAgent := events.Event{
+		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:agy:2",
+		Payload: map[string]any{"session_id": "laptop:agy:2", "old_state": "working", "new_state": "idle", "repo": "fleet", "last_assistant": "Done"},
+	}
+	if act, ch := decideStage0Route(norm, fleetAgent); act != routeBatch || ch != "fleet-ops" {
+		t.Fatalf("expected fleet agent -> batch/fleet-ops, got %s/%s", act, ch)
+	}
+
+	hinted := events.Event{Type: "slack.mention", Severity: "warn", ChannelHint: "general", Subject: "slack:purplefish:C123:1700.2"}
+	if _, ch := decideStage0Route(norm, hinted); ch != "general" {
+		t.Fatalf("expected ChannelHint to override ChannelRoutes, got %q", ch)
+	}
+
+	// Validation errors for ChannelRoutes and DigestChannel.
+	for _, bad := range []EventsConfig{
+		func() EventsConfig {
+			c := DefaultEventsConfig()
+			c.ChannelRoutes = []EventChannelRoute{{EventPrefix: "slack.", ChannelID: "events"}}
+			return c
+		}(),
+		func() EventsConfig {
+			c := DefaultEventsConfig()
+			c.ChannelRoutes = []EventChannelRoute{{ChannelID: "work"}}
+			return c
+		}(),
+		func() EventsConfig {
+			c := DefaultEventsConfig()
+			c.Proactive.DigestChannel = "events"
+			return c
+		}(),
+	} {
+		if err := ValidateEventsConfig(bad); err == nil {
+			t.Fatalf("expected ValidateEventsConfig error for %+v", bad)
+		}
+	}
+}
+
+func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
+	var mu sync.Mutex
+	var triages [][]string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			State map[string]any `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		evs, _ := req.State["events"].([]any)
+		var subjs []string
+		for _, raw := range evs {
+			m, _ := raw.(map[string]any)
+			subjs = append(subjs, strVal(m["subject"]))
+		}
+		mu.Lock()
+		triages = append(triages, subjs)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"action": map[string]any{"value": "suggest", "prob": 0.9},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work Slack & iron-fillet", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 30
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	cfg.Events.Proactive.BatchMaxWaitMinutes = 10
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.MaxWakesPerHour = 10
+	cfg.Events.ChannelRoutes = []EventChannelRoute{
+		{EventPrefix: "slack.", ChannelID: "work"},
+		{Repo: "iron-fillet", ChannelID: "work"},
+		{Repo: "bdatdo0601/fleet", ChannelID: "fleet-ops"},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	// Mixed burst:
+	// 1) Slack mention -> #work (salience 5.0, ready)
+	// 2) Fleet PR CI failure -> #fleet-ops (salience 5.5, ready)
+	// 3) Low-salience Slack message in another thread -> #work (salience 1.0, must stay pending on debounce!)
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 201, Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish",
+		Subject: "slack:purplefish:C0AMXGAV47L:179675.100", Title: "Mention in #fillet-packet-review",
+		Payload: map[string]any{"account": "purplefish", "channel_id": "C0AMXGAV47L", "thread_ts": "179675.100", "ts": "179675.100"},
+	}, t0)
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 202, Type: "github.ci.failed", Severity: "error", Source: "github",
+		Subject: "github:bdatdo0601/fleet#88", Title: "CI failed on PR #88",
+	}, t0)
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 203, Type: "slack.message", Severity: "info", Source: "slack:socket:purplefish",
+		Subject: "slack:purplefish:C07TCN6EB6E:179676.200", Title: "Minor note",
+		Payload: map[string]any{"account": "purplefish", "channel_id": "C07TCN6EB6E", "thread_ts": "179676.200", "ts": "179676.200"},
+	}, t0)
+
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false); !flushed {
+		t.Fatal("expected ready partitions to flush after debounce")
+	}
+
+	mu.Lock()
+	gotTriages := slices.Clone(triages)
+	mu.Unlock()
+	if len(gotTriages) != 2 {
+		t.Fatalf("expected 2 separate partition triages, got %d: %+v", len(gotTriages), gotTriages)
+	}
+	for _, subjs := range gotTriages {
+		if len(subjs) != 1 {
+			t.Fatalf("expected each partition triage to contain 1 isolated subject, got %+v", gotTriages)
+		}
+	}
+
+	inbox, err := eng.store.ListInbox("queued", 10)
+	if err != nil || len(inbox) != 2 {
+		t.Fatalf("expected 2 queued event_batch items (#work and #fleet-ops), got %+v (%v)", inbox, err)
+	}
+	byChannel := map[string]InboxEvent{}
+	for _, item := range inbox {
+		byChannel[item.ChannelID] = item
+	}
+	if byChannel["work"].ChannelID != "work" || byChannel["fleet-ops"].ChannelID != "fleet-ops" {
+		t.Fatalf("expected separate routed channels #work and #fleet-ops, got %+v", byChannel)
+	}
+	if !strings.Contains(byChannel["work"].PayloadJSON, "slack_bindings") || strings.Contains(byChannel["work"].PayloadJSON, "github:bdatdo0601/fleet#88") {
+		t.Fatalf("expected #work batch payload isolated to Slack event, got %s", byChannel["work"].PayloadJSON)
+	}
+	if !strings.Contains(byChannel["fleet-ops"].PayloadJSON, "ops_bindings") || strings.Contains(byChannel["fleet-ops"].PayloadJSON, "C0AMXGAV47L") {
+		t.Fatalf("expected #fleet-ops batch payload isolated to GitHub event, got %s", byChannel["fleet-ops"].PayloadJSON)
+	}
+
+	// Sub-threshold Slack message (ID 203) stayed in pendingBatch during debounce, then expires silently at maxWait.
+	eng.routerMu.Lock()
+	pendingLen := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingLen != 1 {
+		t.Fatalf("expected 1 sub-threshold partition retained in pendingBatch, got %d", pendingLen)
+	}
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); flushed {
+		t.Fatal("expected remaining low-salience partition to expire silently at maxWait")
+	}
+	eng.routerMu.Lock()
+	pendingAfter := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingAfter != 0 {
+		t.Fatalf("expected pendingBatch drained after maxWait expiration, got %d", pendingAfter)
+	}
+}
+
+func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
+	for _, reject := range []string{"fleet", "bdatdo0601/fleet", "github:bdatdo0601/fleet", "github:bdatdo0601/fleet@main", "slack:purplefish:C123"} {
+		if isSpecificTopicSubject(reject) {
+			t.Fatalf("expected %q NOT to be treated as specific substring-matchable subject", reject)
+		}
+	}
+	for _, allow := range []string{"github:bdatdo0601/fleet#88", "slack:purplefish:C123:1700.1", "laptop:antigravity:1a1ca166-ec8"} {
+		if !isSpecificTopicSubject(allow) {
+			t.Fatalf("expected %q to be allowed for specific topic matching", allow)
+		}
+	}
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	ch, _ := eng.store.GetChannel("fleet-ops")
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+		Title: "Unrelated Fleet Release Topic", Status: TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.store.AppendMessage(Message{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, TopicID: top.ID,
+		Role: "assistant", Content: "Checked github:bdatdo0601/fleet release notes.",
+	})
+
+	// Bare repo subject must NOT hijack unrelated topic via substring match.
+	bareEv := events.Event{Type: "github.release", Subject: "github:bdatdo0601/fleet"}
+	if got := eng.resolveEventTopicID(*ch, bareEv); got != "" {
+		t.Fatalf("expected bare repo subject not to hijack topic %q, got %q", top.ID, got)
+	}
+
+	// Specific PR subject mentioning #88 DOES match a topic containing github:bdatdo0601/fleet#88.
+	_, _ = eng.store.AppendMessage(Message{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, TopicID: top.ID,
+		Role: "assistant", Content: "Investigating github:bdatdo0601/fleet#88 CI failure.",
+	})
+	prEv := events.Event{Type: "github.ci.failed", Subject: "github:bdatdo0601/fleet#88"}
+	if got := eng.resolveEventTopicID(*ch, prEv); got != top.ID {
+		t.Fatalf("expected specific PR subject to match topic %q, got %q", top.ID, got)
+	}
+}

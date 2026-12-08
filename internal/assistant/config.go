@@ -212,6 +212,7 @@ type EventProactiveConfig struct {
 	// default: idle, waiting_permission, waiting_question).
 	AgentNotifyStates []string           `json:"agent_notify_states"`
 	SalienceWeights   map[string]float64 `json:"salience_weights,omitempty"`
+	DigestChannel     string             `json:"digest_channel,omitempty"`
 }
 
 // InboxSourceConfig configures one push webhook source received via AWS HTTP API v2 -> SQS.
@@ -269,6 +270,15 @@ type AlertingConfig struct {
 	ChannelPolicies         map[string]ChannelAlertPolicy `json:"channel_policies,omitempty"`
 }
 
+// EventChannelRoute maps matching inbound events to a target Fleet assistant channel.
+type EventChannelRoute struct {
+	EventPrefix string `json:"event_prefix,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Subject     string `json:"subject,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	ChannelID   string `json:"channel_id"`
+}
+
 // EventsConfig controls the unified assistant event router, smart System-1 triage, quiet hours, proactive batching, and SQS inbox.
 type EventsConfig struct {
 	Enabled                   *bool                `json:"enabled,omitempty"`
@@ -282,6 +292,7 @@ type EventsConfig struct {
 	Proactive                 EventProactiveConfig `json:"proactive,omitzero"`
 	Alerting                  AlertingConfig       `json:"alerting,omitzero"`
 	Inbox                     EventInboxConfig     `json:"inbox,omitzero"`
+	ChannelRoutes             []EventChannelRoute  `json:"channel_routes,omitempty"`
 }
 
 // NotificationsConfig configures outbound-only notifications (e.g. Discord Webhook into read-only alert channels).
@@ -798,7 +809,25 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 		p.SalienceWeights = clean
 	}
 	p.TriageNotes = truncateText(strings.TrimSpace(p.TriageNotes), 1000)
+	p.DigestChannel = normalizeChannelIDValue(p.DigestChannel)
 	return p
+}
+
+func normalizeChannelIDValue(raw string) string {
+	return strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "#")))
+}
+
+func isValidAssistantChannelID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
@@ -904,6 +933,18 @@ func normalizeEventsConfig(e EventsConfig) EventsConfig {
 	e.Proactive = normalizeEventProactiveConfig(e.Proactive)
 	e.Alerting = normalizeAlertingConfig(e.Alerting)
 	e.Inbox = normalizeEventInboxConfig(e.Inbox)
+	if len(e.ChannelRoutes) > 0 {
+		cleanRoutes := make([]EventChannelRoute, 0, len(e.ChannelRoutes))
+		for _, r := range e.ChannelRoutes {
+			r.EventPrefix = strings.ToLower(strings.TrimSpace(r.EventPrefix))
+			r.Source = strings.ToLower(strings.TrimSpace(r.Source))
+			r.Subject = strings.ToLower(strings.TrimSpace(r.Subject))
+			r.Repo = strings.ToLower(strings.TrimSpace(r.Repo))
+			r.ChannelID = normalizeChannelIDValue(r.ChannelID)
+			cleanRoutes = append(cleanRoutes, r)
+		}
+		e.ChannelRoutes = cleanRoutes
+	}
 	return e
 }
 
@@ -929,6 +970,9 @@ func copyEventsConfig(e EventsConfig) EventsConfig {
 	}
 	if len(cp.Inbox.PullSources) > 0 {
 		cp.Inbox.PullSources = slices.Clone(cp.Inbox.PullSources)
+	}
+	if len(cp.ChannelRoutes) > 0 {
+		cp.ChannelRoutes = slices.Clone(cp.ChannelRoutes)
 	}
 	return cp
 }
@@ -1046,6 +1090,9 @@ func validateEventProactiveConfig(p EventProactiveConfig) error {
 			return newErr(fmt.Sprintf("events.proactive.agent_notify_states invalid state %q (expected %s)", st, strings.Join(validAgentNotifyStates, ", ")), http.StatusBadRequest)
 		}
 	}
+	if p.DigestChannel != "" && (!isValidAssistantChannelID(p.DigestChannel) || p.DigestChannel == "events") {
+		return newErr(fmt.Sprintf("events.proactive.digest_channel invalid channel %q", p.DigestChannel), http.StatusBadRequest)
+	}
 	return nil
 }
 
@@ -1071,6 +1118,14 @@ func ValidateEventsConfig(e EventsConfig) error {
 		case "events_only", "ops_notify", "batch", "triage", "wake_ops", "escalate_general":
 		default:
 			return newErr(fmt.Sprintf("events.routes[%q] invalid action %q (expected events_only, ops_notify, batch, triage, wake_ops, or escalate_general)", evType, route), http.StatusBadRequest)
+		}
+	}
+	for i, r := range e.ChannelRoutes {
+		if !isValidAssistantChannelID(r.ChannelID) || r.ChannelID == "events" {
+			return newErr(fmt.Sprintf("events.channel_routes[%d].channel_id invalid %q", i, r.ChannelID), http.StatusBadRequest)
+		}
+		if r.EventPrefix == "" && r.Source == "" && r.Subject == "" && r.Repo == "" {
+			return newErr(fmt.Sprintf("events.channel_routes[%d] must specify at least one matcher (event_prefix, source, subject, or repo)", i), http.StatusBadRequest)
 		}
 	}
 	if err := validateEventProactiveConfig(e.Proactive); err != nil {
