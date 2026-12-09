@@ -232,9 +232,9 @@ func TestFormatEventDigestPromptAndUntrustedEventHardening(t *testing.T) {
 	nowAtSlot := time.Date(2026, 12, 7, 9, 5, 0, 0, time.Local)
 	eng.maybeScheduleHeartbeatAndDigest(t.Context(), eng.Config(), nowAtSlot, &lastHB)
 
-	inbox, err := eng.Store().ListInbox("queued", 10)
-	if err != nil || len(inbox) != 1 || inbox[0].Source != "event_digest" {
-		t.Fatalf("expected 1 event_digest inbox item, got %+v (err=%v)", inbox, err)
+	digestItems, err := eng.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if err != nil || len(digestItems) < 1 {
+		t.Fatalf("expected >=1 unread digest item after scheduled flush, got %+v (err=%v)", digestItems, err)
 	}
 	if !isUntrustedEventTurn(&toolExecContext{Source: "event_digest"}) {
 		t.Fatalf("expected event_digest to be treated as untrusted event turn")

@@ -12,7 +12,7 @@ import (
 
 func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	ch, err := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("work")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,10 @@ func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
 		},
 	}
 	eng := openInboxTestEngine(t, deps)
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("work")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #work channel: %v", err)
+	}
 
 	// Stale waiting topic whose session is now idle -> should auto-resolve and be excluded from briefing.
 	topStale, _ := eng.store.CreateTopic(Topic{

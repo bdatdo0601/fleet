@@ -1,0 +1,544 @@
+package assistant
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+)
+
+func TestStreamQueryDSL(t *testing.T) {
+	ev := events.Event{
+		Type:     "github.ci.failed",
+		Source:   "github:webhook",
+		Severity: "error",
+		Subject:  "github:org/repo#42",
+		Title:    "CI check failed on main",
+		Summary:  "Unit test suite failed on Go 1.27",
+		Payload: map[string]any{
+			"repo":       "org/repo",
+			"state":      "failed",
+			"old_state":  "running",
+			"session_id": "laptop:codex:s1",
+		},
+	}
+
+	matchCases := []struct {
+		query string
+		want  bool
+	}{
+		{query: `source:github* type:github.ci.* severity>=warn`, want: true},
+		{query: `repo:org/repo state:failed`, want: true},
+		{query: `text:"Go 1.27" -state:idle`, want: true},
+		{query: `severity<warn`, want: false},
+		{query: `source:slack`, want: false},
+		{query: `old_state!=running`, want: false},
+	}
+	for _, tc := range matchCases {
+		if _, err := parseStreamQuery(tc.query); err != nil {
+			t.Fatalf("parseStreamQuery(%q) unexpected error: %v", tc.query, err)
+		}
+		if got := matchStreamQuery(tc.query, ev); got != tc.want {
+			t.Fatalf("matchStreamQuery(%q) = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		`unknown:foo`,
+		`bareword`,
+		`title>=foo`,
+		`text:"unterminated`,
+	}
+	for _, q := range invalidCases {
+		if _, err := parseStreamQuery(q); err == nil {
+			t.Fatalf("expected parseStreamQuery(%q) error", q)
+		}
+	}
+}
+
+func TestDebouncedJevIdleGateCancellationAndTopicReopen(t *testing.T) {
+	var mu sync.Mutex
+	verdict := "in_progress_waiting"
+	prob := 0.91
+	var jevCalls int
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		jevCalls++
+		v := verdict
+		p := prob
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"idle_status": map[string]any{
+					"choice":        v,
+					"probabilities": map[string]float64{v: p},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a done topic bound to the watched session (reproduces sibling-close edge case).
+	ch, _ := eng.store.GetChannel("general")
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+		Title: "Watch worker task", Status: TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.bindTopicSession(top.ID, "laptop:claude:w1")
+
+	// 1. agent.watch idle is buffered (0 immediate inbox wakes).
+	t0 := time.Now()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 101, Type: "agent.watch", Severity: "info", Source: "agents",
+		Subject: "laptop:claude:w1", ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     "laptop:claude:w1",
+			"new_state":      "idle",
+			"last_assistant": "Running final CI checks...",
+		},
+	})
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected agent.watch idle to be debounced, got immediate inbox=%+v", inbox)
+	}
+
+	// 2. Working transition cancels the buffered idle check (0 Jev calls).
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 102, Type: "agent.transition", Severity: "info", Source: "agents",
+		Subject: "laptop:claude:w1",
+		Payload: map[string]any{"session_id": "laptop:claude:w1", "old_state": "idle", "new_state": "working"},
+	})
+	if flushed := eng.FlushPendingIdleChecks(t.Context(), t0.Add(45*time.Second)); flushed != 0 {
+		t.Fatalf("expected cancelled idle check not to flush, got %d", flushed)
+	}
+	if jevCalls != 0 {
+		t.Fatalf("expected 0 Jev calls after cancellation, got %d", jevCalls)
+	}
+
+	// 3. Re-idle with in_progress_waiting suppresses wake and caches digest so repeat skips Jev.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 103, Type: "agent.watch", Severity: "info", Source: "agents",
+		Subject: "laptop:claude:w1", ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     "laptop:claude:w1",
+			"new_state":      "idle",
+			"last_assistant": "Waiting on background build step.",
+		},
+	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if jevCalls != 1 {
+		t.Fatalf("expected 1 Jev call after settle, got %d", jevCalls)
+	}
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected in_progress_waiting to suppress wake, got %+v", inbox)
+	}
+
+	// Identical digest re-submitted should be skipped without calling Jev again.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 104, Type: "agent.watch", Severity: "info", Source: "agents",
+		Subject: "laptop:claude:w1", ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     "laptop:claude:w1",
+			"new_state":      "idle",
+			"last_assistant": "Waiting on background build step.",
+		},
+	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(80*time.Second))
+	if jevCalls != 1 {
+		t.Fatalf("expected identical idle digest to skip duplicate Jev call, got %d", jevCalls)
+	}
+
+	// 4. Updated assistant output with terminal_complete escalates and reopens the done bound topic.
+	mu.Lock()
+	verdict = "terminal_complete"
+	mu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 105, Type: "agent.watch", Severity: "info", Source: "agents",
+		Subject: "laptop:claude:w1", ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     "laptop:claude:w1",
+			"new_state":      "idle",
+			"last_assistant": "All tests green and PR merged — task complete.",
+		},
+	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(120*time.Second))
+	if jevCalls != 2 {
+		t.Fatalf("expected 2nd Jev call on updated idle digest, got %d", jevCalls)
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].TopicID != top.ID || inbox[0].ChannelID != "general" {
+		t.Fatalf("expected terminal_complete to enqueue watched topic wakeup, got %+v", inbox)
+	}
+	reloadedTop, _ := eng.store.GetTopic(top.ID)
+	if reloadedTop.Status != TopicStatusOngoing {
+		t.Fatalf("expected watched done topic reopened to ongoing, got %+v", reloadedTop)
+	}
+}
+
+func TestSettledIdleSweepCatchesWatchedSession(t *testing.T) {
+	var jevCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		jevCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"idle_status": map[string]any{
+					"choice":        "terminal_complete",
+					"probabilities": map[string]float64{"terminal_complete": 0.93},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	now := time.Now().UTC()
+	deps := &fakeDeps{
+		watches: []AgentWatchInfo{{
+			ID:             "watch-1",
+			ChannelID:      "work",
+			TargetSession:  "laptop:codex:sweep-1",
+			Events:         []string{"idle"},
+			ExplicitEvents: true,
+		}},
+	}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	snaps := []sweepAgentSnapshot{{
+		SessionID:      "laptop:codex:sweep-1",
+		Device:         "laptop",
+		Harness:        "codex",
+		Name:           "sweep-worker",
+		State:          "idle",
+		StateChangedAt: now.Add(-60 * time.Second).Format(time.RFC3339),
+		LastDigest: &struct {
+			FinalAssistant string `json:"final_assistant"`
+		}{FinalAssistant: "Finished refactoring API handlers."},
+	}}
+	eng.sweepSettledIdleSessions(t.Context(), eng.Config().Events, snaps, now)
+	if jevCalls.Load() != 1 {
+		t.Fatalf("expected settled idle sweep to invoke Jev once, got %d", jevCalls.Load())
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].ChannelID != "work" {
+		t.Fatalf("expected settled sweep to wake #work, got %+v", inbox)
+	}
+
+	// Repeat sweep on unchanged digest must skip Jev.
+	eng.sweepSettledIdleSessions(t.Context(), eng.Config().Events, snaps, now.Add(30*time.Second))
+	if jevCalls.Load() != 1 {
+		t.Fatalf("expected repeat settled sweep with unchanged digest to skip Jev, got %d", jevCalls.Load())
+	}
+}
+
+func TestNotifyJobNonHijackingDeterministicAutoCompleteAndDebounce(t *testing.T) {
+	var jevCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jevCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{}})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Broad sources:["agents"] rule must NOT hijack agent.watch or agent.handoff.
+	broadJob, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Agent summary alerts", Description: "Any agent update",
+		Mode: NotifyJobModeEvent, Sources: []string{"agents"}, ChannelID: "work", Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchEv := events.Event{
+		ID: 201, Type: "agent.watch", Source: "agents", Subject: "laptop:claude:x1",
+		Payload: map[string]any{"session_id": "laptop:claude:x1", "new_state": "waiting_permission"},
+	}
+	if !notifyJobMatchesEventSource(broadJob, events.Event{Type: "agent.transition", Source: "agents"}) {
+		t.Fatal("expected broad agents rule to match agent.transition")
+	}
+	if notifyJobMatchesEventSource(broadJob, watchEv) {
+		t.Fatal("expected broad agents rule NOT to hijack agent.watch")
+	}
+	if notifyJobMatchesEventSource(broadJob, events.Event{Type: "agent.handoff", Source: "agents"}) {
+		t.Fatal("expected broad agents rule NOT to hijack agent.handoff")
+	}
+	_ = eng.DeleteNotifyJob(broadJob.ID)
+
+	// 2. Deterministic + match_query + auto_complete fires with 0 LLM calls and completes rule.
+	detJob, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "PR merge watcher", MatchQuery: `type:github.pr.merged repo:org/repo`,
+		Evaluator: NotifyJobEvaluatorDeterministic, Mode: NotifyJobModeEvent,
+		ChannelID: "work", AutoComplete: true, Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-matching repo -> 0 matches.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 202, Type: "github.pr.merged", Source: "github", Subject: "github:other/repo#1",
+		Payload: map[string]any{"repo": "other/repo"},
+	})
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected non-matching match_query to stay silent, got %+v", inbox)
+	}
+	// Matching event -> fires at Tier 0 and auto-completes.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 203, Type: "github.pr.merged", Source: "github", Subject: "github:org/repo#9",
+		Payload: map[string]any{"repo": "org/repo"},
+	})
+	if jevCalls.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls for deterministic rule, got %d", jevCalls.Load())
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].ChannelID != "work" {
+		t.Fatalf("expected deterministic rule to enqueue in #work, got %+v", inbox)
+	}
+	gotDet, _ := eng.store.GetNotifyJob(detJob.ID)
+	if gotDet.Status != NotifyJobStatusCompleted {
+		t.Fatalf("expected auto_complete rule marked completed, got %+v", gotDet)
+	}
+
+	// 3. Debounced deterministic rule waits before flushing.
+	debJob, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Debounced failure watch", MatchQuery: `type:github.ci.failed`,
+		Evaluator: NotifyJobEvaluatorDeterministic, Mode: NotifyJobModeEvent,
+		DebounceSeconds: 20, ChannelID: "general", Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 204, Type: "github.ci.failed", Source: "github", Subject: "github:org/repo#10", Title: "CI failed #10",
+	})
+	if inboxNow, _ := eng.store.ListInbox("queued", 10); len(inboxNow) != 1 {
+		t.Fatalf("expected debounced rule event held before window, got %+v", inboxNow)
+	}
+	if n := eng.FlushPendingRuleDebounces(t.Context(), time.Now().Add(25*time.Second)); n != 1 {
+		t.Fatalf("expected 1 debounced rule flushed, got %d (%s)", n, debJob.ID)
+	}
+	if inboxAfter, _ := eng.store.ListInbox("queued", 10); len(inboxAfter) != 2 {
+		t.Fatalf("expected debounced rule flush to enqueue, got %+v", inboxAfter)
+	}
+}
+
+func TestAcyclicSchedulerStreamAndChannelRetirement(t *testing.T) {
+	eng := openInboxTestEngine(t, &fakeDeps{
+		events: []events.Event{{
+			ID: 301, Type: "github.pr.opened", Severity: "info", Source: "github",
+			Subject: "github:org/repo#77", Title: "PR #77 opened",
+		}},
+	})
+
+	// Seeded channels contain only general, work, events.
+	channels, err := eng.store.ListChannels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, ch := range channels {
+		ids = append(ids, ch.ID)
+	}
+	if !slices.Equal(ids, []string{"general", "work", "events"}) {
+		t.Fatalf("expected retired #fleet-ops and #briefing; got channels %v", ids)
+	}
+
+	// routeOpsNotify goes to Digest store instead of #fleet-ops.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 302, Type: "infra.device_degraded", Severity: "warn", Source: "infra",
+		Subject: "device:mac-studio", Title: "Device offline",
+	})
+	if items, _ := eng.ListDigestItems(DigestStatusUnread, "", "", 10); len(items) == 0 {
+		t.Fatal("expected routeOpsNotify warning landed in Digest")
+	}
+
+	// Acyclic schedule.timer_due flows through HandleBusEvent.
+	eng.emitScheduledEvent(t.Context(), events.Event{
+		Type: "schedule.timer_due", Subject: "general", ChannelHint: "general", DedupeKey: "tmr:test:1",
+		Payload: map[string]any{"timer_id": "tmr-1", "timer_name": "check", "channel_id": "general", "dedupe_key": "tmr:test:1", "prompt": "Check PR"},
+	})
+	// Acyclic schedule.rule_check for a completed job drops cleanly without enqueueing.
+	doneJob, _ := eng.CreateNotifyJob(NotifyJob{
+		Title: "Completed poll", MatchQuery: "source:cron", Evaluator: NotifyJobEvaluatorDeterministic,
+		Mode: NotifyJobModeSchedule, IntervalSeconds: 60, ChannelID: "general",
+	})
+	_, _ = eng.store.RetireNotifyJob(doneJob.ID, NotifyJobStatusCompleted, "already done", "")
+	eng.emitScheduledEvent(t.Context(), events.Event{
+		Type: "schedule.rule_check", ChannelHint: "general",
+		Payload: map[string]any{"notify_job_id": doneJob.ID, "dedupe_key": "nj:done:1"},
+	})
+	// Acyclic schedule.digest_flush flushes unread dep events into Digest store.
+	eng.emitScheduledEvent(t.Context(), events.Event{Type: "schedule.digest_flush"})
+
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].Source != "timer" {
+		t.Fatalf("expected only schedule.timer_due enqueued (retired rule dropped), got %+v", inbox)
+	}
+	digestAll, _ := eng.ListDigestItems(DigestStatusUnread, "", "", 20)
+	if len(digestAll) < 2 {
+		t.Fatalf("expected schedule.digest_flush item recorded alongside routeOpsNotify, got %+v", digestAll)
+	}
+}
+
+func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
+	var completeCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		completeCalls.Add(1)
+		bodyBytes, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"content": `{"title":"GitHub PRs & CI Digest","summary":"3 CI/PR updates batched across org/repo.","bullets":["PR #1 opened","PR #2 review","CI #3 passed"]}`,
+				},
+			}},
+		})
+		if n := completeCalls.Load(); n >= 2 {
+			bodyBytes, _ = json.Marshal(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": "- Prefer escalating org/repo updates to #work.\n- Keep routine info items in Digest.",
+					},
+				}},
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bodyBytes)
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// >=3 events triggers Haiku digest compaction.
+	evs := []events.Event{
+		{ID: 401, Type: "github.pr.opened", Severity: "info", Source: "github", Subject: "github:org/repo#1", Title: "PR #1 opened", Payload: map[string]any{"repo": "org/repo"}},
+		{ID: 402, Type: "github.pr.review", Severity: "warn", Source: "github", Subject: "github:org/repo#2", Title: "PR #2 review", Payload: map[string]any{"repo": "org/repo"}},
+		{ID: 403, Type: "github.ci.succeeded", Severity: "info", Source: "github", Subject: "github:org/repo#3", Title: "CI #3 passed", Payload: map[string]any{"repo": "org/repo"}},
+	}
+	if err := eng.recordDigestFromEvents(t.Context(), "github", "work", "github:org/repo", "", "", evs, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	if completeCalls.Load() != 1 {
+		t.Fatalf("expected 1 Haiku compaction call for 3 events, got %d", completeCalls.Load())
+	}
+
+	// List via tool.
+	listOut, err := eng.dispatchTool(t.Context(), "fleet_digest_list", map[string]any{"status": "unread"}, "", &toolExecContext{ChannelID: "general", Source: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := listOut.(map[string]any)["items"].([]DigestItem)
+	if len(items) != 1 || items[0].Title != "GitHub PRs & CI Digest" || len(items[0].Bullets) != 3 {
+		t.Fatalf("unexpected compacted digest item: %+v", items)
+	}
+
+	// Escalate with user focus prompt to #work via tool.
+	escOut, err := eng.dispatchTool(t.Context(), "fleet_digest_act", map[string]any{
+		"action":     "escalate",
+		"id":         items[0].ID,
+		"channel_id": "work",
+		"note":       "Focus only on PR #2 review blockers.",
+	}, "", &toolExecContext{ChannelID: "general", Source: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	escMap := escOut.(map[string]any)
+	if escMap["channel_id"] != "work" {
+		t.Fatalf("expected escalation in #work, got %+v", escMap)
+	}
+	msgs, _ := eng.store.ListTopicContextMessages("work", 1, escMap["topic_id"].(string), 10)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "[Escalated from Event Digest]") || !strings.Contains(msgs[0].Content, "Focus only on PR #2 review blockers.") {
+		t.Fatalf("expected escalation message with digest header and user note, got %+v", msgs)
+	}
+
+	// Record dismissals and test bounded salience bias & critical protection.
+	if err := eng.recordDigestFromEvents(t.Context(), "infra", "general", "device:noisy", "Noisy host", "Ping timeout", []events.Event{{ID: 404, Type: "infra.warn", Severity: "warn", Subject: "device:noisy"}}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	unread2, _ := eng.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if len(unread2) != 1 {
+		t.Fatalf("expected 1 unread digest item, got %d", len(unread2))
+	}
+	if _, err := eng.DismissDigestItem(unread2[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	bias, prefCh := eng.streamSalienceBias(events.Event{Type: "github.pr.review", Subject: "github:org/repo", Payload: map[string]any{"repo": "org/repo"}})
+	if bias <= 0 || prefCh != "work" {
+		t.Fatalf("expected positive bias & preferred channel #work after escalate, got bias=%v ch=%q", bias, prefCh)
+	}
+	for i := range 8 {
+		_ = i
+		_ = eng.store.RecordStreamFeedback("infra|subject:device:noisy", "infra", "", "dismiss", "general", "", "")
+	}
+	negBias, _ := eng.streamSalienceBias(events.Event{Type: "infra.warn", Severity: "warn", Subject: "device:noisy"})
+	if negBias < -2.0 || negBias >= 0 {
+		t.Fatalf("expected bounded negative bias in [-2.0, 0), got %v", negBias)
+	}
+	critBias, _ := eng.streamSalienceBias(events.Event{Type: "infra.down", Severity: "critical", Subject: "device:noisy"})
+	if critBias < 0 {
+		t.Fatalf("expected critical event never penalized, got %v", critBias)
+	}
+
+	// DistillStreamPreferences writes _agent/memory/STREAM_PREFS.md and caches it for Jev.
+	ok, err := eng.DistillStreamPreferences(t.Context(), time.Now().UTC())
+	if err != nil || !ok {
+		t.Fatalf("expected DistillStreamPreferences ok=true, got ok=%v err=%v", ok, err)
+	}
+	if prefs := eng.loadLearnedStreamPrefs(); !strings.Contains(prefs, "Prefer escalating org/repo") {
+		t.Fatalf("expected STREAM_PREFS.md cached, got %q", prefs)
+	}
+}

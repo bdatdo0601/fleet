@@ -1122,6 +1122,7 @@ func TestTopicAutoArchiveResolvesOPRefKeyAndClosesBriefingTopics(t *testing.T) {
 	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: genTop.ID, Role: "assistant", Content: "Here is your chart."})
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, genTop.ID)
 
+	_, _ = eng.store.UpsertChannel("briefing", "#briefing", "Briefing", "")
 	briefTop, _ := eng.store.CreateTopic(Topic{ChannelID: "briefing", ContextEpoch: 1, Title: "Morning Digest", Slug: "morning-digest"})
 	_, _ = eng.store.AppendMessage(Message{ChannelID: "briefing", ContextEpoch: 1, TopicID: briefTop.ID, Role: "assistant", Content: "All CI green."})
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, briefTop.ID)

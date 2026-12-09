@@ -102,7 +102,7 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 	}
 	channelID, ok := agents.ParseAssistantTarget(w.WatcherSession)
 	if !ok {
-		channelID = "fleet-ops"
+		channelID = "general"
 	}
 	sev := "info"
 	if agents.IsWaitingState(ev.NewState) {

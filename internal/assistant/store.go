@@ -285,6 +285,10 @@ CREATE TABLE IF NOT EXISTS assistant_notify_jobs (
   mode              TEXT NOT NULL DEFAULT 'event',
   routing_action    TEXT NOT NULL DEFAULT 'notify',
   sources_json      TEXT NOT NULL DEFAULT '[]',
+  match_query       TEXT NOT NULL DEFAULT '',
+  evaluator         TEXT NOT NULL DEFAULT 'jev',
+  debounce_seconds  INTEGER NOT NULL DEFAULT 0,
+  auto_complete     INTEGER NOT NULL DEFAULT 0,
   channel_id        TEXT NOT NULL DEFAULT 'general',
   topic_id          TEXT NOT NULL DEFAULT '',
   session_id        TEXT NOT NULL DEFAULT '',
@@ -308,6 +312,43 @@ CREATE TABLE IF NOT EXISTS assistant_notify_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_notify_jobs_active
   ON assistant_notify_jobs(status, next_check_at);
+
+CREATE TABLE IF NOT EXISTS assistant_digest_items (
+  id                 TEXT PRIMARY KEY,
+  category           TEXT NOT NULL DEFAULT 'other',
+  suggested_channel  TEXT NOT NULL DEFAULT 'general',
+  subject            TEXT NOT NULL DEFAULT '',
+  title              TEXT NOT NULL,
+  summary            TEXT NOT NULL DEFAULT '',
+  bullets_json       TEXT NOT NULL DEFAULT '[]',
+  event_ids_json     TEXT NOT NULL DEFAULT '[]',
+  event_count        INTEGER NOT NULL DEFAULT 1,
+  session_id         TEXT NOT NULL DEFAULT '',
+  repo               TEXT NOT NULL DEFAULT '',
+  severity           TEXT NOT NULL DEFAULT 'info',
+  status             TEXT NOT NULL DEFAULT 'unread',
+  escalated_channel  TEXT NOT NULL DEFAULT '',
+  escalated_topic_id TEXT NOT NULL DEFAULT '',
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_digest_status
+  ON assistant_digest_items(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_assistant_digest_subject
+  ON assistant_digest_items(status, category, subject);
+
+CREATE TABLE IF NOT EXISTS assistant_stream_feedback (
+  pattern_key         TEXT PRIMARY KEY,
+  category            TEXT NOT NULL DEFAULT '',
+  event_type          TEXT NOT NULL DEFAULT '',
+  escalated_count     INTEGER NOT NULL DEFAULT 0,
+  dismissed_count     INTEGER NOT NULL DEFAULT 0,
+  muted_count         INTEGER NOT NULL DEFAULT 0,
+  preferred_channel   TEXT NOT NULL DEFAULT '',
+  sample_prompts_json TEXT NOT NULL DEFAULT '[]',
+  last_action_at      TEXT NOT NULL,
+  distilled_at        TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS assistant_custom_tools (
   name             TEXT PRIMARY KEY,
@@ -494,6 +535,7 @@ type SummaryCounts struct {
 	Channels         int            `json:"channels"`
 	PendingApprovals int            `json:"pending_approvals"`
 	NeedsUserTopics  int            `json:"needs_user_topics"`
+	UnreadDigest     int            `json:"unread_digest"`
 	ChannelAttention map[string]int `json:"channel_attention,omitempty"`
 	EnabledTimers    int            `json:"enabled_timers"`
 	QueuedInbox      int            `json:"queued_inbox"`
@@ -698,9 +740,8 @@ func (s *Store) seedDefaultChannels() error {
 	deleted := s.deletedChannelsLocked()
 	s.mu.Unlock()
 	defaults := []Channel{
-		{ID: "general", Title: "#general", Description: "Personal assistant conversation and high-signal alerts"},
-		{ID: "fleet-ops", Title: "#fleet-ops", Description: "Live Fleet coding agents, sessions, memory, and Slack triage"},
-		{ID: "briefing", Title: "#briefing", Description: "Scheduled heartbeats, morning briefings, and proactive digests", Model: DefaultFastModel},
+		{ID: "general", Title: "#general", Description: "Personal assistant conversation, errands, and high-signal alerts"},
+		{ID: "work", Title: "#work", Description: "Work Slack triage, PRs/issues, and work coding sessions"},
 		{ID: "events", Title: "#events", Description: "Live zero-token Fleet & assistant event feed"},
 	}
 	for _, ch := range defaults {
@@ -718,13 +759,13 @@ func (s *Store) seedDefaultChannels() error {
 	return nil
 }
 
-// ListChannels returns all channels sorted with general, work, fleet-ops, briefing, events first.
+// ListChannels returns all channels sorted with general, work, events first.
 func (s *Store) ListChannels() ([]Channel, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`SELECT id, title, description, model, context_epoch, created_at, updated_at
 		FROM assistant_channels
-		ORDER BY CASE id WHEN 'general' THEN 0 WHEN 'work' THEN 1 WHEN 'fleet-ops' THEN 2 WHEN 'briefing' THEN 3 WHEN 'events' THEN 4 ELSE 5 END, id ASC`)
+		ORDER BY CASE id WHEN 'general' THEN 0 WHEN 'work' THEN 1 WHEN 'events' THEN 2 ELSE 3 END, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1427,6 +1468,23 @@ func (s *Store) UpsertTimer(t Timer) (Timer, error) {
 	return t, nil
 }
 
+func getStoreRowByID[T any](s *Store, id, label, query string, scan func(interface{ Scan(...any) error }) (T, error)) (*T, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return nil, newErr(label+" id is required", http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, err := scan(s.db.QueryRow(query, cleanID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, newErr(fmt.Sprintf("%s %q not found", label, cleanID), http.StatusNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
 func queryStoreRows[T any](s *Store, scan func(interface{ Scan(...any) error }) (T, error), query string, args ...any) ([]T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2072,6 +2130,7 @@ func (s *Store) Summary() SummaryCounts {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE status = 'unread'`).Scan(&sc.UnreadDigest)
 	needsCount, byChannel := s.channelAttentionCountsLocked()
 	sc.NeedsUserTopics = needsCount
 	if len(byChannel) > 0 {

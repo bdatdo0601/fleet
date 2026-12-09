@@ -309,7 +309,7 @@ func (e *Engine) formatChannelsPromptLine() string {
 			return "- Channels: " + strings.Join(parts, ", ") + " (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
 		}
 	}
-	return "- Channels: `#general`, `#fleet-ops`, `#events` (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
+	return "- Channels: `#general`, `#work`, `#events` (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
 }
 
 func writeSkillsCatalogSection(b *strings.Builder, cfg Config, skills []Skill) {
@@ -360,6 +360,16 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 	return b.String()
 }
 
+func (e *Engine) buildRuntimeHeader(nowUTC time.Time) string {
+	header := "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n"
+	if e != nil && e.store != nil {
+		if unread := e.store.CountUnreadDigestItems(); unread > 0 {
+			header += fmt.Sprintf("Unread event digest items: %d (call `fleet_digest_list` if asked about digest/pending flags).\n", unread)
+		}
+	}
+	return header
+}
+
 func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory, disableHostTools bool) []ChatMessage {
 	v, _ := e.vault()
 	var reflections, observations, fleetCtx string
@@ -388,8 +398,8 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	}
 	sysStatic.WriteString("\n## Channel & Alerting\n")
 	sysStatic.WriteString(e.formatChannelsPromptLine())
-	sysStatic.WriteString("- Alerts are `opt_in`: call `fleet_notify_job` when asked to watch/notify; load `skill_read(\"fleet-ops-routing\")` for watch/handoff, `topic_resolve`, `timer_schedule`, `set_turn_alert`, and `assistant_config_alerts`.\n")
-	sysStatic.WriteString("- You ARE the lighthouse coordinator: call `fleet_agent_transcript(final_only=true)` on ambiguous `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` when summarizing active work.\n" +
+	sysStatic.WriteString("- Alerts are `opt_in`: use `fleet_notify_job` for watches, `fleet_digest_list`/`fleet_digest_act` for digest; load `skill_read(\"fleet-ops-routing\")` for watch/handoff/topics/timers/alerts.\n")
+	sysStatic.WriteString("- You ARE the coordinator: call `fleet_agent_transcript(final_only=true)` on `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` for active work summaries.\n" +
 		buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
 	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
@@ -455,7 +465,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	}
 	parts = append(parts, PromptPart{
 		Type: "text",
-		Text: "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n",
+		Text: e.buildRuntimeHeader(nowUTC),
 	})
 	out := []ChatMessage{{Role: "system", Content: parts}}
 	return append(out, e.buildChatTurnMessages(ctx, tail, slashAliases, refContext, clientCtxLine, !skipTailMemory)...)

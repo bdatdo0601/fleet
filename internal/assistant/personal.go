@@ -28,7 +28,7 @@ func (e *Engine) ListPersonalMCPTools(ctx context.Context) []ExternalTool {
 	return e.mcp.ListToolsForServers(ctx, allowedNames)
 }
 
-// CallPersonalMCPTool invokes an external MCP tool exposed to personal devices, enforcing exposure and HITL approvals in #fleet-ops.
+// CallPersonalMCPTool invokes an external MCP tool exposed to personal devices, enforcing exposure and HITL approvals in #general.
 func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName string, args map[string]any) (any, error) {
 	if e == nil || e.mcp == nil {
 		return nil, newErr("MCP manager unavailable", http.StatusServiceUnavailable)
@@ -51,7 +51,7 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 	rawArgs := string(rawArgsBytes)
 
 	cfg := e.Config()
-	if dec := e.EvaluateHITL(cfg, &toolExecContext{ChannelID: "fleet-ops", Source: "personal", TriggerSource: "personal", Config: cfg}, "personal_mcp", ext.FullName); dec.Action == hitlActionDeny {
+	if dec := e.EvaluateHITL(cfg, &toolExecContext{ChannelID: "general", Source: "personal", TriggerSource: "personal", Config: cfg}, "personal_mcp", ext.FullName); dec.Action == hitlActionDeny {
 		return nil, newErr("action "+ext.FullName+" (personal_mcp) is denied by HITL policy", http.StatusForbidden)
 	}
 	if ext.RequireApproval && !e.canAutoApprovePendingChallenge(cfg, &approvalRequiredError{
@@ -88,7 +88,7 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 
 func (e *Engine) queuePersonalApproval(ctx context.Context, toolName, serverName, riskLevel, summary, argsJSON string) (map[string]any, error) {
 	apr, err := e.store.CreateApproval(Approval{
-		ChannelID:  "fleet-ops",
+		ChannelID:  "general",
 		ToolName:   toolName,
 		ServerName: serverName,
 		ArgsJSON:   cmp.Or(argsJSON, "{}"),
@@ -99,13 +99,13 @@ func (e *Engine) queuePersonalApproval(ctx context.Context, toolName, serverName
 	if err != nil {
 		return nil, err
 	}
-	e.publishEvent(StreamEvent{Type: "approval", ChannelID: "fleet-ops", Data: apr})
-	e.appendSystemChannelNotice("fleet-ops", "personal_approval", fmt.Sprintf("Personal device requested approval `%s`: **%s**\nApprove or deny in Fleet Console or Discord `#fleet-ops`.", apr.ID, apr.Summary))
-	e.dispatchApprovalNotification(ctx, Channel{ID: "fleet-ops", Title: "#fleet-ops"}, apr, "personal", true)
+	e.publishEvent(StreamEvent{Type: "approval", ChannelID: "general", Data: apr})
+	e.appendSystemChannelNotice("general", "personal_approval", fmt.Sprintf("Personal device requested approval `%s`: **%s**\nApprove or deny in Fleet Console or Discord `#general`.", apr.ID, apr.Summary))
+	e.dispatchApprovalNotification(ctx, Channel{ID: "general", Title: "#general"}, apr, "personal", true)
 	return map[string]any{
 		"status":      "approval_required",
 		"approval_id": apr.ID,
-		"channel_id":  "fleet-ops",
+		"channel_id":  "general",
 		"summary":     apr.Summary,
 	}, nil
 }

@@ -175,7 +175,10 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 		},
 	}
 	eng := openInboxTestEngine(t, deps)
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("general")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #general channel: %v", err)
+	}
 
 	topSlack, err := eng.store.CreateTopic(Topic{
 		ChannelID:    ch.ID,

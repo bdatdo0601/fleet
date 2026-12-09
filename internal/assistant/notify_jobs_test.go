@@ -361,7 +361,7 @@ func TestNotifyJobsHybridScheduleSilentNO_REPLYAndAutoRetirement(t *testing.T) {
 	replyQueue = []string{SilentTurnToken, "New packet #9912 from Shaw received."}
 	mu.Unlock()
 
-	eng.dispatchDueNotifyJobs(now)
+	eng.dispatchDueNotifyJobs(t.Context(), now)
 	queued, _ := eng.store.ListInbox("queued", 10)
 	if len(queued) != 1 || queued[0].Source != "notify_job" {
 		t.Fatalf("expected 1 queued notify_job inbox event, got %+v", queued)
@@ -382,7 +382,7 @@ func TestNotifyJobsHybridScheduleSilentNO_REPLYAndAutoRetirement(t *testing.T) {
 	// Second tick produces real match.
 	t2 := now.Add(11 * time.Minute)
 	_ = eng.store.MarkNotifyJobChecked(shawJob.ID, formatTimerUTC(now), formatTimerUTC(t2.Add(-time.Second)))
-	eng.dispatchDueNotifyJobs(t2)
+	eng.dispatchDueNotifyJobs(t.Context(), t2)
 	queued2, _ := eng.store.ListInbox("queued", 10)
 	if len(queued2) != 1 {
 		t.Fatalf("expected 2nd queued notify_job event, got %+v", queued2)
@@ -516,6 +516,13 @@ func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
 
 		answers := map[string]any{}
 		for qid := range req.Questions {
+			if qid == "idle_status" {
+				answers[qid] = map[string]any{
+					"choice":        "terminal_complete",
+					"probabilities": map[string]float64{"terminal_complete": 0.94},
+				}
+				continue
+			}
 			if qid == "matched_topic" {
 				if tid != "" {
 					answers[qid] = map[string]any{
@@ -549,7 +556,7 @@ func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
 		ChannelID: genCh.ID, ContextEpoch: genCh.ContextEpoch,
 		Title: "Frontend Auth PR", Summary: "Waiting on auth PR updates", Status: TopicStatusOngoing, NeedsUser: true,
 	})
-	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsCh, _ := eng.store.GetChannel("work")
 	topResolve, _ := eng.store.CreateTopic(Topic{
 		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch,
 		Title: "Deploy Verification", Summary: "Wait for smoke test session", Status: TopicStatusOngoing, NeedsUser: true,
@@ -627,6 +634,7 @@ func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
 		Title: "Smoke tests done", Summary: "All smoke tests green",
 		Payload: map[string]any{"session_id": "laptop:claude:smoke-1", "old_state": "working", "new_state": "idle", "last_assistant": "Smoke suite passed."},
 	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
 	gotResolve, _ := eng.store.GetTopic(topResolve.ID)
 	if gotResolve.Status != TopicStatusDone || gotResolve.NeedsUser {
 		t.Fatalf("expected routing_action=resolve to mark topic done, got %+v", gotResolve)

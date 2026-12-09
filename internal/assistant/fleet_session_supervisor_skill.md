@@ -35,7 +35,7 @@ Use this skill whenever the user asks what coding agents are doing, wants to fol
   - When `waiting_permission` is strictly a read-only file/search tool (`read_file`, `grep`, `glob`) or a clean local test/lint/build/git-read command (`go test`, `go vet`, `make check`, `node --test`, `git status/diff/log`), call `fleet_respond_agent(agent_id=..., decision="approve", action_id=..., reason=...)`. It executes immediately and logs a session note.
 - **Escalate everything else with JIT context:**
   - For file writes outside safe checks, `git push`, `rm`, deploys, `approve_session` grants, `waiting_question` choices, or untrusted devices: call `fleet_respond_agent` directly so Fleet pauses with a 1-tap HITL approval card, and provide a 2-line JIT summary (why the agent wants it + what changed so far).
-  - If a prompt occurs on `#fleet-ops` during a watch turn and needs user action, call `escalate_to_general` with the concise blocker and diff summary.
+  - If a prompt occurs during a watch turn in `#work` and needs urgent user action, call `escalate_to_general` with the concise blocker and diff summary.
 
 ## 4. Parallel Direct-Access Etiquette
 - The user may approve or answer directly in Antigravity, Codex, or Rex/tmux at any time.

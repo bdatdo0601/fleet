@@ -14,7 +14,7 @@ import (
 
 func TestTopicSlackBindingsAndMerge(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	ch, err := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("work")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, _ := eng.store.GetChannel("work")
 	makeBoundTopic := func(title, channelID, channelType, rootTS, threadTS string) Topic {
 		top, err := eng.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
@@ -410,7 +410,7 @@ func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
@@ -445,7 +445,7 @@ func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
 
 func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
@@ -531,7 +531,7 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, _ := eng.store.GetChannel("work")
 
 	// 1. Split probability mass (resolved=0.47, waiting_other=0.30, still=0.13, ambig=0.10) resolves without escalating.
 	topSplit, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Split Prob", Status: TopicStatusOngoing, NeedsUser: true})
@@ -589,7 +589,7 @@ func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 		},
 	}
 	eng := openInboxTestEngine(t, deps)
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, _ := eng.store.GetChannel("work")
 
 	// 1. slack.self clears NeedsUser even when System-1 API key is unconfigured.
 	topSelf, _ := eng.store.CreateTopic(Topic{

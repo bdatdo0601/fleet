@@ -35,7 +35,7 @@ MCP tools use the same capability-checked v2 API (`fleet_providers`, `fleet_list
 
 - **Hand off back to the always-on assistant for the next step (especially when spawned/watched by the assistant):**
   `fleet agents handoff [--session SID] (--message TEXT | --stdin) [--next-step TEXT] [--status ready|done|blocked|needs_input|progress] [--channel CH] [--topic ID] [--json]` (or MCP `fleet_handoff`)
-  (Routes automatically to the originating assistant channel and topic when watched, or `#fleet-ops` otherwise.)
+  (Routes automatically to the originating assistant channel and topic when watched, or `#general` otherwise.)
 - **Send a capability-checked follow-up prompt via `fleet node` (or target `assistant` / `assistant:<channel>`):**
   `fleet agents follow-up TARGET (--message TEXT | --stdin) [--mode auto|wake_idle|queue_next|steer] [--from LABEL] [--json]`
   (Fails fast with structured JSON `capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, or `session_closed` if the provider/backend cannot deliver in its current state.)

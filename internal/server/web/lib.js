@@ -273,6 +273,7 @@ export function closeModal() {
   const modalBox = getModalBox(backdrop);
   if (modalBox) {
     modalBox.classList.remove("modal-wide");
+    modalBox.classList.remove("modal-fullscreen");
   }
   if (backdrop) {
     backdrop.classList.add("hidden");
@@ -312,6 +313,7 @@ export function openModal(title, contentEl, opts = {}) {
   const modalBox = getModalBox(backdrop);
   if (modalBox) {
     modalBox.classList.toggle("modal-wide", Boolean(opts && opts.wide));
+    modalBox.classList.toggle("modal-fullscreen", Boolean(opts && opts.fullscreen));
   }
   titleEl.textContent = title;
   clear(body);
@@ -343,9 +345,11 @@ export function confirmDialog(title, message, confirmLabel = "Confirm", danger =
     let savedFrag = null;
     let savedCleanup = null;
     let savedWide = false;
+    let savedFullscreen = false;
     if (state.modalOpen && titleEl && body) {
       savedTitle = titleEl.textContent;
       savedWide = Boolean(modalBox && modalBox.classList.contains("modal-wide"));
+      savedFullscreen = Boolean(modalBox && modalBox.classList.contains("modal-fullscreen"));
       savedFrag = document.createDocumentFragment();
       while (body.firstChild) {
         savedFrag.appendChild(body.firstChild);
@@ -367,6 +371,7 @@ export function confirmDialog(title, message, confirmLabel = "Confirm", danger =
       state.modalOpen = true;
       if (modalBox) {
         modalBox.classList.toggle("modal-wide", savedWide);
+        modalBox.classList.toggle("modal-fullscreen", savedFullscreen);
       }
       if (backdrop) {
         backdrop.classList.remove("hidden");

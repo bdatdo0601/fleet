@@ -720,7 +720,7 @@ func configToolSpecs() []ToolSpec {
 			"Inspect or update smart alerting, per-channel Discord ping/notification policies, quiet hours, dwell/cooldown thresholds, and event routing on the fly (applies immediately without approval in direct user chat).",
 			schemaObj(map[string]any{
 				"action":                      strProp("get, set_channel, remove_channel, set_global, or set_quiet_hours (default get)"),
-				"channel_id":                  strProp("Target Fleet channel ID (e.g. general, fleet-ops, briefing) or \"default\" for default_policy"),
+				"channel_id":                  strProp("Target Fleet channel ID (e.g. general, work) or \"default\" for default_policy"),
 				"discord_ping":                strProp("Discord #pings mode: opt_in (default, sacred) | smart | always | action_only | urgent_only | never"),
 				"channel_notify":              strProp("Per-channel Discord mirror notification mode: smart | silent | loud | off"),
 				"allow_quiet_hours_bypass":    boolProp("Allow urgent alerts in this channel to bypass quiet hours"),
@@ -737,7 +737,7 @@ func configToolSpecs() []ToolSpec {
 				"agent_debounce_seconds":      intProp("Debounce window (seconds) before Jev evaluates completed agent.transition updates (default 30)"),
 				"triage_notes":                strProp("Natural-language guidance injected into built-in Jev event-to-topic triage"),
 				"max_general_pings_per_hour":  intProp("Max proactive #pings per hour"),
-				"digest_ping":                 boolProp("Always ping on #briefing digests"),
+				"digest_ping":                 boolProp("Always ping on scheduled digest notifications"),
 				"async_ping_min_seconds":      intProp("Minimum turn seconds before web/chat async completion pings Discord"),
 				"silent_web_mirrors":          boolProp("Suppress notifications on web/chat Discord mirrors"),
 				"salience_weights":            map[string]any{"type": "object", "description": "Event type -> salience weight overrides (null removes)"},

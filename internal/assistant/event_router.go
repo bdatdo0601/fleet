@@ -40,11 +40,16 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 
 	batchTicker := time.NewTicker(15 * time.Second)
 	defer batchTicker.Stop()
+	idleTicker := time.NewTicker(5 * time.Second)
+	defer idleTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-idleTicker.C:
+			e.FlushPendingRuleDebounces(ctx, now)
+			e.FlushPendingIdleChecks(ctx, now)
 		case now := <-batchTicker.C:
 			e.FlushProactiveBatchIfReady(ctx, now, false)
 		case ev, ok := <-ch:
@@ -56,27 +61,43 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 	}
 }
 
-// HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the 3-lane router.
+func (e *Engine) handleIdleStreamPrecheck(ctx context.Context, ev events.Event, sid, evType, newState string, now time.Time) bool {
+	if evType == "agent.transition" && newState != "idle" && sid != "" && e.eventStream != nil {
+		e.eventStream.cancelPendingIdle(sid, newState == "working" || newState == "closed")
+	}
+	if newState != "idle" || (evType != "agent.watch" && (evType != "agent.transition" || ev.Source == "assistant_sweep")) {
+		return false
+	}
+	if evType == "agent.transition" {
+		_ = e.handleIncomingOpsResolutionEvent(ctx, ev, now)
+	}
+	return e.bufferIdleEvent(ev, now)
+}
+
+// HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the Event Filter Stream.
 func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	if e == nil || e.store == nil {
 		return
 	}
 	e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev))
+	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	if ev.Type == "agent.transition" {
-		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-		newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 		e.publishEvent(StreamEvent{
 			Type: "attention_updated",
 			Data: map[string]any{"kind": "agent", "session_id": sid, "state": newState},
 		})
 	}
 
+	now := time.Now()
+	if e.handleScheduledBusEvent(ctx, e.Config(), ev, now) {
+		return
+	}
+
 	cfg := e.Config()
 	if cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
 		return
 	}
-
-	now := time.Now()
 	if e.shouldSuppressIdleFlap(ev) {
 		if ev.Type == "agent.transition" {
 			e.handleAgentTransitionResolution(ctx, ev)
@@ -84,29 +105,23 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 		e.markEventsHandled(ev.ID)
 		return
 	}
+
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	if e.handleIdleStreamPrecheck(ctx, ev, sid, evType, newState, now) {
+		return
+	}
 	if e.evaluateAndDispatchNotifyJobsForEvent(ctx, cfg, ev, now) {
-		if strings.EqualFold(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"])), "idle") {
+		if newState == "idle" {
 			e.recordIdleNotified(ev, now)
 		}
 		return
 	}
-	if e.handleIncomingSlackContextEvent(ctx, ev, now) {
-		return
-	}
-	if e.handleIncomingOpsResolutionEvent(ctx, ev, now) {
+	if e.handleIncomingSlackContextEvent(ctx, ev, now) || e.handleIncomingOpsResolutionEvent(ctx, ev, now) {
 		return
 	}
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
-	if ev.Type == "agent.watch" && strings.EqualFold(strVal(ev.Payload["new_state"]), "idle") {
-		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-		if e.isRecentSessionHandoff(sid, now) {
-			e.markEventsHandled(ev.ID)
-			return
-		}
-	}
 	if action == routeBatch && ev.Type == "agent.transition" {
-		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 		if e.isRecentSessionHandoff(sid, now) || !e.hasOngoingCandidateTopics() {
 			e.markEventsHandled(ev.ID)
 			return
@@ -235,7 +250,7 @@ func resolveEventTargetChannel(cfg EventsConfig, ev events.Event) string {
 			return r.ChannelID
 		}
 	}
-	return "fleet-ops"
+	return "general"
 }
 
 var staticStage0Routes = map[string]string{
@@ -328,7 +343,7 @@ func isProactiveBatchCandidate(ev events.Event) bool {
 }
 
 func routeBySeverity(severity string, triageWarn bool, targetChannel string) (string, string) {
-	ch := cmp.Or(strings.TrimSpace(targetChannel), "fleet-ops")
+	ch := cmp.Or(strings.TrimSpace(targetChannel), "general")
 	switch severity {
 	case "critical":
 		return routeEscalateGeneral, "general"
@@ -345,7 +360,7 @@ func routeBySeverity(severity string, triageWarn bool, targetChannel string) (st
 func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, targetChannel string) (string, string, string) {
 	rtCfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		return routeOpsNotify, "fleet-ops", ""
+		return routeOpsNotify, "events", ""
 	}
 	pCfg := normalizeEventProactiveConfig(e.Config().Events.Proactive)
 	state := map[string]any{
@@ -361,6 +376,9 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 	if pCfg.TriageNotes != "" {
 		state["triage_notes"] = pCfg.TriageNotes
 	}
+	if prefs := e.loadLearnedStreamPrefs(); prefs != "" {
+		state["learned_prefs"] = prefs
+	}
 	boundTop, candMap, criteria := e.prepareTriageTopicState([]events.Event{ev}, state)
 	var matchedTopicID, matchedTopicChannel string
 	if boundTop != nil {
@@ -370,11 +388,11 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 	questions := []DecisionQuestion{{
 		ID:   "action",
 		Type: "choice",
-		Instructions: "Decide how the always-on Fleet assistant should handle this event (honoring triage_notes if present): " +
+		Instructions: "Decide how the always-on Fleet assistant should handle this event (honoring triage_notes and learned_prefs if present): " +
 			"archive (keep only in #events), " +
 			"attach_context (append a silent note to matched_topic with 0 LLM tokens), " +
 			"resolve (resolve/clear attention on matched_topic with 0 LLM tokens), " +
-			"ops_turn (wake #fleet-ops or matched_topic to investigate or inspect), " +
+			"ops_turn (wake matched_topic or target channel to investigate or inspect), " +
 			"or escalate_general (alert the user immediately in #general and Discord).",
 		Criteria: map[string]string{
 			"archive":          "Routine or low-value noise that requires no action beyond the event log",
@@ -391,7 +409,7 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 	defer cancel()
 	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if err != nil {
-		return routeOpsNotify, "fleet-ops", ""
+		return routeOpsNotify, "events", ""
 	}
 	if boundTop == nil && len(candMap) > 0 {
 		if mt, ok := ans["matched_topic"]; ok {
@@ -408,18 +426,18 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 		if matchedTopicID != "" {
 			return routeAttachContext, matchedTopicChannel, matchedTopicID
 		}
-		return routeOpsNotify, "fleet-ops", ""
+		return routeOpsNotify, "events", ""
 	case "resolve":
 		if matchedTopicID != "" {
 			return routeResolveTopic, matchedTopicChannel, matchedTopicID
 		}
-		return routeOpsNotify, "fleet-ops", ""
+		return routeOpsNotify, "events", ""
 	case "ops_turn":
-		return routeWakeOps, cmp.Or(matchedTopicChannel, strings.TrimSpace(ev.ChannelHint), targetChannel, "fleet-ops"), matchedTopicID
+		return routeWakeOps, cmp.Or(matchedTopicChannel, strings.TrimSpace(ev.ChannelHint), targetChannel, "general"), matchedTopicID
 	case "escalate_general":
 		return routeEscalateGeneral, "general", ""
 	default:
-		return routeOpsNotify, "fleet-ops", ""
+		return routeOpsNotify, "events", ""
 	}
 }
 
@@ -432,7 +450,9 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 	case routeEventsOnly:
 		return
 	case routeOpsNotify:
-		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
+		ch := resolveEventTargetChannel(cfg.Events, ev)
+		cat, _, _, sev := inferDigestCategoryAndMeta([]events.Event{ev})
+		_ = e.recordDigestFromEvents(ctx, cat, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, []events.Event{ev}, sev)
 		e.markEventsHandled(ev.ID)
 	case routeAttachContext:
 		if matchedTopicID != "" {
@@ -444,7 +464,6 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 				return
 			}
 		}
-		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
 		e.markEventsHandled(ev.ID)
 	case routeResolveTopic:
 		if matchedTopicID != "" {
@@ -456,7 +475,6 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 				return
 			}
 		}
-		e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev))
 		e.markEventsHandled(ev.ID)
 	case routeBatch:
 		e.enqueueProactiveBatch(ev, time.Now())
@@ -465,11 +483,13 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 	case routeEscalateGeneral:
 		e.markEventsHandled(ev.ID)
 		if effectiveChannelAlertPolicy(cfg.Events.Alerting, "general").DiscordPing == "opt_in" && !isCriticalSystemEvent(ev) {
-			e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: opt-in mode)_")
+			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: opt-in mode)_")
 			return
 		}
 		if reason := e.escalationSuppressionReason(cfg.Events, ev, time.Now()); reason != "" {
-			e.appendSystemChannelNotice("fleet-ops", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
+			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
+			cat, _, _, sev := inferDigestCategoryAndMeta([]events.Event{ev})
+			_ = e.recordDigestFromEvents(ctx, cat, resolveEventTargetChannel(cfg.Events, ev), cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, []events.Event{ev}, sev)
 			return
 		}
 		priority := "normal"
@@ -488,6 +508,9 @@ func (e *Engine) resumeTopicByID(ch Channel, tid string) string {
 	}
 	t, err := e.store.GetTopic(clean)
 	if err != nil || t == nil || t.ChannelID != ch.ID || t.ContextEpoch != ch.ContextEpoch {
+		return ""
+	}
+	if t.Status == TopicStatusArchived {
 		return ""
 	}
 	if t.Status != TopicStatusOngoing {
@@ -536,16 +559,34 @@ func (e *Engine) findTopicBySessionRef(ch Channel, refs ...string) string {
 	if len(cleanRefs) == 0 || e.store == nil {
 		return ""
 	}
-	topics, err := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+	topics, err := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
 	if err != nil {
 		return ""
 	}
+	var doneFallback string
 	for _, t := range topics {
+		if t.Status == TopicStatusArchived {
+			continue
+		}
+		matched := false
 		for _, bound := range t.ActiveSessions {
 			if slices.Contains(cleanRefs, strings.ToLower(strings.TrimSpace(bound))) {
-				return e.resumeTopicByID(ch, t.ID)
+				matched = true
+				break
 			}
 		}
+		if !matched {
+			continue
+		}
+		if t.Status == TopicStatusOngoing {
+			return t.ID
+		}
+		if doneFallback == "" {
+			doneFallback = t.ID
+		}
+	}
+	if doneFallback != "" {
+		return e.resumeTopicByID(ch, doneFallback)
 	}
 	return ""
 }
@@ -615,7 +656,7 @@ func strVal(v any) string {
 }
 
 func (e *Engine) resolveTargetChannelAndTopic(targetChannel, preferredTopicID string, ev events.Event) (string, *Channel, string) {
-	chID := cmp.Or(strings.TrimSpace(targetChannel), "fleet-ops")
+	chID := cmp.Or(strings.TrimSpace(targetChannel), "general")
 	var topicID string
 	var ch *Channel
 	if preferredTopicID != "" {
@@ -631,7 +672,7 @@ func (e *Engine) resolveTargetChannelAndTopic(targetChannel, preferredTopicID st
 		var err error
 		ch, err = e.store.GetChannel(chID)
 		if err != nil || ch == nil {
-			chID = "fleet-ops"
+			chID = "general"
 			ch, _ = e.store.GetChannel(chID)
 		}
 	}
@@ -936,7 +977,11 @@ func buildWatchInboxPrompt(ev events.Event, channelID string, resumedTopic bool)
 			"Before deciding to reply `NO_REPLY` or reporting the session as still working, if `Last response` looks like a mid-turn progress note, seems stale, or appears truncated, call `fleet_agent_transcript(final_only=true)` first to verify the actual final response. "+
 			"If the verified final response states it is waiting on background workflows, subagents, monitors, or CI and needs no user action, reply with exact `NO_REPLY` and do NOT call `fleet_follow_up`. "+
 			"Never call `fleet_follow_up` just to ask a running/waiting session for status. "+
+			"Do NOT call `topic_resolve(status=\"done\")` if other active sessions or watches remain open on this topic. "+
 			"Otherwise summarize the completed response in #%s (1-line headline <=80 chars + <=3 short bullets).",
+			harness, cmp.Or(name, sessID), sessID, device, channelID)
+	case newState == "closed":
+		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to closed. Summarize the outcome in #%s (1-line headline <=80 chars + <=3 short bullets). Do NOT call `topic_resolve(status=\"done\")` if other active sessions or watches remain open on this topic.",
 			harness, cmp.Or(name, sessID), sessID, device, channelID)
 	case resumedTopic:
 		guidance = fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s. Continue any pending workflow in this topic (checking `fleet_session_artifacts` or `fleet_session_events` if needed, without sending status-check pokes), then give a 1-line headline (<=80 chars) + <=3 short bullets in #%s.",
@@ -1080,22 +1125,44 @@ func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, c
 }
 
 type sweepAgentSnapshot struct {
-	SessionID      string            `json:"session_id"`
-	Device         string            `json:"device"`
-	Harness        string            `json:"harness"`
-	Name           string            `json:"name"`
-	Repo           string            `json:"repo"`
-	Branch         string            `json:"branch"`
-	State          string            `json:"state"`
-	StateChangedAt string            `json:"state_changed_at"`
-	UpdatedAt      string            `json:"updated_at"`
-	Summary        string            `json:"summary"`
-	GitDiffStat    string            `json:"git_diff_stat"`
-	TurnCount      int               `json:"turn_count"`
-	PendingAction  map[string]string `json:"pending_action,omitempty"`
-	LastDigest     *struct {
+	SessionID       string                 `json:"session_id"`
+	Device          string                 `json:"device"`
+	Harness         string                 `json:"harness"`
+	Name            string                 `json:"name"`
+	Repo            string                 `json:"repo"`
+	Branch          string                 `json:"branch"`
+	CWD             string                 `json:"cwd"`
+	State           string                 `json:"state"`
+	StateChangedAt  string                 `json:"state_changed_at"`
+	StateAgeSeconds int                    `json:"state_age_seconds"`
+	UpdatedAt       string                 `json:"updated_at"`
+	Summary         string                 `json:"summary"`
+	GitDiffStat     string                 `json:"git_diff_stat"`
+	TurnCount       int                    `json:"turn_count"`
+	PendingAction   map[string]string      `json:"pending_action,omitempty"`
+	LiveProgress    *attentionLiveProgress `json:"live_progress,omitempty"`
+	LastDigest      *struct {
 		FinalAssistant string `json:"final_assistant"`
 	} `json:"last_digest,omitempty"`
+}
+
+func (e *Engine) listSweepAgentSnapshots() ([]sweepAgentSnapshot, error) {
+	if e == nil || e.deps == nil {
+		return nil, nil
+	}
+	raw, err := e.deps.ListAgents("", "", "", "", false)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	b, mErr := json.Marshal(raw)
+	if mErr != nil {
+		return nil, mErr
+	}
+	var snaps []sweepAgentSnapshot
+	if err := json.Unmarshal(b, &snaps); err != nil {
+		return nil, err
+	}
+	return snaps, nil
 }
 
 func (e *Engine) runEventSweeps(ctx context.Context, now time.Time, tickCount int) {
@@ -1108,27 +1175,16 @@ func (e *Engine) runEventSweeps(ctx context.Context, now time.Time, tickCount in
 	if cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
 		return
 	}
-	e.sweepWaitingAgents(cfg.Events, now)
+	snaps, _ := e.listSweepAgentSnapshots()
+	e.sweepWaitingAgentsFromSnapshots(cfg.Events, snaps, now)
+	e.sweepSettledIdleSessions(ctx, cfg.Events, snaps, now)
 	if tickCount%120 == 1 {
 		e.sweepExpiringCerts(now)
 	}
-	_ = ctx
 }
 
-func (e *Engine) sweepWaitingAgents(cfg EventsConfig, now time.Time) {
+func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweepAgentSnapshot, now time.Time) {
 	dwell := time.Duration(max(cfg.WaitingDwellMinutes, 1)) * time.Minute
-	raw, err := e.deps.ListAgents("", "", "", "", false)
-	if err != nil || raw == nil {
-		return
-	}
-	b, mErr := json.Marshal(raw)
-	if mErr != nil {
-		return
-	}
-	var snaps []sweepAgentSnapshot
-	if json.Unmarshal(b, &snaps) != nil {
-		return
-	}
 	for _, s := range snaps {
 		if s.State != "waiting_permission" && s.State != "waiting_question" {
 			continue

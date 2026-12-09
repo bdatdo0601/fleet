@@ -3,6 +3,7 @@ import { buildClientContextPayload, createChatLocationController, loadLocationOp
 import { subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantPermissionsModal } from "./chat_permissions.js";
 import { openAssistantSettingsModal } from "./chat_settings.js";
+import { openInboxModal } from "./inbox.js";
 import { openSandboxWorkspaceModal } from "./chat_workspace.js";
 import {
   TOPIC_COLOR_PALETTE,
@@ -376,6 +377,20 @@ export async function renderChat(main, ctx, sub) {
     topicsBtnLabel,
     topicsBtnCount,
   );
+  const inboxBtnCount = el("span", { className: "jobs-btn-count hidden" });
+  const inboxBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-sm btn-ghost chat-topbar-btn inbox-toggle-btn",
+      title: "Attention Inbox & Digest (⌘⇧I / Ctrl+Shift+I)",
+      "aria-label": "Inbox & Digest",
+      onclick: () => openInboxModal(ctx),
+    },
+    svgIcon(["M4 4h16v12H5.17L4 17.17V4z", "M8 10h8", "M8 14h5"], "chat-topbar-icon"),
+    el("span", { className: "chat-btn-label", text: "Inbox" }),
+    inboxBtnCount,
+  );
   const jobsBtnCount = el("span", { className: "jobs-btn-count hidden" });
   const jobsBtn = el(
     "button",
@@ -560,6 +575,20 @@ export async function renderChat(main, ctx, sub) {
     ),
     el("span", { text: "Permissions & Trust" }),
   );
+  const inboxMenuItem = el(
+    "button",
+    {
+      type: "button",
+      className: "chat-more-item",
+      role: "menuitem",
+      onclick: () => {
+        closeMoreMenu();
+        openInboxModal(ctx);
+      },
+    },
+    svgIcon(["M4 4h16v12H5.17L4 17.17V4z", "M8 10h8", "M8 14h5"], "chat-topbar-icon"),
+    el("span", { text: "Inbox & Digest" }),
+  );
   const jobsMenuItem = el(
     "button",
     {
@@ -609,6 +638,7 @@ export async function renderChat(main, ctx, sub) {
     el("div", { className: `chat-more-divider${isEventsFeed ? " hidden" : ""}` }),
     workMenuItem,
     permissionsMenuItem,
+    inboxMenuItem,
     jobsMenuItem,
     settingsMenuItem,
   );
@@ -1587,6 +1617,15 @@ export async function renderChat(main, ctx, sub) {
     jobsBtnCount.classList.toggle("hidden", n === 0);
     topicsDrawer.setSchedulesBadge({ count: n });
   };
+  const syncInboxCountFromOverview = () => {
+    const asst = state.overview && state.overview.assistant;
+    if (!asst) {
+      return;
+    }
+    const n = Math.max(0, Number(asst.attention_count || 0) + Number(asst.unread_digest || 0));
+    inboxBtnCount.textContent = n > 0 ? String(n) : "";
+    inboxBtnCount.classList.toggle("hidden", n === 0);
+  };
 
   const topicsDrawer = createTopicsDrawer({
     onFocusTopic: (tid, topicObj) => {
@@ -2019,6 +2058,7 @@ export async function renderChat(main, ctx, sub) {
     el(
       "div",
       { className: "chat-topbar-right" },
+      inboxBtn,
       topicsBtn,
       jobsBtn,
       workBtn,
@@ -2066,6 +2106,7 @@ export async function renderChat(main, ctx, sub) {
   main.appendChild(shell);
   syncDrawerCombinedBadge();
   syncJobsCountFromOverview();
+  syncInboxCountFromOverview();
   if (drawerPrefs.open) {
     topicsDrawer.setOpen(true);
     syncTopicsToggleUI();
@@ -2102,6 +2143,7 @@ export async function renderChat(main, ctx, sub) {
   const onOverviewUpdated = () => {
     syncDrawerCombinedBadge();
     syncJobsCountFromOverview();
+    syncInboxCountFromOverview();
   };
   window.addEventListener("fleet-user-active", emitVisibleChatReceipts);
   window.addEventListener("fleet-overview-updated", onOverviewUpdated);
@@ -2187,6 +2229,11 @@ export async function renderChat(main, ctx, sub) {
         composer.attachBtn.focus();
         return;
       }
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "i") {
+      ev.preventDefault();
+      openInboxModal(ctx);
+      return;
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "s") {
       ev.preventDefault();

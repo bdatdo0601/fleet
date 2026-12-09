@@ -210,6 +210,7 @@ func buildAssistantSummary(eng *assistant.Engine) map[string]any {
 		"channels":            sc.Channels,
 		"pending_approvals":   sc.PendingApprovals,
 		"needs_user_topics":   sc.NeedsUserTopics,
+		"unread_digest":       sc.UnreadDigest,
 		"attention_count":     eng.AttentionBadgeCount(),
 		"channel_attention":   sc.ChannelAttention,
 		"enabled_timers":      sc.EnabledTimers,
@@ -1111,6 +1112,41 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/digest", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		items, err := eng.ListDigestItems(q.Get("status"), q.Get("category"), q.Get("channel"), queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":        items,
+			"unread_count": eng.Store().CountUnreadDigestItems(),
+		})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/digest/{id}/dismiss", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		item, err := eng.DismissDigestItem(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/digest/{id}/escalate", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			ChannelID string `json:"channel_id"`
+			Note      string `json:"note"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		res, err := eng.EscalateDigestItem(r.Context(), r.PathValue("id"), req.ChannelID, req.Note)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
 	registerAssistantNotifyJobRoutes(mux, eng, route)
 }
 
@@ -1139,6 +1175,10 @@ func registerAssistantNotifyJobRoutes(
 			Mode            string   `json:"mode"`
 			RoutingAction   string   `json:"routing_action"`
 			Sources         []string `json:"sources"`
+			MatchQuery      string   `json:"match_query"`
+			Evaluator       string   `json:"evaluator"`
+			DebounceSeconds int      `json:"debounce_seconds"`
+			AutoComplete    bool     `json:"auto_complete"`
 			ChannelID       string   `json:"channel_id"`
 			TopicID         string   `json:"topic_id"`
 			SessionID       string   `json:"session_id"`
@@ -1179,6 +1219,10 @@ func registerAssistantNotifyJobRoutes(
 			Mode:            req.Mode,
 			RoutingAction:   req.RoutingAction,
 			Sources:         req.Sources,
+			MatchQuery:      req.MatchQuery,
+			Evaluator:       req.Evaluator,
+			DebounceSeconds: req.DebounceSeconds,
+			AutoComplete:    req.AutoComplete,
 			ChannelID:       req.ChannelID,
 			TopicID:         req.TopicID,
 			SessionID:       req.SessionID,

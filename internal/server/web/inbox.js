@@ -1,4 +1,4 @@
-import { api, badge, clear, el, formatDuration, isUserActivelyViewing, relTime, section, sendReadReceipt, state, syncWebPresence, toast } from "./lib.js";
+import { api, badge, clear, closeModal, el, formatDuration, isUserActivelyViewing, openModal, relTime, section, sendReadReceipt, state, syncWebPresence, toast } from "./lib.js";
 import { openAgentInspectModal, openFollowUpModal } from "./agents.js";
 import { renderNotifyJobsSection } from "./notify_jobs.js";
 import { applyTopicTone } from "./chat_topics.js";
@@ -6,6 +6,7 @@ import { parseHostExecApprovalDetails } from "./chat_messages.js";
 
 const FILTER_TABS = [
   { id: "all", label: "All" },
+  { id: "digest", label: "Digest" },
   { id: "sessions", label: "Sessions" },
   { id: "topics", label: "Action Items" },
   { id: "approvals", label: "Approvals" },
@@ -61,6 +62,7 @@ export function groupAttentionItems(feed) {
   const agents = Array.isArray(src.agents) ? src.agents : [];
   const topics = Array.isArray(src.topics) ? src.topics : [];
   const approvals = Array.isArray(src.approvals) ? src.approvals : [];
+  const digest = Array.isArray(src.digest) ? src.digest : [];
   const mutes = Array.isArray(src.mutes) ? src.mutes : [];
   const notifyJobs = Array.isArray(src.notify_jobs) ? src.notify_jobs : [];
   const retiredNotifyJobs = Array.isArray(src.retired_notify_jobs) ? src.retired_notify_jobs : [];
@@ -78,27 +80,44 @@ export function groupAttentionItems(feed) {
     }
   }
 
+  const unreadDigest = src.counts && typeof src.counts.unread_digest === "number"
+    ? src.counts.unread_digest
+    : digest.length;
+
   const counts = src.counts || {
     total: waitingAgents.length + idleAgents.length + topics.length + approvals.length,
     waiting_agents: waitingAgents.length,
     idle_agents: idleAgents.length,
     topics: topics.length,
     approvals: approvals.length,
+    unread_digest: unreadDigest,
   };
 
-  return { approvals, waitingAgents, idleAgents, topics, mutes, notifyJobs, retiredNotifyJobs, counts };
+  return { approvals, waitingAgents, idleAgents, topics, digest, mutes, notifyJobs, retiredNotifyJobs, counts };
 }
 
 export function filterAttentionFeed(feed, tab = "all") {
   const grouped = groupAttentionItems(feed);
   const t = String(tab || "all").toLowerCase();
   switch (t) {
+    case "digest":
+      return {
+        approvals: [],
+        waitingAgents: [],
+        idleAgents: [],
+        topics: [],
+        digest: grouped.digest,
+        mutes: [],
+        notifyJobs: [],
+        retiredNotifyJobs: [],
+      };
     case "sessions":
       return {
         approvals: [],
         waitingAgents: grouped.waitingAgents,
         idleAgents: grouped.idleAgents,
         topics: [],
+        digest: [],
         mutes: [],
         notifyJobs: [],
         retiredNotifyJobs: [],
@@ -109,6 +128,7 @@ export function filterAttentionFeed(feed, tab = "all") {
         waitingAgents: [],
         idleAgents: [],
         topics: grouped.topics,
+        digest: [],
         mutes: [],
         notifyJobs: [],
         retiredNotifyJobs: [],
@@ -119,6 +139,7 @@ export function filterAttentionFeed(feed, tab = "all") {
         waitingAgents: [],
         idleAgents: [],
         topics: [],
+        digest: [],
         mutes: [],
         notifyJobs: [],
         retiredNotifyJobs: [],
@@ -129,6 +150,7 @@ export function filterAttentionFeed(feed, tab = "all") {
         waitingAgents: [],
         idleAgents: [],
         topics: [],
+        digest: [],
         mutes: [],
         notifyJobs: grouped.notifyJobs,
         retiredNotifyJobs: grouped.retiredNotifyJobs,
@@ -139,6 +161,7 @@ export function filterAttentionFeed(feed, tab = "all") {
         waitingAgents: [],
         idleAgents: [],
         topics: [],
+        digest: [],
         mutes: grouped.mutes,
         notifyJobs: [],
         retiredNotifyJobs: [],
@@ -149,6 +172,7 @@ export function filterAttentionFeed(feed, tab = "all") {
         waitingAgents: grouped.waitingAgents,
         idleAgents: grouped.idleAgents,
         topics: grouped.topics,
+        digest: grouped.digest,
         mutes: grouped.mutes,
         notifyJobs: grouped.notifyJobs,
         retiredNotifyJobs: grouped.retiredNotifyJobs,
@@ -386,9 +410,10 @@ function renderAgentCard(ag, ctx, onChanged) {
     runCardAction(async () => {
       try {
         const res = await api("POST", `/v1/assistant/attention/sessions/${encodeURIComponent(ag.session_id)}/investigate`);
-        toast("Queued inspection in #fleet-ops", "ok");
+        const targetCh = (res && res.channel_id) || "general";
+        toast(`Queued inspection in #${targetCh}`, "ok");
         if (res && res.topic_id) {
-          ctx.navigate(`#chat/${encodeURIComponent(res.channel_id || "fleet-ops")}?topic=${encodeURIComponent(res.topic_id)}`);
+          ctx.navigate(`#chat/${encodeURIComponent(targetCh)}?topic=${encodeURIComponent(res.topic_id)}`);
         }
       } catch (err) {
         toast((err && err.message) || "Failed to start investigation", "error");
@@ -526,7 +551,7 @@ function renderTopicCard(top, ctx, onChanged) {
     }
   };
 
-  const chatHash = `#chat/${encodeURIComponent(top.channel_id || "fleet-ops")}?topic=${encodeURIComponent(top.topic_id)}`;
+  const chatHash = `#chat/${encodeURIComponent(top.channel_id || "general")}?topic=${encodeURIComponent(top.topic_id)}`;
   const card = el(
     "article",
     { className: "card inbox-card" },
@@ -608,8 +633,135 @@ function renderMuteCard(rule, onChanged) {
   );
 }
 
-export async function renderInbox(container, ctx, sub = "") {
-  let activeTab = FILTER_TABS.some((t) => t.id === sub) ? sub : savedInboxTab;
+function renderDigestCard(item, ctx, onChanged) {
+  const busy = { v: false };
+  const actionsRow = el("div", { className: "inbox-actions" });
+  const channelSel = el(
+    "select",
+    { className: "input input-sm", "aria-label": "Target channel" },
+    el("option", { value: "general", text: "#general" }),
+    el("option", { value: "work", text: "#work" }),
+  );
+  channelSel.value = item && item.target_channel === "work" ? "work" : "general";
+
+  const noteInput = el("textarea", {
+    className: "input digest-escalate-note",
+    placeholder: "Optional prompt/instructions (e.g., focus only on one item or ask assistant to investigate)...",
+  });
+
+  const submitBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Send to Assistant" });
+  const cancelBtn = el("button", { type: "button", className: "btn btn-sm", text: "Cancel" });
+  const escalateBox = el(
+    "div",
+    { className: "digest-escalate-box hidden" },
+    el("div", { className: "digest-escalate-row" }, el("span", { className: "small muted", text: "Escalate to:" }), channelSel),
+    noteInput,
+    el("div", { className: "digest-escalate-row" }, submitBtn, cancelBtn),
+  );
+
+  const setBusy = (on) => {
+    busy.v = on;
+    for (const b of actionsRow.querySelectorAll("button")) {
+      b.disabled = on;
+    }
+    submitBtn.disabled = on;
+    cancelBtn.disabled = on;
+  };
+
+  submitBtn.addEventListener("click", async () => {
+    if (busy.v) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const ch = channelSel.value || "general";
+      const res = await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/escalate`, {
+        channel_id: ch,
+        note: noteInput.value.trim(),
+      });
+      toast(`Escalated to #${(res && res.channel_id) || ch}`, "ok");
+      await onChanged();
+      if (res && res.topic_id && typeof ctx.navigate === "function") {
+        ctx.navigate(`#chat/${encodeURIComponent(res.channel_id || ch)}?topic=${encodeURIComponent(res.topic_id)}`);
+      }
+    } catch (err) {
+      toast((err && err.message) || "Failed to escalate digest item", "error");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  cancelBtn.addEventListener("click", () => {
+    escalateBox.classList.add("hidden");
+  });
+
+  actionsRow.appendChild(
+    el("button", {
+      type: "button",
+      className: "btn btn-sm btn-primary",
+      text: "Escalate",
+      onclick: () => {
+        escalateBox.classList.toggle("hidden");
+        if (!escalateBox.classList.contains("hidden")) {
+          noteInput.focus();
+        }
+      },
+    }),
+  );
+  actionsRow.appendChild(
+    el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      text: "Dismiss",
+      onclick: async () => {
+        if (busy.v) {
+          return;
+        }
+        setBusy(true);
+        try {
+          await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/dismiss`);
+          toast("Dismissed digest item", "ok");
+          await onChanged();
+        } catch (err) {
+          toast((err && err.message) || "Failed to dismiss digest item", "error");
+        } finally {
+          setBusy(false);
+        }
+      },
+    }),
+  );
+
+  const metaParts = [item.source || "", relTime(item.updated_at || item.created_at)].filter(Boolean);
+  const bullets = Array.isArray(item.bullets) && item.bullets.length > 0
+    ? el("ul", { className: "digest-bullets" }, ...item.bullets.map((b) => el("li", { text: String(b) })))
+    : null;
+
+  return el(
+    "article",
+    { className: "card inbox-card" },
+    el(
+      "div",
+      { className: "inbox-card-top" },
+      el(
+        "div",
+        { className: "inbox-card-title-row" },
+        badge(item.category || item.source || "digest", sourceBadgeVariant(item.source || item.category)),
+        item.event_count > 1 ? badge(`${item.event_count} events`, "neutral") : null,
+        el("strong", { text: item.title || item.id }),
+      ),
+      el("span", { className: "inbox-meta", text: metaParts.join(" · ") }),
+    ),
+    item.summary ? el("div", { className: "inbox-excerpt", text: item.summary }) : null,
+    bullets,
+    actionsRow,
+    escalateBox,
+  );
+}
+
+export async function renderInbox(container, ctx, sub = "", opts = {}) {
+  const isModal = Boolean(opts && opts.isModal);
+  const initial = (opts && opts.initialTab) || sub;
+  let activeTab = FILTER_TABS.some((t) => t.id === initial) ? initial : savedInboxTab;
   savedInboxTab = activeTab;
   let feed = null;
   let refreshTimer = null;
@@ -701,10 +853,12 @@ export async function renderInbox(container, ctx, sub = "") {
     await loadFeed(false);
   };
 
-  const tabCount = (id, counts, mutesCount, notifyCount) => {
+  const tabCount = (id, counts, mutesCount, notifyCount, digestCount) => {
     switch (id) {
       case "all":
-        return counts.total || 0;
+        return (counts.total || 0) + digestCount;
+      case "digest":
+        return digestCount;
       case "sessions":
         return (counts.waiting_agents || 0) + (counts.idle_agents || 0);
       case "topics":
@@ -728,8 +882,12 @@ export async function renderInbox(container, ctx, sub = "") {
     const filtered = filterAttentionFeed(feed, activeTab);
     clear(container);
 
+    const digestCount = grouped.counts && typeof grouped.counts.unread_digest === "number"
+      ? grouped.counts.unread_digest
+      : grouped.digest.length;
+
     const filterButtons = FILTER_TABS.map((t) => {
-      const cnt = tabCount(t.id, grouped.counts, grouped.mutes.length, grouped.notifyJobs.length);
+      const cnt = tabCount(t.id, grouped.counts, grouped.mutes.length, grouped.notifyJobs.length, digestCount);
       return el(
         "button",
         {
@@ -753,11 +911,16 @@ export async function renderInbox(container, ctx, sub = "") {
         el(
           "div",
           { className: "inbox-toolbar-head" },
-          el("h2", { className: "page-title", text: "Attention Inbox" }),
+          isModal ? el("span", { className: "small muted", text: "Triage approvals, idle sessions, action items, and digest summaries" }) : el("h2", { className: "page-title", text: "Attention Inbox" }),
           el(
             "div",
             { className: "inbox-toolbar-actions" },
-            el("a", { href: "#chat/events", className: "btn btn-sm", text: "Audit Log (#events)" }),
+            el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              text: "Audit Log (#events)",
+              onclick: () => ctx.navigate("#chat/events"),
+            }),
             el("button", { type: "button", className: "btn btn-sm", text: "Refresh", onclick: () => loadFeed(true) }),
           ),
         ),
@@ -777,6 +940,7 @@ export async function renderInbox(container, ctx, sub = "") {
       filtered.waitingAgents.length > 0 ||
       filtered.idleAgents.length > 0 ||
       filtered.topics.length > 0 ||
+      filtered.digest.length > 0 ||
       (activeTab === "mutes" && filtered.mutes.length > 0) ||
       (activeTab === "all" && filtered.mutes.length > 0);
 
@@ -784,7 +948,11 @@ export async function renderInbox(container, ctx, sub = "") {
       container.appendChild(
         el("div", {
           className: "card empty-state",
-          text: activeTab === "mutes" ? "No active snoozes or mutes." : "Inbox clear — no sessions, action items, or approvals need your attention.",
+          text: activeTab === "mutes"
+            ? "No active snoozes or mutes."
+            : activeTab === "digest"
+              ? "Digest clear — no batched background items waiting."
+              : "Inbox clear — no sessions, action items, digest updates, or approvals need your attention.",
         }),
       );
       return;
@@ -821,6 +989,16 @@ export async function renderInbox(container, ctx, sub = "") {
       );
     }
 
+    if (filtered.digest.length > 0) {
+      container.appendChild(
+        section(
+          `Digest (${filtered.digest.length})`,
+          { className: "inbox-section" },
+          el("div", { className: "inbox-list" }, ...filtered.digest.map((d) => renderDigestCard(d, ctx, refreshAfterAction))),
+        ),
+      );
+    }
+
     if (filtered.mutes.length > 0 && (activeTab === "mutes" || activeTab === "all")) {
       container.appendChild(
         section(
@@ -840,7 +1018,7 @@ export async function renderInbox(container, ctx, sub = "") {
       dismissApprovalLocally(payload.data.id);
     }
     const isReconnect = t === "status" && payload && payload.status === "live";
-    if (!isReconnect && !["attention_updated", "notify_jobs_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed", "channel_reset"].includes(t)) {
+    if (!isReconnect && !["attention_updated", "digest_updated", "notify_jobs_updated", "session_progress", "topics_updated", "approval", "approval_decided", "event_routed", "channel_reset"].includes(t)) {
       return;
     }
     if (refreshTimer) {
@@ -869,9 +1047,13 @@ export async function renderInbox(container, ctx, sub = "") {
   window.addEventListener("fleet-user-active", emitVisibleInboxReceipts);
   document.addEventListener("visibilitychange", onVisibility);
   const cleanup = () => {
-    window.removeEventListener("fleet-sse", onSSE);
-    window.removeEventListener("fleet-user-active", emitVisibleInboxReceipts);
-    document.removeEventListener("visibilitychange", onVisibility);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("fleet-sse", onSSE);
+      window.removeEventListener("fleet-user-active", emitVisibleInboxReceipts);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
     if (refreshTimer) {
       clearTimeout(refreshTimer);
       refreshTimer = null;
@@ -884,7 +1066,33 @@ export async function renderInbox(container, ctx, sub = "") {
   if (ctx.signal) {
     ctx.signal.addEventListener("abort", cleanup, { once: true });
   }
-  state.routeCleanup = cleanup;
+  if (!isModal) {
+    state.routeCleanup = cleanup;
+  }
 
   await loadFeed(true);
+  return cleanup;
+}
+
+export function openInboxModal(ctx = {}, opts = {}) {
+  const ac = new AbortController();
+  const body = el("div", { className: "inbox-modal-body" });
+  const modalCtx = {
+    ...ctx,
+    signal: ac.signal,
+    navigate: (hash) => {
+      closeModal();
+      if (ctx && typeof ctx.navigate === "function") {
+        ctx.navigate(hash);
+      } else if (typeof window !== "undefined") {
+        window.location.hash = hash;
+      }
+    },
+  };
+  openModal("Attention Inbox & Digest", body, {
+    fullscreen: true,
+    onClose: () => ac.abort(),
+  });
+  const initialTab = (opts && (opts.tab || opts.initialTab)) || "";
+  void renderInbox(body, modalCtx, initialTab, { isModal: true, initialTab });
 }

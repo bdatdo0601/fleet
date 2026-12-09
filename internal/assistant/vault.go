@@ -204,6 +204,9 @@ _Condensed durable personal context and active projects._
 		"_agent/memory/OBSERVATIONS.md": `# Observations
 _Append-only dated observation log maintained by the background Observer._
 `,
+		"_agent/memory/STREAM_PREFS.md": `# Event Stream Preferences
+_Learned routing, escalation, and mute preferences distilled from your Digest actions and chat instructions._
+`,
 		"_skills/lighthouse-self-config/SKILL.md": `---
 name: lighthouse-self-config
 description: Decision matrix and playbook for choosing between assistant_config_*, mcp_*, host_*/host_exec, sandbox_*, and fleet_spawn_agent (lighthouse vs remote Macs), plus safe lighthouse host administration.
