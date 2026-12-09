@@ -1,0 +1,156 @@
+// oxlint-disable landmines/colocated-tests -- test targets src/views/EventsView.svelte
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { HttpResponse, http } from 'msw';
+import { afterEach, describe, expect, it } from 'vitest';
+import ModalHost from '../components/ModalHost.svelte';
+import ToastContainer from '../components/ToastContainer.svelte';
+import { getStringProp, parseJsonObject } from '../lib/decode';
+import { appStore } from '../lib/stores/app.svelte';
+import type { FleetEvent } from '../lib/types';
+import { setupFleetTestServer, testServer } from '../test-server.test-utils';
+import EventsView from './EventsView.svelte';
+
+setupFleetTestServer();
+
+afterEach(() => {
+  cleanup();
+
+  while (appStore.modalOpen) {
+    appStore.closeModal(false);
+  }
+
+  while (appStore.toasts.length > 0) {
+    appStore.dismissToast(appStore.toasts[0].id);
+  }
+
+  window.location.hash = '';
+});
+
+describe('EventsView integration', () => {
+  it('renders events, filters by severity/domain/search, expands payload, and escalates to a channel', async () => {
+    const sampleEvents: FleetEvent[] = [
+      {
+        id: 101,
+        type: 'infra.tls_error',
+        severity: 'error',
+        source: 'node:office',
+        actor: 'caddy',
+        subject: 'tls:fleet.example.com',
+        title: 'TLS certificate renewal failed',
+        summary: 'ACME challenge returned 503 from DNS provider',
+        payload: { domain: 'fleet.example.com', retry_in_sec: 120 },
+        created_at: '2026-12-09T11:20:00Z',
+      },
+      {
+        id: 100,
+        type: 'github.pr.opened',
+        severity: 'info',
+        source: 'github:webhook',
+        actor: 'bdatdo0601',
+        subject: 'github:org/repo#88',
+        title: 'PR #88 opened',
+        summary: 'Add telemetry panel',
+        created_at: '2026-12-09T11:10:00Z',
+      },
+    ];
+
+    const escalations: { id: string; channel_id: string; note: string }[] = [];
+    const navigated: string[] = [];
+
+    testServer.use(
+      http.get('/v1/events', () => HttpResponse.json({ events: sampleEvents })),
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({
+          channels: [
+            { id: 'general', title: '#general' },
+            { id: 'work', title: '#work' },
+            { id: 'events', title: '#events' },
+          ],
+        })
+      ),
+      http.post('/v1/assistant/events/:id/escalate', async ({ params, request }) => {
+        const body = parseJsonObject(await request.text());
+        const ch = getStringProp(body, 'channel_id', 'general');
+        const note = getStringProp(body, 'note');
+        escalations.push({ id: String(params.id), channel_id: ch, note });
+
+        return HttpResponse.json({
+          ok: true,
+          event_id: Number(params.id),
+          channel_id: ch,
+          topic_id: 'top-ev-101',
+          message_id: 55,
+        });
+      })
+    );
+
+    render(ToastContainer);
+    render(ModalHost);
+    render(EventsView, {
+      props: {
+        ctx: {
+          navigate: (h: string) => {
+            navigated.push(h);
+          },
+          signal: new AbortController().signal,
+        },
+      },
+    });
+
+    await screen.findByText('TLS certificate renewal failed');
+    await screen.findByText('PR #88 opened');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Error/ }));
+    expect(screen.getByText('TLS certificate renewal failed')).toBeTruthy();
+    expect(screen.queryByText('PR #88 opened')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: /^All/ }));
+    const domainSelect = screen.getByLabelText('Filter by domain');
+    await fireEvent.change(domainSelect, { target: { value: 'github.' } });
+    expect(screen.getByText('PR #88 opened')).toBeTruthy();
+    expect(screen.queryByText('TLS certificate renewal failed')).toBeNull();
+
+    await fireEvent.change(domainSelect, { target: { value: '' } });
+    const searchInput = screen.getByLabelText('Filter events');
+    await fireEvent.input(searchInput, { target: { value: 'ACME' } });
+    expect(screen.getByText('TLS certificate renewal failed')).toBeTruthy();
+    expect(screen.queryByText('PR #88 opened')).toBeNull();
+
+    const errorCard = screen.getByText('TLS certificate renewal failed').closest('article');
+    expect(errorCard).toBeInstanceOf(HTMLElement);
+
+    if (!(errorCard instanceof HTMLElement)) {
+      throw new Error('errorCard missing');
+    }
+
+    await fireEvent.click(within(errorCard).getByText('Payload'));
+    expect(within(errorCard).getByText(/"retry_in_sec": 120/)).toBeTruthy();
+
+    await fireEvent.click(within(errorCard).getByRole('button', { name: 'Escalate' }));
+    const targetSelect = within(errorCard).getByLabelText('Target channel');
+
+    if (!(targetSelect instanceof HTMLSelectElement)) {
+      throw new Error('targetSelect missing');
+    }
+
+    const optValues = [...targetSelect.options].map((o) => o.value);
+    expect(optValues).toEqual(['general', 'work']);
+
+    await fireEvent.change(targetSelect, { target: { value: 'work' } });
+    const noteArea = within(errorCard).getByPlaceholderText(/Optional prompt/i);
+    await fireEvent.input(noteArea, { target: { value: 'Check DNS credentials' } });
+    await fireEvent.click(within(errorCard).getByRole('button', { name: 'Send to Assistant' }));
+
+    await waitFor(() => {
+      expect(escalations).toHaveLength(1);
+    });
+    expect(escalations[0]).toEqual({
+      id: '101',
+      channel_id: 'work',
+      note: 'Check DNS credentials',
+    });
+    await screen.findByText('Escalated to #work');
+    expect(navigated).toEqual(['#chat/work?topic=top-ev-101']);
+    expect(within(errorCard).getByRole('button', { name: 'Escalated → #work' })).toBeTruthy();
+  });
+});

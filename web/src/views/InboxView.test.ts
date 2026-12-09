@@ -754,8 +754,8 @@ describe('InboxView integration', () => {
     ).toBeTruthy();
     expect(cleanupCalls).toBe(0);
 
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Audit Log (#events)' }));
-    expect(navigatedHashes).toEqual(['#chat/events']);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Event Stream' }));
+    expect(navigatedHashes).toEqual(['#events']);
     expect(appStore.modalOpen).toBe(false);
     expect(cleanupCalls).toBe(0);
 

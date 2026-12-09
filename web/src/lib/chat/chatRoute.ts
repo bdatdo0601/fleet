@@ -106,10 +106,15 @@ export function resolveInitialFocusedTopic(
 export function resolveInitialChatRouteState(currentSub: string, channels: readonly ChannelInfo[]) {
   const parsedSub = parseChatSub(currentSub);
   const storage = 'localStorage' in globalThis ? globalThis.localStorage : null;
+  const chatChannels = channels.filter((c) => c.id && c.id !== 'events');
   let nextChannel = parsedSub.channel || storage?.getItem('fleet_chat_channel') || 'general';
 
-  if (!channels.some((c) => c.id === nextChannel) && channels.length > 0) {
-    nextChannel = channels[0].id;
+  if (nextChannel === 'events') {
+    nextChannel = 'general';
+  }
+
+  if (!chatChannels.some((c) => c.id === nextChannel) && chatChannels.length > 0) {
+    nextChannel = chatChannels[0].id;
   }
 
   storage?.setItem('fleet_chat_channel', nextChannel);

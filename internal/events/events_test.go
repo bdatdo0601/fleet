@@ -151,3 +151,32 @@ func TestPruneAndCloseSafety(t *testing.T) {
 		t.Fatalf("expected errBusClosed on List, got %v", err)
 	}
 }
+
+func TestBusListByID(t *testing.T) {
+	t.Parallel()
+	bus, err := Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	first, created, err := bus.Publish(Event{Type: "infra.info", Source: "fleet", Title: "First"})
+	if err != nil || !created {
+		t.Fatalf("publish first failed: created=%v err=%v", created, err)
+	}
+	second, created, err := bus.Publish(Event{Type: "agent.transition", Source: "fleet", Title: "Second"})
+	if err != nil || !created {
+		t.Fatalf("publish second failed: created=%v err=%v", created, err)
+	}
+
+	got, err := bus.List(Filter{ID: first.ID, Limit: 1})
+	if err != nil {
+		t.Fatalf("List by ID failed: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != first.ID || got[0].Title != "First" {
+		t.Fatalf("expected only first event %d, got %+v", first.ID, got)
+	}
+	if second.ID == first.ID {
+		t.Fatal("expected distinct event IDs")
+	}
+}

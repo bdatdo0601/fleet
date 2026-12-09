@@ -105,12 +105,12 @@
   />
 {/snippet}
 
-<div class={visible ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
-  <div class="flex-1 basis-0 overflow-y-auto px-3 pt-[10px] pb-[18px] flex flex-col gap-2">
+<div class={visible ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
+  <div class="flex-1 basis-0 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden px-3 pt-[10px] pb-[18px] flex flex-col gap-2">
     {#if channel !== "events"}
       <button
         type="button"
-        class={`flex items-center justify-between w-full px-[10px] py-2 rounded-[8px] border text-text [font:inherit] text-[13px] cursor-pointer ${focusedTopicId === "" ? "border-accent bg-accent-soft" : "border-border bg-bg"}`}
+        class={`shrink-0 flex items-center justify-between w-full px-[10px] py-2 rounded-[8px] border text-text [font:inherit] text-[13px] cursor-pointer ${focusedTopicId === "" ? "border-accent bg-accent-soft" : "border-border bg-bg"}`}
         onclick={() => onFocusTopic?.("", null)}
       >
         <span>◉ All messages in #{channel}</span>

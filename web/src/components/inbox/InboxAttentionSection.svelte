@@ -183,7 +183,7 @@
         {@const agBusy = Boolean(busyMap[`ag:${ag.session_id}`])}
 
         <article
-          class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 overflow-hidden border-l-[3.5px] ${
+          class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card shrink-0 min-w-0 overflow-hidden border-l-[3.5px] ${
             isWaiting ? "border-l-warn" : "border-l-secondary"
           }`}
         >
@@ -305,7 +305,7 @@
         {@const topBusy = Boolean(busyMap[`top:${topicId}`])}
         {@const chatHash = `#chat/${encodeURIComponent(top.channel_id || "general")}?topic=${encodeURIComponent(topicId)}`}
         <article
-          class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 data-[topic-tone]:border-l-[3.5px] data-[topic-tone]:border-l-topic-accent"
+          class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card shrink-0 min-w-0 overflow-hidden data-[topic-tone]:border-l-[3.5px] data-[topic-tone]:border-l-topic-accent"
           data-topic-tone={tone >= 0 ? String(tone) : undefined}
         >
           <div class="flex flex-wrap items-baseline justify-between gap-2">

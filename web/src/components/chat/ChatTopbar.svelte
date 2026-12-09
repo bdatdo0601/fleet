@@ -113,8 +113,10 @@
     return v === 'auto' ? 'Auto (Router)' : shortModelName(v);
   });
 
+  const chatChannels = $derived(s.channels.filter((c) => c.id !== 'events'));
+
   const attentionChannels = $derived(
-    s.channels.filter((ch) => ch.id !== s.activeChannel && Number(ch.attention_count || 0) > 0)
+    s.channels.filter((ch) => ch.id !== 'events' && ch.id !== s.activeChannel && Number(ch.attention_count || 0) > 0)
   );
 
   const overviewInboxCount = $derived.by(() => {
@@ -168,7 +170,7 @@
     'flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt';
 
   const MENU_SELECT_CLS =
-    'px-2 h-[34px] min-h-[34px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-xs w-full max-w-none min-w-0 text-ellipsis max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:leading-[1.2] max-[768px]:h-[38px] max-[768px]:min-h-[38px]';
+    'px-2 py-0 leading-normal h-[34px] min-h-[34px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-xs w-full max-w-none min-w-0 text-ellipsis max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:py-0 max-[768px]:leading-normal max-[768px]:h-[38px] max-[768px]:min-h-[38px]';
 
   const BADGE_BTN_CLS = 'badge cursor-pointer border-0 [font-family:inherit] whitespace-nowrap';
 
@@ -191,7 +193,7 @@
     </button>
 
     <select
-      class="px-2 h-8 min-h-8 font-semibold border border-border bg-transparent rounded-[7px] max-w-[195px] min-w-0 flex-[0_1_auto] text-ellipsis hover:bg-surface-alt focus:bg-surface-alt hover:border-border-strong focus:border-border-strong max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:leading-[1.2] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:max-w-full max-[640px]:flex-[0_1_180px]"
+      class="px-2 py-0 leading-normal h-8 min-h-8 font-semibold border border-border bg-transparent rounded-[7px] max-w-[240px] min-w-0 flex-[0_1_auto] text-ellipsis hover:bg-surface-alt focus:bg-surface-alt hover:border-border-strong focus:border-border-strong max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:py-0 max-[768px]:leading-normal max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:max-w-full max-[640px]:flex-[0_1_180px]"
       aria-label="Channel"
       value={s.activeChannel}
       onchange={(ev) => {
@@ -207,7 +209,7 @@
         onNavigate(`#chat/${encodeURIComponent(val)}`);
       }}
     >
-      {#each s.channels as ch (ch.id)}
+      {#each chatChannels as ch (ch.id)}
         <option value={ch.id}>{formatChannelOptionLabel(ch)}</option>
       {/each}
       <option value="__new__">+ New Channel…</option>
@@ -366,6 +368,11 @@
         <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenInbox(); }}>
           <SvgIcon paths={['M4 4h16v12H5.17L4 17.17V4z', 'M8 10h8', 'M8 14h5']} className="w-[15px] h-[15px] flex-none" />
           <span>Inbox &amp; Digest</span>
+        </button>
+
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onNavigate('#events'); }}>
+          <SvgIcon paths={['M13 2L3 14h9l-1 8 10-12h-9l1-8z']} className="w-[15px] h-[15px] flex-none" />
+          <span>Event Stream</span>
         </button>
 
         <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenJobsTab(); }}>

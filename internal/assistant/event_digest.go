@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -398,6 +399,72 @@ func (s *Store) MarkDigestItemRead(id, source, nowISO string) (DigestItem, error
 	return *cur, nil
 }
 
+func collectUnreadDigestIDs(tx *sql.Tx) ([]string, error) {
+	rows, err := tx.Query(`SELECT id FROM assistant_digest_items WHERE read_at = ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if sErr := rows.Scan(&id); sErr != nil {
+			return nil, sErr
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, rErr
+	}
+	return ids, nil
+}
+
+// MarkAllDigestItemsRead records read receipts for all unread digest items in one transaction.
+func (s *Store) MarkAllDigestItemsRead(source, nowISO string) (int, []string, error) {
+	cleanSource := normalizeReceiptSource(source)
+	ts := cmp.Or(nowISO, registry.NowISO())
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ids, err := collectUnreadDigestIDs(tx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(ids) == 0 {
+		return 0, nil, nil
+	}
+
+	if _, err := tx.Exec(
+		`INSERT OR REPLACE INTO assistant_read_receipts(kind, item_id, channel_id, message_id, source, read_at)
+		 SELECT 'digest', id, '', 0, ?, ? FROM assistant_digest_items WHERE read_at = ''`,
+		cleanSource, ts,
+	); err != nil {
+		return 0, nil, err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_digest_items
+		 SET status = CASE WHEN status = ? THEN ? ELSE status END,
+		     read_at = ?,
+		     read_source = CASE WHEN read_source = '' THEN ? ELSE read_source END
+		 WHERE read_at = ''`,
+		DigestStatusUnread, DigestStatusRead, ts, cleanSource,
+	); err != nil {
+		return 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return len(ids), ids, nil
+}
+
 // MarkDigestItemUnread clears a digest item's read receipt so it returns to unread status.
 func (s *Store) MarkDigestItemUnread(id string) (DigestItem, error) {
 	cur, err := s.GetDigestItem(id)
@@ -742,6 +809,27 @@ func (e *Engine) MarkDigestItemRead(id, source string) (DigestItem, error) {
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "read", "item": updated}})
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": updated.ID, "action": "read"}})
 	return updated, nil
+}
+
+// MarkAllDigestItemsRead marks all unread digest ledger items read with read receipts.
+func (e *Engine) MarkAllDigestItemsRead(source string) (int, error) {
+	if e == nil || e.store == nil {
+		return 0, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	count, ids, err := e.store.MarkAllDigestItemsRead(source, registry.NowISO())
+	if err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		keys := make([]string, 0, len(ids))
+		for _, id := range ids {
+			keys = append(keys, receiptKey("digest", id))
+		}
+		e.signalReceiptKeys(keys...)
+		e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "read_all", "count": count}})
+		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "action": "read_all", "count": count}})
+	}
+	return count, nil
 }
 
 // MarkDigestItemUnread clears a digest item's read receipt so it surfaces again as unread.

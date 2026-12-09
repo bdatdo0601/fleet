@@ -10,6 +10,7 @@
   import AgentsView from "./views/AgentsView.svelte";
   import ChatView from "./views/ChatView.svelte";
   import DevicesView from "./views/DevicesView.svelte";
+  import EventsView from "./views/EventsView.svelte";
   import InboxView from "./views/InboxView.svelte";
   import MemoryView from "./views/MemoryView.svelte";
   import OverviewView from "./views/OverviewView.svelte";
@@ -120,6 +121,8 @@
       <ChatView ctx={navCtx} sub={appStore.subRoute} />
     {:else if appStore.route === "inbox"}
       <InboxView ctx={navCtx} sub={appStore.subRoute} />
+    {:else if appStore.route === "events"}
+      <EventsView ctx={navCtx} sub={appStore.subRoute} />
     {:else if appStore.route === "skills"}
       <SkillsView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "devices"}

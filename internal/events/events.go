@@ -67,6 +67,7 @@ type Event struct {
 
 // Filter scopes Bus.List queries.
 type Filter struct {
+	ID         int64
 	TypePrefix string
 	Severity   string
 	Source     string
@@ -286,6 +287,10 @@ func (b *Bus) List(f Filter) ([]Event, error) {
 
 	var clauses []string
 	var args []any
+	if f.ID > 0 {
+		clauses = append(clauses, "id = ?")
+		args = append(args, f.ID)
+	}
 	if tp := strings.TrimSpace(f.TypePrefix); tp != "" {
 		clauses = append(clauses, "type LIKE ?")
 		args = append(args, tp+"%")
