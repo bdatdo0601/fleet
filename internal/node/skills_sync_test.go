@@ -27,6 +27,7 @@ func TestApplyWelcomeAndSkillsDeltaMaterializesAndPrunes(t *testing.T) {
 	newDaemon := func() *Daemon {
 		d, err := New(Opts{
 			Device:           "laptop",
+			APIURL:           "http://127.0.0.1:1",
 			StateDir:         stateDir,
 			HomeDir:          homeDir,
 			SkillsDir:        skillsDir,
