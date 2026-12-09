@@ -35,7 +35,7 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 				},
 			},
 			Secrets: &SecretsConfig{
-				Vault: "Fleet-Agent",
+				Vault: "FleetAgent",
 				Item:  "plugin-big-boi",
 				Fields: []SecretFieldSpec{
 					{Env: "BIGBOI_SESSION_SECRET", Field: "session_secret", Required: true, Generate: "hex32"},
@@ -70,7 +70,7 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 			case "whoami":
 				return []byte(`{"user":"service"}`), nil, nil
 			case "vault":
-				return []byte(`{"name":"Fleet-Agent"}`), nil, nil
+				return []byte(`{"name":"FleetAgent"}`), nil, nil
 			case "item":
 				if args[1] == "get" {
 					if len(stored) == 0 {

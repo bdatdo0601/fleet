@@ -29,7 +29,7 @@ const (
 	defaultHealthPath     = "/healthz"
 	defaultMCPTransport   = "streamable-http"
 	defaultEdgeExposure   = "mesh_only"
-	defaultSecretsVault   = "Fleet-Agent"
+	defaultSecretsVault   = "FleetAgent"
 	defaultAWSRegion      = "us-east-1"
 	maxPluginSkillBytes   = 512 * 1024
 	maxPluginSkillFiles   = 64
@@ -627,6 +627,27 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 		Dir:       destDir,
 		SkillDirs: installedSkillDirs(destDir),
 	}, nil
+}
+
+// UpdateManifestSecretsTarget persists custom --vault / --item overrides into an installed plugin manifest.
+func UpdateManifestSecretsTarget(stateDir, name, vault, item string) error {
+	if strings.TrimSpace(vault) == "" && strings.TrimSpace(item) == "" {
+		return nil
+	}
+	inst, err := LoadOne(stateDir, name)
+	if err != nil {
+		return err
+	}
+	if inst.Manifest.Secrets == nil {
+		return nil
+	}
+	if v := strings.TrimSpace(vault); v != "" {
+		inst.Manifest.Secrets.Vault = v
+	}
+	if it := strings.TrimSpace(item); it != "" {
+		inst.Manifest.Secrets.Item = it
+	}
+	return persistManifestSource(inst.Dir, inst.Manifest)
 }
 
 // Remove deletes an installed plugin directory from stateDir/plugins/<name>.
