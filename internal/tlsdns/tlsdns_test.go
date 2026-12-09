@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -1230,5 +1231,90 @@ func TestCachedRecordProviderSendsEdgeAndAdminTokens(t *testing.T) {
 	}
 	if snap.Records["fleet.example.com"] != "10.213.0.1" {
 		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+}
+
+func TestNewHTTPSProxyRoutesPluginSubdomainsWithoutLeakingEdgeToken(t *testing.T) {
+	stateDir := t.TempDir()
+	edgeTok := strings.Repeat("b", 64)
+	if err := os.WriteFile(paths.EdgeTokenPath(stateDir), []byte(edgeTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var fleetHits atomic.Int32
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fleetHits.Add(1)
+		if r.Header.Get(HeaderEdgeToken) != edgeTok || r.Header.Get(HeaderClientIP) == "" {
+			http.Error(w, "missing edge headers", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte("fleet-api"))
+	}))
+	defer fleetUpstream.Close()
+
+	var pluginHits atomic.Int32
+	pluginUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pluginHits.Add(1)
+		if r.Header.Get(HeaderEdgeToken) != "" {
+			http.Error(w, "edge token leaked to plugin", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get(HeaderClientIP) == "" || r.Header.Get("X-Forwarded-Proto") != "https" {
+			http.Error(w, "missing forwarded peer headers", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte("plugin-ok:" + r.Host))
+	}))
+	defer pluginUpstream.Close()
+
+	srcDir := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"name":"big-boi","version":"2.0.0","service":{"upstream":"` + pluginUpstream.URL + `"},"edge":{"subdomain":"bigboi","exposure":"mesh_only"}}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateDir, srcDir); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyHandler, err := NewHTTPSProxy(fleetUpstream.URL, stateDir)
+	if err != nil {
+		t.Fatalf("NewHTTPSProxy failed: %v", err)
+	}
+
+	// 1. Plugin host routes to plugin upstream without X-Fleet-Edge-Token.
+	reqPlugin := httptest.NewRequest(http.MethodGet, "https://bigboi.fleet.example.com/api/ping", nil)
+	reqPlugin.Host = "bigboi.fleet.example.com"
+	reqPlugin.RemoteAddr = "10.213.0.4:51234"
+	recPlugin := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(recPlugin, reqPlugin)
+	if recPlugin.Code != http.StatusOK || recPlugin.Body.String() != "plugin-ok:bigboi.fleet.example.com" {
+		t.Fatalf("plugin request failed: status=%d body=%q", recPlugin.Code, recPlugin.Body.String())
+	}
+
+	// 2. Fleet apex routes to default upstream WITH X-Fleet-Edge-Token.
+	reqFleet := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+	reqFleet.Host = "fleet.example.com"
+	reqFleet.RemoteAddr = "10.213.0.4:51235"
+	recFleet := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(recFleet, reqFleet)
+	if recFleet.Code != http.StatusOK || recFleet.Body.String() != "fleet-api" {
+		t.Fatalf("fleet request failed: status=%d body=%q", recFleet.Code, recFleet.Body.String())
+	}
+
+	// 3. Non-mesh IP is still rejected with 403 even on plugin subdomain.
+	reqPublic := httptest.NewRequest(http.MethodGet, "https://bigboi.fleet.example.com/api/ping", nil)
+	reqPublic.Host = "bigboi.fleet.example.com"
+	reqPublic.RemoteAddr = "203.0.113.9:4000"
+	recPublic := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(recPublic, reqPublic)
+	if recPublic.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-mesh peer, got %d", recPublic.Code)
+	}
+
+	if pluginHits.Load() != 1 || fleetHits.Load() != 1 {
+		t.Fatalf("unexpected hit counts: plugin=%d fleet=%d", pluginHits.Load(), fleetHits.Load())
 	}
 }

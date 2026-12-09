@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 )
 
 const (
@@ -28,8 +29,58 @@ const (
 type edgeAuthCtxKey struct{}
 
 type edgeAuthInfo struct {
-	peerIP string
-	token  string
+	peerIP   string
+	token    string
+	upstream *url.URL
+	isPlugin bool
+}
+
+func newPluginRouteLoader(stateDir string) func() map[string]*url.URL {
+	var mu sync.Mutex
+	var cached map[string]*url.URL
+	var lastChecked time.Time
+	return func() map[string]*url.URL {
+		mu.Lock()
+		defer mu.Unlock()
+		if cached != nil && time.Since(lastChecked) < certCheckInterval {
+			return cached
+		}
+		lastChecked = time.Now()
+		list, err := plugins.LoadAll(stateDir)
+		if err != nil {
+			return cached
+		}
+		next := make(map[string]*url.URL, len(list))
+		for _, p := range list {
+			if p.Manifest.Edge == nil || p.Manifest.Edge.Subdomain == "" || p.Manifest.Service == nil || p.Manifest.Service.Upstream == "" {
+				continue
+			}
+			u, uErr := url.Parse(p.Manifest.Service.Upstream)
+			if uErr != nil {
+				continue
+			}
+			next[strings.ToLower(p.Manifest.Edge.Subdomain)] = u
+		}
+		cached = next
+		return cached
+	}
+}
+
+func resolvePluginTarget(hostHeader string, routes map[string]*url.URL) (*url.URL, bool) {
+	if len(routes) == 0 {
+		return nil, false
+	}
+	host := strings.TrimSpace(hostHeader)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	sub, rest, ok := strings.Cut(host, ".")
+	if !ok || rest == "" {
+		return nil, false
+	}
+	u, exists := routes[sub]
+	return u, exists
 }
 
 func newCachedTokenLoader(readFn func() (string, error)) func() string {
@@ -174,18 +225,26 @@ func NewHTTPSProxy(upstreamURL, stateDir string) (http.Handler, error) {
 	}
 
 	loadToken := newEdgeTokenLoader(stateDir)
+	loadPlugins := newPluginRouteLoader(stateDir)
 
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1, // Preserve SSE streaming (/v1/assistant/stream).
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
+			auth, hasAuth := pr.In.Context().Value(edgeAuthCtxKey{}).(edgeAuthInfo)
+			upstream := target
+			if hasAuth && auth.upstream != nil {
+				upstream = auth.upstream
+			}
+			pr.SetURL(upstream)
 			// Preserve browser Host header so server.checkBrowserOrigin matches Origin vs Host.
 			pr.Out.Host = pr.In.Host
 			pr.Out.Header.Del(HeaderClientIP)
 			pr.Out.Header.Del(HeaderEdgeToken)
-			if auth, ok := pr.In.Context().Value(edgeAuthCtxKey{}).(edgeAuthInfo); ok {
+			if hasAuth {
 				pr.Out.Header.Set(HeaderClientIP, auth.peerIP)
-				pr.Out.Header.Set(HeaderEdgeToken, auth.token)
+				if !auth.isPlugin {
+					pr.Out.Header.Set(HeaderEdgeToken, auth.token)
+				}
 			}
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
 		},
@@ -197,15 +256,29 @@ func NewHTTPSProxy(upstreamURL, stateDir string) (http.Handler, error) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		tok := loadToken()
-		if tok == "" || peerIP == "" {
+		pluginTarget, isPlugin := resolvePluginTarget(r.Host, loadPlugins())
+		tok := ""
+		if !isPlugin {
+			tok = loadToken()
+			if tok == "" || peerIP == "" {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if peerIP == "" {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		ctx := context.WithValue(r.Context(), edgeAuthCtxKey{}, edgeAuthInfo{
-			peerIP: peerIP,
-			token:  tok,
-		})
+		info := edgeAuthInfo{
+			peerIP:   peerIP,
+			token:    tok,
+			upstream: target,
+			isPlugin: isPlugin,
+		}
+		if isPlugin && pluginTarget != nil {
+			info.upstream = pluginTarget
+		}
+		ctx := context.WithValue(r.Context(), edgeAuthCtxKey{}, info)
 		proxy.ServeHTTP(w, r.WithContext(ctx))
 	}), nil
 }

@@ -462,7 +462,9 @@ func (e *Engine) execToolsSearch(ctx context.Context, args map[string]any, tctx 
 	if v, err := e.vault(); err == nil && v != nil {
 		skills, _ = v.ListSkills()
 	}
-	if hints := collectInactiveMCPHints(e.Config(), e.activeMCPServerSet(channelID, topicID), skills, tokens); len(hints) > 0 {
+	effectiveCfg := e.Config()
+	effectiveCfg.MCPServers = e.effectiveMCPServersForConfig(effectiveCfg)
+	if hints := collectInactiveMCPHints(effectiveCfg, e.activeMCPServerSet(channelID, topicID), skills, tokens); len(hints) > 0 {
 		res["inactive_mcp_servers"] = hints
 	}
 	return res, nil

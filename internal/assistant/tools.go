@@ -1216,7 +1216,7 @@ func (e *Engine) activateAndLoadMCPServers(ctx context.Context, tctx *toolExecCo
 		return nil
 	}
 	byName := make(map[string]MCPServerConfig)
-	for _, raw := range e.Config().MCPServers {
+	for _, raw := range e.EffectiveMCPServers() {
 		srv := NormalizeMCPServerConfig(raw)
 		if srv.Name != "" {
 			byName[srv.Name] = srv
@@ -2717,10 +2717,10 @@ func applyMCPExposureArgs(srv *MCPServerConfig, args map[string]any, isNew bool)
 }
 
 func (e *Engine) execMCPListTool(ctx context.Context, cfg Config) any {
-	view := cfg.View("")
+	servers := e.effectiveMCPServersForConfig(cfg)
 	var statuses []MCPServerStatus
 	if e.mcp != nil {
-		statuses = e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
+		statuses = e.mcp.ListServerStatuses(ctx, servers)
 	}
 	skillBindings := map[string][]string{}
 	if v, err := e.vault(); err == nil && v != nil {
@@ -2735,12 +2735,12 @@ func (e *Engine) execMCPListTool(ctx context.Context, cfg Config) any {
 			}
 		}
 	}
-	return map[string]any{"servers": view.MCPServers, "statuses": statuses, "skill_bindings": skillBindings}
+	return map[string]any{"servers": redactMCPServers(servers), "statuses": statuses, "skill_bindings": skillBindings}
 }
 
 func (e *Engine) execMCPTestTool(ctx context.Context, cfg Config, name string) (any, error) {
 	srvName := strings.ToLower(name)
-	for _, srv := range cfg.MCPServers {
+	for _, srv := range e.effectiveMCPServersForConfig(cfg) {
 		if srv.Name != srvName {
 			continue
 		}
@@ -2810,7 +2810,7 @@ func (e *Engine) resolveMCPRestartTargets(args map[string]any, tctx *toolExecCon
 		return nil, nil, nil, nil, newErr("name, names, or all=true is required", http.StatusBadRequest)
 	}
 	byName = make(map[string]MCPServerConfig)
-	for _, raw := range e.Config().MCPServers {
+	for _, raw := range e.EffectiveMCPServers() {
 		srv := NormalizeMCPServerConfig(raw)
 		if srv.Name != "" {
 			byName[srv.Name] = srv

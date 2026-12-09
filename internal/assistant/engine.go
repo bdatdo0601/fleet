@@ -21,6 +21,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
@@ -375,7 +376,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		opTokenPath = filepath.Join(stateRoot, "op-service-account.token")
 	}
 	opReader := NewOPReader(opTokenPath)
-	mcpMgr := NewMCPManager(cfg.MCPServers, opReader)
+	mcpMgr := NewMCPManager(MergePluginMCPServers(cfg.MCPServers, stateRoot), opReader)
 	mcpMgr.SetOAuthStore(store)
 	e := &Engine{
 		store:                store,
@@ -632,9 +633,32 @@ func (e *Engine) Store() *Store { return e.store }
 // Vault returns the active path-jailed Vault instance.
 func (e *Engine) Vault() (*Vault, error) { return e.vault() }
 
+// EffectiveMCPServers returns user-configured MCP servers merged with installed plugin MCP servers.
+func (e *Engine) EffectiveMCPServers() []MCPServerConfig {
+	return e.effectiveMCPServersForConfig(e.Config())
+}
+
+func (e *Engine) effectiveMCPServersForConfig(cfg Config) []MCPServerConfig {
+	if e == nil || strings.TrimSpace(e.stateRoot) == "" {
+		return normalizeMCPServers(cfg.MCPServers)
+	}
+	return MergePluginMCPServers(cfg.MCPServers, e.stateRoot)
+}
+
 func (e *Engine) vault() (*Vault, error) {
 	cfg := e.Config()
-	return OpenVault(ResolveVaultRoot(cfg.VaultPath, e.vaultDir))
+	v, err := OpenVault(ResolveVaultRoot(cfg.VaultPath, e.vaultDir))
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(e.stateRoot) != "" {
+		if installed, pErr := plugins.LoadAll(e.stateRoot); pErr == nil {
+			for _, p := range installed {
+				v.ExtraSkillDirs = append(v.ExtraSkillDirs, p.SkillDirs...)
+			}
+		}
+	}
+	return v, nil
 }
 
 // ResolveVault opens either the primary "agent" vault (default) or a mounted extra vault without scaffolding it.
@@ -5294,7 +5318,7 @@ func (e *Engine) activateMCPServers(channelID, topicID string, names []string) {
 		return
 	}
 	enabled := make(map[string]bool)
-	for _, raw := range e.Config().MCPServers {
+	for _, raw := range e.EffectiveMCPServers() {
 		srv := NormalizeMCPServerConfig(raw)
 		if srv.Name != "" && srv.Enabled {
 			enabled[srv.Name] = true

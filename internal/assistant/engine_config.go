@@ -320,7 +320,7 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 	e.cachedRef = ""
 	e.cfgMu.Unlock()
 	if e.mcp != nil {
-		e.mcp.Reload(next.MCPServers)
+		e.mcp.Reload(e.effectiveMCPServersForConfig(next))
 	}
 	e.notifyDiscordReload()
 	e.notifyInboxReload()
@@ -526,7 +526,7 @@ func (e *Engine) findMCPServer(name string) (MCPServerConfig, error) {
 	if clean == "" {
 		return MCPServerConfig{}, newErr("MCP server name is required", http.StatusBadRequest)
 	}
-	for _, srv := range e.Config().MCPServers {
+	for _, srv := range e.EffectiveMCPServers() {
 		if strings.EqualFold(srv.Name, clean) {
 			return NormalizeMCPServerConfig(srv), nil
 		}
@@ -536,12 +536,12 @@ func (e *Engine) findMCPServer(name string) (MCPServerConfig, error) {
 
 // ListMCPStatuses returns redacted MCP server configs alongside live connection/OAuth status.
 func (e *Engine) ListMCPStatuses(ctx context.Context) ([]MCPServerConfig, []MCPServerStatus) {
-	cfg := e.Config()
+	servers := e.EffectiveMCPServers()
 	var statuses []MCPServerStatus
 	if e.mcp != nil {
-		statuses = e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
+		statuses = e.mcp.ListServerStatuses(ctx, servers)
 	}
-	return redactMCPServers(cfg.MCPServers), statuses
+	return redactMCPServers(servers), statuses
 }
 
 // StartMCPOAuth initiates an OAuth 2.0/2.1 PKCE authorization flow for a configured HTTP MCP server.

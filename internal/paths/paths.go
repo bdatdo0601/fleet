@@ -113,6 +113,11 @@ func TLSDir(stateDir string) string {
 	return filepath.Join(stateDir, "tls")
 }
 
+// PluginsDir returns the directory storing installed Fleet plugin manifests and bundled skills.
+func PluginsDir(stateDir string) string {
+	return filepath.Join(cmp.Or(strings.TrimSpace(stateDir), StateDir()), "plugins")
+}
+
 // EdgeTokenPath returns the shared secret file authenticating loopback edge proxy requests.
 func EdgeTokenPath(stateDir string) string {
 	return filepath.Join(stateDir, "edge.token")

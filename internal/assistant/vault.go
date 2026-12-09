@@ -79,7 +79,8 @@ type VaultFileInfo struct {
 
 // Vault manages path-jailed Markdown operations on an Obsidian vault or local assistant workspace.
 type Vault struct {
-	Root string
+	Root           string
+	ExtraSkillDirs []string
 }
 
 // ResolveVaultRoot resolves cfg.VaultPath (expanding ~) or defaults to fallbackRoot.
@@ -565,17 +566,65 @@ func MatchSkillForNode(sk Skill, effectiveTags []string) (bool, string) {
 	return false, ""
 }
 
-// ListSkills returns metadata for all _skills/*/SKILL.md files.
+func (v *Vault) extraSkillDirMap() map[string]string {
+	if v == nil || len(v.ExtraSkillDirs) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, rawDir := range v.ExtraSkillDirs {
+		dir := filepath.Clean(strings.TrimSpace(rawDir))
+		if dir == "" || dir == "." {
+			continue
+		}
+		slug := strings.ToLower(strings.TrimSpace(filepath.Base(dir)))
+		if !skillSlugRE.MatchString(slug) {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(dir, "SKILL.md")); err == nil && !info.IsDir() {
+			if _, exists := out[slug]; !exists {
+				out[slug] = dir
+			}
+		}
+	}
+	return out
+}
+
+func readExtraSkillFile(dir, relFile string) (string, error) {
+	sub := "SKILL.md"
+	if trimmed := strings.TrimSpace(relFile); trimmed != "" && trimmed != "SKILL.md" {
+		cleanSub, err := validateSkillSubpath(trimmed)
+		if err != nil {
+			return "", err
+		}
+		sub = cleanSub
+	}
+	full := filepath.Join(dir, filepath.FromSlash(sub))
+	info, err := os.Lstat(full)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+		return "", newErr("invalid plugin skill file", http.StatusBadRequest)
+	}
+	if info.Size() > maxSkillFileBytes {
+		return "", newErr(fmt.Sprintf("skill file %s exceeds %d byte limit", sub, maxSkillFileBytes), http.StatusBadRequest)
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ListSkills returns metadata for all _skills/*/SKILL.md files and installed plugin skills.
 func (v *Vault) ListSkills() ([]Skill, error) {
 	skillsDir := filepath.Join(v.Root, "_skills")
 	entries, err := os.ReadDir(skillsDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	var out []Skill
+	seen := make(map[string]bool)
 	for _, ent := range entries {
 		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
 			continue
@@ -591,6 +640,22 @@ func (v *Vault) ListSkills() ([]Skill, error) {
 		sk.Path = rel
 		sk.Files = v.listSkillFiles(slug)
 		sk.Source = v.readSkillProvenance(slug)
+		seen[strings.ToLower(slug)] = true
+		out = append(out, sk)
+	}
+	for slug, dir := range v.extraSkillDirMap() {
+		if seen[slug] {
+			continue
+		}
+		content, rErr := readExtraSkillFile(dir, "SKILL.md")
+		if rErr != nil {
+			continue
+		}
+		sk := ParseSkillFrontmatter(slug, content)
+		sk.Name = slug
+		sk.Path = "_skills/" + slug + "/SKILL.md"
+		sk.Files = listFilesInSkillDir(dir)
+		seen[slug] = true
 		out = append(out, sk)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -606,6 +671,18 @@ func (v *Vault) GetSkill(name string) (Skill, error) {
 	rel := "_skills/" + slug + "/SKILL.md"
 	content, err := v.ReadFile(rel)
 	if err != nil {
+		if extraDir, ok := v.extraSkillDirMap()[strings.ToLower(slug)]; ok {
+			extraContent, eErr := readExtraSkillFile(extraDir, "SKILL.md")
+			if eErr != nil {
+				return Skill{}, eErr
+			}
+			sk := ParseSkillFrontmatter(slug, extraContent)
+			sk.Name = slug
+			sk.Path = rel
+			sk.Content = extraContent
+			sk.Files = listFilesInSkillDir(extraDir)
+			return sk, nil
+		}
 		return Skill{}, err
 	}
 	sk := ParseSkillFrontmatter(slug, content)
@@ -617,7 +694,7 @@ func (v *Vault) GetSkill(name string) (Skill, error) {
 	return sk, nil
 }
 
-// ReadSkillFile reads SKILL.md or a validated companion file inside _skills/<name>/.
+// ReadSkillFile reads SKILL.md or a validated companion file inside _skills/<name>/ or an extra plugin skill directory.
 func (v *Vault) ReadSkillFile(name, relFile string) (string, error) {
 	slug := strings.TrimSpace(name)
 	if !skillSlugRE.MatchString(slug) {
@@ -625,7 +702,13 @@ func (v *Vault) ReadSkillFile(name, relFile string) (string, error) {
 	}
 	trimmed := strings.TrimSpace(relFile)
 	if trimmed == "" || trimmed == "SKILL.md" {
-		return v.ReadFile("_skills/" + slug + "/SKILL.md")
+		content, err := v.ReadFile("_skills/" + slug + "/SKILL.md")
+		if err != nil {
+			if extraDir, ok := v.extraSkillDirMap()[strings.ToLower(slug)]; ok {
+				return readExtraSkillFile(extraDir, "SKILL.md")
+			}
+		}
+		return content, err
 	}
 	cleanSub, err := validateSkillSubpath(trimmed)
 	if err != nil {
@@ -633,6 +716,9 @@ func (v *Vault) ReadSkillFile(name, relFile string) (string, error) {
 	}
 	b, err := v.ReadFileBytes("_skills/"+slug+"/"+cleanSub, maxSkillFileBytes)
 	if err != nil {
+		if extraDir, ok := v.extraSkillDirMap()[strings.ToLower(slug)]; ok {
+			return readExtraSkillFile(extraDir, cleanSub)
+		}
 		return "", err
 	}
 	return string(b), nil
@@ -767,6 +853,10 @@ func (v *Vault) listSkillFiles(slug string) []string {
 	if err != nil {
 		return nil
 	}
+	return listFilesInSkillDir(dirFull)
+}
+
+func listFilesInSkillDir(dirFull string) []string {
 	var files []string
 	_ = filepath.WalkDir(dirFull, func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {

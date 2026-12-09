@@ -54,7 +54,7 @@ func (e *Engine) ExposedMCPServerNames(effectiveTags []string, isPersonal bool) 
 	if e == nil {
 		return out
 	}
-	for _, srv := range e.Config().MCPServers {
+	for _, srv := range e.EffectiveMCPServers() {
 		if MCPExposedToNode(srv, effectiveTags, isPersonal) {
 			out[strings.ToLower(srv.Name)] = true
 		}
@@ -76,7 +76,7 @@ func (e *Engine) ListFleetMCPTools(ctx context.Context, effectiveTags []string, 
 		return nil
 	}
 	var allowedNames []string
-	for _, srv := range e.Config().MCPServers {
+	for _, srv := range e.EffectiveMCPServers() {
 		if MCPExposedToNode(srv, effectiveTags, isPersonal) {
 			allowedNames = append(allowedNames, strings.ToLower(srv.Name))
 		}

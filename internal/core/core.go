@@ -20,6 +20,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
@@ -534,6 +535,17 @@ func (f *Fleet) DNSRecords() (tlsdns.DNSSnapshot, error) {
 			continue
 		}
 		records[strings.ToLower(d.Name)+"."+cfg.Domain] = d.IP
+	}
+	if installedPlugins, pErr := plugins.LoadAll(f.Root); pErr == nil {
+		for _, p := range installedPlugins {
+			if p.Manifest.Edge == nil || p.Manifest.Edge.Subdomain == "" {
+				continue
+			}
+			fqdn := strings.ToLower(p.Manifest.Edge.Subdomain) + "." + cfg.Domain
+			if _, exists := records[fqdn]; !exists {
+				records[fqdn] = paths.LighthouseIP
+			}
+		}
 	}
 	return tlsdns.DNSSnapshot{
 		Domain:       cfg.Domain,

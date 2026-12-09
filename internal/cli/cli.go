@@ -46,6 +46,7 @@ Commands:
   memory          manage shared fleet agent memory and LLM curation
   style           manage and install the shared communication style guide
   mcp             manage skills and lifecycle hooks for claude, codex, and antigravity
+  plugin          manage installed Fleet plugins (install|list|doctor|remove)
   agent-hook      (internal) handle a harness lifecycle hook
   version         print fleet version
 `
@@ -95,6 +96,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"memory":         cmdMemory,
 		"style":          cmdStyle,
 		"mcp":            cmdMCP,
+		"plugin":         cmdPlugin,
 		"agent-hook":     cmdAgentHook,
 	}
 	fn, ok := handlers[cmd]
