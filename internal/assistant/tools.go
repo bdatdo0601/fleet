@@ -2454,6 +2454,13 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 		if err != nil {
 			return nil, err
 		}
+		if n > 0 {
+			e.publishEvent(StreamEvent{
+				Type:      "watch_deleted",
+				ChannelID: chID,
+				Data:      map[string]any{"id": idOrTarget, "deleted": n},
+			})
+		}
 		return map[string]any{"deleted": n}, nil
 	case "create":
 		target := strArg(args, "target")
@@ -2471,7 +2478,7 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 				watchEvents = []string{"note"}
 			}
 		}
-		return e.deps.WatchAgent(AgentWatchRequest{
+		watch, err := e.deps.WatchAgent(AgentWatchRequest{
 			ChannelID:      chID,
 			TopicID:        tctx.TopicID,
 			Target:         target,
@@ -2479,6 +2486,15 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 			ExplicitEvents: &explicit,
 			Once:           boolArg(args, "once"),
 		})
+		if err != nil {
+			return nil, err
+		}
+		e.publishEvent(StreamEvent{
+			Type:      "watch_created",
+			ChannelID: chID,
+			Data:      watch,
+		})
+		return watch, nil
 	default:
 		return nil, newErr(fmt.Sprintf("unsupported fleet_watch_agent action %q", action), http.StatusBadRequest)
 	}

@@ -93,3 +93,27 @@ export async function removeNotifyRuleItem(item: NormalizedScheduleItem) {
     return false;
   }
 }
+
+export async function deleteWatchItem(item: NormalizedScheduleItem) {
+  const ok = await appStore.confirmDialog(
+    'Delete Watch',
+    `Delete session watch "${item.title}"?`,
+    'Delete',
+    true
+  );
+
+  if (!ok) {
+    return false;
+  }
+
+  try {
+    await api('DELETE', `/v1/assistant/watches/${encodeURIComponent(item.id)}`);
+    appStore.toast(`Deleted "${item.title}"`, 'ok');
+
+    return true;
+  } catch (err) {
+    appStore.toast(readErrorMessage(err, 'Failed to delete watch'), 'error');
+
+    return false;
+  }
+}

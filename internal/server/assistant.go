@@ -1128,6 +1128,14 @@ func registerAssistantScheduleRoutes(
 		writeJSON(w, http.StatusOK, sv)
 		return nil
 	}))
+	mux.HandleFunc("DELETE /v1/assistant/watches/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		deleted, err := eng.DeleteWatch(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+		return nil
+	}))
 }
 
 func registerAssistantFeedRoutes(

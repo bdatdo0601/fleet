@@ -25,6 +25,7 @@
     onOpenSettings?: (tab: string) => void;
     onDeleteTimer: () => void;
     onRemoveNotifyRule: () => void;
+    onDeleteWatch: () => void;
   }
 
   let {
@@ -42,6 +43,7 @@
     onOpenSettings,
     onDeleteTimer,
     onRemoveNotifyRule,
+    onDeleteWatch,
   }: Props = $props();
 
   function buildMetaParts() {
@@ -174,7 +176,7 @@
     </button>
   {/if}
 
-  {#if item.kind === "timer" || onPrefillChat || ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) || (item.kind === "builtin" && (onOpenSettings || (hasRunNow && item.id === "builtin:topic_lifecycle")))}
+  {#if item.kind === "timer" || item.kind === "watch" || onPrefillChat || ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) || (item.kind === "builtin" && (onOpenSettings || (hasRunNow && item.id === "builtin:topic_lifecycle")))}
     <div class="flex flex-wrap items-center gap-[6px]">
       {#if item.kind === "timer"}
         <button
@@ -257,6 +259,15 @@
           onclick={onRemoveNotifyRule}
         >
           Remove
+        </button>
+      {:else if item.kind === "watch"}
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          disabled={isBusy}
+          onclick={onDeleteWatch}
+        >
+          Delete
         </button>
       {/if}
     </div>

@@ -18,6 +18,7 @@
   import ScheduleCard from "./schedules/ScheduleCard.svelte";
   import {
     deleteTimerItem,
+    deleteWatchItem,
     extractTimerRecord,
     removeNotifyRuleItem,
     toggleTimerEnabled,
@@ -209,6 +210,7 @@
       type === "timers_updated" ||
       type === "notify_jobs_updated" ||
       type === "watch_created" ||
+      type === "watch_deleted" ||
       type === "digest_updated" ||
       type === "config_updated" ||
       type === "ready"
@@ -282,6 +284,26 @@
     }
   }
 
+  async function handleDeleteWatch(item: NormalizedScheduleItem) {
+    const key = itemKey(item);
+
+    if (busyItemKey === key) {
+      return;
+    }
+
+    busyItemKey = key;
+
+    try {
+      if (await deleteWatchItem(item)) {
+        await refresh();
+      }
+    } finally {
+      if (busyItemKey === key) {
+        busyItemKey = "";
+      }
+    }
+  }
+
   $effect(() => {
     const isAct = active;
 
@@ -352,6 +374,7 @@
     {onOpenSettings}
     onDeleteTimer={() => void handleDeleteTimer(item)}
     onRemoveNotifyRule={() => void handleRemoveNotifyRule(item)}
+    onDeleteWatch={() => void handleDeleteWatch(item)}
   />
 {/snippet}
 

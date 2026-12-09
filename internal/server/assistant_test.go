@@ -1799,6 +1799,63 @@ func TestAssistantSchedulesAndTimerPatchHTTPRoutes(t *testing.T) {
 	}
 }
 
+func TestAssistantWatchDeleteHTTPRoute(t *testing.T) {
+	t.Parallel()
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	watch, err := f.Agents.CreateWatch(agents.CreateWatchParams{
+		WatcherDevice:  agents.AssistantDevice,
+		WatcherSession: agents.AssistantSessionID("work"),
+		TargetDevice:   "laptop",
+		TargetName:     "demo-session",
+		AllowPending:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWatch: %v", err)
+	}
+
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/schedules?include_inactive=1", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/schedules expected 200, got %d (%s)", st, string(body))
+	}
+	var sv assistant.SchedulesView
+	if err := json.Unmarshal(body, &sv); err != nil {
+		t.Fatal(err)
+	}
+	if len(sv.Watches) != 1 || sv.Watches[0].ID != watch.ID {
+		t.Fatalf("expected watch %s in schedules, got %+v", watch.ID, sv.Watches)
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/watches/not-a-watch", http.MethodDelete, "", nil, "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("DELETE invalid watch id expected 400, got %d (%s)", st, string(body))
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/watches/"+watch.ID, http.MethodDelete, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"deleted":1`) {
+		t.Fatalf("DELETE /v1/assistant/watches/{id} expected 200 deleted=1, got %d (%s)", st, string(body))
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/schedules?include_inactive=1", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/schedules after delete expected 200, got %d (%s)", st, string(body))
+	}
+	var svAfter assistant.SchedulesView
+	if err := json.Unmarshal(body, &svAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(svAfter.Watches) != 0 {
+		t.Fatalf("expected 0 watches after delete, got %+v", svAfter.Watches)
+	}
+
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/watches/w-123", http.MethodDelete, "", nil, "")
+	if st != http.StatusForbidden {
+		t.Fatalf("managed DELETE /v1/assistant/watches/{id} expected 403, got %d", st)
+	}
+}
+
 func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
 	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)

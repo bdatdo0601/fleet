@@ -457,6 +457,16 @@ describe('ChatView integration', () => {
       },
     ];
 
+    let watchesList = [
+      {
+        id: 'w-abc123',
+        channel_id: 'work',
+        target_name: 'demo-agent',
+        target_session: 'laptop:claude:1',
+        events: ['idle', 'waiting_permission'],
+      },
+    ];
+
     testServer.use(
       http.get('/v1/assistant/status', () =>
         HttpResponse.json({ config: { configured: true, sandbox: { enabled: false } } })
@@ -500,7 +510,7 @@ describe('ChatView integration', () => {
           timers: timersList,
           notify_jobs: [],
           event_rules: [],
-          watches: [],
+          watches: watchesList,
           builtin: [],
         })
       )
@@ -681,6 +691,31 @@ describe('ChatView integration', () => {
     expect(createTimerReq.channel_id).toBe('general');
     expect(createTimerReq.schedule_kind).toBe('cron');
     await screen.findByText('Scheduled timer "weekly-brag"');
+
+    const watchTitle = await screen.findByText('Watch: demo-agent');
+    const watchCard = watchTitle.closest('article');
+    expect(watchCard).toBeTruthy();
+
+    if (!watchCard) {
+      throw new Error('Expected watch card article');
+    }
+
+    watchesList = [];
+
+    const deleteWatchPromise = mockMethodJson('delete', '/v1/assistant/watches/w-abc123', {
+      ok: true,
+      deleted: 1,
+    });
+
+    await fireEvent.click(within(watchCard).getByRole('button', { name: 'Delete' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: 'Delete Watch' });
+    await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
+
+    await deleteWatchPromise;
+    await screen.findByText('Deleted "Watch: demo-agent"');
+    await waitFor(() => {
+      expect(screen.queryByText('Watch: demo-agent')).toBeNull();
+    });
   });
 
   it('operates ChatSettingsModal, ChatPermissionsModal, ChatWorkspaceModal, and ChatLocationModal', async () => {

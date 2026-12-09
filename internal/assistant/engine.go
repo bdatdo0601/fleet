@@ -963,6 +963,28 @@ func (e *Engine) ListDelegations() ([]AgentWatchInfo, error) {
 	return watches, nil
 }
 
+// DeleteWatch removes an active session watch by its ID and publishes a watch_deleted SSE event.
+func (e *Engine) DeleteWatch(id string) (int, error) {
+	if e == nil || e.deps == nil {
+		return 0, newErr("fleet watch control unavailable", http.StatusServiceUnavailable)
+	}
+	cleanID := strings.TrimSpace(id)
+	if !strings.HasPrefix(cleanID, "w-") {
+		return 0, newErr("invalid watch id", http.StatusBadRequest)
+	}
+	deleted, err := e.deps.DeleteWatch("", cleanID)
+	if err != nil {
+		return 0, err
+	}
+	if deleted > 0 {
+		e.publishEvent(StreamEvent{
+			Type: "watch_deleted",
+			Data: map[string]any{"id": cleanID, "deleted": deleted},
+		})
+	}
+	return deleted, nil
+}
+
 // PublishSessionProgress broadcasts a zero-token live session progress snapshot to SSE subscribers.
 func (e *Engine) PublishSessionProgress(sess any) {
 	if e == nil || sess == nil {
