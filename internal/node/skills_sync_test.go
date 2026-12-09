@@ -15,10 +15,17 @@ func TestApplyWelcomeAndSkillsDeltaMaterializesAndPrunes(t *testing.T) {
 	homeDir := filepath.Join(tmp, "home")
 	stateDir := filepath.Join(tmp, "state")
 	skillsDir := filepath.Join(tmp, "synced-skills")
-	// Pre-create one non-synced custom skill in Claude skills dir to ensure pruning never deletes user skills.
+	// Pre-create one non-synced custom skill in Claude skills dir to ensure pruning never deletes user skills,
+	// plus .codex and .gemini/config so all 3 harnesses are detected deterministically on clean CI runners.
 	customSkillDir := filepath.Join(homeDir, ".claude", "skills", "user-custom")
-	if err := os.MkdirAll(customSkillDir, 0o755); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{
+		customSkillDir,
+		filepath.Join(homeDir, ".codex"),
+		filepath.Join(homeDir, ".gemini", "config"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(customSkillDir, "SKILL.md"), []byte("keep me"), 0o644); err != nil {
 		t.Fatal(err)
