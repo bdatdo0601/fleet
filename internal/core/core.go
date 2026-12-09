@@ -165,7 +165,9 @@ type Fleet struct {
 	OnAgentProgress   func(agents.Session)
 	OnAgentAttention  func(source, id, state string)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
-	ReleaseAnchor    *release.TrustAnchor
+	ReleaseAnchor *release.TrustAnchor
+	// ReleaseDir overrides paths.ReleaseDir() (tests only); empty uses paths.ReleaseDir().
+	ReleaseDir       string
 	approveMu        sync.Mutex
 	spawnLocksMu     sync.Mutex
 	spawnLocks       map[string]*spawnKeyLock
@@ -728,10 +730,14 @@ func IsPersonalDevice(dev *registry.Device) bool {
 	return dev != nil && dev.Active() && (dev.Kind == "lighthouse" || dev.Profile == "personal")
 }
 
-// ReadRelease loads and re-verifies the signed release published in paths.ReleaseDir().
+func (f *Fleet) releaseDir() string {
+	return cmp.Or(f.ReleaseDir, paths.ReleaseDir())
+}
+
+// ReadRelease loads and re-verifies the signed release published in f.releaseDir().
 // It returns nil when nothing is published yet.
 func (f *Fleet) ReadRelease() (*release.Published, error) {
-	return release.ReadPublished(paths.ReleaseDir(), f.ReleaseAnchor)
+	return release.ReadPublished(f.releaseDir(), f.ReleaseAnchor)
 }
 
 // BinaryForPlatform returns the path, SHA-256 hex, and version for osName/archName if published.
@@ -755,7 +761,7 @@ func (f *Fleet) BinaryForPlatform(osName, archName string) (string, string, stri
 	if !ok {
 		return "", "", "", newFleetErr(fmt.Sprintf("no published binary for %s", key), 404)
 	}
-	binPath := filepath.Join(paths.ReleaseDir(), entry.File)
+	binPath := filepath.Join(f.releaseDir(), entry.File)
 	if info, err := os.Stat(binPath); err != nil || info.IsDir() {
 		return "", "", "", newFleetErr(fmt.Sprintf("binary artifact missing for %s", key), 404)
 	}

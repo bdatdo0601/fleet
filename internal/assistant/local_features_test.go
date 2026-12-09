@@ -13,6 +13,7 @@ import (
 )
 
 func TestLocalLLMRoutingAndDoctor(t *testing.T) {
+	t.Parallel()
 	var seenBodies []map[string]any
 	var seenAuth []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +120,7 @@ func TestLocalLLMRoutingAndDoctor(t *testing.T) {
 }
 
 func TestVaultHybridSearchAndChunking(t *testing.T) {
+	t.Parallel()
 	chunks := chunkMarkdown("# Project Alpha\nIntro\n\n## Budget\n"+strings.Repeat("word ", 500), 1200)
 	if len(chunks) < 3 {
 		t.Fatalf("expected multi-chunk heading split, got %d", len(chunks))

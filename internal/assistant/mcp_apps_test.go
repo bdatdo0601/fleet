@@ -9,6 +9,7 @@ import (
 )
 
 func TestMCPAppsResourceDiscoveryAttachAndReadOnlyProxy(t *testing.T) {
+	t.Parallel()
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     int64          `json:"id"`

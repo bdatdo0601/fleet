@@ -15,6 +15,7 @@ import (
 )
 
 func TestStreamQueryDSL(t *testing.T) {
+	t.Parallel()
 	ev := events.Event{
 		Type:     "github.ci.failed",
 		Source:   "github:webhook",
@@ -64,6 +65,7 @@ func TestStreamQueryDSL(t *testing.T) {
 }
 
 func TestDebouncedJevIdleGateCancellationAndTopicReopen(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	verdict := "in_progress_waiting"
 	prob := 0.91
@@ -207,6 +209,7 @@ func TestDebouncedJevIdleGateCancellationAndTopicReopen(t *testing.T) {
 }
 
 func TestSettledIdleSweepCatchesWatchedSession(t *testing.T) {
+	t.Parallel()
 	var jevCalls atomic.Int32
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
@@ -272,6 +275,7 @@ func TestSettledIdleSweepCatchesWatchedSession(t *testing.T) {
 }
 
 func TestNotifyJobNonHijackingDeterministicAutoCompleteAndDebounce(t *testing.T) {
+	t.Parallel()
 	var jevCalls atomic.Int32
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		jevCalls.Add(1)
@@ -368,6 +372,7 @@ func TestNotifyJobNonHijackingDeterministicAutoCompleteAndDebounce(t *testing.T)
 }
 
 func TestAcyclicSchedulerStreamAndChannelRetirement(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{
 		events: []events.Event{{
 			ID: 301, Type: "github.pr.opened", Severity: "info", Source: "github",
@@ -426,6 +431,7 @@ func TestAcyclicSchedulerStreamAndChannelRetirement(t *testing.T) {
 }
 
 func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
+	t.Parallel()
 	var completeCalls atomic.Int32
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {

@@ -15,6 +15,7 @@ import (
 )
 
 func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
+	t.Parallel()
 	var decisionCalls int
 	nextDecision := "suggest"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +96,7 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 }
 
 func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
+	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
@@ -159,6 +161,7 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 }
 
 func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
+	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
@@ -208,6 +211,7 @@ func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
 }
 
 func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
+	t.Parallel()
 	var decisionCalls int
 	nextAction := "escalate"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -381,6 +385,7 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 }
 
 func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
+	t.Parallel()
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
@@ -470,6 +475,7 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 }
 
 func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
+	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
@@ -592,6 +598,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 }
 
 func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
+	t.Parallel()
 	// 1. formatEventLogLine appends truncated last_assistant excerpt without duplicating summary.
 	line := formatEventLogLine(events.Event{
 		Type:     "agent.transition",
@@ -686,6 +693,7 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 }
 
 func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
 	var lastReqState map[string]any
@@ -981,6 +989,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 }
 
 func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
 	var targetTopicID string
@@ -1205,6 +1214,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 }
 
 func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 	cfgPath := filepath.Join(tmp, "assistant.json")
@@ -1310,6 +1320,7 @@ func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
 }
 
 func TestChannelRoutesAndDigestChannelValidation(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultEventsConfig()
 	cfg.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", ChannelID: "work"},
@@ -1381,6 +1392,7 @@ func TestChannelRoutesAndDigestChannelValidation(t *testing.T) {
 }
 
 func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var triages [][]string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1515,6 +1527,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 }
 
 func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
+	t.Parallel()
 	for _, reject := range []string{"fleet", "bdatdo0601/fleet", "github:bdatdo0601/fleet", "github:bdatdo0601/fleet@main", "slack:purplefish:C123"} {
 		if isSpecificTopicSubject(reject) {
 			t.Fatalf("expected %q NOT to be treated as specific substring-matchable subject", reject)
@@ -1561,6 +1574,7 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 }
 
 func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
+	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1617,6 +1631,7 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 }
 
 func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
+	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1680,6 +1695,7 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 }
 
 func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing.T) {
+	t.Parallel()
 	nextAction := "suggest"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

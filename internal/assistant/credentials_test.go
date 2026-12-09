@@ -14,6 +14,7 @@ import (
 )
 
 func TestCredentialHTTPWithOAuthAndSandboxStaging(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	seenTokens := []string{}
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

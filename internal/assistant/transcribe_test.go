@@ -97,6 +97,7 @@ func TestIsAudioFileAndLocalWhisperTranscriber(t *testing.T) {
 }
 
 func TestAutoTranscribeChatIngressAndTools(t *testing.T) {
+	t.Parallel()
 	var seenPrompt string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

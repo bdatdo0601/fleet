@@ -44,6 +44,7 @@ func openTestAssistantEngine(t *testing.T, handler http.HandlerFunc) *Engine {
 }
 
 func TestRenderA2UIValidationAndNormalization(t *testing.T) {
+	t.Parallel()
 	eng := openTestAssistantEngine(t, nil)
 	var widgets []WidgetPayload
 	tctx := &toolExecContext{ChannelID: "fleet-ops", Source: "chat", Config: eng.Config(), Widgets: &widgets}
@@ -169,6 +170,7 @@ func TestRenderA2UIValidationAndNormalization(t *testing.T) {
 }
 
 func TestRenderCardSchemaNormalizationAndErrors(t *testing.T) {
+	t.Parallel()
 	eng := openTestAssistantEngine(t, nil)
 	var widgets []WidgetPayload
 	tctx := &toolExecContext{ChannelID: "fleet-ops", Source: "chat", Config: eng.Config(), Widgets: &widgets}
@@ -221,6 +223,7 @@ func TestRenderCardSchemaNormalizationAndErrors(t *testing.T) {
 }
 
 func TestExtractFencedUIWidgets(t *testing.T) {
+	t.Parallel()
 	eng := openTestAssistantEngine(t, nil)
 
 	raw := strings.Join([]string{
@@ -266,6 +269,7 @@ func TestExtractFencedUIWidgets(t *testing.T) {
 }
 
 func TestTurnProsePreservationAndHistoryMarkers(t *testing.T) {
+	t.Parallel()
 	var round atomic.Int32
 	eng := openTestAssistantEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
@@ -325,6 +329,7 @@ func TestTurnProsePreservationAndHistoryMarkers(t *testing.T) {
 }
 
 func TestSummarizeA2UIKeyValueVariants(t *testing.T) {
+	t.Parallel()
 	wp, err := uidsl.BuildRenderA2UIPayload(map[string]any{
 		"title": "Session Stats",
 		"components": []any{

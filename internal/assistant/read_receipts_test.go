@@ -13,6 +13,7 @@ import (
 )
 
 func TestReadReceiptStoreAndFiltering(t *testing.T) {
+	t.Parallel()
 	st, err := OpenStore(filepath.Join(t.TempDir(), "assistant.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +93,7 @@ func TestReadReceiptStoreAndFiltering(t *testing.T) {
 }
 
 func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -192,6 +194,7 @@ func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T)
 }
 
 func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -255,6 +258,7 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 }
 
 func TestReadReceiptDecidingApprovalCancelsPendingDiscordAlert(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -308,6 +312,7 @@ func TestReadReceiptDecidingApprovalCancelsPendingDiscordAlert(t *testing.T) {
 }
 
 func TestReadReceiptFrontierEscalationNotSuppressedByUserMessageWatermark(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -365,6 +370,7 @@ func TestReadReceiptFrontierEscalationNotSuppressedByUserMessageWatermark(t *tes
 }
 
 func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -455,6 +461,7 @@ func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
 }
 
 func TestReadReceiptSuppressesOutboxAndDispatchNotificationGate(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -571,6 +578,7 @@ func TestReadReceiptSuppressesOutboxAndDispatchNotificationGate(t *testing.T) {
 }
 
 func TestReadReceiptGraceConfigAndTool(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", BypassHITL: false}
 

@@ -461,6 +461,7 @@ func setupDiscordTestEngine(t *testing.T, llmHandler http.HandlerFunc, mockDisc 
 }
 
 func TestDiscordGatewaySyncAndTwoWayTurn(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -608,6 +609,7 @@ func TestDiscordGatewaySyncAndTwoWayTurn(t *testing.T) {
 }
 
 func TestDiscordWebTurnMirrorAndWidgets(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -685,6 +687,7 @@ func TestDiscordWebTurnMirrorAndWidgets(t *testing.T) {
 }
 
 func TestDiscordInteractiveApprovals(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -810,6 +813,7 @@ func TestDiscordInteractiveApprovals(t *testing.T) {
 }
 
 func TestDiscordDoctorAndTokenScrubbing(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -852,6 +856,7 @@ func TestDiscordDoctorAndTokenScrubbing(t *testing.T) {
 }
 
 func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -964,6 +969,7 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 }
 
 func TestDiscordTwoWayChannelCreation(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1003,7 +1009,11 @@ func TestDiscordTwoWayChannelCreation(t *testing.T) {
 
 	// Wait for initial READY category & default channels creation.
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && len(eng.Config().Discord.Channels) < 3 {
+	for time.Now().Before(deadline) {
+		chMap := eng.Config().Discord.Channels
+		if chMap["general"] != "" && chMap["work"] != "" {
+			break
+		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	disc.mu.Lock()
@@ -1066,6 +1076,7 @@ func TestDiscordTwoWayChannelCreation(t *testing.T) {
 }
 
 func TestDiscordAutoSyncMultipleGuildsRequiresID(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1084,6 +1095,7 @@ func TestDiscordAutoSyncMultipleGuildsRequiresID(t *testing.T) {
 }
 
 func TestDiscordContextClearedNoteFromWebReset(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1157,6 +1169,7 @@ func TestDiscordContextClearedNoteFromWebReset(t *testing.T) {
 }
 
 func TestDiscordOutboxNotifyDelivery(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1226,6 +1239,7 @@ func TestDiscordOutboxNotifyDelivery(t *testing.T) {
 }
 
 func TestDiscordOutboundFileAttachments(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1310,6 +1324,7 @@ func TestDiscordOutboundFileAttachments(t *testing.T) {
 }
 
 func TestDiscordOutboundFileAttachmentOversizedAndFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("oversized_skips_upload_and_links_console", func(t *testing.T) {
 		disc := newMockDiscordServer(t)
 		defer disc.Close()
@@ -1443,6 +1458,7 @@ func TestDiscordOutboundFileAttachmentOversizedAndFallback(t *testing.T) {
 }
 
 func TestDiscordInboundAttachments(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 	csvData := []byte("name,score\nalice,10\n")
@@ -1547,6 +1563,7 @@ func TestDiscordInboundAttachments(t *testing.T) {
 }
 
 func TestDiscordAutoApproveFlagAndCommands(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1716,6 +1733,7 @@ func TestDiscordAutoApproveFlagAndCommands(t *testing.T) {
 }
 
 func TestDiscordModelSlashCommand(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1814,6 +1832,7 @@ func TestDiscordModelSlashCommand(t *testing.T) {
 }
 
 func TestDiscordPingChannelSilentWebMirrorsAndAsyncDone(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -1898,6 +1917,7 @@ func TestDiscordPingChannelSilentWebMirrorsAndAsyncDone(t *testing.T) {
 }
 
 func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -2001,6 +2021,7 @@ func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
 }
 
 func TestBuildFleetMessageDeepLink(t *testing.T) {
+	t.Parallel()
 	if got := buildFleetMessageDeepLink("https://fleet.example.com/", "general", "t-1", 42); got != "https://fleet.example.com/#chat/general?msg=42" {
 		t.Fatalf("expected msg deep link without topic filter, got %q", got)
 	}
@@ -2013,6 +2034,7 @@ func TestBuildFleetMessageDeepLink(t *testing.T) {
 }
 
 func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -2133,6 +2155,7 @@ func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
 }
 
 func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
+	t.Parallel()
 	discCfg := DiscordConfig{PingChannelID: "999"}
 	eventsCfg := EventsConfig{
 		Timezone:        "UTC",
@@ -2306,6 +2329,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 }
 
 func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -2420,6 +2444,7 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 }
 
 func TestSyncDiscordSkipsDeletedChannel(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	if _, err := eng.store.UpsertChannel("custom-ops", "#custom-ops", "Custom", ""); err != nil {
 		t.Fatal(err)

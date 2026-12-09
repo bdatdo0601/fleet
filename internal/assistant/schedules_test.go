@@ -9,6 +9,7 @@ import (
 )
 
 func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -163,6 +164,7 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 }
 
 func TestUpdateTimerValidationAndSSE(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {

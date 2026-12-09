@@ -9,11 +9,12 @@ COMMIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 BUILT_AT := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X github.com/bdatdo0601/fleet/internal/version.Commit=$(COMMIT) -X github.com/bdatdo0601/fleet/internal/version.BuiltAt=$(BUILT_AT)
 
-.PHONY: fmt lint test build-release-check check build install-hooks web-install web-build web-lint web-test web-fmt
+.PHONY: fmt lint lint-go test test-go build-release-check build-release-check-go check build install-hooks web-install web-build web-lint web-test web-fmt tla
 
 web-install:
-	@if [ ! -f web/node_modules/.fleet-install-stamp ] || [ web/package-lock.json -nt web/node_modules/.fleet-install-stamp ]; then \
-		npm --prefix web ci && touch web/node_modules/.fleet-install-stamp; \
+	@want=$$(cksum web/package-lock.json); \
+	if [ ! -f web/node_modules/.fleet-install-stamp ] || [ "$$(cat web/node_modules/.fleet-install-stamp 2>/dev/null)" != "$$want" ]; then \
+		npm --prefix web ci && printf '%s\n' "$$want" > web/node_modules/.fleet-install-stamp; \
 	fi
 
 web-build: web-install
@@ -24,9 +25,20 @@ web-fmt: web-install
 	npm --prefix web run format
 
 web-lint: web-install
-	npm --prefix web run lint
-	node web/tools/check-file-lines.mjs
-	npm --prefix web run typecheck
+	@set -u; \
+	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
+	(cd web && ./node_modules/.bin/biome check . --error-on-warnings) >"$$logdir/biome.log" 2>&1 & p1=$$!; \
+	(cd web && ./node_modules/.bin/oxlint . --config .oxlintrc.json --type-aware --deny-warnings --report-unused-disable-directives) >"$$logdir/oxlint.log" 2>&1 & p2=$$!; \
+	node web/tools/check-file-lines.mjs >"$$logdir/lines.log" 2>&1 & p3=$$!; \
+	(cd web && ./node_modules/.bin/svelte-check --tsconfig ./tsconfig.json) >"$$logdir/svelte.log" 2>&1 & p4=$$!; \
+	(cd web && ./node_modules/.bin/tsc --noEmit) >"$$logdir/tsc.log" 2>&1 & p5=$$!; \
+	rc=0; \
+	wait "$$p1" || rc=1; cat "$$logdir/biome.log"; \
+	wait "$$p2" || rc=1; cat "$$logdir/oxlint.log"; \
+	wait "$$p3" || rc=1; cat "$$logdir/lines.log"; \
+	wait "$$p4" || rc=1; cat "$$logdir/svelte.log"; \
+	wait "$$p5" || rc=1; cat "$$logdir/tsc.log"; \
+	exit "$$rc"
 
 web-test: web-install
 	npm --prefix web run test
@@ -35,40 +47,153 @@ fmt: web-fmt
 	golangci-lint fmt ./...
 	cd mobile/nebulanet && golangci-lint fmt --config ../../.golangci.yml ./...
 
-lint: web-build
-	@diff=$$(golangci-lint fmt --diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi
-	go vet ./...
-	@diff=$$(go fix -diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'go fix ./...' to apply fixes."; exit 1; fi
-	golangci-lint run ./...
-	@cd mobile/nebulanet && diff=$$(golangci-lint fmt --config ../../.golangci.yml --diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi
-	cd mobile/nebulanet && go vet ./...
-	@cd mobile/nebulanet && diff=$$(go fix -diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'go fix ./...' in mobile/nebulanet to apply fixes."; exit 1; fi
-	cd mobile/nebulanet && golangci-lint run --config ../../.golangci.yml ./...
-	@dc=$$("$(DEADCODE)" ./cmd/fleet ./cmd/release-sign); if [ -n "$$dc" ]; then echo "$$dc"; echo "Remove unreachable functions reported by deadcode."; exit 1; fi
-	$(MAKE) web-lint
-	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh; \
-	fi
+lint-go:
+	@set -u; \
+	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
+	( \
+		diff=$$(golangci-lint fmt --diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; }; \
+		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi; \
+		diff=$$(go fix -diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'go fix ./...' to apply fixes."; exit 1; }; \
+		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'go fix ./...' to apply fixes."; exit 1; fi; \
+		golangci-lint run ./... \
+	) >"$$logdir/go.log" 2>&1 & p1=$$!; \
+	( \
+		cd mobile/nebulanet || exit 1; \
+		diff=$$(golangci-lint fmt --config ../../.golangci.yml --diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; }; \
+		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi; \
+		diff=$$(go fix -diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'go fix ./...' in mobile/nebulanet to apply fixes."; exit 1; }; \
+		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'go fix ./...' in mobile/nebulanet to apply fixes."; exit 1; fi; \
+		golangci-lint run --config ../../.golangci.yml ./... \
+	) >"$$logdir/mobile.log" 2>&1 & p2=$$!; \
+	( \
+		dc=$$("$(DEADCODE)" ./cmd/fleet ./cmd/release-sign) || { [ -n "$$dc" ] && printf '%s\n' "$$dc"; exit 1; }; \
+		if [ -n "$$dc" ]; then printf '%s\n' "$$dc"; echo "Remove unreachable functions reported by deadcode."; exit 1; fi \
+	) >"$$logdir/deadcode.log" 2>&1 & p3=$$!; \
+	( \
+		if command -v shellcheck >/dev/null 2>&1; then \
+			shellcheck shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh; \
+		fi \
+	) >"$$logdir/shellcheck.log" 2>&1 & p4=$$!; \
+	rc=0; \
+	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
+	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \
+	wait "$$p3" || rc=1; cat "$$logdir/deadcode.log"; \
+	wait "$$p4" || rc=1; cat "$$logdir/shellcheck.log"; \
+	exit "$$rc"
 
-test: web-build
-	go test -race -count=1 -timeout 300s ./...
-	cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...
-	$(MAKE) web-test
+lint: web-install
+	@set -u; \
+	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
+	$(MAKE) --no-print-directory lint-go >"$$logdir/lint-go.log" 2>&1 & p1=$$!; \
+	$(MAKE) --no-print-directory web-lint >"$$logdir/web-lint.log" 2>&1 & p2=$$!; \
+	rc=0; \
+	wait "$$p1" || rc=1; cat "$$logdir/lint-go.log"; \
+	wait "$$p2" || rc=1; cat "$$logdir/web-lint.log"; \
+	exit "$$rc"
 
-build-release-check: web-build
-	@set -eu; \
+test-go:
+	@set -u; \
+	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
+	go test -race -count=1 -timeout 300s ./... >"$$logdir/go.log" 2>&1 & p1=$$!; \
+	(cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...) >"$$logdir/mobile.log" 2>&1 & p2=$$!; \
+	npm --prefix web run test >"$$logdir/web.log" 2>&1 & p3=$$!; \
+	rc=0; \
+	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
+	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \
+	wait "$$p3" || rc=1; cat "$$logdir/web.log"; \
+	exit "$$rc"
+
+test: web-build test-go
+
+build-release-check-go:
+	@set -u; \
 	out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
 	seq=$$(git show -s --format=%ct HEAD 2>/dev/null || echo 0); \
 	ldflags="$(LDFLAGS) -X github.com/bdatdo0601/fleet/internal/version.ReleaseSeq=$$seq"; \
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-arm64" ./cmd/fleet & p1=$$!; \
 	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-amd64" ./cmd/fleet & p2=$$!; \
 	CGO_ENABLED=0 go build -trimpath -o "$$out/release-sign" ./cmd/release-sign & p3=$$!; \
-	wait "$$p1"; wait "$$p2"; wait "$$p3"; \
+	rc=0; \
+	wait "$$p1" || rc=1; \
+	wait "$$p2" || rc=1; \
+	wait "$$p3" || rc=1; \
+	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
 	if [ "$$(go env GOOS)" = "darwin" ]; then \
 		"$$out/fleet-darwin-$$(go env GOARCH)" version >/dev/null; \
 	fi
 
-check: lint test build-release-check
+build-release-check: web-build build-release-check-go
+
+tla:
+	@set -u; \
+	meta=$$(mktemp -d); trap 'rm -rf "$$meta"' EXIT; \
+	TLA_SHA="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"; \
+	TLA_DIR="$${HOME}/.cache/fleet-ci-tools/tla"; \
+	TLA_JAR="$$TLA_DIR/tla2tools.jar"; \
+	use_everystate=0; \
+	JAVA_BIN=""; \
+	if command -v everystate >/dev/null 2>&1; then \
+		use_everystate=1; \
+	else \
+		for cand in "$${JAVA_HOME:-}/bin/java" /opt/homebrew/opt/openjdk/bin/java /opt/homebrew/opt/openjdk@*/bin/java /usr/local/opt/openjdk/bin/java /usr/local/opt/openjdk@*/bin/java "$$(command -v java 2>/dev/null || true)"; do \
+			if [ -n "$$cand" ] && [ -x "$$cand" ] && "$$cand" -version >/dev/null 2>&1; then \
+				JAVA_BIN="$$cand"; \
+				break; \
+			fi; \
+		done; \
+		[ -n "$$JAVA_BIN" ] || { echo "java is required to run TLC when everystate is not installed (e.g. brew install openjdk)" >&2; exit 1; }; \
+		mkdir -p "$$TLA_DIR"; \
+		if [ ! -f "$$TLA_JAR" ]; then \
+			curl -sSfL -o "$$TLA_JAR.tmp" "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" || exit 1; \
+			mv "$$TLA_JAR.tmp" "$$TLA_JAR"; \
+		fi; \
+		if command -v sha256sum >/dev/null 2>&1; then \
+			echo "$$TLA_SHA  $$TLA_JAR" | sha256sum -c - >/dev/null || exit 1; \
+		elif command -v shasum >/dev/null 2>&1; then \
+			echo "$$TLA_SHA  $$TLA_JAR" | shasum -a 256 -c - >/dev/null || exit 1; \
+		fi; \
+	fi; \
+	cd specs/tla || exit 1; \
+	pids=""; cfgs=""; \
+	for cfg in *_current*.cfg; do \
+		[ -e "$$cfg" ] || continue; \
+		spec=$${cfg%%_*}; \
+		mkdir -p "$$meta/$$cfg"; \
+		if [ "$$use_everystate" = "1" ]; then \
+			everystate -workers 2 -config "$$cfg" "$$spec.tla" >"$$meta/$$cfg.log" 2>&1 & \
+		else \
+			"$$JAVA_BIN" -XX:+UseParallelGC -cp "$$TLA_JAR" tlc2.TLC -workers 2 -metadir "$$meta/$$cfg" -config "$$cfg" "$$spec.tla" >"$$meta/$$cfg.log" 2>&1 & \
+		fi; \
+		pids="$$pids $$!"; \
+		cfgs="$$cfgs $$cfg"; \
+	done; \
+	rc=0; \
+	for pid in $$pids; do \
+		wait "$$pid" || rc=1; \
+	done; \
+	for cfg in $$cfgs; do \
+		echo "=== $$cfg ==="; \
+		if [ "$$rc" -ne 0 ]; then \
+			cat "$$meta/$$cfg.log"; \
+		else \
+			grep -E "Finished|states generated|No error has been found|Error:" "$$meta/$$cfg.log" | tail -n 5 || true; \
+		fi; \
+	done; \
+	exit "$$rc"
+
+check: web-build
+	@set -u; \
+	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
+	$(MAKE) --no-print-directory lint-go >"$$logdir/lint-go.log" 2>&1 & p1=$$!; \
+	$(MAKE) --no-print-directory web-lint >"$$logdir/web-lint.log" 2>&1 & p2=$$!; \
+	$(MAKE) --no-print-directory test-go >"$$logdir/test-go.log" 2>&1 & p3=$$!; \
+	$(MAKE) --no-print-directory build-release-check-go >"$$logdir/build.log" 2>&1 & p4=$$!; \
+	rc=0; \
+	wait "$$p1" || rc=1; cat "$$logdir/lint-go.log"; \
+	wait "$$p2" || rc=1; cat "$$logdir/web-lint.log"; \
+	wait "$$p3" || rc=1; cat "$$logdir/test-go.log"; \
+	wait "$$p4" || rc=1; cat "$$logdir/build.log"; \
+	exit "$$rc"
 
 build: web-build
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o fleet ./cmd/fleet

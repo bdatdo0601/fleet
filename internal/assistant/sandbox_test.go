@@ -43,6 +43,7 @@ func (m *mockSandboxRunner) ExecLocal(_ context.Context, opts LocalExecOpts) (Sa
 }
 
 func TestEgressProxySSRFAndAuth(t *testing.T) {
+	t.Parallel()
 	for _, blocked := range []string{
 		"127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1",
 		"169.254.169.254", "100.64.0.1", "10.213.0.1", "::1", "fe80::1",
@@ -121,6 +122,7 @@ func TestEgressProxySSRFAndAuth(t *testing.T) {
 }
 
 func TestSandboxManagerAndAssistantTools(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "assistant.json")
 	vaultDir := filepath.Join(tmp, "vault")
@@ -278,6 +280,7 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 }
 
 func TestEgressProxyCloseTerminatesActiveTunnels(t *testing.T) {
+	t.Parallel()
 	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -357,6 +360,7 @@ func TestEgressProxyCloseTerminatesActiveTunnels(t *testing.T) {
 }
 
 func TestLocalSeatbeltRunnerSecretShieldAndEphemeral(t *testing.T) {
+	t.Parallel()
 	if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {
 		t.Skip("sandbox-exec unavailable on non-macOS host")
 	}
@@ -426,6 +430,7 @@ func TestLocalSeatbeltRunnerSecretShieldAndEphemeral(t *testing.T) {
 }
 
 func TestSandboxAutoPublishRunWidgetAndMode(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -503,6 +508,7 @@ func TestSandboxAutoPublishRunWidgetAndMode(t *testing.T) {
 }
 
 func TestSandboxWorkRootRejectsSymlinkEscapes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -554,6 +560,7 @@ func TestSandboxWorkRootRejectsSymlinkEscapes(t *testing.T) {
 }
 
 func TestSandboxRetentionConfigNormalization(t *testing.T) {
+	t.Parallel()
 	normDefault := normalizeSandboxConfig(SandboxConfig{})
 	if normDefault.RetentionDays == nil || *normDefault.RetentionDays != DefaultSandboxRetentionDays {
 		t.Fatalf("expected default RetentionDays=%d, got %v", DefaultSandboxRetentionDays, normDefault.RetentionDays)
@@ -585,6 +592,7 @@ func TestSandboxRetentionConfigNormalization(t *testing.T) {
 }
 
 func TestSandboxPruneOldFilesAndEmptyDirs(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -669,6 +677,7 @@ func TestSandboxPruneOldFilesAndEmptyDirs(t *testing.T) {
 }
 
 func TestSandboxTopicLinkageAndLifecycle(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -839,6 +848,7 @@ func TestSandboxTopicLinkageAndLifecycle(t *testing.T) {
 }
 
 func TestSandboxSymlinkHardeningAndEgressProxySecurity(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {

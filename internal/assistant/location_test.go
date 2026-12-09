@@ -16,6 +16,7 @@ import (
 )
 
 func TestLocationConfigNormalizeAndValidate(t *testing.T) {
+	t.Parallel()
 	def := DefaultLocationConfig()
 	if def.Precision != LocationPrecisionCoarse || def.TTLMinutes != DefaultLocationTTLMinutes || def.ReverseGeocode == nil || !*def.ReverseGeocode {
 		t.Fatalf("unexpected DefaultLocationConfig: %+v", def)
@@ -79,6 +80,7 @@ func TestLocationConfigNormalizeAndValidate(t *testing.T) {
 }
 
 func TestLocationQuantizeAndReverseGeocodeCache(t *testing.T) {
+	t.Parallel()
 	lat, lng := 42.364789, -71.054321
 	qCoarse, err := quantizeUserLocation(UserLocation{Lat: &lat, Lng: &lng, AccuracyM: 18}, LocationConfig{Precision: LocationPrecisionCoarse})
 	if err != nil {
@@ -156,6 +158,7 @@ func TestLocationQuantizeAndReverseGeocodeCache(t *testing.T) {
 }
 
 func TestLocationThreeTierResolution(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -239,6 +242,7 @@ func TestLocationThreeTierResolution(t *testing.T) {
 }
 
 func TestLocationPromptInjectionAndDiscordCommands(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var capturedRequests [][]ChatMessage
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -405,6 +409,7 @@ func TestLocationPromptInjectionAndDiscordCommands(t *testing.T) {
 }
 
 func TestClientModalityUnit(t *testing.T) {
+	t.Parallel()
 	if got := normalizeClientModality(" VOICE "); got != ClientModalityVoice {
 		t.Fatalf("expected voice, got %q", got)
 	}
@@ -458,6 +463,7 @@ func TestClientModalityUnit(t *testing.T) {
 }
 
 func TestVoiceModalityPerTurnInjection(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var capturedRequests [][]ChatMessage
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

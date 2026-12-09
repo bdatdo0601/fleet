@@ -3,6 +3,7 @@ package assistant
 import "testing"
 
 func TestBuiltInToolRegistryCompleteness(t *testing.T) {
+	t.Parallel()
 	seenDefs := make(map[string]struct{}, len(builtInToolDefs))
 	for _, def := range builtInToolDefs {
 		if def.Name == "" {

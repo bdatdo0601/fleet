@@ -13,6 +13,7 @@ import (
 )
 
 func TestSanitizeTTSText(t *testing.T) {
+	t.Parallel()
 	raw := "### Status\nCheck [Fleet Docs](https://example.com) and run `fleet sync`:\n```go\nfmt.Println(1)\n```\n- **All good!**"
 	got := SanitizeTTSText(raw, 500)
 	if strings.Contains(got, "```") || strings.Contains(got, "**") || strings.Contains(got, "https://") {
@@ -30,6 +31,7 @@ func TestSanitizeTTSText(t *testing.T) {
 }
 
 func TestTTSConfigViewRedactsAPIKeyAndNormalizes(t *testing.T) {
+	t.Parallel()
 	cfg := Config{
 		TTS: TTSConfig{
 			Provider: "openai",
@@ -53,6 +55,7 @@ func TestTTSConfigViewRedactsAPIKeyAndNormalizes(t *testing.T) {
 }
 
 func TestSynthesizeSpeechOpenAICompatibleAndUnavailable(t *testing.T) {
+	t.Parallel()
 	var authHeader string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +109,7 @@ func TestSynthesizeSpeechOpenAICompatibleAndUnavailable(t *testing.T) {
 }
 
 func TestExtractSpokenTextAndWatchModality(t *testing.T) {
+	t.Parallel()
 	disp, spoken := ExtractSpokenText("<speak>All 3 nodes are healthy.</speak>\n\n- `office`: ok\n- `macbook`: ok")
 	if spoken != "All 3 nodes are healthy." {
 		t.Fatalf("unexpected spoken text: %q", spoken)
@@ -139,6 +143,7 @@ func TestExtractSpokenTextAndWatchModality(t *testing.T) {
 }
 
 func TestSpeechVocabularyAddAndFinishTurnSplit(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(
 		filepath.Join(tmp, "assistant.db"),
@@ -191,6 +196,7 @@ func TestSpeechVocabularyAddAndFinishTurnSplit(t *testing.T) {
 }
 
 func TestSynthesizeStreamFlushesChunks(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/audio/speech" {
 			http.NotFound(w, r)

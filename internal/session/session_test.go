@@ -85,6 +85,7 @@ func newSessionEnv(t *testing.T) *sessionEnv {
 	t.Setenv("FLEET_SESSION_NO_OPEN", "1")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+strings.Join(filteredPath, string(os.PathListSeparator)))
 	t.Setenv("FLEET_SESSION_SELF_BIN", testFleetBin)
+	t.Setenv("FLEET_SESSION_REX_IDLE_GRACE_MS", "80")
 	t.Setenv("AGY_SESSION_RESUME_GRACE_TENTHS", "3")
 	t.Setenv("AGY_HOOKS_FILE", filepath.Join(base, ".gemini", "config", "hooks.json"))
 	t.Setenv("TMUX", "")
@@ -990,6 +991,7 @@ exit 1
 }
 
 func TestAutoAndBypassPoliciesAcrossHarnesses(t *testing.T) {
+	t.Parallel()
 	if pol, err := ParsePolicy("", PolicyAuto); err != nil || pol != PolicyAuto {
 		t.Fatalf("ParsePolicy('') = (%q, %v)", pol, err)
 	}

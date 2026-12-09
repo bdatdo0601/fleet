@@ -27,6 +27,7 @@ import (
 )
 
 func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
+	t.Parallel()
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/chat/completions" {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -250,6 +251,7 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 }
 
 func TestAssistantRoutingEndpoints(t *testing.T) {
+	t.Parallel()
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/alpha/decisions":
@@ -364,6 +366,7 @@ func uploadMultipartTestFile(t *testing.T, urlStr, channel, filename string, dat
 }
 
 func TestAssistantFilesAndSandboxRoutes(t *testing.T) {
+	t.Parallel()
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/chat/completions" {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -451,6 +454,7 @@ func TestAssistantFilesAndSandboxRoutes(t *testing.T) {
 }
 
 func TestAssistantMCPOAuthRoutes(t *testing.T) {
+	t.Parallel()
 	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
 			w.Header().Set("Content-Type", "application/json")
@@ -555,6 +559,7 @@ func TestAssistantMCPOAuthRoutes(t *testing.T) {
 }
 
 func TestAssistantAutoApproveRoutes(t *testing.T) {
+	t.Parallel()
 	var step atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -650,6 +655,7 @@ func (c *fakeServerNodeConn) WriteText(data []byte) error {
 func (c *fakeServerNodeConn) Close() error { return nil }
 
 func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
+	t.Parallel()
 	var step atomic.Int32
 	var gotExitWakeup atomic.Bool
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -808,6 +814,7 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 }
 
 func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
+	t.Parallel()
 	var idleWakeups atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -909,6 +916,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 }
 
 func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
+	t.Parallel()
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
 			http.NotFound(w, r)
@@ -986,6 +994,7 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 }
 
 func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{}, 1)
 	stopMock := make(chan struct{})
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -1069,6 +1078,7 @@ func TestAssistantChannelActiveRunAndCancelAPI(t *testing.T) {
 }
 
 func TestAssistantTopicEndpoints(t *testing.T) {
+	t.Parallel()
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/chat/completions" {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -1208,6 +1218,7 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 }
 
 func TestAssistantMCPRestartEndpoint(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	var mu sync.Mutex
@@ -1277,6 +1288,7 @@ func TestAssistantMCPRestartEndpoint(t *testing.T) {
 }
 
 func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	cfg := assistant.DefaultConfig()
@@ -1381,6 +1393,7 @@ func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
 }
 
 func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	cfg := assistant.DefaultConfig()
@@ -1463,6 +1476,7 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 }
 
 func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
+	t.Parallel()
 	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -1563,6 +1577,7 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 }
 
 func TestApprovalDecidePayloads(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	stStore := eng.Store()
 
@@ -1614,6 +1629,7 @@ func TestApprovalDecidePayloads(t *testing.T) {
 }
 
 func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
+	t.Parallel()
 	f, _, _, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -1686,6 +1702,7 @@ func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
 }
 
 func TestAssistantSchedulesAndTimerPatchHTTPRoutes(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -1756,6 +1773,7 @@ func TestAssistantSchedulesAndTimerPatchHTTPRoutes(t *testing.T) {
 }
 
 func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
@@ -1802,6 +1820,7 @@ func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
 }
 
 func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
+	t.Parallel()
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     int64          `json:"id"`
@@ -1902,6 +1921,7 @@ func TestAssistantWidgetBridgeAndMCPProxyHTTP(t *testing.T) {
 }
 
 func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	// 1. Extended POST /v1/assistant/presence accepts visible, active, route, channel_id, topic_id.
@@ -1941,6 +1961,7 @@ func TestAssistantReadReceiptsAndPresenceHTTP(t *testing.T) {
 }
 
 func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	stStore := eng.Store()
 
@@ -2082,6 +2103,7 @@ func (f *failingSSEWriter) Write(p []byte) (int, error) {
 }
 
 func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
+	t.Parallel()
 	// 1. Closed subscriber channel returns immediately instead of busy-looping.
 	sub := make(chan assistant.StreamEvent)
 	close(sub)
@@ -2148,6 +2170,7 @@ func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
 }
 
 func TestAssistantTTSEndpoint(t *testing.T) {
+	t.Parallel()
 	mockTTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/audio/speech" {
 			http.NotFound(w, r)
@@ -2207,6 +2230,7 @@ func TestAssistantTTSEndpoint(t *testing.T) {
 }
 
 func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
+	t.Parallel()
 	_, srv, _ := setupTestServer(t)
 
 	// 1. Grant domain-scoped authorization via POST /v1/assistant/channels/general/auth-grant and see it in /v1/assistant/messages.

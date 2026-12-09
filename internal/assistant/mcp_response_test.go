@@ -21,6 +21,7 @@ import (
 )
 
 func TestApprovalResumeDeliversFullUnwrappedMCPAndKeepsCompactHistory(t *testing.T) {
+	t.Parallel()
 	items := make([]map[string]any, 0, 15)
 	for i := 1; i <= 15; i++ {
 		items = append(items, map[string]any{
@@ -209,6 +210,7 @@ done:
 }
 
 func TestToolOutputSpillAndPaginatedReadUTF8Safe(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -287,6 +289,7 @@ func TestToolOutputSpillAndPaginatedReadUTF8Safe(t *testing.T) {
 }
 
 func TestMCPTransportLargeSSEOversizedHTTPAndStdioError(t *testing.T) {
+	t.Parallel()
 	// 1. SSE line > 64 KiB succeeds.
 	bigPayload := strings.Repeat("x", 90*1024)
 	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -382,6 +385,7 @@ func TestMCPTransportLargeSSEOversizedHTTPAndStdioError(t *testing.T) {
 }
 
 func TestMCPApprovalPolicyAndReadOnlyHint(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     int64  `json:"id"`
@@ -483,6 +487,7 @@ func isApprovalErr(err error) bool {
 }
 
 func TestMCPBinaryAndResourceStagingToSandbox(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {

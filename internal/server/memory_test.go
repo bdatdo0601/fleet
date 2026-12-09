@@ -18,6 +18,7 @@ import (
 )
 
 func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 
 	// Approve a managed device so we can verify non-admin vs admin permissions.
@@ -155,6 +156,7 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 }
 
 func TestMemoryEmbedHTTPEndpointsAndPermissions(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 
 	offPubFile := filepath.Join(tmp, "off.pub")
@@ -234,6 +236,7 @@ func TestMemoryEmbedHTTPEndpointsAndPermissions(t *testing.T) {
 }
 
 func TestManagedMemorySyncRemapsGlobalAndEnforcesBoundaries(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 
 	offPubFile := filepath.Join(tmp, "off.pub")

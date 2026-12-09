@@ -20,6 +20,7 @@ func (d *attentionTestDeps) ListAgents(device, repo, harness, state string, incl
 }
 
 func TestAttentionFeedLiveSessionsAckAndResurface(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	recent := now.Add(-10 * time.Minute).Format(time.RFC3339)
 	olderWait := now.Add(-3 * time.Minute).Format(time.RFC3339)
@@ -162,6 +163,7 @@ func TestAttentionFeedLiveSessionsAckAndResurface(t *testing.T) {
 }
 
 func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
+	t.Parallel()
 	deps := &attentionTestDeps{
 		fakeDeps: &fakeDeps{},
 		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
@@ -277,6 +279,7 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 }
 
 func TestAttentionStalenessAndApprovalCancellation(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	staleChangedAt := now.Add(-30 * time.Hour).Format(time.RFC3339)
 	freshHeartbeat := now.Add(-1 * time.Minute).Format(time.RFC3339)
