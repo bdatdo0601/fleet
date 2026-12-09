@@ -24,6 +24,7 @@ export {
   type BuiltReadReceipt,
   buildReadReceiptPayload,
   createReceiptAckState,
+  forgetDigestReadAck,
   type ReadReceiptInput,
   sendReadReceipt,
 } from './receipts';

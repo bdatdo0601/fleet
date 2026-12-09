@@ -121,6 +121,7 @@ export interface ReceiptAckState {
   messageIDs: Set<number>;
   approvalIDs: Set<string>;
   outboxIDs: Set<number>;
+  digestIDs: Set<string>;
 }
 
 export interface ApprovalRecord {
@@ -324,11 +325,29 @@ export interface DigestItem {
   summary?: string;
   category?: string;
   source?: string;
+  subject?: string;
+  repo?: string;
+  session_id?: string;
+  severity?: string;
+  status?: string;
+  read_at?: string;
+  read_source?: string;
+  suggested_channel?: string;
   target_channel?: string;
+  escalated_channel?: string;
+  escalated_topic_id?: string;
   event_count?: number;
   bullets?: JsonValue[];
   created_at?: string;
   updated_at?: string;
+}
+
+export interface DigestPageResponse {
+  items: DigestItem[];
+  unread_count: number;
+  read_count: number;
+  has_more: boolean;
+  next_cursor?: string;
 }
 
 export interface MuteRule {
@@ -385,6 +404,7 @@ export interface AttentionFeed {
     topics?: number;
     approvals?: number;
     unread_digest?: number;
+    read_digest?: number;
   };
 }
 

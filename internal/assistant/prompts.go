@@ -364,7 +364,7 @@ func (e *Engine) buildRuntimeHeader(nowUTC time.Time) string {
 	header := "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n"
 	if e != nil && e.store != nil {
 		if unread := e.store.CountUnreadDigestItems(); unread > 0 {
-			header += fmt.Sprintf("Unread event digest items: %d (call `fleet_digest_list` if asked about digest/pending flags).\n", unread)
+			header += fmt.Sprintf("Unread event digest items (not yet read by user): %d (call `fleet_digest_list` if asked about digest/pending flags).\n", unread)
 		}
 	}
 	return header

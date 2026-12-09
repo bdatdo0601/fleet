@@ -120,7 +120,7 @@
   const overviewInboxCount = $derived.by(() => {
     const asst = appStore.overview?.assistant;
 
-    return asst ? Math.max(0, Number(asst.attention_count || 0) + Number(asst.unread_digest || 0)) : 0;
+    return asst ? Math.max(0, Number(asst.attention_count || 0)) : 0;
   });
 
   const effectiveJobsCount = $derived(Math.max(0, Number(schedulesBadgeCount ?? 0)));

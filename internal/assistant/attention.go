@@ -133,6 +133,7 @@ type AttentionTopicItem struct {
 type AttentionCounts struct {
 	Total         int `json:"total"`
 	UnreadDigest  int `json:"unread_digest"`
+	ReadDigest    int `json:"read_digest"`
 	WaitingAgents int `json:"waiting_agents"`
 	IdleAgents    int `json:"idle_agents"`
 	Topics        int `json:"topics"`
@@ -449,6 +450,7 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 		digestItems = []DigestItem{}
 	}
 	unreadDigest := e.store.CountUnreadDigestItems()
+	readDigest := e.store.CountReadDigestItems()
 	return AttentionFeed{
 		Agents:            agentItems,
 		Digest:            digestItems,
@@ -460,6 +462,7 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 		Counts: AttentionCounts{
 			Total:         waitingCount + idleCount + len(topicItems) + len(approvals) + unreadDigest,
 			UnreadDigest:  unreadDigest,
+			ReadDigest:    readDigest,
 			WaitingAgents: waitingCount,
 			IdleAgents:    idleCount,
 			Topics:        len(topicItems),

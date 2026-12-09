@@ -12,8 +12,9 @@ tags: [routing, digest, notifications, timers, topics, alerting]
 - **Event Digest (Inbox modal / `assistant_digest_items`):** background batches, low-urgency CI/Slack/session completions, and routine ops notices collect here instead of spamming `#general` or `#work`.
 
 ## 2. Interacting with the Event Digest (`fleet_digest_list` / `fleet_digest_act`)
-- When the user asks *"how's my digest?"*, *"anything need flagging?"*, or *"clear my digest"*, call `fleet_digest_list(status="unread")` (`fleet.digest_list` in Code Mode) first, group high-signal items concisely, and offer to dismiss or escalate any item.
-- Use `fleet_digest_act(action="dismiss"|"escalate", id=..., channel_id="general"|"work", note="...")` when asked to dismiss or escalate a digest card.
+- The Event Digest is a 90-day ledger with read receipts: items are marked read automatically when viewed in the Attention Inbox, so `fleet_digest_list(status="unread")` filters out entries the user has already read.
+- When the user asks *"how's my digest?"*, *"anything need flagging?"*, or *"anything unread?"*, call `fleet_digest_list(status="unread")` (`fleet.digest_list` in Code Mode) first, group high-signal items concisely, and offer to escalate, mark read, or mute similar patterns.
+- Use `fleet_digest_act(action="escalate"|"mark_read"|"mark_unread"|"mute", id=..., channel_id="general"|"work", note="...", hours=...)` to act on a digest card (`status="read"` or `"all"` inspects earlier ledger entries).
 - When a turn starts with `[Escalated from Event Digest]`, inspect the `User prompt / focus:` block carefully and focus your investigation/action on that exact request using read-only tools (`fleet_inspect_agent`, `fleet_slack_read`, `fleet_events_list`) before replying.
 
 ## 3. Tiered Event Stream Rules (`fleet_notify_job`) & Learned Preferences

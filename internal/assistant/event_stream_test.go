@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -546,5 +547,187 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 	}
 	if prefs := eng.loadLearnedStreamPrefs(); !strings.Contains(prefs, "Prefer escalating org/repo") {
 		t.Fatalf("expected STREAM_PREFS.md cached, got %q", prefs)
+	}
+}
+
+func TestDigestLedgerReadReceiptsPaginationAndMute(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+
+	// 1. Insert digest items and mark one read via RecordReadReceipt(DigestIDs).
+	d1, err := eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-1",
+		Category:         "github",
+		SuggestedChannel: "work",
+		Subject:          "github:org/repo#1",
+		Title:            "PR #1 CI update",
+		Summary:          "All checks passed",
+		Repo:             "org/repo",
+		Severity:         "info",
+		CreatedAt:        "2026-12-01T10:00:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Backdate updated_at deterministically for cursor order tests.
+	if _, err := eng.store.db.Exec(`UPDATE assistant_digest_items SET updated_at = ? WHERE id = ?`, "2026-12-01T10:00:00Z", d1.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	recorded, err := eng.RecordReadReceipt(ReadReceiptInput{
+		Source:    "web",
+		DigestIDs: []string{d1.ID},
+	})
+	if err != nil || recorded != 1 {
+		t.Fatalf("expected recorded=1, got %d err=%v", recorded, err)
+	}
+	if !eng.store.IsDigestRead(d1.ID) {
+		t.Fatal("expected IsDigestRead true after RecordReadReceipt")
+	}
+
+	// Verify updated_at stayed stable, item filtered from unread, included in read/all.
+	got1, err := eng.store.GetDigestItem(d1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1.UpdatedAt != "2026-12-01T10:00:00Z" || got1.ReadAt == "" || got1.Status != DigestStatusRead {
+		t.Fatalf("unexpected read item state: %+v", got1)
+	}
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 unread items, got %d", unread)
+	}
+	unreadOut, err := eng.dispatchTool(t.Context(), "fleet_digest_list", map[string]any{"status": "unread"}, "", &toolExecContext{ChannelID: "general", Source: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unreadOut.(map[string]any)["items"].([]DigestItem)) != 0 {
+		t.Fatalf("expected fleet_digest_list(unread) empty, got %+v", unreadOut)
+	}
+	readOut, err := eng.dispatchTool(t.Context(), "fleet_digest_list", map[string]any{"status": "read"}, "", &toolExecContext{ChannelID: "general", Source: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(readOut.(map[string]any)["items"].([]DigestItem)) != 1 {
+		t.Fatalf("expected 1 item in fleet_digest_list(read), got %+v", readOut)
+	}
+
+	// 2. Coalescing freeze: subsequent event for same (category, subject) creates a NEW unread row.
+	d2, err := eng.store.UpsertDigestItem(DigestItem{
+		Category:         "github",
+		SuggestedChannel: "work",
+		Subject:          "github:org/repo#1",
+		Title:            "PR #1 new commit",
+		Repo:             "org/repo",
+		Severity:         "info",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.ID == d1.ID {
+		t.Fatalf("expected new digest row after read receipt, coalesced into %s", d1.ID)
+	}
+	if eng.store.CountUnreadDigestItems() != 1 || eng.store.CountReadDigestItems() != 1 {
+		t.Fatalf("expected 1 unread and 1 read, got unread=%d read=%d", eng.store.CountUnreadDigestItems(), eng.store.CountReadDigestItems())
+	}
+
+	// 3. Mark unread via tool restores d1 to unread and deletes read receipt.
+	if _, err := eng.dispatchTool(t.Context(), "fleet_digest_act", map[string]any{
+		"action": "mark_unread",
+		"id":     d1.ID,
+	}, "", &toolExecContext{ChannelID: "general", Source: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if eng.store.IsDigestRead(d1.ID) {
+		t.Fatal("expected IsDigestRead false after mark_unread")
+	}
+	if eng.store.CountUnreadDigestItems() != 2 {
+		t.Fatalf("expected 2 unread after mark_unread, got %d", eng.store.CountUnreadDigestItems())
+	}
+
+	// 4. Mute via tool creates EventMuteRule, marks item read, and records negative stream feedback.
+	dSlack, err := eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-slack",
+		Category:         "slack",
+		SuggestedChannel: "work",
+		Subject:          "slack:work:C999:1700000000.1",
+		Title:            "Noisy Slack thread",
+		Repo:             "",
+		Severity:         "info",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.dispatchTool(t.Context(), "fleet_digest_act", map[string]any{
+		"action": "mute",
+		"id":     dSlack.ID,
+	}, "", &toolExecContext{ChannelID: "work", Source: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.store.IsDigestRead(dSlack.ID) {
+		t.Fatal("expected muted digest item to be marked read")
+	}
+	mutes := eng.ListEventMutes(time.Now().UTC())
+	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C999:1700000099.2"}, mutes) {
+		t.Fatalf("expected mute rule derived from Slack subject to match subsequent channel events, rules=%+v", mutes)
+	}
+	negBias, _ := eng.streamSalienceBias(events.Event{Type: "slack.message", Subject: "slack:work:C999:1700000000.1"})
+	if negBias >= 0 {
+		t.Fatalf("expected negative streamSalienceBias after mute, got %v", negBias)
+	}
+
+	// 5. Cursor pagination across read items + 90-day pruning.
+	for i := range 5 {
+		id := fmt.Sprintf("dg-page-%d", i)
+		ts := fmt.Sprintf("2026-11-2%dT12:00:00Z", i)
+		if _, err := eng.store.UpsertDigestItem(DigestItem{
+			ID:         id,
+			Category:   "infra",
+			Subject:    fmt.Sprintf("host:%d", i),
+			Title:      fmt.Sprintf("Host %d check", i),
+			Status:     DigestStatusRead,
+			ReadAt:     ts,
+			ReadSource: "web",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.store.db.Exec(`UPDATE assistant_digest_items SET updated_at = ? WHERE id = ?`, ts, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page1, err := eng.ListDigestItemsPage(DigestListOptions{Status: DigestStatusRead, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Items) != 3 || !page1.HasMore || page1.NextCursor == "" {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+	page2, err := eng.ListDigestItemsPage(DigestListOptions{Status: DigestStatusRead, Before: page1.NextCursor, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Items) != 3 || page2.HasMore {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+	seenIDs := map[string]bool{}
+	for _, it := range append(page1.Items, page2.Items...) {
+		if seenIDs[it.ID] {
+			t.Fatalf("duplicate item %s across pages", it.ID)
+		}
+		seenIDs[it.ID] = true
+	}
+
+	// 90-day retention pruning removes old ledger rows and receipts.
+	if _, err := eng.store.db.Exec(`UPDATE assistant_digest_items SET updated_at = ? WHERE id = ?`, "2026-08-01T00:00:00Z", "dg-page-0"); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := formatTimerUTC(time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC).Add(-digestRetentionDays * 24 * time.Hour))
+	if err := eng.store.PruneOldDigestItems(cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.GetDigestItem("dg-page-0"); err == nil {
+		t.Fatal("expected >90d digest item to be pruned")
+	}
+	if _, err := eng.store.GetDigestItem("dg-page-4"); err != nil {
+		t.Fatalf("expected recent read digest item to remain in ledger, got err=%v", err)
 	}
 }

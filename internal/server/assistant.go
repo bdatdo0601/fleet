@@ -1194,16 +1194,60 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
+	registerAssistantDigestRoutes(mux, eng, route)
+	registerAssistantNotifyJobRoutes(mux, eng, route)
+}
+
+func registerAssistantDigestRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/assistant/digest", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		q := r.URL.Query()
-		items, err := eng.ListDigestItems(q.Get("status"), q.Get("category"), q.Get("channel"), queryInt(r, "limit"))
+		page, err := eng.ListDigestItemsPage(assistant.DigestListOptions{
+			Status:   q.Get("status"),
+			Category: q.Get("category"),
+			Channel:  q.Get("channel"),
+			Before:   q.Get("before"),
+			Limit:    queryInt(r, "limit"),
+		})
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items":        items,
-			"unread_count": eng.Store().CountUnreadDigestItems(),
-		})
+		writeJSON(w, http.StatusOK, page)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/digest/{id}/read", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		item, err := eng.MarkDigestItemRead(r.PathValue("id"), "web")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/digest/{id}/unread", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		item, err := eng.MarkDigestItemUnread(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/digest/{id}/mute", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Hours int `json:"hours"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		res, err := eng.MuteDigestItem(r.PathValue("id"), req.Hours)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/digest/{id}/dismiss", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
@@ -1229,7 +1273,6 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
-	registerAssistantNotifyJobRoutes(mux, eng, route)
 }
 
 func registerAssistantNotifyJobRoutes(

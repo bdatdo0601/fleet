@@ -2306,3 +2306,73 @@ func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
 		t.Fatalf("DELETE /v1/assistant/channels/custom-del expected 200, got %d (%s)", stDelCh, string(delBody))
 	}
 }
+
+func TestDigestLedgerHTTPRoutes(t *testing.T) {
+	t.Parallel()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	stStore := eng.Store()
+
+	for _, item := range []assistant.DigestItem{
+		{ID: "dg-http-1", Category: "github", SuggestedChannel: "work", Subject: "github:org/repo#10", Title: "PR #10 opened", Repo: "org/repo", Severity: "info"},
+		{ID: "dg-http-2", Category: "infra", SuggestedChannel: "general", Subject: "host:web-1", Title: "High CPU on web-1", Severity: "warn"},
+		{ID: "dg-http-3", Category: "slack", SuggestedChannel: "work", Subject: "slack:work:C555:1700.1", Title: "Slack thread noise", Severity: "info"},
+	} {
+		if _, err := stStore.UpsertDigestItem(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. POST /v1/assistant/receipts with digest_ids marks dg-http-1 read.
+	st, _, rawRec := doRawReq(t, srv.URL+"/v1/assistant/receipts", http.MethodPost, `{"source":"web","digest_ids":["dg-http-1"]}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRec), `"recorded":1`) {
+		t.Fatalf("POST /v1/assistant/receipts digest_ids failed: %d %s", st, string(rawRec))
+	}
+
+	// 2. POST /v1/assistant/digest/{id}/read marks dg-http-2 read.
+	st, _, rawRead := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-http-2/read", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRead), `"status":"read"`) {
+		t.Fatalf("POST /v1/assistant/digest/dg-http-2/read failed: %d %s", st, string(rawRead))
+	}
+
+	// 3. GET /v1/assistant/digest?status=read&limit=1 paginates via next_cursor.
+	st, _, rawPage1 := doRawReq(t, srv.URL+"/v1/assistant/digest?status=read&limit=1", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/digest read page 1 failed: %d %s", st, string(rawPage1))
+	}
+	var page1 assistant.DigestPage
+	if err := json.Unmarshal(rawPage1, &page1); err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Items) != 1 || !page1.HasMore || page1.NextCursor == "" || page1.ReadCount != 2 || page1.UnreadCount != 1 {
+		t.Fatalf("unexpected page1 response: %+v", page1)
+	}
+	st, _, rawPage2 := doRawReq(t, srv.URL+"/v1/assistant/digest?status=read&limit=1&before="+url.QueryEscape(page1.NextCursor), http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/digest read page 2 failed: %d %s", st, string(rawPage2))
+	}
+	var page2 assistant.DigestPage
+	if err := json.Unmarshal(rawPage2, &page2); err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Items) != 1 || page2.HasMore || page2.Items[0].ID == page1.Items[0].ID {
+		t.Fatalf("unexpected page2 response: %+v", page2)
+	}
+
+	// 4. POST /v1/assistant/digest/{id}/unread restores dg-http-1 to unread.
+	st, _, rawUnread := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-http-1/unread", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawUnread), `"status":"unread"`) {
+		t.Fatalf("POST /v1/assistant/digest/dg-http-1/unread failed: %d %s", st, string(rawUnread))
+	}
+	if stStore.CountUnreadDigestItems() != 2 {
+		t.Fatalf("expected 2 unread items after unread action, got %d", stStore.CountUnreadDigestItems())
+	}
+
+	// 5. POST /v1/assistant/digest/{id}/mute with empty body creates mute rule and marks dg-http-3 read.
+	st, _, rawMute := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-http-3/mute", http.MethodPost, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawMute), `"ok":true`) || !strings.Contains(string(rawMute), `"rule"`) {
+		t.Fatalf("POST /v1/assistant/digest/dg-http-3/mute failed: %d %s", st, string(rawMute))
+	}
+	if !stStore.IsDigestRead("dg-http-3") {
+		t.Fatal("expected dg-http-3 marked read after mute")
+	}
+}

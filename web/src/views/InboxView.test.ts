@@ -2,10 +2,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { tick } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
-import { getStringProp } from '../lib/decode';
+import { markUserActivity } from '../lib/api';
+import { getArrayProp, getStringProp, parseJsonObject } from '../lib/decode';
 import { openInboxModal } from '../lib/openInboxModal';
 import { appStore } from '../lib/stores/app.svelte';
 import type {
@@ -21,7 +22,19 @@ import InboxView from './InboxView.svelte';
 
 setupFleetTestServer();
 
+const originalObserverDesc = Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver');
+
 afterEach(() => {
+  vi.useRealTimers();
+
+  if (originalObserverDesc) {
+    // oxlint-disable-next-line landmines/no-test-doubles -- restore jsdom global descriptor
+    Object.defineProperty(globalThis, 'IntersectionObserver', originalObserverDesc);
+  } else {
+    // oxlint-disable-next-line landmines/no-test-doubles -- remove test-only jsdom IntersectionObserver polyfill
+    Reflect.deleteProperty(globalThis, 'IntersectionObserver');
+  }
+
   appStore.closeModal(false);
 
   while (appStore.toasts.length > 0) {
@@ -44,12 +57,16 @@ function buildAttentionResponse(feed: AttentionFeed) {
     retired_notify_jobs: feed.retired_notify_jobs ?? [],
     counts: feed.counts ?? {
       total:
-        (feed.agents?.length ?? 0) + (feed.topics?.length ?? 0) + (feed.approvals?.length ?? 0),
+        (feed.agents?.length ?? 0) +
+        (feed.topics?.length ?? 0) +
+        (feed.approvals?.length ?? 0) +
+        (feed.digest?.length ?? 0),
       waiting_agents: 0,
       idle_agents: 0,
       topics: feed.topics?.length ?? 0,
       approvals: feed.approvals?.length ?? 0,
       unread_digest: feed.digest?.length ?? 0,
+      read_digest: 0,
     },
   });
 }
@@ -146,12 +163,13 @@ describe('InboxView integration', () => {
       ],
       retired_notify_jobs: [],
       counts: {
-        total: 4,
+        total: 5,
         waiting_agents: 1,
         idle_agents: 1,
         topics: 1,
         approvals: 1,
         unread_digest: 1,
+        read_digest: 0,
       },
     };
 
@@ -162,6 +180,9 @@ describe('InboxView integration', () => {
     render(InboxView, { props: { initialTab: 'all' } });
 
     await screen.findByText('Post release note to #deployments');
+    const filterBar = screen.getByRole('group', { name: 'Inbox filters' });
+    const allChip = within(filterBar).getByRole('button', { name: /^All/ });
+    expect(allChip.textContent).toContain('5');
     expect(screen.getByText('Approvals (1)')).toBeTruthy();
     expect(screen.getByText('Live Sessions (2)')).toBeTruthy();
     expect(screen.getByText('claude-deployer')).toBeTruthy();
@@ -325,7 +346,7 @@ describe('InboxView integration', () => {
     });
   });
 
-  it('handles digest Escalate, Digest Dismiss, topic mute creation, and mute Unmute', async () => {
+  it('handles digest Escalate, Mute similar, topic mute creation, and mute Unmute', async () => {
     const nowIso = new Date().toISOString();
     const navigatedHashes: string[] = [];
 
@@ -348,12 +369,12 @@ describe('InboxView integration', () => {
         title: 'GitHub PR Backlog',
         summary: '4 PRs waiting for review',
         source: 'github',
-        target_channel: 'work',
+        suggested_channel: 'work',
         bullets: ['PR #101 ready'],
         updated_at: nowIso,
       },
       {
-        id: 'dig-dis',
+        id: 'dig-mute',
         title: 'Cron Health Digest',
         summary: 'All backups succeeded',
         source: 'infra',
@@ -366,7 +387,7 @@ describe('InboxView integration', () => {
     const muteTopicSignal = createJsonSignal();
     const unmuteSignal = createJsonSignal();
     const escalateSignal = createJsonSignal();
-    const dismissSignal = createJsonSignal();
+    const muteDigestSignal = createJsonSignal();
 
     testServer.use(
       http.get('/v1/assistant/attention', () =>
@@ -402,9 +423,9 @@ describe('InboxView integration', () => {
 
         return HttpResponse.json({ channel_id: 'general', topic_id: 'top-escalated' });
       }),
-      http.post('/v1/assistant/digest/dig-dis/dismiss', async ({ request }) => {
-        await dismissSignal.record(request);
-        digest = digest.filter((d) => d.id !== 'dig-dis');
+      http.post('/v1/assistant/digest/dig-mute/mute', async ({ request }) => {
+        await muteDigestSignal.record(request);
+        digest = digest.filter((d) => d.id !== 'dig-mute');
 
         return HttpResponse.json({ ok: true });
       })
@@ -441,21 +462,22 @@ describe('InboxView integration', () => {
     const escalateCard = screen.getByText('GitHub PR Backlog').closest('article');
     expect(escalateCard).toBeInstanceOf(HTMLElement);
 
-    if (escalateCard instanceof HTMLElement) {
-      await fireEvent.click(within(escalateCard).getByRole('button', { name: 'Escalate' }));
-      await fireEvent.change(within(escalateCard).getByLabelText('Target channel'), {
-        target: { value: 'general' },
-      });
-      await fireEvent.input(
-        within(escalateCard).getByPlaceholderText(/Optional prompt\/instructions/),
-        {
-          target: { value: 'Please triage PR #101' },
-        }
-      );
-      await fireEvent.click(
-        within(escalateCard).getByRole('button', { name: 'Send to Assistant' })
-      );
+    if (!(escalateCard instanceof HTMLElement)) {
+      throw new Error('escalateCard missing');
     }
+
+    expect(within(escalateCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    await fireEvent.click(within(escalateCard).getByRole('button', { name: 'Escalate' }));
+    await fireEvent.change(within(escalateCard).getByLabelText('Target channel'), {
+      target: { value: 'general' },
+    });
+    await fireEvent.input(
+      within(escalateCard).getByPlaceholderText(/Optional prompt\/instructions/),
+      {
+        target: { value: 'Please triage PR #101' },
+      }
+    );
+    await fireEvent.click(within(escalateCard).getByRole('button', { name: 'Send to Assistant' }));
 
     const escalateReq = await escalateSignal.promise;
     expect(escalateReq).toEqual({
@@ -468,15 +490,18 @@ describe('InboxView integration', () => {
     });
     expect(navigatedHashes).toEqual(['#chat/general?topic=top-escalated']);
 
-    const dismissCard = screen.getByText('Cron Health Digest').closest('article');
-    expect(dismissCard).toBeInstanceOf(HTMLElement);
+    const muteCard = screen.getByText('Cron Health Digest').closest('article');
+    expect(muteCard).toBeInstanceOf(HTMLElement);
 
-    if (dismissCard instanceof HTMLElement) {
-      await fireEvent.click(within(dismissCard).getByRole('button', { name: 'Dismiss' }));
+    if (!(muteCard instanceof HTMLElement)) {
+      throw new Error('muteCard missing');
     }
 
-    await dismissSignal.promise;
-    await screen.findByText('Dismissed digest item');
+    expect(within(muteCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Mute similar' }));
+
+    await muteDigestSignal.promise;
+    await screen.findByText('Muted similar events');
     await waitFor(() => {
       expect(screen.queryByText('Cron Health Digest')).toBeNull();
     });
@@ -782,5 +807,239 @@ describe('InboxView integration', () => {
     await tick();
 
     expect(screen.getByText('inbox-agent').closest('article')).toBe(cardBefore);
+  });
+
+  it('auto-marks digest items read after ~1s viewport dwell and renders lazy paginated Read ledger', async () => {
+    const callbacks = new Map<Element, IntersectionObserverCallback>();
+
+    class TestIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '';
+      readonly thresholds = [0.5];
+      private readonly records: IntersectionObserverEntry[] = [];
+      private cb: IntersectionObserverCallback;
+
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+
+      observe(target: Element) {
+        callbacks.set(target, this.cb);
+      }
+
+      unobserve(target: Element) {
+        callbacks.delete(target);
+      }
+
+      disconnect() {
+        callbacks.clear();
+      }
+
+      takeRecords() {
+        return this.records;
+      }
+    }
+
+    // oxlint-disable-next-line landmines/no-test-doubles -- jsdom lacks IntersectionObserver
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+      configurable: true,
+      writable: true,
+      value: TestIntersectionObserver,
+    });
+
+    const emitVisibility = (el: Element, isIntersecting: boolean, ratio = 1) => {
+      const cb = callbacks.get(el);
+
+      if (cb) {
+        const rect = el.getBoundingClientRect();
+
+        const entry = {
+          boundingClientRect: rect,
+          intersectionRatio: ratio,
+          intersectionRect: rect,
+          isIntersecting,
+          rootBounds: null,
+          target: el,
+          time: performance.now(),
+        } satisfies IntersectionObserverEntry;
+
+        cb([entry], new TestIntersectionObserver(cb));
+      }
+    };
+
+    markUserActivity();
+
+    let unreadDigest: DigestItem[] = [
+      {
+        id: 'dig-view-1',
+        title: 'Unread Dwell Card',
+        summary: 'Confirming viewport dwell triggers read receipt',
+        source: 'github',
+        updated_at: '2026-12-09T10:00:00Z',
+      },
+    ];
+
+    let readLedger: DigestItem[] = [
+      {
+        id: 'dig-read-1',
+        title: 'Earlier Escalated Digest',
+        summary: 'Investigated deploy issue',
+        source: 'infra',
+        status: 'escalated',
+        read_at: '2026-12-09T09:00:00Z',
+        escalated_channel: 'work',
+        escalated_topic_id: 'top-esc-1',
+        updated_at: '2026-12-09T09:00:00Z',
+      },
+      {
+        id: 'dig-read-2',
+        title: 'Older Routine Digest',
+        summary: 'Page 2 ledger item',
+        source: 'slack',
+        status: 'read',
+        read_at: '2026-12-08T08:00:00Z',
+        updated_at: '2026-12-08T08:00:00Z',
+      },
+    ];
+
+    const receiptPayloads: Array<{ source: string; digest_ids: string[] }> = [];
+    const readQueries: string[] = [];
+    const unreadActionSignal = createJsonSignal();
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        buildAttentionResponse({
+          digest: unreadDigest,
+          counts: {
+            total: unreadDigest.length,
+            waiting_agents: 0,
+            idle_agents: 0,
+            topics: 0,
+            approvals: 0,
+            unread_digest: unreadDigest.length,
+            read_digest: readLedger.length,
+          },
+        })
+      ),
+      http.post('/v1/assistant/receipts', async ({ request }) => {
+        const body = parseJsonObject(await request.text());
+
+        const digestIds = getArrayProp(body, 'digest_ids').filter(
+          (v): v is string => typeof v === 'string'
+        );
+
+        receiptPayloads.push({
+          source: getStringProp(body, 'source'),
+          digest_ids: digestIds,
+        });
+
+        for (const id of digestIds) {
+          const found = unreadDigest.find((d) => d.id === id);
+
+          if (found) {
+            unreadDigest = unreadDigest.filter((d) => d.id !== id);
+            readLedger.push({ ...found, status: 'read', read_at: '2026-12-09T10:00:05Z' });
+          }
+        }
+
+        return HttpResponse.json({ ok: true, recorded: digestIds.length });
+      }),
+      http.get('/v1/assistant/digest', ({ request }) => {
+        const url = new URL(request.url);
+        const before = url.searchParams.get('before') || '';
+
+        readQueries.push(url.search);
+
+        if (!before) {
+          return HttpResponse.json({
+            items: [readLedger[0]],
+            unread_count: unreadDigest.length,
+            read_count: readLedger.length,
+            has_more: readLedger.length > 1,
+            next_cursor: `${readLedger[0].updated_at}|${readLedger[0].id}`,
+          });
+        }
+
+        return HttpResponse.json({
+          items: readLedger.slice(1),
+          unread_count: unreadDigest.length,
+          read_count: readLedger.length,
+          has_more: false,
+          next_cursor: '',
+        });
+      }),
+      http.post('/v1/assistant/digest/dig-read-1/unread', async ({ request }) => {
+        await unreadActionSignal.record(request);
+        const item = readLedger.find((d) => d.id === 'dig-read-1');
+        readLedger = readLedger.filter((d) => d.id !== 'dig-read-1');
+
+        if (item) {
+          unreadDigest = [{ ...item, status: 'unread', read_at: undefined }, ...unreadDigest];
+        }
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(ToastContainer);
+    render(ModalHost);
+    render(InboxView, { props: { initialTab: 'all' } });
+
+    const unreadCard = (await screen.findByText('Unread Dwell Card')).closest('article');
+    expect(unreadCard).toBeInstanceOf(HTMLElement);
+
+    if (!(unreadCard instanceof HTMLElement)) {
+      throw new Error('unreadCard missing');
+    }
+
+    expect(screen.queryByRole('button', { name: /^Read \(/ })).toBeNull();
+
+    emitVisibility(unreadCard, true, 1);
+    await vi.advanceTimersByTimeAsync(600);
+    emitVisibility(unreadCard, false, 0);
+    await vi.advanceTimersByTimeAsync(800);
+    expect(receiptPayloads).toHaveLength(0);
+
+    emitVisibility(unreadCard, true, 1);
+    await vi.advanceTimersByTimeAsync(1250);
+
+    await waitFor(() => {
+      expect(receiptPayloads).toHaveLength(1);
+    });
+    expect(receiptPayloads[0]).toEqual({ source: 'web', digest_ids: ['dig-view-1'] });
+    expect(screen.getByText('Unread Dwell Card')).toBeTruthy();
+    expect(within(unreadCard).getByText('Read')).toBeTruthy();
+    expect(within(unreadCard).getByRole('button', { name: 'Mark unread' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Digest/ }));
+    const readToggle = await screen.findByRole('button', { name: /^Read \(3\)/ });
+    expect(readToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(readQueries).toHaveLength(0);
+
+    await fireEvent.click(readToggle);
+    expect(await screen.findByText('Earlier Escalated Digest')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Escalated → #work' })).toBeTruthy();
+    expect(readQueries).toHaveLength(1);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('Older Routine Digest')).toBeTruthy();
+    expect(readQueries).toHaveLength(2);
+    expect(readQueries[1]).toContain('before=');
+
+    const readCard = screen.getByText('Earlier Escalated Digest').closest('article');
+    expect(readCard).toBeInstanceOf(HTMLElement);
+
+    if (!(readCard instanceof HTMLElement)) {
+      throw new Error('readCard missing');
+    }
+
+    await fireEvent.click(within(readCard).getByRole('button', { name: 'Mark unread' }));
+
+    await unreadActionSignal.promise;
+    await screen.findByText('Marked unread');
+    expect(await screen.findByText('Earlier Escalated Digest')).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(receiptPayloads).toHaveLength(1);
   });
 });

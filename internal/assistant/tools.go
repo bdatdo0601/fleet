@@ -403,17 +403,19 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"priority":     strProp("low, normal, or urgent"),
 			"cooldown_key": strProp("Optional deduplication/cooldown key"),
 		}, "title", "body")),
-		makeToolSpec("fleet_digest_list", "List batched Event Digest items (unread, escalated, or dismissed) stored by the background Event Filter Stream. Use when the user asks 'how is my digest?' or 'anything need flagging?'.", schemaObj(map[string]any{
-			"status":   strProp("unread (default), all, escalated, or dismissed"),
+		makeToolSpec("fleet_digest_list", "List Event Digest ledger entries filtered by read receipt status (unread by default, read, escalated, or all). Items are automatically marked read when viewed by the user.", schemaObj(map[string]any{
+			"status":   strProp("unread (default, no read receipt), read, escalated, or all"),
 			"category": strProp("Optional category filter (agent, github, slack, infra, other)"),
 			"channel":  strProp("Optional suggested channel filter (general or work)"),
+			"before":   strProp("Optional pagination cursor (<updated_at>|<id>) from next_cursor"),
 			"limit":    intProp("Max items to return (default 25)"),
 		})),
-		makeToolSpec("fleet_digest_act", "Dismiss or escalate a batched Event Digest item into #general or #work with an optional focus note/prompt.", schemaObj(map[string]any{
-			"action":     strProp("escalate (default) or dismiss"),
+		makeToolSpec("fleet_digest_act", "Escalate, mark read/unread, or mute similar events for a Digest ledger item.", schemaObj(map[string]any{
+			"action":     strProp("escalate (default), mark_read, mark_unread, or mute"),
 			"id":         strProp("Digest item ID (from fleet_digest_list)"),
 			"channel_id": strProp("Target channel for escalate: general or work (defaults to current or suggested channel)"),
 			"note":       strProp("Optional focus prompt or note passed to the escalated topic"),
+			"hours":      intProp("Optional snooze duration in hours for action=mute (0 means permanent mute)"),
 		}, "id")),
 		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, Slacker jobs, memory events).", schemaObj(map[string]any{
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),

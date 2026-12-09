@@ -97,6 +97,7 @@ export interface GroupedAttentionItems {
     topics: number;
     approvals: number;
     unread_digest: number;
+    read_digest: number;
   };
 }
 
@@ -130,15 +131,18 @@ export function groupAttentionItems(feed?: AttentionFeed | null) {
     ? src.counts.unread_digest
     : digest.length;
 
+  const readDigest = isNumber(src.counts?.read_digest) ? src.counts.read_digest : 0;
+
   const counts = {
     total:
       src.counts?.total ??
-      waitingAgents.length + idleAgents.length + topics.length + approvals.length,
+      waitingAgents.length + idleAgents.length + topics.length + approvals.length + unreadDigest,
     waiting_agents: src.counts?.waiting_agents ?? waitingAgents.length,
     idle_agents: src.counts?.idle_agents ?? idleAgents.length,
     topics: src.counts?.topics ?? topics.length,
     approvals: src.counts?.approvals ?? approvals.length,
     unread_digest: unreadDigest,
+    read_digest: readDigest,
   };
 
   return {
