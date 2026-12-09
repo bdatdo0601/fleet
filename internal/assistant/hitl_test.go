@@ -403,3 +403,145 @@ func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
 		t.Fatalf("expected hitl_policy Discord payload to have Confirm/Deny without grant buttons, got %s", polPayload)
 	}
 }
+
+func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoApprove = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	ch := Channel{ID: "general"}
+
+	// 1. Trusted event and event_batch turns allow external_mcp under AutoApprove=true.
+	for _, src := range []string{"event", "event_batch"} {
+		trustedCtx := &toolExecContext{
+			ChannelID:         "general",
+			Source:            src,
+			TriggerSource:     src,
+			UntrustedEvent:    false,
+			UntrustedEventSet: true,
+			Config:            eng.Config(),
+		}
+		for _, tc := range []struct{ risk, tool, args string }{
+			{"external", "mcp__github__get_pull_request", `{"owner":"o","repo":"r","pull_number":1}`},
+			{"credential_http", "http_request_with_credential", `{"method":"GET","url":"https://api.github.com"}`},
+			{"mcp_elicitation", MCPElicitationApprovalTool, `{"server_name":"gmail","full_tool_name":"mcp__gmail__search","options":[{"value":"ALLOW_ONCE","label":"Allow once"}]}`},
+		} {
+			dec := eng.EvaluateHITL(eng.Config(), trustedCtx, tc.risk, tc.tool)
+			if dec.Action != hitlActionAllow || dec.Reason != "auto_approve" {
+				t.Fatalf("source=%s risk=%s: expected allow/auto_approve, got %+v", src, tc.risk, dec)
+			}
+			if !eng.canAutoApprovePendingChallengeInScope(eng.Config(), &approvalRequiredError{
+				ToolName:  tc.tool,
+				RiskLevel: tc.risk,
+				ArgsJSON:  tc.args,
+			}, false, src, "general", "", false, true) {
+				t.Fatalf("source=%s risk=%s: expected canAutoApprovePendingChallengeInScope=true", src, tc.risk)
+			}
+		}
+
+		route := eng.resolveTurnRoute(t.Context(), eng.Config(), ch, src, "check PR", "", nil, nil, turnOptions{
+			TriggerSource:     src,
+			UntrustedEvent:    false,
+			UntrustedEventSet: true,
+		})
+		if !route.BypassHITL {
+			t.Fatalf("source=%s: expected trusted resolveTurnRoute BypassHITL=true", src)
+		}
+
+		// Once-only host tools remain denied on non-direct-chat turns even when trusted + AutoApprove=true.
+		for _, hostRisk := range []string{"host_exec", "host_write", "host_acl_grant", "lighthouse_spawn"} {
+			dec := eng.EvaluateHITL(eng.Config(), trustedCtx, hostRisk, hostRisk)
+			if dec.Action != hitlActionDeny || dec.Reason != "direct_chat_only" {
+				t.Fatalf("source=%s hostRisk=%s: expected deny/direct_chat_only, got %+v", src, hostRisk, dec)
+			}
+		}
+	}
+
+	// 2. Trusted event with AutoApprove=false ignores /yolo in prompt text.
+	cfgOff := eng.Config()
+	cfgOff.AutoApprove = false
+	offRoute := eng.resolveTurnRoute(t.Context(), cfgOff, ch, "event", "/yolo check PR", "", nil, nil, turnOptions{
+		TriggerSource:     "event",
+		UntrustedEvent:    false,
+		UntrustedEventSet: true,
+	})
+	if offRoute.BypassHITL {
+		t.Fatal("expected trusted event turn with AutoApprove=false to ignore /yolo")
+	}
+
+	// 3. Explicit ask/deny policy on external_mcp / mcp_elicitation overrides AutoApprove=true on trusted events.
+	cfgAsk := eng.Config()
+	cfgAsk.HITL.DefaultPolicy.Risks = map[string]string{
+		"external":        "ask",
+		"mcp_elicitation": "deny",
+	}
+	trustedAskCtx := &toolExecContext{
+		ChannelID:         "general",
+		Source:            "event",
+		TriggerSource:     "event",
+		BypassHITL:        true,
+		UntrustedEvent:    false,
+		UntrustedEventSet: true,
+		Config:            cfgAsk,
+	}
+	if dec := eng.EvaluateHITL(cfgAsk, trustedAskCtx, "external", "mcp__github__get_pull_request"); dec.Action != hitlActionAsk || dec.Reason != "policy" {
+		t.Fatalf("expected explicit ask policy to override AutoApprove on trusted event, got %+v", dec)
+	}
+	if dec := eng.EvaluateHITL(cfgAsk, trustedAskCtx, "mcp_elicitation", MCPElicitationApprovalTool); dec.Action != hitlActionDeny || dec.Reason != "denied_by_policy" {
+		t.Fatalf("expected explicit deny policy on mcp_elicitation to override BypassHITL, got %+v", dec)
+	}
+
+	// 4. Untrusted event/event_batch (explicit or missing metadata) and event_digest remain gated.
+	for _, tc := range []struct {
+		name              string
+		source            string
+		untrustedEvent    bool
+		untrustedEventSet bool
+	}{
+		{"event_untrusted", "event", true, true},
+		{"event_unset", "event", false, false},
+		{"batch_untrusted", "event_batch", true, true},
+		{"batch_unset", "event_batch", false, false},
+		{"digest_always_untrusted", "event_digest", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &toolExecContext{
+				ChannelID:         "general",
+				Source:            tc.source,
+				TriggerSource:     tc.source,
+				BypassHITL:        true,
+				UntrustedEvent:    tc.untrustedEvent,
+				UntrustedEventSet: tc.untrustedEventSet,
+				Config:            eng.Config(),
+			}
+			if dec := eng.EvaluateHITL(eng.Config(), ctx, "external", "mcp__github__get_pull_request"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
+				t.Fatalf("expected ask/untrusted_turn, got %+v", dec)
+			}
+			if eng.canAutoApprovePendingChallengeInScope(eng.Config(), &approvalRequiredError{
+				ToolName:  "mcp__github__get_pull_request",
+				RiskLevel: "external",
+				ArgsJSON:  `{}`,
+			}, true, tc.source, "general", "", tc.untrustedEvent, tc.untrustedEventSet) {
+				t.Fatal("expected canAutoApprovePendingChallengeInScope=false")
+			}
+			route := eng.resolveTurnRoute(t.Context(), eng.Config(), ch, tc.source, "check", "", nil, nil, turnOptions{
+				TriggerSource:     tc.source,
+				AutoApprove:       true,
+				UntrustedEvent:    tc.untrustedEvent,
+				UntrustedEventSet: tc.untrustedEventSet,
+			})
+			if route.BypassHITL {
+				t.Fatal("expected resolveTurnRoute BypassHITL=false")
+			}
+		})
+	}
+}
