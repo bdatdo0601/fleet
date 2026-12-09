@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
 func TestStreamQueryDSL(t *testing.T) {
@@ -729,5 +731,98 @@ func TestDigestLedgerReadReceiptsPaginationAndMute(t *testing.T) {
 	}
 	if _, err := eng.store.GetDigestItem("dg-page-4"); err != nil {
 		t.Fatalf("expected recent read digest item to remain in ledger, got err=%v", err)
+	}
+}
+
+func TestDigestSchemaMigrationFromLegacyTable(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "legacy-digest.db")
+	db, err := registry.OpenSQLite(dbPath, `
+		CREATE TABLE assistant_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO assistant_meta(key, value) VALUES ('schema_version', '2');
+		CREATE TABLE assistant_digest_items (
+			id                 TEXT PRIMARY KEY,
+			category           TEXT NOT NULL DEFAULT 'other',
+			suggested_channel  TEXT NOT NULL DEFAULT 'general',
+			subject            TEXT NOT NULL DEFAULT '',
+			title              TEXT NOT NULL,
+			summary            TEXT NOT NULL DEFAULT '',
+			bullets_json       TEXT NOT NULL DEFAULT '[]',
+			event_ids_json     TEXT NOT NULL DEFAULT '[]',
+			event_count        INTEGER NOT NULL DEFAULT 1,
+			session_id         TEXT NOT NULL DEFAULT '',
+			repo               TEXT NOT NULL DEFAULT '',
+			severity           TEXT NOT NULL DEFAULT 'info',
+			status             TEXT NOT NULL DEFAULT 'unread',
+			escalated_channel  TEXT NOT NULL DEFAULT '',
+			escalated_topic_id TEXT NOT NULL DEFAULT '',
+			created_at         TEXT NOT NULL,
+			updated_at         TEXT NOT NULL
+		);
+	`, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := registry.NowISO()
+	for _, row := range []struct {
+		id     string
+		status string
+	}{
+		{id: "dg-unread", status: "unread"},
+		{id: "dg-dismissed", status: "dismissed"},
+		{id: "dg-escalated", status: "escalated"},
+	} {
+		if _, err := db.Exec(
+			`INSERT INTO assistant_digest_items(id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			row.id, "Digest "+row.id, row.status, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore migration failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var idxName string
+	if err := st.db.QueryRow(
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_assistant_digest_read_updated'`,
+	).Scan(&idxName); err != nil || idxName != "idx_assistant_digest_read_updated" {
+		t.Fatalf("expected idx_assistant_digest_read_updated to exist, got %q err=%v", idxName, err)
+	}
+
+	unread, err := st.GetDigestItem("dg-unread")
+	if err != nil {
+		t.Fatalf("GetDigestItem(dg-unread) failed: %v", err)
+	}
+	if unread.Status != DigestStatusUnread || unread.ReadAt != "" || unread.ReadSource != "" {
+		t.Fatalf("unexpected migrated unread row: %+v", unread)
+	}
+
+	dismissed, err := st.GetDigestItem("dg-dismissed")
+	if err != nil {
+		t.Fatalf("GetDigestItem(dg-dismissed) failed: %v", err)
+	}
+	if dismissed.Status != DigestStatusRead || dismissed.ReadAt == "" || dismissed.ReadSource != "dismissed" {
+		t.Fatalf("unexpected migrated dismissed row: %+v", dismissed)
+	}
+
+	escalated, err := st.GetDigestItem("dg-escalated")
+	if err != nil {
+		t.Fatalf("GetDigestItem(dg-escalated) failed: %v", err)
+	}
+	if escalated.Status != DigestStatusEscalated || escalated.ReadAt == "" || escalated.ReadSource != "escalated" {
+		t.Fatalf("unexpected migrated escalated row: %+v", escalated)
+	}
+
+	page, err := st.ListDigestItemsPage(DigestListOptions{Status: DigestStatusRead, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListDigestItemsPage failed: %v", err)
+	}
+	if len(page.Items) != 2 || page.UnreadCount != 1 || page.ReadCount != 2 {
+		t.Fatalf("unexpected read page after migration: %+v", page)
 	}
 }

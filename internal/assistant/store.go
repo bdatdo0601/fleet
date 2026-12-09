@@ -338,8 +338,6 @@ CREATE INDEX IF NOT EXISTS idx_assistant_digest_status
   ON assistant_digest_items(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_assistant_digest_subject
   ON assistant_digest_items(status, category, subject);
-CREATE INDEX IF NOT EXISTS idx_assistant_digest_read_updated
-  ON assistant_digest_items(read_at, updated_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS assistant_stream_feedback (
   pattern_key         TEXT PRIMARY KEY,
