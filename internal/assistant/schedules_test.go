@@ -108,7 +108,7 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSchedules(false) failed: %v", err)
 	}
-	if sv.Counts.ActiveTimers != 1 || sv.Counts.ActiveNotifyJobs != 1 || sv.Counts.ActiveBuiltin != 3 || sv.Counts.TotalActive != 5 {
+	if sv.Counts.ActiveTimers != 1 || sv.Counts.ActiveNotifyJobs != 1 || sv.Counts.ActiveBuiltin != 4 || sv.Counts.TotalActive != 6 {
 		t.Fatalf("unexpected counts: %+v", sv.Counts)
 	}
 	if len(sv.Timers) != 1 || sv.Timers[0].ID != cronTmr.ID || sv.Timers[0].TopicSlug != top.Slug || sv.Timers[0].TopicTitle != top.Title {
@@ -117,11 +117,11 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	if len(sv.NotifyJobs) != 1 || sv.NotifyJobs[0].ID != schedJob.ID {
 		t.Fatalf("expected only scheduled notify job, got %+v", sv.NotifyJobs)
 	}
-	if len(sv.Builtin) != 3 {
-		t.Fatalf("expected 3 builtin schedules, got %+v", sv.Builtin)
+	if len(sv.Builtin) != 4 {
+		t.Fatalf("expected 4 builtin schedules, got %+v", sv.Builtin)
 	}
 
-	var digestItem, hbItem, pullItem *BuiltinSchedule
+	var digestItem, hbItem, pullItem, lifecycleItem *BuiltinSchedule
 	for i := range sv.Builtin {
 		switch sv.Builtin[i].Kind {
 		case "digest":
@@ -130,6 +130,8 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 			hbItem = &sv.Builtin[i]
 		case "pull_source":
 			pullItem = &sv.Builtin[i]
+		case "topic_lifecycle":
+			lifecycleItem = &sv.Builtin[i]
 		}
 	}
 	if digestItem == nil || digestItem.NextRunAt != "2026-12-08T22:30:00+00:00" || digestItem.LastRunAt != "2026-12-08T13:30:00+00:00" {
@@ -141,8 +143,11 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	if pullItem == nil || pullItem.NextRunAt != "2026-12-08T15:10:00+00:00" {
 		t.Fatalf("unexpected pull source schedule: %+v", pullItem)
 	}
-	if eng.ActiveScheduleCount() != 5 {
-		t.Fatalf("expected ActiveScheduleCount=5, got %d", eng.ActiveScheduleCount())
+	if lifecycleItem == nil || lifecycleItem.ID != "builtin:topic_lifecycle" || lifecycleItem.IntervalSeconds != 120 {
+		t.Fatalf("unexpected topic_lifecycle schedule: %+v", lifecycleItem)
+	}
+	if eng.ActiveScheduleCount() != 6 {
+		t.Fatalf("expected ActiveScheduleCount=6, got %d", eng.ActiveScheduleCount())
 	}
 
 	// 2. Include inactive view returns disabled timer too, without changing active counts.
@@ -158,8 +163,8 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	if _, err := v.WriteFile("_agent/HEARTBEAT.md", "   \n"); err != nil {
 		t.Fatal(err)
 	}
-	if cnt := eng.ActiveScheduleCount(); cnt != 4 {
-		t.Fatalf("expected ActiveScheduleCount=4 without heartbeat, got %d", cnt)
+	if cnt := eng.ActiveScheduleCount(); cnt != 5 {
+		t.Fatalf("expected ActiveScheduleCount=5 without heartbeat, got %d", cnt)
 	}
 }
 

@@ -18,7 +18,8 @@ import {
   createChatStreamController,
   type SSEEventPayload,
 } from './stream';
-import { parseSlashMerge, type TopicRecord } from './topics';
+import { executeTopicSlashCommand } from './topicSlash';
+import type { TopicRecord } from './topics';
 
 export interface ChatSendHooks {
   getTopicByID: () => ReadonlyMap<string, TopicRecord>;
@@ -33,31 +34,11 @@ export interface ChatSendHooks {
     forceScrollBottom?: boolean;
   }) => Promise<void>;
   onMergeTopics: (sourceID: string, targetID: string) => Promise<void>;
+  onMergeTopicsBatch?: (sourceIDs: string[], targetID: string) => Promise<void>;
+  onMoveTopicChannel?: (topic: TopicRecord, targetChannel: string) => Promise<void>;
+  onPatchTopicStatus?: (topic: TopicRecord, status: string) => Promise<void>;
+  onTidyTopics?: () => Promise<void>;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
-}
-
-function resolveTopicBySlug(channelTopics: readonly TopicRecord[], tok: string) {
-  const clean = tok.replace(/^\$/, '').trim().toLowerCase();
-
-  if (!clean) {
-    return null;
-  }
-
-  const exact = channelTopics.find((t) => (t.slug || '').toLowerCase() === clean);
-
-  if (exact) {
-    return exact;
-  }
-
-  if (clean.length >= 3) {
-    const matches = channelTopics.filter((t) => (t.slug || '').toLowerCase().startsWith(clean));
-
-    if (matches.length === 1) {
-      return matches[0];
-    }
-  }
-
-  return null;
 }
 
 export function maxLoadedServerID(
@@ -174,35 +155,6 @@ export function createChatSendController(
     }
   };
 
-  const handleMergeSlash = async (
-    mergeCmd: NonNullable<ReturnType<typeof parseSlashMerge>>,
-    isComposer: boolean,
-    prevReply: ComposerReplyTarget | null
-  ) => {
-    const srcTop = mergeCmd.sourceSlug
-      ? resolveTopicBySlug(s.channelTopics, mergeCmd.sourceSlug)
-      : hooks.getTopicByID().get(s.focusedTopicID || prevReply?.topicId || '') || null;
-
-    const dstTop = resolveTopicBySlug(s.channelTopics, mergeCmd.targetSlug);
-
-    if (!(srcTop && dstTop)) {
-      hooks.onToast(
-        'Usage: /merge $source $target (or focus/reply to source and use /merge $target)',
-        'warn'
-      );
-
-      return true;
-    }
-
-    if (isComposer) {
-      hooks.clearComposerReplyAndInput();
-    }
-
-    await hooks.onMergeTopics(srcTop.id, dstTop.id);
-
-    return true;
-  };
-
   const executeGrantMutation = async (
     ch: string,
     tid: string,
@@ -255,15 +207,38 @@ export function createChatSendController(
     return true;
   };
 
-  const tryHandleSlashCommand = (
+  const tryHandleSlashCommand = async (
     text: string,
     isComposer: boolean,
     prevReply: ComposerReplyTarget | null
   ) => {
-    const mergeCmd = parseSlashMerge(text);
+    const activeTopic =
+      hooks.getTopicByID().get(s.focusedTopicID || prevReply?.topicId || '') || null;
 
-    if (mergeCmd) {
-      return handleMergeSlash(mergeCmd, isComposer, prevReply);
+    const handledTopicSlash = await executeTopicSlashCommand(text, {
+      allTopics: s.allTopics,
+      channelTopics: s.channelTopics,
+      activeTopic,
+      clearInput: () => {
+        if (isComposer) {
+          hooks.clearComposerReplyAndInput();
+        }
+      },
+      onMerge: async (sourceIDs, targetID) => {
+        if (hooks.onMergeTopicsBatch) {
+          await hooks.onMergeTopicsBatch(sourceIDs, targetID);
+        } else {
+          await hooks.onMergeTopics(sourceIDs[0], targetID);
+        }
+      },
+      onMoveChannel: hooks.onMoveTopicChannel,
+      onPatchStatus: hooks.onPatchTopicStatus,
+      onTidy: hooks.onTidyTopics,
+      onToast: hooks.onToast,
+    });
+
+    if (handledTopicSlash) {
+      return true;
     }
 
     return handleGrantSlash(text, isComposer, prevReply);

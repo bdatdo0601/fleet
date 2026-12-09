@@ -191,15 +191,15 @@ func resolveTopicByTokenWithAliases(topics []Topic, slugAliases map[string]strin
 	return nil
 }
 
-func parseMergeCommand(text string) (sourceTok, targetTok string, ok bool) {
+func parseMergeCommand(text string) (sourceToks []string, targetTok string, ok bool) {
 	fields := strings.Fields(strings.TrimSpace(text))
-	if len(fields) < 2 || len(fields) > 3 || !strings.EqualFold(fields[0], "/merge") {
-		return "", "", false
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "/merge") {
+		return nil, "", false
 	}
 	if len(fields) == 2 {
-		return "", fields[1], true
+		return nil, fields[1], true
 	}
-	return fields[1], fields[2], true
+	return fields[1 : len(fields)-1], fields[len(fields)-1], true
 }
 
 type parsedTopicInput struct {
@@ -1058,6 +1058,9 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 				Data:      map[string]any{"action": "deleted", "topic_id": updated.ID},
 			})
 		}
+		if n, _ := e.store.RetireTopicNotifyJobs(updated.ID, "Bound topic closed"); n > 0 {
+			e.publishNotifyJobsUpdated("completed", nil)
+		}
 		if cancelled, cErr := e.store.CancelPendingTopicApprovals(updated.ChannelID, updated.ID, "topic closed"); cErr == nil {
 			e.cancelPendingApprovals(cancelled, "topic closed")
 		}
@@ -1075,7 +1078,7 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	return updated, nil
 }
 
-// ReassignMessageTopic moves a message (and its linked reply) to targetTopicID, or splits it into a brand-new topic.
+// ReassignMessageTopic moves a message (and its linked reply) to targetTopicID (same or cross-channel), or splits it into a brand-new topic.
 func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split bool) (Topic, error) {
 	msg, err := e.store.GetMessageByID(msgID)
 	if err != nil {
@@ -1103,9 +1106,6 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 		if gErr != nil {
 			return Topic{}, gErr
 		}
-		if got.ChannelID != ch.ID {
-			return Topic{}, newErr(fmt.Sprintf("topic %q belongs to #%s", got.ID, got.ChannelID), http.StatusBadRequest)
-		}
 		_ = e.store.TouchTopic(got.ID, "", true)
 		got.Status = TopicStatusOngoing
 		dest = *got
@@ -1113,48 +1113,156 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 	if err := e.store.MoveMessageToTopic(msg.ID, dest.ID); err != nil {
 		return Topic{}, err
 	}
-	e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: dest.ID, Data: map[string]any{"id": msg.ID, "topic_id": dest.ID}})
-	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: dest.ID, Data: dest})
+	e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: map[string]any{"id": msg.ID, "topic_id": dest.ID}})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: dest})
+	if dest.ChannelID != msg.ChannelID {
+		e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: msg.ChannelID, TopicID: msg.TopicID})
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: msg.ChannelID, TopicID: msg.TopicID})
+		e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: dest.ChannelID, TopicID: dest.ID})
+	}
+	e.appendSystemChannelNotice("events", "topic_op:reassign", fmt.Sprintf("[INFO] `topic.reassigned` — msg #%d moved to #%s `$%s` (%s)", msg.ID, dest.ChannelID, dest.Slug, dest.Title))
+	e.recordTopicCurationFeedback("reassign", dest.ChannelID, dest.Title, truncateText(msg.Content, 100))
 	return dest, nil
 }
 
-// MergeChannelTopics atomically merges sourceID into targetID, handles active run re-keying, and broadcasts SSE updates.
-func (e *Engine) MergeChannelTopics(ctx context.Context, sourceID, targetID string) (Topic, error) {
+// MoveTopicToChannel moves topicID (and all linked messages, runs, timers, notify jobs, and bindings) to targetChannelID.
+func (e *Engine) MoveTopicToChannel(ctx context.Context, topicID, targetChannelID string) (Topic, error) {
 	_ = ctx
-	src, err := e.store.GetTopic(sourceID)
+	before, err := e.store.GetTopic(topicID)
 	if err != nil {
 		return Topic{}, err
 	}
-	dst, err := e.store.GetTopic(targetID)
+	targetCh := normalizeChannelIDValue(targetChannelID)
+	if targetCh == "" || targetCh == "events" {
+		return Topic{}, newErr("target channel_id must be a writable channel", http.StatusBadRequest)
+	}
+	if before.ChannelID == targetCh {
+		return *before, nil
+	}
+	updated, err := e.store.MoveTopicChannel(before.ID, targetCh)
 	if err != nil {
 		return Topic{}, err
 	}
-	if src.ID == dst.ID {
-		return Topic{}, newErr("cannot merge a topic into itself", http.StatusBadRequest)
+	oldKey := runKey(before.ChannelID, before.ID)
+	newKey := runKey(updated.ChannelID, updated.ID)
+
+	e.runMu.Lock()
+	if cur, ok := e.activeRuns[oldKey]; ok {
+		delete(e.activeRuns, oldKey)
+		cur.ChannelID = updated.ChannelID
+		cur.TopicID = updated.ID
+		cur.TopicTitle = updated.Title
+		e.activeRuns[newKey] = cur
 	}
-	if src.ChannelID != dst.ChannelID || src.ContextEpoch != dst.ContextEpoch {
-		return Topic{}, newErr("topics belong to different channels or epochs", http.StatusBadRequest)
+	e.runMu.Unlock()
+
+	e.activeMCPMu.Lock()
+	if oldSet := e.activeMCP[oldKey]; len(oldSet) > 0 {
+		e.activeMCP[newKey] = oldSet
+	}
+	delete(e.activeMCP, oldKey)
+	e.activeMCPMu.Unlock()
+
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: before.ChannelID, TopicID: before.ID})
+	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: before.ChannelID, TopicID: before.ID})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: updated.ChannelID, TopicID: updated.ID, Data: updated})
+	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
+	e.appendSystemChannelNotice("events", "topic_op:move", fmt.Sprintf("[INFO] `topic.moved` — `$%s` (%s) moved `#%s` -> `#%s`", updated.Slug, updated.Title, before.ChannelID, updated.ChannelID))
+	e.notify()
+	return updated, nil
+}
+
+// MergeTopicsBatch atomically merges one or more source topics (across any channels) into targetID,
+// appends a merge receipt in the destination topic, broadcasts SSE updates, and records one-way audit/feedback sinks.
+func (e *Engine) MergeTopicsBatch(ctx context.Context, sourceIDs []string, targetID, newTitle string) (Topic, []Topic, error) {
+	dstID := strings.TrimSpace(targetID)
+	if dstID == "" {
+		return Topic{}, nil, newErr("target_topic_id is required", http.StatusBadRequest)
+	}
+	dst, err := e.store.GetTopic(dstID)
+	if err != nil {
+		return Topic{}, nil, err
 	}
 
-	srcKey := runKey(src.ChannelID, src.ID)
+	seen := map[string]bool{dst.ID: true}
+	var sources []Topic
+	for _, rawID := range sourceIDs {
+		clean := strings.TrimSpace(rawID)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		src, sErr := e.store.GetTopic(clean)
+		if sErr != nil {
+			return Topic{}, nil, sErr
+		}
+		sources = append(sources, *src)
+	}
+	if len(sources) == 0 {
+		return Topic{}, nil, newErr("at least one distinct source topic is required", http.StatusBadRequest)
+	}
+
 	dstKey := runKey(dst.ChannelID, dst.ID)
 	e.runMu.Lock()
-	_, srcRunning := e.activeRuns[srcKey]
-	_, dstRunning := e.activeRuns[dstKey]
+	activeCount := 0
+	if _, dstRunning := e.activeRuns[dstKey]; dstRunning {
+		activeCount++
+	}
+	for _, src := range sources {
+		if _, srcRunning := e.activeRuns[runKey(src.ChannelID, src.ID)]; srcRunning {
+			activeCount++
+		}
+	}
 	e.runMu.Unlock()
-	if srcRunning && dstRunning {
-		return Topic{}, newErr("both topics currently have active runs; wait or stop one before merging", http.StatusConflict)
+	if activeCount > 1 {
+		return Topic{}, nil, newErr("multiple topics currently have active runs; wait or stop one before merging", http.StatusConflict)
 	}
 
-	merged, err := e.store.MergeTopics(src.ID, dst.ID)
-	if err != nil {
-		return Topic{}, err
+	affectedChannels := map[string]bool{dst.ChannelID: true}
+	mergedSources := make([]Topic, 0, len(sources))
+	curDst := *dst
+	for _, src := range sources {
+		affectedChannels[src.ChannelID] = true
+		srcKey := runKey(src.ChannelID, src.ID)
+		nextDst, mErr := e.store.MergeTopics(src.ID, curDst.ID)
+		if mErr != nil {
+			return Topic{}, nil, mErr
+		}
+		curDst = nextDst
+		mergedSources = append(mergedSources, src)
+		e.rekeyActiveTopicRuntime(srcKey, dstKey, curDst)
 	}
 
+	cleanTitle := strings.TrimSpace(newTitle)
+	if cleanTitle != "" && !strings.EqualFold(cleanTitle, curDst.Title) {
+		locked := true
+		slug := makeTopicSlugBase(cleanTitle)
+		if updated, uErr := e.store.UpdateTopic(curDst.ID, TopicPatch{Title: &cleanTitle, Slug: &slug, TitleLocked: &locked}); uErr == nil {
+			curDst = updated
+		}
+	}
+
+	e.appendMergeReceiptMessage(curDst, mergedSources)
+	for chID := range affectedChannels {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: curDst.ID, Data: curDst})
+		e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: chID, TopicID: curDst.ID})
+	}
+	srcSummary := summarizeMergedTopicSlugs(mergedSources)
+	e.appendSystemChannelNotice("events", "topic_op:merge", fmt.Sprintf("[INFO] `topic.merged` — merged %s into #%s `$%s` (%s)", srcSummary, curDst.ChannelID, curDst.Slug, curDst.Title))
+	e.recordTopicCurationFeedback("merge", curDst.ChannelID, curDst.Title, srcSummary)
+	if cleanTitle == "" {
+		e.maybeRefineTopicTitle(ctx, e.Config(), Channel{ID: curDst.ChannelID, ContextEpoch: curDst.ContextEpoch}, curDst.ID, true)
+	}
+	e.notify()
+	return curDst, mergedSources, nil
+}
+
+func (e *Engine) rekeyActiveTopicRuntime(srcKey, dstKey string, merged Topic) {
 	e.runMu.Lock()
 	if cur, ok := e.activeRuns[srcKey]; ok {
 		if _, busy := e.activeRuns[dstKey]; !busy {
 			delete(e.activeRuns, srcKey)
+			cur.ChannelID = merged.ChannelID
 			cur.TopicID = merged.ID
 			cur.TopicTitle = merged.Title
 			e.activeRuns[dstKey] = cur
@@ -1175,12 +1283,44 @@ func (e *Engine) MergeChannelTopics(ctx context.Context, sourceID, targetID stri
 	}
 	delete(e.activeMCP, srcKey)
 	e.activeMCPMu.Unlock()
+}
 
-	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: merged.ChannelID, TopicID: merged.ID, Data: merged})
-	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: merged.ChannelID, TopicID: merged.ID})
-	e.maybeRefineTopicTitle(ctx, e.Config(), Channel{ID: merged.ChannelID, ContextEpoch: merged.ContextEpoch}, merged.ID, true)
-	e.notify()
-	return merged, nil
+func summarizeMergedTopicSlugs(sources []Topic) string {
+	parts := make([]string, 0, len(sources))
+	for _, s := range sources {
+		parts = append(parts, fmt.Sprintf("#%s/$%s", s.ChannelID, s.Slug))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (e *Engine) appendMergeReceiptMessage(dst Topic, sources []Topic) {
+	if e == nil || e.store == nil || len(sources) == 0 {
+		return
+	}
+	srcWidgets := make([]map[string]any, 0, len(sources))
+	labels := make([]string, 0, len(sources))
+	for _, s := range sources {
+		labels = append(labels, fmt.Sprintf("$%s", s.Slug))
+		srcWidgets = append(srcWidgets, map[string]any{
+			"topic_id":   s.ID,
+			"channel_id": s.ChannelID,
+			"slug":       s.Slug,
+			"title":      s.Title,
+		})
+	}
+	_, _ = e.store.AppendMessage(Message{
+		ChannelID:    dst.ChannelID,
+		ContextEpoch: dst.ContextEpoch,
+		TopicID:      dst.ID,
+		Role:         "assistant",
+		Content:      fmt.Sprintf("Merged %d topic(s): %s", len(sources), strings.Join(labels, ", ")),
+		Source:       "topic_merge",
+		Observed:     true,
+		Widgets: []WidgetPayload{{
+			Kind: "topic_merge",
+			Data: map[string]any{"sources": srcWidgets},
+		}},
+	})
 }
 
 type compoundSplitPart struct {
@@ -1424,177 +1564,4 @@ func (e *Engine) attachTopicRefsWidget(channelID string, msgID int64, refIDs []s
 	if err := e.store.UpdateMessageWidgets(msgID, widgets); err == nil {
 		e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: channelID, TopicID: msg.TopicID, Data: map[string]any{"id": msgID, "topic_id": msg.TopicID}})
 	}
-}
-
-func (e *Engine) maybeScheduleTopicAutoArchive(ctx context.Context, cfg Config, now time.Time) {
-	tcfg := normalizeTopicsConfig(cfg.Topics)
-	if tcfg.AutoArchiveMinutes == nil || *tcfg.AutoArchiveMinutes <= 0 {
-		return
-	}
-	e.archiveMu.Lock()
-	if e.archiveRun {
-		e.archiveMu.Unlock()
-		return
-	}
-	e.archiveRun = true
-	e.archiveMu.Unlock()
-
-	e.spawnBG(ctx, 30*time.Second, func(aCtx context.Context) {
-		defer func() {
-			e.archiveMu.Lock()
-			e.archiveRun = false
-			e.archiveMu.Unlock()
-		}()
-		e.runTopicAutoArchivePass(aCtx, cfg, now)
-	})
-}
-
-func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
-	if e.ActiveRunForTopic(t.ChannelID, t.ID) != nil {
-		return true
-	}
-	if queued := e.store.CountQueuedInboxByTopic(t.ChannelID); queued[t.ID] > 0 {
-		return true
-	}
-	if pending := e.store.PendingApprovalsByTopic(t.ChannelID); pending[t.ID] > 0 {
-		return true
-	}
-	if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
-		return true
-	}
-	if t.NeedsUser {
-		maxBlock := 24 * time.Hour
-		if e.hasSlackBinding(t.ID) {
-			maxBlock = 12 * time.Hour
-		}
-		if ts, ok := parseMessageTime(t.UpdatedAt); ok && time.Since(ts) < maxBlock {
-			return true
-		}
-	}
-	if e.deps != nil {
-		if watches, wErr := e.deps.ListWatches(t.ChannelID); wErr == nil {
-			for _, w := range watches {
-				if topicMatchesWatch(t, t.Summary, w) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (e *Engine) scheduleArchiveRetry(t Topic, nowUTC time.Time, delay time.Duration, bumpCount bool) {
-	nextAt := nowUTC.Add(delay).Format(time.RFC3339)
-	cnt := t.ArchiveCheckCount
-	if bumpCount {
-		cnt++
-	}
-	_, _ = e.store.UpdateTopic(t.ID, TopicPatch{
-		ArchiveCheckCount:  &cnt,
-		NextArchiveCheckAt: &nextAt,
-	})
-}
-
-func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowISO string) {
-	empty := []string{}
-	if _, uErr := e.store.UpdateTopic(t.ID, TopicPatch{Status: &status, ClosedAt: &nowISO, ActiveMCPServers: &empty}); uErr == nil {
-		_ = e.store.DeleteTopicFrontierGrant(t.ChannelID, t.ID)
-		_ = e.RevokeAuthGrant(t.ChannelID, t.ID, "", "topic_closed")
-		if n, _ := e.store.DeleteTimersForTopic(t.ID); n > 0 {
-			e.publishEvent(StreamEvent{
-				Type:      "timers_updated",
-				ChannelID: t.ChannelID,
-				TopicID:   t.ID,
-				Data:      map[string]any{"action": "deleted", "topic_id": t.ID},
-			})
-		}
-		e.clearActiveMCPServers(t.ChannelID, t.ID)
-		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
-		e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
-	}
-}
-
-func (e *Engine) runTopicAutoArchivePass(ctx context.Context, cfg Config, now time.Time) {
-	if rtCfg, rErr := e.resolveRuntimeConfig(ctx); rErr == nil {
-		cfg = rtCfg
-	}
-	nowUTC := now.UTC()
-	e.maybeReconcileOpenOpsTopics(ctx, nowUTC)
-
-	tcfg := normalizeTopicsConfig(cfg.Topics)
-	if tcfg.AutoArchiveMinutes == nil || *tcfg.AutoArchiveMinutes <= 0 {
-		return
-	}
-	nowISO := nowUTC.Format(time.RFC3339)
-	idleCutoffISO := nowUTC.Add(-time.Duration(*tcfg.AutoArchiveMinutes) * time.Minute).Format(time.RFC3339)
-	cands, err := e.store.FindAutoArchiveCandidates(nowISO, idleCutoffISO, 10)
-	if err != nil || len(cands) == 0 {
-		return
-	}
-
-	canDecide := strings.TrimSpace(cfg.APIKey) != "" && strings.TrimSpace(cfg.Models.Decision) != ""
-	for _, t := range cands {
-		if ctx.Err() != nil {
-			return
-		}
-		if t.NeedsUser && e.hasSlackBinding(t.ID) {
-			remaining := e.reconcileOpenSlackTopics(ctx, []Topic{t})
-			if len(remaining) == 0 {
-				continue
-			}
-			idx := min(t.ArchiveCheckCount, len(archiveBackoffs)-1)
-			e.scheduleArchiveRetry(remaining[0], nowUTC, archiveBackoffs[idx], true)
-			continue
-		}
-		if e.isTopicBlockedForArchive(t) {
-			continue
-		}
-		if t.ChannelID == "briefing" && !t.NeedsUser {
-			e.closeTopicOnAutoPass(ctx, t, TopicStatusDone, nowISO)
-			continue
-		}
-		if !canDecide {
-			e.scheduleArchiveRetry(t, nowUTC, time.Hour, false)
-			continue
-		}
-		e.evaluateTopicArchiveCandidate(ctx, cfg, nowUTC, nowISO, tcfg, t)
-	}
-}
-
-func (e *Engine) evaluateTopicArchiveCandidate(ctx context.Context, cfg Config, nowUTC time.Time, nowISO string, tcfg TopicsConfig, t Topic) {
-	msgs, _ := e.store.ListMessagesByTopic(t.ChannelID, t.ID, 6)
-	recent := make([]string, 0, len(msgs))
-	for _, m := range msgs {
-		if m.Role == "user" || m.Role == "assistant" {
-			recent = append(recent, m.Role+": "+truncateText(m.Content, 240))
-		}
-	}
-	idleMins := *tcfg.AutoArchiveMinutes
-	if ts, ok := parseMessageTime(t.UpdatedAt); ok {
-		idleMins = max(int(nowUTC.Sub(ts.UTC()).Minutes()), 1)
-	}
-	ans, dErr := e.llm.DecideState(ctx, cfg, map[string]any{
-		"topic_title":     t.Title,
-		"topic_slug":      t.Slug,
-		"idle_minutes":    idleMins,
-		"recent_messages": recent,
-	}, []DecisionQuestion{{
-		ID:           "should_archive",
-		Type:         "noul",
-		Instructions: "Has this conversation topic reached a natural stopping point or conclusion so it can be cleanly archived out of the active topics list?",
-		Criteria: map[string]string{
-			"true":  "Concluded Q&A, completed chart/lookup/config edit, resolved ops check, or user acknowledged completion",
-			"false": "Ongoing multi-step project, open thread, or waiting on user follow-up",
-		},
-	}})
-	if dErr != nil {
-		e.scheduleArchiveRetry(t, nowUTC, time.Hour, false)
-		return
-	}
-	if ans["should_archive"].Prob("true") >= tcfg.AutoArchiveProb {
-		e.closeTopicOnAutoPass(ctx, t, TopicStatusArchived, nowISO)
-		return
-	}
-	idx := min(t.ArchiveCheckCount, len(archiveBackoffs)-1)
-	e.scheduleArchiveRetry(t, nowUTC, archiveBackoffs[idx], true)
 }

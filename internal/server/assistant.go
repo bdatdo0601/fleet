@@ -668,6 +668,7 @@ func registerAssistantTopicRoutes(
 	}))
 	mux.HandleFunc("PATCH /v1/assistant/topics/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
+			ChannelID *string `json:"channel_id"`
 			Title     *string `json:"title"`
 			Model     *string `json:"model"`
 			Status    *string `json:"status"`
@@ -677,36 +678,117 @@ func registerAssistantTopicRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		patch := assistant.TopicPatch{
-			Title:     req.Title,
-			Model:     req.Model,
-			Status:    req.Status,
-			Pinned:    req.Pinned,
-			NeedsUser: req.NeedsUser,
+		topicID := r.PathValue("id")
+		var top assistant.Topic
+		var moved bool
+		if req.ChannelID != nil && strings.TrimSpace(*req.ChannelID) != "" {
+			var mErr error
+			top, mErr = eng.MoveTopicToChannel(r.Context(), topicID, *req.ChannelID)
+			if mErr != nil {
+				return mErr
+			}
+			moved = true
 		}
-		if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
-			locked := true
-			patch.TitleLocked = &locked
-		}
-		top, err := eng.UpdateChannelTopic(r.Context(), r.PathValue("id"), patch)
-		if err != nil {
-			return err
+		hasPatch := req.Title != nil || req.Model != nil || req.Status != nil || req.Pinned != nil || req.NeedsUser != nil
+		if hasPatch || !moved {
+			patch := assistant.TopicPatch{
+				Title:     req.Title,
+				Model:     req.Model,
+				Status:    req.Status,
+				Pinned:    req.Pinned,
+				NeedsUser: req.NeedsUser,
+			}
+			if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+				locked := true
+				patch.TitleLocked = &locked
+			}
+			var uErr error
+			top, uErr = eng.UpdateChannelTopic(r.Context(), topicID, patch)
+			if uErr != nil {
+				return uErr
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"topic": top})
 		return nil
 	}))
+	registerAssistantTopicBatchRoutes(mux, eng, route)
+}
+
+func registerAssistantTopicBatchRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("POST /v1/assistant/topics/{id}/merge", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			TargetTopicID string `json:"target_topic_id"`
+			Title         string `json:"title"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		merged, err := eng.MergeChannelTopics(r.Context(), r.PathValue("id"), req.TargetTopicID)
+		merged, _, err := eng.MergeTopicsBatch(r.Context(), []string{r.PathValue("id")}, req.TargetTopicID, req.Title)
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"topic": merged})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/topics/merge", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			SourceTopicIDs []string `json:"source_topic_ids"`
+			TargetTopicID  string   `json:"target_topic_id"`
+			Title          string   `json:"title"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		merged, sources, err := eng.MergeTopicsBatch(r.Context(), req.SourceTopicIDs, req.TargetTopicID, req.Title)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"topic": merged, "merged_count": len(sources)})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/topics/batch", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			TopicIDs  []string `json:"topic_ids"`
+			Status    *string  `json:"status"`
+			Pinned    *bool    `json:"pinned"`
+			NeedsUser *bool    `json:"needs_user"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		if len(req.TopicIDs) == 0 {
+			return &core.FleetError{Msg: "topic_ids is required", Status: http.StatusBadRequest}
+		}
+		patch := assistant.TopicPatch{
+			Status:    req.Status,
+			Pinned:    req.Pinned,
+			NeedsUser: req.NeedsUser,
+		}
+		updated := make([]assistant.Topic, 0, len(req.TopicIDs))
+		for _, tid := range req.TopicIDs {
+			cleanID := strings.TrimSpace(tid)
+			if cleanID == "" {
+				continue
+			}
+			top, err := eng.UpdateChannelTopic(r.Context(), cleanID, patch)
+			if err != nil {
+				return err
+			}
+			updated = append(updated, top)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"topics": updated})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/topics/tidy", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		report, err := eng.TriggerTopicLifecycleNow(r.Context())
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": report})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/messages/{id}/topic", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

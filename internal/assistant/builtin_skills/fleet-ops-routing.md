@@ -31,6 +31,12 @@ tags: [routing, digest, notifications, timers, topics, alerting]
   - Prefer `fleet_watch_agent(target=...)` when watching inside an active chat topic (debounced `30s` on `idle` through Jev so mid-turn pauses are suppressed silently, while `waiting_permission`, `waiting_question`, and `closed` wake immediately).
   - Combine with `fleet_notify_job(mode="hybrid", session_id=..., interval_minutes=15, auto_complete=true)` if the user explicitly asks for periodic fallback checks until completion.
 - On `[agent_watch]` idle wakeups: if `Last response` looks incomplete, call `fleet_agent_transcript(final_only=true)` before replying `NO_REPLY`. NEVER send status-check `fleet_follow_up` pokes.
-- **Topic completion (`topic_resolve` / `util.topic_resolve`):** Call `topic_resolve(status="done", reason="...")` when a task is resolved — **EXCEPT** do NOT resolve a topic while other watched sessions or active timers on the same topic are still running!
+- **Cross-channel Topic Board & Tools (`topic_*` / `util.topic_*`):**
+  - `topic_list` & `topic_read`: inspect open or archived topics across all channels (`#general`, `#work`, etc.), including recent messages, bound sessions, pending approvals, and Slack bindings.
+  - `topic_reassign`: if Jev misrouted a user chat request, call `topic_reassign` before running any side-effecting tool; it moves the message, deletes any empty auto-created topic, requeues into the right topic, and ends the misrouted turn silently (max 1 bounce).
+  - `topic_merge`: consolidate duplicate or related alert topics (same or cross-channel) via `source_topic_ids` + `target_topic_id` (defaults to current topic); returns absorbed context inline so you can process everything in the same turn.
+  - `topic_update`: rename, pin/unpin, or move a topic to another writable channel.
+  - `topic_resolve(status="done"|"archived"|"ongoing", topic_id|topic_ids)`: mark one or batch topics resolved — **EXCEPT** do NOT resolve a topic while other watched sessions or active timers on the same topic are still running!
+  - `schedule.topic_lifecycle` runs every 2m via the Event Filter Stream (Tier 0 deterministic ops/Slack/orphan prune -> Tier 1 Jev idle + 4h `needs_user` decay -> Tier 2 fast-model board hygiene).
 - **Timers (`timer_schedule` / `timer_list` / `timer_cancel`):** Use for timed reminders or non-Fleet polling; defaults to `scope="topic"` inside a topic (use `scope="channel"` for channel crons).
 - **Smart alerting (`set_turn_alert`, `assistant_config_alerts`):** Use `set_turn_alert(level="silent|channel|ping|urgent")` on proactive turns, and `assistant_config_alerts` to inspect or tune channel policies, `triage_notes`, `agent_debounce_seconds`, or quiet hours.

@@ -470,8 +470,8 @@ func TestTimerTopicLifecycleIntegration(t *testing.T) {
 	}
 
 	// Merging topA into topB transfers topA's timer to topB.
-	if _, err := eng.MergeChannelTopics(t.Context(), topA.ID, topB.ID); err != nil {
-		t.Fatalf("MergeChannelTopics failed: %v", err)
+	if _, _, err := eng.MergeTopicsBatch(t.Context(), []string{topA.ID}, topB.ID, ""); err != nil {
+		t.Fatalf("MergeTopicsBatch failed: %v", err)
 	}
 	moved, err := eng.store.GetTimer(tmrA.ID)
 	if err != nil || moved.TopicID != topB.ID {

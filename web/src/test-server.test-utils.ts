@@ -89,6 +89,27 @@ export function createDefaultHandlers() {
       HttpResponse.json({ messages: [], topics: [], has_more: false })
     ),
     http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: [] })),
+    http.post('/v1/assistant/topics/merge', () =>
+      HttpResponse.json({
+        topic: { id: 'top-merged', title: 'Merged', slug: 'merged' },
+        merged_count: 1,
+      })
+    ),
+    http.post('/v1/assistant/topics/batch', () => HttpResponse.json({ topics: [] })),
+    http.post('/v1/assistant/topics/tidy', () =>
+      HttpResponse.json({
+        ok: true,
+        report: {
+          trigger: 'manual',
+          reconciled: 0,
+          orphans_pruned: 0,
+          archived: 0,
+          decayed: 0,
+          merged: 0,
+          ran_at: new Date().toISOString(),
+        },
+      })
+    ),
     http.get('/v1/assistant/config', () =>
       HttpResponse.json({ enabled: true, default_model: 'google/gemini-2.5-pro', mcp_servers: [] })
     ),

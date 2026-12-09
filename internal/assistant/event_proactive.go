@@ -819,10 +819,11 @@ func (e *Engine) loadCandidateOpenTopics(limit int) (map[string]Topic, []map[str
 
 func buildMatchedTopicQuestion(criteria map[string]string) DecisionQuestion {
 	return DecisionQuestion{
-		ID:           "matched_topic",
-		Type:         "choice",
-		Instructions: "Does this event clearly belong to one of the open_topics? Match ONLY when the event clearly relates to the same task, repo/PR, session, or Slack thread; otherwise pick none.",
-		Criteria:     criteria,
+		ID:   "matched_topic",
+		Type: "choice",
+		Instructions: "Does this event belong to one of the open_topics (across any channel)? " +
+			"Prefer matching an existing open topic when the event shares the same repo, service, PR, incident window, session, or Slack thread to avoid duplicate alert topics; otherwise pick none.",
+		Criteria: criteria,
 	}
 }
 

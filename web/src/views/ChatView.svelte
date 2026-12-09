@@ -20,9 +20,11 @@
     retryFrontierAction,
   } from '../lib/chat/chatSend';
   import { openAssistantPermissionsModal, openAssistantSettingsModal } from '../lib/chat/modals';
+  import type { NormalizedScheduleItem } from '../lib/chat/schedules';
   import { createChatScrollFollow } from '../lib/chat/scrollFollow';
   import { formatAskInChatPrompt, summarizeDrawerBadge } from '../lib/chat/sessions';
   import { formatActivityHeadline } from '../lib/chat/stream';
+  import * as topicActions from '../lib/chat/topicActions';
   import {
     type ChatDrawerTab,
     saveChatDrawerOpen,
@@ -184,6 +186,13 @@
     await loadChannelData({ forceScrollBottom: true });
   }
 
+  const handleRunScheduleNow = async (item: NormalizedScheduleItem) => {
+    if (item.id === 'builtin:topic_lifecycle') {
+      await topicActions.tidyTopicsAction(actionCb);
+      await schedulesRef?.refresh();
+    }
+  };
+
   const chatSend = createChatSendController(s, maps, {
     getTopicByID: () => topicByID,
     clearComposerAfterSend: () => composerRef?.clearAfterSend(),
@@ -195,6 +204,12 @@
     onTick: () => tick(),
     onLoadChannelData: loadChannelData,
     onMergeTopics: (src, dst) => chatActions.mergeTopicsAction(s, actionCb, src, dst),
+    onMergeTopicsBatch: (srcs, dst) => topicActions.mergeTopicsBatchAction(s, actionCb, srcs, dst),
+    onMoveTopicChannel: (t, ch) => topicActions.moveTopicChannelAction(s, actionCb, t, ch),
+    onPatchTopicStatus: (t, st) => chatActions.patchTopicAction(s, actionCb, t.id, { status: st }, t.channel_id),
+    onTidyTopics: async () => {
+      await topicActions.tidyTopicsAction(actionCb);
+    },
     onToast: (msg, level) => appStore.toast(msg, level),
   });
 
@@ -311,7 +326,16 @@
       onPatchTopic={(tid, patch) => chatActions.patchTopicAction(s, actionCb, tid, patch)}
       onFocusTopic={setFocusedTopic}
       onMergeTopics={(src, dst) => chatActions.mergeTopicsAction(s, actionCb, src, dst)}
-      onMoveTopic={(m) => chatActions.openMoveTopicModalAction(m, s.channelTopics, loadChannelData)}
+      onMoveTopic={(m) =>
+        chatActions.openMoveTopicModalAction(
+          m,
+          drawerTopics.length > 0 ? drawerTopics : s.channelTopics,
+          async () => {
+            await loadChannelData();
+            void chatActions.loadAllTopicsAction(s, maps);
+          }
+        )
+      }
       onSplitTopic={(msgId) => void chatActions.reassignMessageAction(msgId, '', true, loadChannelData)}
       onWidgetAction={(act) => chatSend.sendChatDraft(null, act)}
       onRetryFrontier={(id, p, g) => retryFrontierAction(s.activeChannel, id, p, g)}
@@ -376,7 +400,9 @@
 
     <ChatTopicsDrawer
       bind:this={drawerRef} bind:open={s.drawerOpen} bind:activeTab={s.drawerTab}
-      channel={s.activeChannel} topics={drawerTopics} focusedTopicId={s.focusedTopicID}
+      channel={s.activeChannel} topics={drawerTopics}
+      writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
+      focusedTopicId={s.focusedTopicID}
       {sessionsBadge} {schedulesBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
       onFocusTopic={handleDrawerFocusTopic}
       onCreateTopic={() => chatActions.openCreateTopicModalAction(s, actionCb)}
@@ -384,6 +410,10 @@
       onTogglePin={(t) => void chatActions.patchTopicAction(s, actionCb, t.id, { pinned: !t.pinned }, t.channel_id)}
       onStopTopic={(tid, topObj) => chatActions.stopTopicAction(s, maps, tid, topObj, () => chatActions.loadAllTopicsAction(s, maps))}
       onMergeTopic={(src, dst) => void chatActions.mergeTopicsAction(s, actionCb, src.id, dst.id, src.channel_id)}
+      onMergeTopicsBatch={(srcs, dst, title) => topicActions.mergeTopicsBatchAction(s, actionCb, srcs, dst, title)}
+      onBatchStatus={(ids, status) => topicActions.batchUpdateTopicsAction(s, actionCb, ids, { status })}
+      onMoveTopicChannel={(t, ch) => void topicActions.moveTopicChannelAction(s, actionCb, t, ch)}
+      onTidyTopics={async () => { await topicActions.tidyTopicsAction(actionCb); }}
       onRenameTopic={(t, title) => void chatActions.patchTopicAction(s, actionCb, t.id, { title }, t.channel_id)}
       onToneChange={() => { s.toneRevision += 1; }}
       onTabChange={(tab) => saveChatDrawerTab(tab)}
@@ -396,6 +426,7 @@
       onPrefillChat={handlePrefillChat}
       onOpenSettings={(tab) => openAssistantSettingsModal(doRefresh, doNavigate, { initialTab: chatHelpers.parseSettingsTab(tab) })}
       onSchedulesBadgeChange={(info) => { schedulesBadge = { count: info.count }; }}
+      onRunScheduleNow={handleRunScheduleNow}
     >
       {#snippet sessionsPane()}
         <ChatSessionsDrawer
@@ -413,6 +444,7 @@
           onNavigate={doNavigate} onPrefillChat={handlePrefillChat}
           onOpenSettings={(tab) => openAssistantSettingsModal(doRefresh, doNavigate, { initialTab: chatHelpers.parseSettingsTab(tab) })}
           onBadgeChange={(info) => { schedulesBadge = { count: info.count }; }}
+          onRunNow={handleRunScheduleNow}
         />
       {/snippet}
     </ChatTopicsDrawer>

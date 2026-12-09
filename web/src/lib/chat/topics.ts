@@ -348,10 +348,6 @@ export function canMergeTopics(
     return false;
   }
 
-  if (source.channel_id && target.channel_id && source.channel_id !== target.channel_id) {
-    return false;
-  }
-
   const sBusy = source.attention_state === 'running';
   const tBusy = target.attention_state === 'running';
 

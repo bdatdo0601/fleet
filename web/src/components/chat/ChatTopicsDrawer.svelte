@@ -26,6 +26,7 @@
     activeTab?: ChatDrawerTab;
     channel?: string;
     topics?: readonly TopicRecord[];
+    writableChannels?: readonly { id: string; title?: string }[];
     focusedTopicId?: string;
     hideTopicsTab?: boolean;
     showSessionsTab?: boolean;
@@ -42,6 +43,10 @@
     onTogglePin?: (topic: TopicRecord) => void;
     onStopTopic?: (topicId: string, topic: TopicRecord) => void;
     onMergeTopic?: (source: TopicRecord, target: TopicRecord) => void;
+    onMergeTopicsBatch?: (sourceIDs: string[], targetID: string, title: string) => Promise<void> | void;
+    onBatchStatus?: (topicIDs: string[], status: "done" | "archived") => Promise<void> | void;
+    onMoveTopicChannel?: (topic: TopicRecord, targetChannel: string) => void;
+    onTidyTopics?: () => Promise<void> | void;
     onRenameTopic?: (topic: TopicRecord, nextTitle: string) => void;
     onToneChange?: (topicId: string, toneIndex: number | null) => void;
     onClose?: () => void;
@@ -63,6 +68,7 @@
     activeTab = $bindable<ChatDrawerTab>("topics"),
     channel = "general",
     topics = [],
+    writableChannels = [],
     focusedTopicId = "",
     hideTopicsTab = false,
     showSessionsTab = undefined,
@@ -79,6 +85,10 @@
     onTogglePin,
     onStopTopic,
     onMergeTopic,
+    onMergeTopicsBatch,
+    onBatchStatus,
+    onMoveTopicChannel,
+    onTidyTopics,
     onRenameTopic,
     onToneChange,
     onClose,
@@ -99,10 +109,14 @@
   let filterText = $state("");
   let channelFilter = $state("all");
   let mergePickerTopicId = $state("");
+  let movePickerTopicId = $state("");
   let renameTopicId = $state("");
   let colorPopoverTopicId = $state("");
   let draggingTopicId = $state("");
   let dropTargetTopicId = $state("");
+  let selectMode = $state(false);
+  let selectedTopicIds = $state<string[]>([]);
+  let tidying = $state(false);
   let toneRevision = $state(0);
   let internalSchedulesCount = $state(0);
 
@@ -183,8 +197,11 @@
 
     if (!nextBool) {
       mergePickerTopicId = "";
+      movePickerTopicId = "";
       renameTopicId = "";
       colorPopoverTopicId = "";
+      selectMode = false;
+      selectedTopicIds = [];
       onClose?.();
 
       if (lastFocusedBeforeOpen?.isConnected && drawerEl?.contains(document.activeElement)) {
@@ -246,11 +263,12 @@
       return;
     }
 
-    if (colorPopoverTopicId || mergePickerTopicId || renameTopicId) {
+    if (colorPopoverTopicId || mergePickerTopicId || movePickerTopicId || renameTopicId) {
       ev.preventDefault();
       ev.stopPropagation();
       colorPopoverTopicId = "";
       mergePickerTopicId = "";
+      movePickerTopicId = "";
       renameTopicId = "";
 
       return;
@@ -348,8 +366,37 @@
     sessionsCount={sessionsBadge.count}
     {effectiveJobsCount}
     {sessionsSpawnOpen}
-    onSelectTab={(tab) => setActiveTab(tab)}
+    {selectMode}
+    {tidying}
+    onSelectTab={(tab) => {
+      if (tab !== "topics") {
+        selectMode = false;
+        selectedTopicIds = [];
+      }
+      setActiveTab(tab);
+    }}
     {onCreateTopic}
+    onToggleSelectMode={() => {
+      selectMode = !selectMode;
+      selectedTopicIds = [];
+      mergePickerTopicId = "";
+      movePickerTopicId = "";
+      renameTopicId = "";
+      colorPopoverTopicId = "";
+    }}
+    onTidyTopics={onTidyTopics
+      ? async () => {
+          if (tidying) {
+            return;
+          }
+          tidying = true;
+          try {
+            await onTidyTopics();
+          } finally {
+            tidying = false;
+          }
+        }
+      : undefined}
     {onToggleSpawnSession}
     {onRefreshSessions}
     onCreateJobClick={() => (onOpenCreateSchedule ? onOpenCreateSchedule() : schedulesDrawerRef?.onOpenCreate())}
@@ -372,6 +419,7 @@
     visible={onTopics}
     {channel}
     {topics}
+    {writableChannels}
     {focusedTopicId}
     hasMultipleChannels={viewState.hasMultipleChannels}
     {toneRevision}
@@ -379,16 +427,31 @@
     ongoingTopics={viewState.sortedFilteredTopics.ongoing}
     archivedTopics={viewState.sortedFilteredTopics.archived}
     bind:showArchived
+    {selectMode}
+    {selectedTopicIds}
     bind:mergePickerTopicId
+    bind:movePickerTopicId
     bind:renameTopicId
     bind:colorPopoverTopicId
     bind:draggingTopicId
     bind:dropTargetTopicId
+    onToggleSelect={(tid) => {
+      selectedTopicIds = selectedTopicIds.includes(tid)
+        ? selectedTopicIds.filter((id) => id !== tid)
+        : [...selectedTopicIds, tid];
+    }}
+    onClearSelection={() => {
+      selectedTopicIds = [];
+      selectMode = false;
+    }}
     {onFocusTopic}
     {onToggleStatus}
     {onTogglePin}
     {onStopTopic}
     {onMergeTopic}
+    {onMergeTopicsBatch}
+    {onBatchStatus}
+    {onMoveTopicChannel}
     {onRenameTopic}
     onToneChanged={(id, toneOrNull) => {
       toneRevision += 1;

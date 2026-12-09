@@ -510,23 +510,24 @@ func (e *Engine) reconcileOpenOpsTopics(ctx context.Context, topics []Topic) []T
 	return kept
 }
 
-func (e *Engine) maybeReconcileOpenOpsTopics(ctx context.Context, now time.Time) {
+func (e *Engine) reconcileOpenOpsTopicsForLifecycle(ctx context.Context, now time.Time, force bool) int {
 	if e == nil || e.store == nil {
-		return
+		return 0
 	}
 	e.routerMu.Lock()
-	if !e.lastOpsReconcileAt.IsZero() && now.Sub(e.lastOpsReconcileAt) < opsReconcileInterval {
+	if !force && !e.lastOpsReconcileAt.IsZero() && now.Sub(e.lastOpsReconcileAt) < opsReconcileInterval {
 		e.routerMu.Unlock()
-		return
+		return 0
 	}
 	e.lastOpsReconcileAt = now
 	e.routerMu.Unlock()
 
 	openOps, err := e.store.ListNeedsUserTopics("", 20)
 	if err != nil || len(openOps) == 0 {
-		return
+		return 0
 	}
-	_ = e.reconcileOpenOpsTopics(ctx, openOps)
+	kept := e.reconcileOpenOpsTopics(ctx, openOps)
+	return max(len(openOps)-len(kept), 0)
 }
 
 func (e *Engine) findOngoingTopicByOpsSubject(ch Channel, ev events.Event) string {

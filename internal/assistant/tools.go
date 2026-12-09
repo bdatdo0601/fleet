@@ -196,8 +196,13 @@ type toolExecContext struct {
 	StepsMu           *sync.Mutex
 	Published         *publishedPathTracker
 	ToolsDirty        *atomic.Bool
+	HasSideEffects    *atomic.Bool
 	TopicResolved     *bool
 	TurnAlert         **TurnAlertOverride
+	ReboundTopic      **Topic
+	UserMessageID     int64
+	ReassignCount     int
+	InboxPayload      map[string]any
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -512,11 +517,42 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 		makeToolSpec("fleet_slack_send", "Post a Slack message or thread reply (requires human approval).", schemaObj(map[string]any{
 			"account": strProp("Optional account"), "channel": strProp("Channel ID"), "text": strProp("Message text"), "thread_ts": strProp("Optional thread_ts"),
 		}, "channel", "text")),
-		makeToolSpec("topic_resolve", "Mark the current (or specified) topic done or clear its needs_user attention badge when an issue is resolved or waiting on someone else.", schemaObj(map[string]any{
-			"status":     strProp("done (default) or ongoing"),
+		makeToolSpec("topic_list", "List ongoing or archived conversation topics across all channels (or a specific channel) with attention state, summaries, and bound sessions.", schemaObj(map[string]any{
+			"channel":    strProp("Optional channel filter or 'all' (default 'all')"),
+			"status":     strProp("ongoing (default), done, archived, or all"),
+			"needs_user": boolProp("Optional filter for topics needing user attention"),
+			"query":      strProp("Optional substring filter across title, slug, summary, or channel"),
+			"limit":      intProp("Max topics to return (default 25, max 50)"),
+		})),
+		makeToolSpec("topic_read", "Inspect another topic across any channel: read its recent messages, bound sessions, pending approvals, timers, and Slack bindings.", schemaObj(map[string]any{
+			"topic_id": strProp("Topic ID or $slug across any channel"),
+			"limit":    intProp("Max recent messages to return (default 12, max 30)"),
+		}, "topic_id")),
+		makeToolSpec("topic_merge", "Merge one or more duplicate or related source topics (same or cross-channel) into a target topic and return the absorbed context inline.", schemaObj(map[string]any{
+			"source_topic_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Source topic IDs or $slugs to absorb"},
+			"target_topic_id":  strProp("Destination topic ID or $slug (defaults to current topic)"),
+			"title":            strProp("Optional new title for the merged topic"),
+			"reason":           strProp("Short reason for merging"),
+		}, "source_topic_ids")),
+		makeToolSpec("topic_reassign", "Reroute a misrouted interactive chat message into the right existing topic or a brand-new topic before taking side effects (ends the current turn silently and requeues in target).", schemaObj(map[string]any{
+			"target_topic_id": strProp("Existing destination topic ID or $slug across any channel"),
+			"new_topic":       boolProp("Create a new topic instead of routing to an existing one"),
+			"title":           strProp("Optional title when new_topic=true"),
+			"channel_id":      strProp("Optional target channel when new_topic=true"),
+			"reason":          strProp("Why the request belongs in the target topic"),
+		}, "reason")),
+		makeToolSpec("topic_update", "Update a topic's title, pinned flag, or move it to another channel.", schemaObj(map[string]any{
+			"topic_id":   strProp("Topic ID or $slug (defaults to current topic)"),
+			"title":      strProp("New title (locks title)"),
+			"channel_id": strProp("Move topic to another writable channel"),
+			"pinned":     boolProp("Pin or unpin topic"),
+		})),
+		makeToolSpec("topic_resolve", "Mark one or more topics done/archived or clear needs_user when resolved or waiting on someone else.", schemaObj(map[string]any{
+			"status":     strProp("done (default), archived, or ongoing"),
 			"needs_user": boolProp("When status=ongoing, whether the topic still needs user action (default false)"),
 			"reason":     strProp("Short explanation of why the topic is resolved or cleared"),
-			"topic_id":   strProp("Optional topic ID (defaults to active topic)"),
+			"topic_id":   strProp("Optional single topic ID or $slug (defaults to active topic)"),
+			"topic_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of topic IDs or $slugs for batch resolution"},
 		}, "reason")),
 		makeToolSpec("set_turn_alert", "Explicitly set Discord/channel notification loudness for the current assistant turn (overrides default smart gating for this reply).", schemaObj(map[string]any{
 			"level":  strProp("silent (quiet channel mirror, no ping), channel (audible in channel only, no #pings), ping (post concise alert in #pings), or urgent (red urgent #pings + @mention)"),
@@ -830,9 +866,6 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 	case "escalate_to_general":
 		res, err := e.execEscalateToGeneralTool(ctx, args)
 		return res, true, err
-	case "topic_resolve":
-		res, err := e.execTopicResolveTool(ctx, args, tctx)
-		return res, true, err
 	case "set_turn_alert":
 		res, err := e.execSetTurnAlertTool(args, tctx)
 		return res, true, err
@@ -865,6 +898,9 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	}
 	if res, handled, err := e.dispatchStandaloneTool(ctx, name, args, tctx); handled {
 		return res, err
+	}
+	if strings.HasPrefix(name, "topic_") {
+		return e.dispatchTopicTool(ctx, name, args, tctx)
 	}
 	if strings.HasPrefix(name, "fleet_") {
 		return e.dispatchFleetTool(ctx, name, args, rawArgs, tctx)
