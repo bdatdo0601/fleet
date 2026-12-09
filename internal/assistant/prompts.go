@@ -396,6 +396,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 		fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
 	}
 	cfg := e.Config()
+	cfg.MCPServers = e.effectiveMCPServersForConfig(cfg)
 	codeMode := effectiveCodeMode(cfg, sandboxMode)
 	customTools, _ := e.listCustomToolSummaries()
 	nowUTC := time.Now().UTC()

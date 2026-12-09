@@ -18,6 +18,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
@@ -787,12 +788,23 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 		t.Fatalf("expected wrong edge token to fail closed with 403, got %d", st)
 	}
 
-	// GET /v1/dns/records returns active devices mapped under fleet.example.com.
+	// GET /v1/dns/records returns active devices mapped under fleet.example.com (plus plugin subdomains).
+	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginSrc, "manifest.json"), []byte(`{"name":"big-boi","version":"2.0.0","service":{"upstream":"http://127.0.0.1:7810"},"edge":{"subdomain":"bigboi","exposure":"mesh_only"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, pluginSrc); err != nil {
+		t.Fatal(err)
+	}
+
 	var snap tlsdns.DNSSnapshot
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/dns/records", nil, 5*time.Second, nil, &snap); err != nil {
 		t.Fatalf("GET /v1/dns/records failed: %v", err)
 	}
-	if !snap.Enabled || snap.Domain != "fleet.example.com" || snap.Records["office.fleet.example.com"] != office.IP || snap.Records["fleet.example.com"] != paths.LighthouseIP {
+	if !snap.Enabled || snap.Domain != "fleet.example.com" || snap.Records["office.fleet.example.com"] != office.IP || snap.Records["fleet.example.com"] != paths.LighthouseIP || snap.Records["bigboi.fleet.example.com"] != paths.LighthouseIP {
 		t.Fatalf("unexpected DNS records snapshot: %+v", snap)
 	}
 

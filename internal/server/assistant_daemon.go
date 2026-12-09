@@ -276,7 +276,7 @@ func internalNodeBundleHandler(eng *assistant.Engine) func(http.ResponseWriter, 
 		slices.Sort(out.ExposedServers)
 
 		cfgByName := make(map[string]assistant.MCPServerConfig)
-		for _, srv := range eng.Config().MCPServers {
+		for _, srv := range eng.EffectiveMCPServers() {
 			cfgByName[strings.ToLower(srv.Name)] = srv
 		}
 

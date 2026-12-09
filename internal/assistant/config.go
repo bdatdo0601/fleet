@@ -23,6 +23,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -2034,13 +2035,51 @@ func NormalizeMCPServerConfig(srv MCPServerConfig) MCPServerConfig {
 	}
 	srv.ApprovalPolicy = strings.ToLower(strings.TrimSpace(srv.ApprovalPolicy))
 	tr := strings.ToLower(strings.TrimSpace(srv.Transport))
-	if tr == "sse" || tr == "http" || (tr == "" && srv.URL != "") {
+	if tr == "sse" || tr == "http" || tr == "streamable-http" || tr == "streamable_http" || (tr == "" && srv.URL != "") {
 		srv.Transport = "http"
 	} else {
 		srv.Transport = "stdio"
 	}
 	srv.OAuth = normalizeMCPOAuthConfig(srv.OAuth, srv.URL)
 	return srv
+}
+
+// MergePluginMCPServers appends enabled MCPServerConfig entries from installed plugins under stateDir
+// without overwriting any explicitly configured MCP server of the same name.
+func MergePluginMCPServers(servers []MCPServerConfig, stateDir string) []MCPServerConfig {
+	out := normalizeMCPServers(servers)
+	if strings.TrimSpace(stateDir) == "" {
+		return out
+	}
+	installed, err := plugins.LoadAll(stateDir)
+	if err != nil || len(installed) == 0 {
+		return out
+	}
+	seen := make(map[string]bool, len(out))
+	for _, s := range out {
+		if s.Name != "" {
+			seen[s.Name] = true
+		}
+	}
+	for _, p := range installed {
+		if p.Manifest.MCP == nil || strings.TrimSpace(p.Manifest.MCP.URL) == "" {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(p.Manifest.Name))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, NormalizeMCPServerConfig(MCPServerConfig{
+			Name:      name,
+			Transport: p.Manifest.MCP.Transport,
+			URL:       p.Manifest.MCP.URL,
+			Enabled:   true,
+			Exposure:  ExposurePersonalDevices,
+			FleetTags: p.Manifest.MCP.Tags,
+		}))
+	}
+	return out
 }
 
 func normalizeMCPServers(servers []MCPServerConfig) []MCPServerConfig {
