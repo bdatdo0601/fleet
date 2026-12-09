@@ -531,4 +531,6 @@ export interface FleetEvent {
 
 export interface EventsListResponse {
   events: FleetEvent[];
+  has_more?: boolean;
+  next_before_id?: number;
 }

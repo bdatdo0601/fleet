@@ -73,6 +73,7 @@ type Filter struct {
 	Source     string
 	Subject    string
 	SinceID    int64
+	BeforeID   int64
 	Limit      int
 }
 
@@ -279,6 +280,13 @@ func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 
 // List returns stored events matching f. When SinceID > 0, events are returned oldest-first; otherwise newest-first.
 func (b *Bus) List(f Filter) ([]Event, error) {
+	out, _, err := b.ListPage(f)
+	return out, err
+}
+
+// ListPage returns stored events matching f plus whether older/newer items remain beyond Limit.
+// When SinceID > 0, events are returned oldest-first; otherwise newest-first (optionally older than BeforeID).
+func (b *Bus) ListPage(f Filter) ([]Event, bool, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
@@ -308,37 +316,48 @@ func (b *Bus) List(f Filter) ([]Event, error) {
 		args = append(args, sub)
 	}
 	order := "DESC"
-	if f.SinceID > 0 {
+	switch {
+	case f.SinceID > 0:
 		clauses = append(clauses, "id > ?")
 		args = append(args, f.SinceID)
 		order = "ASC"
+	case f.BeforeID > 0:
+		clauses = append(clauses, "id < ?")
+		args = append(args, f.BeforeID)
 	}
 	query := `SELECT id, type, severity, source, actor, subject, channel_hint, dedupe_key, title, summary, payload_json, created_at FROM fleet_events`
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
 	query += " ORDER BY id " + order + " LIMIT ?"
-	args = append(args, limit)
+	args = append(args, limit+1)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.db == nil {
-		return nil, errBusClosed
+		return nil, false, errBusClosed
 	}
 	rows, err := b.db.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	out := []Event{}
+	out := make([]Event, 0, min(limit, 64))
 	for rows.Next() {
 		ev, sErr := scanEvent(rows)
 		if sErr != nil {
-			return nil, sErr
+			return nil, false, sErr
 		}
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
 }
 
 // ObservedEventCategories returns distinct (source, type) event categories seen in events.db, newest first.

@@ -2,6 +2,7 @@ package events
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -178,5 +179,64 @@ func TestBusListByID(t *testing.T) {
 	}
 	if second.ID == first.ID {
 		t.Fatal("expected distinct event IDs")
+	}
+}
+
+func TestListPageCursorPagination(t *testing.T) {
+	t.Parallel()
+	bus, err := Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	var ids []int64
+	for i := 1; i <= 5; i++ {
+		evType := "agent.transition"
+		sev := "info"
+		if i%2 == 0 {
+			evType = "infra.alert"
+			sev = "warn"
+		}
+		ev, ins, pErr := bus.Publish(Event{
+			Type:      evType,
+			Severity:  sev,
+			Source:    "fleet",
+			DedupeKey: fmt.Sprintf("page-%d", i),
+			Title:     fmt.Sprintf("Event %d", i),
+		})
+		if pErr != nil || !ins {
+			t.Fatalf("publish %d failed: ins=%v err=%v", i, ins, pErr)
+		}
+		ids = append(ids, ev.ID)
+	}
+
+	p1, more1, err := bus.ListPage(Filter{Limit: 2})
+	if err != nil || !more1 || len(p1) != 2 || p1[0].ID != ids[4] || p1[1].ID != ids[3] {
+		t.Fatalf("unexpected page 1: more=%v list=%+v err=%v", more1, p1, err)
+	}
+
+	p2, more2, err := bus.ListPage(Filter{BeforeID: p1[len(p1)-1].ID, Limit: 2})
+	if err != nil || !more2 || len(p2) != 2 || p2[0].ID != ids[2] || p2[1].ID != ids[1] {
+		t.Fatalf("unexpected page 2: more=%v list=%+v err=%v", more2, p2, err)
+	}
+
+	p3, more3, err := bus.ListPage(Filter{BeforeID: p2[len(p2)-1].ID, Limit: 2})
+	if err != nil || more3 || len(p3) != 1 || p3[0].ID != ids[0] {
+		t.Fatalf("unexpected page 3: more=%v list=%+v err=%v", more3, p3, err)
+	}
+
+	exact, moreExact, err := bus.ListPage(Filter{Limit: 5})
+	if err != nil || moreExact || len(exact) != 5 {
+		t.Fatalf("expected exact boundary hasMore=false len=5, got more=%v len=%d err=%v", moreExact, len(exact), err)
+	}
+
+	filtered1, fMore1, err := bus.ListPage(Filter{TypePrefix: "infra.", Severity: "warn", Limit: 1})
+	if err != nil || !fMore1 || len(filtered1) != 1 || filtered1[0].ID != ids[3] {
+		t.Fatalf("unexpected filtered page 1: more=%v list=%+v err=%v", fMore1, filtered1, err)
+	}
+	filtered2, fMore2, err := bus.ListPage(Filter{TypePrefix: "infra.", Severity: "warn", BeforeID: filtered1[0].ID, Limit: 1})
+	if err != nil || fMore2 || len(filtered2) != 1 || filtered2[0].ID != ids[1] {
+		t.Fatalf("unexpected filtered page 2: more=%v list=%+v err=%v", fMore2, filtered2, err)
 	}
 }

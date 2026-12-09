@@ -191,7 +191,7 @@ export function createDefaultHandlers() {
     http.post('/v1/assistant/events/:id/escalate', () =>
       HttpResponse.json({ ok: true, channel_id: 'general', topic_id: 'top-event-1', message_id: 1 })
     ),
-    http.get('/v1/events', () => HttpResponse.json({ events: [] })),
+    http.get('/v1/events', () => HttpResponse.json({ events: [], has_more: false })),
     http.get('/v1/devices', () => HttpResponse.json({ devices: [], ca_id: 'ca-1' })),
     http.get('/v1/revocations', () => HttpResponse.json({ revocations: [] })),
     http.get('/v1/slacker/status', () =>

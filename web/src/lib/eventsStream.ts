@@ -2,10 +2,11 @@ import {
   getNumberProp,
   getStringProp,
   isJsonObject,
+  isNumber,
   type JsonObject,
   parseJsonObject,
 } from './decode';
-import type { FleetEvent } from './types';
+import type { EventsListResponse, FleetEvent } from './types';
 
 export type EventSeverityFilter = 'all' | 'critical' | 'error' | 'warn' | 'info';
 
@@ -29,7 +30,89 @@ export const EVENT_TYPE_PREFIX_OPTIONS = [
   { value: 'external.', label: 'External (external.*)' },
 ] as const;
 
-export const MAX_STREAM_EVENTS = 250;
+export const EVENTS_PAGE_SIZE = 100;
+
+export const MAX_STREAM_EVENTS = 2000;
+
+export const EVENT_TABLE_GRID_CLS =
+  'grid grid-cols-[18px_72px_58px_minmax(120px,175px)_minmax(96px,150px)_minmax(0,1fr)] items-center gap-x-2.5 px-3 max-md:grid-cols-[18px_auto_minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5 max-md:px-2.5';
+
+export function eventSeverityShortLabel(severity: string) {
+  switch (severity.toLowerCase()) {
+    case 'critical':
+      return 'CRIT';
+    case 'error':
+      return 'ERR';
+    case 'warn':
+      return 'WARN';
+    default:
+      return 'INFO';
+  }
+}
+
+export function formatEventShortTime(isoStr: string | undefined, nowMs = Date.now()) {
+  if (!isoStr) {
+    return '--:--';
+  }
+
+  const ts = Date.parse(isoStr);
+
+  if (!Number.isFinite(ts)) {
+    return isoStr;
+  }
+
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+
+  return sameDay
+    ? `${hh}:${mm}:${ss}`
+    : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${hh}:${mm}`;
+}
+
+export function formatEventFullTime(isoStr: string | undefined) {
+  if (!isoStr) {
+    return '';
+  }
+
+  const ts = Date.parse(isoStr);
+
+  if (!Number.isFinite(ts)) {
+    return isoStr;
+  }
+
+  return new Date(ts).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function resolveEventsNextBeforeID(
+  res: EventsListResponse,
+  incoming: readonly FleetEvent[]
+) {
+  if (!res.has_more) {
+    return 0;
+  }
+
+  if (isNumber(res.next_before_id) && res.next_before_id > 0) {
+    return res.next_before_id;
+  }
+
+  const oldest = incoming.length > 0 ? incoming[incoming.length - 1] : null;
+
+  return oldest && isNumber(oldest.id) && oldest.id > 0 ? oldest.id : 0;
+}
 
 function tryParseEventObject(rawJson: string) {
   try {
