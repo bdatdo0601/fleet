@@ -277,26 +277,26 @@ function renderInlineConfirmSlot(
   onDismiss: () => void
 ) {
   const container = document.createElement('div');
-  container.className = 'gen-widget-confirm';
+  container.className = 'flex flex-wrap items-center justify-between gap-2';
   container.setAttribute('role', 'region');
   container.setAttribute('aria-label', 'Confirm widget prompt');
 
   const body = document.createElement('div');
-  body.className = 'gen-widget-confirm-body';
+  body.className = 'flex flex-col gap-0.5 min-w-0 flex-[1_1_200px]';
 
   const labelEl = document.createElement('span');
-  labelEl.className = 'small muted';
+  labelEl.className = 'text-xs text-text-soft';
   labelEl.textContent = labelText;
 
   const textEl = document.createElement('span');
-  textEl.className = 'gen-widget-confirm-text mono small';
+  textEl.className = 'truncate text-text font-mono text-xs';
   textEl.textContent = truncateText(promptText, 180);
   textEl.title = promptText;
 
   body.append(labelEl, textEl);
 
   const actions = document.createElement('div');
-  actions.className = 'actions-row';
+  actions.className = 'flex flex-wrap items-center gap-1.5';
 
   const sendBtn = document.createElement('button');
   sendBtn.type = 'button';

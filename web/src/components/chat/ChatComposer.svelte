@@ -874,44 +874,46 @@
 </script>
 
 <section
-  class="chat-composer"
+  class="flex-none bg-surface-glass backdrop-blur-[10px] border-t border-border-subtle pt-[6px] pr-[max(12px,env(safe-area-inset-right))] pb-[max(8px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))] kb-open:pb-[6px] in-data-[drawer-open]:min-[1100px]:mr-[360px]"
   aria-label="Message composer"
   ondragover={(ev) => ev.preventDefault()}
   ondrop={handleDrop}
 >
-  <div class="chat-composer-inner">
+  <div class="relative max-w-[960px] w-full mx-auto flex flex-col gap-[6px]">
     {#if autocompleteOpen}
-      <div class="topic-autocomplete" role="listbox" aria-label="Suggestions">
+      <div
+        class="absolute left-0 right-0 bottom-full mb-[6px] max-h-[260px] overflow-y-auto bg-surface border border-border-strong rounded-[10px] shadow-[0_10px_30px_rgba(0,0,0,0.25)] p-1 z-[var(--z-overlay)]"
+        role="listbox"
+        aria-label="Suggestions"
+      >
         {#if acKind === "slash"}
           {#each slashItems as cmdItem, idx (cmdItem.command)}
             <button
               type="button"
               role="option"
-              class="topic-ac-item"
-              class:active={idx === acIndex}
+              class={`flex items-center gap-2 w-full border-0 text-text px-2 py-[6px] rounded-[6px] cursor-pointer text-left hover:bg-accent-soft ${idx === acIndex ? "bg-accent-soft" : "bg-transparent"}`}
               aria-selected={idx === acIndex ? "true" : "false"}
               onmousedown={(ev) => {
                 ev.preventDefault();
                 applyAutocompleteItem(cmdItem);
               }}
             >
-              <code class="inline-code small">{cmdItem.command}</code>
-              <span class="topic-ac-title">{cmdItem.description}</span>
+              <code class="inline-code text-xs">{cmdItem.command}</code>
+              <span class="flex-1 min-w-0 truncate text-[13px]">{cmdItem.description}</span>
             </button>
           {/each}
         {:else}
           {#each topicItems as t, idx (t.id)}
             {@const tone = resolveTopicTone(t.id)}
             {#if idx === firstArchivedTopicIndex}
-              <div class="topic-ac-divider small muted">
+              <div class="px-2 py-1 border-t border-border mt-0.5 text-xs text-text-soft">
                 Archived &amp; done (resurfaces on select)
               </div>
             {/if}
             <button
               type="button"
               role="option"
-              class="topic-ac-item"
-              class:active={idx === acIndex}
+              class={`flex items-center gap-2 w-full border-0 text-text px-2 py-[6px] rounded-[6px] cursor-pointer text-left hover:bg-accent-soft [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent ${idx === acIndex ? "bg-accent-soft" : "bg-transparent"}`}
               aria-selected={idx === acIndex ? "true" : "false"}
               data-topic-tone={tone >= 0 ? String(tone) : undefined}
               onmousedown={(ev) => {
@@ -920,8 +922,8 @@
               }}
             >
               <span class={topicDotClass(t.attention_state)}></span>
-              <code class="inline-code small">${t.slug}</code>
-              <span class="topic-ac-title">{t.title || ""}</span>
+              <code class="inline-code text-xs">${t.slug}</code>
+              <span class="flex-1 min-w-0 truncate text-[13px]">{t.title || ""}</span>
             </button>
           {/each}
         {/if}
@@ -929,10 +931,14 @@
     {/if}
 
     {#if actionsMenuOpen}
-      <div bind:this={actionsMenuEl} class="composer-actions-menu" role="menu">
+      <div
+        bind:this={actionsMenuEl}
+        class="relative flex flex-col gap-0.5 p-[6px] mb-[6px] rounded-[10px] border border-border-strong bg-surface shadow-[0_8px_24px_rgba(0,0,0,0.14)] self-start max-w-[280px]"
+        role="menu"
+      >
         <button
           type="button"
-          class="composer-action-item"
+          class="flex items-center gap-2 w-full text-left border-0 rounded-[6px] bg-transparent text-text px-[10px] py-[6px] text-[13px] cursor-pointer hover:bg-surface-alt"
           role="menuitem"
           onclick={() => {
             closeActionsMenu();
@@ -943,7 +949,7 @@
         </button>
         <button
           type="button"
-          class="composer-action-item"
+          class="flex items-center gap-2 w-full text-left border-0 rounded-[6px] bg-transparent text-text px-[10px] py-[6px] text-[13px] cursor-pointer hover:bg-surface-alt"
           role="menuitem"
           onclick={() => {
             closeActionsMenu();
@@ -955,7 +961,7 @@
         {#if sandboxEnabled}
           <button
             type="button"
-            class="composer-action-item"
+            class="flex items-center gap-2 w-full text-left border-0 rounded-[6px] bg-transparent text-text px-[10px] py-[6px] text-[13px] cursor-pointer hover:bg-surface-alt"
             role="menuitem"
             onclick={() => {
               sandboxMode = nextSandboxMode(sandboxMode);
@@ -968,7 +974,7 @@
         {#if canRecordVoice}
           <button
             type="button"
-            class="composer-action-item"
+            class="flex items-center gap-2 w-full text-left border-0 rounded-[6px] bg-transparent text-text px-[10px] py-[6px] text-[13px] cursor-pointer hover:bg-surface-alt"
             role="menuitem"
             onclick={() => {
               closeActionsMenu();
@@ -986,14 +992,14 @@
     {/if}
 
     {#if sandboxEnabled && sandboxMode !== "auto"}
-      <div class="sandbox-mode-chip">
+      <div class="inline-flex items-center gap-[6px] self-start mb-1">
         <Badge
           text={formatSandboxModeLabel(sandboxMode)}
           variant={sandboxMode === "force" ? "info" : "warn"}
         />
         <button
           type="button"
-          class="attach-chip-rm"
+          class="border-0 bg-transparent text-text-muted cursor-pointer px-0.5 py-0 text-[14px] leading-none"
           aria-label="Reset sandbox mode to Auto"
           onclick={() => {
             sandboxMode = "auto";
@@ -1005,7 +1011,7 @@
     {/if}
 
     {#if recording}
-      <div class="rec-chip">
+      <div class="inline-flex items-center gap-[6px] self-start mb-1">
         <Badge text={`● Recording ${recSeconds}s`} variant="danger" />
         <button type="button" class="btn btn-sm" onclick={() => stopVoiceRecording()}>
           Stop &amp; Attach
@@ -1014,13 +1020,13 @@
     {/if}
 
     {#if replyTarget}
-      <div class="reply-chip">
-        <span class="small muted">
+      <div class="flex items-center justify-between gap-2 px-[10px] py-1 rounded-[6px] bg-accent-soft border border-border">
+        <span class="text-xs text-text-soft">
           Replying to {replyTarget.label}: {replyTarget.preview}
         </span>
         <button
           type="button"
-          class="attach-chip-rm"
+          class="border-0 bg-transparent text-text-muted cursor-pointer px-0.5 py-0 text-[14px] leading-none"
           aria-label="Clear reply target"
           onclick={() => {
             replyTarget = null;
@@ -1032,20 +1038,24 @@
     {/if}
 
     {#if pendingFiles.length > 0}
-      <div class="composer-attachments">
+      <div class="flex flex-wrap gap-[6px]">
         {#each pendingFiles as f (f.id)}
           {@const isImg = Boolean(
             f.is_image || (f.mime_type && String(f.mime_type).startsWith("image/")),
           )}
           {@const previewURL = `${f.url || `/v1/assistant/files/${f.id}`}?inline=1`}
-          <span class="attach-chip mono small">
+          <span class="inline-flex items-center gap-[6px] px-2 py-[3px] rounded-full border border-border-strong bg-bg max-w-full min-w-0 font-mono text-xs">
             {#if isImg}
-              <img class="attach-chip-thumb" src={previewURL} alt={f.name || "image"} />
+              <img
+                class="w-5 h-5 object-cover rounded-[4px] border border-border flex-none"
+                src={previewURL}
+                alt={f.name || "image"}
+              />
             {/if}
-            <span>{f.name}</span>
+            <span class="truncate max-w-[220px]">{f.name}</span>
             <button
               type="button"
-              class="attach-chip-rm"
+              class="border-0 bg-transparent text-text-muted cursor-pointer px-0.5 py-0 text-[14px] leading-none"
               aria-label={`Remove ${f.name}`}
               onclick={() => {
                 pendingFiles = pendingFiles.filter((it) => it.id !== f.id);
@@ -1069,11 +1079,11 @@
       }}
     />
 
-    <div class="chat-composer-row">
+    <div class="flex flex-nowrap items-end gap-[6px] min-w-0">
       <button
         bind:this={attachBtnEl}
         type="button"
-        class="btn btn-sm chat-composer-icon-btn chat-composer-attach-btn"
+        class="btn btn-sm flex-none h-[38px] min-h-[38px] min-w-[38px] w-[38px] p-0 rounded-full whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10"
         disabled={isEventsFeed || uploading}
         title="Attach files, Vault notes, Sandbox mode, or Voice"
         aria-label="Attachments and tools"
@@ -1089,24 +1099,23 @@
 
       <button
         type="button"
-        class="btn btn-sm chat-composer-icon-btn loc-btn"
-        class:loc-btn-active={currentLocState.button.active}
+        class={`btn btn-sm flex-none h-[38px] min-h-[38px] min-w-[38px] px-[10px] rounded-full whitespace-nowrap max-w-[140px] overflow-hidden text-ellipsis max-[768px]:h-10 max-[768px]:min-h-10 max-[640px]:w-[38px] max-[640px]:min-w-[38px] max-[640px]:p-0${currentLocState.button.active ? " border-accent text-accent-text bg-accent-soft" : ""}`}
         disabled={isEventsFeed}
         title={currentLocState.button.title}
         aria-label="Location sharing"
         aria-pressed={currentLocState.button.active ? "true" : "false"}
         onclick={() => locCtrl.openLocationModal("")}
       >
-        <span class="loc-btn-icon">📍</span>
+        <span>📍</span>
         {#if currentLocState.cityLabel}
-          <span class="loc-btn-label">{currentLocState.cityLabel}</span>
+          <span class="max-[640px]:hidden">{currentLocState.cityLabel}</span>
         {/if}
       </button>
 
       <textarea
         bind:this={inputEl}
         bind:value={rawText}
-        class="chat-input"
+        class="flex-1 min-w-0 resize-none h-[38px] min-h-[38px] max-h-[128px] px-[14px] py-2 rounded-[20px] border border-[color-mix(in_srgb,var(--border-strong)_78%,transparent)] bg-bg text-text font-sans text-[14px] leading-[1.35] overflow-y-hidden transition-[border-color,box-shadow] duration-140 placeholder:text-text-soft placeholder:opacity-85 placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis max-[768px]:text-[16px] max-[768px]:h-10 max-[768px]:min-h-10"
         rows={1}
         disabled={isEventsFeed}
         title={isEventsFeed
@@ -1123,7 +1132,7 @@
       {#if showCompactCancel}
         <button
           type="button"
-          class="btn btn-sm btn-danger chat-composer-icon-btn"
+          class="btn btn-sm btn-danger flex-none h-[38px] min-h-[38px] min-w-[38px] px-[10px] rounded-full whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10"
           disabled={cancellingRun}
           title="Cancel active run"
           aria-label="Cancel active run"
@@ -1136,26 +1145,26 @@
       {#if showCancelPrimary}
         <button
           type="button"
-          class="btn btn-sm btn-danger chat-send-btn"
+          class="btn btn-sm btn-danger flex-none h-[38px] min-h-[38px] px-[15px] rounded-full font-semibold whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10 max-[480px]:w-10 max-[480px]:min-w-10 max-[480px]:p-0"
           disabled={cancellingRun || isEventsFeed}
           title="Cancel active run"
           aria-label="Cancel active run"
           onclick={() => void onCancelRun?.()}
         >
-          <SvgIcon paths={["M6 6h12v12H6z"]} className="chat-send-icon" />
-          <span class="chat-send-label">{cancellingRun ? "Stopping…" : "Stop"}</span>
+          <SvgIcon paths={["M6 6h12v12H6z"]} className="w-[15px] h-[15px] flex-none" />
+          <span class="max-[480px]:hidden">{cancellingRun ? "Stopping…" : "Stop"}</span>
         </button>
       {:else}
         <button
           type="button"
-          class="btn btn-sm btn-primary chat-send-btn"
+          class="btn btn-sm btn-primary flex-none h-[38px] min-h-[38px] px-[15px] rounded-full font-semibold whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10 max-[480px]:w-10 max-[480px]:min-w-10 max-[480px]:p-0"
           disabled={isEventsFeed}
           title="Send message"
           aria-label="Send message"
           onclick={() => void submitSend()}
         >
-          <SvgIcon paths={["M12 19V5", "M5 12l7-7 7 7"]} className="chat-send-icon" />
-          <span class="chat-send-label">Send</span>
+          <SvgIcon paths={["M12 19V5", "M5 12l7-7 7 7"]} className="w-[15px] h-[15px] flex-none" />
+          <span class="max-[480px]:hidden">Send</span>
         </button>
       {/if}
     </div>

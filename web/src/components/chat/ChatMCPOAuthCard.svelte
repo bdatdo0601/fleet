@@ -330,9 +330,14 @@
   }
 </script>
 
-<div class="gen-native-card" data-mcp-oauth-server={view.server}>
-  <div class="gen-mini-row">
-    <span class="mono">{view.server || "mcp"}</span>
+<div
+  class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+  data-mcp-oauth-server={view.server}
+>
+  <div
+    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+  >
+    <span class="font-mono text-xs">{view.server || "mcp"}</span>
     <Badge text={view.provider === "google" ? "Google OAuth" : "OAuth 2.0"} variant="info" />
     <Badge
       text={view.oauthDisabledReason ? "HTTP OAuth off" : view.authorized ? "Authorized" : "Not connected"}
@@ -341,14 +346,16 @@
   </div>
 
   {#if view.url}
-    <div class="small muted mono">{view.url}</div>
+    <div class="text-xs text-text-soft font-mono">{view.url}</div>
   {/if}
   {#if view.scopes.length > 0}
-    <div class="small muted">Scopes: {view.scopes.join(", ")}</div>
+    <div class="text-xs text-text-soft">Scopes: {view.scopes.join(", ")}</div>
   {/if}
 
-  <div class="gen-mini-row">
-    <div class="small muted mono">Redirect URI: {redirectURI}</div>
+  <div
+    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+  >
+    <div class="text-xs text-text-soft font-mono">Redirect URI: {redirectURI}</div>
     {#if isWebOrigin && !view.explicitRedirectURI}
       <select
         aria-label="OAuth redirect mode"
@@ -361,9 +368,11 @@
     {/if}
   </div>
 
-  <div class="small muted">{view.detailText}</div>
+  <div class="text-xs text-text-soft">{view.detailText}</div>
 
-  <div class="actions-row mt-1">
+  <div
+    class="flex flex-wrap items-center gap-1.5 mt-1 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere max-[480px]:[&>.btn]:flex-auto"
+  >
     <button
       type="button"
       class="btn btn-sm btn-primary"
@@ -412,7 +421,9 @@
   </div>
 
   {#if view.linkRowVisible}
-    <div class="actions-row mt-1">
+    <div
+      class="flex flex-wrap items-center gap-1.5 mt-1 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere max-[480px]:[&>.btn]:flex-auto"
+    >
       <a
         class={view.popupBlocked ? "btn btn-sm btn-primary" : "btn btn-sm"}
         href={view.authorizeURL || "#"}
@@ -425,13 +436,15 @@
   {/if}
 
   {#if view.manualBoxOpen}
-    <div class="stack-sm mt-1">
+    <div class="flex flex-col gap-1.5 min-w-0 mt-1">
       <input
         type="text"
         bind:value={pasteInput}
         placeholder="Paste redirected URL (http://127.0.0.1:.../oauth2callback?code=...) or code"
       />
-      <div class="actions-row">
+      <div
+        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere max-[480px]:[&>.btn]:flex-auto"
+      >
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -445,6 +458,6 @@
   {/if}
 
   {#if view.cliCommand}
-    <div class="small muted mono mt-1">CLI alternative: {view.cliCommand}</div>
+    <div class="text-xs text-text-soft font-mono mt-1">CLI alternative: {view.cliCommand}</div>
   {/if}
 </div>

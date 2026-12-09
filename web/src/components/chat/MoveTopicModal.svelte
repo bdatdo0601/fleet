@@ -36,7 +36,7 @@
   }
 </script>
 
-<form class="stack" onsubmit={submit}>
+<form class="flex flex-col gap-3 min-w-0" onsubmit={submit}>
   <Field label="Destination Topic">
     {#snippet children(id)}
       <select {id} bind:value={selectedTopicId}>
@@ -46,7 +46,7 @@
       </select>
     {/snippet}
   </Field>
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center gap-1.5 justify-end">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={moving}>Move</button>
   </div>

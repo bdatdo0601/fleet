@@ -65,9 +65,9 @@
   }
 </script>
 
-<form class="form-grid" onsubmit={handleSubmit}>
+<form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
   {#if capBadges.length > 0}
-    <div class="actions-row">
+    <div class="flex flex-wrap items-center gap-1.5">
       {#each capBadges as item (item.label)}
         <Badge text={item.text} variant={item.variant} title={item.title} />
       {/each}
@@ -97,12 +97,16 @@
     {/snippet}
   </Field>
 
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center justify-end gap-1.5">
     <button type="submit" class="btn btn-primary" disabled={sending}>Send Follow-Up</button>
   </div>
 
   {#if deliveredMsg}
-    <div class="alert-banner alert-ok">{deliveredMsg}</div>
+    <div
+      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-ok-bg text-ok-text"
+    >
+      {deliveredMsg}
+    </div>
   {/if}
   {#if errorVal}
     <CapErrorBanner error={errorVal} />

@@ -226,7 +226,7 @@
 </script>
 
 {#if !ov}
-  <div class="loading-box">Loading overview…</div>
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading overview…</div>
 {:else}
   {@const server = ov.server || {}}
   {@const agents = ov.agents || {}}
@@ -241,20 +241,23 @@
         : { text: `Curator ${curLabel}`, variant: (curator.enabled ? "ok" : "neutral") as BadgeVariant }}
   {@const nodeSummaryText = ov.nodes ? ` · ${ov.nodes.online || 0}/${ov.nodes.total || 0} nodes` : ""}
 
-  <header class="page-header">
+  <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
-      <h1 class="page-title">Fleet Overview</h1>
-      <p class="page-subtitle">
+      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Fleet Overview</h1>
+      <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
         Lighthouse {server.version ?? ""} ({server.commit ?? ""}) · up {formatDuration(server.uptime_seconds)}
       </p>
     </div>
   </header>
 
   {#if alerts.length > 0}
-    <section class="attention-strip" aria-label="Attention required">
+    <section
+      class="flex flex-col bg-surface border border-border-subtle border-l-[3.5px] border-l-warn-text rounded-[12px] shadow-card mb-4 overflow-hidden"
+      aria-label="Attention required"
+    >
       {#each alerts as alert (alert.label + alert.hash + alert.text)}
-        <div class="attention-row">
-          <div class="attention-row-text">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-[9px] border-b border-border-subtle text-[13px] last:border-b-0">
+          <div class="flex flex-wrap items-center gap-2 min-w-0 flex-auto">
             <Badge text={alert.label} variant={alert.variant} />
             <span>{alert.text}</span>
           </div>
@@ -266,30 +269,36 @@
     </section>
   {/if}
 
-  <Section title="Fleet Status" className="ui-section">
-    <div class="cards-grid">
-      <a href="#agents" class="card card-clickable card-link">
-        <div class="card-header">
-          <h3 class="card-title">AI Agents</h3>
+  <Section title="Fleet Status">
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(230px,100%),1fr))] gap-3 [&>*]:min-w-0">
+      <a
+        href="#agents"
+        class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+          <h3 class="m-0 text-[14px] font-semibold text-text">AI Agents</h3>
           {#if (agents.waiting || 0) > 0}
             <Badge text={`${agents.waiting} waiting`} variant="warn" />
           {:else}
             <Badge text={`${agents.closed || 0} closed`} variant="neutral" />
           {/if}
         </div>
-        <div class="stat-value">{agents.live ?? 0} live</div>
-        <div class="stat-sub">
+        <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{agents.live ?? 0} live</div>
+        <div class="mt-1.5 text-[12px] text-text-soft">
           {agents.working ?? 0} working · {agents.waiting ?? 0} waiting · {agents.idle ?? 0} idle{nodeSummaryText}
         </div>
       </a>
 
-      <a href="#memory" class="card card-clickable card-link">
-        <div class="card-header">
-          <h3 class="card-title">Shared Memory</h3>
+      <a
+        href="#memory"
+        class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+          <h3 class="m-0 text-[14px] font-semibold text-text">Shared Memory</h3>
           <Badge text={curBadge.text} variant={curBadge.variant} />
         </div>
-        <div class="stat-value">{memory.active ?? 0} active</div>
-        <div class="stat-sub">
+        <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{memory.active ?? 0} active</div>
+        <div class="mt-1.5 text-[12px] text-text-soft">
           {memory.always_count ?? 0} always · {memory.searchable_count ?? 0} searchable · Curator: {curLabel}{curator.pending_jobs ? ` (${curator.pending_jobs} queued)` : ""}
         </div>
       </a>
@@ -297,9 +306,12 @@
       {#if appStore.isAdmin && ov.devices}
         {@const devices = ov.devices}
         {@const devWarn = (devices.expiring_soon || 0) + (devices.outdated || 0)}
-        <a href="#devices" class="card card-clickable card-link">
-          <div class="card-header">
-            <h3 class="card-title">Devices</h3>
+        <a
+          href="#devices"
+          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Devices</h3>
             {#if devWarn > 0}
               <Badge text={`${devWarn} attention`} variant="warn" />
             {:else if (devices.revoked || 0) > 0}
@@ -308,8 +320,8 @@
               <Badge text="healthy" variant="ok" />
             {/if}
           </div>
-          <div class="stat-value">{devices.active ?? 0} active</div>
-          <div class="stat-sub">
+          <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{devices.active ?? 0} active</div>
+          <div class="mt-1.5 text-[12px] text-text-soft">
             {devices.admins ?? 0} admin · {devices.managed ?? 0} managed · {devices.mobiles ?? 0} mobile
           </div>
         </a>
@@ -324,32 +336,38 @@
           : slk.configured
             ? "Disabled"
             : "Not set"}
-        <a href="#slacker" class="card card-clickable card-link">
-          <div class="card-header">
-            <h3 class="card-title">Slacker</h3>
+        <a
+          href="#slacker"
+          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Slacker</h3>
             <Badge
               text={slkLabel}
               variant={slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"}
             />
           </div>
-          <div class="stat-value">{slkLabel}</div>
-          <div class="stat-sub">{slk.accounts || 0} acct · {slk.channels || 0} ch</div>
+          <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{slkLabel}</div>
+          <div class="mt-1.5 text-[12px] text-text-soft">{slk.accounts || 0} acct · {slk.channels || 0} ch</div>
         </a>
       {/if}
 
       {#if appStore.isAdmin && ov.ca}
         {@const host = ov.settings?.lighthouse_host || server.lighthouse_ip || ""}
         {@const port = ov.settings?.lighthouse_port || "443"}
-        <a href="#system" class="card card-clickable card-link">
-          <div class="card-header">
-            <h3 class="card-title">Lighthouse &amp; PKI</h3>
+        <a
+          href="#system"
+          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Lighthouse &amp; PKI</h3>
             <Badge
               text={ov.ddns?.configured ? "DDNS on" : "DDNS off"}
               variant={ov.ddns?.configured ? "ok" : "neutral"}
             />
           </div>
-          <div class="stat-value">CA {ov.ca.ca_id ?? ""}</div>
-          <div class="stat-sub">{host}:{port} · expires {shortDate(ov.ca.not_after)}</div>
+          <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">CA {ov.ca.ca_id ?? ""}</div>
+          <div class="mt-1.5 text-[12px] text-text-soft">{host}:{port} · expires {shortDate(ov.ca.not_after)}</div>
         </a>
       {/if}
     </div>
@@ -358,37 +376,36 @@
   <Section
     title="Harness Usage & Quotas"
     subtitle="Claude statusLine · Codex app-server · Antigravity"
-    className="ui-section"
   >
     <UsageCard {usageList} omitHeader={true} />
   </Section>
 
   {#snippet recentCard()}
-    <article class="card">
-      <div class="card-header">
-        <h3 class="card-title">Recent Sessions</h3>
-        <a href="#agents" class="small">Open Sessions</a>
+    <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+        <h3 class="m-0 text-[14px] font-semibold text-text">Recent Sessions</h3>
+        <a href="#agents" class="text-[12px]">Open Sessions</a>
       </div>
       {#if recentSessions.length === 0}
-        <div class="muted small">No live sessions active right now.</div>
+        <div class="text-text-soft text-[12px]">No live sessions active right now.</div>
       {:else}
         {#each recentSessions.slice(0, 6) as s (s.session_id)}
           {@const snippet = getSessionSnippet(s)}
           <button
             type="button"
-            class="message-card row-clickable w-full text-left cursor-pointer"
+            class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0 w-full text-left cursor-pointer"
             onclick={() => inspectAgent(s.session_id)}
           >
-            <div class="message-meta">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-text-soft mb-1.5">
               <span>
-                <strong>{s.name || s.session_id}</strong> · <span class="mono">{s.device}/{s.harness}:{s.backend || "rex"}</span>
+                <strong>{s.name || s.session_id}</strong> · <span class="font-mono text-[12px]">{s.device}/{s.harness}:{s.backend || "rex"}</span>
               </span>
               <span>
                 <Badge text={s.state} variant={sessionBadgeVariant(s.state)} /> {relTime(s.updated_at)}
               </span>
             </div>
             {#if snippet}
-              <div class="message-body small">{snippet}</div>
+              <div class="whitespace-pre-wrap break-words text-[12px]">{snippet}</div>
             {/if}
           </button>
         {/each}
@@ -396,7 +413,7 @@
     </article>
   {/snippet}
 
-  <Section title="Live Activity" className="ui-section">
+  <Section title="Live Activity">
     {#snippet actions()}
       {#if waiting.length === 0}
         <Badge text="No agents waiting" variant="ok" />
@@ -404,30 +421,30 @@
     {/snippet}
 
     {#if waiting.length > 0}
-      <div class="split-grid">
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Waiting Agents</h3>
-            <a href="#agents/waiting" class="small">Open board</a>
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Waiting Agents</h3>
+            <a href="#agents/waiting" class="text-[12px]">Open board</a>
           </div>
           {#each waiting.slice(0, 6) as ag (ag.session_id)}
             {@const pending = ag.pending_action || {}}
             {@const detail = [pending.tool, pending.detail].filter(Boolean).join(": ")}
             {@const waitText = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : ""}
-            <div class="message-card">
-              <div class="message-meta">
+            <div class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0">
+              <div class="flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-text-soft mb-1.5">
                 <span>
-                  <strong>{ag.name || ag.session_id}</strong> · <span class="mono">{ag.device}/{ag.harness}</span>
+                  <strong>{ag.name || ag.session_id}</strong> · <span class="font-mono text-[12px]">{ag.device}/{ag.harness}</span>
                 </span>
                 <Badge text={`${ag.state}${waitText ? ` (${waitText})` : ""}`} variant="warn" />
               </div>
               {#if detail}
-                <div class="small mono mb-2">{detail}</div>
+                <div class="text-[12px] font-mono mb-2">{detail}</div>
               {/if}
               {#if ag.title}
-                <div class="small muted mb-2">{ag.title}</div>
+                <div class="text-[12px] text-text-soft mb-2">{ag.title}</div>
               {/if}
-              <div class="actions-row">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" class="btn btn-sm" onclick={() => inspectAgent(ag.session_id)}>
                   Inspect
                 </button>

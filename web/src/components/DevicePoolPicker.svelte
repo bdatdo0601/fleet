@@ -32,18 +32,18 @@
   }
 </script>
 
-<div class="chips-row">
+<div class="flex flex-wrap items-center gap-1.5">
   {#each pool as devName (devName)}
     {@const active = currentSelected.includes(devName)}
     <button
       type="button"
-      class={`chip${active ? " active" : ""}`}
+      class={`cursor-pointer rounded-full border px-3 py-[5px] text-xs font-medium transition-[background-color,border-color,color,box-shadow] duration-150 ${active ? "border-accent bg-accent text-accent-fg shadow-btn" : "border-border-subtle bg-surface text-text-muted hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:bg-surface-alt hover:text-text"}`}
       onclick={() => toggleDevice(devName)}
     >
       {labelForDevice(devName)}
     </button>
   {/each}
   {#if currentSelected.length === 0}
-    <span class="small muted">{formatDefaultPoolHint(defaultDevices)}</span>
+    <span class="text-xs text-text-soft">{formatDefaultPoolHint(defaultDevices)}</span>
   {/if}
 </div>

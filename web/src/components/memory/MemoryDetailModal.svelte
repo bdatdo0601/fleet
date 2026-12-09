@@ -230,24 +230,32 @@
 </script>
 
 {#if loading}
-  <div class="loading-box">Loading memory…</div>
+  <div
+    class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+  >
+    Loading memory…
+  </div>
 {:else if loadError && !entry}
-  <div class="alert-banner alert-danger">{loadError}</div>
+  <div
+    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text"
+  >
+    {loadError}
+  </div>
 {:else if entry}
-  <div class="form-grid">
-    <form class="form-grid" onsubmit={handleSave}>
-      <div class="actions-row flex-between">
-        <div class="actions-row">
+  <div class="grid gap-3 min-w-0">
+    <form class="grid gap-3 min-w-0" onsubmit={handleSave}>
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
           <Badge text={`rev ${entry.revision}`} variant="info" />
           <Badge text={`source: ${entry.source}`} variant="neutral" />
           {#if entry.device}
             <Badge text={entry.device} variant="neutral" />
           {/if}
         </div>
-        <span class="small muted">{`Updated ${relTime(entry.updated_at)}`}</span>
+        <span class="text-xs text-text-soft">{`Updated ${relTime(entry.updated_at)}`}</span>
       </div>
 
-      <div class="form-row-2">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
         <Field label="Kind">
           {#snippet children(controlId)}
             <select id={controlId} bind:value={kind}>
@@ -269,7 +277,7 @@
         </Field>
       </div>
 
-      <div class="form-row-2">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
         <Field label="Status">
           {#snippet children(controlId)}
             <select id={controlId} bind:value={status}>
@@ -299,19 +307,27 @@
         {/snippet}
       </Field>
 
-      <div class="actions-row">
-        <label class="checkbox-row">
-          <input type="checkbox" bind:checked={locked} />
+      <div class="flex flex-wrap items-center gap-1.5">
+        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+          <input
+            type="checkbox"
+            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+            bind:checked={locked}
+          />
           Locked
         </label>
-        <label class="checkbox-row">
-          <input type="checkbox" bind:checked={enqueueCurate} />
+        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+          <input
+            type="checkbox"
+            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+            bind:checked={enqueueCurate}
+          />
           Enqueue curate
         </label>
       </div>
 
-      <div class="actions-row flex-between">
-        <div class="actions-row">
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
           <button type="button" class="btn btn-sm" onclick={() => (showPromote = !showPromote)}>
             Promote…
           </button>
@@ -328,10 +344,12 @@
       </div>
     </form>
 
-    <div class={showPromote ? "card mt-2" : "card hidden mt-2"}>
-      <div class="form-grid">
-        <h3 class="card-title m-0">Promote / Copy Entry</h3>
-        <div class="form-row-2">
+    <div
+      class={`${showPromote ? "" : "hidden "}bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-2`}
+    >
+      <div class="grid gap-3 min-w-0">
+        <h3 class="m-0 text-[14px] font-semibold text-text">Promote / Copy Entry</h3>
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
           <Field label="To Scope">
             {#snippet children(controlId)}
               <input id={controlId} type="text" bind:value={toScope} />
@@ -353,12 +371,16 @@
           {/snippet}
         </Field>
 
-        <label class="checkbox-row">
-          <input type="checkbox" bind:checked={toLock} />
+        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+          <input
+            type="checkbox"
+            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+            bind:checked={toLock}
+          />
           Lock destination
         </label>
 
-        <div class="actions-row flex-end">
+        <div class="flex flex-wrap items-center justify-end gap-1.5">
           <button type="button" class="btn btn-sm" onclick={() => (showPromote = false)}>Hide</button>
           <button type="button" class="btn btn-sm btn-primary" disabled={promoting} onclick={handlePromote}>
             Promote
@@ -367,16 +389,18 @@
       </div>
     </div>
 
-    <div class="card mt-3">
-      <h3 class="card-title mb-2">{`Revision History (${history.length})`}</h3>
+    <div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-3">
+      <h3 class="mt-0 mb-2 text-[14px] font-semibold text-text">{`Revision History (${history.length})`}</h3>
       {#each history as r (r.revision)}
-        <details class="details-box mt-2">
-          <summary>
+        <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 mt-2">
+          <summary class="cursor-pointer font-semibold text-[13px] text-text">
             {`r${r.revision} · ${r.status} · ${r.source} · ${relTime(r.created_at)} · ${r.reason}`}
           </summary>
-          <div class="mt-2 form-grid">
-            <pre class="code-block">{r.body}</pre>
-            <div class="actions-row flex-end">
+          <div class="mt-2 grid gap-3 min-w-0">
+            <pre
+              class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0"
+            >{r.body}</pre>
+            <div class="flex flex-wrap items-center justify-end gap-1.5">
               <button type="button" class="btn btn-sm" onclick={() => handleRevert(r)}>
                 {`Revert to r${r.revision}`}
               </button>

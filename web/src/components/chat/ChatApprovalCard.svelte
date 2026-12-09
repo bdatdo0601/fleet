@@ -269,29 +269,35 @@
 </script>
 
 {#if isElicitation}
-  <div class="approval-card approval-card-escalation">
-    <div class="approval-head">
+  <div
+    class="mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_18%,var(--surface))] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+  >
+    <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge
         text={String(elicArgs.server_name || approval.mcp_server || 'mcp')}
         variant="info"
       />
       <Badge text={String(elicArgs.remote_tool || "confirm")} variant="warn" />
-      <strong>{elicArgs.title || approval.summary || "Confirm MCP action"}</strong>
+      <strong class="flex-1 min-w-0 wrap-anywhere break-words leading-[1.35]">
+        {elicArgs.title || approval.summary || "Confirm MCP action"}
+      </strong>
     </div>
     {#if elicArgs.message}
-      <div class="small approval-meta">
+      <div class="text-xs min-w-0 wrap-anywhere break-words leading-[1.4]">
         <ChatMarkdown content={String(elicArgs.message)} />
       </div>
     {/if}
     {#if !isPending}
-      <div class="approval-status">
+      <div class="self-start">
         <Badge
           text={statusStr}
           variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
         />
       </div>
     {:else}
-      <div class="actions-row">
+      <div
+        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
+      >
         {#each elicitationOptions as opt}
           <button
             type="button"
@@ -306,21 +312,29 @@
     {/if}
   </div>
 {:else if isEscalation}
-  <div class="approval-card approval-card-escalation">
-    <div class="approval-head">
+  <div
+    class="mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_18%,var(--surface))] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+  >
+    <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge text="frontier" variant="warn" />
-      <strong>{approval.summary || `Use ${shortFrontier} for this request?`}</strong>
+      <strong class="flex-1 min-w-0 wrap-anywhere break-words leading-[1.35]">
+        {approval.summary || `Use ${shortFrontier} for this request?`}
+      </strong>
     </div>
-    <div class="small muted approval-meta">{escalationMeta}</div>
+    <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
+      {escalationMeta}
+    </div>
     {#if !isPending}
-      <div class="approval-status">
+      <div class="self-start">
         <Badge
           text={statusStr}
           variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
         />
       </div>
     {:else}
-      <div class="actions-row">
+      <div
+        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
+      >
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -349,24 +363,34 @@
     {/if}
   </div>
 {:else}
-  <div class="approval-card">
-    <div class="approval-head">
+  <div
+    class="mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] border-l-warn-text bg-[color-mix(in_srgb,var(--warn-bg)_18%,var(--surface))] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+  >
+    <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge text={approval.risk_level || "approval"} variant="warn" />
-      <strong>{approval.summary || approval.tool_name || "Approval"}</strong>
+      <strong class="flex-1 min-w-0 wrap-anywhere break-words leading-[1.35]">
+        {approval.summary || approval.tool_name || "Approval"}
+      </strong>
     </div>
     {#if hostMetaLine}
-      <div class="small muted approval-meta">{hostMetaLine}</div>
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
+        {hostMetaLine}
+      </div>
     {/if}
-    <pre class="code-block small approval-args"><code>{formattedArgs}</code></pre>
+    <pre
+      class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-auto min-w-0 max-w-full w-full max-h-[220px] m-0 [&_code]:wrap-anywhere [&_code]:break-words"
+    ><code>{formattedArgs}</code></pre>
     {#if !isPending}
-      <div class="approval-status">
+      <div class="self-start">
         <Badge
           text={statusStr}
           variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
         />
       </div>
     {:else if approval.risk_level === "hitl_policy"}
-      <div class="actions-row">
+      <div
+        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
+      >
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -385,7 +409,9 @@
         </button>
       </div>
     {:else if isOnceOnly}
-      <div class="actions-row">
+      <div
+        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
+      >
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -404,7 +430,9 @@
         </button>
       </div>
     {:else}
-      <div class="actions-row">
+      <div
+        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
+      >
         <button
           type="button"
           class="btn btn-sm btn-primary"

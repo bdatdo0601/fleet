@@ -1209,17 +1209,19 @@
 
 {#snippet attachBox(linkInfo: ResolvedSessionDeepLink)}
   {@const rex = linkInfo.rexTarget}
-  <div class="session-attach-box">
-    <div class="small muted">{linkInfo.hint}</div>
+  <div class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0">
+    <div class="text-xs text-text-soft">{linkInfo.hint}</div>
     {#if rex}
-      <div class="mono small mt-1">
+      <div class="font-mono text-xs mt-1">
         {hostPrefixForPlatform(linkInfo.platform)}: {rex.host || "-"}{rex.session
           ? ` · session: ${rex.session}`
           : ""}{rex.block ? ` · block: ${rex.block}` : ""}
       </div>
     {/if}
-    <pre class="code-block small mt-1">{linkInfo.copyText}</pre>
-    <div class="actions-row mt-1">
+    <pre
+      class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-[10px] whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0 mt-1"
+    >{linkInfo.copyText}</pre>
+    <div class="flex flex-wrap items-center gap-[6px] mt-1">
       {#if linkInfo.appUrl}
         <a
           href={linkInfo.appUrl}
@@ -1276,18 +1278,17 @@
   )}
 
   <article
-    class="session-drawer-card"
-    class:session-drawer-card-waiting={isWait}
+    class={`border rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[5px] min-w-0 ${isWait ? "border-warn" : "border-border-subtle"}`}
     data-session-id={sid}
   >
-    <div class="topic-card-head">
+    <div class="flex items-center gap-[6px] min-w-0">
       <span class={sessionStatusDotClass(ag)}></span>
-      <strong class="topic-card-title">{ag.name || ag.title || sid}</strong>
+      <strong class="flex-1 min-w-0 font-semibold text-[13px] truncate">{ag.name || ag.title || sid}</strong>
       <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" />
-      <span class="small muted topic-card-time">{sessionMetaAgeText(ag)}</span>
+      <span class="flex-none text-[11px] text-text-soft">{sessionMetaAgeText(ag)}</span>
     </div>
 
-    <div class="topic-card-meta small muted mono">
+    <div class="text-xs text-text-soft font-mono">
       <span>{[ag.device, repoLabel, ag.git_diff_stat].filter(Boolean).join(" · ")}</span>
       {#if isWait}
         <span> · <Badge text={stBadge.label} variant={stBadge.variant} /></span>
@@ -1295,10 +1296,10 @@
     </div>
 
     {#if preview}
-      <div class="session-drawer-preview small">{preview}</div>
+      <div class="text-text line-clamp-2 break-words text-xs">{preview}</div>
     {/if}
 
-    <div class="actions-row session-card-actions">
+    <div class="flex flex-wrap items-center gap-[5px] max-[768px]:[&_.btn]:min-h-[38px]">
       {#if remoteApproveOK && ag.state === "waiting_permission"}
         <button
           type="button"
@@ -1374,8 +1375,8 @@
         {:else}
           <button
             type="button"
-            class="btn btn-sm"
-            class:active={attachOpen}
+            class={`btn btn-sm${attachOpen ? " border-accent text-accent-text bg-accent-soft" : ""}`}
+            aria-expanded={attachOpen}
             title={linkInfo.hint}
             onclick={(ev) => {
               ev.stopPropagation();
@@ -1389,8 +1390,8 @@
 
       <button
         type="button"
-        class="btn btn-sm"
-        class:active={detailsOpen}
+        class={`btn btn-sm${detailsOpen ? " border-accent text-accent-text bg-accent-soft" : ""}`}
+        aria-expanded={detailsOpen}
         onclick={(ev) => {
           ev.stopPropagation();
           void toggleDetailsBox(sid);
@@ -1402,16 +1403,16 @@
 
     {#if remoteApproveOK && ag.state === "waiting_question"}
       <form
-        class="session-reply-form session-answer-form"
+        class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0"
         onsubmit={(ev) => {
           ev.preventDefault();
           void submitQuestionAnswer(ag);
         }}
       >
-        <div class="session-reply-row">
+        <div class="flex flex-col items-stretch gap-[6px] w-full min-w-0">
           <textarea
             rows={2}
-            class="session-reply-input"
+            class="w-full min-w-0 min-h-[54px] max-h-[140px] px-[11px] py-2 font-sans text-[13px] leading-[1.45] rounded-[9px] resize-y overflow-y-auto box-border max-[768px]:text-[16px] max-[768px]:leading-[1.4] max-[768px]:min-h-[62px] max-[768px]:px-3 max-[768px]:py-[10px]"
             value={draftByID[sid] || ""}
             disabled={replyBusy}
             placeholder="Type answer…"
@@ -1425,30 +1426,30 @@
             }}
             onkeydown={(ev) => handleComposerKeydown(ev, () => submitQuestionAnswer(ag))}
           ></textarea>
-          <div class="session-reply-actions">
+          <div class="flex items-center justify-between gap-2 min-w-0">
             <button
               type="submit"
-              class="btn btn-sm btn-primary session-reply-send"
+              class="btn btn-sm btn-primary flex-none ml-auto min-h-[30px] px-3 py-[5px] max-[768px]:min-h-10 max-[768px]:px-4 max-[768px]:py-2 max-[768px]:text-[13.5px]"
               disabled={replyBusy}
             >
               Send
             </button>
           </div>
         </div>
-        <div class="session-reply-err"></div>
+        <div></div>
       </form>
     {:else if !isWait && fuHint.canReply}
       <form
-        class="session-reply-form"
+        class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0"
         onsubmit={(ev) => {
           ev.preventDefault();
           void submitFollowUp(ag);
         }}
       >
-        <div class="session-reply-row">
+        <div class="flex flex-col items-stretch gap-[6px] w-full min-w-0">
           <textarea
             rows={2}
-            class="session-reply-input"
+            class="w-full min-w-0 min-h-[54px] max-h-[140px] px-[11px] py-2 font-sans text-[13px] leading-[1.45] rounded-[9px] resize-y overflow-y-auto box-border max-[768px]:text-[16px] max-[768px]:leading-[1.4] max-[768px]:min-h-[62px] max-[768px]:px-3 max-[768px]:py-[10px]"
             value={draftByID[sid] || ""}
             disabled={replyBusy}
             placeholder="Reply to session…"
@@ -1462,22 +1463,22 @@
             }}
             onkeydown={(ev) => handleComposerKeydown(ev, () => submitFollowUp(ag))}
           ></textarea>
-          <div class="session-reply-actions">
+          <div class="flex items-center justify-between gap-2 min-w-0">
             {#if fuHint.modeLabel}
-              <span class="session-reply-hint small muted" title={fuHint.modeLabel}>
+              <span class="min-w-0 truncate text-[11px] text-text-soft" title={fuHint.modeLabel}>
                 {fuHint.modeLabel}
               </span>
             {/if}
             <button
               type="submit"
-              class="btn btn-sm btn-primary session-reply-send"
+              class="btn btn-sm btn-primary flex-none ml-auto min-h-[30px] px-3 py-[5px] max-[768px]:min-h-10 max-[768px]:px-4 max-[768px]:py-2 max-[768px]:text-[13.5px]"
               disabled={replyBusy}
             >
               Send
             </button>
           </div>
         </div>
-        <div class="session-reply-err">
+        <div>
           {#if replyErr}
             <CapErrorBanner error={replyErr} />
           {/if}
@@ -1494,18 +1495,18 @@
       {@const artLoading = Boolean(artifactLoadingByID[sid])}
       {@const artErr = artifactErrorByID[sid]}
       {@const artEntry = artifactPreviewByID[sid]}
-      <div class="session-details-box">
+      <div class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0">
         {#if !isClosed && (linkInfo.rexTarget || linkInfo.kind === "terminal")}
           {@render attachBox(linkInfo)}
         {/if}
 
         {#if lastText}
-          <div class="session-details-md mt-1">
+          <div class="min-w-0 max-w-full px-[11px] py-[9px] rounded-[8px] border border-border-subtle bg-surface text-[13px] leading-[1.5] wrap-anywhere [&_.chat-h1]:text-[15px] [&_.chat-h2]:text-[14px] [&_.chat-h3]:text-[13px] [&_.chat-h4]:text-[13px] [&_.chat-h5]:text-[13px] [&_.chat-h6]:text-[13px] [&_.chat-code-wrap_.code-block]:text-[11.5px] [&_.chat-code-wrap_.code-block]:px-[10px] [&_.chat-code-wrap_.code-block]:py-2 max-[768px]:px-3 max-[768px]:py-[10px] max-[768px]:text-[13.5px] max-[768px]:leading-[1.55] mt-1">
             <ChatMarkdown content={lastText} />
           </div>
         {/if}
 
-        <div class="actions-row mt-1">
+        <div class="flex flex-wrap items-center gap-[6px] mt-1">
           <button
             type="button"
             class="btn btn-sm"
@@ -1551,16 +1552,18 @@
 
         <div class="mt-1">
           {#if artLoading}
-            <div class="small muted">Reading from node…</div>
+            <div class="text-xs text-text-soft">Reading from node…</div>
           {:else if artErr}
             <CapErrorBanner error={artErr} />
           {:else if artEntry}
             {#if artEntry.kind === "markdown"}
-              <div class="session-details-md">
+              <div class="min-w-0 max-w-full px-[11px] py-[9px] rounded-[8px] border border-border-subtle bg-surface text-[13px] leading-[1.5] wrap-anywhere [&_.chat-h1]:text-[15px] [&_.chat-h2]:text-[14px] [&_.chat-h3]:text-[13px] [&_.chat-h4]:text-[13px] [&_.chat-h5]:text-[13px] [&_.chat-h6]:text-[13px] [&_.chat-code-wrap_.code-block]:text-[11.5px] [&_.chat-code-wrap_.code-block]:px-[10px] [&_.chat-code-wrap_.code-block]:py-2 max-[768px]:px-3 max-[768px]:py-[10px] max-[768px]:text-[13.5px] max-[768px]:leading-[1.55]">
                 <ChatMarkdown content={artEntry.text} />
               </div>
             {:else}
-              <pre class="code-block small">{artEntry.text}</pre>
+              <pre
+                class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-[10px] whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0"
+              >{artEntry.text}</pre>
             {/if}
           {/if}
         </div>
@@ -1569,17 +1572,20 @@
   </article>
 {/snippet}
 
-<div class="sessions-drawer-pane" class:hidden={!active}>
-  <div class="sessions-spawn-host" class:hidden={!spawnOpen}>
+<div class={active ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
+  <div class={spawnOpen ? "px-3 py-[10px] border-b border-border bg-surface-alt max-h-[68%] overflow-y-auto" : "hidden"}>
     {#if spawnOpen}
       {#if spawnMetaLoading && !spawnMeta}
-        <div class="small muted">Loading devices and repos…</div>
+        <div class="text-xs text-text-soft">Loading devices and repos…</div>
       {:else if spawnMetaError && !spawnMeta}
         <CapErrorBanner error={spawnMetaError} />
       {:else if spawnMeta}
-        <form class="sessions-spawn-card form-grid" onsubmit={(ev) => void handleSpawnSubmit(ev)}>
-          <div class="actions-row flex-between">
-            <strong class="small">Quick Spawn</strong>
+        <form
+          class="grid min-w-0 bg-surface border border-border-subtle rounded-[12px] px-3 py-[11px] gap-[10px] shadow-card"
+          onsubmit={(ev) => void handleSpawnSubmit(ev)}
+        >
+          <div class="flex flex-wrap items-center justify-between gap-[6px]">
+            <strong class="text-xs">Quick Spawn</strong>
             <button
               type="button"
               class="btn btn-sm btn-ghost"
@@ -1589,22 +1595,23 @@
             </button>
           </div>
 
-          <div class="spawn-section">
-            <div class="spawn-section-head">
-              <span class="spawn-label">MACHINE</span>
-              <span class="spawn-scope-tag">{spawnOnlineCount}/{spawnDevices.length} online</span>
+          <div class="flex flex-col gap-[5px] min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10.5px] font-bold tracking-[0.05em] text-text-soft">MACHINE</span>
+              <span class="text-[11px] text-text-muted font-mono">{spawnOnlineCount}/{spawnDevices.length} online</span>
             </div>
-            <div class="spawn-device-strip">
+            <div class="flex flex-nowrap gap-[6px] overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden pb-px">
               {#if spawnAutoAllowed}
                 {@const poolCount = spawnDefaultDevices.length || spawnDevices.length}
                 <button
                   type="button"
-                  class="spawn-device-chip"
-                  class:active={selectedDevice === ""}
+                  class={`inline-flex items-center gap-[6px] flex-none whitespace-nowrap px-[10px] py-[5px] rounded-[8px] border [font:inherit] text-xs cursor-pointer transition-[background-color,border-color,color] duration-140 max-[768px]:min-h-9 ${selectedDevice === "" ? "bg-accent-soft border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] text-text font-semibold" : "border-border-subtle bg-bg text-text-muted font-medium hover:bg-surface-alt hover:border-border-strong hover:text-text"}`}
                   onclick={() => selectDevice("")}
                 >
                   <span>Auto</span>
-                  <span class="spawn-device-count">{poolCount}</span>
+                  <span class={`text-[11px] font-mono ${selectedDevice === "" ? "text-accent-text" : "text-text-soft"}`}>
+                    {poolCount}
+                  </span>
                 </button>
               {/if}
               {#each spawnDevices as dev}
@@ -1613,54 +1620,68 @@
                 {@const online = Boolean(node?.online)}
                 <button
                   type="button"
-                  class="spawn-device-chip"
-                  class:active={selectedDevice === dev}
+                  class={`inline-flex items-center gap-[6px] flex-none whitespace-nowrap px-[10px] py-[5px] rounded-[8px] border [font:inherit] text-xs cursor-pointer transition-[background-color,border-color,color] duration-140 max-[768px]:min-h-9 ${selectedDevice === dev ? "bg-accent-soft border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] text-text font-semibold" : "border-border-subtle bg-bg text-text-muted font-medium hover:bg-surface-alt hover:border-border-strong hover:text-text"}`}
                   onclick={() => selectDevice(dev)}
                 >
-                  <span class={`spawn-device-dot ${online ? "online" : "offline"}`}></span>
+                  <span class={`w-[7px] h-[7px] rounded-full flex-none ${online ? "bg-ok" : "bg-text-soft"}`}></span>
                   <span>{dev}</span>
-                  <span class="spawn-device-count">{count}</span>
+                  <span class={`text-[11px] font-mono ${selectedDevice === dev ? "text-accent-text" : "text-text-soft"}`}>
+                    {count}
+                  </span>
                 </button>
               {/each}
             </div>
           </div>
 
-          <div class="spawn-section">
-            <div class="spawn-section-head">
-              <span class="spawn-label">DIRECTORY</span>
-              <span class="spawn-scope-tag">
+          <div class="flex flex-col gap-[5px] min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10.5px] font-bold tracking-[0.05em] text-text-soft">DIRECTORY</span>
+              <span class="text-[11px] text-text-muted font-mono">
                 {selectedDevice ? `on ${selectedDevice}` : "auto pool"}
               </span>
             </div>
-            <div class="spawn-repo-list" class:hidden={spawnRepoSuggestions.length === 0}>
+            <div
+              class={spawnRepoSuggestions.length === 0
+                ? "hidden"
+                : "grid grid-cols-[repeat(auto-fill,minmax(145px,1fr))] gap-[6px] max-h-[156px] overflow-y-auto"}
+            >
               {#each spawnRepoSuggestions.slice(0, 8) as s (s.value)}
+                {@const repoActive = repoValue.trim() === s.value}
                 <button
                   type="button"
-                  class="spawn-repo-item"
-                  class:active={repoValue.trim() === s.value}
+                  class={`flex flex-col items-start gap-0.5 min-w-0 px-[9px] py-[6px] rounded-[8px] border text-text [font:inherit] text-left cursor-pointer transition-[background-color,border-color] duration-140 max-[768px]:min-h-9 ${repoActive ? "bg-accent-soft border-accent" : "border-border-subtle bg-bg hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))]"}`}
                   title={s.detail}
                   onclick={() => selectRepoSuggestion(s.value)}
                 >
-                  <span class="spawn-repo-meta">
-                    <span class="spawn-repo-name">{s.name}</span>
+                  <span class="flex items-center justify-between gap-[6px] w-full min-w-0">
+                    <span class={`text-[12.5px] font-semibold truncate ${repoActive ? "text-accent-text" : "text-text"}`}>
+                      {s.name}
+                    </span>
                     {#if !selectedDevice && s.devices.length > 0}
-                      <span class="spawn-repo-host">{s.devices.join(", ")}</span>
+                      <span class="text-[10.5px] font-mono text-text-soft flex-[0_1_auto] truncate">
+                        {s.devices.join(", ")}
+                      </span>
                     {/if}
                   </span>
                   {#if s.pathHint}
-                    <span class="spawn-repo-path">{s.pathHint}</span>
+                    <span class="text-[10.5px] font-mono text-text-muted w-full truncate">{s.pathHint}</span>
                   {/if}
                 </button>
               {/each}
             </div>
-            <div class="spawn-repo-empty small muted" class:hidden={spawnRepoSuggestions.length > 0}>
+            <div
+              class={spawnRepoSuggestions.length > 0
+                ? "hidden"
+                : "px-2 py-[6px] rounded-[8px] border border-dashed border-border bg-bg text-xs text-text-soft"}
+            >
               {selectedDevice
                 ? `No recent directories on ${selectedDevice} — enter a path below.`
                 : "No recorded directories yet — enter a path below."}
             </div>
-            <div class="spawn-repo-input-row">
+            <div>
               <input
                 type="text"
+                class="w-full text-[12.5px] max-[768px]:text-[16px]"
                 list={repoDatalistId}
                 value={repoValue}
                 placeholder={selectedDevice
@@ -1684,14 +1705,13 @@
             </div>
           </div>
 
-          <div class="spawn-section">
-            <div class="spawn-section-head">
-              <span class="spawn-label">AGENT</span>
+          <div class="flex flex-col gap-[5px] min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10.5px] font-bold tracking-[0.05em] text-text-soft">AGENT</span>
             </div>
             <fieldset
-              class="spawn-segmented"
+              class="m-0 grid grid-cols-3 gap-1 p-[3px] rounded-[9px] bg-bg border border-border"
               aria-label="Agent harness"
-              style="border: 0; margin: 0; padding: 0;"
             >
               {#each [
                 ["claude", "Claude"],
@@ -1700,8 +1720,7 @@
               ] as const as [val, label]}
                 <button
                   type="button"
-                  class="spawn-seg-btn"
-                  class:active={selectedHarness === val}
+                  class={`border-0 rounded-[6px] px-2 py-[5px] [font:inherit] text-[12.5px] cursor-pointer transition-[background-color,color] duration-140 max-[768px]:min-h-9 ${selectedHarness === val ? "bg-surface text-accent-text font-semibold shadow-btn" : "bg-transparent text-text-muted font-medium hover:text-text"}`}
                   aria-pressed={selectedHarness === val ? "true" : "false"}
                   onclick={() => selectHarness(val)}
                 >
@@ -1711,12 +1730,13 @@
             </fieldset>
           </div>
 
-          <div class="spawn-section">
-            <div class="spawn-section-head">
-              <span class="spawn-label">PROMPT</span>
+          <div class="flex flex-col gap-[5px] min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10.5px] font-bold tracking-[0.05em] text-text-soft">PROMPT</span>
             </div>
             <textarea
               rows={2}
+              class="max-[768px]:text-[16px]"
               bind:value={promptValue}
               placeholder="Optional prompt (blank = interactive session)…"
               aria-label="Initial prompt"
@@ -1729,13 +1749,13 @@
             {/if}
           </div>
 
-          <div class="actions-row flex-between">
-            <details class="details-box m-0 sessions-spawn-adv">
-              <summary class="small muted">Advanced</summary>
-              <div class="spawn-adv-grid mt-1">
+          <div class="flex flex-wrap items-center justify-between gap-[6px]">
+            <details class="m-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-[14px] py-3 [&>summary]:cursor-pointer [&>summary]:font-semibold [&>summary]:text-[13px] [&>summary]:text-text">
+              <summary class="text-xs text-text-soft">Advanced</summary>
+              <div class="grid grid-cols-2 max-[420px]:grid-cols-1 gap-2 mt-1">
                 <Field label="Backend">
                   {#snippet children(id)}
-                    <select {id} bind:value={backendValue} aria-label="Backend">
+                    <select {id} class="max-[768px]:text-[16px]" bind:value={backendValue} aria-label="Backend">
                       <option value="auto">Auto (provider default)</option>
                       <option value="rex">Rex</option>
                       <option value="tmux">tmux</option>
@@ -1745,7 +1765,7 @@
                 </Field>
                 <Field label="Policy">
                   {#snippet children(id)}
-                    <select {id} bind:value={policyValue} aria-label="Permission policy">
+                    <select {id} class="max-[768px]:text-[16px]" bind:value={policyValue} aria-label="Permission policy">
                       <option value="">Default ({spawnCfg.default_policy || "auto"})</option>
                       <option value="auto">Auto</option>
                       <option value="bypass">Bypass</option>
@@ -1755,7 +1775,7 @@
                 </Field>
                 <Field label="Routing Strategy">
                   {#snippet children(id)}
-                    <select {id} bind:value={strategyValue} aria-label="Routing strategy">
+                    <select {id} class="max-[768px]:text-[16px]" bind:value={strategyValue} aria-label="Routing strategy">
                       <option value="">Default ({spawnCfg.default_strategy || "least_agents"})</option>
                       <option value="least_agents">Least agents</option>
                       <option value="round_robin">Round-robin</option>
@@ -1767,6 +1787,7 @@
                     <input
                       {id}
                       type="text"
+                      class="max-[768px]:text-[16px]"
                       bind:value={nameValue}
                       placeholder="auto-generated if blank"
                       aria-label="Session name"
@@ -1788,8 +1809,8 @@
     {/if}
   </div>
 
-  <div class="sessions-drawer-filter">
-    <div class="chips-row sessions-filter-chips">
+  <div class="px-3 py-2 border-b border-border flex flex-col gap-[6px]">
+    <div class="flex flex-wrap items-center gap-1">
       {#each [
         ["all", `All (${filterCounts.all})`],
         ["waiting", `Waiting (${filterCounts.waiting})`],
@@ -1798,8 +1819,7 @@
       ] as const as [id, label]}
         <button
           type="button"
-          class="chip"
-          class:active={stateFilter === id}
+          class={`px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-140 ${stateFilter === id ? "bg-accent border-accent text-accent-fg shadow-btn" : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"}`}
           onclick={() => {
             stateFilter = id;
           }}
@@ -1810,8 +1830,9 @@
     </div>
     <input
       type="search"
-      class="topics-search sessions-search-input"
-      class:hidden={!showSearch}
+      class={showSearch
+        ? "w-full px-[10px] py-[6px] rounded-[6px] border border-border-strong bg-bg text-text [font:inherit] text-[13px] max-[768px]:text-[16px]"
+        : "hidden"}
       bind:value={filterQuery}
       placeholder="Filter sessions…"
       aria-label="Filter sessions"
@@ -1820,18 +1841,20 @@
 
   <div
     bind:this={listEl}
-    class="sessions-drawer-list"
+    class="flex-1 basis-0 min-h-0 overflow-y-auto [overflow-anchor:none] px-3 pt-[10px] pb-[18px] flex flex-col gap-2"
     onfocusout={handleListFocusOut}
   >
     {#if loading && !loadedOnce}
-      <div class="small muted topic-empty-note">Loading sessions…</div>
+      <div class="text-xs text-text-soft">Loading sessions…</div>
     {:else}
       {#if loadError}
-        <div class="alert-banner alert-danger small">{loadError}</div>
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-[14px] py-[10px] rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-xs bg-danger-bg text-danger-text">
+          {loadError}
+        </div>
       {/if}
 
       {#each sections as sec (sec.heading)}
-        <div class="topic-section-label small muted">
+        <div class="text-[11px] font-semibold tracking-[0.04em] mt-1 text-text-soft">
           {sec.heading} ({sec.items.length})
         </div>
         {#each sec.items as ag (ag.session_id)}
@@ -1840,7 +1863,7 @@
       {/each}
 
       {#if sections.length === 0 && loadedOnce}
-        <div class="small muted topic-empty-note">
+        <div class="text-xs text-text-soft">
           {filterQuery || stateFilter !== "all"
             ? "No matching live sessions."
             : "No live agent sessions. Click + Spawn to launch one."}
@@ -1849,7 +1872,7 @@
 
       <button
         type="button"
-        class="topic-archive-toggle small muted"
+        class="border-0 bg-transparent text-left px-0.5 py-[6px] cursor-pointer [font:inherit] text-xs text-text-soft"
         onclick={toggleShowClosed}
       >
         {showClosed ? "▾" : "▸"} Closed{closedLoaded ? ` (${closedSessions.length})` : ""}

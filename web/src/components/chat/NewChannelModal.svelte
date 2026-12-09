@@ -36,7 +36,7 @@
   }
 </script>
 
-<form class="stack" onsubmit={submit}>
+<form class="flex flex-col gap-3 min-w-0" onsubmit={submit}>
   <Field label="Channel Slug">
     {#snippet children(id)}
       <input {id} type="text" placeholder="e.g. research" bind:value={channelSlug} />
@@ -47,7 +47,7 @@
       <input {id} type="text" placeholder="optional model slug" bind:value={defaultModel} />
     {/snippet}
   </Field>
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center gap-1.5 justify-end">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={creating}>Create</button>
   </div>

@@ -135,14 +135,14 @@
 
   function fillClass(pct: number) {
     if (pct >= 85) {
-      return "fill-danger";
+      return "bg-danger";
     }
 
     if (pct >= 60) {
-      return "fill-warn";
+      return "bg-warn-text";
     }
 
-    return "fill-ok";
+    return "bg-ok-text";
   }
 
   function statusVariant(st?: string) {
@@ -158,76 +158,87 @@
   }
 </script>
 
-<div class={omitHeader ? "card" : "card mb-3"}>
+<div
+  class={`min-w-0 rounded-[12px] border border-border-subtle bg-surface px-4 py-3.5 shadow-card max-md:p-3${omitHeader ? "" : " mb-3"}`}
+>
   {#if !omitHeader}
-    <div class="card-header">
-      <h3 class="card-title">Harness Usage &amp; Quotas</h3>
-      <span class="small muted">Claude statusLine · Codex app-server · Antigravity</span>
+    <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+      <h3 class="m-0 text-sm font-semibold text-text">Harness Usage &amp; Quotas</h3>
+      <span class="text-xs text-text-soft">Claude statusLine · Codex app-server · Antigravity</span>
     </div>
   {/if}
-  <div class="usage-grid">
+  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(230px,100%),1fr))] gap-2.5">
     {#each HARNESS_META as [id, label] (id)}
       {@const item = byHarness.get(id) ?? null}
       {#if !item}
-        <article class="usage-tile" data-harness={id}>
-          <div class="usage-tile-head">
+        <article
+          class="flex min-w-0 flex-col gap-2 rounded-[12px] border border-border-subtle bg-surface-alt px-3.5 py-3 shadow-card"
+          data-harness={id}
+        >
+          <div class="flex items-center justify-between gap-2">
             <strong>{label}</strong>
             <Badge text="no data" variant="neutral" />
           </div>
-          <div class="small muted mt-2">No data reported yet.</div>
+          <div class="mt-2 text-xs text-text-soft">No data reported yet.</div>
         </article>
       {:else}
         {@const windows = Array.isArray(item.windows) ? item.windows : []}
         {@const metText = formatMetricSummary(item.metrics)}
         {@const metaParts = [item.device, item.source, item.updated_at ? relTime(item.updated_at) : ""].filter(Boolean)}
-        <article class="usage-tile" data-harness={id}>
-          <div class="usage-tile-head">
+        <article
+          class="flex min-w-0 flex-col gap-2 rounded-[12px] border border-border-subtle bg-surface-alt px-3.5 py-3 shadow-card"
+          data-harness={id}
+        >
+          <div class="flex items-center justify-between gap-2">
             <strong>{label}</strong>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               {#if item.plan}
                 <Badge text={item.plan} variant="info" />
               {/if}
               <Badge text={item.status || "ok"} variant={statusVariant(item.status)} />
             </div>
           </div>
-          <div class="usage-tile-body">
+          <div class="flex flex-col gap-[7px]">
             {#if windows.length > 0}
               {#each windows as w}
                 {@const pct = Math.max(0, Math.min(100, Number(w.used_percent) || 0))}
                 {@const resetTxt = formatResetIn(w.resets_at)}
-                <div class="usage-window">
-                  <div class="usage-window-head">
-                    <span class="small">{w.label}: {Math.round(pct)}%</span>
+                <div class="flex flex-col gap-1">
+                  <div class="flex items-center justify-between gap-1.5">
+                    <span class="text-xs">{w.label}: {Math.round(pct)}%</span>
                     {#if resetTxt}
-                      <span class="small muted">{resetTxt}</span>
+                      <span class="text-xs text-text-soft">{resetTxt}</span>
                     {/if}
                   </div>
                   <div
-                    class="usage-bar"
+                    class="h-[7px] w-full overflow-hidden rounded-full bg-border"
                     role="progressbar"
                     aria-label={`${label} ${w.label}`}
                     aria-valuenow={Math.round(pct)}
                     aria-valuemin={0}
                     aria-valuemax={100}
                   >
-                    <div class={`usage-bar-fill ${fillClass(pct)}`} style:width={`${pct}%`}></div>
+                    <div
+                      class={`h-full rounded-full transition-[width] duration-200 ${fillClass(pct)}`}
+                      style:width={`${pct}%`}
+                    ></div>
                   </div>
                 </div>
               {/each}
             {:else}
-              <div class="small muted mt-1">
+              <div class="mt-1 text-xs text-text-soft">
                 {item.detail || (item.status === "ok" ? "Activity tracked (no quota percentages)" : "Unavailable")}
               </div>
             {/if}
             {#if metText}
-              <div class="usage-metrics small muted">{metText}</div>
+              <div class="text-xs leading-[1.35] text-text-soft">{metText}</div>
             {/if}
             {#if windows.length > 0 && item.detail}
-              <div class="small muted mt-1">{item.detail}</div>
+              <div class="mt-1 text-xs text-text-soft">{item.detail}</div>
             {/if}
           </div>
           {#if metaParts.length > 0}
-            <div class="usage-meta small muted">{metaParts.join(" · ")}</div>
+            <div class="mt-auto border-t border-border pt-1 text-[11px] text-text-soft">{metaParts.join(" · ")}</div>
           {/if}
         </article>
       {/if}

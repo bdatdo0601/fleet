@@ -706,15 +706,15 @@
   });
 </script>
 
-<div class={isModal ? "inbox-modal-body" : undefined}>
-  <div class="inbox-toolbar">
-    <div class="inbox-toolbar-head">
+<div class={isModal ? "px-0.5 py-1" : undefined}>
+  <div class="flex flex-col gap-2.5 mb-4">
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
       {#if isModal}
-        <span class="small muted">Triage approvals, idle sessions, action items, and digest summaries</span>
+        <span class="text-xs text-text-soft">Triage approvals, idle sessions, action items, and digest summaries</span>
       {:else}
-        <h2 class="page-title">Attention Inbox</h2>
+        <h2 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Attention Inbox</h2>
       {/if}
-      <div class="inbox-toolbar-actions">
+      <div class="flex flex-wrap gap-2">
         <button type="button" class="btn btn-sm" onclick={() => doNavigate("#chat/events")}>
           Audit Log (#events)
         </button>
@@ -723,17 +723,21 @@
         </button>
       </div>
     </div>
-    <div class="inbox-filters">
+    <div class="flex flex-wrap gap-2">
       {#each INBOX_FILTER_TABS as t (t.id)}
         {@const cnt = tabCount(t.id)}
         <button
           type="button"
-          class={`chip${activeTab === t.id ? " active chip-active" : ""}`}
+          class={`inline-flex items-center gap-1.5 px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
+            activeTab === t.id
+              ? "bg-accent border-accent text-accent-fg shadow-btn"
+              : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
+          }`}
           onclick={() => selectTab(t.id)}
         >
           <span>{t.label}</span>
           {#if cnt > 0}
-            <span class="chip-count">{cnt}</span>
+            <span class="text-[11px] font-semibold opacity-80">{cnt}</span>
           {/if}
         </button>
       {/each}
@@ -741,7 +745,11 @@
   </div>
 
   {#if loadError}
-    <div class="alert-banner alert-danger">Unable to load Attention Inbox: {loadError}</div>
+    <div
+      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text"
+    >
+      Unable to load Attention Inbox: {loadError}
+    </div>
   {:else if activeTab === "notify"}
     <NotifyJobsSection
       activeJobs={filtered.notifyJobs}
@@ -749,9 +757,15 @@
       onChanged={refreshAfterAction}
     />
   {:else if feed === null}
-    <div class="loading-box">Loading Attention Inbox…</div>
+    <div
+      class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+    >
+      Loading Attention Inbox…
+    </div>
   {:else if !hasAny}
-    <div class="card empty-state">
+    <div
+      class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+    >
       {#if activeTab === "mutes"}
         No active snoozes or mutes.
       {:else if activeTab === "digest"}
@@ -762,27 +776,31 @@
     </div>
   {:else}
     {#if filtered.approvals.length > 0}
-      <Section title={`Approvals (${filtered.approvals.length})`} className="inbox-section">
-        <div class="inbox-list">
+      <Section title={`Approvals (${filtered.approvals.length})`} className="mb-[18px]">
+        <div class="flex flex-col gap-2.5">
           {#each filtered.approvals as apr (apr.id)}
             {@const hostDetail = formatHostDetailLine(apr)}
             {@const aprBusy = Boolean(busyMap[`apr:${apr.id}`])}
             {@const chatHref = `#chat/${encodeURIComponent(apr.channel_id || "general")}${apr.topic_id ? `?topic=${encodeURIComponent(apr.topic_id)}` : ""}`}
-            <article class="card inbox-card inbox-card-waiting">
-              <div class="inbox-card-top">
-                <div class="inbox-card-title-row">
+            <article
+              class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 border-l-[3.5px] border-l-warn"
+            >
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
                   <Badge text="Approval" variant="danger" />
                   <strong>{apr.tool_name || "Tool Approval"}</strong>
                 </div>
-                <span class="inbox-meta">#{apr.channel_id || "general"} · {relTime(apr.created_at)}</span>
+                <span class="text-xs text-text-soft">#{apr.channel_id || "general"} · {relTime(apr.created_at)}</span>
               </div>
               {#if apr.summary}
-                <div class="inbox-excerpt">{apr.summary}</div>
+                <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+                  {apr.summary}
+                </div>
               {/if}
               {#if hostDetail}
-                <div class="small muted">{hostDetail}</div>
+                <div class="text-xs text-text-soft">{hostDetail}</div>
               {/if}
-              <div class="inbox-actions">
+              <div class="flex flex-wrap gap-2 mt-0.5">
                 {#each buildApprovalCardActions(apr) as act (`${act.decision}:${act.scope}:${act.label}`)}
                   <button
                     type="button"
@@ -813,8 +831,8 @@
     {/if}
 
     {#if sessions.length > 0}
-      <Section title={`Live Sessions (${sessions.length})`} className="inbox-section">
-        <div class="inbox-list">
+      <Section title={`Live Sessions (${sessions.length})`} className="mb-[18px]">
+        <div class="flex flex-col gap-2.5">
           {#each sessions as ag (ag.session_id)}
             {@const isWaiting = ag.state === "waiting_permission" || ag.state === "waiting_question"}
             {@const stBadge = formatAttentionStateBadge(ag.state)}
@@ -833,18 +851,24 @@
             {@const uiHint = (capsObj.remote_ui || "provider app").replace(/_/g, " ")}
             {@const agBusy = Boolean(busyMap[`ag:${ag.session_id}`])}
 
-            <article class={`card inbox-card ${isWaiting ? "inbox-card-waiting" : "inbox-card-idle"}`}>
-              <div class="inbox-card-top">
-                <div class="inbox-card-title-row">
+            <article
+              class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 border-l-[3.5px] ${
+                isWaiting ? "border-l-warn" : "border-l-secondary"
+              }`}
+            >
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
                   <Badge text={stBadge.label} variant={stBadge.variant} />
                   <strong>{ag.name || ag.title || ag.session_id}</strong>
                 </div>
-                <span class="inbox-meta">{metaParts.join(" · ")}</span>
+                <span class="text-xs text-text-soft">{metaParts.join(" · ")}</span>
               </div>
               {#if latestText}
-                <div class="inbox-excerpt">{latestText}</div>
+                <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+                  {latestText}
+                </div>
               {/if}
-              <div class="inbox-actions">
+              <div class="flex flex-wrap gap-2 mt-0.5">
                 {#if remoteApproveOK && ag.state === "waiting_permission"}
                   <button
                     type="button"
@@ -937,28 +961,30 @@
     {/if}
 
     {#if filtered.topics.length > 0}
-      <Section title={`Action Items (${filtered.topics.length})`} className="inbox-section">
-        <div class="inbox-list">
+      <Section title={`Action Items (${filtered.topics.length})`} className="mb-[18px]">
+        <div class="flex flex-col gap-2.5">
           {#each filtered.topics as top (top.topic_id || top.id || top.slug || top.title)}
             {@const topicId = top.topic_id || top.id || ""}
             {@const tone = resolveTopicTone(topicId)}
             {@const topBusy = Boolean(busyMap[`top:${topicId}`])}
             {@const chatHash = `#chat/${encodeURIComponent(top.channel_id || "general")}?topic=${encodeURIComponent(topicId)}`}
             <article
-              class="card inbox-card"
+              class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 data-[topic-tone]:border-l-[3.5px] data-[topic-tone]:border-l-topic-accent"
               data-topic-tone={tone >= 0 ? String(tone) : undefined}
             >
-              <div class="inbox-card-top">
-                <div class="inbox-card-title-row">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
                   <Badge text={top.source || "ops"} variant={sourceBadgeVariant(top.source)} />
                   <strong>{top.title || top.slug || topicId}</strong>
                 </div>
-                <span class="inbox-meta">#{top.channel_id} · {relTime(top.updated_at)}</span>
+                <span class="text-xs text-text-soft">#{top.channel_id} · {relTime(top.updated_at)}</span>
               </div>
               {#if top.summary}
-                <div class="inbox-excerpt">{top.summary}</div>
+                <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+                  {top.summary}
+                </div>
               {/if}
-              <div class="inbox-actions">
+              <div class="flex flex-wrap gap-2 mt-0.5">
                 <button type="button" class="btn btn-sm btn-primary" onclick={() => doNavigate(chatHash)}>
                   Open
                 </button>
@@ -996,15 +1022,17 @@
     {/if}
 
     {#if filtered.digest.length > 0}
-      <Section title={`Digest (${filtered.digest.length})`} className="inbox-section">
-        <div class="inbox-list">
+      <Section title={`Digest (${filtered.digest.length})`} className="mb-[18px]">
+        <div class="flex flex-col gap-2.5">
           {#each filtered.digest as item (item.id)}
             {@const digBusy = Boolean(busyMap[`dig:${item.id}`])}
             {@const isEscOpen = Boolean(escalateOpen[item.id])}
             {@const metaParts = [item.source || "", relTime(item.updated_at || item.created_at)].filter(Boolean)}
-            <article class="card inbox-card">
-              <div class="inbox-card-top">
-                <div class="inbox-card-title-row">
+            <article
+              class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0"
+            >
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
                   <Badge
                     text={item.category || item.source || "digest"}
                     variant={sourceBadgeVariant(item.source || item.category)}
@@ -1014,19 +1042,21 @@
                   {/if}
                   <strong>{item.title || item.id}</strong>
                 </div>
-                <span class="inbox-meta">{metaParts.join(" · ")}</span>
+                <span class="text-xs text-text-soft">{metaParts.join(" · ")}</span>
               </div>
               {#if item.summary}
-                <div class="inbox-excerpt">{item.summary}</div>
+                <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+                  {item.summary}
+                </div>
               {/if}
               {#if Array.isArray(item.bullets) && item.bullets.length > 0}
-                <ul class="digest-bullets">
+                <ul class="mt-1.5 mr-0 mb-2 ml-[18px] p-0 list-disc text-[13px] text-text-muted [&_li]:mb-[3px]">
                   {#each item.bullets as bullet, idx (`${idx}:${String(bullet)}`)}
                     <li>{String(bullet)}</li>
                   {/each}
                 </ul>
               {/if}
-              <div class="inbox-actions">
+              <div class="flex flex-wrap gap-2 mt-0.5">
                 <button
                   type="button"
                   class="btn btn-sm btn-primary"
@@ -1044,11 +1074,13 @@
                   Dismiss
                 </button>
               </div>
-              <div class={`digest-escalate-box${isEscOpen ? "" : " hidden"}`}>
-                <div class="digest-escalate-row">
-                  <span class="small muted">Escalate to:</span>
+              <div
+                class={`${isEscOpen ? "" : "hidden "}mt-2.5 px-3 py-2.5 border border-border-subtle rounded-[10px] bg-surface-alt flex flex-col gap-2`}
+              >
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-xs text-text-soft">Escalate to:</span>
                   <select
-                    class="input input-sm"
+                    class="px-2 py-1 text-xs"
                     aria-label="Target channel"
                     value={getEscalateChannel(item)}
                     onchange={(e) => {
@@ -1061,14 +1093,14 @@
                 </div>
                 <textarea
                   use:trackNoteEl={item.id}
-                  class="input digest-escalate-note"
+                  class="w-full resize-y min-h-[54px]"
                   placeholder="Optional prompt/instructions (e.g., focus only on one item or ask assistant to investigate)..."
                   value={escalateNote[item.id] ?? ""}
                   oninput={(e) => {
                     escalateNote = { ...escalateNote, [item.id]: e.currentTarget.value };
                   }}
                 ></textarea>
-                <div class="digest-escalate-row">
+                <div class="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
                     class="btn btn-sm btn-primary"
@@ -1096,8 +1128,8 @@
     {/if}
 
     {#if filtered.mutes.length > 0 && (activeTab === "mutes" || activeTab === "all")}
-      <Section title={`Active Mutes (${filtered.mutes.length})`} className="inbox-section">
-        <div class="inbox-list">
+      <Section title={`Active Mutes (${filtered.mutes.length})`} className="mb-[18px]">
+        <div class="flex flex-col gap-2.5">
           {#each filtered.mutes as rule (rule.id)}
             {@const muteBusy = Boolean(busyMap[`mute:${rule.id}`])}
             {@const target = [
@@ -1108,18 +1140,22 @@
               .filter(Boolean)
               .join(" · ")}
             {@const expiryText = rule.until ? `Snoozed until ${relTime(rule.until)}` : "Permanent mute"}
-            <article class="card inbox-card">
-              <div class="inbox-card-top">
-                <div class="inbox-card-title-row">
+            <article
+              class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0"
+            >
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
                   <Badge text={rule.until ? "Snooze" : "Muted"} variant="neutral" />
                   <strong>{target || rule.id}</strong>
                 </div>
-                <span class="inbox-meta">{expiryText}</span>
+                <span class="text-xs text-text-soft">{expiryText}</span>
               </div>
               {#if rule.reason}
-                <div class="inbox-excerpt">{rule.reason}</div>
+                <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+                  {rule.reason}
+                </div>
               {/if}
-              <div class="inbox-actions">
+              <div class="flex flex-wrap gap-2 mt-0.5">
                 <button
                   type="button"
                   class="btn btn-sm"

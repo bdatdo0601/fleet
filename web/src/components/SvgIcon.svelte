@@ -4,7 +4,7 @@
     className?: string;
   }
 
-  let { paths, className = "nav-icon" }: Props = $props();
+  let { paths, className = "size-5" }: Props = $props();
   const pathList = $derived(Array.isArray(paths) ? paths : [paths]);
 </script>
 

@@ -148,13 +148,15 @@
 </script>
 
 <form
-  class="stack"
+  class="flex flex-col gap-3 min-w-0"
   onsubmit={(e) => {
     e.preventDefault();
     void handleSubmit();
   }}
 >
-  <div class="grid-2">
+  <div
+    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+  >
     <Field label="Job Title">
       {#snippet children(id)}
         <input
@@ -189,7 +191,9 @@
     {/snippet}
   </Field>
 
-  <div class="grid-2">
+  <div
+    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+  >
     <Field label="Mode">
       {#snippet children(id)}
         <select {id} bind:value={mode}>
@@ -213,7 +217,9 @@
     </Field>
   </div>
 
-  <div class="grid-2">
+  <div
+    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+  >
     <Field label="Sources (comma-separated, optional)">
       {#snippet children(id)}
         <input
@@ -237,7 +243,9 @@
     </Field>
   </div>
 
-  <div class="grid-2">
+  <div
+    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+  >
     <Field label="Tier-0 Query DSL (optional)">
       {#snippet children(id)}
         <input
@@ -263,7 +271,7 @@
   </div>
 
   {#if mode !== "event"}
-    <div class="stack-sm">
+    <div class="flex flex-col gap-1.5 min-w-0">
       <Field label="Check Interval (minutes)">
         {#snippet children(id)}
           <input
@@ -275,14 +283,20 @@
         {/snippet}
       </Field>
 
-      <label class="check-row">
-        <input type="checkbox" bind:checked={alwaysNotify} />
+      <label class="flex items-center gap-2 text-[13px] cursor-pointer">
+        <input
+          type="checkbox"
+          class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+          bind:checked={alwaysNotify}
+        />
         <span>Always send summary on every tick (instead of notify-only-on-match)</span>
       </label>
     </div>
   {/if}
 
-  <div class="grid-2">
+  <div
+    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+  >
     <Field label="Debounce Window (seconds, optional)">
       {#snippet children(id)}
         <input
@@ -319,21 +333,26 @@
     {/snippet}
   </Field>
 
-  <label class="check-row">
-    <input type="checkbox" bind:checked={autoComplete} />
+  <label class="flex items-center gap-2 text-[13px] cursor-pointer">
+    <input
+      type="checkbox"
+      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+      bind:checked={autoComplete}
+    />
     <span>Auto-complete rule after first matching trigger (one-shot watch)</span>
   </label>
 
-  <label class="check-row">
+  <label class="flex items-center gap-2 text-[13px] cursor-pointer">
     <input
       type="checkbox"
+      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
       checked={indefinite}
       onchange={(e) => handleIndefiniteChange(e.currentTarget.checked)}
     />
     <span>Keep active indefinitely (no time expiry or relevance auto-retirement)</span>
   </label>
 
-  <div class="actions-row">
+  <div class="flex flex-wrap items-center gap-1.5">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={saving}>Create Notify Job</button>
   </div>

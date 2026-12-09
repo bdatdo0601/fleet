@@ -75,42 +75,96 @@
   }
 </script>
 
-<details class="details-box mt-3 mb-3" {open}>
-  <summary>Known Directories &amp; Repos ({paths.length})</summary>
-  <div class="form-grid mt-2">
+<details class="mt-3 mb-3 rounded-[12px] border border-border-subtle bg-surface px-3.5 py-3 shadow-card" {open}>
+  <summary class="cursor-pointer text-[13px] font-semibold text-text">
+    Known Directories &amp; Repos ({paths.length})
+  </summary>
+  <div class="mt-2 grid min-w-0 gap-3">
     {#if paths.length === 0}
-      <div class="muted small">
+      <div class="text-xs text-text-soft">
         No directories or repos recorded yet — they are captured automatically from agent heartbeats, spawns, and Slacker configs.
       </div>
     {:else}
-      <div class="table-wrap">
-        <table class="responsive-table">
-          <thead>
+      <div
+        class="w-full overflow-x-auto [-webkit-overflow-scrolling:touch] rounded-[12px] border border-border-subtle bg-surface shadow-card max-md:overflow-x-visible max-md:border-none max-md:bg-transparent max-md:shadow-none"
+      >
+        <table class="w-full border-collapse text-left text-[13px] max-md:block">
+          <thead class="max-md:hidden">
             <tr>
-              <th>Device</th>
-              <th>Repo</th>
-              <th>Directory</th>
-              <th>Source</th>
-              <th>Last Seen</th>
-              <th>Actions</th>
+              <th
+                class="border-b border-border-subtle bg-surface-alt px-3 py-2.5 align-top text-[11px] font-semibold tracking-[0.04em] whitespace-nowrap text-text-soft uppercase"
+              >
+                Device
+              </th>
+              <th
+                class="border-b border-border-subtle bg-surface-alt px-3 py-2.5 align-top text-[11px] font-semibold tracking-[0.04em] whitespace-nowrap text-text-soft uppercase"
+              >
+                Repo
+              </th>
+              <th
+                class="border-b border-border-subtle bg-surface-alt px-3 py-2.5 align-top text-[11px] font-semibold tracking-[0.04em] whitespace-nowrap text-text-soft uppercase"
+              >
+                Directory
+              </th>
+              <th
+                class="border-b border-border-subtle bg-surface-alt px-3 py-2.5 align-top text-[11px] font-semibold tracking-[0.04em] whitespace-nowrap text-text-soft uppercase"
+              >
+                Source
+              </th>
+              <th
+                class="border-b border-border-subtle bg-surface-alt px-3 py-2.5 align-top text-[11px] font-semibold tracking-[0.04em] whitespace-nowrap text-text-soft uppercase"
+              >
+                Last Seen
+              </th>
+              <th
+                class="border-b border-border-subtle bg-surface-alt px-3 py-2.5 align-top text-[11px] font-semibold tracking-[0.04em] whitespace-nowrap text-text-soft uppercase"
+              >
+                Actions
+              </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody class="max-md:flex max-md:w-full max-md:flex-col max-md:gap-2.5">
             {#each paths as p (`${p.device}:${p.path}`)}
               {@const canEdit = appStore.isAdmin || appStore.caller?.name === p.device}
-              <tr>
-                <td data-label="Device" class="mono small">{p.device}</td>
-                <td data-label="Repo" class="mono small">{p.repo || "-"}</td>
-                <td data-label="Directory" class="mono small cell-primary">
+              <tr class="max-md:block max-md:rounded-[10px] max-md:border max-md:border-border max-md:bg-surface max-md:px-3 max-md:py-2.5">
+                <td
+                  data-label="Device"
+                  class="border-b border-border-subtle px-3 py-2.5 align-top font-mono text-xs max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:border-border max-md:px-0 max-md:py-1.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:flex-none max-md:before:pt-0.5 max-md:before:text-left max-md:before:text-[11px] max-md:before:font-semibold max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:uppercase max-md:before:content-[attr(data-label)]"
+                >
+                  {p.device}
+                </td>
+                <td
+                  data-label="Repo"
+                  class="border-b border-border-subtle px-3 py-2.5 align-top font-mono text-xs max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:border-border max-md:px-0 max-md:py-1.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:flex-none max-md:before:pt-0.5 max-md:before:text-left max-md:before:text-[11px] max-md:before:font-semibold max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:uppercase max-md:before:content-[attr(data-label)]"
+                >
+                  {p.repo || "-"}
+                </td>
+                <td
+                  data-label="Directory"
+                  class="border-b border-border-subtle px-3 py-2.5 align-top font-mono text-xs max-md:block max-md:border-border max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:text-left max-md:text-[12.5px] max-md:break-words"
+                >
                   {p.path}
                   {#if p.subpath}
                     <div class="mt-1"><Badge text={`subpath: ${p.subpath}`} variant="info" /></div>
                   {/if}
                 </td>
-                <td data-label="Source" class="small muted">{p.source || "-"} ({p.use_count || 1})</td>
-                <td data-label="Last Seen" class="small">{relTime(p.last_seen)}</td>
-                <td data-label="Actions" class="cell-actions">
-                  <div class="actions-row">
+                <td
+                  data-label="Source"
+                  class="border-b border-border-subtle px-3 py-2.5 align-top text-xs text-text-soft max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:border-border max-md:px-0 max-md:py-1.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:flex-none max-md:before:pt-0.5 max-md:before:text-left max-md:before:text-[11px] max-md:before:font-semibold max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:uppercase max-md:before:content-[attr(data-label)]"
+                >
+                  {p.source || "-"} ({p.use_count || 1})
+                </td>
+                <td
+                  data-label="Last Seen"
+                  class="border-b border-border-subtle px-3 py-2.5 align-top text-xs max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:border-border max-md:px-0 max-md:py-1.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:flex-none max-md:before:pt-0.5 max-md:before:text-left max-md:before:text-[11px] max-md:before:font-semibold max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:uppercase max-md:before:content-[attr(data-label)]"
+                >
+                  {relTime(p.last_seen)}
+                </td>
+                <td
+                  data-label="Actions"
+                  class="border-b border-border-subtle px-3 py-2.5 align-top max-md:flex max-md:flex-col max-md:items-stretch max-md:gap-2.5 max-md:border-b-0 max-md:px-0 max-md:pt-2 max-md:pb-0.5 max-md:text-left max-md:text-[12.5px] max-md:break-words max-md:before:mb-0.5 max-md:before:flex-none max-md:before:pt-0.5 max-md:before:text-left max-md:before:text-[11px] max-md:before:font-semibold max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:uppercase max-md:before:content-[attr(data-label)]"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
                     {#if onUse}
                       <button type="button" class="btn btn-sm" onclick={() => onUse(p)}>{useLabel}</button>
                     {/if}
@@ -127,26 +181,36 @@
       </div>
     {/if}
 
-    <form class="toolbar m-0" onsubmit={addPath}>
+    <form class="m-0 flex flex-wrap items-center gap-2" onsubmit={addPath}>
       {#if appStore.isAdmin && knownDevices.length > 0}
-        <select aria-label="Device" bind:value={selectedDevice}>
+        <select
+          class="max-md:min-h-10 max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0 max-md:text-base"
+          aria-label="Device"
+          bind:value={selectedDevice}
+        >
           {#each knownDevices as d}
             <option value={d}>{d}</option>
           {/each}
         </select>
       {:else}
-        <input type="text" aria-label="Device" value={appStore.caller?.name || ""} disabled />
+        <input
+          type="text"
+          class="max-md:min-h-10 max-md:flex-[1_1_100%] max-md:text-base"
+          aria-label="Device"
+          value={appStore.caller?.name || ""}
+          disabled
+        />
       {/if}
       <input
         type="text"
-        class="grow"
+        class="flex-[1_1_200px] max-md:min-h-10 max-md:flex-[1_1_100%] max-md:text-base"
         aria-label="Directory path"
         placeholder="Add directory (/abs/path, ~/path, or workspace subpath)"
         bind:value={pathVal}
       />
       <input
         type="text"
-        class="max-w-sm"
+        class="max-w-[150px] max-md:min-h-10 max-md:max-w-none max-md:flex-[1_1_100%] max-md:text-base"
         aria-label="Repo name"
         placeholder="Repo name (optional)"
         bind:value={repoVal}

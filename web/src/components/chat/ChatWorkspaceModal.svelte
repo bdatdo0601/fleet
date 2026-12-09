@@ -407,6 +407,27 @@
 
     return idx >= 0 ? String(idx) : undefined;
   }
+
+  function kindTileClassFor(kind: string) {
+    switch (kind) {
+      case 'pdf':
+        return 'bg-danger-bg text-danger-text';
+      case 'sheet':
+        return 'bg-ok-bg text-ok-text';
+      case 'doc':
+        return 'bg-[rgba(59,130,246,0.16)] text-text';
+      case 'code':
+        return 'bg-code-bg text-text';
+      case 'media':
+        return 'bg-warn-bg text-warn-text';
+      case 'image':
+        return 'bg-accent-soft text-accent-text';
+      case 'spill':
+        return 'bg-surface-alt text-text-soft';
+      default:
+        return 'bg-neutral-bg text-neutral-text';
+    }
+  }
 </script>
 
 {#snippet fileRow(item: WorkspaceFileItem, showTopicPill: boolean)}
@@ -421,22 +442,36 @@
   {@const previewErr = previewErrors[item.path]}
   <div
     class={[
-      "ws-file-row",
-      cls.direction === "out" ? "ws-file-out" : cls.direction === "in" ? "ws-file-in" : "",
-      cls.isSpill ? "ws-file-spill" : "",
+      "flex flex-col gap-2 px-2.5 py-2 rounded-[7px] border border-border bg-surface min-w-0",
+      cls.direction === "out"
+        ? "border-l-[3px] border-l-ok"
+        : cls.direction === "in"
+          ? "border-l-[3px] border-l-secondary"
+          : "",
+      cls.isSpill ? "border-l-[3px] border-l-dashed border-l-border-strong opacity-85" : "",
     ]
       .filter(Boolean)
       .join(" ")}
   >
-    <div class="ws-file-main-row">
+    <div class="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
       {#if cls.isImage}
-        <img class="file-thumb" src={`${url}&inline=1`} alt={cls.filename} />
+        <img
+          class="w-12 h-12 object-cover rounded-[4px] border border-border flex-none"
+          src={`${url}&inline=1`}
+          alt={cls.filename}
+        />
       {:else}
-        <div class={`ws-type-tile ws-kind-${cls.kind}`}>{cls.tileText}</div>
+        <div
+          class={`w-11 h-11 rounded-[6px] flex items-center justify-center font-mono text-[11px] font-bold tracking-[0.04em] flex-none border border-border ${kindTileClassFor(cls.kind)}`}
+        >
+          {cls.tileText}
+        </div>
       {/if}
-      <div class="file-card-meta">
-        <div class="ws-file-title-line">
-          <span class="ws-file-name" title={`/work/${item.path}`}>{cls.filename || item.path}</span>
+      <div class="flex-auto min-w-0 wrap-anywhere break-words">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="font-semibold text-[13px] break-words" title={`/work/${item.path}`}>
+            {cls.filename || item.path}
+          </span>
           <Badge
             text={cls.direction === "out" ? "OUTPUT" : cls.direction === "in" ? "INPUT" : "WORK"}
             variant={cls.direction === "out" ? "ok" : cls.direction === "in" ? "info" : "neutral"}
@@ -446,9 +481,9 @@
           {/if}
         </div>
         {#if contextParts.length > 0}
-          <div class="ws-file-context small muted">{contextParts.join(" · ")}</div>
+          <div class="wrap-anywhere text-xs text-text-soft">{contextParts.join(" · ")}</div>
         {/if}
-        <div class="ws-file-meta-line small muted">
+        <div class="flex flex-wrap items-center gap-1.5 text-xs text-text-soft">
           <span>
             {item.is_dir
               ? "directory"
@@ -457,7 +492,7 @@
           {#if showTopicPill && item.topic_id}
             <button
               type="button"
-              class="chip small ws-topic-pill"
+              class="max-w-[min(220px,100%)] truncate px-[7px] py-[1px] text-[11px] rounded-full border border-border-subtle bg-surface text-text-muted font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
               data-topic-tone={topicToneAttr(item.topic_id)}
               title={item.topic_title ? `Filter to topic: ${item.topic_title}` : "Filter to topic"}
               onclick={() => (selectedTopic = item.topic_id || "")}
@@ -468,11 +503,12 @@
         </div>
       </div>
       {#if !item.is_dir}
-        <div class="actions-row ws-file-actions">
+        <div class="flex flex-wrap items-center gap-1.5 flex-none">
           {#if canInlinePreview}
             <button
               type="button"
-              class={`btn btn-sm${previewOpen ? " active" : ""}`}
+              class="btn btn-sm"
+              aria-pressed={previewOpen ? "true" : "false"}
               onclick={() => void togglePreview(item)}
             >
               {previewOpen ? "Hide" : "Preview"}
@@ -498,26 +534,34 @@
       {/if}
     </div>
     {#if previewOpen}
-      <div class="ws-preview-box">
+      <div class="border-t border-border pt-2">
         {#if cls.isImage}
-          <img class="workspace-preview-img" src={`${url}&inline=1`} alt={cls.filename} />
+          <img
+            class="block max-w-full max-h-[320px] rounded-[6px] border border-border"
+            src={`${url}&inline=1`}
+            alt={cls.filename}
+          />
         {:else if previewErr}
-          <div class="muted small">Preview error: {previewErr}</div>
+          <div class="text-text-soft text-xs">Preview error: {previewErr}</div>
         {:else if isString(previewVal)}
-          <pre class="workspace-preview-pre">{previewVal || "(empty file)"}</pre>
+          <pre
+            class="m-0 px-2.5 py-2 rounded-[6px] bg-code-bg border border-border font-mono text-xs leading-[1.45] max-h-[240px] overflow-auto whitespace-pre-wrap break-words"
+          >{previewVal || "(empty file)"}</pre>
         {:else}
-          <div class="muted small">Loading preview…</div>
+          <div class="text-text-soft text-xs">Loading preview…</div>
         {/if}
       </div>
     {/if}
   </div>
 {/snippet}
 
-<div class="workspace-shell">
+<div class="flex flex-col h-full min-h-0">
   {#if loading}
-    <div class="workspace-scroll muted small">Loading /work workspace…</div>
+    <div class="flex-auto min-h-0 overflow-y-auto px-4 py-3.5 text-text-soft text-xs">
+      Loading /work workspace…
+    </div>
   {:else if loadError}
-    <div class="workspace-scroll muted small">{loadError}</div>
+    <div class="flex-auto min-h-0 overflow-y-auto px-4 py-3.5 text-text-soft text-xs">{loadError}</div>
   {:else if latestData}
     <input
       bind:this={internalFileInput}
@@ -526,8 +570,8 @@
       class="hidden"
       onchange={(ev) => void handleInternalFileSelect(ev)}
     />
-    <div class="workspace-header stack-sm">
-      <div class="workspace-summary">
+    <div class="flex-none px-4 py-3 border-b border-border bg-surface flex flex-col gap-1.5 min-w-0">
+      <div class="flex flex-wrap items-center gap-1.5">
         <Badge
           text={`${allOut.length} output${allOut.length === 1 ? "" : "s"}`}
           variant={allOut.length > 0 ? "ok" : "neutral"}
@@ -551,7 +595,9 @@
 
       {#if focusedTopicID && selectedTopic === focusedTopicID}
         {@const curMeta = topics.find((t) => t.id === focusedTopicID)}
-        <div class="workspace-banner small">
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-[6px] bg-accent-soft text-text text-xs"
+        >
           <span>
             Showing files for current topic{curMeta?.title ? ` (“${curMeta.title}”)` : ""}.
           </span>
@@ -561,11 +607,16 @@
         </div>
       {/if}
 
-      <div class="workspace-toolbar">
-        <fieldset class="seg-control" aria-label="Workspace view">
+      <div
+        class="flex flex-wrap items-center gap-2 [&_select]:min-w-[160px] [&_select]:max-w-[260px] [&_select]:flex-[1_1_160px]"
+      >
+        <fieldset
+          class="inline-flex items-center p-[3px] rounded-[10px] border border-border-subtle bg-surface-alt gap-0.5"
+          aria-label="Workspace view"
+        >
           <button
             type="button"
-            class={`seg-btn${viewMode === "by_topic" ? " active" : ""}`}
+            class={`border-0 font-[inherit] text-xs px-[11px] py-[5px] rounded-[7px] cursor-pointer transition-[background-color,color,box-shadow] duration-150 ${viewMode === "by_topic" ? "bg-surface text-text font-semibold shadow-btn" : "bg-transparent text-text-muted font-medium hover:text-text"}`}
             aria-pressed={viewMode === "by_topic" ? "true" : "false"}
             onclick={() => (viewMode = "by_topic")}
           >
@@ -573,7 +624,7 @@
           </button>
           <button
             type="button"
-            class={`seg-btn${viewMode === "outputs" ? " active" : ""}`}
+            class={`border-0 font-[inherit] text-xs px-[11px] py-[5px] rounded-[7px] cursor-pointer transition-[background-color,color,box-shadow] duration-150 ${viewMode === "outputs" ? "bg-surface text-text font-semibold shadow-btn" : "bg-transparent text-text-muted font-medium hover:text-text"}`}
             aria-pressed={viewMode === "outputs" ? "true" : "false"}
             onclick={() => (viewMode = "outputs")}
           >
@@ -581,7 +632,7 @@
           </button>
           <button
             type="button"
-            class={`seg-btn${viewMode === "inputs" ? " active" : ""}`}
+            class={`border-0 font-[inherit] text-xs px-[11px] py-[5px] rounded-[7px] cursor-pointer transition-[background-color,color,box-shadow] duration-150 ${viewMode === "inputs" ? "bg-surface text-text font-semibold shadow-btn" : "bg-transparent text-text-muted font-medium hover:text-text"}`}
             aria-pressed={viewMode === "inputs" ? "true" : "false"}
             onclick={() => (viewMode = "inputs")}
           >
@@ -603,7 +654,7 @@
 
         <input
           type="search"
-          class="workspace-search-in"
+          class="min-w-[160px] max-w-[260px] flex-[1_1_160px]"
           placeholder="Search files, topics, tools…"
           aria-label="Search workspace files"
           bind:value={searchQuery}
@@ -612,7 +663,7 @@
         {#if spillCount > 0}
           <button
             type="button"
-            class={`chip${showSpills ? " active" : ""}`}
+            class={`px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${showSpills ? "bg-accent border-accent text-accent-fg shadow-btn" : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"}`}
             onclick={() => (showSpills = !showSpills)}
           >
             {showSpills ? "Hide" : "Show"} tool spills ({spillCount})
@@ -620,7 +671,7 @@
         {/if}
       </div>
 
-      <div class="actions-row">
+      <div class="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -689,13 +740,13 @@
       </div>
     </div>
 
-    <div class="workspace-scroll stack">
+    <div class="flex-auto min-h-0 overflow-y-auto px-4 py-3.5 flex flex-col gap-3">
       {#if allCombined.length === 0}
-        <div class="muted small">
+        <div class="text-text-soft text-xs">
           Sandbox /work/ is empty. Upload files or run a sandbox task to stage inputs and deliverables.
         </div>
       {:else if filteredAll.length === 0}
-        <div class="muted small">
+        <div class="text-text-soft text-xs">
           {!showSpills && spillCount > 0 && !searchQuery && !selectedTopic
             ? `Only ${spillCount} internal tool output spill(s) present. Click “Show tool spills” above to inspect them.`
             : "No files match the current filter."}
@@ -703,6 +754,7 @@
       {:else if viewMode === "by_topic"}
         {#each topicGroups as g (g.key)}
           {@const isCurrent = Boolean(focusedTopicID && g.id && g.id === focusedTopicID)}
+          {@const tone = g.id ? topicToneAttr(g.id) : undefined}
           {@const countParts = [
             g.outputs.length > 0 ? `${g.outputs.length} output${g.outputs.length === 1 ? "" : "s"}` : "",
             g.inputs.length > 0 ? `${g.inputs.length} input${g.inputs.length === 1 ? "" : "s"}` : "",
@@ -710,17 +762,17 @@
             formatBytes(g.totalBytes),
           ].filter(Boolean)}
           <section
-            class={`workspace-topic-group${isCurrent ? " is-current" : ""}`}
-            data-topic-tone={g.id ? topicToneAttr(g.id) : undefined}
+            class={`flex flex-col gap-2.5 p-3 rounded-[8px] border bg-surface-alt ${tone && isCurrent ? "border-topic-accent border-l-[3.5px]" : tone ? "border-border border-l-[3.5px] border-l-topic-accent" : isCurrent ? "border-accent" : "border-border"}`}
+            data-topic-tone={tone}
           >
-            <div class="workspace-topic-head">
-              <div class="workspace-topic-title-wrap">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
+              <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                 {#if g.id}
                   <span class={topicDotClass(g.attention_state || (g.status === "archived" ? "done" : "open"))}></span>
                 {/if}
-                <strong class="workspace-topic-title">{g.title}</strong>
+                <strong class="text-[14px] break-words">{g.title}</strong>
                 {#if g.slug}
-                  <code class="inline-code small">${g.slug}</code>
+                  <code class="inline-code text-xs">${g.slug}</code>
                 {/if}
                 {#if isCurrent}
                   <Badge text="Current" variant="ok" />
@@ -729,8 +781,8 @@
                   <Badge text={g.status} variant="neutral" />
                 {/if}
               </div>
-              <div class="actions-row">
-                <span class="small muted">{countParts.join(" · ")}</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-xs text-text-soft">{countParts.join(" · ")}</span>
                 {#if g.id && onFocusTopic}
                   <button
                     type="button"
@@ -758,32 +810,32 @@
               </div>
             </div>
 
-            <div class="stack-sm">
+            <div class="flex flex-col gap-1.5 min-w-0">
               {#if g.outputs.length > 0}
-                <div class="workspace-subhead small muted">
+                <div class="font-semibold uppercase tracking-[0.03em] mt-0.5 text-xs text-text-soft">
                   Outputs — deliverables &amp; generated files ({g.outputs.length})
                 </div>
-                <div class="file-card-list">
+                <div class="flex flex-col gap-1.5">
                   {#each g.outputs as item (item.path)}
                     {@render fileRow(item, false)}
                   {/each}
                 </div>
               {/if}
               {#if g.inputs.length > 0}
-                <div class="workspace-subhead small muted">
+                <div class="font-semibold uppercase tracking-[0.03em] mt-0.5 text-xs text-text-soft">
                   Inputs — uploads &amp; staged files ({g.inputs.length})
                 </div>
-                <div class="file-card-list">
+                <div class="flex flex-col gap-1.5">
                   {#each g.inputs as item (item.path)}
                     {@render fileRow(item, false)}
                   {/each}
                 </div>
               {/if}
               {#if g.other.length > 0}
-                <div class="workspace-subhead small muted">
+                <div class="font-semibold uppercase tracking-[0.03em] mt-0.5 text-xs text-text-soft">
                   Workspace Root ({g.other.length})
                 </div>
-                <div class="file-card-list">
+                <div class="flex flex-col gap-1.5">
                   {#each g.other as item (item.path)}
                     {@render fileRow(item, false)}
                   {/each}
@@ -794,11 +846,11 @@
         {/each}
       {:else}
         {#if flatItems.length === 0}
-          <div class="muted small">
+          <div class="text-text-soft text-xs">
             No {viewMode === "outputs" ? "output" : "input"} files match the current filter.
           </div>
         {:else}
-          <div class="file-card-list">
+          <div class="flex flex-col gap-1.5">
             {#each flatItems as item (item.path)}
               {@render fileRow(item, true)}
             {/each}

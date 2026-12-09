@@ -16,16 +16,16 @@
 </script>
 
 <section
-  class={className ? `ui-section ${className}` : "ui-section"}
+  class={`mb-5 min-w-0 last:mb-0${className ? ` ${className}` : ""}`}
   aria-labelledby={headingId}
   aria-label={!headingId ? ariaLabel : undefined}
 >
   {#if title}
-    <header class="section-head">
-      <div class="section-head-text">
-        <h2 id={headingId} class="section-title">{title}</h2>
+    <header class="mb-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+      <div class="min-w-0">
+        <h2 id={headingId} class="m-0 text-[15px] font-bold tracking-[-0.01em] text-text">{title}</h2>
         {#if subtitle}
-          <p class="section-subtitle">{subtitle}</p>
+          <p class="mt-0.5 mb-0 text-xs text-text-soft">{subtitle}</p>
         {/if}
       </div>
       {#if actions}

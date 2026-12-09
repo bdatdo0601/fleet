@@ -56,12 +56,12 @@
   }
 </script>
 
-<div class="form-grid">
+<div class="grid gap-3 min-w-0">
   {#if mobileResult}
     <MobileResultPanel resp={mobileResult} {onDone} />
   {:else}
-    <form class="form-grid" onsubmit={handleSubmit}>
-      <p class="m-0 muted small">
+    <form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
+      <p class="m-0 text-text-soft text-[12px]">
         Re-signs {dev.name} ({dev.ip}, {dev.kind}) and immediately blocklists its previous certificate.
       </p>
 
@@ -80,7 +80,7 @@
         {/snippet}
       </Field>
 
-      <div class="actions-row flex-end">
+      <div class="flex flex-wrap items-center justify-end gap-1.5">
         <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
         <button type="submit" class="btn btn-primary" disabled={submitting}>Re-sign Certificate</button>
       </div>

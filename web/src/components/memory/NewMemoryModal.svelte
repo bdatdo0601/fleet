@@ -63,14 +63,14 @@
   }
 </script>
 
-<form class="form-grid" onsubmit={handleSubmit}>
+<form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
   <datalist id="mem-scopes-list">
     {#each scopes as s (s)}
       <option value={s}></option>
     {/each}
   </datalist>
 
-  <div class="form-row-2">
+  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
     <Field label="Scope">
       {#snippet children(controlId)}
         <input
@@ -90,7 +90,7 @@
     </Field>
   </div>
 
-  <div class="form-row-2">
+  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
     <Field label="Kind">
       {#snippet children(controlId)}
         <select id={controlId} bind:value={kind}>
@@ -129,17 +129,25 @@
     {/snippet}
   </Field>
 
-  <label class="checkbox-row">
-    <input type="checkbox" bind:checked={locked} />
+  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+    <input
+      type="checkbox"
+      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+      bind:checked={locked}
+    />
     Lock against automated edits
   </label>
 
-  <label class="checkbox-row">
-    <input type="checkbox" bind:checked={enqueueCurate} />
+  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+    <input
+      type="checkbox"
+      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+      bind:checked={enqueueCurate}
+    />
     Enqueue for LLM curator
   </label>
 
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center justify-end gap-1.5">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={saving}>Create Memory</button>
   </div>

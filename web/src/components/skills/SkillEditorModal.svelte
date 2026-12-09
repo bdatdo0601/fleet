@@ -64,7 +64,7 @@ Describe step-by-step how the assistant should execute this workflow using Fleet
   }
 </script>
 
-<div class="stack">
+<div class="flex flex-col gap-3 min-w-0">
   <Field label="Skill Slug">
     {#snippet children(id)}
       <input
@@ -79,11 +79,16 @@ Describe step-by-step how the assistant should execute this workflow using Fleet
 
   <Field label="SKILL.md Content">
     {#snippet children(id)}
-      <textarea {id} rows={16} class="vault-editor-textarea" bind:value={content}></textarea>
+      <textarea
+        {id}
+        rows={16}
+        class="block w-full flex-auto min-h-[320px] px-3.5 py-3 rounded-[8px] border border-border bg-code-bg text-text font-mono text-[12.5px] leading-[1.55] [tab-size:2] whitespace-pre-wrap wrap-break-word resize-y hover:border-border-strong max-md:text-[16px] max-md:min-h-[240px] max-md:px-3 max-md:py-2.5"
+        bind:value={content}
+      ></textarea>
     {/snippet}
   </Field>
 
-  <div class="actions-row">
+  <div class="flex flex-wrap items-center gap-1.5">
     <button
       type="button"
       class="btn btn-primary"

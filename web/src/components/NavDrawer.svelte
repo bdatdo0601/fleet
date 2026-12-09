@@ -31,7 +31,7 @@
 
 <div
   id="nav-drawer-backdrop"
-  class={`nav-drawer-backdrop${appStore.drawerOpen ? "" : " hidden"}`}
+  class={`${appStore.drawerOpen ? "flex" : "hidden"} fixed inset-0 z-60 justify-start bg-[rgba(20,14,20,0.62)]`}
   role="dialog"
   aria-modal="true"
   aria-label="Fleet Menu"
@@ -48,16 +48,19 @@
     }
   }}
 >
-  <div id="nav-drawer" class="nav-drawer">
-    <div class="nav-drawer-header">
+  <div
+    id="nav-drawer"
+    class="flex h-full w-[min(300px,84vw)] flex-col gap-3 overflow-y-auto border-r border-border bg-surface px-3 pt-[max(12px,env(safe-area-inset-top))] pb-[max(14px,env(safe-area-inset-bottom))] shadow-overlay"
+  >
+    <div class="flex items-center justify-between border-b border-border pb-2">
       <a
         href="#overview"
-        class="brand"
+        class="inline-flex flex-none items-center gap-2 text-base font-bold tracking-[-0.02em] text-text hover:no-underline"
         onclick={() => {
           appStore.drawerOpen = false;
         }}
       >
-        <img src="/assets/favicon.svg" alt="" class="brand-icon" />
+        <img src="/assets/favicon.svg" alt="" class="size-[22px] rounded-[5px]" />
         <span>fleet</span>
       </a>
       <button
@@ -74,20 +77,20 @@
       </button>
     </div>
 
-    <nav id="drawer-nav" class="drawer-nav" aria-label="Fleet sections">
+    <nav id="drawer-nav" class="flex flex-auto flex-col gap-1" aria-label="Fleet sections">
       {#each visibleItems as item (item.id)}
         {@const isActive = appStore.route === item.id}
         {@const badgeCount = badgeFor(item.id)}
         <a
           href={item.href}
-          class={`drawer-nav-link${isActive ? " active" : ""}`}
+          class={`flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-[9px] hover:no-underline ${isActive ? "bg-accent-soft font-semibold text-accent-text" : "font-medium text-text-muted hover:bg-surface-alt hover:text-text"}`}
           aria-current={isActive ? "page" : undefined}
           onclick={() => {
             appStore.drawerOpen = false;
           }}
         >
-          <span class="drawer-nav-left">
-            <SvgIcon paths={item.icon} className="bottom-nav-icon" />
+          <span class="inline-flex items-center gap-2.5">
+            <SvgIcon paths={item.icon} className="size-5" />
             <span>{item.label}</span>
           </span>
           {#if badgeCount > 0}
@@ -97,13 +100,18 @@
       {/each}
     </nav>
 
-    <div class="drawer-controls">
-      <div id="drawer-caller" class="caller-badge">{callerText}</div>
-      <div class="actions-row">
+    <div class="flex flex-col gap-2 border-t border-border pt-2.5">
+      <div
+        id="drawer-caller"
+        class="max-w-full truncate rounded-[8px] border border-border-subtle bg-surface-alt px-[9px] py-1 font-mono text-xs text-text-muted"
+      >
+        {callerText}
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
         <button
           id="drawer-refresh"
           type="button"
-          class="btn btn-sm grow"
+          class="btn btn-sm flex-[1_1_200px]"
           onclick={() => {
             appStore.drawerOpen = false;
             void appStore.refresh();
@@ -114,7 +122,7 @@
         <button
           id="drawer-theme"
           type="button"
-          class="btn btn-sm grow"
+          class="btn btn-sm flex-[1_1_200px]"
           aria-label={`${themeLabel}. Click to cycle theme.`}
           onclick={() => appStore.toggleTheme()}
         >
@@ -123,7 +131,7 @@
         <button
           id="drawer-notify"
           type="button"
-          class={`btn btn-sm grow${appStore.isAdmin ? "" : " hidden"}`}
+          class={`btn btn-sm flex-[1_1_200px]${appStore.isAdmin ? "" : " hidden"}`}
           onclick={() => {
             appStore.drawerOpen = false;
             void appStore.toggleAlerts();
@@ -132,10 +140,11 @@
           {alertsLabel}
         </button>
       </div>
-      <label class="field">
-        <span class="field-label">Auto-refresh</span>
+      <label class="flex min-w-0 flex-col gap-[5px]">
+        <span class="text-xs font-semibold text-text-muted">Auto-refresh</span>
         <select
           id="drawer-refresh-select"
+          class="max-md:min-h-10 max-md:text-base"
           aria-label="Drawer auto refresh"
           value={String(appStore.refreshMs)}
           onchange={(ev) => appStore.setAutoRefresh(Number.parseInt(ev.currentTarget.value, 10) || 0)}

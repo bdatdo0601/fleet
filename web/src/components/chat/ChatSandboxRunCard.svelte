@@ -49,58 +49,82 @@
 </script>
 
 {#if isObjectLike(data)}
-  <details class="sandbox-run-card">
-    <summary class="sandbox-run-summary">
-      <span class="sandbox-lang-pill mono">{langLabel}</span>
+  <details class="group mt-2 border border-border-subtle rounded-[10px] bg-surface-alt px-[11px] py-2">
+    <summary
+      class="flex items-center flex-wrap gap-1.5 cursor-pointer list-none [&::-webkit-details-marker]:hidden text-xs select-none after:content-['▸'] group-open:after:content-['▾'] after:ml-auto after:text-[11px] after:text-text-soft"
+    >
+      <span
+        class="px-1.5 py-[1px] rounded-[4px] bg-bg border border-border text-[11px] text-text font-mono"
+      >
+        {langLabel}
+      </span>
       <Badge
         text={exitCode === 0 ? "ok" : `exit ${exitCode}`}
         variant={exitCode === 0 ? "ok" : "danger"}
       />
       {#if durLabel}
-        <span class="muted mono small">{durLabel}</span>
+        <span class="text-text-soft font-mono text-xs">{durLabel}</span>
       {/if}
       {#if toolCalls > 0}
-        <span class="muted small">· {toolCalls} tool call{toolCalls === 1 ? "" : "s"}</span>
+        <span class="text-text-soft text-xs">· {toolCalls} tool call{toolCalls === 1 ? "" : "s"}</span>
       {/if}
       {#if newFiles.length > 0}
-        <span class="muted small">· {newFiles.length} file{newFiles.length === 1 ? "" : "s"}</span>
+        <span class="text-text-soft text-xs">· {newFiles.length} file{newFiles.length === 1 ? "" : "s"}</span>
       {/if}
       {#if data.internet}
-        <span class="muted small">· net</span>
+        <span class="text-text-soft text-xs">· net</span>
       {/if}
       {#if title}
         <span class="sr-only">{title}</span>
       {/if}
     </summary>
-    <div class="sandbox-run-body">
+    <div class="mt-2 pt-2 border-t border-dashed border-border flex flex-col gap-2">
       {#if code}
-        <div class="sandbox-run-section">
-          <div class="sandbox-run-label small muted">Code</div>
-          <pre class="sandbox-run-pre mono"><code>{code}</code></pre>
+        <div class="flex flex-col gap-[3px]">
+          <div class="text-xs text-text-soft">Code</div>
+          <pre
+            class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+          ><code>{code}</code></pre>
         </div>
       {/if}
       {#if stdout}
-        <div class="sandbox-run-section">
-          <div class="sandbox-run-label small muted">Output</div>
-          <pre class="sandbox-run-pre mono">{stdout}</pre>
+        <div class="flex flex-col gap-[3px]">
+          <div class="text-xs text-text-soft">Output</div>
+          <pre
+            class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+          >{stdout}</pre>
         </div>
       {/if}
       {#if stderr}
-        <div class="sandbox-run-section">
-          <div class="sandbox-run-label small muted">Stderr</div>
-          <pre class="sandbox-run-pre sandbox-run-stderr mono">{stderr}</pre>
+        <div class="flex flex-col gap-[3px]">
+          <div class="text-xs text-text-soft">Stderr</div>
+          <pre
+            class="m-0 px-[9px] py-[7px] rounded-[6px] border border-danger-text bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words text-danger-text"
+          >{stderr}</pre>
         </div>
       {/if}
       {#if toolsUsed.length > 0 || newFiles.length > 0 || hosts.length > 0}
-        <div class="sandbox-run-chips">
+        <div class="flex flex-wrap gap-1.5">
           {#each toolsUsed as toolName}
-            <span class="sandbox-file-chip mono small">{String(toolName)}</span>
+            <span
+              class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
+            >
+              {String(toolName)}
+            </span>
           {/each}
           {#each newFiles as f}
-            <span class="sandbox-file-chip mono small">{String(f)}</span>
+            <span
+              class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
+            >
+              {String(f)}
+            </span>
           {/each}
           {#each hosts as h}
-            <span class="sandbox-host-chip mono small">↗ {h}</span>
+            <span
+              class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
+            >
+              ↗ {h}
+            </span>
           {/each}
         </div>
       {/if}

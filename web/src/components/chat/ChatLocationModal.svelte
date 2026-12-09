@@ -238,21 +238,25 @@
   const cachedExists = $derived(Boolean(cached || loadCachedLocation(storage, Date.now(), 0)));
 </script>
 
-<div class="stack">
+<div class="flex flex-col gap-3 min-w-0">
   {#if !optIn}
-    <p class="small m-0">
+    <p class="text-xs m-0">
       Share your {precDesc} location with Fleet Assistant so maps, local search, and flight tools know where you are.
       Coordinates are quantized in the browser before upload, cached on the lighthouse for reverse geocoding to
       city/region, and never saved in chat history or Obsidian memory.
     </p>
 
     {#if quantizationPreview}
-      <div class="gen-native-card stack-sm">
-        <div class="gen-mini-row">
-          <strong class="small">Quantization Preview</strong>
+      <div
+        class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words flex flex-col gap-1.5 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+      >
+        <div
+          class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+        >
+          <strong class="text-xs">Quantization Preview</strong>
           <Badge text={precision} variant={precision === "coarse" ? "ok" : "info"} />
         </div>
-        <div class="small muted mono">
+        <div class="text-xs text-text-soft font-mono">
           {quantizationPreview.lat}, {quantizationPreview.lng}
           {quantizationPreview.accuracy_m ? ` (±${quantizationPreview.accuracy_m}m)` : ""}
         </div>
@@ -260,12 +264,12 @@
     {/if}
 
     {#if !supported}
-      <div class="small muted">
+      <div class="text-xs text-text-soft">
         Browser GPS requires an HTTPS origin (your Fleet tlsdns URL). You can still set a city or neighborhood manually
         below.
       </div>
     {:else}
-      <div class="actions-row">
+      <div class="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           class="btn btn-primary"
@@ -280,13 +284,13 @@
       </div>
     {/if}
 
-    <div class="stack-sm">
+    <div class="flex flex-col gap-1.5 min-w-0">
       <Field label="Or set city / neighborhood manually">
         {#snippet children(id)}
           <input {id} type="text" placeholder="e.g. Boston, MA" bind:value={manualLabel} />
         {/snippet}
       </Field>
-      <div class="actions-row">
+      <div class="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           class="btn btn-sm"
@@ -309,26 +313,42 @@
     </div>
 
     {#if followUpPrompt}
-      <div class="small muted">
-        Pending prompt will retry automatically after location is set: <span class="mono">{followUpPrompt}</span>
+      <div class="text-xs text-text-soft">
+        Pending prompt will retry automatically after location is set: <span class="font-mono text-xs">{followUpPrompt}</span>
       </div>
     {/if}
   {:else}
-    <div class="kv-list small">
-      <div class="kv-label">Label</div>
-      <div class="kv-value">{activeLoc.label || "(resolving…)"}</div>
-      <div class="kv-label">Coordinates</div>
-      <div class="kv-value mono">
+    <div
+      class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] max-sm:grid-cols-1 gap-x-3.5 gap-y-1.5 max-sm:gap-y-0.5 text-xs m-0"
+    >
+      <div
+        class="text-text-soft font-medium whitespace-nowrap max-sm:mt-1.5 max-sm:first:mt-0 max-sm:text-[11px] max-sm:uppercase max-sm:tracking-[0.03em]"
+      >
+        Label
+      </div>
+      <div class="text-text min-w-0 wrap-anywhere break-words m-0">{activeLoc.label || "(resolving…)"}</div>
+      <div
+        class="text-text-soft font-medium whitespace-nowrap max-sm:mt-1.5 max-sm:first:mt-0 max-sm:text-[11px] max-sm:uppercase max-sm:tracking-[0.03em]"
+      >
+        Coordinates
+      </div>
+      <div class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-xs">
         {coordText}
         {#if activeLoc.accuracy_m}
-          <span class="muted"> · ±{activeLoc.accuracy_m}m</span>
+          <span class="text-text-soft"> · ±{activeLoc.accuracy_m}m</span>
         {/if}
       </div>
-      <div class="kv-label">Timezone</div>
-      <div class="kv-value mono">{locState.timezone}</div>
+      <div
+        class="text-text-soft font-medium whitespace-nowrap max-sm:mt-1.5 max-sm:first:mt-0 max-sm:text-[11px] max-sm:uppercase max-sm:tracking-[0.03em]"
+      >
+        Timezone
+      </div>
+      <div class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-xs">
+        {locState.timezone}
+      </div>
     </div>
 
-    <div class="actions-row">
+    <div class="flex flex-wrap items-center gap-1.5">
       {#if supported}
         <button
           type="button"

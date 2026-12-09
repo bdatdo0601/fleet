@@ -174,30 +174,35 @@
 </script>
 
 {#if !appStore.isAdmin}
-  <div class="empty-state">Admin privileges required to manage devices.</div>
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Admin privileges required to manage devices.</div>
 {:else if loadError}
-  <div class="alert-banner alert-danger">{loadError}</div>
+  <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{loadError}</div>
 {:else if loading && allDevices.length === 0}
-  <div class="loading-box">Loading devices…</div>
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading devices…</div>
 {:else}
-  <header class="page-header">
+  <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
-      <h1 class="page-title">Devices &amp; PKI</h1>
-      <p class="page-subtitle">{allDevices.length} registered · CA id {caId}</p>
+      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Devices &amp; PKI</h1>
+      <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{allDevices.length} registered · CA id {caId}</p>
     </div>
-    <div class="actions-row">
-      <button type="button" class="btn btn-primary" onclick={openApproveMac}>+ Approve Mac</button>
-      <button type="button" class="btn" onclick={openApproveMobile}>+ Approve Mobile</button>
+    <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
+      <button type="button" class="btn btn-primary max-md:flex-auto" onclick={openApproveMac}>+ Approve Mac</button>
+      <button type="button" class="btn max-md:flex-auto" onclick={openApproveMobile}>+ Approve Mobile</button>
     </div>
   </header>
 
-  <Section title="Registered Devices" className="ui-section">
-    <div class="toolbar">
-      <div class="chips-row">
+  <Section title="Registered Devices">
+    <div class="flex flex-wrap items-center gap-2 mb-3">
+      <div class="flex flex-wrap gap-1.5 items-center">
         {#each ["all", "active", "revoked"] as const as st (st)}
+          {@const active = statusFilter === st}
           <button
             type="button"
-            class={`chip${statusFilter === st ? " active" : ""}`}
+            class={`px-3 py-[5px] rounded-full border text-[12px] font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
+              active
+                ? "bg-accent border-accent text-accent-fg shadow-btn"
+                : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
+            }`}
             data-status={st}
             onclick={() => (statusFilter = st)}
           >
@@ -205,10 +210,10 @@
           </button>
         {/each}
       </div>
-      <div class="toolbar-spacer"></div>
+      <div class="flex-auto"></div>
       <input
         type="search"
-        class="grow"
+        class="flex-[1_1_200px] max-md:flex-[1_1_100%]"
         aria-label="Filter devices"
         placeholder="Filter name, IP, kind, group…"
         bind:value={query}
@@ -216,39 +221,45 @@
     </div>
 
     {#if filteredDevices.length === 0}
-      <div class="empty-state">No devices match the current filter.</div>
+      <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">No devices match the current filter.</div>
     {:else}
-      <div class="table-wrap">
-        <table class="responsive-table">
-          <thead>
+      <div class="w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-none max-md:shadow-none max-md:overflow-x-visible">
+        <table class="w-full border-collapse text-left text-[13px] max-md:block">
+          <thead class="max-md:hidden">
             <tr>
-              <th>Device</th>
-              <th>Network</th>
-              <th>Access</th>
-              <th>Health</th>
-              <th>Client</th>
-              <th>Actions</th>
+              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Device</th>
+              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Network</th>
+              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Access</th>
+              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Health</th>
+              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Client</th>
+              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Actions</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody class="max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full">
             {#each filteredDevices as d (d.name)}
               {@const revoked = Boolean(d.revoked_at)}
               {@const remDays = daysUntil(d.not_after)}
               {@const canMutate = d.kind !== "lighthouse" && !revoked}
               {@const hasActions = d.kind !== "mobile" || canMutate}
-              <tr>
-                <td data-label="Device" class="cell-primary">
-                  <div class="actions-row">
+              <tr class="max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5">
+                <td
+                  data-label="Device"
+                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <strong>{d.name}</strong>
                     {#if revoked}
                       <Badge text="revoked" variant="danger" />
                     {/if}
                   </div>
-                  <div class="small muted">{d.kind}</div>
+                  <div class="text-[12px] text-text-soft">{d.kind}</div>
                 </td>
 
-                <td data-label="Network">
-                  <div class="actions-row">
+                <td
+                  data-label="Network"
+                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <CopyButton text={d.ip} label={d.ip} />
                     {#if d.kind !== "mobile"}
                       <CopyButton text={`ssh ${d.ip}`} label="ssh" />
@@ -256,8 +267,11 @@
                   </div>
                 </td>
 
-                <td data-label="Access">
-                  <div class="actions-row">
+                <td
+                  data-label="Access"
+                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <Badge
                       text={d.group}
                       variant={d.group === "admin" || d.group === "lighthouse" ? "info" : "neutral"}
@@ -272,10 +286,13 @@
                   </div>
                 </td>
 
-                <td data-label="Health">
+                <td
+                  data-label="Health"
+                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                >
                   <div>{relTime(d.last_seen)}</div>
-                  <div class="small muted">
-                    exp <span class="mono">{shortDate(d.not_after)}</span>
+                  <div class="text-[12px] text-text-soft">
+                    exp <span class="font-mono text-[12px]">{shortDate(d.not_after)}</span>
                     {#if !revoked && remDays !== null && remDays <= 30}
                       {" "}
                       <Badge
@@ -286,8 +303,11 @@
                   </div>
                 </td>
 
-                <td data-label="Client">
-                  <span class="mono">{d.client_version || "-"}</span>
+                <td
+                  data-label="Client"
+                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                >
+                  <span class="font-mono text-[12px]">{d.client_version || "-"}</span>
                   {#if !revoked && d.kind !== "mobile" && expectedVer && d.client_version !== expectedVer}
                     {" "}
                     <Badge text="outdated" variant="warn" />
@@ -296,9 +316,11 @@
 
                 <td
                   data-label="Actions"
-                  class={hasActions ? "cell-actions" : "cell-actions cell-empty"}
+                  class={`px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:flex-col max-md:items-stretch max-md:gap-2.5 max-md:px-0 max-md:pt-2 max-md:pb-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-left max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5 max-md:before:mb-0.5${
+                    hasActions ? "" : " max-md:hidden"
+                  }`}
                 >
-                  <div class="actions-row">
+                  <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
                     {#if d.kind !== "mobile"}
                       <button
                         type="button"
@@ -342,29 +364,41 @@
     {/if}
   </Section>
 
-  <Section title="PKI Blocklist" className="ui-section">
-    <details class="details-box m-0">
-      <summary>Revoked Certificates ({revocations.length})</summary>
+  <Section title="PKI Blocklist">
+    <details class="m-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">
+      <summary class="cursor-pointer font-semibold text-[13px] text-text">Revoked Certificates ({revocations.length})</summary>
       {#if revocations.length === 0}
-        <p class="muted small mt-2 m-0">No revoked or replaced certificates recorded.</p>
+        <p class="text-text-soft text-[12px] mt-2 m-0">No revoked or replaced certificates recorded.</p>
       {:else}
-        <div class="table-wrap mt-2">
-          <table class="responsive-table">
-            <thead>
+        <div class="w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-none max-md:shadow-none max-md:overflow-x-visible mt-2">
+          <table class="w-full border-collapse text-left text-[13px] max-md:block">
+            <thead class="max-md:hidden">
               <tr>
-                <th>Device</th>
-                <th>Fingerprint</th>
-                <th>Reason</th>
-                <th>Revoked</th>
+                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Device</th>
+                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Fingerprint</th>
+                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Reason</th>
+                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Revoked</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class="max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full">
               {#each revocations as r (r.fingerprint + r.name)}
-                <tr>
-                  <td data-label="Device" class="cell-primary">{r.name}</td>
-                  <td data-label="Fingerprint" class="mono">{r.fingerprint}</td>
-                  <td data-label="Reason">{r.reason}</td>
-                  <td data-label="Revoked">{relTime(r.revoked_at)}</td>
+                <tr class="max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5">
+                  <td
+                    data-label="Device"
+                    class="px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words"
+                  >{r.name}</td>
+                  <td
+                    data-label="Fingerprint"
+                    class="font-mono text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                  >{r.fingerprint}</td>
+                  <td
+                    data-label="Reason"
+                    class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                  >{r.reason}</td>
+                  <td
+                    data-label="Revoked"
+                    class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                  >{relTime(r.revoked_at)}</td>
                 </tr>
               {/each}
             </tbody>

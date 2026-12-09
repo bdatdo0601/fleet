@@ -128,7 +128,7 @@
   });
 </script>
 
-<div class="stack">
+<div class="flex flex-col gap-3 min-w-0">
   <input
     type="search"
     bind:value={query}
@@ -136,23 +136,23 @@
     aria-label="Filter Obsidian vault files"
     oninput={handleSearchInput}
   />
-  <div class="vault-picker-list stack">
+  <div class="flex flex-col gap-1.5 min-w-0 max-h-[360px] overflow-y-auto">
     {#if loading}
-      <div class="muted small">Loading vault files…</div>
+      <div class="text-text-soft text-xs">Loading vault files…</div>
     {:else if errorMsg}
-      <div class="muted small">{errorMsg}</div>
+      <div class="text-text-soft text-xs">{errorMsg}</div>
     {:else if files.length === 0}
-      <div class="muted small">No matching files found.</div>
+      <div class="text-text-soft text-xs">No matching files found.</div>
     {:else}
       {#each files as vf (`${vf.vault ?? ''}:${vf.path}`)}
         <button
           type="button"
-          class="vault-picker-item"
+          class="flex flex-col gap-0.5 text-left px-2.5 py-2 rounded-[8px] border border-border bg-bg text-text cursor-pointer hover:border-accent"
           disabled={Boolean(importingPath)}
           onclick={() => void importFile(vf)}
         >
-          <div class="mono small">{vf.path}</div>
-          <div class="muted small">
+          <div class="font-mono text-xs">{vf.path}</div>
+          <div class="text-text-soft text-xs">
             {`${vf.vault || "agent"} · ${formatBytes(vf.size_bytes)} · ${vf.mime_type || "file"}`}
           </div>
         </button>

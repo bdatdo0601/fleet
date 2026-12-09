@@ -410,28 +410,37 @@
 </script>
 
 {#if !appStore.isAdmin}
-  <div class="empty-state">Admin privileges required to configure Slacker.</div>
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Admin privileges required to configure Slacker.</div>
 {:else if loadError}
-  <div class="alert-banner alert-danger">{loadError}</div>
+  <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{loadError}</div>
 {:else if loading && !statusRes.config && !cfg.accounts}
-  <div class="loading-box">Loading Slack integration…</div>
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading Slack integration…</div>
 {:else}
-  <header class="page-header">
+  <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
-      <h1 class="page-title">Slack Integration</h1>
-      <p class="page-subtitle">
+      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Slack Integration</h1>
+      <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
         Multi-account Slack Socket Mode reaction listener, channel/emoji mappings, and agent read/send access
       </p>
     </div>
   </header>
 
-  <div class="sub-tabs" role="tablist" aria-label="Slacker views">
+  <div
+    class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
+    role="tablist"
+    aria-label="Slacker views"
+  >
     {#each TAB_DEFS as [id, label, hash] (id)}
+      {@const active = tab === id}
       <button
         type="button"
         role="tab"
-        aria-selected={tab === id ? "true" : "false"}
-        class={`sub-tab${tab === id ? " active" : ""}`}
+        aria-selected={active ? "true" : "false"}
+        class={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-[background-color,color,border-color] duration-150 hover:no-underline max-md:flex-none max-md:whitespace-nowrap ${
+          active
+            ? "bg-accent-soft text-accent-text border-[color-mix(in_srgb,var(--accent)_28%,transparent)] font-semibold"
+            : "border-transparent bg-transparent text-text-muted font-medium hover:bg-surface-alt hover:text-text"
+        }`}
         onclick={() => {
           tab = id;
           doNavigate(hash);
@@ -443,7 +452,7 @@
   </div>
 
   {#if tab === "routing"}
-    <div class="alert-banner alert-info mb-3">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-accent-soft text-accent-text mb-3">
       <span>
         Machine workspaces, default pool, and node capabilities live under Agents → Nodes &amp; Providers / Routing.
       </span>
@@ -451,16 +460,16 @@
       <a href="#agents/paths" class="btn btn-sm">Agents → Directories</a>
     </div>
 
-    <Section title="Channel & Emoji Mappings" className="ui-section">
-      <form class="card form-grid" onsubmit={saveMappings}>
-        <div class="card-header">
-          <h3 class="card-title">Channel → Account / Machines / Repo</h3>
+    <Section title="Channel & Emoji Mappings">
+      <form class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 grid gap-3" onsubmit={saveMappings}>
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+          <h3 class="m-0 text-[14px] font-semibold text-text">Channel → Account / Machines / Repo</h3>
           <button type="button" class="btn btn-sm" onclick={addChannel}>+ Add Channel</button>
         </div>
 
-        <div class="form-grid">
+        <div class="grid gap-3 min-w-0">
           {#if channels.length === 0}
-            <div class="muted small">No channel mappings configured yet.</div>
+            <div class="text-text-soft text-[12px]">No channel mappings configured yet.</div>
           {:else}
             {#each channels as ch, i (i)}
               {@const accountChoices = Array.from(new Set([...accountIDs, ch.account].filter(Boolean)))}
@@ -468,14 +477,18 @@
               {@const effDevs = (ch.devices || []).length > 0 ? ch.devices : defaultDevices}
               {@const suggestions = buildRepoSuggestions(pathsCatalog, effDevs, workspaceMap)}
               {@const repoListID = `slacker-ch-repo-${i}`}
-              <div class="mapping-card form-grid">
-                <div class="actions-row flex-between">
-                  <strong class="small mono">
+              <div class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface-alt min-w-0 grid gap-3">
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <strong class="text-[12px] font-mono">
                     {ch.channel_id ? `#${ch.channel_name || ch.channel_id}` : `Channel #${i + 1}`}
                   </strong>
-                  <div class="actions-row">
-                    <label class="checkbox-row">
-                      <input type="checkbox" bind:checked={ch.use_tmux} />
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+                        bind:checked={ch.use_tmux}
+                      />
                       Use tmux
                     </label>
                     <button
@@ -488,7 +501,7 @@
                   </div>
                 </div>
 
-                <div class="form-row-2">
+                <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
                   <Field label="Account">
                     {#snippet children(id)}
                       <select {id} bind:value={ch.account}>
@@ -510,8 +523,8 @@
                   </Field>
                 </div>
 
-                <div class="field">
-                  <span class="field-label">Target Machine(s)</span>
+                <div class="flex flex-col gap-[5px] min-w-0">
+                  <span class="text-[12px] font-semibold text-text-muted">Target Machine(s)</span>
                   <DevicePoolPicker
                     pool={chipPool}
                     selected={ch.devices || []}
@@ -522,7 +535,7 @@
                   />
                 </div>
 
-                <div class="form-row-2">
+                <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
                   <Field label="Routing Strategy">
                     {#snippet children(id)}
                       <select {id} bind:value={ch.strategy}>
@@ -544,7 +557,7 @@
                   </Field>
                 </div>
 
-                <div class="form-row-2">
+                <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
                   <Field label="Repo / Directory">
                     {#snippet children(id)}
                       <input
@@ -589,22 +602,26 @@
           {/if}
         </div>
 
-        <div class="card-header mt-2">
-          <h3 class="card-title">Emoji → Harness</h3>
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5 mt-2">
+          <h3 class="m-0 text-[14px] font-semibold text-text">Emoji → Harness</h3>
           <button type="button" class="btn btn-sm" onclick={addEmoji}>+ Add Emoji</button>
         </div>
 
-        <div class="form-grid">
+        <div class="grid gap-3 min-w-0">
           {#each emojis as row, i (i)}
-            <div class="toolbar m-0">
+            <div class="flex flex-wrap items-center gap-2 m-0">
               <input
                 type="text"
-                class="grow"
+                class="flex-[1_1_200px] max-md:flex-[1_1_100%]"
                 aria-label="Emoji name"
                 placeholder="emoji_name"
                 bind:value={row.emoji}
               />
-              <select aria-label="Harness" bind:value={row.harness}>
+              <select
+                aria-label="Harness"
+                class="max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0"
+                bind:value={row.harness}
+              >
                 {#each ["claude", "agy", "codex"] as h (h)}
                   <option value={h}>{h}</option>
                 {/each}
@@ -616,7 +633,7 @@
           {/each}
         </div>
 
-        <div class="actions-row flex-end">
+        <div class="flex flex-wrap items-center justify-end gap-1.5">
           <button type="submit" class="btn btn-primary" disabled={savingMappings}>
             Save Mappings
           </button>
@@ -624,37 +641,49 @@
       </form>
     </Section>
   {:else if tab === "accounts"}
-    <Section title="Slack Accounts" className="ui-section">
-      <article class="card">
-        <div class="card-header">
-          <h3 class="card-title">Configured Workspaces</h3>
+    <Section title="Slack Accounts">
+      <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+          <h3 class="m-0 text-[14px] font-semibold text-text">Configured Workspaces</h3>
           <Badge text={`${accountsList.length} account(s)`} variant="info" />
         </div>
 
         {#if accountsList.length > 0}
-          <div class="table-wrap mb-3">
-            <table class="responsive-table">
-              <thead>
+          <div class="w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-none max-md:shadow-none max-md:overflow-x-visible mb-3">
+            <table class="w-full border-collapse text-left text-[13px] max-md:block">
+              <thead class="max-md:hidden">
                 <tr>
-                  <th>Account</th>
-                  <th>Workspace / User</th>
-                  <th>Tokens</th>
-                  <th>Status</th>
-                  <th>Actions</th>
+                  <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Account</th>
+                  <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Workspace / User</th>
+                  <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Tokens</th>
+                  <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Status</th>
+                  <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody class="max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full">
                 {#each accountsList as a (a.id)}
                   {@const rt = runtimes.find((r) => r.role === `listener:${a.id}`)}
-                  <tr>
-                    <td data-label="Account" class="mono cell-primary">{a.id}</td>
-                    <td data-label="Workspace / User" class="small">
+                  <tr class="max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5">
+                    <td
+                      data-label="Account"
+                      class="font-mono text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words"
+                    >{a.id}</td>
+                    <td
+                      data-label="Workspace / User"
+                      class="text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                    >
                       {a.team_name || a.team_id || "-"} · {a.authorized_user || a.authorized_user_id || "-"}
                     </td>
-                    <td data-label="Tokens" class="mono small">
+                    <td
+                      data-label="Tokens"
+                      class="font-mono text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                    >
                       {formatSlackerAccountTokens(a)}
                     </td>
-                    <td data-label="Status">
+                    <td
+                      data-label="Status"
+                      class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                    >
                       {#if !a.enabled}
                         <Badge text="disabled" variant="neutral" />
                       {:else if rt?.connected}
@@ -665,8 +694,11 @@
                       {a.allow_unmapped_send ? " unmapped-send" : ""}
                       {a.allow_self_events ? " self-events" : ""}
                     </td>
-                    <td data-label="Actions" class="cell-actions">
-                      <div class="actions-row">
+                    <td
+                      data-label="Actions"
+                      class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:flex-col max-md:items-stretch max-md:gap-2.5 max-md:px-0 max-md:pt-2 max-md:pb-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-left max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5 max-md:before:mb-0.5"
+                    >
+                      <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
                         <button
                           type="button"
                           class="btn btn-sm"
@@ -690,8 +722,11 @@
           </div>
         {/if}
 
-        <details class="details-box m-0" bind:open={accountFormOpen}>
-          <summary>
+        <details
+          class="m-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3"
+          bind:open={accountFormOpen}
+        >
+          <summary class="cursor-pointer font-semibold text-[13px] text-text">
             {editingAccountId
               ? `Edit Account: ${editingAccountId}`
               : accountsList.length === 0
@@ -699,8 +734,8 @@
                 : "+ Add Slack Account"}
           </summary>
 
-          <form class="form-grid mt-2" onsubmit={saveAccount}>
-            <div class="form-row-2">
+          <form class="grid gap-3 min-w-0 mt-2" onsubmit={saveAccount}>
+            <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
               <Field label="Account ID">
                 {#snippet children(id)}
                   <input
@@ -724,7 +759,7 @@
               </Field>
             </div>
 
-            <div class="form-row-2">
+            <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
               <Field label="App-Level Token (xapp-...)">
                 {#snippet children(id)}
                   <input
@@ -749,7 +784,7 @@
               </Field>
             </div>
 
-            <div class="form-row-2">
+            <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
               <Field label="Optional Bot Token (xoxb-...)">
                 {#snippet children(id)}
                   <input
@@ -761,30 +796,46 @@
                   />
                 {/snippet}
               </Field>
-              <div class="field">
-                <span class="field-label">Options</span>
-                <div class="actions-row">
-                  <label class="checkbox-row">
-                    <input type="checkbox" bind:checked={acctEnabled} />
+              <div class="flex flex-col gap-[5px] min-w-0">
+                <span class="text-[12px] font-semibold text-text-muted">Options</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+                      bind:checked={acctEnabled}
+                    />
                     Enabled
                   </label>
-                  <label class="checkbox-row">
-                    <input type="checkbox" bind:checked={acctAllowUnmapped} />
+                  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+                      bind:checked={acctAllowUnmapped}
+                    />
                     Allow unmapped send
                   </label>
-                  <label class="checkbox-row">
-                    <input type="checkbox" bind:checked={acctAllowSelfEvents} />
+                  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+                      bind:checked={acctAllowSelfEvents}
+                    />
                     Allow self-messages
                   </label>
-                  <label class="checkbox-row">
-                    <input type="checkbox" bind:checked={acctVerify} />
+                  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+                      bind:checked={acctVerify}
+                    />
                     Verify
                   </label>
                 </div>
               </div>
             </div>
 
-            <div class="actions-row flex-end">
+            <div class="flex flex-wrap items-center justify-end gap-1.5">
               <button type="submit" class="btn btn-primary" disabled={savingAccount}>
                 Save Account
               </button>
@@ -794,13 +845,13 @@
       </article>
     </Section>
 
-    <Section title="Slack App Manifest" className="ui-section">
-      <details class="card details-box m-0">
-        <summary>Slack App Manifest (YAML)</summary>
-        <div class="actions-row flex-end mt-2 mb-2">
+    <Section title="Slack App Manifest">
+      <details class="m-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 min-w-0">
+        <summary class="cursor-pointer font-semibold text-[13px] text-text">Slack App Manifest (YAML)</summary>
+        <div class="flex flex-wrap items-center justify-end gap-1.5 mt-2 mb-2">
           <CopyButton text={manifestYaml} label="Copy Manifest" />
         </div>
-        <pre class="code-block">{manifestYaml}</pre>
+        <pre class="font-mono text-[12px] leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0">{manifestYaml}</pre>
       </details>
     </Section>
   {:else}
@@ -809,11 +860,11 @@
     {@const stRuntimes = statusRes.runtimes || []}
     {@const listener = stRuntimes.find((r) => r.role === "listener")}
     {@const acctListeners = stRuntimes.filter((r) => r.role.startsWith("listener:"))}
-    <Section title="Socket Mode Listener" className="ui-section">
-      <div class="card">
-        <div class="actions-row flex-between">
-          <div class="actions-row">
-            <strong class="small">Socket Mode:</strong>
+    <Section title="Socket Mode Listener">
+      <div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <strong class="text-[12px]">Socket Mode:</strong>
             <Badge
               text={stCfg.enabled
                 ? listener?.connected
@@ -840,12 +891,12 @@
               />
             {/if}
           </div>
-          <div class="small muted">
+          <div class="text-[12px] text-text-soft">
             {counts.queued || 0} queued · {counts.claimed || 0} claimed · {counts.launched || 0} launched · {counts.failed || 0} failed (slack)
           </div>
         </div>
         {#if listener?.last_error}
-          <div class="alert-banner alert-warn mt-2">Listener: {listener.last_error}</div>
+          <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-warn-bg text-warn-text mt-2">Listener: {listener.last_error}</div>
         {/if}
       </div>
     </Section>
