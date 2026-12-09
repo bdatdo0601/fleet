@@ -13,6 +13,7 @@ import (
 )
 
 func TestHITLConfigValidationAndDomainMapping(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"vault_write":      "vault",
 		"vault_delete":     "vault",
@@ -75,6 +76,7 @@ func TestHITLConfigValidationAndDomainMapping(t *testing.T) {
 }
 
 func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	rwDir := filepath.Join(tmp, "rw")
 	if err := os.MkdirAll(rwDir, 0o755); err != nil {
@@ -260,6 +262,7 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 }
 
 func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {

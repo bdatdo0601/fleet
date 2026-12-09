@@ -19,6 +19,7 @@ import (
 )
 
 func TestTopicsSchemaMigrationFromLegacyV2(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "legacy-v2.db")
 	db, err := registry.OpenSQLite(dbPath, `
 		CREATE TABLE assistant_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -90,6 +91,7 @@ func TestTopicsSchemaMigrationFromLegacyV2(t *testing.T) {
 }
 
 func TestTopicDollarSlugParsingAndSafety(t *testing.T) {
+	t.Parallel()
 	topics := []Topic{
 		{ID: "top-1", Slug: "tls-fix", Title: "TLS Fix"},
 		{ID: "top-2", Slug: "flight-search", Title: "Flight Search"},
@@ -121,6 +123,7 @@ func TestTopicDollarSlugParsingAndSafety(t *testing.T) {
 }
 
 func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
+	t.Parallel()
 	if maxConcurrentWorkers != 8 || maxParallelToolCalls != 12 || maxConcurrentLocalCompute != 2 {
 		t.Fatalf("unexpected concurrency defaults: workers=%d tools=%d local=%d",
 			maxConcurrentWorkers, maxParallelToolCalls, maxConcurrentLocalCompute)
@@ -345,6 +348,7 @@ func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
 }
 
 func TestLocalComputeSemaphoreCapsConcurrencyAtTwo(t *testing.T) {
+	t.Parallel()
 	var cur atomic.Int32
 	var maxSeen atomic.Int32
 	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -395,6 +399,7 @@ func TestLocalComputeSemaphoreCapsConcurrencyAtTwo(t *testing.T) {
 }
 
 func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
+	t.Parallel()
 	var archiveDecision atomic.Value
 	archiveDecision.Store(0.90)
 
@@ -493,6 +498,7 @@ func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
 }
 
 func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -615,6 +621,7 @@ func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
 }
 
 func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
+	t.Parallel()
 	var sawState atomic.Value
 	var mode atomic.Value
 	mode.Store("weak_new")
@@ -700,6 +707,7 @@ func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
 }
 
 func TestCompoundAskAutoSplitParallelAndIsolated(t *testing.T) {
+	t.Parallel()
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/alpha/decisions":
@@ -808,6 +816,7 @@ func TestCompoundAskAutoSplitParallelAndIsolated(t *testing.T) {
 }
 
 func TestMergeTopicsTransactionalAndSlugAlias(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -920,6 +929,7 @@ func waitTopicCondition(t *testing.T, eng *Engine, topicID string, pred func(*To
 }
 
 func TestProgressiveTopicTitleEvolutionKeepLockAndSlugAlias(t *testing.T) {
+	t.Parallel()
 	if !shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix"}, 2, false) ||
 		shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix", TitleRefined: true, TitleMsgCount: 2}, 2, false) ||
 		!shouldRefineTopicTitle(&Topic{ID: "t", Title: "Quick fix", TitleRefined: true, TitleMsgCount: 2}, 4, false) ||
@@ -1004,6 +1014,7 @@ func TestProgressiveTopicTitleEvolutionKeepLockAndSlugAlias(t *testing.T) {
 }
 
 func TestTopicBindsSpawnedSessionsAndMatchesWatches(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &fakeDeps{}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
@@ -1074,6 +1085,7 @@ func TestTopicBindsSpawnedSessionsAndMatchesWatches(t *testing.T) {
 }
 
 func TestTopicAutoArchiveResolvesOPRefKeyAndClosesBriefingTopics(t *testing.T) {
+	t.Parallel()
 	var decisionHits atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1144,6 +1156,7 @@ func TestTopicAutoArchiveResolvesOPRefKeyAndClosesBriefingTopics(t *testing.T) {
 }
 
 func TestTopicModelPersistenceMergeAndTurnRouting(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -1245,6 +1258,7 @@ func TestTopicModelPersistenceMergeAndTurnRouting(t *testing.T) {
 }
 
 func TestTopicTitleLengthLimitsAndUTF8(t *testing.T) {
+	t.Parallel()
 	initLong := makeInitialTopicTitle("Please investigate why the production Kubernetes ingress controller drops WebSocket connections", nil)
 	if !strings.HasSuffix(initLong, "…") {
 		t.Fatalf("expected truncated initial title to end with ellipsis, got %q", initLong)
@@ -1290,6 +1304,7 @@ func parseTopicInput(text string, topics []Topic, aliases map[string]string) par
 }
 
 func TestListAllTopicsAcrossChannels(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {

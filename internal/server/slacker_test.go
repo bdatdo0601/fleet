@@ -20,6 +20,7 @@ import (
 )
 
 func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -112,6 +113,7 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 }
 
 func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -305,6 +307,7 @@ func TestSlackerMultiAccountAndAgentReadSend(t *testing.T) {
 }
 
 func TestAgentWorkspacesDefaultsAndWorkerStatusCounts(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	approveTestDevice(t, f, tmp, "office", "mac", "managed")
@@ -379,6 +382,7 @@ func TestAgentWorkspacesDefaultsAndWorkerStatusCounts(t *testing.T) {
 }
 
 func TestSessionSpawnEndpoint(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, laptop := approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	approveTestDevice(t, f, tmp, "office", "mac", "managed")
@@ -488,6 +492,7 @@ func TestSessionSpawnEndpoint(t *testing.T) {
 }
 
 func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	approveTestDevice(t, f, tmp, "office", "mac", "managed")
@@ -585,6 +590,7 @@ func TestSessionSpawnEndpointDeduplicatesAndReturns409OnManualConflict(t *testin
 }
 
 func TestManagedSlackerChannelAndRedactionBoundaries(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, laptop := approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
@@ -643,6 +649,7 @@ func TestManagedSlackerChannelAndRedactionBoundaries(t *testing.T) {
 }
 
 func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	ch, err := eng.Store().GetChannel("work")
 	if err != nil {

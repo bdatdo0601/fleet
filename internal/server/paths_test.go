@@ -14,6 +14,7 @@ import (
 )
 
 func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 

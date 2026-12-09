@@ -76,6 +76,7 @@ func waitForAssistantEvent(t *testing.T, sub chan StreamEvent, timeout time.Dura
 }
 
 func TestMCPLoadModeConfigNormalizeValidate(t *testing.T) {
+	t.Parallel()
 	if got := NormalizeMCPLoadMode(""); got != MCPLoadModeDefault {
 		t.Fatalf("expected default, got %q", got)
 	}
@@ -104,6 +105,7 @@ func TestMCPLoadModeConfigNormalizeValidate(t *testing.T) {
 }
 
 func TestParseSkillFrontmatterMCPServers(t *testing.T) {
+	t.Parallel()
 	inline := `---
 name: stripe-ops
 description: Audit billing
@@ -140,6 +142,7 @@ Body`
 }
 
 func TestOnDemandMCPNotLoadedByDefaultAndLoadedViaSkillRead(t *testing.T) {
+	t.Parallel()
 	var coreHits, billingHits atomic.Int32
 	coreSrv := newMockHTTPMCPServer(t, "core_ping", "pong", &coreHits)
 	defer coreSrv.Close()
@@ -336,6 +339,7 @@ func TestOnDemandMCPNotLoadedByDefaultAndLoadedViaSkillRead(t *testing.T) {
 }
 
 func TestOnDemandMCPApprovalResumeAndRestartPersistence(t *testing.T) {
+	t.Parallel()
 	var billingHits, unusedHits atomic.Int32
 	billingSrv := newMockHTTPMCPServer(t, "refund", "refunded_ok", &billingHits)
 	defer billingSrv.Close()
@@ -467,6 +471,7 @@ func TestOnDemandMCPApprovalResumeAndRestartPersistence(t *testing.T) {
 }
 
 func TestMCPActivateToolAndOAuthCard(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := newMockHTTPMCPServer(t, "ping", "ok", &hits)
 	defer srv.Close()
@@ -529,6 +534,7 @@ func TestMCPActivateToolAndOAuthCard(t *testing.T) {
 }
 
 func TestMCPConfigurePartialUpdatePreservesExistingFields(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := newMockHTTPMCPServer(t, "query", "rows", &hits)
 	defer srv.Close()
@@ -608,6 +614,7 @@ func TestMCPConfigurePartialUpdatePreservesExistingFields(t *testing.T) {
 }
 
 func TestDoctorWithDormantOnDemandMCP(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := newMockHTTPMCPServer(t, "query", "rows", &hits)
 	defer srv.Close()
@@ -636,6 +643,7 @@ func TestDoctorWithDormantOnDemandMCP(t *testing.T) {
 }
 
 func TestMergeTopicsUnionsActiveMCPServers(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -676,6 +684,7 @@ func TestMergeTopicsUnionsActiveMCPServers(t *testing.T) {
 }
 
 func TestOnDemandDormantStatusAndCalendarInviteGuidance(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     any    `json:"id"`

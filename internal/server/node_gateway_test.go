@@ -34,6 +34,7 @@ func readWSFrameMatching(t *testing.T, conn *ws.WSConn, pred func(agents.NodeFra
 }
 
 func TestSetTagsAndNodeWSGatewayHandshakeAndDeltas(t *testing.T) {
+	t.Parallel()
 	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, workDev := approveTestDevice(t, f, tmp, "workbox", "mac", "managed")
 

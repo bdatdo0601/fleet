@@ -337,6 +337,7 @@ func (f *fakeDeps) GrantHostPathACL(_ context.Context, path, mode, reason, appro
 }
 
 func TestHelperMCPProcess(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("GO_WANT_MCP_HELPER") != "1" {
 		t.Log("mcp helper process idle")
 		return
@@ -395,6 +396,7 @@ func writeHelperJSON(id, result any) {
 }
 
 func TestConfigMaskingAndPersistence(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "assistant.json")
 	cfg := DefaultConfig()
@@ -462,6 +464,7 @@ func TestConfigMaskingAndPersistence(t *testing.T) {
 }
 
 func TestVaultSafetySkillsAndSearch(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	v, err := OpenVault(filepath.Join(tmp, "vault"))
 	if err != nil {
@@ -529,6 +532,7 @@ func TestVaultSafetySkillsAndSearch(t *testing.T) {
 }
 
 func TestCredentialProxyAllowlistAndScrubbing(t *testing.T) {
+	t.Parallel()
 	secret := "lin_api_topsecret_xyz789"
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth := r.Header.Get("Authorization")
@@ -596,6 +600,7 @@ func TestMCPManagerStdioLifecycle(t *testing.T) {
 }
 
 func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
+	t.Parallel()
 	var seenModelsMu sync.Mutex
 	var seenModels []string
 	var sawCacheControl atomic.Bool
@@ -792,6 +797,7 @@ func TestSaveAndResolveOPToken(t *testing.T) {
 }
 
 func TestDoctorAndAPIKeyOPRef(t *testing.T) {
+	t.Parallel()
 	var seenAuth string
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenAuth = r.Header.Get("Authorization")
@@ -899,6 +905,7 @@ func TestDoctorAndAPIKeyOPRef(t *testing.T) {
 }
 
 func TestOPMetadataRedactionAndPromptAwareness(t *testing.T) {
+	t.Parallel()
 	rawItem := []byte(`{
 		"id": "item123",
 		"title": "Linear API",
@@ -940,6 +947,7 @@ func TestOPMetadataRedactionAndPromptAwareness(t *testing.T) {
 }
 
 func TestMultiVaultToolsPolicyAndDoctor(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	agentDir := filepath.Join(tmp, "agent-vault")
 	personalDir := filepath.Join(tmp, "personal-vault")
@@ -1107,6 +1115,7 @@ func TestMultiVaultToolsPolicyAndDoctor(t *testing.T) {
 }
 
 func TestGenerativeUIPromptAndValidation(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -1192,6 +1201,7 @@ func TestGenerativeUIPromptAndValidation(t *testing.T) {
 }
 
 func TestHTTPMCPTransportAndSelfSetupTools(t *testing.T) {
+	t.Parallel()
 	secret := "http-mcp-secret-999"
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+secret {
@@ -1323,6 +1333,7 @@ func TestHTTPMCPTransportAndSelfSetupTools(t *testing.T) {
 }
 
 func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &fakeDeps{}
 	vaultDir := filepath.Join(tmp, "vault")
@@ -1441,6 +1452,7 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 }
 
 func TestDiscordWebhookNotifierAndDoctor(t *testing.T) {
+	t.Parallel()
 	var received []map[string]any
 	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -1551,6 +1563,7 @@ type testNotifier func(context.Context, Notification) error
 func (f testNotifier) Send(ctx context.Context, n Notification) error { return f(ctx, n) }
 
 func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
+	t.Parallel()
 	def := DefaultConfig()
 	if def.Routing.Mode != RoutingModeHybrid {
 		t.Fatalf("expected default routing mode %q, got %q", RoutingModeHybrid, def.Routing.Mode)
@@ -1928,6 +1941,7 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 }
 
 func TestDecisionModelZDRMigrationAndDoctorHint(t *testing.T) {
+	t.Parallel()
 	if DefaultDecisionModel != "typesafe/jev-1.14" {
 		t.Fatalf("expected DefaultDecisionModel=typesafe/jev-1.14, got %q", DefaultDecisionModel)
 	}
@@ -1975,6 +1989,7 @@ func TestDecisionModelZDRMigrationAndDoctorHint(t *testing.T) {
 }
 
 func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
+	t.Parallel()
 	var step atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -2157,6 +2172,7 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 }
 
 func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "home-hub", WorkerOnline: true}}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
@@ -2245,6 +2261,7 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 }
 
 func TestMCPHostPathAndResolveCommand(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	localBin := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(localBin, 0o755); err != nil {
@@ -2271,6 +2288,7 @@ func TestMCPHostPathAndResolveCommand(t *testing.T) {
 }
 
 func TestNestedNonExistentSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	outside := filepath.Join(tmp, "outside")
 	if err := os.MkdirAll(outside, 0o755); err != nil {
@@ -2316,6 +2334,7 @@ func TestNestedNonExistentSymlinkEscape(t *testing.T) {
 }
 
 func TestExecuteCredentialHTTPBlocksRedirects(t *testing.T) {
+	t.Parallel()
 	secret := "cred-secret-redirect-999"
 	reader := func(_ context.Context, _ string) (string, error) { return secret, nil }
 
@@ -2524,6 +2543,7 @@ func TestMCPStdioErrorAndContextCancel(t *testing.T) {
 }
 
 func TestStoreRecoveryPermissionsAndPostClose(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 	st, err := OpenStore(dbPath)
@@ -2580,6 +2600,7 @@ func TestStoreRecoveryPermissionsAndPostClose(t *testing.T) {
 }
 
 func TestOpenRouterMidStreamError(t *testing.T) {
+	t.Parallel()
 	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n" +
 		"data: {\"error\":{\"code\":502,\"message\":\"upstream provider reset\"}}\n\n"
 	_, err := readChatSSE(strings.NewReader(sse), nil)
@@ -2589,6 +2610,7 @@ func TestOpenRouterMidStreamError(t *testing.T) {
 }
 
 func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 
@@ -2747,6 +2769,7 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 }
 
 func TestParallelChannelWorkersAndCancel(t *testing.T) {
+	t.Parallel()
 	generalStarted := make(chan struct{}, 1)
 	generalRelease := make(chan struct{})
 	var closeOnce sync.Once
@@ -2860,6 +2883,7 @@ func TestParallelChannelWorkersAndCancel(t *testing.T) {
 }
 
 func TestParallelHTTPMCPToolCalls(t *testing.T) {
+	t.Parallel()
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
 	twoInFlight := make(chan struct{}, 1)
@@ -2991,6 +3015,7 @@ func TestParallelHTTPMCPToolCalls(t *testing.T) {
 }
 
 func TestGracefulShutdownPreservesRunningInboxForRecovery(t *testing.T) {
+	t.Parallel()
 	inFlight := make(chan struct{})
 	releaseLLM := make(chan struct{})
 	var calls atomic.Int32
@@ -3067,6 +3092,7 @@ func TestGracefulShutdownPreservesRunningInboxForRecovery(t *testing.T) {
 }
 
 func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &fakeDeps{}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
@@ -3184,6 +3210,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 }
 
 func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
+	t.Parallel()
 	var seenModels []string
 	var mu sync.Mutex
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3236,6 +3263,7 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 }
 
 func TestFleetSpawnAgentApprovalSummaryAndSchemaForOmittedRepoPath(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "lighthouse", WorkerOnline: true}}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
@@ -3292,6 +3320,7 @@ func TestFleetSpawnAgentApprovalSummaryAndSchemaForOmittedRepoPath(t *testing.T)
 }
 
 func TestSummarizeToolCallArgsAndDiscordWidget(t *testing.T) {
+	t.Parallel()
 	if got := summarizeToolCallArgs("host_exec", `{"mount":"repo","argv":["git","status","-sb"],"api_key":"secret-val"}`); got != "repo: git status -sb" {
 		t.Fatalf("unexpected host_exec summary: %q", got)
 	}
@@ -3310,6 +3339,7 @@ func TestSummarizeToolCallArgsAndDiscordWidget(t *testing.T) {
 }
 
 func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
+	t.Parallel()
 	toolEntered := make(chan struct{}, 1)
 	releaseTool := make(chan struct{})
 
@@ -3461,6 +3491,7 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 }
 
 func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
+	t.Parallel()
 	var sawPrompt atomic.Value
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -3585,6 +3616,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 }
 
 func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -3687,6 +3719,7 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 }
 
 func TestSecurityResolveTurnRouteAndUntrustedEventTurn(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -3750,6 +3783,7 @@ func TestSecurityResolveTurnRouteAndUntrustedEventTurn(t *testing.T) {
 }
 
 func TestReadChatSSEReasoningDeltas(t *testing.T) {
+	t.Parallel()
 	sse := strings.Join([]string{
 		`data: {"choices":[{"delta":{"reasoning":"First step. "}}]}`,
 		`data: {"choices":[{"delta":{"reasoning_content":"Second step."}}]}`,
@@ -3784,6 +3818,7 @@ func TestReadChatSSEReasoningDeltas(t *testing.T) {
 }
 
 func TestToolStepPreviewRedactionAndFormatting(t *testing.T) {
+	t.Parallel()
 	if got := formatToolArgsPreview("{}"); got != "" {
 		t.Fatalf("expected empty preview for {}, got %q", got)
 	}
@@ -3810,6 +3845,7 @@ func TestToolStepPreviewRedactionAndFormatting(t *testing.T) {
 }
 
 func TestAgentTurnStreamsReasoningAndToolStepPreviews(t *testing.T) {
+	t.Parallel()
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     int64  `json:"id"`
@@ -3999,6 +4035,7 @@ func TestAgentTurnStreamsReasoningAndToolStepPreviews(t *testing.T) {
 }
 
 func TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice(t *testing.T) {
+	t.Parallel()
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rpc struct {
 			ID     any            `json:"id"`
@@ -4141,6 +4178,7 @@ func TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice(t *testing.T) {
 }
 
 func TestAutoApprovePrecedenceOverHITLSurfacing(t *testing.T) {
+	t.Parallel()
 	var step atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -4336,6 +4374,7 @@ func TestAutoApprovePrecedenceOverHITLSurfacing(t *testing.T) {
 }
 
 func TestExecuteToolBatchParallelTopicResolvedAndTurnAlertDeterministic(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -4395,6 +4434,7 @@ func TestExecuteToolBatchParallelTopicResolvedAndTurnAlertDeterministic(t *testi
 }
 
 func TestBuildPromptMessagesSeparatesCachedPrefixFromDynamicTimestamp(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -4438,6 +4478,7 @@ func TestBuildPromptMessagesSeparatesCachedPrefixFromDynamicTimestamp(t *testing
 }
 
 func TestEngineLoggerLogsWarnOnCriticalErrors(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {
@@ -4459,6 +4500,7 @@ func TestEngineLoggerLogsWarnOnCriticalErrors(t *testing.T) {
 }
 
 func TestVaultDeleteTool(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	agentDir := filepath.Join(tmp, "agent-vault")
 	personalDir := filepath.Join(tmp, "personal-vault")
@@ -4686,6 +4728,7 @@ func TestVaultDeleteTool(t *testing.T) {
 }
 
 func TestDeleteChannelAndDigestFallback(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 	cfgPath := filepath.Join(tmp, "assistant.json")

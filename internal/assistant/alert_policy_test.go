@@ -10,6 +10,7 @@ import (
 )
 
 func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", BypassHITL: false}
 
@@ -96,6 +97,7 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 }
 
 func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	ch := Channel{ID: "fleet-ops"}
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
@@ -260,6 +262,7 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 }
 
 func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
+	t.Parallel()
 	var nextLevel string
 	var statusCode int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -363,6 +366,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 }
 
 func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
 
@@ -389,6 +393,7 @@ func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
 }
 
 func TestOutboxQuietHoursDeferAndFlush(t *testing.T) {
+	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 

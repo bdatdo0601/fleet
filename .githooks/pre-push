@@ -20,11 +20,13 @@ trap cleanup EXIT INT TERM
 
 : >"$TMPDIR_HOOK/shas_raw"
 local_sha=""
-while IFS=' ' read -r _local_ref local_sha _remote_ref _remote_sha || [ -n "${local_sha:-}" ]; do
+remote_sha=""
+while IFS=' ' read -r _local_ref local_sha _remote_ref remote_sha || [ -n "${local_sha:-}" ]; do
 	if [ -n "${local_sha:-}" ] && [ "$local_sha" != "$ZERO_SHA" ]; then
-		printf '%s\n' "$local_sha" >>"$TMPDIR_HOOK/shas_raw"
+		printf '%s %s\n' "$local_sha" "${remote_sha:-$ZERO_SHA}" >>"$TMPDIR_HOOK/shas_raw"
 	fi
 	local_sha=""
+	remote_sha=""
 done
 
 if [ ! -s "$TMPDIR_HOOK/shas_raw" ]; then
@@ -44,14 +46,51 @@ if git diff --quiet && git diff --cached --quiet; then
 	IS_CLEAN=1
 fi
 
-while IFS= read -r sha; do
+has_tla_changes() {
+	_local="$1"
+	_remote="$2"
+	if [ "$_remote" = "$ZERO_SHA" ]; then
+		if git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+			[ -n "$(git diff --name-only "origin/main...$_local" -- specs/tla)" ]
+			return $?
+		fi
+		return 1
+	fi
+	[ -n "$(git diff --name-only "$_remote..$_local" -- specs/tla)" ]
+}
+
+: >"$TMPDIR_HOOK/checked_shas"
+while IFS=' ' read -r sha rsha; do
+	[ -n "$sha" ] || continue
+	run_tla=0
+	if has_tla_changes "$sha" "$rsha"; then
+		run_tla=1
+	fi
+	already_checked=0
+	if grep -qxF "$sha" "$TMPDIR_HOOK/checked_shas"; then
+		already_checked=1
+	fi
+	if [ "$already_checked" = "1" ] && [ "$run_tla" = "0" ]; then
+		continue
+	fi
+	printf '%s\n' "$sha" >>"$TMPDIR_HOOK/checked_shas"
 	if [ "$sha" = "$HEAD_SHA" ] && [ "$IS_CLEAN" = "1" ]; then
-		run_without_git_env make check
+		if [ "$already_checked" = "0" ]; then
+			run_without_git_env make check
+		fi
+		if [ "$run_tla" = "1" ]; then
+			run_without_git_env make tla
+		fi
 	else
 		printf 'Verifying %s in temporary detached worktree...\n' "$sha" >&2
 		WORKTREE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fleet-pre-push-wt.XXXXXX")
 		git worktree add --detach --quiet "$WORKTREE_DIR" "$sha"
-		run_without_git_env make -C "$WORKTREE_DIR" check
+		if [ "$already_checked" = "0" ]; then
+			run_without_git_env make -C "$WORKTREE_DIR" check
+		fi
+		if [ "$run_tla" = "1" ]; then
+			run_without_git_env make -C "$WORKTREE_DIR" tla
+		fi
 		git worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || rm -rf "$WORKTREE_DIR"
 		WORKTREE_DIR=""
 	fi

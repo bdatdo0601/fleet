@@ -31,6 +31,7 @@ func makeTestPNGBytes(t *testing.T, w, h int) []byte {
 }
 
 func TestMediaEncodingAndValidators(t *testing.T) {
+	t.Parallel()
 	smallPNG := makeTestPNGBytes(t, 64, 48)
 	uri, mimeType, err := encodeImageBytesDataURI(smallPNG, "image/png")
 	if err != nil {
@@ -76,6 +77,7 @@ func TestMediaEncodingAndValidators(t *testing.T) {
 }
 
 func TestFlattenPromptPartsAndUserImageVision(t *testing.T) {
+	t.Parallel()
 	msgs := []ChatMessage{
 		{
 			Role: "system",
@@ -158,6 +160,7 @@ func TestFlattenPromptPartsAndUserImageVision(t *testing.T) {
 }
 
 func TestSandboxViewMediaAndBatchVisionFollowUp(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
 	if err != nil {

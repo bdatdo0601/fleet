@@ -47,6 +47,7 @@ func callExpect(t *testing.T, srvURL, method, path string, body any, wantStatus 
 }
 
 func TestManagedSessionReadIsolationAndWatches(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
@@ -156,6 +157,7 @@ func TestManagedSessionReadIsolationAndWatches(t *testing.T) {
 }
 
 func TestManagedMemoryIntegrityGuards(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -207,6 +209,7 @@ func TestManagedMemoryIntegrityGuards(t *testing.T) {
 }
 
 func TestManagedAssistantWakeCarriesOriginTrust(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -239,6 +242,7 @@ func TestManagedAssistantWakeCarriesOriginTrust(t *testing.T) {
 }
 
 func TestManagedUsageThresholdCappedAtWarn(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -283,6 +287,7 @@ func TestManagedUsageThresholdCappedAtWarn(t *testing.T) {
 }
 
 func TestManagedDeviceHealthIsolationAndSeverityCap(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 

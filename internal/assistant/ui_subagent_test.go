@@ -10,6 +10,7 @@ import (
 )
 
 func TestRenderUISubagentAndSelfHeal(t *testing.T) {
+	t.Parallel()
 	var llmCalls atomic.Int32
 	var scenario atomic.Int32
 

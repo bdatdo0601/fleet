@@ -13,6 +13,7 @@ import (
 )
 
 func TestTopicSlackBindingsAndMerge(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	ch, err := eng.store.GetChannel("work")
 	if err != nil {
@@ -119,6 +120,7 @@ func TestTopicSlackBindingsAndMerge(t *testing.T) {
 }
 
 func TestPendingBatchSlackDebounceCancelAndContext(t *testing.T) {
+	t.Parallel()
 	var seenBatchEvents []string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
@@ -208,6 +210,7 @@ func TestPendingBatchSlackDebounceCancelAndContext(t *testing.T) {
 }
 
 func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
+	t.Parallel()
 	var nextValue string
 	var nextProbs map[string]float64
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +376,7 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 }
 
 func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
+	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -444,6 +448,7 @@ func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
 }
 
 func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	ch, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
@@ -500,6 +505,7 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 }
 
 func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
+	t.Parallel()
 	var nextValue string
 	var nextProbs map[string]float64
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -573,6 +579,7 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 }
 
 func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	var lastReadResp string
 	deps := &fakeDeps{
@@ -669,6 +676,7 @@ func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 }
 
 func TestSlackDelegationRoutingTrustAndImmediateWake(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
 	cfg.AutoApprove = true

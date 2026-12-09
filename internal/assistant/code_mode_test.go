@@ -84,6 +84,7 @@ func setupCodeModeTestEngine(t *testing.T, autoApprove bool) (*Engine, *localPro
 }
 
 func TestCodeModeConfigDefaultsValidationAndFallback(t *testing.T) {
+	t.Parallel()
 	def := DefaultConfig()
 	if def.Sandbox.CodeMode != CodeModeOnly {
 		t.Fatalf("expected default CodeMode=%q, got %q", CodeModeOnly, def.Sandbox.CodeMode)
@@ -142,6 +143,7 @@ func TestCodeModeConfigDefaultsValidationAndFallback(t *testing.T) {
 }
 
 func TestCodeModeCatalogSearchAndInfo(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := setupCodeModeTestEngine(t, true)
 
 	var mcpCalls atomic.Int32
@@ -242,6 +244,7 @@ func TestCodeModeCatalogSearchAndInfo(t *testing.T) {
 }
 
 func TestCodeBridgeAuthGuard(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := setupCodeModeTestEngine(t, true)
 	timerCtx, pt := newPausableTimer(t.Context(), 5*time.Second)
 	defer pt.Close()
@@ -277,6 +280,7 @@ func TestCodeBridgeAuthGuard(t *testing.T) {
 }
 
 func TestCodeModePythonExecutionMCPActivationAndGuards(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available in PATH")
 	}
@@ -437,6 +441,7 @@ for i in range(55):
 }
 
 func TestCodeModeTypeScriptCommandAndBunExecution(t *testing.T) {
+	t.Parallel()
 	// Unconditional test of TS command preparation and import hoisting.
 	workDir := t.TempDir()
 	wrapped := buildTypeScriptRunnerScript("./.fleet_code_shim_abc.ts", "import path from \"node:path\";\nconst x = await fleet.list_agents();\nreturn { ok: true, sep: path.sep, x };")
@@ -515,6 +520,7 @@ return { has_models: Boolean(cfgRes?.config?.models), mcp: mcpRes, read: readBac
 }
 
 func TestCodeModeLiveBlockingApprovals(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available in PATH")
 	}
@@ -743,6 +749,7 @@ res
 }
 
 func TestCodeModeToolsSearchMatchesBoundSkillDescriptions(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := setupCodeModeTestEngine(t, true)
 	v, err := eng.vault()
 	if err != nil {
@@ -776,6 +783,7 @@ func TestCodeModeToolsSearchMatchesBoundSkillDescriptions(t *testing.T) {
 }
 
 func TestCodeBridgeWaitForLiveApprovalAutoApprovePrecedence(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := setupCodeModeTestEngine(t, false)
 	cfg := eng.Config()
 	cfg.AutoApprove = true
@@ -830,6 +838,7 @@ func TestCodeBridgeWaitForLiveApprovalAutoApprovePrecedence(t *testing.T) {
 }
 
 func TestCodeBridgeAccountingSplitsTopLevelAndInnerCalls(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := setupCodeModeTestEngine(t, false)
 	cfg := eng.Config()
 	cfg.AutoApprove = true

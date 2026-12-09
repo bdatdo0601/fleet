@@ -113,6 +113,7 @@ func extractEmbeddedAssets(t *testing.T, html string) (string, string) {
 }
 
 func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
+	t.Parallel()
 	f, srv, _ := setupTestServer(t)
 
 	status, hdr, body := doRawReq(t, srv.URL+"/", http.MethodGet, "", nil, "")
@@ -204,6 +205,7 @@ func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
 }
 
 func TestBrowserOriginAndDNSRebindingProtection(t *testing.T) {
+	t.Parallel()
 	_, srv, _ := setupTestServer(t)
 
 	// Cross-origin Origin rejected.
@@ -245,6 +247,7 @@ func TestBrowserOriginAndDNSRebindingProtection(t *testing.T) {
 }
 
 func TestOverviewAdminAndManaged(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	_, rev := approveTestDevice(t, f, tmp, "oldbox", "mac", "managed")
@@ -296,6 +299,7 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 }
 
 func TestAdminJoinDecodeConfigRevocationsDDNSAndLogs(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -464,6 +468,7 @@ func TestAdminJoinDecodeConfigRevocationsDDNSAndLogs(t *testing.T) {
 }
 
 func TestSessionNotesEventsAndAdminControls(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -551,6 +556,7 @@ func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 }
 
 func TestMemoryScopesAndProposalBatch(t *testing.T) {
+	t.Parallel()
 	f, srv, _ := setupTestServer(t)
 
 	for _, up := range []memory.UpsertParams{
@@ -615,6 +621,7 @@ func TestMemoryScopesAndProposalBatch(t *testing.T) {
 }
 
 func TestUsageEndpointsAndOverviewIntegration(t *testing.T) {
+	t.Parallel()
 	_, srv, _ := setupTestServer(t)
 
 	var postRes struct {
@@ -659,6 +666,7 @@ func TestUsageEndpointsAndOverviewIntegration(t *testing.T) {
 }
 
 func TestAgentKillAndKillAllEndpoints(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -735,6 +743,7 @@ func TestAgentKillAndKillAllEndpoints(t *testing.T) {
 }
 
 func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -807,6 +816,7 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 }
 
 func TestWebSecurityHardeningRegressions(t *testing.T) {
+	t.Parallel()
 	_, srv, _ := setupTestServer(t)
 
 	// 1. /assistant-widget requires iframe Fetch-Metadata headers when present and sends sandbox CSP + COOP.
