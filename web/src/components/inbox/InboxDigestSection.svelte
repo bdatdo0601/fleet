@@ -1,18 +1,27 @@
 <script lang="ts">
-  import { api, forgetDigestReadAck, isUserActivelyViewing, relTime, sendReadReceipt } from "../../lib/api";
+  import { api, forgetDigestReadAck, isUserActivelyViewing, sendReadReceipt } from "../../lib/api";
   import { isNumber } from "../../lib/decode";
+  import {
+    buildDigestFilterChips,
+    DIGEST_STREAM_FILTERS,
+    type DigestStreamFilter,
+  } from "../../lib/digest";
   import { createDigestReadObserver, type DigestReadObserver } from "../../lib/digestVisibility";
   import { mergeReadItems, sortLedgerItems } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { DigestItem, DigestPageResponse, MuteRule } from "../../lib/types";
-  import Badge from "../Badge.svelte";
   import Section from "../Section.svelte";
+  import FilterChips from "../ui/FilterChips.svelte";
   import DigestCard from "./DigestCard.svelte";
+  import InboxMutesSection from "./InboxMutesSection.svelte";
 
   interface Props {
     digest: DigestItem[];
     unreadCount?: number;
     readCount?: number;
+    escalatedCount?: number;
+    handledCount?: number;
+    noiseCount?: number;
     showReadLedger?: boolean;
     mutes: MuteRule[];
     showMutes: boolean;
@@ -26,6 +35,9 @@
     digest,
     unreadCount,
     readCount = 0,
+    escalatedCount = 0,
+    handledCount = 0,
+    noiseCount = 0,
     showReadLedger = false,
     mutes,
     showMutes,
@@ -41,13 +53,21 @@
   let extraUnreadItems = $state<DigestItem[]>([]);
   let loadingMoreUnread = $state(false);
 
-  let readExpanded = $state(false);
-  let readLoaded = $state(false);
-  let readLoading = $state(false);
-  let readItems = $state<DigestItem[]>([]);
-  let readNextCursor = $state("");
-  let readHasMore = $state(false);
+  let streamFilter = $state<DigestStreamFilter>("all");
+  let streamItems = $state<DigestItem[]>([]);
+  let streamLoading = $state(false);
+  let streamLoaded = $state(false);
+  let streamNextCursor = $state("");
+  let streamHasMore = $state(false);
+
+  let streamPageCounts = $state<{
+    escalated?: number;
+    handled?: number;
+    noise?: number;
+  }>({});
+
   let activeObserver = $state<DigestReadObserver | null>(null);
+  let streamSeq = 0;
 
   function setBusy(key: string, on: boolean) {
     const next = { ...busyMap };
@@ -93,14 +113,57 @@
     return sortLedgerItems([...map.values()]);
   });
 
+  const mergedStreamItems = $derived.by(() => {
+    const map = new Map<string, DigestItem>();
+
+    for (const item of streamItems) {
+      map.set(item.id, sessionReadItems[item.id] ?? item);
+    }
+
+    if (streamFilter === "all" || streamFilter === "unread") {
+      for (const item of digest) {
+        if (!map.has(item.id)) {
+          map.set(item.id, sessionReadItems[item.id] ?? item);
+        }
+      }
+
+      for (const item of Object.values(sessionReadItems)) {
+        if (!map.has(item.id)) {
+          map.set(item.id, item);
+        }
+      }
+    }
+
+    return sortLedgerItems([...map.values()]);
+  });
+
   const pendingServerReadCount = $derived(
     Object.keys(sessionReadItems).filter((id) => unreadById.has(id)).length
   );
 
   const serverUnreadCount = $derived(unreadCount ?? digest.length);
   const effectiveUnreadCount = $derived(Math.max(0, serverUnreadCount - pendingServerReadCount));
-  const effectiveReadCount = $derived(Math.max(0, readCount + pendingServerReadCount));
+  const effectiveEscalatedCount = $derived(streamPageCounts.escalated ?? escalatedCount);
+  const effectiveHandledCount = $derived(streamPageCounts.handled ?? handledCount);
+  const effectiveNoiseCount = $derived(streamPageCounts.noise ?? noiseCount);
+
+  const totalLedgerCount = $derived(
+    effectiveUnreadCount +
+      Math.max(0, readCount + pendingServerReadCount) +
+      effectiveNoiseCount
+  );
+
   const hasMoreUnread = $derived(serverUnreadCount > unreadById.size);
+
+  const streamFilterChips = $derived(
+    buildDigestFilterChips({
+      total: totalLedgerCount,
+      unread: effectiveUnreadCount,
+      escalated: effectiveEscalatedCount,
+      handled: effectiveHandledCount,
+      noise: effectiveNoiseCount,
+    })
+  );
 
   function buildReceiptSnapshots(ids: string[]) {
     const nowIso = new Date().toISOString();
@@ -108,7 +171,7 @@
     let changed = false;
 
     for (const id of ids) {
-      const src = unreadById.get(id);
+      const src = unreadById.get(id) ?? streamItems.find((it) => it.id === id);
 
       if (!src || nextSnapshots[id]) {
         continue;
@@ -188,41 +251,61 @@
     }
 
     extraUnreadItems = extraUnreadItems.filter((item) => item.id !== id);
-    readItems = readItems.filter((item) => item.id !== id);
+    streamItems = streamItems.filter((item) => item.id !== id);
   }
 
-  async function fetchReadPage(before = "", append = false) {
-    if (readLoading) {
-      return;
-    }
-
-    readLoading = true;
+  async function fetchStreamPage(filter: DigestStreamFilter, before = "", append = false) {
+    const seq = ++streamSeq;
+    streamLoading = true;
 
     try {
-      const params = new URLSearchParams({ status: "read", limit: "25" });
+      const params = new URLSearchParams({ status: filter, limit: "25" });
 
       if (before) {
         params.set("before", before);
       }
 
       const page = await api<DigestPageResponse>("GET", `/v1/assistant/digest?${params.toString()}`);
+
+      if (seq !== streamSeq) {
+        return;
+      }
+
       const incoming = Array.isArray(page?.items) ? page.items : [];
-      readItems = append ? mergeReadItems(readItems, incoming) : incoming;
-      readNextCursor = page?.next_cursor || "";
-      readHasMore = Boolean(page?.has_more && readNextCursor);
-      readLoaded = true;
+      streamItems = append ? mergeReadItems(streamItems, incoming) : incoming;
+      streamNextCursor = page?.next_cursor || "";
+      streamHasMore = Boolean(page?.has_more && streamNextCursor);
+      streamPageCounts = {
+        escalated: page?.escalated_count,
+        handled: page?.handled_count,
+        noise: page?.noise_count,
+      };
+      streamLoaded = true;
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to load read digest ledger", "error");
+      if (seq === streamSeq) {
+        appStore.toast(err instanceof Error ? err.message : "Failed to load digest stream", "error");
+      }
     } finally {
-      readLoading = false;
+      if (seq === streamSeq) {
+        streamLoading = false;
+      }
     }
   }
 
-  async function toggleReadLedger() {
-    readExpanded = !readExpanded;
+  $effect(() => {
+    if (showReadLedger && !streamLoaded && !streamLoading) {
+      void fetchStreamPage(streamFilter);
+    }
+  });
 
-    if (readExpanded && !readLoaded) {
-      await fetchReadPage();
+  function selectStreamFilter(id: string) {
+    const next = DIGEST_STREAM_FILTERS.find((f) => f.id === id)?.id ?? "all";
+
+    if (next !== streamFilter) {
+      streamFilter = next;
+      streamNextCursor = "";
+      streamHasMore = false;
+      void fetchStreamPage(next);
     }
   }
 
@@ -252,7 +335,10 @@
         extraUnreadItems = [...extraUnreadItems, ...added];
       }
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to load more unread digest items", "error");
+      appStore.toast(
+        err instanceof Error ? err.message : "Failed to load more unread digest items",
+        "error"
+      );
     } finally {
       loadingMoreUnread = false;
     }
@@ -278,8 +364,8 @@
       appStore.toast(`Escalated to #${res?.channel_id || ch}`, "ok");
       await onRefresh();
 
-      if (readExpanded) {
-        await fetchReadPage();
+      if (showReadLedger) {
+        await fetchStreamPage(streamFilter);
       }
 
       if (res?.topic_id) {
@@ -309,8 +395,8 @@
       appStore.toast("Muted similar events", "ok");
       await onRefresh();
 
-      if (readExpanded) {
-        await fetchReadPage();
+      if (showReadLedger) {
+        await fetchStreamPage(streamFilter);
       }
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : "Failed to mute similar events", "error");
@@ -331,13 +417,12 @@
     try {
       await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/unread`, {});
       forgetDigestReadAck(item.id);
-      activeObserver?.suppress(item.id);
       dropLocalItem(item.id);
       appStore.toast("Marked unread", "ok");
       await onRefresh();
 
-      if (readExpanded) {
-        await fetchReadPage();
+      if (showReadLedger) {
+        await fetchStreamPage(streamFilter);
       }
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : "Failed to mark digest unread", "error");
@@ -365,63 +450,74 @@
 
       await onRefresh();
 
-      if (readExpanded) {
-        await fetchReadPage();
+      if (showReadLedger) {
+        await fetchStreamPage(streamFilter);
       }
 
       const marked = isNumber(res?.marked) ? res.marked : 0;
-      appStore.toast(marked > 0 ? `Marked ${marked} digest item${marked === 1 ? "" : "s"} read` : "Marked all digest items read", "ok");
+
+      appStore.toast(
+        marked > 0
+          ? `Marked ${marked} digest item${marked === 1 ? "" : "s"} read`
+          : "Marked all digest items read",
+        "ok"
+      );
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to mark all digest items read", "error");
+      appStore.toast(
+        err instanceof Error ? err.message : "Failed to mark all digest items read",
+        "error"
+      );
     } finally {
       markingAllRead = false;
     }
   }
-
-  async function unmuteRule(rule: MuteRule) {
-    const key = `mute:${rule.id}`;
-
-    if (busyMap[key]) {
-      return;
-    }
-
-    setBusy(key, true);
-
-    try {
-      await api("DELETE", `/v1/assistant/mutes/${encodeURIComponent(rule.id)}`);
-      appStore.toast("Mute removed", "ok");
-      await onRefresh();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to remove mute", "error");
-    } finally {
-      setBusy(key, false);
-    }
-  }
-
-  const cardItemCls =
-    "flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0";
 </script>
 
-{#if mergedUnreadItems.length > 0 || (showReadLedger && effectiveReadCount > 0)}
-  <Section title={`Digest (${effectiveUnreadCount})`} className="mb-[18px]">
-    {#snippet actions()}
-      {#if effectiveUnreadCount > 0}
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={markingAllRead}
-          onclick={() => void markAllDigestRead()}
-        >
-          {markingAllRead ? "Marking…" : "Mark all read"}
-        </button>
-      {/if}
-    {/snippet}
-    {#if mergedUnreadItems.length > 0}
+{#snippet markAllAction()}
+  {#if effectiveUnreadCount > 0}
+    <button
+      type="button"
+      class="btn btn-sm"
+      disabled={markingAllRead}
+      onclick={() => void markAllDigestRead()}
+    >
+      {markingAllRead ? "Marking…" : "Mark all read"}
+    </button>
+  {/if}
+{/snippet}
+
+{#if showReadLedger}
+  <Section
+    title={`Event Digest (${effectiveUnreadCount} unread)`}
+    actions={markAllAction}
+    className="mb-[18px]"
+  >
+    <div class="mb-3">
+      <FilterChips
+        items={streamFilterChips}
+        active={streamFilter}
+        ariaLabel="Digest stream filters"
+        onSelect={selectStreamFilter}
+      />
+    </div>
+
+    {#if streamLoading && mergedStreamItems.length === 0}
+      <div class="text-xs text-text-soft py-3">Loading digest stream…</div>
+    {:else if mergedStreamItems.length === 0}
+      <div class="text-xs text-text-soft py-3">
+        {streamFilter === "all" || streamFilter === "unread"
+          ? "All caught up — no unread digest items."
+          : `No ${streamFilter} digest entries.`}
+      </div>
+    {:else}
       <div class="flex flex-col gap-2.5">
-        {#each mergedUnreadItems as item (item.id)}
+        {#each mergedStreamItems as item (item.id)}
+          {@const isSessionRead = Boolean(sessionReadItems[item.id])}
+          {@const isUnread = !item.read_at && (!item.status || item.status === "unread")}
           <DigestCard
             {item}
             isRead={Boolean(item.read_at)}
+            defaultExpanded={isUnread || isSessionRead}
             busy={Boolean(busyMap[`dig:${item.id}`])}
             onEscalate={escalateDigest}
             onMuteSimilar={muteDigestSimilar}
@@ -431,114 +527,52 @@
           />
         {/each}
       </div>
-      {#if hasMoreUnread}
+      {#if streamHasMore}
         <div class="mt-2.5">
           <button
             type="button"
             class="btn btn-sm"
-            disabled={loadingMoreUnread}
-            onclick={() => void loadMoreUnread()}
+            disabled={streamLoading}
+            onclick={() => void fetchStreamPage(streamFilter, streamNextCursor, true)}
           >
-            {loadingMoreUnread ? "Loading…" : "Load more unread"}
+            {streamLoading ? "Loading…" : "Load more"}
           </button>
         </div>
       {/if}
-    {:else if showReadLedger}
-      <div class="text-xs text-text-soft mb-2">
-        All caught up — no unread digest items.
-      </div>
     {/if}
-
-    {#if showReadLedger && effectiveReadCount > 0}
-      <div class="mt-3 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-2.5">
+  </Section>
+{:else if mergedUnreadItems.length > 0}
+  <Section title={`Digest (${effectiveUnreadCount})`} actions={markAllAction} className="mb-[18px]">
+    <div class="flex flex-col gap-2.5">
+      {#each mergedUnreadItems as item (item.id)}
+        <DigestCard
+          {item}
+          isRead={Boolean(item.read_at)}
+          defaultExpanded={true}
+          busy={Boolean(busyMap[`dig:${item.id}`])}
+          onEscalate={escalateDigest}
+          onMuteSimilar={muteDigestSimilar}
+          onMarkUnread={markDigestUnread}
+          {onNavigate}
+          readObserver={activeObserver}
+        />
+      {/each}
+    </div>
+    {#if hasMoreUnread}
+      <div class="mt-2.5">
         <button
           type="button"
-          class="w-full flex items-center justify-between gap-2 text-left font-semibold text-[13px] text-text bg-transparent border-0 p-0 cursor-pointer"
-          aria-expanded={readExpanded}
-          onclick={() => void toggleReadLedger()}
+          class="btn btn-sm"
+          disabled={loadingMoreUnread}
+          onclick={() => void loadMoreUnread()}
         >
-          <span>Read ({effectiveReadCount})</span>
-          <span class="text-xs font-normal text-text-soft">
-            {readExpanded ? "Hide" : "Show"}
-          </span>
+          {loadingMoreUnread ? "Loading…" : "Load more unread"}
         </button>
-
-        {#if readExpanded}
-          <div class="flex flex-col gap-2.5 mt-2.5">
-            {#if readLoading && readItems.length === 0}
-              <div class="text-xs text-text-soft py-2">Loading read digest ledger…</div>
-            {:else if readItems.length === 0}
-              <div class="text-xs text-text-soft py-2">No read digest entries yet.</div>
-            {:else}
-              {#each readItems as item (item.id)}
-                <DigestCard
-                  {item}
-                  isRead={true}
-                  busy={Boolean(busyMap[`dig:${item.id}`])}
-                  onEscalate={escalateDigest}
-                  onMuteSimilar={muteDigestSimilar}
-                  onMarkUnread={markDigestUnread}
-                  {onNavigate}
-                />
-              {/each}
-              {#if readHasMore}
-                <div>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={readLoading}
-                    onclick={() => void fetchReadPage(readNextCursor, true)}
-                  >
-                    {readLoading ? "Loading…" : "Load more"}
-                  </button>
-                </div>
-              {/if}
-            {/if}
-          </div>
-        {/if}
       </div>
     {/if}
   </Section>
 {/if}
 
-{#if mutes.length > 0 && showMutes}
-  <Section title={`Active Mutes (${mutes.length})`} className="mb-[18px]">
-    <div class="flex flex-col gap-2.5">
-      {#each mutes as rule (rule.id)}
-        {@const muteBusy = Boolean(busyMap[`mute:${rule.id}`])}
-        {@const target = [
-          rule.pattern ? `pattern:${rule.pattern}` : "",
-          rule.subject || "",
-          rule.actor ? `actor:${rule.actor}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ")}
-        {@const expiryText = rule.until ? `Snoozed until ${relTime(rule.until)}` : "Permanent mute"}
-        <article class={cardItemCls}>
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
-              <Badge text={rule.until ? "Snooze" : "Muted"} variant="neutral" />
-              <strong>{target || rule.id}</strong>
-            </div>
-            <span class="text-xs text-text-soft">{expiryText}</span>
-          </div>
-          {#if rule.reason}
-            <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
-              {rule.reason}
-            </div>
-          {/if}
-          <div class="flex flex-wrap gap-2 mt-0.5">
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={muteBusy}
-              onclick={() => void unmuteRule(rule)}
-            >
-              Unmute
-            </button>
-          </div>
-        </article>
-      {/each}
-    </div>
-  </Section>
+{#if showMutes}
+  <InboxMutesSection {mutes} {onRefresh} />
 {/if}

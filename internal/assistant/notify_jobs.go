@@ -1162,6 +1162,7 @@ func (e *Engine) applyMatchedNotifyJobNonWakeAction(ctx context.Context, action 
 	case NotifyJobActionIgnore:
 		e.recordNotifyJobMatches(matched, now)
 		e.retireAutoCompletedNotifyJobs(matched, nowISO)
+		_ = e.recordNoiseDigest(chID, "notify_job_ignore", []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
 			"decision": "notify_job_ignore", "matched_notify_jobs": matched, "event_type": ev.Type,
@@ -1175,6 +1176,7 @@ func (e *Engine) applyMatchedNotifyJobNonWakeAction(ctx context.Context, action 
 		e.appendSilentTopicNote(*targetTop, "event_context", formatEventContextNote([]events.Event{ev}, primary.Title))
 		e.recordNotifyJobMatches(matched, now)
 		e.retireAutoCompletedNotifyJobs(matched, nowISO)
+		_ = e.recordSilentActionDigest(targetTop.ChannelID, targetTop.ID, "notify_job_attach", []events.Event{ev})
 		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: targetTop.ChannelID, TopicID: targetTop.ID, Data: map[string]any{
 			"decision": "notify_job_attach_context", "matched_notify_jobs": matched, "event_type": ev.Type,
@@ -1188,6 +1190,7 @@ func (e *Engine) applyMatchedNotifyJobNonWakeAction(ctx context.Context, action 
 		e.applyEventTopicResolution(ctx, *targetTop, formatEventResolveNote([]events.Event{ev}, primary.Title))
 		e.recordNotifyJobMatches(matched, now)
 		e.retireAutoCompletedNotifyJobs(matched, nowISO)
+		_ = e.recordSilentActionDigest(targetTop.ChannelID, targetTop.ID, "notify_job_resolve", []events.Event{ev})
 		e.markEventsHandled(ev.ID)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: targetTop.ChannelID, TopicID: targetTop.ID, Data: map[string]any{
 			"decision": "notify_job_resolve", "matched_notify_jobs": matched, "event_type": ev.Type,
@@ -1231,7 +1234,8 @@ func (e *Engine) evaluateImmediateNotifyJobs(ctx context.Context, cfg Config, ev
 	}
 	e.attachEventBindings(topicID, ev, payload)
 	dedupe := fmt.Sprintf("nj-ev:%s:%d:%d", matched[0].ID, ev.ID, now.UTC().UnixNano())
-	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event", dedupe, payload, ""); qErr == nil && ins {
+	if inboxEv, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event", dedupe, payload, ""); qErr == nil && ins {
+		_ = e.recordEscalatedDigest(chID, topicID, inboxEv.ID, "notify_job", []events.Event{ev})
 		e.markNotifyJobInFlight(matched, now)
 		e.retireAutoCompletedNotifyJobs(matched, formatTimerUTC(now.UTC()))
 		e.markEventsHandled(ev.ID)

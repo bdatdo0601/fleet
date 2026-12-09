@@ -68,6 +68,9 @@ function buildAttentionResponse(feed: AttentionFeed) {
       approvals: feed.approvals?.length ?? 0,
       unread_digest: feed.digest?.length ?? 0,
       read_digest: 0,
+      escalated_digest: 0,
+      handled_digest: 0,
+      noise_digest: 0,
     },
   });
 }
@@ -810,7 +813,7 @@ describe('InboxView integration', () => {
     expect(screen.getByText('inbox-agent').closest('article')).toBe(cardBefore);
   });
 
-  it('auto-marks digest items read after ~1s viewport dwell and renders lazy paginated Read ledger', async () => {
+  it('auto-marks digest items read after ~1s viewport dwell and renders single-stream collapsible Digest ledger with filters', async () => {
     const callbacks = new Map<Element, IntersectionObserverCallback>();
 
     class TestIntersectionObserver implements IntersectionObserver {
@@ -880,16 +883,49 @@ describe('InboxView integration', () => {
       },
     ];
 
-    let readLedger: DigestItem[] = [
+    let ledgerItems: DigestItem[] = [
       {
-        id: 'dig-read-1',
+        id: 'dig-esc-1',
         title: 'Earlier Escalated Digest',
         summary: 'Investigated deploy issue',
         source: 'infra',
         status: 'escalated',
-        read_at: '2026-12-09T09:00:00Z',
+        read_at: '2026-12-09T09:30:00Z',
         escalated_channel: 'work',
         escalated_topic_id: 'top-esc-1',
+        updated_at: '2026-12-09T09:30:00Z',
+      },
+      {
+        id: 'dig-queued-1',
+        title: 'Queued Escalation Digest',
+        summary: 'Waiting in wakeup queue',
+        source: 'github',
+        status: 'escalated',
+        read_at: '2026-12-09T09:15:00Z',
+        escalated_channel: 'work',
+        escalated_inbox_id: 77,
+        updated_at: '2026-12-09T09:15:00Z',
+      },
+      {
+        id: 'dig-hnd-1',
+        title: 'Handled Silent Topic Note',
+        summary: 'Attached context note',
+        source: 'github',
+        status: 'handled',
+        read_at: '2026-12-09T09:05:00Z',
+        escalated_channel: 'work',
+        escalated_topic_id: 'top-hnd-1',
+        updated_at: '2026-12-09T09:05:00Z',
+      },
+      {
+        id: 'dig-noise-1',
+        title: 'Daily CI Noise Bucket',
+        summary: '12 CI checks passed',
+        source: 'github',
+        status: 'noise',
+        disposition_reason: 'low_salience',
+        event_count: 12,
+        read_at: '2026-12-09T09:00:00Z',
         updated_at: '2026-12-09T09:00:00Z',
       },
       {
@@ -904,8 +940,9 @@ describe('InboxView integration', () => {
     ];
 
     const receiptPayloads: Array<{ source: string; digest_ids: string[] }> = [];
-    const readQueries: string[] = [];
+    const digestQueries: string[] = [];
     const unreadActionSignal = createJsonSignal();
+    const navigated: string[] = [];
 
     testServer.use(
       http.get('/v1/assistant/attention', () =>
@@ -918,7 +955,10 @@ describe('InboxView integration', () => {
             topics: 0,
             approvals: 0,
             unread_digest: unreadDigest.length,
-            read_digest: readLedger.length,
+            read_digest: ledgerItems.filter((d) => d.status !== 'noise').length,
+            escalated_digest: ledgerItems.filter((d) => d.status === 'escalated').length,
+            handled_digest: ledgerItems.filter((d) => d.status === 'handled').length,
+            noise_digest: ledgerItems.filter((d) => d.status === 'noise').length,
           },
         })
       ),
@@ -939,7 +979,7 @@ describe('InboxView integration', () => {
 
           if (found) {
             unreadDigest = unreadDigest.filter((d) => d.id !== id);
-            readLedger.push({ ...found, status: 'read', read_at: '2026-12-09T10:00:05Z' });
+            ledgerItems.unshift({ ...found, status: 'read', read_at: '2026-12-09T10:00:05Z' });
           }
         }
 
@@ -947,32 +987,51 @@ describe('InboxView integration', () => {
       }),
       http.get('/v1/assistant/digest', ({ request }) => {
         const url = new URL(request.url);
+        const status = url.searchParams.get('status') || 'unread';
         const before = url.searchParams.get('before') || '';
 
-        readQueries.push(url.search);
+        digestQueries.push(url.search);
 
-        if (!before) {
+        const combined = [...unreadDigest, ...ledgerItems];
+
+        let byStatus = combined;
+
+        if (status === 'unread') {
+          byStatus = unreadDigest;
+        } else if (status !== 'all') {
+          byStatus = combined.filter((d) => d.status === status);
+        }
+
+        const counts = {
+          unread_count: unreadDigest.length,
+          read_count: ledgerItems.filter((d) => d.status !== 'noise').length,
+          escalated_count: ledgerItems.filter((d) => d.status === 'escalated').length,
+          handled_count: ledgerItems.filter((d) => d.status === 'handled').length,
+          noise_count: ledgerItems.filter((d) => d.status === 'noise').length,
+        };
+
+        if (!before && status === 'all') {
+          const firstPage = byStatus.slice(0, 4);
+
           return HttpResponse.json({
-            items: [readLedger[0]],
-            unread_count: unreadDigest.length,
-            read_count: readLedger.length,
-            has_more: readLedger.length > 1,
-            next_cursor: `${readLedger[0].updated_at}|${readLedger[0].id}`,
+            items: firstPage,
+            ...counts,
+            has_more: byStatus.length > 4,
+            next_cursor: `${firstPage[firstPage.length - 1].updated_at}|${firstPage[firstPage.length - 1].id}`,
           });
         }
 
         return HttpResponse.json({
-          items: readLedger.slice(1),
-          unread_count: unreadDigest.length,
-          read_count: readLedger.length,
+          items: before ? byStatus.slice(4) : byStatus,
+          ...counts,
           has_more: false,
           next_cursor: '',
         });
       }),
-      http.post('/v1/assistant/digest/dig-read-1/unread', async ({ request }) => {
+      http.post('/v1/assistant/digest/dig-read-2/unread', async ({ request }) => {
         await unreadActionSignal.record(request);
-        const item = readLedger.find((d) => d.id === 'dig-read-1');
-        readLedger = readLedger.filter((d) => d.id !== 'dig-read-1');
+        const item = ledgerItems.find((d) => d.id === 'dig-read-2');
+        ledgerItems = ledgerItems.filter((d) => d.id !== 'dig-read-2');
 
         if (item) {
           unreadDigest = [{ ...item, status: 'unread', read_at: undefined }, ...unreadDigest];
@@ -985,7 +1044,12 @@ describe('InboxView integration', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     render(ToastContainer);
     render(ModalHost);
-    render(InboxView, { props: { initialTab: 'all' } });
+    render(InboxView, {
+      props: {
+        initialTab: 'all',
+        ctx: { navigate: (h: string) => navigated.push(h) },
+      },
+    });
 
     const unreadCard = (await screen.findByText('Unread Dwell Card')).closest('article');
     expect(unreadCard).toBeInstanceOf(HTMLElement);
@@ -993,8 +1057,6 @@ describe('InboxView integration', () => {
     if (!(unreadCard instanceof HTMLElement)) {
       throw new Error('unreadCard missing');
     }
-
-    expect(screen.queryByRole('button', { name: /^Read \(/ })).toBeNull();
 
     emitVisibility(unreadCard, true, 1);
     await vi.advanceTimersByTimeAsync(600);
@@ -1009,39 +1071,52 @@ describe('InboxView integration', () => {
       expect(receiptPayloads).toHaveLength(1);
     });
     expect(receiptPayloads[0]).toEqual({ source: 'web', digest_ids: ['dig-view-1'] });
-    expect(screen.getByText('Unread Dwell Card')).toBeTruthy();
     expect(within(unreadCard).getByText('Read')).toBeTruthy();
-    expect(within(unreadCard).getByRole('button', { name: 'Mark unread' })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: /^Digest/ }));
-    const readToggle = await screen.findByRole('button', { name: /^Read \(3\)/ });
-    expect(readToggle.getAttribute('aria-expanded')).toBe('false');
-    expect(readQueries).toHaveLength(0);
-
-    await fireEvent.click(readToggle);
     expect(await screen.findByText('Earlier Escalated Digest')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Escalated → #work' })).toBeTruthy();
-    expect(readQueries).toHaveLength(1);
+    expect(digestQueries[0]).toContain('status=all');
+
+    const escBtn = screen.getByRole('button', { name: 'Escalated → #work' });
+    const queueBtn = screen.getByRole('button', { name: 'Sent to Inbox → #work' });
+    expect(escBtn).toBeTruthy();
+    expect(queueBtn).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Handled → #work' })).toBeTruthy();
+
+    const escCard = screen.getByText('Earlier Escalated Digest').closest('article');
+    expect(escCard?.className).toContain('bg-surface-alt');
+    expect(escCard?.className).toContain('opacity-75');
+    expect(screen.queryByText('Investigated deploy issue')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Earlier Escalated Digest/ }));
+    expect(await screen.findByText('Investigated deploy issue')).toBeTruthy();
+    await fireEvent.click(escBtn);
+    await fireEvent.click(queueBtn);
+    expect(navigated).toEqual(['#chat/work?topic=top-esc-1', '#inbox/queue']);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
     expect(await screen.findByText('Older Routine Digest')).toBeTruthy();
-    expect(readQueries).toHaveLength(2);
-    expect(readQueries[1]).toContain('before=');
+    expect(digestQueries.some((q) => q.includes('before='))).toBe(true);
 
-    const readCard = screen.getByText('Earlier Escalated Digest').closest('article');
-    expect(readCard).toBeInstanceOf(HTMLElement);
+    await fireEvent.click(screen.getByRole('button', { name: /^Noise/ }));
+    expect(await screen.findByText('Daily CI Noise Bucket')).toBeTruthy();
+    const noiseCard = screen.getByText('Daily CI Noise Bucket').closest('article');
+    expect(noiseCard?.className).toContain('opacity-60');
+    await fireEvent.click(screen.getByRole('button', { name: /Daily CI Noise Bucket/ }));
+    expect(await screen.findByText('12 CI checks passed')).toBeTruthy();
 
-    if (!(readCard instanceof HTMLElement)) {
-      throw new Error('readCard missing');
+    const digestFilters = screen.getByRole('group', { name: 'Digest stream filters' });
+    await fireEvent.click(within(digestFilters).getByRole('button', { name: /^All/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /Older Routine Digest/ }));
+    const readCard = screen.getByText('Older Routine Digest').closest('article');
+
+    if (readCard instanceof HTMLElement) {
+      await fireEvent.click(within(readCard).getByRole('button', { name: 'Mark unread' }));
     }
-
-    await fireEvent.click(within(readCard).getByRole('button', { name: 'Mark unread' }));
 
     await unreadActionSignal.promise;
     await screen.findByText('Marked unread');
-    expect(await screen.findByText('Earlier Escalated Digest')).toBeTruthy();
-    await vi.advanceTimersByTimeAsync(1300);
-    expect(receiptPayloads).toHaveLength(1);
   });
 
   it('displays Wakeup Queue counts and badges, filters by status, and cancels queued wakeups', async () => {

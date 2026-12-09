@@ -131,15 +131,18 @@ type AttentionTopicItem struct {
 
 // AttentionCounts holds summary counters for the unified Attention Inbox.
 type AttentionCounts struct {
-	Total         int `json:"total"`
-	UnreadDigest  int `json:"unread_digest"`
-	ReadDigest    int `json:"read_digest"`
-	WaitingAgents int `json:"waiting_agents"`
-	IdleAgents    int `json:"idle_agents"`
-	Topics        int `json:"topics"`
-	Approvals     int `json:"approvals"`
-	QueuedInbox   int `json:"queued_inbox"`
-	RunningInbox  int `json:"running_inbox"`
+	Total           int `json:"total"`
+	UnreadDigest    int `json:"unread_digest"`
+	ReadDigest      int `json:"read_digest"`
+	EscalatedDigest int `json:"escalated_digest"`
+	HandledDigest   int `json:"handled_digest"`
+	NoiseDigest     int `json:"noise_digest"`
+	WaitingAgents   int `json:"waiting_agents"`
+	IdleAgents      int `json:"idle_agents"`
+	Topics          int `json:"topics"`
+	Approvals       int `json:"approvals"`
+	QueuedInbox     int `json:"queued_inbox"`
+	RunningInbox    int `json:"running_inbox"`
 }
 
 // AttentionFeed aggregates live agent attention items, digest cards, action topics, approvals, active mutes, and notify jobs.
@@ -453,6 +456,9 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 	}
 	unreadDigest := e.store.CountUnreadDigestItems()
 	readDigest := e.store.CountReadDigestItems()
+	escalatedDigest := e.store.CountDigestItemsByStatus(DigestStatusEscalated)
+	handledDigest := e.store.CountDigestItemsByStatus(DigestStatusHandled)
+	noiseDigest := e.store.CountDigestItemsByStatus(DigestStatusNoise)
 	inboxCounts := e.store.InboxStatusCounts()
 	return AttentionFeed{
 		Agents:            agentItems,
@@ -463,15 +469,18 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 		NotifyJobs:        activeJobs,
 		RetiredNotifyJobs: retiredJobs,
 		Counts: AttentionCounts{
-			Total:         waitingCount + idleCount + len(topicItems) + len(approvals) + unreadDigest,
-			UnreadDigest:  unreadDigest,
-			ReadDigest:    readDigest,
-			WaitingAgents: waitingCount,
-			IdleAgents:    idleCount,
-			Topics:        len(topicItems),
-			Approvals:     len(approvals),
-			QueuedInbox:   inboxCounts["queued"],
-			RunningInbox:  inboxCounts["running"],
+			Total:           waitingCount + idleCount + len(topicItems) + len(approvals) + unreadDigest,
+			UnreadDigest:    unreadDigest,
+			ReadDigest:      readDigest,
+			EscalatedDigest: escalatedDigest,
+			HandledDigest:   handledDigest,
+			NoiseDigest:     noiseDigest,
+			WaitingAgents:   waitingCount,
+			IdleAgents:      idleCount,
+			Topics:          len(topicItems),
+			Approvals:       len(approvals),
+			QueuedInbox:     inboxCounts["queued"],
+			RunningInbox:    inboxCounts["running"],
 		},
 	}, nil
 }

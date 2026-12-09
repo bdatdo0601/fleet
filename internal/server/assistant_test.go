@@ -2447,6 +2447,60 @@ func TestDigestLedgerHTTPRoutes(t *testing.T) {
 	if stStore.CountUnreadDigestItems() != 0 {
 		t.Fatalf("expected 0 unread digest items after read-all, got %d", stStore.CountUnreadDigestItems())
 	}
+
+	// 7. Status filters (escalated, handled, noise, all) and /v1/assistant/attention counts reflect 4-state ledger.
+	for _, item := range []assistant.DigestItem{
+		{ID: "dg-http-esc", Category: "github", SuggestedChannel: "work", Title: "PR escalated", Status: assistant.DigestStatusEscalated, ReadSource: "auto_escalate", EscalatedChannel: "work", EscalatedInboxID: 42, DispositionReason: "batch_suggest"},
+		{ID: "dg-http-hnd", Category: "github", SuggestedChannel: "work", Title: "Topic resolved", Status: assistant.DigestStatusHandled, ReadSource: "silent_action", EscalatedChannel: "work", EscalatedTopicID: "top-1", DispositionReason: "resolve_topic"},
+		{ID: "dg-http-nse", Category: "github", SuggestedChannel: "general", Subject: "noise:ci:2026-12-09", Title: "CI noise", Status: assistant.DigestStatusNoise, ReadSource: "noise", DispositionReason: "low_salience"},
+	} {
+		if _, err := stStore.UpsertDigestItem(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		status string
+		wantID string
+	}{
+		{status: "escalated", wantID: "dg-http-esc"},
+		{status: "handled", wantID: "dg-http-hnd"},
+		{status: "noise", wantID: "dg-http-nse"},
+	} {
+		st, _, raw := doRawReq(t, srv.URL+"/v1/assistant/digest?status="+tc.status, http.MethodGet, "", nil, "")
+		if st != http.StatusOK {
+			t.Fatalf("GET /v1/assistant/digest?status=%s failed: %d %s", tc.status, st, string(raw))
+		}
+		var page assistant.DigestPage
+		if err := json.Unmarshal(raw, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != tc.wantID || page.EscalatedCount != 1 || page.HandledCount != 1 || page.NoiseCount != 1 {
+			t.Fatalf("unexpected %s digest page: %+v", tc.status, page)
+		}
+	}
+	st, _, rawAll := doRawReq(t, srv.URL+"/v1/assistant/digest?status=all&limit=20", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/digest?status=all failed: %d %s", st, string(rawAll))
+	}
+	var allPage assistant.DigestPage
+	if err := json.Unmarshal(rawAll, &allPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(allPage.Items) != 7 || allPage.UnreadCount != 0 {
+		t.Fatalf("expected 7 total items and 0 unread in status=all page, got %+v", allPage)
+	}
+
+	st, _, rawAttn := doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/attention failed: %d %s", st, string(rawAttn))
+	}
+	var attn assistant.AttentionFeed
+	if err := json.Unmarshal(rawAttn, &attn); err != nil {
+		t.Fatal(err)
+	}
+	if attn.Counts.UnreadDigest != 0 || attn.Counts.EscalatedDigest != 1 || attn.Counts.HandledDigest != 1 || attn.Counts.NoiseDigest != 1 || attn.Counts.Total != 0 {
+		t.Fatalf("unexpected AttentionCounts for 4-state ledger: %+v", attn.Counts)
+	}
 }
 
 func TestAssistantEscalateBusEventHTTPRoute(t *testing.T) {

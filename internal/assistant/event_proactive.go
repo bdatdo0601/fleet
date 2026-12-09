@@ -365,6 +365,8 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 	}
 	cfg := e.Config().Events
 	if eventMatchesMutes(ev, e.loadEventMutes(now)) {
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg, ev), "muted", []events.Event{ev}, now)
+		e.markEventsHandled(ev.ID)
 		e.advanceProactiveCursor(ev.ID)
 		return
 	}
@@ -373,6 +375,8 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 		weight += bias
 	}
 	if weight <= 0 {
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg, ev), "low_salience", []events.Event{ev}, now)
+		e.markEventsHandled(ev.ID)
 		e.advanceProactiveCursor(ev.ID)
 		return
 	}
@@ -645,9 +649,8 @@ func (e *Engine) recordPartitionToDigest(ctx context.Context, cfg EventsConfig, 
 		return
 	}
 	chID := batchTargetChannelWithConfig(cfg, part.Events)
-	cat, _, _, sev := inferDigestCategoryAndMeta(part.Events)
-	subj := cmp.Or(strings.TrimSpace(part.Events[len(part.Events)-1].Subject), cat)
-	_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", part.Events, sev)
+	subj := cmp.Or(strings.TrimSpace(part.Events[len(part.Events)-1].Subject), part.Events[len(part.Events)-1].Type)
+	_ = e.recordUnreadDigest(ctx, chID, subj, "", "", "batch_deferred", part.Events, "")
 	e.markEventsHandled(batchEventIDs(part.Events)...)
 }
 
@@ -1340,13 +1343,12 @@ func batchEventIDs(batch []events.Event) []int64 {
 	return ids
 }
 
-func (e *Engine) recordBatchToDigest(ctx context.Context, chID string, batch []events.Event) {
+func (e *Engine) recordBatchToUnreadDigest(ctx context.Context, chID, reason string, batch []events.Event) {
 	if e == nil || len(batch) == 0 {
 		return
 	}
-	cat, _, _, sev := inferDigestCategoryAndMeta(batch)
-	subj := cmp.Or(strings.TrimSpace(batch[len(batch)-1].Subject), cat)
-	_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", batch, sev)
+	subj := cmp.Or(strings.TrimSpace(batch[len(batch)-1].Subject), batch[len(batch)-1].Type)
+	_ = e.recordUnreadDigest(ctx, chID, subj, "", "", reason, batch, "")
 }
 
 func (e *Engine) resolveOngoingBatchTargetTopic(res batchTriageResult) (string, string) {
@@ -1403,17 +1405,22 @@ func buildEventTopicSummary(batch []events.Event) string {
 
 func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time) {
 	decision := res.Decision
+	ids := batchEventIDs(batch)
 	if decision == "sleep" {
+		if len(batch) > 0 {
+			chID := e.resolveBatchDigestChannel(res)
+			_ = e.recordNoiseDigest(chID, "triage_sleep", batch, now)
+			e.markEventsHandled(ids...)
+		}
 		return
 	}
 	if decision == "escalate" && !e.allowGeneralPing(cfg.Proactive.MaxGeneralPingsHour, now) {
 		decision = "suggest"
 	}
 
-	ids := batchEventIDs(batch)
 	if decision == "fyi" && len(batch) > 0 {
 		chID := e.resolveBatchDigestChannel(res)
-		e.recordBatchToDigest(ctx, chID, batch)
+		e.recordBatchToUnreadDigest(ctx, chID, "triage_fyi", batch)
 		e.markEventsHandled(ids...)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, Data: map[string]any{
 			"decision":    "digest",
@@ -1428,7 +1435,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		if topicID != "" {
 			e.bindBatchTopicsAndSessions(topicID, batch)
 			if e.tryExecuteSilentBatchTopicAction(ctx, chID, topicID, decision, batch, salience, ids) {
-				e.recordBatchToDigest(ctx, chID, batch)
+				_ = e.recordSilentActionDigest(chID, topicID, "batch_"+decision, batch)
 				e.appendSystemChannelNotice("events", "event:stream",
 					fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
 				return
@@ -1436,7 +1443,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		}
 		if len(batch) > 0 {
 			chID = e.resolveBatchDigestChannel(res)
-			e.recordBatchToDigest(ctx, chID, batch)
+			e.recordBatchToUnreadDigest(ctx, chID, "batch_fyi_fallback", batch)
 			e.markEventsHandled(ids...)
 			e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, Data: map[string]any{
 				"decision":    "digest",
@@ -1469,8 +1476,8 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	if len(opsBindings) > 0 {
 		payload["ops_bindings"] = opsBindings
 	}
-	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
-		e.recordBatchToDigest(ctx, chID, batch)
+	if inboxEv, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
+		_ = e.recordEscalatedDigest(chID, topicID, inboxEv.ID, "batch_"+decision, batch)
 		e.markEventsHandled(ids...)
 		e.appendSystemChannelNotice("events", "event:stream",
 			fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))

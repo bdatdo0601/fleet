@@ -358,6 +358,7 @@ func (e *Engine) handleIncomingSlackContextEvent(ctx context.Context, ev events.
 	matches, err := e.store.FindOngoingTopicsBySlackBinding(incoming.Account, incoming.ChannelID, incoming.ThreadTS, incoming.LastTS)
 	if err != nil || len(matches) == 0 {
 		if isFollowUp {
+			_ = e.recordNoiseDigest("general", "slack_followup_unmatched", []events.Event{ev}, now)
 			e.markEventsHandled(ev.ID)
 		}
 		return isFollowUp
@@ -365,15 +366,27 @@ func (e *Engine) handleIncomingSlackContextEvent(ctx context.Context, ev events.
 
 	seenTopics := make(map[string]bool, len(matches))
 	resolvedOrActed := false
+	recordedLedger := false
 	for _, binding := range matches {
 		if seenTopics[binding.TopicID] {
 			continue
 		}
 		seenTopics[binding.TopicID] = true
 		outcome := e.evaluateSlackTopicResolution(ctx, binding, ev, slackReadSnapshot{})
-		if outcome == "resolved" || outcome == "waiting_other" || outcome == "escalated" {
+		switch outcome {
+		case "resolved", "waiting_other":
 			resolvedOrActed = true
+			if !recordedLedger {
+				_ = e.recordSilentActionDigest(binding.ChannelID, binding.TopicID, "slack_"+outcome, []events.Event{ev})
+				recordedLedger = true
+			}
+		case "escalated":
+			resolvedOrActed = true
+			recordedLedger = true
 		}
+	}
+	if isFollowUp && !recordedLedger {
+		_ = e.recordNoiseDigest("general", "slack_followup_ignored", []events.Event{ev}, now)
 	}
 	if isFollowUp || resolvedOrActed {
 		e.markEventsHandled(ev.ID)
@@ -796,7 +809,8 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 		"prompt":          prompt,
 		"slack_bindings":  []TopicBinding{binding},
 	}
-	if _, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
+	if inboxEv, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
+		_ = e.recordEscalatedDigest(top.ChannelID, top.ID, inboxEv.ID, "slack_ambiguous", []events.Event{ev})
 		e.routerMu.Lock()
 		if e.lastSlackEscalate == nil {
 			e.lastSlackEscalate = make(map[string]time.Time)

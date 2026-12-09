@@ -67,6 +67,9 @@
   const filtered = $derived(filterAttentionFeed(feed, activeTab));
   const digestCount = $derived(grouped.counts.unread_digest);
   const readDigestCount = $derived(grouped.counts.read_digest);
+  const escalatedDigestCount = $derived(grouped.counts.escalated_digest);
+  const handledDigestCount = $derived(grouped.counts.handled_digest);
+  const noiseDigestCount = $derived(grouped.counts.noise_digest);
   const sessions = $derived([...filtered.waitingAgents, ...filtered.idleAgents]);
 
   const filterChipItems = $derived(
@@ -84,7 +87,11 @@
       filtered.topics.length > 0 ||
       filtered.digest.length > 0 ||
       sessionReadDigestCount > 0 ||
-      (activeTab === "digest" && readDigestCount > 0) ||
+      (activeTab === "digest" &&
+        (readDigestCount > 0 ||
+          escalatedDigestCount > 0 ||
+          handledDigestCount > 0 ||
+          noiseDigestCount > 0)) ||
       ((activeTab === "mutes" || activeTab === "all") && filtered.mutes.length > 0)
   );
 
@@ -494,6 +501,9 @@
         digest={filtered.digest}
         unreadCount={digestCount}
         readCount={readDigestCount}
+        escalatedCount={escalatedDigestCount}
+        handledCount={handledDigestCount}
+        noiseCount={noiseDigestCount}
         showReadLedger={activeTab === "digest"}
         mutes={filtered.mutes}
         showMutes={activeTab === "mutes" || activeTab === "all"}

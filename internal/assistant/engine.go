@@ -2356,6 +2356,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 	if msgID > 0 {
 		e.warnErr("set message topic failed", e.store.SetMessageTopic(msgID, resolvedID), "message_id", msgID, "topic_id", resolvedID)
 	}
+	e.warnErr("backfill digest topic failed", e.store.BackfillDigestEscalatedTopic(ev.ID, resolvedID), "event_id", ev.ID, "topic_id", resolvedID)
 	newKey := runKey(ch.ID, resolvedID)
 	e.runMu.Lock()
 	if existing, busy := e.activeRuns[newKey]; busy && existing.EventID != ev.ID {

@@ -17,16 +17,18 @@ Automated Signals ──► HandleBusEvent (Event Filter Stream) ──► assis
                        └── Event Digest (FYI / over wake budget)
 ```
 
-## Five Event Filter Stream Exit Actions
+## Four-State Digest Ledger & Exit Actions
 
-Every automated signal passes through `HandleBusEvent`:
+Every non-scheduled automated signal entering `HandleBusEvent` exits into one of four states in `assistant_digest_items`, guaranteeing full event accountability while ensuring **Unread Digest strictly means "nothing sent to `#general` or `#work`"**:
+
 - Global `Events.Enabled` check, idle-flap suppression, and global `eventMatchesMutes` gate (critical system alerts bypass mutes; muted non-idle transitions still clean up pending idle state).
-- Exit actions:
-  1. **Drop**: logged to `#events` only (`routeEventsOnly`), 0 LLM tokens.
-  2. **Zero-token critical alert**: `EscalateToGeneral` posts directly to `#general` + `assistant_outbox` (`routeEscalateGeneral`), 0 LLM tokens.
-  3. **Silent topic update**: appends `event_context` note or resolves a bound topic (`attach_context` / `resolve`), 0 LLM tokens.
-  4. **Event Digest proxy**: records informational, sub-threshold, or wake-budget-deferred updates into `assistant_digest_items` for later user review or manual escalation.
-  5. **Direct or batched `assistant_inbox` wakeup**: exact due user timers, trusted `agent.handoff` / `slack.delegation`, urgent blockers, and triaged actionable partitions.
+- Digest ledger states:
+  1. **`unread`** (`read_at = ''`): informational, deferred (`wake_budget_deferred` / `batch_deferred`), `ops_notify`, or fallback updates not sent to `#general` or `#work`. Compacted with Haiku (deterministic fallback) and surfaced expanded in Inbox.
+  2. **`escalated`** (`read_at != ''`, auto-read): events that woke `assistant_inbox` or posted via `EscalateToGeneral` (`critical_alert`). Recorded with 0 LLM tokens and linked via `escalated_channel`, `escalated_inbox_id`, and `escalated_topic_id`. `ClaimNextInbox` repoints `escalated_inbox_id` on coalescing, and `resolveTurnTopicAndLock` backfills `escalated_topic_id` once a topic is resolved or created.
+  3. **`handled`** (`read_at != ''`, auto-read): zero-token silent filter actions (`attach_context`, `resolve`, notify-job attach/resolve, ops recovery, Slack resolution) linked to the updated topic when available.
+  4. **`noise`** (`read_at != ''`, auto-read): muted events, idle flaps, zero-salience events, `routeEventsOnly` archives, `triage_sleep`, `opt_in` suppressions, and ignored notify jobs. Recorded with 0 LLM tokens, coalesced into daily buckets (`noise:<type>:<scope>:<YYYY-MM-DD>`), omitted from `attention_updated`/`digest_updated` SSE churn, and pruned after 14 days (90 days for non-noise).
+- Internal `schedule.*` ticks stay in `#events` and Schedules (excluded from Noise Digest).
+- In the UI, the **Digest** tab renders a single chronological stream with filter chips (`All`, `Unread`, `Escalated`, `Handled`, `Noise`) where non-unread/noise cards are collapsed by default with tiered opacity and clickable escalation/inbox links.
 
 ## Trust Isolation & Topic-Aware Batching
 

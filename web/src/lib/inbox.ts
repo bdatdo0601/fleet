@@ -99,6 +99,9 @@ export interface GroupedAttentionItems {
     approvals: number;
     unread_digest: number;
     read_digest: number;
+    escalated_digest: number;
+    handled_digest: number;
+    noise_digest: number;
     queued_inbox: number;
     running_inbox: number;
   };
@@ -129,6 +132,9 @@ function buildAttentionCounts(
 ) {
   const unreadDigest = isNumber(rawCounts?.unread_digest) ? rawCounts.unread_digest : digestLen;
   const readDigest = isNumber(rawCounts?.read_digest) ? rawCounts.read_digest : 0;
+  const escalatedDigest = isNumber(rawCounts?.escalated_digest) ? rawCounts.escalated_digest : 0;
+  const handledDigest = isNumber(rawCounts?.handled_digest) ? rawCounts.handled_digest : 0;
+  const noiseDigest = isNumber(rawCounts?.noise_digest) ? rawCounts.noise_digest : 0;
   const queuedInbox = isNumber(rawCounts?.queued_inbox) ? rawCounts.queued_inbox : 0;
   const runningInbox = isNumber(rawCounts?.running_inbox) ? rawCounts.running_inbox : 0;
 
@@ -140,6 +146,9 @@ function buildAttentionCounts(
     approvals: rawCounts?.approvals ?? approvalsLen,
     unread_digest: unreadDigest,
     read_digest: readDigest,
+    escalated_digest: escalatedDigest,
+    handled_digest: handledDigest,
+    noise_digest: noiseDigest,
     queued_inbox: queuedInbox,
     running_inbox: runningInbox,
   };

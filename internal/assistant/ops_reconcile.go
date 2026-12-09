@@ -346,6 +346,7 @@ func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event
 	e.routerMu.Unlock()
 
 	resolved := false
+	var firstResolvedTop *Topic
 	topics, _ := e.store.FindOngoingTopicsByBinding(provider, subj)
 	for _, top := range topics {
 		if !top.NeedsUser {
@@ -356,10 +357,19 @@ func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event
 		}
 		if e.resolveOpsTopic(ctx, top, true, note) {
 			resolved = true
+			if firstResolvedTop == nil {
+				tCopy := top
+				firstResolvedTop = &tCopy
+			}
 		}
 	}
 	if !cancelled && !resolved {
 		return false
+	}
+	if firstResolvedTop != nil {
+		_ = e.recordSilentActionDigest(firstResolvedTop.ChannelID, firstResolvedTop.ID, "ops_auto_resolve", []events.Event{ev})
+	} else {
+		_ = e.recordNoiseDigest("general", "ops_recovery_cancelled", []events.Event{ev}, time.Now())
 	}
 	e.finishOpsRecoveryBatch(ev, handledIDs, maxRemovedID)
 	return true

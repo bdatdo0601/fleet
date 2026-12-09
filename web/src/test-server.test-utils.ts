@@ -98,7 +98,30 @@ export function createDefaultHandlers() {
         mutes: [],
         notify_jobs: [],
         retired_notify_jobs: [],
-        counts: { total: 0, waiting_agents: 0, idle_agents: 0, topics: 0, approvals: 0 },
+        counts: {
+          total: 0,
+          waiting_agents: 0,
+          idle_agents: 0,
+          topics: 0,
+          approvals: 0,
+          unread_digest: 0,
+          read_digest: 0,
+          escalated_digest: 0,
+          handled_digest: 0,
+          noise_digest: 0,
+        },
+      })
+    ),
+    http.get('/v1/assistant/digest', () =>
+      HttpResponse.json({
+        items: [],
+        unread_count: 0,
+        read_count: 0,
+        escalated_count: 0,
+        handled_count: 0,
+        noise_count: 0,
+        has_more: false,
+        next_cursor: '',
       })
     ),
     http.get('/v1/assistant/channels', () =>
