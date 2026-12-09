@@ -23,6 +23,7 @@
     filterAttentionFeed,
     groupAttentionItems,
     INBOX_FILTER_TABS,
+    reconcileAttentionFeed,
   } from "../lib/inbox";
   import { appStore } from "../lib/stores/app.svelte";
   import type { AgentSession, AttentionFeed, NavContext } from "../lib/types";
@@ -63,6 +64,14 @@
   const filtered = $derived(filterAttentionFeed(feed, activeTab));
   const digestCount = $derived(grouped.counts.unread_digest);
   const sessions = $derived([...filtered.waitingAgents, ...filtered.idleAgents]);
+
+  const filterChipItems = $derived(
+    INBOX_FILTER_TABS.map((t) => {
+      const cnt = tabCount(t.id);
+
+      return { id: t.id, label: t.label, count: cnt > 0 ? cnt : null };
+    })
+  );
 
   const hasAny = $derived(
     filtered.approvals.length > 0 ||
@@ -198,7 +207,8 @@
         return;
       }
 
-      feed = nextFeed ? filterUndecidedApprovals(nextFeed) : nextFeed;
+      const filteredNext = nextFeed ? filterUndecidedApprovals(nextFeed) : nextFeed;
+      feed = reconcileAttentionFeed(feed, filteredNext);
       loadError = "";
     } catch (err) {
       if (
@@ -412,11 +422,7 @@
       </div>
     </div>
     <FilterChips
-      items={INBOX_FILTER_TABS.map((t) => {
-        const cnt = tabCount(t.id);
-
-        return { id: t.id, label: t.label, count: cnt > 0 ? cnt : null };
-      })}
+      items={filterChipItems}
       active={activeTab}
       ariaLabel="Inbox filters"
       onSelect={(id) => selectTab(id)}

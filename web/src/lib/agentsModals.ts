@@ -4,6 +4,7 @@ import AgentSpawnModal from '../components/agents/AgentSpawnModal.svelte';
 import type { AgentStateChip, FollowUpResponse, SpawnSessionResponse } from './agents';
 import { api, fetchPathsCatalog } from './api';
 import { isString } from './decode';
+import { reconcileKeyedArray, reconcileValue } from './reconcile';
 import { appStore } from './stores/app.svelte';
 import type {
   AgentArtifactEntry,
@@ -177,15 +178,14 @@ export function subscribeAgentSessionsSSE(opts: AgentSessionsSSEOpts) {
     }
 
     const current = opts.getSessions();
-    const idx = current.findIndex((s) => s.session_id === updated.session_id);
+    const existing = current.find((s) => s.session_id === updated.session_id);
 
-    if (idx < 0) {
+    if (!existing) {
       return false;
     }
 
-    const copy = current.slice();
-    copy[idx] = { ...copy[idx], ...updated };
-    opts.setSessions(copy);
+    reconcileValue(existing, { ...existing, ...updated });
+    opts.setSessions(current);
 
     return true;
   };
@@ -205,7 +205,9 @@ export function subscribeAgentSessionsSSE(opts: AgentSessionsSSEOpts) {
       );
 
       if (seq === reloadSeq) {
-        opts.setSessions(res.sessions || []);
+        opts.setSessions(
+          reconcileKeyedArray(opts.getSessions(), res.sessions || [], (s) => s.session_id)
+        );
       }
     } catch {
       return;

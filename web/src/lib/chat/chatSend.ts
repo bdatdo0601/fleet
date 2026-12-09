@@ -6,6 +6,7 @@ import {
   readErrorMessage,
   toJsonValue,
 } from '../decode';
+import { reconcileKeyedArray, reconcileValue } from '../reconcile';
 import { appStore } from '../stores/app.svelte';
 import type { ChatMessage } from '../types';
 import type { ChatViewState } from './chatActions';
@@ -387,16 +388,18 @@ export function buildChannelStreamController(
     loadChannelData: deps.loadChannelData,
     refreshAllTopics: deps.loadAllTopics,
     onChannelsUpdated: (list) => {
-      s.channels = decodeChannelList(list);
+      s.channels = reconcileKeyedArray(s.channels, decodeChannelList(list), (c) => c.id);
     },
     onAutoApproveUpdated: (enabled) => {
-      s.cfgView = { ...s.cfgView, auto_approve: enabled };
+      if (s.cfgView.auto_approve !== enabled) {
+        s.cfgView.auto_approve = enabled;
+      }
     },
     onStatusChange: (_s, cls) => {
-      s.streamStatus = cls;
+      s.streamStatus = reconcileValue(s.streamStatus, cls);
     },
     onStreamsChange: (nextStreams, nextQueued) => {
-      s.streams = nextStreams;
+      s.streams = reconcileKeyedArray(s.streams, nextStreams, (st) => st.key);
       s.queuedCount = nextQueued;
     },
     onToast: (msg, level) => deps.onToast(msg, level || 'info'),

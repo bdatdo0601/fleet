@@ -188,7 +188,7 @@
           aria-label="Device"
           bind:value={selectedDevice}
         >
-          {#each knownDevices as d}
+          {#each knownDevices as d (d)}
             <option value={d}>{d}</option>
           {/each}
         </select>

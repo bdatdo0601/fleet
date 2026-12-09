@@ -234,7 +234,7 @@
           ["waiting_process", "Waiting on Process"],
           ["idle", "Idle"],
           ["all", "All (incl. closed)"],
-        ] as const as [val, label]}
+        ] as const as [val, label] (val)}
           <button
             type="button"
             data-state={val}
@@ -254,7 +254,7 @@
   {#if loading && sessions.length === 0}
     <div class={EMPTY_BOX_CLS}>Loading sessions…</div>
   {:else if viewMode === "board"}
-    <KanbanBoard columns={boardColumns}>
+    <KanbanBoard columns={boardColumns} getItemKey={(ag) => ag.session_id}>
       {#snippet card(ag)}
         {@const pending = ag.pending_action || {}}
         {@const pendingText = [pending.tool, pending.detail].filter(Boolean).join(": ")}
@@ -422,7 +422,7 @@
         ["claude", "Claude"],
         ["codex", "Codex"],
         ["antigravity", "Antigravity"],
-      ] as const as [h, label]}
+      ] as const as [h, label] (h)}
         {@const cnt = scopeStats.liveByHarness[h]}
         <button
           type="button"

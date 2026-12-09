@@ -26,6 +26,7 @@
     type MemoryTab,
     persistedMem,
   } from "../lib/memory";
+  import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
   import { CODE_PRE_CLS } from "../lib/uiClasses";
@@ -46,6 +47,7 @@
   let tierFilter = $state(persistedMem.tier);
   let statusFilter = $state(persistedMem.status);
   let entries = $state<MemoryEntry[]>([]);
+  let entriesLoadedOnce = $state(false);
   let entriesLoading = $state(false);
   let entriesError = $state("");
 
@@ -53,6 +55,7 @@
   let propStatus = $state(persistedMem.propStatus);
   let proposals = $state<MemoryProposal[]>([]);
   let selectedPropIds = $state<Array<string | number>>(persistedMem.selectedProps);
+  let proposalsLoadedOnce = $state(false);
   let proposalsLoading = $state(false);
   let proposalsError = $state("");
 
@@ -62,10 +65,12 @@
   let ctxLoading = $state(false);
 
   let revisions = $state<MemoryRevision[]>([]);
+  let historyLoadedOnce = $state(false);
   let historyLoading = $state(false);
   let historyError = $state("");
 
   let curatorStatus = $state<CuratorStatus | null>(null);
+  let curatorLoadedOnce = $state(false);
   let curatorLoading = $state(false);
   let curatorError = $state("");
   let curatorReports = $state<CuratorReport[] | null>(persistedMem.curatorReports);
@@ -95,20 +100,25 @@
       const next = await fetchMemoryScopes(signal);
 
       if (!signal?.aborted) {
-        scopes = next;
+        scopes = reconcileValue(scopes, next);
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      scopes = ["global"];
+      if (scopes.length === 0) {
+        scopes = ["global"];
+      }
     }
   }
 
   async function loadEntries(signal?: AbortSignal) {
-    entriesLoading = true;
-    entriesError = "";
+    entriesLoading = !entriesLoadedOnce;
+
+    if (!entriesLoadedOnce) {
+      entriesError = "";
+    }
 
     try {
       const next = await fetchMemoryEntries(
@@ -124,14 +134,18 @@
       );
 
       if (!signal?.aborted) {
-        entries = next;
+        entries = reconcileKeyedArray(entries, next, (e) => `${e.scope}/${e.key}`);
+        entriesError = "";
+        entriesLoadedOnce = true;
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      entriesError = err instanceof Error ? err.message : "Failed to load memories";
+      if (!entriesLoadedOnce) {
+        entriesError = err instanceof Error ? err.message : "Failed to load memories";
+      }
     } finally {
       if (!signal?.aborted) {
         entriesLoading = false;
@@ -140,8 +154,11 @@
   }
 
   async function loadProposals(signal?: AbortSignal) {
-    proposalsLoading = true;
-    proposalsError = "";
+    proposalsLoading = !proposalsLoadedOnce;
+
+    if (!proposalsLoadedOnce) {
+      proposalsError = "";
+    }
 
     try {
       const next = await fetchMemoryProposals(propViewMode, propStatus, signal);
@@ -150,16 +167,24 @@
         return;
       }
 
-      proposals = next;
+      proposals = reconcileKeyedArray(proposals, next, (p) => p.id);
+      proposalsError = "";
+      proposalsLoadedOnce = true;
       const validPending = new Set(next.filter((p) => p.status === "pending").map((p) => p.id));
-      selectedPropIds = selectedPropIds.filter((id) => validPending.has(id));
-      syncPersisted();
+      const nextSelected = selectedPropIds.filter((id) => validPending.has(id));
+
+      if (nextSelected.length !== selectedPropIds.length) {
+        selectedPropIds = nextSelected;
+        syncPersisted();
+      }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
+      if (!proposalsLoadedOnce) {
+        proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
+      }
     } finally {
       if (!signal?.aborted) {
         proposalsLoading = false;
@@ -167,17 +192,20 @@
     }
   }
 
-  async function loadContext(signal?: AbortSignal) {
+  async function loadContext(signal?: AbortSignal, silent = false) {
     ctxRepo = ctxRepo.trim();
     ctxDevice = ctxDevice.trim();
     syncPersisted();
-    ctxLoading = true;
+
+    if (!silent || ctxResult === null) {
+      ctxLoading = true;
+    }
 
     try {
       const res = await fetchMemoryContext(ctxRepo, ctxDevice, signal);
 
       if (!signal?.aborted) {
-        ctxResult = res;
+        ctxResult = reconcileValue(ctxResult, res);
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
@@ -193,21 +221,28 @@
   }
 
   async function loadHistory(signal?: AbortSignal) {
-    historyLoading = true;
-    historyError = "";
+    historyLoading = !historyLoadedOnce;
+
+    if (!historyLoadedOnce) {
+      historyError = "";
+    }
 
     try {
       const next = await fetchMemoryHistory(signal);
 
       if (!signal?.aborted) {
-        revisions = next;
+        revisions = reconcileKeyedArray(revisions, next, (r) => `${r.scope}/${r.key}:${r.revision}`);
+        historyError = "";
+        historyLoadedOnce = true;
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      historyError = err instanceof Error ? err.message : "Failed to load history";
+      if (!historyLoadedOnce) {
+        historyError = err instanceof Error ? err.message : "Failed to load history";
+      }
     } finally {
       if (!signal?.aborted) {
         historyLoading = false;
@@ -216,21 +251,28 @@
   }
 
   async function loadCurator(signal?: AbortSignal) {
-    curatorLoading = true;
-    curatorError = "";
+    curatorLoading = !curatorLoadedOnce;
+
+    if (!curatorLoadedOnce) {
+      curatorError = "";
+    }
 
     try {
       const st = await fetchCuratorStatus(signal);
 
       if (!signal?.aborted) {
-        curatorStatus = st;
+        curatorStatus = reconcileValue(curatorStatus, st);
+        curatorError = "";
+        curatorLoadedOnce = true;
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      curatorError = err instanceof Error ? err.message : "Failed to load curator status";
+      if (!curatorLoadedOnce) {
+        curatorError = err instanceof Error ? err.message : "Failed to load curator status";
+      }
     } finally {
       if (!signal?.aborted) {
         curatorLoading = false;
@@ -238,13 +280,13 @@
     }
   }
 
-  async function loadActiveTab(activeTab: MemoryTab, signal?: AbortSignal) {
+  async function loadActiveTab(activeTab: MemoryTab, signal?: AbortSignal, silent = false) {
     switch (activeTab) {
       case "proposals":
         await loadProposals(signal);
         break;
       case "context":
-        await loadContext(signal);
+        await loadContext(signal, silent);
         break;
       case "history":
         await loadHistory(signal);
@@ -261,14 +303,16 @@
   async function refreshCurrentTab() {
     const signal = ctx?.signal ?? appStore.currentSignal;
     await loadScopes(signal);
-    await loadActiveTab(tab, signal);
+    await loadActiveTab(tab, signal, true);
   }
 
-  let lastScopesEpoch = -1;
+  let lastScopesRefreshKey = "";
+  let lastLoadedTab: MemoryTab | "" = "";
 
   $effect(() => {
     const sr = effectiveSubRoute;
     const _epoch = appStore.routeEpoch;
+    void _epoch;
     const callerName = appStore.caller?.name;
 
     if (sr === "entries" || sr === "proposals" || sr === "context" || sr === "history" || sr === "curator") {
@@ -286,24 +330,40 @@
 
   $effect(() => {
     const activeTab = tab;
-    const epoch = appStore.routeEpoch;
+    const refreshKey = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
     const ac = new AbortController();
-    const activeSignal = ctx?.signal ?? ac.signal;
-    void (async () => {
-      if (lastScopesEpoch !== epoch) {
-        lastScopesEpoch = epoch;
-        await loadScopes(activeSignal);
+    const externalSig = ctx?.signal;
+    const onExternalAbort = () => ac.abort();
 
-        if (activeSignal.aborted) {
+    if (externalSig) {
+      if (externalSig.aborted) {
+        ac.abort();
+
+        return;
+      }
+
+      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const silent = lastLoadedTab === activeTab;
+    lastLoadedTab = activeTab;
+
+    void (async () => {
+      if (lastScopesRefreshKey !== refreshKey) {
+        lastScopesRefreshKey = refreshKey;
+        await loadScopes(ac.signal);
+
+        if (ac.signal.aborted) {
           return;
         }
       }
 
-      await loadActiveTab(activeTab, activeSignal);
+      await loadActiveTab(activeTab, ac.signal, silent);
     })();
 
     return () => {
       ac.abort();
+      externalSig?.removeEventListener("abort", onExternalAbort);
     };
   });
 

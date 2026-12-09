@@ -1,5 +1,6 @@
 import { api, syncWebPresence } from '../api';
 import { isNumber, readErrorMessage } from '../decode';
+import { reconcileKeyedArray, reconcileValue } from '../reconcile';
 import { appStore } from '../stores/app.svelte';
 import type { ApprovalRecord } from '../types';
 import {
@@ -241,14 +242,20 @@ export function applyChannelPayloadToState(
   seq: number,
   syncSelectedModel: () => void
 ) {
-  s.pendingApprovals = filterLoadedApprovals(
+  const nextApprovals = filterLoadedApprovals(
     approvals,
     s.activeChannel,
     s.focusedTopicID,
     maps.decidedApprovalIDs
   );
-  s.frontierGrant = msgRes.grant || null;
-  s.activeAuthGrants = extractAuthGrants(msgRes);
+
+  s.pendingApprovals = reconcileKeyedArray(s.pendingApprovals, nextApprovals, (a) => a.id);
+  s.frontierGrant = reconcileValue(s.frontierGrant, msgRes.grant || null);
+  s.activeAuthGrants = reconcileKeyedArray(
+    s.activeAuthGrants,
+    extractAuthGrants(msgRes),
+    (g) => `${g.domain || ''}:${g.mode || ''}:${g.expires_at || ''}`
+  );
   const loaded = Array.isArray(msgRes.messages) ? msgRes.messages : [];
 
   for (const m of loaded) {
@@ -265,10 +272,20 @@ export function applyChannelPayloadToState(
     }
   }
 
-  s.lastLoadedMsgs = loaded;
-  s.optimisticMsgs = s.optimisticMsgs.filter(
+  s.lastLoadedMsgs = reconcileKeyedArray(
+    s.lastLoadedMsgs,
+    loaded,
+    (m) => m.id ?? m.local_id ?? m._clientID ?? ''
+  );
+
+  const nextOptimistic = s.optimisticMsgs.filter(
     (opt) => !(opt._serverID && loaded.some((m) => m.id === opt._serverID))
   );
+
+  if (nextOptimistic.length !== s.optimisticMsgs.length) {
+    s.optimisticMsgs = nextOptimistic;
+  }
+
   syncSelectedModel();
 
   maps.streamCtrl?.setQueuedCount(msgRes.queued_count || 0);
@@ -276,7 +293,7 @@ export function applyChannelPayloadToState(
   void refreshWorkspaceCountAction(s, maps.routeAbort?.signal);
 }
 
-async function fetchChatRouteBootstrap(sig: AbortSignal, s: ChatViewState) {
+async function fetchChatRouteBootstrap(sig: AbortSignal, s: ChatViewState, silent = false) {
   try {
     const [chRes, stRes] = await Promise.all([
       api<{ channels?: ChannelInfo[] }>('GET', '/v1/assistant/channels', undefined, {
@@ -289,12 +306,12 @@ async function fetchChatRouteBootstrap(sig: AbortSignal, s: ChatViewState) {
       return false;
     }
 
-    s.channels = chRes.channels || [];
-    s.cfgView = stRes.config || {};
+    s.channels = reconcileKeyedArray(s.channels, chRes.channels || [], (c) => c.id);
+    s.cfgView = reconcileValue(s.cfgView, stRes.config || {});
 
     return true;
   } catch (err) {
-    if (!((err instanceof Error && err.name === 'AbortError') || sig.aborted)) {
+    if (!(silent || (err instanceof Error && err.name === 'AbortError') || sig.aborted)) {
       s.loading = false;
       s.loadError = readErrorMessage(err, String(err));
     }
@@ -386,10 +403,11 @@ export function createChatRouteController(
       maps.pendingTopicModelPatch
     );
 
-    s.channelTopics = nextTopics;
+    s.channelTopics = reconcileKeyedArray(s.channelTopics, nextTopics, (t) => t.id);
 
     if (s.allTopicsLoaded) {
-      s.allTopics = mergeChannelTopicsSnapshot(s.allTopics, s.activeChannel, nextTopics);
+      const merged = mergeChannelTopicsSnapshot(s.allTopics, s.activeChannel, nextTopics);
+      s.allTopics = reconcileKeyedArray(s.allTopics, merged, (t) => t.id);
     }
 
     if (s.focusedTopicID && !nextTopics.some((t) => t.id === s.focusedTopicID)) {
@@ -521,5 +539,20 @@ export function createChatRouteController(
     syncViewport(jumped);
   };
 
-  return { syncViewport, onFocusInput, loadChannelData, initForSub };
+  const refreshChannelSilent = async (emitReceipts: () => void) => {
+    const sig = maps.routeAbort?.signal;
+
+    if (!sig || sig.aborted) {
+      return;
+    }
+
+    if (!(await fetchChatRouteBootstrap(sig, s, true))) {
+      return;
+    }
+
+    await loadChannelData({ skipScroll: true }, emitReceipts);
+    void loadAllTopicsAction(s, maps);
+  };
+
+  return { syncViewport, onFocusInput, loadChannelData, initForSub, refreshChannelSilent };
 }

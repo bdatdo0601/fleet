@@ -17,6 +17,7 @@
     type RevocationRecord,
   } from "../lib/adminViews";
   import { api, daysUntil, relTime, shortDate } from "../lib/api";
+import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
   import {
@@ -41,6 +42,7 @@
   let allDevices = $state<DeviceRecord[]>([]);
   let revocations = $state<RevocationRecord[]>([]);
   let caId = $state("");
+  let loadedOnce = $state(false);
   let loading = $state(true);
   let loadError = $state("");
 
@@ -57,10 +59,56 @@
     }
   }
 
+  async function loadDevicesData(signal: AbortSignal) {
+    loading = !loadedOnce;
+
+    if (!loadedOnce) {
+      loadError = "";
+    }
+
+    try {
+      const [devData, revData] = await Promise.all([
+        api<{ devices?: DeviceRecord[]; ca_id?: string }>("GET", "/v1/devices", undefined, {
+          signal,
+        }),
+        api<{ revocations?: RevocationRecord[] }>("GET", "/v1/revocations", undefined, {
+          signal,
+        }),
+      ]);
+
+      if (signal.aborted) {
+        return;
+      }
+
+      allDevices = reconcileKeyedArray(allDevices, devData.devices || [], (d) => d.name);
+      caId = devData.ca_id || "";
+      revocations = reconcileKeyedArray(
+        revocations,
+        revData.revocations || [],
+        (r) => `${r.fingerprint}:${r.name}`,
+      );
+      loadedOnce = true;
+      loadError = "";
+      loading = false;
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
+        return;
+      }
+
+      if (!loadedOnce) {
+        loadError = err instanceof Error ? err.message : String(err);
+      }
+
+      loading = false;
+    }
+  }
+
   $effect(() => {
     const admin = appStore.isAdmin;
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _epoch;
+    void _refresh;
 
     if (!admin) {
       loading = false;
@@ -82,36 +130,7 @@
       externalSig.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    loading = true;
-    loadError = "";
-    void (async () => {
-      try {
-        const [devData, revData] = await Promise.all([
-          api<{ devices?: DeviceRecord[]; ca_id?: string }>("GET", "/v1/devices", undefined, {
-            signal: ac.signal,
-          }),
-          api<{ revocations?: RevocationRecord[] }>("GET", "/v1/revocations", undefined, {
-            signal: ac.signal,
-          }),
-        ]);
-
-        if (ac.signal.aborted) {
-          return;
-        }
-
-        allDevices = devData.devices || [];
-        caId = devData.ca_id || "";
-        revocations = revData.revocations || [];
-        loading = false;
-      } catch (err) {
-        if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
-          return;
-        }
-
-        loadError = err instanceof Error ? err.message : String(err);
-        loading = false;
-      }
-    })();
+    void loadDevicesData(ac.signal);
 
     return () => {
       ac.abort();

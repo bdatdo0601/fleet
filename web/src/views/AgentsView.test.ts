@@ -1,6 +1,7 @@
 // oxlint-disable landmines/colocated-tests -- test targets src/views/AgentsView.svelte
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
+import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
@@ -699,5 +700,102 @@ describe('MemoryView integration', () => {
     await screen.findByText('Curator ran on 1 item(s)');
     expect(screen.getByText('global/prefer-pnpm')).toBeTruthy();
     expect(screen.getByText('Verified accurate')).toBeTruthy();
+  });
+
+  it('preserves session card DOM nodes and open memory proposal details across background refresh', async () => {
+    let ageSeconds = 10;
+    let sessionsLoads = 0;
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/sessions', () => {
+        sessionsLoads += 1;
+
+        return HttpResponse.json({
+          sessions: [
+            {
+              session_id: 'sess-stable',
+              device: 'macbook',
+              harness: 'claude',
+              backend: 'rex',
+              name: 'steady-agent',
+              repo: 'fleet',
+              state: 'working',
+              live: true,
+              state_age_seconds: ageSeconds,
+              summary: 'Working steadily',
+            },
+          ],
+        });
+      })
+    );
+
+    window.location.hash = '#agents/sessions';
+    await appStore.refresh();
+
+    render(AgentsView);
+    const cardBefore = (await screen.findByText('steady-agent')).closest('article');
+    expect(cardBefore).toBeTruthy();
+
+    ageSeconds = 25;
+    const prevLoads = sessionsLoads;
+    await appStore.refresh({ background: true });
+    await waitFor(() => {
+      expect(sessionsLoads).toBeGreaterThan(prevLoads);
+    });
+    await tick();
+
+    expect(screen.getByText('steady-agent').closest('article')).toBe(cardBefore);
+
+    cleanup();
+
+    let proposalLoads = 0;
+
+    testServer.use(
+      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global'] })),
+      http.get('/v1/memory/proposals', () => {
+        proposalLoads += 1;
+
+        return HttpResponse.json({
+          proposals: [
+            {
+              id: 201,
+              target_scope: 'global',
+              target_key: 'keep-open',
+              action: 'upsert',
+              tier: 'always',
+              status: 'pending',
+              summary: 'Preserve open details state',
+              reason: 'Background refresh check',
+              body: 'Body should stay visible',
+              created_at: '2026-12-09T04:10:00Z',
+            },
+          ],
+        });
+      })
+    );
+
+    window.location.hash = '#memory/proposals';
+    await appStore.refresh();
+
+    render(MemoryView);
+    const summaryEl = await screen.findByText('Proposed Body');
+    const detailsBefore = summaryEl.closest('details');
+    expect(detailsBefore instanceof HTMLDetailsElement).toBe(true);
+
+    if (detailsBefore instanceof HTMLDetailsElement) {
+      detailsBefore.open = true;
+    }
+
+    const prevPropLoads = proposalLoads;
+    await appStore.refresh({ background: true });
+    await waitFor(() => {
+      expect(proposalLoads).toBeGreaterThan(prevPropLoads);
+    });
+    await tick();
+
+    const detailsAfter = screen.getByText('Proposed Body').closest('details');
+    expect(detailsAfter).toBe(detailsBefore);
+    expect(detailsAfter instanceof HTMLDetailsElement && detailsAfter.open).toBe(true);
   });
 });

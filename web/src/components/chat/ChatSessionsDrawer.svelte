@@ -18,6 +18,7 @@
   import type { SSEEventPayload } from "../../lib/chat/stream";
   import type { StorageLike } from "../../lib/chat/topics";
   import { getStringProp, readErrorMessage, readJsonObject } from "../../lib/decode";
+  import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentSession } from "../../lib/types";
   import SessionQuickSpawn from "./sessions/SessionQuickSpawn.svelte";
@@ -92,17 +93,33 @@
   let pendingRender = false;
   let deferredSessions: AgentSession[] | null = null;
   let deferredClosedSessions: AgentSession[] | null = null;
+  let lastBadgeCount = -1;
+  let lastBadgeTone: DrawerBadgeTone | "" = "";
+  let lastBadgeSessions: AgentSession[] | null = null;
 
   function notifyBadge(currentSessions: AgentSession[] = sessions) {
     if (!onBadgeChange) {
       return;
     }
 
-    const summary = summarizeDrawerBadge({ sessions: loadedOnce ? currentSessions : null });
+    const nextSessions = loadedOnce ? currentSessions : null;
+    const summary = summarizeDrawerBadge({ sessions: nextSessions });
+
+    if (
+      summary.sessionsCount === lastBadgeCount &&
+      summary.sessionsTone === lastBadgeTone &&
+      nextSessions === lastBadgeSessions
+    ) {
+      return;
+    }
+
+    lastBadgeCount = summary.sessionsCount;
+    lastBadgeTone = summary.sessionsTone;
+    lastBadgeSessions = nextSessions;
     onBadgeChange({
       count: summary.sessionsCount,
       tone: summary.sessionsTone,
-      sessions: loadedOnce ? currentSessions : null,
+      sessions: nextSessions,
     });
   }
 
@@ -169,13 +186,13 @@
     pendingRender = false;
     deferredSessions = null;
     deferredClosedSessions = null;
-    sessions = nextLive;
+    sessions = reconcileKeyedArray(sessions, nextLive, (ag) => ag.session_id);
 
     if (nextClosed !== undefined) {
-      closedSessions = nextClosed;
+      closedSessions = reconcileKeyedArray(closedSessions, nextClosed, (ag) => ag.session_id);
     }
 
-    notifyBadge(nextLive);
+    notifyBadge(sessions);
   }
 
   function applyLoadedSessions(all: AgentSession[], includeClosed: boolean) {
@@ -190,6 +207,16 @@
     applyOrDeferSessions(live, closed);
   }
 
+  function handleRefreshFailure(errMsg: string, aborted: boolean, seq: number) {
+    if (!(destroyed || aborted) && seq === loadSeq) {
+      loading = false;
+
+      if (!loadedOnce) {
+        loadError = errMsg;
+      }
+    }
+  }
+
   export async function refresh(
     { includeClosed = showClosed }: { includeClosed?: boolean } = {},
   ) {
@@ -201,8 +228,12 @@
     const ctrl = new AbortController();
     activeCtrl = ctrl;
     const seq = ++loadSeq;
-    loading = true;
-    loadError = "";
+    loading = !loadedOnce;
+
+    if (!loadedOnce) {
+      loadError = "";
+    }
+
     void loadDeviceIPs();
 
     try {
@@ -213,15 +244,16 @@
       }
 
       loadedOnce = true;
+      loadError = "";
       loading = false;
       applyLoadedSessions(all, includeClosed);
     } catch (err) {
       const errObj = err instanceof Error ? err : String(err);
-
-      if (!(destroyed || isAbortLikeError(errObj, ctrl.signal)) && seq === loadSeq) {
-        loading = false;
-        loadError = readErrorMessage(err, "Failed to load sessions");
-      }
+      handleRefreshFailure(
+        readErrorMessage(err, "Failed to load sessions"),
+        isAbortLikeError(errObj, ctrl.signal),
+        seq,
+      );
     } finally {
       if (activeCtrl === ctrl) {
         activeCtrl = null;

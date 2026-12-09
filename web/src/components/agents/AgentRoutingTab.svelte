@@ -2,6 +2,7 @@
   import { isNodeOnline, isUnsafeObjectKey } from "../../lib/agents";
   import { api } from "../../lib/api";
   import { isJsonArray, isString } from "../../lib/decode";
+  import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentRoutingConfig, DeviceRecord, PathsCatalog, ProviderNode } from "../../lib/types";
   import {
@@ -34,6 +35,8 @@
 
   let { pathsCatalog, signal, onSaved }: Props = $props();
 
+  let routingLoadedOnce = $state(false);
+  let lastServerConfigSig = "";
   let routingLoading = $state(false);
   let routingError = $state("");
   let routingRows = $state<RoutingRowState[]>([]);
@@ -65,22 +68,34 @@
 
   function applyRoutingResponse(
     provRes: { config?: AgentRoutingConfig; nodes?: ProviderNode[] },
-    devicesRes: { devices?: DeviceRecord[] }
+    devicesRes: { devices?: DeviceRecord[] },
+    forceFormSync = false
   ) {
     const cfg = provRes.config || {};
-    routingNodes = provRes.nodes || [];
-    routingRows = buildRoutingRowsFromResponse(cfg, devicesRes.devices || []);
-    defaultStrategy = cfg.default_strategy || "least_agents";
-    defaultPolicy = cfg.default_policy || "auto";
+    routingNodes = reconcileKeyedArray(routingNodes, provRes.nodes || [], (n) => n.device);
+    const nextRows = buildRoutingRowsFromResponse(cfg, devicesRes.devices || []);
+    const nextStrategy = cfg.default_strategy || "least_agents";
+    const nextPolicy = cfg.default_policy || "auto";
+    const sig = JSON.stringify({ nextRows, nextStrategy, nextPolicy });
+
+    if (forceFormSync || !routingLoadedOnce || sig !== lastServerConfigSig) {
+      routingRows = reconcileKeyedArray(routingRows, nextRows, (r) => r.name);
+      defaultStrategy = nextStrategy;
+      defaultPolicy = nextPolicy;
+      lastServerConfigSig = sig;
+    }
   }
 
-  async function loadRouting(reqSignal?: AbortSignal) {
+  async function loadRouting(reqSignal?: AbortSignal, forceFormSync = false) {
     if (!appStore.isAdmin) {
       return;
     }
 
-    routingLoading = true;
-    routingError = "";
+    routingLoading = !routingLoadedOnce;
+
+    if (!routingLoadedOnce) {
+      routingError = "";
+    }
 
     try {
       const [provRes, devicesRes] = await Promise.all([
@@ -97,13 +112,17 @@
         return;
       }
 
-      applyRoutingResponse(provRes, devicesRes);
+      applyRoutingResponse(provRes, devicesRes, forceFormSync);
+      routingError = "";
+      routingLoadedOnce = true;
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || reqSignal?.aborted) {
         return;
       }
 
-      routingError = err instanceof Error ? err.message : "Failed to load routing configuration";
+      if (!routingLoadedOnce) {
+        routingError = err instanceof Error ? err.message : "Failed to load routing configuration";
+      }
     } finally {
       if (!reqSignal?.aborted) {
         routingLoading = false;
@@ -113,12 +132,28 @@
 
   $effect(() => {
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
+    void _epoch;
+    void _refresh;
     const ac = new AbortController();
-    const activeSignal = signal ?? ac.signal;
-    void loadRouting(activeSignal);
+    const externalSig = signal;
+    const onExternalAbort = () => ac.abort();
+
+    if (externalSig) {
+      if (externalSig.aborted) {
+        ac.abort();
+
+        return;
+      }
+
+      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    void loadRouting(ac.signal);
 
     return () => {
       ac.abort();
+      externalSig?.removeEventListener("abort", onExternalAbort);
     };
   });
 
@@ -163,7 +198,7 @@
         default_policy: defaultPolicy,
       });
       appStore.toast("Saved machine workspaces & defaults", "ok");
-      await loadRouting(signal);
+      await loadRouting(signal, true);
       await onSaved();
     } catch (err) {
       appStore.toast(
