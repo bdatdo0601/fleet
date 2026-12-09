@@ -311,7 +311,7 @@
 </script>
 
 <section
-  class="flex-none bg-surface-glass backdrop-blur-[10px] border-t border-border-subtle pt-[6px] pr-[max(12px,env(safe-area-inset-right))] pb-[max(8px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))] kb-open:pb-[6px] in-data-[drawer-open]:min-[1100px]:mr-[360px]"
+  class="flex-none bg-surface-glass backdrop-blur-[10px] border-t border-border-subtle pt-[6px] pr-[max(12px,env(safe-area-inset-right))] pb-[max(8px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))] kb-open:pb-[6px] in-data-[drawer-open]:min-[1100px]:mr-[var(--chat-drawer-w,360px)]"
   aria-label="Message composer"
   ondragover={(ev) => ev.preventDefault()}
   ondrop={handleDrop}

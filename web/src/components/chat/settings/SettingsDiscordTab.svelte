@@ -1,5 +1,6 @@
 <script lang="ts">
   import { AGENT_NOTIFY_OPTIONS, type SettingsFormState } from "../../../lib/chat/settings";
+  import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
   import Badge from "../../Badge.svelte";
   import Field from "../../Field.svelte";
   import { syncDiscordChannelsAction, testDiscordAlertAction } from "./settingsActions";
@@ -12,6 +13,7 @@
     discChannelsTextareaEl: HTMLTextAreaElement | null;
     notifRefsTextareaEl: HTMLTextAreaElement | null;
     onNavigateTo: (hash: string) => void;
+    onSubmit?: () => void;
   }
 
   let {
@@ -22,6 +24,7 @@
     discChannelsTextareaEl = $bindable(),
     notifRefsTextareaEl = $bindable(),
     onNavigateTo,
+    onSubmit,
   }: Props = $props();
 
   let syncingDiscord = $state(false);
@@ -242,6 +245,11 @@
                 class="font-mono text-xs"
                 placeholder={`{"general":"123456789012345678","work":"234567890123456789"}`}
                 bind:value={form.discChannelsJson}
+                onkeydown={(ev) => {
+                  if (onSubmit) {
+                    handleTextareaSubmitKeydown(ev, onSubmit);
+                  }
+                }}
               ></textarea>
             {/snippet}
           </Field>
@@ -314,6 +322,11 @@
                 class="font-mono text-xs"
                 placeholder={`{"approvals":"op://Fleet-Agent/Discord-Approvals/webhook"}`}
                 bind:value={form.notifChannelRefsJson}
+                onkeydown={(ev) => {
+                  if (onSubmit) {
+                    handleTextareaSubmitKeydown(ev, onSubmit);
+                  }
+                }}
               ></textarea>
             {/snippet}
           </Field>

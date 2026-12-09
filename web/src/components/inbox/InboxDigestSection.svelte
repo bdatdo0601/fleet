@@ -3,6 +3,7 @@
   import { api, relTime } from "../../lib/api";
   import { sourceBadgeVariant } from "../../lib/inbox";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import type { DigestItem, MuteRule } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import Section from "../Section.svelte";
@@ -221,6 +222,7 @@
               oninput={(e) => {
                 escalateNote = { ...escalateNote, [item.id]: e.currentTarget.value };
               }}
+              onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void escalateDigest(item))}
             ></textarea>
             <div class="flex items-center gap-2 flex-wrap">
               <button

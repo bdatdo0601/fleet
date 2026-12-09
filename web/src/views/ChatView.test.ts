@@ -513,6 +513,21 @@ describe('ChatView integration', () => {
     await screen.findByText('Alpha Deploy');
     await screen.findByText('Beta Billing');
 
+    const resizeSep = screen.getByRole('button', { name: 'Resize drawer' });
+    await fireEvent.keyDown(resizeSep, { key: 'ArrowLeft' });
+    expect(localStorage.getItem('fleet_chat_drawer_width')).toBe('380');
+    await fireEvent.keyDown(resizeSep, { key: 'ArrowRight' });
+    expect(localStorage.getItem('fleet_chat_drawer_width')).toBe('360');
+    resizeSep.dispatchEvent(
+      new MouseEvent('pointerdown', { button: 0, clientX: 500, bubbles: true, cancelable: true })
+    );
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 440 }));
+    window.dispatchEvent(new MouseEvent('pointerup'));
+    await tick();
+    expect(localStorage.getItem('fleet_chat_drawer_width')).toBe('420');
+    await fireEvent.keyDown(resizeSep, { key: 'Home' });
+    expect(localStorage.getItem('fleet_chat_drawer_width')).toBe('360');
+
     const topicSearch = screen.getByRole('searchbox', { name: 'Filter topics' });
     await fireEvent.input(topicSearch, { target: { value: 'Billing' } });
     expect(screen.getByText('Beta Billing')).toBeTruthy();
@@ -565,12 +580,25 @@ describe('ChatView integration', () => {
 
     await screen.findByText('Waiting to run make check');
 
+    const sessCard = document.querySelector('article[data-session-id="sess-1"]');
+    expect(sessCard?.classList.contains('overflow-hidden')).toBe(true);
+
     await fireEvent.click(screen.getByTitle('Spawn a Fleet agent session'));
     await screen.findByText('Quick Spawn');
 
-    await fireEvent.input(screen.getByRole('textbox', { name: 'Initial prompt' }), {
+    const quickPromptEl = screen.getByRole('textbox', { name: 'Initial prompt' });
+    await fireEvent.input(quickPromptEl, {
       target: { value: 'Audit CI flake' },
     });
+
+    const plainQuickEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+
+    quickPromptEl.dispatchEvent(plainQuickEnter);
+    expect(plainQuickEnter.defaultPrevented).toBe(false);
 
     const spawnedSession = {
       session_id: 'sess-2',
@@ -594,7 +622,7 @@ describe('ChatView integration', () => {
       session: spawnedSession,
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Spawn$/ }));
+    await fireEvent.keyDown(quickPromptEl, { key: 'Enter', shiftKey: true });
     const spawnReq = await spawnPromise;
     expect(spawnReq.prompt).toBe('Audit CI flake');
     expect(spawnReq.harness).toBe('claude');
@@ -789,7 +817,11 @@ describe('ChatView integration', () => {
 
     await screen.findByText(/Short-term thread in #general is empty/);
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Sandbox Work Files' }));
+    expect(screen.queryByRole('button', { name: 'Scheduled Jobs' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Sandbox Work Files' })).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Work Files/ }));
     await screen.findByText('report.txt');
     await screen.findByText('spec.md');
 

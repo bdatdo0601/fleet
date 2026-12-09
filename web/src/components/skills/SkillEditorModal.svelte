@@ -2,6 +2,7 @@
   import type { SkillRecord } from "../../lib/adminViews";
   import { api } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
 
   const DEFAULT_SKILL_TEMPLATE = `---
@@ -38,6 +39,10 @@ Describe step-by-step how the assistant should execute this workflow using Fleet
   });
 
   async function saveSkill() {
+    if (saving) {
+      return;
+    }
+
     const slug = name.trim();
 
     if (!slug) {
@@ -84,6 +89,7 @@ Describe step-by-step how the assistant should execute this workflow using Fleet
         rows={16}
         class="block w-full flex-auto min-h-[320px] px-3.5 py-3 rounded-[8px] border border-border bg-code-bg text-text font-mono text-[12.5px] leading-[1.55] [tab-size:2] whitespace-pre-wrap wrap-break-word resize-y hover:border-border-strong max-md:text-[16px] max-md:min-h-[240px] max-md:px-3 max-md:py-2.5"
         bind:value={content}
+        onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void saveSkill())}
       ></textarea>
     {/snippet}
   </Field>

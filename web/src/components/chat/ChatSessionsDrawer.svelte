@@ -426,7 +426,7 @@
   });
 </script>
 
-<div class={active ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
+<div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
   <SessionQuickSpawn
     {spawnOpen}
     getStorage={() => resolveSessionStorage(storage)}

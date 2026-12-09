@@ -3,6 +3,7 @@
   import { api } from "../../lib/api";
   import { isString } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import type { AgentSession } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
@@ -33,6 +34,11 @@
 
   async function handleSubmit(ev: SubmitEvent) {
     ev.preventDefault();
+
+    if (sending) {
+      return;
+    }
+
     const trimmed = message.trim();
 
     if (!trimmed) {
@@ -93,6 +99,7 @@
         placeholder={`Send follow-up instruction to ${label}…`}
         bind:value={message}
         oninput={handleMessageInput}
+        onkeydown={handleFormTextareaKeydown}
       ></textarea>
     {/snippet}
   </Field>

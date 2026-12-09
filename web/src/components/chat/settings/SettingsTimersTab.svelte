@@ -9,6 +9,7 @@
   import type { DoctorCheckResult, TimerRecord } from "../../../lib/chat/settings";
   import { readErrorMessage } from "../../../lib/decode";
   import { appStore } from "../../../lib/stores/app.svelte";
+  import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
   import Badge from "../../Badge.svelte";
   import Field from "../../Field.svelte";
   import {
@@ -75,6 +76,10 @@
   }
 
   async function saveInlineTimer() {
+    if (timerSaving) {
+      return;
+    }
+
     const result = buildInlineTimerPayload(timerForm, currentTimerCronExpr);
 
     if (result.error || !result.payload) {
@@ -293,6 +298,7 @@
               rows="3"
               placeholder="Instructions for the assistant when this job fires..."
               bind:value={timerForm.timerPrompt}
+              onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void saveInlineTimer())}
             ></textarea>
           {/snippet}
         </Field>

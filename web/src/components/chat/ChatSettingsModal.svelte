@@ -216,6 +216,10 @@
   }
 
   async function handleSave() {
+    if (saving) {
+      return;
+    }
+
     const res = validateSettingsJsonFields(form);
 
     if (!res.ok) {
@@ -298,12 +302,14 @@
           bind:extraVaultsTextareaEl
           bind:credsTextareaEl
           onReloadMCPStatus={loadMCPStatus}
+          onSubmit={() => void handleSave()}
         />
         <SettingsSandboxTab
           active={activeTab === "sandbox"}
           bind:form
           bind:haPathsTextareaEl
           {onSaved}
+          onSubmit={() => void handleSave()}
         />
         <SettingsDiscordTab
           active={activeTab === "alerts"}
@@ -313,6 +319,7 @@
           bind:discChannelsTextareaEl
           bind:notifRefsTextareaEl
           onNavigateTo={navigateTo}
+          onSubmit={() => void handleSave()}
         />
         <SettingsTimersTab
           active={activeTab === "timers"}

@@ -1,7 +1,11 @@
 <script lang="ts">
   import { onMount, type Snippet, tick } from "svelte";
   import type { NormalizedScheduleItem, SchedulesPayload } from "../../lib/chat/schedules";
-  import type { ChatDrawerTab, TopicRecord } from "../../lib/chat/topics";
+  import {
+    type ChatDrawerTab,
+    DEFAULT_CHAT_DRAWER_WIDTH,
+    type TopicRecord,
+  } from "../../lib/chat/topics";
   import ChatSchedulesDrawer from "./ChatSchedulesDrawer.svelte";
   import TopicsDrawerHeader from "./topics/TopicsDrawerHeader.svelte";
   import TopicsFilterBar from "./topics/TopicsFilterBar.svelte";
@@ -9,6 +13,7 @@
   import {
     computeSessionsTabDotClass,
     computeTopicsDrawerState,
+    createDrawerResizeController,
     resolveDrawerEffectiveTab,
   } from "./topics/topicsDrawerHelpers";
 
@@ -24,6 +29,7 @@
   interface Props {
     open?: boolean;
     activeTab?: ChatDrawerTab;
+    width?: number;
     channel?: string;
     topics?: readonly TopicRecord[];
     writableChannels?: readonly { id: string; title?: string }[];
@@ -52,6 +58,7 @@
     onClose?: () => void;
     onTabChange?: (tab: ChatDrawerTab) => void;
     onOpenChange?: (open: boolean) => void;
+    onWidthCommit?: (width: number) => void;
     onToggleSpawnSession?: () => void;
     onRefreshSessions?: () => void;
     onOpenCreateSchedule?: () => void;
@@ -66,6 +73,7 @@
   let {
     open = $bindable(false),
     activeTab = $bindable<ChatDrawerTab>("topics"),
+    width = $bindable(DEFAULT_CHAT_DRAWER_WIDTH),
     channel = "general",
     topics = [],
     writableChannels = [],
@@ -94,6 +102,7 @@
     onClose,
     onTabChange,
     onOpenChange,
+    onWidthCommit,
     onToggleSpawnSession,
     onRefreshSessions,
     onOpenCreateSchedule,
@@ -119,6 +128,21 @@
   let tidying = $state(false);
   let toneRevision = $state(0);
   let internalSchedulesCount = $state(0);
+  let resizing = $state(false);
+
+  const resizeCtrl = createDrawerResizeController({
+    getWidth: () => width,
+    onWidthChange: (next) => {
+      width = next;
+    },
+    onWidthCommit: (next) => {
+      width = next;
+      onWidthCommit?.(next);
+    },
+    onDraggingChange: (dragging) => {
+      resizing = dragging;
+    },
+  });
 
   let drawerEl = $state<HTMLElement | null>(null);
   let headerRef = $state<{ pickFocusTarget: () => HTMLElement | null } | null>(null);
@@ -317,6 +341,7 @@
 
     return () => {
       document.removeEventListener("click", onDocClick);
+      resizeCtrl.destroy();
     };
   });
 </script>
@@ -332,7 +357,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   bind:this={drawerEl}
-  class={`absolute right-0 w-[min(360px,92vw)] bg-surface border-l border-border-strong shadow-[-8px_0_28px_rgba(0,0,0,0.2)] z-[var(--z-drawer)] flex flex-col max-[768px]:w-full max-[768px]:border-l-0 max-[768px]:border-t max-[768px]:border-t-border-strong ${
+  class={`absolute right-0 w-[min(var(--chat-drawer-w,360px),92vw)] min-w-0 bg-surface border-l border-border-strong shadow-[-8px_0_28px_rgba(0,0,0,0.2)] z-[var(--z-drawer)] flex flex-col max-[768px]:w-full max-[768px]:border-l-0 max-[768px]:border-t max-[768px]:border-t-border-strong ${
     open && keyboardActive
       ? "top-0 bottom-0 max-[768px]:kb-open:top-[max(8px,env(safe-area-inset-top))] max-[768px]:kb-open:h-[calc(var(--vvh,100dvh)-max(8px,env(safe-area-inset-top)))] max-[768px]:kb-open:bottom-auto max-[768px]:kb-open:rounded-t-[12px] max-[768px]:top-[18%] max-[768px]:rounded-t-[14px]"
       : "top-0 bottom-0 max-[768px]:top-[18%] max-[768px]:rounded-t-[14px]"
@@ -348,6 +373,23 @@
   tabindex={-1}
   onkeydown={handleDrawerKeydown}
 >
+  <button
+    type="button"
+    class="group absolute inset-y-0 -left-[5px] w-[10px] z-[calc(var(--z-drawer)+1)] border-0 bg-transparent p-0 cursor-col-resize touch-none flex items-center justify-center max-[768px]:hidden focus:outline-none"
+    aria-label="Resize drawer"
+    title="Drag to resize drawer (double-click to reset)"
+    onpointerdown={resizeCtrl.startPointerResize}
+    onkeydown={resizeCtrl.handleResizeKeydown}
+    ondblclick={resizeCtrl.resetWidth}
+  >
+    <span
+      class={`w-[3px] h-10 rounded-full transition-colors duration-150 ${
+        resizing
+          ? "bg-accent"
+          : "bg-transparent group-hover:bg-accent/70 group-focus-visible:bg-accent"
+      }`}
+    ></span>
+  </button>
   <TopicsDrawerHeader
     bind:this={headerRef}
     {hasTabs}
@@ -460,14 +502,14 @@
   />
 
   {#if hasSessions && sessionsPane}
-    <div class={onSessions ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
+    <div class={onSessions ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
       {@render sessionsPane()}
     </div>
   {/if}
 
   {#if hasJobs}
     {#if schedulesPane}
-      <div class={onJobs ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
+      <div class={onJobs ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
         {@render schedulesPane()}
       </div>
     {:else}

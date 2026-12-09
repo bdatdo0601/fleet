@@ -2,6 +2,7 @@
   import type { MobileApprovalResponse } from "../../lib/adminViews";
   import { api } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
   import MobileResultPanel from "./MobileResultPanel.svelte";
@@ -45,6 +46,11 @@
 
   async function handleSubmit(ev: SubmitEvent) {
     ev.preventDefault();
+
+    if (submitting) {
+      return;
+    }
+
     const pass = passphrase;
     passphrase = "";
 
@@ -104,6 +110,7 @@
           rows={4}
           placeholder={"-----BEGIN NEBULA X25519 PUBLIC KEY-----\n...\n-----END NEBULA X25519 PUBLIC KEY-----"}
           bind:value={pubkey}
+          onkeydown={handleFormTextareaKeydown}
         ></textarea>
         <div class="text-[12px] text-text-soft break-words">
           {#if keyId}

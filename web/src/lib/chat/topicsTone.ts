@@ -24,6 +24,10 @@ export const TOPIC_COLOR_PALETTE: readonly TopicPaletteEntry[] = [
 export const TOPIC_COLOR_STORAGE_PREFIX = 'fleet_topic_color:';
 export const CHAT_DRAWER_OPEN_STORAGE_KEY = 'fleet_chat_drawer_open';
 export const CHAT_DRAWER_TAB_STORAGE_KEY = 'fleet_chat_drawer_tab';
+export const CHAT_DRAWER_WIDTH_STORAGE_KEY = 'fleet_chat_drawer_width';
+export const DEFAULT_CHAT_DRAWER_WIDTH = 360;
+export const MIN_CHAT_DRAWER_WIDTH = 280;
+export const MAX_CHAT_DRAWER_WIDTH = 720;
 export const DESKTOP_DRAWER_BREAKPOINT = 1100;
 
 export type ChatDrawerTab = 'topics' | 'sessions' | 'jobs';
@@ -160,6 +164,68 @@ export function saveChatDrawerTab(
   storage?.setItem?.(CHAT_DRAWER_TAB_STORAGE_KEY, norm);
 
   return norm;
+}
+
+/**
+ * Clamp the chat drawer width within sensible min/max bounds for the current viewport.
+ */
+export function clampChatDrawerWidth(
+  width: number,
+  viewportWidth: number = typeof window !== 'undefined' ? window.innerWidth : 0
+) {
+  const hasViewport = Number.isFinite(viewportWidth) && viewportWidth > 0;
+
+  const maxAllowed = hasViewport
+    ? Math.max(
+        MIN_CHAT_DRAWER_WIDTH,
+        Math.min(
+          MAX_CHAT_DRAWER_WIDTH,
+          viewportWidth >= DESKTOP_DRAWER_BREAKPOINT
+            ? viewportWidth - 360
+            : Math.floor(viewportWidth * 0.92)
+        )
+      )
+    : MAX_CHAT_DRAWER_WIDTH;
+
+  const safeWidth = Number.isFinite(width) ? width : DEFAULT_CHAT_DRAWER_WIDTH;
+
+  return Math.round(Math.max(MIN_CHAT_DRAWER_WIDTH, Math.min(maxAllowed, safeWidth)));
+}
+
+/**
+ * Load persisted chat drawer width clamped to the current viewport.
+ */
+export function loadChatDrawerWidth(
+  storage: StorageLike | null = defaultTopicStorage(),
+  viewportWidth: number = typeof window !== 'undefined' ? window.innerWidth : 0
+) {
+  const raw = (storage?.getItem(CHAT_DRAWER_WIDTH_STORAGE_KEY) || '').trim();
+
+  if (!raw) {
+    return clampChatDrawerWidth(DEFAULT_CHAT_DRAWER_WIDTH, viewportWidth);
+  }
+
+  const parsed = Number.parseInt(raw, 10);
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return clampChatDrawerWidth(DEFAULT_CHAT_DRAWER_WIDTH, viewportWidth);
+  }
+
+  return clampChatDrawerWidth(parsed, viewportWidth);
+}
+
+/**
+ * Persist chat drawer width after clamping.
+ */
+export function saveChatDrawerWidth(
+  width: number,
+  storage: StorageLike | null = defaultTopicStorage()
+) {
+  const clamped = clampChatDrawerWidth(width);
+
+  storage?.setItem?.(CHAT_DRAWER_WIDTH_STORAGE_KEY, String(clamped));
+
+  return clamped;
 }
 
 /**

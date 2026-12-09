@@ -74,7 +74,7 @@
           {@render col.headerActions()}
         {/if}
       </header>
-      <div class="flex min-h-[64px] flex-col gap-2 overflow-y-auto p-2.5">
+      <div class="flex min-h-[64px] min-w-0 flex-col gap-2 overflow-y-auto p-2.5">
         {#if col.items.length === 0}
           <div class="px-2 py-3.5 text-center text-xs text-text-soft">{col.emptyText || "None"}</div>
         {:else}

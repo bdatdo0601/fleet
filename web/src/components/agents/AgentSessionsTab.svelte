@@ -267,28 +267,28 @@
         {@const summaryText = lpText || ag.title || ag.summary}
         {@const showCallout = Boolean(isWaiting || (ag.live && ag.state === "waiting_process") || pendingText)}
         <article
-          class="flex flex-col gap-1.5 px-3 py-[11px] rounded-[10px] border border-border-subtle bg-surface shadow-btn min-w-0 transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong"
+          class="flex flex-col gap-1.5 px-3 py-[11px] rounded-[10px] border border-border-subtle bg-surface shadow-btn min-w-0 overflow-hidden transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong"
         >
           <button
             type="button"
-            class="w-full text-left flex flex-col gap-1.5 border-0 bg-transparent p-0 cursor-pointer"
+            class="w-full min-w-0 max-w-full text-left flex flex-col gap-1.5 border-0 bg-transparent p-0 cursor-pointer"
             onclick={() => void openAgentInspectModal(ag.session_id, onRefresh)}
           >
-            <div class="flex items-start justify-between gap-2 min-w-0">
+            <div class="flex items-start justify-between gap-2 min-w-0 w-full">
               <strong class="text-[13px] leading-[1.3] min-w-0 wrap-anywhere break-words">{ag.name || ag.session_id}</strong>
-              <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" />
+              <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" className="flex-none" />
             </div>
-            <div class="flex flex-wrap gap-1 text-[11.5px] text-text-soft wrap-anywhere break-words font-mono">
+            <div class="flex flex-wrap gap-1 w-full min-w-0 text-[11.5px] text-text-soft wrap-anywhere break-words font-mono">
               <span>{ag.device || ""}</span>
               {#if repoLabel}
                 <span>{`· ${repoLabel}`}</span>
               {/if}
             </div>
             {#if summaryText}
-              <div class="text-xs text-text-muted line-clamp-2 wrap-anywhere">{summaryText}</div>
+              <div class="w-full min-w-0 text-xs text-text-muted line-clamp-2 wrap-anywhere break-words">{summaryText}</div>
             {/if}
             {#if showCallout}
-              <div class="px-2 py-[5px] rounded-[6px] bg-warn-bg text-warn-text text-[11.5px] leading-[1.35] wrap-anywhere break-words font-mono">
+              <div class="w-full min-w-0 max-w-full px-2 py-[5px] rounded-[6px] bg-warn-bg text-warn-text text-[11.5px] leading-[1.35] wrap-anywhere break-words font-mono">
                 {[waitStr ? `${ag.state} (${waitStr})` : ag.state, pendingText].filter(Boolean).join(" — ")}
               </div>
             {/if}

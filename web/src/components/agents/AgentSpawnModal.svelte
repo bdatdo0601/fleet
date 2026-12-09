@@ -8,6 +8,7 @@
   import type { SpawnInitialOptions } from "../../lib/agentsModals";
   import { api, buildRepoSuggestions } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import type { AgentRoutingConfig, PathsCatalog, ProviderNode } from "../../lib/types";
   import DevicePoolPicker from "../DevicePoolPicker.svelte";
   import Field from "../Field.svelte";
@@ -112,6 +113,11 @@
 
   async function handleSubmit(ev: SubmitEvent) {
     ev.preventDefault();
+
+    if (spawning) {
+      return;
+    }
+
     spawning = true;
     errorVal = null;
 
@@ -260,6 +266,7 @@
         placeholder="Optional prompt (leave blank for an interactive session)"
         bind:value={prompt}
         oninput={markEditing}
+        onkeydown={handleFormTextareaKeydown}
       ></textarea>
     {/snippet}
   </Field>

@@ -432,18 +432,18 @@
             {@const pending = ag.pending_action || {}}
             {@const detail = [pending.tool, pending.detail].filter(Boolean).join(": ")}
             {@const waitText = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : ""}
-            <div class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0">
-              <div class="flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-text-soft mb-1.5">
-                <span>
+            <div class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0 min-w-0 overflow-hidden">
+              <div class="flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-text-soft mb-1.5 min-w-0">
+                <span class="min-w-0 wrap-anywhere break-words">
                   <strong>{ag.name || ag.session_id}</strong> · <span class="font-mono text-[12px]">{ag.device}/{ag.harness}</span>
                 </span>
                 <Badge text={`${ag.state}${waitText ? ` (${waitText})` : ""}`} variant="warn" />
               </div>
               {#if detail}
-                <div class="text-[12px] font-mono mb-2">{detail}</div>
+                <div class="text-[12px] font-mono mb-2 min-w-0 wrap-anywhere break-words">{detail}</div>
               {/if}
               {#if ag.title}
-                <div class="text-[12px] text-text-soft mb-2">{ag.title}</div>
+                <div class="text-[12px] text-text-soft mb-2 min-w-0 wrap-anywhere break-words">{ag.title}</div>
               {/if}
               <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" class="btn btn-sm" onclick={() => inspectAgent(ag.session_id)}>

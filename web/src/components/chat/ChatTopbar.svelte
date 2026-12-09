@@ -5,7 +5,6 @@
   import { shortModelName } from '../../lib/chat/stream';
   import { resolveTopicTone, type TopicRecord, topicDotClass } from '../../lib/chat/topics';
   import { DETAIL_VISIBILITY_OPTIONS } from '../../lib/chat/work';
-  import { getNumberProp, isJsonObject, isNumber, toJsonValue } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
   import SvgIcon from '../SvgIcon.svelte';
 
@@ -23,7 +22,6 @@
     onNewChannel: () => void;
     onOpenInbox: () => void;
     onToggleDrawer: () => void;
-    onToggleJobs: () => void;
     onOpenWorkspace: () => void;
     onResetChannel: () => void;
     onBeforeOpenMoreMenu: () => void;
@@ -52,7 +50,6 @@
     onNewChannel,
     onOpenInbox,
     onToggleDrawer,
-    onToggleJobs,
     onOpenWorkspace,
     onResetChannel,
     onBeforeOpenMoreMenu,
@@ -126,24 +123,7 @@
     return asst ? Math.max(0, Number(asst.attention_count || 0) + Number(asst.unread_digest || 0)) : 0;
   });
 
-  const effectiveJobsCount = $derived.by(() => {
-    if (schedulesBadgeCount !== undefined) {
-      return schedulesBadgeCount;
-    }
-
-    const asstVal = toJsonValue(appStore.overview?.assistant);
-    const asstObj = isJsonObject(asstVal) ? asstVal : null;
-
-    if (!asstObj) {
-      return 0;
-    }
-
-    const fallback = isNumber(asstObj.active_schedules)
-      ? asstObj.active_schedules
-      : getNumberProp(asstObj, 'enabled_timers');
-
-    return Math.max(0, Number(fallback || 0));
-  });
+  const effectiveJobsCount = $derived(Math.max(0, Number(schedulesBadgeCount ?? 0)));
 
   const hostGrantLabel = $derived.by(() => {
     if (s.activeAuthGrants.length === 0) {
@@ -197,7 +177,7 @@
 </script>
 
 <header
-  class={`relative z-[var(--z-sticky)] flex-none flex flex-nowrap items-center justify-between gap-2 max-[768px]:gap-[6px] pt-[max(8px,env(safe-area-inset-top))] pr-[max(12px,env(safe-area-inset-right))] pb-2 pl-[max(12px,env(safe-area-inset-left))] max-[768px]:pt-[max(6px,env(safe-area-inset-top))] max-[768px]:pr-[max(10px,env(safe-area-inset-right))] max-[768px]:pb-[6px] max-[768px]:pl-[max(10px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-glass backdrop-blur-[10px] border-b border-border-subtle overflow-visible${s.drawerOpen ? ' min-[1100px]:mr-[360px]' : ''}`}
+  class={`relative z-[var(--z-sticky)] flex-none flex flex-nowrap items-center justify-between gap-2 max-[768px]:gap-[6px] pt-[max(8px,env(safe-area-inset-top))] pr-[max(12px,env(safe-area-inset-right))] pb-2 pl-[max(12px,env(safe-area-inset-left))] max-[768px]:pt-[max(6px,env(safe-area-inset-top))] max-[768px]:pr-[max(10px,env(safe-area-inset-right))] max-[768px]:pb-[6px] max-[768px]:pl-[max(10px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-glass backdrop-blur-[10px] border-b border-border-subtle overflow-visible${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`}
 >
   <div class="flex flex-nowrap items-center min-w-0 flex-1 gap-[6px]">
     <button
@@ -286,37 +266,6 @@
 
     <button
       type="button"
-      class={`${ACTION_BTN_CLS}${s.drawerOpen && s.drawerTab === 'jobs' ? ' bg-accent-soft text-accent-text' : ''}`}
-      title="Scheduled & recurring jobs (⌘⇧J / Ctrl+Shift+J)"
-      aria-label="Scheduled Jobs"
-      aria-expanded={s.drawerOpen && s.drawerTab === 'jobs' ? 'true' : 'false'}
-      onclick={onToggleJobs}
-    >
-      <SvgIcon paths={['M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z', 'M12 6v6l4 2']} className="w-[15px] h-[15px] flex-none" />
-      <span class="max-[640px]:hidden">Jobs</span>
-      <span class={effectiveJobsCount > 0 ? COUNT_PILL_CLS : 'hidden'}>
-        {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ''}
-      </span>
-    </button>
-
-    <button
-      type="button"
-      class={sandboxEnabled && !isEventsFeed
-        ? 'btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[5px] max-[640px]:hidden'
-        : 'hidden'}
-      title="Inspect /work sandbox files"
-      aria-label="Sandbox Work Files"
-      onclick={onOpenWorkspace}
-    >
-      <SvgIcon paths={['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']} className="w-[15px] h-[15px] flex-none" />
-      <span class="max-[640px]:hidden">Work</span>
-      <span class={s.workCount > 0 ? 'inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-white text-[10px] font-semibold leading-none' : 'hidden'}>
-        {s.workCount > 0 ? String(s.workCount) : ''}
-      </span>
-    </button>
-
-    <button
-      type="button"
       class="btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[5px] max-[640px]:w-[34px] max-[640px]:min-w-[34px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:p-0"
       title="Clear this chat thread & start fresh context (long-term memory stays intact)"
       aria-label="New Chat"
@@ -395,7 +344,7 @@
 
         <button
           type="button"
-          class={sandboxEnabled && !isEventsFeed ? `${MENU_ITEM_CLS} min-[641px]:hidden` : 'hidden'}
+          class={sandboxEnabled && !isEventsFeed ? MENU_ITEM_CLS : 'hidden'}
           role="menuitem"
           onclick={() => {
             s.moreMenuOpen = false;
@@ -422,6 +371,9 @@
         <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenJobsTab(); }}>
           <SvgIcon paths={['M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z', 'M12 6v6l4 2']} className="w-[15px] h-[15px] flex-none" />
           <span>Scheduled Jobs</span>
+          <span class={effectiveJobsCount > 0 ? `${COUNT_PILL_CLS} ml-auto` : 'hidden'}>
+            {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ''}
+          </span>
         </button>
 
         <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenSettings(); }}>
@@ -438,7 +390,7 @@
 
 <section
   class={showStatusBar
-    ? `flex-none flex flex-nowrap items-center gap-[6px] py-[5px] pr-[max(12px,env(safe-area-inset-right))] pl-[max(12px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-alt border-b border-border overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>*]:shrink-0 [&_.badge]:shrink-0${s.drawerOpen ? ' min-[1100px]:mr-[360px]' : ''}`
+    ? `flex-none flex flex-nowrap items-center gap-[6px] py-[5px] pr-[max(12px,env(safe-area-inset-right))] pl-[max(12px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-alt border-b border-border overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>*]:shrink-0 [&_.badge]:shrink-0${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`
     : 'hidden'}
   aria-label="Chat status"
 >
@@ -479,7 +431,7 @@
 {#if activeTopicObj}
   {@const isArchived = activeTopicObj.status === 'archived' || activeTopicObj.status === 'done'}
   <div
-    class={`flex-none flex flex-nowrap items-center justify-between gap-2 max-[640px]:gap-[6px] min-w-0 py-[6px] px-[14px] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-accent-soft border-b border-border overflow-hidden [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_11%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_14%,var(--surface))] [&[data-topic-tone]]:border-l-4 [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:border-b-[color-mix(in_srgb,var(--topic-accent)_32%,var(--border))]${s.drawerOpen ? ' min-[1100px]:mr-[360px]' : ''}`}
+    class={`flex-none flex flex-nowrap items-center justify-between gap-2 max-[640px]:gap-[6px] min-w-0 py-[6px] px-[14px] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-accent-soft border-b border-border overflow-hidden [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_11%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_14%,var(--surface))] [&[data-topic-tone]]:border-l-4 [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:border-b-[color-mix(in_srgb,var(--topic-accent)_32%,var(--border))]${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`}
     data-topic-tone={String(resolveTopicTone(activeTopicObj.id))}
   >
     <div class="flex flex-nowrap items-center gap-[6px] flex-1 min-w-0 overflow-hidden">
