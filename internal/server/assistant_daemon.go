@@ -332,6 +332,7 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 	eng.SetUserSpaceMode(true)
 	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
+	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
 	eng.Probes.CheckOP = assistant.RemoteOPChecker(rpcClient)
 	eng.Probes.ListVaults = assistant.RemoteOPVaultLister(rpcClient)
 	eng.Probes.FindOB = assistant.RemoteOBFinder(rpcClient)               //nolint:contextcheck // DoctorProbes callbacks lack context and bound their own 2s timeouts

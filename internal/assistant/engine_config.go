@@ -489,6 +489,36 @@ func (e *Engine) getOPReader() OPReaderFunc {
 	return fn
 }
 
+func (e *Engine) listOPItems(ctx context.Context, vault string) ([]OPItemMeta, error) {
+	e.opMu.RLock()
+	fn := e.opClient.ListItems
+	e.opMu.RUnlock()
+	if fn != nil {
+		return fn(ctx, vault)
+	}
+	return ListOPItems(ctx, e.opTokenPath, vault)
+}
+
+func (e *Engine) getOPItemMeta(ctx context.Context, item, vault string) (OPItemDetailMeta, error) {
+	e.opMu.RLock()
+	fn := e.opClient.GetItemMeta
+	e.opMu.RUnlock()
+	if fn != nil {
+		return fn(ctx, item, vault)
+	}
+	return GetOPItemMeta(ctx, e.opTokenPath, item, vault)
+}
+
+func (e *Engine) storeOPItem(ctx context.Context, vault, title, category, itemURL string, fields map[string]string) (OPItemDetailMeta, error) {
+	e.opMu.RLock()
+	fn := e.opClient.StoreItem
+	e.opMu.RUnlock()
+	if fn != nil {
+		return fn(ctx, vault, title, category, itemURL, fields)
+	}
+	return StoreOPItem(ctx, e.opTokenPath, vault, title, category, itemURL, fields)
+}
+
 func (e *Engine) findMCPServer(name string) (MCPServerConfig, error) {
 	clean := strings.ToLower(strings.TrimSpace(name))
 	if clean == "" {

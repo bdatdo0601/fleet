@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,5 +448,304 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/permissions/paths?path="+aclGrantDir, http.MethodDelete, "", nil, "")
 	if st != http.StatusOK {
 		t.Fatalf("DELETE /v1/assistant/permissions/paths failed: %d", st)
+	}
+}
+
+func TestFleetRPCSocketOPItemMetadataAndStore(t *testing.T) {
+	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "")
+	f, _, _, _, tmp := setupTestAssistantServer(t)
+	wantTokPath := paths.OPServiceAccountTokenPath(f.Root)
+
+	var seenMu sync.Mutex
+	var seenTokPaths []string
+	recordTokPath := func(tokenPath string) {
+		seenMu.Lock()
+		seenTokPaths = append(seenTokPaths, tokenPath)
+		seenMu.Unlock()
+	}
+	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
+		Fleet:         f,
+		SocketPath:    filepath.Join(tmp, "op-meta-rpc.sock"),
+		RPCToken:      "op-meta-rpc-token",
+		PolicyDir:     f.Root,
+		OwnerHome:     tmp,
+		AssistantUser: paths.DefaultAssistantUser,
+		OPVaultsFn: func(_ context.Context, tokenPath string) ([]assistant.OPVaultMeta, error) {
+			recordTokPath(tokenPath)
+			return []assistant.OPVaultMeta{{ID: "v-fleet", Name: "FleetAgent"}}, nil
+		},
+		OPListItemsFn: func(_ context.Context, tokenPath, vault string) ([]assistant.OPItemMeta, error) {
+			recordTokPath(tokenPath)
+			return []assistant.OPItemMeta{{ID: "item-slack", Title: "Slack", Category: "API Credential", VaultName: vault}}, nil
+		},
+		OPGetItemMetaFn: func(_ context.Context, tokenPath, item, vault string) (assistant.OPItemDetailMeta, error) {
+			recordTokPath(tokenPath)
+			return assistant.OPItemDetailMeta{
+				ID:        "item-slack",
+				Title:     item,
+				Category:  "API Credential",
+				VaultName: vault,
+				URLs:      []string{"https://slack.com/api"},
+				Fields:    []assistant.OPFieldMeta{{Label: "token", Type: "CONCEALED", Reference: "op://FleetAgent/Slack/token"}},
+			}, nil
+		},
+		OPStoreItemFn: func(_ context.Context, tokenPath, vault, title, category, itemURL string, fields map[string]string) (assistant.OPItemDetailMeta, error) {
+			recordTokPath(tokenPath)
+			metaFields := make([]assistant.OPFieldMeta, 0, len(fields))
+			for k := range fields {
+				metaFields = append(metaFields, assistant.OPFieldMeta{Label: k, Type: "CONCEALED", Reference: "op://" + vault + "/" + title + "/" + k})
+			}
+			return assistant.OPItemDetailMeta{
+				ID:        "item-new",
+				Title:     title,
+				Category:  category,
+				VaultName: vault,
+				URLs:      []string{itemURL},
+				Fields:    metaFields,
+			}, nil
+		},
+	})
+	rpcMux := rpcSrv.Handler()
+
+	doRPC := func(path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer op-meta-rpc-token")
+		rec := httptest.NewRecorder()
+		rpcMux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. All OP metadata/store routes succeed when OPResolve=true and receive owner tokenPath.
+	if rec := doRPC("/rpc/v1/op/vaults", struct{}{}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "FleetAgent") {
+		t.Fatalf("POST /rpc/v1/op/vaults expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doRPC("/rpc/v1/op/items", map[string]string{"vault": "FleetAgent"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "item-slack") {
+		t.Fatalf("POST /rpc/v1/op/items expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doRPC("/rpc/v1/op/item-meta", map[string]string{"item": "Slack", "vault": "FleetAgent"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "op://FleetAgent/Slack/token") {
+		t.Fatalf("POST /rpc/v1/op/item-meta expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doRPC("/rpc/v1/op/store", map[string]any{
+		"vault":    "FleetAgent",
+		"title":    "SlackBot",
+		"category": "API Credential",
+		"url":      "https://slack.com",
+		"fields":   map[string]string{"token": "xoxb-fake"},
+	}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "op://FleetAgent/SlackBot/token") {
+		t.Fatalf("POST /rpc/v1/op/store expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	seenMu.Lock()
+	for i, got := range seenTokPaths {
+		if got != wantTokPath {
+			seenMu.Unlock()
+			t.Fatalf("call %d expected tokenPath %q, got %q", i, wantTokPath, got)
+		}
+	}
+	seenMu.Unlock()
+
+	// 2. OPResolve=false blocks vaults, items, item-meta, and store with 403.
+	pol := assistant.DefaultOwnerPolicy()
+	pol.Capabilities.OPResolve = false
+	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		body any
+	}{
+		{"/rpc/v1/op/vaults", struct{}{}},
+		{"/rpc/v1/op/items", map[string]string{"vault": "FleetAgent"}},
+		{"/rpc/v1/op/item-meta", map[string]string{"item": "Slack", "vault": "FleetAgent"}},
+		{"/rpc/v1/op/store", map[string]any{"vault": "FleetAgent", "title": "SlackBot", "fields": map[string]string{"token": "x"}}},
+	} {
+		if rec := doRPC(tc.path, tc.body); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s expected 403 when OPResolve=false, got %d (%s)", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	pol.Capabilities.OPResolve = true
+	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. End-to-end over a real Unix socket fleet-rpc.sock with an isolated Engine (no local token file).
+	sockDir, err := os.MkdirTemp("", "fltop-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "fleet-rpc.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcHTTP := &http.Server{Handler: rpcMux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = rpcHTTP.Serve(ln) }()
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = rpcHTTP.Shutdown(shutCtx)
+	})
+
+	rpcClient := assistant.NewFleetRPCClient(sockPath, "op-meta-rpc-token")
+	remoteClient := assistant.NewRemoteOPClient(rpcClient)
+	vaults, err := assistant.RemoteOPVaultLister(rpcClient)(t.Context(), "")
+	if err != nil || len(vaults) != 1 || vaults[0].Name != "FleetAgent" {
+		t.Fatalf("RemoteOPVaultLister failed: vaults=%+v err=%v", vaults, err)
+	}
+	items, err := remoteClient.ListItems(t.Context(), "FleetAgent")
+	if err != nil || len(items) != 1 || items[0].Title != "Slack" {
+		t.Fatalf("RemoteOPClient.ListItems failed: items=%+v err=%v", items, err)
+	}
+	meta, err := remoteClient.GetItemMeta(t.Context(), "Slack", "FleetAgent")
+	if err != nil || len(meta.Fields) != 1 || meta.Fields[0].Reference != "op://FleetAgent/Slack/token" {
+		t.Fatalf("RemoteOPClient.GetItemMeta failed: meta=%+v err=%v", meta, err)
+	}
+	stored, err := remoteClient.StoreItem(t.Context(), "FleetAgent", "SlackBot", "API Credential", "https://slack.com", map[string]string{"token": "xoxb-fake"})
+	if err != nil || stored.ID != "item-new" {
+		t.Fatalf("RemoteOPClient.StoreItem failed: stored=%+v err=%v", stored, err)
+	}
+
+	// Drive Engine tools (onepassword_list_items, onepassword_get_item_meta, onepassword_store_item)
+	// in isolated user-space mode with no local op-service-account.token.
+	var llmMu sync.Mutex
+	round := 0
+	var toolOutputs []string
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		llmMu.Lock()
+		for _, m := range body.Messages {
+			if m.Role == "tool" {
+				toolOutputs = append(toolOutputs, m.Content)
+			}
+		}
+		round++
+		curRound := round
+		llmMu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch curRound {
+		case 1:
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc-list\",\"type\":\"function\",\"function\":{\"name\":\"onepassword_list_items\",\"arguments\":\"{\\\"vault\\\":\\\"FleetAgent\\\"}\"}},{\"index\":1,\"id\":\"tc-meta\",\"type\":\"function\",\"function\":{\"name\":\"onepassword_get_item_meta\",\"arguments\":\"{\\\"item\\\":\\\"Slack\\\",\\\"vault\\\":\\\"FleetAgent\\\"}\"}},{\"index\":2,\"id\":\"tc-store\",\"type\":\"function\",\"function\":{\"name\":\"onepassword_store_item\",\"arguments\":\"{\\\"vault\\\":\\\"FleetAgent\\\",\\\"title\\\":\\\"SlackBot\\\",\\\"category\\\":\\\"API Credential\\\",\\\"url\\\":\\\"https://slack.com\\\",\\\"fields\\\":{\\\"token\\\":\\\"xoxb-fake\\\"}}\"}}]}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+		default:
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"op tools ok\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4}}\n\n"))
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockLLM.Close()
+
+	asstRoot := filepath.Join(tmp, "isolated-op-asst")
+	remoteDeps := assistant.NewRemoteFleetDeps(rpcClient)
+	defer remoteDeps.Close()
+	eng, err := assistant.Open(
+		filepath.Join(asstRoot, "assistant.db"),
+		filepath.Join(asstRoot, "assistant.json"),
+		filepath.Join(asstRoot, "assistant-vault"),
+		remoteDeps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.SetUserSpaceMode(true)
+	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
+	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
+	eng.Probes.ListVaults = assistant.RemoteOPVaultLister(rpcClient)
+
+	cfg := assistant.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-or-test"
+	cfg.Sandbox.CodeMode = assistant.CodeModeOff
+	cfg.HITL.DefaultPolicy.Risks = map[string]string{"credential_write": "auto"}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+	defer func() {
+		eng.Stop()
+		_ = eng.Close()
+	}()
+
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "check slack 1password items", assistant.UserMessageOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var finalText string
+	for time.Now().Before(deadline) {
+		msgs, err := eng.Store().ListMessages("general", 20)
+		if err == nil {
+			for _, m := range msgs {
+				if m.Role == "assistant" && m.Content == "op tools ok" {
+					finalText = m.Content
+					break
+				}
+			}
+		}
+		if finalText != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	llmMu.Lock()
+	joined := strings.Join(toolOutputs, "\n")
+	llmMu.Unlock()
+	if finalText != "op tools ok" {
+		t.Fatalf("expected assistant turn to finish using remote OP tools, got %q (toolOutputs=%q)", finalText, joined)
+	}
+	for _, want := range []string{"item-slack", "op://FleetAgent/Slack/token", "op://FleetAgent/SlackBot/token"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected tool outputs to contain %q, got:\n%s", want, joined)
+		}
+	}
+
+	// 4. Invalid '-' prefixed args propagate 400 status cleanly through the default RPC handlers.
+	defaultRPCSrv := NewAssistantRPCServer(AssistantRPCOpts{
+		Fleet:         f,
+		SocketPath:    filepath.Join(sockDir, "default-op.sock"),
+		RPCToken:      "default-op-token",
+		PolicyDir:     f.Root,
+		OwnerHome:     tmp,
+		AssistantUser: paths.DefaultAssistantUser,
+	})
+	defLn, err := net.Listen("unix", filepath.Join(sockDir, "default-op.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defHTTP := &http.Server{Handler: defaultRPCSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = defHTTP.Serve(defLn) }()
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = defHTTP.Shutdown(shutCtx)
+	})
+	defClient := assistant.NewRemoteOPClient(assistant.NewFleetRPCClient(filepath.Join(sockDir, "default-op.sock"), "default-op-token"))
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"ListItems", func() error { _, err := defClient.ListItems(t.Context(), "--all"); return err }},
+		{"GetItemMeta", func() error { _, err := defClient.GetItemMeta(t.Context(), "--vault=all", ""); return err }},
+		{"StoreItem", func() error {
+			_, err := defClient.StoreItem(t.Context(), "--bad", "Title", "", "", nil)
+			return err
+		}},
+	} {
+		err := tc.fn()
+		var ae *assistant.AssistantError
+		if !errors.As(err, &ae) || ae.HTTPStatus() != http.StatusBadRequest {
+			t.Fatalf("%s invalid '-' arg expected 400 AssistantError over RPC, got %v", tc.name, err)
+		}
 	}
 }

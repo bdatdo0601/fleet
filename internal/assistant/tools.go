@@ -1992,9 +1992,9 @@ func (e *Engine) dispatchCredentialTool(ctx context.Context, name string, args m
 	case "onepassword_list_vaults":
 		return e.listOPVaultsCached(ctx)
 	case "onepassword_list_items":
-		return ListOPItems(ctx, e.opTokenPath, strArg(args, "vault"))
+		return e.listOPItems(ctx, strArg(args, "vault"))
 	case "onepassword_get_item_meta":
-		return GetOPItemMeta(ctx, e.opTokenPath, strArg(args, "item"), strArg(args, "vault"))
+		return e.getOPItemMeta(ctx, strArg(args, "item"), strArg(args, "vault"))
 	case "onepassword_store_item":
 		if err := e.checkToolHITL(tctx, "credential_write", name, fmt.Sprintf("Create 1Password item %q in vault %q", strArg(args, "title"), strArg(args, "vault")), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
@@ -2005,7 +2005,7 @@ func (e *Engine) dispatchCredentialTool(ctx context.Context, name string, args m
 				fields[k] = fmt.Sprint(v)
 			}
 		}
-		return StoreOPItem(ctx, e.opTokenPath, strArg(args, "vault"), strArg(args, "title"), strArg(args, "category"), strArg(args, "url"), fields)
+		return e.storeOPItem(ctx, strArg(args, "vault"), strArg(args, "title"), strArg(args, "category"), strArg(args, "url"), fields)
 	case "http_request_with_credential":
 		return e.execCredentialHTTPTool(ctx, args, rawArgs, tctx)
 	default:
@@ -2077,7 +2077,7 @@ func (e *Engine) prepareOPRefCredentialRequest(ctx context.Context, opRef string
 	if err := e.checkToolHITL(tctx, "credential_http", "http_request_with_credential", fmt.Sprintf("Authenticated HTTP %s %s (1Password ref %s)", req.Method, req.URL, opRef), cmp.Or(rawArgs, "{}")); err != nil {
 		return CredentialHTTPRequest{}, err
 	}
-	meta, err := GetOPItemMeta(ctx, e.opTokenPath, item, strArg(args, "vault"))
+	meta, err := e.getOPItemMeta(ctx, item, strArg(args, "vault"))
 	if err != nil {
 		return CredentialHTTPRequest{}, err
 	}
