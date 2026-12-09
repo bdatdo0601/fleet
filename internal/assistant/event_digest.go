@@ -316,7 +316,7 @@ func inferDigestCategoryAndMeta(evs []events.Event) (category, repo, sessionID, 
 }
 
 func (e *Engine) compactDigestWithHaiku(ctx context.Context, category string, evs []events.Event) (title, summary string, bullets []string, ok bool) {
-	if e == nil || e.llm == nil || len(evs) < 3 {
+	if e == nil || e.llm == nil || len(evs) == 0 {
 		return "", "", nil, false
 	}
 	rtCfg, err := e.resolveRuntimeConfig(ctx)

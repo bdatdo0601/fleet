@@ -209,12 +209,13 @@ func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
 
 func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	var decisionCalls int
+	nextAction := "escalate"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			decisionCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
-					"action": map[string]any{"value": "escalate", "prob": 0.95},
+					"action": map[string]any{"value": nextAction, "prob": 0.95},
 				},
 			})
 			return
@@ -331,18 +332,24 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	}
 	eng.routerMu.Unlock()
 
-	// 3. Low-salience batch expires at maxWait into Event Digest without waking System-1.
+	// 3. Low-salience batch flushes through Jev at maxWait into Event Digest without waking chat.
+	nextAction = "fyi"
 	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	eng.enqueueProactiveBatch(events.Event{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"}, t0)
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); flushed {
-		t.Fatal("expected low-salience batch to expire without waking LLM")
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
+		t.Fatal("expected maxWait sub-threshold batch to flush through Jev into Event Digest")
 	}
-	if decisionCalls != 0 {
-		t.Fatalf("expected 0 System-1 calls for low-salience expiration, got %d", decisionCalls)
+	if decisionCalls != 1 {
+		t.Fatalf("expected 1 System-1 call for maxWait batch, got %d", decisionCalls)
 	}
+	nextAction = "escalate"
 	expiredDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
 	if len(expiredDigest) != 1 || expiredDigest[0].Subject != "github:org/repo#3" {
-		t.Fatalf("expected 1 unread digest item for expired low-salience batch, got %+v", expiredDigest)
+		t.Fatalf("expected 1 unread digest item for maxWait batch, got %+v", expiredDigest)
+	}
+	inboxAt3, _ := eng.store.ListInbox("queued", 10)
+	if len(inboxAt3) != 0 {
+		t.Fatalf("expected 0 chat inbox wakes for fyi batch, got %d", len(inboxAt3))
 	}
 
 	// 4. escalate decision wakes #work once and does NOT double-escalate to #general.
@@ -1489,15 +1496,15 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 		t.Fatalf("expected #general batch payload isolated to GitHub event, got %s", byChannel["general"].PayloadJSON)
 	}
 
-	// Sub-threshold Slack message (ID 203) stayed in pendingBatch during debounce, then expires silently at maxWait.
+	// Sub-threshold Slack message (ID 203) stayed in pendingBatch during debounce, then flushes through Jev at maxWait.
 	eng.routerMu.Lock()
 	pendingLen := len(eng.pendingBatch)
 	eng.routerMu.Unlock()
 	if pendingLen != 1 {
 		t.Fatalf("expected 1 sub-threshold partition retained in pendingBatch, got %d", pendingLen)
 	}
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); flushed {
-		t.Fatal("expected remaining low-salience partition to expire silently at maxWait")
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
+		t.Fatal("expected remaining low-salience partition to flush through Jev at maxWait")
 	}
 	eng.routerMu.Lock()
 	pendingAfter := len(eng.pendingBatch)
@@ -1600,8 +1607,8 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 		t.Fatalf("expected 1 queued inbox turn preserving priority during quiet hours, got %d (%+v)", len(inbox), inbox)
 	}
 	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	if len(items) != 0 {
-		t.Fatalf("expected 0 downgraded digest items when suggest runs during quiet hours, got %+v", items)
+	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" {
+		t.Fatalf("expected salient quiet-hours batch to also record Event Digest card, got %+v", items)
 	}
 	evMsgs, _ := eng.store.ListMessages("events", 20)
 	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "-> suggest (#") }) {
@@ -1665,7 +1672,99 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 		t.Fatalf("expected exactly 1 queued wake within 1/h cap, got %d", len(inbox))
 	}
 	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#102" {
-		t.Fatalf("expected deferred batch recorded to Event Digest for #102, got %+v", items)
+	has101 := slices.ContainsFunc(items, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#101" })
+	has102 := slices.ContainsFunc(items, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#102" })
+	if !has101 || !has102 {
+		t.Fatalf("expected both #101 and deferred #102 recorded in Event Digest, got %+v", items)
+	}
+}
+
+func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing.T) {
+	nextAction := "suggest"
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": nextAction, "prob": 0.91},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": `{"title":"Haiku PR Summary","summary":"Compact Haiku summary.","bullets":["bullet 1"]}`,
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 60
+	cfg.Events.Proactive.BatchMaxWaitMinutes = 5
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part 1: Single sub-threshold PR comment (1.5 < 5.0) flushed at 5m maxWait; Jev flags suggest -> inbox + Haiku Digest card.
+	t0 := time.Now()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       921,
+		Type:     "github.pr.comment",
+		Severity: "info",
+		Source:   "github:webhook",
+		Subject:  "github:bdatdo0601/fleet#104",
+		Title:    "PR #104 comment",
+		Summary:  "Please check race condition",
+		Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
+	})
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(6*time.Minute), false) {
+		t.Fatal("expected sub-threshold github.pr.comment to flush at 5m maxWait")
+	}
+	inbox1, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox1) != 1 {
+		t.Fatalf("expected 1 queued inbox turn when Jev flagged suggest, got %d", len(inbox1))
+	}
+	items1, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	if len(items1) != 1 || items1[0].Title != "Haiku PR Summary" || items1[0].Summary != "Compact Haiku summary." {
+		t.Fatalf("expected 1 Haiku-summarized Digest item, got %+v", items1)
+	}
+
+	// Part 2: github.pr.merged (weight 1.0) flushed with Jev=fyi -> Digest card only, no new inbox turn.
+	nextAction = "fyi"
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       922,
+		Type:     "github.pr.merged",
+		Severity: "info",
+		Source:   "github:webhook",
+		Subject:  "github:bdatdo0601/fleet#105",
+		Title:    "PR #105 merged",
+		Summary:  "Merged feat/digest",
+		Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
+	})
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(12*time.Minute), false) {
+		t.Fatal("expected github.pr.merged (weight 1.0) to flush at 5m maxWait")
+	}
+	inbox2, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox2) != 1 {
+		t.Fatalf("expected no new inbox turn for github.pr.merged with fyi, got %d", len(inbox2))
+	}
+	items2, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	has105 := slices.ContainsFunc(items2, func(d DigestItem) bool {
+		return d.Subject == "github:bdatdo0601/fleet#105" && d.Title == "Haiku PR Summary"
+	})
+	if !has105 {
+		t.Fatalf("expected Haiku-summarized Digest item for #105 merged PR, got %+v", items2)
 	}
 }

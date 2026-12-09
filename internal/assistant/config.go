@@ -88,9 +88,9 @@ const (
 
 	DefaultEventsWaitingDwellMins     = 2
 	DefaultEventsCooldownMins         = 30
-	DefaultProactiveBatchDebounceSec  = 120
+	DefaultProactiveBatchDebounceSec  = 60
 	DefaultProactiveAgentDebounceSec  = 30
-	DefaultProactiveBatchMaxWaitMins  = 30
+	DefaultProactiveBatchMaxWaitMins  = 5
 	DefaultProactiveSalienceThreshold = 5.0
 	DefaultProactiveImmediateDebounce = 45
 	DefaultProactiveMaxWakesPerHour   = 4
