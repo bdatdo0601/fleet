@@ -99,6 +99,8 @@ type turnOptions struct {
 	TurnAlert               *TurnAlertOverride
 	MatchedNotifyJobs       []MatchedNotifyJob
 	CriticalSystemAlert     bool
+	ReassignCount           int
+	InboxPayload            map[string]any
 	ResumeRunID             string
 	ResumeRunRound          int
 	ResumeSkipCallID        string
@@ -1863,7 +1865,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 		e.maybeScheduleIdleObserve(ctx, cfg, now)
 	}
 	if tickCount%4 == 0 {
-		e.maybeScheduleTopicAutoArchive(ctx, cfg, now)
+		e.maybeEmitTopicLifecycleEvent(ctx, cfg, now)
 	}
 	e.maybeScheduleHeartbeatAndDigest(ctx, cfg, now, lastHeartbeat)
 }
@@ -2376,6 +2378,8 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		ProactiveDecision:       proactiveDecision,
 		MatchedNotifyJobs:       matchedJobs,
 		CriticalSystemAlert:     criticalAlert,
+		ReassignCount:           intArg(payload, "reassign_count", 0),
+		InboxPayload:            maps.Clone(payload),
 		TurnStartedAt:           time.Now(),
 		ReplyToExternalID:       replyToExt,
 		EphemeralUserPrompt:     ephemeralUserPrompt,
@@ -2834,6 +2838,13 @@ func (e *Engine) prepareTurnMessages(
 ) []ChatMessage {
 	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
 	clientCtxLine := e.buildTurnClientContextLine(source, opts)
+	if topicCtxLine := e.buildTurnTopicContextLine(ch, opts.TopicID); topicCtxLine != "" {
+		if clientCtxLine != "" {
+			clientCtxLine += "\n" + topicCtxLine
+		} else {
+			clientCtxLine = topicCtxLine
+		}
+	}
 	if opts.TopicID != "" && e.store != nil {
 		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
 			sessLine := "[Active Fleet sessions bound to this topic: " + strings.Join(top.ActiveSessions, ", ") + "]"
@@ -3115,6 +3126,9 @@ func mergeToolBatchOutcomeCtx(tctx *toolExecContext, res toolBatchOutcome) {
 	if res.turnAlert != nil && tctx.TurnAlert != nil {
 		*tctx.TurnAlert = res.turnAlert
 	}
+	if res.reboundTopic != nil && tctx.ReboundTopic != nil {
+		*tctx.ReboundTopic = res.reboundTopic
+	}
 }
 
 func (e *Engine) resolveInterruptedRound(
@@ -3297,8 +3311,13 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		Widgets:           &ts.widgets,
 		Published:         &publishedPathTracker{},
 		ToolsDirty:        &ts.toolsDirty,
+		HasSideEffects:    &ts.hasSideEffects,
 		TopicResolved:     &ts.topicResolved,
 		TurnAlert:         &ts.turnAlert,
+		ReboundTopic:      &ts.reboundTopic,
+		UserMessageID:     opts.UserMessageID,
+		ReassignCount:     opts.ReassignCount,
+		InboxPayload:      opts.InboxPayload,
 	}
 	if ts.run != nil {
 		tctx.RunID = ts.run.ID
@@ -3341,8 +3360,10 @@ type turnExecState struct {
 	reasoning           strings.Builder
 	notes               []string
 	toolsDirty          atomic.Bool
+	hasSideEffects      atomic.Bool
 	topicResolved       bool
 	turnAlert           *TurnAlertOverride
+	reboundTopic        *Topic
 	totalUsage          StreamUsage
 	lastUIToolRoundText string
 }
@@ -3510,6 +3531,13 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
 		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ts.ch.ID, ts.opts.TopicID, ts.model, roundNum, turn.ToolCalls, tctx)
 		ts.steps = append(ts.steps, batchSteps...)
+		if _, reassigned := errors.AsType[*topicReassignedError](batchErr); reassigned {
+			if ts.run != nil && e.store != nil {
+				e.warnErr("finish reassigned run completed failed", e.store.FinishRun(ts.run.ID, RunStatusCompleted), "run_id", ts.run.ID)
+			}
+			e.finishSilentTurn(ts.cfg, ts.ch.ID, ts.totalUsage, ts.route, ts.opts)
+			return nil
+		}
 		if batchErr != nil {
 			return batchErr
 		}
@@ -3520,6 +3548,22 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 			return e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
 		}
 		ts.msgs = append(ts.msgs, toolMsgs...)
+		if ts.reboundTopic != nil {
+			rb := ts.reboundTopic
+			ts.reboundTopic = nil
+			ts.opts.TopicID = rb.ID
+			ts.activeKey = runKey(rb.ChannelID, rb.ID)
+			tctx.TopicID = rb.ID
+			tctx.ChannelID = rb.ChannelID
+			if newCh, chErr := e.store.GetChannel(rb.ChannelID); chErr == nil && newCh != nil {
+				ts.ch = *newCh
+			}
+			if ts.run != nil {
+				ts.run.TopicID = rb.ID
+				ts.run.ChannelID = rb.ChannelID
+			}
+			ts.toolsDirty.Store(true)
+		}
 		if ts.toolsDirty.Swap(false) {
 			ts.tools = e.buildToolSpecsForTurn(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode, ts.opts.DisableHostTools || isBackgroundTurnSource(ts.source))
 		}
@@ -3697,6 +3741,7 @@ type toolBatchOutcome struct {
 	step          ToolStep
 	topicResolved bool
 	turnAlert     *TurnAlertOverride
+	reboundTopic  *Topic
 }
 
 func isSensitiveArgKey(key string) bool {
@@ -3999,6 +4044,7 @@ func (e *Engine) executeSingleToolCall(
 	var localStepsMu sync.Mutex
 	var localTopicResolved bool
 	var localTurnAlert *TurnAlertOverride
+	var localReboundTopic *Topic
 	localCtx := *tctx
 	localCtx.Model = model
 	localCtx.Round = roundNum
@@ -4010,11 +4056,25 @@ func (e *Engine) executeSingleToolCall(
 	localCtx.StepsMu = &localStepsMu
 	localCtx.TopicResolved = &localTopicResolved
 	localCtx.TurnAlert = &localTurnAlert
+	localCtx.ReboundTopic = &localReboundTopic
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
 	if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
 		if autoOut, handled, autoErr := e.tryAutoApproveToolError(ctx, tc, &localCtx, aprErr); handled {
 			outStr, execErr = autoOut, autoErr
 		}
+	}
+	if reasErr, isReassign := errors.AsType[*topicReassignedError](execErr); isReassign {
+		durMs := time.Since(startedAt).Milliseconds()
+		step, errPreview := buildCompletedToolStep(callID, tc, roundNum, summary, argsPreview, reasErr.Error(), durMs, nil)
+		e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount)
+		return toolBatchOutcome{
+			outStr:  reasErr.Error(),
+			execErr: reasErr,
+			step:    step,
+		}
+	}
+	if execErr == nil && tctx.HasSideEffects != nil && tc.Function.Name != "topic_reassign" && toolReplayPolicy(tc.Function.Name, tc.Function.Arguments) == ReplayPolicyUnsafe {
+		tctx.HasSideEffects.Store(true)
 	}
 	durMs := time.Since(startedAt).Milliseconds()
 	step, errPreview := buildCompletedToolStep(callID, tc, roundNum, summary, argsPreview, outStr, durMs, execErr)
@@ -4033,6 +4093,7 @@ func (e *Engine) executeSingleToolCall(
 		step:          step,
 		topicResolved: localTopicResolved,
 		turnAlert:     localTurnAlert,
+		reboundTopic:  localReboundTopic,
 	}
 }
 
@@ -4211,6 +4272,9 @@ func (e *Engine) executeToolBatch(
 		}
 		if len(res.media) > 0 {
 			appendVisionMediaParts(&batchMedia, res.media)
+		}
+		if reasErr, ok := errors.AsType[*topicReassignedError](res.execErr); ok {
+			return nil, batchSteps, nil, reasErr
 		}
 		if aprErr, ok := errors.AsType[*approvalRequiredError](res.execErr); ok {
 			return nil, batchSteps, aprErr, nil

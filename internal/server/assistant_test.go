@@ -1205,6 +1205,32 @@ func TestAssistantTopicEndpoints(t *testing.T) {
 	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics?channel=general&include_archived=1", http.MethodGet, "", nil, ""); st != http.StatusOK || strings.Contains(string(b), c1.Topic.ID) {
 		t.Fatalf("expected merged source topic removed, got %d (%s)", st, string(b))
 	}
+
+	// Cross-channel batch merge (c2 in #general -> cWork in #work), channel move via PATCH, batch status update, tidy, and schedules builtin:topic_lifecycle.
+	st, _, bBatchSrc := doRawReq(t, srv.URL+"/v1/assistant/topics", http.MethodPost, `{"channel":"general","title":"General Batch Source"}`, nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/topics expected 201, got %d (%s)", st, string(bBatchSrc))
+	}
+	var cBatchSrc struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	_ = json.Unmarshal(bBatchSrc, &cBatchSrc)
+
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/merge", http.MethodPost, fmt.Sprintf(`{"source_topic_ids":[%q,%q],"target_topic_id":%q,"title":"Unified Work Hub"}`, c2.Topic.ID, cBatchSrc.Topic.ID, cWork.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"Unified Work Hub"`) || !strings.Contains(string(b), `"merged_count":2`) {
+		t.Fatalf("POST /v1/assistant/topics/merge failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(cWork.Topic.ID), http.MethodPatch, `{"channel_id":"general"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"channel_id":"general"`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} channel_id move failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/batch", http.MethodPost, fmt.Sprintf(`{"topic_ids":[%q],"status":"done"}`, cWork.Topic.ID), nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"status":"done"`) {
+		t.Fatalf("POST /v1/assistant/topics/batch failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/topics/tidy", http.MethodPost, `{}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"ok":true`) {
+		t.Fatalf("POST /v1/assistant/topics/tidy failed: %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/schedules", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"builtin:topic_lifecycle"`) {
+		t.Fatalf("GET /v1/assistant/schedules missing builtin:topic_lifecycle: %d (%s)", st, string(b))
+	}
 }
 
 func TestAssistantMCPRestartEndpoint(t *testing.T) {

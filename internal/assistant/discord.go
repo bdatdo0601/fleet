@@ -2213,8 +2213,8 @@ func (e *Engine) handleDiscordSlashCommand(ctx context.Context, tok, fleetCh, di
 		e.handleDiscordDoneCmd(ctx, tok, fleetCh, discChannelID, arg)
 		return true
 	}
-	if srcTok, dstTok, isMerge := parseMergeCommand(trimmed); isMerge {
-		e.handleDiscordMergeCmd(ctx, tok, fleetCh, discChannelID, srcTok, dstTok, replyParent)
+	if srcToks, dstTok, isMerge := parseMergeCommand(trimmed); isMerge {
+		e.handleDiscordMergeCmd(ctx, tok, fleetCh, discChannelID, srcToks, dstTok, replyParent)
 		return true
 	}
 	if action, scope, matched := parseDiscordAutoApproveCmd(content); matched {
@@ -2350,32 +2350,45 @@ func (e *Engine) handleDiscordDoneCmd(ctx context.Context, tok, fleetCh, discCha
 	}
 }
 
-func (e *Engine) handleDiscordMergeCmd(ctx context.Context, tok, fleetCh, discChannelID, srcTok, dstTok string, replyParent *Message) {
+func (e *Engine) resolveDiscordTopicToken(fleetCh string, topics []Topic, aliases map[string]string, tok string) *Topic {
+	if top := resolveTopicByTokenWithAliases(topics, aliases, tok); top != nil {
+		return top
+	}
+	if top, err := e.store.FindTopicByRefAnyChannel(tok); err == nil && top != nil {
+		return top
+	}
+	_ = fleetCh
+	return nil
+}
+
+func (e *Engine) handleDiscordMergeCmd(ctx context.Context, tok, fleetCh, discChannelID string, srcToks []string, dstTok string, replyParent *Message) {
 	ch, err := e.store.GetChannel(fleetCh)
 	if err != nil {
 		return
 	}
 	topics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
 	aliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
-	var src *Topic
-	if srcTok != "" {
-		src = resolveTopicByTokenWithAliases(topics, aliases, srcTok)
-	} else if replyParent != nil && replyParent.TopicID != "" {
-		for i := range topics {
-			if topics[i].ID == replyParent.TopicID {
-				src = &topics[i]
-				break
-			}
+	var srcIDs []string
+	for _, sTok := range srcToks {
+		if s := e.resolveDiscordTopicToken(fleetCh, topics, aliases, sTok); s != nil {
+			srcIDs = append(srcIDs, s.ID)
 		}
 	}
-	dst := resolveTopicByTokenWithAliases(topics, aliases, dstTok)
+	if len(srcIDs) == 0 && len(srcToks) == 0 && replyParent != nil && replyParent.TopicID != "" {
+		srcIDs = append(srcIDs, replyParent.TopicID)
+	}
+	dst := e.resolveDiscordTopicToken(fleetCh, topics, aliases, dstTok)
 	var outMsg string
-	if src == nil || dst == nil {
-		outMsg = "Usage: `/merge $source $target` (or reply to a topic message with `/merge $target`)."
-	} else if merged, mErr := e.MergeChannelTopics(ctx, src.ID, dst.ID); mErr != nil {
+	if len(srcIDs) == 0 || dst == nil {
+		outMsg = "Usage: `/merge $source [$source2 ...] $target` (or reply to a topic message with `/merge $target`)."
+	} else if merged, mergedSources, mErr := e.MergeTopicsBatch(ctx, srcIDs, dst.ID, ""); mErr != nil {
 		outMsg = fmt.Sprintf("Merge failed: %v", mErr)
 	} else {
-		outMsg = fmt.Sprintf("Merged `**$%s**` into `**$%s**` (%s).", src.Slug, merged.Slug, merged.Title)
+		slugs := make([]string, 0, len(mergedSources))
+		for _, ms := range mergedSources {
+			slugs = append(slugs, "`$"+ms.Slug+"`")
+		}
+		outMsg = fmt.Sprintf("Merged %s into `**$%s**` (%s).", strings.Join(slugs, ", "), merged.Slug, merged.Title)
 	}
 	msgID, pErr := e.discordClient().CreateMessage(ctx, tok, discChannelID, map[string]any{"content": outMsg})
 	e.warnErr("discord /merge reply failed", pErr, "channel_id", fleetCh)

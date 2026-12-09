@@ -656,9 +656,9 @@ func TestMergeTopicsUnionsActiveMCPServers(t *testing.T) {
 	eng.activeMCP[runKey("general", topB.ID)] = map[string]bool{"linear": true, "github": true}
 	eng.activeMCPMu.Unlock()
 
-	merged, err := eng.MergeChannelTopics(t.Context(), topA.ID, topB.ID)
+	merged, _, err := eng.MergeTopicsBatch(t.Context(), []string{topA.ID}, topB.ID, "")
 	if err != nil {
-		t.Fatalf("MergeChannelTopics failed: %v", err)
+		t.Fatalf("MergeTopicsBatch failed: %v", err)
 	}
 	if !slices.Equal(merged.ActiveMCPServers, []string{"github", "linear", "stripe"}) {
 		t.Fatalf("expected unioned active_mcp_servers, got %#v", merged.ActiveMCPServers)

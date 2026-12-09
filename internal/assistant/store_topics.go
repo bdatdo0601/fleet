@@ -1011,10 +1011,14 @@ func (s *Store) SetMessageTopic(msgID int64, topicID string) error {
 	return err
 }
 
-// MoveMessageToTopic updates topic_id on msgID and any directly linked assistant replies/approvals.
+// MoveMessageToTopic updates topic_id (and channel_id/context_epoch if cross-channel) on msgID and any directly linked assistant replies/approvals.
 func (s *Store) MoveMessageToTopic(msgID int64, newTopicID string) error {
 	if msgID <= 0 {
 		return newErr("invalid message id", http.StatusBadRequest)
+	}
+	cleanTopic := strings.TrimSpace(newTopicID)
+	if cleanTopic == "" {
+		return newErr("target topic id is required", http.StatusBadRequest)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1023,24 +1027,43 @@ func (s *Store) MoveMessageToTopic(msgID int64, newTopicID string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	cleanTopic := strings.TrimSpace(newTopicID)
-	if _, err := tx.Exec(`UPDATE assistant_messages SET topic_id = ? WHERE id = ? OR reply_to_id = ?`, cleanTopic, msgID, msgID); err != nil {
+	dst, err := scanTopic(tx.QueryRow(`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, cleanTopic))
+	if errors.Is(err, sql.ErrNoRows) {
+		return newErr(fmt.Sprintf("target topic %q not found", cleanTopic), http.StatusNotFound)
+	}
+	if err != nil {
 		return err
 	}
 	if _, err := tx.Exec(
-		`UPDATE assistant_approvals SET topic_id = ?
+		`UPDATE assistant_messages SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE id = ? OR reply_to_id = ?`,
+		dst.ID, dst.ChannelID, dst.ContextEpoch, msgID, msgID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_approvals SET topic_id = ?, channel_id = ?
 		 WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)`,
-		cleanTopic, msgID, msgID,
+		dst.ID, dst.ChannelID, msgID, msgID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE OR IGNORE assistant_sandbox_files SET topic_id = ?, channel_id = ?
+		 WHERE file_id != '' AND file_id IN (
+		   SELECT id FROM assistant_files
+		   WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)
+		 )`,
+		dst.ID, dst.ChannelID, msgID, msgID,
 	); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(
 		`UPDATE assistant_sandbox_files SET topic_id = ?
-		 WHERE file_id != '' AND file_id IN (
+		 WHERE file_id != '' AND channel_id = ? AND file_id IN (
 		   SELECT id FROM assistant_files
 		   WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)
 		 )`,
-		cleanTopic, msgID, msgID,
+		dst.ID, dst.ChannelID, msgID, msgID,
 	); err != nil {
 		return err
 	}
@@ -1699,9 +1722,6 @@ func loadMergeTopicPairTx(tx *sql.Tx, srcID, dstID string) (src, dst Topic, err 
 	if err != nil {
 		return Topic{}, Topic{}, err
 	}
-	if src.ChannelID != dst.ChannelID || src.ContextEpoch != dst.ContextEpoch {
-		return Topic{}, Topic{}, newErr("topics belong to different channels or epochs", http.StatusBadRequest)
-	}
 	return src, dst, nil
 }
 
@@ -1722,7 +1742,77 @@ func applyMergedTopicFields(src Topic, dst *Topic, now string) {
 	dst.ActiveSessions = normalizeSessionRefs(append(append([]string(nil), dst.ActiveSessions...), src.ActiveSessions...))
 }
 
-// MergeTopics atomically merges sourceID into targetID, moving messages/inbox/approvals/grants, recording a slug alias, and deleting sourceID.
+func migrateSandboxFilesTx(tx *sql.Tx, srcChannelID, dstChannelID, srcTopicID, dstTopicID string) error {
+	if srcChannelID == dstChannelID {
+		_, err := tx.Exec(`UPDATE assistant_sandbox_files SET topic_id = ? WHERE topic_id = ?`, dstTopicID, srcTopicID)
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE OR IGNORE assistant_sandbox_files SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
+		dstTopicID, dstChannelID, srcTopicID,
+	); err != nil {
+		return err
+	}
+	_, err := tx.Exec(
+		`DELETE FROM assistant_sandbox_files WHERE topic_id = ? AND channel_id = ?`,
+		srcTopicID, srcChannelID,
+	)
+	return err
+}
+
+func readTopicAliasesTx(tx *sql.Tx, topicID string) ([]string, error) {
+	rows, err := tx.Query(`SELECT alias_slug FROM assistant_topic_aliases WHERE topic_id = ?`, topicID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var aliases []string
+	for rows.Next() {
+		var alias string
+		if sErr := rows.Scan(&alias); sErr == nil && alias != "" {
+			aliases = append(aliases, alias)
+		}
+	}
+	return aliases, rows.Err()
+}
+
+func rewriteTopicAliasesTx(tx *sql.Tx, aliases []string, dst Topic, extraAlias, now string) error {
+	for _, alias := range aliases {
+		if alias == dst.Slug {
+			continue
+		}
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO assistant_topic_aliases(channel_id, context_epoch, alias_slug, topic_id, created_at)
+			 VALUES (?, ?, ?, ?, ?)`,
+			dst.ChannelID, dst.ContextEpoch, alias, dst.ID, now,
+		); err != nil {
+			return err
+		}
+	}
+	if extraAlias != "" && extraAlias != dst.Slug {
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO assistant_topic_aliases(channel_id, context_epoch, alias_slug, topic_id, created_at)
+			 VALUES (?, ?, ?, ?, ?)`,
+			dst.ChannelID, dst.ContextEpoch, extraAlias, dst.ID, now,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateTopicAliasesOnMergeTx(tx *sql.Tx, src, dst Topic, now string) error {
+	oldAliases, err := readTopicAliasesTx(tx, src.ID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_topic_aliases WHERE topic_id = ?`, src.ID); err != nil {
+		return err
+	}
+	return rewriteTopicAliasesTx(tx, oldAliases, dst, src.Slug, now)
+}
+
+// MergeTopics atomically merges sourceID into targetID (same or cross-channel), moving messages/runs/inbox/approvals/timers/notify_jobs/grants, recording slug aliases, and deleting sourceID.
 func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	srcID := strings.TrimSpace(sourceID)
 	dstID := strings.TrimSpace(targetID)
@@ -1745,23 +1835,36 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		return Topic{}, err
 	}
 
+	if _, err := tx.Exec(
+		`UPDATE assistant_messages SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE topic_id = ?`,
+		dst.ID, dst.ChannelID, dst.ContextEpoch, src.ID,
+	); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_runs SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE topic_id = ?`,
+		dst.ID, dst.ChannelID, dst.ContextEpoch, src.ID,
+	); err != nil {
+		return Topic{}, err
+	}
 	for _, q := range []string{
-		`UPDATE assistant_messages SET topic_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_inbox SET topic_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_approvals SET topic_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_external_message_refs SET topic_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_topic_aliases SET topic_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_sandbox_files SET topic_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_timers SET topic_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_inbox SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_approvals SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_external_message_refs SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_timers SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_notify_jobs SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 	} {
-		if _, err := tx.Exec(q, dst.ID, src.ID); err != nil {
+		if _, err := tx.Exec(q, dst.ID, dst.ChannelID, src.ID); err != nil {
 			return Topic{}, err
 		}
 	}
-	if err := mergeFrontierGrantsTx(tx, dst.ChannelID, src.ID, dst.ID); err != nil {
+	if err := migrateSandboxFilesTx(tx, src.ChannelID, dst.ChannelID, src.ID, dst.ID); err != nil {
 		return Topic{}, err
 	}
-	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, dst.ChannelID, src.ID); err != nil {
+	if err := mergeFrontierGrantsTx(tx, src.ChannelID, dst.ChannelID, dst.ContextEpoch, src.ID, dst.ID); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, src.ChannelID, src.ID); err != nil {
 		return Topic{}, err
 	}
 	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {
@@ -1769,14 +1872,8 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	}
 
 	now := registry.NowISO()
-	if src.Slug != "" && src.Slug != dst.Slug {
-		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO assistant_topic_aliases(channel_id, context_epoch, alias_slug, topic_id, created_at)
-			 VALUES (?, ?, ?, ?, ?)`,
-			dst.ChannelID, dst.ContextEpoch, src.Slug, dst.ID, now,
-		); err != nil {
-			return Topic{}, err
-		}
+	if err := migrateTopicAliasesOnMergeTx(tx, src, dst, now); err != nil {
+		return Topic{}, err
 	}
 
 	applyMergedTopicFields(src, &dst, now)
@@ -1791,6 +1888,11 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	if err := rewriteSplitWidgetsOnMergeTx(tx, dst.ChannelID, dst.ContextEpoch, src.ID, dst); err != nil {
 		return Topic{}, err
 	}
+	if src.ChannelID != dst.ChannelID || src.ContextEpoch != dst.ContextEpoch {
+		if err := rewriteSplitWidgetsOnMergeTx(tx, src.ChannelID, src.ContextEpoch, src.ID, dst); err != nil {
+			return Topic{}, err
+		}
+	}
 	if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE id = ?`, src.ID); err != nil {
 		return Topic{}, err
 	}
@@ -1800,10 +1902,10 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	return dst, nil
 }
 
-func mergeFrontierGrantsTx(tx *sql.Tx, channelID, srcID, dstID string) error {
+func mergeFrontierGrantsTx(tx *sql.Tx, srcChannelID, dstChannelID string, dstEpoch int, srcID, dstID string) error {
 	var srcExp, dstExp string
-	srcErr := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, srcID).Scan(&srcExp)
-	dstErr := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, dstID).Scan(&dstExp)
+	srcErr := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, srcChannelID, srcID).Scan(&srcExp)
+	dstErr := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, dstChannelID, dstID).Scan(&dstExp)
 	if errors.Is(srcErr, sql.ErrNoRows) {
 		return nil
 	}
@@ -1811,20 +1913,26 @@ func mergeFrontierGrantsTx(tx *sql.Tx, channelID, srcID, dstID string) error {
 		return srcErr
 	}
 	if errors.Is(dstErr, sql.ErrNoRows) {
-		_, err := tx.Exec(`UPDATE assistant_frontier_grants SET topic_id = ? WHERE channel_id = ? AND topic_id = ?`, dstID, channelID, srcID)
+		_, err := tx.Exec(
+			`UPDATE assistant_frontier_grants SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE channel_id = ? AND topic_id = ?`,
+			dstID, dstChannelID, dstEpoch, srcChannelID, srcID,
+		)
 		return err
 	}
 	if dstErr != nil {
 		return dstErr
 	}
 	if srcExp > dstExp {
-		if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, dstID); err != nil {
+		if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, dstChannelID, dstID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`UPDATE assistant_frontier_grants SET topic_id = ? WHERE channel_id = ? AND topic_id = ?`, dstID, channelID, srcID)
+		_, err := tx.Exec(
+			`UPDATE assistant_frontier_grants SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE channel_id = ? AND topic_id = ?`,
+			dstID, dstChannelID, dstEpoch, srcChannelID, srcID,
+		)
 		return err
 	}
-	_, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, channelID, srcID)
+	_, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, srcChannelID, srcID)
 	return err
 }
 
@@ -2308,6 +2416,382 @@ func (s *Store) ListOngoingTopicsAllChannels(limit int) ([]Topic, error) {
 		 ORDER BY t.updated_at DESC, t.rowid DESC
 		 LIMIT ?`,
 		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Topic
+	for rows.Next() {
+		t, sErr := scanTopic(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func deduplicateTopicSlugForChannelTx(tx *sql.Tx, channelID string, epoch int, baseSlug, excludeID string) (string, error) {
+	cleanBase := cmp.Or(sanitizeSlug(baseSlug), "topic")
+	cand := cleanBase
+	for suffix := 2; suffix <= 99; suffix++ {
+		var existing string
+		err := tx.QueryRow(
+			`SELECT id FROM assistant_topics WHERE channel_id = ? AND context_epoch = ? AND slug = ? AND id != ?`,
+			channelID, epoch, cand, excludeID,
+		).Scan(&existing)
+		if errors.Is(err, sql.ErrNoRows) {
+			return cand, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		cand = fmt.Sprintf("%s-%d", trimSlugPrefix(cleanBase, 28), suffix)
+	}
+	return cand, nil
+}
+
+// MoveTopicChannel atomically moves a topic (and all linked messages/runs/inbox/approvals/timers/notify_jobs/grants)
+// to targetChannelID's active context epoch, clearing any topic auth grants.
+func (s *Store) MoveTopicChannel(topicID, targetChannelID string) (Topic, error) {
+	cleanID := strings.TrimSpace(topicID)
+	targetCh := normalizeChannelIDValue(targetChannelID)
+	if cleanID == "" || targetCh == "" || targetCh == "events" {
+		return Topic{}, newErr("valid topic_id and non-events target channel_id are required", http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Topic{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, err := scanTopic(tx.QueryRow(`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, cleanID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Topic{}, newErr(fmt.Sprintf("topic %q not found", cleanID), http.StatusNotFound)
+	}
+	if err != nil {
+		return Topic{}, err
+	}
+	var targetEpoch int
+	if err := tx.QueryRow(`SELECT context_epoch FROM assistant_channels WHERE id = ?`, targetCh).Scan(&targetEpoch); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Topic{}, newErr(fmt.Sprintf("channel %q not found", targetCh), http.StatusNotFound)
+		}
+		return Topic{}, err
+	}
+	targetEpoch = max(targetEpoch, 1)
+	if cur.ChannelID == targetCh && cur.ContextEpoch == targetEpoch {
+		return cur, nil
+	}
+
+	nextSlug, err := deduplicateTopicSlugForChannelTx(tx, targetCh, targetEpoch, cur.Slug, cur.ID)
+	if err != nil {
+		return Topic{}, err
+	}
+	oldChannel := cur.ChannelID
+	oldSlug := cur.Slug
+	now := registry.NowISO()
+
+	cur.ChannelID = targetCh
+	cur.ContextEpoch = targetEpoch
+	cur.Slug = nextSlug
+	cur.UpdatedAt = now
+
+	if _, err := tx.Exec(
+		`UPDATE assistant_topics SET channel_id = ?, context_epoch = ?, slug = ?, updated_at = ? WHERE id = ?`,
+		cur.ChannelID, cur.ContextEpoch, cur.Slug, cur.UpdatedAt, cur.ID,
+	); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_messages SET channel_id = ?, context_epoch = ? WHERE topic_id = ?`,
+		cur.ChannelID, cur.ContextEpoch, cur.ID,
+	); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_runs SET channel_id = ?, context_epoch = ? WHERE topic_id = ?`,
+		cur.ChannelID, cur.ContextEpoch, cur.ID,
+	); err != nil {
+		return Topic{}, err
+	}
+	for _, q := range []string{
+		`UPDATE assistant_inbox SET channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_approvals SET channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_external_message_refs SET channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_timers SET channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_notify_jobs SET channel_id = ? WHERE topic_id = ?`,
+	} {
+		if _, err := tx.Exec(q, cur.ChannelID, cur.ID); err != nil {
+			return Topic{}, err
+		}
+	}
+	if err := migrateSandboxFilesTx(tx, oldChannel, cur.ChannelID, cur.ID, cur.ID); err != nil {
+		return Topic{}, err
+	}
+	if err := migrateTopicAliasesOnMoveTx(tx, cur, oldSlug, now); err != nil {
+		return Topic{}, err
+	}
+	if err := moveFrontierGrantChannelTx(tx, oldChannel, cur.ChannelID, cur.ContextEpoch, cur.ID); err != nil {
+		return Topic{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, oldChannel, cur.ID); err != nil {
+		return Topic{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Topic{}, err
+	}
+	return cur, nil
+}
+
+func migrateTopicAliasesOnMoveTx(tx *sql.Tx, dst Topic, oldSlug, now string) error {
+	aliases, err := readTopicAliasesTx(tx, dst.ID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_topic_aliases WHERE topic_id = ?`, dst.ID); err != nil {
+		return err
+	}
+	return rewriteTopicAliasesTx(tx, aliases, dst, oldSlug, now)
+}
+
+func moveFrontierGrantChannelTx(tx *sql.Tx, oldChannel, newChannel string, newEpoch int, topicID string) error {
+	var exp string
+	err := tx.QueryRow(`SELECT expires_at FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, oldChannel, topicID).Scan(&exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_frontier_grants WHERE channel_id = ? AND topic_id = ?`, newChannel, topicID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(
+		`UPDATE assistant_frontier_grants SET channel_id = ?, context_epoch = ? WHERE channel_id = ? AND topic_id = ?`,
+		newChannel, newEpoch, oldChannel, topicID,
+	)
+	return err
+}
+
+// DeleteEmptyTopic removes topicID when it has zero messages, approvals, timers, bindings, or active runs.
+func (s *Store) DeleteEmptyTopic(topicID string) (bool, error) {
+	cleanID := strings.TrimSpace(topicID)
+	if cleanID == "" || s == nil || s.db == nil {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM assistant_messages WHERE topic_id = ?`,
+		`SELECT COUNT(*) FROM assistant_approvals WHERE topic_id = ? AND status = 'pending'`,
+		`SELECT COUNT(*) FROM assistant_timers WHERE topic_id = ? AND enabled = 1`,
+		`SELECT COUNT(*) FROM assistant_topic_bindings WHERE topic_id = ?`,
+		`SELECT COUNT(*) FROM assistant_runs WHERE topic_id = ? AND status IN ('running', 'waiting_approval')`,
+	} {
+		var cnt int
+		if err := tx.QueryRow(q, cleanID).Scan(&cnt); err != nil {
+			return false, err
+		}
+		if cnt > 0 {
+			return false, nil
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_topic_aliases WHERE topic_id = ?`, cleanID); err != nil {
+		return false, err
+	}
+	res, err := tx.Exec(`DELETE FROM assistant_topics WHERE id = ?`, cleanID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// RetireTopicNotifyJobs marks active non-indefinite notify jobs bound to topicID as completed.
+func (s *Store) RetireTopicNotifyJobs(topicID, reason string) (int, error) {
+	cleanID := strings.TrimSpace(topicID)
+	if cleanID == "" || s == nil || s.db == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(
+		`UPDATE assistant_notify_jobs SET status = 'completed', status_reason = ?, updated_at = ?
+		 WHERE topic_id = ? AND status = 'active' AND indefinite = 0`,
+		strings.TrimSpace(reason), registry.NowISO(), cleanID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// FindTopicByRefAnyChannel resolves a topic by exact ID, slug, alias, or unambiguous slug prefix across all writable channels.
+func (s *Store) FindTopicByRefAnyChannel(ref string) (*Topic, error) {
+	clean := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "$"))
+	if clean == "" || s == nil || s.db == nil {
+		return nil, newErr("topic reference is required", http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if top, err := scanTopic(s.db.QueryRow(`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, clean)); err == nil {
+		return &top, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	all, err := s.listTopicsForAnyChannelLookup()
+	if err != nil {
+		return nil, err
+	}
+
+	lower := strings.ToLower(clean)
+	for i := range all {
+		if strings.EqualFold(all[i].Slug, lower) {
+			cp := all[i]
+			return &cp, nil
+		}
+	}
+
+	aliases := s.loadAliasesForAnyChannelLookup()
+	if matched := resolveTopicByTokenWithAliases(all, aliases, lower); matched != nil {
+		cp := *matched
+		return &cp, nil
+	}
+	return nil, newErr(fmt.Sprintf("topic %q not found", ref), http.StatusNotFound)
+}
+
+func (s *Store) listTopicsForAnyChannelLookup() ([]Topic, error) {
+	rows, err := s.db.Query(
+		`SELECT t.` + strings.ReplaceAll(topicSelectCols, ", ", ", t.") + `
+		 FROM assistant_topics t
+		 WHERE t.channel_id != 'events'
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		 ORDER BY CASE WHEN t.status = 'ongoing' THEN 0 ELSE 1 END, t.updated_at DESC, t.rowid DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var all []Topic
+	for rows.Next() {
+		t, sErr := scanTopic(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		all = append(all, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return all, nil
+}
+
+func (s *Store) loadAliasesForAnyChannelLookup() map[string]string {
+	aliasRows, err := s.db.Query(
+		`SELECT a.alias_slug, a.topic_id
+		 FROM assistant_topic_aliases a
+		 JOIN assistant_topics t ON t.id = a.topic_id
+		 WHERE t.channel_id != 'events'
+		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)`,
+	)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = aliasRows.Close() }()
+	aliases := make(map[string]string)
+	for aliasRows.Next() {
+		var slug, tid string
+		if aliasRows.Scan(&slug, &tid) == nil && slug != "" && tid != "" {
+			aliases[slug] = tid
+		}
+	}
+	if aliasRows.Err() != nil {
+		return nil
+	}
+	return aliases
+}
+
+// FindEmptyOrphanTopics returns unpinned ongoing topics created before olderThanISO with zero messages/approvals/timers/bindings.
+func (s *Store) FindEmptyOrphanTopics(olderThanISO string, limit int) ([]Topic, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
+		 FROM assistant_topics t
+		 WHERE EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		   AND t.channel_id != 'events'
+		   AND t.status = 'ongoing'
+		   AND t.pinned = 0
+		   AND t.created_at <= ?
+		   AND NOT EXISTS (SELECT 1 FROM assistant_messages m WHERE m.topic_id = t.id)
+		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
+		   AND NOT EXISTS (SELECT 1 FROM assistant_timers tm WHERE tm.topic_id = t.id AND tm.enabled = 1)
+		   AND NOT EXISTS (SELECT 1 FROM assistant_topic_bindings b WHERE b.topic_id = t.id)
+		 ORDER BY t.created_at ASC
+		 LIMIT ?`,
+		olderThanISO, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Topic
+	for rows.Next() {
+		t, sErr := scanTopic(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// FindStaleNeedsUserTopics returns unpinned ongoing topics with needs_user=1 idle since idleCutoffISO whose next check is due and without pending approvals.
+func (s *Store) FindStaleNeedsUserTopics(nowISO, idleCutoffISO string, limit int) ([]Topic, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
+		 FROM assistant_topics t
+		 WHERE EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
+		   AND t.channel_id != 'events'
+		   AND t.status = 'ongoing'
+		   AND t.pinned = 0
+		   AND t.needs_user = 1
+		   AND t.updated_at <= ?
+		   AND (t.next_archive_check_at = '' OR t.next_archive_check_at <= ?)
+		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
+		 ORDER BY t.updated_at ASC
+		 LIMIT ?`,
+		idleCutoffISO, nowISO, limit,
 	)
 	if err != nil {
 		return nil, err

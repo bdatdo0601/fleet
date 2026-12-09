@@ -242,6 +242,26 @@ func (e *Engine) loadLearnedStreamPrefs() string {
 	return trimmed
 }
 
+// recordTopicCurationFeedback records one-way topic curation signals (merge/reassign/archive_unused)
+// for future STREAM_PREFS.md distillation without emitting back into HandleBusEvent.
+func (e *Engine) recordTopicCurationFeedback(action, channelID, title, detail string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	cleanAct := strings.ToLower(strings.TrimSpace(action))
+	if cleanAct == "" {
+		return
+	}
+	fbAction := "escalate"
+	if cleanAct == "archive_unused" {
+		fbAction = "dismiss"
+	}
+	cleanCh := cmp.Or(strings.ToLower(strings.TrimSpace(channelID)), "general")
+	key := "topic_curation|" + cleanAct + "|channel:" + cleanCh
+	summary := strings.TrimSpace(fmt.Sprintf("%s %q: %s", cleanAct, truncateText(title, 60), truncateText(detail, 100)))
+	_ = e.store.RecordStreamFeedback(key, "topic_curation", "topic."+cleanAct, fbAction, cleanCh, summary, registry.NowISO())
+}
+
 // DistillStreamPreferences condenses accumulated user event feedback and reflections into _agent/memory/STREAM_PREFS.md.
 func (e *Engine) DistillStreamPreferences(ctx context.Context, now time.Time) (bool, error) {
 	if e == nil || e.store == nil || e.llm == nil {

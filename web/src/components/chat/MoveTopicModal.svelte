@@ -41,7 +41,9 @@
     {#snippet children(id)}
       <select {id} bind:value={selectedTopicId}>
         {#each choices as t (t.id)}
-          <option value={t.id}>{t.title} (${t.slug})</option>
+          <option value={t.id}>
+            {t.channel_id ? `[#${t.channel_id}] ` : ''}{t.title} (${t.slug})
+          </option>
         {/each}
       </select>
     {/snippet}

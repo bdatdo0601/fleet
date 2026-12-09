@@ -1077,10 +1077,19 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 	case "schedule.stream_learn":
 		_, _ = e.DistillStreamPreferences(ctx, now)
 		e.markEventsHandled(ev.ID)
+	case "schedule.topic_lifecycle":
+		e.handleScheduledTopicLifecycle(ctx, cfg, ev, now)
 	default:
 		return false
 	}
 	return true
+}
+
+func (e *Engine) handleScheduledTopicLifecycle(ctx context.Context, cfg Config, ev events.Event, now time.Time) {
+	e.spawnBG(ctx, 45*time.Second, func(tCtx context.Context) {
+		e.runTopicLifecyclePass(tCtx, cfg, now, false)
+	})
+	e.markEventsHandled(ev.ID)
 }
 
 func (e *Engine) handleScheduledSessionRuleCheck(ctx context.Context, job NotifyJob, ev events.Event, now time.Time) bool {

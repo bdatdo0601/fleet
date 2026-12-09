@@ -199,7 +199,7 @@ func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
 		}, nil
 	}
 	now := time.Now().UTC()
-	eng.maybeReconcileOpenOpsTopics(t.Context(), now)
+	_ = eng.reconcileOpenOpsTopicsForLifecycle(t.Context(), now, false)
 	gotLive2, _ := eng.store.GetTopic(topLive.ID)
 	if gotLive2.Status != TopicStatusDone || gotLive2.NeedsUser {
 		t.Fatalf("expected periodic ops reconcile to resolve closed session topic, got %+v", gotLive2)
@@ -237,7 +237,7 @@ func TestOpsReconcileSupportsWorkChannel(t *testing.T) {
 	})
 
 	// 1. Periodic sweep picks up #work waiting/session topics, not only #fleet-ops.
-	eng.maybeReconcileOpenOpsTopics(t.Context(), time.Now().UTC())
+	_ = eng.reconcileOpenOpsTopicsForLifecycle(t.Context(), time.Now().UTC(), false)
 	gotAgent, _ := eng.store.GetTopic(topAgent.ID)
 	if gotAgent.Status != TopicStatusDone || gotAgent.NeedsUser {
 		t.Fatalf("expected #work agent topic resolved by periodic sweep, got %+v", gotAgent)

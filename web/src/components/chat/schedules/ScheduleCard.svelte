@@ -174,7 +174,7 @@
     </button>
   {/if}
 
-  {#if item.kind === "timer" || onPrefillChat || ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) || (item.kind === "builtin" && onOpenSettings)}
+  {#if item.kind === "timer" || onPrefillChat || ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) || (item.kind === "builtin" && (onOpenSettings || (hasRunNow && item.id === "builtin:topic_lifecycle")))}
     <div class="flex flex-wrap items-center gap-[6px]">
       {#if item.kind === "timer"}
         <button
@@ -218,6 +218,17 @@
       {#if (item.kind === "notify_job" || item.kind === "event_rule") && onNavigate}
         <button type="button" class="btn btn-sm" onclick={() => onNavigate("#inbox")}>
           Inbox
+        </button>
+      {/if}
+
+      {#if item.kind === "builtin" && hasRunNow && item.id === "builtin:topic_lifecycle"}
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={isBusy}
+          onclick={onRunNow}
+        >
+          Run now
         </button>
       {/if}
 

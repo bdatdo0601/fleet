@@ -453,7 +453,7 @@ func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
 	_, _ = eng.store.CreateApproval(Approval{ChannelID: "general", TopicID: topC.ID, ToolName: "vault_write", Summary: "pending"})
 
 	// Run pass synchronously -> archives Topic A, leaves Topic B & C ongoing.
-	eng.runTopicAutoArchivePass(t.Context(), eng.Config(), time.Now().UTC())
+	eng.runTopicLifecyclePass(t.Context(), eng.Config(), time.Now().UTC(), false)
 	// Wait briefly for async topic observer flush.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -485,7 +485,7 @@ func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
 	archiveDecision.Store(0.20)
 	topD, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic D Active", Slug: "topic-d", UpdatedAt: oldISO})
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topD.ID)
-	eng.runTopicAutoArchivePass(t.Context(), eng.Config(), time.Now().UTC())
+	eng.runTopicLifecyclePass(t.Context(), eng.Config(), time.Now().UTC(), false)
 	gotD, _ := eng.store.GetTopic(topD.ID)
 	if gotD.Status != TopicStatusOngoing || gotD.ArchiveCheckCount != 1 || gotD.NextArchiveCheckAt == "" {
 		t.Fatalf("expected Topic D kept open with backoff, got %+v", gotD)
@@ -824,9 +824,9 @@ func TestMergeTopicsTransactionalAndSlugAlias(t *testing.T) {
 		ExpiresAt: time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339),
 	})
 
-	merged, err := eng.MergeChannelTopics(t.Context(), topA.ID, topB.ID)
+	merged, _, err := eng.MergeTopicsBatch(t.Context(), []string{topA.ID}, topB.ID, "")
 	if err != nil {
-		t.Fatalf("MergeChannelTopics failed: %v", err)
+		t.Fatalf("MergeTopicsBatch failed: %v", err)
 	}
 	if !merged.Pinned || merged.ID != topB.ID {
 		t.Fatalf("expected pinned preserved on target %s, got %+v", topB.ID, merged)
@@ -1128,10 +1128,10 @@ func TestTopicAutoArchiveResolvesOPRefKeyAndClosesBriefingTopics(t *testing.T) {
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, briefTop.ID)
 
 	// Pass raw e.Config() (APIKey=="", APIKeyOPRef set) just like runTick does in production.
-	eng.runTopicAutoArchivePass(t.Context(), eng.Config(), time.Now().UTC())
+	eng.runTopicLifecyclePass(t.Context(), eng.Config(), time.Now().UTC(), false)
 
 	if decisionHits.Load() == 0 {
-		t.Fatal("expected runTopicAutoArchivePass to resolve APIKeyOPRef and call Decisions API")
+		t.Fatal("expected runTopicLifecyclePass to resolve APIKeyOPRef and call Decisions API")
 	}
 	gotGen, _ := eng.store.GetTopic(genTop.ID)
 	gotBrief, _ := eng.store.GetTopic(briefTop.ID)
@@ -1392,5 +1392,130 @@ func TestListAllTopicsAcrossChannels(t *testing.T) {
 	}
 	if seen[eventsTop.ID] {
 		t.Fatalf("expected #events topic %s excluded from ListAllTopics", eventsTop.ID)
+	}
+}
+
+func TestCrossChannelMergeBatchMoveAndNotifyJobSync(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	_, _ = eng.store.UpsertChannel("work", "#work", "Work", "")
+	srcGen, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "General Alert", Slug: "gen-alert"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcWork, err := eng.store.CreateTopic(Topic{ChannelID: "work", ContextEpoch: 1, Title: "Work Alert", Slug: "work-alert"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstWork, err := eng.store.CreateTopic(Topic{ChannelID: "work", ContextEpoch: 1, Title: "Incident Hub", Slug: "incident-hub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mGen, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: srcGen.ID, Role: "user", Content: "CI broken on general"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "work", ContextEpoch: 1, TopicID: srcWork.ID, Role: "user", Content: "CI broken on work"})
+	ev1, _, _ := eng.store.EnqueueInboxTopic("general", srcGen.ID, "chat", "dedupe-run-1", map[string]any{"content": "x"}, "")
+	run1, _, err := eng.store.CreateOrResumeRun(ev1.ID, "general", srcGen.ID, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.store.FinishRun(run1.ID, RunStatusCompleted)
+
+	if _, err := eng.UpsertTimer(Timer{
+		ID: "tmr-src-gen", ChannelID: "general", TopicID: srcGen.ID,
+		Name: "Check CI", Prompt: "Check CI", ScheduleKind: "interval", IntervalSeconds: 300, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	njFinite, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Finite Job", Description: "Watch CI", Mode: NotifyJobModeEvent, ChannelID: "general", TopicID: srcGen.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	njIndef, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Indefinite Job", Description: "Always watch", Mode: NotifyJobModeEvent, ChannelID: "work", TopicID: dstWork.ID, Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.store.UpsertAuthGrant(AuthGrant{
+		ChannelID: "general", TopicID: srcGen.ID, Domain: "vault", ContextEpoch: 1, Mode: AuthGrantModeTopic,
+	})
+	_, _ = eng.store.db.Exec(
+		`INSERT INTO assistant_sandbox_files(channel_id, rel_path, topic_id, source, file_id, label, updated_at) VALUES ('general', 'shared.txt', ?, 'upload', 'f1', 'shared', ?)`,
+		srcGen.ID, registry.NowISO(),
+	)
+	_, _ = eng.store.db.Exec(
+		`INSERT INTO assistant_sandbox_files(channel_id, rel_path, topic_id, source, file_id, label, updated_at) VALUES ('work', 'shared.txt', ?, 'upload', 'f2', 'existing', ?)`,
+		dstWork.ID, registry.NowISO(),
+	)
+
+	merged, mergedSources, err := eng.MergeTopicsBatch(t.Context(), []string{srcGen.ID, srcWork.ID}, dstWork.ID, "All Alerts Unified")
+	if err != nil {
+		t.Fatalf("MergeTopicsBatch failed: %v", err)
+	}
+	if len(mergedSources) != 2 || merged.ChannelID != "work" || merged.Title != "All Alerts Unified" {
+		t.Fatalf("unexpected merged topic: %+v sources=%d", merged, len(mergedSources))
+	}
+
+	gotMsg, _ := eng.store.GetMessageByID(mGen.ID)
+	if gotMsg.TopicID != dstWork.ID || gotMsg.ChannelID != "work" {
+		t.Fatalf("expected cross-channel message moved to work/%s, got %+v", dstWork.ID, gotMsg)
+	}
+	var runCh, runTop string
+	if qErr := eng.store.db.QueryRow(`SELECT channel_id, topic_id FROM assistant_runs WHERE id = ?`, run1.ID).Scan(&runCh, &runTop); qErr != nil || runTop != dstWork.ID || runCh != "work" {
+		t.Fatalf("expected run moved to work/%s, got %s/%s err=%v", dstWork.ID, runCh, runTop, qErr)
+	}
+	gotJob, _ := eng.store.GetNotifyJob(njFinite.ID)
+	if gotJob.TopicID != dstWork.ID || gotJob.ChannelID != "work" {
+		t.Fatalf("expected notify job moved to work/%s, got %+v", dstWork.ID, gotJob)
+	}
+	if activeAuth, _, _ := eng.store.GetActiveAuthGrant("work", dstWork.ID, "vault", 1, time.Now().UTC()); activeAuth != nil {
+		t.Fatalf("expected source auth grant NOT widened onto target topic, got %+v", activeAuth)
+	}
+	if resolved, rErr := eng.store.FindTopicByRefAnyChannel("$gen-alert"); rErr != nil || resolved.ID != dstWork.ID {
+		t.Fatalf("expected alias $gen-alert to resolve to %s, got %+v err=%v", dstWork.ID, resolved, rErr)
+	}
+
+	// Verify merge receipt widget message appended.
+	dstMsgs, _ := eng.store.ListMessagesByTopic("work", dstWork.ID, 20)
+	hasReceipt := false
+	for _, m := range dstMsgs {
+		if m.Source == "topic_merge" && len(m.Widgets) > 0 && m.Widgets[0].Kind == "topic_merge" {
+			hasReceipt = true
+		}
+	}
+	if !hasReceipt {
+		t.Fatalf("expected topic_merge receipt message in dst topic, got %+v", dstMsgs)
+	}
+
+	// Move topic across channels to #general.
+	moved, err := eng.MoveTopicToChannel(t.Context(), dstWork.ID, "general")
+	if err != nil {
+		t.Fatalf("MoveTopicToChannel failed: %v", err)
+	}
+	if moved.ChannelID != "general" {
+		t.Fatalf("expected moved channel=general, got %+v", moved)
+	}
+	gotJobAfterMove, _ := eng.store.GetNotifyJob(njFinite.ID)
+	if gotJobAfterMove.ChannelID != "general" {
+		t.Fatalf("expected notify job channel moved to general, got %+v", gotJobAfterMove)
+	}
+
+	// Closing topic retires non-indefinite notify job while preserving indefinite=true job.
+	done := TopicStatusDone
+	if _, err := eng.UpdateChannelTopic(t.Context(), dstWork.ID, TopicPatch{Status: &done}); err != nil {
+		t.Fatalf("UpdateChannelTopic(done) failed: %v", err)
+	}
+	retiredJob, _ := eng.store.GetNotifyJob(njFinite.ID)
+	keptJob, _ := eng.store.GetNotifyJob(njIndef.ID)
+	if retiredJob.Status != NotifyJobStatusCompleted || keptJob.Status != NotifyJobStatusActive {
+		t.Fatalf("expected finite job completed and indefinite job active, got finite=%s indef=%s", retiredJob.Status, keptJob.Status)
 	}
 }

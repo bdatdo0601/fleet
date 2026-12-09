@@ -19,8 +19,12 @@
     sessionsCount: number;
     effectiveJobsCount: number;
     sessionsSpawnOpen: boolean;
+    selectMode?: boolean;
+    tidying?: boolean;
     onSelectTab: (tab: string) => void;
     onCreateTopic?: () => void;
+    onToggleSelectMode?: () => void;
+    onTidyTopics?: () => void;
     onToggleSpawnSession?: () => void;
     onRefreshSessions?: () => void;
     onCreateJobClick: () => void;
@@ -45,8 +49,12 @@
     sessionsCount,
     effectiveJobsCount,
     sessionsSpawnOpen,
+    selectMode = false,
+    tidying = false,
     onSelectTab,
     onCreateTopic,
+    onToggleSelectMode,
+    onTidyTopics,
     onToggleSpawnSession,
     onRefreshSessions,
     onCreateJobClick,
@@ -184,6 +192,28 @@
   {/if}
 
   <div class="flex flex-wrap items-center gap-1 flex-none">
+    {#if onTopics && onToggleSelectMode}
+      <button
+        type="button"
+        class={`btn btn-sm${selectMode ? " border-accent text-accent-text bg-accent-soft" : ""}`}
+        aria-pressed={selectMode ? "true" : "false"}
+        title="Select multiple topics to merge or archive"
+        onclick={onToggleSelectMode}
+      >
+        {selectMode ? "Done" : "Select"}
+      </button>
+    {/if}
+    {#if onTopics && onTidyTopics}
+      <button
+        type="button"
+        class="btn btn-sm"
+        disabled={tidying}
+        title="Reconcile, merge duplicates, and archive stale topics"
+        onclick={onTidyTopics}
+      >
+        {tidying ? "Tidying…" : "Tidy"}
+      </button>
+    {/if}
     <button
       type="button"
       class={onTopics ? "btn btn-sm" : "hidden"}

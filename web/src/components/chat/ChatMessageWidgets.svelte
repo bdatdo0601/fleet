@@ -220,6 +220,21 @@
         </button>
       {/each}
     </div>
+  {:else if kind === 'topic_merge' && dataObj && isJsonArray(dataObj.sources) && dataObj.sources.length > 0}
+    {@const sources = dataObj.sources.filter((s): s is JsonObject => isJsonObject(s))}
+    <div class="flex flex-wrap items-center gap-[6px] mt-[6px] pt-[6px] border-t border-dashed border-border text-xs">
+      <span class="text-text-soft group-data-[role=user]/msg:text-bubble-user-muted">
+        Merged {sources.length} topic{sources.length === 1 ? '' : 's'}:
+      </span>
+      {#each sources as src}
+        {@const slug = getStringProp(src, 'slug')}
+        {@const ch = getStringProp(src, 'channel_id')}
+        {@const titleText = getStringProp(src, 'title')}
+        <span class="inline-flex items-center gap-1 px-2 py-[1px] rounded-full border border-border bg-surface text-text-muted font-mono text-[11px]">
+          {#if ch}<span>#{ch}/</span>{/if}${slug || titleText}
+        </span>
+      {/each}
+    </div>
   {:else if kind === 'mcp_oauth' && dataObj}
     <ChatMCPOAuthCard
       data={decodeMCPOAuthData(dataObj)}

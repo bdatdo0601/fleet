@@ -977,4 +977,161 @@ describe('ChatView integration', () => {
       expect(mockScrollTop).toBe(2050);
     });
   });
+
+  it('supports Select mode cross-channel batch merge, Tidy button, MoveTopicModal cross-channel choices, and builtin:topic_lifecycle Run now', async () => {
+    const crossTopics = [
+      {
+        id: 'top-gen-1',
+        channel_id: 'general',
+        slug: 'gen-alert',
+        title: 'General Alert',
+        status: 'ongoing',
+        attention_state: 'open',
+        updated_at: new Date().toISOString(),
+      },
+      {
+        id: 'top-work-1',
+        channel_id: 'work',
+        slug: 'work-alert',
+        title: 'Work Alert',
+        status: 'ongoing',
+        attention_state: 'needs_user',
+        updated_at: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({
+          channels: [
+            { id: 'general', title: 'General', model: 'google/gemini-4-neon' },
+            { id: 'work', title: 'Work' },
+          ],
+        })
+      ),
+      http.get('/v1/assistant/status', () =>
+        HttpResponse.json({
+          config: { configured: true, sandbox: { enabled: true } },
+        })
+      ),
+      http.get('/v1/assistant/messages', () =>
+        HttpResponse.json({
+          channel: 'general',
+          messages: [
+            {
+              id: 701,
+              role: 'user',
+              content: 'Alert message to move',
+              channel_id: 'general',
+              topic_id: 'top-gen-1',
+              created_at: new Date().toISOString(),
+            },
+          ],
+          topics: [crossTopics[0]],
+          has_more: false,
+        })
+      ),
+      http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: crossTopics })),
+      http.get('/v1/assistant/schedules', () =>
+        HttpResponse.json({
+          timers: [],
+          notify_jobs: [],
+          event_rules: [],
+          watches: [],
+          builtin: [
+            {
+              id: 'builtin:topic_lifecycle',
+              kind: 'topic_lifecycle',
+              name: 'Topic Lifecycle',
+              description: 'Reconciles and tidies topics',
+              schedule_label: 'Every 2m',
+              interval_seconds: 120,
+              channel_id: 'general',
+              enabled: true,
+              last_run_at: new Date().toISOString(),
+              next_run_at: new Date(Date.now() + 120_000).toISOString(),
+              settings_tab: 'general',
+            },
+          ],
+        })
+      )
+    );
+
+    await renderChatShell();
+    await screen.findByText('Alert message to move');
+
+    await fireEvent.click(screen.getByTitle(/General Alert \(\$gen-alert\)/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Move to another topic…' }));
+    await screen.findByText('Move Message to Topic');
+    expect(screen.getByRole('option', { name: /\[#work\] Work Alert/ })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Topics and Sessions drawer' }));
+    await screen.findAllByText('General Alert');
+    await screen.findByText('Work Alert');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Select General Alert' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Select Work Alert' }));
+
+    const mergePromise = mockPostJson('/v1/assistant/topics/merge', {
+      topic: { ...crossTopics[0], title: 'Unified Alerts' },
+      merged_count: 1,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Merge (2)' }));
+
+    const mergePanel = screen.getByText('Merge 2 topics into:').parentElement;
+    expect(mergePanel).toBeTruthy();
+
+    if (!mergePanel) {
+      throw new Error('missing merge panel');
+    }
+
+    await fireEvent.click(within(mergePanel).getByRole('button', { name: /General Alert/ }));
+    await fireEvent.input(screen.getByLabelText('Merged topic title'), {
+      target: { value: 'Unified Alerts' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Confirm Merge' }));
+
+    const mergeReq = await mergePromise;
+    expect(mergeReq.target_topic_id).toBe('top-gen-1');
+    expect(mergeReq.source_topic_ids).toEqual(['top-work-1']);
+    expect(mergeReq.title).toBe('Unified Alerts');
+
+    const tidyPromise = mockPostJson('/v1/assistant/topics/tidy', {
+      ok: true,
+      report: {
+        trigger: 'manual',
+        reconciled: 1,
+        orphans_pruned: 0,
+        archived: 1,
+        decayed: 0,
+        merged: 1,
+        ran_at: new Date().toISOString(),
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Tidy' }));
+    await tidyPromise;
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Jobs/i }));
+    await screen.findByText('Topic Lifecycle');
+
+    const runNowPromise = mockPostJson('/v1/assistant/topics/tidy', {
+      ok: true,
+      report: {
+        trigger: 'manual',
+        reconciled: 0,
+        orphans_pruned: 0,
+        archived: 0,
+        decayed: 0,
+        merged: 0,
+        ran_at: new Date().toISOString(),
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Run now' }));
+    await runNowPromise;
+  });
 });

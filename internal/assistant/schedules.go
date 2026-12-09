@@ -178,6 +178,10 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 		}
 	}
 
+	if sched := e.buildTopicLifecycleSchedule(cfg, now); sched != nil {
+		out = append(out, *sched)
+	}
+
 	for _, ps := range cfg.Events.Inbox.PullSources {
 		if ps.Enabled != nil && !*ps.Enabled {
 			continue
@@ -222,6 +226,40 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 	}
 
 	return out
+}
+
+func (e *Engine) buildTopicLifecycleSchedule(cfg Config, now time.Time) *BuiltinSchedule {
+	tcfg := normalizeTopicsConfig(cfg.Topics)
+	if tcfg.AutoArchiveMinutes == nil || *tcfg.AutoArchiveMinutes <= 0 {
+		return nil
+	}
+	lastRun := ""
+	nextRun := formatTimerUTC(now.Add(2 * time.Minute))
+	if e.store != nil {
+		if rawLast, _, _ := e.store.GetMeta(metaKeyTopicLifecycleLastRun); rawLast != "" {
+			if parsed, pErr := time.Parse(time.RFC3339, rawLast); pErr == nil {
+				lastRun = formatTimerUTC(parsed.UTC())
+				nextAt := parsed.UTC().Add(2 * time.Minute)
+				if nextAt.Before(now) {
+					nextAt = now.Add(2 * time.Minute)
+				}
+				nextRun = formatTimerUTC(nextAt)
+			}
+		}
+	}
+	return &BuiltinSchedule{
+		ID:              "builtin:topic_lifecycle",
+		Kind:            "topic_lifecycle",
+		Name:            "Topic Lifecycle",
+		Description:     "Reconciles resolved Slack/ops topics, archives idle threads, decays stale needs_user topics, and consolidates duplicates.",
+		ScheduleLabel:   "Every 2m",
+		IntervalSeconds: 120,
+		ChannelID:       "general",
+		Enabled:         true,
+		LastRunAt:       lastRun,
+		NextRunAt:       nextRun,
+		SettingsTab:     "general",
+	}
 }
 
 // ListSchedules returns all scheduled timers, scheduled/hybrid notify jobs, and built-in automations.
