@@ -1,6 +1,7 @@
 import { api, badge, clear, closeModal, el, field, openModal, toast } from "./lib.js";
 import { startMCPOAuth, subscribeMCPOAuthDone } from "./chat_oauth.js";
 import { openAssistantPermissionsModal } from "./chat_permissions.js";
+import { describeCronExpr, formatNextRun, openTimerModal } from "./chat_schedules.js";
 
 function makeFeatureCard(title, subtitle, checkbox, bodyChildren, extraClass = "") {
   const statusBadge = badge(checkbox.checked ? "On" : "Off", checkbox.checked ? "ok" : "neutral");
@@ -916,26 +917,40 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
       if (t.enabled === false) {
         meta.push(badge("done", "neutral"));
       }
-      meta.push(el("span", { className: "small muted", text: `next ${t.next_run_at || "-"}` }));
+      if (t.schedule_kind === "cron" && t.cron_expr) {
+        meta.push(el("span", { className: "small muted", text: describeCronExpr(t.cron_expr) }));
+      }
+      const nextInfo = t.enabled !== false && t.next_run_at ? formatNextRun(t.next_run_at) : null;
+      meta.push(el("span", { className: "small muted", text: nextInfo ? `next ${nextInfo.primary}` : `next ${t.next_run_at || "-"}` }));
       timersListEl.appendChild(
         el(
           "div",
           { className: "gen-mini-row" },
           el("div", { className: "actions-row" }, ...meta),
-          el("button", {
-            type: "button",
-            className: "btn btn-sm btn-danger",
-            text: "Delete",
-            onclick: async () => {
-              try {
-                await api("DELETE", `/v1/assistant/timers/${encodeURIComponent(t.id)}`);
-                toast(`Deleted timer ${t.name}`, "ok");
-                await reloadTimers();
-              } catch (err) {
-                toast(err.message, "error");
-              }
-            },
-          }),
+          el(
+            "div",
+            { className: "actions-row" },
+            el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              text: "Edit",
+              onclick: () => openTimerModal({ timer: t, defaultChannel: t.channel_id || "briefing", onSaved: reloadTimers }),
+            }),
+            el("button", {
+              type: "button",
+              className: "btn btn-sm btn-danger",
+              text: "Delete",
+              onclick: async () => {
+                try {
+                  await api("DELETE", `/v1/assistant/timers/${encodeURIComponent(t.id)}`);
+                  toast(`Deleted timer ${t.name}`, "ok");
+                  await reloadTimers();
+                } catch (err) {
+                  toast(err.message, "error");
+                }
+              },
+            }),
+          ),
         ),
       );
     }
@@ -961,26 +976,36 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
         "div",
         { className: "card-header m-0" },
         timersHeading,
-        el("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "+ Weekday Morning Briefing (8am)",
-          onclick: async () => {
-            try {
-              await api("POST", "/v1/assistant/timers", {
-                channel_id: "briefing",
-                name: "morning-briefing",
-                schedule_kind: "cron",
-                cron_expr: "0 8 * * 1-5",
-                prompt: "Morning briefing: check waiting Fleet agents, unread Slack channels, and today's calendar/vault tasks, then send a concise summary.",
-              });
-              toast("Added 8:00 AM weekday briefing timer", "ok");
-              await reloadTimers();
-            } catch (err) {
-              toast(err.message, "error");
-            }
-          },
-        }),
+        el(
+          "div",
+          { className: "actions-row" },
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-primary",
+            text: "+ New Timer",
+            onclick: () => openTimerModal({ defaultChannel: "briefing", onSaved: reloadTimers }),
+          }),
+          el("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "+ Weekday Morning Briefing (8am)",
+            onclick: async () => {
+              try {
+                await api("POST", "/v1/assistant/timers", {
+                  channel_id: "briefing",
+                  name: "morning-briefing",
+                  schedule_kind: "cron",
+                  cron_expr: "0 8 * * 1-5",
+                  prompt: "Morning briefing: check waiting Fleet agents, unread Slack channels, and today's calendar/vault tasks, then send a concise summary.",
+                });
+                toast("Added 8:00 AM weekday briefing timer", "ok");
+                await reloadTimers();
+              } catch (err) {
+                toast(err.message, "error");
+              }
+            },
+          }),
+        ),
       ),
       timersListEl,
     ),

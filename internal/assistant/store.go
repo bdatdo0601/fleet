@@ -1489,16 +1489,20 @@ func (s *Store) DisableTimer(id string) error {
 	return err
 }
 
-// DeleteTimersForTopic removes all timers bound to a topic.
-func (s *Store) DeleteTimersForTopic(topicID string) error {
+// DeleteTimersForTopic removes all timers bound to a topic and returns the deleted row count.
+func (s *Store) DeleteTimersForTopic(topicID string) (int64, error) {
 	cleanID := strings.TrimSpace(topicID)
 	if cleanID == "" {
-		return nil
+		return 0, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM assistant_timers WHERE topic_id = ?`, cleanID)
-	return err
+	res, err := s.db.Exec(`DELETE FROM assistant_timers WHERE topic_id = ?`, cleanID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // ActiveTimersByTopic returns counts of enabled timers grouped by topic_id for channelID.
@@ -1554,6 +1558,35 @@ func (s *Store) MarkTimerRun(t Timer, now time.Time) error {
 		enabled, nextCount, nowISO, nextRun, nowISO, t.ID,
 	)
 	return err
+}
+
+// UpdateTimer persists mutable fields on an existing timer, returning 404 if not found.
+func (s *Store) UpdateTimer(t Timer) (Timer, error) {
+	t.UpdatedAt = registry.NowISO()
+	en := 0
+	if t.Enabled {
+		en = 1
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(
+		`UPDATE assistant_timers SET
+			channel_id = ?, topic_id = ?, name = ?, prompt = ?, model = ?,
+			schedule_kind = ?, fire_at = ?, interval_seconds = ?, cron_expr = ?,
+			max_runs = ?, expires_at = ?, enabled = ?, next_run_at = ?, updated_at = ?
+		 WHERE id = ?`,
+		t.ChannelID, t.TopicID, t.Name, t.Prompt, t.Model,
+		t.ScheduleKind, t.FireAt, t.IntervalSeconds, t.CronExpr,
+		t.MaxRuns, t.ExpiresAt, en, t.NextRunAt, t.UpdatedAt,
+		t.ID,
+	)
+	if err != nil {
+		return Timer{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Timer{}, newErr(fmt.Sprintf("timer %q not found", t.ID), http.StatusNotFound)
+	}
+	return t, nil
 }
 
 // DeleteTimer removes a timer by ID.

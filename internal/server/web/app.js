@@ -480,6 +480,8 @@ const SSE_EVENT_TYPES = [
   "config_updated",
   "location_updated",
   "grant_updated",
+  "timers_updated",
+  "notify_jobs_updated",
   "outbox",
   "event_routed",
   "attention_updated",
@@ -751,7 +753,7 @@ function ensureAssistantSSE() {
           renderTopbar(state.overview, state.route);
         }
         scheduleOverviewBadgeRefresh();
-      } else if (evType === "topics_updated" || evType === "attention_updated" || evType === "channel_reset") {
+      } else if (evType === "topics_updated" || evType === "attention_updated" || evType === "channel_reset" || evType === "timers_updated" || evType === "notify_jobs_updated") {
         scheduleOverviewBadgeRefresh();
       }
       dispatchSSE(evType, payload);

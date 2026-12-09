@@ -1836,6 +1836,12 @@ func (e *Engine) UpsertTimer(t Timer) (Timer, error) {
 	if err != nil {
 		return Timer{}, err
 	}
+	e.publishEvent(StreamEvent{
+		Type:      "timers_updated",
+		ChannelID: saved.ChannelID,
+		TopicID:   saved.TopicID,
+		Data:      map[string]any{"action": "upserted", "id": saved.ID},
+	})
 	if saved.TopicID != "" {
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: saved.ChannelID, TopicID: saved.TopicID})
 	}
@@ -1844,12 +1850,24 @@ func (e *Engine) UpsertTimer(t Timer) (Timer, error) {
 
 // DeleteTimer removes a scheduled timer by ID and updates any bound topic.
 func (e *Engine) DeleteTimer(id string) error {
-	tmr, _ := e.store.GetTimer(id)
-	if err := e.store.DeleteTimer(id); err != nil {
+	cleanID := strings.TrimSpace(id)
+	tmr, _ := e.store.GetTimer(cleanID)
+	if err := e.store.DeleteTimer(cleanID); err != nil {
 		return err
 	}
-	if tmr != nil && tmr.TopicID != "" {
-		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: tmr.ChannelID, TopicID: tmr.TopicID})
+	chID, topID := "", ""
+	if tmr != nil {
+		chID = tmr.ChannelID
+		topID = tmr.TopicID
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "timers_updated",
+		ChannelID: chID,
+		TopicID:   topID,
+		Data:      map[string]any{"action": "deleted", "id": cleanID},
+	})
+	if topID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: topID})
 	}
 	return nil
 }
@@ -1908,6 +1926,12 @@ func (e *Engine) dispatchDueTimers(now time.Time) {
 	for _, t := range due {
 		if (t.ExpiresAt != "" && nowISO > t.ExpiresAt) || (t.MaxRuns > 0 && t.RunCount >= t.MaxRuns) {
 			_ = e.store.DisableTimer(t.ID)
+			e.publishEvent(StreamEvent{
+				Type:      "timers_updated",
+				ChannelID: t.ChannelID,
+				TopicID:   t.TopicID,
+				Data:      map[string]any{"action": "disabled", "id": t.ID},
+			})
 			if t.TopicID != "" {
 				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
 			}
@@ -1915,6 +1939,12 @@ func (e *Engine) dispatchDueTimers(now time.Time) {
 		}
 		if !e.timerTopicValid(t) {
 			_ = e.store.DisableTimer(t.ID)
+			e.publishEvent(StreamEvent{
+				Type:      "timers_updated",
+				ChannelID: t.ChannelID,
+				TopicID:   t.TopicID,
+				Data:      map[string]any{"action": "disabled", "id": t.ID},
+			})
 			continue
 		}
 		_, keepGoing := nextTimerRunAfter(t, now)
@@ -1927,6 +1957,12 @@ func (e *Engine) dispatchDueTimers(now time.Time) {
 		}
 		if _, ins, qErr := e.store.EnqueueInboxTopic(t.ChannelID, t.TopicID, "timer", dedupe, payload, t.Model); qErr == nil && ins {
 			e.warnErr("mark timer run failed", e.store.MarkTimerRun(t, now), "timer_id", t.ID)
+			e.publishEvent(StreamEvent{
+				Type:      "timers_updated",
+				ChannelID: t.ChannelID,
+				TopicID:   t.TopicID,
+				Data:      map[string]any{"action": "ran", "id": t.ID},
+			})
 			if t.TopicID != "" && finalRun {
 				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
 			}

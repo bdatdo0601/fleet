@@ -1684,6 +1684,76 @@ func TestAssistantNotifyJobsHTTPRoutes(t *testing.T) {
 	}
 }
 
+func TestAssistantSchedulesAndTimerPatchHTTPRoutes(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// 1. Create a cron timer and a scheduled notify job.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/timers", http.MethodPost,
+		`{"channel_id":"briefing","name":"weekly-brag","prompt":"Draft weekly brag","schedule_kind":"cron","cron_expr":"0 16 * * 5"}`,
+		nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/timers expected 200, got %d (%s)", st, string(body))
+	}
+	var tmrResp struct {
+		Timer assistant.Timer `json:"timer"`
+	}
+	if err := json.Unmarshal(body, &tmrResp); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/notify-jobs", http.MethodPost,
+		`{"title":"Stale PR check","description":"Check open PRs","mode":"schedule","interval_minutes":60}`,
+		nil, "")
+	if st != http.StatusCreated {
+		t.Fatalf("POST /v1/assistant/notify-jobs expected 201, got %d (%s)", st, string(body))
+	}
+
+	// 2. GET /v1/assistant/schedules aggregates timers + scheduled notify jobs + builtin.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/schedules?include_inactive=1", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/assistant/schedules expected 200, got %d (%s)", st, string(body))
+	}
+	var sv assistant.SchedulesView
+	if err := json.Unmarshal(body, &sv); err != nil {
+		t.Fatal(err)
+	}
+	if len(sv.Timers) != 1 || sv.Timers[0].ID != tmrResp.Timer.ID || len(sv.NotifyJobs) != 1 {
+		t.Fatalf("unexpected schedules view: %+v", sv)
+	}
+	if sv.Counts.ActiveTimers != 1 || sv.Counts.ActiveNotifyJobs != 1 {
+		t.Fatalf("unexpected schedules counts: %+v", sv.Counts)
+	}
+
+	// 3. PATCH /v1/assistant/timers/{id} pauses and updates prompt.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/timers/"+tmrResp.Timer.ID, http.MethodPatch,
+		`{"enabled":false,"prompt":"Updated brag prompt"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"enabled":false`) || !strings.Contains(string(body), `"Updated brag prompt"`) {
+		t.Fatalf("PATCH /v1/assistant/timers/{id} unexpected: %d %s", st, string(body))
+	}
+
+	// 4. GET /v1/overview includes active_schedules.
+	st, _, body = doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"active_schedules"`) {
+		t.Fatalf("GET /v1/overview expected active_schedules, got %d %s", st, string(body))
+	}
+
+	// 5. Managed device gets 403 on schedule and timer patch routes.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/assistant/schedules"},
+		{http.MethodPatch, "/v1/assistant/timers/" + tmrResp.Timer.ID},
+	} {
+		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, `{}`, nil, "")
+		if st != http.StatusForbidden {
+			t.Fatalf("managed %s %s expected 403, got %d", tc.method, tc.path, st)
+		}
+	}
+}
+
 func TestAssistantTopicModelHTTPPersistence(t *testing.T) {
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	cfg := assistant.DefaultConfig()

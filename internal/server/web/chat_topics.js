@@ -37,7 +37,7 @@ export function loadChatDrawerPrefs(
   let open = false;
   if (storage && typeof storage.getItem === "function") {
     const rawTab = String(storage.getItem(CHAT_DRAWER_TAB_STORAGE_KEY) || "").trim().toLowerCase();
-    if (rawTab === "sessions" || rawTab === "topics") {
+    if (rawTab === "sessions" || rawTab === "topics" || rawTab === "jobs") {
       tab = rawTab;
     }
     const rawOpen = String(storage.getItem(CHAT_DRAWER_OPEN_STORAGE_KEY) || "").trim();
@@ -60,10 +60,11 @@ export function saveChatDrawerOpen(open, storage = defaultTopicStorage()) {
 }
 
 /**
- * Persist unified drawer active tab ("topics" | "sessions").
+ * Persist unified drawer active tab ("topics" | "sessions" | "jobs").
  */
 export function saveChatDrawerTab(tab, storage = defaultTopicStorage()) {
-  const norm = String(tab || "").trim().toLowerCase() === "sessions" ? "sessions" : "topics";
+  const raw = String(tab || "").trim().toLowerCase();
+  const norm = raw === "sessions" ? "sessions" : raw === "jobs" ? "jobs" : "topics";
   if (storage && typeof storage.setItem === "function") {
     storage.setItem(CHAT_DRAWER_TAB_STORAGE_KEY, norm);
   }
@@ -471,6 +472,7 @@ export function createTopicsDrawer({
   onRenameTopic,
   onClose,
   sessionsPane = null,
+  schedulesPane = null,
   initialTab = "topics",
   hideTopicsTab = false,
   onTabChange = null,
@@ -487,7 +489,21 @@ export function createTopicsDrawer({
   let renameTopicID = "";
   let draggingTopicID = "";
   let sessionsBadge = { count: 0, tone: "none" };
-  let activeTab = sessionsPane && (hideTopicsTab || initialTab === "sessions") ? "sessions" : "topics";
+  let schedulesBadge = { count: 0 };
+  const resolveInitTab = () => {
+    const raw = String(initialTab || "").trim().toLowerCase();
+    if (raw === "jobs" && schedulesPane) {
+      return "jobs";
+    }
+    if (raw === "sessions" && sessionsPane) {
+      return "sessions";
+    }
+    if (hideTopicsTab) {
+      return sessionsPane ? "sessions" : schedulesPane ? "jobs" : "topics";
+    }
+    return "topics";
+  };
+  let activeTab = resolveInitTab();
 
   const channelChipsEl = el("div", { className: "chips-row topics-channel-chips hidden" });
   const searchIn = el("input", {
@@ -526,17 +542,35 @@ export function createTopicsDrawer({
     "aria-label": "Refresh agent sessions",
     onclick: () => sessionsPane && sessionsPane.onRefresh && sessionsPane.onRefresh(),
   });
+  const newScheduleBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm hidden",
+    text: "+ New",
+    title: "Create a new scheduled timer",
+    onclick: () => schedulesPane && schedulesPane.onOpenCreate && schedulesPane.onOpenCreate(),
+  });
+  const refreshSchedulesBtn = el("button", {
+    type: "button",
+    className: "btn btn-sm hidden",
+    text: "↻",
+    title: "Refresh scheduled jobs",
+    "aria-label": "Refresh scheduled jobs",
+    onclick: () => schedulesPane && schedulesPane.onRefresh && schedulesPane.onRefresh(),
+  });
 
   const topicsTabDot = el("span", { className: "topic-dot topic-dot-open hidden" });
   const topicsTabCount = el("span", { className: "drawer-tab-count hidden" });
   const sessionsTabDot = el("span", { className: "topic-dot topic-dot-open hidden" });
   const sessionsTabCount = el("span", { className: "drawer-tab-count hidden" });
+  const jobsTabCount = el("span", { className: "drawer-tab-count hidden" });
 
   let topicsTabBtn = null;
   let sessionsTabBtn = null;
+  let jobsTabBtn = null;
   let headLeftEl = el("div", { className: "actions-row" }, titleEl);
 
-  if (sessionsPane) {
+  if (sessionsPane || schedulesPane) {
+    const tabButtons = [];
     topicsTabBtn = el(
       "button",
       {
@@ -550,48 +584,83 @@ export function createTopicsDrawer({
       el("span", { text: "Topics" }),
       topicsTabCount,
     );
-    sessionsTabBtn = el(
-      "button",
-      {
-        type: "button",
-        role: "tab",
-        className: "drawer-tab",
-        "aria-selected": "false",
-        onclick: () => setActiveTab("sessions"),
-      },
-      sessionsTabDot,
-      el("span", { text: "Sessions" }),
-      sessionsTabCount,
-    );
+    tabButtons.push(topicsTabBtn);
+    if (sessionsPane) {
+      sessionsTabBtn = el(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          className: "drawer-tab",
+          "aria-selected": "false",
+          onclick: () => setActiveTab("sessions"),
+        },
+        sessionsTabDot,
+        el("span", { text: "Sessions" }),
+        sessionsTabCount,
+      );
+      tabButtons.push(sessionsTabBtn);
+    }
+    if (schedulesPane) {
+      jobsTabBtn = el(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          className: "drawer-tab",
+          "aria-selected": "false",
+          onclick: () => setActiveTab("jobs"),
+        },
+        el("span", { text: "Jobs" }),
+        jobsTabCount,
+      );
+      tabButtons.push(jobsTabBtn);
+    }
     headLeftEl = el(
       "div",
       { className: "drawer-tab-bar", role: "tablist", "aria-label": "Drawer sections" },
-      topicsTabBtn,
-      sessionsTabBtn,
+      ...tabButtons,
     );
   }
 
   const syncTabUI = () => {
     const onSessions = Boolean(sessionsPane) && activeTab === "sessions";
+    const onJobs = Boolean(schedulesPane) && activeTab === "jobs";
+    const onTopics = !onSessions && !onJobs;
     if (topicsTabBtn) {
-      topicsTabBtn.classList.toggle("active", !onSessions);
-      topicsTabBtn.setAttribute("aria-selected", String(!onSessions));
+      topicsTabBtn.classList.toggle("active", onTopics);
+      topicsTabBtn.setAttribute("aria-selected", String(onTopics));
     }
     if (sessionsTabBtn) {
       sessionsTabBtn.classList.toggle("active", onSessions);
       sessionsTabBtn.setAttribute("aria-selected", String(onSessions));
     }
-    filterWrapEl.classList.toggle("hidden", onSessions);
-    bodyEl.classList.toggle("hidden", onSessions);
+    if (jobsTabBtn) {
+      jobsTabBtn.classList.toggle("active", onJobs);
+      jobsTabBtn.setAttribute("aria-selected", String(onJobs));
+    }
+    filterWrapEl.classList.toggle("hidden", !onTopics);
+    bodyEl.classList.toggle("hidden", !onTopics);
     if (sessionsPane && sessionsPane.rootEl) {
       sessionsPane.rootEl.classList.toggle("hidden", !onSessions);
     }
-    newTopicBtn.classList.toggle("hidden", onSessions);
+    if (schedulesPane && schedulesPane.rootEl) {
+      schedulesPane.rootEl.classList.toggle("hidden", !onJobs);
+    }
+    newTopicBtn.classList.toggle("hidden", !onTopics);
     spawnSessionBtn.classList.toggle("hidden", !onSessions);
     refreshSessionsBtn.classList.toggle("hidden", !onSessions);
+    newScheduleBtn.classList.toggle("hidden", !onJobs);
+    refreshSchedulesBtn.classList.toggle("hidden", !onJobs);
     if (sessionsPane && sessionsPane.isSpawnOpen) {
       spawnSessionBtn.classList.toggle("active", Boolean(sessionsPane.isSpawnOpen()));
     }
+  };
+
+  const syncJobsTabBadge = () => {
+    const count = Number(schedulesBadge.count || 0);
+    jobsTabCount.textContent = count > 0 ? String(count) : "";
+    jobsTabCount.classList.toggle("hidden", count <= 0);
   };
 
   const syncSessionsTabBadge = () => {
@@ -646,6 +715,8 @@ export function createTopicsDrawer({
         newTopicBtn,
         spawnSessionBtn,
         refreshSessionsBtn,
+        newScheduleBtn,
+        refreshSchedulesBtn,
         el("button", {
           type: "button",
           className: "btn btn-sm",
@@ -658,6 +729,7 @@ export function createTopicsDrawer({
     filterWrapEl,
     bodyEl,
     sessionsPane ? sessionsPane.rootEl : null,
+    schedulesPane ? schedulesPane.rootEl : null,
   );
 
   const renderCard = (t, hasMultipleChannels = false) => {
@@ -1038,17 +1110,27 @@ export function createTopicsDrawer({
   });
 
   function setActiveTab(nextTab) {
-    if (!sessionsPane) {
+    if (!sessionsPane && !schedulesPane) {
       activeTab = "topics";
       syncTabUI();
       return activeTab;
     }
-    const target = hideTopicsTab || String(nextTab || "").toLowerCase() === "sessions" ? "sessions" : "topics";
+    const norm = String(nextTab || "").toLowerCase();
+    let target = "topics";
+    if (norm === "jobs" && schedulesPane) {
+      target = "jobs";
+    } else if (norm === "sessions" && sessionsPane) {
+      target = "sessions";
+    } else if (hideTopicsTab) {
+      target = sessionsPane ? "sessions" : schedulesPane ? "jobs" : "topics";
+    }
     const changed = activeTab !== target;
     activeTab = target;
     syncTabUI();
-    if (isOpen && activeTab === "sessions" && sessionsPane.onActivate) {
+    if (isOpen && activeTab === "sessions" && sessionsPane && sessionsPane.onActivate) {
       sessionsPane.onActivate();
+    } else if (isOpen && activeTab === "jobs" && schedulesPane && schedulesPane.onActivate) {
+      schedulesPane.onActivate();
     } else if (isOpen && activeTab === "topics") {
       render();
     }
@@ -1072,6 +1154,8 @@ export function createTopicsDrawer({
     if (isOpen) {
       if (activeTab === "sessions" && sessionsPane && sessionsPane.onActivate) {
         sessionsPane.onActivate();
+      } else if (activeTab === "jobs" && schedulesPane && schedulesPane.onActivate) {
+        schedulesPane.onActivate();
       } else {
         render();
       }
@@ -1086,6 +1170,7 @@ export function createTopicsDrawer({
   syncTabUI();
   syncSessionsTabBadge();
   syncTopicsTabBadge();
+  syncJobsTabBadge();
 
   return {
     drawerEl: drawer,
@@ -1100,6 +1185,10 @@ export function createTopicsDrawer({
     setSessionsBadge: (next) => {
       sessionsBadge = next && typeof next === "object" ? next : { count: 0, tone: "none" };
       syncSessionsTabBadge();
+    },
+    setSchedulesBadge: (next) => {
+      schedulesBadge = next && typeof next === "object" ? next : { count: 0 };
+      syncJobsTabBadge();
     },
     update: ({ channel, topics, focusedTopicID }) => {
       currentChannel = channel || currentChannel;
