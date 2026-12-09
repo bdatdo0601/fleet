@@ -323,6 +323,9 @@ func cmdNodeStatus(args []string, cio *IO) error {
 			sockStatus = "degraded (disconnected)"
 		}
 		cio.printf("%-44s %s\n", "node.sock:", sockStatus)
+		if bSt, ok := probeNodeBrowserSummary(paths.NodeSocketPath()); ok {
+			cio.printf("%-44s %s\n", "browser:", bSt)
+		}
 	}
 	api, err := client.ResolveAPI("")
 	if err != nil {

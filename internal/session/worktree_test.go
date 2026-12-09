@@ -85,6 +85,7 @@ func TestEnsureSessionWorktreeCreatesReusesAndSkipsLinked(t *testing.T) {
 }
 
 func TestEnsureSessionWorktreeSkipsNonGitDir(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var stderr bytes.Buffer
 	got, err := ensureSessionWorktree(dir, "scratch", &stderr)
@@ -117,6 +118,7 @@ func TestShouldUseWorktreePrecedence(t *testing.T) {
 }
 
 func TestValidateStartOptsRejectsConflictingWorktreeFlags(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	_, _, err := validateStartOpts(StartOpts{
 		Harness:    HarnessAgy,

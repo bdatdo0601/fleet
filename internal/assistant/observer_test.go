@@ -82,6 +82,7 @@ func waitForVaultContent(t *testing.T, v *Vault, rel, substr string, timeout tim
 }
 
 func TestObserverFlushOnResetClearHistory(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	eng, v, _ := openObserverTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -129,6 +130,7 @@ func TestObserverFlushOnResetClearHistory(t *testing.T) {
 }
 
 func TestObserverFlushOnResetKeepHistoryAndDedupe(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	eng, v, _ := openObserverTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -185,6 +187,7 @@ func TestObserverFlushOnResetKeepHistoryAndDedupe(t *testing.T) {
 }
 
 func TestObserverIdlePass(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	eng, v, _ := openObserverTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -268,6 +271,7 @@ func TestObserverIdlePass(t *testing.T) {
 }
 
 func TestObserverLogsErrorsAndAppliesBackoff(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	eng, _, logBuf := openObserverTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)

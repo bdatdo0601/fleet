@@ -109,6 +109,7 @@ func TestLoopbackAdminTokenHardeningAndLocalAuthCookie(t *testing.T) {
 }
 
 func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
+	t.Parallel()
 	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
 
@@ -272,6 +273,7 @@ func (m *mockServerHostExecRunner) ExecHost(ctx context.Context, req assistant.H
 }
 
 func TestAssistantProxySSEAndMultipartUpload(t *testing.T) {
+	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 
 	// 1. SSE /v1/assistant/stream flushes ready and live engine events through Unix socket proxy.
@@ -345,6 +347,7 @@ func TestAssistantProxySSEAndMultipartUpload(t *testing.T) {
 }
 
 func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
+	t.Parallel()
 	f, eng, bridge, srv, tmp := setupTestAssistantServer(t)
 	if cur, err := user.Current(); err == nil && cur != nil && cur.Username != "" {
 		bridge.AssistantUser = cur.Username

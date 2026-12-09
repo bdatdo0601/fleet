@@ -120,6 +120,11 @@ func hasRexReadyFile(path string) bool {
 
 func rexIdleReadyGrace(timeout time.Duration) time.Duration {
 	grace := defaultRexIdleReadyGrace
+	if raw := strings.TrimSpace(os.Getenv("FLEET_SESSION_REX_IDLE_GRACE_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			grace = time.Duration(ms) * time.Millisecond
+		}
+	}
 	if half := timeout / 2; half < grace {
 		return half
 	}

@@ -623,7 +623,21 @@ func Install(opts InstallOpts) ([]string, error) {
 	}
 	changed = append(changed, cleaned...)
 	changed = append(changed, edited...)
-	return append(changed, skillFiles...), nil
+	changed = append(changed, skillFiles...)
+	if enabled, port := loadEnabledBrowserConfig(targetHome); enabled {
+		browserChanged, bErr := ConfigureSharedBrowser(BrowserSetupOpts{
+			Home:     targetHome,
+			UID:      opts.UID,
+			GID:      opts.GID,
+			Port:     port,
+			ForceAll: opts.ForceAll,
+		})
+		if bErr != nil {
+			return nil, bErr
+		}
+		changed = append(changed, browserChanged...)
+	}
+	return changed, nil
 }
 
 func shellQuote(s string) string {

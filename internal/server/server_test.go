@@ -48,6 +48,30 @@ import (
 
 const testPass = "correct horse battery staple"
 
+func TestMain(m *testing.M) {
+	tmp, err := os.MkdirTemp("", "fleet-server-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err)
+		os.Exit(1)
+	}
+	for _, kv := range []struct {
+		key string
+		dir string
+	}{
+		{"FLEET_NEBULA_ETC", filepath.Join(tmp, "etc")},
+		{"FLEET_RELEASE_DIR", filepath.Join(tmp, "release")},
+		{"FLEET_ASSISTANT_RUN_DIR", filepath.Join(tmp, "run")},
+	} {
+		if os.Getenv(kv.key) == "" {
+			_ = os.MkdirAll(kv.dir, 0o755)
+			_ = os.Setenv(kv.key, kv.dir)
+		}
+	}
+	code := m.Run()
+	_ = os.RemoveAll(tmp)
+	os.Exit(code)
+}
+
 func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Engine, *AssistantBridge, *AssistantRPCServer) {
 	t.Helper()
 	sockDir, err := os.MkdirTemp("", "fltsock-")
@@ -55,7 +79,6 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	t.Setenv("FLEET_ASSISTANT_RUN_DIR", sockDir)
 
 	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
 	rpcSock := filepath.Join(sockDir, "fleet-rpc.sock")
@@ -160,10 +183,6 @@ func setupTestAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *As
 		t.Skip("nebula-cert not installed")
 	}
 	tmp := t.TempDir()
-	pkiDir := filepath.Join(tmp, "etc")
-	_ = os.MkdirAll(pkiDir, 0o755)
-	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
-	t.Setenv("FLEET_RELEASE_DIR", filepath.Join(tmp, "release"))
 
 	pubFile := filepath.Join(tmp, "lighthouse.pub")
 	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
@@ -182,6 +201,7 @@ func setupTestAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *As
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.ReleaseDir = filepath.Join(tmp, "release")
 	t.Cleanup(func() { _ = f.Close() })
 	eng, bridge, _ := startTestAssistant(t, f, tmp)
 
@@ -197,6 +217,7 @@ func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 }
 
 func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 
 	// 1. Sync over loopback records client version and returns config
@@ -214,7 +235,7 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	}
 
 	// 2. Publish a signed release and verify /v1/sync relays it and /v1/binary serves the artifact.
-	relDir := paths.ReleaseDir()
+	relDir := f.ReleaseDir
 	_ = os.MkdirAll(relDir, 0o755)
 	payload := []byte("fake-macho-binary-content")
 	sum := sha256.Sum256(payload)
@@ -316,6 +337,7 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 }
 
 func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_ = tmp
 
@@ -478,6 +500,7 @@ func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
 }
 
 func TestServeUntilCanceledAbortsLongWatchImmediately(t *testing.T) {
+	t.Parallel()
 	f, _, _ := setupTestServer(t)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -525,6 +548,7 @@ func TestServeUntilCanceledAbortsLongWatchImmediately(t *testing.T) {
 }
 
 func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
@@ -644,6 +668,7 @@ func writeSelfSignedP384Cert(t *testing.T, tlsDir, domain string) {
 }
 
 func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
+	t.Parallel()
 	f, _, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "admin")
 	f.EdgeToken = "edge-secret-token"
@@ -736,6 +761,7 @@ func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
 }
 
 func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
+	t.Parallel()
 	admin := &registry.Device{Name: "lighthouse", Grp: "admin"}
 
 	// Closed sub returns immediately.
@@ -791,6 +817,7 @@ func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
 }
 
 func TestCuratorNilGuardAndManagedDeviceIsolation(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	_, studio := approveTestDevice(t, f, tmp, "studio", "mac", "managed")
@@ -966,6 +993,7 @@ func TestCuratorNilGuardAndManagedDeviceIsolation(t *testing.T) {
 }
 
 func TestHardenedOriginLoggingBodyLimitAndAssetETag(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	f.EdgeToken = "edge-secret-token"
@@ -1094,6 +1122,7 @@ func TestHardenedOriginLoggingBodyLimitAndAssetETag(t *testing.T) {
 }
 
 func TestNodeWSPreHelloCapAndTimeout(t *testing.T) {
+	t.Parallel()
 	f, _, _ := setupTestServer(t)
 	mux := http.NewServeMux()
 	route := makeAuthRoute(f, true)

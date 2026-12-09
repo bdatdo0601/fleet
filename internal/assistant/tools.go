@@ -1024,7 +1024,7 @@ func (e *Engine) dispatchExternalMCPTool(ctx context.Context, name string, args 
 		}
 	}
 	elicitDec := e.EvaluateHITL(tctx.Config, tctx, "mcp_elicitation", MCPElicitationApprovalTool)
-	res, err := e.callExternalMCPWithElicitation(ctx, name, args, tctx.BypassHITL || elicitDec.Action == hitlActionAllow)
+	res, err := e.callExternalMCPWithElicitation(ctx, name, args, elicitDec.Action == hitlActionAllow)
 	if err == nil {
 		e.maybeAttachMCPAppWidget(ctx, ext, args, res, tctx)
 	}
@@ -1040,9 +1040,23 @@ func isUntrustedEventSource(source string) bool {
 	}
 }
 
+func isUntrustedTurn(source string, untrustedEvent, untrustedEventSet bool) bool {
+	if strings.EqualFold(strings.TrimSpace(source), "event_digest") {
+		return true
+	}
+	if untrustedEventSet {
+		return untrustedEvent
+	}
+	return isUntrustedEventSource(source)
+}
+
 func isUntrustedEventTurn(tctx *toolExecContext) bool {
 	if tctx == nil {
 		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(tctx.Source), "event_digest") ||
+		strings.EqualFold(strings.TrimSpace(tctx.TriggerSource), "event_digest") {
+		return true
 	}
 	if tctx.UntrustedEventSet {
 		return tctx.UntrustedEvent

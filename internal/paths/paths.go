@@ -2,6 +2,7 @@
 package paths
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"os/user"
@@ -46,6 +47,9 @@ const (
 	DefaultAssistantRunDir = "/var/run/fleet-assistant"
 
 	SyncIntervalSeconds = 300
+
+	DefaultBrowserPort       = 9222
+	DefaultPlaywrightMCPPort = 8931
 
 	ResolverDir = "/etc/resolver"
 
@@ -389,4 +393,27 @@ func ObsidianSyncLabelFor(name string) string {
 		return ObsidianSyncLabel
 	}
 	return ObsidianSyncLabel + "." + clean
+}
+
+// BrowserPort returns the shared agent Chrome CDP port (FLEET_BROWSER_PORT or 9222).
+func BrowserPort() int {
+	return envPort("FLEET_BROWSER_PORT", DefaultBrowserPort)
+}
+
+// BrowserProfileDir returns the non-default Chrome user-data-dir used by the Fleet-managed shared browser.
+func BrowserProfileDir() string {
+	if v := strings.TrimSpace(os.Getenv("FLEET_BROWSER_PROFILE_DIR")); v != "" {
+		return v
+	}
+	return filepath.Join(NodeLocalStateDir(), "chrome-profile")
+}
+
+// BrowserConfigPath returns the persisted shared-browser configuration path inside stateDir.
+func BrowserConfigPath(stateDir string) string {
+	return filepath.Join(cmp.Or(strings.TrimSpace(stateDir), NodeLocalStateDir()), "browser.json")
+}
+
+// BrowserStatePath returns the persisted shared-browser runtime state path inside stateDir.
+func BrowserStatePath(stateDir string) string {
+	return filepath.Join(cmp.Or(strings.TrimSpace(stateDir), NodeLocalStateDir()), "browser-state.json")
 }

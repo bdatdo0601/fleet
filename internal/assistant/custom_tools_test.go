@@ -14,6 +14,7 @@ import (
 )
 
 func TestCustomToolsValidationAndVaultGuards(t *testing.T) {
+	t.Parallel()
 	eng, _, vaultDir := setupCodeModeTestEngine(t, true)
 	v, err := eng.vault()
 	if err != nil {
@@ -108,6 +109,7 @@ func TestCustomToolsValidationAndVaultGuards(t *testing.T) {
 }
 
 func TestCustomToolsHITLAndSourceGates(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := setupCodeModeTestEngine(t, false)
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: false}
 	eventCtx := &toolExecContext{ChannelID: "general", Source: "event", Config: eng.Config(), BypassHITL: true}
@@ -143,6 +145,7 @@ func TestCustomToolsHITLAndSourceGates(t *testing.T) {
 }
 
 func TestCustomToolsHotReloadTamperAndRecursion(t *testing.T) {
+	t.Parallel()
 	eng, _, vaultDir := setupCodeModeTestEngine(t, true)
 	var widgets []WidgetPayload
 	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: true, Widgets: &widgets}
@@ -279,6 +282,7 @@ RESULT = {"created_status": created["status"], "ran": ran}
 }
 
 func TestCustomToolsTypeScriptRunnerAndOptionalBun(t *testing.T) {
+	t.Parallel()
 	runnerScript := buildTypeScriptRunnerScript("./.fleet_code_shim_abc.ts", `return { echo: ARGS.msg, hasCustom: typeof custom === "object" };`)
 	for _, want := range []string{"custom", "custom_admin", "ARGS"} {
 		if !strings.Contains(runnerScript, want) {
@@ -315,6 +319,7 @@ func TestCustomToolsTypeScriptRunnerAndOptionalBun(t *testing.T) {
 }
 
 func TestMinimalPromptSelfModParityAndFrontierRouting(t *testing.T) {
+	t.Parallel()
 	eng, _, vaultDir := setupCodeModeTestEngine(t, true)
 	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: true}
 

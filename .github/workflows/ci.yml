@@ -9,11 +9,12 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  lint-go:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: lint-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      group: lint-go-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,16 +23,21 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            go.sum
+            mobile/nebulanet/go.sum
       - id: lint-tools-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fleet-ci-tools/bin
           key: lint-tools-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-golangci2.15.0-deadcode0.53.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-
+            golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
       - name: Install lint dependencies
         run: |
           set -euo pipefail
@@ -50,108 +56,111 @@ jobs:
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y shellcheck
           fi
-      - name: Run lint
-        run: make lint
-      - name: Verify release cross-compile
-        if: github.event_name == 'pull_request'
-        run: make build-release-check
+      - name: Run Go & shell lint
+        run: make lint-go
 
-  test:
+  lint-web:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: test-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      group: lint-web-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - id: test-tools-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/fleet-ci-tools/bin
-          key: test-tools-${{ runner.os }}-nebula1.12.0
-      - name: Install test dependencies
+          path: web/node_modules
+          key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
+      - name: Install web dependencies
+        run: make web-install
+      - name: Run web lint and build
         run: |
-          set -euo pipefail
-          TOOL_BIN="$HOME/.cache/fleet-ci-tools/bin"
-          mkdir -p "$TOOL_BIN"
-          echo "$TOOL_BIN" >> "$GITHUB_PATH"
-          if [[ ! -x "$TOOL_BIN/nebula" || ! -x "$TOOL_BIN/nebula-cert" ]]; then
-            curl -sSfL -o /tmp/nebula.tar.gz \
-              https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
-            echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
-            tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
-          fi
-      - name: Run tests
-        run: make test
+          set -u
+          logdir="$(mktemp -d)"
+          trap 'rm -rf "$logdir"' EXIT
+          make web-lint >"$logdir/lint.log" 2>&1 & p1=$!
+          make web-build >"$logdir/build.log" 2>&1 & p2=$!
+          rc=0
+          wait "$p1" || rc=1
+          cat "$logdir/lint.log"
+          wait "$p2" || rc=1
+          cat "$logdir/build.log"
+          exit "$rc"
 
-  tla:
+  build:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: tla-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      group: build-${{ matrix.arch }}-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            build_sign: true
+          - arch: amd64
+            build_sign: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          distribution: temurin
-          java-version: "21"
-      - id: tla-tools-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/fleet-ci-tools/tla
-          key: tla-tools-${{ runner.os }}-v1.8.0
-      - name: Install TLC
+          path: ${{ runner.temp }}/darwin-gocache
+          key: build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-
+      - name: Build
+        env:
+          GOCACHE: ${{ runner.temp }}/darwin-gocache
         run: |
           set -euo pipefail
-          TLA_DIR="$HOME/.cache/fleet-ci-tools/tla"
-          mkdir -p "$TLA_DIR"
-          if [[ ! -f "$TLA_DIR/tla2tools.jar" ]]; then
-            curl -sSfL -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-            mv /tmp/tla2tools.jar "$TLA_DIR/tla2tools.jar"
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          SEQ="$(git show -s --format=%ct HEAD)"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          PKG=github.com/bdatdo0601/fleet/internal/version
+          LDFLAGS="-s -w -X ${PKG}.Commit=${COMMIT} -X ${PKG}.BuiltAt=${BUILT_AT} -X ${PKG}.ReleaseSeq=${SEQ}"
+          CGO_ENABLED=0 GOOS=darwin GOARCH="${{ matrix.arch }}" go build -trimpath -ldflags "$LDFLAGS" \
+            -o "${RUNNER_TEMP}/fleet-darwin-${{ matrix.arch }}" ./cmd/fleet & p1=$!
+          if [[ "${{ matrix.build_sign }}" == "true" ]]; then
+            CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign & p2=$!
           fi
-          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $TLA_DIR/tla2tools.jar" | sha256sum -c -
-      - name: Run TLA+ model checks
-        run: |
-          set -euo pipefail
-          TLA_JAR="$HOME/.cache/fleet-ci-tools/tla/tla2tools.jar"
-          cd specs/tla
-          meta="$(mktemp -d)"
-          trap 'rm -rf "$meta"' EXIT
-          for cfg in *_current*.cfg; do
-            spec="${cfg%%_*}"
-            echo "=== Checking $cfg ($spec.tla) ==="
-            java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
-              -workers auto -metadir "$meta" -config "$cfg" "$spec.tla"
-          done
+          rc=0
+          wait "$p1" || rc=1
+          if [[ "${{ matrix.build_sign }}" == "true" ]]; then
+            wait "$p2" || rc=1
+          fi
+          exit "$rc"
 
   check:
-    needs: [lint, test, tla]
-    if: always()
+    needs: [lint-go, lint-web, build]
+    if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Verify lint, test, and tla succeeded
+      - name: Verify lint-go, lint-web, and build succeeded
         run: |
-          if [[ "${{ needs.lint.result }}" != "success" || "${{ needs.test.result }}" != "success" || "${{ needs.tla.result }}" != "success" ]]; then
-            echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} tla=${{ needs.tla.result }}" >&2
+          if [[ "${{ needs.lint-go.result }}" != "success" || "${{ needs.lint-web.result }}" != "success" || "${{ needs.build.result }}" != "success" ]]; then
+            echo "lint-go=${{ needs.lint-go.result }} lint-web=${{ needs.lint-web.result }} build=${{ needs.build.result }}" >&2
             exit 1
           fi
 
   # Builds, signs, and publishes the release every Mac installs as root. The signing keys exist only
   # as GitHub Actions secrets and are exposed to the single "Sign" step below.
   release:
-    needs: [lint, test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

@@ -14,6 +14,7 @@ import (
 )
 
 func TestTimerSchemaMigrationFromLegacyTable(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "legacy-timers.db")
 	db, err := registry.OpenSQLite(dbPath, `
 		CREATE TABLE assistant_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -107,6 +108,7 @@ func TestTimerSchemaMigrationFromLegacyTable(t *testing.T) {
 }
 
 func TestTimerScheduleAndListTools(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -249,6 +251,7 @@ func TestTimerScheduleAndListTools(t *testing.T) {
 }
 
 func TestDispatchDueTimersSilentPollMaxRunsExpiryAndTopicBinding(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var replyQueue []string
 	var seenPrompts []string
@@ -417,6 +420,7 @@ func TestDispatchDueTimersSilentPollMaxRunsExpiryAndTopicBinding(t *testing.T) {
 }
 
 func TestTimerTopicLifecycleIntegration(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {

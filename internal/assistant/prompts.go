@@ -107,7 +107,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 		slashModel, slashAutoApprove, cleanText = dirs.Model, dirs.AutoApprove, dirs.Cleaned
 		notifyOnDone = dirs.NotifyOnDone
 	}
-	bypassHITL := !isUntrustedEventSource(source) && effectiveAutoApprove(cfg, opts.AutoApprove, slashAutoApprove, opts.TriggerSource)
+	bypassHITL := !isUntrustedTurn(source, opts.UntrustedEvent, opts.UntrustedEventSet) && effectiveAutoApproveForTurn(cfg, opts.AutoApprove, slashAutoApprove, cmp.Or(opts.TriggerSource, source), opts.UntrustedEvent, opts.UntrustedEventSet)
 	notifyOnDone = opts.NotifyOnDone || notifyOnDone
 	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit), e.resolveTopicModelOverride(source, opts.TopicID))
 	if chosen == "" {

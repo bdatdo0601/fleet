@@ -358,6 +358,56 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 			},
 		},
 	},
+	{
+		FullName:    "fleet_browser_status",
+		Category:    "fleet",
+		Description: "Return status, CDP URL, PID, and conflict diagnostics for the shared Fleet-managed agent Chrome.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
+		FullName:    "fleet_browser_ensure",
+		Category:    "fleet",
+		Description: "Enable and ensure the single shared prompt-free agent Chrome is running on CDP :9222, optionally opening a URL.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"open_url": map[string]any{"type": "string", "description": "Optional URL to open in a new tab once Chrome is ready."},
+			},
+		},
+	},
+	{
+		FullName:    "fleet_browser_open",
+		Category:    "fleet",
+		Description: "Open a URL in a new tab of the shared Fleet-managed agent Chrome.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url": map[string]any{"type": "string", "description": "URL to open in a new tab."},
+			},
+			"required": []string{"url"},
+		},
+	},
+	{
+		FullName:    "fleet_browser_restart",
+		Category:    "fleet",
+		Description: "Restart the shared Fleet-managed agent Chrome instance.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
+		FullName:    "fleet_browser_stop",
+		Category:    "fleet",
+		Description: "Stop the shared Fleet-managed agent Chrome instance and disable auto-restart.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
 }
 
 func (d *Daemon) handleLocalMCPRPC(w http.ResponseWriter, r *http.Request) {
@@ -1421,6 +1471,8 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 		return d.callGatewayEventsEmit(ctx, argsRaw)
 	case "fleet_events_list":
 		return d.callGatewayEventsList(ctx, argsRaw)
+	case "fleet_browser_status", "fleet_browser_ensure", "fleet_browser_open", "fleet_browser_restart", "fleet_browser_stop":
+		return d.callGatewayBrowserTool(ctx, toolName, argsRaw)
 	case "personal_vault_search", "personal_vault_read", "personal_vault_capture", "personal_user_location":
 		return d.callGatewayPersonalTool(ctx, toolName, argsRaw)
 	default:
@@ -1771,4 +1823,37 @@ func (d *Daemon) callGatewayEventsList(ctx context.Context, raw json.RawMessage)
 		qs = "?" + enc
 	}
 	return d.callGatewayAPI(ctx, http.MethodGet, "/v1/events"+qs, nil, 30*time.Second)
+}
+
+func (d *Daemon) callGatewayBrowserTool(ctx context.Context, toolName string, raw json.RawMessage) (any, error) {
+	mgr := d.browserManager()
+	switch toolName {
+	case "fleet_browser_status":
+		return mgr.Status(ctx), nil
+	case "fleet_browser_ensure":
+		p, err := decodeMCPArgs[struct {
+			OpenURL string `json:"open_url"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return mgr.Ensure(ctx, BrowserEnsureRequest{OpenURL: p.OpenURL})
+	case "fleet_browser_open":
+		p, err := decodeMCPArgs[struct {
+			URL string `json:"url"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.URL) == "" {
+			return nil, errors.New("url is required")
+		}
+		return mgr.OpenTab(ctx, p.URL)
+	case "fleet_browser_restart":
+		return mgr.Restart(ctx)
+	case "fleet_browser_stop":
+		return mgr.Stop(ctx, true)
+	default:
+		return nil, fmt.Errorf("unknown browser tool %q", toolName)
+	}
 }

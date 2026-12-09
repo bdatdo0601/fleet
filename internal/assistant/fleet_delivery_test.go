@@ -6,6 +6,7 @@ import (
 )
 
 func TestExposureTaggedAndRequirePersonal(t *testing.T) {
+	t.Parallel()
 	// ValidateMCPServerConfig enforces explicit non-wildcard fleet_tags when exposure=="tagged".
 	if err := ValidateMCPServerConfig(MCPServerConfig{
 		Name:      "bad-empty",
@@ -81,6 +82,7 @@ func TestExposureTaggedAndRequirePersonal(t *testing.T) {
 }
 
 func TestSkillFrontmatterNodeMatchAndSanitize(t *testing.T) {
+	t.Parallel()
 	md := `---
 name: deploy-worker
 description: Deploy workers cleanly

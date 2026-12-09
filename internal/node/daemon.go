@@ -111,6 +111,7 @@ type Daemon struct {
 
 	drivers map[string]ProviderDriver
 	codexAS *codexAppServerClient
+	browser *BrowserManager
 
 	persistMu        sync.Mutex
 	persistSeq       uint64
@@ -182,6 +183,11 @@ func New(opts Opts) (*Daemon, error) {
 		device:   dev,
 		apiURL:   apiURL,
 		sessions: map[string]*trackedSession{},
+		browser: NewBrowserManager(BrowserManagerOpts{
+			StateDir: opts.StateDir,
+			HomeDir:  opts.HomeDir,
+			Stderr:   opts.Stderr,
+		}),
 	}
 	d.initDrivers()
 	d.loadPersistedSessions()
@@ -290,6 +296,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
+func (d *Daemon) browserManager() *BrowserManager {
+	if d.browser == nil {
+		d.browser = NewBrowserManager(BrowserManagerOpts{
+			StateDir: d.opts.StateDir,
+			HomeDir:  d.opts.HomeDir,
+			Stderr:   d.opts.Stderr,
+		})
+	}
+	return d.browser
+}
+
 func (d *Daemon) runReconcileLoop(ctx context.Context) {
 	ticker := time.NewTicker(d.opts.ReconcileInterval)
 	defer ticker.Stop()
@@ -299,6 +316,7 @@ func (d *Daemon) runReconcileLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			d.Reconcile(ctx)
+			d.browserManager().Reconcile(ctx)
 		}
 	}
 }
@@ -338,6 +356,11 @@ func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, os.FileInfo
 	mux.HandleFunc("POST /hook", d.handleLocalHook)
 	mux.HandleFunc("GET /status", d.handleLocalStatus)
 	mux.HandleFunc("POST /mcp/rpc", d.handleLocalMCPRPC)
+	mux.HandleFunc("GET /browser/status", d.handleLocalBrowserStatus)
+	mux.HandleFunc("POST /browser/ensure", d.handleLocalBrowserEnsure)
+	mux.HandleFunc("POST /browser/stop", d.handleLocalBrowserStop)
+	mux.HandleFunc("POST /browser/restart", d.handleLocalBrowserRestart)
+	mux.HandleFunc("POST /browser/open", d.handleLocalBrowserOpen)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -348,7 +371,7 @@ func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, os.FileInfo
 	return srv, sockInfo, nil
 }
 
-func (d *Daemon) handleLocalStatus(w http.ResponseWriter, _ *http.Request) {
+func (d *Daemon) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 	d.connMu.Lock()
 	connected := d.conn != nil
 	d.connMu.Unlock()
@@ -361,6 +384,7 @@ func (d *Daemon) handleLocalStatus(w http.ResponseWriter, _ *http.Request) {
 		"connected": connected,
 		"sessions":  count,
 		"version":   version.String(),
+		"browser":   d.browserManager().Status(r.Context()),
 	})
 }
 

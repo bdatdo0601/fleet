@@ -36,6 +36,7 @@ Commands:
   tls             (lighthouse/admin) manage Let's Encrypt HTTPS cert & private mesh DNS
   status          show this machine's fleet status
   node            run or manage the per-Mac fleet node session daemon (install|start|stop|status|logs)
+  browser         manage the shared prompt-free agent Chrome supervised by fleet node
   agents          list, inspect, follow-up, ask, spawn, or close AI agent sessions across the fleet
   usage           show quota and usage status across claude, codex, and antigravity
   session         manage detached Claude, Antigravity (agy), and Codex sessions
@@ -79,6 +80,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"release":        cmdRelease,
 		"status":         cmdStatus,
 		"node":           cmdNode,
+		"browser":        cmdBrowser,
 		"ddns":           cmdDDNS,
 		"proxy":          cmdProxy,
 		"tls":            cmdTLS,

@@ -111,6 +111,7 @@ func seedSpawnMergeMemories(t *testing.T, st *memory.Store) {
 }
 
 func TestProactiveMemoryTurnInjectionAndToolHints(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := newMemoryTestDeps(t)
 	seedSpawnMergeMemories(t, deps.mem)
@@ -221,6 +222,7 @@ func TestProactiveMemoryTurnInjectionAndToolHints(t *testing.T) {
 }
 
 func TestProactiveMemoryFailureSafetyNoHitsAndBudget(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := newMemoryTestDeps(t)
 
@@ -339,6 +341,7 @@ func TestProactiveMemoryFailureSafetyNoHitsAndBudget(t *testing.T) {
 }
 
 func TestProactiveMemoryEndToEndTurnRequestIncludesMemory(t *testing.T) {
+	t.Parallel()
 	var seenUserPrompt string
 	var mu sync.Mutex
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

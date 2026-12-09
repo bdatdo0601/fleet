@@ -28,6 +28,7 @@ func appendLogLines(t *testing.T, path, line string, count int) {
 }
 
 func TestNebulaWatchdogLifecycle(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "nebula.log")
 
@@ -97,6 +98,7 @@ func TestNebulaWatchdogLifecycle(t *testing.T) {
 }
 
 func TestNebulaWatchdogCRLFOffsetsAndStop(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "nebula.log")
 
@@ -140,6 +142,7 @@ func TestNebulaWatchdogCRLFOffsetsAndStop(t *testing.T) {
 }
 
 func TestNebulaWatchdogContinuesAfterInPlaceLogRotation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "nebula.log")
 

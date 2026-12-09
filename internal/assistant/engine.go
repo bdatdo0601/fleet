@@ -3384,7 +3384,7 @@ func (e *Engine) resolveTurnRouteForRun(
 		return turnRoute{
 			Model:      run.Model,
 			CleanText:  cleanText,
-			BypassHITL: !opts.UntrustedEvent && effectiveAutoApprove(cfg, opts.AutoApprove, bypassHITL, opts.TriggerSource),
+			BypassHITL: !isUntrustedTurn(source, opts.UntrustedEvent, opts.UntrustedEventSet) && effectiveAutoApproveForTurn(cfg, opts.AutoApprove, bypassHITL, cmp.Or(opts.TriggerSource, source), opts.UntrustedEvent, opts.UntrustedEventSet),
 		}, false, nil
 	}
 	route := e.resolveTurnRoute(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts)
@@ -3393,7 +3393,7 @@ func (e *Engine) resolveTurnRouteForRun(
 	}
 	if route.Escalate != nil {
 		liveCfg := e.Config()
-		if !opts.UntrustedEvent && effectiveAutoApprove(liveCfg, opts.AutoApprove, route.BypassHITL, opts.TriggerSource) {
+		if !isUntrustedTurn(source, opts.UntrustedEvent, opts.UntrustedEventSet) && effectiveAutoApproveForTurn(liveCfg, opts.AutoApprove, route.BypassHITL, cmp.Or(opts.TriggerSource, source), opts.UntrustedEvent, opts.UntrustedEventSet) {
 			route.Model = cmp.Or(route.Escalate.FrontierModel, liveCfg.Models.Frontier)
 			route.BypassHITL = true
 			route.Escalate = nil
@@ -4322,7 +4322,7 @@ func (e *Engine) recordTurnGrantUsage(cfg Config, channelID, topicID string, cos
 
 func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc *frontierEscalationArgs, opts turnOptions) error {
 	liveCfg := e.Config()
-	if effectiveAutoApprove(liveCfg, opts.AutoApprove, false, opts.TriggerSource) {
+	if !isUntrustedTurn(opts.TriggerSource, opts.UntrustedEvent, opts.UntrustedEventSet) && effectiveAutoApproveForTurn(liveCfg, opts.AutoApprove, false, opts.TriggerSource, opts.UntrustedEvent, opts.UntrustedEventSet) {
 		return e.runAgentTurn(ctx, liveCfg, ch, "chat", esc.OriginalPrompt, cmp.Or(esc.FrontierModel, liveCfg.Models.Frontier), turnOptions{
 			EventID:         opts.EventID,
 			TopicID:         opts.TopicID,
@@ -4543,8 +4543,8 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 	}
 }
 
-func effectiveAutoApprove(cfg Config, turnAutoApprove, slashAutoApprove bool, triggerSource string) bool {
-	if isUntrustedEventSource(triggerSource) {
+func effectiveAutoApproveForTurn(cfg Config, turnAutoApprove, slashAutoApprove bool, triggerSource string, untrustedEvent, untrustedEventSet bool) bool {
+	if isUntrustedTurn(triggerSource, untrustedEvent, untrustedEventSet) {
 		return false
 	}
 	if cfg.AutoApprove || turnAutoApprove || slashAutoApprove {
@@ -4553,8 +4553,8 @@ func effectiveAutoApprove(cfg Config, turnAutoApprove, slashAutoApprove bool, tr
 	return strings.EqualFold(strings.TrimSpace(triggerSource), "discord") && cfg.Discord.AutoApprove
 }
 
-func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string) bool {
-	if isUntrustedEventSource(triggerSource) {
+func (e *Engine) isAgentPermissionAutoApprovable(argsJSON string, tctx *toolExecContext) bool {
+	if isUntrustedEventTurn(tctx) {
 		return false
 	}
 	if e == nil || e.deps == nil {
@@ -4572,7 +4572,7 @@ func (e *Engine) isAgentPermissionAutoApprovable(argsJSON, triggerSource string)
 	if err != nil {
 		return false
 	}
-	return e.resolveRespondOriginTrust(meta, &toolExecContext{Source: triggerSource, TriggerSource: triggerSource})
+	return e.resolveRespondOriginTrust(meta, tctx)
 }
 
 func (e *Engine) canAutoApprovePendingChallenge(cfg Config, aprErr *approvalRequiredError, turnAutoApprove bool, triggerSource string) bool {
@@ -4609,7 +4609,7 @@ func (e *Engine) canAutoApprovePendingChallengeInScope(cfg Config, aprErr *appro
 		return PickAutoAllowElicitationChoice(challenge.Options) != ""
 	}
 	if strings.EqualFold(strings.TrimSpace(aprErr.RiskLevel), "agent_permission") && dec.Reason == "auto_approve" {
-		return e.isAgentPermissionAutoApprovable(aprErr.ArgsJSON, triggerSource)
+		return e.isAgentPermissionAutoApprovable(aprErr.ArgsJSON, evalCtx)
 	}
 	return true
 }
@@ -4621,7 +4621,7 @@ func (e *Engine) effectiveCtxAutoApprove(cfg Config, tctx *toolExecContext) bool
 	if isUntrustedEventTurn(tctx) {
 		return false
 	}
-	return effectiveAutoApprove(cfg, tctx.BypassHITL, false, cmp.Or(tctx.TriggerSource, tctx.Source))
+	return effectiveAutoApproveForTurn(cfg, tctx.BypassHITL, false, cmp.Or(tctx.TriggerSource, tctx.Source), tctx.UntrustedEvent, tctx.UntrustedEventSet)
 }
 
 func mergeOriginPayloadHints(payload map[string]any, aliases map[string]string, triggerSource *string, autoApprove *bool) {
@@ -4758,14 +4758,16 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 			Type:     "function",
 			Function: ToolCallFunction{Name: aprErr.ToolName, Arguments: aprErr.ArgsJSON},
 		}, &toolExecContext{
-			ChannelID:        ch.ID,
-			TopicID:          opts.TopicID,
-			Source:           "approval",
-			TriggerSource:    opts.TriggerSource,
-			Config:           liveCfg,
-			BypassHITL:       true,
-			DisableHostTools: opts.DisableHostTools,
-			Widgets:          &extraWidgets,
+			ChannelID:         ch.ID,
+			TopicID:           opts.TopicID,
+			Source:            "approval",
+			TriggerSource:     opts.TriggerSource,
+			Config:            liveCfg,
+			BypassHITL:        true,
+			UntrustedEvent:    opts.UntrustedEvent,
+			UntrustedEventSet: opts.UntrustedEventSet,
+			DisableHostTools:  opts.DisableHostTools,
+			Widgets:           &extraWidgets,
 		})
 	}
 	if nestedApr, ok := errors.AsType[*approvalRequiredError](execErr); ok {

@@ -35,6 +35,7 @@ func (m *mockHostExecRunner) ExecHost(_ context.Context, req HostExecRequest) (H
 }
 
 func TestHostAccessConfigValidationAndDenylist(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	stateRoot := filepath.Join(tmp, "fleet-state")
 	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
@@ -118,6 +119,7 @@ func TestHostAccessConfigValidationAndDenylist(t *testing.T) {
 }
 
 func TestHostFileToolsSecurityAndHITL(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	stateRoot := filepath.Join(tmp, "state")
 	cfgDir := filepath.Join(tmp, "configs")
@@ -461,6 +463,7 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 }
 
 func TestHostAccessDoctorAndConfigMerge(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	stateRoot := filepath.Join(tmp, "state")
 	mountDir := filepath.Join(tmp, "dots")
@@ -542,6 +545,7 @@ func TestHostAccessDoctorAndConfigMerge(t *testing.T) {
 }
 
 func TestToolRoutingPromptAndSkillGuidance(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	mountDir := filepath.Join(tmp, "dotfiles")
 	if err := os.MkdirAll(mountDir, 0o755); err != nil {
@@ -620,6 +624,7 @@ func TestToolRoutingPromptAndSkillGuidance(t *testing.T) {
 }
 
 func TestHostExecSecurityHardening(t *testing.T) {
+	t.Parallel()
 	for _, argv := range [][]string{
 		{"/usr/bin/../sbin/chown"},
 		{"git", "diff", "--no-index", "/etc/passwd", "/etc/hosts"},
@@ -832,6 +837,7 @@ func TestHostExecSecurityHardening(t *testing.T) {
 }
 
 func TestBackgroundTurnsExcludeAndRejectHostTools(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	roDir := filepath.Join(tmp, "ro")
 	if err := os.MkdirAll(roDir, 0o755); err != nil {
@@ -993,6 +999,7 @@ func TestBackgroundTurnsExcludeAndRejectHostTools(t *testing.T) {
 }
 
 func TestHostExecOnceOnlyAndWebOnlyApprovals(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	roDir := filepath.Join(tmp, "ro")
 	rwDir := filepath.Join(tmp, "rw")
@@ -1103,6 +1110,7 @@ func TestHostExecOnceOnlyAndWebOnlyApprovals(t *testing.T) {
 }
 
 func TestHostRequestPathAccessTool(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	stateRoot := filepath.Join(tmp, "state")
 	vaultDir := filepath.Join(tmp, "vault")
