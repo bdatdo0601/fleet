@@ -1051,9 +1051,6 @@ func (e *Engine) escalationSuppressionReason(cfg EventsConfig, ev events.Event, 
 	if ev.Severity == "critical" {
 		return ""
 	}
-	if inQuietHours(cfg, now) {
-		return "quiet hours"
-	}
 	cooldown := time.Duration(cfg.EscalationCooldownMinutes) * time.Minute
 	if cooldown <= 0 {
 		return ""

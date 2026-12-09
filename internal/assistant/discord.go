@@ -1828,7 +1828,8 @@ func shouldSilentMirror(cfg DiscordConfig, proactive EventProactiveConfig, opts 
 	return cfg.PingChannelID != ""
 }
 
-func shouldSendPingByTriggerSource(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
+func shouldSendPingByTriggerSourceCore(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time, ignoreQuiet bool) bool {
+	quietNow := !ignoreQuiet && inQuietHours(eventsCfg, now)
 	switch opts.TriggerSource {
 	case "web", "chat", "":
 		if opts.TurnStartedAt.IsZero() || webViewing {
@@ -1839,30 +1840,38 @@ func shouldSendPingByTriggerSource(cfg DiscordConfig, eventsCfg EventsConfig, op
 	case "agent_watch", "agent_handoff", "slack_delegation", "timer":
 		return true
 	case "event":
-		return opts.EventType == "agent.transition" && !inQuietHours(eventsCfg, now)
+		return opts.EventType == "agent.transition" && !quietNow
 	case "event_batch":
 		if opts.ProactiveDecision == "escalate" {
 			return true
 		}
-		return opts.ProactiveDecision == "suggest" && !inQuietHours(eventsCfg, now)
+		return opts.ProactiveDecision == "suggest" && !quietNow
 	case "heartbeat":
 		if eventsCfg.Proactive.DigestPing != nil && *eventsCfg.Proactive.DigestPing {
 			return true
 		}
-		return isBriefingTurnActionable(content, widgets) && !inQuietHours(eventsCfg, now)
+		return isBriefingTurnActionable(content, widgets) && !quietNow
 	default:
 		return false
 	}
 }
 
 func shouldSendDiscordPingForTurn(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
+	return shouldSendDiscordPingForTurnCore(cfg, eventsCfg, opts, content, widgets, webViewing, now, false)
+}
+
+func shouldSendDiscordPingForTurnIgnoreQuiet(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) bool {
+	return shouldSendDiscordPingForTurnCore(cfg, eventsCfg, opts, content, widgets, webViewing, now, true)
+}
+
+func shouldSendDiscordPingForTurnCore(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time, ignoreQuiet bool) bool {
 	if opts.TopicResolvedInTurn || cfg.PingChannelID == "" || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
 		return false
 	}
 	if opts.NotifyOnDone || len(opts.MatchedNotifyJobs) > 0 || opts.CriticalSystemAlert {
 		return true
 	}
-	return shouldSendPingByTriggerSource(cfg, eventsCfg, opts, content, widgets, webViewing, now)
+	return shouldSendPingByTriggerSourceCore(cfg, eventsCfg, opts, content, widgets, webViewing, now, ignoreQuiet)
 }
 
 func (e *Engine) sendDiscordMirrorChunk(ctx context.Context, api *discordAPI, tok, discChannelID, deepLink string, payload map[string]any, attachments []discordUploadFile) (string, error) {
@@ -1924,6 +1933,25 @@ func (e *Engine) mirrorWebUserPrompt(ctx context.Context, tok, fleetChID, discCh
 	}
 }
 
+func (e *Engine) deferQuietHoursTurnPing(channelID string, assistantMsgID int64, content string, opts turnOptions, dec discordDeliveryDecision) {
+	if e == nil || e.store == nil || !dec.DeferredByQuietHours || hasPingNotifyJob(opts.MatchedNotifyJobs) {
+		return
+	}
+	if assistantMsgID > 0 && e.IsMessageRead(channelID, assistantMsgID) {
+		return
+	}
+	priority := "normal"
+	if dec.Urgent {
+		priority = "urgent"
+	}
+	title := cmp.Or(extractNotificationHeadline(content), "#"+channelID+" update")
+	body := truncateText(strings.TrimSpace(content), 300)
+	if item, err := e.store.AddOutbox(channelID, priority, title, body); err == nil {
+		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: channelID, Data: item})
+		e.logOutboxDeferredOnce(item)
+	}
+}
+
 func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, assistantMsgID int64, content string, widgets []WidgetPayload) bool {
 	if !cfg.Discord.Enabled || ch.ID == "events" {
 		return false
@@ -1939,6 +1967,7 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 			sendPing = false
 		}
 	}
+	e.deferQuietHoursTurnPing(ch.ID, assistantMsgID, content, opts, dec)
 	if !mirrorAllowed && !sendPing {
 		return false
 	}

@@ -16,12 +16,13 @@ type TurnAlertOverride struct {
 }
 
 type discordDeliveryDecision struct {
-	Mirror       bool
-	SilentMirror bool
-	SendPing     bool
-	Urgent       bool
-	MentionUser  bool
-	Reason       string
+	Mirror               bool
+	SilentMirror         bool
+	SendPing             bool
+	Urgent               bool
+	MentionUser          bool
+	DeferredByQuietHours bool
+	Reason               string
 }
 
 func boolPtrVal(p *bool, fallback bool) bool {
@@ -327,16 +328,26 @@ func (e *Engine) resolveTurnDiscordDelivery(
 	}
 
 	sendPing := resolveDiscordPingByPolicy(cfg, pol, opts, st, quietNow)
+	deferredByQuietHours := false
+	if quietNow && !sendPing {
+		awakeState := st
+		awakeState.staticPing = shouldSendDiscordPingForTurnIgnoreQuiet(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now)
+		if opts.TurnAlert != nil {
+			e.applyAlertLevelChoice(hasPingCh, &awakeState, opts.TurnAlert.Level, st.reason)
+		}
+		deferredByQuietHours = resolveDiscordPingByPolicy(cfg, pol, opts, awakeState, false)
+	}
 	bypassQuiet := (st.urgent && boolPtrVal(pol.AllowQuietHoursBypass, false)) || opts.NotifyOnDone
 	mirror, silentMirror := resolveMirrorVisibility(cfg, pol, opts, mirrorAllowed, sendPing, quietNow, bypassQuiet, st)
 	mentionUser := st.urgent && boolPtrVal(pol.MentionOnUrgent, true) && strings.TrimSpace(cfg.Discord.AuthorizedUserID) != ""
 	return discordDeliveryDecision{
-		Mirror:       mirror,
-		SilentMirror: silentMirror,
-		SendPing:     sendPing,
-		Urgent:       st.urgent,
-		MentionUser:  mentionUser,
-		Reason:       st.reason,
+		Mirror:               mirror,
+		SilentMirror:         silentMirror,
+		SendPing:             sendPing,
+		Urgent:               st.urgent,
+		MentionUser:          mentionUser,
+		DeferredByQuietHours: deferredByQuietHours,
+		Reason:               st.reason,
 	}
 }
 

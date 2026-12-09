@@ -621,7 +621,6 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 		return false
 	}
 	pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-	quietNow := !force && inQuietHours(cfg.Events, now)
 
 	e.routerMu.Lock()
 	ready, expired, maxDroppedID, minRemainingID, shouldFlush := e.collectReadyBatchPartitionsLocked(cfg.Events, pCfg, now, force)
@@ -639,15 +638,15 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 
 	maxFlushedID := maxDroppedID
 	for i, part := range ready {
-		if !quietNow && !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
 			e.deferRemainingBatchPartitions(ctx, cfg.Events, ready[i:], maxFlushedID, minRemainingID, pCfg.MaxWakesPerHour)
 			return true
 		}
 		res := e.triageEventBatchWithSystem1(ctx, part.Events, part.Salience)
-		if !quietNow && (res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" || res.Decision == "fyi") {
+		if res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" || res.Decision == "fyi" {
 			e.releaseProactiveWake(now)
 		}
-		e.executeBatchTriage(ctx, cfg.Events, part.Events, part.Salience, res, now, quietNow)
+		e.executeBatchTriage(ctx, cfg.Events, part.Events, part.Salience, res, now)
 		e.recordBatchIdleNotified(part.Events, now)
 		maxFlushedID = max(maxFlushedID, maxEventID(part.Events))
 	}
@@ -1214,22 +1213,7 @@ func batchEventIDs(batch []events.Event) []int64 {
 	return ids
 }
 
-func (e *Engine) applyQuietHoursBatchDecision(cfg EventsConfig, chID, decision string, batch []events.Event, quietNow bool) string {
-	if !quietNow {
-		return decision
-	}
-	switch decision {
-	case "quiet_prep", "suggest", "escalate":
-		pol := effectiveChannelAlertPolicy(cfg.Alerting, chID)
-		criticalBypass := batchHasSeverity(batch, "critical") && boolPtrVal(pol.AllowQuietHoursBypass, false)
-		if !criticalBypass {
-			return "fyi"
-		}
-	}
-	return decision
-}
-
-func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time, quietNow bool) {
+func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time) {
 	decision := res.Decision
 	if decision == "sleep" {
 		return
@@ -1239,7 +1223,6 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	}
 
 	chID, topicID := e.resolveBatchTargetChannelAndTopic(batch, res)
-	decision = e.applyQuietHoursBatchDecision(cfg, chID, decision, batch, quietNow)
 	bindings := extractSlackBindingsFromEvents(batch)
 	opsBindings := extractOpsBindingsFromEvents(batch)
 	e.bindBatchTopicsAndSessions(topicID, batch)
