@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/system"
@@ -38,14 +40,33 @@ func pluginUsageText() string {
 	return `usage: fleet plugin <subcommand> [options]
 
 Subcommands:
-  install [--state-dir DIR] [--setup] [--setup-aws] <manifest-or-dir|github:owner/repo[@tag]>
-  setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--set k=v] <name|github:...>
+  install [--state-dir DIR] [--setup] [--setup-aws] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
+  setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--set k=v] <name|github:...|pocket-id>
   update  [--state-dir DIR] [name]
   run     [--state-dir DIR] <name>
   list    [--state-dir DIR] [--json]
   doctor  [--state-dir DIR] [name]
   remove  [--state-dir DIR] <name>
+
+Built-in plugins:
+  pocket-id   Passkey-first OIDC identity provider (served at https://auth.<mesh-domain>)
 `
+}
+
+func detectMeshDomain(stateDir string) string {
+	if envDom := strings.TrimSpace(os.Getenv("FLEET_DOMAIN")); envDom != "" {
+		return envDom
+	}
+	dbFile := filepath.Join(stateDir, "fleet.db")
+	if _, err := os.Stat(dbFile); err == nil {
+		if fl, oErr := core.Open(stateDir); oErr == nil {
+			defer func() { _ = fl.Close() }()
+			if cfg, cErr := fl.TLSConfig(); cErr == nil && cfg != nil && cfg.Domain != "" {
+				return cfg.Domain
+			}
+		}
+	}
+	return ""
 }
 
 func resolvePluginStateDir(raw string) string {
@@ -122,6 +143,8 @@ func cmdPluginInstall(args []string, cio *IO) error {
 	item := fs.String("item", "", "override 1Password item title")
 	noService := fs.Bool("no-service", false, "skip installing launchd service even if service.command is set")
 	nonInteractive := fs.Bool("non-interactive", false, "do not prompt for missing secrets")
+	domainFlag := fs.String("domain", "", "mesh domain override for built-in plugins (auto-detected on lighthouse)")
+	appURLFlag := fs.String("app-url", "", "explicit APP_URL override for built-in pocket-id plugin")
 	overrides := make(kvSetFlag)
 	fs.Var(overrides, "set", "override a 1Password field or env value (field=value, repeatable)")
 	pos, err := parseFlagsInterspersed(fs, args)
@@ -129,24 +152,37 @@ func cmdPluginInstall(args []string, cio *IO) error {
 		return err
 	}
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
-		return errors.New("usage: fleet plugin install [options] <manifest-or-dir|github:owner/repo[@tag]>")
+		return errors.New("usage: fleet plugin install [options] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>")
 	}
 	sd := resolvePluginStateDir(*stateDir)
 	target := strings.TrimSpace(pos[0])
 
 	var inst plugins.InstalledPlugin
 	var relState plugins.ReleaseState
-	if _, _, isGH := plugins.ParseSourceRef(target); isGH {
+	switch bName, bTag, isBuiltin := plugins.ParseBuiltinRef(target); {
+	case isBuiltin:
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		inst, relState, err = plugins.InstallBuiltin(ctx, sd, bName, bTag, plugins.BuiltinInstallOpts{
+			Domain: cmp.Or(strings.TrimSpace(*domainFlag), detectMeshDomain(sd)),
+			AppURL: *appURLFlag,
+		})
+		cancel()
+	case func() bool { _, _, ok := plugins.ParseSourceRef(target); return ok }():
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		inst, relState, err = plugins.InstallFromRelease(ctx, sd, target, nil)
 		cancel()
-	} else {
+	default:
 		inst, err = plugins.Install(sd, target)
 	}
 	if err != nil {
 		return err
 	}
 	printPluginInstallSummary(cio, inst, relState)
+	if inst.Manifest.Name == plugins.PocketIDPluginName && inst.Manifest.Service != nil {
+		if appURL := inst.Manifest.Service.Env["APP_URL"]; strings.HasPrefix(appURL, "https://") {
+			cio.printf("  setup URL:      %s/setup\n", appURL)
+		}
+	}
 
 	if *doSetup || *setupAWS {
 		if err := runPluginOnboard(sd, inst, *vault, *item, *setupAWS, false, !*nonInteractive, overrides, cio); err != nil {
@@ -209,7 +245,13 @@ func cmdPluginSetup(args []string, cio *IO) error {
 	sd := resolvePluginStateDir(*stateDir)
 	target := strings.TrimSpace(pos[0])
 	var inst plugins.InstalledPlugin
-	if _, _, isGH := plugins.ParseSourceRef(target); isGH {
+	if _, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
+		if existing, lErr := plugins.LoadOne(sd, plugins.PocketIDPluginName); lErr == nil {
+			inst = existing
+		} else {
+			inst = plugins.InstalledPlugin{Manifest: plugins.BuiltinPocketIDManifest("latest", "")}
+		}
+	} else if _, _, isGH := plugins.ParseSourceRef(target); isGH {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		m, mErr := plugins.FetchReleaseManifest(ctx, target, nil)
 		cancel()
