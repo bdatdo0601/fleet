@@ -240,14 +240,14 @@ func TestFormatEventDigestPromptAndUntrustedEventHardening(t *testing.T) {
 		t.Fatalf("expected event_digest to be treated as untrusted event turn")
 	}
 
-	// Global AutoApprove must never grant BypassHITL to event, event_batch, or event_digest.
+	// Global AutoApprove must never grant BypassHITL to untrusted or unset-trust event, event_batch, or event_digest turns.
 	for _, src := range []string{"event", "event_batch", "event_digest", "EVENT_DIGEST"} {
-		if effectiveAutoApprove(cfg, true, true, src) {
-			t.Fatalf("expected effectiveAutoApprove=false for untrusted source %q", src)
+		if effectiveAutoApproveForTurn(cfg, true, true, src, false, false) {
+			t.Fatalf("expected effectiveAutoApproveForTurn=false for unset-trust source %q", src)
 		}
 	}
-	if !effectiveAutoApprove(cfg, false, false, "web") {
-		t.Fatalf("expected effectiveAutoApprove=true for trusted web turn when cfg.AutoApprove=true")
+	if !effectiveAutoApproveForTurn(cfg, false, false, "web", false, false) {
+		t.Fatalf("expected effectiveAutoApproveForTurn=true for trusted web turn when cfg.AutoApprove=true")
 	}
 
 	// turnRequiresUserAttention treats event_digest like an untrusted event turn (requires choice widgets).
