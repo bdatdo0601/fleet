@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,8 +131,8 @@ func CheckStaticA(cfg Config, digFn ddns.DigFn) (*string, error) {
 	}, digFn)
 }
 
-// ChangeTXTContext upserts or deletes a Route 53 TXT record for ACME DNS-01 challenges bounded by ctx.
-func ChangeTXTContext(ctx context.Context, cfg Config, fqdn, action, value, awsBin string, runFn ddns.RunCmdFn) (string, error) {
+// ChangeTXTValuesContext upserts or deletes one or more Route 53 TXT values for ACME DNS-01 challenges bounded by ctx.
+func ChangeTXTValuesContext(ctx context.Context, cfg Config, fqdn, action string, values []string, awsBin string, runFn ddns.RunCmdFn) (string, error) {
 	name := strings.ToLower(strings.TrimRight(strings.TrimSpace(fqdn), "."))
 	if name == "" {
 		return "", errors.New("TXT record name is required")
@@ -140,7 +141,19 @@ func ChangeTXTContext(ctx context.Context, cfg Config, fqdn, action, value, awsB
 	if act != "UPSERT" && act != "DELETE" {
 		return "", fmt.Errorf("invalid Route 53 TXT action %q", action)
 	}
-	quoted := `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+	seen := make(map[string]bool, len(values))
+	recs := make([]map[string]any, 0, len(values))
+	for _, raw := range values {
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		quoted := `"` + strings.ReplaceAll(raw, `"`, `\"`) + `"`
+		recs = append(recs, map[string]any{"Value": quoted})
+	}
+	if len(recs) == 0 {
+		return "", errors.New("at least one TXT value is required")
+	}
 	batch := map[string]any{
 		"Comment": "fleet acme dns-01",
 		"Changes": []map[string]any{
@@ -150,7 +163,7 @@ func ChangeTXTContext(ctx context.Context, cfg Config, fqdn, action, value, awsB
 					"Name":            name,
 					"Type":            "TXT",
 					"TTL":             challengeTTL,
-					"ResourceRecords": []map[string]any{{"Value": quoted}},
+					"ResourceRecords": recs,
 				},
 			},
 		},
@@ -225,15 +238,32 @@ func cleanTXTRecord(raw string) string {
 	return s
 }
 
-// WaitTXTPropagated polls authoritative nameservers until fqdn returns want on all reachable NS.
-func WaitTXTPropagated(
+func txtLinesContainAll(lines, wants []string) bool {
+	cleaned := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		cleaned = append(cleaned, cleanTXTRecord(ln))
+	}
+	for _, w := range wants {
+		if w == "" {
+			continue
+		}
+		if !slices.Contains(cleaned, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// WaitTXTValuesPropagated polls authoritative nameservers until fqdn returns every value in wants on all reachable NS.
+func WaitTXTValuesPropagated(
 	ctx context.Context,
-	fqdn, want string,
+	fqdn string,
+	wants []string,
 	nameservers []string,
 	digFn ddns.DigFn,
 	pollInterval time.Duration,
 ) error {
-	if len(nameservers) == 0 {
+	if len(nameservers) == 0 || len(wants) == 0 {
 		return nil
 	}
 	if digFn == nil {
@@ -254,14 +284,7 @@ func WaitTXTPropagated(
 				continue
 			}
 			answered++
-			found := false
-			for _, ln := range lines {
-				if cleanTXTRecord(ln) == want {
-					found = true
-					break
-				}
-			}
-			if !found {
+			if !txtLinesContainAll(lines, wants) {
 				allMatched = false
 				break
 			}

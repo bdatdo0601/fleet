@@ -170,14 +170,16 @@ func InspectCert(tlsDir, expectedDomain string, now time.Time) CertStatus {
 	if len(leaf.DNSNames) > 0 {
 		st.Domain = leaf.DNSNames[0]
 	}
+	coversWildcard := true
 	if expectedDomain != "" {
 		if err := leaf.VerifyHostname(expectedDomain); err != nil {
 			st.Error = fmt.Sprintf("certificate does not match %s: %v", expectedDomain, err)
 			return st
 		}
 		st.Domain = expectedDomain
+		coversWildcard = slices.Contains(leaf.DNSNames, "*."+expectedDomain)
 	}
-	st.NeedsRenewal = rem < RenewBefore || now.Before(leaf.NotBefore) || !isStrongLeafKey(leaf.PublicKey)
+	st.NeedsRenewal = rem < RenewBefore || now.Before(leaf.NotBefore) || !isStrongLeafKey(leaf.PublicKey) || !coversWildcard
 	return st
 }
 
@@ -238,68 +240,101 @@ func registerACMEAccount(ctx context.Context, cl *acme.Client, email string) err
 	return err
 }
 
-func solveDNS01Authz(
+type pendingDNS01Challenge struct {
+	authz *acme.Authorization
+	chal  *acme.Challenge
+	value string
+}
+
+func collectPendingDNS01(
+	ctx context.Context,
+	cl *acme.Client,
+	authzURLs []string,
+) ([]pendingDNS01Challenge, error) {
+	var pending []pendingDNS01Challenge
+	for _, authzURL := range authzURLs {
+		authz, err := cl.GetAuthorization(ctx, authzURL)
+		if err != nil {
+			return nil, fmt.Errorf("get authorization: %w", err)
+		}
+		if authz.Status == acme.StatusValid {
+			continue
+		}
+		var chal *acme.Challenge
+		for _, c := range authz.Challenges {
+			if c.Type == "dns-01" {
+				chal = c
+				break
+			}
+		}
+		if chal == nil {
+			return nil, errors.New("ACME server offered no dns-01 challenge")
+		}
+		val, err := cl.DNS01ChallengeRecord(chal.Token)
+		if err != nil {
+			return nil, fmt.Errorf("compute dns-01 record: %w", err)
+		}
+		pending = append(pending, pendingDNS01Challenge{
+			authz: authz,
+			chal:  chal,
+			value: val,
+		})
+	}
+	return pending, nil
+}
+
+func solveDNS01Authzs(
 	ctx context.Context,
 	cl *acme.Client,
 	cfg Config,
-	authzURL string,
+	authzURLs []string,
 	deps ACMEDeps,
 ) error {
-	authz, err := cl.GetAuthorization(ctx, authzURL)
-	if err != nil {
-		return fmt.Errorf("get authorization: %w", err)
+	pending, err := collectPendingDNS01(ctx, cl, authzURLs)
+	if err != nil || len(pending) == 0 {
+		return err
 	}
-	if authz.Status == acme.StatusValid {
-		return nil
-	}
-	var chal *acme.Challenge
-	for _, c := range authz.Challenges {
-		if c.Type == "dns-01" {
-			chal = c
-			break
-		}
-	}
-	if chal == nil {
-		return errors.New("ACME server offered no dns-01 challenge")
-	}
-	val, err := cl.DNS01ChallengeRecord(chal.Token)
-	if err != nil {
-		return fmt.Errorf("compute dns-01 record: %w", err)
+	vals := make([]string, 0, len(pending))
+	for _, p := range pending {
+		vals = append(vals, p.value)
 	}
 	recordFQDN := "_acme-challenge." + cfg.Domain
-	changeID, err := ChangeTXTContext(ctx, cfg, recordFQDN, "UPSERT", val, deps.AWSBin, deps.RunCmd)
+	changeID, err := ChangeTXTValuesContext(ctx, cfg, recordFQDN, "UPSERT", vals, deps.AWSBin, deps.RunCmd)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cleanCancel()
-		if _, dErr := ChangeTXTContext(cleanCtx, cfg, recordFQDN, "DELETE", val, deps.AWSBin, deps.RunCmd); dErr != nil {
+		if _, dErr := ChangeTXTValuesContext(cleanCtx, cfg, recordFQDN, "DELETE", vals, deps.AWSBin, deps.RunCmd); dErr != nil {
 			deps.logf("tls: warning cleaning up %s TXT: %v", recordFQDN, dErr)
 		}
 	}()
 	if err := WaitChangeInSync(ctx, cfg.Profile, changeID, deps.AWSBin, deps.RunCmd, deps.PollInterval); err != nil {
 		return err
 	}
-	if err := WaitTXTPropagated(ctx, recordFQDN, val, cfg.Nameservers, deps.Dig, deps.PollInterval); err != nil {
+	if err := WaitTXTValuesPropagated(ctx, recordFQDN, vals, cfg.Nameservers, deps.Dig, deps.PollInterval); err != nil {
 		return err
 	}
-	if _, err := cl.Accept(ctx, chal); err != nil {
-		return fmt.Errorf("accept dns-01 challenge: %w", err)
-	}
-	if _, err := cl.WaitAuthorization(ctx, authz.URI); err != nil {
-		return fmt.Errorf("wait authorization: %w", err)
+	for _, p := range pending {
+		if _, err := cl.Accept(ctx, p.chal); err != nil {
+			return fmt.Errorf("accept dns-01 challenge: %w", err)
+		}
+		if _, err := cl.WaitAuthorization(ctx, p.authz.URI); err != nil {
+			return fmt.Errorf("wait authorization: %w", err)
+		}
 	}
 	return nil
 }
 
-// EnsureCert issues or renews the TLS certificate via ACME DNS-01 if missing, invalid, expiring, or forced.
+// EnsureCert issues or renews the wildcard TLS certificate (<domain>, *.<domain>) via ACME DNS-01 if missing, invalid, expiring, or forced.
 func EnsureCert(ctx context.Context, tlsDir string, cfg Config, force bool, deps ACMEDeps) (bool, CertStatus, error) {
 	domain, err := NormalizeDomain(cfg.Domain)
 	if err != nil {
 		return false, CertStatus{}, err
 	}
 	cfg.Domain = domain
+	wildcard := "*." + domain
 
 	ctx, cancel := context.WithTimeout(ctx, acmeAttemptTimeout)
 	defer cancel()
@@ -326,14 +361,12 @@ func EnsureCert(ctx context.Context, tlsDir string, cfg Config, force bool, deps
 	if err := registerACMEAccount(ctx, cl, cfg.Email); err != nil {
 		return false, cur, fmt.Errorf("register ACME account: %w", err)
 	}
-	order, err := cl.AuthorizeOrder(ctx, acme.DomainIDs(domain))
+	order, err := cl.AuthorizeOrder(ctx, acme.DomainIDs(domain, wildcard))
 	if err != nil {
 		return false, cur, fmt.Errorf("create ACME order: %w", err)
 	}
-	for _, authzURL := range order.AuthzURLs {
-		if err := solveDNS01Authz(ctx, cl, cfg, authzURL, deps); err != nil {
-			return false, cur, err
-		}
+	if err := solveDNS01Authzs(ctx, cl, cfg, order.AuthzURLs, deps); err != nil {
+		return false, cur, err
 	}
 	order, err = cl.WaitOrder(ctx, order.URI)
 	if err != nil {
@@ -344,7 +377,7 @@ func EnsureCert(ctx context.Context, tlsDir string, cfg Config, force bool, deps
 		return false, cur, err
 	}
 	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		DNSNames: []string{domain},
+		DNSNames: []string{domain, wildcard},
 	}, leafKey)
 	if err != nil {
 		return false, cur, err
