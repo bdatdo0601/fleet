@@ -652,6 +652,15 @@ func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdle
 
 	verdict, prob, available := e.evaluateIdleSessionWithJev(ctx, *primary, entry.WatchEvent != nil, snap, hasSnap)
 	actionable := isIdleVerdictActionable(verdict, prob, available, entry.WatchEvent != nil)
+	if available {
+		label := cmp.Or(strVal(primary.Payload["name"]), sid)
+		outcome := "suppressed"
+		if actionable {
+			outcome = "dispatched"
+		}
+		e.appendSystemChannelNotice("events", "event:stream",
+			fmt.Sprintf("[STREAM] idle gate `%s`: %s (p=%.2f) -> %s", label, verdict, prob, outcome))
+	}
 	if key != "" && digestKey != "" && (available || actionable) {
 		e.eventStream.mu.Lock()
 		e.eventStream.evaluatedIdleDigest[key] = digestKey

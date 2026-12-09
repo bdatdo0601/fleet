@@ -404,6 +404,8 @@ func (e *Engine) recordDigestFromEvents(
 	if err != nil {
 		return err
 	}
+	e.appendSystemChannelNotice("events", "event:digest",
+		fmt.Sprintf("[DIGEST] `%s` (%d event(s)) -> #%s: %s", saved.Category, saved.EventCount, saved.SuggestedChannel, saved.Title))
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": saved.ID}})
 	return nil
