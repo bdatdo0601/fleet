@@ -6260,26 +6260,34 @@ html.view-chat .toast-container {
 .drawer-tab-bar {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   padding: 2px;
   border-radius: 8px;
   background: var(--bg);
   border: 1px solid var(--border);
   min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.drawer-tab-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .drawer-tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-muted);
-  padding: 4px 9px;
+  padding: 4px 7px;
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -6991,4 +6999,165 @@ html.kb-open .drawer-edge-handle {
   .perm-boundary-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* --- Scheduled Jobs Drawer Pane --- */
+
+.stack-xs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.jobs-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.jobs-btn-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+
+.schedules-drawer-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.schedule-tz-note {
+  font-size: 11.5px;
+  line-height: 1.35;
+  padding: 4px 2px 2px;
+}
+
+.schedule-card-inactive {
+  opacity: 0.78;
+}
+
+.schedule-next-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.schedule-next-label {
+  flex: 0 0 auto;
+}
+
+.schedule-next-time {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.schedule-cadence-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+.schedule-cron-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.schedule-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.schedule-target-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.schedule-target-link:hover {
+  text-decoration: underline;
+}
+
+.schedule-prompt-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  border: 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+.schedule-prompt-preview.expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.weekday-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.weekday-chip {
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text-muted);
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.weekday-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.schedule-adv-details {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-alt);
+}
+
+.schedule-adv-details > summary {
+  cursor: pointer;
+  user-select: none;
 }

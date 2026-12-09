@@ -24,6 +24,7 @@ import {
   formatAskInChatPrompt,
   summarizeDrawerBadge,
 } from "./chat_sessions.js";
+import { createSchedulesDrawerPane } from "./chat_schedules.js";
 import {
   DETAIL_VISIBILITY_OPTIONS,
   formatElapsedSince,
@@ -366,7 +367,7 @@ export async function renderChat(main, ctx, sub) {
     {
       type: "button",
       className: "btn btn-sm btn-ghost chat-topbar-btn topics-toggle-btn",
-      title: "Toggle Topics & Sessions drawer (⌘J / Ctrl+J)",
+      title: "Toggle Topics, Sessions & Scheduled Jobs drawer (⌘J / Ctrl+J)",
       "aria-label": "Topics and Sessions drawer",
       "aria-expanded": "false",
     },
@@ -374,6 +375,20 @@ export async function renderChat(main, ctx, sub) {
     topicsBtnIcon,
     topicsBtnLabel,
     topicsBtnCount,
+  );
+  const jobsBtnCount = el("span", { className: "jobs-btn-count hidden" });
+  const jobsBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-sm btn-ghost chat-topbar-btn jobs-toggle-btn",
+      title: "Scheduled & recurring jobs (⌘⇧J / Ctrl+Shift+J)",
+      "aria-label": "Scheduled Jobs",
+      "aria-expanded": "false",
+    },
+    svgIcon(["M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z", "M12 6v6l4 2"], "chat-topbar-icon"),
+    el("span", { className: "chat-btn-label", text: "Jobs" }),
+    jobsBtnCount,
   );
   const sessionsEdgeDot = el("span", { className: "topic-dot topic-dot-open hidden" });
   const sessionsEdgeCount = el("span", { className: "drawer-edge-count hidden" });
@@ -545,6 +560,22 @@ export async function renderChat(main, ctx, sub) {
     ),
     el("span", { text: "Permissions & Trust" }),
   );
+  const jobsMenuItem = el(
+    "button",
+    {
+      type: "button",
+      className: "chat-more-item",
+      role: "menuitem",
+      onclick: () => {
+        closeMoreMenu();
+        topicsDrawer.setActiveTab("jobs");
+        topicsDrawer.setOpen(true);
+        syncTopicsToggleUI();
+      },
+    },
+    svgIcon(["M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z", "M12 6v6l4 2"], "chat-topbar-icon"),
+    el("span", { text: "Scheduled Jobs" }),
+  );
   const settingsMenuItem = el(
     "button",
     {
@@ -578,6 +609,7 @@ export async function renderChat(main, ctx, sub) {
     el("div", { className: `chat-more-divider${isEventsFeed ? " hidden" : ""}` }),
     workMenuItem,
     permissionsMenuItem,
+    jobsMenuItem,
     settingsMenuItem,
   );
   const moreWrap = el("div", { className: "chat-more-wrap" }, moreBtn, moreMenuEl);
@@ -1409,12 +1441,15 @@ export async function renderChat(main, ctx, sub) {
 
   const syncTopicsToggleUI = () => {
     const open = topicsDrawer.isOpen();
+    const curTab = typeof topicsDrawer.getActiveTab === "function" ? topicsDrawer.getActiveTab() : "topics";
     shell.classList.toggle("topics-drawer-open", open);
     topicsBtn.classList.toggle("active", open);
     topicsBtn.setAttribute("aria-expanded", String(open));
+    jobsBtn.classList.toggle("active", open && curTab === "jobs");
+    jobsBtn.setAttribute("aria-expanded", String(open && curTab === "jobs"));
     sessionsEdgeBtn.setAttribute(
       "aria-expanded",
-      String(open && typeof topicsDrawer.getActiveTab === "function" && topicsDrawer.getActiveTab() === "sessions"),
+      String(open && curTab === "sessions"),
     );
   };
 
@@ -1513,6 +1548,46 @@ export async function renderChat(main, ctx, sub) {
     },
   });
 
+  const schedulesPane = createSchedulesDrawerPane({
+    signal,
+    activeChannel,
+    onNavigate: (h) => ctx.navigate(h),
+    onPrefillChat: (promptText) => {
+      if (typeof window !== "undefined" && window.innerWidth <= 900) {
+        topicsDrawer.setOpen(false);
+        syncTopicsToggleUI();
+      }
+      composer.prefillText(promptText);
+    },
+    onOpenSettings: (tab) => openAssistantSettingsModal(() => ctx.refresh(), (h) => ctx.navigate(h), { initialTab: tab }),
+    onBadgeChange: ({ count }) => {
+      syncJobsCountUI(count);
+    },
+  });
+
+  let schedulesCountLoaded = false;
+  const syncJobsCountUI = (count) => {
+    schedulesCountLoaded = true;
+    const n = Math.max(0, Number(count || 0));
+    jobsBtnCount.textContent = n > 0 ? String(n) : "";
+    jobsBtnCount.classList.toggle("hidden", n === 0);
+    topicsDrawer.setSchedulesBadge({ count: n });
+  };
+  const syncJobsCountFromOverview = () => {
+    if (schedulesCountLoaded) {
+      return;
+    }
+    const asst = state.overview && state.overview.assistant;
+    if (!asst) {
+      return;
+    }
+    const fallback = typeof asst.active_schedules === "number" ? asst.active_schedules : Number(asst.enabled_timers || 0);
+    const n = Math.max(0, Number(fallback || 0));
+    jobsBtnCount.textContent = n > 0 ? String(n) : "";
+    jobsBtnCount.classList.toggle("hidden", n === 0);
+    topicsDrawer.setSchedulesBadge({ count: n });
+  };
+
   const topicsDrawer = createTopicsDrawer({
     onFocusTopic: (tid, topicObj) => {
       const targetCh = (topicObj && topicObj.channel_id) || "";
@@ -1540,6 +1615,7 @@ export async function renderChat(main, ctx, sub) {
     onRenameTopic: (t, title) => void patchTopic(t.id, { title }, t.channel_id),
     onClose: () => syncTopicsToggleUI(),
     sessionsPane,
+    schedulesPane,
     initialTab: drawerPrefs.tab,
     hideTopicsTab: false,
     onTabChange: (tab) => {
@@ -1602,6 +1678,16 @@ export async function renderChat(main, ctx, sub) {
       topicsDrawer.setOpen(true);
     } else {
       topicsDrawer.toggle();
+    }
+    syncTopicsToggleUI();
+  });
+
+  jobsBtn.addEventListener("click", () => {
+    if (topicsDrawer.isOpen() && typeof topicsDrawer.getActiveTab === "function" && topicsDrawer.getActiveTab() === "jobs") {
+      topicsDrawer.setOpen(false);
+    } else {
+      topicsDrawer.setActiveTab("jobs");
+      topicsDrawer.setOpen(true);
     }
     syncTopicsToggleUI();
   });
@@ -1723,6 +1809,7 @@ export async function renderChat(main, ctx, sub) {
     fetchLocationStatus: locCtrl.fetchLocationStatus,
     onLocationUpdated: locCtrl.handleLocationUpdated,
     sessionsPane,
+    schedulesPane,
     syncDrawerCombinedBadge,
     dismissPendingApproval,
     onChannelReset: () => {
@@ -1933,6 +2020,7 @@ export async function renderChat(main, ctx, sub) {
       "div",
       { className: "chat-topbar-right" },
       topicsBtn,
+      jobsBtn,
       workBtn,
       el(
         "button",
@@ -1977,6 +2065,7 @@ export async function renderChat(main, ctx, sub) {
   );
   main.appendChild(shell);
   syncDrawerCombinedBadge();
+  syncJobsCountFromOverview();
   if (drawerPrefs.open) {
     topicsDrawer.setOpen(true);
     syncTopicsToggleUI();
@@ -2010,7 +2099,10 @@ export async function renderChat(main, ctx, sub) {
     window.visualViewport.addEventListener("scroll", syncViewport);
   }
 
-  const onOverviewUpdated = () => syncDrawerCombinedBadge();
+  const onOverviewUpdated = () => {
+    syncDrawerCombinedBadge();
+    syncJobsCountFromOverview();
+  };
   window.addEventListener("fleet-user-active", emitVisibleChatReceipts);
   window.addEventListener("fleet-overview-updated", onOverviewUpdated);
 
@@ -2107,6 +2199,17 @@ export async function renderChat(main, ctx, sub) {
       syncTopicsToggleUI();
       return;
     }
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "j") {
+      ev.preventDefault();
+      if (topicsDrawer.isOpen() && typeof topicsDrawer.getActiveTab === "function" && topicsDrawer.getActiveTab() === "jobs") {
+        topicsDrawer.setOpen(false);
+      } else {
+        topicsDrawer.setActiveTab("jobs");
+        topicsDrawer.setOpen(true);
+      }
+      syncTopicsToggleUI();
+      return;
+    }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
       ev.preventDefault();
       topicsDrawer.toggle();
@@ -2124,6 +2227,7 @@ export async function renderChat(main, ctx, sub) {
     composer.destroy();
     streamCtrl.destroy();
     sessionsPane.destroy();
+    schedulesPane.destroy();
     closeTopicPopover();
     unsubOAuth();
     document.removeEventListener("click", onDocClickActions);

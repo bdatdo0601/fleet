@@ -790,6 +790,15 @@ export function createChatComposer(deps) {
       hideAutocomplete();
       resizeComposer();
     },
+    prefillText: (text) => {
+      inputEl.value = String(text || "");
+      const end = inputEl.value.length;
+      if (typeof inputEl.setSelectionRange === "function") {
+        inputEl.setSelectionRange(end, end);
+      }
+      resizeComposer();
+      inputEl.focus();
+    },
     setReplyTarget,
     closeActionsMenu,
     stopVoiceRecording,

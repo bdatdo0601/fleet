@@ -137,6 +137,17 @@ import {
   isTextPreviewableFile,
 } from "./web/chat_workspace.js";
 import {
+  buildCronFromPreset,
+  createSchedulesDrawerPane,
+  describeCronExpr,
+  filterScheduleItems,
+  formatAskAboutJobPrompt,
+  formatFutureRelTime,
+  formatNextRun,
+  normalizeScheduleItems,
+  openTimerModal,
+} from "./web/chat_schedules.js";
+import {
   buildClientContextPayload,
   clearCachedLocation,
   formatLocationButtonState,
@@ -5481,6 +5492,152 @@ test("tool call accounting separates top-level tools from inner bridge calls in 
   });
 });
 
+test("renderChat aggregates topics across channels, navigates on Open, stops remote runs, and refreshes on cross-channel SSE", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.documentElement.style.setProperty = () => {};
+    doc.body = doc.createElement("body");
+    doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    const listeners = new Map();
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { hash: "#chat/general" },
+      addEventListener: (t, fn) => {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      removeEventListener: () => {},
+      scrollTo: () => {},
+      navigator: {},
+    };
+
+    const genTopics = [
+      { id: "top-gen", channel_id: "general", slug: "gen-chat", title: "General Chat", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:00:00Z" },
+    ];
+    let allServerTopics = [
+      ...genTopics,
+      { id: "top-work", channel_id: "work", slug: "work-run", title: "Work Build", status: "ongoing", attention_state: "running", updated_at: "2026-12-08T10:05:00Z" },
+    ];
+    let msgFetchCount = 0;
+    let allTopicsFetchCount = 0;
+    const cancelCalls = [];
+    const navigations = [];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: status === 200 ? "OK" : "Error",
+        text: async () => JSON.stringify(body),
+      });
+      if (method === "GET" && url === "/v1/assistant/channels") {
+        return jsonResp(200, { channels: [{ id: "general", title: "General" }, { id: "work", title: "Work" }] });
+      }
+      if (method === "GET" && url === "/v1/assistant/status") {
+        return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      }
+      if (method === "GET" && url === "/v1/assistant/topics?channel=all") {
+        allTopicsFetchCount += 1;
+        return jsonResp(200, { channel: "all", topics: allServerTopics });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
+        msgFetchCount += 1;
+        return jsonResp(200, { channel: "general", messages: [], topics: genTopics, active_runs: [], queued_count: 0 });
+      }
+      if (method === "GET" && url.startsWith("/v1/assistant/approvals")) {
+        return jsonResp(200, { approvals: [] });
+      }
+      if (method === "GET" && url === "/v1/assistant/location") {
+        return jsonResp(200, { available: false });
+      }
+      if (method === "POST" && url === "/v1/assistant/channels/work/cancel") {
+        cancelCalls.push(JSON.parse(init.body || "{}"));
+        return jsonResp(200, { ok: true, cancelled_run: true, cancelled_queued: 0 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      const root = doc.createElement("div");
+      const ac = new AbortController();
+      await renderChat(root, { signal: ac.signal, navigate: (h) => navigations.push(h) }, "general");
+      await new Promise((r) => setTimeout(r, 0));
+
+      const drawer = root.querySelector(".topics-drawer");
+      assert.ok(drawer, "expected topics drawer");
+      assert.match(drawer.textContent, /Work Build/);
+      assert.match(drawer.textContent, /#work/);
+
+      // Combined badge reflects topics across both #general and #work (2 ongoing topics).
+      const topBtnCount = root.querySelector(".topics-btn-count");
+      assert.equal(topBtnCount && topBtnCount.textContent, "2");
+
+      // Stop button on #work topic posts to /v1/assistant/channels/work/cancel.
+      const workCard = walkNodes(drawer, (n) => n.classList && n.classList.contains("topic-card") && n.textContent.includes("Work Build"))[0];
+      assert.ok(workCard);
+      const stopBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Stop")[0];
+      assert.ok(stopBtn);
+      stopBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(cancelCalls, [{ topic_id: "top-work", clear_queued: false }]);
+
+      // Open button on #work topic navigates to #chat/work?topic=top-work.
+      const openBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Open")[0];
+      assert.ok(openBtn);
+      openBtn.click();
+      assert.equal(navigations[0], "#chat/work?topic=top-work");
+
+      // Cross-channel topics_updated SSE for #work refreshes topics?channel=all without reloading #general messages.
+      const msgCountBefore = msgFetchCount;
+      const allCountBefore = allTopicsFetchCount;
+      allServerTopics = [
+        ...allServerTopics,
+        { id: "top-work-2", channel_id: "work", slug: "work-new", title: "Work Followup", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:10:00Z" },
+      ];
+      for (const fn of listeners.get("fleet-sse") || []) {
+        fn({ detail: { type: "topics_updated", payload: { channel_id: "work", topic_id: "top-work-2" } } });
+      }
+      await new Promise((r) => setTimeout(r, 360));
+      assert.equal(msgFetchCount, msgCountBefore, "must not reload #general messages on #work SSE");
+      assert.ok(allTopicsFetchCount > allCountBefore, "expected /v1/assistant/topics?channel=all refresh on #work SSE");
+      assert.match(drawer.textContent, /Work Followup/);
+      ac.abort();
+    } finally {
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+        state.routeCleanup = null;
+      }
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
 test("chat_permissions.js renders tabbed UI, filters observed events, handles ACL/grant actions, and applies batch suggestions", async () => {
   await withMockDOM(async (doc) => {
     const root = doc.createElement("div");
@@ -5664,7 +5821,341 @@ test("cross-channel helpers and createTopicsDrawer aggregate, filter, tag, and r
   });
 });
 
-test("renderChat aggregates topics across channels, navigates on Open, stops remote runs, and refreshes on cross-channel SSE", async () => {
+test("chat_schedules pure helpers describe crons, format next runs, build presets, normalize, and filter", () => {
+  assert.equal(describeCronExpr("0 16 * * 5", "EST", "EST"), "Fridays at 4:00 PM");
+  assert.equal(describeCronExpr("0 16 * * 5", "PST", "EST"), "Fridays at 4:00 PM (PST)");
+  assert.equal(describeCronExpr("0 8 * * 1-5", "EST", "EST"), "Weekdays at 8:00 AM");
+  assert.equal(describeCronExpr("30 10 * * 0,6", "EST", "EST"), "Weekends at 10:30 AM");
+  assert.equal(describeCronExpr("0 9 * * 1,3,5", "EST", "EST"), "Mon, Wed, Fri at 9:00 AM");
+  assert.equal(describeCronExpr("0 9 * * *", "EST", "EST"), "Daily at 9:00 AM");
+  assert.equal(describeCronExpr("*/15 * * * *"), "Every 15m");
+  assert.equal(describeCronExpr("0 */2 * * *"), "Every 2h");
+  assert.equal(describeCronExpr("45 * * * *"), "Hourly at :45");
+  assert.equal(describeCronExpr("0 9 1 * *"), "Monthly on day 1 at 9:00 AM");
+  assert.equal(describeCronExpr("0 9 1,15 1,6 *"), "Cron: 0 9 1,15 1,6 *");
+
+  const nowMs = new Date(2026, 11, 8, 10, 0, 0).getTime();
+  const in14m = new Date(nowMs + 14 * 60 * 1000).toISOString();
+  const tomorrowISO = new Date(2026, 11, 9, 8, 0, 0).toISOString();
+  const multiDayISO = new Date(2026, 11, 11, 16, 0, 0).toISOString();
+  const pastISO = new Date(nowMs - 60 * 1000).toISOString();
+
+  assert.equal(formatFutureRelTime(in14m, nowMs), "in 14m");
+  assert.equal(formatFutureRelTime(new Date(nowMs + 3 * 3600 * 1000 + 15 * 60 * 1000).toISOString(), nowMs), "in 3h 15m");
+  assert.equal(formatFutureRelTime(new Date(nowMs + (2 * 86400 + 23 * 3600) * 1000).toISOString(), nowMs), "in 2d 23h");
+  assert.equal(formatFutureRelTime(new Date(nowMs + 20 * 1000).toISOString(), nowMs), "in <1m");
+  assert.equal(formatFutureRelTime(pastISO, nowMs), "due now");
+
+  const todayFmt = formatNextRun(in14m, nowMs);
+  assert.match(todayFmt.primary, /^Today at /);
+  assert.equal(todayFmt.countdown, "in 14m");
+  assert.equal(todayFmt.overdue, false);
+
+  const tomorrowFmt = formatNextRun(tomorrowISO, nowMs);
+  assert.match(tomorrowFmt.primary, /^Tomorrow at /);
+
+  const multiFmt = formatNextRun(multiDayISO, nowMs);
+  assert.ok(!multiFmt.primary.startsWith("Today") && !multiFmt.primary.startsWith("Tomorrow"));
+
+  const pastFmt = formatNextRun(pastISO, nowMs);
+  assert.equal(pastFmt.overdue, true);
+  assert.equal(pastFmt.countdown, "due now");
+
+  assert.equal(formatNextRun("").primary, "—");
+  assert.equal(formatNextRun("not-a-date").primary, "not-a-date");
+
+  assert.equal(buildCronFromPreset({ frequency: "daily", timeHHMM: "07:15" }), "15 7 * * *");
+  assert.equal(buildCronFromPreset({ frequency: "weekdays", timeHHMM: "08:00" }), "0 8 * * 1-5");
+  assert.equal(buildCronFromPreset({ frequency: "weekly", timeHHMM: "16:00", weekdays: [5, 1] }), "0 16 * * 1,5");
+  assert.equal(buildCronFromPreset({ frequency: "custom", customCron: "*/10 * * * *" }), "*/10 * * * *");
+
+  const { active, inactive } = normalizeScheduleItems({
+    server_tz_abbr: "EST",
+    timers: [
+      { id: "t-later", name: "weekly-brag", prompt: "Draft brag", schedule_kind: "cron", cron_expr: "0 16 * * 5", enabled: true, next_run_at: multiDayISO, channel_id: "briefing" },
+      { id: "t-paused", name: "paused-job", prompt: "Old job", schedule_kind: "interval", interval_seconds: 300, enabled: false, channel_id: "general", updated_at: "2026-12-01T00:00:00Z" },
+    ],
+    notify_jobs: [
+      { id: "nj-soon", title: "PR Sweep", description: "Check PRs", mode: "schedule", interval_seconds: 1800, status: "active", next_check_at: in14m, channel_id: "general" },
+      { id: "nj-done", title: "Retired Job", description: "Done", mode: "schedule", interval_seconds: 600, status: "completed", channel_id: "general", updated_at: "2026-12-02T00:00:00Z" },
+    ],
+    builtin: [
+      { id: "builtin:digest", kind: "digest", name: "Event Digest", description: "Summary", schedule_label: "Daily at 08:30, 17:30", channel_id: "briefing", enabled: true, next_run_at: tomorrowISO },
+      { id: "builtin:hb", kind: "heartbeat", name: "Heartbeat Checklist", description: "Checks", schedule_label: "Every 30m", channel_id: "briefing", enabled: true, next_run_at: "" },
+    ],
+  });
+  assert.deepEqual(active.map((i) => i.id), ["nj-soon", "builtin:digest", "t-later", "builtin:hb"]);
+  assert.deepEqual(inactive.map((i) => i.id), ["nj-done", "t-paused"]);
+
+  assert.equal(filterScheduleItems(active, { kindFilter: "timer" }).length, 1);
+  assert.equal(filterScheduleItems(active, { kindFilter: "notify_job" }).length, 1);
+  assert.equal(filterScheduleItems(active, { kindFilter: "builtin" }).length, 2);
+  assert.equal(filterScheduleItems(active, { query: "weekly-brag" }).length, 1);
+
+  const askPrompt = formatAskAboutJobPrompt(active[2]);
+  assert.match(askPrompt, /weekly-brag/);
+  assert.match(askPrompt, /0 16 \* \* 5/);
+  assert.match(askPrompt, /#briefing/);
+});
+
+test("createTopicsDrawer supports 3rd Jobs tab and loadChatDrawerPrefs persists jobs tab", async () => {
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  saveChatDrawerTab("jobs", storage);
+  saveChatDrawerOpen(true, storage);
+  assert.deepEqual(loadChatDrawerPrefs(storage, 1280), { open: true, tab: "jobs" });
+
+  await withMockDOM((doc) => {
+    const sessRoot = doc.createElement("div");
+    sessRoot.className = "sessions-drawer-pane hidden";
+    const jobsRoot = doc.createElement("div");
+    jobsRoot.className = "schedules-drawer-pane hidden";
+    let jobActivations = 0;
+    let createClicks = 0;
+    let refreshClicks = 0;
+    const tabs = [];
+    const drawer = createTopicsDrawer({
+      sessionsPane: { rootEl: sessRoot, onActivate: () => {}, isSpawnOpen: () => false },
+      schedulesPane: {
+        rootEl: jobsRoot,
+        onActivate: () => { jobActivations++; },
+        onOpenCreate: () => { createClicks++; },
+        onRefresh: () => { refreshClicks++; },
+      },
+      initialTab: "topics",
+      onTabChange: (t) => tabs.push(t),
+    });
+
+    const tabBtns = walkNodes(drawer.drawerEl, (n) => n.classList && n.classList.contains("drawer-tab"));
+    assert.equal(tabBtns.length, 3);
+    assert.match(tabBtns[2].textContent, /Jobs/);
+
+    drawer.setSchedulesBadge({ count: 4 });
+    assert.match(tabBtns[2].textContent, /Jobs4/);
+
+    drawer.setOpen(true);
+    drawer.setActiveTab("jobs");
+    assert.equal(drawer.getActiveTab(), "jobs");
+    assert.equal(jobsRoot.classList.contains("hidden"), false);
+    assert.equal(sessRoot.classList.contains("hidden"), true);
+    assert.equal(jobActivations, 1);
+    assert.deepEqual(tabs, ["jobs"]);
+
+    const newJobBtn = walkNodes(drawer.drawerEl, (n) => n.tagName === "BUTTON" && n.textContent === "+ New" && !n.classList.contains("hidden"))[0];
+    const refreshJobBtn = walkNodes(drawer.drawerEl, (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Refresh scheduled jobs")[0];
+    assert.ok(newJobBtn);
+    assert.ok(refreshJobBtn);
+    newJobBtn.click();
+    refreshJobBtn.click();
+    assert.equal(createClicks, 1);
+    assert.equal(refreshClicks, 1);
+  });
+});
+
+test("createSchedulesDrawerPane loads, filters, pauses, deletes, creates via modal, asks, and refreshes on SSE", async () => {
+  await withMockDOM(async (doc) => {
+    const prevFetch = globalThis.fetch;
+    const prevWin = globalThis.window;
+    const prevSetInterval = globalThis.setInterval;
+    const prevClearInterval = globalThis.clearInterval;
+
+    doc.body = doc.createElement("body");
+    const prevModalOpen = state.modalOpen;
+    state.modalOpen = false;
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    const modalBackdrop = doc.createElement("div");
+    modalBackdrop.id = "modal-backdrop";
+    modalBackdrop.className = "modal-backdrop hidden";
+    const modalBox = doc.createElement("div");
+    modalBox.className = "modal";
+    const modalTitle = doc.createElement("h2");
+    modalTitle.id = "modal-title";
+    const modalBody = doc.createElement("div");
+    modalBody.id = "modal-body";
+    const modalClose = doc.createElement("button");
+    modalClose.id = "modal-close";
+    modalBox.append(modalTitle, modalClose, modalBody);
+    modalBackdrop.appendChild(modalBox);
+    doc.body.append(modalBackdrop, toastHost);
+    doc._byId.set("toast-container", toastHost);
+    doc._byId.set("modal-backdrop", modalBackdrop);
+    doc._byId.set("modal-title", modalTitle);
+    doc._byId.set("modal-body", modalBody);
+    doc._byId.set("modal-close", modalClose);
+
+    globalThis.window = { isSecureContext: false };
+    globalThis.setInterval = () => 1;
+    globalThis.clearInterval = () => {};
+
+    let timers = [
+      {
+        id: "tmr-brag",
+        channel_id: "briefing",
+        name: "weekly-brag",
+        prompt: "Summarize weekly wins",
+        schedule_kind: "cron",
+        cron_expr: "0 16 * * 5",
+        enabled: true,
+        run_count: 3,
+        next_run_at: new Date(Date.now() + 86400000).toISOString(),
+        last_run_at: new Date(Date.now() - 86400000).toISOString(),
+      },
+    ];
+    const notifyJobs = [
+      {
+        id: "nj-1",
+        title: "Stale PR Watch",
+        description: "Check stale PRs",
+        mode: "schedule",
+        interval_seconds: 1800,
+        status: "active",
+        channel_id: "general",
+        next_check_at: new Date(Date.now() + 900000).toISOString(),
+      },
+    ];
+    const builtin = [
+      {
+        id: "builtin:digest",
+        kind: "digest",
+        name: "Event Digest",
+        description: "Daily event summary",
+        schedule_label: "Daily at 08:30, 17:30 (EST)",
+        channel_id: "briefing",
+        enabled: true,
+        next_run_at: new Date(Date.now() + 3600000).toISOString(),
+        settings_tab: "alerts",
+      },
+    ];
+
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method, url, body });
+      const jsonResp = (status, data) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: "OK",
+        text: async () => JSON.stringify(data),
+      });
+      if (method === "GET" && url === "/v1/assistant/schedules?include_inactive=1") {
+        return jsonResp(200, {
+          server_timezone: "America/New_York",
+          server_tz_abbr: "EST",
+          server_tz_offset: "UTC-05:00",
+          timers,
+          notify_jobs: notifyJobs,
+          builtin,
+          counts: { active_timers: timers.filter((t) => t.enabled).length, active_notify_jobs: 1, active_builtin: 1, total_active: timers.filter((t) => t.enabled).length + 2 },
+        });
+      }
+      if (method === "POST" && url === "/v1/assistant/timers") {
+        const created = { id: "tmr-new", enabled: true, next_run_at: new Date(Date.now() + 3600000).toISOString(), ...body };
+        timers = [...timers, created];
+        return jsonResp(200, { timer: created });
+      }
+      if (method === "PATCH" && url === "/v1/assistant/timers/tmr-brag") {
+        timers = timers.map((t) => (t.id === "tmr-brag" ? { ...t, ...body, next_run_at: body.enabled ? t.next_run_at : "" } : t));
+        return jsonResp(200, { timer: timers[0] });
+      }
+      if (method === "DELETE" && url === "/v1/assistant/timers/tmr-brag") {
+        timers = timers.filter((t) => t.id !== "tmr-brag");
+        return jsonResp(200, { ok: true });
+      }
+      return jsonResp(404, { error: "not found" });
+    };
+
+    const asked = [];
+    const badges = [];
+    const pane = createSchedulesDrawerPane({
+      activeChannel: "general",
+      onPrefillChat: (txt) => asked.push(txt),
+      onBadgeChange: (info) => badges.push(info.count),
+    });
+
+    try {
+      pane.onActivate();
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(badges[badges.length - 1], 3);
+      assert.match(pane.rootEl.textContent, /weekly-brag/);
+      assert.match(pane.rootEl.textContent, /Stale PR Watch/);
+      assert.match(pane.rootEl.textContent, /Event Digest/);
+      assert.match(pane.rootEl.textContent, /0 16 \* \* 5/);
+
+      const timersChip = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent.startsWith("Timers"))[0];
+      assert.ok(timersChip);
+      timersChip.click();
+      assert.match(pane.rootEl.textContent, /weekly-brag/);
+      assert.doesNotMatch(pane.rootEl.textContent, /Stale PR Watch/);
+
+      const askBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Ask")[0];
+      assert.ok(askBtn);
+      askBtn.click();
+      assert.equal(asked.length, 1);
+      assert.match(asked[0], /weekly-brag/);
+
+      const pauseBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Pause")[0];
+      assert.ok(pauseBtn);
+      pauseBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(calls.some((c) => c.method === "PATCH" && c.url === "/v1/assistant/timers/tmr-brag" && c.body.enabled === false));
+      assert.equal(badges[badges.length - 1], 2);
+
+      const pausedToggle = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent.includes("Paused & completed"))[0];
+      assert.ok(pausedToggle);
+      pausedToggle.click();
+      const delBtn = walkNodes(pane.rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Delete")[0];
+      assert.ok(delBtn);
+      delBtn.click();
+      await new Promise((r) => setTimeout(r, 5));
+      const confirmBtn = walkNodes(modalBody, (n) => n.tagName === "BUTTON" && n.textContent === "Delete")[0];
+      assert.ok(confirmBtn);
+      confirmBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(calls.some((c) => c.method === "DELETE" && c.url === "/v1/assistant/timers/tmr-brag"));
+
+      // openTimerModal creates a new cron timer via POST
+      let modalSaved = 0;
+      openTimerModal({
+        defaultChannel: "briefing",
+        onSaved: async () => {
+          modalSaved++;
+        },
+      });
+      const nameInput = walkNodes(modalBody, (n) => n.tagName === "INPUT" && n.getAttribute("placeholder") === "e.g. weekly-brag")[0];
+      const promptInput = walkNodes(modalBody, (n) => n.tagName === "TEXTAREA")[0];
+      const createBtn = walkNodes(modalBody, (n) => n.tagName === "BUTTON" && n.textContent === "Create Timer")[0];
+      assert.ok(nameInput && promptInput && createBtn);
+      nameInput.value = "standup-reminder";
+      promptInput.value = "Post standup summary";
+      createBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(modalSaved, 1);
+      assert.ok(calls.some((c) => c.method === "POST" && c.url === "/v1/assistant/timers" && c.body.name === "standup-reminder"));
+
+      // Live SSE triggers debounced reload
+      const preSSECalls = calls.filter((c) => c.url.includes("/v1/assistant/schedules")).length;
+      pane.handleSSE("timers_updated", { action: "upserted" });
+      await new Promise((r) => setTimeout(r, 320));
+      const postSSECalls = calls.filter((c) => c.url.includes("/v1/assistant/schedules")).length;
+      assert.equal(postSSECalls, preSSECalls + 1);
+    } finally {
+      pane.destroy();
+      state.modalOpen = prevModalOpen;
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.setInterval = prevSetInterval;
+      globalThis.clearInterval = prevClearInterval;
+    }
+  });
+});
+
+test("renderChat displays Jobs button with active count and toggles Jobs tab via click or Cmd/Ctrl+Shift+J", async () => {
   await withMockDOM(async (doc, FakeNode) => {
     Object.defineProperties(FakeNode.prototype, {
       childNodes: { get() { return this.children; }, configurable: true },
@@ -5685,127 +6176,101 @@ test("renderChat aggregates topics across channels, navigates on Open, stops rem
     const prevWin = globalThis.window;
     const prevStorage = globalThis.localStorage;
     const prevFetch = globalThis.fetch;
+    const prevOverview = state.overview;
 
-    const listeners = new Map();
     const store = new Map();
     globalThis.localStorage = {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v)),
       removeItem: (k) => store.delete(k),
     };
+    const winListeners = new Map();
     globalThis.window = {
       innerWidth: 1280,
       innerHeight: 800,
       location: { hash: "#chat/general" },
       addEventListener: (t, fn) => {
-        if (!listeners.has(t)) listeners.set(t, []);
-        listeners.get(t).push(fn);
+        if (!winListeners.has(t)) winListeners.set(t, []);
+        winListeners.get(t).push(fn);
       },
-      removeEventListener: () => {},
+      removeEventListener: (t, fn) => {
+        winListeners.set(t, (winListeners.get(t) || []).filter((f) => f !== fn));
+      },
       scrollTo: () => {},
       navigator: {},
     };
+    state.overview = { assistant: { active_schedules: 4, enabled_timers: 2 } };
 
-    const genTopics = [
-      { id: "top-gen", channel_id: "general", slug: "gen-chat", title: "General Chat", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:00:00Z" },
-    ];
-    let allServerTopics = [
-      ...genTopics,
-      { id: "top-work", channel_id: "work", slug: "work-run", title: "Work Build", status: "ongoing", attention_state: "running", updated_at: "2026-12-08T10:05:00Z" },
-    ];
-    let msgFetchCount = 0;
-    let allTopicsFetchCount = 0;
-    const cancelCalls = [];
-    const navigations = [];
-
-    globalThis.fetch = async (url, init = {}) => {
-      const method = (init.method || "GET").toUpperCase();
+    globalThis.fetch = async (url) => {
       const jsonResp = (status, body) => ({
         ok: status >= 200 && status < 300,
         status,
-        statusText: status === 200 ? "OK" : "Error",
+        statusText: "OK",
         text: async () => JSON.stringify(body),
       });
-      if (method === "GET" && url === "/v1/assistant/channels") {
-        return jsonResp(200, { channels: [{ id: "general", title: "General" }, { id: "work", title: "Work" }] });
+      if (url === "/v1/assistant/channels") return jsonResp(200, { channels: [{ id: "general", title: "General" }] });
+      if (url === "/v1/assistant/status") return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      if (url === "/v1/assistant/topics?channel=all") return jsonResp(200, { channel: "all", topics: [] });
+      if (url.startsWith("/v1/assistant/messages")) return jsonResp(200, { channel: "general", messages: [], topics: [], active_runs: [], queued_count: 0 });
+      if (url.startsWith("/v1/assistant/approvals")) return jsonResp(200, { approvals: [] });
+      if (url === "/v1/assistant/location") return jsonResp(200, { available: false });
+      if (url === "/v1/sessions") return jsonResp(200, { sessions: [] });
+      if (url === "/v1/assistant/schedules?include_inactive=1") {
+        return jsonResp(200, {
+          server_timezone: "America/New_York",
+          server_tz_abbr: "EST",
+          timers: [{ id: "tmr-1", name: "weekly-brag", prompt: "Weekly brag", schedule_kind: "cron", cron_expr: "0 16 * * 5", enabled: true, channel_id: "briefing", next_run_at: new Date(Date.now() + 86400000).toISOString() }],
+          notify_jobs: [],
+          builtin: [],
+        });
       }
-      if (method === "GET" && url === "/v1/assistant/status") {
-        return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
-      }
-      if (method === "GET" && url === "/v1/assistant/topics?channel=all") {
-        allTopicsFetchCount += 1;
-        return jsonResp(200, { channel: "all", topics: allServerTopics });
-      }
-      if (method === "GET" && url.startsWith("/v1/assistant/messages")) {
-        msgFetchCount += 1;
-        return jsonResp(200, { channel: "general", messages: [], topics: genTopics, active_runs: [], queued_count: 0 });
-      }
-      if (method === "GET" && url.startsWith("/v1/assistant/approvals")) {
-        return jsonResp(200, { approvals: [] });
-      }
-      if (method === "GET" && url === "/v1/assistant/location") {
-        return jsonResp(200, { available: false });
-      }
-      if (method === "POST" && url === "/v1/assistant/channels/work/cancel") {
-        cancelCalls.push(JSON.parse(init.body || "{}"));
-        return jsonResp(200, { ok: true, cancelled_run: true, cancelled_queued: 0 });
-      }
-      throw new Error(`unexpected fetch: ${method} ${url}`);
+      return jsonResp(200, {});
     };
 
+    const main = doc.createElement("main");
+    doc.body.appendChild(main);
+
     try {
-      const root = doc.createElement("div");
-      const ac = new AbortController();
-      await renderChat(root, { signal: ac.signal, navigate: (h) => navigations.push(h) }, "general");
-      await new Promise((r) => setTimeout(r, 0));
+      await renderChat(main, { signal: null, navigate: () => {}, refresh: () => {} }, "general");
+      const jobsBtn = walkNodes(main, (n) => n.classList && n.classList.contains("jobs-toggle-btn"))[0];
+      assert.ok(jobsBtn);
+      assert.match(jobsBtn.textContent, /4/);
 
-      const drawer = root.querySelector(".topics-drawer");
-      assert.ok(drawer, "expected topics drawer");
-      assert.match(drawer.textContent, /Work Build/);
-      assert.match(drawer.textContent, /#work/);
+      jobsBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+      const drawer = walkNodes(main, (n) => n.classList && n.classList.contains("topics-drawer"))[0];
+      assert.ok(drawer.classList.contains("open"));
+      assert.match(drawer.textContent, /weekly-brag/);
+      assert.match(jobsBtn.textContent, /1/);
 
-      // Combined badge reflects topics across both #general and #work (2 ongoing topics).
-      const topBtnCount = root.querySelector(".topics-btn-count");
-      assert.equal(topBtnCount && topBtnCount.textContent, "2");
+      // More menu Scheduled Jobs item also opens Jobs tab
+      const jobsMenuItem = walkNodes(main, (n) => n.classList && n.classList.contains("chat-more-item") && n.textContent.includes("Scheduled Jobs"))[0];
+      assert.ok(jobsMenuItem);
+      drawer.classList.remove("open");
+      jobsMenuItem.click();
+      assert.ok(drawer.classList.contains("open"));
 
-      // Stop button on #work topic posts to /v1/assistant/channels/work/cancel.
-      const workCard = walkNodes(drawer, (n) => n.classList && n.classList.contains("topic-card") && n.textContent.includes("Work Build"))[0];
-      assert.ok(workCard);
-      const stopBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Stop")[0];
-      assert.ok(stopBtn);
-      stopBtn.click();
-      await new Promise((r) => setTimeout(r, 0));
-      assert.deepEqual(cancelCalls, [{ topic_id: "top-work", clear_queued: false }]);
-
-      // Open button on #work topic navigates to #chat/work?topic=top-work.
-      const openBtn = walkNodes(workCard, (n) => n.tagName === "BUTTON" && n.textContent === "Open")[0];
-      assert.ok(openBtn);
-      openBtn.click();
-      assert.equal(navigations[0], "#chat/work?topic=top-work");
-
-      // Cross-channel topics_updated SSE for #work refreshes topics?channel=all without reloading #general messages.
-      const msgCountBefore = msgFetchCount;
-      const allCountBefore = allTopicsFetchCount;
-      allServerTopics = [
-        ...allServerTopics,
-        { id: "top-work-2", channel_id: "work", slug: "work-new", title: "Work Followup", status: "ongoing", attention_state: "open", updated_at: "2026-12-08T10:10:00Z" },
-      ];
-      for (const fn of listeners.get("fleet-sse") || []) {
-        fn({ detail: { type: "topics_updated", payload: { channel_id: "work", topic_id: "top-work-2" } } });
-      }
-      await new Promise((r) => setTimeout(r, 360));
-      assert.equal(msgFetchCount, msgCountBefore, "must not reload #general messages on #work SSE");
-      assert.ok(allTopicsFetchCount > allCountBefore, "expected /v1/assistant/topics?channel=all refresh on #work SSE");
-      assert.match(drawer.textContent, /Work Followup/);
-      ac.abort();
+      // Cmd/Ctrl+Shift+J closes when already on Jobs tab, then reopens
+      const keyHandler = (winListeners.get("keydown") || [])[0];
+      assert.ok(keyHandler);
+      keyHandler({ metaKey: true, shiftKey: true, key: "J", preventDefault: () => {} });
+      assert.equal(drawer.classList.contains("open"), false);
+      keyHandler({ ctrlKey: true, shiftKey: true, key: "j", preventDefault: () => {} });
+      assert.equal(drawer.classList.contains("open"), true);
     } finally {
       if (typeof state.routeCleanup === "function") {
         state.routeCleanup();
-        state.routeCleanup = null;
       }
+      state.overview = prevOverview;
+      globalThis.fetch = prevFetch;
       globalThis.window = prevWin;
       globalThis.localStorage = prevStorage;
-      globalThis.fetch = prevFetch;
     }
   });
+});
+
+test("app.js registers timers_updated and notify_jobs_updated in SSE_EVENT_TYPES", () => {
+  const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+  assert.ok(appJS.includes('"timers_updated"'), "expected app.js SSE_EVENT_TYPES to include timers_updated");
+  assert.ok(appJS.includes('"notify_jobs_updated"'), "expected app.js SSE_EVENT_TYPES to include notify_jobs_updated");
 });

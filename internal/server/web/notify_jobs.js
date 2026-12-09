@@ -1,4 +1,5 @@
 import { api, badge, closeModal, el, field, formatDuration, openModal, relTime, section, toast } from "./lib.js";
+import { formatFutureRelTime } from "./chat_schedules.js";
 
 export function formatNotifyJobMode(job) {
   const j = job || {};
@@ -264,7 +265,7 @@ function renderActiveNotifyJobCard(job, onChanged) {
     `#${job.channel_id || "general"}`,
     `Triggered ${job.trigger_count || 0}x`,
     job.last_matched_at ? `Last ping ${relTime(job.last_matched_at)}` : "",
-    job.next_check_at ? `Next check ${relTime(job.next_check_at)}` : "",
+    job.next_check_at ? `Next check ${formatFutureRelTime(job.next_check_at)}` : "",
   ].filter(Boolean);
 
   return el(

@@ -213,6 +213,7 @@ func buildAssistantSummary(eng *assistant.Engine) map[string]any {
 		"attention_count":     eng.AttentionBadgeCount(),
 		"channel_attention":   sc.ChannelAttention,
 		"enabled_timers":      sc.EnabledTimers,
+		"active_schedules":    eng.ActiveScheduleCount(),
 		"skills":              skillsCount,
 		"sandbox_enabled":     view.Sandbox.Enabled,
 		"host_access_enabled": view.HostAccess.Enabled,
@@ -958,6 +959,34 @@ func registerAssistantActionRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"approval": apr})
 		return nil
 	}))
+	registerAssistantScheduleRoutes(mux, eng, route)
+	mux.HandleFunc("GET /v1/assistant/outbox", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		items, err := eng.Store().ListOutbox(queryInt(r, "limit"), queryBool(r, "undelivered"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/outbox/{id}/ack", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil || id <= 0 {
+			return &core.FleetError{Msg: "invalid outbox id", Status: http.StatusBadRequest}
+		}
+		if err := eng.Store().MarkOutboxDelivered(id); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}))
+	registerAssistantFeedRoutes(mux, eng, route)
+}
+
+func registerAssistantScheduleRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("GET /v1/assistant/timers", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		list, err := eng.Store().ListTimers()
 		if err != nil {
@@ -989,26 +1018,26 @@ func registerAssistantActionRoutes(
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
-	mux.HandleFunc("GET /v1/assistant/outbox", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		items, err := eng.Store().ListOutbox(queryInt(r, "limit"), queryBool(r, "undelivered"))
+	mux.HandleFunc("PATCH /v1/assistant/timers/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var patch assistant.TimerPatch
+		if err := readJSONBody(w, r, &patch); err != nil {
+			return err
+		}
+		tmr, err := eng.UpdateTimer(r.PathValue("id"), patch)
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, http.StatusOK, map[string]any{"timer": tmr})
 		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/outbox/{id}/ack", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil || id <= 0 {
-			return &core.FleetError{Msg: "invalid outbox id", Status: http.StatusBadRequest}
-		}
-		if err := eng.Store().MarkOutboxDelivered(id); err != nil {
+	mux.HandleFunc("GET /v1/assistant/schedules", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		sv, err := eng.ListSchedules(queryBool(r, "include_inactive"))
+		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, sv)
 		return nil
 	}))
-	registerAssistantFeedRoutes(mux, eng, route)
 }
 
 func registerAssistantFeedRoutes(

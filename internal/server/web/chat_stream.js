@@ -307,6 +307,7 @@ export function createChatStreamController(deps) {
     fetchLocationStatus,
     onLocationUpdated,
     sessionsPane,
+    schedulesPane = null,
     syncDrawerCombinedBadge,
     dismissPendingApproval,
     onChannelReset,
@@ -865,6 +866,9 @@ export function createChatStreamController(deps) {
           void refreshAllTopics();
         }
       }
+      if (schedulesPane && schedulesPane.handleSSE) {
+        schedulesPane.handleSSE("ready", d);
+      }
       return;
     }
     if (type === "run_start") {
@@ -1113,6 +1117,15 @@ export function createChatStreamController(deps) {
       autoApprovePill.classList.toggle("hidden", !enabled);
       syncStatusBarVisibility();
       void fetchLocationStatus();
+      if (schedulesPane && schedulesPane.handleSSE) {
+        schedulesPane.handleSSE("config_updated", d);
+      }
+      return;
+    }
+    if (type === "timers_updated" || type === "notify_jobs_updated") {
+      if (schedulesPane && schedulesPane.handleSSE) {
+        schedulesPane.handleSSE(type, d);
+      }
       return;
     }
     if (type === "location_updated") {
