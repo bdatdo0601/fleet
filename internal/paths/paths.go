@@ -400,6 +400,24 @@ func ObsidianSyncLabelFor(name string) string {
 	return ObsidianSyncLabel + "." + clean
 }
 
+// PluginLabelFor returns the per-user LaunchAgent label for a named plugin.
+func PluginLabelFor(name string) string {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if clean == "" {
+		return LabelPrefix + ".plugin"
+	}
+	return LabelPrefix + ".plugin." + clean
+}
+
+// PluginLogPath returns the log file path under stateDir/plugins for a named plugin.
+func PluginLogPath(stateDir, name string) string {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if clean == "" {
+		clean = "plugin"
+	}
+	return filepath.Join(PluginsDir(stateDir), clean+".log")
+}
+
 // BrowserPort returns the shared agent Chrome CDP port (FLEET_BROWSER_PORT or 9222).
 func BrowserPort() int {
 	return envPort("FLEET_BROWSER_PORT", DefaultBrowserPort)

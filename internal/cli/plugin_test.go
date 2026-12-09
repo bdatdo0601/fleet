@@ -100,3 +100,28 @@ func TestPluginCLILifecycle(t *testing.T) {
 		t.Fatalf("expected empty list after remove: code=%d out=%q err=%q", code, out, errOut)
 	}
 }
+
+func TestPluginUpdateAndSyncHelper(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "local-plug")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(`{"name":"local-plug","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := runPluginCLI([]string{"plugin", "install", "--state-dir", stateDir, "--no-service", srcDir}); code != 0 {
+		t.Fatalf("install failed: %s", errOut)
+	}
+	if code, out, errOut := runPluginCLI([]string{"plugin", "update", "--state-dir", stateDir, "local-plug"}); code != 0 || !strings.Contains(out, "up to date") {
+		t.Fatalf("unexpected update output: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	var outBuf strings.Builder
+	cio := &IO{Stdout: &outBuf, Stderr: &outBuf}
+	syncInstalledPlugins(cio, "2026-12-09T00:00:00", stateDir)
+	if strings.Contains(outBuf.String(), "warning") {
+		t.Fatalf("unexpected warning from syncInstalledPlugins for local plugin: %s", outBuf.String())
+	}
+}
