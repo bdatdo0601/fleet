@@ -10,10 +10,13 @@ type Skill struct {
 }
 
 // Names lists all embedded Fleet skill directory names.
-var Names = []string{"fleet-agents", "fleet-memory", "fleet-slack"}
+var Names = []string{"fleet-agents", "fleet-browser", "fleet-memory", "fleet-slack"}
 
 //go:embed fleet-agents/SKILL.md
 var fleetAgentsSkill []byte
+
+//go:embed fleet-browser/SKILL.md
+var fleetBrowserSkill []byte
 
 //go:embed fleet-memory/SKILL.md
 var fleetMemorySkill []byte
@@ -25,6 +28,7 @@ var fleetSlackSkill []byte
 func All() []Skill {
 	return []Skill{
 		{Name: "fleet-agents", Content: fleetAgentsSkill},
+		{Name: "fleet-browser", Content: fleetBrowserSkill},
 		{Name: "fleet-memory", Content: fleetMemorySkill},
 		{Name: "fleet-slack", Content: fleetSlackSkill},
 	}

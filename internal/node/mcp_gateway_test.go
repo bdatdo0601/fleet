@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -331,5 +334,100 @@ func TestMCPGatewayToolsResourcesAndHooks(t *testing.T) {
 	})
 	if len(up2.Inbox) != 0 {
 		t.Fatalf("expected inbox drained after first UserPromptSubmit, got %+v", up2.Inbox)
+	}
+}
+
+func TestMCPGatewayBrowserTools(t *testing.T) {
+	tmp := t.TempDir()
+	profileDir := filepath.Join(tmp, "chrome-profile")
+	t.Setenv("FLEET_BROWSER_PROFILE_DIR", profileDir)
+
+	fb := newFakeCDPBrowser(t, profileDir, "/devtools/browser/gw-browser")
+	t.Setenv("FLEET_BROWSER_PORT", strconv.Itoa(fb.port))
+
+	sockPath := filepath.Join(os.TempDir(), "fng-browser-gw-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+
+	lhSrv := httptest.NewServer(http.NotFoundHandler())
+	defer lhSrv.Close()
+
+	d, err := New(Opts{
+		Device:     "laptop",
+		APIURL:     lhSrv.URL,
+		SocketPath: sockPath,
+		StateDir:   filepath.Join(tmp, "state"),
+		HomeDir:    tmp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fakePID = 61616
+	d.browser = NewBrowserManager(BrowserManagerOpts{
+		StateDir:     filepath.Join(tmp, "state"),
+		HomeDir:      tmp,
+		FindChromeFn: func() string { return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+		StartProcFn: func(_ string, _ []string) (int, error) {
+			_ = os.MkdirAll(profileDir, 0o700)
+			_ = os.WriteFile(filepath.Join(profileDir, "DevToolsActivePort"), fmt.Appendf(nil, "%d\n/devtools/browser/gw-browser\n", fb.port), 0o600)
+			if sErr := fb.start(); sErr != nil {
+				return 0, sErr
+			}
+			return fakePID, nil
+		},
+		PIDAliveFn:           func(pid int) bool { return pid == fakePID && fb.alive.Load() },
+		ProcMatchesProfileFn: func(pid int, pDir string) bool { return pid == fakePID && pDir == profileDir },
+		FindProfilePIDFn: func(pDir string) int {
+			if pDir == profileDir && fb.alive.Load() {
+				return fakePID
+			}
+			return 0
+		},
+		KillPIDFn: func(pid int, _ syscall.Signal) error {
+			if pid == fakePID {
+				fb.stop()
+			}
+			return nil
+		},
+		PollInterval: 10 * time.Millisecond,
+		PollTimeout:  time.Second,
+	})
+
+	udsSrv, _, err := d.startLocalUDSServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udsSrv.Close() }()
+
+	cli := unixHTTPClient(sockPath)
+	callTool := func(id int, name string, args map[string]any) string {
+		res := callMCPRPC(t, cli, "claude", tmp, id, "tools/call", map[string]any{"name": name, "arguments": args})
+		content, _ := res["content"].([]any)
+		if len(content) == 0 {
+			t.Fatalf("empty content for %s: %+v", name, res)
+		}
+		return content[0].(map[string]any)["text"].(string)
+	}
+
+	searchOut := callTool(1, "fleet_tools_search", map[string]any{"query": "browser"})
+	for _, want := range []string{"fleet_browser_status", "fleet_browser_ensure", "fleet_browser_open", "fleet_browser_restart", "fleet_browser_stop"} {
+		if !strings.Contains(searchOut, want) {
+			t.Fatalf("expected %s in fleet_tools_search(browser): %s", want, searchOut)
+		}
+	}
+
+	st0 := callTool(2, "fleet_tool_call", map[string]any{"tool": "fleet_browser_status", "arguments": map[string]any{}})
+	if !strings.Contains(st0, `"state": "stopped"`) {
+		t.Fatalf("expected stopped status, got: %s", st0)
+	}
+
+	enOut := callTool(3, "fleet_tool_call", map[string]any{"tool": "fleet_browser_ensure", "arguments": map[string]any{"open_url": "https://example.org"}})
+	if !strings.Contains(enOut, `"state": "running"`) || !strings.Contains(enOut, `"managed": true`) {
+		t.Fatalf("expected running managed status, got: %s", enOut)
+	}
+
+	stopOut := callTool(4, "fleet_tool_call", map[string]any{"tool": "fleet_browser_stop", "arguments": map[string]any{}})
+	if !strings.Contains(stopOut, `"state": "stopped"`) {
+		t.Fatalf("expected stopped status after fleet_browser_stop, got: %s", stopOut)
 	}
 }
