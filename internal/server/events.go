@@ -24,22 +24,28 @@ func registerEventRoutes(
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
 		q := r.URL.Query()
-		var afterID int64
+		var afterID, beforeID int64
 		if raw := cmp.Or(q.Get("after_id"), q.Get("since_id")); raw != "" {
 			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
 				afterID = n
+			}
+		}
+		if raw := q.Get("before_id"); raw != "" {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+				beforeID = n
 			}
 		}
 		srcFilter := strings.TrimSpace(q.Get("source"))
 		if !core.IsAdmin(c) {
 			srcFilter = "device:" + c.Name
 		}
-		list, err := fleet.Events.List(events.Filter{
+		list, hasMore, err := fleet.Events.ListPage(events.Filter{
 			TypePrefix: strings.TrimSpace(q.Get("type")),
 			Severity:   strings.TrimSpace(q.Get("severity")),
 			Source:     srcFilter,
 			Subject:    strings.TrimSpace(q.Get("subject")),
 			SinceID:    afterID,
+			BeforeID:   beforeID,
 			Limit:      queryInt(r, "limit"),
 		})
 		if err != nil {
@@ -48,7 +54,14 @@ func registerEventRoutes(
 		if list == nil {
 			list = []events.Event{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"events": list})
+		resp := map[string]any{
+			"events":   list,
+			"has_more": hasMore,
+		}
+		if hasMore && afterID == 0 && len(list) > 0 {
+			resp["next_before_id"] = list[len(list)-1].ID
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return nil
 	}))
 

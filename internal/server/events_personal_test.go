@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -283,5 +285,52 @@ func TestManagedEventWatchAndNotesBoundaries(t *testing.T) {
 	// 4. Managed device cannot post notes onto another device's session.
 	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/laptop:claude:lap-1/notes", http.MethodPost, `{"note":"tamper"}`, nil, ""); st != http.StatusForbidden {
 		t.Fatalf("expected 403 posting note on cross-device session, got %d", st)
+	}
+}
+
+func TestEventsHTTPCursorPagination(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+
+	for i := 1; i <= 5; i++ {
+		if _, _, err := f.Events.Publish(events.Event{
+			Type:      "infra.metric",
+			Severity:  "info",
+			Source:    "core",
+			DedupeKey: fmt.Sprintf("http-page-%d", i),
+			Title:     fmt.Sprintf("ev-%d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type eventsPageResp struct {
+		Events       []events.Event `json:"events"`
+		HasMore      bool           `json:"has_more"`
+		NextBeforeID int64          `json:"next_before_id"`
+	}
+
+	var p1 eventsPageResp
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/events?limit=2", nil, 3*time.Second, nil, &p1); err != nil {
+		t.Fatalf("GET /v1/events page 1 failed: %v", err)
+	}
+	if !p1.HasMore || len(p1.Events) != 2 || p1.NextBeforeID != p1.Events[1].ID || p1.Events[0].Title != "ev-5" || p1.Events[1].Title != "ev-4" {
+		t.Fatalf("unexpected page 1: %+v", p1)
+	}
+
+	var p2 eventsPageResp
+	if err := client.Call(srv.URL, http.MethodGet, fmt.Sprintf("/v1/events?limit=2&before_id=%d", p1.NextBeforeID), nil, 3*time.Second, nil, &p2); err != nil {
+		t.Fatalf("GET /v1/events page 2 failed: %v", err)
+	}
+	if !p2.HasMore || len(p2.Events) != 2 || p2.NextBeforeID != p2.Events[1].ID || p2.Events[0].Title != "ev-3" || p2.Events[1].Title != "ev-2" {
+		t.Fatalf("unexpected page 2: %+v", p2)
+	}
+
+	var p3 eventsPageResp
+	if err := client.Call(srv.URL, http.MethodGet, fmt.Sprintf("/v1/events?limit=2&before_id=%d", p2.NextBeforeID), nil, 3*time.Second, nil, &p3); err != nil {
+		t.Fatalf("GET /v1/events page 3 failed: %v", err)
+	}
+	if p3.HasMore || p3.NextBeforeID != 0 || len(p3.Events) != 1 || p3.Events[0].Title != "ev-1" {
+		t.Fatalf("unexpected page 3: %+v", p3)
 	}
 }
