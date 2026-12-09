@@ -2017,3 +2017,198 @@ func TestEvaluatedIdleDigestPersistsAcrossEngineReopen(t *testing.T) {
 		t.Fatal("expected evaluated idle digest persisted across restart to suppress duplicate sweep dispatch")
 	}
 }
+
+func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var jevCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		jevCalls++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"action": map[string]any{"value": "ops_turn", "prob": 0.92},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.WaitingDwellMinutes = 2
+	cfg.Events.Proactive.MaxWakesPerHour = 1
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. agent.watch waiting_permission records watch alert and suppresses 2m dwell sweep.
+	t0 := time.Now().UTC()
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1501, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:wait-1", ChannelHint: "work",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     "laptop:claude:wait-1",
+			"new_state":      "waiting_permission",
+		},
+	})
+	snaps := []sweepAgentSnapshot{{
+		SessionID:      "laptop:claude:wait-1",
+		Device:         "laptop",
+		Harness:        "claude",
+		Name:           "wait-worker",
+		State:          "waiting_permission",
+		StateChangedAt: t0.Add(-5 * time.Minute).Format(time.RFC3339),
+		Summary:        "Needs permission for rm",
+	}}
+	eng.sweepWaitingAgentsFromSnapshots(eng.Config().Events, snaps, t0)
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 1 {
+		t.Fatalf("expected only 1 inbox wake (no duplicate dwell sweep), got %d", len(inbox))
+	}
+
+	// Leaving waiting state clears watch alert so a later waiting dwell triggers normally.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1502, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:wait-1",
+		Payload: map[string]any{"session_id": "laptop:claude:wait-1", "old_state": "waiting_permission", "new_state": "working"},
+	})
+	eng.routerMu.Lock()
+	_, stillWatched := eng.waitingWatchAlerted["laptop:claude:wait-1"]
+	eng.routerMu.Unlock()
+	if stillWatched {
+		t.Fatal("expected waitingWatchAlerted cleared when session left waiting state")
+	}
+
+	// 2. routeTriage respects MaxWakesPerHour=1 and defers 2nd ops_turn to Event Digest.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1503, Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-1", Title: "Job 1 failed",
+		Payload: map[string]any{"status": "failed"},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1504, Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-2", Title: "Job 2 failed",
+		Payload: map[string]any{"status": "failed"},
+	})
+	inboxAfter, _ := eng.store.ListInbox("queued", 10)
+	if len(inboxAfter) != 2 { // 1 watch + 1 first job triage
+		t.Fatalf("expected 2nd routeTriage wake capped at MaxWakesPerHour=1, got %d (%+v)", len(inboxAfter), inboxAfter)
+	}
+	dg, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if !slices.ContainsFunc(dg, func(d DigestItem) bool { return d.Subject == "job-2" }) {
+		t.Fatalf("expected capped routeTriage job-2 deferred to Event Digest, got %+v", dg)
+	}
+}
+
+func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var triages [][]string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			State map[string]any `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		evs, _ := req.State["events"].([]any)
+		var ids []string
+		for _, raw := range evs {
+			m, _ := raw.(map[string]any)
+			ids = append(ids, strVal(m["subject"]))
+		}
+		mu.Lock()
+		triages = append(triages, ids)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{"action": map[string]any{"value": "suggest", "prob": 0.9}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.BatchDebounceSeconds = 60
+	cfg.Events.Proactive.BatchMaxWaitMinutes = 5
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.MaxWakesPerHour = 10
+	cfg.Events.TrustRules = []EventTrustRule{{Source: "trusted-ci", Type: "*", Trust: "trusted"}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ch, _ := eng.store.GetChannel("work")
+	top, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "PR #55", Status: TopicStatusOngoing})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID: top.ID, Provider: "github", Account: "org/repo", ChannelID: "github:org/repo#55", ChannelType: "pr", Subject: "github:org/repo#55",
+	})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID: top.ID, Provider: "slack", Account: "work", ChannelID: "C55", ChannelType: "channel", ThreadTS: "55.1", RootTS: "55.1", Subject: "slack:work:C55:55.1",
+	})
+
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	// Partition A (ready at t0, debounce 60s): trusted CI failure bound to top.
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 1601, Type: "github.ci.failed", Severity: "error", Source: "trusted-ci", Subject: "github:org/repo#55", Title: "Trusted CI failed",
+	}, t0)
+	// Same-trust bound Slack mention on same topic -> coalesces with Partition A!
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 1602, Type: "slack.mention", Severity: "warn", Source: "trusted-ci", Subject: "slack:work:C55:55.1", Title: "Trusted Slack mention",
+		Payload: map[string]any{"account": "work", "channel_id": "C55", "thread_ts": "55.1", "ts": "55.1"},
+	}, t0.Add(10*time.Second))
+	// Untrusted event on the SAME bound topic at t0+50s -> MUST stay in separate untrusted partition AND not reset Partition A's debounce!
+	eng.enqueueProactiveBatch(events.Event{
+		ID: 1603, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#55", Title: "Untrusted comment",
+	}, t0.Add(50*time.Second))
+
+	// At t0+75s: Partition A's LastAt (t0+10s) is 65s old (>=60s debounce), so Partition A flushes immediately despite untrusted arriving at t0+50s!
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false) {
+		t.Fatal("expected trusted Partition A to flush on its own debounce")
+	}
+	inbox1, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox1) != 1 || inbox1[0].TopicID != top.ID || !strings.Contains(inbox1[0].PayloadJSON, `"untrusted_event":false`) {
+		t.Fatalf("expected 1 trusted bound-topic wakeup coalescing github+slack, got %+v", inbox1)
+	}
+	// Untrusted partition must still remain pending (not prematurely flushed by Partition A).
+	eng.routerMu.Lock()
+	remLen := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if remLen != 1 {
+		t.Fatalf("expected untrusted partition retained until its own maxWait, got %d", remLen)
+	}
+
+	// Verify learned streamSalienceBias is preserved in partition salience.
+	patKey := streamPatternKey("github", "github.pr.comment", "org/repo", "", "github:org/repo#88")
+	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
+	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
+	biasEv := events.Event{
+		ID: 1604, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#88",
+		Payload: map[string]any{"repo": "org/repo"},
+	}
+	eng.enqueueProactiveBatch(biasEv, t0.Add(6*time.Minute))
+	eng.routerMu.Lock()
+	parts := eng.partitionProactiveBatch(eng.Config().Events, eng.pendingBatch)
+	eng.routerMu.Unlock()
+	var foundBiasSalience float64
+	for _, p := range parts {
+		for _, ev := range p.Events {
+			if ev.ID == 1604 {
+				foundBiasSalience = p.Salience
+			}
+		}
+	}
+	rawW := eventSalienceWeight(eng.Config().Events.Proactive, biasEv)
+	if foundBiasSalience <= rawW {
+		t.Fatalf("expected partition salience to retain positive streamSalienceBias (> %.2f), got %.2f", rawW, foundBiasSalience)
+	}
+}

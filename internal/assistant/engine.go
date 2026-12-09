@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -245,6 +246,7 @@ type Engine struct {
 	lastSlackEscalate     map[string]time.Time
 	lastOpsReconcileAt    time.Time
 	waitingAlerted        map[string]string
+	waitingWatchAlerted   map[string]time.Time
 	certAlerted           map[string]string
 	lastImmediateBySub    map[string]time.Time
 	lastHandoffAt         map[string]time.Time
@@ -252,7 +254,7 @@ type Engine struct {
 	notifyJobRecentEval   map[string]time.Time
 	notifyJobInFlight     map[string]time.Time
 	lastStreamLearnAt     time.Time
-	pendingBatch          []events.Event
+	pendingBatch          []pendingBatchItem
 	batchFirstAt          time.Time
 	batchLastAt           time.Time
 	batchSalience         float64
@@ -393,6 +395,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		subscribers:          make(map[chan StreamEvent]struct{}),
 		lastEscalate:         make(map[string]time.Time),
 		waitingAlerted:       make(map[string]string),
+		waitingWatchAlerted:  make(map[string]time.Time),
 		certAlerted:          make(map[string]string),
 		lastImmediateBySub:   make(map[string]time.Time),
 		lastHandoffAt:        make(map[string]time.Time),
@@ -927,6 +930,31 @@ func (e *Engine) notify() {
 	case e.notifyCh <- struct{}{}:
 	default:
 	}
+	e.publishEvent(StreamEvent{Type: "inbox_updated"})
+}
+
+// CancelInboxItem cancels a single queued inbox wakeup item and broadcasts queue updates.
+func (e *Engine) CancelInboxItem(id int64, reason string) (InboxEvent, bool, error) {
+	if e == nil || e.store == nil {
+		return InboxEvent{}, false, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	item, cancelled, err := e.store.CancelInboxItem(id, cmp.Or(strings.TrimSpace(reason), "cancelled by user"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return InboxEvent{}, false, newErr("inbox item not found", http.StatusNotFound)
+		}
+		return InboxEvent{}, false, err
+	}
+	if cancelled {
+		e.publishEvent(StreamEvent{
+			Type:      "inbox_updated",
+			ChannelID: item.ChannelID,
+			TopicID:   item.TopicID,
+			Data:      map[string]any{"action": "cancelled", "id": id, "status": "cancelled"},
+		})
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: item.ChannelID, TopicID: item.TopicID})
+	}
+	return item, cancelled, nil
 }
 
 // EnqueueExternalMessageReply idempotently ingests an external message with an optional parent replyToID.
@@ -1752,6 +1780,12 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	}
 	e.runMu.Unlock()
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID})
+	e.publishEvent(StreamEvent{
+		Type:      "inbox_updated",
+		ChannelID: ev.ChannelID,
+		TopicID:   ev.TopicID,
+		Data:      map[string]any{"id": ev.ID, "status": "running"},
+	})
 
 	e.wg.Go(func() {
 		defer func() {
@@ -1769,6 +1803,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			return
 		case runErr == nil || errors.Is(runErr, errSplitDispatched):
 			e.warnErr("finish inbox done failed", e.store.FinishInbox(ev.ID, "done", ""), "event_id", ev.ID)
+			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "done"}})
 		case parent.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)):
 			// Graceful daemon shutdown interrupted this turn: keep status='running'
 			// so RecoverRunningInbox() requeues and completes it on restart.
@@ -1782,6 +1817,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 				TopicID:   ev.TopicID,
 				Data:      map[string]any{"event_id": ev.ID, "topic_id": ev.TopicID},
 			})
+			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "cancelled"}})
 		default:
 			e.warnErr("finish inbox failed", e.store.FinishInbox(ev.ID, "failed", runErr.Error()), "event_id", ev.ID)
 			e.warnErr("finish run failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed), "event_id", ev.ID)
@@ -1791,6 +1827,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 				TopicID:   ev.TopicID,
 				Data:      map[string]string{"error": runErr.Error()},
 			})
+			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "failed"}})
 		}
 	})
 }

@@ -68,10 +68,72 @@ func (e *Engine) handleIdleStreamPrecheck(ctx context.Context, ev events.Event, 
 	if newState != "idle" || (evType != "agent.watch" && (evType != "agent.transition" || ev.Source == "assistant_sweep")) {
 		return false
 	}
+	if boolVal(ev.Payload["settled"]) {
+		evCopy := cloneStreamEvent(ev)
+		entry := &pendingIdleCheck{
+			SessionID:  sid,
+			LastSeenAt: now,
+			DueAt:      now,
+		}
+		if evType == "agent.watch" {
+			entry.WatchEvent = &evCopy
+		} else {
+			entry.TransitionEvent = &evCopy
+		}
+		snaps, _ := e.listSweepAgentSnapshots()
+		liveBySID := make(map[string]sweepAgentSnapshot, len(snaps))
+		for _, s := range snaps {
+			if k := strings.ToLower(strings.TrimSpace(s.SessionID)); k != "" {
+				liveBySID[k] = s
+			}
+		}
+		e.processSettledIdleCheck(ctx, entry, liveBySID, now)
+		return true
+	}
 	if evType == "agent.transition" {
 		_ = e.handleIncomingOpsResolutionEvent(ctx, ev, now)
 	}
 	return e.bufferIdleEvent(ev, now)
+}
+
+func (e *Engine) shouldSuppressBusEvent(ctx context.Context, cfg Config, ev events.Event, sid, newState string, now time.Time) bool {
+	if cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
+		return true
+	}
+	if e.shouldSuppressIdleFlap(ev) {
+		if ev.Type == "agent.transition" {
+			e.handleAgentTransitionResolution(ctx, ev)
+		}
+		e.markEventsHandled(ev.ID)
+		return true
+	}
+	if !isCriticalSystemEvent(ev) && eventMatchesMutes(ev, e.loadEventMutes(now)) {
+		if ev.Type == "agent.transition" && newState != "idle" && sid != "" && e.eventStream != nil {
+			e.cancelPendingIdle(sid, newState == "working" || newState == "closed")
+			e.handleAgentTransitionResolution(ctx, ev)
+		}
+		e.markEventsHandled(ev.ID)
+		return true
+	}
+	return false
+}
+
+func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev events.Event, action, targetChannel string, now time.Time) {
+	matchedTopicID := ""
+	if action == routeTriage {
+		action, targetChannel, matchedTopicID = e.triageEventWithSystem1(ctx, ev, targetChannel)
+		if action == routeWakeOps {
+			pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
+			if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+				cat, _, _, sev := inferDigestCategoryAndMeta([]events.Event{ev})
+				_ = e.recordDigestFromEvents(ctx, cat, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, []events.Event{ev}, sev)
+				e.appendSystemChannelNotice("events", "event:stream", "Deferred triaged event to Event Digest — hourly proactive wake budget reached.")
+				e.markEventsHandled(ev.ID)
+				return
+			}
+		}
+	}
+	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
 }
 
 // HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the Event Filter Stream.
@@ -95,14 +157,7 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	}
 
 	cfg := e.Config()
-	if cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
-		return
-	}
-	if e.shouldSuppressIdleFlap(ev) {
-		if ev.Type == "agent.transition" {
-			e.handleAgentTransitionResolution(ctx, ev)
-		}
-		e.markEventsHandled(ev.ID)
+	if e.shouldSuppressBusEvent(ctx, cfg, ev, sid, newState, now) {
 		return
 	}
 
@@ -121,21 +176,15 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	}
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
-	if action == routeBatch && ev.Type == "agent.transition" {
-		if e.isRecentSessionHandoff(sid, now) || !e.hasOngoingCandidateTopics() {
-			e.markEventsHandled(ev.ID)
-			return
-		}
+	if action == routeBatch && ev.Type == "agent.transition" && (e.isRecentSessionHandoff(sid, now) || !e.hasOngoingCandidateTopics()) {
+		e.markEventsHandled(ev.ID)
+		return
 	}
 	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
 		e.enqueueProactiveBatch(ev, now)
 		return
 	}
-	matchedTopicID := ""
-	if action == routeTriage {
-		action, targetChannel, matchedTopicID = e.triageEventWithSystem1(ctx, ev, targetChannel)
-	}
-	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
+	e.resolveAndExecuteBusEvent(ctx, cfg, ev, action, targetChannel, now)
 }
 
 func formatEventLogLine(ev events.Event) string {
@@ -317,6 +366,8 @@ func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel
 	case "agent.handoff":
 		return routeWakeOps, targetChannel
 	case "slack.delegation":
+		return routeWakeOps, targetChannel
+	case "slack.reconcile_ambiguous":
 		return routeWakeOps, targetChannel
 	case "usage.threshold":
 		if ev.Severity == "critical" {
@@ -709,10 +760,41 @@ func resolveEventInboxSource(ev events.Event) (inboxSource, triggerSource string
 	return inboxSource, ""
 }
 
+func (e *Engine) recordEnqueuedEventTurnState(ev events.Event, chID, topicID string) {
+	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+	watchState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
+	if ev.Type == "agent.watch" && sid != "" && (watchState == "waiting_permission" || watchState == "waiting_question") {
+		e.routerMu.Lock()
+		if e.waitingWatchAlerted == nil {
+			e.waitingWatchAlerted = make(map[string]time.Time)
+		}
+		e.waitingWatchAlerted[sid] = time.Now().UTC()
+		e.routerMu.Unlock()
+	}
+	if ev.Type == "slack.reconcile_ambiguous" && topicID != "" {
+		e.routerMu.Lock()
+		if e.lastSlackEscalate == nil {
+			e.lastSlackEscalate = make(map[string]time.Time)
+		}
+		e.lastSlackEscalate[topicID] = time.Now().UTC()
+		e.routerMu.Unlock()
+	}
+	if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
+		e.cancelPendingBatchAgent(sid)
+		e.recordSessionHandoff(sid, time.Now())
+		if ev.Type == "agent.watch" && watchState == "idle" {
+			e.recordIdleNotified(ev, time.Now())
+		}
+	}
+	e.markEventsHandled(ev.ID)
+	e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
+	e.notify()
+}
+
 func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, preferredTopicID string) {
 	chID, ch, topicID := e.resolveTargetChannelAndTopic(targetChannel, preferredTopicID, ev)
 	inboxSource, triggerSource := resolveEventInboxSource(ev)
-	trusted := e.isEventTrusted(ev)
+	trusted := e.isEventTrusted(ev) && !boolVal(ev.Payload["untrusted_event"])
 	if !trusted && inboxSource != "event" {
 		if triggerSource == "" {
 			triggerSource = inboxSource
@@ -724,12 +806,20 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 			e.bindTopicSession(topicID, sid)
 		}
 	}
+	prompt := buildEventInboxPromptWithTrust(ev, chID, topicID != "", trusted)
+	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
+	if ev.Type == "slack.reconcile_ambiguous" {
+		if customPrompt := strings.TrimSpace(strVal(ev.Payload["prompt"])); customPrompt != "" {
+			prompt = customPrompt
+		}
+		dedupe = fmt.Sprintf("slackambig:%s:%s", topicID, cmp.Or(strVal(ev.Payload["latest_ts"]), fmt.Sprint(ev.ID)))
+	}
 	payload := map[string]any{
 		"event_id":        ev.ID,
 		"event_type":      ev.Type,
 		"subject":         ev.Subject,
 		"untrusted_event": !trusted,
-		"prompt":          buildEventInboxPromptWithTrust(ev, chID, topicID != "", trusted),
+		"prompt":          prompt,
 		"topic_title":     buildEventTopicTitle([]events.Event{ev}),
 		"topic_summary":   buildEventTopicSummary([]events.Event{ev}),
 	}
@@ -737,20 +827,8 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 		payload["source"] = triggerSource
 	}
 	e.attachEventBindings(topicID, ev, payload)
-	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
 	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
-		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-		watchState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
-		if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
-			e.cancelPendingBatchAgent(sid)
-			e.recordSessionHandoff(sid, time.Now())
-			if ev.Type == "agent.watch" && watchState == "idle" {
-				e.recordIdleNotified(ev, time.Now())
-			}
-		}
-		e.markEventsHandled(ev.ID)
-		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
-		e.notify()
+		e.recordEnqueuedEventTurnState(ev, chID, topicID)
 	}
 }
 
@@ -1234,7 +1312,9 @@ func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweep
 		stamp := refTimeStr
 		e.routerMu.Lock()
 		prevStamp := e.waitingAlerted[s.SessionID]
-		if prevStamp == stamp {
+		watchAlertedAt := e.waitingWatchAlerted[s.SessionID]
+		if prevStamp == stamp || (!watchAlertedAt.IsZero() && !watchAlertedAt.Before(refTime.Add(-5*time.Second))) {
+			e.waitingAlerted[s.SessionID] = stamp
 			e.routerMu.Unlock()
 			continue
 		}
