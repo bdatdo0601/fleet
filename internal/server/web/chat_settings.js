@@ -297,7 +297,7 @@ export async function openAssistantSettingsModal(onSaved, onNavigate, opts = {})
     rows: "4",
     className: "mono",
     value: JSON.stringify(discCfg.channels || {}, null, 2),
-    placeholder: `{"general":"123456789012345678","fleet-ops":"234567890123456789","briefing":"345678901234567890"}`,
+    placeholder: `{"general":"123456789012345678","work":"234567890123456789"}`,
   });
 
   const sbCfg = cfg.sandbox || {};

@@ -248,12 +248,15 @@ type Engine struct {
 	lastHandoffAt         map[string]time.Time
 	idleNotifyBySession   map[string]idleNotifyRecord
 	notifyJobRecentEval   map[string]time.Time
+	notifyJobInFlight     map[string]time.Time
+	lastStreamLearnAt     time.Time
 	pendingBatch          []events.Event
 	batchFirstAt          time.Time
 	batchLastAt           time.Time
 	batchSalience         float64
 	proactiveWakes        []time.Time
 	proactiveGeneralPings []time.Time
+	eventStream           *eventStream
 
 	inboxMu       sync.RWMutex
 	inboxStatus   InboxStatus
@@ -358,6 +361,8 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		lastHandoffAt:       make(map[string]time.Time),
 		idleNotifyBySession: make(map[string]idleNotifyRecord),
 		notifyJobRecentEval: make(map[string]time.Time),
+		notifyJobInFlight:   make(map[string]time.Time),
+		eventStream:         newEventStream(),
 		opSecretCache:       make(map[string]opSecretCacheEntry),
 		inboxReloadCh:       make(chan struct{}, 1),
 		pullLastRun:         make(map[string]time.Time),
@@ -1806,9 +1811,12 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.runEventSweeps(ctx, now, tickCount)
 	e.runPullSources(ctx, cfg.Events.Inbox, now)
 	e.FlushProactiveBatchIfReady(ctx, now, false)
-	e.dispatchDueTimers(now)
+	e.FlushPendingRuleDebounces(ctx, now)
+	e.FlushPendingIdleChecks(ctx, now)
+	e.dispatchDueTimers(ctx, now)
 	e.sweepNotifyJobs(ctx, now, tickCount)
-	e.dispatchDueNotifyJobs(now)
+	e.dispatchDueNotifyJobs(ctx, now)
+	e.maybeScheduleStreamLearn(ctx, now)
 	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
 		*lastObserverCheck = now
 		e.maybeScheduleIdleObserve(ctx, cfg, now)
@@ -1917,7 +1925,7 @@ func buildTimerInboxPrompt(t Timer, now time.Time, finalRun bool) string {
 	return b.String()
 }
 
-func (e *Engine) dispatchDueTimers(now time.Time) {
+func (e *Engine) dispatchDueTimers(ctx context.Context, now time.Time) {
 	nowISO := formatTimerUTC(now)
 	due, err := e.store.DueTimers(nowISO)
 	if err != nil {
@@ -1950,24 +1958,43 @@ func (e *Engine) dispatchDueTimers(now time.Time) {
 		_, keepGoing := nextTimerRunAfter(t, now)
 		finalRun := !keepGoing
 		dedupe := fmt.Sprintf("tmr:%s:%s", t.ID, nowISO)
-		payload := map[string]any{
+		chID := cmp.Or(strings.TrimSpace(t.ChannelID), "general")
+		if chID == "events" {
+			chID = "general"
+		}
+		evPayload := map[string]any{
 			"timer_id":   t.ID,
 			"timer_name": t.Name,
+			"channel_id": chID,
+			"topic_id":   t.TopicID,
+			"model":      t.Model,
+			"dedupe_key": dedupe,
+			"final_run":  finalRun,
 			"prompt":     buildTimerInboxPrompt(t, now, finalRun),
 		}
-		if _, ins, qErr := e.store.EnqueueInboxTopic(t.ChannelID, t.TopicID, "timer", dedupe, payload, t.Model); qErr == nil && ins {
-			e.warnErr("mark timer run failed", e.store.MarkTimerRun(t, now), "timer_id", t.ID)
-			e.publishEvent(StreamEvent{
-				Type:      "timers_updated",
-				ChannelID: t.ChannelID,
-				TopicID:   t.TopicID,
-				Data:      map[string]any{"action": "ran", "id": t.ID},
-			})
-			if t.TopicID != "" && finalRun {
-				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.TopicID})
-			}
-			e.notify()
+		e.warnErr("mark timer run failed", e.store.MarkTimerRun(t, now), "timer_id", t.ID)
+		e.publishEvent(StreamEvent{
+			Type:      "timers_updated",
+			ChannelID: chID,
+			TopicID:   t.TopicID,
+			Data:      map[string]any{"action": "ran", "id": t.ID},
+		})
+		if t.TopicID != "" && finalRun {
+			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: t.TopicID})
 		}
+		e.emitScheduledEvent(ctx, events.Event{
+			Type:        "schedule.timer_due",
+			Severity:    "info",
+			Source:      "scheduler",
+			Actor:       t.ID,
+			Subject:     cmp.Or(t.TopicID, chID),
+			ChannelHint: chID,
+			DedupeKey:   "sched-" + dedupe,
+			Title:       fmt.Sprintf("Timer due: %s", t.Name),
+			Summary:     truncateText(t.Prompt, 200),
+			Payload:     evPayload,
+			CreatedAt:   nowISO,
+		})
 	}
 }
 
@@ -1976,9 +2003,6 @@ func (e *Engine) defaultDigestChannel(cfg Config) string {
 		if existing, err := e.store.GetChannel(ch); err == nil && existing != nil {
 			return existing.ID
 		}
-	}
-	if existing, err := e.store.GetChannel("briefing"); err == nil && existing != nil {
-		return existing.ID
 	}
 	return "general"
 }
@@ -1989,21 +2013,71 @@ func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config
 		*lastHeartbeat = now
 		if prompt, ok := e.buildHeartbeatChecklistPrompt(); ok {
 			dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
-			if _, ins, qErr := e.store.EnqueueInbox(digestCh, "heartbeat", dedupe, map[string]any{"prompt": prompt}, cfg.Models.Heartbeat); qErr == nil && ins {
-				e.notify()
-			}
+			e.emitScheduledEvent(ctx, events.Event{
+				Type:        "schedule.heartbeat_due",
+				Severity:    "info",
+				Source:      "scheduler",
+				Subject:     digestCh,
+				ChannelHint: digestCh,
+				DedupeKey:   "sched-" + dedupe,
+				Title:       "Scheduled heartbeat check",
+				Summary:     "Periodic HEARTBEAT.md checklist",
+				Payload: map[string]any{
+					"channel_id": digestCh,
+					"dedupe_key": dedupe,
+					"model":      cfg.Models.Heartbeat,
+					"prompt":     prompt,
+				},
+				CreatedAt: formatTimerUTC(now.UTC()),
+			})
 		}
 	}
-	if prompt, maxDigestID, slotKey, trusted, ok := e.buildScheduledDigestPrompt(ctx, cfg, now); ok {
-		dedupe := "digest:" + slotKey
-		if _, ins, qErr := e.store.EnqueueInbox(digestCh, "event_digest", dedupe, map[string]any{"prompt": prompt, "untrusted_event": !trusted}, cfg.Models.Heartbeat); qErr == nil && ins {
-			if maxDigestID > 0 {
-				e.warnErr("set digest cursor meta failed", e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID)))
-			}
-			e.warnErr("set digest last slot meta failed", e.store.SetMeta(metaKeyDigestLastSlot, slotKey))
-			e.notify()
+	if cfg.Events.Proactive.DigestEnabled == nil || *cfg.Events.Proactive.DigestEnabled {
+		lastSlot := ""
+		if e.store != nil {
+			lastSlot, _, _ = e.store.GetMeta(metaKeyDigestLastSlot)
+		}
+		if slotKey, due := dueDigestSlot(cfg.Events, now, lastSlot); due {
+			_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
+			e.emitScheduledEvent(ctx, events.Event{
+				Type:      "schedule.digest_flush",
+				Severity:  "info",
+				Source:    "scheduler",
+				Subject:   "digest",
+				DedupeKey: "sched-digest:" + slotKey,
+				Title:     "Scheduled Event Digest flush",
+				Summary:   "Compact unhandled events into Event Digest store",
+				Payload:   map[string]any{"slot": slotKey},
+				CreatedAt: formatTimerUTC(now.UTC()),
+			})
 		}
 	}
+}
+
+func (e *Engine) maybeScheduleStreamLearn(ctx context.Context, now time.Time) {
+	if e == nil || e.store == nil {
+		return
+	}
+	if e.store.CountUndistilledFeedback() < streamFeedbackLearnMinCount {
+		return
+	}
+	e.routerMu.Lock()
+	if !e.lastStreamLearnAt.IsZero() && now.Sub(e.lastStreamLearnAt) < 15*time.Minute {
+		e.routerMu.Unlock()
+		return
+	}
+	e.lastStreamLearnAt = now
+	e.routerMu.Unlock()
+	e.emitScheduledEvent(ctx, events.Event{
+		Type:      "schedule.stream_learn",
+		Severity:  "info",
+		Source:    "scheduler",
+		Subject:   "stream_prefs",
+		DedupeKey: fmt.Sprintf("sched-learn:%d", now.UTC().Unix()),
+		Title:     "Distill stream filter preferences",
+		Summary:   "Distill accumulated user escalation/dismissal feedback into STREAM_PREFS.md",
+		CreatedAt: formatTimerUTC(now.UTC()),
+	})
 }
 
 func mergeTopicRefIDs(existing, autoRefs []string) []string {

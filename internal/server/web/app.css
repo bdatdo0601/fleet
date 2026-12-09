@@ -1006,6 +1006,51 @@ tr.row-clickable:hover td {
   height: min(760px, 90dvh);
 }
 
+.modal-fullscreen {
+  width: min(1280px, calc(100vw - 32px));
+  height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 32px);
+}
+
+.inbox-modal-body {
+  padding: 4px 2px;
+}
+
+.digest-bullets {
+  margin: 6px 0 8px 18px;
+  padding: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.digest-bullets li {
+  margin-bottom: 3px;
+}
+
+.digest-escalate-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--surface-alt, var(--bg));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.digest-escalate-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.digest-escalate-note {
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
@@ -7009,13 +7054,15 @@ html.kb-open .drawer-edge-handle {
   gap: 6px;
 }
 
-.jobs-toggle-btn {
+.jobs-toggle-btn,
+.inbox-toggle-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
-.jobs-btn-count {
+.jobs-btn-count,
+.inbox-btn-count {
   display: inline-flex;
   align-items: center;
   justify-content: center;

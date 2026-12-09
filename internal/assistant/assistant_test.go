@@ -1917,7 +1917,7 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 
 	// Background heartbeat never triggers HITL even when Decisions returns frontier.
 	nextDecision.Store(mockTestDecision{NeedsFrontier: 0.99})
-	if _, _, err := eng.store.EnqueueInbox("briefing", "heartbeat", "hb:test-no-hitl", map[string]any{"prompt": "check fleet"}, "auto"); err != nil {
+	if _, _, err := eng.store.EnqueueInbox("general", "heartbeat", "hb:test-no-hitl", map[string]any{"prompt": "check fleet"}, "auto"); err != nil {
 		t.Fatal(err)
 	}
 	eng.notify()
@@ -2633,14 +2633,14 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	// Confirm OAuth token preserved and v1 legacy table dropped + 4 channels seeded.
+	// Confirm OAuth token preserved and v1 legacy table dropped + 3 channels seeded.
 	tok, ok, err := eng.store.GetMCPOAuthToken("gcal")
 	if err != nil || !ok || tok.AccessToken != "tok-keep" {
 		t.Fatalf("expected OAuth token preserved across v2 reset, got ok=%v tok=%+v err=%v", ok, tok, err)
 	}
 	channels, err := eng.store.ListChannels()
-	if err != nil || len(channels) != 4 || channels[3].ID != "events" {
-		t.Fatalf("expected 4 default channels including #events, got %+v (%v)", channels, err)
+	if err != nil || len(channels) != 3 || channels[2].ID != "events" {
+		t.Fatalf("expected 3 default channels including #events, got %+v (%v)", channels, err)
 	}
 	oldMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(oldMsgs) != 0 {
@@ -2692,14 +2692,14 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatalf("expected 0 unobserved messages in #events, got %d", len(unobs))
 	}
 
-	// 2. slacker.job failure triggers Stage-1 triage ("ops_turn") -> wakes #fleet-ops.
+	// 2. slacker.job failure triggers Stage-1 triage ("ops_turn") -> wakes #general.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		Type: "slacker.job", Severity: "error", Source: "slacker", Subject: "job-9", Title: "Slacker failed", Summary: "boom",
 		Payload: map[string]any{"status": "failed"},
 	})
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) == 0 || inbox[0].ChannelID != "fleet-ops" {
-		t.Fatalf("expected queued inbox wakeup on fleet-ops from Stage-1 triage, got %+v", inbox)
+	if len(inbox) == 0 || inbox[0].ChannelID != "general" {
+		t.Fatalf("expected queued inbox wakeup on general from Stage-1 triage, got %+v", inbox)
 	}
 
 	// 3. Critical outage escalates to #general, and non-critical repeat respects cooldown.
@@ -2710,13 +2710,16 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	if len(genMsgs) != 1 || !strings.Contains(genMsgs[0].Content, "TLS renewal failed") {
 		t.Fatalf("expected escalated alert in #general, got %+v", genMsgs)
 	}
-	// Repeat within cooldown -> suppressed from #general, logged to #fleet-ops instead.
+	// Repeat within cooldown -> suppressed from #general, recorded in Digest instead.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		Type: "infra.tls_error", Severity: "error", Source: "tls", Subject: "renew", Title: "TLS renewal failed", Summary: "dns error 2",
 	})
 	genMsgs2, _ := eng.store.ListMessages("general", 10)
 	if len(genMsgs2) != 1 {
 		t.Fatalf("expected cooldown to suppress second #general escalation, got %d", len(genMsgs2))
+	}
+	if eng.store.CountUnreadDigestItems() < 1 {
+		t.Fatalf("expected suppressed repeat event recorded in Digest")
 	}
 
 	// 4. Personal proxy exposure checks: personal_srv tools listed, secret_srv excluded, vault assistant_only rejected.
@@ -2734,7 +2737,7 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected personal_srv approval queue, got %v", err)
 		}
-		if m, _ := aprRes.(map[string]any); m["status"] != "approval_required" || m["channel_id"] != "fleet-ops" {
+		if m, _ := aprRes.(map[string]any); m["status"] != "approval_required" || m["channel_id"] != "general" {
 			t.Fatalf("unexpected personal approval result: %+v", aprRes)
 		}
 	}
@@ -2808,14 +2811,14 @@ func TestParallelChannelWorkersAndCancel(t *testing.T) {
 		t.Fatalf("expected ActiveRun for general, got %+v", got)
 	}
 
-	// Enqueue a turn on #fleet-ops; it must complete immediately without waiting for #general.
-	if _, _, err := eng.EnqueueUserMessage("fleet-ops", "FAST_OPS_TASK", ""); err != nil {
+	// Enqueue a turn on #work; it must complete immediately without waiting for #general.
+	if _, _, err := eng.EnqueueUserMessage("work", "FAST_OPS_TASK", ""); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(4 * time.Second)
 	opsDone := false
 	for time.Now().Before(deadline) {
-		msgs, _ := eng.Store().ListMessages("fleet-ops", 10)
+		msgs, _ := eng.Store().ListMessages("work", 10)
 		for _, m := range msgs {
 			if m.Role == "assistant" && m.Content == "fast-reply" {
 				opsDone = true
@@ -2828,7 +2831,7 @@ func TestParallelChannelWorkersAndCancel(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !opsDone {
-		t.Fatal("expected #fleet-ops turn to complete while #general was still busy")
+		t.Fatal("expected #work turn to complete while #general was still busy")
 	}
 
 	// Cancel the slow #general turn; the queued FOLLOWUP_GENERAL must then run and finish.
@@ -4701,33 +4704,33 @@ func TestDeleteChannelAndDigestFallback(t *testing.T) {
 		}
 	}
 
-	// Default digest channel uses briefing while briefing exists.
-	if got := eng.defaultDigestChannel(eng.Config()); got != "briefing" {
-		t.Fatalf("expected defaultDigestChannel=briefing when present, got %q", got)
-	}
-
-	// Deleting briefing succeeds, drops it from ListChannels, and falls back digest channel to general.
-	if err := eng.DeleteChannel(t.Context(), "briefing"); err != nil {
-		t.Fatalf("DeleteChannel(briefing) failed: %v", err)
-	}
-	if _, err := eng.store.GetChannel("briefing"); err == nil {
-		t.Fatalf("expected briefing channel deleted")
-	}
+	// Default digest channel defaults to general.
 	if got := eng.defaultDigestChannel(eng.Config()); got != "general" {
-		t.Fatalf("expected defaultDigestChannel fallback to general after deleting briefing, got %q", got)
+		t.Fatalf("expected defaultDigestChannel=general by default, got %q", got)
 	}
 
-	// DigestChannel config override routes to an existing channel (e.g. work).
-	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
+	// DigestChannel config override routes to an existing custom channel (e.g. digest-custom).
+	if _, err := eng.store.UpsertChannel("digest-custom", "#digest-custom", "Custom", ""); err != nil {
 		t.Fatal(err)
 	}
 	cfg := eng.Config()
-	cfg.Events.Proactive.DigestChannel = "work"
-	if got := eng.defaultDigestChannel(cfg); got != "work" {
-		t.Fatalf("expected configured DigestChannel=work, got %q", got)
+	cfg.Events.Proactive.DigestChannel = "digest-custom"
+	if got := eng.defaultDigestChannel(cfg); got != "digest-custom" {
+		t.Fatalf("expected configured DigestChannel=digest-custom, got %q", got)
 	}
 
-	// Reopening store must NOT re-seed deleted briefing channel.
+	// Deleting digest-custom succeeds, drops it from ListChannels, and falls back digest channel to general.
+	if err := eng.DeleteChannel(t.Context(), "digest-custom"); err != nil {
+		t.Fatalf("DeleteChannel(digest-custom) failed: %v", err)
+	}
+	if _, err := eng.store.GetChannel("digest-custom"); err == nil {
+		t.Fatalf("expected digest-custom channel deleted")
+	}
+	if got := eng.defaultDigestChannel(cfg); got != "general" {
+		t.Fatalf("expected defaultDigestChannel fallback to general after deleting digest-custom, got %q", got)
+	}
+
+	// Reopening store must NOT re-seed deleted custom/legacy channels.
 	if err := eng.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -4736,15 +4739,15 @@ func TestDeleteChannelAndDigestFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = eng2.Close() }()
-	if _, err := eng2.store.GetChannel("briefing"); err == nil {
-		t.Fatalf("expected deleted briefing not to be re-seeded on Open")
+	if _, err := eng2.store.GetChannel("digest-custom"); err == nil {
+		t.Fatalf("expected deleted digest-custom not to be re-seeded on Open")
 	}
 
-	// Recreating briefing via UpsertChannel clears the deleted tombstone.
-	if _, err := eng2.UpsertChannel(t.Context(), "briefing", "#briefing", "Restored", ""); err != nil {
-		t.Fatalf("UpsertChannel(briefing) failed: %v", err)
+	// Recreating digest-custom via UpsertChannel clears the deleted tombstone.
+	if _, err := eng2.UpsertChannel(t.Context(), "digest-custom", "#digest-custom", "Restored", ""); err != nil {
+		t.Fatalf("UpsertChannel(digest-custom) failed: %v", err)
 	}
-	if eng2.store.IsChannelDeleted("briefing") {
+	if eng2.store.IsChannelDeleted("digest-custom") {
 		t.Fatalf("expected deleted tombstone cleared after UpsertChannel")
 	}
 }

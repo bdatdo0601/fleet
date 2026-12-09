@@ -656,7 +656,7 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/alpha/decisions":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1},"idle_status":{"choice":"terminal_complete","probabilities":{"terminal_complete":0.95}}}}`))
 		case "/chat/completions":
 			bodyBytes, _ := io.ReadAll(r.Body)
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -813,7 +813,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/alpha/decisions":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1},"idle_status":{"choice":"terminal_complete","probabilities":{"terminal_complete":0.95}}}}`))
 		case "/chat/completions":
 			bodyBytes, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(bodyBytes), "office:claude:idle-srv-1") && strings.Contains(string(bodyBytes), "idle") {
@@ -878,6 +878,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 
 	dl := time.Now().Add(4 * time.Second)
 	for time.Now().Before(dl) && idleWakeups.Load() < 1 {
+		eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
 		time.Sleep(25 * time.Millisecond)
 	}
 	if got := idleWakeups.Load(); got != 1 {
@@ -1389,7 +1390,7 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 	}
 
 	top, err := eng.Store().CreateTopic(assistant.Topic{
-		ChannelID:    "fleet-ops",
+		ChannelID:    "work",
 		ContextEpoch: 1,
 		Title:        "CI triage item",
 		Status:       assistant.TopicStatusOngoing,
@@ -1417,8 +1418,8 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 	if err := json.Unmarshal(ovBody, &ov); err != nil {
 		t.Fatal(err)
 	}
-	if ov.Assistant.NeedsUserTopics != 1 || ov.Assistant.ChannelAttention["fleet-ops"] != 1 {
-		t.Fatalf("expected needs_user_topics=1 and fleet-ops attention=1, got %+v", ov.Assistant)
+	if ov.Assistant.NeedsUserTopics != 1 || ov.Assistant.ChannelAttention["work"] != 1 {
+		t.Fatalf("expected needs_user_topics=1 and work attention=1, got %+v", ov.Assistant)
 	}
 
 	st, _, chBody := doRawReq(t, srv.URL+"/v1/assistant/channels", http.MethodGet, "", nil, "")
@@ -1433,12 +1434,12 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 	}
 	var opsCount int
 	for _, ch := range chRes.Channels {
-		if ch.ID == "fleet-ops" {
+		if ch.ID == "work" {
 			opsCount = ch.AttentionCount
 		}
 	}
 	if opsCount != 1 {
-		t.Fatalf("expected fleet-ops attention_count=1, got %d (%+v)", opsCount, chRes.Channels)
+		t.Fatalf("expected work attention_count=1, got %d (%+v)", opsCount, chRes.Channels)
 	}
 
 	// PATCH status=done clears needs_user and drops attention counts back to 0.
@@ -1473,7 +1474,7 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 
 	seedTestSession(t, f, "laptop", "codex", "att1", "waiting_permission")
 	top, err := eng.Store().CreateTopic(assistant.Topic{
-		ChannelID:    "fleet-ops",
+		ChannelID:    "work",
 		ContextEpoch: 1,
 		Title:        "Slack alert",
 		Status:       assistant.TopicStatusOngoing,
@@ -2244,11 +2245,14 @@ func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
 		t.Fatalf("expected auth_grant revoked from /v1/assistant/messages, got %s", string(rawMsgsAfter))
 	}
 
-	// 4. DELETE /v1/assistant/channels/{id} removes briefing and rejects system channels.
+	// 4. DELETE /v1/assistant/channels/{id} removes custom channel and rejects system channels.
+	if stCr, _, crB := doRawReq(t, srv.URL+"/v1/assistant/channels", http.MethodPost, `{"id":"custom-del","title":"#custom-del"}`, nil, ""); stCr != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/channels custom-del failed: %d (%s)", stCr, string(crB))
+	}
 	if stBad, _, _ := doRawReq(t, srv.URL+"/v1/assistant/channels/general", http.MethodDelete, "", nil, ""); stBad != http.StatusBadRequest {
 		t.Fatalf("DELETE /v1/assistant/channels/general expected 400, got %d", stBad)
 	}
-	if stDelCh, _, delBody := doRawReq(t, srv.URL+"/v1/assistant/channels/briefing", http.MethodDelete, "", nil, ""); stDelCh != http.StatusOK || !strings.Contains(string(delBody), `"deleted":"briefing"`) {
-		t.Fatalf("DELETE /v1/assistant/channels/briefing expected 200, got %d (%s)", stDelCh, string(delBody))
+	if stDelCh, _, delBody := doRawReq(t, srv.URL+"/v1/assistant/channels/custom-del", http.MethodDelete, "", nil, ""); stDelCh != http.StatusOK || !strings.Contains(string(delBody), `"deleted":"custom-del"`) {
+		t.Fatalf("DELETE /v1/assistant/channels/custom-del expected 200, got %d (%s)", stDelCh, string(delBody))
 	}
 }

@@ -152,6 +152,10 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "expires_at", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_notify_jobs", "routing_action", "TEXT NOT NULL DEFAULT 'notify'"},
+		{"assistant_notify_jobs", "match_query", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_notify_jobs", "evaluator", "TEXT NOT NULL DEFAULT 'jev'"},
+		{"assistant_notify_jobs", "debounce_seconds", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_notify_jobs", "auto_complete", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err

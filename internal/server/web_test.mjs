@@ -170,6 +170,7 @@ import {
   formatAttentionStateBadge,
   formatSessionLatestText,
   groupAttentionItems,
+  openInboxModal,
   renderInbox,
 } from "./web/inbox.js";
 import {
@@ -6269,8 +6270,376 @@ test("renderChat displays Jobs button with active count and toggles Jobs tab via
   });
 });
 
-test("app.js registers timers_updated and notify_jobs_updated in SSE_EVENT_TYPES", () => {
+test("app.js registers timers_updated, notify_jobs_updated, and digest_updated in SSE_EVENT_TYPES", () => {
   const appJS = fs.readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
   assert.ok(appJS.includes('"timers_updated"'), "expected app.js SSE_EVENT_TYPES to include timers_updated");
   assert.ok(appJS.includes('"notify_jobs_updated"'), "expected app.js SSE_EVENT_TYPES to include notify_jobs_updated");
+  assert.ok(appJS.includes('"digest_updated"'), "expected app.js SSE_EVENT_TYPES to include digest_updated");
+});
+
+test("groupAttentionItems, filterAttentionFeed, and renderInbox support Digest dismiss and escalate with prompt", async () => {
+  const sampleFeed = {
+    agents: [],
+    topics: [],
+    approvals: [],
+    mutes: [],
+    notify_jobs: [],
+    digest: [
+      {
+        id: "dig-1",
+        category: "github",
+        source: "github",
+        title: "CI Digest (3 events)",
+        summary: "3 repo updates batched.",
+        bullets: ["PR #1 opened", "PR #2 review"],
+        event_count: 3,
+        target_channel: "work",
+        status: "unread",
+        updated_at: "2026-12-08T12:00:00Z",
+      },
+      {
+        id: "dig-2",
+        category: "infra",
+        source: "infra",
+        title: "Disk notice",
+        summary: "85% usage on staging",
+        event_count: 1,
+        target_channel: "general",
+        status: "unread",
+        updated_at: "2026-12-08T11:00:00Z",
+      },
+    ],
+    counts: { total: 0, waiting_agents: 0, idle_agents: 0, topics: 0, approvals: 0, unread_digest: 2 },
+  };
+  const grouped = groupAttentionItems(sampleFeed);
+  assert.equal(grouped.digest.length, 2);
+  assert.equal(grouped.counts.unread_digest, 2);
+  const onlyDigest = filterAttentionFeed(sampleFeed, "digest");
+  assert.equal(onlyDigest.digest.length, 2);
+  assert.equal(onlyDigest.approvals.length, 0);
+
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.body = doc.createElement("body");
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+
+    const prevWin = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    globalThis.window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      navigator: {},
+    };
+
+    const requests = [];
+    let currentDigest = structuredClone(sampleFeed.digest);
+    globalThis.fetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const bodyObj = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body: bodyObj });
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: "OK",
+        text: async () => JSON.stringify(body),
+      });
+      if (method === "GET" && url === "/v1/assistant/attention") {
+        return jsonResp(200, {
+          agents: [], topics: [], approvals: [], mutes: [], notify_jobs: [],
+          digest: currentDigest,
+          counts: { total: 0, waiting_agents: 0, idle_agents: 0, topics: 0, approvals: 0, unread_digest: currentDigest.length },
+        });
+      }
+      if (method === "POST" && url === "/v1/assistant/digest/dig-2/dismiss") {
+        currentDigest = currentDigest.filter((d) => d.id !== "dig-2");
+        return jsonResp(200, { ok: true });
+      }
+      if (method === "POST" && url === "/v1/assistant/digest/dig-1/escalate") {
+        currentDigest = currentDigest.filter((d) => d.id !== "dig-1");
+        return jsonResp(200, { ok: true, channel_id: bodyObj.channel_id, topic_id: "top-esc-1" });
+      }
+      return jsonResp(200, {});
+    };
+
+    const ac = new AbortController();
+    const navigated = [];
+    try {
+      const root = doc.createElement("div");
+      await renderInbox(root, { signal: ac.signal, navigate: (h) => navigated.push(h) }, "digest");
+
+      const cards = () => walkNodes(root, (n) => n.classList && n.classList.contains("inbox-card"));
+      assert.equal(cards().length, 2);
+      assert.match(cards()[0].textContent, /3 events/);
+      assert.match(cards()[0].textContent, /PR #2 review/);
+
+      // Dismiss second card.
+      const dismissBtn = walkNodes(cards()[1], (n) => n.tagName === "BUTTON" && n.textContent === "Dismiss")[0];
+      dismissBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(requests.some((r) => r.method === "POST" && r.url === "/v1/assistant/digest/dig-2/dismiss"));
+      assert.equal(cards().length, 1);
+
+      // Expand Escalate drawer on first card, set channel & custom focus note, submit.
+      const escToggle = walkNodes(cards()[0], (n) => n.tagName === "BUTTON" && n.textContent === "Escalate")[0];
+      escToggle.click();
+      const escBox = walkNodes(cards()[0], (n) => n.classList && n.classList.contains("digest-escalate-box"))[0];
+      assert.equal(escBox.classList.contains("hidden"), false);
+      const chSel = walkNodes(escBox, (n) => n.tagName === "SELECT")[0];
+      const noteTA = walkNodes(escBox, (n) => n.tagName === "TEXTAREA")[0];
+      const sendBtn = walkNodes(escBox, (n) => n.tagName === "BUTTON" && n.textContent === "Send to Assistant")[0];
+      chSel.value = "work";
+      noteTA.value = "Focus only on PR #2 blocker.";
+      sendBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+
+      const escReq = requests.find((r) => r.url === "/v1/assistant/digest/dig-1/escalate");
+      assert.ok(escReq);
+      assert.deepEqual(escReq.body, { channel_id: "work", note: "Focus only on PR #2 blocker." });
+      assert.deepEqual(navigated, ["#chat/work?topic=top-esc-1"]);
+    } finally {
+      ac.abort();
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+    }
+  });
+});
+
+test("openInboxModal preserves routeCleanup and renderChat exposes 1-click Inbox button & Cmd/Ctrl+Shift+I", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+      removeEventListener: { value: () => {}, configurable: true },
+    });
+    doc.documentElement = doc.createElement("html");
+    doc.documentElement.style.setProperty = () => {};
+    doc.body = doc.createElement("body");
+    doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+    const backdrop = doc.createElement("div");
+    backdrop.id = "modal-backdrop";
+    backdrop.className = "modal-backdrop hidden";
+    const modalBox = doc.createElement("div");
+    modalBox.className = "modal";
+    const titleEl = doc.createElement("h3");
+    titleEl.id = "modal-title";
+    const bodyEl = doc.createElement("div");
+    bodyEl.id = "modal-body";
+    const closeBtn = doc.createElement("button");
+    closeBtn.id = "modal-close";
+    modalBox.appendChild(titleEl);
+    modalBox.appendChild(bodyEl);
+    modalBox.appendChild(closeBtn);
+    backdrop.appendChild(modalBox);
+    doc._byId.set("modal-backdrop", backdrop);
+    doc._byId.set("modal-title", titleEl);
+    doc._byId.set("modal-body", bodyEl);
+    doc._byId.set("modal-close", closeBtn);
+
+    const prevWin = globalThis.window;
+    const prevStorage = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+    const prevOverview = state.overview;
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    };
+    const winListeners = new Map();
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { hash: "#chat/general" },
+      addEventListener: (t, fn) => {
+        if (!winListeners.has(t)) winListeners.set(t, []);
+        winListeners.get(t).push(fn);
+      },
+      removeEventListener: (t, fn) => {
+        winListeners.set(t, (winListeners.get(t) || []).filter((f) => f !== fn));
+      },
+      dispatchEvent: () => true,
+      scrollTo: () => {},
+      navigator: {},
+    };
+    state.overview = { assistant: { attention_count: 2, unread_digest: 3 } };
+    globalThis.fetch = async (url) => {
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: "OK",
+        text: async () => JSON.stringify(body),
+      });
+      if (url === "/v1/assistant/channels") return jsonResp(200, { channels: [{ id: "general", title: "General" }] });
+      if (url === "/v1/assistant/status") return jsonResp(200, { config: { configured: true, default_model: "haiku" } });
+      if (url === "/v1/assistant/topics?channel=all") return jsonResp(200, { channel: "all", topics: [] });
+      if (url.startsWith("/v1/assistant/messages")) return jsonResp(200, { channel: "general", messages: [], topics: [], active_runs: [], queued_count: 0 });
+      if (url.startsWith("/v1/assistant/approvals")) return jsonResp(200, { approvals: [] });
+      if (url === "/v1/assistant/location") return jsonResp(200, { available: false });
+      if (url === "/v1/sessions") return jsonResp(200, { sessions: [] });
+      if (url === "/v1/assistant/attention") {
+        return jsonResp(200, {
+          agents: [], topics: [], approvals: [], mutes: [], notify_jobs: [],
+          digest: [{ id: "d1", category: "github", source: "github", title: "Digest One", summary: "Summary", status: "unread" }],
+          counts: { total: 0, unread_digest: 1 },
+        });
+      }
+      return jsonResp(200, {});
+    };
+
+    const main = doc.createElement("main");
+    doc.body.appendChild(main);
+    try {
+      await renderChat(main, { signal: null, navigate: () => {}, refresh: () => {} }, "general");
+      const chatCleanup = state.routeCleanup;
+      assert.equal(typeof chatCleanup, "function");
+
+      const inboxBtn = walkNodes(main, (n) => n.classList && n.classList.contains("inbox-toggle-btn"))[0];
+      assert.ok(inboxBtn);
+      assert.match(inboxBtn.textContent, /5/);
+
+      // Direct click opens fullscreen modal and preserves chat routeCleanup.
+      inboxBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(modalBox.classList.contains("modal-fullscreen"), true);
+      assert.equal(state.routeCleanup, chatCleanup);
+      assert.match(bodyEl.textContent, /Digest One/);
+      closeModal();
+
+      // Cmd/Ctrl+Shift+I shortcut opens fullscreen modal.
+      const keyHandler = (winListeners.get("keydown") || [])[0];
+      assert.ok(keyHandler);
+      keyHandler({ metaKey: true, shiftKey: true, key: "i", preventDefault: () => {} });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(modalBox.classList.contains("modal-fullscreen"), true);
+      closeModal();
+
+      // openInboxModal directly works cleanly with navigation closing modal.
+      const navs = [];
+      openInboxModal({ navigate: (h) => navs.push(h) }, { tab: "digest" });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(backdrop.classList.contains("hidden"), false);
+      closeModal();
+    } finally {
+      closeModal();
+      if (typeof state.routeCleanup === "function") {
+        state.routeCleanup();
+      }
+      state.overview = prevOverview;
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWin;
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
+
+test("notify_jobs.js and chat_schedules.js support Tiered rule fields, watches, and general defaults", async () => {
+  await withMockDOM(async (doc, FakeNode) => {
+    Object.defineProperties(FakeNode.prototype, {
+      childNodes: { get() { return this.children; }, configurable: true },
+      parentElement: { get() { return this.parentNode; }, configurable: true },
+      options: { get() { return this.children; }, configurable: true },
+    });
+    doc.body = doc.createElement("body");
+    const toastHost = doc.createElement("div");
+    toastHost.id = "toast-container";
+    doc.body.appendChild(toastHost);
+    const backdrop = doc.createElement("div");
+    backdrop.id = "modal-backdrop";
+    backdrop.className = "modal-backdrop hidden";
+    const modalBox = doc.createElement("div");
+    modalBox.className = "modal";
+    const titleEl = doc.createElement("h3");
+    titleEl.id = "modal-title";
+    const bodyEl = doc.createElement("div");
+    bodyEl.id = "modal-body";
+    const closeBtn = doc.createElement("button");
+    closeBtn.id = "modal-close";
+    modalBox.appendChild(titleEl);
+    modalBox.appendChild(bodyEl);
+    modalBox.appendChild(closeBtn);
+    backdrop.appendChild(modalBox);
+    doc._byId.set("modal-backdrop", backdrop);
+    doc._byId.set("modal-title", titleEl);
+    doc._byId.set("modal-body", bodyEl);
+    doc._byId.set("modal-close", closeBtn);
+
+    const prevFetch = globalThis.fetch;
+    let postedJob = null;
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/v1/assistant/notify-jobs" && init.method === "POST") {
+        postedJob = JSON.parse(init.body);
+      }
+      return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ job: postedJob || {} }) };
+    };
+    try {
+      const sec = renderNotifyJobsSection([{
+        id: "nj-det",
+        title: "CI Watcher",
+        description: "Trigger on failed CI",
+        mode: "event",
+        evaluator: "deterministic",
+        match_query: "type:github.ci.failed severity>=warn",
+        debounce_seconds: 15,
+        auto_complete: true,
+        indefinite: true,
+      }], [], () => {});
+      assert.match(sec.textContent, /deterministic/);
+      assert.match(sec.textContent, /Auto-complete/);
+      assert.match(sec.textContent, /Debounce 15s/);
+      assert.match(sec.textContent, /Query: type:github\.ci\.failed/);
+
+      openCreateNotifyJobModal(() => {});
+      const inputs = walkNodes(bodyEl, (n) => n.tagName === "INPUT");
+      const textareas = walkNodes(bodyEl, (n) => n.tagName === "TEXTAREA");
+      const selects = walkNodes(bodyEl, (n) => n.tagName === "SELECT");
+      inputs[0].value = "PR Merge Watch";
+      textareas[0].value = "Notify once merged";
+      const qIn = inputs.find((n) => (n.placeholder || n.getAttribute("placeholder") || "").includes("Tier-0 DSL"));
+      const debIn = inputs.find((n) => (n.placeholder || n.getAttribute("placeholder") || "").includes("no debounce"));
+      const autoChk = inputs.filter((n) => (n.type || n.getAttribute("type")) === "checkbox")[1];
+      const evalSel = selects.find((s) => (s.textContent || "").includes("Deterministic"));
+      qIn.value = "type:github.pr.merged";
+      evalSel.value = "deterministic";
+      debIn.value = "25";
+      autoChk.checked = true;
+      const saveBtn = walkNodes(bodyEl, (n) => n.tagName === "BUTTON" && n.textContent === "Create Notify Job")[0];
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(postedJob.match_query, "type:github.pr.merged");
+      assert.equal(postedJob.evaluator, "deterministic");
+      assert.equal(postedJob.debounce_seconds, 25);
+      assert.equal(postedJob.auto_complete, true);
+      assert.equal(postedJob.channel_id, "general");
+    } finally {
+      globalThis.fetch = prevFetch;
+      closeModal();
+    }
+  });
+
+  const norm = normalizeScheduleItems({
+    timers: [{ id: "tmr-default", name: "t", prompt: "p", schedule_kind: "interval", interval_seconds: 60, enabled: true }],
+    event_rules: [{ id: "nj-r1", title: "DSL Rule", description: "match ci", evaluator: "deterministic", match_query: "type:github.ci.failed", debounce_seconds: 10, status: "active" }],
+    watches: [{ id: "w-1", target_session: "laptop:claude:s1", target_name: "worker-1", events: ["idle", "closed"], once: true }],
+  });
+  assert.equal(norm.active.length, 3);
+  assert.equal(norm.active.find((x) => x.id === "tmr-default").channel_id, "general");
+  assert.equal(filterScheduleItems(norm.active, { kindFilter: "event_rule" }).length, 1);
+  assert.equal(filterScheduleItems(norm.active, { kindFilter: "watch" }).length, 1);
 });

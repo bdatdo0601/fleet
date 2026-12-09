@@ -17,7 +17,7 @@ func hitlPolicyToolSpec() ToolSpec {
 		"Inspect or configure per-domain and per-channel HITL approval policies and time/topic/session domain authorization grants (vault, sandbox, agents, external_mcp, config_tools; never host). Tightening rules and revoking grants take effect immediately in direct chat; relaxing rules or requesting a domain grant pauses for user confirmation.",
 		schemaObj(map[string]any{
 			"action":                 strProp("get | set_policy | remove_channel | request_grant | revoke_grant (default get)"),
-			"channel_id":             strProp("Target Fleet channel ID (e.g. general, fleet-ops) or \"default\" for default_policy"),
+			"channel_id":             strProp("Target Fleet channel ID (e.g. general, work) or \"default\" for default_policy"),
 			"domain":                 strProp("Target domain for request_grant / revoke_grant: vault | sandbox | agents | external_mcp | config_tools"),
 			"domains":                map[string]any{"type": "object", "description": "Map of HITL domain (vault, sandbox, agents, external_mcp, config_tools, host) -> ask | auto | deny | null"},
 			"risks":                  map[string]any{"type": "object", "description": "Optional fine-grained risk_level overrides -> ask | auto | deny | null"},

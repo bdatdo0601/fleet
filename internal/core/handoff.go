@@ -70,7 +70,7 @@ func resolveHandoffTarget(req HandoffRequest, watch *agents.Watch) (channelID, t
 		}
 	}
 	explicitCh := normalizeHandoffChannel(req.Channel)
-	channelID = cmp.Or(explicitCh, watchCh, "fleet-ops")
+	channelID = cmp.Or(explicitCh, watchCh, "general")
 	topicID = strings.TrimSpace(req.TopicID)
 	if topicID == "" && watchTopic != "" && (explicitCh == "" || strings.EqualFold(explicitCh, watchCh)) {
 		topicID = watchTopic

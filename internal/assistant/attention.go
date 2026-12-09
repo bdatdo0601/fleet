@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 const (
@@ -66,6 +68,7 @@ type attentionAgentSnapshot struct {
 	Title           string                 `json:"title"`
 	Repo            string                 `json:"repo"`
 	Branch          string                 `json:"branch"`
+	CWD             string                 `json:"cwd"`
 	State           string                 `json:"state"`
 	StateChangedAt  string                 `json:"state_changed_at"`
 	StateAgeSeconds int                    `json:"state_age_seconds"`
@@ -92,6 +95,7 @@ type AttentionAgentItem struct {
 	Title           string                 `json:"title"`
 	Repo            string                 `json:"repo"`
 	Branch          string                 `json:"branch"`
+	CWD             string                 `json:"cwd"`
 	State           string                 `json:"state"`
 	StateChangedAt  string                 `json:"state_changed_at"`
 	StateAgeSeconds int                    `json:"state_age_seconds"`
@@ -128,15 +132,17 @@ type AttentionTopicItem struct {
 // AttentionCounts holds summary counters for the unified Attention Inbox.
 type AttentionCounts struct {
 	Total         int `json:"total"`
+	UnreadDigest  int `json:"unread_digest"`
 	WaitingAgents int `json:"waiting_agents"`
 	IdleAgents    int `json:"idle_agents"`
 	Topics        int `json:"topics"`
 	Approvals     int `json:"approvals"`
 }
 
-// AttentionFeed aggregates live agent attention items, action topics, approvals, active mutes, and notify jobs.
+// AttentionFeed aggregates live agent attention items, digest cards, action topics, approvals, active mutes, and notify jobs.
 type AttentionFeed struct {
 	Agents            []AttentionAgentItem `json:"agents"`
+	Digest            []DigestItem         `json:"digest"`
 	Topics            []AttentionTopicItem `json:"topics"`
 	Approvals         []Approval           `json:"approvals"`
 	Mutes             []EventMuteRule      `json:"mutes"`
@@ -438,15 +444,22 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 			retiredJobs = append(retiredJobs, j)
 		}
 	}
+	digestItems, _ := e.ListDigestItems(DigestStatusUnread, "", "", 40)
+	if digestItems == nil {
+		digestItems = []DigestItem{}
+	}
+	unreadDigest := e.store.CountUnreadDigestItems()
 	return AttentionFeed{
 		Agents:            agentItems,
+		Digest:            digestItems,
 		Topics:            topicItems,
 		Approvals:         approvals,
 		Mutes:             mutes,
 		NotifyJobs:        activeJobs,
 		RetiredNotifyJobs: retiredJobs,
 		Counts: AttentionCounts{
-			Total:         waitingCount + idleCount + len(topicItems) + len(approvals),
+			Total:         waitingCount + idleCount + len(topicItems) + len(approvals) + unreadDigest,
+			UnreadDigest:  unreadDigest,
 			WaitingAgents: waitingCount,
 			IdleAgents:    idleCount,
 			Topics:        len(topicItems),
@@ -539,7 +552,7 @@ func (e *Engine) AckAttentionSession(sessionID, stateChangedAt string) error {
 	return nil
 }
 
-// InvestigateAttentionSession queues an on-demand #fleet-ops assistant turn to inspect a session.
+// InvestigateAttentionSession queues an on-demand assistant turn (#general or #work) to inspect a session.
 func (e *Engine) InvestigateAttentionSession(ctx context.Context, sessionID string) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", 503)
@@ -563,9 +576,19 @@ func (e *Engine) InvestigateAttentionSession(ctx context.Context, sessionID stri
 		return nil, newErr("live session not found: "+cleanID, http.StatusNotFound)
 	}
 
-	ch, err := e.store.GetChannel("fleet-ops")
+	targetChID := resolveEventTargetChannel(e.Config().Events, events.Event{
+		Type: "agent.transition",
+		Payload: map[string]any{
+			"repo": snap.Repo,
+			"cwd":  snap.CWD,
+		},
+	})
+	ch, err := e.store.GetChannel(targetChID)
 	if err != nil || ch == nil {
-		return nil, newErr("#fleet-ops channel unavailable", 503)
+		ch, err = e.store.GetChannel("general")
+	}
+	if err != nil || ch == nil {
+		return nil, newErr("target channel unavailable", 503)
 	}
 	var topicID string
 	if matches, mErr := e.store.FindOngoingTopicsBySession(cleanID); mErr == nil {

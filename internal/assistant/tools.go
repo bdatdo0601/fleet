@@ -387,12 +387,24 @@ func fleetAgentToolSpecs() []ToolSpec {
 
 func fleetOpsToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("escalate_to_general", "Post an urgent or high-signal alert from #fleet-ops or #briefing to #general and external notifications (respects cooldown unless priority=urgent).", schemaObj(map[string]any{
+		makeToolSpec("escalate_to_general", "Post an urgent or high-signal alert from #work or background runs to #general and external notifications (respects cooldown unless priority=urgent).", schemaObj(map[string]any{
 			"title":        strProp("Concise alert title"),
 			"body":         strProp("Actionable alert details for the user"),
 			"priority":     strProp("low, normal, or urgent"),
 			"cooldown_key": strProp("Optional deduplication/cooldown key"),
 		}, "title", "body")),
+		makeToolSpec("fleet_digest_list", "List batched Event Digest items (unread, escalated, or dismissed) stored by the background Event Filter Stream. Use when the user asks 'how is my digest?' or 'anything need flagging?'.", schemaObj(map[string]any{
+			"status":   strProp("unread (default), all, escalated, or dismissed"),
+			"category": strProp("Optional category filter (agent, github, slack, infra, other)"),
+			"channel":  strProp("Optional suggested channel filter (general or work)"),
+			"limit":    intProp("Max items to return (default 25)"),
+		})),
+		makeToolSpec("fleet_digest_act", "Dismiss or escalate a batched Event Digest item into #general or #work with an optional focus note/prompt.", schemaObj(map[string]any{
+			"action":     strProp("escalate (default) or dismiss"),
+			"id":         strProp("Digest item ID (from fleet_digest_list)"),
+			"channel_id": strProp("Target channel for escalate: general or work (defaults to current or suggested channel)"),
+			"note":       strProp("Optional focus prompt or note passed to the escalated topic"),
+		}, "id")),
 		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, Slacker jobs, memory events).", schemaObj(map[string]any{
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),
 			"source": strProp("Optional source"), "subject": strProp("Optional subject"), "limit": intProp("Max events (default 50)"),
@@ -406,14 +418,18 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"reason":  strProp("Optional note for why this was muted/snoozed"),
 			"id":      strProp("Rule ID for unmute"),
 		})),
-		makeToolSpec("fleet_notify_job", "Manage opt-in Notification Jobs & assistant-modifiable event routing rules evaluated by Jev against inbound events and/or periodic checks. Use whenever the user asks to be notified, kept posted, watched, sent periodic summaries, or to route/attach/ignore matching events temporarily, continuously, or permanently.", schemaObj(map[string]any{
+		makeToolSpec("fleet_notify_job", "Manage opt-in Notification Jobs & assistant-modifiable event routing rules evaluated by Tier-0 query / Jev / Haiku / LLM against inbound events and/or periodic checks. Use whenever the user asks to be notified, kept posted, watched, sent periodic summaries, or to route/attach/ignore matching events temporarily, continuously, or permanently.", schemaObj(map[string]any{
 			"action":           strProp("list, create, update, complete, or remove (default list)"),
 			"id":               strProp("Notify job ID (for update, complete, remove)"),
 			"title":            strProp("Short job title (e.g. 'Slack deploy failures', 'Shaw packets')"),
-			"description":      strProp("Natural-language criteria and monitoring instructions"),
+			"description":      strProp("Natural-language criteria and monitoring instructions (optional when evaluator=deterministic and match_query is set)"),
 			"mode":             strProp("event (inbound events only), schedule (periodic check/summary), or hybrid (both)"),
 			"routing_action":   strProp("notify (default: wake + sacred Discord ping), wake (wake assistant using normal channel alert policy), attach_context (silent note in matched/target topic, 0 LLM tokens), resolve (auto-resolve matched/target topic, 0 LLM tokens), or ignore (semantic Jev mute)"),
 			"sources":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional event source filters (e.g. slack, github, agent, infra, external); empty matches all"},
+			"match_query":      strProp("Optional Tier-0 deterministic filter query (0 LLM tokens), e.g. 'type:agent.* state:idle,closed repo:fleet' or 'severity>=warn type:github.*'"),
+			"evaluator":        strProp("Evaluation tier: deterministic (Tier 0 query only, 0 tokens), jev (default, fast classifier), haiku (fast LLM), or llm (full default model)"),
+			"debounce_seconds": intProp("Optional per-subject settle window in seconds before evaluating (0-600)"),
+			"auto_complete":    boolProp("Automatically mark rule completed once it matches/triggers (e.g. 'watch until complete')"),
 			"channel_id":       strProp("Target Fleet channel (defaults to current channel)"),
 			"topic_id":         strProp("Optional topic ID: 'auto' (Jev matches open topics across channels), 'current' (binds to active topic), or explicit topic ID"),
 			"session_id":       strProp("Optional Fleet agent session ID; auto-retires when session closes"),
@@ -438,7 +454,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"name":             strProp("Short timer name"),
 			"prompt":           strProp("Prompt to execute when timer fires"),
 			"scope":            strProp("topic (default inside a topic) or channel"),
-			"channel_id":       strProp("Target channel (defaults to active topic's channel, or briefing for channel scope)"),
+			"channel_id":       strProp("Target channel (defaults to active topic's channel, or general for channel scope)"),
 			"topic_id":         strProp("Target topic ID (defaults to active topic when scope=topic)"),
 			"schedule_kind":    strProp("once, interval, or cron"),
 			"delay_seconds":    intProp("Delay in seconds before firing (for once, or initial delay for interval)"),
@@ -814,6 +830,12 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 		return res, true, err
 	case "fleet_notify_job":
 		res, err := e.execFleetNotifyJobTool(args, tctx)
+		return res, true, err
+	case "fleet_digest_list":
+		res, err := e.execFleetDigestListTool(args)
+		return res, true, err
+	case "fleet_digest_act":
+		res, err := e.execFleetDigestActTool(ctx, args, tctx)
 		return res, true, err
 	case "tool_output_read":
 		res, err := e.execToolOutputRead(tctx.ChannelID, args)
@@ -2359,7 +2381,7 @@ func (e *Engine) execEscalateToGeneralTool(ctx context.Context, args map[string]
 
 func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) (any, error) {
 	action := strings.ToLower(cmp.Or(strArg(args, "action"), "create"))
-	chID := cmp.Or(tctx.ChannelID, "fleet-ops")
+	chID := cmp.Or(tctx.ChannelID, "general")
 	switch action {
 	case "list":
 		return e.deps.ListWatches("")

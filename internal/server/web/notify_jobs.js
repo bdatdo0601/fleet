@@ -86,6 +86,25 @@ export function openCreateNotifyJobModal(onCreated) {
     type: "text",
     placeholder: "Optional: slack, github, agent, infra (blank = all)",
   });
+  const matchQueryIn = el("input", {
+    type: "text",
+    placeholder: "Optional Tier-0 DSL: e.g. source:github event_type:pull_request",
+  });
+  const evaluatorSel = el(
+    "select",
+    null,
+    el("option", { value: "", text: "Auto (default triage)" }),
+    el("option", { value: "deterministic", text: "Deterministic DSL only (0 tokens)" }),
+    el("option", { value: "jev", text: "Jev (fast triage)" }),
+    el("option", { value: "haiku", text: "Haiku (summary & escalation)" }),
+    el("option", { value: "llm", text: "Full Assistant LLM" }),
+  );
+  const debounceSecsIn = el("input", {
+    type: "number",
+    min: "0",
+    placeholder: "0 (no debounce)",
+  });
+  const autoCompleteChk = el("input", { type: "checkbox" });
   const channelIn = el("input", { type: "text", value: "general", placeholder: "general" });
   const intervalMinsIn = el("input", { type: "number", min: "1", value: "30" });
   const alwaysNotifyChk = el("input", { type: "checkbox" });
@@ -158,6 +177,20 @@ export function openCreateNotifyJobModal(onCreated) {
       if (topicId) {
         payload.topic_id = topicId;
       }
+      const matchQuery = matchQueryIn.value.trim();
+      if (matchQuery) {
+        payload.match_query = matchQuery;
+      }
+      if (evaluatorSel.value) {
+        payload.evaluator = evaluatorSel.value;
+      }
+      const debounceSecs = Number.parseInt(debounceSecsIn.value || "0", 10) || 0;
+      if (debounceSecs > 0) {
+        payload.debounce_seconds = debounceSecs;
+      }
+      if (autoCompleteChk.checked) {
+        payload.auto_complete = true;
+      }
       if (mode !== "event") {
         payload.interval_minutes = Math.max(1, Number.parseFloat(intervalMinsIn.value || "30") || 30);
         payload.always_notify = alwaysNotifyChk.checked;
@@ -203,12 +236,25 @@ export function openCreateNotifyJobModal(onCreated) {
       field("Sources (comma-separated, optional)", sourcesIn),
       field("Topic (optional)", topicIn),
     ),
+    el(
+      "div",
+      { className: "grid-2" },
+      field("Tier-0 Query DSL (optional)", matchQueryIn),
+      field("Evaluator", evaluatorSel),
+    ),
     scheduleOpts,
     el(
       "div",
       { className: "grid-2" },
+      field("Debounce Window (seconds, optional)", debounceSecsIn),
       field("Duration Limit (hours, optional)", durationHrsIn),
-      field("Priority", prioritySel),
+    ),
+    field("Priority", prioritySel),
+    el(
+      "label",
+      { className: "check-row" },
+      autoCompleteChk,
+      el("span", { text: "Auto-complete rule after first matching trigger (one-shot watch)" }),
     ),
     el(
       "label",
@@ -260,10 +306,14 @@ function renderActiveNotifyJobCard(job, onChanged) {
     ignore: "Ignore",
   };
   const routingBadge = routingLabelMap[routingAct] ? badge(routingLabelMap[routingAct], "neutral") : null;
+  const evaluatorBadge = job.evaluator ? badge(job.evaluator, "neutral") : null;
+  const autoCompleteBadge = job.auto_complete ? badge("Auto-complete", "info") : null;
   const autoTopicBadge = String(job.topic_id || "").toLowerCase() === "auto" ? badge("Auto-topic", "neutral") : null;
   const metaParts = [
     `#${job.channel_id || "general"}`,
     `Triggered ${job.trigger_count || 0}x`,
+    Number(job.debounce_seconds || 0) > 0 ? `Debounce ${job.debounce_seconds}s` : "",
+    job.match_query ? `Query: ${job.match_query}` : "",
     job.last_matched_at ? `Last ping ${relTime(job.last_matched_at)}` : "",
     job.next_check_at ? `Next check ${formatFutureRelTime(job.next_check_at)}` : "",
   ].filter(Boolean);
@@ -279,6 +329,8 @@ function renderActiveNotifyJobCard(job, onChanged) {
         { className: "inbox-card-title-row" },
         badge(formatNotifyJobMode(job), "info"),
         routingBadge,
+        evaluatorBadge,
+        autoCompleteBadge,
         autoTopicBadge,
         job.priority === "urgent" ? badge("Urgent", "danger") : null,
         ...sourceBadges,

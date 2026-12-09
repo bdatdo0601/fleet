@@ -327,7 +327,7 @@ func TestDispatchDueTimersSilentPollMaxRunsExpiryAndTopicBinding(t *testing.T) {
 	replyQueue = []string{SilentTurnToken, "Build #42 succeeded."}
 	mu.Unlock()
 
-	eng.dispatchDueTimers(base)
+	eng.dispatchDueTimers(t.Context(), base)
 	ev1, err := eng.store.ClaimNextInbox()
 	if err != nil || ev1 == nil {
 		t.Fatalf("expected queued timer inbox event, got %+v err=%v", ev1, err)
@@ -358,7 +358,7 @@ func TestDispatchDueTimersSilentPollMaxRunsExpiryAndTopicBinding(t *testing.T) {
 
 	// Run 2 (final run due to max_runs=2): prompt marks final_run, timer disables, reply lands in bound topic.
 	run2Time := base.Add(35 * time.Second)
-	eng.dispatchDueTimers(run2Time)
+	eng.dispatchDueTimers(t.Context(), run2Time)
 	ev2, err := eng.store.ClaimNextInbox()
 	if err != nil || ev2 == nil {
 		t.Fatalf("expected run 2 inbox event, got %+v err=%v", ev2, err)
@@ -406,7 +406,7 @@ func TestDispatchDueTimersSilentPollMaxRunsExpiryAndTopicBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.dispatchDueTimers(base.Add(20 * time.Second))
+	eng.dispatchDueTimers(t.Context(), base.Add(20*time.Second))
 	if evNil, _ := eng.store.ClaimNextInbox(); evNil != nil {
 		t.Fatalf("expected expired timer not to enqueue, got %+v", evNil)
 	}

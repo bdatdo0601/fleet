@@ -286,7 +286,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	cfg.Discord.Enabled = true
 	cfg.Discord.AuthorizedUserID = "222222222222222222"
 	cfg.Discord.PingChannelID = "555555555555555555"
-	cfg.Discord.Channels["fleet-ops"] = "666666666666666666"
+	cfg.Discord.Channels["work"] = "666666666666666666"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,10 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
-	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsCh, err := eng.store.GetChannel("work")
+	if err != nil || opsCh == nil {
+		t.Fatalf("expected #work channel: %v", err)
+	}
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
 	// 1. System-1 chooses silent -> no #pings, silent channel mirror.

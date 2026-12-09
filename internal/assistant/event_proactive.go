@@ -359,6 +359,9 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 		return
 	}
 	weight := eventSalienceWeight(cfg.Proactive, ev)
+	if bias, _ := e.streamSalienceBias(ev); bias != 0 {
+		weight += bias
+	}
 	if weight <= 0 {
 		e.advanceProactiveCursor(ev.ID)
 		return
@@ -1048,6 +1051,9 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 	if pCfg.TriageNotes != "" {
 		state["triage_notes"] = pCfg.TriageNotes
 	}
+	if prefs := e.loadLearnedStreamPrefs(); prefs != "" {
+		state["learned_prefs"] = prefs
+	}
 
 	boundTop, candMap, criteria := e.prepareTriageTopicState(batch, state)
 	if boundTop != nil {
@@ -1063,15 +1069,15 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 			"sleep (ignore until scheduled briefing), " +
 			"attach_context (append a silent context note to matched_topic with 0 LLM tokens; best for routine agent completions or progress updates), " +
 			"resolve (clear needs_user or close matched_topic as done with 0 LLM tokens when this completes awaited work), " +
-			"quiet_prep (run read-only investigation silently in #fleet-ops with no alert), " +
-			"fyi (post a 1-line FYI summary with no needs_user badge and no Discord ping), " +
+			"quiet_prep (run read-only investigation silently on the target topic with no alert), " +
+			"fyi (record into the Event Digest without waking chat or pinging Discord), " +
 			"suggest (do safe read-only prep then propose 1-tap next actions), or escalate (urgent human attention needed).",
 		Criteria: map[string]string{
 			"sleep":          "Low-signal routine noise, unrelated local agent sessions, or Slack DMs/mentions already resolved in the same batch",
 			"attach_context": "Routine session completion or progress update relevant to an open topic that does not need an immediate reply or ping",
 			"resolve":        "Event clearly finishes or resolves the work an open topic was waiting on",
-			"quiet_prep":     "Worth silently inspecting logs/diffs/PR context into #fleet-ops so findings are ready if the user asks",
-			"fyi":            "Informational update worth a 1-line summary with no needs_user badge and no Discord ping",
+			"quiet_prep":     "Worth silently inspecting logs/diffs/PR context on the target topic so findings are ready if the user asks",
+			"fyi":            "Informational update worth batching into the Event Digest with no chat wakeup or Discord ping",
 			"suggest":        "Actionable item for the user (review request, changes requested, unresolved Slack mention/DM, failed CI, or agent completion needing next step)",
 			"escalate":       "Urgent incident, repeated failures, or time-sensitive blocker requiring an immediate alert",
 		},
@@ -1156,10 +1162,10 @@ func (e *Engine) tryExecuteSilentBatchTopicAction(ctx context.Context, chID, top
 }
 
 func (e *Engine) resolveBatchTargetChannelAndTopic(batch []events.Event, res batchTriageResult) (string, string) {
-	chID := cmp.Or(res.MatchedTopicChannelID, res.TargetChannel, "fleet-ops")
+	chID := cmp.Or(res.MatchedTopicChannelID, res.TargetChannel, "general")
 	ch, err := e.store.GetChannel(chID)
 	if err != nil || ch == nil {
-		chID = "fleet-ops"
+		chID = "general"
 		ch, _ = e.store.GetChannel(chID)
 	}
 	var topicID string
@@ -1210,6 +1216,18 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 			return
 		}
 		decision = "fyi"
+	}
+	if decision == "fyi" && len(batch) > 0 {
+		cat, _, _, sev := inferDigestCategoryAndMeta(batch)
+		subj := cmp.Or(strings.TrimSpace(batch[len(batch)-1].Subject), cat)
+		_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", batch, sev)
+		e.markEventsHandled(ids...)
+		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
+			"decision":    "digest",
+			"event_count": len(batch),
+			"salience":    salience,
+		}})
+		return
 	}
 
 	trusted := e.isBatchTrusted(batch)
@@ -1388,127 +1406,6 @@ func (e *Engine) buildHeartbeatChecklistPrompt() (string, bool) {
 	return strings.TrimSpace(raw), true
 }
 
-func (e *Engine) buildScheduledDigestPrompt(ctx context.Context, cfg Config, now time.Time) (string, int64, string, bool, bool) {
-	if e == nil || e.store == nil {
-		return "", 0, "", false, false
-	}
-	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
-		return "", 0, "", false, false
-	}
-	lastSlot, _, _ := e.store.GetMeta(metaKeyDigestLastSlot)
-	slotKey, due := dueDigestSlot(cfg.Events, now, lastSlot)
-	if !due {
-		return "", 0, "", false, false
-	}
-	prompt, maxID, trusted, ok := e.buildBriefingDigestPromptWithTrust(ctx, cfg, now)
-	if !ok {
-		if maxID > 0 {
-			_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxID))
-		}
-		_ = e.store.SetMeta(metaKeyDigestLastSlot, slotKey)
-		return "", 0, "", false, false
-	}
-	return prompt, maxID, slotKey, trusted, true
-}
-
-func (e *Engine) buildBriefingDigestPromptWithTrust(ctx context.Context, cfg Config, now time.Time) (string, int64, bool, bool) {
-	if e == nil || e.deps == nil {
-		return "", 0, false, false
-	}
-	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
-		return "", 0, false, false
-	}
-	var openOpsTopics []Topic
-	if e.store != nil {
-		openOpsTopics, _ = e.store.ListNeedsUserTopics("", 12)
-		openOpsTopics = e.reconcileOpenOpsTopics(ctx, openOpsTopics)
-	}
-	var sinceID int64
-	if e.store != nil {
-		if raw, ok, _ := e.store.GetMeta(metaKeyDigestCursor); ok {
-			_, _ = fmt.Sscan(raw, &sinceID)
-		}
-	}
-	evList, err := e.deps.ListEvents(events.Filter{SinceID: sinceID, Limit: 80})
-	if err != nil {
-		evList = nil
-	}
-	maxDigestID := maxEventID(evList)
-	handled := e.loadHandledEventIDs()
-	mutes := e.loadEventMutes(now)
-	filtered := make([]events.Event, 0, len(evList))
-	for _, ev := range evList {
-		if handled[ev.ID] || eventMatchesMutes(ev, mutes) || isNoisyGitHubEvent(ev) {
-			continue
-		}
-		evType := strings.ToLower(strings.TrimSpace(ev.Type))
-		if evType == "slack.self" || evType == "slack.reply" || evType == "slack.reaction" || evType == "slack.message_deleted" {
-			continue
-		}
-		filtered = append(filtered, ev)
-	}
-	if len(filtered) == 0 && len(openOpsTopics) == 0 {
-		return "", maxDigestID, false, false
-	}
-	trusted := len(filtered) == 0 || e.isBatchTrusted(filtered)
-	prompt := formatEventDigestPrompt(filtered, openOpsTopics)
-	if prompt == "" {
-		return "", maxDigestID, trusted, false
-	}
-	return prompt, maxDigestID, trusted, true
-}
-
-func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) string {
-	counts := make(map[string]int)
-	var noteworthy []events.Event
-	for _, ev := range evList {
-		counts[ev.Type]++
-		if ev.Severity != "info" || strings.HasPrefix(ev.Type, "github.") || strings.HasPrefix(ev.Type, "slack.") {
-			noteworthy = append(noteworthy, ev)
-		}
-	}
-	if len(noteworthy) == 0 && len(openOpsTopics) == 0 {
-		return ""
-	}
-
-	var b strings.Builder
-	if len(openOpsTopics) > 0 {
-		fmt.Fprintf(&b, "## Open Unacted #fleet-ops Items (%d awaiting your action)\n", len(openOpsTopics))
-		var opsBuf strings.Builder
-		for _, t := range openOpsTopics {
-			summary := truncateText(cmp.Or(t.Summary, t.Title), 140)
-			fmt.Fprintf(&opsBuf, "- $%s (%s, updated %s): %s\n", t.Slug, t.Title, t.UpdatedAt, summary)
-		}
-		b.WriteString(wrapUntrustedEventData(strings.TrimSpace(opsBuf.String())))
-		b.WriteByte('\n')
-	}
-	if len(noteworthy) > 0 {
-		var types []string
-		for k := range counts {
-			types = append(types, k)
-		}
-		sort.Strings(types)
-		fmt.Fprintf(&b, "## Unread Event Digest (%d unhandled events since last briefing)\nCounts: ", len(evList))
-		parts := make([]string, 0, len(types))
-		for _, t := range types[:min(len(types), 10)] {
-			parts = append(parts, fmt.Sprintf("%s=%d", t, counts[t]))
-		}
-		b.WriteString(strings.Join(parts, ", ") + "\n")
-		b.WriteString("Highlights:\n")
-		var hlBuf strings.Builder
-		for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
-			fmt.Fprintf(&hlBuf, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
-		}
-		b.WriteString(wrapUntrustedEventData(strings.TrimSpace(hlBuf.String())))
-		b.WriteByte('\n')
-	}
-	b.WriteString("Produce a `#briefing` digest (1-line summary + max 8 single-line bullets, omit empty sections). ")
-	b.WriteString("Use read-only snapshot/API tools (`custom.briefing_snapshot` if installed, `fleet_*`, `vault_*`) for context; host tools (`host_*` / `host_exec`) are not available. ")
-	b.WriteString("If open unacted `#fleet-ops` items or new actionable events need user action, group them under `Needs your attention` and attach `render_card` (`choices`) with concrete next steps. ")
-	b.WriteString("For purely FYI digests with no user action needed, omit choice cards and `Needs your attention` (or reply exact `NO_REPLY` if everything is routine).")
-	return b.String()
-}
-
 func containsAffirmativePhrase(low, phrase string) bool {
 	offset := 0
 	for {
@@ -1574,6 +1471,8 @@ func (e *Engine) AddEventMute(rule EventMuteRule) (EventMuteRule, error) {
 	if err := e.saveEventMutes(rules); err != nil {
 		return EventMuteRule{}, err
 	}
+	patKey := streamPatternKey("", rule.Pattern, "", "", cmp.Or(rule.Subject, rule.Actor))
+	_ = e.store.RecordStreamFeedback(patKey, "", rule.Pattern, "mute", "", rule.Reason, now.Format(time.RFC3339))
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "mute", "rule": rule}})
 	return rule, nil
 }
@@ -1660,7 +1559,7 @@ func batchTargetChannelWithConfig(cfg EventsConfig, batch []events.Event) string
 			return ch
 		}
 	}
-	return "fleet-ops"
+	return "general"
 }
 
 func batchHasSeverity(batch []events.Event, sev string) bool {

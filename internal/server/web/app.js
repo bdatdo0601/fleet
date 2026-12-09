@@ -482,6 +482,7 @@ const SSE_EVENT_TYPES = [
   "grant_updated",
   "timers_updated",
   "notify_jobs_updated",
+  "digest_updated",
   "outbox",
   "event_routed",
   "attention_updated",
@@ -703,7 +704,7 @@ function ensureAssistantSSE() {
         scheduleOverviewBadgeRefresh();
       } else if (evType === "outbox") {
         const it = payload.data || {};
-        const ch = payload.channel_id || it.channel_id || "briefing";
+        const ch = payload.channel_id || it.channel_id || "general";
         if (ch !== "events") {
           const title = it.title || `Assistant (#${ch})`;
           if (!document.hidden) {
@@ -753,7 +754,7 @@ function ensureAssistantSSE() {
           renderTopbar(state.overview, state.route);
         }
         scheduleOverviewBadgeRefresh();
-      } else if (evType === "topics_updated" || evType === "attention_updated" || evType === "channel_reset" || evType === "timers_updated" || evType === "notify_jobs_updated") {
+      } else if (evType === "topics_updated" || evType === "attention_updated" || evType === "digest_updated" || evType === "channel_reset" || evType === "timers_updated" || evType === "notify_jobs_updated") {
         scheduleOverviewBadgeRefresh();
       }
       dispatchSSE(evType, payload);

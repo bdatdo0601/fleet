@@ -1,9 +1,15 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 // ExecuteCredentialHTTP resolves a 1Password secret in memory, enforces host allowlisting,
@@ -26,6 +32,14 @@ func ExecuteCredentialHTTP(
 	}, nil
 }
 
+func (e *Engine) sweepWaitingAgents(cfg EventsConfig, now time.Time) {
+	snaps, err := e.listSweepAgentSnapshots()
+	if err != nil {
+		return
+	}
+	e.sweepWaitingAgentsFromSnapshots(cfg, snaps, now)
+}
+
 func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, int64, bool) {
 	return e.buildBriefingDigestPromptWithContext(context.Background(), cfg, now)
 }
@@ -33,6 +47,104 @@ func (e *Engine) buildBriefingDigestPrompt(cfg Config, now time.Time) (string, i
 func (e *Engine) buildBriefingDigestPromptWithContext(ctx context.Context, cfg Config, now time.Time) (string, int64, bool) {
 	prompt, maxID, _, ok := e.buildBriefingDigestPromptWithTrust(ctx, cfg, now)
 	return prompt, maxID, ok
+}
+
+func (e *Engine) buildBriefingDigestPromptWithTrust(ctx context.Context, cfg Config, now time.Time) (string, int64, bool, bool) {
+	if e == nil || e.deps == nil {
+		return "", 0, false, false
+	}
+	if cfg.Events.Proactive.DigestEnabled != nil && !*cfg.Events.Proactive.DigestEnabled {
+		return "", 0, false, false
+	}
+	var openOpsTopics []Topic
+	if e.store != nil {
+		openOpsTopics, _ = e.store.ListNeedsUserTopics("", 12)
+		openOpsTopics = e.reconcileOpenOpsTopics(ctx, openOpsTopics)
+	}
+	var sinceID int64
+	if e.store != nil {
+		if raw, ok, _ := e.store.GetMeta(metaKeyDigestCursor); ok {
+			_, _ = fmt.Sscan(raw, &sinceID)
+		}
+	}
+	evList, err := e.deps.ListEvents(events.Filter{SinceID: sinceID, Limit: 80})
+	if err != nil {
+		evList = nil
+	}
+	maxDigestID := maxEventID(evList)
+	handled := e.loadHandledEventIDs()
+	mutes := e.loadEventMutes(now)
+	filtered := make([]events.Event, 0, len(evList))
+	for _, ev := range evList {
+		if handled[ev.ID] || eventMatchesMutes(ev, mutes) || isNoisyGitHubEvent(ev) {
+			continue
+		}
+		evType := strings.ToLower(strings.TrimSpace(ev.Type))
+		if evType == "slack.self" || evType == "slack.reply" || evType == "slack.reaction" || evType == "slack.message_deleted" {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	if len(filtered) == 0 && len(openOpsTopics) == 0 {
+		return "", maxDigestID, false, false
+	}
+	trusted := len(filtered) == 0 || e.isBatchTrusted(filtered)
+	prompt := formatEventDigestPrompt(filtered, openOpsTopics)
+	if prompt == "" {
+		return "", maxDigestID, trusted, false
+	}
+	return prompt, maxDigestID, trusted, true
+}
+
+func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) string {
+	counts := make(map[string]int)
+	var noteworthy []events.Event
+	for _, ev := range evList {
+		counts[ev.Type]++
+		if ev.Severity != "info" || strings.HasPrefix(ev.Type, "github.") || strings.HasPrefix(ev.Type, "slack.") {
+			noteworthy = append(noteworthy, ev)
+		}
+	}
+	if len(noteworthy) == 0 && len(openOpsTopics) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	if len(openOpsTopics) > 0 {
+		fmt.Fprintf(&b, "## Open Unacted Items (%d awaiting your action)\n", len(openOpsTopics))
+		var opsBuf strings.Builder
+		for _, t := range openOpsTopics {
+			summary := truncateText(cmp.Or(t.Summary, t.Title), 140)
+			fmt.Fprintf(&opsBuf, "- $%s (%s, updated %s): %s\n", t.Slug, t.Title, t.UpdatedAt, summary)
+		}
+		b.WriteString(wrapUntrustedEventData(strings.TrimSpace(opsBuf.String())))
+		b.WriteByte('\n')
+	}
+	if len(noteworthy) > 0 {
+		var types []string
+		for k := range counts {
+			types = append(types, k)
+		}
+		sort.Strings(types)
+		fmt.Fprintf(&b, "## Unread Event Digest (%d unhandled events since last briefing)\nCounts: ", len(evList))
+		parts := make([]string, 0, len(types))
+		for _, t := range types[:min(len(types), 10)] {
+			parts = append(parts, fmt.Sprintf("%s=%d", t, counts[t]))
+		}
+		b.WriteString(strings.Join(parts, ", ") + "\n")
+		b.WriteString("Highlights:\n")
+		var hlBuf strings.Builder
+		for _, ev := range noteworthy[:min(len(noteworthy), 15)] {
+			fmt.Fprintf(&hlBuf, "- [%s] `%s` (%s): %s\n", strings.ToUpper(ev.Severity), ev.Type, cmp.Or(ev.Subject, ev.Source), truncateText(cmp.Or(ev.Title, ev.Summary), 160))
+		}
+		b.WriteString(wrapUntrustedEventData(strings.TrimSpace(hlBuf.String())))
+		b.WriteByte('\n')
+	}
+	b.WriteString("Produce a concise event digest (1-line summary + max 8 single-line bullets, omit empty sections). ")
+	b.WriteString("Use read-only snapshot/API tools (`fleet_*`, `vault_*`) for context; host tools (`host_*` / `host_exec`) are not available. ")
+	b.WriteString("If open unacted items or new actionable events need user action, group them under `Needs your attention` and attach `render_card` (`choices`) with concrete next steps. ")
+	b.WriteString("For purely FYI digests with no user action needed, omit choice cards and `Needs your attention` (or reply exact `NO_REPLY` if everything is routine).")
+	return b.String()
 }
 
 func (e *Engine) buildPromptMessages(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string) []ChatMessage {

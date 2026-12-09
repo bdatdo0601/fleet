@@ -1,34 +1,36 @@
 ---
 name: fleet-ops-routing
-description: Channel roles, fleet_notify_job, agent_watch/handoff, topic_resolve, timers, and alerts.
-tags: [fleet-ops, notifications, timers, topics, alerting]
+description: Channel roles, Event Digest, tiered fleet_notify_job rules, agent_watch/handoff, topic_resolve, timers, and alerts.
+tags: [routing, digest, notifications, timers, topics, alerting]
 ---
-# Fleet Ops, Channels, Timers & Alerting Playbook
+# Channels, Event Stream, Digest, Timers & Alerting Playbook
 
 ## 1. Channel Discipline
-- `#general`: personal assistant chat, errands, career/brag, and urgent escalations; call `escalate_to_general` from `#work`, `#fleet-ops`, or `#briefing` ONLY when prompt user action or urgent awareness is needed.
+- `#general`: personal assistant chat, errands, `bdatdo0601/fleet` / lighthouse ops, and urgent escalations; call `escalate_to_general` from `#work` or background runs ONLY when prompt user action or urgent awareness is needed.
 - `#work`: PurpleFish Slack triage, `iron-fillet` PRs/issues, and work coding sessions (1 topic per thread/PR).
-- `#fleet-ops`: `bdatdo0601/fleet` PRs/CI, lighthouse/Nebula infra, live Fleet agent debugging, watches, Slacker failures, usage thresholds, and memory curation.
-- `#events`: zero-token raw event feed (never needs replies).
+- `#events`: zero-token raw ingest log (never needs replies).
+- **Event Digest (Inbox modal / `assistant_digest_items`):** background batches, low-urgency CI/Slack/session completions, and routine ops notices collect here instead of spamming `#general` or `#work`.
 
-## 2. Sacred Opt-In Notifications & Custom Event Rules (`fleet_notify_job`)
-- Notifications are `opt_in` by default — never spam routine background events.
-- Whenever the user asks to be notified, kept posted, watched, sent periodic updates, or to steer how specific events route (temporarily with `duration_hours`, continuously with `auto_expire=true`, or permanently with `indefinite=true`), create/update a rule via `fleet_notify_job` (`fleet.notify_job` in Code Mode):
-  - `mode="event"` for inbound events (`sources`: `slack`, `github`, `agent`, `infra`, `external`).
-  - `mode="schedule"` for periodic summaries (`always_notify=true`) or periodic MCP/tool checks (`always_notify=false`).
-  - `mode="hybrid"` for both.
-  - `routing_action`: `notify` (default: wake + sacred Discord ping), `wake` (wake topic/channel under normal channel policy without forcing `#pings`), `attach_context` (silent note on matched topic, 0 LLM tokens), `resolve` (auto-resolve matched topic, 0 LLM tokens), or `ignore` (semantic Jev mute).
-  - `topic_id="auto"` lets Jev match inbound events to open topics across channels in one call (`"current"` binds to the active topic).
-  - Set `indefinite=true` for permanent rules, or `duration_hours` / `expires_at` / `session_id` so bounded jobs auto-retire cleanly.
+## 2. Interacting with the Event Digest (`fleet_digest_list` / `fleet_digest_act`)
+- When the user asks *"how's my digest?"*, *"anything need flagging?"*, or *"clear my digest"*, call `fleet_digest_list(status="unread")` (`fleet.digest_list` in Code Mode) first, group high-signal items concisely, and offer to dismiss or escalate any item.
+- Use `fleet_digest_act(action="dismiss"|"escalate", id=..., channel_id="general"|"work", note="...")` when asked to dismiss or escalate a digest card.
+- When a turn starts with `[Escalated from Event Digest]`, inspect the `User prompt / focus:` block carefully and focus your investigation/action on that exact request using read-only tools (`fleet_inspect_agent`, `fleet_slack_read`, `fleet_events_list`) before replying.
 
-## 3. Unified Event-to-Topic Triage & Agent Wakeups
-- Completed `agent.transition` turns (configured via `events.proactive.agent_notify_states`, default `[idle, waiting_permission, waiting_question]`; valid: `working`, `idle`, `waiting_permission`, `waiting_question`, `waiting_process`, `closed`), GitHub, Slack, and external events share the Lane-2 Jev triage flow (`sleep | attach_context | resolve | quiet_prep | fyi | suggest | escalate`) with cross-channel open-topic matching.
-- On `[agent_watch]` wakeups where a session went `idle`: if `Last response` looks incomplete, call `fleet_agent_transcript(final_only=true)` before replying `NO_REPLY` or claiming it is still working. Reply `NO_REPLY` only when verified waiting on background work/CI with no user action needed; NEVER send status-check `fleet_follow_up` pokes.
-- On `[agent_handoff]` wakeups: continue the topic workflow or surface required decisions/approvals directly.
-- Ignore `tool_error` events marked `recovered_in_completed_turn: true` unless the session's final response reports an unresolved failure.
-- Load `skill_read("fleet-session-supervisor")` whenever summarizing running work across Macs or triaging pending permissions.
+## 3. Tiered Event Stream Rules (`fleet_notify_job`) & Learned Preferences
+- Notifications are `opt_in` by default. Whenever the user asks to be notified, kept posted, watched until complete, or to steer event routing, create/update a rule via `fleet_notify_job` (`fleet.notify_job`):
+  - **Tier 0 (`match_query`, 0 tokens):** space-separated AND query with comma-OR, negation (`!=` / `-`), wildcards (`*`), and severity comparisons (`severity>=warn`). Fields: `type`, `source`, `severity`, `actor`, `subject`, `channel`, `repo`, `branch`, `session`, `device`, `harness`, `state`, `old_state`, `close_reason`, `title`, `text`. Example: `type:agent.* session:<id> state:idle,waiting_permission,waiting_question,closed`.
+  - **`evaluator`:** `deterministic` (Tier 0 `match_query` only, 0 tokens), `jev` (default fast classifier), `haiku` (fast LLM after Tier 0 + debounce), or `llm` (full model when nuance is required).
+  - **`debounce_seconds`** (`0-600`): settle bursty events before invoking `jev`/`haiku`/`llm`.
+  - **`auto_complete: true`:** automatically retires the rule (`status="completed"`) once it triggers — ideal for *"watch this until it completes"*.
+  - **`mode`:** `event` (inbound stream), `schedule` (periodic check every `interval_minutes`), or `hybrid` (event trigger + periodic fallback check, e.g. *"check every 15m until done"*).
+  - **`routing_action`:** `notify` (wake + `#pings`), `wake` (channel policy), `attach_context` (silent note, 0 LLM), `resolve` (auto-resolve topic, 0 LLM), or `ignore` (suppress).
+- User escalations, dismissals, and mutes feed into `_agent/memory/STREAM_PREFS.md` (readable/editable via `vault_read` / `vault_write`) so Jev adapts salience and channel preferences over time.
 
-## 4. Topic Completion, In-Topic Timers & Smart Alerting
-- **Topic completion (`topic_resolve` / `util.topic_resolve`):** Call `topic_resolve(status="done", reason="...")` in the same turn when a self-contained question/config task is complete, a scheduled summary is purely informational, or a `#work`/`#fleet-ops` investigation is already resolved. Use `status="ongoing", needs_user=false` when waiting on someone else.
-- **Timers (`timer_schedule` / `timer_list` / `timer_cancel`):** Inside a topic, `timer_schedule` defaults to `scope="topic"` (pass `scope="channel"` for channel-wide crons). Supports `delay_seconds`, `interval_seconds` (>= 30s), `cron_expr`, `max_runs`, and `ttl_seconds`/`expires_at`. Prefer `fleet_watch_agent` for coding sessions.
-- **Smart alerting (`set_turn_alert`, `assistant_config_alerts`):** Call `set_turn_alert(level="silent|channel|ping|urgent", reason="...")` on proactive/watch/briefing turns. Call `assistant_config_alerts` directly in chat (no approval prompt) to inspect or update channel policies, `notes` for the Smart Ping Gate, `triage_notes` and `agent_debounce_seconds` for built-in Jev event-to-topic triage, quiet hours, dwell minutes, or salience thresholds.
+## 4. Watches, Timers & Topic Completion
+- **Watching a Fleet session:**
+  - Prefer `fleet_watch_agent(target=...)` when watching inside an active chat topic (debounced `30s` on `idle` through Jev so mid-turn pauses are suppressed silently, while `waiting_permission`, `waiting_question`, and `closed` wake immediately).
+  - Combine with `fleet_notify_job(mode="hybrid", session_id=..., interval_minutes=15, auto_complete=true)` if the user explicitly asks for periodic fallback checks until completion.
+- On `[agent_watch]` idle wakeups: if `Last response` looks incomplete, call `fleet_agent_transcript(final_only=true)` before replying `NO_REPLY`. NEVER send status-check `fleet_follow_up` pokes.
+- **Topic completion (`topic_resolve` / `util.topic_resolve`):** Call `topic_resolve(status="done", reason="...")` when a task is resolved — **EXCEPT** do NOT resolve a topic while other watched sessions or active timers on the same topic are still running!
+- **Timers (`timer_schedule` / `timer_list` / `timer_cancel`):** Use for timed reminders or non-Fleet polling; defaults to `scope="topic"` inside a topic (use `scope="channel"` for channel crons).
+- **Smart alerting (`set_turn_alert`, `assistant_config_alerts`):** Use `set_turn_alert(level="silent|channel|ping|urgent")` on proactive turns, and `assistant_config_alerts` to inspect or tune channel policies, `triage_notes`, `agent_debounce_seconds`, or quiet hours.

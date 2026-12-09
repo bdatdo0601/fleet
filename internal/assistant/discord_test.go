@@ -447,8 +447,8 @@ func setupDiscordTestEngine(t *testing.T, llmHandler http.HandlerFunc, mockDisc 
 		AutoSyncChannels: &noAutoSync,
 		FleetBaseURL:     "http://127.0.0.1:4771",
 		Channels: map[string]string{
-			"general":   "555555555555555555",
-			"fleet-ops": "666666666666666666",
+			"general": "555555555555555555",
+			"work":    "666666666666666666",
 		},
 	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
@@ -721,7 +721,7 @@ func TestDiscordInteractiveApprovals(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
-	if _, _, err := eng.EnqueueUserMessage("fleet-ops", "write Projects/Secret.md", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessage("work", "write Projects/Secret.md", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -730,7 +730,7 @@ func TestDiscordInteractiveApprovals(t *testing.T) {
 		return len(comps) > 0
 	})
 	if aprPost.ChannelID != "666666666666666666" {
-		t.Fatalf("expected approval on fleet-ops Discord channel, got %s", aprPost.ChannelID)
+		t.Fatalf("expected approval on work Discord channel, got %s", aprPost.ChannelID)
 	}
 	// Extract aprID from button custom_id "fleet_apr:approve:<id>".
 	row := aprPost.Payload["components"].([]any)[0].(map[string]any)
@@ -913,12 +913,12 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Identify")
 	}
 
-	// Poll until READY auto-sync persists guild_id and all 3 default channels.
+	// Poll until READY auto-sync persists guild_id and default channels.
 	deadline := time.Now().Add(5 * time.Second)
 	var syncedCfg DiscordConfig
 	for time.Now().Before(deadline) {
 		syncedCfg = eng.Config().Discord
-		if syncedCfg.GuildID == "333333333333333333" && len(syncedCfg.Channels) >= 3 {
+		if syncedCfg.GuildID == "333333333333333333" && len(syncedCfg.Channels) >= 2 && syncedCfg.PingChannelID != "" {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -926,9 +926,9 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 	if syncedCfg.Channels["general"] != "440000000000000002" {
 		t.Fatalf("expected existing #general adopted cleanly, got %+v", syncedCfg.Channels)
 	}
-	opsDiscID := syncedCfg.Channels["fleet-ops"]
-	if opsDiscID == "" || syncedCfg.Channels["briefing"] == "" {
-		t.Fatalf("expected #fleet-ops and #briefing auto-created in Discord, got %+v", syncedCfg.Channels)
+	workDiscID := syncedCfg.Channels["work"]
+	if workDiscID == "" {
+		t.Fatalf("expected #work auto-created in Discord, got %+v", syncedCfg.Channels)
 	}
 	if syncedCfg.PingChannelID == "" || syncedCfg.Channels["pings"] != "" {
 		t.Fatalf("expected #pings auto-created as PingChannelID and excluded from synced workspace map, got ping=%q channels=%+v", syncedCfg.PingChannelID, syncedCfg.Channels)
@@ -939,15 +939,15 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 
 	// Verify persistence across reload from disk.
 	reloaded, err := LoadConfig(filepath.Join(tmp, "assistant.json"))
-	if err != nil || reloaded.Discord.Channels["fleet-ops"] != opsDiscID {
+	if err != nil || reloaded.Discord.Channels["work"] != workDiscID {
 		t.Fatalf("expected synced channels saved to assistant.json, got %+v (%v)", reloaded.Discord, err)
 	}
 
-	// Immediately message the newly auto-created #fleet-ops Discord channel without Gateway reconnect.
+	// Immediately message the newly auto-created #work Discord channel without Gateway reconnect.
 	_ = disc.SendGatewayJSON(map[string]any{
 		"op": 0, "t": "MESSAGE_CREATE", "s": 2,
 		"d": map[string]any{
-			"id": "100000000000000099", "channel_id": opsDiscID,
+			"id": "100000000000000099", "channel_id": workDiscID,
 			"content": "ping auto synced channel", "author": map[string]any{"id": "222222222222222222", "bot": false},
 		},
 	})
@@ -955,8 +955,8 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 		c, _ := p.Payload["content"].(string)
 		return strings.Contains(c, "Synced reply from fleet-ops!")
 	})
-	if reply.ChannelID != opsDiscID {
-		t.Fatalf("expected reply on %s, got %s", opsDiscID, reply.ChannelID)
+	if reply.ChannelID != workDiscID {
+		t.Fatalf("expected reply on %s, got %s", workDiscID, reply.ChannelID)
 	}
 }
 
@@ -2175,7 +2175,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	cfg.Events.Proactive.MaxGeneralPingsHour = 1
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.PingChannelID = "777777777777777777"
-	cfg.Discord.Channels["fleet-ops"] = "666666666666666666"
+	cfg.Discord.Channels["work"] = "666666666666666666"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -2187,7 +2187,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
-	opsCh, err := eng.store.GetChannel("fleet-ops")
+	opsCh, err := eng.store.GetChannel("work")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2317,7 +2317,7 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 	cfg.Discord.Enabled = true
 	cfg.Discord.AuthorizedUserID = "222222222222222222"
 	cfg.Discord.PingChannelID = "555555555555555555"
-	cfg.Discord.Channels = map[string]string{"fleet-ops": "666666666666666666"}
+	cfg.Discord.Channels = map[string]string{"work": "666666666666666666"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -2339,7 +2339,7 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 	}
 
 	// 2. Topic with Slack binding gets Snooze 4h and Mute buttons in Discord ping.
-	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsCh, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID:    opsCh.ID,
 		ContextEpoch: opsCh.ContextEpoch,
@@ -2418,23 +2418,26 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 
 func TestSyncDiscordSkipsDeletedChannel(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	if err := eng.DeleteChannel(t.Context(), "briefing"); err != nil {
-		t.Fatalf("DeleteChannel(briefing) failed: %v", err)
+	if _, err := eng.store.UpsertChannel("custom-ops", "#custom-ops", "Custom", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.DeleteChannel(t.Context(), "custom-ops"); err != nil {
+		t.Fatalf("DeleteChannel(custom-ops) failed: %v", err)
 	}
 	nextMap := map[string]string{}
 	res := &DiscordSyncResult{}
 	eng.syncDiscordToFleet("cat-1", "ping-1", "pings", []discordChannel{
-		{ID: "disc-brief", Name: "briefing", Type: 0, ParentID: "cat-1", Topic: "Old briefing"},
-		{ID: "disc-work", Name: "work", Type: 0, ParentID: "cat-1", Topic: "Work triage"},
+		{ID: "disc-brief", Name: "custom-ops", Type: 0, ParentID: "cat-1", Topic: "Old custom-ops"},
+		{ID: "disc-work", Name: "alerts", Type: 0, ParentID: "cat-1", Topic: "Alerts triage"},
 	}, nextMap, res)
 
-	if nextMap["briefing"] != "" {
-		t.Fatalf("expected deleted briefing skipped from Discord import, got %+v", nextMap)
+	if nextMap["custom-ops"] != "" {
+		t.Fatalf("expected deleted custom-ops skipped from Discord import, got %+v", nextMap)
 	}
-	if _, err := eng.store.GetChannel("briefing"); err == nil {
-		t.Fatalf("expected briefing not recreated in assistant store")
+	if _, err := eng.store.GetChannel("custom-ops"); err == nil {
+		t.Fatalf("expected custom-ops not recreated in assistant store")
 	}
-	if nextMap["work"] != "disc-work" {
-		t.Fatalf("expected non-deleted work channel imported from Discord, got %+v", nextMap)
+	if nextMap["alerts"] != "disc-work" {
+		t.Fatalf("expected non-deleted alerts channel imported from Discord, got %+v", nextMap)
 	}
 }

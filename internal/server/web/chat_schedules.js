@@ -340,7 +340,7 @@ export function normalizeScheduleItems(payload) {
       id: t.id,
       title: t.name || t.id,
       description: t.prompt || "",
-      channel_id: t.channel_id || "briefing",
+      channel_id: t.channel_id || "general",
       topic_id: t.topic_id || "",
       topic_slug: t.topic_slug || "",
       topic_title: t.topic_title || "",
@@ -395,6 +395,10 @@ export function normalizeScheduleItems(payload) {
       priority: j.priority || "normal",
       always_notify: Boolean(j.always_notify),
       indefinite: Boolean(j.indefinite),
+      match_query: j.match_query || "",
+      evaluator: j.evaluator || "",
+      debounce_seconds: Number(j.debounce_seconds || 0),
+      auto_complete: Boolean(j.auto_complete),
       cadence: formatNotifyScheduleCadence(j),
       raw: j,
     };
@@ -403,6 +407,87 @@ export function normalizeScheduleItems(payload) {
     } else {
       inactive.push(item);
     }
+  }
+
+  for (const j of Array.isArray(src.event_rules) ? src.event_rules : []) {
+    if (!j) {
+      continue;
+    }
+    const status = String(j.status || "active").toLowerCase();
+    const isActive = status === "active";
+    const cadenceParts = ["Event rule"];
+    if (j.evaluator) {
+      cadenceParts.push(j.evaluator);
+    }
+    if (Number(j.debounce_seconds || 0) > 0) {
+      cadenceParts.push(`debounce ${j.debounce_seconds}s`);
+    }
+    const item = {
+      kind: "event_rule",
+      subkind: String(j.evaluator || j.routing_action || "event").toLowerCase(),
+      id: j.id,
+      title: j.title || j.id,
+      description: j.description || "",
+      channel_id: j.channel_id || "general",
+      topic_id: j.topic_id || "",
+      topic_slug: "",
+      topic_title: "",
+      enabled: isActive,
+      status,
+      next_run_at: "",
+      last_run_at: j.last_matched_at || "",
+      updated_at: j.updated_at || j.created_at || "",
+      run_count: Number(j.trigger_count || 0),
+      max_runs: j.auto_complete ? 1 : 0,
+      expires_at: j.expires_at || "",
+      model: "",
+      cron_expr: "",
+      interval_seconds: 0,
+      priority: j.priority || "normal",
+      match_query: j.match_query || "",
+      evaluator: j.evaluator || "",
+      debounce_seconds: Number(j.debounce_seconds || 0),
+      auto_complete: Boolean(j.auto_complete),
+      cadence: cadenceParts.join(" · "),
+      raw: j,
+    };
+    if (isActive) {
+      active.push(item);
+    } else {
+      inactive.push(item);
+    }
+  }
+
+  for (const w of Array.isArray(src.watches) ? src.watches : []) {
+    if (!w) {
+      continue;
+    }
+    const evList = Array.isArray(w.events) && w.events.length > 0 ? w.events.join(", ") : "waiting, idle, closed";
+    const targetLabel = w.target_name || w.target_session || w.target_device || w.id;
+    active.push({
+      kind: "watch",
+      subkind: w.once ? "once" : "watch",
+      id: w.id,
+      title: `Watch: ${targetLabel}`,
+      description: `Events: ${evList}${w.target_session ? ` (session ${w.target_session})` : ""}`,
+      channel_id: w.channel_id || "general",
+      topic_id: w.topic_id || "",
+      topic_slug: "",
+      topic_title: "",
+      enabled: true,
+      status: "active",
+      next_run_at: "",
+      last_run_at: w.updated_at || w.created_at || "",
+      updated_at: w.updated_at || w.created_at || "",
+      run_count: 0,
+      max_runs: w.once ? 1 : 0,
+      expires_at: "",
+      model: "",
+      cron_expr: "",
+      interval_seconds: 0,
+      cadence: w.once ? "One-shot session watch" : "Continuous session watch",
+      raw: w,
+    });
   }
 
   for (const b of Array.isArray(src.builtin) ? src.builtin : []) {
@@ -416,7 +501,7 @@ export function normalizeScheduleItems(payload) {
       id: b.id,
       title: b.name || b.id,
       description: b.description || "",
-      channel_id: b.channel_id || "briefing",
+      channel_id: b.channel_id || "general",
       topic_id: "",
       topic_slug: "",
       topic_title: "",
@@ -493,6 +578,8 @@ export function filterScheduleItems(items, { kindFilter = "all", query = "" } = 
       item.topic_title,
       item.cadence,
       item.cron_expr,
+      item.match_query,
+      item.evaluator,
     ].some((v) => String(v || "").toLowerCase().includes(q));
   });
 }
@@ -532,7 +619,7 @@ function toDatetimeLocalValue(isoStr) {
 /**
  * Open a modal to create a new timer or edit an existing timer.
  */
-export function openTimerModal({ timer = null, defaultChannel = "briefing", onSaved = null } = {}) {
+export function openTimerModal({ timer = null, defaultChannel = "general", onSaved = null } = {}) {
   const isEdit = Boolean(timer && timer.id);
   const initKind = isEdit ? String(timer.schedule_kind || "cron").toLowerCase() : "cron";
   const cronPreset = isEdit && initKind === "cron" ? parseCronToPreset(timer.cron_expr) : { frequency: "weekly", timeHHMM: "16:00", weekdays: [5], customCron: "0 16 * * 5" };
@@ -544,8 +631,8 @@ export function openTimerModal({ timer = null, defaultChannel = "briefing", onSa
   });
   const channelIn = el("input", {
     type: "text",
-    value: isEdit ? timer.channel_id || "briefing" : defaultChannel || "briefing",
-    placeholder: "briefing",
+    value: isEdit ? timer.channel_id || "general" : defaultChannel || "general",
+    placeholder: "general",
     disabled: Boolean(isEdit && timer.topic_id),
   });
   const kindSel = el(
@@ -722,7 +809,7 @@ export function openTimerModal({ timer = null, defaultChannel = "briefing", onSa
       const payload = {
         name,
         prompt,
-        channel_id: channelIn.value.trim() || "briefing",
+        channel_id: channelIn.value.trim() || "general",
         schedule_kind: kind,
         model: modelIn.value.trim(),
         max_runs: Number.parseInt(maxRunsIn.value || "0", 10) || 0,
@@ -809,6 +896,8 @@ const FILTER_CHIPS = [
   { id: "all", label: "All" },
   { id: "timer", label: "Timers" },
   { id: "notify_job", label: "Notify" },
+  { id: "event_rule", label: "Rules" },
+  { id: "watch", label: "Watches" },
   { id: "builtin", label: "Built-in" },
 ];
 
@@ -820,6 +909,12 @@ function kindBadgeLabel(item) {
   }
   if (item.kind === "notify_job") {
     return item.subkind === "hybrid" ? "Hybrid Notify" : "Notify";
+  }
+  if (item.kind === "event_rule") {
+    return item.evaluator ? `Rule (${item.evaluator})` : "Event Rule";
+  }
+  if (item.kind === "watch") {
+    return item.subkind === "once" ? "Watch (1x)" : "Watch";
   }
   return "Built-in";
 }
@@ -852,7 +947,7 @@ export function createSchedulesDrawerPane({
   let kindFilter = "all";
   let query = "";
   let showInactive = false;
-  let scheduleData = { timers: [], notify_jobs: [], builtin: [], counts: { total_active: 0 } };
+  let scheduleData = { timers: [], notify_jobs: [], event_rules: [], watches: [], builtin: [], counts: { total_active: 0 } };
   let refreshTimer = null;
   let countdownTicker = null;
   let destroyed = false;
@@ -883,6 +978,8 @@ export function createSchedulesDrawerPane({
       all: allActive.length,
       timer: allActive.filter((i) => i.kind === "timer").length,
       notify_job: allActive.filter((i) => i.kind === "notify_job").length,
+      event_rule: allActive.filter((i) => i.kind === "event_rule").length,
+      watch: allActive.filter((i) => i.kind === "watch").length,
       builtin: allActive.filter((i) => i.kind === "builtin").length,
     };
     for (const chip of FILTER_CHIPS) {
@@ -989,7 +1086,7 @@ export function createSchedulesDrawerPane({
       );
     }
 
-    if (item.kind === "notify_job" && onNavigate) {
+    if ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) {
       acts.push(
         el("button", {
           type: "button",
@@ -1032,14 +1129,14 @@ export function createSchedulesDrawerPane({
           },
         }),
       );
-    } else if (item.kind === "notify_job") {
+    } else if (item.kind === "notify_job" || item.kind === "event_rule") {
       acts.push(
         el("button", {
           type: "button",
           className: "btn btn-sm btn-danger",
           text: "Remove",
           onclick: async () => {
-            const ok = await confirmDialog("Remove Notify Job", `Remove scheduled notify job "${item.title}"?`, "Remove", true);
+            const ok = await confirmDialog("Remove Notify Rule", `Remove rule "${item.title}"?`, "Remove", true);
             if (!ok) {
               return;
             }
@@ -1048,14 +1145,21 @@ export function createSchedulesDrawerPane({
               toast(`Removed "${item.title}"`, "ok");
               await refresh();
             } catch (err) {
-              toast((err && err.message) || "Failed to remove notify job", "error");
+              toast((err && err.message) || "Failed to remove rule", "error");
             }
           },
         }),
       );
     }
 
-    const nextRow = item.enabled
+    const nextRow = (item.kind === "event_rule" || item.kind === "watch")
+      ? el(
+          "div",
+          { className: "schedule-next-row" },
+          el("span", { className: "small muted", text: item.enabled ? "Listening" : (item.status === "completed" ? "Completed" : "Inactive") }),
+          item.match_query ? el("code", { className: "schedule-cron-chip mono", text: item.match_query }) : null,
+        )
+      : item.enabled
       ? el(
           "div",
           { className: "schedule-next-row", title: nextInfo.exact || "" },
@@ -1252,12 +1356,12 @@ export function createSchedulesDrawerPane({
     },
     onOpenCreate: () => {
       openTimerModal({
-        defaultChannel: activeChannel && activeChannel !== "events" ? activeChannel : "briefing",
+        defaultChannel: activeChannel && activeChannel !== "events" ? activeChannel : "general",
         onSaved: refresh,
       });
     },
     handleSSE: (type) => {
-      if (type === "timers_updated" || type === "notify_jobs_updated" || type === "config_updated" || type === "ready") {
+      if (type === "timers_updated" || type === "notify_jobs_updated" || type === "watch_created" || type === "digest_updated" || type === "config_updated" || type === "ready") {
         if (loadedOnce) {
           scheduleDebouncedRefresh();
         }

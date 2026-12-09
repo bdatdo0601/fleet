@@ -287,17 +287,17 @@ func TestTurnProsePreservationAndHistoryMarkers(t *testing.T) {
 		}
 	})
 
-	ch, err := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("general")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.store.AppendMessage(Message{ChannelID: "fleet-ops", ContextEpoch: ch.ContextEpoch, Role: "user", Content: "check PR #99"}); err != nil {
+	if _, err := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: ch.ContextEpoch, Role: "user", Content: "check PR #99"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.runAgentTurn(t.Context(), eng.Config(), *ch, "chat", "check PR #99", "", turnOptions{}); err != nil {
 		t.Fatalf("runAgentTurn failed: %v", err)
 	}
-	msgs, err := eng.store.ListMessages("fleet-ops", 10)
+	msgs, err := eng.store.ListMessages("general", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

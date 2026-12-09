@@ -639,7 +639,7 @@ func TestManagedSlackerChannelAndRedactionBoundaries(t *testing.T) {
 
 func TestSlackerTrackedEndpointReturnsActiveBindings(t *testing.T) {
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
-	ch, err := eng.Store().GetChannel("fleet-ops")
+	ch, err := eng.Store().GetChannel("work")
 	if err != nil {
 		t.Fatal(err)
 	}

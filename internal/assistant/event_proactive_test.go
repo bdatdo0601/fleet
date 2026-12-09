@@ -67,7 +67,7 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 		t.Fatal("expected batch flush to wait for debounce window")
 	}
 
-	// After debounce window, flush fires one System-1 batch triage and enqueues one #fleet-ops turn.
+	// After debounce window, flush fires one System-1 batch triage and enqueues one #general turn.
 	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(90*time.Second), false); !flushed {
 		t.Fatal("expected batch flush after debounce window")
 	}
@@ -75,8 +75,8 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 		t.Fatalf("expected 1 System-1 batch decision call, got %d", decisionCalls)
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) != 1 || inbox[0].ChannelID != "fleet-ops" || inbox[0].Source != "event_batch" {
-		t.Fatalf("expected 1 event_batch inbox item in #fleet-ops, got %+v", inbox)
+	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].Source != "event_batch" {
+		t.Fatalf("expected 1 event_batch inbox item in #general, got %+v", inbox)
 	}
 
 	// Another burst within the same hour (above threshold, reaching max_wait) hits MaxWakesPerHour=1 and is deferred without calling System-1.
@@ -99,7 +99,10 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 	eng := openInboxTestEngine(t, deps)
 
 	// Create an ongoing topic mentioning github:org/repo#42 so subject matching resumes it.
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("general")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #general channel: %v", err)
+	}
 	topic, err := eng.store.CreateTopic(Topic{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
@@ -305,8 +308,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatalf("expected agent.handoff -> wake_ops/general, got %s/%s", actionHandoff, chHandoff)
 	}
 	actionDeg, chDeg := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_degraded", Severity: "warn"})
-	if actionDeg != routeOpsNotify || chDeg != "fleet-ops" {
-		t.Fatalf("expected infra.device_degraded -> ops_notify/fleet-ops, got %s/%s", actionDeg, chDeg)
+	if actionDeg != routeOpsNotify || chDeg != "general" {
+		t.Fatalf("expected infra.device_degraded -> ops_notify/general, got %s/%s", actionDeg, chDeg)
 	}
 	actionRec, _ := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_recovered", Severity: "info"})
 	if actionRec != routeEventsOnly {
@@ -338,8 +341,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatalf("expected 0 System-1 calls for low-salience expiration, got %d", decisionCalls)
 	}
 
-	// 4. escalate decision wakes #fleet-ops once and does NOT double-escalate to #general.
-	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "fleet-ops"}, t0)
+	// 4. escalate decision wakes #work once and does NOT double-escalate to #general.
+	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "work"}, t0)
 	genMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(genMsgs) != 0 {
 		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)
@@ -459,7 +462,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
-	opsCh, err := eng.store.GetChannel("fleet-ops")
+	opsCh, err := eng.store.GetChannel("work")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +515,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 		t.Fatalf("expected quiet_prep topic to have NeedsUser=false")
 	}
 
-	views, err := eng.ListChannelTopics("fleet-ops", false)
+	views, err := eng.ListChannelTopics("work", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +533,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 	}
 
 	sc := eng.store.Summary()
-	if sc.NeedsUserTopics != 1 || sc.ChannelAttention["fleet-ops"] != 1 {
+	if sc.NeedsUserTopics != 1 || sc.ChannelAttention["work"] != 1 {
 		t.Fatalf("unexpected Summary attention counts: %+v", sc)
 	}
 
@@ -544,14 +547,14 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 		t.Fatal("expected >24h needs_user topic not blocked from auto-archive")
 	}
 
-	// #briefing rolls up open unacted #fleet-ops topics even when 0 unhandled events exist.
+	// Digest rollup includes open unacted topics even when 0 unhandled events exist.
 	prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
-	if !ok || !strings.Contains(prompt, "Open Unacted #fleet-ops Items") || !strings.Contains(prompt, "Martin Kess DM") {
-		t.Fatalf("expected open #fleet-ops rollup in briefing prompt, got ok=%v prompt=%q", ok, prompt)
+	if !ok || !strings.Contains(prompt, "Open Unacted Items") || !strings.Contains(prompt, "Martin Kess DM") {
+		t.Fatalf("expected open topic rollup in digest prompt, got ok=%v prompt=%q", ok, prompt)
 	}
 
 	// User reply clears needs_user=false.
-	if _, _, err := eng.EnqueueUserMessageWithTopic("fleet-ops", "Handle this now", UserMessageOptions{TopicID: suggestTop.ID}); err != nil {
+	if _, _, err := eng.EnqueueUserMessageWithTopic("work", "Handle this now", UserMessageOptions{TopicID: suggestTop.ID}); err != nil {
 		t.Fatal(err)
 	}
 	afterReply, _ := eng.store.GetTopic(suggestTop.ID)
@@ -658,7 +661,10 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 	}
 
 	// 5. fyi batch decision does not set NeedsUser.
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("general")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #general channel: %v", err)
+	}
 	fyiTop, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "FYI item"})
 	if turnRequiresUserAttention(*ch, turnOptions{TopicID: fyiTop.ID, TriggerSource: "event_batch", ProactiveDecision: "fyi"}, nil) {
 		t.Fatal("expected fyi proactive decision not to require user attention")
@@ -683,9 +689,18 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 			return
 		}
 		var req struct {
-			State map[string]any `json:"state"`
+			State     map[string]any `json:"state"`
+			Questions map[string]any `json:"questions"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, ok := req.Questions["idle_status"]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
+				},
+			})
+			return
+		}
 		mu.Lock()
 		decCalls++
 		lastReqState = req.State
@@ -745,7 +760,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsCh, _ := eng.store.GetChannel("work")
 	opsTop, err := eng.store.CreateTopic(Topic{
 		ChannelID:    opsCh.ID,
 		ContextEpoch: opsCh.ContextEpoch,
@@ -758,7 +773,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Completed agent.transition enters Lane-2, flushes at 30s (faster than 120s), matches #general topic,
+	// 1. Completed agent.transition enters debounced idle gate, flushes at 35s, routes to Lane-2, matches #general topic,
 	// binds session, attaches silent context note without waking System-2, and passes triage_notes.
 	mu.Lock()
 	nextAction = "attach_context"
@@ -787,25 +802,26 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 			"last_assistant": "Implemented refresh token rotation and unit tests pass.",
 		},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Second), false); flushed {
-		t.Fatal("expected agent completion batch to wait for 30s agent_debounce_seconds")
+	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), t0.Add(15*time.Second)); idleFlushed != 0 {
+		t.Fatalf("expected idle gate to wait for 30s settle, got %d", idleFlushed)
 	}
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(35*time.Second), false); !flushed {
-		t.Fatal("expected agent completion batch to flush at 35s (< 120s default)")
+	eng.FlushPendingIdleChecks(t.Context(), t0.Add(35*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(70*time.Second), false); !flushed {
+		t.Fatal("expected agent completion batch to flush after settle")
 	}
 	mu.Lock()
 	calls1 := decCalls
 	reqState1 := lastReqState
 	mu.Unlock()
 	if calls1 != 1 {
-		t.Fatalf("expected 1 Jev call, got %d", calls1)
+		t.Fatalf("expected 1 Jev batch_triage call, got %d", calls1)
 	}
 	if reqState1["triage_notes"] != "Treat auth-api PR updates as urgent." {
 		t.Fatalf("expected triage_notes passed to Jev state, got %+v", reqState1["triage_notes"])
 	}
 	openTopicsRaw, _ := reqState1["open_topics"].([]any)
 	if len(openTopicsRaw) < 2 {
-		t.Fatalf("expected open_topics from #general and #fleet-ops, got %+v", reqState1["open_topics"])
+		t.Fatalf("expected open_topics from #general and #work, got %+v", reqState1["open_topics"])
 	}
 	reloadedAuth, _ := eng.store.GetTopic(authTop.ID)
 	if !strings.Contains(strings.Join(reloadedAuth.ActiveSessions, ","), "laptop:codex:auth-1") {
@@ -839,7 +855,8 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 			"last_assistant": "CI failed on lint check — ready for your decision.",
 		},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(90*time.Second), false); !flushed {
 		t.Fatal("expected second bound session completion to flush")
 	}
 	mu.Lock()
@@ -853,7 +870,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatalf("expected suggest decision to wake #general authTop, got %+v", inbox)
 	}
 
-	// 3. resolve decision marks #fleet-ops topic done without waking System-2.
+	// 3. resolve decision marks #work topic done without waking System-2.
 	mu.Lock()
 	nextAction = "resolve"
 	nextTopicID = opsTop.ID
@@ -873,12 +890,13 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 			"summary":        "Migration finished cleanly.",
 		},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(115*time.Second), false); !flushed {
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(150*time.Second), false); !flushed {
 		t.Fatal("expected resolve batch to flush")
 	}
 	reloadedOps, _ := eng.store.GetTopic(opsTop.ID)
 	if reloadedOps.Status != TopicStatusDone || reloadedOps.NeedsUser {
-		t.Fatalf("expected resolve decision to close #fleet-ops topic, got %+v", reloadedOps)
+		t.Fatalf("expected resolve decision to close #work topic, got %+v", reloadedOps)
 	}
 
 	// 4. Rapid working -> idle -> working cancels buffered idle transition before flush (0 extra Jev calls).
@@ -893,11 +911,8 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		ID: 705, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
 		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "idle", "new_state": "working"},
 	})
-	eng.routerMu.Lock()
-	pendingAfterWorking := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingAfterWorking != 0 {
-		t.Fatalf("expected working transition to cancel buffered idle event, got %d", pendingAfterWorking)
+	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second)); idleFlushed != 0 {
+		t.Fatalf("expected working transition to cancel buffered idle check, got %d", idleFlushed)
 	}
 	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(200*time.Second), false); flushed {
 		t.Fatal("expected no batch flush after cancellation")
@@ -909,25 +924,21 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatalf("expected 0 Jev calls after rapid working resume, got %d -> %d", callsBeforeCancel, callsAfterCancel)
 	}
 
-	// 5. agent.watch idle cancels buffered agent.transition idle AND suppresses follow-on agent.transition idle.
+	// 5. agent.watch idle coalesces with agent.transition idle in pendingIdle AND suppresses follow-on agent.transition idle.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 706, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
 		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
 	})
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 707, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1", ChannelHint: "fleet-ops",
+		ID: 707, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1", ChannelHint: "work",
 		Payload: map[string]any{"origin_trusted": true, "session_id": "laptop:claude:watch-1", "new_state": "idle", "last_assistant": "Done."},
 	})
-	eng.routerMu.Lock()
-	pendingAfterWatch := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingAfterWatch != 0 {
-		t.Fatalf("expected agent.watch idle to cancel buffered agent.transition idle, got %d", pendingAfterWatch)
-	}
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 708, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
 		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
 	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(85*time.Second))
 	eng.routerMu.Lock()
 	pendingAfterSuppress := len(eng.pendingBatch)
 	eng.routerMu.Unlock()
@@ -944,11 +955,12 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		ID: 709, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:unrelated",
 		Payload: map[string]any{"session_id": "laptop:codex:unrelated", "old_state": "working", "new_state": "idle", "last_assistant": "Edited local scratch file."},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(250*time.Second), false); !flushed {
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(250*time.Second), false); !flushed {
 		t.Fatal("expected flush to run")
 	}
 	inboxAfterUnmatched, _ := eng.store.ListInbox("queued", 10)
-	if len(inboxAfterUnmatched) != 2 { // 1 from suggest (#general) + 1 from agent.watch (#fleet-ops)
+	if len(inboxAfterUnmatched) != 2 { // 1 from suggest (#general) + 1 from agent.watch (#work)
 		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
 	}
 }
@@ -961,6 +973,18 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Questions map[string]any `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, ok := req.Questions["idle_status"]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
+				},
+			})
 			return
 		}
 		mu.Lock()
@@ -993,7 +1017,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opsCh, _ := eng.store.GetChannel("fleet-ops")
+	opsCh, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID:    opsCh.ID,
 		ContextEpoch: opsCh.ContextEpoch,
@@ -1023,14 +1047,15 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"last_assistant": "Background suite passed.",
 		},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(35*time.Second), false); !flushed {
+	eng.FlushPendingIdleChecks(t.Context(), t0.Add(35*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
 		t.Fatal("expected waiting_process -> idle transition to flush")
 	}
 	mu.Lock()
 	calls1 := decCalls
 	mu.Unlock()
 	if calls1 != 1 {
-		t.Fatalf("expected 1 Jev call for waiting_process -> idle, got %d", calls1)
+		t.Fatalf("expected 1 Jev batch call for waiting_process -> idle, got %d", calls1)
 	}
 	inbox1, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox1) != 1 || inbox1[0].TopicID != top.ID {
@@ -1057,6 +1082,9 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"last_assistant": "Background suite passed.",
 		},
 	})
+	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second)); idleFlushed != 0 {
+		t.Fatalf("expected transient idle <-> waiting_process flap not to enter pendingIdle, got %d", idleFlushed)
+	}
 	eng.routerMu.Lock()
 	pendingAfterFlap := len(eng.pendingBatch)
 	eng.routerMu.Unlock()
@@ -1077,7 +1105,8 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"last_assistant": "Second turn finished.",
 		},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(90*time.Second), false); !flushed {
 		t.Fatal("expected waiting_process -> idle after new working turn to flush")
 	}
 	inbox2, _ := eng.store.ListInbox("queued", 10)
@@ -1104,12 +1133,6 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"new_state":  "waiting_process",
 		},
 	})
-	eng.routerMu.Lock()
-	pendingAfterWaitProc := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingAfterWaitProc != 0 {
-		t.Fatalf("expected waiting_process transition to cancel buffered idle event, got %d", pendingAfterWaitProc)
-	}
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 907, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
 		Payload: map[string]any{
@@ -1120,7 +1143,8 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"last_assistant": "Background check finished.",
 		},
 	})
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(115*time.Second), false); !flushed {
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(150*time.Second), false); !flushed {
 		t.Fatal("expected settled waiting_process -> idle to flush once")
 	}
 	inbox3, _ := eng.store.ListInbox("queued", 10)
@@ -1130,7 +1154,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 
 	// 5. agent.watch idle -> waiting_process -> idle flap is suppressed even after >30s handoff window.
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 908, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "fleet-ops",
+		ID: 908, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "work",
 		Payload: map[string]any{
 			"origin_trusted": true,
 			"session_id":     "laptop:claude:w-flap",
@@ -1139,16 +1163,17 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"last_assistant": "Watch turn done.",
 		},
 	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
 	inbox4, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox4) != 4 {
-		t.Fatalf("expected initial agent.watch idle to enqueue, got %d", len(inbox4))
+		t.Fatalf("expected initial agent.watch idle to enqueue after settle, got %d", len(inbox4))
 	}
 	// Expire handoffIdleSuppressWindow to prove flap guard still blocks waiting_process -> idle with same digest.
 	eng.routerMu.Lock()
 	eng.lastHandoffAt["laptop:claude:w-flap"] = time.Now().Add(-time.Minute)
 	eng.routerMu.Unlock()
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 909, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "fleet-ops",
+		ID: 909, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "work",
 		Payload: map[string]any{
 			"origin_trusted": true,
 			"session_id":     "laptop:claude:w-flap",
@@ -1157,6 +1182,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			"last_assistant": "Watch turn done.",
 		},
 	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(85*time.Second))
 	inbox5, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox5) != 4 {
 		t.Fatalf("expected agent.watch waiting_process -> idle flap to be suppressed, got %d", len(inbox5))
@@ -1348,9 +1374,18 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 			return
 		}
 		var req struct {
-			State map[string]any `json:"state"`
+			State     map[string]any `json:"state"`
+			Questions map[string]any `json:"questions"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, ok := req.Questions["idle_status"]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
+				},
+			})
+			return
+		}
 		evs, _ := req.State["events"].([]any)
 		var subjs []string
 		for _, raw := range evs {
@@ -1430,20 +1465,20 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 
 	inbox, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inbox) != 2 {
-		t.Fatalf("expected 2 queued event_batch items (#work and #fleet-ops), got %+v (%v)", inbox, err)
+		t.Fatalf("expected 2 queued event_batch items (#work and #general), got %+v (%v)", inbox, err)
 	}
 	byChannel := map[string]InboxEvent{}
 	for _, item := range inbox {
 		byChannel[item.ChannelID] = item
 	}
-	if byChannel["work"].ChannelID != "work" || byChannel["fleet-ops"].ChannelID != "fleet-ops" {
-		t.Fatalf("expected separate routed channels #work and #fleet-ops, got %+v", byChannel)
+	if byChannel["work"].ChannelID != "work" || byChannel["general"].ChannelID != "general" {
+		t.Fatalf("expected separate routed channels #work and #general, got %+v", byChannel)
 	}
 	if !strings.Contains(byChannel["work"].PayloadJSON, "slack_bindings") || strings.Contains(byChannel["work"].PayloadJSON, "github:bdatdo0601/fleet#88") {
 		t.Fatalf("expected #work batch payload isolated to Slack event, got %s", byChannel["work"].PayloadJSON)
 	}
-	if !strings.Contains(byChannel["fleet-ops"].PayloadJSON, "ops_bindings") || strings.Contains(byChannel["fleet-ops"].PayloadJSON, "C0AMXGAV47L") {
-		t.Fatalf("expected #fleet-ops batch payload isolated to GitHub event, got %s", byChannel["fleet-ops"].PayloadJSON)
+	if !strings.Contains(byChannel["general"].PayloadJSON, "ops_bindings") || strings.Contains(byChannel["general"].PayloadJSON, "C0AMXGAV47L") {
+		t.Fatalf("expected #general batch payload isolated to GitHub event, got %s", byChannel["general"].PayloadJSON)
 	}
 
 	// Sub-threshold Slack message (ID 203) stayed in pendingBatch during debounce, then expires silently at maxWait.
@@ -1477,7 +1512,10 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 	}
 
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	ch, _ := eng.store.GetChannel("fleet-ops")
+	ch, err := eng.store.GetChannel("general")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #general channel: %v", err)
+	}
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
 		Title: "Unrelated Fleet Release Topic", Status: TopicStatusOngoing,
