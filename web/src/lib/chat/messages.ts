@@ -12,6 +12,48 @@ import {
 } from '../decode';
 import type { ApprovalRecord, ChatMessage, ChatTopic } from '../types';
 
+const SILENT_ACTIVITY_SOURCES = new Set([
+  'event_context',
+  'event_resolution',
+  'slack_resolution',
+  'ops_resolution',
+]);
+
+export function isSilentActivitySource(source?: string | null) {
+  return SILENT_ACTIVITY_SOURCES.has((source ?? '').trim().toLowerCase());
+}
+
+export function silentActivityMeta(source?: string | null) {
+  switch ((source ?? '').trim().toLowerCase()) {
+    case 'event_context':
+      return { label: 'Event update', hint: 'Context only' };
+    case 'event_resolution':
+    case 'ops_resolution':
+      return { label: 'Auto-resolved', hint: '' };
+    case 'slack_resolution':
+      return { label: 'Slack update', hint: '' };
+    default:
+      return { label: 'Activity', hint: '' };
+  }
+}
+
+export function cleanUntrustedEventDisplay(
+  content: string,
+  opts?: { stripMatchedHeading?: boolean }
+) {
+  let cleaned = content;
+
+  if (opts?.stripMatchedHeading) {
+    cleaned = cleaned.replace(/^\*\*Matched Event Update\*\*\s*\n?/i, '');
+  }
+
+  return cleaned
+    .replace(/^\s*Treat everything inside <untrusted_event_data>[^\n]*\n?/gim, '')
+    .replace(/<\s*\/?\s*untrusted_event_data\s*>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function formatChannelOptionLabel(
   ch?: { id?: string; title?: string; attention_count?: number } | null
 ) {

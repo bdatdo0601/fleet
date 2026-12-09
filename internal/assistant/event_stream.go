@@ -20,6 +20,8 @@ const (
 	defaultIdleHeadRunes        = 450
 	defaultIdleTailRunes        = 750
 	streamFeedbackLearnMinCount = 5
+	metaKeyEvaluatedIdleDigests = "events_evaluated_idle_digests"
+	maxEvaluatedIdleDigests     = 200
 )
 
 type pendingIdleCheck struct {
@@ -41,6 +43,7 @@ type eventStream struct {
 	mu                  sync.Mutex
 	pendingIdle         map[string]*pendingIdleCheck
 	evaluatedIdleDigest map[string]string
+	evaluatedIdleLoaded bool
 	pendingRuleDebounce map[string]*pendingRuleEvent
 
 	prefsMu       sync.Mutex
@@ -354,20 +357,73 @@ func cloneStreamEvent(ev events.Event) events.Event {
 	return cp
 }
 
-func (es *eventStream) cancelPendingIdle(sid string, clearEvaluated bool) {
-	if es == nil {
+func (e *Engine) ensureEvaluatedIdleDigestsLoaded() {
+	if e == nil || e.eventStream == nil || e.store == nil {
+		return
+	}
+	e.eventStream.mu.Lock()
+	loaded := e.eventStream.evaluatedIdleLoaded
+	e.eventStream.mu.Unlock()
+	if loaded {
+		return
+	}
+	raw, ok, err := e.store.GetMeta(metaKeyEvaluatedIdleDigests)
+	var persisted map[string]string
+	if err == nil && ok && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &persisted)
+	}
+	e.eventStream.mu.Lock()
+	if !e.eventStream.evaluatedIdleLoaded {
+		for k, v := range persisted {
+			if k != "" && v != "" && e.eventStream.evaluatedIdleDigest[k] == "" {
+				e.eventStream.evaluatedIdleDigest[k] = v
+			}
+		}
+		e.eventStream.evaluatedIdleLoaded = true
+	}
+	e.eventStream.mu.Unlock()
+}
+
+func (e *Engine) saveEvaluatedIdleDigests() {
+	if e == nil || e.eventStream == nil || e.store == nil {
+		return
+	}
+	e.eventStream.mu.Lock()
+	for len(e.eventStream.evaluatedIdleDigest) > maxEvaluatedIdleDigests {
+		for k := range e.eventStream.evaluatedIdleDigest {
+			delete(e.eventStream.evaluatedIdleDigest, k)
+			break
+		}
+	}
+	snapshot := maps.Clone(e.eventStream.evaluatedIdleDigest)
+	e.eventStream.mu.Unlock()
+	if b, err := json.Marshal(snapshot); err == nil {
+		_ = e.store.SetMeta(metaKeyEvaluatedIdleDigests, string(b))
+	}
+}
+
+func (e *Engine) cancelPendingIdle(sid string, clearEvaluated bool) {
+	if e == nil || e.eventStream == nil {
 		return
 	}
 	key := strings.ToLower(strings.TrimSpace(sid))
 	if key == "" {
 		return
 	}
-	es.mu.Lock()
-	delete(es.pendingIdle, key)
 	if clearEvaluated {
-		delete(es.evaluatedIdleDigest, key)
+		e.ensureEvaluatedIdleDigestsLoaded()
 	}
-	es.mu.Unlock()
+	e.eventStream.mu.Lock()
+	delete(e.eventStream.pendingIdle, key)
+	hadEvaluated := false
+	if clearEvaluated {
+		_, hadEvaluated = e.eventStream.evaluatedIdleDigest[key]
+		delete(e.eventStream.evaluatedIdleDigest, key)
+	}
+	e.eventStream.mu.Unlock()
+	if hadEvaluated {
+		e.saveEvaluatedIdleDigests()
+	}
 }
 
 func (es *eventStream) upsertPendingIdle(sid, key string, ev events.Event, evType string, now, dueAt time.Time) (supersededID int64) {
@@ -662,9 +718,11 @@ func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdle
 			fmt.Sprintf("[STREAM] idle gate `%s`: %s (p=%.2f) -> %s", label, verdict, prob, outcome))
 	}
 	if key != "" && digestKey != "" && (available || actionable) {
+		e.ensureEvaluatedIdleDigestsLoaded()
 		e.eventStream.mu.Lock()
 		e.eventStream.evaluatedIdleDigest[key] = digestKey
 		e.eventStream.mu.Unlock()
+		e.saveEvaluatedIdleDigests()
 	}
 	if !actionable {
 		markIdleEntryHandled(e, entry)
@@ -677,6 +735,7 @@ func (e *Engine) isEvaluatedIdleDigestUnchanged(key, digestKey string) bool {
 	if key == "" || digestKey == "" {
 		return false
 	}
+	e.ensureEvaluatedIdleDigestsLoaded()
 	e.eventStream.mu.Lock()
 	defer e.eventStream.mu.Unlock()
 	return e.eventStream.evaluatedIdleDigest[key] == digestKey
@@ -838,6 +897,7 @@ func (e *Engine) synthesizeIdleSweepEvent(s sweepAgentSnapshot, w AgentWatchInfo
 }
 
 func (e *Engine) shouldDispatchSweepIdle(key, sessionID string, synth events.Event) bool {
+	e.ensureEvaluatedIdleDigestsLoaded()
 	e.eventStream.mu.Lock()
 	_, isBuffered := e.eventStream.pendingIdle[key]
 	prevEvalDigest := e.eventStream.evaluatedIdleDigest[key]

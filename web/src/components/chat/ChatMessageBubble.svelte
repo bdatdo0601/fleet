@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { formatMessageFooter, formatMessageTime } from '../../lib/chat/messages';
+  import {
+  cleanUntrustedEventDisplay,
+  formatMessageFooter,
+  formatMessageTime,
+  isSilentActivitySource,
+  silentActivityMeta,
+} from '../../lib/chat/messages';
   import { shortModelName } from '../../lib/chat/stream';
   import { resolveTopicTone, topicDotClass } from '../../lib/chat/topics';
   import type { WidgetBridgeDeps } from '../../lib/chat/widgetBridge';
@@ -142,8 +148,30 @@
 
   const modelLabel = $derived(message.model ? shortModelName(message.model) : 'Assistant');
   const timeLabel = $derived(formatMessageTime(message.created_at));
-  const hasCopyText = $derived(Boolean(message.content && String(message.content).trim().length > 0));
   const sourceStr = $derived(isString(message.source) ? message.source : '');
+
+  const isLegacyMatchedUpdate = $derived(
+    !(isUser || message.model) &&
+      /^\*\*Matched Event Update\*\*/i.test(String(message.content || '').trim())
+  );
+
+  const isSilentActivity = $derived(
+    !isUser && (isSilentActivitySource(sourceStr) || isLegacyMatchedUpdate)
+  );
+
+  const activityMeta = $derived(
+    isSilentActivity ? silentActivityMeta(sourceStr || 'event_context') : null
+  );
+
+  const displayContent = $derived(
+    isUser
+      ? String(message.content || '')
+      : cleanUntrustedEventDisplay(String(message.content || ''), {
+          stripMatchedHeading: isSilentActivity,
+        })
+  );
+
+  const hasCopyText = $derived(displayContent.trim().length > 0);
 
   const widgetPartition = $derived.by(() =>
     partitionMessageWidgets(Array.isArray(message.widgets) ? message.widgets : [], isUser)
@@ -170,25 +198,34 @@
     message._sendError ? `Failed: ${message._sendError}` : 'Failed to send'
   );
 
-  const bubbleContainerClass = $derived.by(() => {
-    const base =
-      'group/msg relative min-w-0 leading-[1.45] wrap-anywhere break-words has-[[data-topic-popover]]:z-[var(--z-nav)]';
+  function buildUserContainerClass(base: string) {
+    return [
+      base,
+      'self-end max-w-[min(600px,82%)] max-[768px]:max-w-[85%] px-[13px] py-[9px] rounded-[18px] border-0 bg-bubble-user text-bubble-user-text shadow-bubble',
+      '[&_.chat-md_a]:text-bubble-user-text [&_.chat-md_a]:decoration-white/72 [&_.chat-md_a:hover]:bg-white/18 [&_.chat-link]:text-bubble-user-text [&_.chat-link]:decoration-white/72 [&_.chat-link:hover]:bg-white/18 [&_.inline-code]:bg-black/22 [&_.inline-code]:text-bubble-user-text [&_.inline-code]:border-white/18 [&_.chat-quote]:bg-black/14 [&_.chat-quote]:border-l-white/65 [&_.chat-quote]:text-bubble-user-muted [&_.chat-code-wrap]:text-text',
+      isFirst ? 'not-first:mt-2' : '',
+      isCont ? 'rounded-tr-[6px]' : '',
+      isTail
+        ? "rounded-br-[4px] before:content-[''] before:absolute before:bottom-0 before:-right-[6px] before:w-3 before:h-[14px] before:bg-bubble-user before:rounded-bl-[12px] before:pointer-events-none after:content-[''] after:absolute after:bottom-0 after:-right-[11px] after:w-[11px] after:h-[15px] after:bg-bg after:rounded-bl-[10px] after:pointer-events-none"
+        : 'rounded-br-[6px]',
+      hasHTMLWidget ? 'w-[min(680px,88%)] max-[768px]:w-[92%] max-[768px]:max-w-[92%]' : '',
+      sendState === 'pending' ? 'opacity-78' : '',
+      sendState === 'failed'
+        ? 'shadow-[inset_0_0_0_1.5px_var(--danger),var(--bubble-shadow)]'
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+  }
 
-    if (isUser) {
+  function buildAssistantContainerClass(base: string) {
+    if (isSilentActivity) {
       return [
         base,
-        'self-end max-w-[min(600px,82%)] max-[768px]:max-w-[85%] px-[13px] py-[9px] rounded-[18px] border-0 bg-bubble-user text-bubble-user-text shadow-bubble',
-        '[&_.chat-md_a]:text-bubble-user-text [&_.chat-md_a]:decoration-white/72 [&_.chat-md_a:hover]:bg-white/18 [&_.chat-link]:text-bubble-user-text [&_.chat-link]:decoration-white/72 [&_.chat-link:hover]:bg-white/18 [&_.inline-code]:bg-black/22 [&_.inline-code]:text-bubble-user-text [&_.inline-code]:border-white/18 [&_.chat-quote]:bg-black/14 [&_.chat-quote]:border-l-white/65 [&_.chat-quote]:text-bubble-user-muted [&_.chat-code-wrap]:text-text',
+        'self-stretch w-full max-w-full rounded-[8px] border border-border-subtle bg-surface-alt/60 px-3 py-2 text-[12.5px] text-text-muted leading-[1.45] shadow-none',
+        '[&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:rounded-[3px_8px_8px_3px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_5%,var(--surface-alt))]',
         isFirst ? 'not-first:mt-2' : '',
-        isCont ? 'rounded-tr-[6px]' : '',
-        isTail
-          ? "rounded-br-[4px] before:content-[''] before:absolute before:bottom-0 before:-right-[6px] before:w-3 before:h-[14px] before:bg-bubble-user before:rounded-bl-[12px] before:pointer-events-none after:content-[''] after:absolute after:bottom-0 after:-right-[11px] after:w-[11px] after:h-[15px] after:bg-bg after:rounded-bl-[10px] after:pointer-events-none"
-          : 'rounded-br-[6px]',
-        hasHTMLWidget ? 'w-[min(680px,88%)] max-[768px]:w-[92%] max-[768px]:max-w-[92%]' : '',
-        sendState === 'pending' ? 'opacity-78' : '',
-        sendState === 'failed'
-          ? 'shadow-[inset_0_0_0_1.5px_var(--danger),var(--bubble-shadow)]'
-          : '',
+        isCont ? 'mt-1.5' : '',
       ]
         .filter(Boolean)
         .join(' ');
@@ -203,6 +240,13 @@
     ]
       .filter(Boolean)
       .join(' ');
+  }
+
+  const bubbleContainerClass = $derived.by(() => {
+    const base =
+      'group/msg relative min-w-0 leading-[1.45] wrap-anywhere break-words has-[[data-topic-popover]]:z-[var(--z-nav)]';
+
+    return isUser ? buildUserContainerClass(base) : buildAssistantContainerClass(base);
   });
 
   const highlightRingCls = $derived(
@@ -247,9 +291,39 @@
   {/if}
 {/snippet}
 
+{#snippet headerActions()}
+  <div class="flex items-center gap-[6px] flex-none">
+    {#if timeLabel}
+      <span class="text-[11px] whitespace-nowrap text-text-soft">{timeLabel}</span>
+    {/if}
+    {#if hasCopyText}
+      <button
+        type="button"
+        class="inline-flex items-center justify-center w-[26px] h-[26px] p-0 border border-transparent rounded-[6px] bg-transparent text-text-soft cursor-pointer opacity-0 focus-visible:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-85 hover:bg-surface-alt hover:border-border hover:text-text transition-[opacity,background-color,color,border-color] duration-150"
+        title="Copy message"
+        aria-label="Copy message"
+        onclick={(ev) => {
+          ev.stopPropagation();
+          void appStore.copyText(displayContent);
+        }}
+      >
+        <SvgIcon
+          paths={[
+            'M8 8h10v12H8z',
+            'M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+          ]}
+          className="w-[14px] h-[14px]"
+        />
+      </button>
+    {/if}
+    {@render replyButton()}
+  </div>
+{/snippet}
+
 <div
   class={highlightRingCls ? `${bubbleContainerClass} ${highlightRingCls}` : bubbleContainerClass}
   data-role={isUser ? 'user' : 'assistant'}
+  data-silent-activity={isSilentActivity ? (sourceStr || 'event_context') : undefined}
   data-client-msg-id={clientID || undefined}
   data-msg-id={!clientID ? String(message.id || '') : undefined}
   data-topic-tone={assistantToneAttr}
@@ -267,6 +341,19 @@
         {/if}
       </div>
     {/if}
+  {:else if isSilentActivity && activityMeta}
+    <div class="relative flex items-center justify-between gap-2 mb-1.5 min-w-0">
+      <div class="flex items-center flex-wrap gap-[6px] min-w-0">
+        <span class="font-mono text-[11px] font-medium text-text-soft px-[6px] py-[1px] rounded-[5px] bg-surface border border-border-subtle">
+          {activityMeta.label}
+        </span>
+        {#if activityMeta.hint}
+          <span class="text-[11px] text-text-soft">{activityMeta.hint}</span>
+        {/if}
+        {@render topicPill()}
+      </div>
+      {@render headerActions()}
+    </div>
   {:else}
     <div class="relative flex items-center justify-between gap-2 mb-2 min-w-0">
       <div class="flex items-center flex-wrap gap-[7px] min-w-0">
@@ -278,32 +365,7 @@
           <span class="text-[11px] ml-auto mr-1 text-text-soft">↳ split</span>
         {/if}
       </div>
-      <div class="flex items-center gap-[6px] flex-none">
-        {#if timeLabel}
-          <span class="text-[11px] whitespace-nowrap text-text-soft">{timeLabel}</span>
-        {/if}
-        {#if hasCopyText}
-          <button
-            type="button"
-            class="inline-flex items-center justify-center w-[26px] h-[26px] p-0 border border-transparent rounded-[6px] bg-transparent text-text-soft cursor-pointer opacity-0 focus-visible:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-85 hover:bg-surface-alt hover:border-border hover:text-text transition-[opacity,background-color,color,border-color] duration-150"
-            title="Copy message"
-            aria-label="Copy message"
-            onclick={(ev) => {
-              ev.stopPropagation();
-              void appStore.copyText(String(message.content || ''));
-            }}
-          >
-            <SvgIcon
-              paths={[
-                'M8 8h10v12H8z',
-                'M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
-              ]}
-              className="w-[14px] h-[14px]"
-            />
-          </button>
-        {/if}
-        {@render replyButton()}
-      </div>
+      {@render headerActions()}
     </div>
   {/if}
 
@@ -330,8 +392,8 @@
     />
   {/if}
 
-  {#if isUser || String(message.content || '').trim().length > 0}
-    <ChatMarkdown content={String(message.content || '')} />
+  {#if isUser || displayContent.trim().length > 0}
+    <ChatMarkdown content={displayContent} />
   {/if}
 
   <ChatMessageWidgets

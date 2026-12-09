@@ -192,7 +192,7 @@ func buildRoutingState(chID, cleanText, rawUserText string, tail []Message, acti
 			if m.Role != "user" && m.Role != "assistant" {
 				continue
 			}
-			recent = append(recent, m.Role+": "+truncateText(m.Content, 300))
+			recent = append(recent, m.Role+": "+truncateText(formatMessageContentForLLM(m), 300))
 		}
 		if len(recent) > 0 {
 			state["recent_context"] = recent
@@ -551,7 +551,7 @@ func (e *Engine) buildChatTurnMessages(ctx context.Context, tail []Message, slas
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
 		}
-		txt := m.Content
+		txt := formatMessageContentForLLM(m)
 		var imgParts []ContentPart
 		if m.Role == "user" {
 			_, _, txt = parseTurnDirectives(txt, slashAliases)

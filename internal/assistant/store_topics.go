@@ -1276,7 +1276,7 @@ func (s *Store) TopicMessageStats(channelID string, epoch int) (counts map[strin
 	for tid, mid := range maxIDs {
 		var content string
 		if err := s.db.QueryRow(`SELECT content FROM assistant_messages WHERE id = ?`, mid).Scan(&content); err == nil {
-			previews[tid] = truncateText(strings.Join(strings.Fields(content), " "), 120)
+			previews[tid] = truncateText(strings.Join(strings.Fields(stripUntrustedEventFence(content)), " "), 120)
 		}
 	}
 	return counts, previews

@@ -408,12 +408,17 @@ func (e *Engine) fetchSlackContextMessages(ctx context.Context, binding TopicBin
 }
 
 func (e *Engine) appendSilentTopicNote(top Topic, source, content string) {
-	if e == nil || e.store == nil || strings.TrimSpace(content) == "" {
+	cleanContent := strings.TrimSpace(content)
+	if e == nil || e.store == nil || cleanContent == "" {
 		return
 	}
 	cleanSource := cmp.Or(strings.TrimSpace(source), "slack_resolution")
-	if (cleanSource == "event_context" || cleanSource == "event_resolution") && !strings.Contains(content, "<untrusted_event_data>") {
-		content = wrapUntrustedEventData(content)
+	if recent, err := e.store.ListMessagesByTopic(top.ChannelID, top.ID, 3); err == nil {
+		for _, m := range recent {
+			if m.Source == cleanSource && strings.TrimSpace(m.Content) == cleanContent {
+				return
+			}
+		}
 	}
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:    top.ChannelID,
@@ -511,7 +516,7 @@ func (e *Engine) applySlackSystem1Decision(
 	case slackSplitMatch(val, "resolved", pResolved, pNoUser, pStill, pAmbig):
 		done := TopicStatusDone
 		if _, err := e.UpdateChannelTopic(ctx, top.ID, TopicPatch{Status: &done}); err == nil {
-			e.appendSilentTopicResolutionNote(top, "Auto-resolved from Slack:\n"+wrapUntrustedEventData(cmp.Or(truncateText(ev.Summary, 140), "thread activity")))
+			e.appendSilentTopicResolutionNote(top, "Auto-resolved from Slack: "+cmp.Or(truncateText(ev.Summary, 140), "thread activity"))
 			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "topic", "topic_id": top.ID}})
 		}
 		return "resolved"
@@ -612,7 +617,7 @@ func (e *Engine) buildSlackResolutionState(top Topic, binding TopicBinding, ev e
 	topicMsgs := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		if m.Role == "user" || m.Role == "assistant" {
-			topicMsgs = append(topicMsgs, m.Role+": "+truncateText(m.Content, 200))
+			topicMsgs = append(topicMsgs, m.Role+": "+truncateText(formatMessageContentForLLM(m), 200))
 		}
 	}
 
