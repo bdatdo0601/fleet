@@ -22,6 +22,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/mcpinstall"
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
@@ -230,16 +231,18 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 // ownerPhaseInput is passed on stdin from the root sync to `fleet sync-owner`.
 type ownerPhaseInput struct {
 	RestartNode bool `json:"restart_node,omitempty"`
+	NoUpdate    bool `json:"no_update,omitempty"`
 }
 
 // runOwnerPhase hands every task that touches the owner's home directory to `fleet sync-owner`,
 // which runs as the owner. Root never reads, writes, or executes anything the owner controls.
-func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncResult, restartNode bool) {
+func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncResult, restartNode, noUpdate bool) {
 	if node.Owner == "" || node.Owner == "root" {
 		return
 	}
 	in, err := json.Marshal(ownerPhaseInput{
 		RestartNode: restartNode,
+		NoUpdate:    noUpdate,
 	})
 	if err != nil {
 		return
@@ -309,6 +312,9 @@ func rotateOwnerLogs(cio *IO, stamp string, node client.NodeConfig) {
 		if extras, gErr := filepath.Glob(filepath.Join(stateDir, "obsidian-sync-*.log")); gErr == nil {
 			logPaths = append(logPaths, extras...)
 		}
+		if pluginLogs, gErr := filepath.Glob(filepath.Join(paths.PluginsDir(stateDir), "*.log")); gErr == nil {
+			logPaths = append(logPaths, pluginLogs...)
+		}
 	}
 	rotated, err := system.RotateLogFiles(logPaths, system.DefaultLogMaxBytes, system.DefaultLogBackups)
 	if len(rotated) > 0 {
@@ -360,6 +366,9 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	uninstallLegacyOwnerAgents(cio, stamp, owner)
 	nodeJustRestarted := restartStaleOwnerAgents(cio, stamp, owner)
 	nodeJustRestarted = maybeRestartUpgradedNodeAgent(cio, stamp, in.RestartNode, nodeJustRestarted)
+	if strings.HasPrefix(node.API, "http://127.0.0.1") && !in.NoUpdate {
+		syncInstalledPlugins(cio, stamp, cmp.Or(node.StateDir, paths.StateDir()))
+	}
 	if home := paths.HomeForUser(owner); home != "" {
 		items := usage.CollectAll(context.Background(), usage.CollectOpts{
 			Home:      home,
@@ -370,6 +379,31 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	}
 	runOwnerHealthCheck(cio, stamp, node, nodeJustRestarted, mcpSyncErr)
 	return nil
+}
+
+func syncInstalledPlugins(cio *IO, stamp, stateDir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	results, err := plugins.UpdateAll(ctx, stateDir, nil)
+	if err != nil {
+		cio.printf("%s plugin auto-update warning: %v\n", stamp, err)
+		return
+	}
+	for _, r := range results {
+		if r.Err != nil {
+			cio.printf("%s plugin %s update warning: %v\n", stamp, r.Name, r.Err)
+			continue
+		}
+		if !r.Updated {
+			continue
+		}
+		cio.printf("%s updated plugin %s (%s -> %s)\n", stamp, r.Name, cmp.Or(r.OldTag, "local"), r.NewTag)
+		if r.Plugin.Manifest.Service != nil && len(r.Plugin.Manifest.Service.Command) > 0 {
+			if sErr := installOrRestartPluginAgent(stateDir, r.Plugin); sErr != nil {
+				cio.printf("%s plugin %s restart warning: %v\n", stamp, r.Name, sErr)
+			}
+		}
+	}
 }
 
 func restartStaleOwnerAgents(cio *IO, stamp, owner string) bool {
@@ -514,7 +548,7 @@ func cmdSync(args []string, cio *IO) error {
 	syncMacResolverForPayload(cio, stamp, payload)
 	syncSSHPQCHardening(cio, stamp)
 	upgradedAPI := upgradeMeshAPItoHTTPS(cio, stamp, &node, payload, isLighthouse)
-	runOwnerPhase(cio, stamp, node, payload, upgradedAPI)
+	runOwnerPhase(cio, stamp, node, payload, upgradedAPI, *noUpdate)
 	return nil
 }
 

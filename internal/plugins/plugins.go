@@ -1,4 +1,4 @@
-// Package plugins manages first-class Fleet plugin manifests, skills, and health checks.
+// Package plugins manages first-class Fleet plugin manifests, skills, releases, onboarding, and health checks.
 package plugins
 
 import (
@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,27 +23,64 @@ import (
 )
 
 const (
-	manifestFileName     = "manifest.json"
-	skillsSubdir         = "skills"
-	defaultHealthPath    = "/healthz"
-	defaultMCPTransport  = "streamable-http"
-	defaultEdgeExposure  = "mesh_only"
-	maxPluginSkillBytes  = 512 * 1024
-	maxPluginSkillFiles  = 64
-	defaultHealthTimeout = 3 * time.Second
+	manifestFileName      = "manifest.json"
+	skillsSubdir          = "skills"
+	runtimeSubdir         = "runtime"
+	defaultHealthPath     = "/healthz"
+	defaultMCPTransport   = "streamable-http"
+	defaultEdgeExposure   = "mesh_only"
+	defaultSecretsVault   = "Fleet-Agent"
+	defaultAWSRegion      = "us-east-1"
+	maxPluginSkillBytes   = 512 * 1024
+	maxPluginSkillFiles   = 64
+	maxPluginRuntimeFiles = 4096
+	maxPluginRuntimeBytes = 128 << 20
+	defaultHealthTimeout  = 3 * time.Second
 )
 
-var reservedSubdomains = map[string]bool{
-	"fleet":     true,
-	"ns1":       true,
-	"www":       true,
-	"localhost": true,
+var (
+	reservedSubdomains = map[string]bool{
+		"fleet":     true,
+		"ns1":       true,
+		"www":       true,
+		"localhost": true,
+	}
+	envVarPattern    = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	fieldNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+)
+
+// ServiceConfig defines the plugin's loopback HTTP backend, supervised command, and health endpoint.
+type ServiceConfig struct {
+	Upstream string            `json:"upstream"`
+	Health   string            `json:"health,omitempty"`
+	Command  []string          `json:"command,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
 }
 
-// ServiceConfig defines the plugin's loopback HTTP backend and health endpoint.
-type ServiceConfig struct {
-	Upstream string `json:"upstream"`
-	Health   string `json:"health,omitempty"`
+// SecretFieldSpec declares a 1Password item field mapped to a plugin runtime environment variable.
+type SecretFieldSpec struct {
+	Env         string `json:"env"`
+	Field       string `json:"field"`
+	Required    bool   `json:"required,omitempty"`
+	Generate    string `json:"generate,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	Concealed   *bool  `json:"concealed,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// SecretsConfig declares the 1Password vault/item and fields for plugin onboarding and supervision.
+type SecretsConfig struct {
+	Vault  string            `json:"vault,omitempty"`
+	Item   string            `json:"item,omitempty"`
+	Fields []SecretFieldSpec `json:"fields,omitempty"`
+}
+
+// AWSConfig declares optional CloudFormation, SSM, and IAM provisioning metadata for onboarding.
+type AWSConfig struct {
+	Region          string `json:"region,omitempty"`
+	StackName       string `json:"stack_name,omitempty"`
+	IAMUser         string `json:"iam_user,omitempty"`
+	PolicyARNOutput string `json:"policy_arn_output,omitempty"`
 }
 
 // EdgeConfig defines how `fleet edge` and mesh DNS expose a plugin subdomain.
@@ -70,11 +108,20 @@ type Manifest struct {
 	Name        string         `json:"name"`
 	Version     string         `json:"version"`
 	Description string         `json:"description,omitempty"`
+	Source      string         `json:"source,omitempty"`
+	AutoUpdate  *bool          `json:"auto_update,omitempty"`
 	Service     *ServiceConfig `json:"service,omitempty"`
+	Secrets     *SecretsConfig `json:"secrets,omitempty"`
+	AWS         *AWSConfig     `json:"aws,omitempty"`
 	Edge        *EdgeConfig    `json:"edge,omitempty"`
 	MCP         *MCPConfig     `json:"mcp,omitempty"`
 	Events      *EventsConfig  `json:"events,omitempty"`
 	Skills      []string       `json:"skills,omitempty"`
+}
+
+// AutoUpdateEnabled reports whether `fleet sync` should automatically update this plugin from Source.
+func (m Manifest) AutoUpdateEnabled() bool {
+	return strings.TrimSpace(m.Source) != "" && (m.AutoUpdate == nil || *m.AutoUpdate)
 }
 
 // InstalledPlugin represents a validated plugin installed under stateDir/plugins/<name>.
@@ -120,7 +167,7 @@ func validateLoopbackHTTPURL(raw, field string) error {
 	return nil
 }
 
-// ValidateManifest validates plugin identity, loopback service endpoints, and edge exposure settings.
+// ValidateManifest validates plugin identity, loopback service endpoints, secrets metadata, and edge exposure settings.
 func ValidateManifest(m Manifest) error {
 	name := strings.ToLower(strings.TrimSpace(m.Name))
 	if !paths.NamePattern.MatchString(name) {
@@ -129,10 +176,16 @@ func ValidateManifest(m Manifest) error {
 	if strings.TrimSpace(m.Version) == "" {
 		return errors.New("plugin version is required")
 	}
-	if m.Service != nil {
-		if err := validateLoopbackHTTPURL(m.Service.Upstream, "service.upstream"); err != nil {
-			return err
+	if src := strings.TrimSpace(m.Source); src != "" {
+		if _, _, ok := ParseSourceRef(src); !ok {
+			return fmt.Errorf("invalid plugin source %q (expected github:<owner>/<repo>)", m.Source)
 		}
+	}
+	if err := validateServiceConfig(m.Service); err != nil {
+		return err
+	}
+	if err := validateSecretsConfig(m.Secrets); err != nil {
+		return err
 	}
 	if err := validateEdgeConfig(m.Edge, m.Service); err != nil {
 		return err
@@ -143,6 +196,44 @@ func ValidateManifest(m Manifest) error {
 	if m.Events != nil && strings.TrimSpace(m.Events.Webhook) != "" {
 		if err := validateLoopbackHTTPURL(m.Events.Webhook, "events.webhook"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateServiceConfig(svc *ServiceConfig) error {
+	if svc == nil {
+		return nil
+	}
+	if err := validateLoopbackHTTPURL(svc.Upstream, "service.upstream"); err != nil {
+		return err
+	}
+	if len(svc.Command) > 0 && strings.TrimSpace(svc.Command[0]) == "" {
+		return errors.New("service.command[0] must not be empty")
+	}
+	for k := range svc.Env {
+		if !envVarPattern.MatchString(strings.TrimSpace(k)) {
+			return fmt.Errorf("invalid service.env key %q", k)
+		}
+	}
+	return nil
+}
+
+func validateSecretsConfig(sec *SecretsConfig) error {
+	if sec == nil {
+		return nil
+	}
+	for _, f := range sec.Fields {
+		if !envVarPattern.MatchString(strings.TrimSpace(f.Env)) {
+			return fmt.Errorf("invalid secrets.fields env var %q", f.Env)
+		}
+		if !fieldNamePattern.MatchString(strings.TrimSpace(f.Field)) {
+			return fmt.Errorf("invalid secrets.fields 1Password field %q", f.Field)
+		}
+		switch strings.TrimSpace(f.Generate) {
+		case "", "hex32":
+		default:
+			return fmt.Errorf("unsupported secrets.fields generate %q (expected hex32)", f.Generate)
 		}
 	}
 	return nil
@@ -191,6 +282,7 @@ func normalizeManifest(m Manifest) Manifest {
 	m.Name = strings.ToLower(strings.TrimSpace(m.Name))
 	m.Version = strings.TrimSpace(m.Version)
 	m.Description = strings.TrimSpace(m.Description)
+	m.Source = strings.TrimSpace(m.Source)
 	if m.Service != nil {
 		svc := *m.Service
 		svc.Upstream = strings.TrimRight(strings.TrimSpace(svc.Upstream), "/")
@@ -199,6 +291,20 @@ func normalizeManifest(m Manifest) Manifest {
 			svc.Health = "/" + svc.Health
 		}
 		m.Service = &svc
+	}
+	if m.Secrets != nil {
+		sec := *m.Secrets
+		sec.Vault = cmp.Or(strings.TrimSpace(sec.Vault), defaultSecretsVault)
+		sec.Item = cmp.Or(strings.TrimSpace(sec.Item), "plugin-"+m.Name)
+		m.Secrets = &sec
+	}
+	if m.AWS != nil {
+		aw := *m.AWS
+		aw.Region = cmp.Or(strings.TrimSpace(aw.Region), defaultAWSRegion)
+		aw.StackName = strings.TrimSpace(aw.StackName)
+		aw.IAMUser = strings.TrimSpace(aw.IAMUser)
+		aw.PolicyARNOutput = strings.TrimSpace(aw.PolicyARNOutput)
+		m.AWS = &aw
 	}
 	if m.Edge != nil {
 		edge := *m.Edge
@@ -264,23 +370,24 @@ func resolveSkillSourceDir(sourceRoot, rel string) (string, error) {
 	return target, nil
 }
 
-func copySkillDir(srcDir, dstDir string) error {
+func copyTreeBounded(srcDir, dstDir string, maxFiles int, maxFileBytes, maxTotalBytes int64, skipHidden bool) error {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
 	count := 0
+	var totalBytes int64
 	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlinks are not allowed in plugin skills (%s)", path)
+			return fmt.Errorf("symlinks are not allowed in plugin bundle (%s)", path)
 		}
 		rel, err := filepath.Rel(srcDir, path)
 		if err != nil || rel == "." {
 			return err
 		}
-		if strings.HasPrefix(d.Name(), ".") {
+		if skipHidden && strings.HasPrefix(d.Name(), ".") {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -291,15 +398,19 @@ func copySkillDir(srcDir, dstDir string) error {
 			return os.MkdirAll(dst, 0o755)
 		}
 		count++
-		if count > maxPluginSkillFiles {
-			return fmt.Errorf("plugin skill %s exceeds %d file limit", filepath.Base(srcDir), maxPluginSkillFiles)
+		if count > maxFiles {
+			return fmt.Errorf("plugin directory %s exceeds %d file limit", filepath.Base(srcDir), maxFiles)
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if info.Size() > maxPluginSkillBytes {
-			return fmt.Errorf("skill file %s exceeds %d byte limit", rel, maxPluginSkillBytes)
+		if maxFileBytes > 0 && info.Size() > maxFileBytes {
+			return fmt.Errorf("file %s exceeds %d byte limit", rel, maxFileBytes)
+		}
+		totalBytes += info.Size()
+		if maxTotalBytes > 0 && totalBytes > maxTotalBytes {
+			return fmt.Errorf("plugin directory %s exceeds %d byte total limit", filepath.Base(srcDir), maxTotalBytes)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -376,6 +487,24 @@ func LoadAll(stateDir string) ([]InstalledPlugin, error) {
 	return out, nil
 }
 
+// LoadOne reads and returns a single installed plugin by name.
+func LoadOne(stateDir, name string) (InstalledPlugin, error) {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if !paths.NamePattern.MatchString(clean) {
+		return InstalledPlugin{}, fmt.Errorf("invalid plugin name %q", name)
+	}
+	all, err := LoadAll(stateDir)
+	if err != nil {
+		return InstalledPlugin{}, err
+	}
+	for _, p := range all {
+		if p.Manifest.Name == clean {
+			return p, nil
+		}
+	}
+	return InstalledPlugin{}, fmt.Errorf("plugin %q is not installed", clean)
+}
+
 func readAndValidateManifest(manifestOrDirPath string) (string, Manifest, error) {
 	srcRoot, manifestPath, err := resolveManifestSource(manifestOrDirPath)
 	if err != nil {
@@ -424,7 +553,7 @@ func resolveSkillDirs(srcRoot string, relSkills []string) ([]string, error) {
 	return out, nil
 }
 
-// Install validates a manifest and installs the plugin and its skill bundles under stateDir/plugins/<name>.
+// Install validates a manifest and installs the plugin, skills, and optional runtime directory under stateDir/plugins/<name>.
 func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 	srcRoot, m, err := readAndValidateManifest(manifestOrDirPath)
 	if err != nil {
@@ -456,12 +585,19 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 	installedRelSkills := make([]string, 0, len(resolvedSkills))
 	for _, srcSkillDir := range resolvedSkills {
 		slug := filepath.Base(srcSkillDir)
-		if err := copySkillDir(srcSkillDir, filepath.Join(tmpDir, skillsSubdir, slug)); err != nil {
+		if err := copyTreeBounded(srcSkillDir, filepath.Join(tmpDir, skillsSubdir, slug), maxPluginSkillFiles, maxPluginSkillBytes, 0, true); err != nil {
 			return InstalledPlugin{}, err
 		}
 		installedRelSkills = append(installedRelSkills, "./"+skillsSubdir+"/"+slug)
 	}
 	m.Skills = installedRelSkills
+
+	srcRuntime := filepath.Join(srcRoot, runtimeSubdir)
+	if info, sErr := os.Stat(srcRuntime); sErr == nil && info.IsDir() {
+		if err := copyTreeBounded(srcRuntime, filepath.Join(tmpDir, runtimeSubdir), maxPluginRuntimeFiles, 0, maxPluginRuntimeBytes, false); err != nil {
+			return InstalledPlugin{}, err
+		}
+	}
 
 	outBytes, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -473,6 +609,9 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 	}
 
 	destDir := filepath.Join(pluginsRoot, m.Name)
+	if prevState, sErr := os.ReadFile(filepath.Join(destDir, releaseStateFileName)); sErr == nil {
+		_ = os.WriteFile(filepath.Join(tmpDir, releaseStateFileName), prevState, 0o600)
+	}
 	if err := os.RemoveAll(destDir); err != nil {
 		return InstalledPlugin{}, err
 	}

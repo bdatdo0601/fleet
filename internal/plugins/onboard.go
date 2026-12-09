@@ -1,0 +1,474 @@
+package plugins
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
+)
+
+// CmdRunner executes external CLI commands (`op`, `aws`) and returns stdout, stderr, and error.
+type CmdRunner func(ctx context.Context, env []string, name string, args ...string) ([]byte, []byte, error)
+
+// OnboardOpts configures 1Password and optional AWS onboarding for a plugin.
+type OnboardOpts struct {
+	Vault       string
+	Item        string
+	SetupAWS    bool
+	ForceRotate bool
+	Interactive bool
+	Overrides   map[string]string
+	In          io.Reader
+	Out         io.Writer
+	Runner      CmdRunner
+}
+
+// OnboardSummary describes what 1Password fields were created, preserved, generated, or fetched from AWS.
+type OnboardSummary struct {
+	Vault           string
+	Item            string
+	Created         bool
+	WrittenFields   []string
+	PreservedFields []string
+	GeneratedFields []string
+	AWSFields       []string
+}
+
+func defaultCmdRunner(ctx context.Context, env []string, name string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func resolveOPServiceAccountToken(stateDir string) string {
+	if tok := strings.TrimSpace(os.Getenv("OP_SERVICE_ACCOUNT_TOKEN")); tok != "" {
+		return tok
+	}
+	tokPath := paths.OPServiceAccountTokenPath(cmp.Or(strings.TrimSpace(stateDir), paths.StateDir()))
+	raw, err := os.ReadFile(tokPath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func buildOPEnv(stateDir string) []string {
+	tok := resolveOPServiceAccountToken(stateDir)
+	if tok == "" || strings.TrimSpace(os.Getenv("OP_SERVICE_ACCOUNT_TOKEN")) != "" {
+		return nil
+	}
+	return append(os.Environ(), "OP_SERVICE_ACCOUNT_TOKEN="+tok)
+}
+
+func runOPCommand(ctx context.Context, runner CmdRunner, opEnv []string, args ...string) ([]byte, error) {
+	out, errOut, err := runner(ctx, opEnv, "op", args...)
+	if err != nil {
+		msg := strings.TrimSpace(string(errOut))
+		if msg == "" {
+			return out, err
+		}
+		return out, fmt.Errorf("%w (%s)", err, msg)
+	}
+	return out, nil
+}
+
+func checkOPAuthAndVault(ctx context.Context, runner CmdRunner, opEnv []string, vault string) error {
+	if _, err := runOPCommand(ctx, runner, opEnv, "whoami"); err != nil {
+		return fmt.Errorf("1Password CLI auth check failed (`op whoami`): %w", err)
+	}
+	if _, err := runOPCommand(ctx, runner, opEnv, "vault", "get", vault); err != nil {
+		return fmt.Errorf("1Password vault %q not accessible: %w", vault, err)
+	}
+	return nil
+}
+
+func readExistingOPFields(
+	ctx context.Context,
+	runner CmdRunner,
+	opEnv []string,
+	vault, item string,
+	fields []SecretFieldSpec,
+) (itemExists bool, existing map[string]string) {
+	existing = make(map[string]string)
+	if _, getErr := runOPCommand(ctx, runner, opEnv, "item", "get", item, "--vault", vault, "--format", "json"); getErr != nil {
+		return false, existing
+	}
+	for _, f := range fields {
+		ref := fmt.Sprintf("op://%s/%s/%s", vault, item, f.Field)
+		out, rErr := runOPCommand(ctx, runner, opEnv, "read", "--no-newline", "--", ref)
+		if rErr == nil {
+			val := strings.TrimRight(string(out), "\r\n")
+			if val != "" {
+				existing[f.Field] = val
+			}
+		}
+	}
+	return true, existing
+}
+
+func fetchCFNOutputs(ctx context.Context, runner CmdRunner, cfg AWSConfig) (map[string]string, error) {
+	outMap := make(map[string]string)
+	if cfg.StackName == "" {
+		return outMap, nil
+	}
+	out, errOut, err := runner(ctx, nil, "aws", "cloudformation", "describe-stacks",
+		"--stack-name", cfg.StackName, "--region", cfg.Region, "--output", "json")
+	if err != nil {
+		return nil, fmt.Errorf("aws cloudformation describe-stacks %s: %w (%s)", cfg.StackName, err, strings.TrimSpace(string(errOut)))
+	}
+	var parsed struct {
+		Stacks []struct {
+			Outputs []struct {
+				Key   string `json:"OutputKey"`
+				Value string `json:"OutputValue"`
+			} `json:"Outputs"`
+		} `json:"Stacks"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, fmt.Errorf("parse CloudFormation outputs: %w", err)
+	}
+	if len(parsed.Stacks) > 0 {
+		for _, o := range parsed.Stacks[0].Outputs {
+			outMap[o.Key] = o.Value
+		}
+	}
+	return outMap, nil
+}
+
+func provisionIAMAccessKey(ctx context.Context, runner CmdRunner, userName, policyARN, region string) (keyID, secretKey string, err error) {
+	if _, _, gErr := runner(ctx, nil, "aws", "iam", "get-user", "--user-name", userName); gErr != nil {
+		if _, errOut, cErr := runner(ctx, nil, "aws", "iam", "create-user", "--user-name", userName); cErr != nil {
+			return "", "", fmt.Errorf("aws iam create-user %s: %w (%s)", userName, cErr, strings.TrimSpace(string(errOut)))
+		}
+	}
+	if policyARN != "" {
+		if _, errOut, aErr := runner(ctx, nil, "aws", "iam", "attach-user-policy", "--user-name", userName, "--policy-arn", policyARN); aErr != nil {
+			return "", "", fmt.Errorf("aws iam attach-user-policy %s: %w (%s)", userName, aErr, strings.TrimSpace(string(errOut)))
+		}
+	}
+	args := []string{"iam", "create-access-key", "--user-name", userName, "--output", "json"}
+	if region != "" {
+		args = append(args, "--region", region)
+	}
+	out, errOut, err := runner(ctx, nil, "aws", args...)
+	if err != nil {
+		return "", "", fmt.Errorf("aws iam create-access-key %s: %w (%s)", userName, err, strings.TrimSpace(string(errOut)))
+	}
+	var resp struct {
+		AccessKey struct {
+			AccessKeyID     string `json:"AccessKeyId"`
+			SecretAccessKey string `json:"SecretAccessKey"`
+		} `json:"AccessKey"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return "", "", fmt.Errorf("parse IAM access key JSON: %w", err)
+	}
+	if resp.AccessKey.AccessKeyID == "" || resp.AccessKey.SecretAccessKey == "" {
+		return "", "", errors.New("IAM create-access-key returned empty credentials")
+	}
+	return resp.AccessKey.AccessKeyID, resp.AccessKey.SecretAccessKey, nil
+}
+
+func populateAWSFields(
+	ctx context.Context,
+	runner CmdRunner,
+	cfg AWSConfig,
+	fields []SecretFieldSpec,
+	values map[string]string,
+	forceRotate bool,
+) ([]string, error) {
+	cfnOutputs, err := fetchCFNOutputs(ctx, runner, cfg)
+	if err != nil {
+		return nil, err
+	}
+	var resolved []string
+	needIAM := false
+	for _, f := range fields {
+		if !forceRotate && values[f.Field] != "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(f.Provider, "aws_cfn:"):
+			key := strings.TrimPrefix(f.Provider, "aws_cfn:")
+			if v := strings.TrimSpace(cfnOutputs[key]); v != "" {
+				values[f.Field] = v
+				resolved = append(resolved, f.Field)
+			}
+		case strings.HasPrefix(f.Provider, "aws_ssm:"):
+			param := strings.TrimPrefix(f.Provider, "aws_ssm:")
+			out, _, sErr := runner(ctx, nil, "aws", "ssm", "get-parameter",
+				"--name", param, "--with-decryption", "--region", cfg.Region,
+				"--query", "Parameter.Value", "--output", "text")
+			if sErr == nil {
+				if v := strings.TrimSpace(string(out)); v != "" && v != "None" && v != "UNCONFIGURED" {
+					values[f.Field] = v
+					resolved = append(resolved, f.Field)
+				}
+			}
+		case f.Provider == "aws_iam":
+			needIAM = true
+		}
+	}
+	if needIAM && cfg.IAMUser != "" {
+		policyARN := cfnOutputs[cmp.Or(cfg.PolicyARNOutput, "LighthousePublisherPolicyArn")]
+		keyID, secretKey, kErr := provisionIAMAccessKey(ctx, runner, cfg.IAMUser, policyARN, cfg.Region)
+		if kErr != nil {
+			return nil, kErr
+		}
+		for _, f := range fields {
+			if f.Provider != "aws_iam" {
+				continue
+			}
+			if strings.Contains(strings.ToUpper(f.Env), "SECRET") {
+				values[f.Field] = secretKey
+			} else {
+				values[f.Field] = keyID
+			}
+			resolved = append(resolved, f.Field)
+		}
+	}
+	return resolved, nil
+}
+
+func randomHex32() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func applyOverridesAndGenerate(
+	fields []SecretFieldSpec,
+	overrides map[string]string,
+	values map[string]string,
+	summary *OnboardSummary,
+) error {
+	for _, f := range fields {
+		if v, ok := overrides[f.Field]; ok && strings.TrimSpace(v) != "" {
+			values[f.Field] = strings.TrimSpace(v)
+		} else if v, ok := overrides[f.Env]; ok && strings.TrimSpace(v) != "" {
+			values[f.Field] = strings.TrimSpace(v)
+		}
+		if values[f.Field] == "" && f.Generate == "hex32" {
+			gen, err := randomHex32()
+			if err != nil {
+				return err
+			}
+			values[f.Field] = gen
+			summary.GeneratedFields = append(summary.GeneratedFields, f.Field)
+		}
+	}
+	return nil
+}
+
+func promptMissingRequiredFields(
+	fields []SecretFieldSpec,
+	values map[string]string,
+	in io.Reader,
+	out io.Writer,
+) error {
+	scanner := bufio.NewScanner(in)
+	for _, f := range fields {
+		if !f.Required || values[f.Field] != "" {
+			continue
+		}
+		desc := cmp.Or(f.Description, f.Env)
+		if out != nil {
+			_, _ = fmt.Fprintf(out, "Enter value for %s (%s): ", f.Field, desc)
+		}
+		if scanner.Scan() {
+			if txt := strings.TrimSpace(scanner.Text()); txt != "" {
+				values[f.Field] = txt
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+func saveOPItem(
+	ctx context.Context,
+	runner CmdRunner,
+	opEnv []string,
+	vault, item string,
+	exists bool,
+	fields []SecretFieldSpec,
+	values map[string]string,
+) ([]string, error) {
+	var args []string
+	if exists {
+		args = []string{"item", "edit", item, "--vault", vault}
+	} else {
+		args = []string{"item", "create", "--category=API Credential", "--vault", vault, "--title", item}
+	}
+	var written []string
+	for _, f := range fields {
+		val := strings.TrimSpace(values[f.Field])
+		if val == "" {
+			continue
+		}
+		kind := "password"
+		if f.Concealed != nil && !*f.Concealed {
+			kind = "text"
+		}
+		args = append(args, fmt.Sprintf("%s[%s]=%s", f.Field, kind, val))
+		written = append(written, f.Field)
+	}
+	if len(written) == 0 {
+		return nil, nil
+	}
+	if _, err := runOPCommand(ctx, runner, opEnv, args...); err != nil {
+		return nil, fmt.Errorf("save 1Password item %s/%s: %w", vault, item, err)
+	}
+	return written, nil
+}
+
+// OnboardSecrets populates op://<vault>/<item>/<field> entries for a plugin using existing values,
+// optional AWS CloudFormation/SSM/IAM provisioning, overrides, hex32 generation, and prompts.
+func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, opts OnboardOpts) (OnboardSummary, error) {
+	sec := inst.Manifest.Secrets
+	if sec == nil {
+		return OnboardSummary{}, fmt.Errorf("plugin %q does not declare a secrets schema", inst.Manifest.Name)
+	}
+	runner := opts.Runner
+	if runner == nil {
+		runner = defaultCmdRunner
+	}
+	vault := cmp.Or(strings.TrimSpace(opts.Vault), sec.Vault, defaultSecretsVault)
+	item := cmp.Or(strings.TrimSpace(opts.Item), sec.Item, "plugin-"+inst.Manifest.Name)
+	opEnv := buildOPEnv(stateDir)
+
+	if err := checkOPAuthAndVault(ctx, runner, opEnv, vault); err != nil {
+		return OnboardSummary{}, err
+	}
+	exists, existing := readExistingOPFields(ctx, runner, opEnv, vault, item, sec.Fields)
+	summary := OnboardSummary{Vault: vault, Item: item, Created: !exists}
+	values := make(map[string]string, len(sec.Fields))
+	for k, v := range existing {
+		values[k] = v
+		if !opts.ForceRotate {
+			summary.PreservedFields = append(summary.PreservedFields, k)
+		}
+	}
+	if opts.SetupAWS && inst.Manifest.AWS != nil {
+		awsResolved, aErr := populateAWSFields(ctx, runner, *inst.Manifest.AWS, sec.Fields, values, opts.ForceRotate)
+		if aErr != nil {
+			return OnboardSummary{}, aErr
+		}
+		summary.AWSFields = awsResolved
+	}
+	if err := applyOverridesAndGenerate(sec.Fields, opts.Overrides, values, &summary); err != nil {
+		return OnboardSummary{}, err
+	}
+	if opts.Interactive && opts.In != nil {
+		if err := promptMissingRequiredFields(sec.Fields, values, opts.In, opts.Out); err != nil {
+			return OnboardSummary{}, err
+		}
+	}
+	for _, f := range sec.Fields {
+		if f.Required && strings.TrimSpace(values[f.Field]) == "" {
+			return OnboardSummary{}, fmt.Errorf("missing required 1Password field %q (%s); re-run with --set %s=... or --setup-aws", f.Field, f.Env, f.Field)
+		}
+	}
+	written, err := saveOPItem(ctx, runner, opEnv, vault, item, exists, sec.Fields, values)
+	if err != nil {
+		return OnboardSummary{}, err
+	}
+	summary.WrittenFields = written
+	return summary, nil
+}
+
+func expandServiceTemplate(raw, pluginDir, homeDir, pluginName string) string {
+	dataDir := filepath.Join(homeDir, ".local", "share", pluginName)
+	cfgDir := filepath.Join(homeDir, ".config", pluginName)
+	r := strings.NewReplacer(
+		"${PLUGIN_DIR}", pluginDir,
+		"${HOME}", homeDir,
+		"${DATA_DIR}", dataDir,
+		"${CONFIG_DIR}", cfgDir,
+	)
+	return r.Replace(raw)
+}
+
+// ResolveServiceEnv builds the child process environment for `fleet plugin run`, expanding
+// service.env templates and resolving op://<vault>/<item>/<field> secrets purely in memory.
+func ResolveServiceEnv(ctx context.Context, stateDir string, inst InstalledPlugin, runner CmdRunner) ([]string, error) {
+	if runner == nil {
+		runner = defaultCmdRunner
+	}
+	homeDir, _ := os.UserHomeDir()
+	homeDir = cmp.Or(strings.TrimSpace(homeDir), os.Getenv("HOME"), ".")
+
+	envMap := make(map[string]string)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if inst.Manifest.Service != nil {
+		for k, v := range inst.Manifest.Service.Env {
+			envMap[k] = expandServiceTemplate(v, inst.Dir, homeDir, inst.Manifest.Name)
+		}
+	}
+
+	if sec := inst.Manifest.Secrets; sec != nil {
+		opEnv := buildOPEnv(stateDir)
+		vault := cmp.Or(sec.Vault, defaultSecretsVault)
+		item := cmp.Or(sec.Item, "plugin-"+inst.Manifest.Name)
+		for _, f := range sec.Fields {
+			ref := fmt.Sprintf("op://%s/%s/%s", vault, item, f.Field)
+			out, rErr := runOPCommand(ctx, runner, opEnv, "read", "--no-newline", "--", ref)
+			if rErr != nil {
+				if f.Required {
+					return nil, fmt.Errorf("failed resolving required secret %s for plugin %q (run `fleet plugin setup %s` / `fleet assistant op-setup`): %w", ref, inst.Manifest.Name, inst.Manifest.Name, rErr)
+				}
+				continue
+			}
+			if val := strings.TrimRight(string(out), "\r\n"); val != "" {
+				envMap[f.Env] = val
+			} else if f.Required {
+				return nil, fmt.Errorf("1Password field %s returned empty required secret", ref)
+			}
+		}
+	}
+
+	outEnv := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		outEnv = append(outEnv, k+"="+v)
+	}
+	return outEnv, nil
+}
+
+// ResolveServiceCommand expands relative paths in service.command against inst.Dir.
+func ResolveServiceCommand(inst InstalledPlugin) ([]string, error) {
+	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+		return nil, fmt.Errorf("plugin %q does not define service.command", inst.Manifest.Name)
+	}
+	out := make([]string, len(inst.Manifest.Service.Command))
+	for i, arg := range inst.Manifest.Service.Command {
+		if after, ok := strings.CutPrefix(arg, "./"); ok {
+			out[i] = filepath.Join(inst.Dir, after)
+		} else {
+			out[i] = arg
+		}
+	}
+	return out, nil
+}
