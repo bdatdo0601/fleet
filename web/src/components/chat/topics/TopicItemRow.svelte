@@ -108,7 +108,7 @@
 </script>
 
 <article
-  class={`border rounded-[10px] px-[11px] py-[9px] flex flex-col gap-[6px] transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:border-l-[3.5px] [&[data-topic-tone]]:border-l-topic-accent ${
+  class={`border rounded-[10px] px-[11px] py-[9px] flex flex-col gap-[6px] shrink-0 min-w-0 transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:border-l-[3.5px] [&[data-topic-tone]]:border-l-topic-accent ${
     dropTargetTopicId === t.id
       ? "border-accent border-dashed bg-accent-soft"
       : selected

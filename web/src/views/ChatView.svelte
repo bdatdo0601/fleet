@@ -248,6 +248,13 @@
     if (curSub !== prevSub || curEpoch !== prevEpoch) {
       prevSub = curSub;
       prevEpoch = curEpoch;
+
+      if (chatRoute.parseChatSub(curSub).channel === 'events') {
+        doNavigate('#events');
+
+        return;
+      }
+
       void routeCtrl.initForSub(curSub, ctx?.signal, emitReceipts);
     }
   });
@@ -304,7 +311,11 @@
   };
 
   onMount(() => {
-    void routeCtrl.initForSub(sub, ctx?.signal, emitReceipts);
+    if (chatRoute.parseChatSub(sub).channel === 'events') {
+      doNavigate('#events');
+    } else {
+      void routeCtrl.initForSub(sub, ctx?.signal, emitReceipts);
+    }
 
     return chatRoute.bindChatViewWindowEvents({
       isMoreMenuOpen: () => s.moreMenuOpen,

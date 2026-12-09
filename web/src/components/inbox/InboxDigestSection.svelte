@@ -1,6 +1,8 @@
 <script lang="ts">
   import { api, forgetDigestReadAck, isUserActivelyViewing, relTime, sendReadReceipt } from "../../lib/api";
+  import { isNumber } from "../../lib/decode";
   import { createDigestReadObserver, type DigestReadObserver } from "../../lib/digestVisibility";
+  import { mergeReadItems, sortLedgerItems } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { DigestItem, DigestPageResponse, MuteRule } from "../../lib/types";
   import Badge from "../Badge.svelte";
@@ -34,6 +36,7 @@
   }: Props = $props();
 
   let busyMap = $state<Record<string, boolean>>({});
+  let markingAllRead = $state(false);
   let sessionReadItems = $state<Record<string, DigestItem>>({});
   let extraUnreadItems = $state<DigestItem[]>([]);
   let loadingMoreUnread = $state(false);
@@ -56,19 +59,6 @@
     }
 
     busyMap = next;
-  }
-
-  function sortLedgerItems(items: DigestItem[]) {
-    return [...items].sort((a, b) => {
-      const ta = a.updated_at || a.created_at || "";
-      const tb = b.updated_at || b.created_at || "";
-
-      if (ta !== tb) {
-        return tb.localeCompare(ta);
-      }
-
-      return b.id.localeCompare(a.id);
-    });
   }
 
   const unreadById = $derived.by(() => {
@@ -188,20 +178,6 @@
       observer.destroy();
     };
   });
-
-  function mergeReadItems(existing: DigestItem[], incoming: DigestItem[]) {
-    const seen = new Set(existing.map((item) => item.id));
-    const merged = [...existing];
-
-    for (const item of incoming) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        merged.push(item);
-      }
-    }
-
-    return merged;
-  }
 
   function dropLocalItem(id: string) {
     if (id in sessionReadItems) {
@@ -370,6 +346,38 @@
     }
   }
 
+  async function markAllDigestRead() {
+    if (markingAllRead || effectiveUnreadCount === 0) {
+      return;
+    }
+
+    markingAllRead = true;
+
+    try {
+      const res = await api<{ marked?: number }>("POST", "/v1/assistant/digest/read-all", {});
+      sessionReadItems = {};
+      extraUnreadItems = [];
+      onSessionReadCountChange?.(0);
+
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
+      }
+
+      await onRefresh();
+
+      if (readExpanded) {
+        await fetchReadPage();
+      }
+
+      const marked = isNumber(res?.marked) ? res.marked : 0;
+      appStore.toast(marked > 0 ? `Marked ${marked} digest item${marked === 1 ? "" : "s"} read` : "Marked all digest items read", "ok");
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to mark all digest items read", "error");
+    } finally {
+      markingAllRead = false;
+    }
+  }
+
   async function unmuteRule(rule: MuteRule) {
     const key = `mute:${rule.id}`;
 
@@ -396,6 +404,18 @@
 
 {#if mergedUnreadItems.length > 0 || (showReadLedger && effectiveReadCount > 0)}
   <Section title={`Digest (${effectiveUnreadCount})`} className="mb-[18px]">
+    {#snippet actions()}
+      {#if effectiveUnreadCount > 0}
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={markingAllRead}
+          onclick={() => void markAllDigestRead()}
+        >
+          {markingAllRead ? "Marking…" : "Mark all read"}
+        </button>
+      {/if}
+    {/snippet}
     {#if mergedUnreadItems.length > 0}
       <div class="flex flex-col gap-2.5">
         {#each mergedUnreadItems as item (item.id)}

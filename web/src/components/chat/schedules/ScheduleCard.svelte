@@ -84,7 +84,7 @@
 </script>
 
 <article
-  class={`border border-border-subtle rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[6px] min-w-0 overflow-hidden transition-[border-color,background-color] duration-140${item.enabled ? "" : " opacity-78"}`}
+  class={`border border-border-subtle rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[6px] shrink-0 min-w-0 overflow-hidden transition-[border-color,background-color] duration-140${item.enabled ? "" : " opacity-78"}`}
 >
   <div class="flex items-center gap-[6px] min-w-0">
     <span class={scheduleDotClass(item)}></span>

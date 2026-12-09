@@ -427,8 +427,8 @@
         <h2 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Attention Inbox</h2>
       {/if}
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#chat/events")}>
-          Audit Log (#events)
+        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#events")}>
+          Event Stream
         </button>
         <button
           type="button"

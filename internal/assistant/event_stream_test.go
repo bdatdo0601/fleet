@@ -1015,3 +1015,117 @@ func TestStoreClaimNextInboxCoalescingAndCancel(t *testing.T) {
 		t.Fatalf("unexpected InboxStatusCounts: %+v (chatID=%d)", counts, evChat.ID)
 	}
 }
+
+func TestMarkAllDigestItemsRead(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+
+	for _, id := range []string{"dg-all-1", "dg-all-2", "dg-all-3"} {
+		if _, err := eng.store.UpsertDigestItem(DigestItem{
+			ID:               id,
+			Category:         "github",
+			SuggestedChannel: "work",
+			Subject:          "github:org/repo#" + id,
+			Title:            "Digest " + id,
+			Severity:         "info",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Mark one read beforehand with an earlier timestamp to verify it stays untouched.
+	const priorReadAt = "2026-12-01T00:00:00Z"
+	if _, err := eng.store.MarkDigestItemRead("dg-all-1", "cli", priorReadAt); err != nil {
+		t.Fatal(err)
+	}
+
+	marked, err := eng.MarkAllDigestItemsRead("web")
+	if err != nil {
+		t.Fatalf("MarkAllDigestItemsRead failed: %v", err)
+	}
+	if marked != 2 {
+		t.Fatalf("expected 2 unread items marked read, got %d", marked)
+	}
+	if got := eng.store.CountUnreadDigestItems(); got != 0 {
+		t.Fatalf("expected 0 unread digest items, got %d", got)
+	}
+	if got := eng.store.CountReadDigestItems(); got != 3 {
+		t.Fatalf("expected 3 read digest items, got %d", got)
+	}
+
+	d1, err := eng.store.GetDigestItem("dg-all-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1.ReadAt != priorReadAt || d1.ReadSource != "cli" {
+		t.Fatalf("expected previously read item preserved, got %+v", d1)
+	}
+	d2, err := eng.store.GetDigestItem("dg-all-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.Status != DigestStatusRead || d2.ReadAt == "" || !eng.store.IsDigestRead("dg-all-2") {
+		t.Fatalf("expected dg-all-2 marked read with receipt, got %+v", d2)
+	}
+
+	markedAgain, err := eng.MarkAllDigestItemsRead("web")
+	if err != nil || markedAgain != 0 {
+		t.Fatalf("expected 0 marked on second run, got %d err=%v", markedAgain, err)
+	}
+}
+
+func TestEscalateBusEvent(t *testing.T) {
+	t.Parallel()
+	deps := &fakeDeps{}
+	ev, _, err := deps.PublishEvent(events.Event{
+		Type:     "agent.transition",
+		Severity: "warn",
+		Source:   "node:macbook",
+		Actor:    "codex",
+		Subject:  "laptop:codex:sess-42",
+		Title:    "Agent waiting for review",
+		Summary:  "Finished refactoring parser",
+		Payload: map[string]any{
+			"session_id":     "laptop:codex:sess-42",
+			"repo":           "org/repo",
+			"last_assistant": "All tests passed locally.",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := openInboxTestEngine(t, deps)
+
+	if _, err := eng.EscalateBusEvent(t.Context(), 9999, "work", ""); err == nil {
+		t.Fatal("expected error when escalating nonexistent event")
+	}
+
+	res, err := eng.EscalateBusEvent(t.Context(), ev.ID, "work", "Check if PR needs rebasing")
+	if err != nil {
+		t.Fatalf("EscalateBusEvent failed: %v", err)
+	}
+	if res["channel_id"] != "work" {
+		t.Fatalf("expected escalated channel work, got %+v", res)
+	}
+	topicID, _ := res["topic_id"].(string)
+	if topicID == "" {
+		t.Fatalf("expected non-empty topic_id, got %+v", res)
+	}
+
+	msgs, err := eng.store.ListMessagesByTopic("work", topicID, 10)
+	if err != nil || len(msgs) == 0 {
+		t.Fatalf("expected escalated message in #work topic %s, got %+v (%v)", topicID, msgs, err)
+	}
+	content := msgs[len(msgs)-1].Content
+	if !strings.Contains(content, "[Escalated from Event Stream]") || !strings.Contains(content, "Check if PR needs rebasing") {
+		t.Fatalf("unexpected escalated message content: %q", content)
+	}
+
+	// Escalating to "events" falls back to a writable channel rather than posting into #events.
+	resFallback, err := eng.EscalateBusEvent(t.Context(), ev.ID, "events", "")
+	if err != nil {
+		t.Fatalf("EscalateBusEvent fallback failed: %v", err)
+	}
+	if resFallback["channel_id"] == "events" || resFallback["channel_id"] == "" {
+		t.Fatalf("expected writable fallback channel, got %+v", resFallback)
+	}
+}

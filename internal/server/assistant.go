@@ -1223,6 +1223,27 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/events/{id}/escalate", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		eventID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+		if err != nil || eventID <= 0 {
+			return &core.FleetError{Msg: "invalid event id", Status: http.StatusBadRequest}
+		}
+		var req struct {
+			ChannelID string `json:"channel_id"`
+			Note      string `json:"note"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		res, err := eng.EscalateBusEvent(r.Context(), eventID, req.ChannelID, req.Note)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
 	registerAssistantDigestRoutes(mux, eng, route)
 	registerAssistantNotifyJobRoutes(mux, eng, route)
 }
@@ -1245,6 +1266,14 @@ func registerAssistantDigestRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, page)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/digest/read-all", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		marked, err := eng.MarkAllDigestItemsRead("web")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "marked": marked})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/digest/{id}/read", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

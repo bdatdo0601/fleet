@@ -23,6 +23,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -2374,6 +2375,53 @@ func TestDigestLedgerHTTPRoutes(t *testing.T) {
 	}
 	if !stStore.IsDigestRead("dg-http-3") {
 		t.Fatal("expected dg-http-3 marked read after mute")
+	}
+
+	// 6. POST /v1/assistant/digest/read-all marks remaining unread digest items read.
+	if _, err := stStore.UpsertDigestItem(assistant.DigestItem{
+		ID: "dg-http-4", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#11", Title: "PR #11 opened", Severity: "info",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, _, rawReadAll := doRawReq(t, srv.URL+"/v1/assistant/digest/read-all", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawReadAll), `"ok":true`) || !strings.Contains(string(rawReadAll), `"marked":2`) {
+		t.Fatalf("POST /v1/assistant/digest/read-all failed: %d %s", st, string(rawReadAll))
+	}
+	if stStore.CountUnreadDigestItems() != 0 {
+		t.Fatalf("expected 0 unread digest items after read-all, got %d", stStore.CountUnreadDigestItems())
+	}
+}
+
+func TestAssistantEscalateBusEventHTTPRoute(t *testing.T) {
+	t.Parallel()
+	f, _, _, srv, _ := setupTestAssistantServer(t)
+
+	ev, created, err := f.Events.Publish(events.Event{
+		Type:     "infra.alert",
+		Severity: "error",
+		Source:   "node:office",
+		Title:    "Disk usage above 90%",
+		Summary:  "/var/lib/docker near capacity",
+	})
+	if err != nil || !created {
+		t.Fatalf("Publish event failed: created=%v err=%v", created, err)
+	}
+
+	st, _, rawEsc := doRawReq(
+		t,
+		fmt.Sprintf("%s/v1/assistant/events/%d/escalate", srv.URL, ev.ID),
+		http.MethodPost,
+		`{"channel_id":"work","note":"Prune unused images"}`,
+		nil,
+		"",
+	)
+	if st != http.StatusOK || !strings.Contains(string(rawEsc), `"channel_id":"work"`) || !strings.Contains(string(rawEsc), `"topic_id":"`) {
+		t.Fatalf("POST /v1/assistant/events/%d/escalate failed: %d %s", ev.ID, st, string(rawEsc))
+	}
+
+	stBad, _, _ := doRawReq(t, srv.URL+"/v1/assistant/events/not-a-number/escalate", http.MethodPost, `{}`, nil, "")
+	if stBad != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid event id, got %d", stBad)
 	}
 }
 

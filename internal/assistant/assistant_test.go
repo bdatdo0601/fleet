@@ -194,6 +194,9 @@ func (f *fakeDeps) ListEvents(filter events.Filter) ([]events.Event, error) {
 	defer f.mu.Unlock()
 	var out []events.Event
 	for _, ev := range f.events {
+		if filter.ID > 0 && ev.ID != filter.ID {
+			continue
+		}
 		if filter.SinceID > 0 && ev.ID <= filter.SinceID {
 			continue
 		}

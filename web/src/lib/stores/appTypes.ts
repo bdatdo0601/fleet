@@ -87,6 +87,13 @@ export const NAV_ITEMS: NavItem[] = [
     ],
   },
   {
+    id: 'events',
+    label: 'Events',
+    href: '#events',
+    adminOnly: true,
+    icon: ['M13 2L3 14h9l-1 8 10-12h-9l1-8z'],
+  },
+  {
     id: 'overview',
     label: 'Overview',
     href: '#overview',
@@ -162,6 +169,7 @@ const ADMIN_ROUTES = new Set([
   'slacker',
   'chat',
   'inbox',
+  'events',
   'skills',
   'telemetry',
 ]);

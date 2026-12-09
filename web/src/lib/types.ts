@@ -505,3 +505,22 @@ export interface ModalOptions {
   fullscreen?: boolean;
   onClose?: () => void;
 }
+
+export interface FleetEvent {
+  id: number;
+  type: string;
+  severity: string;
+  source: string;
+  actor?: string;
+  subject?: string;
+  channel_hint?: string;
+  dedupe_key?: string;
+  title?: string;
+  summary?: string;
+  payload?: JsonObject;
+  created_at: string;
+}
+
+export interface EventsListResponse {
+  events: FleetEvent[];
+}
