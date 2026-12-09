@@ -498,6 +498,7 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 		}
 		cooldownKey := ev.Type + ":" + cmp.Or(ev.Subject, ev.Actor, ev.Title)
 		_, _ = e.EscalateToGeneral(ctx, cmp.Or(ev.Title, ev.Type), cmp.Or(ev.Summary, ev.Title), priority, cooldownKey)
+		e.recordBatchToDigest(ctx, resolveEventTargetChannel(cfg.Events, ev), []events.Event{ev})
 	}
 }
 

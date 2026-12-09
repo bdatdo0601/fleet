@@ -58,7 +58,7 @@ var defaultSalienceWeights = map[string]float64{
 	"github.star":                     0.0,
 	"github.watch":                    0.0,
 	"github.ci.succeeded":             0.0,
-	"github.pr.merged":                0.0,
+	"github.pr.merged":                1.0,
 	"github.ping":                     0.0,
 	"github.workflow_job":             0.0,
 	"github.workflow_run.requested":   0.0,
@@ -591,16 +591,25 @@ func (e *Engine) recordPartitionToDigest(ctx context.Context, cfg EventsConfig, 
 	e.markEventsHandled(batchEventIDs(part.Events)...)
 }
 
-func (e *Engine) deferRemainingBatchPartitions(ctx context.Context, cfg EventsConfig, ready []proactiveBatchPartition, maxFlushedID, minRemainingID int64, maxPerHour int) {
+func (e *Engine) hasDecisionLLM(ctx context.Context) bool {
+	if e == nil || e.llm == nil {
+		return false
+	}
+	rtCfg, err := e.resolveRuntimeConfig(ctx)
+	return err == nil && (strings.TrimSpace(rtCfg.APIKey) != "" || rtCfg.LocalLLM.Enabled)
+}
+
+func (e *Engine) deferRemainingBatchPartitions(ctx context.Context, cfg EventsConfig, remParts []proactiveBatchPartition, maxFlushedID, minRemainingID int64, maxPerHour int) {
 	var deferredCount int
 	var maxDefSalience float64
 	maxDefID := maxFlushedID
-	for _, rem := range ready {
+	for _, rem := range remParts {
 		deferredCount += len(rem.Events)
 		if rem.Salience > maxDefSalience {
 			maxDefSalience = rem.Salience
 		}
 		e.recordPartitionToDigest(ctx, cfg, rem)
+		e.recordBatchIdleNotified(rem.Events, time.Now())
 		maxDefID = max(maxDefID, maxEventID(rem.Events))
 	}
 	e.appendSystemChannelNotice("events", "event:batch",
@@ -609,6 +618,37 @@ func (e *Engine) deferRemainingBatchPartitions(ctx context.Context, cfg EventsCo
 	if minRemainingID == 0 || maxDefID < minRemainingID {
 		e.advanceProactiveCursor(maxDefID)
 	}
+}
+
+func (e *Engine) processFlushedBatchPartition(
+	ctx context.Context,
+	cfg EventsConfig,
+	pCfg EventProactiveConfig,
+	part proactiveBatchPartition,
+	now time.Time,
+	subThreshold bool,
+) (wakeCapHit bool) {
+	if len(part.Events) == 0 {
+		return false
+	}
+	if subThreshold && !e.hasDecisionLLM(ctx) {
+		e.recordPartitionToDigest(ctx, cfg, part)
+		e.recordBatchIdleNotified(part.Events, now)
+		return false
+	}
+	if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+		return true
+	}
+	res := e.triageEventBatchWithSystem1(ctx, part.Events, part.Salience)
+	if subThreshold && res.Decision == "quiet_prep" {
+		res.Decision = "fyi"
+	}
+	if res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" || res.Decision == "fyi" {
+		e.releaseProactiveWake(now)
+	}
+	e.executeBatchTriage(ctx, cfg, part.Events, part.Salience, res, now)
+	e.recordBatchIdleNotified(part.Events, now)
+	return false
 }
 
 // FlushProactiveBatchIfReady evaluates accumulated Lane-2 events once salience + debounce or max-wait thresholds trigger.
@@ -628,27 +668,34 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 	if !shouldFlush {
 		return false
 	}
-	for _, exp := range expired {
-		e.recordPartitionToDigest(ctx, cfg.Events, exp)
-	}
-	if len(ready) == 0 {
+	if len(ready) == 0 && len(expired) == 0 {
 		e.advanceProactiveCursor(maxDroppedID)
 		return false
 	}
 
+	type flushItem struct {
+		part         proactiveBatchPartition
+		subThreshold bool
+	}
+	all := make([]flushItem, 0, len(ready)+len(expired))
+	for _, p := range ready {
+		all = append(all, flushItem{part: p, subThreshold: false})
+	}
+	for _, p := range expired {
+		all = append(all, flushItem{part: p, subThreshold: true})
+	}
+
 	maxFlushedID := maxDroppedID
-	for i, part := range ready {
-		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-			e.deferRemainingBatchPartitions(ctx, cfg.Events, ready[i:], maxFlushedID, minRemainingID, pCfg.MaxWakesPerHour)
+	for i, item := range all {
+		if e.processFlushedBatchPartition(ctx, cfg.Events, pCfg, item.part, now, item.subThreshold) {
+			rem := make([]proactiveBatchPartition, 0, len(all)-i)
+			for _, rest := range all[i:] {
+				rem = append(rem, rest.part)
+			}
+			e.deferRemainingBatchPartitions(ctx, cfg.Events, rem, maxFlushedID, minRemainingID, pCfg.MaxWakesPerHour)
 			return true
 		}
-		res := e.triageEventBatchWithSystem1(ctx, part.Events, part.Salience)
-		if res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" || res.Decision == "fyi" {
-			e.releaseProactiveWake(now)
-		}
-		e.executeBatchTriage(ctx, cfg.Events, part.Events, part.Salience, res, now)
-		e.recordBatchIdleNotified(part.Events, now)
-		maxFlushedID = max(maxFlushedID, maxEventID(part.Events))
+		maxFlushedID = max(maxFlushedID, maxEventID(item.part.Events))
 	}
 	if minRemainingID == 0 || maxFlushedID < minRemainingID {
 		e.advanceProactiveCursor(maxFlushedID)
@@ -1213,6 +1260,15 @@ func batchEventIDs(batch []events.Event) []int64 {
 	return ids
 }
 
+func (e *Engine) recordBatchToDigest(ctx context.Context, chID string, batch []events.Event) {
+	if e == nil || len(batch) == 0 {
+		return
+	}
+	cat, _, _, sev := inferDigestCategoryAndMeta(batch)
+	subj := cmp.Or(strings.TrimSpace(batch[len(batch)-1].Subject), cat)
+	_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", batch, sev)
+}
+
 func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time) {
 	decision := res.Decision
 	if decision == "sleep" {
@@ -1230,6 +1286,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 
 	if decision == "attach_context" || decision == "resolve" {
 		if e.tryExecuteSilentBatchTopicAction(ctx, chID, topicID, decision, batch, salience, ids) {
+			e.recordBatchToDigest(ctx, chID, batch)
 			e.appendSystemChannelNotice("events", "event:stream",
 				fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
 			return
@@ -1237,9 +1294,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		decision = "fyi"
 	}
 	if decision == "fyi" && len(batch) > 0 {
-		cat, _, _, sev := inferDigestCategoryAndMeta(batch)
-		subj := cmp.Or(strings.TrimSpace(batch[len(batch)-1].Subject), cat)
-		_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", batch, sev)
+		e.recordBatchToDigest(ctx, chID, batch)
 		e.markEventsHandled(ids...)
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
 			"decision":    "digest",
@@ -1265,6 +1320,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		payload["ops_bindings"] = opsBindings
 	}
 	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
+		e.recordBatchToDigest(ctx, chID, batch)
 		e.markEventsHandled(ids...)
 		e.appendSystemChannelNotice("events", "event:stream",
 			fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
