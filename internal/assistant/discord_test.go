@@ -439,6 +439,9 @@ func setupDiscordTestEngine(t *testing.T, llmHandler http.HandlerFunc, mockDisc 
 	cfg.Enabled = true
 	cfg.BaseURL = llmSrv.URL
 	cfg.APIKey = "sk-or-test"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	noAutoSync := false
 	cfg.Discord = DiscordConfig{
 		Enabled:          true,

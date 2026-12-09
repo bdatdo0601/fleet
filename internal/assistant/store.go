@@ -2077,6 +2077,17 @@ func (s *Store) MarkOutboxDelivered(id int64) error {
 	return nil
 }
 
+// IsOutboxDelivered reports whether an outbox item has already been marked delivered.
+func (s *Store) IsOutboxDelivered(id int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var del int
+	if err := s.db.QueryRow(`SELECT delivered FROM assistant_outbox WHERE id = ?`, id).Scan(&del); err != nil {
+		return false
+	}
+	return del != 0
+}
+
 // HasExternalMessage reports whether a message from source with externalID has already been ingested.
 func (s *Store) HasExternalMessage(source, externalID string) bool {
 	if strings.TrimSpace(source) == "" || strings.TrimSpace(externalID) == "" {

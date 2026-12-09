@@ -346,7 +346,7 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	}
 
 	// 4. escalate decision wakes #work once and does NOT double-escalate to #general.
-	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "work"}, t0, false)
+	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "work"}, t0)
 	genMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(genMsgs) != 0 {
 		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)
@@ -1553,7 +1553,7 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 	}
 }
 
-func TestFlushProactiveBatchDuringQuietHoursWritesDigest(t *testing.T) {
+func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1593,19 +1593,19 @@ func TestFlushProactiveBatchDuringQuietHoursWritesDigest(t *testing.T) {
 	}, t0)
 
 	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false); !flushed {
-		t.Fatal("expected quiet-hours batch to flush into Event Digest")
+		t.Fatal("expected quiet-hours batch to preserve priority and flush")
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) != 0 {
-		t.Fatalf("expected 0 chat inbox wakes during quiet hours, got %d (%+v)", len(inbox), inbox)
+	if len(inbox) != 1 {
+		t.Fatalf("expected 1 queued inbox turn preserving priority during quiet hours, got %d (%+v)", len(inbox), inbox)
 	}
 	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" {
-		t.Fatalf("expected 1 unread github digest item, got %+v", items)
+	if len(items) != 0 {
+		t.Fatalf("expected 0 downgraded digest items when suggest runs during quiet hours, got %+v", items)
 	}
 	evMsgs, _ := eng.store.ListMessages("events", 20)
-	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "[DIGEST]") }) {
-		t.Fatalf("expected [DIGEST] trace line in #events, got %+v", evMsgs)
+	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "-> suggest (#") }) {
+		t.Fatalf("expected [STREAM] suggest trace line in #events, got %+v", evMsgs)
 	}
 }
 

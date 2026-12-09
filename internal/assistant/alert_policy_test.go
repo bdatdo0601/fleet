@@ -179,8 +179,17 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "escalate",
 	}, "Prod outage", nil, false, nighttime)
-	if !dUrgentNight.SendPing || !dUrgentNight.Urgent || !dUrgentNight.MentionUser || dUrgentNight.SilentMirror {
+	if !dUrgentNight.SendPing || !dUrgentNight.Urgent || !dUrgentNight.MentionUser || dUrgentNight.SilentMirror || dUrgentNight.DeferredByQuietHours {
 		t.Fatalf("expected urgent + allow_quiet_hours_bypass to ping with mention at night, got %+v", dUrgentNight)
+	}
+
+	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "action_only"}
+	dSuggestNight := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+		TriggerSource:     "event_batch",
+		ProactiveDecision: "suggest",
+	}, "PR needs review", nil, false, nighttime)
+	if dSuggestNight.SendPing || !dSuggestNight.DeferredByQuietHours {
+		t.Fatalf("expected quiet-hours suggest ping under action_only to mark DeferredByQuietHours, got %+v", dSuggestNight)
 	}
 
 	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "action_only"}
@@ -376,5 +385,87 @@ func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
 	}
 	if len(live.Events.Proactive.AgentNotifyStates) != 2 || live.Events.Proactive.AgentNotifyStates[0] != "idle" || live.Events.Proactive.AgentNotifyStates[1] != "closed" {
 		t.Fatalf("unexpected agent_notify_states after set_global: %+v", live.Events.Proactive.AgentNotifyStates)
+	}
+}
+
+func TestOutboxQuietHoursDeferAndFlush(t *testing.T) {
+	disc := newMockDiscordServer(t)
+	defer disc.Close()
+
+	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}, disc)
+	bypass := true
+	cfg.Discord.PingChannelID = "999999999999999999"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "23:00"
+	cfg.Events.QuietHoursEnd = "07:00"
+	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
+		"general": {DiscordPing: "smart", ChannelNotify: "smart", AllowQuietHoursBypass: &bypass},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	night := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+	morning := time.Date(2026, 12, 9, 7, 5, 0, 0, time.UTC)
+
+	// 1. Normal item during quiet hours is deferred (0 Discord posts, delivered=false, [OUTBOX] deferred in #events).
+	normalItem, err := eng.store.AddOutbox("general", "normal", "PR #99 CI failed", "test suite failed on PR #99")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.dispatchOutboxNotificationAt(t.Context(), normalItem, night)
+
+	select {
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post during quiet hours, got %+v", p)
+	case <-time.After(80 * time.Millisecond):
+	}
+	if eng.store.IsOutboxDelivered(normalItem.ID) {
+		t.Fatal("expected deferred outbox item to remain undelivered during quiet hours")
+	}
+	evMsgs, _ := eng.store.ListMessages("events", 20)
+	loggedDeferred := false
+	for _, m := range evMsgs {
+		if strings.Contains(m.Content, "[OUTBOX] deferred #general") {
+			loggedDeferred = true
+			break
+		}
+	}
+	if !loggedDeferred {
+		t.Fatalf("expected [OUTBOX] deferred log in #events, got %+v", evMsgs)
+	}
+
+	// 2. Flushing while still in quiet hours does nothing.
+	if flushed := eng.FlushDeferredOutboxNotifications(t.Context(), night.Add(5*time.Minute)); flushed != 0 {
+		t.Fatalf("expected 0 outbox flushes during quiet hours, got %d", flushed)
+	}
+
+	// 3. Urgent item with AllowQuietHoursBypass delivers immediately even during quiet hours.
+	urgentItem, err := eng.store.AddOutbox("general", "urgent", "Prod outage", "API returning 503")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.dispatchOutboxNotificationAt(t.Context(), urgentItem, night)
+	urgentPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		return p.ChannelID == cfg.Discord.PingChannelID
+	})
+	if urgentPost.ChannelID != cfg.Discord.PingChannelID || !eng.store.IsOutboxDelivered(urgentItem.ID) {
+		t.Fatalf("expected urgent item with bypass delivered during quiet hours (delivered=%v)", eng.store.IsOutboxDelivered(urgentItem.ID))
+	}
+
+	// 4. After quiet hours end at 07:05, FlushDeferredOutboxNotifications flushes the deferred normal item.
+	if flushed := eng.FlushDeferredOutboxNotifications(t.Context(), morning); flushed != 1 {
+		t.Fatalf("expected 1 deferred outbox item flushed after quiet hours, got %d", flushed)
+	}
+	morningPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		return p.ChannelID == cfg.Discord.PingChannelID
+	})
+	if morningPost.ChannelID != cfg.Discord.PingChannelID || !eng.store.IsOutboxDelivered(normalItem.ID) {
+		t.Fatalf("expected normal item marked delivered after 07:05 flush")
+	}
+	if flushedAgain := eng.FlushDeferredOutboxNotifications(t.Context(), morning.Add(time.Minute)); flushedAgain != 0 {
+		t.Fatalf("expected 0 remaining outbox items on second flush, got %d", flushedAgain)
 	}
 }

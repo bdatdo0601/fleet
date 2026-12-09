@@ -300,6 +300,11 @@ type Engine struct {
 	trustedMu       sync.RWMutex
 	trustedDeviceFn func(string) bool
 	catalogNotifyCh chan struct{}
+
+	outboxMu             sync.Mutex
+	outboxInFlight       map[int64]bool
+	outboxDeferredLogged map[int64]bool
+	outboxRetryAfter     map[int64]time.Time
 }
 
 // NotifyCatalogChanged signals subscribers over owner RPC that skills or MCP tools changed.
@@ -365,46 +370,49 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	mcpMgr := NewMCPManager(cfg.MCPServers, opReader)
 	mcpMgr.SetOAuthStore(store)
 	e := &Engine{
-		store:               store,
-		logger:              slog.Default(),
-		configPath:          configPath,
-		stateRoot:           stateRoot,
-		opTokenPath:         opTokenPath,
-		vaultDir:            defaultVaultDir,
-		filesDir:            filepath.Join(stateRoot, "assistant-files"),
-		deps:                deps,
-		llm:                 newOpenRouterClient(),
-		mcp:                 mcpMgr,
-		Probes:              DoctorProbes{SkillRegistry: NewSkillRegistry()},
-		sandbox:             NewSandboxManager(filepath.Join(stateRoot, "sandbox"), nil),
-		hostExec:            NewLocalHostExecRunner(),
-		transcriber:         NewLocalWhisperTranscriberForState(stateRoot),
-		synthesizer:         NewDefaultAudioSynthesizer(),
-		opReader:            opReader,
-		cfg:                 cfg,
-		observedMaxID:       make(map[string]int64),
-		subscribers:         make(map[chan StreamEvent]struct{}),
-		lastEscalate:        make(map[string]time.Time),
-		waitingAlerted:      make(map[string]string),
-		certAlerted:         make(map[string]string),
-		lastImmediateBySub:  make(map[string]time.Time),
-		lastHandoffAt:       make(map[string]time.Time),
-		idleNotifyBySession: make(map[string]idleNotifyRecord),
-		notifyJobRecentEval: make(map[string]time.Time),
-		notifyJobInFlight:   make(map[string]time.Time),
-		eventStream:         newEventStream(),
-		opSecretCache:       make(map[string]opSecretCacheEntry),
-		inboxReloadCh:       make(chan struct{}, 1),
-		pullLastRun:         make(map[string]time.Time),
-		discordReloadCh:     make(chan struct{}, 1),
-		notifyCh:            make(chan struct{}, 1),
-		catalogNotifyCh:     make(chan struct{}, 1),
-		localSem:            make(chan struct{}, maxConcurrentLocalCompute),
-		titleRefining:       make(map[string]bool),
-		activeRuns:          make(map[string]*activeRunEntry),
-		activeMCP:           make(map[string]map[string]bool),
-		codeAprWaiters:      make(map[string]chan codeApprovalDecision),
-		receiptWaiters:      make(map[string][]chan struct{}),
+		store:                store,
+		logger:               slog.Default(),
+		configPath:           configPath,
+		stateRoot:            stateRoot,
+		opTokenPath:          opTokenPath,
+		vaultDir:             defaultVaultDir,
+		filesDir:             filepath.Join(stateRoot, "assistant-files"),
+		deps:                 deps,
+		llm:                  newOpenRouterClient(),
+		mcp:                  mcpMgr,
+		Probes:               DoctorProbes{SkillRegistry: NewSkillRegistry()},
+		sandbox:              NewSandboxManager(filepath.Join(stateRoot, "sandbox"), nil),
+		hostExec:             NewLocalHostExecRunner(),
+		transcriber:          NewLocalWhisperTranscriberForState(stateRoot),
+		synthesizer:          NewDefaultAudioSynthesizer(),
+		opReader:             opReader,
+		cfg:                  cfg,
+		observedMaxID:        make(map[string]int64),
+		subscribers:          make(map[chan StreamEvent]struct{}),
+		lastEscalate:         make(map[string]time.Time),
+		waitingAlerted:       make(map[string]string),
+		certAlerted:          make(map[string]string),
+		lastImmediateBySub:   make(map[string]time.Time),
+		lastHandoffAt:        make(map[string]time.Time),
+		idleNotifyBySession:  make(map[string]idleNotifyRecord),
+		notifyJobRecentEval:  make(map[string]time.Time),
+		notifyJobInFlight:    make(map[string]time.Time),
+		eventStream:          newEventStream(),
+		opSecretCache:        make(map[string]opSecretCacheEntry),
+		inboxReloadCh:        make(chan struct{}, 1),
+		pullLastRun:          make(map[string]time.Time),
+		discordReloadCh:      make(chan struct{}, 1),
+		notifyCh:             make(chan struct{}, 1),
+		catalogNotifyCh:      make(chan struct{}, 1),
+		localSem:             make(chan struct{}, maxConcurrentLocalCompute),
+		titleRefining:        make(map[string]bool),
+		activeRuns:           make(map[string]*activeRunEntry),
+		activeMCP:            make(map[string]map[string]bool),
+		codeAprWaiters:       make(map[string]chan codeApprovalDecision),
+		receiptWaiters:       make(map[string][]chan struct{}),
+		outboxInFlight:       make(map[int64]bool),
+		outboxDeferredLogged: make(map[int64]bool),
+		outboxRetryAfter:     make(map[int64]time.Time),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	return e, nil
@@ -1843,6 +1851,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.runEventSweeps(ctx, now, tickCount)
 	e.runPullSources(ctx, cfg.Events.Inbox, now)
 	e.FlushProactiveBatchIfReady(ctx, now, false)
+	e.FlushDeferredOutboxNotifications(ctx, now)
 	e.FlushPendingRuleDebounces(ctx, now)
 	e.FlushPendingIdleChecks(ctx, now)
 	e.dispatchDueTimers(ctx, now)
@@ -4812,19 +4821,122 @@ func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error
 	return e.activeNotifier(cfg.Notifications).Send(ctx, n)
 }
 
+func outboxAllowsQuietHoursBypass(cfg Config, item OutboxItem) bool {
+	if !strings.EqualFold(strings.TrimSpace(item.Priority), "urgent") {
+		return false
+	}
+	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, item.ChannelID)
+	return boolPtrVal(pol.AllowQuietHoursBypass, false)
+}
+
+func canDeliverOutboxExternally(cfg Config, item OutboxItem) bool {
+	if cfg.Discord.Enabled && item.ChannelID != "events" && resolvePingDiscordChannelID(cfg.Discord, item.ChannelID) != "" {
+		return true
+	}
+	return cfg.Notifications.Enabled && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority)
+}
+
+func (e *Engine) claimOutboxInFlight(id int64) bool {
+	if id <= 0 {
+		return true
+	}
+	e.outboxMu.Lock()
+	defer e.outboxMu.Unlock()
+	if e.outboxInFlight == nil {
+		e.outboxInFlight = make(map[int64]bool)
+	}
+	if e.outboxInFlight[id] {
+		return false
+	}
+	e.outboxInFlight[id] = true
+	return true
+}
+
+func (e *Engine) releaseOutboxInFlight(id int64) {
+	if id <= 0 {
+		return
+	}
+	e.outboxMu.Lock()
+	delete(e.outboxInFlight, id)
+	e.outboxMu.Unlock()
+}
+
+func (e *Engine) clearOutboxTracking(id int64) {
+	if id <= 0 {
+		return
+	}
+	e.outboxMu.Lock()
+	delete(e.outboxRetryAfter, id)
+	delete(e.outboxDeferredLogged, id)
+	e.outboxMu.Unlock()
+}
+
+func (e *Engine) setOutboxRetryAfter(id int64, until time.Time) {
+	if id <= 0 {
+		return
+	}
+	e.outboxMu.Lock()
+	if e.outboxRetryAfter == nil {
+		e.outboxRetryAfter = make(map[int64]time.Time)
+	}
+	e.outboxRetryAfter[id] = until
+	e.outboxMu.Unlock()
+}
+
+func (e *Engine) logOutboxDeferredOnce(item OutboxItem) {
+	if e == nil || item.ID <= 0 {
+		return
+	}
+	e.outboxMu.Lock()
+	if e.outboxDeferredLogged == nil {
+		e.outboxDeferredLogged = make(map[int64]bool)
+	}
+	if e.outboxDeferredLogged[item.ID] {
+		e.outboxMu.Unlock()
+		return
+	}
+	e.outboxDeferredLogged[item.ID] = true
+	e.outboxMu.Unlock()
+	headline := cmp.Or(strings.TrimSpace(item.Title), truncateText(strings.TrimSpace(item.Body), 80), "Notification")
+	e.appendSystemChannelNotice("events", "event:outbox",
+		fmt.Sprintf("[OUTBOX] deferred #%s (%s) until quiet hours end: %s", item.ChannelID, cmp.Or(item.Priority, "normal"), headline))
+}
+
 func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem) {
+	e.dispatchOutboxNotificationAt(ctx, item, time.Now())
+}
+
+func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxItem, now time.Time) {
 	cfg := e.Config()
+	if inQuietHours(cfg.Events, now) && !outboxAllowsQuietHoursBypass(cfg, item) {
+		e.logOutboxDeferredOnce(item)
+		return
+	}
+	if !e.claimOutboxInFlight(item.ID) {
+		return
+	}
+	defer e.releaseOutboxInFlight(item.ID)
+	if item.ID > 0 && e.store != nil && e.store.IsOutboxDelivered(item.ID) {
+		e.clearOutboxTracking(item.ID)
+		return
+	}
+
 	reqCtx, cancel := context.WithTimeout(ctx, e.readReceiptGraceDuration(cfg)+15*time.Second)
 	defer cancel()
 	if e.waitForOutboxReadReceipt(reqCtx, cfg, item) {
 		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+		e.clearOutboxTracking(item.ID)
 		return
 	}
 	if e.sendOutboxToDiscord(reqCtx, cfg, item) {
 		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+		e.clearOutboxTracking(item.ID)
 		return
 	}
 	if !cfg.Notifications.Enabled {
+		if canDeliverOutboxExternally(cfg, item) {
+			e.setOutboxRetryAfter(item.ID, now.Add(5*time.Minute))
+		}
 		return
 	}
 	if err := e.dispatchNotification(reqCtx, Notification{
@@ -4836,9 +4948,49 @@ func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem
 		Summary:   item.Body,
 	}); err == nil {
 		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+		e.clearOutboxTracking(item.ID)
 	} else {
 		e.log().Warn("dispatch outbox notification failed", "outbox_id", item.ID, "channel_id", item.ChannelID, "err", err)
+		e.setOutboxRetryAfter(item.ID, now.Add(5*time.Minute))
 	}
+}
+
+// FlushDeferredOutboxNotifications delivers undelivered outbox notifications once quiet hours end.
+func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.Time) int {
+	if e == nil || e.store == nil {
+		return 0
+	}
+	cfg := e.Config()
+	if inQuietHours(cfg.Events, now) || (!cfg.Discord.Enabled && !cfg.Notifications.Enabled) {
+		return 0
+	}
+	items, err := e.store.ListOutbox(50, true)
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	slices.Reverse(items)
+
+	sent := 0
+	for _, item := range items {
+		if sent >= 10 {
+			break
+		}
+		if createdAt, ok := parseMessageTime(item.CreatedAt); ok && now.Sub(createdAt) > 24*time.Hour {
+			continue
+		}
+		if !canDeliverOutboxExternally(cfg, item) {
+			continue
+		}
+		e.outboxMu.Lock()
+		retryAfter := e.outboxRetryAfter[item.ID]
+		e.outboxMu.Unlock()
+		if !retryAfter.IsZero() && now.Before(retryAfter) {
+			continue
+		}
+		e.dispatchOutboxNotificationAt(ctx, item, now)
+		sent++
+	}
+	return sent
 }
 
 // TestNotification verifies that configured Discord Webhook notifications resolve and deliver cleanly.
