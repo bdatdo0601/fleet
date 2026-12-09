@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,39 +59,44 @@ type HookEnvelope struct {
 
 // Opts configures the `fleet node` daemon.
 type Opts struct {
-	Device              string
-	APIURL              string
-	SocketPath          string
-	StateDir            string
-	DefaultBackend      string
-	DefaultPolicy       session.Policy
-	ReconcileInterval   time.Duration
-	HeartbeatInterval   time.Duration
-	StreamPollInterval  time.Duration
-	TurnCompleteGrace   time.Duration
-	DigestFlushWait     time.Duration
-	AgentAPIBin         string
-	CodexBin            string
-	CodexAppServerSock  string
-	DisableCodexAppSrv  bool
-	DisableStreamTailer bool
-	Stdout              io.Writer
-	Stderr              io.Writer
-	StartSessionFn      func(session.StartOpts) (string, error)
-	KillAgentFn         func(session.KillTarget, io.Writer, io.Writer) error
-	KillAllAgentsFn     func(string, []session.KillTarget, io.Writer, io.Writer) error
-	RunCmdFn            RunCmdFn
-	RunCaptureCmdFn     RunCaptureCmdFn
-	SendClaudeFn        SendClaudeUDSFn
-	ProbeProvidersFn    func() []agents.ProviderProfile
-	ProbeSocketFn       func(string) bool
-	PIDAliveFn          func(int) bool
-	CheckAgyStatusFn    func(string) (session.AgyConversationStatus, error)
-	DiscoverAgyHubFn    func() (lsAddr, csrfToken string, err error)
-	CheckBgProcsFn      func(harness string, pid int) []string
-	ListAgyAppFn        func() []session.AgyAppSessionInfo
-	CollectArtifactsFn  func(harness, rawID, cwd string) []agents.ArtifactInfo
-	ReadArtifactFn      func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
+	Device               string
+	APIURL               string
+	SocketPath           string
+	StateDir             string
+	HomeDir              string
+	SkillsDir            string
+	EnableSkillSync      bool
+	DisableSkillSymlinks bool
+	LocalTagFilter       []string
+	DefaultBackend       string
+	DefaultPolicy        session.Policy
+	ReconcileInterval    time.Duration
+	HeartbeatInterval    time.Duration
+	StreamPollInterval   time.Duration
+	TurnCompleteGrace    time.Duration
+	DigestFlushWait      time.Duration
+	AgentAPIBin          string
+	CodexBin             string
+	CodexAppServerSock   string
+	DisableCodexAppSrv   bool
+	DisableStreamTailer  bool
+	Stdout               io.Writer
+	Stderr               io.Writer
+	StartSessionFn       func(session.StartOpts) (string, error)
+	KillAgentFn          func(session.KillTarget, io.Writer, io.Writer) error
+	KillAllAgentsFn      func(string, []session.KillTarget, io.Writer, io.Writer) error
+	RunCmdFn             RunCmdFn
+	RunCaptureCmdFn      RunCaptureCmdFn
+	SendClaudeFn         SendClaudeUDSFn
+	ProbeProvidersFn     func() []agents.ProviderProfile
+	ProbeSocketFn        func(string) bool
+	PIDAliveFn           func(int) bool
+	CheckAgyStatusFn     func(string) (session.AgyConversationStatus, error)
+	DiscoverAgyHubFn     func() (lsAddr, csrfToken string, err error)
+	CheckBgProcsFn       func(harness string, pid int) []string
+	ListAgyAppFn         func() []session.AgyAppSessionInfo
+	CollectArtifactsFn   func(harness, rawID, cwd string) []agents.ArtifactInfo
+	ReadArtifactFn       func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
 }
 
 // Daemon is the unified per-Mac Fleet node daemon.
@@ -115,6 +121,18 @@ type Daemon struct {
 	outGen  uint64 // current connection generation; 0 while offline
 	outSeq  uint64
 	outWake chan struct{}
+
+	// Gateway state (skills, catalog, peer roster, unread peer inbox).
+	gatewayMu         sync.RWMutex
+	deviceProfile     string
+	effectiveTags     []string
+	skillManifestHash string
+	catalogHash       string
+	remoteSkills      []agents.SkillBundle
+	skills            map[string]agents.SkillBundle
+	tools             []agents.ToolCatalogEntry
+	peers             []agents.PeerSummary
+	peerInbox         map[string][]agents.PeerInboxItem
 }
 
 // New constructs a Daemon from opts.
@@ -138,10 +156,13 @@ func New(opts Opts) (*Daemon, error) {
 	}
 	dev := strings.TrimSpace(opts.Device)
 	apiURL := strings.TrimSpace(opts.APIURL)
-	if dev == "" || apiURL == "" {
+	if dev == "" || apiURL == "" || len(opts.LocalTagFilter) == 0 {
 		if nodeCfg, err := client.LoadNode(); err == nil {
 			dev = cmp.Or(dev, strings.TrimSpace(nodeCfg.Name))
 			apiURL = cmp.Or(apiURL, strings.TrimSpace(nodeCfg.API))
+			if len(opts.LocalTagFilter) == 0 && len(nodeCfg.TagsFilter) > 0 {
+				opts.LocalTagFilter = slices.Clone(nodeCfg.TagsFilter)
+			}
 		}
 	}
 	if apiURL == "" {
@@ -164,6 +185,7 @@ func New(opts Opts) (*Daemon, error) {
 	}
 	d.initDrivers()
 	d.loadPersistedSessions()
+	d.loadGatewayCache()
 	return d, nil
 }
 
@@ -315,6 +337,7 @@ func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, os.FileInfo
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hook", d.handleLocalHook)
 	mux.HandleFunc("GET /status", d.handleLocalStatus)
+	mux.HandleFunc("POST /mcp/rpc", d.handleLocalMCPRPC)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -341,6 +364,173 @@ func (d *Daemon) handleLocalStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// HookResponse is returned by `fleet node` on POST /hook to enrich harness hooks with peer context and inbox items.
+type HookResponse struct {
+	OK         bool                   `json:"ok"`
+	SessionID  string                 `json:"session_id,omitempty"`
+	PeerRoster []agents.PeerSummary   `json:"peer_roster,omitempty"`
+	Inbox      []agents.PeerInboxItem `json:"inbox,omitempty"`
+}
+
+func (d *Daemon) buildHookResponse(env HookEnvelope) HookResponse {
+	resp := HookResponse{OK: true}
+	normHarness, ok := agents.NormalizeProvider(env.Harness)
+	if !ok {
+		return resp
+	}
+	rawID, selfRepo, localPeers := d.resolveHookSelfAndLocalPeers(normHarness, env)
+	if rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
+		if sid, _, err := agents.MakeSessionID(d.device, normHarness, rawID); err == nil {
+			resp.SessionID = sid
+		}
+	}
+	if env.Event == "SessionStart" {
+		resp.PeerRoster = d.buildSessionStartPeers(resp.SessionID, selfRepo, localPeers)
+	}
+	if env.Event == "SessionStart" || env.Event == "PreInvocation" || env.Event == "UserPromptSubmit" {
+		resp.Inbox = d.drainPeerInbox(resp.SessionID, rawID)
+	}
+	return resp
+}
+
+func (d *Daemon) resolveHookSelfAndLocalPeers(normHarness string, env HookEnvelope) (rawID, selfRepo string, localPeers []agents.PeerSummary) {
+	rawID = strings.TrimSpace(env.RawID)
+	var selfCWD string
+	d.mu.Lock()
+	if strings.HasPrefix(rawID, "pid-") {
+		rawID = d.resolveHookRawIDLocked(normHarness, rawID, env)
+	}
+	if ts := d.sessions[rawID]; ts != nil {
+		selfRepo = ts.repo
+		selfCWD = ts.cwd
+	} else {
+		for _, ts := range d.sessions {
+			pidMatch := env.PID != nil && *env.PID > 0 && ts.pid != nil && *ts.pid == *env.PID
+			cwdMatch := env.CWD != "" && ts.cwd == env.CWD
+			if ts.harness == normHarness && (pidMatch || cwdMatch) {
+				rawID = ts.rawID
+				selfRepo = ts.repo
+				selfCWD = ts.cwd
+				break
+			}
+		}
+	}
+	localPeers = make([]agents.PeerSummary, 0, len(d.sessions))
+	for _, ts := range d.sessions {
+		if strings.EqualFold(ts.state, "closed") {
+			continue
+		}
+		sid, _, err := agents.MakeSessionID(d.device, ts.harness, ts.rawID)
+		if err != nil {
+			continue
+		}
+		caps := d.computeCapabilities(ts)
+		var summary string
+		if ts.lastDigest != nil {
+			summary = agents.TruncateRunes(ts.lastDigest.FinalAssistant, 200)
+		}
+		localPeers = append(localPeers, agents.PeerSummary{
+			SessionID:   sid,
+			Device:      d.device,
+			Harness:     ts.harness,
+			Backend:     ts.backend,
+			Name:        ts.name,
+			Title:       ts.title,
+			Repo:        ts.repo,
+			Branch:      ts.branch,
+			CWD:         ts.cwd,
+			State:       ts.state,
+			Summary:     summary,
+			CanFollowUp: caps.FollowUpIdle.OK || caps.QueueWhileBusy.OK,
+		})
+	}
+	d.mu.Unlock()
+
+	if selfRepo == "" {
+		selfRepo = filepath.Base(cmp.Or(selfCWD, env.CWD))
+		if selfRepo == "." || selfRepo == "/" {
+			selfRepo = ""
+		}
+	}
+	return rawID, selfRepo, localPeers
+}
+
+func (d *Daemon) buildSessionStartPeers(selfSessionID, selfRepo string, localPeers []agents.PeerSummary) []agents.PeerSummary {
+	d.gatewayMu.RLock()
+	remotePeers := slices.Clone(d.peers)
+	d.gatewayMu.RUnlock()
+
+	byID := make(map[string]agents.PeerSummary, len(remotePeers)+len(localPeers))
+	for _, p := range remotePeers {
+		if strings.EqualFold(p.State, "closed") || p.SessionID == "" {
+			continue
+		}
+		byID[p.SessionID] = p
+	}
+	for _, p := range localPeers {
+		if _, exists := byID[p.SessionID]; !exists {
+			byID[p.SessionID] = p
+		}
+	}
+	delete(byID, selfSessionID)
+	peers := make([]agents.PeerSummary, 0, len(byID))
+	for _, p := range byID {
+		peers = append(peers, p)
+	}
+	rank := func(p agents.PeerSummary) int {
+		if selfRepo != "" && strings.EqualFold(p.Repo, selfRepo) {
+			return 0
+		}
+		if p.Device == d.device {
+			return 1
+		}
+		return 2
+	}
+	slices.SortFunc(peers, func(a, b agents.PeerSummary) int {
+		if ra, rb := rank(a), rank(b); ra != rb {
+			return ra - rb
+		}
+		return strings.Compare(cmp.Or(a.Name, a.SessionID), cmp.Or(b.Name, b.SessionID))
+	})
+	if len(peers) > 8 {
+		peers = peers[:8]
+	}
+	return peers
+}
+
+func (d *Daemon) drainPeerInbox(sessionID, rawID string) []agents.PeerInboxItem {
+	d.gatewayMu.Lock()
+	defer d.gatewayMu.Unlock()
+	if len(d.peerInbox) == 0 {
+		return nil
+	}
+	var keys []string
+	if sessionID != "" {
+		keys = append(keys, sessionID)
+	}
+	if rawID != "" && rawID != sessionID {
+		keys = append(keys, rawID)
+	}
+	var drained []agents.PeerInboxItem
+	for _, k := range keys {
+		q := d.peerInbox[k]
+		if len(q) == 0 {
+			continue
+		}
+		take := min(len(q), 5-len(drained))
+		drained = append(drained, q[:take]...)
+		if take >= len(q) {
+			delete(d.peerInbox, k)
+		} else {
+			d.peerInbox[k] = q[take:]
+		}
+		if len(drained) >= 5 {
+			break
+		}
+	}
+	return drained
+}
+
 func (d *Daemon) handleLocalHook(w http.ResponseWriter, r *http.Request) {
 	var env HookEnvelope
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&env); err != nil {
@@ -350,8 +540,9 @@ func (d *Daemon) handleLocalHook(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 6*time.Second)
 	defer cancel()
 	d.ProcessHook(ctx, env)
+	resp := d.buildHookResponse(env)
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"ok":true}`)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 type hookPhaseResult struct {
@@ -957,12 +1148,18 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	skillHash, catalogHash := d.currentHelloHashes()
 	hello := agents.NodeHello{
-		Device:         d.device,
-		Version:        version.Version,
-		Commit:         version.Commit,
-		DefaultBackend: d.opts.DefaultBackend,
-		Providers:      d.probeProviders(),
+		Device:            d.device,
+		Version:           version.Version,
+		Commit:            version.Commit,
+		DefaultBackend:    d.opts.DefaultBackend,
+		Providers:         d.probeProviders(),
+		Harnesses:         d.detectInstalledHarnesses(),
+		LocalTagFilter:    slices.Clone(d.opts.LocalTagFilter),
+		SkillManifestHash: skillHash,
+		CatalogHash:       catalogHash,
+		ProtocolCaps:      []string{"mcp_gateway", "live_skills", "peer_inbox"},
 	}
 	if err := writeFrame(conn, agents.NodeFrame{Type: "hello", Hello: &hello}); err != nil {
 		return err
@@ -1004,19 +1201,40 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		if json.Unmarshal(raw, &frame) != nil {
 			continue
 		}
-		if frame.Type == "rpc_req" && frame.RPCReq != nil {
-			req := *frame.RPCReq
-			select {
-			case rpcSem <- struct{}{}:
-				connWG.Go(func() {
-					defer func() { <-rpcSem }()
-					d.handleRPC(pingCtx, gen, req)
-				})
-			case <-pingCtx.Done():
-				return pingCtx.Err()
-			}
+		if err := d.dispatchIncomingWSFrame(pingCtx, gen, frame, rpcSem, &connWG); err != nil {
+			return err
 		}
 	}
+}
+
+func (d *Daemon) dispatchIncomingWSFrame(pingCtx context.Context, gen uint64, frame agents.NodeFrame, rpcSem chan struct{}, connWG *sync.WaitGroup) error {
+	switch frame.Type {
+	case "rpc_req":
+		if frame.RPCReq == nil {
+			return nil
+		}
+		req := *frame.RPCReq
+		select {
+		case rpcSem <- struct{}{}:
+			connWG.Go(func() {
+				defer func() { <-rpcSem }()
+				d.handleRPC(pingCtx, gen, req)
+			})
+		case <-pingCtx.Done():
+			return pingCtx.Err()
+		}
+	case "welcome":
+		d.applyWelcome(frame.Welcome)
+	case "skills_delta":
+		d.applySkillsDelta(frame.SkillsDelta)
+	case "catalog_delta":
+		d.applyCatalogDelta(frame.CatalogDelta)
+	case "peers_delta":
+		d.applyPeersDelta(frame.PeersDelta)
+	case "peer_inbox":
+		d.enqueuePeerInbox(frame.PeerInbox)
+	}
+	return nil
 }
 
 func writeFrame(conn *ws.WSConn, frame agents.NodeFrame) error {

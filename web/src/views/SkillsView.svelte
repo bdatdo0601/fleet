@@ -569,6 +569,10 @@
             {#each visibleSkills as sk (sk.name)}
               {@const hasMetaBadges =
                 Boolean(sk.sync_to_fleet) ||
+                Boolean(sk.fleet_delivery) ||
+                Boolean(sk.fleet_tags && sk.fleet_tags.length > 0) ||
+                Boolean(sk.fleet_repos && sk.fleet_repos.length > 0) ||
+                Boolean(sk.local_mcp_servers && sk.local_mcp_servers.length > 0) ||
                 Boolean(sk.source?.source) ||
                 Boolean(sk.files && sk.files.length > 0) ||
                 Boolean(sk.model) ||
@@ -596,6 +600,15 @@
                     {#if sk.sync_to_fleet}
                       <Badge text="sync_to_fleet" variant="ok" />
                     {/if}
+                    {#if sk.fleet_delivery}
+                      <Badge text={`delivery:${sk.fleet_delivery}`} variant="info" />
+                    {/if}
+                    {#each sk.fleet_tags || [] as t (t)}
+                      <Badge text={`tag:${t}`} variant="ok" />
+                    {/each}
+                    {#each sk.fleet_repos || [] as r (r)}
+                      <Badge text={`repo:${r}`} variant="neutral" />
+                    {/each}
                     {#if sk.source?.source}
                       <Badge text={sk.source.source} variant="info" />
                     {/if}
@@ -607,6 +620,9 @@
                     {/if}
                     {#each sk.mcp_servers || [] as m (m)}
                       <Badge text={`mcp:${m}`} variant="info" />
+                    {/each}
+                    {#each sk.local_mcp_servers || [] as lm (lm)}
+                      <Badge text={`local-mcp:${lm}`} variant="warn" />
                     {/each}
                     {#each sk.tags || [] as t (t)}
                       <Badge text={t} variant="neutral" />

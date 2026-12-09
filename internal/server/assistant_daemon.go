@@ -3,6 +3,8 @@ package server
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,10 +14,12 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -28,6 +32,7 @@ const (
 	headerCallerGroup   = "X-Fleet-Caller-Group"
 	headerCallerKind    = "X-Fleet-Caller-Kind"
 	headerCallerProfile = "X-Fleet-Caller-Profile"
+	headerCallerTags    = "X-Fleet-Caller-Tags"
 )
 
 // AssistantDaemonOpts configures the standalone unprivileged assistant daemon (`fleet assistant serve`).
@@ -74,6 +79,17 @@ func callerFromProxyHeaders(r *http.Request) *registry.Device {
 	group := strings.TrimSpace(r.Header.Get(headerCallerGroup))
 	kind := strings.TrimSpace(r.Header.Get(headerCallerKind))
 	profile := strings.TrimSpace(r.Header.Get(headerCallerProfile))
+	var tags []string
+	if rawTags := strings.TrimSpace(r.Header.Get(headerCallerTags)); rawTags != "" {
+		for part := range strings.SplitSeq(rawTags, ",") {
+			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
+				tags = append(tags, t)
+			}
+		}
+		if norm, err := registry.NormalizeDeviceTags(tags); err == nil {
+			tags = norm
+		}
+	}
 	if name == "" && group == "" && kind == "" && profile == "" {
 		// Direct trusted socket connections without forwarded caller identity act as local admin.
 		return &registry.Device{
@@ -81,6 +97,7 @@ func callerFromProxyHeaders(r *http.Request) *registry.Device {
 			Kind:    "lighthouse",
 			Grp:     "admin",
 			Profile: "personal",
+			Tags:    tags,
 		}
 	}
 	return &registry.Device{
@@ -88,6 +105,7 @@ func callerFromProxyHeaders(r *http.Request) *registry.Device {
 		Kind:    kind,
 		Grp:     group,
 		Profile: profile,
+		Tags:    tags,
 	}
 }
 
@@ -97,7 +115,7 @@ func registerAssistantInternalRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /internal/v1/summary", route(true, internalSummaryHandler(eng)))
-	mux.HandleFunc("GET /internal/v1/synced-skills", route(true, internalSyncedSkillsHandler(eng)))
+	mux.HandleFunc("GET /internal/v1/node-bundle", route(true, internalNodeBundleHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/slacker-bindings", route(true, internalSlackerBindingsHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/agent-notify-states", route(true, internalAgentNotifyStatesHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/approvals/{id}", route(true, internalGetApprovalHandler(eng)))
@@ -116,24 +134,196 @@ func internalSummaryHandler(eng *assistant.Engine) func(http.ResponseWriter, *ht
 	}
 }
 
-func internalSyncedSkillsHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		out := []core.SyncedSkill{}
-		if eng != nil {
-			if v, err := eng.Vault(); err == nil {
-				if list, lErr := v.ListSkills(); lErr == nil {
-					for _, meta := range list {
-						if !meta.SyncToFleet {
-							continue
-						}
-						if full, gErr := v.GetSkill(meta.Name); gErr == nil {
-							out = append(out, core.SyncedSkill{Name: full.Name, Content: full.Content})
+type nodeBundlePayload struct {
+	Skills         []agents.SkillBundle      `json:"skills"`
+	Tools          []agents.ToolCatalogEntry `json:"tools"`
+	ExposedServers []string                  `json:"exposed_servers"`
+}
+
+const (
+	maxNodeSkillBundleFiles = 32
+	maxNodeSkillBundleBytes = 1024 * 1024
+)
+
+func parseCSVQuery(raw string) []string {
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if clean := strings.ToLower(strings.TrimSpace(part)); clean != "" && !slices.Contains(out, clean) {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func skillBundleHash(b agents.SkillBundle) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\n", b.Name, b.Description, b.Delivery, b.Content)
+	for _, f := range b.Files {
+		_, _ = fmt.Fprintf(h, "%s\x00%t\x00%s\n", f.Path, f.Executable, f.Content)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func personalBuiltInCatalogTools(eng *assistant.Engine, isPersonal bool) []agents.ToolCatalogEntry {
+	if !isPersonal {
+		return nil
+	}
+	var out []agents.ToolCatalogEntry
+	if eng.PersonalVaultExposed(isPersonal) {
+		out = append(out,
+			agents.ToolCatalogEntry{
+				FullName:    "personal_vault_search",
+				Category:    "personal",
+				Description: "Search Obsidian vaults exposed to personal devices.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string", "description": "Search query terms."},
+						"vault": map[string]any{"type": "string", "description": "Optional vault name ('all', 'agent', or mounted vault name)."},
+						"limit": map[string]any{"type": "integer", "description": "Max results (default 20)."},
+					},
+					"required": []string{"query"},
+				},
+			},
+			agents.ToolCatalogEntry{
+				FullName:    "personal_vault_read",
+				Category:    "personal",
+				Description: "Read one Markdown note from an exposed Obsidian vault.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":  map[string]any{"type": "string", "description": "Relative Markdown note path."},
+						"vault": map[string]any{"type": "string", "description": "Optional vault name (default: 'agent')."},
+					},
+					"required": []string{"path"},
+				},
+			},
+			agents.ToolCatalogEntry{
+				FullName:    "personal_vault_capture",
+				Category:    "personal",
+				Description: "Write or append a note inside an auto-writable directory (e.g. Inbox/ or Daily/) of an exposed Obsidian vault.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":    map[string]any{"type": "string", "description": "Relative Markdown note path inside auto-write directory."},
+						"content": map[string]any{"type": "string", "description": "Markdown content to write or append."},
+						"vault":   map[string]any{"type": "string", "description": "Optional vault name (default: 'agent')."},
+						"append":  map[string]any{"type": "boolean", "description": "Append instead of overwriting (default false)."},
+					},
+					"required": []string{"path", "content"},
+				},
+			},
+		)
+	}
+	out = append(out, agents.ToolCatalogEntry{
+		FullName:    "personal_user_location",
+		Category:    "personal",
+		Description: "Get the user's opt-in approximate current location, city/region, timezone, local time, and configured home airports.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	})
+	return out
+}
+
+func internalNodeBundleHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		tags := parseCSVQuery(q.Get("tags"))
+		isPersonal := strings.EqualFold(strings.TrimSpace(q.Get("personal")), "true") || q.Get("personal") == "1"
+
+		out := nodeBundlePayload{
+			Skills:         []agents.SkillBundle{},
+			Tools:          []agents.ToolCatalogEntry{},
+			ExposedServers: []string{},
+		}
+		if eng == nil {
+			writeJSON(w, http.StatusOK, out)
+			return nil
+		}
+
+		exposedSet := eng.ExposedMCPServerNames(tags, isPersonal)
+		for srvName := range exposedSet {
+			out.ExposedServers = append(out.ExposedServers, srvName)
+		}
+		slices.Sort(out.ExposedServers)
+
+		cfgByName := make(map[string]assistant.MCPServerConfig)
+		for _, srv := range eng.Config().MCPServers {
+			cfgByName[strings.ToLower(srv.Name)] = srv
+		}
+
+		if v, err := eng.Vault(); err == nil {
+			if list, lErr := v.ListSkills(); lErr == nil {
+				for _, meta := range list {
+					matched, delivery := assistant.MatchSkillForNode(meta, tags)
+					if !matched {
+						continue
+					}
+					full, gErr := v.GetSkill(meta.Name)
+					if gErr != nil {
+						continue
+					}
+					var missing []string
+					for _, reqSrv := range full.MCPServers {
+						if !exposedSet[strings.ToLower(reqSrv)] {
+							missing = append(missing, reqSrv)
 						}
 					}
+					bundle := agents.SkillBundle{
+						Name:            full.Name,
+						Description:     full.Description,
+						Delivery:        delivery,
+						Repos:           full.FleetRepos,
+						MCPServers:      full.MCPServers,
+						LocalMCPServers: full.LocalMCPServers,
+						MissingMCPs:     missing,
+						Content:         full.Content,
+					}
+					totalBytes := len(full.Content)
+					for _, rel := range full.Files {
+						if len(bundle.Files)+1 >= maxNodeSkillBundleFiles {
+							break
+						}
+						txt, fErr := v.ReadSkillFile(full.Name, rel)
+						if fErr != nil || totalBytes+len(txt) > maxNodeSkillBundleBytes {
+							continue
+						}
+						totalBytes += len(txt)
+						execFlag := strings.HasPrefix(rel, "scripts/")
+						if !execFlag {
+							if _, fullPath, pErr := v.ResolveRel("_skills/" + full.Name + "/" + rel); pErr == nil {
+								if fi, sErr := os.Stat(fullPath); sErr == nil && fi.Mode().Perm()&0o111 != 0 {
+									execFlag = true
+								}
+							}
+						}
+						bundle.Files = append(bundle.Files, agents.SkillBundleFile{
+							Path:       rel,
+							Content:    txt,
+							Executable: execFlag,
+						})
+					}
+					bundle.SHA256 = skillBundleHash(bundle)
+					out.Skills = append(out.Skills, bundle)
 				}
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"skills": out})
+
+		extTools := eng.ListFleetMCPTools(r.Context(), tags, isPersonal)
+		for _, t := range extTools {
+			srvCfg := cfgByName[strings.ToLower(t.ServerName)]
+			out.Tools = append(out.Tools, agents.ToolCatalogEntry{
+				FullName:        t.FullName,
+				ServerName:      t.ServerName,
+				Category:        "mcp",
+				Description:     t.Description,
+				InputSchema:     t.InputSchema,
+				RequireApproval: t.RequireApproval,
+				Repos:           srvCfg.FleetRepos,
+				Tags:            srvCfg.FleetTags,
+			})
+		}
+		out.Tools = append(out.Tools, personalBuiltInCatalogTools(eng, isPersonal)...)
+		writeJSON(w, http.StatusOK, out)
 		return nil
 	}
 }

@@ -67,6 +67,7 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 		}
 		return "/usr/bin/op", true, "test-service-account", nil
 	}
+	var bridge *AssistantBridge
 	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
 		Fleet:         f,
 		SocketPath:    rpcSock,
@@ -75,7 +76,12 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 		Signer:        signer,
 		OwnerHome:     tmp,
 		AssistantUser: paths.DefaultAssistantUser,
-		OPCheckFn:     checkOP,
+		OnCatalogChanged: func() {
+			if bridge != nil {
+				pushAllOnlineNodes(context.Background(), f, bridge.NodeBundle)
+			}
+		},
+		OPCheckFn: checkOP,
 		OPVaultsFn: func(_ context.Context, _ string) ([]assistant.OPVaultMeta, error) {
 			return nil, nil
 		},
@@ -134,7 +140,7 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 		_ = asstHTTP.Shutdown(shutCtx)
 	})
 
-	bridge := NewAssistantBridge(AssistantBridgeOpts{
+	bridge = NewAssistantBridge(AssistantBridgeOpts{
 		SocketPath:    asstSock,
 		Fleet:         f,
 		Signer:        signer,
@@ -145,12 +151,6 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 	})
 	f.OnAgentProgress = func(s agents.Session) { bridge.PublishProgress(s) }
 	f.OnAgentAttention = func(source, id, state string) { bridge.PublishAttention(source, id, state) }
-	f.SyncedSkillsProvider = func() []core.SyncedSkill {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		skills, _ := bridge.SyncedSkills(ctx)
-		return skills
-	}
 	return eng, bridge, rpcSrv
 }
 
@@ -1097,7 +1097,7 @@ func TestNodeWSPreHelloCapAndTimeout(t *testing.T) {
 	f, _, _ := setupTestServer(t)
 	mux := http.NewServeMux()
 	route := makeAuthRoute(f, true)
-	registerNodeWSRouteWithLimits(mux, f, route, 2, 100*time.Millisecond)
+	registerNodeWSRouteWithBundle(mux, f, nil, route, 2, 100*time.Millisecond)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 

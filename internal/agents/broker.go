@@ -23,6 +23,17 @@ type connectedNode struct {
 	conn      NodeConn
 	hello     NodeHello
 	connected time.Time
+	writeMu   sync.Mutex
+}
+
+func (n *connectedNode) writeFrame(frame NodeFrame) error {
+	b, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
+	return n.conn.WriteText(b)
 }
 
 type pendingRPC struct {
@@ -151,6 +162,46 @@ func (b *NodeBroker) NodeProviders(device string) ([]ProviderProfile, bool) {
 	return slices.Clone(cur.hello.Providers), true
 }
 
+// NodeHelloFor returns the latest NodeHello advertised by device if currently online.
+func (b *NodeBroker) NodeHelloFor(device string) (NodeHello, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.nodes[device]
+	if cur == nil {
+		return NodeHello{}, false
+	}
+	return cur.hello, true
+}
+
+// SendFrame writes an asynchronous server push frame to device if currently connected.
+func (b *NodeBroker) SendFrame(device string, frame NodeFrame) error {
+	b.mu.Lock()
+	node := b.nodes[device]
+	b.mu.Unlock()
+	if node == nil {
+		return &CapabilityError{
+			Code:   ErrCodeDeviceOffline,
+			Status: http.StatusServiceUnavailable,
+			Device: device,
+			Reason: fmt.Sprintf("node %q is offline", device),
+		}
+	}
+	return node.writeFrame(frame)
+}
+
+// BroadcastFrame writes an asynchronous server push frame to all currently connected nodes.
+func (b *NodeBroker) BroadcastFrame(frame NodeFrame) {
+	b.mu.Lock()
+	nodes := make([]*connectedNode, 0, len(b.nodes))
+	for _, n := range b.nodes {
+		nodes = append(nodes, n)
+	}
+	b.mu.Unlock()
+	for _, n := range nodes {
+		_ = n.writeFrame(frame)
+	}
+}
+
 // HandleRPCResponse delivers an incoming node RPC reply to its waiting Call.
 func (b *NodeBroker) HandleRPCResponse(resp RPCResponse) {
 	if resp.ID == "" {
@@ -208,18 +259,14 @@ func (b *NodeBroker) Call(ctx context.Context, device, method string, params, ou
 		}
 		rawParams = data
 	}
-	frameBytes, err := json.Marshal(NodeFrame{
+	if err := node.writeFrame(NodeFrame{
 		Type: "rpc_req",
 		RPCReq: &RPCRequest{
 			ID:     reqID,
 			Method: method,
 			Params: rawParams,
 		},
-	})
-	if err != nil {
-		return err
-	}
-	if err := conn.WriteText(frameBytes); err != nil {
+	}); err != nil {
 		return &CapabilityError{
 			Code:       ErrCodeDeviceOffline,
 			Status:     http.StatusServiceUnavailable,

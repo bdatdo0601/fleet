@@ -5,6 +5,7 @@
   import ApproveMobileModal from "../components/devices/ApproveMobileModal.svelte";
   import DeviceConfigModal from "../components/devices/DeviceConfigModal.svelte";
   import SetGroupModal from "../components/devices/SetGroupModal.svelte";
+  import SetTagsModal from "../components/devices/SetTagsModal.svelte";
   import Section from "../components/Section.svelte";
   import {
     type DeviceRecord,
@@ -116,6 +117,10 @@
 
   function openSetGroup(dev: DeviceRecord) {
     appStore.openModal(`Group / Renew: ${dev.name}`, SetGroupModal, { dev, onDone: doRefresh });
+  }
+
+  function openSetTags(dev: DeviceRecord) {
+    appStore.openModal(`Node Tags: ${dev.name}`, SetTagsModal, { dev, onDone: doRefresh });
   }
 
   async function openDeviceConfig(name: string) {
@@ -261,6 +266,9 @@
                       text={d.profile || "personal"}
                       variant={d.profile === "work" ? "warn" : "ok"}
                     />
+                    {#each d.tags || [] as tag (tag)}
+                      <Badge text={`#${tag}`} variant="neutral" />
+                    {/each}
                   </div>
                 </td>
 
@@ -299,6 +307,11 @@
                       >
                         Config
                       </button>
+                      {#if !revoked}
+                        <button type="button" class="btn btn-sm" onclick={() => openSetTags(d)}>
+                          Tags
+                        </button>
+                      {/if}
                     {/if}
                     {#if canMutate}
                       <button

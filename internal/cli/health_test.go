@@ -6,19 +6,17 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
-	"github.com/bdatdo0601/fleet/internal/mcpinstall"
 )
 
 func baseHealthyDeps() deviceHealthDeps {
 	return deviceHealthDeps{
-		PlistExists:         func(string) bool { return true },
-		UserAgentLoaded:     func(string) bool { return true },
-		StartUserAgent:      func(string) error { return nil },
-		ProbeSocket:         func(string) (bool, error) { return true, nil },
-		FindStaleMCPServers: func(string) []mcpinstall.StaleMCPServer { return nil },
-		ProbeProviders:      agents.DefaultProviderProfiles,
-		FindAgentAPIBinary:  func() string { return "/usr/local/bin/agentapi" },
-		Sleep:               func(time.Duration) {},
+		PlistExists:        func(string) bool { return true },
+		UserAgentLoaded:    func(string) bool { return true },
+		StartUserAgent:     func(string) error { return nil },
+		ProbeSocket:        func(string) (bool, error) { return true, nil },
+		ProbeProviders:     agents.DefaultProviderProfiles,
+		FindAgentAPIBinary: func() string { return "/usr/local/bin/agentapi" },
+		Sleep:              func(time.Duration) {},
 	}
 }
 
@@ -94,18 +92,15 @@ func TestCheckLocalDeviceHealthWaitsAfterJustRestarted(t *testing.T) {
 	}
 }
 
-func TestCheckLocalDeviceHealthDisconnectedAndStaleMCP(t *testing.T) {
+func TestCheckLocalDeviceHealthDisconnected(t *testing.T) {
 	deps := baseHealthyDeps()
 	deps.ProbeSocket = func(string) (bool, error) { return false, nil }
-	deps.FindStaleMCPServers = func(string) []mcpinstall.StaleMCPServer {
-		return []mcpinstall.StaleMCPServer{{PID: 4242, Harness: "claude", Reason: "older binary"}}
-	}
 
 	rep := checkLocalDeviceHealth(deviceHealthOpts{Device: "laptop", AutoRepair: true}, deps)
-	if rep.Status != "degraded" || len(rep.Issues) != 2 {
-		t.Fatalf("expected degraded with 2 issues, got %+v", rep)
+	if rep.Status != "degraded" || len(rep.Issues) != 1 {
+		t.Fatalf("expected degraded with 1 issue, got %+v", rep)
 	}
-	if rep.Issues[0].Code != "node_disconnected" || rep.Issues[1].Code != "stale_mcp_server" {
+	if rep.Issues[0].Code != "node_disconnected" {
 		t.Fatalf("unexpected issue codes: %+v", rep.Issues)
 	}
 }

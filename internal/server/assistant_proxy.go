@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -107,11 +108,15 @@ func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
 			pr.Out.Header.Del(headerCallerGroup)
 			pr.Out.Header.Del(headerCallerKind)
 			pr.Out.Header.Del(headerCallerProfile)
+			pr.Out.Header.Del(headerCallerTags)
 			if caller, _ := pr.In.Context().Value(callerContextKey{}).(*registry.Device); caller != nil {
 				pr.Out.Header.Set(headerCallerName, caller.Name)
 				pr.Out.Header.Set(headerCallerGroup, caller.Grp)
 				pr.Out.Header.Set(headerCallerKind, caller.Kind)
 				pr.Out.Header.Set(headerCallerProfile, caller.Profile)
+				if len(caller.Tags) > 0 {
+					pr.Out.Header.Set(headerCallerTags, strings.Join(caller.Tags, ","))
+				}
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -306,15 +311,29 @@ func (b *AssistantBridge) Summary(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
-// SyncedSkills fetches vault skills marked sync_to_fleet from assistant.sock.
-func (b *AssistantBridge) SyncedSkills(ctx context.Context) ([]core.SyncedSkill, error) {
-	var out struct {
-		Skills []core.SyncedSkill `json:"skills"`
+// NodeBundleResult holds the tag-filtered skill bundles and MCP tool catalog returned by assistant.sock.
+type NodeBundleResult struct {
+	Skills         []agents.SkillBundle      `json:"skills"`
+	Tools          []agents.ToolCatalogEntry `json:"tools"`
+	ExposedServers []string                  `json:"exposed_servers"`
+}
+
+// NodeBundle fetches tag-filtered skill bundles and MCP tool catalog from assistant.sock.
+func (b *AssistantBridge) NodeBundle(ctx context.Context, tags []string, isPersonal bool) (NodeBundleResult, error) {
+	q := url.Values{}
+	if len(tags) > 0 {
+		q.Set("tags", strings.Join(tags, ","))
 	}
-	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/synced-skills", nil, &out); err != nil {
-		return nil, err
+	if isPersonal {
+		q.Set("personal", "true")
+	} else {
+		q.Set("personal", "false")
 	}
-	return out.Skills, nil
+	var out NodeBundleResult
+	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/node-bundle?"+q.Encode(), nil, &out); err != nil {
+		return NodeBundleResult{}, err
+	}
+	return out, nil
 }
 
 // ActiveSlackBindings fetches ongoing Slack topic bindings from assistant.sock.
@@ -413,6 +432,7 @@ func registerAssistantProxyRoutes(
 	}))
 	mux.HandleFunc("GET /v1/style-guide", route(false, bridge.ProxyHTTP))
 	mux.HandleFunc("PUT /v1/style-guide", proxyAdmin)
+	mux.HandleFunc("/v1/fleet/mcp/", route(false, bridge.ProxyHTTP))
 	mux.HandleFunc("/v1/personal/", route(false, bridge.ProxyHTTP))
 
 	// Owner-handled credential and HITL ticket-minting overrides.

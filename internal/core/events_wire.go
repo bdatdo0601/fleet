@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -14,15 +15,15 @@ func (f *Fleet) wireEvents() {
 	if f.Agents != nil && f.Broker != nil {
 		f.Agents.SetOnlineDevicesFn(f.Broker.OnlineDevices)
 	}
-	if f.Events == nil {
-		return
-	}
 	if f.Agents != nil {
 		f.Agents.SetOnTransition(f.publishAgentTransition)
 		f.Agents.SetOnProgress(f.publishAgentProgress)
-		f.Agents.SetOnWatchTriggered(f.publishAssistantWatch)
+		f.Agents.SetOnWatchTriggered(f.handleWatchTriggered)
 		f.Agents.SetOnUsage(f.publishUsageThreshold)
 		f.Agents.SetOnHealth(f.publishDeviceHealth)
+	}
+	if f.Events == nil {
+		return
 	}
 	if f.Curator != nil {
 		f.Curator.SetOnEvent(f.publishCuratorEvent)
@@ -62,6 +63,12 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 	if !ev.StateChanged {
 		return
 	}
+	if f.Broker != nil && f.Agents != nil {
+		f.Broker.BroadcastFrame(agents.NodeFrame{
+			Type:       "peers_delta",
+			PeersDelta: &agents.NodePeersDelta{Peers: f.Agents.PeerSummaries()},
+		})
+	}
 	if f.OnAgentAttention != nil {
 		f.OnAgentAttention("agent", ev.SessionID, ev.NewState)
 	}
@@ -93,6 +100,44 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 		Title:     fmt.Sprintf("Agent %s: %s", label, ev.NewState),
 		Summary:   summary,
 		Payload:   payload,
+	})
+}
+
+func (f *Fleet) handleWatchTriggered(w agents.Watch, ev agents.StateTransition) {
+	if w.WatcherDevice == agents.AssistantDevice {
+		f.publishAssistantWatch(w, ev)
+		return
+	}
+	go f.deliverPeerWatch(w, ev)
+}
+
+func (f *Fleet) deliverPeerWatch(w agents.Watch, ev agents.StateTransition) {
+	label := cmp.Or(ev.Name, ev.SessionID)
+	title := fmt.Sprintf("Watched peer %s: %s", label, ev.NewState)
+	body := fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s.", ev.Harness, label, ev.SessionID, ev.Device, ev.NewState)
+	if ev.Summary != "" {
+		body += "\nSummary: " + ev.Summary
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	fu, err := f.FollowUpSession(ctx, InternalAdminCaller(), ev.SessionID, w.WatcherSession, body, agents.FollowUpWakeIdle)
+	if err == nil && fu.Accepted {
+		return
+	}
+	if f.Broker == nil || strings.TrimSpace(w.WatcherDevice) == "" {
+		return
+	}
+	_ = f.Broker.SendFrame(w.WatcherDevice, agents.NodeFrame{
+		Type: "peer_inbox",
+		PeerInbox: &agents.PeerInboxItem{
+			ID:            fmt.Sprintf("watch-%s-%d", w.ID, time.Now().UTC().UnixNano()),
+			From:          ev.SessionID,
+			TargetSession: w.WatcherSession,
+			Kind:          "watch",
+			Title:         title,
+			Body:          body,
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		},
 	})
 }
 

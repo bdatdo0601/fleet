@@ -8,7 +8,11 @@
 name: my-skill
 description: Short 1-line summary for progressive skill discovery
 tags: [assistant]
+# fleet_tags: [laptop]
+# fleet_delivery: mcp
+# fleet_repos: [fleet]
 # mcp_servers: [my-mcp]
+# local_mcp_servers: [chrome]
 ---
 
 # Instructions

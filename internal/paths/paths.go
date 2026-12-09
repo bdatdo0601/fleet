@@ -357,6 +357,31 @@ func NodeSocketPath() string {
 	return filepath.Join(CacheDir(), "node.sock")
 }
 
+// CanonicalSkillsDir returns the single local canonical directory for Fleet-managed skill bundles.
+func CanonicalSkillsDir(home string) string {
+	if strings.TrimSpace(home) == "" {
+		home = homeDir()
+	}
+	return filepath.Join(home, ".local", "share", "fleet", "skills")
+}
+
+// HarnessSkillDir returns the skill folder for one agent harness under home.
+func HarnessSkillDir(home, harness string) string {
+	if strings.TrimSpace(home) == "" {
+		home = homeDir()
+	}
+	switch harness {
+	case "claude":
+		return filepath.Join(home, ".claude", "skills")
+	case "codex":
+		return filepath.Join(home, ".codex", "skills")
+	case "antigravity":
+		return filepath.Join(home, ".gemini", "config", "skills")
+	default:
+		return ""
+	}
+}
+
 // ObsidianSyncLabelFor returns the LaunchAgent label for the primary ("agent") or a named extra vault.
 func ObsidianSyncLabelFor(name string) string {
 	clean := strings.ToLower(strings.TrimSpace(name))

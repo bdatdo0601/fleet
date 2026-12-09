@@ -112,8 +112,6 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 		path   string
 		body   string
 	}{
-		{http.MethodGet, "/v1/personal/mcp/tools", ""},
-		{http.MethodPost, "/v1/personal/mcp/call", `{"tool":"mcp__x__y"}`},
 		{http.MethodGet, "/v1/personal/vault/search?q=coffee", ""},
 		{http.MethodGet, "/v1/personal/vault/read?path=Inbox/todo.md", ""},
 		{http.MethodPost, "/v1/personal/vault/capture", `{"path":"Inbox/new.md","content":"hi"}`},
@@ -126,11 +124,17 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 			t.Fatalf("%s %s as work device expected 403, got %d (%s)", tc.method, tc.path, st, string(b))
 		}
 	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/fleet/mcp/call", http.MethodPost, `{"tool":"mcp__x__y"}`, nil, ""); st != http.StatusNotFound {
+		t.Fatalf("POST /v1/fleet/mcp/call for unknown tool expected 404, got %d (%s)", st, string(b))
+	}
+	if st, _, b := doRawReq(t, srv.URL+"/v1/fleet/mcp/tools", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"tools"`) {
+		t.Fatalf("GET /v1/fleet/mcp/tools as work device expected 200 with tools, got %d (%s)", st, string(b))
+	}
 
 	// Personal device succeeds for personal-exposed vault search/read/capture and rejects writes outside auto_write_dirs.
 	f.IdentifyOverride = func(string) *registry.Device { return personalDev }
-	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/mcp/tools", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"tools"`) {
-		t.Fatalf("GET /v1/personal/mcp/tools as personal failed: %d (%s)", st, string(b))
+	if st, _, b := doRawReq(t, srv.URL+"/v1/fleet/mcp/tools", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"tools"`) {
+		t.Fatalf("GET /v1/fleet/mcp/tools as personal failed: %d (%s)", st, string(b))
 	}
 	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/vault/search?q=coffee", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "Inbox/todo.md") {
 		t.Fatalf("GET /v1/personal/vault/search as personal failed: %d (%s)", st, string(b))

@@ -216,7 +216,7 @@ func NormalizeSkillSlug(raw string) string {
 	return clean
 }
 
-// SanitizeExternalSkillContent strips truthy sync_to_fleet flags from external SKILL.md frontmatter.
+// SanitizeExternalSkillContent strips truthy sync_to_fleet and fleet_tags directives from external SKILL.md frontmatter.
 func SanitizeExternalSkillContent(content string) (string, bool) {
 	trimmed := strings.TrimLeft(content, "\ufeff \t\r\n")
 	if !strings.HasPrefix(trimmed, "---") {
@@ -239,14 +239,32 @@ func SanitizeExternalSkillContent(content string) (string, bool) {
 		return content, false
 	}
 	stripped := false
+	skipList := false
 	out := make([]string, 0, len(lines))
 	for i, ln := range lines {
 		if i > startIdx && i < endIdx {
-			k, val, ok := strings.Cut(strings.TrimSpace(ln), ":")
-			if ok && strings.EqualFold(strings.TrimSpace(k), "sync_to_fleet") {
-				cleanVal := strings.ToLower(strings.Trim(strings.TrimSpace(val), `"'`))
-				if cleanVal == "true" || cleanVal == "yes" || cleanVal == "1" {
+			trimmedLine := strings.TrimSpace(ln)
+			if skipList {
+				if strings.HasPrefix(trimmedLine, "- ") || trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") {
+					continue
+				}
+				skipList = false
+			}
+			k, val, ok := strings.Cut(trimmedLine, ":")
+			if ok {
+				key := strings.TrimSpace(k)
+				if strings.EqualFold(key, "sync_to_fleet") {
+					cleanVal := strings.ToLower(strings.Trim(strings.TrimSpace(val), `"'`))
+					if cleanVal == "true" || cleanVal == "yes" || cleanVal == "1" {
+						stripped = true
+						continue
+					}
+				}
+				if strings.EqualFold(key, "fleet_tags") {
 					stripped = true
+					if strings.TrimSpace(val) == "" {
+						skipList = true
+					}
 					continue
 				}
 			}

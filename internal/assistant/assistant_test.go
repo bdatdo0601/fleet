@@ -2722,18 +2722,18 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatalf("expected suppressed repeat event recorded in Digest")
 	}
 
-	// 4. Personal proxy exposure checks: personal_srv tools listed, secret_srv excluded, vault assistant_only rejected.
-	pTools := eng.ListPersonalMCPTools(t.Context())
+	// 4. Fleet MCP exposure checks: personal_srv tools listed for personal nodes, secret_srv excluded, vault assistant_only rejected.
+	pTools := eng.ListFleetMCPTools(t.Context(), nil, true)
 	for _, pt := range pTools {
 		if pt.ServerName == "secret_srv" {
-			t.Fatalf("assistant_only server leaked into ListPersonalMCPTools: %+v", pt)
+			t.Fatalf("assistant_only server leaked into ListFleetMCPTools: %+v", pt)
 		}
 	}
-	if _, err := eng.CallPersonalMCPTool(t.Context(), "laptop", "mcp__secret_srv__echo_secret", nil); err == nil {
-		t.Fatalf("expected CallPersonalMCPTool to reject assistant_only server")
+	if _, err := eng.CallFleetMCPTool(t.Context(), "laptop", nil, true, "mcp__secret_srv__echo_secret", nil); err == nil {
+		t.Fatalf("expected CallFleetMCPTool to reject assistant_only server")
 	}
 	if len(pTools) > 0 {
-		aprRes, err := eng.CallPersonalMCPTool(t.Context(), "laptop", pTools[0].FullName, map[string]any{"msg": "hi"})
+		aprRes, err := eng.CallFleetMCPTool(t.Context(), "laptop", nil, true, pTools[0].FullName, map[string]any{"msg": "hi"})
 		if err != nil {
 			t.Fatalf("expected personal_srv approval queue, got %v", err)
 		}

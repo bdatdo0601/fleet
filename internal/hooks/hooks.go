@@ -56,10 +56,9 @@ func sessionStartMessage(sessionID, sessionName string) string {
 		idLabel = fmt.Sprintf("`%s` (name `%s`)", sessionID, sessionName)
 	}
 	return fmt.Sprintf(
-		"Fleet session: %s. Managed by `fleet node` (ACP-shaped collector & capability-aware control plane). "+
-			"Use the `fleet-agents`, `fleet-memory`, or `fleet-slack` skills (pass `--session %s` to `fleet` CLI). "+
-			"Push milestone progress (plan ready, PR opened/merged, blocker) via `fleet agents note %s \"...\"`, "+
-			"or hand off back to the always-on assistant for the next step via `fleet agents handoff --session %s \"...\"` (or MCP `fleet_handoff`).",
+		"Fleet session: %s. Managed by `fleet node` with native MCP tools (`fleet_peers`, `fleet_message`, `fleet_watch`, `fleet_spawn`, `fleet_skill`, `fleet_tools_search`, `fleet_tool_call`) and `fleet` CLI (`--session %s`). "+
+			"Push milestone progress via `fleet_message(action=\"note\")` or `fleet agents note %s \"...\"`, "+
+			"and hand off to the assistant via `fleet_message(action=\"handoff\")` or `fleet agents handoff --session %s \"...\"`.",
 		idLabel, sessionID, sessionID, sessionID,
 	)
 }
@@ -344,11 +343,11 @@ func parseHookInput(harness string, stdin io.Reader) (in hookInput, event, rawID
 	return in, in.SnakeEvent, cmp.Or(in.SessionID, fmt.Sprintf("pid-%d", pid)), cmp.Or(in.CWD, cwdDefault), in.SnakeTranscriptPath
 }
 
-func pushToLocalNode(sockPath string, env node.HookEnvelope) error {
+func pushToLocalNode(sockPath string, env node.HookEnvelope) node.HookResponse {
 	sp := cmp.Or(strings.TrimSpace(sockPath), paths.NodeSocketPath())
 	body, err := json.Marshal(env)
 	if err != nil {
-		return err
+		return node.HookResponse{}
 	}
 	hc := &http.Client{
 		Timeout: 3 * time.Second,
@@ -361,15 +360,53 @@ func pushToLocalNode(sockPath string, env node.HookEnvelope) error {
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://node/hook", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return node.HookResponse{}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(req)
 	if err != nil {
-		return err
+		return node.HookResponse{}
 	}
-	_ = resp.Body.Close()
-	return nil
+	defer func() { _ = resp.Body.Close() }()
+	var out node.HookResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
+	return out
+}
+
+func formatPeerRoster(peers []agents.PeerSummary) string {
+	if len(peers) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[Active Fleet Peers]\n")
+	for _, p := range peers {
+		label := cmp.Or(p.Name, p.SessionID)
+		repo := cmp.Or(p.Repo, "-")
+		follow := "note-only"
+		if p.CanFollowUp {
+			follow = "follow-up ok"
+		}
+		fmt.Fprintf(&b, "- `%s` (%s/%s, repo=%s, state=%s, %s)\n", p.SessionID, p.Harness, p.Device, repo, p.State, follow)
+		if p.Name != "" && p.Name != p.SessionID {
+			fmt.Fprintf(&b, "  handle: `%s`\n", p.Name)
+		}
+		_ = label
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatPeerInbox(items []agents.PeerInboxItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[Fleet Peer Updates]\n")
+	for _, it := range items {
+		head := cmp.Or(it.Title, it.Kind)
+		from := cmp.Or(it.From, "fleet")
+		fmt.Fprintf(&b, "- [%s from %s] %s\n", head, from, it.Body)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func fetchSessionMemoryContext(apiURL, memRepo string) string {
@@ -390,10 +427,16 @@ func fetchSessionMemoryContext(apiURL, memRepo string) string {
 	return memory.LoadContextCache(paths.CacheDir(), memRepo)
 }
 
-func formatHookOutput(harness, event, sessionID, sessionName, memoryContext string) map[string]any {
+func formatHookOutput(harness, event, sessionID, sessionName, peerRoster, peerInbox, memoryContext string) map[string]any {
 	var parts []string
 	if event == "SessionStart" && sessionID != "" {
 		parts = append(parts, sessionStartMessage(sessionID, sessionName))
+	}
+	if event == "SessionStart" && peerRoster != "" {
+		parts = append(parts, peerRoster)
+	}
+	if (event == "SessionStart" || event == "PreInvocation" || event == "UserPromptSubmit") && peerInbox != "" {
+		parts = append(parts, peerInbox)
 	}
 	if event == "SessionStart" && memoryContext != "" {
 		parts = append(parts, memoryContext)
@@ -412,7 +455,7 @@ func formatHookOutput(harness, event, sessionID, sessionName, memoryContext stri
 			return map[string]any{}
 		}
 	}
-	if event == "SessionStart" && joined != "" {
+	if (event == "SessionStart" || event == "UserPromptSubmit") && joined != "" {
 		return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": event, "additionalContext": joined}}
 	}
 	return map[string]any{}
@@ -469,7 +512,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		suppressed = suppressed || isSuppressedHookSession(harness, rawID, pidVal, &in)
 	}
 	if suppressed {
-		output := formatHookOutput(harness, event, "", "", "")
+		output := formatHookOutput(harness, event, "", "", "", "", "")
 		b, _ := json.Marshal(output)
 		_, _ = stdout.Write(append(b, '\n'))
 		return 0, nil
@@ -516,7 +559,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 
 	backend, rexSess, rexBlk, tmuxPane := detectHookBackend(harness)
 	agyLSAddr, agyCSRFToken := hookAgyLSEnv(harness)
-	_ = pushToLocalNode("", node.HookEnvelope{
+	hookResp := pushToLocalNode("", node.HookEnvelope{
 		Harness:              harness,
 		Backend:              backend,
 		Event:                event,
@@ -545,14 +588,21 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	if n, err := client.LoadNode(); err == nil && strings.TrimSpace(n.Name) != "" {
 		devName = strings.TrimSpace(n.Name)
 	}
-	sessionID, _, _ := agents.MakeSessionID(devName, harness, rawID)
+	return emitFormattedHookOutput(stdout, harness, event, devName, rawID, cwd, sessName, apiURL, hookResp)
+}
+
+func emitFormattedHookOutput(stdout io.Writer, harness, event, devName, rawID, cwd, sessName, apiURL string, hookResp node.HookResponse) (int, error) {
+	sessionID := hookResp.SessionID
+	if sessionID == "" {
+		sessionID, _, _ = agents.MakeSessionID(devName, harness, rawID)
+	}
 
 	memCtx := ""
 	if event == "SessionStart" {
 		memCtx = fetchSessionMemoryContext(apiURL, memory.CanonicalRepo(cwd))
 	}
 
-	output := formatHookOutput(harness, event, sessionID, sessName, memCtx)
+	output := formatHookOutput(harness, event, sessionID, sessName, formatPeerRoster(hookResp.PeerRoster), formatPeerInbox(hookResp.Inbox), memCtx)
 	b, _ := json.Marshal(output)
 	_, _ = stdout.Write(append(b, '\n'))
 	return 0, nil
