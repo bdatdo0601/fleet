@@ -124,4 +124,8 @@ func TestPluginUpdateAndSyncHelper(t *testing.T) {
 	if strings.Contains(outBuf.String(), "warning") {
 		t.Fatalf("unexpected warning from syncInstalledPlugins for local plugin: %s", outBuf.String())
 	}
+
+	if code, helpOut, _ := runPluginCLI([]string{"plugin", "--help"}); code != 0 || !strings.Contains(helpOut, "pocket-id") {
+		t.Fatalf("expected pocket-id in plugin help, got code=%d out=%q", code, helpOut)
+	}
 }

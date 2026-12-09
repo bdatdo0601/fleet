@@ -549,6 +549,12 @@ func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFe
 	if err != nil {
 		return UpdateResult{Name: name, Err: err}, err
 	}
+	if bName, bTag, isBuiltin := ParseBuiltinRef(inst.Manifest.Source); isBuiltin && bName != "" {
+		if bTag != "" {
+			return UpdateResult{Name: inst.Manifest.Name, Plugin: inst, OldTag: bTag, NewTag: bTag}, nil
+		}
+		return updateBuiltinPlugin(ctx, stateDir, inst, fetcher)
+	}
 	repo, pinnedTag, ok := ParseSourceRef(inst.Manifest.Source)
 	if !ok {
 		return UpdateResult{Name: inst.Manifest.Name, Plugin: inst}, nil

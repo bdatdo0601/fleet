@@ -177,8 +177,10 @@ func ValidateManifest(m Manifest) error {
 		return errors.New("plugin version is required")
 	}
 	if src := strings.TrimSpace(m.Source); src != "" {
-		if _, _, ok := ParseSourceRef(src); !ok {
-			return fmt.Errorf("invalid plugin source %q (expected github:<owner>/<repo>)", m.Source)
+		_, _, okGH := ParseSourceRef(src)
+		_, _, okBuiltin := ParseBuiltinRef(src)
+		if !okGH && !okBuiltin {
+			return fmt.Errorf("invalid plugin source %q (expected github:<owner>/<repo> or builtin:<name>)", m.Source)
 		}
 	}
 	if err := validateServiceConfig(m.Service); err != nil {

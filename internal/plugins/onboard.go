@@ -423,9 +423,18 @@ func ResolveServiceEnv(ctx context.Context, stateDir string, inst InstalledPlugi
 			envMap[k] = v
 		}
 	}
+	dataDir := filepath.Join(homeDir, ".local", "share", inst.Manifest.Name)
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("prepare plugin data dir %s: %w", dataDir, err)
+	}
 	if inst.Manifest.Service != nil {
 		for k, v := range inst.Manifest.Service.Env {
 			envMap[k] = expandServiceTemplate(v, inst.Dir, homeDir, inst.Manifest.Name)
+		}
+		if uploadPath := strings.TrimSpace(envMap["UPLOAD_PATH"]); uploadPath != "" {
+			if err := os.MkdirAll(uploadPath, 0o700); err != nil {
+				return nil, fmt.Errorf("prepare plugin upload dir %s: %w", uploadPath, err)
+			}
 		}
 	}
 
