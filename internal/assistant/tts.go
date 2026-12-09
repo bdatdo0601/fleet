@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const ttsHTTPTimeout = 45 * time.Second
@@ -344,17 +346,52 @@ func (e *Engine) StreamSpeech(ctx context.Context, req TTSRequest, dst io.Writer
 	if synth == nil {
 		synth = NewDefaultAudioSynthesizer()
 	}
+	cfg := e.Config().TTS
+	norm := normalizeTTSConfig(cfg)
+	started := time.Now()
+	var usedProvider string
+	wrappedHeaders := func(contentType, provider string) {
+		usedProvider = provider
+		if onHeaders != nil {
+			onHeaders(contentType, provider)
+		}
+	}
+	var err error
 	if streaming, ok := synth.(StreamingAudioSynthesizer); ok {
-		return streaming.SynthesizeStream(ctx, e.Config().TTS, req, dst, onHeaders)
+		err = streaming.SynthesizeStream(ctx, cfg, req, dst, wrappedHeaders)
+	} else {
+		var audio TTSAudio
+		audio, err = synth.Synthesize(ctx, cfg, req)
+		if err == nil {
+			wrappedHeaders(audio.ContentType, audio.Provider)
+			_, err = dst.Write(audio.Data)
+		}
 	}
-	audio, err := synth.Synthesize(ctx, e.Config().TTS, req)
-	if err != nil {
-		return err
+	if *norm.Enabled && norm.Provider != "disabled" {
+		isLocal := usedProvider == "say" || (usedProvider == "" && norm.Provider == "say")
+		prov := telemetry.InferProviderName(norm.BaseURL, isLocal, cmp.Or(usedProvider, norm.Provider))
+		if isLocal {
+			prov = "local"
+		}
+		rec := telemetry.InferenceCall{
+			Source:     "assistant",
+			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			Lane:       "foreground",
+			Module:     "tts",
+			Stream:     "tts.synthesize",
+			CallKind:   "tts",
+			Provider:   prov,
+			Model:      cmp.Or(norm.Model, norm.Provider, "tts"),
+			IsLocal:    isLocal,
+			Status:     "ok",
+			DurationMS: time.Since(started).Milliseconds(),
+		}
+		if err != nil {
+			rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
+			rec.ErrorText = err.Error()
+		}
+		e.recordInferenceCall(rec)
 	}
-	if onHeaders != nil {
-		onHeaders(audio.ContentType, audio.Provider)
-	}
-	_, err = dst.Write(audio.Data)
 	return err
 }
 

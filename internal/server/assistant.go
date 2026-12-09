@@ -200,6 +200,8 @@ func buildAssistantSummary(eng *assistant.Engine) map[string]any {
 			skillsCount = len(list)
 		}
 	}
+	todayStart := time.Now().UTC().Format("2006-01-02") + "T00:00:00+00:00"
+	inf24h, _ := eng.InferenceSummary24h()
 	return map[string]any{
 		"enabled":             view.Enabled,
 		"configured":          view.Configured,
@@ -219,6 +221,11 @@ func buildAssistantSummary(eng *assistant.Engine) map[string]any {
 		"sandbox_enabled":     view.Sandbox.Enabled,
 		"host_access_enabled": view.HostAccess.Enabled,
 		"host_exec_enabled":   view.HostAccess.Enabled && view.HostAccess.AllowExec,
+		"inference_24h":       inf24h,
+		"daily_spend_usd":     eng.Store().DailySpendUSD(todayStart),
+		"daily_soft_cap_usd":  view.Routing.DailySoftCapUSD,
+		"active_runs":         len(eng.ActiveRuns()),
+		"local_llm_enabled":   view.LocalLLM.Enabled,
 	}
 }
 

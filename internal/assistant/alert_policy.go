@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // TurnAlertOverride lets the assistant explicitly tune Discord/channel alert delivery for the current turn.
@@ -127,6 +129,13 @@ func (e *Engine) evaluateSmartPingWithSystem1(
 	}}
 	dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	dCtx = telemetry.WithInferenceMeta(dCtx, telemetry.InferenceMeta{
+		Lane:      "background",
+		Module:    "events",
+		Stream:    "events.alert_policy",
+		ChannelID: ch.ID,
+		TopicID:   opts.TopicID,
+	})
 	ans, dErr := e.llm.DecideState(dCtx, rtCfg, state, questions)
 	if dErr != nil {
 		return "", ""

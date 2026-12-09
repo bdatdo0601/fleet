@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -664,6 +665,11 @@ func (e *Engine) evaluateIdleSessionWithJev(
 
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "events",
+		Stream: "events.idle_classify",
+	})
 	ans, dErr := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if dErr != nil {
 		return "", 0, false
@@ -1030,6 +1036,13 @@ func (e *Engine) evaluateNotifyJobWithLLM(ctx context.Context, ev events.Event, 
 	userPrompt := fmt.Sprintf("Rule: %q\nCriteria: %s\nEvent: %s", j.Title, j.Description, string(evJSON))
 	tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:      "background",
+		Module:    "events",
+		Stream:    "events.rule_eval_llm",
+		ChannelID: j.ChannelID,
+		TopicID:   j.TopicID,
+	})
 	out, cErr := e.llm.CompleteText(tCtx, rtCfg, model, sysPrompt, userPrompt, 120)
 	if cErr != nil {
 		return MatchedNotifyJob{}, false

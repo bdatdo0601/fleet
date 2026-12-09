@@ -16,6 +16,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // DoctorCheck describes one verification step in DoctorReport.
@@ -194,7 +195,12 @@ func (e *Engine) checkOpenRouterDoctor(ctx context.Context, rawCfg, rtCfg Config
 			Hint:   "Check 1Password Service Account token (`fleet assistant op-setup`)",
 		}
 	}
-	if _, err := e.llm.CompleteText(ctx, rtCfg, rtCfg.Models.Fast, "Reply with OK.", "ping", 256); err != nil {
+	probeCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "probe",
+		Module: "probes",
+		Stream: "probes.doctor_chat",
+	})
+	if _, err := e.llm.CompleteText(probeCtx, rtCfg, rtCfg.Models.Fast, "Reply with OK.", "ping", 256); err != nil {
 		return DoctorCheck{
 			Name:   "openrouter",
 			Status: "fail",
@@ -216,7 +222,12 @@ func (e *Engine) checkDecisionsDoctor(ctx context.Context, rtCfg Config, rtErr e
 	if strings.TrimSpace(rtCfg.Models.Decision) == "" {
 		return DoctorCheck{Name: "decisions", Status: "skip", Detail: "No decision model configured"}
 	}
-	ans, err := e.llm.Decide(ctx, rtCfg, "ping", []DecisionQuestion{{
+	probeCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "probe",
+		Module: "probes",
+		Stream: "probes.doctor_decision",
+	})
+	ans, err := e.llm.Decide(probeCtx, rtCfg, "ping", []DecisionQuestion{{
 		ID:           "tier",
 		Type:         "choice",
 		Instructions: "Choose the model tier needed for this request.",
@@ -750,7 +761,9 @@ func (e *Engine) checkEmbeddingsDoctor(ctx context.Context, cfg Config) DoctorCh
 	}
 	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := memory.EmbedTexts(pCtx, &http.Client{Timeout: 5 * time.Second}, emb, []string{"vault embedding health check"}); err != nil {
+	res, err := memory.EmbedTextsWithResult(pCtx, &http.Client{Timeout: 5 * time.Second}, emb, []string{"vault embedding health check"})
+	e.recordVaultEmbedCall(pCtx, emb, "probe", "probes.vault_embeddings", res, err)
+	if err != nil {
 		return DoctorCheck{
 			Name:   "embeddings",
 			Status: "warn",

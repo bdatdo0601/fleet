@@ -1,4 +1,5 @@
 import { relTime } from './api';
+import type { OverviewTelemetrySummary } from './telemetry';
 import type { AgentSession, BadgeVariant, OverviewData } from './types';
 
 export interface OverviewAlert {
@@ -89,6 +90,7 @@ export interface ExtendedOverviewData extends OverviewData {
     built_at?: string;
     binaries?: Record<string, { file: string; size: number; sha256: string }>;
   };
+  telemetry?: OverviewTelemetrySummary;
 }
 
 export interface DeviceRecord {

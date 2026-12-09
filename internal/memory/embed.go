@@ -18,6 +18,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -155,10 +156,19 @@ func isOllamaEmbed(cfg EmbedConfig) bool {
 	return cfg.Provider == "ollama" || strings.Contains(strings.ToLower(cfg.BaseURL), ":11434")
 }
 
-// EmbedTexts calls the configured Ollama or OpenAI-compatible embedding endpoint for texts.
-func EmbedTexts(ctx context.Context, httpClient *http.Client, cfg EmbedConfig, texts []string) ([][]float32, error) {
+// EmbedCallResult holds embedding vectors alongside transport and usage telemetry.
+type EmbedCallResult struct {
+	Vectors      [][]float32
+	HTTPStatus   int
+	PromptTokens int
+	CostUSD      float64
+	DurationMS   int64
+}
+
+// EmbedTextsWithResult calls the configured embedding endpoint and returns vectors plus usage/latency metadata.
+func EmbedTextsWithResult(ctx context.Context, httpClient *http.Client, cfg EmbedConfig, texts []string) (EmbedCallResult, error) {
 	if len(texts) == 0 {
-		return nil, nil
+		return EmbedCallResult{}, nil
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
@@ -187,65 +197,84 @@ func EmbedTexts(ctx context.Context, httpClient *http.Client, cfg EmbedConfig, t
 
 	rawReq, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return EmbedCallResult{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
 	if err != nil {
-		return nil, err
+		return EmbedCallResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
+	started := time.Now()
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return EmbedCallResult{DurationMS: time.Since(started).Milliseconds()}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	res := EmbedCallResult{HTTPStatus: resp.StatusCode}
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	res.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("embed HTTP %d: %s", resp.StatusCode, TruncateRunes(strings.TrimSpace(string(respBytes)), 240))
+		return res, fmt.Errorf("embed HTTP %d: %s", resp.StatusCode, TruncateRunes(strings.TrimSpace(string(respBytes)), 240))
 	}
-	return parseEmbedResponse(respBytes, ollama, len(texts))
+	vecs, promptTok, costUSD, pErr := parseEmbedResponse(respBytes, ollama, len(texts))
+	res.Vectors = vecs
+	res.PromptTokens = promptTok
+	res.CostUSD = costUSD
+	return res, pErr
 }
 
-func parseEmbedResponse(respBytes []byte, ollama bool, wantCount int) ([][]float32, error) {
+func parseEmbedResponse(respBytes []byte, ollama bool, wantCount int) ([][]float32, int, float64, error) {
 	if ollama {
 		var parsed struct {
-			Embeddings [][]float32 `json:"embeddings"`
+			Embeddings      [][]float32 `json:"embeddings"`
+			PromptEvalCount int         `json:"prompt_eval_count"`
 		}
 		if err := json.Unmarshal(respBytes, &parsed); err != nil {
-			return nil, fmt.Errorf("decode ollama embed response: %w", err)
+			return nil, 0, 0, fmt.Errorf("decode ollama embed response: %w", err)
 		}
 		if len(parsed.Embeddings) != wantCount {
-			return nil, fmt.Errorf("embed returned %d vector(s), expected %d", len(parsed.Embeddings), wantCount)
+			return nil, 0, 0, fmt.Errorf("embed returned %d vector(s), expected %d", len(parsed.Embeddings), wantCount)
 		}
-		return parsed.Embeddings, nil
+		return parsed.Embeddings, parsed.PromptEvalCount, 0, nil
 	}
 	var parsed struct {
 		Data []struct {
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
+		Usage *struct {
+			PromptTokens int     `json:"prompt_tokens"`
+			TotalTokens  int     `json:"total_tokens"`
+			Cost         float64 `json:"cost"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return nil, fmt.Errorf("decode embed response: %w", err)
+		return nil, 0, 0, fmt.Errorf("decode embed response: %w", err)
 	}
 	if len(parsed.Data) != wantCount {
-		return nil, fmt.Errorf("embed returned %d vector(s), expected %d", len(parsed.Data), wantCount)
+		return nil, 0, 0, fmt.Errorf("embed returned %d vector(s), expected %d", len(parsed.Data), wantCount)
 	}
 	out := make([][]float32, wantCount)
 	for _, item := range parsed.Data {
 		if item.Index < 0 || item.Index >= wantCount {
-			return nil, fmt.Errorf("embed response index %d out of range", item.Index)
+			return nil, 0, 0, fmt.Errorf("embed response index %d out of range", item.Index)
 		}
 		out[item.Index] = item.Embedding
 	}
-	return out, nil
+	var promptTok int
+	var costUSD float64
+	if parsed.Usage != nil {
+		promptTok = cmp.Or(parsed.Usage.PromptTokens, parsed.Usage.TotalTokens)
+		costUSD = parsed.Usage.Cost
+	}
+	return out, promptTok, costUSD, nil
 }
 
 // Embedder manages async embedding backfill and query embedding for memory.db.
@@ -318,7 +347,9 @@ func (e *Embedder) Configure(ctx context.Context, cfg EmbedConfig, testFirst boo
 		return EmbedStatus{}, err
 	}
 	if norm.Enabled && testFirst {
-		if _, tErr := EmbedTexts(ctx, e.httpClient, norm, []string{"fleet memory embedding health check"}); tErr != nil {
+		res, tErr := EmbedTextsWithResult(ctx, e.httpClient, norm, []string{"fleet memory embedding health check"})
+		e.recordEmbedCall(ctx, norm, "probe", "memory_embeddings.test", res, tErr)
+		if tErr != nil {
 			return EmbedStatus{}, newMemoryErr("embedding preflight failed: "+tErr.Error(), 400)
 		}
 	}
@@ -389,7 +420,9 @@ func (e *Embedder) QueryEmbedFunc() func(string) ([]float32, string, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
-		vecs, err := EmbedTexts(ctx, e.httpClient, cfg, []string{query})
+		res, err := EmbedTextsWithResult(ctx, e.httpClient, cfg, []string{query})
+		e.recordEmbedCall(ctx, cfg, "foreground", "memory_embeddings.query", res, err)
+		vecs := res.Vectors
 		if err != nil || len(vecs) == 0 || len(vecs[0]) == 0 {
 			return nil, "", cmp.Or(err, errors.New("empty embedding"))
 		}
@@ -490,11 +523,13 @@ func (e *Embedder) BackfillNow(ctx context.Context, limit int) (int, error) {
 	for i, it := range items {
 		texts[i] = TruncateRunes(it.Scope+" "+it.Key+"\n"+it.Summary+"\n"+it.Body, 2000)
 	}
-	vecs, err := EmbedTexts(ctx, e.httpClient, cfg, texts)
+	res, err := EmbedTextsWithResult(ctx, e.httpClient, cfg, texts)
+	e.recordEmbedCall(ctx, cfg, "background", "memory_embeddings.backfill", res, err)
 	if err != nil {
 		e.recordRunError(err.Error())
 		return 0, err
 	}
+	vecs := res.Vectors
 	saved := 0
 	for i, it := range items {
 		blob := EncodeVector(vecs[i])
@@ -520,4 +555,34 @@ func (e *Embedder) recordRunError(msg string) {
 	e.lastRunAt = registry.NowISO()
 	e.lastError = msg
 	e.mu.Unlock()
+}
+
+func (e *Embedder) recordEmbedCall(ctx context.Context, cfg EmbedConfig, lane, stream string, res EmbedCallResult, err error) {
+	if e == nil || e.store == nil {
+		return
+	}
+	isLocal := isOllamaEmbed(cfg)
+	status := "ok"
+	var errText string
+	if err != nil {
+		status = telemetry.ClassifyErrorStatus(ctx, err)
+		errText = err.Error()
+	}
+	_ = e.store.RecordInferenceCall(telemetry.InferenceCall{
+		Source:       "memory",
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Lane:         lane,
+		Module:       "memory_embeddings",
+		Stream:       stream,
+		CallKind:     "embedding",
+		Provider:     telemetry.InferProviderName(cfg.BaseURL, isLocal, cfg.Provider),
+		Model:        cfg.Model,
+		IsLocal:      isLocal,
+		Status:       status,
+		HTTPStatus:   res.HTTPStatus,
+		ErrorText:    errText,
+		DurationMS:   res.DurationMS,
+		PromptTokens: res.PromptTokens,
+		CostUSD:      res.CostUSD,
+	})
 }

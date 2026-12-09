@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/memory"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // ModelUpdate specifies optional persistent model-slot and routing updates for Engine.UpdateModels.
@@ -541,6 +542,11 @@ func (e *Engine) probeCandidateModels(ctx context.Context, cfgForProbe Config, p
 			continue
 		}
 		pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		pCtx = telemetry.WithInferenceMeta(pCtx, telemetry.InferenceMeta{
+			Lane:   "probe",
+			Module: "probes",
+			Stream: "probes.config_verify",
+		})
 		_, pErr := e.llm.CompleteText(pCtx, rtCfg, slug, "Reply with OK.", "ping", 256)
 		cancel()
 		if pErr != nil {
@@ -551,6 +557,11 @@ func (e *Engine) probeCandidateModels(ctx context.Context, cfgForProbe Config, p
 		probeCfg := rtCfg
 		probeCfg.Models.Decision = probeDecision
 		pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		pCtx = telemetry.WithInferenceMeta(pCtx, telemetry.InferenceMeta{
+			Lane:   "probe",
+			Module: "probes",
+			Stream: "probes.config_verify",
+		})
 		_, pErr := e.llm.Decide(pCtx, probeCfg, "ping", []DecisionQuestion{{
 			ID:           "tier",
 			Type:         "choice",

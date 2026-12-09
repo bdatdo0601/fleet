@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -145,6 +146,38 @@ CREATE TABLE IF NOT EXISTS curation_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_curation_jobs_status
   ON curation_jobs(status, updated_at ASC);
+
+CREATE TABLE IF NOT EXISTS memory_inference_calls (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at        TEXT NOT NULL,
+  lane              TEXT NOT NULL,
+  module            TEXT NOT NULL,
+  stream            TEXT NOT NULL,
+  call_kind         TEXT NOT NULL,
+  provider          TEXT NOT NULL,
+  upstream_provider TEXT NOT NULL DEFAULT '',
+  model             TEXT NOT NULL,
+  channel_id        TEXT NOT NULL DEFAULT '',
+  topic_id          TEXT NOT NULL DEFAULT '',
+  round_num         INTEGER NOT NULL DEFAULT 0,
+  is_local          INTEGER NOT NULL DEFAULT 0,
+  is_fallback       INTEGER NOT NULL DEFAULT 0,
+  status            TEXT NOT NULL,
+  http_status       INTEGER NOT NULL DEFAULT 0,
+  finish_reason     TEXT NOT NULL DEFAULT '',
+  error_text        TEXT NOT NULL DEFAULT '',
+  duration_ms       INTEGER NOT NULL DEFAULT 0,
+  ttft_ms           INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+  cached_tokens     INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
+  cost_usd          REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_memory_inference_created
+  ON memory_inference_calls(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_inference_module_created
+  ON memory_inference_calls(module, created_at DESC);
 `
 
 // MemoryError is a caller-level error carrying an HTTP status code.
@@ -344,14 +377,15 @@ type Stats struct {
 
 // Store wraps access to memory.db.
 type Store struct {
-	Path          string
-	mu            sync.Mutex
-	db            *sql.DB
-	embedMu       sync.RWMutex
-	queryEmbedder func(string) ([]float32, string, error)
-	vecCacheModel string
-	vecCache      map[int64][]float32
-	vecCacheValid bool
+	Path             string
+	mu               sync.Mutex
+	db               *sql.DB
+	embedMu          sync.RWMutex
+	queryEmbedder    func(string) ([]float32, string, error)
+	vecCacheModel    string
+	vecCache         map[int64][]float32
+	vecCacheValid    bool
+	inferenceInserts atomic.Int64
 }
 
 // SetQueryEmbedder registers an optional query embedding callback for hybrid semantic search.

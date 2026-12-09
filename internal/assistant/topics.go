@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 var (
@@ -622,7 +624,13 @@ func (e *Engine) classifyTurnWithTopics(
 
 	canCompound := allowCompoundSplit && len(strings.TrimSpace(cleanText)) >= 24 && canRunObserver(cfg)
 	state, questions, candSet, metaMap := e.buildTopicClassificationInputs(ch, cleanText, candidates, wantsFrontierCheck, canCompound)
-	ans, err := e.llm.DecideState(ctx, cfg, state, questions)
+	cCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:      "foreground",
+		Module:    "topics",
+		Stream:    "topics.classify",
+		ChannelID: ch.ID,
+	})
+	ans, err := e.llm.DecideState(cCtx, cfg, state, questions)
 	if err != nil {
 		return topicClassificationResult{TopicID: recencyFallback()}
 	}
@@ -788,7 +796,14 @@ func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Chann
 			return
 		}
 		sys, prompt := buildTopicTitlePrompt(snapshot, msgs, force)
-		raw, cErr := e.llm.CompleteText(tCtx, cfg, cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg)), sys, prompt, 32)
+		rCtx := telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+			Lane:      "background",
+			Module:    "topics",
+			Stream:    "topics.title_refine",
+			ChannelID: ch.ID,
+			TopicID:   topicID,
+		})
+		raw, cErr := e.llm.CompleteText(rCtx, cfg, cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg)), sys, prompt, 32)
 		if cErr != nil {
 			return
 		}
@@ -1380,7 +1395,12 @@ func (e *Engine) splitCompoundPrompt(ctx context.Context, cfg Config, userText s
 		"Never split a single project checklist or related questions into multiple parts. " +
 		"Respond ONLY with valid JSON: {\"parts\":[{\"topic_id\":\"<existing id or new_topic>\",\"title\":\"<short 2-5 word title if new_topic>\",\"text\":\"<standalone sub-prompt preserving user intent>\"}]}"
 	prompt := fmt.Sprintf("Ongoing topics: %s\n\nUser message:\n%s", string(candJSON), userText)
-	raw, err := e.llm.CompleteText(ctx, cfg, model, sys, prompt, 360)
+	sCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "foreground",
+		Module: "topics",
+		Stream: "topics.compound_split",
+	})
+	raw, err := e.llm.CompleteText(sCtx, cfg, model, sys, prompt, 360)
 	if err != nil {
 		return nil, err
 	}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -465,6 +466,11 @@ func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, ta
 	}
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "events",
+		Stream: "events.route_triage",
+	})
 	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if err != nil {
 		return routeOpsNotify, "events", ""

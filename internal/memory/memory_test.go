@@ -936,11 +936,12 @@ func TestEmbeddingsAndHybridSearchAndDefaults(t *testing.T) {
 	}))
 	defer embedSrv.Close()
 
-	vecsOA, err := EmbedTexts(context.Background(), embedSrv.Client(), EmbedConfig{
+	embedRes, err := EmbedTextsWithResult(context.Background(), embedSrv.Client(), EmbedConfig{
 		Enabled: true, Provider: "openai", BaseURL: embedSrv.URL, Model: "text-embedding-3-small",
 	}, []string{"hello"})
+	vecsOA := embedRes.Vectors
 	if err != nil || len(vecsOA) != 1 || len(vecsOA[0]) != 2 {
-		t.Fatalf("OpenAI EmbedTexts failed: vecs=%v err=%v", vecsOA, err)
+		t.Fatalf("OpenAI EmbedTextsWithResult failed: vecs=%v err=%v", vecsOA, err)
 	}
 
 	// Seed memories: one about automobile tires, one about deployment keys.

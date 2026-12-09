@@ -12,6 +12,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -302,6 +303,11 @@ Never invent rules with 0 evidence. Output ONLY Markdown.`
 
 	tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "events",
+		Stream: "events.stream_learning",
+	})
 	out, cErr := e.llm.CompleteText(tCtx, rtCfg, model, sysPrompt, userPrompt, 450)
 	if cErr != nil {
 		return false, cErr

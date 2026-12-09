@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -371,7 +372,14 @@ func (e *Engine) evaluateTopicArchiveCandidate(
 	if len(boardHints) > 0 {
 		state["other_open_topics"] = boardHints
 	}
-	ans, dErr := e.llm.DecideState(ctx, cfg, state, []DecisionQuestion{{
+	lCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:      "background",
+		Module:    "topics",
+		Stream:    "topics.lifecycle_check",
+		ChannelID: t.ChannelID,
+		TopicID:   t.ID,
+	})
+	ans, dErr := e.llm.DecideState(lCtx, cfg, state, []DecisionQuestion{{
 		ID:           "should_archive",
 		Type:         "noul",
 		Instructions: "Has this conversation topic reached a natural stopping point, been superseded by another topic in other_open_topics, or become stale so it can be archived out of the active topics list?",
@@ -487,6 +495,11 @@ func (e *Engine) runTier2BoardHygiene(ctx context.Context, cfg Config, nowUTC ti
 
 	hCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	hCtx = telemetry.WithInferenceMeta(hCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "topics",
+		Stream: "topics.hygiene_tidy",
+	})
 	raw, err := e.llm.CompleteText(hCtx, cfg, model, sys, "Open topics:\n"+string(boardJSON), 500)
 	if err != nil {
 		return

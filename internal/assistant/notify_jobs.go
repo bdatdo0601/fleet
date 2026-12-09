@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -962,6 +963,11 @@ func (e *Engine) evaluateNotifyJobBatchWithJev(ctx context.Context, ev events.Ev
 	}
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "notify_jobs",
+		Stream: "notify_jobs.match",
+	})
 	ans, dErr := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if dErr != nil {
 		return nil, boundTop
@@ -1451,6 +1457,11 @@ func (e *Engine) sweepNotifyJobRelevance(ctx context.Context, now time.Time) {
 			"live_sessions": agentSnapSummary,
 		}
 		tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+			Lane:   "background",
+			Module: "notify_jobs",
+			Stream: "notify_jobs.relevance",
+		})
 		ans, dErr := e.llm.DecideState(tCtx, rtCfg, state, questions)
 		cancel()
 		if dErr != nil {

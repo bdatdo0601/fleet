@@ -2603,7 +2603,7 @@ func TestOpenRouterMidStreamError(t *testing.T) {
 	t.Parallel()
 	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n" +
 		"data: {\"error\":{\"code\":502,\"message\":\"upstream provider reset\"}}\n\n"
-	_, err := readChatSSE(strings.NewReader(sse), nil)
+	_, _, err := readChatSSEWithMeta(strings.NewReader(sse), nil)
 	if err == nil || !strings.Contains(err.Error(), "upstream provider reset") {
 		t.Fatalf("expected mid-stream SSE error to fail, got %v", err)
 	}
@@ -3795,7 +3795,7 @@ func TestReadChatSSEReasoningDeltas(t *testing.T) {
 
 	var gotContent []string
 	var gotReason []string
-	res, err := readChatSSE(
+	res, _, err := readChatSSEWithMeta(
 		strings.NewReader(sse),
 		func(d string) { gotContent = append(gotContent, d) },
 		func(r string) { gotReason = append(gotReason, r) },

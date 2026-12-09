@@ -15,6 +15,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -455,6 +456,33 @@ func (e *Engine) SyncVaultIndex(ctx context.Context, vaultName, rootDir string, 
 	return nil
 }
 
+func (e *Engine) recordVaultEmbedCall(ctx context.Context, embedCfg memory.EmbedConfig, lane, stream string, res memory.EmbedCallResult, err error) {
+	isLocal := strings.EqualFold(embedCfg.Provider, "ollama") || strings.Contains(strings.ToLower(embedCfg.BaseURL), ":11434")
+	status := "ok"
+	var errText string
+	if err != nil {
+		status = telemetry.ClassifyErrorStatus(ctx, err)
+		errText = err.Error()
+	}
+	e.recordInferenceCall(telemetry.InferenceCall{
+		Source:       "assistant",
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Lane:         lane,
+		Module:       "vault_embeddings",
+		Stream:       stream,
+		CallKind:     "embedding",
+		Provider:     telemetry.InferProviderName(embedCfg.BaseURL, isLocal, embedCfg.Provider),
+		Model:        embedCfg.Model,
+		IsLocal:      isLocal,
+		Status:       status,
+		HTTPStatus:   res.HTTPStatus,
+		ErrorText:    errText,
+		DurationMS:   res.DurationMS,
+		PromptTokens: res.PromptTokens,
+		CostUSD:      res.CostUSD,
+	})
+}
+
 func (e *Engine) backfillVaultEmbeddings(ctx context.Context, vaultName string, embedCfg memory.EmbedConfig, limit int) error {
 	rows, err := e.store.listVaultChunksNeedingEmbedding(vaultName, embedCfg.Model, limit)
 	if err != nil || len(rows) == 0 {
@@ -464,10 +492,12 @@ func (e *Engine) backfillVaultEmbeddings(ctx context.Context, vaultName string, 
 	for i, r := range rows {
 		texts[i] = truncateText(r.relPath+"\n"+r.heading+"\n"+r.text, 2000)
 	}
-	vecs, err := memory.EmbedTexts(ctx, &http.Client{Timeout: 30 * time.Second}, embedCfg, texts)
+	res, err := memory.EmbedTextsWithResult(ctx, &http.Client{Timeout: 30 * time.Second}, embedCfg, texts)
+	e.recordVaultEmbedCall(ctx, embedCfg, "background", "vault_embeddings.backfill", res, err)
 	if err != nil {
 		return err
 	}
+	vecs := res.Vectors
 	for i, r := range rows {
 		if blob := memory.EncodeVector(vecs[i]); len(blob) > 0 {
 			_ = e.store.setVaultChunkEmbedding(r.id, embedCfg.Model, blob)
@@ -554,7 +584,9 @@ func (e *Engine) SearchVaultIndex(ctx context.Context, vaultName, query string, 
 func (e *Engine) searchVaultVectors(ctx context.Context, vaultName, query string, limit int, embedCfg memory.EmbedConfig) []vaultChunkHit {
 	qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	vecs, err := memory.EmbedTexts(qCtx, &http.Client{Timeout: 2 * time.Second}, embedCfg, []string{query})
+	res, err := memory.EmbedTextsWithResult(qCtx, &http.Client{Timeout: 2 * time.Second}, embedCfg, []string{query})
+	e.recordVaultEmbedCall(qCtx, embedCfg, "foreground", "vault_embeddings.query", res, err)
+	vecs := res.Vectors
 	if err != nil || len(vecs) == 0 {
 		return nil
 	}

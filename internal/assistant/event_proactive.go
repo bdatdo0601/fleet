@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -1229,6 +1230,11 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "events",
+		Stream: "events.proactive_gate",
+	})
 	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if err != nil {
 		if batchHasSeverity(batch, "error") {

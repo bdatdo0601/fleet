@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -600,6 +601,13 @@ func (e *Engine) evaluateSlackTopicResolution(ctx context.Context, binding Topic
 	}}
 	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:      "background",
+		Module:    "slack_context",
+		Stream:    "slack_context.thread_status",
+		ChannelID: top.ChannelID,
+		TopicID:   top.ID,
+	})
 	ansMap, dErr := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if dErr != nil {
 		e.updateSlackBindingLastTS(binding, latestTS)

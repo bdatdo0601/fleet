@@ -17,6 +17,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -487,11 +488,79 @@ func (c *Curator) doChatRequest(ctx context.Context, cfg CuratorConfig, payload 
 			if strings.Contains(low, "thinking") || strings.Contains(low, "reasoning") {
 				retryPayload := maps.Clone(payload)
 				delete(retryPayload, "reasoning_effort")
-				return c.doChatRequestOnce(ctx, cfg, retryPayload)
+				retryCtx := ctx
+				if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+					meta.IsFallback = true
+					retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+				}
+				return c.doChatRequestOnce(retryCtx, cfg, retryPayload)
 			}
 		}
 	}
 	return res, err
+}
+
+func (c *Curator) recordCuratorCall(ctx context.Context, cfg CuratorConfig, started time.Time, statusCode int, finishReason string, usage *curatorUsage, upstreamProv string, err error) {
+	if c == nil || c.store == nil {
+		return
+	}
+	isLocal := isOllamaConfig(cfg)
+	rec := telemetry.InferenceCall{
+		Source:           "memory",
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		Lane:             "background",
+		Module:           "memory_curator",
+		Stream:           "memory_curator.curate",
+		CallKind:         "complete_text",
+		Provider:         telemetry.InferProviderName(cfg.BaseURL, isLocal, cfg.Provider),
+		UpstreamProvider: strings.TrimSpace(upstreamProv),
+		Model:            cfg.Model,
+		IsLocal:          isLocal,
+		Status:           "ok",
+		HTTPStatus:       statusCode,
+		FinishReason:     finishReason,
+		DurationMS:       time.Since(started).Milliseconds(),
+	}
+	if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+		if meta.Lane != "" {
+			rec.Lane = meta.Lane
+		}
+		if meta.Module != "" {
+			rec.Module = meta.Module
+		}
+		if meta.Stream != "" {
+			rec.Stream = meta.Stream
+		}
+		rec.IsFallback = meta.IsFallback
+	}
+	if usage != nil {
+		rec.PromptTokens = usage.PromptTokens
+		rec.CompletionTokens = usage.CompletionTokens
+		rec.CostUSD = usage.Cost
+		if usage.PromptTokensDetails != nil {
+			rec.CachedTokens = usage.PromptTokensDetails.CachedTokens
+		}
+		if usage.CompletionTokensDetails != nil {
+			rec.ReasoningTokens = usage.CompletionTokensDetails.ReasoningTokens
+		}
+	}
+	if err != nil {
+		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
+		rec.ErrorText = err.Error()
+	}
+	_ = c.store.RecordInferenceCall(rec)
+}
+
+type curatorUsage struct {
+	PromptTokens        int     `json:"prompt_tokens"`
+	CompletionTokens    int     `json:"completion_tokens"`
+	Cost                float64 `json:"cost"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 }
 
 func (c *Curator) doChatRequestOnce(ctx context.Context, cfg CuratorConfig, payload map[string]any) (chatResult, error) {
@@ -513,23 +582,30 @@ func (c *Curator) doChatRequestOnce(ctx context.Context, cfg CuratorConfig, payl
 		req.Header.Set("X-Title", "fleet-memory-curator")
 	}
 
+	started := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		c.recordCuratorCall(ctx, cfg, started, 0, "", nil, "", err)
 		return chatResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil {
+		c.recordCuratorCall(ctx, cfg, started, resp.StatusCode, "", nil, "", err)
 		return chatResult{status: resp.StatusCode}, err
 	}
 	raw := string(respBytes)
 	if resp.StatusCode >= 400 {
-		return chatResult{status: resp.StatusCode, rawBody: raw}, fmt.Errorf("curator HTTP %d: %s", resp.StatusCode, TruncateRunes(strings.TrimSpace(raw), 240))
+		callErr := fmt.Errorf("curator HTTP %d: %s", resp.StatusCode, TruncateRunes(strings.TrimSpace(raw), 240))
+		c.recordCuratorCall(ctx, cfg, started, resp.StatusCode, "", nil, "", callErr)
+		return chatResult{status: resp.StatusCode, rawBody: raw}, callErr
 	}
 
 	var parsed struct {
-		Choices []struct {
+		Provider string        `json:"provider"`
+		Usage    *curatorUsage `json:"usage"`
+		Choices  []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
 				Content string `json:"content"`
@@ -537,11 +613,16 @@ func (c *Curator) doChatRequestOnce(ctx context.Context, cfg CuratorConfig, payl
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return chatResult{status: resp.StatusCode, rawBody: raw}, fmt.Errorf("decode curator response: %w", err)
+		decErr := fmt.Errorf("decode curator response: %w", err)
+		c.recordCuratorCall(ctx, cfg, started, resp.StatusCode, "", nil, "", decErr)
+		return chatResult{status: resp.StatusCode, rawBody: raw}, decErr
 	}
 	if len(parsed.Choices) == 0 {
-		return chatResult{status: resp.StatusCode, rawBody: raw}, errors.New("curator returned no choices")
+		noChoicesErr := errors.New("curator returned no choices")
+		c.recordCuratorCall(ctx, cfg, started, resp.StatusCode, "", parsed.Usage, parsed.Provider, noChoicesErr)
+		return chatResult{status: resp.StatusCode, rawBody: raw}, noChoicesErr
 	}
+	c.recordCuratorCall(ctx, cfg, started, resp.StatusCode, parsed.Choices[0].FinishReason, parsed.Usage, parsed.Provider, nil)
 	return chatResult{
 		content:      parsed.Choices[0].Message.Content,
 		finishReason: parsed.Choices[0].FinishReason,
@@ -552,15 +633,26 @@ func (c *Curator) doChatRequestOnce(ctx context.Context, cfg CuratorConfig, payl
 
 // TestConnection verifies credentials, endpoint reachability, and model JSON support.
 func (c *Curator) TestConnection(ctx context.Context, cfg CuratorConfig) error {
+	tCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "probe",
+		Module: "memory_curator",
+		Stream: "memory_curator.test",
+	})
 	msgs := []map[string]string{
 		{"role": "system", "content": "Return valid json only."},
 		{"role": "user", "content": `Reply with valid json: {"ok":true}`},
 	}
 	payload := buildChatPayload(cfg, msgs, map[string]any{"type": "json_object"}, 128)
-	res, err := c.doChatRequest(ctx, cfg, payload)
+	res, err := c.doChatRequest(tCtx, cfg, payload)
 	if err != nil && (res.status == 400 || res.status == 404) && strings.Contains(strings.ToLower(res.rawBody), "response_format") {
 		payloadNoRF := buildChatPayload(cfg, msgs, nil, 128)
-		_, err = c.doChatRequest(ctx, cfg, payloadNoRF)
+		fbCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+			Lane:       "probe",
+			Module:     "memory_curator",
+			Stream:     "memory_curator.test",
+			IsFallback: true,
+		})
+		_, err = c.doChatRequest(fbCtx, cfg, payloadNoRF)
 	}
 	if err != nil {
 		return newMemoryErr("curator preflight failed: "+err.Error(), 400)
@@ -588,7 +680,12 @@ func (c *Curator) requestDecision(ctx context.Context, cfg CuratorConfig, msgs [
 		low := strings.ToLower(res.rawBody)
 		if strings.Contains(low, "response_format") || strings.Contains(low, "json_schema") || strings.Contains(low, "provider") || strings.Contains(low, "parameters") {
 			fallbackPayload := buildChatPayload(cfg, msgs, map[string]any{"type": "json_object"}, decisionMaxTokens)
-			return c.doChatRequest(ctx, cfg, fallbackPayload)
+			fbCtx := ctx
+			if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+				meta.IsFallback = true
+				fbCtx = telemetry.WithInferenceMeta(ctx, meta)
+			}
+			return c.doChatRequest(fbCtx, cfg, fallbackPayload)
 		}
 	}
 	return res, err
@@ -610,13 +707,24 @@ Return valid JSON matching the schema.`
 		{"role": "system", "content": sys},
 		{"role": "user", "content": prompt},
 	}
-	res, err := c.requestDecision(ctx, cfg, msgs)
+	cCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "memory_curator",
+		Stream: "memory_curator.curate",
+	})
+	res, err := c.requestDecision(cCtx, cfg, msgs)
 	if err == nil && (res.finishReason == "length" || strings.TrimSpace(res.content) == "") {
 		msgs = append(msgs, map[string]string{
 			"role":    "user",
 			"content": `Previous output hit length limit; return compact valid JSON with body="" unless rewriting.`,
 		})
-		res, err = c.requestDecision(ctx, cfg, msgs)
+		fbCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+			Lane:       "background",
+			Module:     "memory_curator",
+			Stream:     "memory_curator.curate",
+			IsFallback: true,
+		})
+		res, err = c.requestDecision(fbCtx, cfg, msgs)
 	}
 	if err != nil {
 		return CuratorDecision{}, err

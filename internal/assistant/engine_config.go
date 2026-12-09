@@ -11,6 +11,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/memory"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // Config returns a copy of the current assistant Config.
@@ -692,7 +693,12 @@ func (e *Engine) TestConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = e.llm.CompleteText(ctx, cfg, cfg.Models.Fast, "Reply with OK.", "ping", 256)
+	tCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "probe",
+		Module: "probes",
+		Stream: "probes.test_connection",
+	})
+	_, err = e.llm.CompleteText(tCtx, cfg, cfg.Models.Fast, "Reply with OK.", "ping", 256)
 	return err
 }
 
