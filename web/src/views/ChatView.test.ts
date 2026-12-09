@@ -1,9 +1,11 @@
 // oxlint-disable landmines/colocated-tests -- test targets src/views/ChatView.svelte
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
+import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
+import type { JsonObject } from '../lib/decode';
 import { appStore } from '../lib/stores/app.svelte';
 import {
   mockMethodJson,
@@ -135,6 +137,12 @@ describe('ChatView integration', () => {
 
     await screen.findByText('Sending…');
     expect(screen.getAllByText('Deploy release v2')).toHaveLength(1);
+
+    const userBubble = document.querySelector('[data-role="user"]');
+    expect(userBubble instanceof HTMLElement).toBe(true);
+    expect(userBubble?.classList.contains('self-end')).toBe(true);
+    expect(userBubble?.parentElement?.classList.contains('flex')).toBe(true);
+    expect(userBubble?.parentElement?.classList.contains('flex-col')).toBe(true);
 
     releaseSend?.();
 
@@ -595,6 +603,11 @@ describe('ChatView integration', () => {
     await fireEvent.click(screen.getByRole('tab', { name: /Jobs/i }));
     await screen.findByText('daily-standup');
 
+    const scheduleFilters = screen.getByRole('group', { name: 'Filter schedules by kind' });
+    const scheduleAllBtn = within(scheduleFilters).getByRole('button', { name: /^All/ });
+    expect(scheduleAllBtn.classList.contains('rounded-full')).toBe(true);
+    expect(scheduleAllBtn.classList.contains('border')).toBe(true);
+
     const patchTimerPromise = mockMethodJson('patch', '/v1/assistant/timers/tmr-1', { ok: true });
     await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     await screen.findByText('Edit Timer · daily-standup');
@@ -819,5 +832,149 @@ describe('ChatView integration', () => {
     expect(locationReq.source).toBe('web_manual');
     await screen.findByText('Location set: San Francisco, CA');
     await screen.findByText('San Francisco');
+  });
+
+  it('keeps scroll position stable when scrolled up during tool_start/tool_done/delta SSE updates and re-engages via Jump to latest', async () => {
+    const serverMsgs = [
+      {
+        id: 501,
+        role: 'assistant',
+        content: 'Initial response in #general.',
+        channel_id: 'general',
+        topic_id: 'top-scroll',
+        model: 'google/gemini-4-neon',
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    const topics = [
+      {
+        id: 'top-scroll',
+        channel_id: 'general',
+        slug: 'scroll-check',
+        title: 'Scroll Check',
+        status: 'ongoing',
+        attention_state: 'open',
+        updated_at: new Date().toISOString(),
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({
+          channels: [{ id: 'general', title: 'General', model: 'google/gemini-4-neon' }],
+        })
+      ),
+      http.get('/v1/assistant/status', () =>
+        HttpResponse.json({
+          config: { configured: true, sandbox: { enabled: false } },
+        })
+      ),
+      http.get('/v1/assistant/messages', () =>
+        HttpResponse.json({ messages: serverMsgs, topics, has_more: false })
+      ),
+      http.get('/v1/assistant/topics', () => HttpResponse.json({ topics }))
+    );
+
+    await renderChatShell();
+    await screen.findByText('Initial response in #general.');
+
+    const scrollEl = document.querySelector('[data-chat-message-list]');
+    expect(scrollEl instanceof HTMLElement).toBe(true);
+
+    if (!(scrollEl instanceof HTMLElement)) {
+      throw new Error('Missing chat message list scroll container');
+    }
+
+    let mockScrollHeight = 1600;
+    let mockScrollTop = 1600;
+
+    Object.defineProperty(scrollEl, 'scrollHeight', {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(scrollEl, 'clientHeight', {
+      configurable: true,
+      value: 400,
+    });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => mockScrollTop,
+      set: (val: number) => {
+        mockScrollTop = val;
+      },
+    });
+    Object.defineProperty(scrollEl, 'scrollTo', {
+      configurable: true,
+      value: (opts: ScrollToOptions) => {
+        mockScrollTop = opts.top ?? mockScrollTop;
+      },
+    });
+
+    const emitSSE = (type: string, data: JsonObject) => {
+      window.dispatchEvent(
+        new CustomEvent('fleet-sse', {
+          detail: {
+            type,
+            payload: {
+              channel_id: 'general',
+              topic_id: 'top-scroll',
+              data,
+            },
+          },
+        })
+      );
+    };
+
+    emitSSE('run_start', { model: 'google/gemini-4-neon' });
+    await waitFor(() => {
+      expect(mockScrollTop).toBe(1600);
+    });
+
+    mockScrollTop = 600;
+    await fireEvent.wheel(scrollEl, { deltaY: -120 });
+    await fireEvent.scroll(scrollEl);
+
+    const jumpBtn = await screen.findByRole('button', { name: 'Jump to latest' });
+    expect(mockScrollTop).toBe(600);
+
+    mockScrollHeight = 1750;
+    emitSSE('tool_start', {
+      step_id: 'call_1',
+      name: 'shell_exec',
+      args_summary: 'make test',
+    });
+    mockScrollHeight = 1850;
+    emitSSE('tool_done', {
+      step_id: 'call_1',
+      name: 'shell_exec',
+      duration_ms: 140,
+      tool_calls: 1,
+    });
+    emitSSE('reasoning_delta', { delta: 'Checking build output' });
+    emitSSE('delta', { delta: 'Working on it' });
+    emitSSE('message_updated', { id: 501 });
+
+    await screen.findByText('Working on it');
+    await tick();
+
+    expect(mockScrollTop).toBe(600);
+    expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeTruthy();
+
+    await fireEvent.click(jumpBtn);
+    expect(mockScrollTop).toBe(1850);
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+    });
+
+    mockScrollHeight = 2050;
+    emitSSE('tool_start', {
+      step_id: 'call_2',
+      name: 'read_file',
+      args_summary: 'web/src/App.svelte',
+    });
+    await waitFor(() => {
+      expect(mockScrollTop).toBe(2050);
+    });
   });
 });

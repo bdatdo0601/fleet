@@ -6,7 +6,8 @@
   - `.githooks/pre-commit`: runs fast scoped checks on staged files (`golangci-lint fmt`, `go vet`, `go fix -diff`, `golangci-lint run`, `make web-lint`, `make web-test`, `make web-build`, and `shellcheck`).
   - `.githooks/pre-push`: runs full `make check` matching `.github/workflows/ci.yml` (using a temporary detached worktree when needed).
 - Fleet web UI (`web/`) uses Svelte 5, TypeScript, Tailwind CSS v4, and Vite:
-  - `make web-lint` runs Biome (`biome check . --error-on-warnings` with GritQL rules), Oxlint (`--type-aware` + `anti-slop` + `@interfere/landmines`), `svelte-check`, and `tsc --noEmit` via `npm --prefix web run lint` and `typecheck`.
+  - Follow `web/DESIGN.md` for tokens, standardized components (`web/src/components/ui/`), responsive rules, and Svelte 5 conventions.
+  - `make web-lint` runs Biome (`biome check . --error-on-warnings` with GritQL rules), Oxlint (`--type-aware` + `anti-slop` + `@interfere/landmines` + `eslint/max-lines`), `node web/tools/check-file-lines.mjs` (`<= 600` raw lines per non-test file), `svelte-check`, and `tsc --noEmit`.
   - `make web-test` runs co-located MSW-backed Vitest integration tests (`web/src/**/*.test.ts`).
 - Ensure `core.hooksPath` is set to `.githooks`:
   - Run `make install-hooks` once on any fresh clone (git worktrees share the repo's `core.hooksPath`).

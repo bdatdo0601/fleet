@@ -96,9 +96,30 @@
       {
         "considerDefaultExhaustiveForUnions": true
       }
+    ],
+    "eslint/max-lines": [
+      "error",
+      {
+        "max": 500,
+        "skipBlankLines": true,
+        "skipComments": true
+      }
     ]
   },
   "overrides": [
+    {
+      "files": ["**/*.test.ts"],
+      "rules": {
+        "eslint/max-lines": [
+          "error",
+          {
+            "max": 1200,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
+      }
+    },
     {
       "files": ["src/lib/decode.ts"],
       "rules": {

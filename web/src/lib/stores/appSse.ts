@@ -1,0 +1,268 @@
+import { isUserActivelyViewing, sendReadReceipt as rawSendReadReceipt } from '../api';
+import {
+  getObjectProp,
+  getStringProp,
+  isNumber,
+  type JsonObject,
+  parseJsonObject,
+  readString,
+} from '../decode';
+import type { OverviewData } from '../types';
+import { showBrowserAlert } from './appPush';
+import { SSE_EVENT_TYPES, type SseStatus, type ToastKind } from './appTypes';
+
+export interface SseHostCallbacks {
+  getIsAdmin: () => boolean;
+  getRoute: () => string;
+  getActiveChatChannel: () => string;
+  getAlertsActive: () => boolean;
+  getOverview: () => OverviewData | null;
+  setSseStatus: (status: SseStatus) => void;
+  dispatchSSE: (type: string, payload: JsonObject) => void;
+  toast: (message: string, kind: ToastKind) => void;
+  navigate: (hash: string) => void;
+  startPresenceHeartbeat: () => void;
+  reportWebPresence: (visible: boolean) => void;
+  syncOverviewBadgeCount: () => void;
+  scheduleOverviewBadgeRefresh: () => void;
+  onNonFatalError: (msg: string) => void;
+}
+
+function handleOutboxSSE(host: SseHostCallbacks, payload: JsonObject) {
+  const it = getObjectProp(payload, 'data') ?? {};
+  const ch = getStringProp(payload, 'channel_id') || getStringProp(it, 'channel_id') || 'general';
+
+  if (ch === 'events') {
+    return;
+  }
+
+  const title = getStringProp(it, 'title') || `Assistant (#${ch})`;
+  const body = getStringProp(it, 'body');
+
+  if (!document.hidden) {
+    host.toast(`${title}: ${body}`, getStringProp(it, 'priority') === 'urgent' ? 'warn' : 'info');
+
+    const idVal = it.id;
+
+    if (isUserActivelyViewing() && isNumber(idVal)) {
+      void rawSendReadReceipt({ channelID: ch, outboxIDs: [idVal] }, host.getIsAdmin());
+    }
+  } else {
+    showBrowserAlert({
+      alertsActive: host.getAlertsActive(),
+      title,
+      body,
+      channelID: ch,
+      onNavigate: (hash) => host.navigate(hash),
+      onError: (msg) => host.onNonFatalError(msg),
+    });
+  }
+}
+
+function notifyApprovalNeeded(
+  host: SseHostCallbacks,
+  ch: string,
+  toolName: string,
+  summary: string
+) {
+  const viewingChannel = host.getRoute() === 'chat' && host.getActiveChatChannel() === ch;
+
+  if (toolName === 'frontier_escalation') {
+    if (!(document.hidden || viewingChannel)) {
+      host.toast(`Frontier check (#${ch}): ${summary || 'Approve model escalation?'}`, 'info');
+    }
+
+    return;
+  }
+
+  if (document.hidden) {
+    showBrowserAlert({
+      alertsActive: host.getAlertsActive(),
+      title: `Approval needed (#${ch})`,
+      body: summary || toolName,
+      channelID: ch,
+      onNavigate: (hash) => host.navigate(hash),
+      onError: (msg) => host.onNonFatalError(msg),
+    });
+
+    return;
+  }
+
+  if (!viewingChannel) {
+    host.toast(`Approval needed (#${ch}): ${summary || toolName || 'tool'}`, 'warn');
+  }
+}
+
+function handleApprovalSSE(host: SseHostCallbacks, payload: JsonObject) {
+  const apr = getObjectProp(payload, 'data') ?? {};
+  const ch = getStringProp(payload, 'channel_id') || getStringProp(apr, 'channel_id') || 'general';
+  const overview = host.getOverview();
+
+  if (ch !== 'events') {
+    if (overview?.assistant) {
+      overview.assistant.pending_approvals = (overview.assistant.pending_approvals || 0) + 1;
+    }
+
+    host.syncOverviewBadgeCount();
+  }
+
+  host.scheduleOverviewBadgeRefresh();
+
+  if (ch === 'events') {
+    return;
+  }
+
+  notifyApprovalNeeded(host, ch, getStringProp(apr, 'tool_name'), getStringProp(apr, 'summary'));
+}
+
+function handleApprovalDecidedSSE(host: SseHostCallbacks, payload: JsonObject) {
+  const apr = getObjectProp(payload, 'data') ?? {};
+  const ch = getStringProp(payload, 'channel_id') || getStringProp(apr, 'channel_id');
+  const overview = host.getOverview();
+
+  if (ch !== 'events') {
+    if (overview?.assistant) {
+      overview.assistant.pending_approvals = Math.max(
+        0,
+        (overview.assistant.pending_approvals || 0) - 1
+      );
+    }
+
+    host.syncOverviewBadgeCount();
+  }
+
+  host.scheduleOverviewBadgeRefresh();
+}
+
+export function handleSSEFrame(host: SseHostCallbacks, evType: string, payload: JsonObject) {
+  if (evType === 'ready') {
+    host.setSseStatus('live');
+    host.dispatchSSE('status', { status: 'live' });
+    host.startPresenceHeartbeat();
+    host.reportWebPresence(!document.hidden);
+    host.scheduleOverviewBadgeRefresh();
+  } else if (evType === 'outbox') {
+    handleOutboxSSE(host, payload);
+  } else if (evType === 'approval') {
+    handleApprovalSSE(host, payload);
+  } else if (evType === 'approval_decided') {
+    handleApprovalDecidedSSE(host, payload);
+  } else if (
+    evType === 'topics_updated' ||
+    evType === 'attention_updated' ||
+    evType === 'digest_updated' ||
+    evType === 'channel_reset' ||
+    evType === 'timers_updated' ||
+    evType === 'notify_jobs_updated'
+  ) {
+    host.scheduleOverviewBadgeRefresh();
+  }
+
+  host.dispatchSSE(evType, payload);
+}
+
+export interface SseStoreAdapter {
+  isAdmin: boolean;
+  route: string;
+  activeChatChannel: string;
+  alertsActive: boolean;
+  overview: OverviewData | null;
+  sseStatus: SseStatus;
+  lastNonFatalError: string;
+  dispatchSSE: (type: string, payload: JsonObject) => void;
+  toast: (message: string, kind: ToastKind) => void;
+  navigate: (hash: string) => void;
+  ensurePresenceHeartbeat: () => void;
+  reportWebPresence: (visible: boolean) => void;
+  syncOverviewBadgeCount: () => void;
+  scheduleOverviewBadgeRefresh: () => void;
+}
+
+export function createSseHostCallbacks(store: SseStoreAdapter) {
+  return {
+    getIsAdmin: () => store.isAdmin,
+    getRoute: () => store.route,
+    getActiveChatChannel: () => store.activeChatChannel,
+    getAlertsActive: () => store.alertsActive,
+    getOverview: () => store.overview,
+    setSseStatus: (status) => {
+      store.sseStatus = status;
+    },
+    dispatchSSE: (type, payload) => store.dispatchSSE(type, payload),
+    toast: (message, kind) => store.toast(message, kind),
+    navigate: (hash) => store.navigate(hash),
+    startPresenceHeartbeat: () => store.ensurePresenceHeartbeat(),
+    reportWebPresence: (visible) => store.reportWebPresence(visible),
+    syncOverviewBadgeCount: () => store.syncOverviewBadgeCount(),
+    scheduleOverviewBadgeRefresh: () => store.scheduleOverviewBadgeRefresh(),
+    onNonFatalError: (msg) => {
+      store.lastNonFatalError = msg;
+    },
+  } satisfies SseHostCallbacks;
+}
+
+export function connectAssistantSSE(
+  currentES: EventSource | null,
+  host: SseHostCallbacks,
+  onClearES: () => void
+) {
+  if (typeof EventSource === 'undefined') {
+    return currentES;
+  }
+
+  if (!host.getIsAdmin()) {
+    if (currentES) {
+      currentES.close();
+    }
+
+    host.setSseStatus('disconnected');
+
+    return null;
+  }
+
+  if (currentES) {
+    if (currentES.readyState !== EventSource.CLOSED) {
+      return currentES;
+    }
+
+    currentES.close();
+  }
+
+  host.setSseStatus('connecting');
+  const es = new EventSource('/v1/assistant/stream');
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) {
+      es.close();
+      onClearES();
+      host.setSseStatus('disconnected');
+      host.dispatchSSE('status', { status: 'disconnected' });
+
+      return;
+    }
+
+    host.setSseStatus('reconnecting');
+    host.dispatchSSE('status', { status: 'reconnecting' });
+  };
+
+  for (const evType of SSE_EVENT_TYPES) {
+    es.addEventListener(evType, (ev: Event) => {
+      let payload: JsonObject = {};
+
+      if (ev instanceof MessageEvent) {
+        const rawData = readString(ev.data);
+
+        if (rawData) {
+          try {
+            payload = parseJsonObject(rawData) ?? {};
+          } catch {
+            payload = {};
+          }
+        }
+      }
+
+      handleSSEFrame(host, evType, payload);
+    });
+  }
+
+  return es;
+}

@@ -7,6 +7,8 @@
   import SetGroupModal from "../components/devices/SetGroupModal.svelte";
   import SetTagsModal from "../components/devices/SetTagsModal.svelte";
   import Section from "../components/Section.svelte";
+  import AlertBanner from "../components/ui/AlertBanner.svelte";
+  import EmptyState from "../components/ui/EmptyState.svelte";
   import {
     type DeviceRecord,
     type ExtendedOverviewData,
@@ -17,6 +19,16 @@
   import { api, daysUntil, relTime, shortDate } from "../lib/api";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
+  import {
+    chipCls,
+    TABLE_CLS,
+    TABLE_TD_CLS,
+    TABLE_TH_CLS,
+    TABLE_TR_CLS,
+    TABLE_WRAP_CLS,
+    TBODY_CLS,
+    THEAD_CLS,
+  } from "../lib/uiClasses";
 
   interface Props {
     ctx?: Partial<NavContext>;
@@ -171,14 +183,17 @@
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
     }
   }
+
+  const tdPrimaryCls =
+    "px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words";
 </script>
 
 {#if !appStore.isAdmin}
-  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Admin privileges required to manage devices.</div>
+  <EmptyState description="Admin privileges required to manage devices." />
 {:else if loadError}
-  <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{loadError}</div>
+  <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
 {:else if loading && allDevices.length === 0}
-  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading devices…</div>
+  <EmptyState description="Loading devices…" />
 {:else}
   <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
@@ -195,14 +210,10 @@
     <div class="flex flex-wrap items-center gap-2 mb-3">
       <div class="flex flex-wrap gap-1.5 items-center">
         {#each ["all", "active", "revoked"] as const as st (st)}
-          {@const active = statusFilter === st}
           <button
             type="button"
-            class={`px-3 py-[5px] rounded-full border text-[12px] font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
-              active
-                ? "bg-accent border-accent text-accent-fg shadow-btn"
-                : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
-            }`}
+            class={`${chipCls(statusFilter === st)} min-h-[34px] max-md:min-h-[38px]`}
+            aria-pressed={statusFilter === st}
             data-status={st}
             onclick={() => (statusFilter = st)}
           >
@@ -221,31 +232,28 @@
     </div>
 
     {#if filteredDevices.length === 0}
-      <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">No devices match the current filter.</div>
+      <EmptyState description="No devices match the current filter." />
     {:else}
-      <div class="w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-none max-md:shadow-none max-md:overflow-x-visible">
-        <table class="w-full border-collapse text-left text-[13px] max-md:block">
-          <thead class="max-md:hidden">
+      <div class={TABLE_WRAP_CLS}>
+        <table class={TABLE_CLS}>
+          <thead class={THEAD_CLS}>
             <tr>
-              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Device</th>
-              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Network</th>
-              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Access</th>
-              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Health</th>
-              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Client</th>
-              <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Actions</th>
+              <th class={TABLE_TH_CLS}>Device</th>
+              <th class={TABLE_TH_CLS}>Network</th>
+              <th class={TABLE_TH_CLS}>Access</th>
+              <th class={TABLE_TH_CLS}>Health</th>
+              <th class={TABLE_TH_CLS}>Client</th>
+              <th class={TABLE_TH_CLS}>Actions</th>
             </tr>
           </thead>
-          <tbody class="max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full">
+          <tbody class={TBODY_CLS}>
             {#each filteredDevices as d (d.name)}
               {@const revoked = Boolean(d.revoked_at)}
               {@const remDays = daysUntil(d.not_after)}
               {@const canMutate = d.kind !== "lighthouse" && !revoked}
               {@const hasActions = d.kind !== "mobile" || canMutate}
-              <tr class="max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5">
-                <td
-                  data-label="Device"
-                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words"
-                >
+              <tr class={TABLE_TR_CLS}>
+                <td data-label="Device" class={tdPrimaryCls}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <strong>{d.name}</strong>
                     {#if revoked}
@@ -255,10 +263,7 @@
                   <div class="text-[12px] text-text-soft">{d.kind}</div>
                 </td>
 
-                <td
-                  data-label="Network"
-                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                >
+                <td data-label="Network" class={TABLE_TD_CLS}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <CopyButton text={d.ip} label={d.ip} />
                     {#if d.kind !== "mobile"}
@@ -267,10 +272,7 @@
                   </div>
                 </td>
 
-                <td
-                  data-label="Access"
-                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                >
+                <td data-label="Access" class={TABLE_TD_CLS}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <Badge
                       text={d.group}
@@ -286,10 +288,7 @@
                   </div>
                 </td>
 
-                <td
-                  data-label="Health"
-                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                >
+                <td data-label="Health" class={TABLE_TD_CLS}>
                   <div>{relTime(d.last_seen)}</div>
                   <div class="text-[12px] text-text-soft">
                     exp <span class="font-mono text-[12px]">{shortDate(d.not_after)}</span>
@@ -303,10 +302,7 @@
                   </div>
                 </td>
 
-                <td
-                  data-label="Client"
-                  class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                >
+                <td data-label="Client" class={TABLE_TD_CLS}>
                   <span class="font-mono text-[12px]">{d.client_version || "-"}</span>
                   {#if !revoked && d.kind !== "mobile" && expectedVer && d.client_version !== expectedVer}
                     {" "}
@@ -370,35 +366,23 @@
       {#if revocations.length === 0}
         <p class="text-text-soft text-[12px] mt-2 m-0">No revoked or replaced certificates recorded.</p>
       {:else}
-        <div class="w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-none max-md:shadow-none max-md:overflow-x-visible mt-2">
-          <table class="w-full border-collapse text-left text-[13px] max-md:block">
-            <thead class="max-md:hidden">
+        <div class={`${TABLE_WRAP_CLS} mt-2`}>
+          <table class={TABLE_CLS}>
+            <thead class={THEAD_CLS}>
               <tr>
-                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Device</th>
-                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Fingerprint</th>
-                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Reason</th>
-                <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Revoked</th>
+                <th class={TABLE_TH_CLS}>Device</th>
+                <th class={TABLE_TH_CLS}>Fingerprint</th>
+                <th class={TABLE_TH_CLS}>Reason</th>
+                <th class={TABLE_TH_CLS}>Revoked</th>
               </tr>
             </thead>
-            <tbody class="max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full">
+            <tbody class={TBODY_CLS}>
               {#each revocations as r (r.fingerprint + r.name)}
-                <tr class="max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5">
-                  <td
-                    data-label="Device"
-                    class="px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words"
-                  >{r.name}</td>
-                  <td
-                    data-label="Fingerprint"
-                    class="font-mono text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                  >{r.fingerprint}</td>
-                  <td
-                    data-label="Reason"
-                    class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                  >{r.reason}</td>
-                  <td
-                    data-label="Revoked"
-                    class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
-                  >{relTime(r.revoked_at)}</td>
+                <tr class={TABLE_TR_CLS}>
+                  <td data-label="Device" class={tdPrimaryCls}>{r.name}</td>
+                  <td data-label="Fingerprint" class={`font-mono text-[12px] ${TABLE_TD_CLS}`}>{r.fingerprint}</td>
+                  <td data-label="Reason" class={TABLE_TD_CLS}>{r.reason}</td>
+                  <td data-label="Revoked" class={TABLE_TD_CLS}>{relTime(r.revoked_at)}</td>
                 </tr>
               {/each}
             </tbody>

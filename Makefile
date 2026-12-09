@@ -25,6 +25,7 @@ web-fmt: web-install
 
 web-lint: web-install
 	npm --prefix web run lint
+	node web/tools/check-file-lines.mjs
 	npm --prefix web run typecheck
 
 web-test: web-install
