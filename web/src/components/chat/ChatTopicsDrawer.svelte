@@ -248,7 +248,7 @@
       return 'topic-dot topic-dot-open';
     }
 
-    return 'topic-dot hidden';
+    return 'hidden';
   });
 
   const sessionsTabDotClass = $derived.by(() => {
@@ -264,7 +264,7 @@
       return 'topic-dot topic-dot-open';
     }
 
-    return 'topic-dot hidden';
+    return 'hidden';
   });
 
   const effectiveJobsCount = $derived(
@@ -517,7 +517,7 @@
         return;
       }
 
-      if (!(ev.target.closest('.topic-popover') || ev.target.closest('.topic-color-btn'))) {
+      if (!(ev.target.closest('[data-topic-popover]') || ev.target.closest('[data-topic-color-btn]'))) {
         colorPopoverTopicId = '';
       }
     };
@@ -553,10 +553,13 @@
   {@const tone = getTopicTone(t.id, toneRevision)}
   {@const overrideTone = getTopicOverrideTone(t.id, toneRevision)}
   <article
-    class="topic-card"
-    class:topic-card-active={isFocused}
-    class:topic-card-dragging={draggingTopicId === t.id}
-    class:topic-card-drop-target={dropTargetTopicId === t.id}
+    class={`border rounded-[10px] px-[11px] py-[9px] flex flex-col gap-[6px] transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:border-l-[3.5px] [&[data-topic-tone]]:border-l-topic-accent ${
+      dropTargetTopicId === t.id
+        ? "border-accent border-dashed bg-accent-soft"
+        : isFocused
+          ? "border-accent bg-accent-soft [&[data-topic-tone]]:border-topic-accent [&[data-topic-tone]]:border-l-[3.5px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_12%,var(--surface))]"
+          : "border-border-subtle bg-bg"
+    }${draggingTopicId === t.id ? " opacity-45" : ""}`}
     data-topic-tone={tone >= 0 ? String(tone) : undefined}
     draggable={canDrag}
     title={canDrag ? 'Drag onto another topic to merge' : undefined}
@@ -611,21 +614,22 @@
   >
     <button
       type="button"
-      class="topic-card-main"
-      style="background: none; border: 0; padding: 0; text-align: left; width: 100%; color: inherit; font: inherit;"
+      class="bg-transparent border-0 p-0 text-left w-full text-inherit [font:inherit] cursor-pointer flex flex-col gap-[3px]"
       onclick={() => onFocusTopic?.(t.id, t)}
     >
-      <div class="topic-card-head">
+      <div class="flex items-center gap-[6px] min-w-0">
         <span class={topicDotClass(t.attention_state)}></span>
-        <span class="topic-card-title">{t.title || t.slug}</span>
+        <span class="flex-1 min-w-0 font-semibold text-[13px] truncate">{t.title || t.slug}</span>
         {#if t.pinned}
           <Badge text="pinned" variant="info" />
         {/if}
-        <span class="small muted topic-card-time">{relTime(t.updated_at)}</span>
+        <span class="flex-none text-[11px] text-text-soft">{relTime(t.updated_at)}</span>
       </div>
-      <div class="topic-card-meta small muted">
+      <div class="text-xs text-text-soft">
         {#if topicChannel && (hasMultipleChannels || isOtherChannel)}
-          <span class="topic-channel-tag" class:topic-channel-tag-other={isOtherChannel}>
+          <span
+            class={`inline-flex items-center px-[6px] py-[1px] mr-[5px] rounded-full border font-mono text-[11px] leading-[1.4] ${isOtherChannel ? "border-[color-mix(in_srgb,var(--accent)_32%,var(--border))] bg-accent-soft text-accent-text" : "border-border bg-surface text-text-muted"}`}
+          >
             #{topicChannel}
           </span>
         {/if}
@@ -634,15 +638,15 @@
           <span> · {statusText}</span>
         {/if}
         {#if modelText}
-          <span class="mono"> · {modelText}</span>
+          <span class="font-mono text-xs"> · {modelText}</span>
         {/if}
       </div>
       {#if preview}
-        <div class="topic-card-preview small muted">{preview}</div>
+        <div class="truncate text-xs text-text-soft">{preview}</div>
       {/if}
     </button>
 
-    <div class="actions-row topic-card-actions">
+    <div class="flex flex-wrap items-center gap-[6px]">
       <button
         type="button"
         class="btn btn-sm"
@@ -714,7 +718,8 @@
 
       <button
         type="button"
-        class="btn btn-sm topic-color-btn"
+        data-topic-color-btn=""
+        class="btn btn-sm"
         class:btn-primary={colorPopoverTopicId === t.id}
         title="Pick topic accent color"
         aria-label="Topic color"
@@ -731,14 +736,16 @@
     </div>
 
     {#if colorPopoverTopicId === t.id}
-      <div class="topic-popover" style="position: static; margin-top: 4px;">
-        <div class="topic-popover-colors" style="border-top: 0; margin-top: 0;">
-          <div class="topic-popover-colors-head">
-            <span class="small muted">Topic color</span>
+      <div
+        data-topic-popover=""
+        class="static mt-1 z-[var(--z-popover)] min-w-[180px] max-w-[min(256px,calc(100vw-24px))] bg-surface border border-border-strong rounded-[8px] shadow-[0_8px_24px_rgba(0,0,0,0.2)] p-1 flex flex-col"
+      >
+        <div class="border-t-0 mt-0 pt-[6px] px-[6px] pb-1 flex flex-col gap-[6px]">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-text-soft">Topic color</span>
             <button
               type="button"
-              class="btn btn-sm topic-popover-auto"
-              class:is-selected={overrideTone < 0}
+              class={`btn btn-sm px-2 py-0.5 min-h-6 text-[11px] max-[768px]:min-h-9 max-[768px]:px-[10px] max-[768px]:py-1${overrideTone < 0 ? " border-accent bg-accent-soft text-accent-text" : ""}`}
               aria-pressed={overrideTone < 0 ? 'true' : 'false'}
               title="Use deterministic automatic color"
               onclick={() => applyTone(t, null)}
@@ -747,15 +754,13 @@
             </button>
           </div>
           <fieldset
-            class="topic-popover-swatches"
+            class="border-0 m-0 p-0 grid grid-cols-5 gap-[6px]"
             aria-label="Topic color swatches"
-            style="border: 0; margin: 0; padding: 0;"
           >
             {#each TOPIC_COLOR_PALETTE as pal (pal.id)}
               <button
                 type="button"
-                class="topic-color-swatch"
-                class:is-selected={tone === pal.id}
+                class={`w-[26px] h-[26px] p-0 rounded-full border-2 border-[color-mix(in_srgb,var(--surface)_75%,transparent)] bg-topic-accent cursor-pointer justify-self-center transition-[transform,box-shadow] duration-120 hover:scale-[1.08] max-[768px]:w-10 max-[768px]:h-10${tone === pal.id ? " shadow-[0_0_0_2px_var(--surface),0_0_0_4px_var(--topic-accent)]" : ""}`}
                 data-topic-tone={String(pal.id)}
                 title={pal.label}
                 aria-label={`Topic color: ${pal.label}`}
@@ -769,11 +774,11 @@
     {/if}
 
     {#if renameTopicId === t.id && onRenameTopic}
-      <div class="topic-rename-row">
+      <div class="flex items-center gap-[6px] mt-1">
         <input
           bind:this={renameInputEl}
           type="text"
-          class="topic-rename-input"
+          class="flex-1 min-w-0 px-2 py-1 text-xs max-[768px]:text-[16px]"
           bind:value={renameValue}
           aria-label="New topic title"
           onkeydown={(ev) => {
@@ -795,13 +800,13 @@
     {/if}
 
     {#if mergePickerTopicId === t.id && orderedMergeTargets.length > 0 && onMergeTopic}
-      <div class="topic-merge-picker">
-        <div class="small muted">Merge "{t.title || t.slug}" into:</div>
+      <div class="mt-1 p-[6px] border border-border rounded-[6px] bg-surface flex flex-col gap-1">
+        <div class="text-xs text-text-soft">Merge "{t.title || t.slug}" into:</div>
         {#each orderedMergeTargets.slice(0, 8) as dst (dst.id)}
           {@const dstTone = resolveTopicTone(dst.id)}
           <button
             type="button"
-            class="topic-merge-option"
+            class="flex items-center gap-[6px] w-full border-0 rounded-[4px] px-[6px] py-1 bg-transparent text-text [font:inherit] text-xs cursor-pointer text-left hover:bg-accent-soft [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent"
             data-topic-tone={dstTone >= 0 ? String(dstTone) : undefined}
             onclick={(ev) => {
               ev.stopPropagation();
@@ -810,8 +815,8 @@
             }}
           >
             <span class={topicDotClass(dst.attention_state)}></span>
-            <code class="inline-code small">${dst.slug}</code>
-            <span class="topic-ac-title">{dst.title || ""}</span>
+            <code class="inline-code text-xs">${dst.slug}</code>
+            <span class="flex-1 min-w-0 truncate text-[13px]">{dst.title || ""}</span>
           </button>
         {/each}
       </div>
@@ -821,20 +826,24 @@
 
 <button
   type="button"
-  class="topics-drawer-backdrop"
-  class:hidden={!open}
+  class={open ? "border-0 p-0 absolute inset-0 bg-black/25 z-[var(--z-drawer-backdrop)] min-[1100px]:hidden" : "hidden"}
   aria-label="Close topics drawer"
   tabindex={-1}
-  style="border: 0; padding: 0;"
   onclick={() => setOpen(false)}
 ></button>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   bind:this={drawerEl}
-  class="topics-drawer"
-  class:open
-  class:drawer-kb-active={keyboardActive}
+  class={`absolute right-0 w-[min(360px,92vw)] bg-surface border-l border-border-strong shadow-[-8px_0_28px_rgba(0,0,0,0.2)] z-[var(--z-drawer)] flex flex-col max-[768px]:w-full max-[768px]:border-l-0 max-[768px]:border-t max-[768px]:border-t-border-strong ${
+    open && keyboardActive
+      ? "top-0 bottom-0 max-[768px]:kb-open:top-[max(8px,env(safe-area-inset-top))] max-[768px]:kb-open:h-[calc(var(--vvh,100dvh)-max(8px,env(safe-area-inset-top)))] max-[768px]:kb-open:bottom-auto max-[768px]:kb-open:rounded-t-[12px] max-[768px]:top-[18%] max-[768px]:rounded-t-[14px]"
+      : "top-0 bottom-0 max-[768px]:top-[18%] max-[768px]:rounded-t-[14px]"
+  } ${
+    open
+      ? "visible translate-x-0 max-[768px]:translate-y-0 [transition:transform_0.18s_ease-out,visibility_0s_linear_0s] pointer-events-auto"
+      : "invisible translate-x-full max-[768px]:translate-x-0 max-[768px]:translate-y-full [transition:transform_0.18s_ease-out,visibility_0s_linear_0.18s] pointer-events-none"
+  }`}
   role="dialog"
   aria-label={hasSessions ? "Topics and sessions drawer" : "Channel topics"}
   aria-hidden={open ? "false" : "true"}
@@ -842,10 +851,10 @@
   tabindex={-1}
   onkeydown={handleDrawerKeydown}
 >
-  <div class="topics-drawer-head">
+  <div class="flex items-center justify-between gap-2 px-[14px] py-3 border-b border-border">
     {#if hasTabs}
       <div
-        class="drawer-tab-bar"
+        class="inline-flex items-center gap-0.5 p-0.5 rounded-[8px] bg-bg border border-border min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
         aria-label="Drawer sections"
         tabindex={-1}
@@ -855,16 +864,16 @@
           bind:this={topicsTabBtn}
           type="button"
           role="tab"
-          class="drawer-tab"
-          class:hidden={hideTopicsTab}
-          class:active={onTopics}
+          class={hideTopicsTab
+            ? "hidden"
+            : `inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onTopics ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
           aria-selected={onTopics ? "true" : "false"}
           tabindex={onTopics ? 0 : -1}
           onclick={() => setActiveTab("topics")}
         >
           <span class={topicsTabDotClass}></span>
           <span>Topics</span>
-          <span class="drawer-tab-count" class:hidden={ongoingTopicsCount === 0}>
+          <span class={ongoingTopicsCount === 0 ? "hidden" : "text-[11px] text-text-muted"}>
             {ongoingTopicsCount > 0 ? String(ongoingTopicsCount) : ""}
           </span>
         </button>
@@ -874,15 +883,14 @@
             bind:this={sessionsTabBtn}
             type="button"
             role="tab"
-            class="drawer-tab"
-            class:active={onSessions}
+            class={`inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onSessions ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
             aria-selected={onSessions ? "true" : "false"}
             tabindex={onSessions ? 0 : -1}
             onclick={() => setActiveTab("sessions")}
           >
             <span class={sessionsTabDotClass}></span>
             <span>Sessions</span>
-            <span class="drawer-tab-count" class:hidden={sessionsBadge.count <= 0}>
+            <span class={sessionsBadge.count <= 0 ? "hidden" : "text-[11px] text-text-muted"}>
               {sessionsBadge.count > 0 ? String(sessionsBadge.count) : ""}
             </span>
           </button>
@@ -893,30 +901,28 @@
             bind:this={jobsTabBtn}
             type="button"
             role="tab"
-            class="drawer-tab"
-            class:active={onJobs}
+            class={`inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onJobs ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
             aria-selected={onJobs ? "true" : "false"}
             tabindex={onJobs ? 0 : -1}
             onclick={() => setActiveTab("jobs")}
           >
             <span>Jobs</span>
-            <span class="drawer-tab-count" class:hidden={effectiveJobsCount <= 0}>
+            <span class={effectiveJobsCount <= 0 ? "hidden" : "text-[11px] text-text-muted"}>
               {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ""}
             </span>
           </button>
         {/if}
       </div>
     {:else}
-      <div class="actions-row">
+      <div class="flex flex-wrap items-center gap-[6px]">
         <strong>{headerTitle}</strong>
       </div>
     {/if}
 
-    <div class="actions-row drawer-head-actions">
+    <div class="flex flex-wrap items-center gap-1 flex-none">
       <button
         type="button"
-        class="btn btn-sm"
-        class:hidden={!onTopics}
+        class={onTopics ? "btn btn-sm" : "hidden"}
         title="Create a new topic in this channel"
         onclick={() => onCreateTopic?.()}
       >
@@ -926,9 +932,7 @@
       {#if hasSessions}
         <button
           type="button"
-          class="btn btn-sm"
-          class:hidden={!onSessions}
-          class:active={sessionsSpawnOpen}
+          class={onSessions ? `btn btn-sm${sessionsSpawnOpen ? " active" : ""}` : "hidden"}
           title="Spawn a Fleet agent session"
           onclick={() => onToggleSpawnSession?.()}
         >
@@ -936,8 +940,7 @@
         </button>
         <button
           type="button"
-          class="btn btn-sm"
-          class:hidden={!onSessions}
+          class={onSessions ? "btn btn-sm" : "hidden"}
           title="Refresh agent sessions"
           aria-label="Refresh agent sessions"
           onclick={() => onRefreshSessions?.()}
@@ -949,8 +952,7 @@
       {#if hasJobs}
         <button
           type="button"
-          class="btn btn-sm"
-          class:hidden={!onJobs}
+          class={onJobs ? "btn btn-sm" : "hidden"}
           title="Create a new scheduled timer"
           onclick={handleCreateJobClick}
         >
@@ -958,8 +960,7 @@
         </button>
         <button
           type="button"
-          class="btn btn-sm"
-          class:hidden={!onJobs}
+          class={onJobs ? "btn btn-sm" : "hidden"}
           title="Refresh scheduled jobs"
           aria-label="Refresh scheduled jobs"
           onclick={handleRefreshJobsClick}
@@ -980,13 +981,12 @@
     </div>
   </div>
 
-  <div class="topics-drawer-filter" class:hidden={!onTopics}>
+  <div class={onTopics ? "px-3 py-2 border-b border-border flex flex-col gap-[6px]" : "hidden"}>
     {#if channelChips.length > 1}
-      <div class="chips-row topics-channel-chips">
+      <div class="flex flex-wrap items-center gap-1">
         <button
           type="button"
-          class="chip"
-          class:active={effectiveChannelFilter === "all"}
+          class={`inline-flex items-center gap-[5px] px-[9px] py-[3px] text-[11.5px] rounded-full border font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-140 ${effectiveChannelFilter === "all" ? "bg-accent border-accent text-accent-fg shadow-btn" : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"}`}
           onclick={() => {
             channelFilter = "all";
           }}
@@ -1001,8 +1001,7 @@
               : ""}
           <button
             type="button"
-            class="chip"
-            class:active={effectiveChannelFilter === c.channel}
+            class={`inline-flex items-center gap-[5px] px-[9px] py-[3px] text-[11.5px] rounded-full border font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-140 ${effectiveChannelFilter === c.channel ? "bg-accent border-accent text-accent-fg shadow-btn" : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"}`}
             onclick={() => {
               channelFilter = effectiveChannelFilter === c.channel ? "all" : c.channel;
             }}
@@ -1017,19 +1016,18 @@
     {/if}
     <input
       type="search"
-      class="topics-search"
+      class="w-full px-[10px] py-[6px] rounded-[6px] border border-border-strong bg-bg text-text [font:inherit] text-[13px] max-[768px]:text-[16px]"
       bind:value={filterText}
       placeholder="Filter topics…"
       aria-label="Filter topics"
     />
   </div>
 
-  <div class="topics-drawer-body" class:hidden={!onTopics}>
+  <div class={onTopics ? "flex-1 basis-0 overflow-y-auto px-3 pt-[10px] pb-[18px] flex flex-col gap-2" : "hidden"}>
     {#if channel !== "events"}
       <button
         type="button"
-        class="topic-all-btn"
-        class:active={focusedTopicId === ""}
+        class={`flex items-center justify-between w-full px-[10px] py-2 rounded-[8px] border text-text [font:inherit] text-[13px] cursor-pointer ${focusedTopicId === "" ? "border-accent bg-accent-soft" : "border-border bg-bg"}`}
         onclick={() => onFocusTopic?.("", null)}
       >
         <span>◉ All messages in #{channel}</span>
@@ -1039,11 +1037,11 @@
       </button>
     {/if}
 
-    <div class="topic-section-label small muted">
+    <div class="text-[11px] font-semibold tracking-[0.04em] mt-1 text-text-soft">
       ONGOING ({sortedFilteredTopics.ongoing.length})
     </div>
     {#if sortedFilteredTopics.ongoing.length === 0}
-      <div class="small muted topic-empty-note">
+      <div class="text-xs text-text-soft">
         {filterText.trim()
           ? "No matching ongoing topics."
           : "No ongoing topics yet. Send a message in chat to start one."}
@@ -1057,7 +1055,7 @@
     {#if sortedFilteredTopics.archived.length > 0}
       <button
         type="button"
-        class="topic-archive-toggle small muted"
+        class="border-0 bg-transparent text-left px-0.5 py-[6px] cursor-pointer [font:inherit] text-xs text-text-soft"
         onclick={() => {
           showArchived = !showArchived;
         }}
@@ -1073,14 +1071,14 @@
   </div>
 
   {#if hasSessions && sessionsPane}
-    <div class="sessions-drawer-pane" class:hidden={!onSessions}>
+    <div class={onSessions ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
       {@render sessionsPane()}
     </div>
   {/if}
 
   {#if hasJobs}
     {#if schedulesPane}
-      <div class="schedules-drawer-pane" class:hidden={!onJobs}>
+      <div class={onJobs ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
         {@render schedulesPane()}
       </div>
     {:else}

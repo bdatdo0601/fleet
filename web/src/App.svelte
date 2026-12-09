@@ -78,20 +78,43 @@
   });
 </script>
 
-<a href="#app-main" class="skip-link">Skip to content</a>
+<a
+  href="#app-main"
+  class="fixed -left-[9999px] top-2 z-100 rounded-[6px] bg-accent px-3 py-2 font-semibold text-accent-fg focus:left-2"
+>
+  Skip to content
+</a>
 
-<div class="app-shell">
+<div
+  class="flex min-h-dvh flex-col view-chat:fixed view-chat:inset-x-0 view-chat:top-[var(--vvt,0px)] view-chat:h-[var(--vvh,100dvh)] view-chat:min-h-0 view-chat:overflow-clip"
+>
   <Topbar {badgeFor} />
 
-  <div id="offline-banner" class={`offline-banner${appStore.offline ? "" : " hidden"}`} role="status">
+  <div
+    id="offline-banner"
+    class={`${appStore.offline ? "" : "hidden "}border-b border-border bg-warn-bg px-4 py-2 text-center text-[12.5px] font-medium text-warn-text`}
+    role="status"
+  >
     Offline — unable to reach lighthouse. Reconnect to load live fleet state.
   </div>
 
-  <main id="app-main" class="main-content" tabindex="-1">
+  <main
+    id="app-main"
+    class="mx-auto w-full max-w-[1360px] min-w-0 flex-1 pt-[18px] pr-[max(18px,env(safe-area-inset-right))] pb-6 pl-[max(18px,env(safe-area-inset-left))] max-md:pt-3 max-md:pr-[max(12px,env(safe-area-inset-right))] max-md:pb-[calc(78px+env(safe-area-inset-bottom))] max-md:pl-[max(12px,env(safe-area-inset-left))] view-chat:m-0 view-chat:flex view-chat:min-h-0 view-chat:max-w-none view-chat:flex-[1_1_0] view-chat:flex-col view-chat:overflow-clip view-chat:p-0"
+    tabindex="-1"
+  >
     {#if appStore.loadError && !appStore.overview}
-      <div class="alert-banner alert-danger">Unable to load fleet overview: {appStore.loadError}</div>
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] bg-danger-bg px-3.5 py-2.5 text-[13px] text-danger-text"
+      >
+        Unable to load fleet overview: {appStore.loadError}
+      </div>
     {:else if !appStore.overview}
-      <div class="loading-box">Loading fleet console…</div>
+      <div
+        class="rounded-[12px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] px-[18px] py-7 text-center text-text-soft"
+      >
+        Loading fleet console…
+      </div>
     {:else if appStore.route === "chat"}
       <ChatView ctx={navCtx} sub={appStore.subRoute} />
     {:else if appStore.route === "inbox"}

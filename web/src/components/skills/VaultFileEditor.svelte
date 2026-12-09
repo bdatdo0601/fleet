@@ -100,28 +100,28 @@
 </script>
 
 {#if loadError}
-  <div class="alert-banner alert-danger">{loadError}</div>
+  <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{loadError}</div>
 {:else if !loaded}
-  <div class="loading-box">Loading {relPath}…</div>
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading {relPath}…</div>
 {:else}
-  <article class="card vault-editor-card">
-    <div class="card-header">
-      <h3 class="card-title">{title}</h3>
-      <span class="mono small muted">{relPath}</span>
+  <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 flex flex-col gap-2.5 flex-auto">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-0">
+      <h3 class="m-0 text-[14px] font-semibold text-text">{title}</h3>
+      <span class="font-mono text-[12px] text-text-soft">{relPath}</span>
     </div>
     {#if hint}
-      <p class="vault-editor-hint">{hint}</p>
+      <p class="m-0 text-[12px] leading-[1.45] text-text-soft">{hint}</p>
     {/if}
     <textarea
       rows={18}
-      class="vault-editor-textarea"
+      class="block w-full flex-auto min-h-[320px] px-3.5 py-3 rounded-[8px] border border-border bg-code-bg text-text font-mono text-[12.5px] leading-[1.55] [tab-size:2] whitespace-pre-wrap wrap-break-word resize-y hover:border-border-strong max-md:text-[16px] max-md:min-h-[240px] max-md:px-3 max-md:py-2.5"
       aria-label={`${title} (${relPath})`}
       placeholder={`Edit ${relPath}…`}
       bind:value={content}
       onkeydown={handleKeydown}
     ></textarea>
-    <div class="vault-editor-footer">
-      <div class="actions-row">
+    <div class="flex flex-wrap items-center justify-between gap-2 mt-0.5">
+      <div class="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           class="btn btn-primary btn-sm"
@@ -134,9 +134,9 @@
           {@render extraActions()}
         {/if}
       </div>
-      <div class="vault-editor-meta">
-        <span class={`vault-editor-dirty${isDirty ? "" : " hidden"}`}>Unsaved changes</span>
-        <span class="mono">{lineCount} {lineCount === 1 ? "line" : "lines"}</span>
+      <div class="text-[11.5px] text-text-soft inline-flex items-center gap-2">
+        <span class={`text-warn-text font-semibold${isDirty ? "" : " hidden"}`}>Unsaved changes</span>
+        <span class="font-mono text-[12px]">{lineCount} {lineCount === 1 ? "line" : "lines"}</span>
       </div>
     </div>
   </article>

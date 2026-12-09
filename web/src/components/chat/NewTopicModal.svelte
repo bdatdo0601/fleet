@@ -46,7 +46,7 @@
   }
 </script>
 
-<form class="stack" onsubmit={submit}>
+<form class="flex flex-col gap-3 min-w-0" onsubmit={submit}>
   <Field label="Channel">
     {#snippet children(id)}
       <select {id} aria-label="Channel" bind:value={selectedChannel}>
@@ -61,7 +61,7 @@
       <input {id} type="text" placeholder="e.g. TLS cert renewal" bind:value={title} />
     {/snippet}
   </Field>
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center gap-1.5 justify-end">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={creating}>Create &amp; Focus</button>
   </div>

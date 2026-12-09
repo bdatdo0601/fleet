@@ -42,7 +42,19 @@
   function alignClass(alignments: TableAlignmentList, idx: number) {
     const a = alignments[idx];
 
-    return a ? `chat-align-${a}` : undefined;
+    if (a === 'left') {
+      return 'text-left';
+    }
+
+    if (a === 'center') {
+      return 'text-center';
+    }
+
+    if (a === 'right') {
+      return 'text-right';
+    }
+
+    return undefined;
   }
 
   type TableAlignmentList = Array<"left" | "center" | "right" | null>;
@@ -114,13 +126,13 @@
     {:else if block.type === "list"}
       {#if block.ordered}
         <ol
-          class="chat-list chat-ol"
+          class="chat-list list-decimal"
           start={block.start && block.start !== 1 ? block.start : undefined}
         >
           {@render renderListItems(block.items, isLast)}
         </ol>
       {:else}
-        <ul class="chat-list chat-ul">
+        <ul class="chat-list list-disc">
           {@render renderListItems(block.items, isLast)}
         </ul>
       {/if}

@@ -414,8 +414,10 @@
   }
 </script>
 
-<div class="stack">
-  <div class="grid-2">
+<div class="flex flex-col gap-3 min-w-0">
+  <div
+    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+  >
     <Field label="Job Name">
       {#snippet children(controlId)}
         <input id={controlId} type="text" bind:value={name} placeholder="e.g. weekly-brag" />
@@ -446,7 +448,7 @@
       {/snippet}
     </Field>
   {:else if isEdit && timer?.topic_id}
-    <div class="small muted">
+    <div class="text-xs text-text-soft">
       Bound topic: <code class="inline-code">${timer.topic_slug || timer.topic_id}</code>
       {#if timer.topic_title}
         · {timer.topic_title}
@@ -465,8 +467,10 @@
   </Field>
 
   {#if scheduleKind === "cron"}
-    <div class="stack-sm">
-      <div class="grid-2">
+    <div class="flex flex-col gap-1.5 min-w-0">
+      <div
+        class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+      >
         <Field label="Frequency">
           {#snippet children(controlId)}
             <select id={controlId} bind:value={frequency}>
@@ -489,13 +493,12 @@
       {#if frequency === "weekly"}
         <Field label="Days of week">
           {#snippet children()}
-            <div class="weekday-picker">
+            <div class="flex flex-wrap gap-[5px]">
               {#each DAY_NAMES_SHORT as lbl, idx (idx)}
                 {@const active = selectedDays.includes(idx)}
                 <button
                   type="button"
-                  class="weekday-chip"
-                  class:active
+                  class={`rounded-full px-[9px] py-1 font-[inherit] text-xs cursor-pointer border ${active ? "border-accent bg-accent-soft text-accent font-semibold" : "border-border-strong bg-bg text-text-muted font-medium"}`}
                   aria-pressed={active ? "true" : "false"}
                   onclick={() => toggleWeekday(idx)}
                 >
@@ -513,7 +516,7 @@
             <input
               id={controlId}
               type="text"
-              class="mono"
+              class="font-mono text-xs"
               bind:value={customCron}
               placeholder="min hour dom mon dow (e.g. 0 16 * * 5)"
             />
@@ -521,10 +524,12 @@
         </Field>
       {/if}
 
-      <div class="small muted">{cronPreviewText}</div>
+      <div class="text-xs text-text-soft">{cronPreviewText}</div>
     </div>
   {:else if scheduleKind === "interval"}
-    <div class="grid-2">
+    <div
+      class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+    >
       <Field label="Repeat Every">
         {#snippet children(controlId)}
           <input id={controlId} type="number" min="1" bind:value={intervalVal} />
@@ -540,7 +545,7 @@
       </Field>
     </div>
   {:else}
-    <div class="stack-sm">
+    <div class="flex flex-col gap-1.5 min-w-0">
       <Field label="Run At (local time)">
         {#snippet children(controlId)}
           <input id={controlId} type="datetime-local" bind:value={fireAt} />
@@ -560,10 +565,14 @@
     {/snippet}
   </Field>
 
-  <details class="schedule-adv-details">
-    <summary class="small muted">Advanced options (model, max runs, expiry)</summary>
-    <div class="stack-sm mt-2">
-      <div class="grid-2">
+  <details class="border border-border-subtle rounded-[8px] px-2.5 py-2 bg-surface-alt">
+    <summary class="text-xs text-text-soft cursor-pointer select-none">
+      Advanced options (model, max runs, expiry)
+    </summary>
+    <div class="flex flex-col gap-1.5 min-w-0 mt-2">
+      <div
+        class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+      >
         <Field label="Model Override">
           {#snippet children(controlId)}
             <input
@@ -594,7 +603,7 @@
     </div>
   </details>
 
-  <div class="actions-row">
+  <div class="flex flex-wrap items-center gap-1.5">
     <button type="button" class="btn" disabled={saving} onclick={closeSelf}>Cancel</button>
     <button type="button" class="btn btn-primary" disabled={saving} onclick={() => void handleSave()}>
       {isEdit ? "Save Changes" : "Create Timer"}

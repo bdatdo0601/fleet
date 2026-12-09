@@ -424,10 +424,12 @@
   {@const isExpanded = Boolean(expandedPrompts[key])}
   {@const metaParts = buildMetaParts(item)}
   {@const isBusy = busyItemKey === key}
-  <article class="topic-card schedule-card" class:schedule-card-inactive={!item.enabled}>
-    <div class="topic-card-head">
+  <article
+    class={`border border-border-subtle rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[6px] transition-[border-color,background-color] duration-140${item.enabled ? "" : " opacity-78"}`}
+  >
+    <div class="flex items-center gap-[6px] min-w-0">
       <span class={scheduleDotClass(item)}></span>
-      <span class="topic-card-title" title={item.title}>{item.title}</span>
+      <span class="flex-1 min-w-0 font-semibold text-[13px] truncate" title={item.title}>{item.title}</span>
       <Badge
         text={kindBadgeLabel(item)}
         variant={item.kind === "builtin" ? "neutral" : item.enabled ? "info" : "neutral"}
@@ -435,25 +437,27 @@
     </div>
 
     {#if item.kind === "event_rule" || item.kind === "watch"}
-      <div class="schedule-next-row">
-        <span class="small muted">
+      <div class="flex items-center flex-wrap gap-[6px] text-[12.5px]">
+        <span class="text-xs text-text-soft">
           {item.enabled ? "Listening" : item.status === "completed" ? "Completed" : "Inactive"}
         </span>
         {#if item.match_query}
-          <code class="schedule-cron-chip mono">{item.match_query}</code>
+          <code class="font-mono text-[11px] px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted">
+            {item.match_query}
+          </code>
         {/if}
       </div>
     {:else if item.enabled}
-      <div class="schedule-next-row" title={nextInfo.exact || undefined}>
-        <span class="schedule-next-label small muted">Next:</span>
-        <span class="schedule-next-time">{nextInfo.primary}</span>
+      <div class="flex items-center flex-wrap gap-[6px] text-[12.5px]" title={nextInfo.exact || undefined}>
+        <span class="flex-none text-xs text-text-soft">Next:</span>
+        <span class="font-semibold text-text">{nextInfo.primary}</span>
         {#if nextInfo.countdown}
           <Badge text={nextInfo.countdown} variant={nextInfo.overdue ? "warn" : "info"} />
         {/if}
       </div>
     {:else}
-      <div class="schedule-next-row">
-        <span class="small muted">
+      <div class="flex items-center flex-wrap gap-[6px] text-[12.5px]">
+        <span class="text-xs text-text-soft">
           {item.status === "expired"
             ? "Expired"
             : item.status === "completed"
@@ -463,18 +467,20 @@
       </div>
     {/if}
 
-    <div class="schedule-cadence-row small">
-      <span class="schedule-cadence-text">{item.cadence}</span>
+    <div class="flex items-center flex-wrap gap-[6px] text-text-muted text-xs">
+      <span>{item.cadence}</span>
       {#if item.cron_expr}
-        <code class="schedule-cron-chip mono">{item.cron_expr}</code>
+        <code class="font-mono text-[11px] px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted">
+          {item.cron_expr}
+        </code>
       {/if}
     </div>
 
-    <div class="topic-card-meta small muted schedule-meta-row">
+    <div class="flex items-center flex-wrap gap-0.5 text-xs text-text-soft">
       {#if item.topic_id}
         <button
           type="button"
-          class="schedule-target-link"
+          class="border-0 p-0 bg-transparent text-accent [font:inherit] text-[length:inherit] cursor-pointer hover:underline"
           title={item.topic_title ? `Open topic: ${item.topic_title}` : "Open bound topic"}
           onclick={() =>
             onNavigate?.(
@@ -486,7 +492,7 @@
       {:else}
         <button
           type="button"
-          class="schedule-target-link"
+          class="border-0 p-0 bg-transparent text-accent [font:inherit] text-[length:inherit] cursor-pointer hover:underline"
           title={`Open #${item.channel_id}`}
           onclick={() => onNavigate?.(`#chat/${encodeURIComponent(item.channel_id)}`)}
         >
@@ -501,8 +507,7 @@
     {#if item.description}
       <button
         type="button"
-        class="schedule-prompt-preview"
-        class:expanded={isExpanded}
+        class={`${isExpanded ? "block" : "line-clamp-2"} border-0 px-[6px] py-1 rounded-[6px] bg-surface-alt text-text-muted [font:inherit] text-xs leading-[1.4] text-left cursor-pointer w-full`}
         title={isExpanded ? "Click to collapse" : "Click to expand full prompt"}
         onclick={() => togglePrompt(item)}
       >
@@ -511,7 +516,7 @@
     {/if}
 
     {#if item.kind === "timer" || onPrefillChat || ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) || (item.kind === "builtin" && onOpenSettings)}
-      <div class="actions-row topic-card-actions">
+      <div class="flex flex-wrap items-center gap-[6px]">
         {#if item.kind === "timer"}
           <button
             type="button"
@@ -595,23 +600,22 @@
   </article>
 {/snippet}
 
-<div class="schedules-drawer-pane" class:hidden={!active}>
-  <div class="topics-drawer-filter stack-xs">
+<div class={active ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
+  <div class="px-3 py-2 border-b border-border flex flex-col gap-[6px]">
     <input
       type="search"
-      class="topics-search"
+      class="w-full px-[10px] py-[6px] rounded-[6px] border border-border-strong bg-bg text-text [font:inherit] text-[13px] max-[768px]:text-[16px]"
       bind:value={query}
       placeholder="Filter scheduled jobs…"
       aria-label="Filter scheduled jobs"
     />
-    <div class="sessions-filter-chips">
+    <div class="flex flex-wrap items-center gap-1">
       {#each SCHEDULE_FILTER_CHIPS as chip (chip.id)}
         {@const isAct = kindFilter === chip.id}
         {@const cnt = kindCounts[chip.id] || 0}
         <button
           type="button"
-          class="sessions-chip"
-          class:active={isAct}
+          class={`px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-140 ${isAct ? "bg-accent border-accent text-accent-fg shadow-btn" : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"}`}
           onclick={() => {
             kindFilter = chip.id;
           }}
@@ -622,22 +626,28 @@
     </div>
   </div>
 
-  <div class="topics-drawer-body schedules-drawer-body">
+  <div class="flex-1 basis-0 overflow-y-auto px-3 pt-[10px] pb-[18px] flex flex-col gap-2">
     {#if loadError}
-      <div class="alert-banner alert-danger small">{loadError}</div>
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-[14px] py-[10px] rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-xs bg-danger-bg text-danger-text"
+      >
+        {loadError}
+      </div>
     {/if}
     {#if !loadedOnce && loading}
-      <div class="small muted topic-empty-note">Loading scheduled jobs…</div>
+      <div class="text-xs text-text-soft">Loading scheduled jobs…</div>
     {:else}
       {#if tzParts.length > 0}
-        <div class="schedule-tz-note small muted">
+        <div class="text-[11.5px] leading-[1.35] pt-1 px-0.5 pb-0.5 text-text-soft">
           Cron runs on server time ({tzParts.join(" · ")}) · Next runs shown in local time
         </div>
       {/if}
 
-      <div class="topic-section-label small muted">ACTIVE ({filteredActive.length})</div>
+      <div class="text-[11px] font-semibold tracking-[0.04em] mt-1 text-text-soft">
+        ACTIVE ({filteredActive.length})
+      </div>
       {#if filteredActive.length === 0}
-        <div class="small muted topic-empty-note">
+        <div class="text-xs text-text-soft">
           {activeItems.length === 0
             ? "No scheduled or recurring jobs active. Click + New to schedule one."
             : "No active scheduled jobs match this filter."}
@@ -651,7 +661,7 @@
       {#if filteredInactive.length > 0}
         <button
           type="button"
-          class="topic-archive-toggle small muted"
+          class="border-0 bg-transparent text-left px-0.5 py-[6px] cursor-pointer [font:inherit] text-xs text-text-soft"
           onclick={() => {
             showInactive = !showInactive;
           }}

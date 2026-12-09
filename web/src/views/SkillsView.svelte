@@ -365,7 +365,7 @@
 >
   {#snippet actions()}
     {#if tab === "library"}
-      <div class="actions-row">
+      <div class="flex flex-wrap items-center gap-1.5">
         <button type="button" class="btn btn-sm" onclick={openRegistry}>
           Install from Registry
         </button>
@@ -376,13 +376,22 @@
     {/if}
   {/snippet}
 
-  <div class="sub-tabs" role="tablist" aria-label="Skills views">
+  <div
+    class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
+    role="tablist"
+    aria-label="Skills views"
+  >
     {#each TAB_DEFS as [id, label, hash] (id)}
+      {@const active = tab === id}
       <a
         href={hash}
         role="tab"
-        aria-selected={tab === id ? "true" : "false"}
-        class={`sub-tab${tab === id ? " active" : ""}`}
+        aria-selected={active ? "true" : "false"}
+        class={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-[background-color,color,border-color] duration-150 hover:no-underline max-md:flex-none max-md:whitespace-nowrap ${
+          active
+            ? "bg-accent-soft text-accent-text border-[color-mix(in_srgb,var(--accent)_28%,transparent)] font-semibold"
+            : "border-transparent bg-transparent text-text-muted font-medium hover:bg-surface-alt hover:text-text"
+        }`}
         onclick={(ev) => switchTab(ev, id, hash)}
       >
         {label}
@@ -390,10 +399,10 @@
     {/each}
   </div>
 
-  <div class="stack">
+  <div class="flex flex-col gap-3 min-w-0">
     {#if tab === "agent"}
-      <div class="split-grid">
-        <div class="vault-editor-slot">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
+        <div class="flex flex-col min-w-0">
           <VaultFileEditor
             relPath="_agent/SOUL.md"
             title="SOUL.md"
@@ -401,7 +410,7 @@
             signal={ctx?.signal}
           />
         </div>
-        <div class="vault-editor-slot">
+        <div class="flex flex-col min-w-0">
           <VaultFileEditor
             relPath="_agent/HEARTBEAT.md"
             title="HEARTBEAT.md"
@@ -410,7 +419,7 @@
           />
         </div>
       </div>
-      <div class="vault-editor-slot">
+      <div class="flex flex-col min-w-0">
         <VaultFileEditor
           relPath="_agent/STYLE.md"
           title="STYLE.md"
@@ -419,8 +428,8 @@
         />
       </div>
     {:else if tab === "memory"}
-      <div class="split-grid">
-        <div class="vault-editor-slot">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
+        <div class="flex flex-col min-w-0">
           <VaultFileEditor
             relPath="_agent/memory/REFLECTIONS.md"
             title="REFLECTIONS.md"
@@ -428,7 +437,7 @@
             signal={ctx?.signal}
           >
             {#snippet extraActions()}
-              <div class="actions-row">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" class="btn btn-sm" onclick={() => void runObserver()}>
                   Run Observer Now
                 </button>
@@ -439,7 +448,7 @@
             {/snippet}
           </VaultFileEditor>
         </div>
-        <div class="vault-editor-slot">
+        <div class="flex flex-col min-w-0">
           <VaultFileEditor
             relPath="_agent/memory/OBSERVATIONS.md"
             title="OBSERVATIONS.md"
@@ -449,7 +458,7 @@
         </div>
       </div>
     {:else if tab === "vault"}
-      <div class="actions-row">
+      <div class="flex flex-wrap items-center gap-1.5">
         <select
           aria-label="Target vault"
           bind:value={selectedVault}
@@ -476,23 +485,23 @@
         </button>
       </div>
 
-      <div class="stack">
+      <div class="flex flex-col gap-3 min-w-0">
         {#if vaultError}
-          <div class="alert-banner alert-danger">{vaultError}</div>
+          <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{vaultError}</div>
         {:else if vaultSearched && vaultHits.length === 0}
-          <div class="small muted">No matching notes found.</div>
+          <div class="text-[12px] text-text-soft">No matching notes found.</div>
         {:else}
           {#each vaultHits as h (`${h.vault || "agent"}:${h.path}`)}
             {@const hitVault = h.vault || "agent"}
-            <article class="card">
-              <div class="card-header">
-                <div class="actions-row">
+            <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                <div class="flex flex-wrap items-center gap-1.5">
                   <Badge text={hitVault} variant={hitVault === "agent" ? "neutral" : "info"} />
                   <strong>{h.title || h.path}</strong>
                 </div>
-                <span class="mono small muted">{h.path}</span>
+                <span class="font-mono text-[12px] text-text-soft">{h.path}</span>
               </div>
-              <div class="small muted mb-2">{h.snippet || ""}</div>
+              <div class="text-[12px] text-text-soft mb-2">{h.snippet || ""}</div>
               <button
                 type="button"
                 class="btn btn-sm"
@@ -506,24 +515,24 @@
       </div>
     {:else if tab === "history"}
       {#if historyError}
-        <div class="alert-banner alert-danger">{historyError}</div>
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{historyError}</div>
       {:else if historyLoading && commits.length === 0}
-        <div class="loading-box">Loading history…</div>
+        <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading history…</div>
       {:else if commits.length === 0}
-        <div class="card">
-          <div class="small muted">No git commit history found in the primary agent vault.</div>
+        <div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="text-[12px] text-text-soft">No git commit history found in the primary agent vault.</div>
         </div>
       {:else}
         {#each commits as c (c.sha)}
-          <article class="card">
-            <div class="card-header">
-              <div class="actions-row">
+          <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <Badge text={c.short_sha} variant="info" />
                 <strong>{c.message}</strong>
               </div>
-              <span class="mono small muted">{c.date}</span>
+              <span class="font-mono text-[12px] text-text-soft">{c.date}</span>
             </div>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button type="button" class="btn btn-sm" onclick={() => void viewCommitDiff(c)}>
                 View Diff
               </button>
@@ -540,21 +549,21 @@
       {/if}
     {:else}
       {#if skillsError}
-        <div class="alert-banner alert-danger">{skillsError}</div>
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{skillsError}</div>
       {:else if skillsLoading && skills.length === 0}
-        <div class="loading-box">Loading skills…</div>
+        <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading skills…</div>
       {:else if skills.length === 0}
-        <div class="card">
-          <div class="small muted">
+        <div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="text-[12px] text-text-soft">
             No skills yet in _skills/. Create one or ask the assistant in #chat to draft a SKILL.md.
           </div>
         </div>
       {:else}
         {#if skills.length > 3}
-          <div class="toolbar m-0">
+          <div class="flex flex-wrap items-center gap-2 m-0">
             <input
               type="search"
-              class="grow"
+              class="flex-[1_1_200px] max-md:flex-[1_1_100%]"
               aria-label="Filter skills"
               placeholder="Filter skills by name, tag, or description…"
               bind:value={skillQuery}
@@ -562,9 +571,9 @@
           </div>
         {/if}
 
-        <div class="grid-2">
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0">
           {#if visibleSkills.length === 0}
-            <div class="empty-state">No skills match that filter.</div>
+            <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">No skills match that filter.</div>
           {:else}
             {#each visibleSkills as sk (sk.name)}
               {@const hasMetaBadges =
@@ -578,10 +587,10 @@
                 Boolean(sk.model) ||
                 Boolean(sk.mcp_servers && sk.mcp_servers.length > 0) ||
                 Boolean(sk.tags && sk.tags.length > 0)}
-              <article class="card">
-                <div class="card-header">
-                  <h3 class="card-title">{sk.name}</h3>
-                  <div class="actions-row">
+              <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                  <h3 class="m-0 text-[14px] font-semibold text-text">{sk.name}</h3>
+                  <div class="flex flex-wrap items-center gap-1.5">
                     <button type="button" class="btn btn-sm" onclick={() => void editSkill(sk.name)}>
                       Edit
                     </button>
@@ -594,9 +603,9 @@
                     </button>
                   </div>
                 </div>
-                <div class="small muted mb-2">{sk.description || "(no description)"}</div>
+                <div class="text-[12px] text-text-soft mb-2">{sk.description || "(no description)"}</div>
                 {#if hasMetaBadges}
-                  <div class="actions-row">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     {#if sk.sync_to_fleet}
                       <Badge text="sync_to_fleet" variant="ok" />
                     {/if}

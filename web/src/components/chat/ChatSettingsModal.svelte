@@ -672,21 +672,33 @@
   }
 </script>
 
-<div class="settings-shell">
+<div class="flex flex-col flex-auto min-h-0">
   {#if loading}
-    <div class="loading-box">Loading settings…</div>
+    <div
+      class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+    >
+      Loading settings…
+    </div>
   {:else if loadError}
-    <div class="settings-content">
-      <div class="alert-banner alert-danger">{loadError}</div>
+    <div class="flex-auto min-w-0 min-h-0 p-4 max-md:p-3 overflow-y-auto [-webkit-overflow-scrolling:touch]">
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text"
+      >
+        {loadError}
+      </div>
     </div>
   {:else}
-    <div class="settings-body">
-      <div class="settings-nav" role="tablist" aria-label="Assistant settings sections">
+    <div class="flex flex-auto min-h-0 overflow-hidden max-md:flex-col">
+      <div
+        class="flex-[0_0_185px] max-md:flex-none flex flex-col max-md:flex-row max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden gap-1 p-3 max-md:px-2.5 max-md:py-2 border-r max-md:border-r-0 max-md:border-b border-border-subtle max-md:border-border bg-surface-alt overflow-y-auto"
+        role="tablist"
+        aria-label="Assistant settings sections"
+      >
         {#each SETTINGS_TABS as tab (tab.id)}
           <button
             type="button"
             role="tab"
-            class={`settings-nav-btn${activeTab === tab.id ? " active" : ""}`}
+            class={`flex items-center justify-between w-full max-md:w-auto max-md:flex-none max-md:whitespace-nowrap text-left px-[11px] py-2 max-md:px-2.5 max-md:py-1.5 rounded-[8px] border font-[inherit] text-[13px] cursor-pointer transition-[background-color,color,border-color] duration-150 ${activeTab === tab.id ? "bg-accent-soft border-[color-mix(in_srgb,var(--accent)_28%,transparent)] text-accent-text font-semibold" : "border-transparent bg-transparent text-text-muted font-medium hover:bg-surface hover:text-text"}`}
             data-settings-tab={tab.id}
             aria-selected={activeTab === tab.id ? "true" : "false"}
             onclick={() => (activeTab = tab.id)}
@@ -696,30 +708,34 @@
         {/each}
       </div>
 
-      <div class="settings-content">
+      <div class="flex-auto min-w-0 min-h-0 p-4 max-md:p-3 overflow-y-auto [-webkit-overflow-scrolling:touch]">
         <!-- Tab 1: General -->
-        <div class={`settings-panel stack${activeTab === "general" ? "" : " hidden"}`}>
-          <section class="settings-card">
-            <h4 class="card-title mb-2">Core Assistant</h4>
-            <div class="stack-sm">
-              <label class="check-row">
+        <div class={`flex flex-col gap-3 min-w-0${activeTab === "general" ? "" : " hidden"}`}>
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <h4 class="m-0 text-[14px] font-semibold text-text mb-2">Core Assistant</h4>
+            <div class="flex flex-col gap-1.5 min-w-0">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.enabled} />
                 <span>Enable always-on scheduler &amp; heartbeat</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.zdr} />
                 <span>Enforce OpenRouter Zero Data Retention (ZDR)</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.autoApprove} />
                 <span>Auto-approve all tool calls &amp; frontier escalations (bypass HITL)</span>
               </label>
             </div>
           </section>
 
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">API &amp; Heartbeat</h4>
-            <div class="grid-2">
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">API &amp; Heartbeat</h4>
+            <div
+              class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+            >
               <Field label="OpenRouter API Key (blank = keep current)">
                 {#snippet children(id)}
                   <input
@@ -736,15 +752,17 @@
                 {/snippet}
               </Field>
             </div>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button type="button" class="btn btn-sm" onclick={() => void testOpenRouter()}>
                 Test Connection
               </button>
             </div>
           </section>
 
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">Primary Obsidian Vault</h4>
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">Primary Obsidian Vault</h4>
             <Field label="Obsidian Vault Path on Lighthouse" hint={`Active: ${cfg.effective_vault_path || ""}`}>
               {#snippet children(id)}
                 <input
@@ -763,19 +781,23 @@
                 </select>
               {/snippet}
             </Field>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button type="button" class="btn btn-sm" onclick={() => navigateTo("#skills/memory")}>
                 Open Observational Memory
               </button>
             </div>
           </section>
 
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">Location &amp; Travel Defaults</h4>
-            <div class="small muted">
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">Location &amp; Travel Defaults</h4>
+            <div class="text-xs text-text-soft">
               Location sharing is opt-in per device. Used by Maps, Flights, and personal MCP tools.
             </div>
-            <div class="grid-2">
+            <div
+              class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+            >
               <Field label="Precision">
                 {#snippet children(id)}
                   <select {id} bind:value={form.locPrecision}>
@@ -815,11 +837,11 @@
                 {/snippet}
               </Field>
             </div>
-            <label class="check-row">
+            <label class="flex items-center gap-2 text-[13px]">
               <input type="checkbox" bind:checked={form.locReverseGeocode} />
               <span>Reverse-geocode coarse coordinates to city/region (cached)</span>
             </label>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button type="button" class="btn btn-sm" onclick={() => void clearCachedServerLocation()}>
                 Clear Cached Location
               </button>
@@ -828,10 +850,14 @@
         </div>
 
         <!-- Tab 2: Models & AI -->
-        <div class={`settings-panel stack${activeTab === "models" ? "" : " hidden"}`}>
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">Cloud Models &amp; Observer</h4>
-            <div class="grid-2">
+        <div class={`flex flex-col gap-3 min-w-0${activeTab === "models" ? "" : " hidden"}`}>
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">Cloud Models &amp; Observer</h4>
+            <div
+              class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+            >
               <Field label="Default Chat Model">
                 {#snippet children(id)}
                   <input {id} type="text" bind:value={form.defaultChatModel} />
@@ -870,9 +896,13 @@
             </div>
           </section>
 
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">Frontier Auto-Routing &amp; Topic Grants</h4>
-            <div class="grid-2">
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">Frontier Auto-Routing &amp; Topic Grants</h4>
+            <div
+              class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+            >
               <Field label="Routing Mode">
                 {#snippet children(id)}
                   <select {id} bind:value={form.routingMode}>
@@ -911,19 +941,23 @@
             </div>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.localEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Local LLM (Ollama / MLX)</strong>
-                  <div class="small muted">Routing for local/&lt;model&gt; alias &amp; private Observer/Reflector</div>
+                  <div class="text-xs text-text-soft">
+                    Routing for local/&lt;model&gt; alias &amp; private Observer/Reflector
+                  </div>
                 </div>
               </label>
               <Badge text={form.localEnabled ? "On" : "Off"} variant={form.localEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.localEnabled ? "" : " hidden"}`}>
-              <div class="grid-2">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.localEnabled ? "" : " hidden"}`}>
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Base URL">
                   {#snippet children(id)}
                     <input {id} type="text" placeholder="http://127.0.0.1:11434/v1" bind:value={form.localBaseUrl} />
@@ -948,19 +982,21 @@
             </div>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.embedEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Vault Semantic Search (Embeddings)</strong>
-                  <div class="small muted">Hybrid FTS5 + cosine vector search for Obsidian vaults</div>
+                  <div class="text-xs text-text-soft">Hybrid FTS5 + cosine vector search for Obsidian vaults</div>
                 </div>
               </label>
               <Badge text={form.embedEnabled ? "On" : "Off"} variant={form.embedEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.embedEnabled ? "" : " hidden"}`}>
-              <div class="grid-2">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.embedEnabled ? "" : " hidden"}`}>
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Provider">
                   {#snippet children(id)}
                     <select {id} bind:value={form.embedProvider}>
@@ -988,23 +1024,25 @@
             </div>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.transEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Local Voice Transcription (Whisper)</strong>
-                  <div class="small muted">Local whisper-cli + ffmpeg transcription</div>
+                  <div class="text-xs text-text-soft">Local whisper-cli + ffmpeg transcription</div>
                 </div>
               </label>
               <Badge text={form.transEnabled ? "On" : "Off"} variant={form.transEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.transEnabled ? "" : " hidden"}`}>
-              <label class="check-row">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.transEnabled ? "" : " hidden"}`}>
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.transAutoTranscribe} />
                 <span>Auto-transcribe uploaded voice/audio attachments on arrival</span>
               </label>
-              <div class="grid-2">
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Whisper Model Path (optional auto-detect)">
                   {#snippet children(id)}
                     <input
@@ -1026,14 +1064,16 @@
         </div>
 
         <!-- Tab 3: Integrations -->
-        <div class={`settings-panel stack${activeTab === "integrations" ? "" : " hidden"}`}>
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">MCP Servers &amp; OAuth</h4>
-            <div class="stack-sm">
+        <div class={`flex flex-col gap-3 min-w-0${activeTab === "integrations" ? "" : " hidden"}`}>
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">MCP Servers &amp; OAuth</h4>
+            <div class="flex flex-col gap-1.5 min-w-0">
               {#if mcpLoadError}
-                <div class="small muted">Failed to load MCP status: {mcpLoadError}</div>
+                <div class="text-xs text-text-soft">Failed to load MCP status: {mcpLoadError}</div>
               {:else if mcpServers.length === 0}
-                <div class="small muted">No MCP servers configured yet.</div>
+                <div class="text-xs text-text-soft">No MCP servers configured yet.</div>
               {:else}
                 {#each mcpServers as srv (srv.name)}
                   {@const st: Partial<MCPServerStatus> = mcpStatusByName.get(srv.name) || {}}
@@ -1041,8 +1081,12 @@
                   {@const { loadMode, detail } = formatMCPStatusDetail(srv, st)}
                   {@const expBadge = formatMCPExposureBadge(srv)}
                   {@const popupUrl = mcpPopupUrls[srv.name] || ""}
-                  <div class="gen-native-card">
-                    <div class="gen-mini-row">
+                  <div
+                    class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+                  >
+                    <div
+                      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+                    >
                       <strong>{srv.name}</strong>
                       <Badge text={srv.transport || "stdio"} variant="neutral" />
                       <Badge text={loadMode} variant={loadMode === "on_demand" ? "info" : "neutral"} />
@@ -1057,9 +1101,11 @@
                         />
                       {/if}
                     </div>
-                    <div class="small muted">{detail}</div>
+                    <div class="text-xs text-text-soft">{detail}</div>
                     {#if oauthOn || srv.enabled}
-                      <div class="actions-row mt-1">
+                      <div
+                        class="flex flex-wrap items-center gap-1.5 mt-1 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere max-[480px]:[&>.btn]:flex-auto"
+                      >
                         {#if oauthOn}
                           <button
                             type="button"
@@ -1105,7 +1151,10 @@
               {/if}
             </div>
 
-            <details class="details-box m-0" bind:open={mcpDetailsOpen}>
+            <details
+              class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
+              bind:open={mcpDetailsOpen}
+            >
               <summary>Edit MCP Servers JSON ({(cfg.mcp_servers || []).length})</summary>
               <div class="mt-2">
                 <Field
@@ -1117,7 +1166,7 @@
                       bind:this={mcpTextareaEl}
                       {id}
                       rows="5"
-                      class="mono"
+                      class="font-mono text-xs"
                       bind:value={form.mcpServersJson}
                     ></textarea>
                   {/snippet}
@@ -1126,7 +1175,10 @@
             </details>
           </section>
 
-          <details class="details-box m-0" bind:open={extraVaultsDetailsOpen}>
+          <details
+            class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
+            bind:open={extraVaultsDetailsOpen}
+          >
             <summary>Mounted Extra Vaults ({(cfg.extra_vaults || []).length})</summary>
             <div class="mt-2">
               <Field
@@ -1138,7 +1190,7 @@
                     bind:this={extraVaultsTextareaEl}
                     {id}
                     rows="4"
-                    class="mono"
+                    class="font-mono text-xs"
                     placeholder={`[{"name":"personal","path":"~/personal-vault","exposure":"assistant_only","read_only":false,"auto_write_dirs":["Inbox"]}]`}
                     bind:value={form.extraVaultsJson}
                   ></textarea>
@@ -1147,7 +1199,10 @@
             </div>
           </details>
 
-          <details class="details-box m-0" bind:open={credsDetailsOpen}>
+          <details
+            class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
+            bind:open={credsDetailsOpen}
+          >
             <summary>Replace 1Password Credential Aliases (JSON)</summary>
             <div class="mt-2">
               <Field label="Credential Aliases (optional JSON, replaces current list)">
@@ -1156,7 +1211,7 @@
                     bind:this={credsTextareaEl}
                     {id}
                     rows="4"
-                    class="mono"
+                    class="font-mono text-xs"
                     placeholder={`[{"alias":"linear","op_ref":"op://Fleet-Agent/Linear/token","allowed_hosts":["api.linear.app"],"require_approval":true}]`}
                     bind:value={form.credentialsJson}
                   ></textarea>
@@ -1167,22 +1222,24 @@
         </div>
 
         <!-- Tab 4: Sandbox & Host -->
-        <div class={`settings-panel stack${activeTab === "sandbox" ? "" : " hidden"}`}>
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+        <div class={`flex flex-col gap-3 min-w-0${activeTab === "sandbox" ? "" : " hidden"}`}>
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.sbEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>OS User Space &amp; Native Seatbelt Code Mode</strong>
-                  <div class="small muted">
+                  <div class="text-xs text-text-soft">
                     Runs inside isolated fleet-assistant OS user space; trusted turns run online, untrusted events use offline ephemeral dirs by default.
                   </div>
                 </div>
               </label>
               <Badge text={form.sbEnabled ? "On" : "Off"} variant={form.sbEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.sbEnabled ? "" : " hidden"}`}>
-              <div class="grid-2">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.sbEnabled ? "" : " hidden"}`}>
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Tool Calling Mode">
                   {#snippet children(id)}
                     <select {id} bind:value={form.sbCodeMode}>
@@ -1208,11 +1265,11 @@
                   {/snippet}
                 </Field>
               </div>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.sbUntrustedNet} />
                 <span>Allow outbound network during untrusted event runs (default off)</span>
               </label>
-              <div class="actions-row">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   class="btn btn-sm btn-primary"
@@ -1227,25 +1284,25 @@
             </div>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.haEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Owner Host Access &amp; POSIX ACLs</strong>
-                  <div class="small muted">
+                  <div class="text-xs text-text-soft">
                     Rare owner-side host_exec over fleet-rpc.sock (requires Web/CLI once-only approval) and agent-proposed macOS POSIX ACL directory grants. Secret stores are kernel-denied.
                   </div>
                 </div>
               </label>
               <Badge text={form.haEnabled ? "On" : "Off"} variant={form.haEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.haEnabled ? "" : " hidden"}`}>
-              <label class="check-row">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.haEnabled ? "" : " hidden"}`}>
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.haAllowExec} />
                 <span>Enable Seatbelt-sandboxed host_exec (direct chat only)</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.haAutoReadExec} />
                 <span>Auto-allow safe read-only argv commands in host_exec (ls, rg, git status/diff/log, brew list, launchctl list)</span>
               </label>
@@ -1260,7 +1317,7 @@
                     bind:this={haPathsTextareaEl}
                     {id}
                     rows="4"
-                    class="mono"
+                    class="font-mono text-xs"
                     placeholder={`[{"name":"dotfiles","path":"~/.config","mode":"read_write"},{"name":"logs","path":"~/.fleet","mode":"read_only","include":["*.log"]}]`}
                     bind:value={form.haPathsJson}
                   ></textarea>
@@ -1271,9 +1328,11 @@
         </div>
 
         <!-- Tab 5: Alerts & Discord -->
-        <div class={`settings-panel stack${activeTab === "alerts" ? "" : " hidden"}`}>
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">Deep Links</h4>
+        <div class={`flex flex-col gap-3 min-w-0${activeTab === "alerts" ? "" : " hidden"}`}>
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">Deep Links</h4>
             <Field label="Fleet Console Base URL (shared by Discord Bot & Webhooks)">
               {#snippet children(id)}
                 <input
@@ -1286,19 +1345,21 @@
             </Field>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.evEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Events &amp; Smart Alerting</strong>
-                  <div class="small muted">Smart event routing from Event Bus (#events log always stays on)</div>
+                  <div class="text-xs text-text-soft">Smart event routing from Event Bus (#events log always stays on)</div>
                 </div>
               </label>
               <Badge text={form.evEnabled ? "On" : "Off"} variant={form.evEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.evEnabled ? "" : " hidden"}`}>
-              <div class="grid-2">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.evEnabled ? "" : " hidden"}`}>
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Default Discord Ping Policy">
                   {#snippet children(id)}
                     <select {id} bind:value={form.evDefaultPing}>
@@ -1322,11 +1383,13 @@
                   {/snippet}
                 </Field>
               </div>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.evSmartPingGate} />
                 <span>Smart Ping Gate (use System-1 LLM when policy is Smart)</span>
               </label>
-              <div class="grid-2">
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Quiet Hours Start (HH:MM)">
                   {#snippet children(id)}
                     <input {id} type="text" placeholder="23:00" bind:value={form.evQuietStart} />
@@ -1358,10 +1421,12 @@
                 hint="Actionable states for proactive triage and default watches. Explicit per-session watches override this list."
               >
                 {#snippet children(_id)}
-                  <div class="stack-sm">
-                    <div class="grid-2">
+                  <div class="flex flex-col gap-1.5 min-w-0">
+                    <div
+                      class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+                    >
                       {#each AGENT_NOTIFY_OPTIONS as opt (opt.value)}
-                        <label class="check-row">
+                        <label class="flex items-center gap-2 text-[13px]">
                           <input
                             type="checkbox"
                             data-agent-notify-state={opt.value}
@@ -1374,7 +1439,7 @@
                   </div>
                 {/snippet}
               </Field>
-              <div class="actions-row">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" class="btn btn-sm" onclick={() => navigateTo("#inbox/notify")}>
                   Manage Notify Jobs →
                 </button>
@@ -1382,39 +1447,41 @@
             </div>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.discEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Discord Bot (Two-Way Sync &amp; Approvals)</strong>
-                  <div class="small muted">Interactive 1-to-1 channel mirroring &amp; Approve / Deny buttons</div>
+                  <div class="text-xs text-text-soft">Interactive 1-to-1 channel mirroring &amp; Approve / Deny buttons</div>
                 </div>
               </label>
               <Badge text={form.discEnabled ? "On" : "Off"} variant={form.discEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.discEnabled ? "" : " hidden"}`}>
-              <label class="check-row">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.discEnabled ? "" : " hidden"}`}>
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.discAutoSync} />
                 <span>Auto-manage Discord channels under category (requires Manage Channels)</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.discAllowApprovals} />
                 <span>Allow interactive Approve / Deny buttons in Discord</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.discAutoApprove} />
                 <span>Auto-approve Discord turns (bypass HITL for Discord messages)</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.discMirrorWeb} />
                 <span>Mirror Fleet Console &amp; timer turns to Discord (keeps history synced)</span>
               </label>
-              <label class="check-row">
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.discSilentMirrors} />
                 <span>Suppress notifications on Web mirrors (flags: 4096; ping #pings only when async/done)</span>
               </label>
-              <div class="grid-2">
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Bot Token 1Password Ref">
                   {#snippet children(id)}
                     <input {id} type="text" placeholder="op://Fleet-Agent/Discord/bot_token" bind:value={form.discTokenRef} />
@@ -1451,7 +1518,10 @@
                   {/snippet}
                 </Field>
               </div>
-              <details class="details-box m-0" bind:open={discChannelsDetailsOpen}>
+              <details
+                class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
+                bind:open={discChannelsDetailsOpen}
+              >
                 <summary>1-to-1 Channel Map (JSON override)</summary>
                 <div class="mt-2">
                   <Field label="Channel Map">
@@ -1460,7 +1530,7 @@
                         bind:this={discChannelsTextareaEl}
                         {id}
                         rows="4"
-                        class="mono"
+                        class="font-mono text-xs"
                         placeholder={`{"general":"123456789012345678","work":"234567890123456789"}`}
                         bind:value={form.discChannelsJson}
                       ></textarea>
@@ -1468,7 +1538,7 @@
                   </Field>
                 </div>
               </details>
-              <div class="actions-row">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -1481,23 +1551,25 @@
             </div>
           </section>
 
-          <section class="settings-card">
-            <div class="settings-card-head">
-              <label class="check-row settings-feature-toggle">
+          <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+            <div class="flex items-center justify-between gap-2.5">
+              <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
                 <input type="checkbox" bind:checked={form.notifEnabled} />
-                <div class="settings-feature-title">
+                <div class="flex flex-col gap-[1px] min-w-0">
                   <strong>Discord Webhooks (Read-Only Fallback)</strong>
-                  <div class="small muted">Optional if Two-Way Discord Bot is enabled above</div>
+                  <div class="text-xs text-text-soft">Optional if Two-Way Discord Bot is enabled above</div>
                 </div>
               </label>
               <Badge text={form.notifEnabled ? "On" : "Off"} variant={form.notifEnabled ? "ok" : "neutral"} />
             </div>
-            <div class={`settings-card-body stack${form.notifEnabled ? "" : " hidden"}`}>
-              <label class="check-row">
+            <div class={`mt-3 pt-3 border-t border-border flex flex-col gap-3 min-w-0${form.notifEnabled ? "" : " hidden"}`}>
+              <label class="flex items-center gap-2 text-[13px]">
                 <input type="checkbox" bind:checked={form.notifApprovals} />
                 <span>Notify immediately on pending HITL approvals</span>
               </label>
-              <div class="grid-2">
+              <div
+                class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+              >
                 <Field label="Discord Webhook 1Password Ref">
                   {#snippet children(id)}
                     <input
@@ -1518,7 +1590,10 @@
                   {/snippet}
                 </Field>
               </div>
-              <details class="details-box m-0" bind:open={notifChannelRefsDetailsOpen}>
+              <details
+                class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
+                bind:open={notifChannelRefsDetailsOpen}
+              >
                 <summary>Per-Category / Channel Webhook Refs (optional JSON)</summary>
                 <div class="mt-2">
                   <Field label="Channel Webhook Refs">
@@ -1527,7 +1602,7 @@
                         bind:this={notifRefsTextareaEl}
                         {id}
                         rows="3"
-                        class="mono"
+                        class="font-mono text-xs"
                         placeholder={`{"approvals":"op://Fleet-Agent/Discord-Approvals/webhook"}`}
                         bind:value={form.notifChannelRefsJson}
                       ></textarea>
@@ -1535,7 +1610,7 @@
                   </Field>
                 </div>
               </details>
-              <div class="actions-row">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" class="btn btn-sm" onclick={() => void testDiscordAlert()}>
                   Test Discord Alert
                 </button>
@@ -1545,11 +1620,13 @@
         </div>
 
         <!-- Tab 6: Timers & Health -->
-        <div class={`settings-panel stack${activeTab === "timers" ? "" : " hidden"}`}>
-          <section class="settings-card stack">
-            <div class="card-header m-0">
-              <h4 class="card-title m-0">Scheduled Timers ({timers.length})</h4>
-              <div class="actions-row">
+        <div class={`flex flex-col gap-3 min-w-0${activeTab === "timers" ? "" : " hidden"}`}>
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2 m-0">
+              <h4 class="m-0 text-[14px] font-semibold text-text">Scheduled Timers ({timers.length})</h4>
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   class="btn btn-sm btn-primary"
@@ -1568,8 +1645,12 @@
             </div>
 
             {#if timerEditorOpen}
-              <div class="gen-native-card stack-sm">
-                <div class="gen-mini-row">
+              <div
+                class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words flex flex-col gap-1.5 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+              >
+                <div
+                  class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+                >
                   <strong>{editingTimer?.id ? `Edit Timer · ${editingTimer.name}` : "New Scheduled Timer"}</strong>
                   <button
                     type="button"
@@ -1582,7 +1663,9 @@
                     Close
                   </button>
                 </div>
-                <div class="grid-2">
+                <div
+                  class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+                >
                   <Field label="Job Name">
                     {#snippet children(id)}
                       <input {id} type="text" placeholder="e.g. weekly-brag" bind:value={timerName} />
@@ -1610,8 +1693,10 @@
                   {/snippet}
                 </Field>
                 {#if timerKind === "cron"}
-                  <div class="stack-sm">
-                    <div class="grid-2">
+                  <div class="flex flex-col gap-1.5 min-w-0">
+                    <div
+                      class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+                    >
                       <Field label="Frequency">
                         {#snippet children(id)}
                           <select {id} bind:value={timerFreq}>
@@ -1633,12 +1718,12 @@
                     {#if timerFreq === "weekly"}
                       <Field label="Days of week">
                         {#snippet children(_id)}
-                          <div class="weekday-picker">
+                          <div class="flex flex-wrap gap-[5px]">
                             {#each DAY_NAMES_SHORT as lbl, idx}
                               {@const active = timerWeekdays.includes(idx)}
                               <button
                                 type="button"
-                                class={`weekday-chip${active ? " active" : ""}`}
+                                class={`rounded-full px-[9px] py-1 font-[inherit] text-xs cursor-pointer border ${active ? "border-accent bg-accent-soft text-accent font-semibold" : "border-border-strong bg-bg text-text-muted font-medium"}`}
                                 aria-pressed={active ? "true" : "false"}
                                 onclick={() => toggleTimerWeekday(idx)}
                               >
@@ -1655,21 +1740,23 @@
                           <input
                             {id}
                             type="text"
-                            class="mono"
+                            class="font-mono text-xs"
                             placeholder="min hour dom mon dow (e.g. 0 16 * * 5)"
                             bind:value={timerCustomCron}
                           />
                         {/snippet}
                       </Field>
                     {/if}
-                    <div class="small muted">
+                    <div class="text-xs text-text-soft">
                       {currentTimerCronExpr
                         ? `Schedule: ${describeCronExpr(currentTimerCronExpr)} (${currentTimerCronExpr})`
                         : "Enter a 5-field cron expression."}
                     </div>
                   </div>
                 {:else if timerKind === "interval"}
-                  <div class="grid-2">
+                  <div
+                    class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+                  >
                     <Field label="Repeat Every">
                       {#snippet children(id)}
                         <input {id} type="number" min="1" bind:value={timerIntervalVal} />
@@ -1701,10 +1788,14 @@
                     ></textarea>
                   {/snippet}
                 </Field>
-                <details class="schedule-adv-details">
-                  <summary class="small muted">Advanced options (model, max runs, expiry)</summary>
-                  <div class="stack-sm mt-2">
-                    <div class="grid-2">
+                <details class="border border-border-subtle rounded-[8px] px-2.5 py-2 bg-surface-alt">
+                  <summary class="text-xs text-text-soft cursor-pointer select-none">
+                    Advanced options (model, max runs, expiry)
+                  </summary>
+                  <div class="flex flex-col gap-1.5 min-w-0 mt-2">
+                    <div
+                      class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+                    >
                       <Field label="Model Override">
                         {#snippet children(id)}
                           <input {id} type="text" placeholder="Optional model slug" bind:value={timerModel} />
@@ -1723,7 +1814,9 @@
                     </Field>
                   </div>
                 </details>
-                <div class="actions-row">
+                <div
+                  class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere max-[480px]:[&>.btn]:flex-auto"
+                >
                   <button
                     type="button"
                     class="btn btn-sm"
@@ -1746,15 +1839,17 @@
               </div>
             {/if}
 
-            <div class="stack-sm">
+            <div class="flex flex-col gap-1.5 min-w-0">
               {#if timers.length === 0}
-                <div class="small muted">No timers scheduled yet.</div>
+                <div class="text-xs text-text-soft">No timers scheduled yet.</div>
               {:else}
                 {#each timers as t (t.id)}
                   {@const nextInfo = t.enabled !== false && t.next_run_at ? formatNextRun(t.next_run_at) : null}
-                  <div class="gen-mini-row">
-                    <div class="actions-row">
-                      <strong class="small">{t.name}</strong>
+                  <div
+                    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+                  >
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <strong class="text-xs">{t.name}</strong>
                       <Badge text={`#${t.channel_id || "general"}`} variant="neutral" />
                       {#if t.topic_id}
                         <Badge text="topic" variant="neutral" />
@@ -1766,13 +1861,13 @@
                         <Badge text="done" variant="neutral" />
                       {/if}
                       {#if t.schedule_kind === "cron" && t.cron_expr}
-                        <span class="small muted">{describeCronExpr(t.cron_expr)}</span>
+                        <span class="text-xs text-text-soft">{describeCronExpr(t.cron_expr)}</span>
                       {/if}
-                      <span class="small muted">
+                      <span class="text-xs text-text-soft">
                         {nextInfo ? `next ${nextInfo.primary}` : `next ${t.next_run_at || "-"}`}
                       </span>
                     </div>
-                    <div class="actions-row">
+                    <div class="flex flex-wrap items-center gap-1.5">
                       <button type="button" class="btn btn-sm" onclick={() => openTimerEditor(t)}>
                         Edit
                       </button>
@@ -1790,9 +1885,11 @@
             </div>
           </section>
 
-          <section class="settings-card stack">
-            <h4 class="card-title m-0">Diagnostics &amp; Doctor</h4>
-            <div class="actions-row">
+          <section
+            class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+          >
+            <h4 class="m-0 text-[14px] font-semibold text-text">Diagnostics &amp; Doctor</h4>
+            <div class="flex flex-wrap items-center gap-1.5">
               <button type="button" class="btn btn-sm btn-primary" onclick={() => void runDoctor()}>
                 Run Doctor
               </button>
@@ -1801,7 +1898,7 @@
               </button>
             </div>
             {#if doctorChecks.length > 0}
-              <div class="stack-sm mt-2">
+              <div class="flex flex-col gap-1.5 min-w-0 mt-2">
                 {#each doctorChecks as c}
                   {@const variant =
                     c.status === "ok"
@@ -1811,14 +1908,18 @@
                         : c.status === "warn"
                           ? "warn"
                           : "neutral"}
-                  <div class="gen-native-card">
-                    <div class="gen-mini-row">
+                  <div
+                    class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
+                  >
+                    <div
+                      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
+                    >
                       <strong>{c.name}</strong>
                       <Badge text={c.status} {variant} />
                     </div>
-                    <div class="small">{c.detail || ""}</div>
+                    <div class="text-xs">{c.detail || ""}</div>
                     {#if c.hint}
-                      <div class="small muted mono mt-1">{c.hint}</div>
+                      <div class="text-xs text-text-soft font-mono mt-1">{c.hint}</div>
                     {/if}
                   </div>
                 {/each}
@@ -1829,7 +1930,9 @@
       </div>
     </div>
 
-    <div class="settings-footer">
+    <div
+      class="flex-none flex items-center justify-end gap-2 px-4 py-3 max-md:px-3.5 max-md:pt-2.5 max-md:pb-[calc(12px+env(safe-area-inset-bottom))] border-t border-border-subtle bg-surface"
+    >
       <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
       <button
         type="button"

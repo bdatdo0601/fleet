@@ -99,7 +99,7 @@
   }
 </script>
 
-<div class="stack">
+<div class="flex flex-col gap-3 min-w-0">
   <Field label="Direct Source (GitHub owner/repo@skill, skills.sh URL, or HTTPS SKILL.md)">
     {#snippet children(id)}
       <input
@@ -111,8 +111,8 @@
     {/snippet}
   </Field>
 
-  <div class="actions-row">
-    <label class="actions-row small">
+  <div class="flex flex-wrap items-center gap-1.5">
+    <label class="flex flex-wrap items-center gap-1.5 text-[12px]">
       <input type="checkbox" bind:checked={overwrite} />
       Overwrite if exists
     </label>
@@ -127,12 +127,12 @@
   </div>
 
   {#if installStatus}
-    <div class="small muted">{installStatus}</div>
+    <div class="text-[12px] text-text-soft">{installStatus}</div>
   {/if}
 
   <hr />
 
-  <div class="actions-row">
+  <div class="flex flex-wrap items-center gap-1.5">
     <input
       type="search"
       aria-label="Search skills.sh"
@@ -149,20 +149,20 @@
     </button>
   </div>
 
-  <div class="stack">
+  <div class="flex flex-col gap-3 min-w-0">
     {#if searching}
-      <div class="small muted">Searching skills.sh…</div>
+      <div class="text-[12px] text-text-soft">Searching skills.sh…</div>
     {:else if searchError}
-      <div class="alert-banner alert-danger">{searchError}</div>
+      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{searchError}</div>
     {:else if hasSearched && results.length === 0}
-      <div class="small muted">No skills matched that query.</div>
+      <div class="text-[12px] text-text-soft">No skills matched that query.</div>
     {:else}
       {#each results as item (item.install_spec || item.skill_id || item.name || "")}
         {@const spec = item.install_spec || item.source || ""}
         {@const safeUrl = sanitizeHttpUrl(item.url)}
-        <article class="card">
-          <div class="card-header">
-            <div class="actions-row">
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <strong>{item.name || item.skill_id || ""}</strong>
               <Badge text={item.source || "registry"} variant="neutral" />
               {#if item.installs}
@@ -170,13 +170,13 @@
               {/if}
             </div>
             {#if safeUrl}
-              <a href={safeUrl} target="_blank" rel="noopener noreferrer" class="small">
+              <a href={safeUrl} target="_blank" rel="noopener noreferrer" class="text-[12px]">
                 skills.sh
               </a>
             {/if}
           </div>
-          <div class="actions-row">
-            <span class="mono small muted">{spec}</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-mono text-[12px] text-text-soft">{spec}</span>
             <button
               type="button"
               class="btn btn-sm btn-primary"

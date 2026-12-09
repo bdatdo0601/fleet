@@ -430,6 +430,32 @@
   const scopeStats = $derived(computeScopeLiveStats(sessions, appStore.isAdmin, deviceFilter, appStore.caller?.name));
   const defaultPoolCount = $derived(routingRows.filter((r) => r.inDefault).length);
 
+  const cls = {
+    tableWrap:
+      "w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-0 max-md:shadow-none max-md:overflow-x-visible",
+    table: "w-full border-collapse text-left text-[13px] max-md:block max-md:w-full",
+    thead: "max-md:hidden",
+    tbody: "max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full",
+    tr: "max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5",
+    trClickable:
+      "max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5 cursor-pointer hover:[&_td]:bg-surface-alt",
+    th: "px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap",
+    td: "px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5",
+    tdPrimary:
+      "px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:text-[12.5px] max-md:break-words max-md:before:hidden",
+    tdActions:
+      "px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:flex-col max-md:items-stretch max-md:gap-2.5 max-md:text-left max-md:px-0 max-md:pt-2 max-md:pb-0.5 max-md:border-b-0 max-md:text-[12.5px] max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:mb-0.5",
+    chipActive:
+      "px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 bg-accent border-accent text-accent-fg shadow-btn",
+    chipInactive:
+      "px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text",
+    subTabActive:
+      "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-colors duration-150 max-md:flex-none max-md:whitespace-nowrap bg-accent-soft text-accent-text border-accent/28 font-semibold",
+    subTabInactive:
+      "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-colors duration-150 max-md:flex-none max-md:whitespace-nowrap border-transparent bg-transparent text-text-muted font-medium hover:bg-surface-alt hover:text-text",
+    toolbarSelect: "max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0",
+  };
+
   function workspaceSuggestionsForDevice(device: string) {
     const rawList = pathsCatalog?.workspaces[device];
 
@@ -542,14 +568,18 @@
 </script>
 
 {#if loadError && sessions.length === 0}
-  <div class="alert-banner alert-danger">{loadError}</div>
+  <div
+    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text"
+  >
+    {loadError}
+  </div>
 {:else}
-  <header class="page-header">
+  <header class="flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start">
     <div>
-      <h1 class="page-title">AI Agents</h1>
-      <p class="page-subtitle">{`${liveCount} live · ${waitCount} waiting · ${sessions.length} retained`}</p>
+      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">AI Agents</h1>
+      <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{`${liveCount} live · ${waitCount} waiting · ${sessions.length} retained`}</p>
     </div>
-    <div class="actions-row">
+    <div class="flex flex-wrap items-center gap-1.5 max-md:w-full max-md:[&>.btn]:flex-auto">
       {#if appStore.isAdmin}
         <button
           type="button"
@@ -562,12 +592,16 @@
     </div>
   </header>
 
-  <div class="sub-tabs" role="tablist" aria-label="Agent views">
+  <div
+    class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:gap-1 max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden"
+    role="tablist"
+    aria-label="Agent views"
+  >
     <button
       type="button"
       role="tab"
       aria-selected={tab === "sessions" ? "true" : "false"}
-      class={`sub-tab${tab === "sessions" ? " active" : ""}`}
+      class={tab === "sessions" ? cls.subTabActive : cls.subTabInactive}
       onclick={() => switchTab("sessions", "#agents")}
     >
       {`Sessions (${liveCount})`}
@@ -576,7 +610,7 @@
       type="button"
       role="tab"
       aria-selected={tab === "nodes" ? "true" : "false"}
-      class={`sub-tab${tab === "nodes" ? " active" : ""}`}
+      class={tab === "nodes" ? cls.subTabActive : cls.subTabInactive}
       onclick={() => switchTab("nodes", "#agents/nodes")}
     >
       Nodes &amp; Providers
@@ -585,7 +619,7 @@
       type="button"
       role="tab"
       aria-selected={tab === "paths" ? "true" : "false"}
-      class={`sub-tab${tab === "paths" ? " active" : ""}`}
+      class={tab === "paths" ? cls.subTabActive : cls.subTabInactive}
       onclick={() => switchTab("paths", "#agents/paths")}
     >
       Directories
@@ -595,7 +629,7 @@
         type="button"
         role="tab"
         aria-selected={tab === "routing" ? "true" : "false"}
-        class={`sub-tab${tab === "routing" ? " active" : ""}`}
+        class={tab === "routing" ? cls.subTabActive : cls.subTabInactive}
         onclick={() => switchTab("routing", "#agents/routing")}
       >
         Routing &amp; Workspaces
@@ -604,14 +638,15 @@
   </div>
 
   {#if tab === "sessions"}
-    <Section title="Agent Sessions" className="ui-section">
-      <div class="toolbar">
+    <Section title="Agent Sessions">
+      <div class="flex flex-wrap items-center gap-2 mb-3">
         <div>
           <ViewToggle mode={viewMode} onChange={handleViewModeChange} />
         </div>
 
         {#if devices.length > 1 || deviceFilter}
           <select
+            class={cls.toolbarSelect}
             aria-label="Filter by device"
             bind:value={deviceFilter}
             onchange={syncPersisted}
@@ -625,6 +660,7 @@
 
         {#if harnesses.length > 1 || harnessFilter}
           <select
+            class={cls.toolbarSelect}
             aria-label="Filter by harness"
             bind:value={harnessFilter}
             onchange={syncPersisted}
@@ -638,6 +674,7 @@
 
         {#if repos.length > 1 || repoFilter}
           <select
+            class={cls.toolbarSelect}
             aria-label="Filter by repo"
             bind:value={repoFilter}
             onchange={syncPersisted}
@@ -651,18 +688,18 @@
 
         <input
           type="search"
-          class="grow"
+          class="flex-[1_1_200px] min-w-0 max-md:flex-[1_1_100%]"
           aria-label="Search sessions"
           placeholder="Search name, title, repo, session…"
           bind:value={queryFilter}
           oninput={syncPersisted}
         />
 
-        <div class="chips-row">
+        <div class="flex flex-wrap gap-1.5 items-center">
           {#if viewMode === "board"}
             <button
               type="button"
-              class={`chip${showStale ? " active" : ""}`}
+              class={showStale ? cls.chipActive : cls.chipInactive}
               onclick={() => {
                 showStale = !showStale;
                 syncPersisted();
@@ -682,7 +719,7 @@
               <button
                 type="button"
                 data-state={val}
-                class={`chip${stateChip === val ? " active" : ""}`}
+                class={stateChip === val ? cls.chipActive : cls.chipInactive}
                 onclick={() => {
                   stateChip = val;
                   syncPersisted();
@@ -696,7 +733,11 @@
       </div>
 
       {#if loading && sessions.length === 0}
-        <div class="loading-box">Loading sessions…</div>
+        <div
+          class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+        >
+          Loading sessions…
+        </div>
       {:else if viewMode === "board"}
         <KanbanBoard columns={boardColumns}>
           {#snippet card(ag)}
@@ -710,41 +751,43 @@
             {@const lpText = formatLiveProgressSummary(ag.live_progress)}
             {@const summaryText = lpText || ag.title || ag.summary}
             {@const showCallout = Boolean(isWaiting || (ag.live && ag.state === "waiting_process") || pendingText)}
-            <article class="kanban-card">
+            <article
+              class="flex flex-col gap-1.5 px-3 py-[11px] rounded-[10px] border border-border-subtle bg-surface shadow-btn min-w-0 transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong"
+            >
               <button
                 type="button"
                 class="w-full text-left flex flex-col gap-1.5 border-0 bg-transparent p-0 cursor-pointer"
                 onclick={() => void openAgentInspectModal(ag.session_id, refreshAll)}
               >
-                <div class="kanban-card-head">
-                  <strong class="kanban-card-title">{ag.name || ag.session_id}</strong>
+                <div class="flex items-start justify-between gap-2 min-w-0">
+                  <strong class="text-[13px] leading-[1.3] min-w-0 wrap-anywhere break-words">{ag.name || ag.session_id}</strong>
                   <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" />
                 </div>
-                <div class="kanban-card-meta mono">
+                <div class="flex flex-wrap gap-1 text-[11.5px] text-text-soft wrap-anywhere break-words font-mono">
                   <span>{ag.device || ""}</span>
                   {#if repoLabel}
                     <span>{`· ${repoLabel}`}</span>
                   {/if}
                 </div>
                 {#if summaryText}
-                  <div class="kanban-card-summary">{summaryText}</div>
+                  <div class="text-xs text-text-muted line-clamp-2 wrap-anywhere">{summaryText}</div>
                 {/if}
                 {#if showCallout}
-                  <div class="kanban-callout mono">
+                  <div class="px-2 py-[5px] rounded-[6px] bg-warn-bg text-warn-text text-[11.5px] leading-[1.35] wrap-anywhere break-words font-mono">
                     {[waitStr ? `${ag.state} (${waitStr})` : ag.state, pendingText].filter(Boolean).join(" — ")}
                   </div>
                 {/if}
               </button>
-              <div class="kanban-card-foot">
-                <div class="actions-row">
-                  <span class="small muted">{relTime(ag.updated_at)}</span>
+              <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-border mt-0.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs text-text-soft">{relTime(ag.updated_at)}</span>
                   {#if idleFU?.ok}
                     <Badge text={`idle:${idleFU.via || "ok"}`} variant="ok" />
                   {:else}
                     <Badge text="no idle FU" variant="neutral" />
                   {/if}
                 </div>
-                <div class="actions-row">
+                <div class="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     class="btn btn-sm"
@@ -773,25 +816,29 @@
           {/snippet}
         </KanbanBoard>
       {:else if listFiltered.length === 0}
-        <div class="empty-state">No agent sessions match the current filters.</div>
+        <div
+          class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+        >
+          No agent sessions match the current filters.
+        </div>
       {:else}
-        <div class="table-wrap">
-          <table class="responsive-table">
-            <thead>
+        <div class={cls.tableWrap}>
+          <table class={cls.table}>
+            <thead class={cls.thead}>
               <tr>
-                <th>Session</th>
-                <th>State</th>
-                <th>Follow-Up Idle</th>
-                <th>Updated</th>
-                <th>Actions</th>
+                <th class={cls.th}>Session</th>
+                <th class={cls.th}>State</th>
+                <th class={cls.th}>Follow-Up Idle</th>
+                <th class={cls.th}>Updated</th>
+                <th class={cls.th}>Actions</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={cls.tbody}>
               {#each listFiltered as ag (ag.session_id)}
                 {@const repoLabel = formatRepoLabel(ag, "-")}
                 {@const idleFU = sessionCaps(ag).follow_up_idle}
                 <tr
-                  class="row-clickable"
+                  class={cls.trClickable}
                   tabindex="0"
                   onclick={() => void openAgentInspectModal(ag.session_id, refreshAll)}
                   onkeydown={(ev) => {
@@ -801,25 +848,25 @@
                     }
                   }}
                 >
-                  <td data-label="Session" class="cell-primary">
-                    <div class="strong">{ag.name || ag.session_id}</div>
-                    <div class="small muted mono">
+                  <td data-label="Session" class={cls.tdPrimary}>
+                    <div class="font-semibold">{ag.name || ag.session_id}</div>
+                    <div class="text-xs text-text-soft font-mono">
                       {`${ag.device || ""} · ${ag.harness || ""}:${ag.backend || "rex"} · ${repoLabel}`}
                     </div>
                   </td>
-                  <td data-label="State">
+                  <td data-label="State" class={cls.td}>
                     <Badge text={ag.state} variant={agentStateVariant(ag.state, ag.live)} />
                   </td>
-                  <td data-label="Follow-Up Idle">
+                  <td data-label="Follow-Up Idle" class={cls.td}>
                     {#if idleFU?.ok}
                       <Badge text={idleFU.via || "ok"} variant="ok" />
                     {:else}
                       <Badge text="no" variant="neutral" />
                     {/if}
                   </td>
-                  <td data-label="Updated" class="small muted">{relTime(ag.updated_at)}</td>
-                  <td data-label="Actions" class="cell-actions">
-                    <div class="actions-row">
+                  <td data-label="Updated" class={`${cls.td} text-xs text-text-soft`}>{relTime(ag.updated_at)}</td>
+                  <td data-label="Actions" class={cls.tdActions}>
+                    <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
                       <button
                         type="button"
                         class="btn btn-sm"
@@ -852,14 +899,14 @@
       {/if}
     </Section>
 
-    <Section ariaLabel="Bulk session controls" className="ui-section">
-      <details class="details-box m-0">
-        <summary>
+    <Section ariaLabel="Bulk session controls">
+      <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 m-0">
+        <summary class="cursor-pointer font-semibold text-[13px] text-text">
           {scopeStats.scopeDevice
             ? `Bulk Session Controls (${scopeStats.scopeDevice})`
             : "Bulk Session Controls (all devices)"}
         </summary>
-        <div class="actions-row mt-2">
+        <div class="flex flex-wrap items-center gap-1.5 mt-2">
           {#each [
             ["claude", "Claude"],
             ["codex", "Codex"],
@@ -896,55 +943,67 @@
     </Section>
   {:else if tab === "nodes"}
     {#if providersLoading && providerNodes.length === 0 && providerProfiles.length === 0}
-      <div class="loading-box">Loading nodes &amp; providers…</div>
+      <div
+        class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+      >
+        Loading nodes &amp; providers…
+      </div>
     {:else if providersError}
-      <div class="alert-banner alert-danger">{providersError}</div>
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text"
+      >
+        {providersError}
+      </div>
     {:else}
-      <Section title="Connected Mac Nodes (`fleet node`)" className="ui-section">
+      <Section title="Connected Mac Nodes (`fleet node`)">
         {#if providerNodes.length === 0}
-          <div class="empty-state">No fleet node daemons registered yet.</div>
+          <div
+            class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+          >
+            No fleet node daemons registered yet.
+          </div>
         {:else}
-          <div class="table-wrap">
-            <table class="responsive-table">
-              <thead>
+          <div class={cls.tableWrap}>
+            <table class={cls.table}>
+              <thead class={cls.thead}>
                 <tr>
-                  <th>Device</th>
-                  <th>Status</th>
-                  <th>Health</th>
-                  <th>Backend</th>
-                  <th>Sessions</th>
-                  <th>Version</th>
-                  <th>Providers</th>
+                  <th class={cls.th}>Device</th>
+                  <th class={cls.th}>Status</th>
+                  <th class={cls.th}>Health</th>
+                  <th class={cls.th}>Backend</th>
+                  <th class={cls.th}>Sessions</th>
+                  <th class={cls.th}>Version</th>
+                  <th class={cls.th}>Providers</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody class={cls.tbody}>
                 {#each providerNodes as n (n.device)}
                   {@const issues = n.health_issues || []}
                   {@const detail = issues.map((it) => `${it.code}: ${it.summary}`).join("; ")}
-                  <tr>
-                    <td data-label="Device" class="cell-primary mono">{n.device}</td>
-                    <td data-label="Status">
+                  <tr class={cls.tr}>
+                    <td data-label="Device" class={`${cls.tdPrimary} font-mono text-xs`}>{n.device}</td>
+                    <td data-label="Status" class={cls.td}>
                       <Badge text={n.online ? "online" : "offline"} variant={n.online ? "ok" : "danger"} />
                     </td>
-                    <td data-label="Health">
+                    <td data-label="Health" class={cls.td}>
                       {#if n.health_status === "ok"}
                         <Badge text="ok" variant="ok" />
                       {:else if n.health_status === "degraded"}
-                        <div class="stack-xs">
+                        <div class="flex flex-col gap-1.5">
                           <Badge text={`degraded (${issues.length || 1})`} variant="warn" />
                           {#if detail}
-                            <div class="small muted" title={detail}>{detail}</div>
+                            <div class="text-xs text-text-soft" title={detail}>{detail}</div>
                           {/if}
                         </div>
                       {:else}
                         <Badge text={n.health_status || "unknown"} variant="neutral" />
                       {/if}
                     </td>
-                    <td data-label="Default Backend" class="mono small">{n.default_backend || "auto"}</td>
-                    <td data-label="Live Sessions" class="mono small">{String(n.live_sessions || 0)}</td>
-                    <td data-label="Version" class="mono small">{n.version || "-"}</td>
-                    <td data-label="Available Providers">
-                      <div class="actions-row">
+                    <td data-label="Default Backend" class={`${cls.td} font-mono text-xs`}>{n.default_backend || "auto"}</td>
+                    <td data-label="Live Sessions" class={`${cls.td} font-mono text-xs`}>{String(n.live_sessions || 0)}</td>
+                    <td data-label="Version" class={`${cls.td} font-mono text-xs`}>{n.version || "-"}</td>
+                    <td data-label="Available Providers" class={cls.td}>
+                      <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                         {#each n.providers || [] as p (`${p.provider}:${p.backend}`)}
                           <Badge
                             text={`${p.provider}:${p.backend}${p.available ? "" : " (off)"}`}
@@ -961,33 +1020,33 @@
         {/if}
       </Section>
 
-      <Section title="Provider Capability Matrix" className="ui-section">
-        <div class="table-wrap">
-          <table class="responsive-table">
-            <thead>
+      <Section title="Provider Capability Matrix">
+        <div class={cls.tableWrap}>
+          <table class={cls.table}>
+            <thead class={cls.thead}>
               <tr>
-                <th>Provider:Backend</th>
-                <th>Idle Follow-Up</th>
-                <th>Queue Busy</th>
-                <th>Steer</th>
-                <th>Ask</th>
-                <th>Archive Sync</th>
+                <th class={cls.th}>Provider:Backend</th>
+                <th class={cls.th}>Idle Follow-Up</th>
+                <th class={cls.th}>Queue Busy</th>
+                <th class={cls.th}>Steer</th>
+                <th class={cls.th}>Ask</th>
+                <th class={cls.th}>Archive Sync</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={cls.tbody}>
               {#each providerProfiles as p (`${p.provider}:${p.backend}`)}
                 {@const bFollow = providerRuleBadge(p.follow_up_idle)}
                 {@const bQueue = providerRuleBadge(p.queue_while_busy)}
                 {@const bSteer = providerRuleBadge(p.steer_mid_turn)}
                 {@const bAsk = providerRuleBadge(p.turn_reply_capture)}
                 {@const bArch = providerRuleBadge(p.archive_reconcile)}
-                <tr>
-                  <td data-label="Provider / Backend" class="cell-primary mono">{`${p.provider}:${p.backend}`}</td>
-                  <td data-label="Follow-Up Idle"><Badge text={bFollow.text} variant={bFollow.variant} /></td>
-                  <td data-label="Queue Busy"><Badge text={bQueue.text} variant={bQueue.variant} /></td>
-                  <td data-label="Steer"><Badge text={bSteer.text} variant={bSteer.variant} /></td>
-                  <td data-label="Ask / Reply"><Badge text={bAsk.text} variant={bAsk.variant} /></td>
-                  <td data-label="Archive Reconcile"><Badge text={bArch.text} variant={bArch.variant} /></td>
+                <tr class={cls.tr}>
+                  <td data-label="Provider / Backend" class={`${cls.tdPrimary} font-mono text-xs`}>{`${p.provider}:${p.backend}`}</td>
+                  <td data-label="Follow-Up Idle" class={cls.td}><Badge text={bFollow.text} variant={bFollow.variant} /></td>
+                  <td data-label="Queue Busy" class={cls.td}><Badge text={bQueue.text} variant={bQueue.variant} /></td>
+                  <td data-label="Steer" class={cls.td}><Badge text={bSteer.text} variant={bSteer.variant} /></td>
+                  <td data-label="Ask / Reply" class={cls.td}><Badge text={bAsk.text} variant={bAsk.variant} /></td>
+                  <td data-label="Archive Reconcile" class={cls.td}><Badge text={bArch.text} variant={bArch.variant} /></td>
                 </tr>
               {/each}
             </tbody>
@@ -996,14 +1055,15 @@
       </Section>
     {/if}
   {:else if tab === "paths"}
-    <div class="alert-banner alert-info mb-3">
+    <div
+      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-accent-soft text-accent-text mb-3"
+    >
       <span>Harness quotas and usage tiles are tracked on Overview.</span>
       <a href="#overview" class="btn btn-sm">View Quotas →</a>
     </div>
     <Section
       title="Known Directories & Repos"
       subtitle="Captured automatically from active sessions, spawns, and routing configs"
-      className="ui-section"
     >
       <TrackedPathsBox
         catalog={pathsCatalog}
@@ -1022,50 +1082,68 @@
     </Section>
   {:else if tab === "routing"}
     {#if !appStore.isAdmin}
-      <div class="empty-state">Admin privileges required to configure agent routing.</div>
+      <div
+        class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+      >
+        Admin privileges required to configure agent routing.
+      </div>
     {:else if routingLoading && routingRows.length === 0}
-      <div class="loading-box">Loading routing configuration…</div>
+      <div
+        class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+      >
+        Loading routing configuration…
+      </div>
     {:else if routingError}
-      <div class="alert-banner alert-danger">{routingError}</div>
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text"
+      >
+        {routingError}
+      </div>
     {:else}
       <Section
         title="Machine Workspaces & Default Pool"
         subtitle="Global spawn routing defaults shared by UI, CLI, MCP, Assistant, and Slacker"
-        className="ui-section"
       >
-        <form class="card form-grid" onsubmit={saveRoutingConfig}>
-          <div class="card-header">
-            <h3 class="card-title">Active Mac &amp; Desktop Pool</h3>
+        <form
+          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 grid gap-3"
+          onsubmit={saveRoutingConfig}
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Active Mac &amp; Desktop Pool</h3>
             <Badge text={`${defaultPoolCount} in default pool`} variant="info" />
           </div>
 
           {#if routingRows.length === 0}
-            <div class="muted small">No active Mac/desktop devices registered yet.</div>
+            <div class="text-text-soft text-xs">No active Mac/desktop devices registered yet.</div>
           {:else}
-            <div class="table-wrap">
-              <table class="responsive-table">
-                <thead>
+            <div class={cls.tableWrap}>
+              <table class={cls.table}>
+                <thead class={cls.thead}>
                   <tr>
-                    <th>Default Pool / Machine</th>
-                    <th>Node &amp; Load</th>
-                    <th>Default Workspace Dir</th>
+                    <th class={cls.th}>Default Pool / Machine</th>
+                    <th class={cls.th}>Node &amp; Load</th>
+                    <th class={cls.th}>Default Workspace Dir</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class={cls.tbody}>
                   {#each routingRows as row (row.name)}
                     {@const online = isNodeOnline(routingNodes, row.name)}
                     {@const node = routingNodes.find((n) => n.device === row.name)}
                     {@const liveN = node ? node.live_sessions || 0 : 0}
                     {@const wsListId = `agent-ws-list-${row.name}`}
-                    <tr>
-                      <td data-label="Default Pool / Machine" class="cell-primary">
-                        <label class="checkbox-row">
-                          <input type="checkbox" bind:checked={row.inDefault} />
-                          <span class="mono">{row.name}</span>
+                    <tr class={cls.tr}>
+                      <td data-label="Default Pool / Machine" class={cls.tdPrimary}>
+                        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+                            bind:checked={row.inDefault}
+                          />
+                          <span class="font-mono text-xs">{row.name}</span>
                         </label>
                       </td>
-                      <td data-label="Node & Load">
-                        <div class="actions-row">
+                      <td data-label="Node & Load" class={cls.td}>
+                        <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                           <Badge text={online ? "node online" : "node offline"} variant={online ? "ok" : "neutral"} />
                           <Badge
                             text={`${liveN} session${liveN === 1 ? "" : "s"}`}
@@ -1073,7 +1151,7 @@
                           />
                         </div>
                       </td>
-                      <td data-label="Workspace Dir">
+                      <td data-label="Workspace Dir" class={cls.td}>
                         <input
                           type="text"
                           list={wsListId}
@@ -1093,7 +1171,7 @@
             </div>
           {/if}
 
-          <div class="form-row-2">
+          <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
             <Field label="Default Routing Strategy">
               {#snippet children(controlId)}
                 <select id={controlId} bind:value={defaultStrategy}>
@@ -1114,7 +1192,7 @@
             </Field>
           </div>
 
-          <div class="actions-row flex-end">
+          <div class="flex flex-wrap items-center justify-end gap-1.5">
             <button type="submit" class="btn btn-primary" disabled={savingRouting}>
               Save Machines &amp; Defaults
             </button>

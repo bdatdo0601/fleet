@@ -141,8 +141,8 @@
   }
 </script>
 
-<form class="form-grid" onsubmit={handleSubmit}>
-  <div class="form-row-2">
+<form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
+  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
     <Field label="Provider / Harness">
       {#snippet children(controlId)}
         <select id={controlId} bind:value={harness}>
@@ -165,7 +165,7 @@
     </Field>
   </div>
 
-  <div class="form-row-2">
+  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
     <Field label="Permission Policy">
       {#snippet children(controlId)}
         <select id={controlId} bind:value={policy}>
@@ -188,8 +188,8 @@
     </Field>
   </div>
 
-  <div class="field">
-    <span class="field-label">Target Machine(s)</span>
+  <div class="flex flex-col gap-[5px] min-w-0">
+    <span class="text-xs font-semibold text-text-muted">Target Machine(s)</span>
     <DevicePoolPicker
       pool={devicePool}
       selected={selectedDevices}
@@ -229,11 +229,15 @@
             <option value={s.value} label={s.label || s.detail || undefined}></option>
           {/each}
         </datalist>
-        <div class={suggestions.length === 0 ? "chips-row mt-1 hidden" : "chips-row mt-1"}>
+        <div class={suggestions.length === 0 ? "flex flex-wrap gap-1.5 items-center mt-1 hidden" : "flex flex-wrap gap-1.5 items-center mt-1"}>
           {#each suggestions.slice(0, 12) as s (s.value)}
             <button
               type="button"
-              class={`chip${repoPath.trim() === s.value ? " active" : ""}`}
+              class={`px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
+                repoPath.trim() === s.value
+                  ? "bg-accent border-accent text-accent-fg shadow-btn"
+                  : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
+              }`}
               title={s.detail}
               onclick={() => selectRepoSuggestion(s.value)}
             >
@@ -242,7 +246,7 @@
           {/each}
         </div>
         {#if wsHints.length > 0}
-          <div class="field-hint mono mt-1">{`Workspaces: ${wsHints.join(" · ")}`}</div>
+          <div class="text-xs text-text-soft break-words font-mono mt-1">{`Workspaces: ${wsHints.join(" · ")}`}</div>
         {/if}
       </div>
     {/snippet}
@@ -264,7 +268,7 @@
     <CapErrorBanner error={errorVal} />
   {/if}
 
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center justify-end gap-1.5">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={spawning}>Spawn Session</button>
   </div>

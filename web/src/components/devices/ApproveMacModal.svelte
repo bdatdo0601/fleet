@@ -126,28 +126,28 @@
   }
 </script>
 
-<div class="form-grid">
+<div class="grid gap-3 min-w-0">
   {#if result}
-    <div class="form-grid">
-      <div class="alert-banner alert-ok">
+    <div class="grid gap-3 min-w-0">
+      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-ok-bg text-ok-text">
         Approved {result.name} -&gt; {result.ip} (CA id {result.ca_id})
       </div>
-      <div class="field">
-        <div class="actions-row flex-between">
-          <span class="field-label">FLEET JOIN RESPONSE (paste into `fleet join`)</span>
+      <div class="flex flex-col gap-[5px] min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <span class="text-[12px] font-semibold text-text-muted">FLEET JOIN RESPONSE (paste into `fleet join`)</span>
           <CopyButton text={result.response_block || ""} />
         </div>
-        <pre class="code-block">{result.response_block || ""}</pre>
+        <pre class="font-mono text-[12px] leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0">{result.response_block || ""}</pre>
       </div>
-      <div class="actions-row flex-end">
+      <div class="flex flex-wrap items-center justify-end gap-1.5">
         <button type="button" class="btn btn-primary" onclick={handleDone}>Done</button>
       </div>
     </div>
   {:else}
-    <form class="form-grid" onsubmit={handleSubmit}>
-      <div class="field">
-        <div class="actions-row flex-between">
-          <label for="approve-mac-block">Join Request Block</label>
+    <form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
+      <div class="flex flex-col gap-[5px] min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <label for="approve-mac-block" class="text-[12px] font-semibold text-text-muted">Join Request Block</label>
           <button type="button" class="btn btn-sm" onclick={() => void parseBlock()}>Parse Block</button>
         </div>
         <textarea
@@ -157,9 +157,9 @@
           bind:value={block}
           oninput={onBlockInput}
         ></textarea>
-        <div class="field-hint">
+        <div class="text-[12px] text-text-soft break-words">
           {#if decoded}
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <Badge text={`request id: ${decoded.request_id || ""}`} variant="info" />
               {#if decoded.existing}
                 <Badge
@@ -178,7 +178,7 @@
         </div>
       </div>
 
-      <div class="form-row-2">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
         <Field label="Device Name">
           {#snippet children(id)}
             <input {id} type="text" placeholder="e.g. office" bind:value={name} />
@@ -194,8 +194,12 @@
         </Field>
       </div>
 
-      <label class="checkbox-row">
-        <input type="checkbox" bind:checked={replace} />
+      <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+        <input
+          type="checkbox"
+          class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+          bind:checked={replace}
+        />
         Replace existing device certificate (keep IP)
       </label>
 
@@ -205,7 +209,7 @@
         {/snippet}
       </Field>
 
-      <div class="actions-row flex-end">
+      <div class="flex flex-wrap items-center justify-end gap-1.5">
         <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
         <button type="submit" class="btn btn-primary" disabled={submitting}>Approve Device</button>
       </div>

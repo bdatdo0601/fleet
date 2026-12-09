@@ -24,43 +24,53 @@
   );
 </script>
 
-<nav id="mobile-nav" class="bottom-nav" aria-label="Mobile navigation">
+<nav
+  id="mobile-nav"
+  class="hidden max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-30 max-md:flex max-md:items-stretch max-md:justify-around max-md:gap-0.5 max-md:overflow-x-auto max-md:border-t max-md:border-border-subtle max-md:bg-surface-glass max-md:pt-1 max-md:pr-[max(4px,env(safe-area-inset-right))] max-md:pb-[calc(4px+env(safe-area-inset-bottom))] max-md:pl-[max(4px,env(safe-area-inset-left))] max-md:backdrop-blur-[10px] max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden view-chat:hidden"
+  aria-label="Mobile navigation"
+>
   {#each barItems as item (item.id)}
     {@const isActive = appStore.route === item.id}
     {@const count = badgeFor(item.id)}
     <a
       href={item.href}
-      class={`bottom-nav-link${isActive ? " active" : ""}`}
+      class={`flex min-w-[52px] flex-1 flex-col items-center justify-center gap-0.5 rounded-[8px] px-0.5 py-1.5 text-[10.5px] no-underline hover:no-underline ${isActive ? "bg-accent-soft font-semibold text-accent-text" : "font-medium text-text-soft hover:text-text"}`}
       aria-current={isActive ? "page" : undefined}
     >
-      <span class="bottom-nav-icon-wrap">
-        <SvgIcon paths={item.icon} className="bottom-nav-icon" />
+      <span class="relative inline-flex items-center justify-center">
+        <SvgIcon paths={item.icon} className="size-5" />
         {#if count > 0}
-          <span class={`bottom-nav-dot ${item.id === "memory" ? "dot-info" : "dot-warn"}`}>
+          <span
+            class={`absolute -top-1 -right-2 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] leading-none font-bold ${item.id === "memory" ? "bg-accent text-accent-fg" : "bg-warn-bg text-warn-text"}`}
+          >
             {count > 9 ? "9+" : String(count)}
           </span>
         {/if}
       </span>
-      <span class="bottom-nav-label">{item.label}</span>
+      <span class="max-w-full truncate">{item.label}</span>
     </a>
   {/each}
 
   {#if overflowItems.length > 0}
     <button
       type="button"
-      class={`bottom-nav-link bottom-nav-btn${overflowActive ? " active" : ""}`}
+      class={`flex min-w-[52px] flex-1 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[8px] border-0 px-0.5 py-1.5 [font-family:inherit] text-[10.5px] ${overflowActive ? "bg-accent-soft font-semibold text-accent-text" : "bg-transparent font-medium text-text-soft hover:text-text"}`}
       aria-label="More sections"
       onclick={() => {
         appStore.drawerOpen = true;
       }}
     >
-      <span class="bottom-nav-icon-wrap">
-        <SvgIcon paths={["M4 6h16", "M4 12h16", "M4 18h16"]} className="bottom-nav-icon" />
+      <span class="relative inline-flex items-center justify-center">
+        <SvgIcon paths={["M4 6h16", "M4 12h16", "M4 18h16"]} className="size-5" />
         {#if overflowAttention}
-          <span class="bottom-nav-dot dot-warn">!</span>
+          <span
+            class="absolute -top-1 -right-2 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-warn-bg px-1 text-[9px] leading-none font-bold text-warn-text"
+          >
+            !
+          </span>
         {/if}
       </span>
-      <span class="bottom-nav-label">More</span>
+      <span class="max-w-full truncate">More</span>
     </button>
   {/if}
 </nav>

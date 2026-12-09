@@ -73,12 +73,12 @@
   }
 </script>
 
-<div class="form-grid">
+<div class="grid gap-3 min-w-0">
   {#if result}
     <MobileResultPanel resp={result} {onDone} />
   {:else}
-    <form class="form-grid" onsubmit={handleSubmit}>
-      <div class="form-row-2">
+    <form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
         <Field label="Device Name">
           {#snippet children(id)}
             <input {id} type="text" placeholder="e.g. phone" bind:value={name} />
@@ -94,9 +94,9 @@
         </Field>
       </div>
 
-      <div class="field">
-        <div class="actions-row flex-between">
-          <label for="approve-mobile-pub">Nebula X25519 Public Key</label>
+      <div class="flex flex-col gap-[5px] min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <label for="approve-mobile-pub" class="text-[12px] font-semibold text-text-muted">Nebula X25519 Public Key</label>
           <button type="button" class="btn btn-sm" onclick={() => void verifyKey()}>Verify Key ID</button>
         </div>
         <textarea
@@ -105,7 +105,7 @@
           placeholder={"-----BEGIN NEBULA X25519 PUBLIC KEY-----\n...\n-----END NEBULA X25519 PUBLIC KEY-----"}
           bind:value={pubkey}
         ></textarea>
-        <div class="field-hint">
+        <div class="text-[12px] text-text-soft break-words">
           {#if keyId}
             <Badge text={`key id: ${keyId}`} variant="info" />
           {:else if keyError}
@@ -116,8 +116,12 @@
         </div>
       </div>
 
-      <label class="checkbox-row">
-        <input type="checkbox" bind:checked={replace} />
+      <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+        <input
+          type="checkbox"
+          class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
+          bind:checked={replace}
+        />
         Replace existing device certificate (keep IP)
       </label>
 
@@ -127,7 +131,7 @@
         {/snippet}
       </Field>
 
-      <div class="actions-row flex-end">
+      <div class="flex flex-wrap items-center justify-end gap-1.5">
         <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
         <button type="submit" class="btn btn-primary" disabled={submitting}>Approve Mobile</button>
       </div>

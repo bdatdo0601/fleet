@@ -52,8 +52,8 @@
   }
 </script>
 
-<form class="form-grid" onsubmit={handleSubmit}>
-  <p class="m-0 muted small">
+<form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
+  <p class="m-0 text-text-soft text-[12px]">
     Assign explicit node tags for {dev.name} ({dev.ip}, {dev.kind}). Matching skills and tagged MCP
     tools push immediately to online fleet nodes.
   </p>
@@ -73,7 +73,7 @@
     {/snippet}
   </Field>
 
-  <div class="actions-row flex-end">
+  <div class="flex flex-wrap items-center justify-end gap-1.5">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={submitting}>Save Tags</button>
   </div>

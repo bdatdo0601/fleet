@@ -496,24 +496,33 @@
 </script>
 
 {#if !appStore.isAdmin}
-  <div class="empty-state">
+  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">
     Admin privileges required to inspect lighthouse system internals.
   </div>
 {:else}
-  <header class="page-header">
+  <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
-      <h1 class="page-title">Lighthouse System</h1>
-      <p class="page-subtitle">PKI, cross-compiled binaries, Route 53 DDNS, and service logs</p>
+      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Lighthouse System</h1>
+      <p class="mt-0.5 mb-0 text-text-soft text-[13px]">PKI, cross-compiled binaries, Route 53 DDNS, and service logs</p>
     </div>
   </header>
 
-  <div class="sub-tabs" role="tablist" aria-label="System views">
+  <div
+    class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
+    role="tablist"
+    aria-label="System views"
+  >
     {#each TAB_DEFS as [id, label, hash] (id)}
+      {@const active = tab === id}
       <button
         type="button"
         role="tab"
-        aria-selected={tab === id ? "true" : "false"}
-        class={`sub-tab${tab === id ? " active" : ""}`}
+        aria-selected={active ? "true" : "false"}
+        class={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-[background-color,color,border-color] duration-150 hover:no-underline max-md:flex-none max-md:whitespace-nowrap ${
+          active
+            ? "bg-accent-soft text-accent-text border-[color-mix(in_srgb,var(--accent)_28%,transparent)] font-semibold"
+            : "border-transparent bg-transparent text-text-muted font-medium hover:bg-surface-alt hover:text-text"
+        }`}
         onclick={() => {
           tab = id;
           doNavigate(hash);
@@ -525,28 +534,33 @@
   </div>
 
   {#if tab === "logs"}
-    <Section title="Lighthouse Logs" className="ui-section">
+    <Section title="Lighthouse Logs">
       {#if logsError}
-        <div class="alert-banner alert-danger">{logsError}</div>
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{logsError}</div>
       {:else if logsLoading && !logRes}
-        <div class="loading-box">Loading logs…</div>
+        <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading logs…</div>
       {:else if logRes}
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Service Log Tail</h3>
-            <span class="mono small muted">
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Service Log Tail</h3>
+            <span class="font-mono text-[12px] text-text-soft">
               {logRes.path || ""} ({formatBytes(logRes.size || 0)}{logRes.updated_at
                 ? `, ${relTime(logRes.updated_at)}`
                 : ""})
             </span>
           </div>
 
-          <div class="toolbar">
-            <div class="chips-row">
+          <div class="flex flex-wrap items-center gap-2 mb-3">
+            <div class="flex flex-wrap gap-1.5 items-center">
               {#each LOG_SOURCES as name (name)}
+                {@const active = logName === name}
                 <button
                   type="button"
-                  class={`chip${logName === name ? " active" : ""}`}
+                  class={`px-3 py-[5px] rounded-full border text-[12px] font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
+                    active
+                      ? "bg-accent border-accent text-accent-fg shadow-btn"
+                      : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
+                  }`}
                   onclick={() => {
                     logName = name;
                   }}
@@ -556,7 +570,11 @@
               {/each}
             </div>
 
-            <select aria-label="Log lines count" bind:value={logLines}>
+            <select
+              aria-label="Log lines count"
+              class="max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0"
+              bind:value={logLines}
+            >
               {#each LOG_LINE_COUNTS as n (n)}
                 <option value={n}>{n} lines</option>
               {/each}
@@ -564,7 +582,7 @@
 
             <input
               type="search"
-              class="grow"
+              class="flex-[1_1_200px] max-md:flex-[1_1_100%]"
               aria-label="Filter log lines"
               placeholder="Filter log lines…"
               bind:value={logFilter}
@@ -583,17 +601,20 @@
           </div>
 
           {#if logRes.error}
-            <div class="alert-banner alert-warn mb-2">{logRes.error}</div>
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-warn-bg text-warn-text mb-2">{logRes.error}</div>
           {/if}
 
-          <pre bind:this={logPreEl} class="log-box">{filteredLogText}</pre>
+          <pre
+            bind:this={logPreEl}
+            class="font-mono text-[12px] leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 overflow-x-auto overflow-y-auto min-w-0 max-w-full m-0 max-h-[520px] whitespace-pre max-md:max-h-[55dvh] max-md:whitespace-pre-wrap max-md:break-words"
+          >{filteredLogText}</pre>
         </article>
       {/if}
     </Section>
   {:else if statusError}
-    <div class="alert-banner alert-danger">{statusError}</div>
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{statusError}</div>
   {:else if statusLoading && !nebStatus && !ddnsData.name && !tlsData.domain}
-    <div class="loading-box">Loading system status…</div>
+    <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading system status…</div>
   {:else}
     {@const s = ov.server || {}}
     {@const ca = ov.ca || {}}
@@ -605,12 +626,12 @@
     {@const safeTlsUrl = sanitizeHttpUrl(tlsData.url)}
     {@const tlsLiveOk = Boolean(tlsLive && (!tlsLive.public_a || tlsLive.public_a_in_sync) && (!tlsLive.private_dns || tlsLive.private_dns_ok))}
 
-    <Section title="Infrastructure & Binaries" className="ui-section">
-      <div class="split-grid">
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Lighthouse &amp; PKI</h3>
-            <div class="actions-row">
+    <Section title="Infrastructure & Binaries">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Lighthouse &amp; PKI</h3>
+            <div class="flex flex-wrap items-center gap-1.5">
               <Badge text={`CA ${ca.ca_id || "-"}`} variant="info" />
               <button
                 type="button"
@@ -622,39 +643,39 @@
               </button>
             </div>
           </div>
-          <dl class="kv-list">
-            <dt class="kv-label">Public Host</dt>
-            <dd class="kv-value mono">
+          <dl class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-3.5 gap-y-1.5 text-[13px] m-0 max-md:grid-cols-1 max-md:gap-x-0 max-md:gap-y-0.5">
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Public Host</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">
               {cfg.lighthouse_host || "-"}:{cfg.lighthouse_port || "443"}/udp
             </dd>
-            <dt class="kv-label">LAN IP</dt>
-            <dd class="kv-value mono">{cfg.lighthouse_lan_ip || "-"}</dd>
-            <dt class="kv-label">Mesh Entry</dt>
-            <dd class="kv-value mono">
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">LAN IP</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">{cfg.lighthouse_lan_ip || "-"}</dd>
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Mesh Entry</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">
               {s.lighthouse_ip ?? ""}:{s.api_port ?? ""} ({s.mesh_cidr ?? ""})
             </dd>
-            <dt class="kv-label">CA Fingerprint</dt>
-            <dd class="kv-value mono">{ca.fingerprint || "-"}</dd>
-            <dt class="kv-label">CA Expires</dt>
-            <dd class="kv-value">{shortDate(ca.not_after)}</dd>
-            <dt class="kv-label">Server Version</dt>
-            <dd class="kv-value mono">
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">CA Fingerprint</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">{ca.fingerprint || "-"}</dd>
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">CA Expires</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0">{shortDate(ca.not_after)}</dd>
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Server Version</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">
               {s.version ?? ""} ({s.commit ?? ""}) · {s.os ?? ""}/{s.arch ?? ""}
             </dd>
-            <dt class="kv-label">Built / Uptime</dt>
-            <dd class="kv-value">
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Built / Uptime</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0">
               {s.built_at || "dev"} · up {formatDuration(s.uptime_seconds)}
             </dd>
-            <dt class="kv-label">Relay Watchdog</dt>
-            <dd class="kv-value">{formatWatchdogSummary(nebStatus)}</dd>
-            <dt class="kv-label">Last Nebula Restart</dt>
-            <dd class="kv-value">{formatNebulaRestartSummary(nebStatus)}</dd>
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Relay Watchdog</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0">{formatWatchdogSummary(nebStatus)}</dd>
+            <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Last Nebula Restart</dt>
+            <dd class="text-text min-w-0 wrap-anywhere break-words m-0">{formatNebulaRestartSummary(nebStatus)}</dd>
           </dl>
         </article>
 
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Published Binaries</h3>
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Published Binaries</h3>
             {#if manifest}
               <Badge
                 text={String(manifest.commit || "").slice(0, 7) || manifest.version || ""}
@@ -665,32 +686,44 @@
             {/if}
           </div>
           {#if !manifest || binaries.length === 0}
-            <div class="muted small">
+            <div class="text-text-soft text-[12px]">
               No compiled binary manifest published in ~/.fleet/bin/.
             </div>
           {:else}
-            <div class="small muted mb-2">
+            <div class="text-[12px] text-text-soft mb-2">
               Version {manifest.version ?? ""} · Built {manifest.built_at || "-"}
             </div>
-            <div class="table-wrap">
-              <table class="responsive-table">
-                <thead>
+            <div class="w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-none max-md:shadow-none max-md:overflow-x-visible">
+              <table class="w-full border-collapse text-left text-[13px] max-md:block">
+                <thead class="max-md:hidden">
                   <tr>
-                    <th>Platform</th>
-                    <th>File</th>
-                    <th>Size</th>
-                    <th>SHA-256</th>
+                    <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Platform</th>
+                    <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">File</th>
+                    <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">Size</th>
+                    <th class="px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap">SHA-256</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class="max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full">
                   {#each binaries as [platform, entry] (platform)}
-                    <tr>
-                      <td data-label="Platform" class="mono cell-primary">{platform}</td>
-                      <td data-label="File" class="mono small">{entry.file}</td>
-                      <td data-label="Size">{formatBytes(entry.size)}</td>
-                      <td data-label="SHA-256" class="cell-actions">
-                        <div class="actions-row">
-                          <span class="mono small">{entry.sha256.slice(0, 12)}…</span>
+                    <tr class="max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5">
+                      <td
+                        data-label="Platform"
+                        class="font-mono text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:text-[12.5px] max-md:break-words"
+                      >{platform}</td>
+                      <td
+                        data-label="File"
+                        class="font-mono text-[12px] px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                      >{entry.file}</td>
+                      <td
+                        data-label="Size"
+                        class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5"
+                      >{formatBytes(entry.size)}</td>
+                      <td
+                        data-label="SHA-256"
+                        class="px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:flex-col max-md:items-stretch max-md:gap-2.5 max-md:px-0 max-md:pt-2 max-md:pb-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-left max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5 max-md:before:mb-0.5"
+                      >
+                        <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
+                          <span class="font-mono text-[12px]">{entry.sha256.slice(0, 12)}…</span>
                           <CopyButton text={entry.sha256} />
                         </div>
                       </td>
@@ -704,11 +737,11 @@
       </div>
     </Section>
 
-    <Section title="DNS & TLS" className="ui-section">
-      <div class="split-grid">
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Route 53 Dynamic DNS</h3>
+    <Section title="DNS & TLS">
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Route 53 Dynamic DNS</h3>
             <Badge
               text={ddnsData.configured ? "configured" : "not configured"}
               variant={ddnsData.configured ? "ok" : "neutral"}
@@ -716,17 +749,17 @@
           </div>
 
           {#if ddnsData.configured}
-            <dl class="kv-list mb-2">
-              <dt class="kv-label">Record</dt>
-              <dd class="kv-value mono">{ddnsData.name || "-"}</dd>
-              <dt class="kv-label">Zone / Profile</dt>
-              <dd class="kv-value mono">
+            <dl class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-3.5 gap-y-1.5 text-[13px] m-0 max-md:grid-cols-1 max-md:gap-x-0 max-md:gap-y-0.5 mb-2">
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Record</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">{ddnsData.name || "-"}</dd>
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Zone / Profile</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">
                 {ddnsData.zone_id || "-"} ({ddnsData.profile || "-"})
               </dd>
-              <dt class="kv-label">Nameservers</dt>
-              <dd class="kv-value mono">{(ddnsData.nameservers || []).join(", ") || "-"}</dd>
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Nameservers</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">{(ddnsData.nameservers || []).join(", ") || "-"}</dd>
             </dl>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 class="btn btn-sm"
@@ -746,22 +779,26 @@
             </div>
             {#if ddnsLive}
               <div class="mt-2">
-                <div class={`alert-banner ${ddnsLive.in_sync ? "alert-ok" : "alert-warn"}`}>
+                <div
+                  class={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] ${
+                    ddnsLive.in_sync ? "bg-ok-bg text-ok-text" : "bg-warn-bg text-warn-text"
+                  }`}
+                >
                   {ddnsLiveText(ddnsLive)}
                 </div>
               </div>
             {/if}
           {:else}
-            <p class="muted small m-0">
+            <p class="text-text-soft text-[12px] m-0">
               Route 53 DDNS is not configured. Run `fleet ddns setup --zone-id Z...` on the
               lighthouse after configuring AWS credentials.
             </p>
           {/if}
 
-          <details class="details-box">
-            <summary>Route 53 Least-Privilege IAM Policy Generator</summary>
-            <div class="form-grid mt-2">
-              <div class="form-row-2">
+          <details class="mt-3.5 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">
+            <summary class="cursor-pointer font-semibold text-[13px] text-text">Route 53 Least-Privilege IAM Policy Generator</summary>
+            <div class="grid gap-3 min-w-0 mt-2">
+              <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
                 <Field label="Route 53 Zone ID">
                   {#snippet children(id)}
                     <input {id} type="text" placeholder="Z1234567890ABC" bind:value={ddnsZoneId} />
@@ -778,7 +815,7 @@
                   {/snippet}
                 </Field>
               </div>
-              <div class="actions-row flex-end">
+              <div class="flex flex-wrap items-center justify-end gap-1.5">
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -790,49 +827,49 @@
             </div>
             {#if ddnsPolicyJson}
               <div class="mt-2">
-                <div class="actions-row flex-end mb-2">
+                <div class="flex flex-wrap items-center justify-end gap-1.5 mb-2">
                   <CopyButton text={ddnsPolicyJson} label="Copy Policy JSON" />
                 </div>
-                <pre class="code-block">{ddnsPolicyJson}</pre>
+                <pre class="font-mono text-[12px] leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0">{ddnsPolicyJson}</pre>
               </div>
             {/if}
           </details>
         </article>
 
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">HTTPS &amp; Private Mesh DNS</h3>
+        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">HTTPS &amp; Private Mesh DNS</h3>
             <Badge text={tlsBadge.text} variant={tlsBadge.variant} />
           </div>
 
           {#if tlsData.configured}
-            <dl class="kv-list mb-2">
-              <dt class="kv-label">Console URL</dt>
-              <dd class="kv-value">
+            <dl class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-3.5 gap-y-1.5 text-[13px] m-0 max-md:grid-cols-1 max-md:gap-x-0 max-md:gap-y-0.5 mb-2">
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Console URL</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0">
                 {#if safeTlsUrl}
-                  <a href={safeTlsUrl} class="mono">{safeTlsUrl}</a>
+                  <a href={safeTlsUrl} class="font-mono text-[12px]">{safeTlsUrl}</a>
                 {:else}
-                  <span class="mono">{tlsData.domain || "-"}</span>
+                  <span class="font-mono text-[12px]">{tlsData.domain || "-"}</span>
                 {/if}
               </dd>
-              <dt class="kv-label">Certificate</dt>
-              <dd class="kv-value">
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Certificate</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0">
                 {tlsCert.exists
                   ? `${tlsCert.issuer || "Let's Encrypt"} · expires ${shortDate(tlsCert.not_after)} (${tlsCert.days_remaining}d left)`
                   : tlsCert.error || "not issued"}
               </dd>
-              <dt class="kv-label">Edge Daemon</dt>
-              <dd class="kv-value mono">
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">Edge Daemon</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0 font-mono text-[12px]">
                 {tlsData.edge_loaded ? "loaded" : "not loaded"} (:{tlsData.https_port || 443} HTTPS, :{tlsData.dns_port || 53} DNS)
               </dd>
-              <dt class="kv-label">DNS Modes</dt>
-              <dd class="kv-value">
+              <dt class="text-text-soft font-medium whitespace-nowrap max-md:mt-1.5 max-md:first:mt-0 max-md:text-[11px] max-md:uppercase max-md:tracking-[0.03em]">DNS Modes</dt>
+              <dd class="text-text min-w-0 wrap-anywhere break-words m-0">
                 Public A ({tlsData.public_a ? "on" : "off"}) · Mesh Split-DNS ({tlsData.private_dns
                   ? "on"
                   : "off"})
               </dd>
             </dl>
-            <div class="actions-row">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 class="btn btn-sm"
@@ -852,22 +889,26 @@
             </div>
             {#if tlsLive}
               <div class="mt-2">
-                <div class={`alert-banner ${tlsLiveOk ? "alert-ok" : "alert-warn"}`}>
+                <div
+                  class={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] ${
+                    tlsLiveOk ? "bg-ok-bg text-ok-text" : "bg-warn-bg text-warn-text"
+                  }`}
+                >
                   {tlsLiveText(tlsLive)}
                 </div>
               </div>
             {/if}
           {:else}
-            <p class="muted small m-0">
+            <p class="text-text-soft text-[12px] m-0">
               Run `fleet tls setup --domain fleet.example.com` on the lighthouse to enable Let's
               Encrypt HTTPS (:443) and private mesh DNS (:53) for PWA installation.
             </p>
           {/if}
 
-          <details class="details-box">
-            <summary>Route 53 TLS + DNS-01 IAM Policy Generator</summary>
-            <div class="form-grid mt-2">
-              <div class="form-row-2">
+          <details class="mt-3.5 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">
+            <summary class="cursor-pointer font-semibold text-[13px] text-text">Route 53 TLS + DNS-01 IAM Policy Generator</summary>
+            <div class="grid gap-3 min-w-0 mt-2">
+              <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
                 <Field label="Route 53 Zone ID">
                   {#snippet children(id)}
                     <input {id} type="text" placeholder="Z1234567890ABC" bind:value={tlsZoneId} />
@@ -884,7 +925,7 @@
                   {/snippet}
                 </Field>
               </div>
-              <div class="actions-row flex-end">
+              <div class="flex flex-wrap items-center justify-end gap-1.5">
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -896,10 +937,10 @@
             </div>
             {#if tlsPolicyJson}
               <div class="mt-2">
-                <div class="actions-row flex-end mb-2">
+                <div class="flex flex-wrap items-center justify-end gap-1.5 mb-2">
                   <CopyButton text={tlsPolicyJson} label="Copy Policy JSON" />
                 </div>
-                <pre class="code-block">{tlsPolicyJson}</pre>
+                <pre class="font-mono text-[12px] leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0">{tlsPolicyJson}</pre>
               </div>
             {/if}
           </details>

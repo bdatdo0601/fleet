@@ -634,10 +634,44 @@
       appStore.toast(err instanceof Error ? err.message : "Failed to disable curator", "error");
     }
   }
+
+  const cls = {
+    tableWrap:
+      "w-full overflow-x-auto bg-surface border border-border-subtle rounded-[12px] shadow-card max-md:bg-transparent max-md:border-0 max-md:shadow-none max-md:overflow-x-visible",
+    table: "w-full border-collapse text-left text-[13px] max-md:block max-md:w-full",
+    thead: "max-md:hidden",
+    tbody: "max-md:flex max-md:flex-col max-md:gap-2.5 max-md:w-full",
+    tr: "max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5",
+    trClickable:
+      "max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5 cursor-pointer hover:[&_td]:bg-surface-alt",
+    th: "px-3 py-2.5 border-b border-border-subtle align-top text-[11px] uppercase tracking-[0.04em] text-text-soft bg-surface-alt font-semibold whitespace-nowrap",
+    td: "px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:items-start max-md:justify-between max-md:gap-2.5 max-md:px-0 max-md:py-1.5 max-md:border-b max-md:border-border max-md:last:border-b-0 max-md:last:pb-0.5 max-md:text-right max-md:text-[12.5px] max-md:break-words max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:flex-none max-md:before:pt-0.5",
+    tdPrimary:
+      "px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:text-[12.5px] max-md:break-words max-md:before:hidden",
+    chipActive:
+      "px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 bg-accent border-accent text-accent-fg shadow-btn",
+    chipInactive:
+      "px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text",
+    subTabActive:
+      "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-colors duration-150 max-md:flex-none max-md:whitespace-nowrap bg-accent-soft text-accent-text border-accent/28 font-semibold",
+    subTabInactive:
+      "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border cursor-pointer font-[inherit] transition-colors duration-150 max-md:flex-none max-md:whitespace-nowrap border-transparent bg-transparent text-text-muted font-medium hover:bg-surface-alt hover:text-text",
+    card: "bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3",
+    codeBlock:
+      "font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0",
+    emptyState:
+      "px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]",
+    alertDanger:
+      "flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text",
+    toolbarSelect: "max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0",
+    checkbox: "w-[17px] h-[17px] flex-none accent-accent cursor-pointer",
+    formRow2:
+      "grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0",
+  };
 </script>
 
 {#snippet pendingBatchActions()}
-  <div class="actions-row">
+  <div class="flex flex-wrap items-center gap-1.5">
     <button
       type="button"
       class="btn btn-sm btn-primary"
@@ -657,10 +691,10 @@
   </div>
 {/snippet}
 
-<header class="page-header">
+<header class="flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start">
   <div>
-    <h1 class="page-title">Shared Agent Memory</h1>
-    <p class="page-subtitle">
+    <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Shared Agent Memory</h1>
+    <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
       {ovMem
         ? `${ovMem.active ?? 0} active (${ovMem.always_count ?? 0} always, ${ovMem.searchable_count ?? 0} searchable) · ${ovMem.archived ?? 0} archived · ${ovMem.total_revisions ?? 0} revisions`
         : "Cross-harness memory store & curator"}
@@ -668,14 +702,18 @@
   </div>
   <button
     type="button"
-    class="btn btn-primary"
+    class="btn btn-primary max-md:w-full"
     onclick={() => openNewMemoryModal(scopes, refreshCurrentTab, scopeFilter || "global")}
   >
     + New Memory
   </button>
 </header>
 
-<div class="sub-tabs" role="tablist" aria-label="Memory views">
+<div
+  class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:gap-1 max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden"
+  role="tablist"
+  aria-label="Memory views"
+>
   {#each [
     ["entries", "Entries", "#memory"],
     ["proposals", `Proposals (${pendingCount})`, "#memory/proposals"],
@@ -687,7 +725,7 @@
       type="button"
       role="tab"
       aria-selected={tab === id ? "true" : "false"}
-      class={`sub-tab${tab === id ? " active" : ""}`}
+      class={tab === id ? cls.subTabActive : cls.subTabInactive}
       onclick={() => switchTab(id, hash)}
     >
       {label}
@@ -697,15 +735,15 @@
 
 {#if tab === "entries"}
   {#if entriesError}
-    <div class="alert-banner alert-danger">{entriesError}</div>
+    <div class={cls.alertDanger}>{entriesError}</div>
   {:else}
-    <Section title="Memory Entries" className="ui-section">
+    <Section title="Memory Entries">
       <div>
         {#if scopes.length <= 6}
-          <div class="chips-row mb-2">
+          <div class="flex flex-wrap gap-1.5 items-center mb-2">
             <button
               type="button"
-              class={`chip${scopeFilter === "" ? " active" : ""}`}
+              class={scopeFilter === "" ? cls.chipActive : cls.chipInactive}
               onclick={() => {
                 scopeFilter = "";
                 syncPersisted();
@@ -717,7 +755,7 @@
             {#each scopes as sc (sc)}
               <button
                 type="button"
-                class={`chip${scopeFilter === sc ? " active" : ""}`}
+                class={scopeFilter === sc ? cls.chipActive : cls.chipInactive}
                 onclick={() => {
                   scopeFilter = sc;
                   syncPersisted();
@@ -730,10 +768,10 @@
           </div>
         {/if}
 
-        <div class="toolbar">
+        <div class="flex flex-wrap items-center gap-2 mb-3">
           <input
             type="search"
-            class="grow"
+            class="flex-[1_1_200px] min-w-0 max-md:flex-[1_1_100%]"
             aria-label="Search memories"
             placeholder="FTS5 search memories…"
             bind:value={searchQ}
@@ -757,6 +795,7 @@
 
           {#if scopes.length > 6}
             <select
+              class={cls.toolbarSelect}
               aria-label="Filter by scope"
               bind:value={scopeFilter}
               onchange={() => {
@@ -772,6 +811,7 @@
           {/if}
 
           <select
+            class={cls.toolbarSelect}
             aria-label="Filter by kind"
             bind:value={kindFilter}
             onchange={() => {
@@ -786,6 +826,7 @@
           </select>
 
           <select
+            class={cls.toolbarSelect}
             aria-label="Filter by tier"
             bind:value={tierFilter}
             onchange={() => {
@@ -800,6 +841,7 @@
           </select>
 
           <select
+            class={cls.toolbarSelect}
             aria-label="Filter by status"
             bind:value={statusFilter}
             onchange={() => {
@@ -816,24 +858,24 @@
       </div>
 
       {#if entriesLoading && entries.length === 0}
-        <div class="loading-box">Loading memory entries…</div>
+        <div class={cls.emptyState}>Loading memory entries…</div>
       {:else if entries.length === 0}
-        <div class="empty-state">No memory entries match the current filter.</div>
+        <div class={cls.emptyState}>No memory entries match the current filter.</div>
       {:else}
-        <div class="table-wrap">
-          <table class="responsive-table">
-            <thead>
+        <div class={cls.tableWrap}>
+          <table class={cls.table}>
+            <thead class={cls.thead}>
               <tr>
-                <th>Memory</th>
-                <th>Tags</th>
-                <th>Summary</th>
-                <th>Updated</th>
+                <th class={cls.th}>Memory</th>
+                <th class={cls.th}>Tags</th>
+                <th class={cls.th}>Summary</th>
+                <th class={cls.th}>Updated</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={cls.tbody}>
               {#each entries as it (`${it.scope}/${it.key}`)}
                 <tr
-                  class="row-clickable"
+                  class={cls.trClickable}
                   tabindex="0"
                   onclick={() => void openMemoryDetailModal(it.scope, it.key, refreshCurrentTab)}
                   onkeydown={(ev) => {
@@ -843,12 +885,12 @@
                     }
                   }}
                 >
-                  <td data-label="Memory" class="cell-primary">
-                    <div class="mono small muted">{it.scope}</div>
-                    <strong class="mono">{it.key}</strong>
+                  <td data-label="Memory" class={cls.tdPrimary}>
+                    <div class="font-mono text-xs text-text-soft">{it.scope}</div>
+                    <strong class="font-mono text-xs">{it.key}</strong>
                   </td>
-                  <td data-label="Tags">
-                    <div class="actions-row">
+                  <td data-label="Tags" class={cls.td}>
+                    <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                       <Badge text={it.kind} variant="neutral" />
                       <Badge text={it.tier} variant={it.tier === "always" ? "info" : "neutral"} />
                       {#if it.status !== "active"}
@@ -859,10 +901,10 @@
                       {/if}
                     </div>
                   </td>
-                  <td data-label="Summary" class="small">{it.summary}</td>
-                  <td data-label="Updated">
+                  <td data-label="Summary" class={`${cls.td} text-xs`}>{it.summary}</td>
+                  <td data-label="Updated" class={cls.td}>
                     <div>{relTime(it.updated_at)}</div>
-                    <div class="small muted">{`${it.source} r${it.revision}`}</div>
+                    <div class="text-xs text-text-soft">{`${it.source} r${it.revision}`}</div>
                   </td>
                 </tr>
               {/each}
@@ -874,48 +916,51 @@
   {/if}
 {:else if tab === "proposals"}
   {#if proposalsError}
-    <div class="alert-banner alert-danger">{proposalsError}</div>
+    <div class={cls.alertDanger}>{proposalsError}</div>
   {:else if propViewMode !== "list"}
-    <Section title="Curator Proposals" className="ui-section">
+    <Section title="Curator Proposals">
       {#snippet actions()}
-        <div class="actions-row">
+        <div class="flex flex-wrap items-center gap-1.5">
           <ViewToggle mode={propViewMode} onChange={handlePropViewModeChange} />
         </div>
       {/snippet}
 
       {#if proposalsLoading && proposals.length === 0}
-        <div class="loading-box">Loading proposals…</div>
+        <div class={cls.emptyState}>Loading proposals…</div>
       {:else}
         <KanbanBoard columns={proposalColumns}>
           {#snippet card(p, col)}
             {#if col.id === "pending"}
-              <article class="kanban-card">
-                <div class="kanban-card-head">
-                  <label class="checkbox-row">
+              <article
+                class="flex flex-col gap-1.5 px-3 py-[11px] rounded-[10px] border border-border-subtle bg-surface shadow-btn min-w-0 transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong"
+              >
+                <div class="flex items-start justify-between gap-2 min-w-0">
+                  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
                     <input
                       type="checkbox"
+                      class={cls.checkbox}
                       aria-label={`Select proposal #${p.id}`}
                       checked={isSelectedProp(p.id)}
                       onchange={(ev) => togglePropSelection(p.id, ev.currentTarget.checked)}
                     />
-                    <strong class="mono small">{proposalTargetLabel(p)}</strong>
+                    <strong class="font-mono text-xs">{proposalTargetLabel(p)}</strong>
                   </label>
                   <Badge text={p.action || "upsert"} variant="info" />
                 </div>
-                <div class="small">{p.summary || ""}</div>
+                <div class="text-xs">{p.summary || ""}</div>
                 {#if p.reason}
-                  <div class="small muted">{`Reason: ${p.reason}`}</div>
+                  <div class="text-xs text-text-soft">{`Reason: ${p.reason}`}</div>
                 {/if}
-                <details class="details-box mt-1">
-                  <summary>Proposed Body</summary>
-                  <pre class="code-block mt-2">{p.body || ""}</pre>
+                <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 mt-1">
+                  <summary class="cursor-pointer font-semibold text-[13px] text-text">Proposed Body</summary>
+                  <pre class={`${cls.codeBlock} mt-2`}>{p.body || ""}</pre>
                 </details>
-                <div class="kanban-card-foot">
-                  <div class="actions-row">
+                <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-border mt-0.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     <Badge text={p.tier || "searchable"} variant="neutral" />
-                    <span class="small muted">{relTime(p.created_at)}</span>
+                    <span class="text-xs text-text-soft">{relTime(p.created_at)}</span>
                   </div>
-                  <div class="actions-row">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       class="btn btn-sm btn-danger"
@@ -934,15 +979,17 @@
                 </div>
               </article>
             {:else}
-              <article class="kanban-card">
-                <div class="kanban-card-head">
-                  <strong class="mono small">{proposalTargetLabel(p)}</strong>
+              <article
+                class="flex flex-col gap-1.5 px-3 py-[11px] rounded-[10px] border border-border-subtle bg-surface shadow-btn min-w-0 transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong"
+              >
+                <div class="flex items-start justify-between gap-2 min-w-0">
+                  <strong class="font-mono text-xs">{proposalTargetLabel(p)}</strong>
                   <Badge text={p.action || "upsert"} variant="info" />
                 </div>
-                <div class="small muted kanban-card-summary">{p.summary || p.reason || "-"}</div>
-                <div class="kanban-card-foot">
+                <div class="text-xs text-text-muted line-clamp-2 wrap-anywhere">{p.summary || p.reason || "-"}</div>
+                <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-border mt-0.5">
                   <Badge text={p.tier || "searchable"} variant="neutral" />
-                  <span class="small muted">{relTime(p.created_at)}</span>
+                  <span class="text-xs text-text-soft">{relTime(p.created_at)}</span>
                 </div>
               </article>
             {/if}
@@ -951,10 +998,11 @@
       {/if}
     </Section>
   {:else}
-    <Section title="Curator Proposals" className="ui-section">
-      <div class="toolbar">
+    <Section title="Curator Proposals">
+      <div class="flex flex-wrap items-center gap-2 mb-3">
         <ViewToggle mode={propViewMode} onChange={handlePropViewModeChange} />
         <select
+          class={cls.toolbarSelect}
           aria-label="Proposal status filter"
           bind:value={propStatus}
           onchange={() => {
@@ -976,44 +1024,45 @@
         >
           Select All Pending
         </button>
-        <div class="toolbar-spacer"></div>
+        <div class="flex-1"></div>
         {@render pendingBatchActions()}
       </div>
 
       <div>
         {#if proposalsLoading && proposals.length === 0}
-          <div class="loading-box">Loading proposals…</div>
+          <div class={cls.emptyState}>Loading proposals…</div>
         {:else if proposals.length === 0}
-          <div class="empty-state">No proposals found.</div>
+          <div class={cls.emptyState}>No proposals found.</div>
         {:else}
           {#each proposals as p (p.id)}
             {@const isPending = p.status === "pending"}
-            <article class="card mb-2">
-              <div class="actions-row flex-between mb-2">
-                <div class="actions-row">
+            <article class={`${cls.card} mb-2`}>
+              <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+                <div class="flex flex-wrap items-center gap-1.5">
                   {#if isPending}
                     <input
                       type="checkbox"
+                      class={cls.checkbox}
                       aria-label={`Select proposal #${p.id}`}
                       checked={isSelectedProp(p.id)}
                       onchange={(ev) => togglePropSelection(p.id, ev.currentTarget.checked)}
                     />
                   {/if}
-                  <strong class="mono">{proposalTargetLabel(p)}</strong>
+                  <strong class="font-mono text-xs">{proposalTargetLabel(p)}</strong>
                   <Badge text={p.action || "upsert"} variant="info" />
                   <Badge text={p.tier || "searchable"} variant="neutral" />
                   <Badge text={p.status || "pending"} variant={proposalStatusVariant(p.status)} />
                 </div>
-                <span class="small muted">{`${p.model || "curator"} · ${relTime(p.created_at)}`}</span>
+                <span class="text-xs text-text-soft">{`${p.model || "curator"} · ${relTime(p.created_at)}`}</span>
               </div>
-              <div class="small mb-2">{p.summary || ""}</div>
-              <div class="small muted mb-2">{`Reason: ${p.reason || ""}`}</div>
-              <details class="details-box mt-1">
-                <summary>Proposed Body</summary>
-                <pre class="code-block mt-2">{p.body || ""}</pre>
+              <div class="text-xs mb-2">{p.summary || ""}</div>
+              <div class="text-xs text-text-soft mb-2">{`Reason: ${p.reason || ""}`}</div>
+              <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 mt-1">
+                <summary class="cursor-pointer font-semibold text-[13px] text-text">Proposed Body</summary>
+                <pre class={`${cls.codeBlock} mt-2`}>{p.body || ""}</pre>
               </details>
               {#if isPending}
-                <div class="actions-row flex-end mt-2">
+                <div class="flex flex-wrap items-center justify-end gap-1.5 mt-2">
                   <button
                     type="button"
                     class="btn btn-sm btn-danger"
@@ -1037,14 +1086,14 @@
     </Section>
   {/if}
 {:else if tab === "context"}
-  <Section title="SessionStart Context Preview" className="ui-section">
-    <div class="card form-grid">
+  <Section title="SessionStart Context Preview">
+    <div class={`${cls.card} grid gap-3`}>
       <datalist id="ctx-repos">
         {#each repoChoices as r (r)}
           <option value={r}></option>
         {/each}
       </datalist>
-      <div class="form-row-2">
+      <div class={cls.formRow2}>
         <Field label="Repo">
           {#snippet children(controlId)}
             <input
@@ -1062,7 +1111,7 @@
           {/snippet}
         </Field>
       </div>
-      <div class="actions-row flex-end">
+      <div class="flex flex-wrap items-center justify-end gap-1.5">
         <button
           type="button"
           class="btn btn-primary"
@@ -1076,9 +1125,9 @@
 
     <div class="mt-3">
       {#if ctxResult}
-        <article class="card">
-          <div class="actions-row flex-between mb-2">
-            <div class="actions-row">
+        <article class={cls.card}>
+          <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+            <div class="flex flex-wrap items-center gap-1.5">
               <Badge text={`always: ${ctxResult.always_count}`} variant="info" />
               <Badge text={`searchable: ${ctxResult.searchable_count}`} variant="neutral" />
               <Badge
@@ -1088,39 +1137,39 @@
             </div>
             <CopyButton text={ctxResult.rendered} label="Copy Context" />
           </div>
-          <div class="small muted mb-2 mono">{`scopes: ${(ctxResult.scopes || []).join(", ")}`}</div>
-          <pre class="code-block">{ctxResult.rendered}</pre>
+          <div class="text-xs text-text-soft mb-2 font-mono">{`scopes: ${(ctxResult.scopes || []).join(", ")}`}</div>
+          <pre class={cls.codeBlock}>{ctxResult.rendered}</pre>
         </article>
       {/if}
     </div>
   </Section>
 {:else if tab === "history"}
   {#if historyError}
-    <div class="alert-banner alert-danger">{historyError}</div>
+    <div class={cls.alertDanger}>{historyError}</div>
   {:else if historyLoading && revisions.length === 0}
-    <div class="loading-box">Loading audit history…</div>
+    <div class={cls.emptyState}>Loading audit history…</div>
   {:else if revisions.length === 0}
-    <Section title="Audit History" className="ui-section">
-      <div class="empty-state">No memory revisions recorded yet.</div>
+    <Section title="Audit History">
+      <div class={cls.emptyState}>No memory revisions recorded yet.</div>
     </Section>
   {:else}
-    <Section title="Audit History" className="ui-section">
-      <div class="form-grid">
+    <Section title="Audit History">
+      <div class="grid gap-3 min-w-0">
         {#each revisions as r (`${r.scope}/${r.key}:${r.revision}`)}
-          <details class="details-box m-0">
-            <summary class="history-summary">
-              <span class="mono">{`${r.scope}/${r.key} r${r.revision}`}</span>
+          <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 m-0">
+            <summary class="cursor-pointer font-semibold text-[13px] text-text flex flex-wrap items-center gap-1.5">
+              <span class="font-mono text-xs">{`${r.scope}/${r.key} r${r.revision}`}</span>
               {" "}
               <Badge text={r.status} variant={r.status === "active" ? "ok" : "warn"} />
               {" "}
-              <span class="small muted">
+              <span class="text-xs text-text-soft">
                 {`${r.source} · ${r.device || "-"} · ${relTime(r.created_at)} · ${r.reason}`}
               </span>
             </summary>
-            <div class="mt-2 form-grid">
-              <div class="small muted">{r.summary}</div>
-              <pre class="code-block">{r.body}</pre>
-              <div class="actions-row flex-end">
+            <div class="mt-2 grid gap-3 min-w-0">
+              <div class="text-xs text-text-soft">{r.summary}</div>
+              <pre class={cls.codeBlock}>{r.body}</pre>
+              <div class="flex flex-wrap items-center justify-end gap-1.5">
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -1144,44 +1193,44 @@
   {/if}
 {:else if tab === "curator"}
   {#if curatorLoading && !curatorStatus}
-    <div class="loading-box">Loading curator status…</div>
+    <div class={cls.emptyState}>Loading curator status…</div>
   {:else if curatorError}
-    <div class="alert-banner alert-danger">{curatorError}</div>
+    <div class={cls.alertDanger}>{curatorError}</div>
   {:else if curatorStatus}
     {@const curBadge = curatorStateBadge(curatorStatus)}
     {#if !appStore.isAdmin}
-      <Section title="Curator" className="ui-section">
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Status &amp; Manual Run</h3>
+      <Section title="Curator">
+        <article class={cls.card}>
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Status &amp; Manual Run</h3>
             <Badge text={curBadge.label} variant={curBadge.variant} />
           </div>
-          <div class="small muted mb-2">
+          <div class="text-xs text-text-soft mb-2">
             {`${curatorStatus.pending_jobs ?? 0} pending · ${curatorStatus.failed_jobs ?? 0} failed · ${curatorStatus.pending_proposals ?? 0} proposals · ${curatorStatus.processed_count ?? 0} processed · Last run: ${curatorStatus.last_run_at ? relTime(curatorStatus.last_run_at) : "never"}`}
           </div>
           {#if curatorStatus.last_error}
-            <div class="alert-banner alert-danger mb-2">{`Last error: ${curatorStatus.last_error}`}</div>
+            <div class={`${cls.alertDanger} mb-2`}>{`Last error: ${curatorStatus.last_error}`}</div>
           {/if}
-          <div class="small muted">
+          <div class="text-xs text-text-soft">
             {`${curatorStatus.provider || "-"} · ${curatorStatus.model || "-"} · ${curatorStatus.review_global ? "Review queue (opt-in)" : "Auto-apply (opt-out)"} — Only admin devices can configure or manually trigger the curator.`}
           </div>
         </article>
       </Section>
     {:else}
-      <Section title="Curator Runtime" className="ui-section">
-        <article class="card">
-          <div class="card-header">
-            <h3 class="card-title">Status &amp; Manual Run</h3>
+      <Section title="Curator Runtime">
+        <article class={cls.card}>
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Status &amp; Manual Run</h3>
             <Badge text={curBadge.label} variant={curBadge.variant} />
           </div>
-          <div class="small muted mb-2">
+          <div class="text-xs text-text-soft mb-2">
             {`${curatorStatus.pending_jobs ?? 0} pending · ${curatorStatus.failed_jobs ?? 0} failed · ${curatorStatus.pending_proposals ?? 0} proposals · ${curatorStatus.processed_count ?? 0} processed · Last run: ${curatorStatus.last_run_at ? relTime(curatorStatus.last_run_at) : "never"}`}
           </div>
           {#if curatorStatus.last_error}
-            <div class="alert-banner alert-danger mb-2">{`Last error: ${curatorStatus.last_error}`}</div>
+            <div class={`${cls.alertDanger} mb-2`}>{`Last error: ${curatorStatus.last_error}`}</div>
           {/if}
 
-          <div class="toolbar m-0">
+          <div class="flex flex-wrap items-center gap-2 m-0">
             <Field label="Batch Limit">
               {#snippet children(controlId)}
                 <input
@@ -1189,17 +1238,17 @@
                   type="number"
                   min={1}
                   max={200}
-                  class="max-w-sm"
+                  class="max-w-[150px] max-md:max-w-none"
                   bind:value={runLimit}
                 />
               {/snippet}
             </Field>
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={runDry} />
+            <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+              <input type="checkbox" class={cls.checkbox} bind:checked={runDry} />
               Dry run
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={runIncludeAll} />
+            <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+              <input type="checkbox" class={cls.checkbox} bind:checked={runIncludeAll} />
               Include all active
             </label>
             <button
@@ -1215,38 +1264,38 @@
           {#if curatorReports !== null}
             <div class="mt-2">
               {#if curatorReports.length === 0}
-                <div class="muted small">No pending curation jobs processed.</div>
+                <div class="text-text-soft text-xs">No pending curation jobs processed.</div>
               {:else}
-                <div class="table-wrap">
-                  <table class="responsive-table">
-                    <thead>
+                <div class={cls.tableWrap}>
+                  <table class={cls.table}>
+                    <thead class={cls.thead}>
                       <tr>
-                        <th>Memory</th>
-                        <th>Action</th>
-                        <th>Target</th>
-                        <th>Applied</th>
-                        <th>Reason / Error</th>
+                        <th class={cls.th}>Memory</th>
+                        <th class={cls.th}>Action</th>
+                        <th class={cls.th}>Target</th>
+                        <th class={cls.th}>Applied</th>
+                        <th class={cls.th}>Reason / Error</th>
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody class={cls.tbody}>
                       {#each curatorReports as r}
-                        <tr>
-                          <td data-label="Memory" class="mono small cell-primary">
+                        <tr class={cls.tr}>
+                          <td data-label="Memory" class={`${cls.tdPrimary} font-mono text-xs`}>
                             {`${r.memory_scope}/${r.memory_key}`}
                           </td>
-                          <td data-label="Action">
+                          <td data-label="Action" class={cls.td}>
                             <Badge
                               text={r.action}
                               variant={r.error ? "danger" : r.applied ? "ok" : "info"}
                             />
                           </td>
-                          <td data-label="Target" class="mono small">
+                          <td data-label="Target" class={`${cls.td} font-mono text-xs`}>
                             {r.target_key ? `${r.target_scope || r.memory_scope}/${r.target_key}` : "-"}
                           </td>
-                          <td data-label="Applied">
+                          <td data-label="Applied" class={cls.td}>
                             {r.applied ? "yes" : r.queued_proposal_id ? `#${r.queued_proposal_id}` : "no"}
                           </td>
-                          <td data-label="Reason / Error" class="small">{r.error || r.reason || "-"}</td>
+                          <td data-label="Reason / Error" class={`${cls.td} text-xs`}>{r.error || r.reason || "-"}</td>
                         </tr>
                       {/each}
                     </tbody>
@@ -1258,9 +1307,9 @@
         </article>
       </Section>
 
-      <Section title="Curator Configuration" className="ui-section">
-        <form class="card form-grid" onsubmit={handleSaveCurator}>
-          <div class="form-row-2">
+      <Section title="Curator Configuration">
+        <form class={`${cls.card} grid gap-3`} onsubmit={handleSaveCurator}>
+          <div class={cls.formRow2}>
             <Field label="Provider">
               {#snippet children(controlId)}
                 <select id={controlId} bind:value={cfgProvider}>
@@ -1277,7 +1326,7 @@
             </Field>
           </div>
 
-          <div class="form-row-2">
+          <div class={cls.formRow2}>
             <Field label="Base URL">
               {#snippet children(controlId)}
                 <input id={controlId} type="text" bind:value={cfgBaseUrl} />
@@ -1298,7 +1347,7 @@
             </Field>
           </div>
 
-          <div class="form-row-2">
+          <div class={cls.formRow2}>
             <Field label="OpenRouter Data Collection">
               {#snippet children(controlId)}
                 <select id={controlId} bind:value={cfgDataColl}>
@@ -1320,22 +1369,22 @@
             {/snippet}
           </Field>
 
-          <div class="actions-row">
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={cfgReviewGlobal} />
+          <div class="flex flex-wrap items-center gap-1.5">
+            <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+              <input type="checkbox" class={cls.checkbox} bind:checked={cfgReviewGlobal} />
               Stage global promotions for manual review
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={cfgZdr} />
+            <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+              <input type="checkbox" class={cls.checkbox} bind:checked={cfgZdr} />
               OpenRouter ZDR
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={cfgTest} />
+            <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+              <input type="checkbox" class={cls.checkbox} bind:checked={cfgTest} />
               Test connection before saving
             </label>
           </div>
 
-          <div class="actions-row flex-between">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
             <button
               type="button"
               class="btn btn-danger"

@@ -1794,7 +1794,7 @@
       }
 
       if (popoverTarget) {
-        const inPopover = target instanceof Element && Boolean(target.closest(".topic-popover"));
+        const inPopover = target instanceof Element && Boolean(target.closest("[data-topic-popover]"));
 
         if (!inPopover) {
           popoverTarget = null;
@@ -1841,23 +1841,32 @@
 </script>
 
 {#if loadError}
-  <div class="alert-banner alert-danger">Unable to load assistant: {loadError}</div>
+  <div
+    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-[14px] py-[10px] rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text"
+  >
+    Unable to load assistant: {loadError}
+  </div>
 {:else}
-  <div class="chat-shell" class:topics-drawer-open={drawerOpen}>
-    <header class="chat-topbar">
-      <div class="chat-topbar-left">
+  <div
+    class="relative flex flex-col flex-1 basis-0 min-h-0 w-full h-full bg-bg overflow-clip"
+    data-drawer-open={drawerOpen ? "" : undefined}
+  >
+    <header
+      class={`relative z-[var(--z-sticky)] flex-none flex flex-nowrap items-center justify-between gap-2 max-[768px]:gap-[6px] pt-[max(8px,env(safe-area-inset-top))] pr-[max(12px,env(safe-area-inset-right))] pb-2 pl-[max(12px,env(safe-area-inset-left))] max-[768px]:pt-[max(6px,env(safe-area-inset-top))] max-[768px]:pr-[max(10px,env(safe-area-inset-right))] max-[768px]:pb-[6px] max-[768px]:pl-[max(10px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-glass backdrop-blur-[10px] border-b border-border-subtle overflow-visible${drawerOpen ? " min-[1100px]:mr-[360px]" : ""}`}
+    >
+      <div class="flex flex-nowrap items-center min-w-0 flex-1 gap-[6px]">
         <button
           type="button"
-          class="btn btn-sm btn-ghost chat-menu-btn"
+          class="btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 w-8 min-w-8 p-0 rounded-[7px] inline-flex items-center justify-center max-[640px]:w-[34px] max-[640px]:min-w-[34px] max-[640px]:h-[34px] max-[640px]:min-h-[34px]"
           aria-label="Open Fleet menu"
           title="Open Fleet menu"
           onclick={() => ctx?.openMenu?.()}
         >
-          <SvgIcon paths={["M4 6h16", "M4 12h16", "M4 18h16"]} className="chat-topbar-icon" />
+          <SvgIcon paths={["M4 6h16", "M4 12h16", "M4 18h16"]} className="w-[15px] h-[15px] flex-none" />
         </button>
 
         <select
-          class="chat-channel-select"
+          class="px-2 h-8 min-h-8 font-semibold border border-border bg-transparent rounded-[7px] max-w-[195px] min-w-0 flex-[0_1_auto] text-ellipsis hover:bg-surface-alt focus:bg-surface-alt hover:border-border-strong focus:border-border-strong max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:leading-[1.2] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:max-w-full max-[640px]:flex-[0_1_180px]"
           aria-label="Channel"
           value={activeChannel}
           onchange={(ev) => {
@@ -1884,25 +1893,28 @@
         ></span>
       </div>
 
-      <div class="chat-topbar-right">
+      <div class="flex flex-nowrap items-center min-w-0 flex-none justify-end gap-1">
         <button
           type="button"
-          class="btn btn-sm btn-ghost chat-topbar-btn inbox-toggle-btn"
+          class="btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[6px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:min-w-[34px] max-[640px]:px-[7px]"
           title="Attention Inbox & Digest (⌘⇧I / Ctrl+Shift+I)"
           aria-label="Inbox & Digest"
           onclick={() => openInboxModal(ctx)}
         >
-          <SvgIcon paths={["M4 4h16v12H5.17L4 17.17V4z", "M8 10h8", "M8 14h5"]} className="chat-topbar-icon" />
-          <span class="chat-btn-label">Inbox</span>
-          <span class={`jobs-btn-count${overviewInboxCount > 0 ? "" : " hidden"}`}>
+          <SvgIcon paths={["M4 4h16v12H5.17L4 17.17V4z", "M8 10h8", "M8 14h5"]} className="w-[15px] h-[15px] flex-none" />
+          <span class="max-[640px]:hidden">Inbox</span>
+          <span
+            class={overviewInboxCount > 0
+              ? "inline-flex items-center justify-center min-w-[18px] h-[18px] px-[5px] rounded-full bg-accent-soft text-accent text-[11px] font-semibold font-mono"
+              : "hidden"}
+          >
             {overviewInboxCount > 0 ? String(overviewInboxCount) : ""}
           </span>
         </button>
 
         <button
           type="button"
-          class="btn btn-sm btn-ghost chat-topbar-btn topics-toggle-btn"
-          class:active={drawerOpen}
+          class={`btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[6px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:min-w-[34px] max-[640px]:px-[7px]${drawerOpen ? " bg-accent-soft text-accent-text" : ""}`}
           title="Toggle Topics, Sessions & Scheduled Jobs drawer (⌘J / Ctrl+J)"
           aria-label="Topics and Sessions drawer"
           aria-expanded={drawerOpen ? "true" : "false"}
@@ -1916,30 +1928,31 @@
           }}
         >
           <span
-            class={`topic-dot ${
-              drawerSummary.tone === "needs"
-                ? "topic-dot-needs"
-                : drawerSummary.tone === "running"
-                  ? "topic-dot-running"
-                  : drawerSummary.tone === "open"
-                    ? "topic-dot-open"
-                    : "hidden"
-            }`}
+            class={drawerSummary.tone === "needs"
+              ? "topic-dot topic-dot-needs"
+              : drawerSummary.tone === "running"
+                ? "topic-dot topic-dot-running"
+                : drawerSummary.tone === "open"
+                  ? "topic-dot topic-dot-open"
+                  : "hidden"}
           ></span>
           <SvgIcon
             paths={["M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01"]}
-            className="chat-topbar-icon"
+            className="w-[15px] h-[15px] flex-none"
           />
-          <span class="chat-btn-label">Drawer</span>
-          <span class={`topics-btn-count${drawerSummary.count > 0 ? "" : " hidden"}`}>
+          <span class="max-[640px]:hidden">Drawer</span>
+          <span
+            class={drawerSummary.count > 0
+              ? "inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-surface-alt border border-border text-text-muted text-[10px] font-semibold leading-none"
+              : "hidden"}
+          >
             {drawerSummary.count > 0 ? String(drawerSummary.count) : ""}
           </span>
         </button>
 
         <button
           type="button"
-          class="btn btn-sm btn-ghost chat-topbar-btn jobs-toggle-btn"
-          class:active={drawerOpen && drawerTab === "jobs"}
+          class={`btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[6px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:min-w-[34px] max-[640px]:px-[7px]${drawerOpen && drawerTab === "jobs" ? " bg-accent-soft text-accent-text" : ""}`}
           title="Scheduled & recurring jobs (⌘⇧J / Ctrl+Shift+J)"
           aria-label="Scheduled Jobs"
           aria-expanded={drawerOpen && drawerTab === "jobs" ? "true" : "false"}
@@ -1954,48 +1967,57 @@
         >
           <SvgIcon
             paths={["M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z", "M12 6v6l4 2"]}
-            className="chat-topbar-icon"
+            className="w-[15px] h-[15px] flex-none"
           />
-          <span class="chat-btn-label">Jobs</span>
-          <span class={`jobs-btn-count${effectiveJobsCount > 0 ? "" : " hidden"}`}>
+          <span class="max-[640px]:hidden">Jobs</span>
+          <span
+            class={effectiveJobsCount > 0
+              ? "inline-flex items-center justify-center min-w-[18px] h-[18px] px-[5px] rounded-full bg-accent-soft text-accent text-[11px] font-semibold font-mono"
+              : "hidden"}
+          >
             {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ""}
           </span>
         </button>
 
         <button
           type="button"
-          class={`btn btn-sm btn-ghost chat-topbar-btn work-toggle-btn${sandboxEnabled && !isEventsFeed ? "" : " hidden"}`}
+          class={sandboxEnabled && !isEventsFeed
+            ? "btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[5px] max-[640px]:hidden"
+            : "hidden"}
           title="Inspect /work sandbox files"
           aria-label="Sandbox Work Files"
           onclick={openWorkspaceModal}
         >
           <SvgIcon
             paths={["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]}
-            className="chat-topbar-icon"
+            className="w-[15px] h-[15px] flex-none"
           />
-          <span class="chat-btn-label">Work</span>
-          <span class={`work-btn-count${workCount > 0 ? "" : " hidden"}`}>
+          <span class="max-[640px]:hidden">Work</span>
+          <span
+            class={workCount > 0
+              ? "inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-white text-[10px] font-semibold leading-none"
+              : "hidden"}
+          >
             {workCount > 0 ? String(workCount) : ""}
           </span>
         </button>
 
         <button
           type="button"
-          class="btn btn-sm btn-ghost chat-topbar-btn chat-new-btn"
+          class="btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[5px] max-[640px]:w-[34px] max-[640px]:min-w-[34px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:p-0"
           title="Clear this chat thread & start fresh context (long-term memory stays intact)"
           aria-label="New Chat"
           onclick={resetChannel}
         >
-          <SvgIcon paths={["M12 5v14", "M5 12h14"]} className="chat-topbar-icon" />
-          <span class="chat-btn-label">New Chat</span>
+          <SvgIcon paths={["M12 5v14", "M5 12h14"]} className="w-[15px] h-[15px] flex-none" />
+          <span class="max-[640px]:hidden">New Chat</span>
         </button>
 
-        <div bind:this={moreWrapEl} class="chat-more-wrap">
+        <div bind:this={moreWrapEl} class="relative flex-none">
           <button
             bind:this={moreBtnEl}
             type="button"
-            class="btn btn-sm btn-ghost chat-topbar-btn chat-more-btn"
-            class:active={moreMenuOpen}
+            class={`btn btn-sm btn-ghost relative whitespace-nowrap shrink-0 h-8 min-h-8 w-8 min-w-8 p-0 rounded-[7px] inline-flex items-center justify-center max-[640px]:w-[34px] max-[640px]:min-w-[34px] max-[640px]:h-[34px] max-[640px]:min-h-[34px]${moreMenuOpen ? " bg-accent-soft text-accent-text" : ""}`}
             title="Model & settings"
             aria-label="More chat options"
             aria-haspopup="menu"
@@ -2006,15 +2028,27 @@
               moreMenuOpen = !moreMenuOpen;
             }}
           >
-            <SvgIcon paths={["M5 12h.01", "M12 12h.01", "M19 12h.01"]} className="chat-topbar-icon chat-more-icon" />
-            <span class={`chat-more-dot${modelOverrideLabel ? "" : " hidden"}`}></span>
+            <SvgIcon paths={["M5 12h.01", "M12 12h.01", "M19 12h.01"]} className="w-[15px] h-[15px] flex-none stroke-[2.6]" />
+            <span
+              class={modelOverrideLabel
+                ? "absolute top-[5px] right-[5px] w-[6px] h-[6px] rounded-full bg-accent"
+                : "hidden"}
+            ></span>
           </button>
 
-          <div class={`chat-more-menu${moreMenuOpen ? "" : " hidden"}`} role="menu" aria-label="Chat options">
-            <div class={`chat-more-section${isEventsFeed ? " hidden" : ""}`}>
-              <div class="chat-more-label">{focusedTopicID ? "Topic Model" : "Model"}</div>
+          <div
+            class={moreMenuOpen
+              ? "flex flex-col gap-1 absolute top-[calc(100%+6px)] right-0 z-[var(--z-overlay)] w-[min(260px,calc(100vw-20px))] p-2 rounded-[10px] border border-border-strong bg-surface shadow-overlay"
+              : "hidden"}
+            role="menu"
+            aria-label="Chat options"
+          >
+            <div class={isEventsFeed ? "hidden" : "flex flex-col gap-1 pt-0.5 px-1 pb-1"}>
+              <div class="text-[11px] font-semibold text-text-muted uppercase tracking-[0.04em]">
+                {focusedTopicID ? "Topic Model" : "Model"}
+              </div>
               <select
-                class="chat-model-select"
+                class="px-2 h-[34px] min-h-[34px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-xs w-full max-w-none min-w-0 text-ellipsis max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:leading-[1.2] max-[768px]:h-[38px] max-[768px]:min-h-[38px]"
                 aria-label="Model override"
                 value={selectedModel}
                 onchange={(ev) => {
@@ -2031,10 +2065,10 @@
               </select>
             </div>
 
-            <div class={`chat-more-section${isEventsFeed ? " hidden" : ""}`}>
-              <div class="chat-more-label">Details</div>
+            <div class={isEventsFeed ? "hidden" : "flex flex-col gap-1 pt-0.5 px-1 pb-1"}>
+              <div class="text-[11px] font-semibold text-text-muted uppercase tracking-[0.04em]">Details</div>
               <select
-                class="chat-model-select chat-detail-select"
+                class="px-2 h-[34px] min-h-[34px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-xs w-full max-w-none min-w-0 text-ellipsis max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:leading-[1.2] max-[768px]:h-[38px] max-[768px]:min-h-[38px]"
                 aria-label="Assistant details visibility"
                 value={detailVisibility}
                 onchange={(ev) => {
@@ -2048,11 +2082,13 @@
               </select>
             </div>
 
-            <div class={`chat-more-divider${isEventsFeed ? " hidden" : ""}`}></div>
+            <div class={isEventsFeed ? "hidden" : "h-px bg-border my-0.5"}></div>
 
             <button
               type="button"
-              class={`chat-more-item chat-more-mobile-only${sandboxEnabled && !isEventsFeed ? "" : " hidden"}`}
+              class={sandboxEnabled && !isEventsFeed
+                ? "flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt min-[641px]:hidden"
+                : "hidden"}
               role="menuitem"
               onclick={() => {
                 moreMenuOpen = false;
@@ -2061,43 +2097,47 @@
             >
               <SvgIcon
                 paths={["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]}
-                className="chat-topbar-icon"
+                className="w-[15px] h-[15px] flex-none"
               />
               <span>Work Files</span>
-              <span class={`work-btn-count${workCount > 0 ? "" : " hidden"}`}>
+              <span
+                class={workCount > 0
+                  ? "inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-white text-[10px] font-semibold leading-none ml-auto"
+                  : "hidden"}
+              >
                 {workCount > 0 ? String(workCount) : ""}
               </span>
             </button>
 
             <button
               type="button"
-              class="chat-more-item"
+              class="flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt"
               role="menuitem"
               onclick={() => {
                 moreMenuOpen = false;
                 openAssistantPermissionsModal(doRefresh);
               }}
             >
-              <SvgIcon paths={["M12 2l7 4v6c0 5-3.5 9.7-7 11-3.5-1.3-7-6-7-11V6l7-4z"]} className="chat-topbar-icon" />
+              <SvgIcon paths={["M12 2l7 4v6c0 5-3.5 9.7-7 11-3.5-1.3-7-6-7-11V6l7-4z"]} className="w-[15px] h-[15px] flex-none" />
               <span>Permissions &amp; Trust</span>
             </button>
 
             <button
               type="button"
-              class="chat-more-item"
+              class="flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt"
               role="menuitem"
               onclick={() => {
                 moreMenuOpen = false;
                 openInboxModal(ctx);
               }}
             >
-              <SvgIcon paths={["M4 4h16v12H5.17L4 17.17V4z", "M8 10h8", "M8 14h5"]} className="chat-topbar-icon" />
+              <SvgIcon paths={["M4 4h16v12H5.17L4 17.17V4z", "M8 10h8", "M8 14h5"]} className="w-[15px] h-[15px] flex-none" />
               <span>Inbox &amp; Digest</span>
             </button>
 
             <button
               type="button"
-              class="chat-more-item"
+              class="flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt"
               role="menuitem"
               onclick={() => {
                 moreMenuOpen = false;
@@ -2107,14 +2147,14 @@
             >
               <SvgIcon
                 paths={["M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z", "M12 6v6l4 2"]}
-                className="chat-topbar-icon"
+                className="w-[15px] h-[15px] flex-none"
               />
               <span>Scheduled Jobs</span>
             </button>
 
             <button
               type="button"
-              class="chat-more-item"
+              class="flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt"
               role="menuitem"
               onclick={() => {
                 moreMenuOpen = false;
@@ -2126,7 +2166,7 @@
                   "M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1",
                   "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z",
                 ]}
-                className="chat-topbar-icon"
+                className="w-[15px] h-[15px] flex-none"
               />
               <span>Assistant Settings</span>
             </button>
@@ -2135,18 +2175,26 @@
       </div>
     </header>
 
-    <section class={`chat-status-bar${showStatusBar ? "" : " hidden"}`} aria-label="Chat status">
+    <section
+      class={showStatusBar
+        ? `flex-none flex flex-nowrap items-center gap-[6px] py-[5px] pr-[max(12px,env(safe-area-inset-right))] pl-[max(12px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-alt border-b border-border overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>*]:shrink-0 [&_.badge]:shrink-0${drawerOpen ? " min-[1100px]:mr-[360px]" : ""}`
+        : "hidden"}
+      aria-label="Chat status"
+    >
       <span
         class={`badge${streamStatus.bannerVariant ? ` badge-${streamStatus.bannerVariant}` : ""}${streamStatus.bannerText ? "" : " hidden"}`}
       >
         {streamStatus.bannerText}
       </span>
 
-      <section class={`chat-attention-strip${attentionChannels.length > 0 ? "" : " hidden"}`} aria-label="Channels awaiting action">
+      <section
+        class={attentionChannels.length > 0 ? "inline-flex items-center gap-[6px]" : "hidden"}
+        aria-label="Channels awaiting action"
+      >
         {#each attentionChannels as ch (ch.id)}
           <button
             type="button"
-            class="badge badge-warn chat-attention-pill"
+            class="badge badge-warn cursor-pointer border-0 [font-family:inherit] whitespace-nowrap"
             title={`Open #${ch.id} (${ch.attention_count} awaiting action)`}
             onclick={() => doNavigate(`#chat/${encodeURIComponent(ch.id)}`)}
           >
@@ -2157,7 +2205,7 @@
 
       <button
         type="button"
-        class={`badge badge-warn auto-approve-pill${cfgView.auto_approve ? "" : " hidden"}`}
+        class={`badge badge-warn cursor-pointer border-0 [font-family:inherit] whitespace-nowrap${cfgView.auto_approve ? "" : " hidden"}`}
         title="HITL approvals are bypassed — click to configure"
         onclick={() => openAssistantSettingsModal(doRefresh, doNavigate)}
       >
@@ -2166,7 +2214,7 @@
 
       <button
         type="button"
-        class={`badge badge-info grant-pill${frontierGrant ? "" : " hidden"}`}
+        class={`badge badge-info cursor-pointer border-0 [font-family:inherit] whitespace-nowrap max-w-[min(260px,100%)] overflow-hidden text-ellipsis${frontierGrant ? "" : " hidden"}`}
         title="Active frontier topic grant — click to revoke"
         onclick={revokeFrontierGrant}
       >
@@ -2177,7 +2225,7 @@
 
       <button
         type="button"
-        class={`badge badge-warn grant-pill${hostGrantLabel ? "" : " hidden"}`}
+        class={`badge badge-warn cursor-pointer border-0 [font-family:inherit] whitespace-nowrap max-w-[min(260px,100%)] overflow-hidden text-ellipsis${hostGrantLabel ? "" : " hidden"}`}
         title="Active authorization grant — click to revoke"
         onclick={revokeAuthGrant}
       >
@@ -2186,7 +2234,7 @@
 
       <button
         type="button"
-        class={`badge badge-info model-override-pill${modelOverrideLabel ? "" : " hidden"}`}
+        class={`badge badge-info cursor-pointer border-0 [font-family:inherit] whitespace-nowrap${modelOverrideLabel ? "" : " hidden"}`}
         title={focusedTopicID ? "Saved model for this topic — click to reset to default" : "Active model override — click to reset to default"}
         onclick={() => void applyModelSelection("")}
       >
@@ -2196,13 +2244,20 @@
 
     {#if activeTopicObj}
       {@const isArchived = activeTopicObj.status === "archived" || activeTopicObj.status === "done"}
-      <div class="topic-focus-bar" data-topic-tone={String(resolveTopicTone(activeTopicObj.id))}>
-        <div class="actions-row topic-focus-left">
+      <div
+        class={`flex-none flex flex-nowrap items-center justify-between gap-2 max-[640px]:gap-[6px] min-w-0 py-[6px] px-[14px] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-accent-soft border-b border-border overflow-hidden [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_11%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_14%,var(--surface))] [&[data-topic-tone]]:border-l-4 [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:border-b-[color-mix(in_srgb,var(--topic-accent)_32%,var(--border))]${drawerOpen ? " min-[1100px]:mr-[360px]" : ""}`}
+        data-topic-tone={String(resolveTopicTone(activeTopicObj.id))}
+      >
+        <div class="flex flex-nowrap items-center gap-[6px] flex-1 min-w-0 overflow-hidden">
           <span class={topicDotClass(activeTopicObj.attention_state)}></span>
-          <strong class="small topic-focus-title" title={activeTopicObj.title}>{activeTopicObj.title}</strong>
-          <code class="inline-code small topic-focus-slug">${activeTopicObj.slug}</code>
+          <strong class="text-xs min-w-0 truncate" title={activeTopicObj.title}>{activeTopicObj.title}</strong>
+          <code
+            class="inline-code text-xs flex-[0_1_auto] max-w-[40%] truncate max-[640px]:hidden in-data-[topic-tone]:text-topic-text in-data-[topic-tone]:border-[color-mix(in_srgb,var(--topic-accent)_34%,var(--border))] in-data-[topic-tone]:bg-[color-mix(in_srgb,var(--topic-accent)_10%,var(--surface))]"
+          >
+            ${activeTopicObj.slug}
+          </code>
         </div>
-        <div class="actions-row">
+        <div class="flex items-center gap-[6px] flex-nowrap flex-none">
           <button type="button" class="btn btn-sm" onclick={() => void setFocusedTopic("")}>All messages</button>
           <button
             type="button"
@@ -2214,22 +2269,27 @@
         </div>
       </div>
     {:else}
-      <div class="topic-focus-bar hidden"></div>
+      <div class="hidden"></div>
     {/if}
 
-    <div bind:this={msgListEl} class="chat-messages">
-      <div class="chat-messages-inner">
+    <div
+      bind:this={msgListEl}
+      class={`flex-1 basis-0 min-h-0 overflow-y-auto [-webkit-overflow-scrolling:touch] overscroll-contain pt-3 pr-[max(12px,env(safe-area-inset-right))] pb-4 pl-[max(12px,env(safe-area-inset-left))] max-[640px]:pt-[10px] max-[640px]:pr-[max(10px,env(safe-area-inset-right))] max-[640px]:pb-[14px] max-[640px]:pl-[max(10px,env(safe-area-inset-left))]${drawerOpen ? " min-[1100px]:mr-[360px]" : ""}`}
+    >
+      <div class="max-w-[960px] w-full min-w-0 mx-auto p-0 flex flex-col gap-[6px]">
         {#if loading}
-          <div class="loading-box">Loading #{activeChannel}…</div>
+          <div class="py-7 px-[18px] text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">
+            Loading #{activeChannel}…
+          </div>
         {:else if mergedMessages.length === 0 && pendingApprovals.length === 0}
-          <div class="chat-empty muted small">
+          <div class="text-center py-6 px-[14px] border border-dashed border-border rounded-[12px] bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-xs">
             {cfgView.configured
               ? `Short-term thread in #${activeChannel} is empty. New Chat clears this thread while keeping long-term Observations, Reflections, and Fleet Memory.`
               : "Configure your OpenRouter API key in Settings to start chatting."}
           </div>
         {/if}
 
-        <div class={`chat-msg-group${mergedMessages.length === 0 ? " hidden" : ""}`}>
+        <div class={mergedMessages.length === 0 ? "hidden" : "max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]"}>
           {#each mergedMessages as m, i (messageDOMKey(m, i))}
             {@const domKey = messageDOMKey(m, i)}
             {@const prev = i > 0 ? mergedMessages[i - 1] : null}
@@ -2237,7 +2297,7 @@
             {@const samePrev = Boolean(prev && prev.role === m.role)}
             {@const sameNext = Boolean(next && next.role === m.role)}
             {@const isHighlighted = Boolean(highlightedMsgId && String(m.id || "") === highlightedMsgId)}
-            <div class:chat-msg-highlight={isHighlighted}>
+            <div class={isHighlighted ? "rounded-[8px] outline-2 outline-offset-4 outline-accent transition-[outline-color] duration-300" : ""}>
               <ChatMessageBubble
                 message={m}
                 isFirst={!samePrev}
@@ -2300,10 +2360,13 @@
                     {@const popTop = popoverTarget.topic}
                     {@const overrideTone = loadTopicToneOverride(popTop.id)}
                     {@const activeTone = resolveTopicTone(popTop.id)}
-                    <div class="topic-popover">
+                    <div
+                      data-topic-popover=""
+                      class="absolute top-6 left-0 group-data-[role=user]/msg:left-auto group-data-[role=user]/msg:right-0 z-[var(--z-popover)] min-w-[180px] max-w-[min(256px,calc(100vw-24px))] bg-surface border border-border-strong rounded-[8px] shadow-[0_8px_24px_rgba(0,0,0,0.2)] p-1 flex flex-col"
+                    >
                       <button
                         type="button"
-                        class="topic-popover-item"
+                        class="border-0 bg-transparent text-text text-left px-[10px] py-[6px] rounded-[6px] text-[12.5px] cursor-pointer hover:bg-accent-soft max-[768px]:min-h-10 max-[768px]:flex max-[768px]:items-center"
                         onclick={() => {
                           popoverTarget = null;
                           void setFocusedTopic(focusedTopicID === popTop.id ? "" : popTop.id);
@@ -2313,7 +2376,7 @@
                       </button>
                       <button
                         type="button"
-                        class="topic-popover-item"
+                        class="border-0 bg-transparent text-text text-left px-[10px] py-[6px] rounded-[6px] text-[12.5px] cursor-pointer hover:bg-accent-soft max-[768px]:min-h-10 max-[768px]:flex max-[768px]:items-center"
                         onclick={() => {
                           popoverTarget = null;
                           composerRef?.setReplyTarget(m);
@@ -2323,7 +2386,7 @@
                       </button>
                       <button
                         type="button"
-                        class="topic-popover-item"
+                        class="border-0 bg-transparent text-text text-left px-[10px] py-[6px] rounded-[6px] text-[12.5px] cursor-pointer hover:bg-accent-soft max-[768px]:min-h-10 max-[768px]:flex max-[768px]:items-center"
                         onclick={() => {
                           popoverTarget = null;
                           openMoveTopicModal(m);
@@ -2333,7 +2396,7 @@
                       </button>
                       <button
                         type="button"
-                        class="topic-popover-item"
+                        class="border-0 bg-transparent text-text text-left px-[10px] py-[6px] rounded-[6px] text-[12.5px] cursor-pointer hover:bg-accent-soft max-[768px]:min-h-10 max-[768px]:flex max-[768px]:items-center"
                         onclick={() => {
                           popoverTarget = null;
                           if (isNumber(m.id)) {
@@ -2343,13 +2406,12 @@
                       >
                         Split into new topic
                       </button>
-                      <div class="topic-popover-colors">
-                        <div class="topic-popover-colors-head">
-                          <span class="small muted">Topic color</span>
+                      <div class="border-t border-border-subtle mt-1 pt-[6px] px-[6px] pb-1 flex flex-col gap-[6px]">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-xs text-text-soft">Topic color</span>
                           <button
                             type="button"
-                            class="btn btn-sm topic-popover-auto"
-                            class:is-selected={overrideTone < 0}
+                            class={`btn btn-sm px-2 py-0.5 min-h-6 text-[11px] max-[768px]:min-h-9 max-[768px]:px-[10px] max-[768px]:py-1${overrideTone < 0 ? " border-accent bg-accent-soft text-accent-text" : ""}`}
                             aria-pressed={overrideTone < 0 ? "true" : "false"}
                             title="Use deterministic automatic color"
                             onclick={(ev) => {
@@ -2363,15 +2425,13 @@
                           </button>
                         </div>
                         <fieldset
-                          class="topic-popover-swatches"
+                          class="border-0 m-0 p-0 grid grid-cols-5 gap-[6px]"
                           aria-label="Topic color swatches"
-                          style="border: 0; margin: 0; padding: 0;"
                         >
                           {#each TOPIC_COLOR_PALETTE as tone (tone.id)}
                             <button
                               type="button"
-                              class="topic-color-swatch"
-                              class:is-selected={activeTone === tone.id}
+                              class={`w-[26px] h-[26px] p-0 rounded-full border-2 border-[color-mix(in_srgb,var(--surface)_75%,transparent)] bg-topic-accent cursor-pointer justify-self-center transition-[transform,box-shadow] duration-120 hover:scale-[1.08] max-[768px]:w-10 max-[768px]:h-10${activeTone === tone.id ? " shadow-[0_0_0_2px_var(--surface),0_0_0_4px_var(--topic-accent)]" : ""}`}
                               data-topic-tone={String(tone.id)}
                               title={tone.label}
                               aria-label={`Topic color: ${tone.label}`}
@@ -2394,7 +2454,7 @@
           {/each}
         </div>
 
-        <div class={`chat-msg-group${pendingApprovals.length === 0 ? " hidden" : ""}`}>
+        <div class={pendingApprovals.length === 0 ? "hidden" : "max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]"}>
           {#each pendingApprovals as apr (apr.id)}
             <ChatApprovalCard
               approval={apr}
@@ -2407,26 +2467,31 @@
           {/each}
         </div>
 
-        <div class={`chat-msg-group chat-streams${visibleStreams.length === 0 ? " hidden" : ""}`}>
+        <div class={visibleStreams.length === 0 ? "hidden" : "max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]"}>
           {#each visibleStreams as s (s.key)}
             {@const top = s.run.topic_id ? topicByID.get(s.run.topic_id) : null}
             {@const tone = !isEventsFeed && s.run.topic_id ? resolveTopicTone(s.run.topic_id) : -1}
             <div
-              class="chat-msg chat-msg-assistant chat-msg-streaming"
+              class="relative min-w-0 leading-[1.6] wrap-anywhere break-words self-stretch w-full max-w-full pt-1 pb-[6px] px-0 rounded-none border-0 bg-transparent text-text shadow-none max-[768px]:[&_.chat-md]:text-[14.5px] max-[768px]:[&_.chat-md]:leading-[1.6] [&[data-topic-tone]]:pt-2 [&[data-topic-tone]]:pr-3 [&[data-topic-tone]]:pb-[9px] [&[data-topic-tone]]:pl-[13px] [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:rounded-[3px_10px_10px_3px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_6%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_9%,var(--surface))] max-[768px]:[&[data-topic-tone]]:py-2 max-[768px]:[&[data-topic-tone]]:pr-[10px] max-[768px]:[&[data-topic-tone]]:pl-[11px]"
               data-topic-tone={tone >= 0 ? String(tone) : undefined}
             >
-              <div class="chat-stream-head">
-                <span class="chat-doc-model mono">{s.run.model ? shortModelName(s.run.model) : "Assistant"}</span>
+              <div class="flex items-center justify-between gap-2 mb-2">
+                <span class="font-mono text-[11.5px] font-semibold text-text-muted px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border">
+                  {s.run.model ? shortModelName(s.run.model) : "Assistant"}
+                </span>
                 {#if top}
-                  <span class="topic-pill" data-topic-tone={tone >= 0 ? String(tone) : undefined}>
+                  <span
+                    class="inline-flex items-center gap-[5px] max-w-[min(240px,100%)] max-[768px]:max-w-[min(180px,100%)] min-w-0 overflow-hidden px-[9px] py-[2px] rounded-full border border-border-subtle bg-surface-alt text-text text-[11px] transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_13%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_15%,var(--surface-alt))] [&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_38%,var(--border-subtle))] dark:[&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_42%,var(--border-subtle))] [&[data-topic-tone]]:text-topic-text"
+                    data-topic-tone={tone >= 0 ? String(tone) : undefined}
+                  >
                     <span class={topicDotClass(top.attention_state)}></span>
-                    <span class="topic-pill-title">{top.title || top.slug}</span>
+                    <span class="block flex-[0_1_auto] min-w-0 truncate">{top.title || top.slug}</span>
                   </span>
                 {/if}
-                <span class="small muted">{formatActivityHeadline(s.run, 0)}</span>
+                <span class="text-xs text-text-soft">{formatActivityHeadline(s.run, 0)}</span>
                 <button
                   type="button"
-                  class="btn btn-sm btn-ghost chat-stream-stop"
+                  class="btn btn-sm btn-ghost"
                   disabled={Boolean(s.run.stopping)}
                   onclick={() => void streamCtrl?.cancelStreamRun(s.run.topic_id || "")}
                 >
@@ -2483,25 +2548,25 @@
     >
       {#snippet activityStrip()}
         {#if activeRunHeadline}
-          <div class="chat-activity-strip" role="status" aria-live="polite">
-            <span class="chat-activity-dot" aria-hidden="true"></span>
-            <span class="small muted">{activeRunHeadline}</span>
+          <div class="flex flex-col gap-[6px]" role="status" aria-live="polite">
+            <span class="flex-none w-2 h-2 rounded-full bg-accent animate-activity-pulse motion-reduce:animate-none" aria-hidden="true"></span>
+            <span class="text-xs text-text-soft">{activeRunHeadline}</span>
           </div>
         {:else}
-          <div class="chat-activity-strip hidden" role="status" aria-live="polite"></div>
+          <div class="hidden" role="status" aria-live="polite"></div>
         {/if}
       {/snippet}
     </ChatComposer>
 
     <button
       type="button"
-      class={`drawer-edge-handle${
+      class={`fixed right-0 bottom-24 max-[768px]:bottom-[84px] max-[768px]:min-h-10 z-[var(--z-floating)] inline-flex items-center gap-[5px] py-2 pr-[10px] pl-[11px] border border-r-0 rounded-l-[10px] backdrop-blur-[8px] text-text shadow-card cursor-pointer transition-[transform,opacity,padding-right,border-color] duration-150 hover:pr-[13px] hover:border-accent ${
         drawerSummary.sessionsTone === "needs"
-          ? " tone-needs"
+          ? "border-warn bg-[color-mix(in_srgb,var(--warn)_12%,var(--surface))]"
           : drawerSummary.sessionsTone === "running"
-            ? " tone-running"
-            : ""
-      }`}
+            ? "border-[color-mix(in_srgb,var(--accent)_48%,var(--border-strong))] bg-[color-mix(in_srgb,var(--surface)_92%,transparent)]"
+            : "border-border-strong bg-[color-mix(in_srgb,var(--surface)_92%,transparent)]"
+      }${drawerOpen ? " opacity-0 pointer-events-none translate-x-full" : ""} kb-open:opacity-0 kb-open:pointer-events-none kb-open:translate-x-full`}
       title="Open Fleet Sessions (⌘⇧S / Ctrl+Shift+S)"
       aria-label="Open Sessions drawer"
       aria-expanded={drawerOpen && drawerTab === "sessions" ? "true" : "false"}
@@ -2511,18 +2576,18 @@
       }}
     >
       <span
-        class={`topic-dot ${
-          drawerSummary.sessionsTone === "needs"
-            ? "topic-dot-needs"
-            : drawerSummary.sessionsTone === "running"
-              ? "topic-dot-running"
-              : drawerSummary.sessionsTone === "open"
-                ? "topic-dot-open"
-                : "hidden"
-        }`}
+        class={drawerSummary.sessionsTone === "needs"
+          ? "topic-dot topic-dot-needs"
+          : drawerSummary.sessionsTone === "running"
+            ? "topic-dot topic-dot-running"
+            : drawerSummary.sessionsTone === "open"
+              ? "topic-dot topic-dot-open"
+              : "hidden"}
       ></span>
-      <SvgIcon paths={["M4 17l6-6-6-6", "M12 19h8"]} className="chat-topbar-icon" />
-      <span class={`drawer-edge-count${drawerSummary.sessionsCount > 0 ? "" : " hidden"}`}>
+      <SvgIcon paths={["M4 17l6-6-6-6", "M12 19h8"]} className="w-[15px] h-[15px] flex-none" />
+      <span
+        class={drawerSummary.sessionsCount > 0 ? "text-[11.5px] font-semibold font-mono" : "hidden"}
+      >
         {drawerSummary.sessionsCount > 0 ? String(drawerSummary.sessionsCount) : ""}
       </span>
     </button>

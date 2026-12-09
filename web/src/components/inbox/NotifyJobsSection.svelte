@@ -102,11 +102,13 @@
   }
 </script>
 
-<Section title={`Notification Jobs (${activeJobs.length})`} className="inbox-section">
-  <div class="notify-job-banner card">
-    <div class="notify-job-banner-text">
+<Section title={`Notification Jobs (${activeJobs.length})`} className="mb-[18px]">
+  <div
+    class="flex flex-wrap items-center justify-between gap-2.5 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card mb-2.5 max-md:p-3"
+  >
+    <div class="flex flex-col gap-[3px] min-w-0 flex-[1_1_240px]">
       <strong>Sacred Notifications (Opt-in by default)</strong>
-      <div class="small muted">
+      <div class="text-xs text-text-soft">
         Jev evaluates inbound events and scheduled checks against these requests. Jobs auto-retire on time limits or when work completes.
       </div>
     </div>
@@ -116,19 +118,23 @@
   </div>
 
   {#if activeJobs.length === 0}
-    <div class="card empty-state">
+    <div
+      class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
+    >
       No active notification jobs. Ask your assistant in chat or click + Add Notify Job.
     </div>
   {:else}
-    <div class="inbox-list">
+    <div class="flex flex-col gap-2.5">
       {#each activeJobs as job (job.id)}
         {@const rLabel = routingLabel(job)}
         {@const isAutoTopic = String(job.topic_id || "").toLowerCase() === "auto"}
         {@const sources = Array.isArray(job.sources) ? job.sources : []}
         {@const meta = jobMetaParts(job)}
-        <article class="card inbox-card">
-          <div class="inbox-card-top">
-            <div class="inbox-card-title-row">
+        <article
+          class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0"
+        >
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
               <Badge text={formatNotifyJobMode(job)} variant="info" />
               {#if rLabel}
                 <Badge text={rLabel} variant="neutral" />
@@ -150,14 +156,16 @@
               {/each}
               <strong>{job.title}</strong>
             </div>
-            <span class="inbox-meta">{formatNotifyJobLifetime(job)}</span>
+            <span class="text-xs text-text-soft">{formatNotifyJobLifetime(job)}</span>
           </div>
 
           {#if job.description}
-            <div class="inbox-excerpt">{job.description}</div>
+            <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+              {job.description}
+            </div>
           {/if}
-          <div class="inbox-meta">{meta.join(" · ")}</div>
-          <div class="inbox-actions">
+          <div class="text-xs text-text-soft">{meta.join(" · ")}</div>
+          <div class="flex flex-wrap gap-2 mt-0.5">
             <button
               type="button"
               class="btn btn-sm btn-danger"
@@ -173,22 +181,28 @@
   {/if}
 
   {#if retiredJobs.length > 0}
-    <details class="details-box mt-2">
-      <summary>Recently Auto-Retired ({retiredJobs.length})</summary>
-      <div class="inbox-list mt-2">
+    <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 mt-2">
+      <summary class="cursor-pointer font-semibold text-[13px] text-text">
+        Recently Auto-Retired ({retiredJobs.length})
+      </summary>
+      <div class="flex flex-col gap-2.5 mt-2">
         {#each retiredJobs as job (job.id)}
-          <article class="card inbox-card">
-            <div class="inbox-card-top">
-              <div class="inbox-card-title-row">
+          <article
+            class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0"
+          >
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
                 <Badge text={job.status === "completed" ? "Completed" : "Expired"} variant="neutral" />
                 <strong>{job.title}</strong>
               </div>
-              <span class="inbox-meta">{relTime(job.updated_at)}</span>
+              <span class="text-xs text-text-soft">{relTime(job.updated_at)}</span>
             </div>
             {#if job.status_reason}
-              <div class="inbox-excerpt">{job.status_reason}</div>
+              <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+                {job.status_reason}
+              </div>
             {/if}
-            <div class="inbox-actions">
+            <div class="flex flex-wrap gap-2 mt-0.5">
               <button
                 type="button"
                 class="btn btn-sm"

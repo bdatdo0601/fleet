@@ -14,10 +14,10 @@
   const controlId = $derived(forId || `fleet-field-${uid}`);
 </script>
 
-<div class={extraClass ? `field ${extraClass}` : "field"}>
-  <label for={controlId}>{label}</label>
+<div class={`flex min-w-0 flex-col gap-[5px]${extraClass ? ` ${extraClass}` : ""}`}>
+  <label class="text-xs font-semibold text-text-muted" for={controlId}>{label}</label>
   {@render children(controlId)}
   {#if hint}
-    <div class="field-hint">{hint}</div>
+    <div class="text-xs break-words text-text-soft">{hint}</div>
   {/if}
 </div>

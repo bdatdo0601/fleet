@@ -307,26 +307,48 @@
 </script>
 
 {#if !hasContent}
-  <div class="gen-widget-card">
+  <div
+    class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words overflow-hidden"
+  >
     {#if title}
-      <div class="gen-widget-title">{title}</div>
+      <div
+        class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] mb-2.5 pb-2 border-b border-border-subtle text-text wrap-anywhere break-words"
+      >
+        {title}
+      </div>
     {/if}
-    <div class="a2ui-empty">Empty widget</div>
+    <div
+      class="px-3 py-[15px] rounded-[10px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-[13px] text-center"
+    >
+      Empty widget
+    </div>
   </div>
 {:else}
-  <div class={`gen-widget-card${loading ? " is-loading" : ""}`}>
+  <div
+    class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words overflow-hidden"
+  >
     {#if title}
-      <div class="gen-widget-title">{title}</div>
+      <div
+        class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] mb-2.5 pb-2 border-b border-border-subtle text-text wrap-anywhere break-words"
+      >
+        {title}
+      </div>
     {/if}
     {#if loading}
-      <div class="gen-widget-loading" role="status">
-        <span class="gen-widget-loading-dot" aria-hidden="true"></span>
+      <div
+        class="flex items-center gap-2 px-3 py-2.5 mb-1 rounded-[10px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-[12.5px]"
+        role="status"
+      >
+        <span
+          class="w-2 h-2 rounded-full bg-accent flex-none animate-activity-pulse motion-reduce:animate-none"
+          aria-hidden="true"
+        ></span>
         <span>Loading widget…</span>
       </div>
     {/if}
     <iframe
       bind:this={frameEl}
-      class="gen-widget-frame"
+      class="block w-full min-h-[72px] border-0 rounded-[8px] bg-transparent"
       sandbox="allow-scripts"
       src="/assistant-widget"
       title={title || "Interactive widget"}
@@ -334,15 +356,21 @@
       onload={handleFrameLoad}
     ></iframe>
     {#if pendingConfirm}
-      <div class="gen-widget-confirm-slot">
-        <section class="gen-widget-confirm" aria-label="Confirm widget prompt">
-          <div class="gen-widget-confirm-body">
-            <span class="small muted">{pendingConfirm.req.label}</span>
-            <span class="gen-widget-confirm-text mono small" title={pendingConfirm.req.text}>
+      <div class="mt-2.5 px-3 py-2 rounded-[10px] border border-border-subtle bg-surface-alt">
+        <section
+          class="flex flex-wrap items-center justify-between gap-2"
+          aria-label="Confirm widget prompt"
+        >
+          <div class="flex flex-col gap-0.5 min-w-0 flex-[1_1_200px]">
+            <span class="text-xs text-text-soft">{pendingConfirm.req.label}</span>
+            <span
+              class="truncate text-text font-mono text-xs"
+              title={pendingConfirm.req.text}
+            >
               {truncateConfirmText(pendingConfirm.req.text)}
             </span>
           </div>
-          <div class="actions-row">
+          <div class="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               class="btn btn-sm btn-primary"
