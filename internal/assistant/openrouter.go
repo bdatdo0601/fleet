@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // ToolSpec defines an OpenAI-compatible function tool schema.
@@ -130,6 +132,44 @@ type openRouterClient struct {
 	http         *http.Client
 	streamHTTP   *http.Client
 	acquireLocal func(context.Context) (func(), error)
+	onCall       func(telemetry.InferenceCall)
+}
+
+func (c *openRouterClient) emitCall(rec telemetry.InferenceCall) {
+	if c != nil && c.onCall != nil {
+		c.onCall(rec)
+	}
+}
+
+func buildCallBase(ctx context.Context, callKind, provider, model string, isLocal bool, defLane, defModule, defStream string) telemetry.InferenceCall {
+	rec := telemetry.InferenceCall{
+		Source:    "assistant",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Lane:      defLane,
+		Module:    defModule,
+		Stream:    defStream,
+		CallKind:  callKind,
+		Provider:  provider,
+		Model:     model,
+		IsLocal:   isLocal,
+		Status:    "ok",
+	}
+	if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+		if meta.Lane != "" {
+			rec.Lane = meta.Lane
+		}
+		if meta.Module != "" {
+			rec.Module = meta.Module
+		}
+		if meta.Stream != "" {
+			rec.Stream = meta.Stream
+		}
+		rec.ChannelID = meta.ChannelID
+		rec.TopicID = meta.TopicID
+		rec.RoundNum = meta.RoundNum
+		rec.IsFallback = meta.IsFallback
+	}
+	return rec
 }
 
 func newOpenRouterClient() *openRouterClient {
@@ -302,21 +342,54 @@ func (c *openRouterClient) StreamChat(
 	if httpCli == nil {
 		httpCli = c.http
 	}
+	rec := buildCallBase(ctx, "stream_chat", telemetry.InferProviderName(baseURL, isLocal, ""), effModel, isLocal, "foreground", "chat", "chat.stream")
+	started := time.Now()
 	resp, err := httpCli.Do(req)
 	if err != nil {
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
 		return ChatTurnResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return ChatTurnResult{}, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		callErr := fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = "error"
+		rec.HTTPStatus = resp.StatusCode
+		rec.ErrorText = callErr.Error()
+		c.emitCall(rec)
+		return ChatTurnResult{}, callErr
 	}
-	return readChatSSE(resp.Body, onDelta, onReasoning...)
+	res, meta, readErr := readChatSSEWithMeta(resp.Body, onDelta, onReasoning...)
+	rec.DurationMS = time.Since(started).Milliseconds()
+	rec.HTTPStatus = resp.StatusCode
+	rec.UpstreamProvider = meta.upstreamProvider
+	rec.FinishReason = res.FinishReason
+	rec.PromptTokens = res.Usage.PromptTokens
+	rec.CachedTokens = res.Usage.CachedTokens
+	rec.CompletionTokens = res.Usage.CompletionTokens
+	rec.ReasoningTokens = meta.reasoningTokens
+	rec.CostUSD = res.Usage.CostUSD
+	if !meta.firstTokenAt.IsZero() {
+		rec.TTFTMS = max(meta.firstTokenAt.Sub(started).Milliseconds(), 0)
+	}
+	if readErr != nil {
+		rec.Status = telemetry.ClassifyErrorStatus(ctx, readErr)
+		rec.ErrorText = readErr.Error()
+		c.emitCall(rec)
+		return ChatTurnResult{}, readErr
+	}
+	c.emitCall(rec)
+	return res, nil
 }
 
 type streamChunk struct {
-	Error *struct {
+	Provider string `json:"provider"`
+	Error    *struct {
 		Message string `json:"message"`
 		Code    any    `json:"code"`
 	} `json:"error"`
@@ -344,10 +417,37 @@ type streamChunk struct {
 		PromptTokensDetails *struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		CompletionTokensDetails *struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 	} `json:"usage"`
 }
 
-func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string)) (ChatTurnResult, error) {
+type sseStreamMeta struct {
+	firstTokenAt     time.Time
+	upstreamProvider string
+	reasoningTokens  int
+}
+
+func applySSEUsage(chunk *streamChunk, usage *StreamUsage, meta *sseStreamMeta) {
+	if chunk.Provider != "" {
+		meta.upstreamProvider = strings.TrimSpace(chunk.Provider)
+	}
+	if chunk.Usage == nil {
+		return
+	}
+	usage.PromptTokens = chunk.Usage.PromptTokens
+	usage.CompletionTokens = chunk.Usage.CompletionTokens
+	usage.CostUSD = chunk.Usage.Cost
+	if chunk.Usage.PromptTokensDetails != nil {
+		usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+	}
+	if chunk.Usage.CompletionTokensDetails != nil {
+		meta.reasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
+	}
+}
+
+func readChatSSEWithMeta(r io.Reader, onDelta func(string), onReasoning ...func(string)) (ChatTurnResult, sseStreamMeta, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
@@ -359,13 +459,11 @@ func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string))
 	}
 	var finishReason string
 	var usage StreamUsage
+	var meta sseStreamMeta
 	tcMap := map[int]*ToolCall{}
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
 		data, ok := strings.CutPrefix(line, "data:")
 		if !ok {
 			continue
@@ -375,26 +473,16 @@ func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string))
 			break
 		}
 		var chunk streamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		if json.Unmarshal([]byte(data), &chunk) != nil {
 			continue
 		}
+		applySSEUsage(&chunk, &usage, &meta)
 		if chunk.Error != nil {
-			msg := strings.TrimSpace(chunk.Error.Message)
-			if msg == "" {
-				msg = "upstream stream error"
-			}
+			msg := cmp.Or(strings.TrimSpace(chunk.Error.Message), "upstream stream error")
 			if chunk.Error.Code != nil {
-				return ChatTurnResult{}, fmt.Errorf("LLM stream error (%v): %s", chunk.Error.Code, msg)
+				return ChatTurnResult{Usage: usage}, meta, fmt.Errorf("LLM stream error (%v): %s", chunk.Error.Code, msg)
 			}
-			return ChatTurnResult{}, fmt.Errorf("LLM stream error: %s", msg)
-		}
-		if chunk.Usage != nil {
-			usage.PromptTokens = chunk.Usage.PromptTokens
-			usage.CompletionTokens = chunk.Usage.CompletionTokens
-			usage.CostUSD = chunk.Usage.Cost
-			if chunk.Usage.PromptTokensDetails != nil {
-				usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
+			return ChatTurnResult{Usage: usage}, meta, fmt.Errorf("LLM stream error: %s", msg)
 		}
 		if len(chunk.Choices) == 0 {
 			continue
@@ -403,7 +491,11 @@ func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string))
 		if ch.FinishReason != "" {
 			finishReason = ch.FinishReason
 		}
-		if rDelta := cmp.Or(ch.Delta.Reasoning, ch.Delta.ReasoningContent); rDelta != "" {
+		rDelta := cmp.Or(ch.Delta.Reasoning, ch.Delta.ReasoningContent)
+		if meta.firstTokenAt.IsZero() && (ch.Delta.Content != "" || rDelta != "" || len(ch.Delta.ToolCalls) > 0) {
+			meta.firstTokenAt = time.Now()
+		}
+		if rDelta != "" {
 			reasoning.WriteString(rDelta)
 			if reasonFn != nil {
 				reasonFn(rDelta)
@@ -418,7 +510,7 @@ func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string))
 		mergeToolCallDeltas(tcMap, ch.Delta.ToolCalls)
 	}
 	if err := scanner.Err(); err != nil {
-		return ChatTurnResult{}, err
+		return ChatTurnResult{Usage: usage}, meta, err
 	}
 	return ChatTurnResult{
 		Content:      content.String(),
@@ -426,7 +518,7 @@ func readChatSSE(r io.Reader, onDelta func(string), onReasoning ...func(string))
 		ToolCalls:    sortedToolCalls(tcMap),
 		FinishReason: finishReason,
 		Usage:        usage,
-	}, nil
+	}, meta, nil
 }
 
 func mergeToolCallDeltas(tcMap map[int]*ToolCall, deltas []struct {
@@ -511,21 +603,51 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 	if httpCli == nil {
 		httpCli = c.http
 	}
+	rec := buildCallBase(ctx, "complete_text", telemetry.InferProviderName(baseURL, isLocal, ""), effModel, isLocal, "background", "assistant", "assistant.complete_text")
+	started := time.Now()
 	resp, err := httpCli.Do(req)
 	if err != nil {
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	rec.HTTPStatus = resp.StatusCode
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil {
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
 		return "", err
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		callErr := fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = "error"
+		rec.ErrorText = callErr.Error()
+		c.emitCall(rec)
+		return "", callErr
 	}
+	rec.DurationMS = time.Since(started).Milliseconds()
+	content, err := parseCompleteTextResponse(respBytes, effModel, &rec)
+	if err != nil {
+		rec.Status = "error"
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
+		return "", err
+	}
+	c.emitCall(rec)
+	return content, nil
+}
+
+func parseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry.InferenceCall) (string, error) {
 	var parsed struct {
-		Choices []struct {
+		Provider string `json:"provider"`
+		Choices  []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
 				Content          string `json:"content"`
@@ -533,14 +655,38 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage *struct {
+			PromptTokens        int     `json:"prompt_tokens"`
+			CompletionTokens    int     `json:"completion_tokens"`
+			Cost                float64 `json:"cost"`
+			PromptTokensDetails *struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CompletionTokensDetails *struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
 		return "", err
+	}
+	rec.UpstreamProvider = strings.TrimSpace(parsed.Provider)
+	if parsed.Usage != nil {
+		rec.PromptTokens = parsed.Usage.PromptTokens
+		rec.CompletionTokens = parsed.Usage.CompletionTokens
+		rec.CostUSD = parsed.Usage.Cost
+		if parsed.Usage.PromptTokensDetails != nil {
+			rec.CachedTokens = parsed.Usage.PromptTokensDetails.CachedTokens
+		}
+		if parsed.Usage.CompletionTokensDetails != nil {
+			rec.ReasoningTokens = parsed.Usage.CompletionTokensDetails.ReasoningTokens
+		}
 	}
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("LLM returned no choices")
 	}
 	choice := parsed.Choices[0]
+	rec.FinishReason = choice.FinishReason
 	if strings.TrimSpace(choice.Message.Content) == "" && (choice.FinishReason != "" || choice.Message.Reasoning != "" || choice.Message.ReasoningContent != "") {
 		hasReasoning := strings.TrimSpace(choice.Message.Reasoning) != "" || strings.TrimSpace(choice.Message.ReasoningContent) != ""
 		return "", fmt.Errorf("LLM %s returned empty content (finish_reason=%q, reasoning_present=%v)", effModel, choice.FinishReason, hasReasoning)
@@ -629,20 +775,72 @@ func (c *openRouterClient) DecideState(ctx context.Context, cfg Config, state ma
 	if httpCli == nil {
 		httpCli = c.http
 	}
+	rec := buildCallBase(ctx, "decision", telemetry.InferProviderName(cfg.BaseURL, false, ""), cfg.Models.Decision, false, "background", "decisions", "decisions.evaluate")
+	started := time.Now()
 	resp, err := httpCli.Do(req)
 	if err != nil {
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = telemetry.ClassifyErrorStatus(dCtx, err)
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	rec.HTTPStatus = resp.StatusCode
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = telemetry.ClassifyErrorStatus(dCtx, err)
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("decisions HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		callErr := fmt.Errorf("decisions HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		rec.DurationMS = time.Since(started).Milliseconds()
+		rec.Status = "error"
+		rec.ErrorText = callErr.Error()
+		c.emitCall(rec)
+		return nil, callErr
 	}
-	return parseDecisionAnswers(respBytes)
+	rec.DurationMS = time.Since(started).Milliseconds()
+	applyDecisionUsage(&rec, respBytes)
+	answers, parseErr := parseDecisionAnswers(respBytes)
+	if parseErr != nil {
+		rec.Status = "error"
+		rec.ErrorText = parseErr.Error()
+		c.emitCall(rec)
+		return nil, parseErr
+	}
+	c.emitCall(rec)
+	return answers, nil
+}
+
+func applyDecisionUsage(rec *telemetry.InferenceCall, respBytes []byte) {
+	var meta struct {
+		Provider string `json:"provider"`
+		Usage    *struct {
+			PromptTokens        int     `json:"prompt_tokens"`
+			CompletionTokens    int     `json:"completion_tokens"`
+			Cost                float64 `json:"cost"`
+			PromptTokensDetails *struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(respBytes, &meta) != nil {
+		return
+	}
+	rec.UpstreamProvider = strings.TrimSpace(meta.Provider)
+	if meta.Usage != nil {
+		rec.PromptTokens = meta.Usage.PromptTokens
+		rec.CompletionTokens = meta.Usage.CompletionTokens
+		rec.CostUSD = meta.Usage.Cost
+		if meta.Usage.PromptTokensDetails != nil {
+			rec.CachedTokens = meta.Usage.PromptTokensDetails.CachedTokens
+		}
+	}
 }
 
 func parseDecisionAnswers(respBytes []byte) (map[string]DecisionAnswer, error) {

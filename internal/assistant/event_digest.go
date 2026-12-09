@@ -12,6 +12,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -536,6 +537,11 @@ func (e *Engine) compactDigestWithHaiku(ctx context.Context, category string, ev
 	userPrompt := fmt.Sprintf("Category: %s\nEvents (%d):\n%s", category, len(evs), lines)
 	tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "events",
+		Stream: "events.digest_summarize",
+	})
 	out, cErr := e.llm.CompleteText(tCtx, rtCfg, model, sysPrompt, userPrompt, 300)
 	if cErr != nil {
 		return "", "", nil, false

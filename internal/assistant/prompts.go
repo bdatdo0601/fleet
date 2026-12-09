@@ -10,6 +10,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/styleguide"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 func isAutoApproveDirective(key string) bool {
@@ -147,7 +148,12 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 
 func (e *Engine) decideLegacyTier(ctx context.Context, cfg Config, cleanText string) string {
 	fallback := concreteDefaultChat(cfg)
-	ans, err := e.llm.Decide(ctx, cfg, cleanText, []DecisionQuestion{{
+	dCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "foreground",
+		Module: "routing",
+		Stream: "routing.legacy_tier",
+	})
+	ans, err := e.llm.Decide(dCtx, cfg, cleanText, []DecisionQuestion{{
 		ID:           "tier",
 		Type:         "choice",
 		Instructions: "Choose model capability tier needed for this user request.",
@@ -239,7 +245,14 @@ func (e *Engine) routeInteractiveChat(ctx context.Context, cfg Config, ch Channe
 			})
 		}
 		state := buildRoutingState(ch.ID, cleanText, rawUserText, tail, activeGrant)
-		ans, err := e.llm.DecideState(ctx, cfg, state, questions)
+		rCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+			Lane:      "foreground",
+			Module:    "routing",
+			Stream:    "routing.frontier_gate",
+			ChannelID: ch.ID,
+			TopicID:   opts.TopicID,
+		})
+		ans, err := e.llm.DecideState(rCtx, cfg, state, questions)
 		if err != nil {
 			return turnRoute{Model: fallback, CleanText: cleanText, BypassHITL: bypassHITL}
 		}

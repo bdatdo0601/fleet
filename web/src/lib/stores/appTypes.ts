@@ -138,6 +138,13 @@ export const NAV_ITEMS: NavItem[] = [
     icon: ['M4 9h16M4 15h16M9 4v16M15 4v16'],
   },
   {
+    id: 'telemetry',
+    label: 'Telemetry',
+    href: '#telemetry',
+    adminOnly: true,
+    icon: ['M3 3v18h18', 'M7 15l4-4 3 3 5-6'],
+  },
+  {
     id: 'system',
     label: 'System',
     href: '#system',
@@ -149,7 +156,15 @@ export const NAV_ITEMS: NavItem[] = [
   },
 ];
 
-const ADMIN_ROUTES = new Set(['devices', 'system', 'slacker', 'chat', 'inbox', 'skills']);
+const ADMIN_ROUTES = new Set([
+  'devices',
+  'system',
+  'slacker',
+  'chat',
+  'inbox',
+  'skills',
+  'telemetry',
+]);
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -287,7 +289,13 @@ Convert the raw transcript into concise, dated Markdown bullet observations usin
 - 🟡 ongoing tasks, preferences, context
 - 🟢 minor FYI facts
 Omit small talk. Output only Markdown bullets. If nothing noteworthy occurred, output "- 🟢 No notable updates." rather than an empty response.`
-	obsText, err := e.completeTextWithFallback(ctx, cfg, cfg.Models.Observer, sys, transcript.String(), 2048)
+	obsCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:      "background",
+		Module:    "memory_pipeline",
+		Stream:    "memory_pipeline.observer",
+		ChannelID: channelID,
+	})
+	obsText, err := e.completeTextWithFallback(obsCtx, cfg, cfg.Models.Observer, sys, transcript.String(), 2048)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +373,12 @@ Merge the existing REFLECTIONS.md with new OBSERVATIONS.md into an updated, comp
 Preserve durable preferences, active projects, open follow-ups, and key dates; drop resolved or obsolete items.
 Output only the updated Markdown for REFLECTIONS.md.`
 	prompt := "## Current REFLECTIONS.md\n" + reflections + "\n\n## New OBSERVATIONS.md\n" + observations
-	nextRefl, err := e.completeTextWithFallback(ctx, cfg, cfg.Models.Reflector, sys, prompt, 2500)
+	refCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "memory_pipeline",
+		Stream: "memory_pipeline.reflector",
+	})
+	nextRefl, err := e.completeTextWithFallback(refCtx, cfg, cfg.Models.Reflector, sys, prompt, 2500)
 	if err != nil {
 		return "", err
 	}
@@ -401,7 +414,12 @@ func (e *Engine) completeTextWithFallback(ctx context.Context, cfg Config, prima
 			continue
 		}
 		seen[fb] = true
-		fbOut, fbErr := e.llm.CompleteText(ctx, cfg, fb, sysPrompt, userPrompt, maxTokens)
+		fbCtx := ctx
+		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+			meta.IsFallback = true
+			fbCtx = telemetry.WithInferenceMeta(ctx, meta)
+		}
+		fbOut, fbErr := e.llm.CompleteText(fbCtx, cfg, fb, sysPrompt, userPrompt, maxTokens)
 		if fbErr == nil && strings.TrimSpace(fbOut) != "" {
 			e.logObserver("fallback model %s succeeded after %s failed (%v)", fb, cmp.Or(primaryModel, "default"), primaryErr)
 			return fbOut, nil

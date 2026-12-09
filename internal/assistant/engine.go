@@ -22,6 +22,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -420,7 +421,66 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		outboxRetryAfter:     make(map[int64]time.Time),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
+	e.llm.onCall = e.recordInferenceCall
 	return e, nil
+}
+
+func (e *Engine) recordInferenceCall(rec telemetry.InferenceCall) {
+	if e == nil || e.store == nil {
+		return
+	}
+	_ = e.store.RecordInferenceCall(rec)
+}
+
+// ListInferenceCallsSince returns assistant inference calls at or after sinceISO (up to limit).
+func (e *Engine) ListInferenceCallsSince(sinceISO string, limit int) ([]telemetry.InferenceCall, bool, error) {
+	if e == nil || e.store == nil {
+		return nil, false, nil
+	}
+	return e.store.ListInferenceCallsSince(sinceISO, limit)
+}
+
+// InferenceSummary24h returns a 24-hour inference rollup for assistant calls.
+func (e *Engine) InferenceSummary24h() (telemetry.QuickSummary, error) {
+	if e == nil || e.store == nil {
+		return telemetry.QuickSummary{}, nil
+	}
+	return e.store.InferenceSummary24h()
+}
+
+func turnInferenceMeta(source, channelID, topicID string, roundNum int) telemetry.InferenceMeta {
+	clean := strings.ToLower(strings.TrimSpace(source))
+	if !isBackgroundTurnSource(clean) {
+		return telemetry.InferenceMeta{
+			Lane:      "foreground",
+			Module:    "chat",
+			Stream:    "chat." + cmp.Or(clean, "direct"),
+			ChannelID: channelID,
+			TopicID:   topicID,
+			RoundNum:  roundNum,
+		}
+	}
+	module, stream := "chat", "chat.bg_"+clean
+	switch clean {
+	case "event", "event_batch":
+		module, stream = "events", "events.proactive_turn"
+	case "timer", "schedule", "heartbeat":
+		module, stream = "schedules", "schedules."+clean
+	case "inbox", "sqs":
+		module, stream = "inbox", "inbox.turn"
+	case "notify_job":
+		module, stream = "notify_jobs", "notify_jobs.turn"
+	case "agent_respond", "handoff":
+		module, stream = "agents", "agents."+clean
+	}
+	return telemetry.InferenceMeta{
+		Lane:      "background",
+		Module:    module,
+		Stream:    stream,
+		ChannelID: channelID,
+		TopicID:   topicID,
+		RoundNum:  roundNum,
+	}
 }
 
 func (e *Engine) log() *slog.Logger {
@@ -3557,7 +3617,8 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		}
 		roundNum := ts.startRound + offset + 1
 		tctx.RunRound = roundNum
-		turn, err := e.streamTurnRound(ctx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, ts.msgs, ts.tools, canBeSilent)
+		roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(cmp.Or(ts.opts.TriggerSource, ts.source), ts.ch.ID, ts.opts.TopicID, roundNum))
+		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, ts.msgs, ts.tools, canBeSilent)
 		if err != nil {
 			return err
 		}

@@ -125,6 +125,35 @@ func registerAssistantInternalRoutes(
 	mux.HandleFunc("POST /internal/v1/event-trust/suggest", route(true, internalSuggestEventTrustHandler(eng)))
 	mux.HandleFunc("POST /internal/v1/notify/progress", route(true, internalNotifyProgressHandler(eng)))
 	mux.HandleFunc("POST /internal/v1/notify/attention", route(true, internalNotifyAttentionHandler(eng)))
+	mux.HandleFunc("GET /internal/v1/inference-calls", route(true, internalInferenceCallsHandler(eng)))
+}
+
+func internalInferenceCallsHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if eng == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"calls": []any{}, "truncated": false})
+			return nil
+		}
+		since := strings.TrimSpace(r.URL.Query().Get("since"))
+		if since == "" {
+			since = time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+		}
+		limit := 50000
+		if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+			if n, err := strconv.Atoi(rawLim); err == nil {
+				limit = min(max(n, 1), 50000)
+			}
+		}
+		calls, truncated, err := eng.ListInferenceCallsSince(since, limit)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"calls":     calls,
+			"truncated": truncated,
+		})
+		return nil
+	}
 }
 
 func internalSummaryHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {

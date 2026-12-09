@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // EventTrustCategoryView describes one observed or configured (source, type) category for the Permissions UI.
@@ -186,6 +187,11 @@ func (e *Engine) SuggestEventTrust(ctx context.Context, cats []events.ObservedEv
 				"untrusted": "External webhooks, Slack messages, GitHub PR/issue/comment bodies, or third-party text",
 			},
 		}}
+		dCtx = telemetry.WithInferenceMeta(dCtx, telemetry.InferenceMeta{
+			Lane:   "background",
+			Module: "events",
+			Stream: "events.trust_suggest",
+		})
 		ans, err := e.llm.DecideState(dCtx, cfg, state, questions)
 		cancel()
 		if err != nil {

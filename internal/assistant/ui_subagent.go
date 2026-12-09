@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -56,8 +57,20 @@ func (e *Engine) execRenderUITool(ctx context.Context, args map[string]any, tctx
 
 	var lastErr error
 	curPrompt := userPrompt
+	lane := "foreground"
+	if isBackgroundTurnSource(tctx.Source) {
+		lane = "background"
+	}
 	for attempt := range 2 {
-		raw, err := e.llm.CompleteText(ctx, tctx.Config, model, sysPrompt, curPrompt, uiSubagentMaxTokens)
+		uCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
+			Lane:       lane,
+			Module:     "ui_subagent",
+			Stream:     "ui_subagent.render",
+			ChannelID:  tctx.ChannelID,
+			TopicID:    tctx.TopicID,
+			IsFallback: attempt > 0,
+		})
+		raw, err := e.llm.CompleteText(uCtx, tctx.Config, model, sysPrompt, curPrompt, uiSubagentMaxTokens)
 		if err != nil {
 			return WidgetPayload{}, err
 		}

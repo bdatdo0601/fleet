@@ -27,6 +27,7 @@
   } from "../lib/decode";
 import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
+  import { formatUsd } from "../lib/telemetry";
   import type { AgentSession, BadgeVariant, NavContext } from "../lib/types";
 
   interface Props {
@@ -374,6 +375,28 @@ import { reconcileKeyedArray } from "../lib/reconcile";
           </div>
           <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">CA {ov.ca.ca_id ?? ""}</div>
           <div class="mt-1.5 text-[12px] text-text-soft">{host}:{port} · expires {shortDate(ov.ca.not_after)}</div>
+        </a>
+      {/if}
+
+      {#if appStore.isAdmin && ov.telemetry}
+        {@const tel = ov.telemetry}
+        {@const telErrCount = tel.error_count_24h || 0}
+        {@const telErrRate = tel.error_rate_24h_pct || 0}
+        <a
+          href="#telemetry"
+          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Inference (24h)</h3>
+            <Badge
+              text={telErrRate >= 10 || telErrRate >= 2 || telErrCount > 0 ? `${telErrCount} errors` : "healthy"}
+              variant={telErrRate >= 10 ? "danger" : telErrRate >= 2 || telErrCount > 0 ? "warn" : "ok"}
+            />
+          </div>
+          <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{formatUsd(tel.cost_24h_usd)}</div>
+          <div class="mt-1.5 text-[12px] text-text-soft">
+            {tel.calls_24h || 0} calls · fg {formatUsd(tel.fg_cost_24h_usd)} · bg {formatUsd(tel.bg_cost_24h_usd)}
+          </div>
         </a>
       {/if}
     </div>
