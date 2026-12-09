@@ -1,0 +1,453 @@
+<script lang="ts">
+  import { ApiError, api } from "../../lib/api";
+  import {
+    approvalDecisionToast,
+    formatApprovalArgs,
+    parseHostExecApprovalDetails,
+  } from "../../lib/chat/messages";
+  import { shortModelName } from "../../lib/chat/stream";
+  import {
+    getArrayProp,
+    getNumberProp,
+    getStringProp,
+    isJsonObject,
+    isString,
+    parseJsonObject,
+    readErrorMessage,
+    readJsonObject,
+    readNumber,
+  } from '../../lib/decode';
+  import { appStore } from '../../lib/stores/app.svelte';
+  import type { ApprovalRecord } from "../../lib/types";
+  import Badge from "../Badge.svelte";
+  import ChatMarkdown from "./ChatMarkdown.svelte";
+
+  interface ElicitationOption {
+    value?: string;
+    label?: string;
+  }
+
+  interface ElicitationArgs {
+    server_name?: string;
+    remote_tool?: string;
+    title?: string;
+    message?: string;
+    options?: ElicitationOption[];
+  }
+
+  interface EscalationArgs {
+    frontier_model?: string;
+    fallback_model?: string;
+    topic_hint?: string;
+    grant_max_turns?: number;
+    grant_max_cost?: number;
+    daily_spend_usd?: number;
+  }
+
+  interface Props {
+    approval: ApprovalRecord;
+    onDecided?: () => Promise<void> | void;
+    onDismiss?: (id: string) => void;
+    onDecideStart?: (id: string) => void;
+    onDecideCancel?: (id: string) => void;
+    isDeciding?: boolean;
+  }
+
+  let {
+    approval,
+    onDecided = undefined,
+    onDismiss = undefined,
+    onDecideStart = undefined,
+    onDecideCancel = undefined,
+    isDeciding = false,
+  }: Props = $props();
+
+  let localDeciding = $state(false);
+  const deciding = $derived(Boolean(isDeciding) || localDeciding);
+
+  function safeParseJsonObject(raw: string | undefined) {
+    try {
+      return parseJsonObject(raw || '{}');
+    } catch {
+      return null;
+    }
+  }
+
+  function decodeElicitationArgs(raw: string | undefined) {
+    const obj = safeParseJsonObject(raw);
+
+    if (!obj) {
+      return {} satisfies ElicitationArgs;
+    }
+
+    const options: ElicitationOption[] = [];
+
+    for (const item of getArrayProp(obj, 'options')) {
+      if (isJsonObject(item)) {
+        options.push({
+          value: getStringProp(item, 'value'),
+          label: getStringProp(item, 'label'),
+        });
+      }
+    }
+
+    return {
+      server_name: getStringProp(obj, 'server_name'),
+      remote_tool: getStringProp(obj, 'remote_tool'),
+      title: getStringProp(obj, 'title'),
+      message: getStringProp(obj, 'message'),
+      options,
+    } satisfies ElicitationArgs;
+  }
+
+  function decodeEscalationArgs(raw: string | undefined) {
+    const obj = safeParseJsonObject(raw);
+
+    if (!obj) {
+      return {} satisfies EscalationArgs;
+    }
+
+    return {
+      frontier_model: getStringProp(obj, 'frontier_model'),
+      fallback_model: getStringProp(obj, 'fallback_model'),
+      topic_hint: getStringProp(obj, 'topic_hint'),
+      grant_max_turns: getNumberProp(obj, 'grant_max_turns'),
+      grant_max_cost: getNumberProp(obj, 'grant_max_cost'),
+      daily_spend_usd: getNumberProp(obj, 'daily_spend_usd'),
+    } satisfies EscalationArgs;
+  }
+
+  const isEscalation = $derived(approval.tool_name === 'frontier_escalation');
+  const isElicitation = $derived(approval.tool_name === 'mcp_elicitation');
+
+  const statusStr = $derived(
+    isString(approval.status) && approval.status ? approval.status : 'pending'
+  );
+
+  const isPending = $derived(statusStr === 'pending');
+
+  const elicArgs = $derived<ElicitationArgs>(
+    isElicitation ? decodeElicitationArgs(approval.args_json) : {}
+  );
+
+  const escArgs = $derived<EscalationArgs>(
+    isEscalation ? decodeEscalationArgs(approval.args_json) : {}
+  );
+
+  const elicitationOptions = $derived.by(() => {
+    const rawOpts =
+      Array.isArray(elicArgs.options) && elicArgs.options.length > 0
+        ? elicArgs.options
+        : [
+            { value: "ALLOW_ONCE", label: "Allow once" },
+            { value: "DENY_ONCE", label: "Don't allow" },
+          ];
+
+    let allowPrimaryUsed = false;
+
+    return rawOpts.map((opt) => {
+      const value = String(opt?.value || "").trim();
+      const label = String(opt?.label || value || "Confirm");
+      const isDeny = /^DENY_/i.test(value);
+      let cls = "btn btn-sm";
+
+      if (isDeny) {
+        cls = "btn btn-sm btn-danger";
+      } else if (value === "ALLOW_ONCE" || !allowPrimaryUsed) {
+        cls = "btn btn-sm btn-primary";
+        allowPrimaryUsed = true;
+      }
+
+      return { value, label, isDeny, className: cls };
+    });
+  });
+
+  const escalationMeta = $derived.by(() => {
+    if (!isEscalation) {
+      return "";
+    }
+
+    const parts: string[] = [];
+
+    if (escArgs.topic_hint) {
+      parts.push(`Topic: ${escArgs.topic_hint}`);
+    }
+
+    parts.push(
+      `Topic grant: up to ${escArgs.grant_max_turns || 5} turns / $${Number(escArgs.grant_max_cost || 0.25).toFixed(2)}`,
+    );
+
+    if (Number(escArgs.daily_spend_usd || 0) > 0) {
+      parts.push(`Today: $${Number(escArgs.daily_spend_usd).toFixed(2)}`);
+    }
+
+    return parts.join(" · ");
+  });
+
+  const shortFrontier = $derived(shortModelName(escArgs.frontier_model || "frontier"));
+  const shortFallback = $derived(shortModelName(escArgs.fallback_model || "Haiku"));
+
+  const hostInfo = $derived(
+    approval.tool_name === "host_exec" ? parseHostExecApprovalDetails(approval.args_json) : null,
+  );
+
+  const hostMetaLine = $derived(
+    hostInfo
+      ? [
+          hostInfo.tier,
+          hostInfo.writable ? "writable" : "read-only",
+          hostInfo.loc,
+          hostInfo.purpose ? `Purpose: ${hostInfo.purpose}` : "",
+          hostInfo.jevLabel ? `jev: ${hostInfo.jevLabel}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "",
+  );
+
+  const formattedArgs = $derived(formatApprovalArgs(approval.tool_name, approval.args_json));
+
+  const isOnceOnly = $derived(
+    approval.risk_level === "host_exec" ||
+      approval.risk_level === "host_acl_grant" ||
+      approval.risk_level === "host_write" ||
+      approval.risk_level === "lighthouse_spawn" ||
+      approval.tool_name === "host_exec" ||
+      approval.tool_name === "host_request_path_access" ||
+      Boolean(approval.web_only) ||
+      Boolean(approval.untrusted_turn),
+  );
+
+  async function finishDecided(msg: string, toastKind: "ok" | "info") {
+    appStore.toast(msg, toastKind);
+    onDismiss?.(approval.id);
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
+    }
+
+    if (onDecided) {
+      try {
+        await onDecided();
+      } catch {
+        return;
+      }
+    }
+  }
+
+  async function decide(decision: 'approve' | 'deny', scope = '') {
+    if (deciding) {
+      return;
+    }
+
+    localDeciding = true;
+    onDecideStart?.(approval.id);
+
+    try {
+      await api('POST', `/v1/assistant/approvals/${encodeURIComponent(approval.id)}/decide`, {
+        decision,
+        scope,
+      });
+      const msg = approvalDecisionToast(approval, decision, scope);
+      await finishDecided(msg, decision === 'approve' ? 'ok' : 'info');
+    } catch (err) {
+      onDecideCancel?.(approval.id);
+      const errObj = readJsonObject(err);
+      const status = err instanceof ApiError ? err.status : readNumber(errObj?.status, 0);
+
+      if (status === 409) {
+        await finishDecided('Approval already decided', 'info');
+
+        return;
+      }
+
+      localDeciding = false;
+      const msg = readErrorMessage(err, 'Failed to decide approval');
+      appStore.toast(msg, 'error');
+    }
+  }
+</script>
+
+{#if isElicitation}
+  <div class="approval-card approval-card-escalation">
+    <div class="approval-head">
+      <Badge
+        text={String(elicArgs.server_name || approval.mcp_server || 'mcp')}
+        variant="info"
+      />
+      <Badge text={String(elicArgs.remote_tool || "confirm")} variant="warn" />
+      <strong>{elicArgs.title || approval.summary || "Confirm MCP action"}</strong>
+    </div>
+    {#if elicArgs.message}
+      <div class="small approval-meta">
+        <ChatMarkdown content={String(elicArgs.message)} />
+      </div>
+    {/if}
+    {#if !isPending}
+      <div class="approval-status">
+        <Badge
+          text={statusStr}
+          variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
+        />
+      </div>
+    {:else}
+      <div class="actions-row">
+        {#each elicitationOptions as opt}
+          <button
+            type="button"
+            class={opt.className}
+            disabled={deciding}
+            onclick={() => void decide(opt.isDeny ? "deny" : "approve", opt.value)}
+          >
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{:else if isEscalation}
+  <div class="approval-card approval-card-escalation">
+    <div class="approval-head">
+      <Badge text="frontier" variant="warn" />
+      <strong>{approval.summary || `Use ${shortFrontier} for this request?`}</strong>
+    </div>
+    <div class="small muted approval-meta">{escalationMeta}</div>
+    {#if !isPending}
+      <div class="approval-status">
+        <Badge
+          text={statusStr}
+          variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
+        />
+      </div>
+    {:else}
+      <div class="actions-row">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={deciding}
+          onclick={() => void decide("approve", "topic")}
+        >
+          Use {shortFrontier} (this topic)
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={deciding}
+          onclick={() => void decide("approve", "once")}
+        >
+          Once
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={deciding}
+          onclick={() => void decide("deny")}
+        >
+          Use {shortFallback}
+        </button>
+      </div>
+    {/if}
+  </div>
+{:else}
+  <div class="approval-card">
+    <div class="approval-head">
+      <Badge text={approval.risk_level || "approval"} variant="warn" />
+      <strong>{approval.summary || approval.tool_name || "Approval"}</strong>
+    </div>
+    {#if hostMetaLine}
+      <div class="small muted approval-meta">{hostMetaLine}</div>
+    {/if}
+    <pre class="code-block small approval-args"><code>{formattedArgs}</code></pre>
+    {#if !isPending}
+      <div class="approval-status">
+        <Badge
+          text={statusStr}
+          variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
+        />
+      </div>
+    {:else if approval.risk_level === "hitl_policy"}
+      <div class="actions-row">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={deciding}
+          onclick={() => void decide("approve", "once")}
+        >
+          Confirm
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          disabled={deciding}
+          onclick={() => void decide("deny")}
+        >
+          Deny
+        </button>
+      </div>
+    {:else if isOnceOnly}
+      <div class="actions-row">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={deciding}
+          onclick={() => void decide("approve", "once")}
+        >
+          Approve once
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          disabled={deciding}
+          onclick={() => void decide("deny")}
+        >
+          Deny
+        </button>
+      </div>
+    {:else}
+      <div class="actions-row">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={deciding}
+          onclick={() => void decide("approve", "once")}
+        >
+          Approve
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={deciding}
+          onclick={() => void decide("approve", "ttl_30m")}
+        >
+          {approval.domain ? `Allow ${approval.domain} (30m)` : "Allow for 30 minutes"}
+        </button>
+        {#if approval.topic_id}
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={deciding}
+            onclick={() => void decide("approve", "topic")}
+          >
+            {approval.domain ? `Allow ${approval.domain} (topic)` : "Allow for topic"}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={deciding}
+          onclick={() => void decide("approve", "session")}
+        >
+          {approval.domain ? `Allow ${approval.domain} (session)` : "Allow for session"}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          disabled={deciding}
+          onclick={() => void decide("deny")}
+        >
+          Deny
+        </button>
+      </div>
+    {/if}
+  </div>
+{/if}

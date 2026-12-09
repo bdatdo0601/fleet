@@ -1068,16 +1068,21 @@ func TestHardenedOriginLoggingBodyLimitAndAssetETag(t *testing.T) {
 	}
 
 	// 4. serveEmbeddedAsset sets ETag and returns 304 Not Modified on matching If-None-Match.
-	st, hdr, body := doRawReq(t, srv.URL+"/assets/app.js", http.MethodGet, "", nil, "")
+	stRoot, _, rootBody := doRawReq(t, srv.URL+"/", http.MethodGet, "", nil, "")
+	if stRoot != http.StatusOK || len(rootBody) == 0 {
+		t.Fatalf("expected 200 for /, got %d", stRoot)
+	}
+	jsPath, _ := extractEmbeddedAssets(t, string(rootBody))
+	st, hdr, body := doRawReq(t, srv.URL+jsPath, http.MethodGet, "", nil, "")
 	if st != http.StatusOK || len(body) == 0 {
-		t.Fatalf("expected 200 with body for /assets/app.js, got %d", st)
+		t.Fatalf("expected 200 with body for %s, got %d", jsPath, st)
 	}
 	etag := hdr.Get("ETag")
 	if etag == "" {
-		t.Fatal("expected ETag header on /assets/app.js")
+		t.Fatalf("expected ETag header on %s", jsPath)
 	}
 	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag} {
-		st304, hdr304, body304 := doRawReq(t, srv.URL+"/assets/app.js", http.MethodGet, "", map[string]string{"If-None-Match": inm}, "")
+		st304, hdr304, body304 := doRawReq(t, srv.URL+jsPath, http.MethodGet, "", map[string]string{"If-None-Match": inm}, "")
 		if st304 != http.StatusNotModified || len(body304) != 0 || hdr304.Get("ETag") != etag {
 			t.Fatalf("If-None-Match=%q expected 304 empty body + ETag %q, got status=%d len=%d etag=%q", inm, etag, st304, len(body304), hdr304.Get("ETag"))
 		}

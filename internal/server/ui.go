@@ -15,7 +15,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-//go:embed web
+//go:embed all:web/dist
 var webFS embed.FS
 
 const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -129,37 +129,37 @@ func registerWebRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /{$}", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		return serveEmbeddedAsset(w, r, "web/index.html", "text/html; charset=utf-8", map[string]string{
+		return serveEmbeddedAsset(w, r, "web/dist/index.html", "text/html; charset=utf-8", map[string]string{
 			"Content-Security-Policy":    webCSP,
 			"Cross-Origin-Opener-Policy": "same-origin",
 		})
 	}))
 
 	mux.HandleFunc("GET /favicon.ico", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		return serveEmbeddedAsset(w, r, "web/favicon.svg", "image/svg+xml", nil)
+		return serveEmbeddedAsset(w, r, "web/dist/assets/favicon.svg", "image/svg+xml", nil)
 	}))
 
 	mux.HandleFunc("GET /apple-touch-icon.png", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		return serveEmbeddedAsset(w, r, "web/apple-touch-icon.png", "image/png", nil)
+		return serveEmbeddedAsset(w, r, "web/dist/assets/apple-touch-icon.png", "image/png", nil)
 	}))
 
 	mux.HandleFunc("GET /manifest.webmanifest", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		return serveEmbeddedAsset(w, r, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", nil)
+		return serveEmbeddedAsset(w, r, "web/dist/manifest.webmanifest", "application/manifest+json; charset=utf-8", nil)
 	}))
 
 	mux.HandleFunc("GET /sw.js", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		return serveEmbeddedAsset(w, r, "web/sw.js", "text/javascript; charset=utf-8", map[string]string{
+		return serveEmbeddedAsset(w, r, "web/dist/sw.js", "text/javascript; charset=utf-8", map[string]string{
 			"Service-Worker-Allowed": "/",
 		})
 	}))
 
 	mux.HandleFunc("GET /assets/{file...}", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		file := r.PathValue("file")
-		if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || strings.EqualFold(filepath.Ext(file), ".html") {
+		if file == "" || strings.HasPrefix(file, ".") || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || strings.EqualFold(filepath.Ext(file), ".html") {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 			return nil
 		}
-		fullPath := "web/" + file
+		fullPath := "web/dist/assets/" + file
 		if !fs.ValidPath(fullPath) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 			return nil

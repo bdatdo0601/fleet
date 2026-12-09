@@ -1,0 +1,23 @@
+language js
+
+or {
+  `confirm()` as $call,
+  `confirm($_)` as $call,
+  `window.confirm()` as $call,
+  `window.confirm($_)` as $call,
+  `alert()` as $call,
+  `alert($_)` as $call,
+  `window.alert()` as $call,
+  `window.alert($_)` as $call,
+  `prompt()` as $call,
+  `prompt($_)` as $call,
+  `window.prompt()` as $call,
+  `window.prompt($_)` as $call,
+  `prompt($_, $_)` as $call,
+  `window.prompt($_, $_)` as $call
+} where {
+  register_diagnostic(
+    span=$call,
+    message="Do not use native browser dialogs. Use Fleet modal/confirm dialogs instead."
+  )
+}

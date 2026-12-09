@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +94,24 @@ func approveTestDevice(t *testing.T, f *core.Fleet, tmp, name, kind, group strin
 	return string(pub), dev
 }
 
+var (
+	builtScriptRe = regexp.MustCompile(`<script[^>]+type="module"[^>]+src="(/assets/[^"]+\.js)"`)
+	builtStyleRe  = regexp.MustCompile(`<link[^>]+rel="stylesheet"[^>]+href="(/assets/[^"]+\.css)"`)
+)
+
+func extractEmbeddedAssets(t *testing.T, html string) (string, string) {
+	t.Helper()
+	jsMatch := builtScriptRe.FindStringSubmatch(html)
+	if len(jsMatch) < 2 {
+		t.Fatalf("index.html missing module script /assets/*.js tag: %s", html)
+	}
+	cssMatch := builtStyleRe.FindStringSubmatch(html)
+	if len(cssMatch) < 2 {
+		t.Fatalf("index.html missing stylesheet /assets/*.css tag: %s", html)
+	}
+	return jsMatch[1], cssMatch[1]
+}
+
 func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
 	f, srv, _ := setupTestServer(t)
 
@@ -109,24 +128,14 @@ func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
 	if hdr.Get("X-Content-Type-Options") != "nosniff" || hdr.Get("X-Frame-Options") != "DENY" || hdr.Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("missing security headers: %+v", hdr)
 	}
-	if !strings.Contains(string(body), `<script type="module" src="/assets/app.js"></script>`) {
-		t.Fatalf("index.html missing app.js script tag")
-	}
+	jsPath, cssPath := extractEmbeddedAssets(t, string(body))
 
 	assetCases := []struct {
 		path       string
 		wantPrefix string
 	}{
-		{"/assets/app.js", "text/javascript"},
-		{"/assets/chat.js", "text/javascript"},
-		{"/assets/chat_schedules.js", "text/javascript"},
-		{"/assets/inbox.js", "text/javascript"},
-		{"/assets/chat_a2ui.js", "text/javascript"},
-		{"/assets/chat_widget_bridge.js", "text/javascript"},
-		{"/assets/chat_markdown.js", "text/javascript"},
-		{"/assets/skills.js", "text/javascript"},
-		{"/assets/usage.js", "text/javascript"},
-		{"/assets/app.css", "text/css"},
+		{jsPath, "text/javascript"},
+		{cssPath, "text/css"},
 		{"/assets/favicon.svg", "image/svg+xml"},
 		{"/assets/icon-192.png", "image/png"},
 		{"/assets/icon-512.png", "image/png"},
@@ -178,7 +187,7 @@ func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"/assets/%2e%2e%2findex.html", "/assets/missing.js", "/v1/unknown"} {
+	for _, bad := range []string{"/assets/.gitkeep", "/assets/%2e%2e%2findex.html", "/assets/missing.js", "/v1/unknown"} {
 		st, _, _ := doRawReq(t, srv.URL+bad, http.MethodGet, "", nil, "")
 		if st != http.StatusNotFound {
 			t.Fatalf("GET %s: expected 404, got %d", bad, st)
@@ -186,7 +195,7 @@ func TestWebUIAssetsSecurityAndStrangers(t *testing.T) {
 	}
 
 	f.IdentifyOverride = func(string) *registry.Device { return nil }
-	for _, p := range []string{"/", "/assets/app.js", "/manifest.webmanifest", "/sw.js", "/v1/overview"} {
+	for _, p := range []string{"/", jsPath, "/manifest.webmanifest", "/sw.js", "/v1/overview"} {
 		st, _, _ := doRawReq(t, srv.URL+p, http.MethodGet, "", nil, "")
 		if st != http.StatusForbidden {
 			t.Fatalf("stranger GET %s: expected 403, got %d", p, st)

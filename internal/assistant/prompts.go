@@ -697,12 +697,12 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 	var b strings.Builder
 	b.WriteString("\n## Self-Modification\n")
 	if codeMode == CodeModeOnly {
-		b.WriteString("- **You own Fleet:** this chat app, web UI (`internal/server/web/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
+		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`, built to `internal/server/web/dist/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_admin.write(...)` -> hot-reloaded `custom.<name>(...)` in `code_exec` (SHA-256 verified).\n")
 	} else {
-		b.WriteString("- **You own Fleet:** this chat app, web UI (`internal/server/web/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
+		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`, built to `internal/server/web/dist/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside Seatbelt Code Mode (SHA-256 verified).\n")

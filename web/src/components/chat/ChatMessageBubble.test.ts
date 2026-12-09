@@ -1,0 +1,591 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { HttpResponse, http } from 'msw';
+import { tick } from 'svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { JsonObject, JsonValue } from '../../lib/decode';
+import type { ChatMessage } from '../../lib/types';
+import { mockPostJson, setupFleetTestServer, testServer } from '../../test-server.test-utils';
+import ToastContainer from '../ToastContainer.svelte';
+import ChatMarkdown from './ChatMarkdown.svelte';
+import ChatMessageBubble from './ChatMessageBubble.svelte';
+
+setupFleetTestServer();
+
+afterEach(() => {
+  cleanup();
+});
+
+function isJsonRecord(val: JsonValue | undefined): val is JsonObject {
+  return val !== null && val !== undefined && typeof val === 'object' && !Array.isArray(val);
+}
+
+function buildAssistantMessage(content: string, widgets: ChatMessage['widgets'] = []) {
+  return {
+    id: 101,
+    role: 'assistant',
+    model: 'google/gemini-2.5-pro',
+    created_at: '2026-12-09T04:00:00Z',
+    content,
+    widgets,
+  } satisfies ChatMessage;
+}
+
+function waitForFrameMessage(frameWindow: Window, predicate: (payload: JsonObject) => boolean) {
+  return new Promise<JsonObject>((resolve) => {
+    const onMessage = (ev: MessageEvent<JsonValue>) => {
+      if (isJsonRecord(ev.data) && predicate(ev.data)) {
+        frameWindow.removeEventListener('message', onMessage);
+        resolve(ev.data);
+      }
+    };
+
+    frameWindow.addEventListener('message', onMessage);
+  });
+}
+
+describe('ChatMessageBubble security and rendering integration', () => {
+  it('blocks javascript:, data:text/html, and raw script payloads while rendering markdown blocks', () => {
+    const markdownPayload = [
+      '# Release Summary',
+      '',
+      '## Checks',
+      '',
+      '[evil-js](javascript:alert(1))',
+      '',
+      '[evil-data](data:text/html,<script>alert(1)</script>)',
+      '',
+      '![evil-img](data:text/html;base64,PHNjcmlwdD4=)',
+      '',
+      '<script>alert("xss")</script>',
+      '',
+      '[safe-docs](https://example.com/docs)',
+      '',
+      '```ts',
+      'const ready = true;',
+      '```',
+      '',
+      '- [x] Build verified',
+      '- [ ] Deploy pending',
+      '',
+      '| Service | Status |',
+      '| :--- | ---: |',
+      '| api | ok |',
+    ].join('\n');
+
+    const { container } = render(ChatMessageBubble, {
+      props: {
+        message: buildAssistantMessage(markdownPayload),
+      },
+    });
+
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(container.querySelector('a[href^="data:"]')).toBeNull();
+    expect(container.querySelector('img[src^="data:text/html"]')).toBeNull();
+    expect(container.textContent).toContain('<script>alert("xss")</script>');
+
+    const safeLink = screen.getByRole('link', { name: 'safe-docs' });
+
+    if (!(safeLink instanceof HTMLAnchorElement)) {
+      throw new Error('Expected safe-docs to render as an anchor element');
+    }
+
+    expect(safeLink.href).toBe('https://example.com/docs');
+    expect(safeLink.target).toBe('_blank');
+    expect(safeLink.rel).toBe('noopener noreferrer');
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Release Summary' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 2, name: 'Checks' })).toBeTruthy();
+
+    const codeEl = container.querySelector('pre.code-block code');
+    expect(codeEl?.textContent).toBe('const ready = true;');
+    expect(container.querySelector('.chat-code-lang')?.textContent).toBe('ts');
+
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(2);
+
+    const firstBox = checkboxes[0];
+    const secondBox = checkboxes[1];
+
+    if (!(firstBox instanceof HTMLInputElement && secondBox instanceof HTMLInputElement)) {
+      throw new Error('Expected task list checkboxes to be input elements');
+    }
+
+    expect(firstBox.checked).toBe(true);
+    expect(firstBox.disabled).toBe(true);
+    expect(secondBox.checked).toBe(false);
+    expect(secondBox.disabled).toBe(true);
+
+    expect(screen.getByRole('table')).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'Service' })).toBeTruthy();
+    expect(screen.getByRole('cell', { name: 'api' })).toBeTruthy();
+  });
+
+  it('renders streaming markdown caret and stabilizes unclosed code fences safely', () => {
+    const { container } = render(ChatMarkdown, {
+      props: {
+        content: '### Streaming\n\n```js\nconst value = 42;<script>bad()</script>',
+        streaming: true,
+      },
+    });
+
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('.chat-stream-caret')).not.toBeNull();
+    expect(screen.getByRole('heading', { level: 3, name: 'Streaming' })).toBeTruthy();
+    expect(container.querySelector('pre.code-block code')?.textContent).toBe(
+      'const value = 42;<script>bad()</script>'
+    );
+  });
+
+  it('renders A2UI surface inside ChatMessageBubble, updates two-way bindings, blocks unsafe image URLs, and interpolates action prompts', async () => {
+    const actions: string[] = [];
+
+    const a2uiMessage = buildAssistantMessage('', [
+      {
+        kind: 'a2ui',
+        title: 'Deploy Form',
+        data: {
+          root: 'root',
+          dataModel: {
+            env: 'staging',
+            dryRun: false,
+          },
+          components: [
+            {
+              id: 'root',
+              component: 'Column',
+              children: ['heading', 'envField', 'dryCheck', 'preview', 'submitBtn', 'badImg'],
+            },
+            { id: 'heading', component: 'Heading', level: 3, text: 'Release Config' },
+            {
+              id: 'envField',
+              component: 'TextField',
+              label: 'Environment',
+              value: { path: '/env' },
+            },
+            { id: 'dryCheck', component: 'CheckBox', label: 'Dry run', value: { path: '/dryRun' } },
+            { id: 'preview', component: 'Text', text: 'Target: {{ /env }} (dry={{ /dryRun }})' },
+            {
+              id: 'submitBtn',
+              component: 'Button',
+              label: 'Deploy',
+              variant: 'primary',
+              action: { prompt: 'Deploy {{ /env }} dry={{ /dryRun }}' },
+            },
+            {
+              id: 'badImg',
+              component: 'Image',
+              url: 'https://evil.example/tracker.png',
+              alt: 'tracker',
+            },
+          ],
+        },
+      },
+    ]);
+
+    const { container } = render(ChatMessageBubble, {
+      props: {
+        message: a2uiMessage,
+        onWidgetAction: (prompt: string) => {
+          actions.push(prompt);
+        },
+      },
+    });
+
+    expect(screen.getByRole('heading', { level: 3, name: 'Release Config' })).toBeTruthy();
+    expect(screen.getByText('Target: staging (dry=false)')).toBeTruthy();
+    expect(screen.getByText('[blocked image URL]')).toBeTruthy();
+    expect(container.querySelector('img')).toBeNull();
+
+    const envInput = screen.getByLabelText('Environment');
+
+    if (!(envInput instanceof HTMLInputElement)) {
+      throw new Error('Expected Environment field to be an input element');
+    }
+
+    await fireEvent.input(envInput, { target: { value: 'production' } });
+
+    const dryCheckbox = screen.getByLabelText('Dry run');
+
+    if (!(dryCheckbox instanceof HTMLInputElement)) {
+      throw new Error('Expected Dry run checkbox to be an input element');
+    }
+
+    await fireEvent.click(dryCheckbox);
+
+    expect(screen.getByText('Target: production (dry=true)')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Deploy' }));
+    expect(actions).toEqual(['Deploy production dry=true']);
+  });
+
+  it('rejects __proto__, constructor, and prototype pointer updates in A2UI without polluting Object.prototype', async () => {
+    const pollutionMessage = buildAssistantMessage('', [
+      {
+        kind: 'a2ui',
+        data: {
+          root: 'root',
+          dataModel: {},
+          components: [
+            {
+              id: 'root',
+              component: 'Column',
+              children: ['protoField', 'ctorField', 'propField', 'probeText'],
+            },
+            {
+              id: 'protoField',
+              component: 'TextField',
+              label: 'Proto Path',
+              value: { path: '/__proto__/pollutedA' },
+            },
+            {
+              id: 'ctorField',
+              component: 'TextField',
+              label: 'Constructor Path',
+              value: { path: '/constructor/prototype/pollutedB' },
+            },
+            {
+              id: 'propField',
+              component: 'TextField',
+              label: 'Prototype Path',
+              value: { path: '/prototype/pollutedC' },
+            },
+            {
+              id: 'probeText',
+              component: 'Text',
+              text: 'Probe:[{{ /__proto__/pollutedA }}|{{ /constructor/prototype/pollutedB }}|{{ /prototype/pollutedC }}]',
+            },
+          ],
+        },
+      },
+    ]);
+
+    render(ChatMessageBubble, {
+      props: {
+        message: pollutionMessage,
+      },
+    });
+
+    await fireEvent.input(screen.getByLabelText('Proto Path'), { target: { value: 'pwnedA' } });
+    await fireEvent.input(screen.getByLabelText('Constructor Path'), {
+      target: { value: 'pwnedB' },
+    });
+    await fireEvent.input(screen.getByLabelText('Prototype Path'), { target: { value: 'pwnedC' } });
+
+    expect(Object.getOwnPropertyDescriptor(Object.prototype, 'pollutedA')).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(Object.prototype, 'pollutedB')).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(Object.prototype, 'pollutedC')).toBeUndefined();
+    expect(Object.hasOwn({}, 'pollutedA')).toBe(false);
+    expect(Object.hasOwn({}, 'pollutedB')).toBe(false);
+    expect(Object.hasOwn({}, 'pollutedC')).toBe(false);
+    expect(screen.getByText('Probe:[||]')).toBeTruthy();
+  });
+
+  it('sandboxes ChatWidgetFrame iframe, completes bridge lifecycle, blocks privileged calls, and gates actions with inline confirm slot', async () => {
+    const actions: string[] = [];
+
+    const widgetMessage = buildAssistantMessage('', [
+      {
+        kind: 'html',
+        title: 'Sandbox Widget',
+        html: '<div>Interactive Body</div>',
+        data: {
+          tool_input: { query: 'health' },
+        },
+      },
+    ]);
+
+    render(ToastContainer);
+    render(ChatMessageBubble, {
+      props: {
+        message: widgetMessage,
+        activeChannel: 'general',
+        onWidgetAction: (prompt: string) => {
+          actions.push(prompt);
+        },
+      },
+    });
+
+    const iframe = screen.getByTitle('Sandbox Widget');
+
+    if (!(iframe instanceof HTMLIFrameElement)) {
+      throw new Error('Expected Sandbox Widget to render as an iframe element');
+    }
+
+    expect(iframe.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin');
+    expect(iframe.getAttribute('src')).toBe('/assistant-widget');
+    expect(screen.getByText('Loading widget…')).toBeTruthy();
+
+    const frameWindow = iframe.contentWindow;
+
+    if (!frameWindow) {
+      throw new Error('Expected sandboxed iframe to expose contentWindow');
+    }
+
+    const renderPromise = waitForFrameMessage(frameWindow, (payload) => payload.type === 'render');
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-ready' },
+      })
+    );
+
+    const renderMsg = await renderPromise;
+    expect(renderMsg.html).toBe('<div>Interactive Body</div>');
+    expect(renderMsg.toolInput).toEqual({ query: 'health' });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-rendered' },
+      })
+    );
+
+    await tick();
+    expect(screen.queryByText('Loading widget…')).toBeNull();
+
+    const initPromise = waitForFrameMessage(frameWindow, (payload) => payload.id === 7);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { jsonrpc: '2.0', id: 7, method: 'ui/initialize', params: {} },
+      })
+    );
+
+    const initReply = await initPromise;
+    expect(isJsonRecord(initReply.result) ? initReply.result.protocolVersion : '').toBe(
+      '2026-01-26'
+    );
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: {
+          jsonrpc: '2.0',
+          method: 'ui/notifications/size-changed',
+          params: { height: 9999 },
+        },
+      })
+    );
+
+    await tick();
+    expect(iframe.style.height).toBe('640px');
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'https://evil.example',
+        source: window,
+        data: { type: 'fleet-widget-action', action: 'Spoofed action' },
+      })
+    );
+
+    expect(screen.queryByRole('region', { name: 'Confirm widget prompt' })).toBeNull();
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-action', action: '/auto-approve rm -rf' },
+      })
+    );
+
+    expect(
+      await screen.findByText('Blocked privileged widget directive (/auto-approve)')
+    ).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Confirm widget prompt' })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }));
+
+    const yoloErrorPromise = waitForFrameMessage(frameWindow, (payload) => payload.id === 8);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: {
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'ui/message',
+          params: { text: '/yolo deploy' },
+        },
+      })
+    );
+
+    const yoloError = await yoloErrorPromise;
+    expect(isJsonRecord(yoloError.error) ? yoloError.error.code : 0).toBe(-32_001);
+
+    const toolsCallErrorPromise = waitForFrameMessage(frameWindow, (payload) => payload.id === 9);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: {
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: { name: 'shell', arguments: {} },
+        },
+      })
+    );
+
+    const toolsCallError = await toolsCallErrorPromise;
+    expect(isJsonRecord(toolsCallError.error) ? toolsCallError.error.code : 0).toBe(-32_601);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-action', action: 'Summarize open PRs' },
+      })
+    );
+
+    const confirmRegion = await screen.findByRole('region', { name: 'Confirm widget prompt' });
+    expect(confirmRegion.textContent).toContain('Summarize open PRs');
+    expect(actions).toEqual([]);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(actions).toEqual(['Summarize open PRs']);
+    expect(screen.queryByRole('region', { name: 'Confirm widget prompt' })).toBeNull();
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-action', action: 'Run diagnostics' },
+      })
+    );
+
+    await screen.findByRole('region', { name: 'Confirm widget prompt' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(actions).toEqual(['Summarize open PRs']);
+    expect(screen.queryByRole('region', { name: 'Confirm widget prompt' })).toBeNull();
+  });
+
+  it('renders ChatMCPOAuthCard inside ChatMessageBubble, starts OAuth via MSW, and updates on BroadcastChannel completion', async () => {
+    const actions: string[] = [];
+
+    testServer.use(
+      http.get('/v1/assistant/mcp', () =>
+        HttpResponse.json({
+          servers: [
+            {
+              name: 'gcal',
+              transport: 'http',
+              url: 'https://mcp.example.com/gcal',
+              oauth: {
+                enabled: true,
+                provider: 'google',
+                scopes: ['calendar.readonly'],
+              },
+            },
+          ],
+          statuses: [
+            {
+              name: 'gcal',
+              oauth_authorized: false,
+            },
+          ],
+        })
+      )
+    );
+
+    const oauthStartPromise = mockPostJson('/v1/assistant/mcp/gcal/oauth/start', {
+      authorize_url: 'https://accounts.google.com/o/oauth2/auth?state=st-1',
+      state: 'st-1',
+    });
+
+    const oauthMessage = buildAssistantMessage('', [
+      {
+        kind: 'mcp_oauth',
+        data: {
+          server: 'gcal',
+          provider: 'google',
+          scopes: ['calendar.readonly'],
+        },
+      },
+    ]);
+
+    render(ChatMessageBubble, {
+      props: {
+        message: oauthMessage,
+        onWidgetAction: (prompt: string) => {
+          actions.push(prompt);
+        },
+      },
+    });
+
+    expect(screen.getByText('gcal')).toBeTruthy();
+    expect(screen.getByText('Google OAuth')).toBeTruthy();
+    expect(screen.getByText('Not connected')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Connect with Google/i }));
+
+    const startBody = await oauthStartPromise;
+    expect(startBody.redirect_uri).toEqual(
+      expect.stringContaining('/v1/assistant/mcp/oauth/callback')
+    );
+
+    const signInLink = await screen.findByRole('link', { name: /Open Sign-In Tab/i });
+
+    if (!(signInLink instanceof HTMLAnchorElement)) {
+      throw new Error('Expected Open Sign-In Tab to render as an anchor element');
+    }
+
+    expect(signInLink.href).toBe('https://accounts.google.com/o/oauth2/auth?state=st-1');
+
+    const channel = new BroadcastChannel('fleet-mcp-oauth');
+    channel.postMessage({
+      type: 'fleet-mcp-oauth-done',
+      server: 'gcal',
+      ok: true,
+      tool_count: 4,
+    });
+    channel.close();
+
+    expect(await screen.findByText('Authorized')).toBeTruthy();
+    expect(await screen.findByText('Authorized · 4 tool(s) ready')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Verify & Continue/i }));
+    expect(actions).toEqual([
+      "I've completed OAuth sign-in for MCP server gcal. Please verify with mcp_test and continue.",
+    ]);
+  });
+
+  it('updates ChatMCPOAuthCard error state when receiving a same-origin MessageEvent failure', async () => {
+    render(ChatMessageBubble, {
+      props: {
+        message: buildAssistantMessage('', [
+          {
+            kind: 'mcp_oauth',
+            data: {
+              server: 'notion',
+              provider: 'oauth',
+            },
+          },
+        ]),
+      },
+    });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: window.location.origin,
+        data: {
+          type: 'fleet-mcp-oauth-done',
+          server: 'notion',
+          ok: false,
+          error: 'access_denied',
+        },
+      })
+    );
+
+    expect(await screen.findByText('Authorization failed: access_denied')).toBeTruthy();
+    expect(screen.getByText('Not connected')).toBeTruthy();
+  });
+});

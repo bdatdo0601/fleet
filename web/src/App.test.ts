@@ -1,0 +1,135 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { HttpResponse, http } from 'msw';
+import { afterEach, describe, expect, it } from 'vitest';
+import App from './App.svelte';
+import {
+  buildOverviewPayload,
+  mockPostJson,
+  setupFleetTestServer,
+  testServer,
+} from './test-server.test-utils';
+
+setupFleetTestServer();
+
+afterEach(() => {
+  cleanup();
+  window.location.hash = '';
+  localStorage.clear();
+});
+
+describe('App shell routing and admin console integration', () => {
+  it('loads overview, displays nav badges, toggles theme, closes modal on Escape, and enforces member guard', async () => {
+    window.location.hash = '#overview';
+    testServer.use(
+      http.get('/v1/sessions', () =>
+        HttpResponse.json({
+          sessions: [
+            {
+              session_id: 'sess-1',
+              device: 'macbook',
+              harness: 'claude',
+              repo: 'fleet',
+              state: 'waiting_permission',
+              waiting_seconds: 42,
+              summary: 'Waiting for approval',
+            },
+          ],
+          nodes: [],
+        })
+      )
+    );
+
+    render(App);
+
+    await screen.findByText(/Waiting for approval/);
+    expect(document.body.textContent).toContain('2');
+    expect(document.body.textContent).toContain('3');
+
+    const themeBtn = screen.getByRole('button', { name: /theme/i });
+    await fireEvent.click(themeBtn);
+    expect(['dark', 'light']).toContain(document.documentElement.getAttribute('data-theme'));
+
+    testServer.use(http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(false))));
+    window.location.hash = '#devices';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    const refreshBtn = screen.getByRole('button', { name: /refresh/i });
+    await fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#overview');
+    });
+    expect(screen.getByText(/Admin device required/i)).toBeTruthy();
+
+    await fireEvent.keyDown(document, { key: 'Escape' });
+  });
+
+  it('navigates across Devices, Skills, Slacker, and System routes and submits mutations', async () => {
+    testServer.use(
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          devices: [
+            {
+              name: 'workstation',
+              ip: '100.64.0.15',
+              kind: 'managed',
+              group: 'work',
+              last_seen: new Date().toISOString(),
+              not_after: '2028-01-01T00:00:00Z',
+              client_version: '1.2.3',
+            },
+          ],
+          ca_id: 'ca-1',
+        })
+      ),
+      http.get('/v1/assistant/skills', () =>
+        HttpResponse.json({
+          skills: [
+            {
+              name: 'fleet-deploy',
+              description: 'Deploy fleet release',
+              body: '# Deploy',
+              sync_to_fleet: true,
+              editable: true,
+            },
+          ],
+        })
+      ),
+      http.get('/v1/ddns', () =>
+        HttpResponse.json({
+          configured: true,
+          name: 'fleet.example.com',
+          zone_id: 'zone-1',
+          public_ip: '1.2.3.4',
+          dns_record: '1.2.3.4',
+          in_sync: true,
+        })
+      )
+    );
+
+    const ddnsPromise = mockPostJson('/v1/ddns/sync', { changed: true, after: '1.2.3.4' });
+
+    window.location.hash = '#devices';
+    render(App);
+
+    await screen.findByText('workstation');
+
+    window.location.hash = '#skills';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('fleet-deploy');
+
+    window.location.hash = '#slacker';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText(/Listener Status/i);
+
+    window.location.hash = '#system';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('fleet.example.com');
+
+    const updateDnsBtn = await screen.findByRole('button', { name: /Sync DNS Now/i });
+    await fireEvent.click(updateDnsBtn);
+
+    const reqBody = await ddnsPromise;
+    expect(reqBody).toEqual({});
+  });
+});

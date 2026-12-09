@@ -1,0 +1,387 @@
+import {
+  getArrayProp,
+  getObjectProp,
+  isBoolean,
+  isJsonObject,
+  isNumber,
+  isString,
+  type JsonObject,
+  type JsonValue,
+  parseJsonObject,
+  parseJsonValue,
+} from '../decode';
+import type { ApprovalRecord, ChatMessage, ChatTopic } from '../types';
+
+export function formatChannelOptionLabel(
+  ch?: { id?: string; title?: string; attention_count?: number } | null
+) {
+  const base = (ch && (ch.title || `#${ch.id}`)) || '';
+  const count = ch?.attention_count ?? 0;
+
+  return count > 0 ? `${base} (${count})` : base;
+}
+
+export interface HostExecApprovalDetails {
+  cmd: string;
+  loc: string;
+  writable: boolean;
+  network: boolean;
+  tier: string;
+  purpose: string;
+  jevLabel: string;
+}
+
+function readTextValue(val: JsonValue | undefined, fallback = '') {
+  if (isString(val)) {
+    return val;
+  }
+
+  if (isNumber(val) || isBoolean(val)) {
+    return String(val);
+  }
+
+  return fallback;
+}
+
+function parseApprovalArgsObject(argsJSON?: string | null) {
+  const raw = (argsJSON ?? '{}').trim() || '{}';
+
+  try {
+    return parseJsonObject(raw);
+  } catch {
+    return null;
+  }
+}
+
+function formatHostExecCommand(parsed: JsonObject, meta: JsonObject | null) {
+  const preview = readTextValue(meta?.command_preview);
+
+  if (preview) {
+    return preview;
+  }
+
+  const argv = getArrayProp(parsed, 'argv');
+
+  if (argv.length > 0) {
+    return argv.map((item) => readTextValue(item)).join(' ');
+  }
+
+  return readTextValue(parsed.command);
+}
+
+function formatHostExecLocation(parsed: JsonObject, meta: JsonObject | null) {
+  const metaMount = readTextValue(meta?.mount);
+
+  if (metaMount) {
+    return metaMount;
+  }
+
+  const mount = readTextValue(parsed.mount);
+
+  if (mount) {
+    const subpath = readTextValue(parsed.subpath);
+
+    return subpath ? `${mount}:${subpath}` : mount;
+  }
+
+  return readTextValue(meta?.work_dir) || '(default workdir)';
+}
+
+export function parseHostExecApprovalDetails(argsJSON?: string | null) {
+  const parsed = parseApprovalArgsObject(argsJSON);
+
+  if (!parsed) {
+    return null;
+  }
+
+  const meta = getObjectProp(parsed, '_host_exec_meta');
+  const cmd = formatHostExecCommand(parsed, meta);
+  const loc = formatHostExecLocation(parsed, meta);
+  const writable = isBoolean(meta?.writable) ? meta.writable : Boolean(parsed.writable);
+  const network = isBoolean(meta?.network) ? meta.network : Boolean(parsed.network);
+  const tier = readTextValue(meta?.tier) || 'tier1';
+
+  const purpose = (
+    readTextValue(meta?.purpose) ||
+    readTextValue(parsed.purpose) ||
+    readTextValue(parsed.reason)
+  ).trim();
+
+  const jevLabel = (readTextValue(meta?.jev_label) || readTextValue(meta?.jev_verdict)).trim();
+
+  return { cmd, loc, writable, network, tier, purpose, jevLabel } satisfies HostExecApprovalDetails;
+}
+
+function formatHostEditFileArgs(parsed: JsonObject) {
+  const target = `${readTextValue(parsed.mount)}:${readTextValue(parsed.path)}`;
+  const reason = readTextValue(parsed.reason);
+  const header = reason ? `${target} — ${reason}` : target;
+
+  const oldLines = readTextValue(parsed.old_text)
+    .split('\n')
+    .map((l) => `- ${l}`)
+    .join('\n');
+
+  const newLines = readTextValue(parsed.new_text)
+    .split('\n')
+    .map((l) => `+ ${l}`)
+    .join('\n');
+
+  return `${header}\n${oldLines}\n${newLines}`;
+}
+
+function formatHostWriteFileArgs(parsed: JsonObject) {
+  const target = `${readTextValue(parsed.mount)}:${readTextValue(parsed.path)}`;
+  const content = readTextValue(parsed.content);
+  const lines = content.split('\n').length;
+  const reason = readTextValue(parsed.reason);
+  const header = reason ? `${target} (${lines} lines) — ${reason}` : `${target} (${lines} lines)`;
+  const preview = content.length > 800 ? `${content.slice(0, 800)}\n... [truncated]` : content;
+
+  return `${header}\n\n${preview}`;
+}
+
+function formatHostExecArgs(argsJSON?: string) {
+  const info = parseHostExecApprovalDetails(argsJSON);
+
+  if (!info) {
+    return null;
+  }
+
+  const flags = [
+    info.tier,
+    info.writable ? 'writable' : 'read-only',
+    info.network ? 'network' : 'offline',
+  ].join(', ');
+
+  const lines = [`[${flags}] ${info.loc}`];
+
+  if (info.purpose) {
+    lines.push(`Purpose: ${info.purpose}`);
+  }
+
+  if (info.jevLabel) {
+    lines.push(`jev: ${info.jevLabel}`);
+  }
+
+  lines.push(`$ ${info.cmd}`);
+
+  return lines.join('\n');
+}
+
+function formatKnownToolApprovalArgs(name: string, parsed: JsonObject, argsJSON?: string) {
+  if (name === 'host_edit_file') {
+    return formatHostEditFileArgs(parsed);
+  }
+
+  if (name === 'host_write_file') {
+    return formatHostWriteFileArgs(parsed);
+  }
+
+  if (name === 'host_exec') {
+    return formatHostExecArgs(argsJSON);
+  }
+
+  return null;
+}
+
+export function formatApprovalArgs(toolName?: string, argsJSON?: string) {
+  const name = toolName ?? '';
+  const raw = (argsJSON ?? '{}').trim() || '{}';
+  let parsed: JsonValue;
+
+  try {
+    parsed = parseJsonValue(raw);
+  } catch {
+    return `${name}(${raw})`;
+  }
+
+  if (isJsonObject(parsed)) {
+    const formatted = formatKnownToolApprovalArgs(name, parsed, argsJSON);
+
+    if (formatted !== null) {
+      return formatted;
+    }
+  }
+
+  return `${name}(${JSON.stringify(parsed, null, 2)})`;
+}
+
+export function formatMessageTime(isoStr?: string | null, nowMs = Date.now()) {
+  if (!isoStr) {
+    return '';
+  }
+
+  const ts = Date.parse(isoStr);
+
+  if (!Number.isFinite(ts)) {
+    return '';
+  }
+
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const timePart = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return timePart;
+  }
+
+  const datePart = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+
+  return `${datePart}, ${timePart}`;
+}
+
+export function formatMessageFooter(m: ChatMessage, { includeIdentity = true } = {}) {
+  const parts: string[] = [];
+
+  if (includeIdentity) {
+    const timeLabel = formatMessageTime(m.created_at);
+
+    if (timeLabel) {
+      parts.push(timeLabel);
+    }
+  }
+
+  if (m.source === 'discord') {
+    parts.push('via Discord');
+  }
+
+  if (includeIdentity && m.model) {
+    parts.push(m.model);
+  }
+
+  const promptTokens = m.prompt_tokens ?? 0;
+  const cachedTokens = m.cached_tokens ?? 0;
+  const completionTokens = m.completion_tokens ?? 0;
+
+  if (promptTokens > 0) {
+    const pct = Math.round((cachedTokens / promptTokens) * 100);
+    parts.push(`${promptTokens} in (${pct}% cached) · ${completionTokens} out`);
+  }
+
+  const costUsd = m.cost_usd ?? 0;
+
+  if (costUsd > 0) {
+    parts.push(`$${costUsd.toFixed(4)}`);
+  }
+
+  return parts.join(' · ');
+}
+
+export function messageDOMKey(m: ChatMessage | null | undefined, i: number) {
+  const clientID = m?._clientID ?? '';
+
+  if (clientID) {
+    return `client:${clientID}`;
+  }
+
+  if (m && m.id !== undefined) {
+    return `id:${m.id}`;
+  }
+
+  return `idx:${i}`;
+}
+
+type RenderTopic = ChatTopic & { needs_user?: boolean };
+
+function formatTopicRenderSignature(top: RenderTopic | null | undefined) {
+  if (!top) {
+    return '';
+  }
+
+  return `${top.title}:${top.attention_state}:${top.status}:${Boolean(top.needs_user)}`;
+}
+
+function buildMessageCoreFields(m: ChatMessage) {
+  return [
+    m.role || '',
+    m.content || '',
+    m.topic_id || '',
+    m.reply_to_id || 0,
+    m.source || '',
+    m.created_at || '',
+    m._sendState || '',
+    m._sendError || '',
+  ];
+}
+
+function buildMessageMetricFields(m: ChatMessage) {
+  return [
+    m.model || '',
+    m.prompt_tokens || 0,
+    m.cached_tokens || 0,
+    m.completion_tokens || 0,
+    m.cost_usd || 0,
+    m.widgets || null,
+  ];
+}
+
+export function messageRenderKey(
+  m: ChatMessage,
+  opts: {
+    topicByID: ReadonlyMap<string, RenderTopic>;
+    isEventsFeed: boolean;
+    detailVisibility: string;
+    resolveTopicTone: (topicID: string) => number;
+  }
+) {
+  const top = m.topic_id ? opts.topicByID.get(m.topic_id) : null;
+  const tone = !opts.isEventsFeed && m.topic_id ? opts.resolveTopicTone(m.topic_id) : -1;
+
+  return JSON.stringify([
+    ...buildMessageCoreFields(m),
+    formatTopicRenderSignature(top),
+    tone,
+    ...buildMessageMetricFields(m),
+    opts.detailVisibility,
+  ]);
+}
+
+function formatGrantApprovalToast(scope: string) {
+  switch (scope) {
+    case 'ttl_15m':
+      return 'Full authorization granted for 15 minutes — resuming';
+    case 'ttl_30m':
+      return 'Full authorization granted for 30 minutes — resuming';
+    case 'ttl_2h':
+      return 'Full authorization granted for 2 hours — resuming';
+    case 'topic':
+      return 'Full authorization granted for this topic — resuming';
+    case 'session':
+      return 'Full authorization granted for session — resuming';
+    default:
+      return 'Approved — resuming';
+  }
+}
+
+export function approvalDecisionToast(
+  apr: ApprovalRecord,
+  decision: 'approve' | 'deny',
+  scope = ''
+) {
+  if (apr.tool_name === 'frontier_escalation') {
+    if (decision === 'approve') {
+      return scope === 'topic' ? 'Frontier unlocked for this topic' : 'Running Frontier once';
+    }
+
+    return 'Using default chat model';
+  }
+
+  if (apr.tool_name === 'mcp_elicitation') {
+    return decision === 'approve' ? 'Confirmed — resuming' : 'Declined';
+  }
+
+  if (apr.risk_level === 'hitl_policy') {
+    return decision === 'approve' ? 'Policy confirmed — resuming' : 'Declined';
+  }
+
+  if (decision === 'approve') {
+    return formatGrantApprovalToast(scope);
+  }
+
+  return 'Denied';
+}

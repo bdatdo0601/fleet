@@ -1,0 +1,12 @@
+language js
+
+or {
+  `import($_)` as $imp,
+  `import($_, $_)` as $imp
+} where {
+  $filename <: r".*/src/.*",
+  register_diagnostic(
+    span=$imp,
+    message="Do not use dynamic import() in app source. Use static imports instead."
+  )
+}

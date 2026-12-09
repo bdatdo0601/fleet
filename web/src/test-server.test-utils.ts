@@ -1,0 +1,220 @@
+import { HttpResponse, http } from 'msw';
+import { setupServer } from 'msw/node';
+import { afterAll, afterEach, beforeAll } from 'vitest';
+import { type JsonObject, parseJsonObject } from './lib/decode';
+
+export function buildOverviewPayload(isAdmin = true) {
+  return {
+    caller: {
+      name: isAdmin ? 'macbook' : 'iphone',
+      ip: '100.64.0.10',
+      group: isAdmin ? 'admin' : 'family',
+      is_admin: isAdmin,
+    },
+    server: {
+      version: '1.2.3',
+      commit: 'abc1234',
+      uptime_seconds: 3600,
+      lighthouse_ip: '100.64.0.1',
+      api_port: 8080,
+      mesh_cidr: '100.64.0.0/16',
+    },
+    devices: { total: 4, online: 3, active: 4, admins: 1, managed: 2, mobiles: 1 },
+    agents: { total: 2, live: 1, working: 1, waiting: 1, idle: 0, closed: 1 },
+    memory: {
+      total: 12,
+      active: 10,
+      always_count: 3,
+      searchable_count: 7,
+      pending_proposals: 2,
+    },
+    assistant: {
+      enabled: true,
+      pending_approvals: 1,
+      needs_user_topics: 1,
+      attention_count: 3,
+      unread_digest: 1,
+    },
+    slacker: {
+      enabled: true,
+      configured: true,
+      listener_connected: true,
+      connected: true,
+      accounts: 1,
+      channels: 2,
+      failed_jobs: 0,
+    },
+    nodes: { online: 2, total: 2 },
+    ddns: { configured: true, name: 'fleet.example.com', zone_id: 'zone-1' },
+  };
+}
+
+export function createDefaultHandlers() {
+  return [
+    http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+    http.get('/v1/sessions', () => HttpResponse.json({ sessions: [], nodes: [], profiles: [] })),
+    http.get('/v1/providers', () => HttpResponse.json({ nodes: [], profiles: [] })),
+    http.get('/v1/agents/config', () =>
+      HttpResponse.json({ default_devices: [], default_strategy: 'least_loaded', devices: {} })
+    ),
+    http.get('/v1/agents/routing', () =>
+      HttpResponse.json({ default_devices: [], default_strategy: 'least_loaded', devices: {} })
+    ),
+    http.get('/v1/agents/paths', () => HttpResponse.json({ paths: [], repos: [], workspaces: {} })),
+    http.get('/v1/assistant/attention', () =>
+      HttpResponse.json({
+        agents: [],
+        topics: [],
+        approvals: [],
+        digest: [],
+        mutes: [],
+        notify_jobs: [],
+        retired_notify_jobs: [],
+        counts: { total: 0, waiting_agents: 0, idle_agents: 0, topics: 0, approvals: 0 },
+      })
+    ),
+    http.get('/v1/assistant/channels', () =>
+      HttpResponse.json({
+        channels: [
+          {
+            id: 'general',
+            name: 'general',
+            is_default: true,
+            default_model: 'google/gemini-2.5-pro',
+          },
+        ],
+      })
+    ),
+    http.get('/v1/assistant/messages', () =>
+      HttpResponse.json({ messages: [], topics: [], has_more: false })
+    ),
+    http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: [] })),
+    http.get('/v1/assistant/config', () =>
+      HttpResponse.json({ enabled: true, default_model: 'google/gemini-2.5-pro', mcp_servers: [] })
+    ),
+    http.get('/v1/assistant/schedules', () =>
+      HttpResponse.json({ timers: [], notify_jobs: [], watches: [], builtins: [] })
+    ),
+    http.get('/v1/assistant/location', () => HttpResponse.json({ locations: [] })),
+    http.get('/v1/assistant/permissions', () =>
+      HttpResponse.json({ rules: [], observed: [], grants: [] })
+    ),
+    http.get('/v1/assistant/permissions/paths', () => HttpResponse.json({ entries: [] })),
+    http.get('/v1/assistant/permissions/grants', () => HttpResponse.json({ grants: [] })),
+    http.get('/v1/assistant/permissions/event-trust', () => HttpResponse.json({ rules: [] })),
+    http.get('/v1/assistant/workspace', () => HttpResponse.json({ files: [], dirs: [] })),
+    http.get('/v1/assistant/approvals', () => HttpResponse.json({ approvals: [] })),
+    http.get('/v1/assistant/notify-jobs', () =>
+      HttpResponse.json({ notify_jobs: [], retired_notify_jobs: [] })
+    ),
+    http.get('/v1/assistant/timers', () => HttpResponse.json({ timers: [] })),
+    http.get('/v1/assistant/skills', () => HttpResponse.json({ skills: [] })),
+    http.get('/v1/assistant/vault/file', () => HttpResponse.json({ content: '', exists: false })),
+    http.get('/v1/assistant/vault/files', () => HttpResponse.json({ files: [] })),
+    http.get('/v1/assistant/vault/search', () => HttpResponse.json({ hits: [] })),
+    http.get('/v1/assistant/vault/history', () => HttpResponse.json({ commits: [] })),
+    http.post('/v1/assistant/presence', () => HttpResponse.json({ ok: true })),
+    http.post('/v1/assistant/receipts', () => HttpResponse.json({ ok: true })),
+    http.get('/v1/devices', () => HttpResponse.json({ devices: [], ca_id: 'ca-1' })),
+    http.get('/v1/revocations', () => HttpResponse.json({ revocations: [] })),
+    http.get('/v1/slacker/status', () =>
+      HttpResponse.json({
+        config: { enabled: false, accounts: {}, channels: {}, emojis: {} },
+        counts: { queued: 0, claimed: 0, launched: 0, failed: 0 },
+        runtimes: [],
+      })
+    ),
+    http.get('/v1/slacker/config', () =>
+      HttpResponse.json({ enabled: false, accounts: {}, channels: {}, emojis: {} })
+    ),
+    http.get('/v1/assistant/status', () =>
+      HttpResponse.json({ enabled: true, pending_approvals: 0, needs_user_topics: 0 })
+    ),
+    http.get('/v1/assistant/doctor', () => HttpResponse.json({ checks: [] })),
+    http.get('/v1/assistant/mcp', () => HttpResponse.json({ servers: [] })),
+    http.get('/v1/assistant/sandbox/files', () => HttpResponse.json({ files: [] })),
+    http.get('/v1/assistant/files', () => HttpResponse.json({ files: [] })),
+    http.get('/v1/ddns', () => HttpResponse.json({ configured: false })),
+    http.get('/v1/tls', () => HttpResponse.json({ configured: false })),
+    http.get('/v1/logs', () => HttpResponse.json({ text: '', lines: 100 })),
+    http.get('/v1/nebula/status', () => HttpResponse.json({ running: true, restart_count: 0 })),
+    http.get('/v1/memory', () => HttpResponse.json({ entries: [] })),
+    http.get('/v1/memory/context', () => HttpResponse.json({ content: '', items: [] })),
+    http.get('/v1/memory/item', () => HttpResponse.json({ entry: null })),
+    http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: [] })),
+    http.get('/v1/memory/history', () => HttpResponse.json({ revisions: [] })),
+    http.get('/v1/memory/proposals', () => HttpResponse.json({ proposals: [] })),
+    http.get('/v1/memory/curator', () => HttpResponse.json({ status: { configured: false } })),
+  ];
+}
+
+export const testServer = setupServer(...createDefaultHandlers());
+
+export function setupFleetTestServer() {
+  beforeAll(() => {
+    testServer.listen({ onUnhandledRequest: 'error' });
+  });
+
+  afterEach(() => {
+    testServer.resetHandlers();
+  });
+
+  afterAll(() => {
+    testServer.close();
+  });
+}
+
+export function createJsonSignal() {
+  let resolveFn: ((payload: JsonObject) => void) | undefined;
+
+  const promise = new Promise<JsonObject>((resolve) => {
+    resolveFn = resolve;
+  });
+
+  return {
+    promise,
+    record: async (request: Request) => {
+      const text = await request.text();
+      const obj = text ? (parseJsonObject(text) ?? {}) : {};
+
+      if (resolveFn) {
+        resolveFn(obj);
+      }
+
+      return obj;
+    },
+  };
+}
+
+export function mockPostJson(path: string, responseBody: JsonObject = { ok: true }, status = 200) {
+  const signal = createJsonSignal();
+
+  testServer.use(
+    http.post(path, async ({ request }) => {
+      await signal.record(request);
+
+      return HttpResponse.json(responseBody, { status });
+    })
+  );
+
+  return signal.promise;
+}
+
+export function mockMethodJson(
+  method: 'post' | 'put' | 'patch' | 'delete',
+  path: string,
+  responseBody: JsonObject = { ok: true },
+  status = 200
+) {
+  const signal = createJsonSignal();
+
+  testServer.use(
+    http[method](path, async ({ request }) => {
+      await signal.record(request);
+
+      return HttpResponse.json(responseBody, { status });
+    })
+  );
+
+  return signal.promise;
+}

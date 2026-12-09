@@ -19,3 +19,6 @@ mobile/charm/watchface/build/
 mobile/charm/local.properties
 mobile/charm/app/libs/*.aar
 mobile/charm/app/libs/*-sources.jar
+web/node_modules/
+internal/server/web/dist/*
+!internal/server/web/dist/.gitkeep

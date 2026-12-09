@@ -9,13 +9,32 @@ COMMIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 BUILT_AT := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X github.com/bdatdo0601/fleet/internal/version.Commit=$(COMMIT) -X github.com/bdatdo0601/fleet/internal/version.BuiltAt=$(BUILT_AT)
 
-.PHONY: fmt lint test build-release-check check build install-hooks
+.PHONY: fmt lint test build-release-check check build install-hooks web-install web-build web-lint web-test web-fmt
 
-fmt:
+web-install:
+	@if [ ! -f web/node_modules/.fleet-install-stamp ] || [ web/package-lock.json -nt web/node_modules/.fleet-install-stamp ]; then \
+		npm --prefix web ci && touch web/node_modules/.fleet-install-stamp; \
+	fi
+
+web-build: web-install
+	npm --prefix web run build
+	touch internal/server/web/dist/.gitkeep
+
+web-fmt: web-install
+	npm --prefix web run format
+
+web-lint: web-install
+	npm --prefix web run lint
+	npm --prefix web run typecheck
+
+web-test: web-install
+	npm --prefix web run test
+
+fmt: web-fmt
 	golangci-lint fmt ./...
 	cd mobile/nebulanet && golangci-lint fmt --config ../../.golangci.yml ./...
 
-lint:
+lint: web-build
 	@diff=$$(golangci-lint fmt --diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi
 	go vet ./...
 	@diff=$$(go fix -diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'go fix ./...' to apply fixes."; exit 1; fi
@@ -25,24 +44,17 @@ lint:
 	@cd mobile/nebulanet && diff=$$(go fix -diff ./...); if [ -n "$$diff" ]; then echo "$$diff"; echo "Run 'go fix ./...' in mobile/nebulanet to apply fixes."; exit 1; fi
 	cd mobile/nebulanet && golangci-lint run --config ../../.golangci.yml ./...
 	@dc=$$("$(DEADCODE)" ./cmd/fleet ./cmd/release-sign); if [ -n "$$dc" ]; then echo "$$dc"; echo "Remove unreachable functions reported by deadcode."; exit 1; fi
-	@if command -v node >/dev/null 2>&1; then \
-		for f in internal/server/web/*.js; do \
-			[ -f "$$f" ] || continue; \
-			node --check "$$f" || exit 1; \
-		done; \
-	fi
+	$(MAKE) web-lint
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh; \
 	fi
 
-test:
+test: web-build
 	go test -race -count=1 -timeout 300s ./...
 	cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...
-	@if command -v node >/dev/null 2>&1 && [ -f internal/server/web_test.mjs ]; then \
-		node --test internal/server/web_test.mjs; \
-	fi
+	$(MAKE) web-test
 
-build-release-check:
+build-release-check: web-build
 	@set -eu; \
 	out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
 	seq=$$(git show -s --format=%ct HEAD 2>/dev/null || echo 0); \
@@ -57,7 +69,7 @@ build-release-check:
 
 check: lint test build-release-check
 
-build:
+build: web-build
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o fleet ./cmd/fleet
 
 install-hooks:
