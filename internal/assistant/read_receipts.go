@@ -38,6 +38,7 @@ type ReadReceiptInput struct {
 	MessageIDs    []int64  `json:"message_ids,omitempty"`
 	ApprovalIDs   []string `json:"approval_ids,omitempty"`
 	OutboxIDs     []int64  `json:"outbox_ids,omitempty"`
+	DigestIDs     []string `json:"digest_ids,omitempty"`
 }
 
 func receiptKey(kind, itemID string) string {
@@ -101,8 +102,9 @@ func (s *Store) RecordReadReceipts(in ReadReceiptInput) (int, []string, error) {
 	msgIDs := dedupePositiveInt64s(in.MessageIDs)
 	aprIDs := dedupeNonEmptyStrings(in.ApprovalIDs)
 	outboxIDs := dedupePositiveInt64s(in.OutboxIDs)
+	digestIDs := dedupeNonEmptyStrings(in.DigestIDs)
 	hasChannelMark := channelID != "" && in.UpToMessageID > 0
-	if !hasChannelMark && len(msgIDs) == 0 && len(aprIDs) == 0 && len(outboxIDs) == 0 {
+	if !hasChannelMark && len(msgIDs) == 0 && len(aprIDs) == 0 && len(outboxIDs) == 0 && len(digestIDs) == 0 {
 		return 0, nil, nil
 	}
 
@@ -171,6 +173,27 @@ func (s *Store) RecordReadReceipts(in ReadReceiptInput) (int, []string, error) {
 			return 0, nil, err
 		}
 		keys = append(keys, receiptKey("outbox", idStr))
+		recorded++
+	}
+
+	for _, id := range digestIDs {
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO assistant_read_receipts(kind, item_id, channel_id, message_id, source, read_at)
+			 VALUES ('digest', ?, '', 0, ?, ?)`,
+			id, source, now,
+		); err != nil {
+			return 0, nil, err
+		}
+		// Preserve updated_at so chronological ledger ordering and cursor pagination remain stable.
+		if _, err := tx.Exec(
+			`UPDATE assistant_digest_items
+			 SET read_at = ?, read_source = ?, status = CASE WHEN status = 'unread' THEN 'read' ELSE status END
+			 WHERE id = ? AND read_at = ''`,
+			now, source, id,
+		); err != nil {
+			return 0, nil, err
+		}
+		keys = append(keys, receiptKey("digest", id))
 		recorded++
 	}
 
@@ -243,6 +266,25 @@ func (s *Store) IsOutboxRead(outboxID int64) bool {
 	return err == nil && found == 1
 }
 
+// IsDigestRead reports whether digestID has a read receipt or non-empty read_at timestamp.
+func (s *Store) IsDigestRead(digestID string) bool {
+	cleanID := strings.TrimSpace(digestID)
+	if s == nil || s.db == nil || cleanID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var found int
+	err := s.db.QueryRow(
+		`SELECT 1 FROM assistant_read_receipts WHERE kind = 'digest' AND item_id = ?
+		 UNION ALL
+		 SELECT 1 FROM assistant_digest_items WHERE id = ? AND read_at != ''
+		 LIMIT 1`,
+		cleanID, cleanID,
+	).Scan(&found)
+	return err == nil && found == 1
+}
+
 // ListReadReceipts returns recent persisted read receipts, optionally filtered by channelID.
 func (s *Store) ListReadReceipts(channelID string, limit int) ([]ReadReceipt, error) {
 	if s == nil || s.db == nil {
@@ -303,6 +345,17 @@ func (e *Engine) RecordReadReceipt(in ReadReceiptInput) (int, error) {
 		return 0, err
 	}
 	e.signalReceiptKeys(keys...)
+	if digestIDs := dedupeNonEmptyStrings(in.DigestIDs); len(digestIDs) > 0 && recorded > 0 {
+		unread := e.store.CountUnreadDigestItems()
+		e.publishEvent(StreamEvent{
+			Type: "digest_updated",
+			Data: map[string]any{"action": "read", "ids": digestIDs, "unread_count": unread},
+		})
+		e.publishEvent(StreamEvent{
+			Type: "attention_updated",
+			Data: map[string]any{"kind": "digest", "action": "read", "unread_count": unread},
+		})
+	}
 	return recorded, nil
 }
 

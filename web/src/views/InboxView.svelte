@@ -58,11 +58,14 @@
   let loadError = $state("");
   let loadSeq = 0;
   let lastInitialProp = initStartTab;
+  let digestViewEpoch = $state(0);
+  let sessionReadDigestCount = $state(0);
   const decidedApprovalIDs = new Set<string>();
 
   const grouped = $derived(groupAttentionItems(feed));
   const filtered = $derived(filterAttentionFeed(feed, activeTab));
   const digestCount = $derived(grouped.counts.unread_digest);
+  const readDigestCount = $derived(grouped.counts.read_digest);
   const sessions = $derived([...filtered.waitingAgents, ...filtered.idleAgents]);
 
   const filterChipItems = $derived(
@@ -79,6 +82,8 @@
       filtered.idleAgents.length > 0 ||
       filtered.topics.length > 0 ||
       filtered.digest.length > 0 ||
+      sessionReadDigestCount > 0 ||
+      (activeTab === "digest" && readDigestCount > 0) ||
       ((activeTab === "mutes" || activeTab === "all") && filtered.mutes.length > 0)
   );
 
@@ -91,6 +96,11 @@
   }
 
   function selectTab(id: string) {
+    if (activeTab !== id) {
+      digestViewEpoch += 1;
+      sessionReadDigestCount = 0;
+    }
+
     activeTab = id;
     savedInboxTab = id;
   }
@@ -98,7 +108,7 @@
   function tabCount(id: string) {
     switch (id) {
       case "all":
-        return (grouped.counts.total || 0) + digestCount;
+        return grouped.counts.total || 0;
       case "digest":
         return digestCount;
       case "sessions":
@@ -416,7 +426,15 @@
         <button type="button" class="btn btn-sm" onclick={() => doNavigate("#chat/events")}>
           Audit Log (#events)
         </button>
-        <button type="button" class="btn btn-sm" onclick={() => void loadFeed(true)}>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => {
+            digestViewEpoch += 1;
+            sessionReadDigestCount = 0;
+            void loadFeed(true);
+          }}
+        >
           Refresh
         </button>
       </div>
@@ -465,12 +483,21 @@
       onFollowUpAgent={followUpAgent}
       onRefresh={refreshAfterAction}
     />
-    <InboxDigestSection
-      digest={filtered.digest}
-      mutes={filtered.mutes}
-      showMutes={activeTab === "mutes" || activeTab === "all"}
-      onNavigate={doNavigate}
-      onRefresh={refreshAfterAction}
-    />
+    {#key digestViewEpoch}
+      <InboxDigestSection
+        digest={filtered.digest}
+        unreadCount={digestCount}
+        readCount={readDigestCount}
+        showReadLedger={activeTab === "digest"}
+        mutes={filtered.mutes}
+        showMutes={activeTab === "mutes" || activeTab === "all"}
+        onNavigate={doNavigate}
+        onRefresh={refreshAfterAction}
+        onReceiptsSent={refreshQuietly}
+        onSessionReadCountChange={(count) => {
+          sessionReadDigestCount = count;
+        }}
+      />
+    {/key}
   {/if}
 </div>

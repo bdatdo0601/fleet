@@ -327,6 +327,8 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   repo               TEXT NOT NULL DEFAULT '',
   severity           TEXT NOT NULL DEFAULT 'info',
   status             TEXT NOT NULL DEFAULT 'unread',
+  read_at            TEXT NOT NULL DEFAULT '',
+  read_source        TEXT NOT NULL DEFAULT '',
   escalated_channel  TEXT NOT NULL DEFAULT '',
   escalated_topic_id TEXT NOT NULL DEFAULT '',
   created_at         TEXT NOT NULL,
@@ -336,6 +338,8 @@ CREATE INDEX IF NOT EXISTS idx_assistant_digest_status
   ON assistant_digest_items(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_assistant_digest_subject
   ON assistant_digest_items(status, category, subject);
+CREATE INDEX IF NOT EXISTS idx_assistant_digest_read_updated
+  ON assistant_digest_items(read_at, updated_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS assistant_stream_feedback (
   pattern_key         TEXT PRIMARY KEY,
@@ -2141,7 +2145,7 @@ func (s *Store) Summary() SummaryCounts {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE status = 'unread'`).Scan(&sc.UnreadDigest)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = ''`).Scan(&sc.UnreadDigest)
 	needsCount, byChannel := s.channelAttentionCountsLocked()
 	sc.NeedsUserTopics = needsCount
 	if len(byChannel) > 0 {
