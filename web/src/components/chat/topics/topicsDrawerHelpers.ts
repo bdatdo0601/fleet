@@ -1,9 +1,109 @@
 import {
   type ChatDrawerTab,
+  clampChatDrawerWidth,
   collectDrawerChannelChips,
+  DEFAULT_CHAT_DRAWER_WIDTH,
   sortTopicsForDrawer,
   type TopicRecord,
 } from '../../../lib/chat/topics';
+
+export interface DrawerResizeControllerOptions {
+  getWidth: () => number;
+  onWidthChange: (width: number) => void;
+  onWidthCommit: (width: number) => void;
+  onDraggingChange?: (dragging: boolean) => void;
+}
+
+export function createDrawerResizeController(opts: DrawerResizeControllerOptions) {
+  let activeCleanup: (() => void) | null = null;
+
+  const startPointerResize = (ev: PointerEvent) => {
+    if (ev.button !== 0) {
+      return;
+    }
+
+    ev.preventDefault();
+    activeCleanup?.();
+
+    const startX = ev.clientX;
+    const startWidth = opts.getWidth();
+    const initialVw = 'window' in globalThis ? window.innerWidth : 0;
+    let latestWidth = clampChatDrawerWidth(startWidth, initialVw);
+
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    opts.onDraggingChange?.(true);
+
+    const onMove = (moveEv: PointerEvent) => {
+      const vw = 'window' in globalThis ? window.innerWidth : 0;
+      latestWidth = clampChatDrawerWidth(startWidth + (startX - moveEv.clientX), vw);
+      opts.onWidthChange(latestWidth);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      opts.onDraggingChange?.(false);
+
+      if (activeCleanup === cleanup) {
+        activeCleanup = null;
+      }
+    };
+
+    const finish = () => {
+      cleanup();
+      opts.onWidthCommit(latestWidth);
+    };
+
+    activeCleanup = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  };
+
+  const resetWidth = () => {
+    const vw = 'window' in globalThis ? window.innerWidth : 0;
+    const next = clampChatDrawerWidth(DEFAULT_CHAT_DRAWER_WIDTH, vw);
+    opts.onWidthChange(next);
+    opts.onWidthCommit(next);
+  };
+
+  const handleResizeKeydown = (ev: KeyboardEvent) => {
+    if (ev.key === 'Home') {
+      ev.preventDefault();
+      resetWidth();
+
+      return;
+    }
+
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') {
+      return;
+    }
+
+    ev.preventDefault();
+    const vw = 'window' in globalThis ? window.innerWidth : 0;
+    const delta = ev.key === 'ArrowLeft' ? 20 : -20;
+    const next = clampChatDrawerWidth(opts.getWidth() + delta, vw);
+    opts.onWidthChange(next);
+    opts.onWidthCommit(next);
+  };
+
+  const destroy = () => {
+    activeCleanup?.();
+  };
+
+  return {
+    startPointerResize,
+    handleResizeKeydown,
+    resetWidth,
+    destroy,
+  };
+}
 
 export function filterDrawerTopics(
   topics: readonly TopicRecord[],

@@ -12,6 +12,7 @@
     A2UI_SLIDER_CLS,
   } from "../../../lib/chat/a2uiStyle";
   import { isString, type JsonValue } from "../../../lib/decode";
+  import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
 
   type A2UIReadableValue = JsonValue | A2UIBoundValue | A2UIBoundValue<string> | undefined;
 
@@ -22,9 +23,10 @@
     modelRevision: number;
     readValue: (val: A2UIReadableValue, itemScope: JsonValue | undefined, rev: number) => JsonValue;
     updatePointer: (pointer: string, value: JsonValue) => void;
+    onSubmitField?: (fieldPath: string | null, itemScope: JsonValue | undefined) => void;
   }
 
-  let { kind, comp, itemScope, modelRevision, readValue, updatePointer }: Props = $props();
+  let { kind, comp, itemScope, modelRevision, readValue, updatePointer, onSubmitField }: Props = $props();
 </script>
 
 {#if kind === "TextField" || kind === "TextArea"}
@@ -47,6 +49,11 @@
         oninput={(ev) => {
           if (path) {
             updatePointer(path, ev.currentTarget.value);
+          }
+        }}
+        onkeydown={(ev) => {
+          if (onSubmitField) {
+            handleTextareaSubmitKeydown(ev, () => onSubmitField(path, itemScope));
           }
         }}
       ></textarea>

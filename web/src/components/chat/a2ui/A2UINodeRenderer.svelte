@@ -20,6 +20,7 @@
     onSetActiveTab: (id: string, idx: number) => void;
     onTriggerButton: (id: string, comp: A2UIComponent, itemScope: JsonValue | undefined) => void;
     onOpenModal: (comp: A2UIComponent, itemScope: JsonValue | undefined) => void;
+    onSubmitField?: (fieldPath: string | null, itemScope: JsonValue | undefined) => void;
     onAction?: (prompt: string) => void;
   }
 </script>
@@ -467,6 +468,7 @@
     {modelRevision}
     readValue={ctx.readValue}
     updatePointer={ctx.updatePointer}
+    onSubmitField={ctx.onSubmitField}
   />
 {:else}
   <div class="text-xs text-text-soft">[Unsupported A2UI component: {kind || "unknown"}]</div>

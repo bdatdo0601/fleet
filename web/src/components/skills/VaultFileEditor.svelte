@@ -2,6 +2,7 @@
   import type { Snippet } from "svelte";
   import { api } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
 
   interface Props {
     relPath: string;
@@ -95,7 +96,11 @@
     if ((ev.metaKey || ev.ctrlKey) && String(ev.key || "").toLowerCase() === "s") {
       ev.preventDefault();
       void saveFile();
+
+      return;
     }
+
+    handleTextareaSubmitKeydown(ev, () => void saveFile());
   }
 </script>
 

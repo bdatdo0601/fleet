@@ -320,6 +320,29 @@ describe('AgentsView integration', () => {
     await within(inspectDialog).findByText('Delivered to sess-wait via pty (mode=queue_next)');
     await screen.findByText('Follow-up delivered via pty');
 
+    await fireEvent.input(promptBox, { target: { value: 'Line 1' } });
+
+    const plainEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+
+    promptBox.dispatchEvent(plainEnter);
+    expect(plainEnter.defaultPrevented).toBe(false);
+
+    const shiftFollowUpPromise = mockPostJson('/v1/sessions/sess-wait/follow-up', {
+      session_id: 'sess-wait',
+      via: 'pty',
+      mode: 'queue_next',
+    });
+
+    await fireEvent.keyDown(promptBox, { key: 'Enter', shiftKey: true });
+    expect(await shiftFollowUpPromise).toEqual({
+      message: 'Line 1',
+      mode: 'queue_next',
+    });
+
     await fireEvent.click(within(inspectDialog).getByRole('button', { name: 'Close modal' }));
 
     const spawnTrigger = await screen.findByRole('button', { name: '+ Spawn Session' });

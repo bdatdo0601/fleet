@@ -8,6 +8,7 @@
   import type { MemoryEntry, MemoryRevision } from "../../lib/memory";
   import type { MemoryDetailResponse } from "../../lib/memoryModals";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
 
@@ -81,7 +82,7 @@
   async function handleSave(ev: SubmitEvent) {
     ev.preventDefault();
 
-    if (!entry) {
+    if (!entry || saving) {
       return;
     }
 
@@ -303,7 +304,12 @@
 
       <Field label="Body">
         {#snippet children(controlId)}
-          <textarea id={controlId} rows={8} bind:value={body}></textarea>
+          <textarea
+            id={controlId}
+            rows={8}
+            bind:value={body}
+            onkeydown={handleFormTextareaKeydown}
+          ></textarea>
         {/snippet}
       </Field>
 

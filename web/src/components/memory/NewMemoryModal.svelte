@@ -7,6 +7,7 @@
   import { api } from "../../lib/api";
   import type { MemoryEntry } from "../../lib/memory";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
 
   interface Props {
@@ -29,6 +30,10 @@
 
   async function handleSubmit(ev: SubmitEvent) {
     ev.preventDefault();
+
+    if (saving) {
+      return;
+    }
 
     if (!((scope.trim() && key.trim() ) && body.trim())) {
       appStore.toast("Scope, key, and body are required", "warn");
@@ -125,7 +130,13 @@
 
   <Field label="Body">
     {#snippet children(controlId)}
-      <textarea id={controlId} rows={7} placeholder="Memory body…" bind:value={body}></textarea>
+      <textarea
+        id={controlId}
+        rows={7}
+        placeholder="Memory body…"
+        bind:value={body}
+        onkeydown={handleFormTextareaKeydown}
+      ></textarea>
     {/snippet}
   </Field>
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
 
   interface Props {
@@ -187,6 +188,7 @@
         rows={3}
         placeholder="Describe what Jev/assistant should notify you about..."
         bind:value={description}
+        onkeydown={handleFormTextareaKeydown}
       ></textarea>
     {/snippet}
   </Field>

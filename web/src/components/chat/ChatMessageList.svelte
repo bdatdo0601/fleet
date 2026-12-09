@@ -148,7 +148,7 @@
 </script>
 
 <div
-  class={`relative flex-1 basis-0 min-h-0 flex flex-col${s.drawerOpen ? ' min-[1100px]:mr-[360px]' : ''}`}
+  class={`relative flex-1 basis-0 min-h-0 flex flex-col${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`}
 >
   <div
     bind:this={msgListEl}

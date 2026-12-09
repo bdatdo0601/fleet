@@ -14,6 +14,7 @@
   } from "../../../lib/chat/sessionsDrawerHelpers";
   import { canRemoteApproveAgent, formatAttentionStateBadge, formatSessionLatestText } from "../../../lib/inbox";
   import { appStore } from "../../../lib/stores/app.svelte";
+  import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
   import type { AgentSession } from "../../../lib/types";
   import { openAgentInspectModal } from "../../agents/AgentInspectModal.svelte";
   import CapErrorBanner from "../../agents/CapErrorBanner.svelte";
@@ -83,17 +84,6 @@
     return {};
   }
 
-  function handleComposerKeydown(ev: KeyboardEvent, submitFn: () => Promise<void>) {
-    if (!ev || ev.isComposing || ev.keyCode === 229) {
-      return;
-    }
-
-    if (ev.key === "Enter" && (ev.shiftKey || ev.ctrlKey || ev.metaKey) && !ev.altKey) {
-      ev.preventDefault();
-      void submitFn();
-    }
-  }
-
   const sid = $derived(ag.session_id);
   const isWait = $derived(ag.state === "waiting_permission" || ag.state === "waiting_question");
   const isClosed = $derived(!ag.live || ag.state === "closed" || ag.state === "exited");
@@ -127,9 +117,9 @@
 {#snippet attachBox(link: ResolvedSessionDeepLink)}
   {@const rex = link.rexTarget}
   <div class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0">
-    <div class="text-xs text-text-soft">{link.hint}</div>
+    <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words">{link.hint}</div>
     {#if rex}
-      <div class="font-mono text-xs mt-1">
+      <div class="font-mono text-xs mt-1 min-w-0 wrap-anywhere break-words">
         {hostPrefixForPlatform(link.platform)}: {rex.host || "-"}{rex.session
           ? ` · session: ${rex.session}`
           : ""}{rex.block ? ` · block: ${rex.block}` : ""}
@@ -174,17 +164,17 @@
 {/snippet}
 
 <article
-  class={`border rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[5px] min-w-0 ${isWait ? "border-warn" : "border-border-subtle"}`}
+  class={`border rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[5px] min-w-0 overflow-hidden ${isWait ? "border-warn" : "border-border-subtle"}`}
   data-session-id={sid}
 >
   <div class="flex items-center gap-[6px] min-w-0">
     <span class={sessionStatusDotClass(ag)}></span>
     <strong class="flex-1 min-w-0 font-semibold text-[13px] truncate">{ag.name || ag.title || sid}</strong>
-    <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" />
+    <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" className="flex-none" />
     <span class="flex-none text-[11px] text-text-soft">{sessionMetaAgeText(ag)}</span>
   </div>
 
-  <div class="text-xs text-text-soft font-mono">
+  <div class="text-xs text-text-soft font-mono min-w-0 max-w-full wrap-anywhere break-words">
     <span>{[ag.device, repoLabel, ag.git_diff_stat].filter(Boolean).join(" · ")}</span>
     {#if isWait}
       <span> · <Badge text={stBadge.label} variant={stBadge.variant} /></span>
@@ -192,7 +182,7 @@
   </div>
 
   {#if preview}
-    <div class="text-text line-clamp-2 break-words text-xs">{preview}</div>
+    <div class="text-text line-clamp-2 min-w-0 max-w-full wrap-anywhere break-words text-xs">{preview}</div>
   {/if}
 
   <div class="flex flex-wrap items-center gap-[5px] max-[768px]:[&_.btn]:min-h-[38px]">
@@ -223,7 +213,7 @@
       {#each qOpts as opt, idx}
         <button
           type="button"
-          class="btn btn-sm btn-primary"
+          class="btn btn-sm btn-primary max-w-full whitespace-normal text-left wrap-anywhere"
           disabled={respondBusy}
           onclick={(ev) => {
             ev.stopPropagation();
@@ -321,7 +311,7 @@
             onSetDraft(ta.value);
             resizeReplyTextarea(ta);
           }}
-          onkeydown={(ev) => handleComposerKeydown(ev, onSubmitQuestionAnswer)}
+          onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void onSubmitQuestionAnswer())}
         ></textarea>
         <div class="flex items-center justify-between gap-2 min-w-0">
           <button
@@ -358,7 +348,7 @@
             onSetDraft(ta.value);
             resizeReplyTextarea(ta);
           }}
-          onkeydown={(ev) => handleComposerKeydown(ev, onSubmitFollowUp)}
+          onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void onSubmitFollowUp())}
         ></textarea>
         <div class="flex items-center justify-between gap-2 min-w-0">
           {#if fuHint.modeLabel}

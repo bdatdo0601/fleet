@@ -6,10 +6,12 @@
     clonePlain,
     findDuplicateTitleID,
     formatA2UIActionPrompt,
+    getComponentKind,
     indexA2UIComponents,
     normalizeKeyValueItems,
     resolveA2UIPointer,
     resolveA2UIValue,
+    resolveBindingPath,
     scalarText,
     setA2UIPointer,
   } from "../../lib/chat/a2ui";
@@ -164,6 +166,61 @@
     }
   }
 
+  function actionReferencesField(action: A2UIComponent["action"], fieldPath: string) {
+    const actObj = isObjectLike(action) ? readJsonObject(toJsonValue(action)) : null;
+
+    if (!actObj) {
+      return false;
+    }
+
+    const evtObj = getObjectProp(actObj, "event");
+    const ctxObj = getObjectProp(evtObj, "context") ?? getObjectProp(actObj, "context");
+
+    if (!ctxObj) {
+      return false;
+    }
+
+    return Object.values(ctxObj).some((val) => resolveBindingPath(val) === fieldPath);
+  }
+
+  function findSubmitButtonForField(fieldPath: string | null) {
+    const buttons: { id: string; comp: A2UIComponent }[] = [];
+
+    for (const [id, comp] of byID.entries()) {
+      if (getComponentKind(comp) === "Button") {
+        buttons.push({ id, comp });
+      }
+    }
+
+    if (buttons.length === 0) {
+      return null;
+    }
+
+    if (fieldPath) {
+      const bound = buttons.filter((b) => actionReferencesField(b.comp.action, fieldPath));
+
+      if (bound.length > 0) {
+        return bound.find((b) => String(b.comp.variant || "").toLowerCase() === "primary") || bound[0];
+      }
+    }
+
+    const primaries = buttons.filter((b) => String(b.comp.variant || "").toLowerCase() === "primary");
+
+    if (primaries.length === 1) {
+      return primaries[0];
+    }
+
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  function submitField(fieldPath: string | null, itemScope: JsonValue | undefined) {
+    const target = findSubmitButtonForField(fieldPath);
+
+    if (target) {
+      triggerButton(target.id, target.comp, itemScope);
+    }
+  }
+
   function openA2UIModal(comp: A2UIComponent, itemScope: JsonValue | undefined) {
     const model = getDataModel();
 
@@ -199,6 +256,7 @@
     },
     onTriggerButton: triggerButton,
     onOpenModal: openA2UIModal,
+    onSubmitField: submitField,
     onAction,
   });
 </script>

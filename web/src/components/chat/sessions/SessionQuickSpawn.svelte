@@ -22,6 +22,7 @@
   import type { StorageLike } from "../../../lib/chat/topics";
   import { readErrorMessage } from "../../../lib/decode";
   import { appStore } from "../../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../../lib/textareaSubmit";
   import type { AgentSession } from "../../../lib/types";
   import CapErrorBanner from "../../agents/CapErrorBanner.svelte";
   import Field from "../../Field.svelte";
@@ -427,6 +428,7 @@
             bind:value={promptValue}
             placeholder="Optional prompt (blank = interactive session)…"
             aria-label="Initial prompt"
+            onkeydown={handleFormTextareaKeydown}
           ></textarea>
         </div>
 

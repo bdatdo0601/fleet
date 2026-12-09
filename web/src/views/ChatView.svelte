@@ -27,11 +27,15 @@
   import * as topicActions from '../lib/chat/topicActions';
   import {
     type ChatDrawerTab,
+    clampChatDrawerWidth,
+    loadChatDrawerWidth,
     saveChatDrawerOpen,
     saveChatDrawerTab,
+    saveChatDrawerWidth,
     type TopicRecord,
   } from '../lib/chat/topics';
   import { saveDetailVisibility } from '../lib/chat/work';
+  import { getNumberProp, isJsonObject, isNumber, toJsonValue } from '../lib/decode';
   import { openInboxModal } from '../lib/openInboxModal';
   import { appStore } from '../lib/stores/app.svelte';
   import type { AgentSession, NavContext } from '../lib/types';
@@ -51,6 +55,7 @@
   let schedulesBadge = $state<SchedulesBadgeState | undefined>(undefined);
   let sessionsListCache = $state<AgentSession[] | null>(null);
   let replyTarget = $state<ReplyTarget | null>(null);
+  let drawerWidth = $state(loadChatDrawerWidth());
 
   let msgListEl = $state<HTMLDivElement | null>(null);
   let msgListRef = $state<ChatMessageList | null>(null);
@@ -121,6 +126,25 @@
   const lastTopicsNeeds = $derived(
     drawerTopics.some((t) => (t.status === 'ongoing' || !t.status) && t.attention_state === 'needs_user')
   );
+
+  const effectiveSchedulesBadge = $derived.by<SchedulesBadgeState>(() => {
+    if (schedulesBadge !== undefined) {
+      return schedulesBadge;
+    }
+
+    const asstVal = toJsonValue(appStore.overview?.assistant);
+    const asstObj = isJsonObject(asstVal) ? asstVal : null;
+
+    if (!asstObj) {
+      return { count: 0 };
+    }
+
+    const fallback = isNumber(asstObj.active_schedules)
+      ? asstObj.active_schedules
+      : getNumberProp(asstObj, 'enabled_timers');
+
+    return { count: Math.max(0, Number(fallback || 0)) };
+  });
 
   const doNavigate = (hash: string) => (ctx?.navigate ? ctx.navigate(hash) : appStore.navigate(hash));
   const doRefresh = () => void (ctx?.refresh ? ctx.refresh() : appStore.refresh());
@@ -282,7 +306,10 @@
       onOpenInbox: () => openInboxModal(ctx),
       onToggleDrawer: () => drawerRef?.toggle(),
       onToggleDrawerTab: toggleDrawerTabShortcut,
-      onResize: () => routeCtrl.syncViewport(false),
+      onResize: () => {
+        routeCtrl.syncViewport(false);
+        drawerWidth = clampChatDrawerWidth(drawerWidth, window.innerWidth);
+      },
       onUserActive: emitReceipts,
     });
   });
@@ -293,9 +320,13 @@
 {#if s.loadError}
   <div class={ALERT_DANGER_CLS}>Unable to load assistant: {s.loadError}</div>
 {:else}
-  <div class="relative flex flex-col flex-1 basis-0 min-h-0 w-full h-full bg-bg overflow-clip" data-drawer-open={s.drawerOpen ? '' : undefined}>
+  <div
+    class="relative flex flex-col flex-1 basis-0 min-h-0 w-full h-full bg-bg overflow-clip"
+    data-drawer-open={s.drawerOpen ? '' : undefined}
+    style={`--chat-drawer-w: ${drawerWidth}px;`}
+  >
     <ChatTopbar
-      viewState={s} {drawerSummary} schedulesBadgeCount={schedulesBadge?.count}
+      viewState={s} {drawerSummary} schedulesBadgeCount={effectiveSchedulesBadge.count}
       {sandboxEnabled} {isEventsFeed} {activeTopicObj}
       bind:moreWrapEl bind:moreBtnEl
       onOpenMenu={() => ctx?.openMenu?.()}
@@ -303,7 +334,6 @@
       onNewChannel={() => chatActions.openNewChannelModalAction(doNavigate)}
       onOpenInbox={() => openInboxModal(ctx)}
       onToggleDrawer={handleToggleDrawer}
-      onToggleJobs={() => toggleDrawerTabShortcut('jobs')}
       onOpenWorkspace={() => chatActions.openWorkspaceModalAction(s, actionCb)}
       onResetChannel={() => void chatActions.resetChannelAction(s, actionCb)}
       onBeforeOpenMoreMenu={() => composerRef?.closeActionsMenu()}
@@ -399,11 +429,11 @@
     </button>
 
     <ChatTopicsDrawer
-      bind:this={drawerRef} bind:open={s.drawerOpen} bind:activeTab={s.drawerTab}
+      bind:this={drawerRef} bind:open={s.drawerOpen} bind:activeTab={s.drawerTab} bind:width={drawerWidth}
       channel={s.activeChannel} topics={drawerTopics}
       writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
       focusedTopicId={s.focusedTopicID}
-      {sessionsBadge} {schedulesBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
+      {sessionsBadge} schedulesBadge={effectiveSchedulesBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
       onFocusTopic={handleDrawerFocusTopic}
       onCreateTopic={() => chatActions.openCreateTopicModalAction(s, actionCb)}
       onToggleStatus={(t, nextStatus) => void chatActions.patchTopicAction(s, actionCb, t.id, { status: nextStatus }, t.channel_id)}
@@ -418,6 +448,7 @@
       onToneChange={() => { s.toneRevision += 1; }}
       onTabChange={(tab) => saveChatDrawerTab(tab)}
       onOpenChange={(isOpen) => saveChatDrawerOpen(isOpen)}
+      onWidthCommit={(w) => saveChatDrawerWidth(w)}
       onToggleSpawnSession={() => sessionsRef?.onToggleSpawn()}
       onRefreshSessions={() => sessionsRef?.onRefresh()}
       onOpenCreateSchedule={() => schedulesRef?.onOpenCreate()}

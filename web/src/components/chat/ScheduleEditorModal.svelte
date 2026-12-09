@@ -43,6 +43,7 @@
     describeCronExpr,
   } from "../../lib/chat/schedules";
   import { readErrorMessage } from "../../lib/decode";
+  import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
   import ScheduleRecurrenceFields from "./schedules/ScheduleRecurrenceFields.svelte";
   import {
@@ -123,6 +124,10 @@
   }
 
   async function handleSave() {
+    if (saving) {
+      return;
+    }
+
     const cleanName = name.trim();
     const cleanPrompt = prompt.trim();
 
@@ -241,6 +246,7 @@
         rows={4}
         bind:value={prompt}
         placeholder="Instructions for the assistant when this job fires..."
+        onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void handleSave())}
       ></textarea>
     {/snippet}
   </Field>

@@ -346,7 +346,7 @@
   />
 {/snippet}
 
-<div class={active ? "flex-1 basis-0 min-h-0 flex flex-col" : "hidden"}>
+<div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
   <div class="px-3 py-2 border-b border-border flex flex-col gap-[6px]">
     <input
       type="search"
@@ -369,7 +369,7 @@
     />
   </div>
 
-  <div class="flex-1 basis-0 overflow-y-auto px-3 pt-[10px] pb-[18px] flex flex-col gap-2">
+  <div class="flex-1 basis-0 min-w-0 overflow-y-auto overflow-x-hidden px-3 pt-[10px] pb-[18px] flex flex-col gap-2">
     {#if loadError}
       <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
     {/if}

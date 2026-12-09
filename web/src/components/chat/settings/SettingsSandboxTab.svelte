@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { SettingsFormState } from "../../../lib/chat/settings";
+  import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
   import Badge from "../../Badge.svelte";
   import Field from "../../Field.svelte";
   import { openAssistantPermissionsModal } from "../ChatPermissionsModal.svelte";
@@ -10,9 +11,10 @@
     form: SettingsFormState;
     haPathsTextareaEl: HTMLTextAreaElement | null;
     onSaved?: () => Promise<void> | void;
+    onSubmit?: () => void;
   }
 
-  let { active, form = $bindable(), haPathsTextareaEl = $bindable(), onSaved }: Props = $props();
+  let { active, form = $bindable(), haPathsTextareaEl = $bindable(), onSaved, onSubmit }: Props = $props();
 </script>
 
 <div class={`flex flex-col gap-3 min-w-0${active ? "" : " hidden"}`}>
@@ -116,6 +118,11 @@
             class="font-mono text-xs"
             placeholder={`[{"name":"dotfiles","path":"~/.config","mode":"read_write"},{"name":"logs","path":"~/.fleet","mode":"read_only","include":["*.log"]}]`}
             bind:value={form.haPathsJson}
+            onkeydown={(ev) => {
+              if (onSubmit) {
+                handleTextareaSubmitKeydown(ev, onSubmit);
+              }
+            }}
           ></textarea>
         {/snippet}
       </Field>

@@ -183,19 +183,19 @@
         {@const agBusy = Boolean(busyMap[`ag:${ag.session_id}`])}
 
         <article
-          class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 border-l-[3.5px] ${
+          class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 overflow-hidden border-l-[3.5px] ${
             isWaiting ? "border-l-warn" : "border-l-secondary"
           }`}
         >
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
+          <div class="flex flex-wrap items-baseline justify-between gap-2 min-w-0">
+            <div class="inline-flex flex-wrap items-center gap-2 min-w-0 max-w-full">
               <Badge text={stBadge.label} variant={stBadge.variant} />
-              <strong>{ag.name || ag.title || ag.session_id}</strong>
+              <strong class="min-w-0 wrap-anywhere break-words">{ag.name || ag.title || ag.session_id}</strong>
             </div>
-            <span class="text-xs text-text-soft">{metaParts.join(" · ")}</span>
+            <span class="text-xs text-text-soft min-w-0 wrap-anywhere break-words">{metaParts.join(" · ")}</span>
           </div>
           {#if latestText}
-            <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+            <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words line-clamp-4">
               {latestText}
             </div>
           {/if}

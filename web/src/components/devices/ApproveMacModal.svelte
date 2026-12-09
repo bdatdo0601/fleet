@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Badge from "../Badge.svelte";
   import CopyButton from "../CopyButton.svelte";
   import Field from "../Field.svelte";
@@ -83,6 +84,11 @@
 
   async function handleSubmit(ev: SubmitEvent) {
     ev.preventDefault();
+
+    if (submitting) {
+      return;
+    }
+
     let dec = decoded;
 
     if (!dec) {
@@ -156,6 +162,7 @@
           placeholder={"-----BEGIN FLEET JOIN REQUEST-----\n...\n-----END FLEET JOIN REQUEST-----"}
           bind:value={block}
           oninput={onBlockInput}
+          onkeydown={handleFormTextareaKeydown}
         ></textarea>
         <div class="text-[12px] text-text-soft break-words">
           {#if decoded}

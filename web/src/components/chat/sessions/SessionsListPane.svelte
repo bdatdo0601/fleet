@@ -188,7 +188,7 @@
 
 <div
   bind:this={listEl}
-  class="flex-1 basis-0 min-h-0 overflow-y-auto [overflow-anchor:none] px-3 pt-[10px] pb-[18px] flex flex-col gap-2"
+  class="flex-1 basis-0 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden [overflow-anchor:none] px-3 pt-[10px] pb-[18px] flex flex-col gap-2"
   onfocusout={onListFocusOut}
 >
   {#if loading && !loadedOnce}

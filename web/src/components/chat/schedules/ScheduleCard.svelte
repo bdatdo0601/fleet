@@ -84,7 +84,7 @@
 </script>
 
 <article
-  class={`border border-border-subtle rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[6px] transition-[border-color,background-color] duration-140${item.enabled ? "" : " opacity-78"}`}
+  class={`border border-border-subtle rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[6px] min-w-0 overflow-hidden transition-[border-color,background-color] duration-140${item.enabled ? "" : " opacity-78"}`}
 >
   <div class="flex items-center gap-[6px] min-w-0">
     <span class={scheduleDotClass(item)}></span>
@@ -166,7 +166,7 @@
   {#if item.description}
     <button
       type="button"
-      class={`${isExpanded ? "block" : "line-clamp-2"} border-0 px-[6px] py-1 rounded-[6px] bg-surface-alt text-text-muted [font:inherit] text-xs leading-[1.4] text-left cursor-pointer w-full`}
+      class={`${isExpanded ? "block" : "line-clamp-2"} border-0 px-[6px] py-1 rounded-[6px] bg-surface-alt text-text-muted [font:inherit] text-xs leading-[1.4] text-left cursor-pointer w-full min-w-0 wrap-anywhere break-words`}
       title={isExpanded ? "Click to collapse" : "Click to expand full prompt"}
       onclick={onTogglePrompt}
     >

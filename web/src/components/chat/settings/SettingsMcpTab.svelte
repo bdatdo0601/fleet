@@ -7,6 +7,7 @@
     type MCPServerStatus,
     type SettingsFormState,
   } from "../../../lib/chat/settings";
+  import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
   import Badge from "../../Badge.svelte";
   import Field from "../../Field.svelte";
   import {
@@ -29,6 +30,7 @@
     extraVaultsTextareaEl: HTMLTextAreaElement | null;
     credsTextareaEl: HTMLTextAreaElement | null;
     onReloadMCPStatus: () => Promise<void>;
+    onSubmit?: () => void;
   }
 
   let {
@@ -45,6 +47,7 @@
     extraVaultsTextareaEl = $bindable(),
     credsTextareaEl = $bindable(),
     onReloadMCPStatus,
+    onSubmit,
   }: Props = $props();
 
   let mcpPopupUrls = $state<Record<string, string>>({});
@@ -180,6 +183,11 @@
               rows="5"
               class="font-mono text-xs"
               bind:value={form.mcpServersJson}
+              onkeydown={(ev) => {
+                if (onSubmit) {
+                  handleTextareaSubmitKeydown(ev, onSubmit);
+                }
+              }}
             ></textarea>
           {/snippet}
         </Field>
@@ -205,6 +213,11 @@
             class="font-mono text-xs"
             placeholder={`[{"name":"personal","path":"~/personal-vault","exposure":"assistant_only","read_only":false,"auto_write_dirs":["Inbox"]}]`}
             bind:value={form.extraVaultsJson}
+            onkeydown={(ev) => {
+              if (onSubmit) {
+                handleTextareaSubmitKeydown(ev, onSubmit);
+              }
+            }}
           ></textarea>
         {/snippet}
       </Field>
@@ -226,6 +239,11 @@
             class="font-mono text-xs"
             placeholder={`[{"alias":"linear","op_ref":"op://Fleet-Agent/Linear/token","allowed_hosts":["api.linear.app"],"require_approval":true}]`}
             bind:value={form.credentialsJson}
+            onkeydown={(ev) => {
+              if (onSubmit) {
+                handleTextareaSubmitKeydown(ev, onSubmit);
+              }
+            }}
           ></textarea>
         {/snippet}
       </Field>
