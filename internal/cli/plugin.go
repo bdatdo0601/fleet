@@ -222,6 +222,11 @@ func runPluginOnboard(
 	}
 	cio.info(fmt.Sprintf("onboarded op://%s/%s (written=%d preserved=%d generated=%d aws=%d)",
 		sum.Vault, sum.Item, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
+	if inst.Dir != "" && (strings.TrimSpace(vault) != "" || strings.TrimSpace(item) != "") {
+		if uErr := plugins.UpdateManifestSecretsTarget(stateDir, inst.Manifest.Name, vault, item); uErr != nil {
+			return fmt.Errorf("persist secrets target override: %w", uErr)
+		}
+	}
 	return nil
 }
 
