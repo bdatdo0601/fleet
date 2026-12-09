@@ -1,3 +1,4 @@
+import { api, fetchPathsCatalog } from './api';
 import type { BadgeVariant } from './types';
 
 export type MemoryTab = 'entries' | 'proposals' | 'context' | 'history' | 'curator';
@@ -207,4 +208,114 @@ export function curatorStateBadge(st?: CuratorStatus | null) {
   }
 
   return { label: 'Not configured', variant: 'neutral' } satisfies CuratorStateBadge;
+}
+
+export async function fetchMemoryScopes(signal?: AbortSignal) {
+  const [res, cat] = await Promise.all([
+    api<{ scopes?: string[] }>('GET', '/v1/memory/scopes', undefined, { signal }),
+    fetchPathsCatalog('', { signal }),
+  ]);
+
+  return mergeMemoryScopes(res.scopes || [], cat.repos);
+}
+
+export async function fetchMemoryEntries(filter: MemoryEntryFilter, signal?: AbortSignal) {
+  const qs = buildMemoryQuery(filter);
+
+  const res = await api<{ memories?: MemoryEntry[] }>('GET', `/v1/memory?${qs}`, undefined, {
+    signal,
+  });
+
+  return res.memories || [];
+}
+
+export async function fetchMemoryProposals(
+  propViewMode: 'board' | 'list',
+  propStatus: string,
+  signal?: AbortSignal
+) {
+  const isBoard = propViewMode !== 'list';
+
+  const qs = isBoard
+    ? '?limit=200'
+    : propStatus
+      ? `?status=${encodeURIComponent(propStatus)}&limit=200`
+      : '?limit=200';
+
+  const res = await api<{ proposals?: MemoryProposal[] }>(
+    'GET',
+    `/v1/memory/proposals${qs}`,
+    undefined,
+    { signal }
+  );
+
+  return res.proposals || [];
+}
+
+export interface PersistedMemState {
+  tab: MemoryTab;
+  propViewMode: 'board' | 'list';
+  q: string;
+  scope: string;
+  kind: string;
+  tier: string;
+  status: string;
+  limit: number;
+  propStatus: string;
+  selectedProps: Array<string | number>;
+  ctxRepo: string;
+  ctxDevice: string;
+  curatorReports: CuratorReport[] | null;
+}
+
+const savedPropView =
+  typeof localStorage !== 'undefined' && localStorage.getItem('fleet_proposals_view') === 'list'
+    ? 'list'
+    : 'board';
+
+export const persistedMem: PersistedMemState = {
+  tab: 'entries',
+  propViewMode: savedPropView,
+  q: '',
+  scope: '',
+  kind: '',
+  tier: '',
+  status: 'active',
+  limit: 50,
+  propStatus: 'pending',
+  selectedProps: [],
+  ctxRepo: '',
+  ctxDevice: '',
+  curatorReports: null,
+};
+
+export function fetchMemoryContext(repo: string, device: string, signal?: AbortSignal) {
+  const q = new URLSearchParams();
+
+  if (repo) {
+    q.set('repo', repo);
+  }
+
+  if (device) {
+    q.set('device', device);
+  }
+
+  return api<MemoryContextResponse>('GET', `/v1/memory/context?${q.toString()}`, undefined, {
+    signal,
+  });
+}
+
+export async function fetchMemoryHistory(signal?: AbortSignal) {
+  const res = await api<{ revisions?: MemoryRevision[] }>(
+    'GET',
+    '/v1/memory/history?limit=100',
+    undefined,
+    { signal }
+  );
+
+  return res.revisions || [];
+}
+
+export function fetchCuratorStatus(signal?: AbortSignal) {
+  return api<CuratorStatus>('GET', '/v1/memory/curator', undefined, { signal });
 }

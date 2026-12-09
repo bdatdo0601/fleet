@@ -1,7 +1,7 @@
 import AgentFollowUpModal from '../components/agents/AgentFollowUpModal.svelte';
 import AgentInspectModal from '../components/agents/AgentInspectModal.svelte';
 import AgentSpawnModal from '../components/agents/AgentSpawnModal.svelte';
-import type { FollowUpResponse, SpawnSessionResponse } from './agents';
+import type { AgentStateChip, FollowUpResponse, SpawnSessionResponse } from './agents';
 import { api, fetchPathsCatalog } from './api';
 import { isString } from './decode';
 import { appStore } from './stores/app.svelte';
@@ -125,4 +125,132 @@ export async function openSpawnSessionModal(
   } catch (err) {
     appStore.toast(err instanceof Error ? err.message : 'Failed to load spawn options', 'error');
   }
+}
+
+export type AgentsTab = 'sessions' | 'nodes' | 'paths' | 'routing';
+
+export interface PersistedAgentsFilter {
+  tab: AgentsTab;
+  viewMode: 'board' | 'list';
+  showStale: boolean;
+  stateChip: AgentStateChip;
+  device: string;
+  harness: string;
+  repo: string;
+  query: string;
+}
+
+const savedAgentView =
+  typeof localStorage !== 'undefined' && localStorage.getItem('fleet_agents_view') === 'list'
+    ? 'list'
+    : 'board';
+
+export const persistedAgentFilter: PersistedAgentsFilter = {
+  tab: 'sessions',
+  viewMode: savedAgentView,
+  showStale: false,
+  stateChip: 'live',
+  device: '',
+  harness: '',
+  repo: '',
+  query: '',
+};
+
+export interface AgentSessionsSSEOpts {
+  getTab: () => AgentsTab;
+  getSessions: () => AgentSession[];
+  setSessions: (next: AgentSession[]) => void;
+}
+
+export function subscribeAgentSessionsSSE(opts: AgentSessionsSSEOpts) {
+  if (typeof window === 'undefined') {
+    return () => undefined;
+  }
+
+  let sseTimer: ReturnType<typeof setTimeout> | null = null;
+  let reloadSeq = 0;
+  let needReload = false;
+
+  const applySessionProgressUpdate = (updated: AgentSession | undefined) => {
+    if (!updated?.session_id) {
+      return false;
+    }
+
+    const current = opts.getSessions();
+    const idx = current.findIndex((s) => s.session_id === updated.session_id);
+
+    if (idx < 0) {
+      return false;
+    }
+
+    const copy = current.slice();
+    copy[idx] = { ...copy[idx], ...updated };
+    opts.setSessions(copy);
+
+    return true;
+  };
+
+  const refreshSessionsAndDraw = async () => {
+    if (!needReload) {
+      return;
+    }
+
+    needReload = false;
+    const seq = ++reloadSeq;
+
+    try {
+      const res = await api<{ sessions?: AgentSession[] }>(
+        'GET',
+        '/v1/sessions?include_closed=true'
+      );
+
+      if (seq === reloadSeq) {
+        opts.setSessions(res.sessions || []);
+      }
+    } catch {
+      return;
+    }
+  };
+
+  const onSSE = (ev: Event) => {
+    if (!(ev instanceof CustomEvent)) {
+      return;
+    }
+
+    // WARNING: fleet-sse dispatches CustomEvent with { type, payload } detail from appStore.dispatchSSE.
+    const customEv = ev as CustomEvent<{ type?: string; payload?: { data?: AgentSession } }>;
+    const t = customEv.detail.type || '';
+
+    if (t !== 'session_progress' && t !== 'attention_updated') {
+      return;
+    }
+
+    if (opts.getTab() !== 'sessions' || appStore.modalOpen || appStore.editing) {
+      return;
+    }
+
+    if (t !== 'session_progress' || !applySessionProgressUpdate(customEv.detail.payload?.data)) {
+      needReload = true;
+    }
+
+    if (sseTimer) {
+      clearTimeout(sseTimer);
+    }
+
+    sseTimer = setTimeout(() => {
+      sseTimer = null;
+      void refreshSessionsAndDraw();
+    }, 350);
+  };
+
+  window.addEventListener('fleet-sse', onSSE);
+
+  return () => {
+    window.removeEventListener('fleet-sse', onSSE);
+
+    if (sseTimer) {
+      clearTimeout(sseTimer);
+      sseTimer = null;
+    }
+  };
 }

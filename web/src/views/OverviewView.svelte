@@ -6,6 +6,7 @@
     type UsageMetrics,
     type UsageWindow,
   } from "../components/UsageCard.svelte";
+  import Card from "../components/ui/Card.svelte";
   import {
     buildOverviewAlerts,
     type ExtendedOverviewData,
@@ -381,7 +382,7 @@
   </Section>
 
   {#snippet recentCard()}
-    <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+    <Card as="article">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <h3 class="m-0 text-[14px] font-semibold text-text">Recent Sessions</h3>
         <a href="#agents" class="text-[12px]">Open Sessions</a>
@@ -393,7 +394,7 @@
           {@const snippet = getSessionSnippet(s)}
           <button
             type="button"
-            class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0 w-full text-left cursor-pointer"
+            class="px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0 w-full text-left cursor-pointer hover:border-border-strong transition-colors"
             onclick={() => inspectAgent(s.session_id)}
           >
             <div class="flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-text-soft mb-1.5">
@@ -410,7 +411,7 @@
           </button>
         {/each}
       {/if}
-    </article>
+    </Card>
   {/snippet}
 
   <Section title="Live Activity">
@@ -422,7 +423,7 @@
 
     {#if waiting.length > 0}
       <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
-        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+        <Card as="article">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <h3 class="m-0 text-[14px] font-semibold text-text">Waiting Agents</h3>
             <a href="#agents/waiting" class="text-[12px]">Open board</a>
@@ -454,7 +455,7 @@
               </div>
             </div>
           {/each}
-        </article>
+        </Card>
         {@render recentCard()}
       </div>
     {:else}

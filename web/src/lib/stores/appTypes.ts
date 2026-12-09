@@ -1,0 +1,394 @@
+import { type Component, mount, unmount } from 'svelte';
+import type { ModalOptions } from '../types';
+
+export const SSE_EVENT_TYPES = [
+  'ready',
+  'run_start',
+  'run_cancelled',
+  'tool_start',
+  'tool_done',
+  'reasoning_delta',
+  'turn_round',
+  'delta',
+  'message',
+  'message_created',
+  'message_updated',
+  'messages_updated',
+  'message_done',
+  'topics_updated',
+  'approval',
+  'approval_decided',
+  'code_approval_wait',
+  'channel_reset',
+  'channels_updated',
+  'config_updated',
+  'location_updated',
+  'grant_updated',
+  'timers_updated',
+  'notify_jobs_updated',
+  'digest_updated',
+  'outbox',
+  'event_routed',
+  'attention_updated',
+  'session_progress',
+  'watch_created',
+  'run_silent',
+  'error',
+] as const;
+
+export type ThemeMode = 'auto' | 'light' | 'dark';
+
+export type ToastKind = 'info' | 'ok' | 'warn' | 'error';
+
+export type SseStatus = 'disconnected' | 'connecting' | 'live' | 'reconnecting';
+
+export interface ToastItem {
+  id: number;
+  message: string;
+  kind: ToastKind;
+}
+
+export interface ModalDescriptor {
+  title: string;
+  mountBody?: (target: HTMLElement) => () => void;
+  confirmMessage?: string;
+  confirmLabel?: string;
+  confirmDanger?: boolean;
+  onConfirmResolve?: (accepted: boolean) => void;
+  wide?: boolean;
+  fullscreen?: boolean;
+  onClose?: () => void;
+}
+
+export interface NavItem {
+  id: string;
+  label: string;
+  href: string;
+  adminOnly: boolean;
+  icon: string[];
+}
+
+export const NAV_ITEMS: NavItem[] = [
+  {
+    id: 'chat',
+    label: 'Chat',
+    href: '#chat',
+    adminOnly: true,
+    icon: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
+  },
+  {
+    id: 'inbox',
+    label: 'Inbox',
+    href: '#inbox',
+    adminOnly: true,
+    icon: [
+      'M22 12h-6l-2 3h-4l-2-3H2',
+      'M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
+    ],
+  },
+  {
+    id: 'overview',
+    label: 'Overview',
+    href: '#overview',
+    adminOnly: false,
+    icon: ['M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1V9.5z'],
+  },
+  {
+    id: 'skills',
+    label: 'Skills',
+    href: '#skills',
+    adminOnly: true,
+    icon: [
+      'M4 19.5A2.5 2.5 0 0 1 6.5 17H20',
+      'M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z',
+    ],
+  },
+  {
+    id: 'agents',
+    label: 'Agents',
+    href: '#agents',
+    adminOnly: false,
+    icon: [
+      'M12 2a3 3 0 0 0-3 3v1H7a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3V9a3 3 0 0 0-3-3h-2V5a3 3 0 0 0-3-3z',
+      'M9 13h.01M15 13h.01',
+    ],
+  },
+  {
+    id: 'memory',
+    label: 'Memory',
+    href: '#memory',
+    adminOnly: false,
+    icon: [
+      'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6z',
+      'M8 9h8M8 13h6M8 17h4',
+    ],
+  },
+  {
+    id: 'devices',
+    label: 'Devices',
+    href: '#devices',
+    adminOnly: true,
+    icon: ['M4 5h16v10H4z', 'M8 19h8M12 15v4'],
+  },
+  {
+    id: 'slacker',
+    label: 'Slacker',
+    href: '#slacker',
+    adminOnly: true,
+    icon: ['M4 9h16M4 15h16M9 4v16M15 4v16'],
+  },
+  {
+    id: 'system',
+    label: 'System',
+    href: '#system',
+    adminOnly: true,
+    icon: [
+      'M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1',
+      'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z',
+    ],
+  },
+];
+
+const ADMIN_ROUTES = new Set(['devices', 'system', 'slacker', 'chat', 'inbox', 'skills']);
+
+export interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+export function isAdminOnlyRoute(section: string) {
+  return ADMIN_ROUTES.has(section);
+}
+
+export function parseHash() {
+  if (typeof window === 'undefined') {
+    return { section: '', sub: '' };
+  }
+
+  const raw = (window.location.hash || '').replace(/^#/, '');
+
+  if (!raw) {
+    return { section: '', sub: '' };
+  }
+
+  const slashIdx = raw.indexOf('/');
+
+  if (slashIdx < 0) {
+    return { section: raw, sub: '' };
+  }
+
+  return { section: raw.slice(0, slashIdx), sub: raw.slice(slashIdx + 1) };
+}
+
+export function isBeforeInstallPromptEvent(ev: Event): ev is BeforeInstallPromptEvent {
+  return 'prompt' in ev && typeof ev.prompt === 'function';
+}
+
+export function hasSetAppBadge(
+  nav: Navigator
+): nav is Navigator & { setAppBadge: (count: number) => Promise<void> } {
+  return 'setAppBadge' in nav && typeof nav.setAppBadge === 'function';
+}
+
+export function hasClearAppBadge(
+  nav: Navigator
+): nav is Navigator & { clearAppBadge: () => Promise<void> } {
+  return 'clearAppBadge' in nav && typeof nav.clearAppBadge === 'function';
+}
+
+export function getDarkMediaQuery() {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)');
+  } catch {
+    return null;
+  }
+}
+
+export function focusElementIfConnected(el: HTMLElement | null) {
+  if (el?.isConnected) {
+    el.focus();
+  }
+}
+
+export function resolveSavedThemeState() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return null;
+  }
+
+  const saved = localStorage.getItem('fleet_theme');
+  const mode: ThemeMode = saved === 'light' || saved === 'dark' ? saved : 'auto';
+  const sysDark = Boolean(getDarkMediaQuery()?.matches);
+
+  const resolved: 'light' | 'dark' =
+    mode === 'light' || mode === 'dark' ? mode : sysDark ? 'dark' : 'light';
+
+  document.documentElement.setAttribute('data-theme', resolved);
+  window.dispatchEvent(new CustomEvent('fleet-theme-change'));
+
+  return { mode, resolved };
+}
+
+export function cycleSavedThemePreference() {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+
+  const saved = localStorage.getItem('fleet_theme');
+  let next: ThemeMode;
+
+  if (saved === 'dark') {
+    next = 'light';
+  } else if (saved === 'light') {
+    next = 'auto';
+  } else {
+    const sysDark = Boolean(getDarkMediaQuery()?.matches);
+    next = sysDark ? 'light' : 'dark';
+  }
+
+  if (next === 'auto') {
+    localStorage.removeItem('fleet_theme');
+  } else {
+    localStorage.setItem('fleet_theme', next);
+  }
+
+  return true;
+}
+
+export function createComponentModalDescriptor<TProps extends Record<never, never>>(
+  title: string,
+  component: Component<TProps>,
+  props?: TProps,
+  opts: ModalOptions = {}
+) {
+  return {
+    title,
+    mountBody: (target: HTMLElement) => {
+      const instance = mount(component, {
+        target,
+        // WARNING: TProps matches component's own props parameter from openModal call site.
+        props: (props ?? {}) as TProps,
+      });
+
+      return () => {
+        void unmount(instance);
+      };
+    },
+    wide: Boolean(opts.wide),
+    fullscreen: Boolean(opts.fullscreen),
+    onClose: opts.onClose,
+  } satisfies ModalDescriptor;
+}
+
+export function createConfirmModalEntry(
+  title: string,
+  message: string,
+  confirmLabel: string,
+  danger: boolean
+) {
+  let resolveFn: (accepted: boolean) => void = () => undefined;
+
+  const promise = new Promise<boolean>((resolve) => {
+    let settled = false;
+
+    resolveFn = (accepted: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(accepted);
+      }
+    };
+  });
+
+  const descriptor: ModalDescriptor = {
+    title,
+    confirmMessage: message,
+    confirmLabel,
+    confirmDanger: danger,
+    onConfirmResolve: resolveFn,
+  };
+
+  return { descriptor, promise };
+}
+
+export function resolveRouteTransition(isAdmin: boolean) {
+  let { section, sub } = parseHash();
+
+  if (!section) {
+    section = isAdmin ? 'chat' : 'overview';
+  }
+
+  let deniedAdmin = false;
+
+  if (isAdminOnlyRoute(section) && !isAdmin) {
+    deniedAdmin = true;
+    section = 'overview';
+    sub = '';
+
+    if (typeof window !== 'undefined') {
+      window.location.hash = '#overview';
+    }
+  }
+
+  return { section, sub, deniedAdmin };
+}
+
+export function syncDocumentChatState(isChat: boolean) {
+  if (typeof document === 'undefined') {
+    return false;
+  }
+
+  document.documentElement.classList.toggle('view-chat', isChat);
+
+  if (!isChat) {
+    document.documentElement.classList.remove('kb-open');
+    document.documentElement.style.removeProperty('--vvh');
+    document.documentElement.style.removeProperty('--vvt');
+  }
+
+  return true;
+}
+
+export function canRunAutoRefresh(
+  hasOverview: boolean,
+  modalOpen: boolean,
+  editing: boolean,
+  skipSection: boolean
+) {
+  if (!hasOverview || typeof document === 'undefined') {
+    return false;
+  }
+
+  const ae = document.activeElement;
+
+  const typing = Boolean(ae?.closest('#app-main') && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
+
+  return !(document.hidden || modalOpen || editing || typing || skipSection || !navigator.onLine);
+}
+
+export function applyModalConfirmResolution(stack: ModalDescriptor[], accepted: boolean) {
+  const top = stack.length > 0 ? stack[stack.length - 1] : null;
+
+  if (!top?.confirmMessage) {
+    return stack;
+  }
+
+  const resolve = top.onConfirmResolve;
+
+  if (accepted) {
+    const prevStack = stack.slice(0, -1);
+    resolve?.(true);
+
+    for (const m of prevStack.reverse()) {
+      m.onClose?.();
+    }
+
+    return [];
+  }
+
+  resolve?.(false);
+
+  return stack.slice(0, -1);
+}
