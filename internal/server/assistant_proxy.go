@@ -120,6 +120,14 @@ func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
 				}
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.Request != nil && resp.Request.URL.Path == "/assistant-widget" && b.Fleet != nil {
+				if csp := resp.Header.Get("Content-Security-Policy"); csp != "" {
+					resp.Header.Set("Content-Security-Policy", widgetCSPWithFrameAncestors(csp, pluginFrameAncestors(b.Fleet)))
+				}
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
 				return

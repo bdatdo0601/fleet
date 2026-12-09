@@ -8,10 +8,12 @@ import (
 	"io/fs"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -19,6 +21,57 @@ import (
 var webFS embed.FS
 
 const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+func pluginFrameAncestors(fleet *core.Fleet) []string {
+	if fleet == nil {
+		return nil
+	}
+	tlsCfg, err := fleet.TLSConfig()
+	if err != nil || tlsCfg == nil {
+		return nil
+	}
+	domain := strings.ToLower(strings.TrimSpace(tlsCfg.Domain))
+	if domain == "" {
+		return nil
+	}
+	installed, err := plugins.LoadAll(fleet.Root)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var ancestors []string
+	for _, p := range installed {
+		if p.Manifest.Edge == nil {
+			continue
+		}
+		sub := strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Subdomain))
+		if sub == "" {
+			continue
+		}
+		origin := "https://" + sub + "." + domain
+		if _, ok := seen[origin]; ok {
+			continue
+		}
+		seen[origin] = struct{}{}
+		ancestors = append(ancestors, origin)
+	}
+	slices.Sort(ancestors)
+	return ancestors
+}
+
+func webCSPWithFrameAncestors(ancestors []string) string {
+	if len(ancestors) == 0 {
+		return webCSP
+	}
+	return strings.Replace(webCSP, "frame-ancestors 'none'", "frame-ancestors 'self' "+strings.Join(ancestors, " "), 1)
+}
+
+func widgetCSPWithFrameAncestors(baseCSP string, ancestors []string) string {
+	if len(ancestors) == 0 {
+		return baseCSP
+	}
+	return strings.Replace(baseCSP, "frame-ancestors 'self'", "frame-ancestors 'self' "+strings.Join(ancestors, " "), 1)
+}
 
 type cachedEmbeddedAsset struct {
 	data []byte
@@ -126,11 +179,16 @@ func serveEmbeddedAsset(
 
 func registerWebRoutes(
 	mux *http.ServeMux,
+	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /{$}", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		ancestors := pluginFrameAncestors(fleet)
+		if len(ancestors) > 0 {
+			w.Header().Del("X-Frame-Options")
+		}
 		return serveEmbeddedAsset(w, r, "web/dist/index.html", "text/html; charset=utf-8", map[string]string{
-			"Content-Security-Policy":    webCSP,
+			"Content-Security-Policy":    webCSPWithFrameAncestors(ancestors),
 			"Cross-Origin-Opener-Policy": "same-origin",
 		})
 	}))
