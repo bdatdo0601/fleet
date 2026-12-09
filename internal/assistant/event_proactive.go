@@ -764,11 +764,24 @@ func (e *Engine) hasOngoingCandidateTopics() bool {
 	return err == nil && len(topics) > 0
 }
 
-func (e *Engine) loadCandidateOpenTopics(limit int) (map[string]Topic, []map[string]any, map[string]string) {
+func (e *Engine) loadCandidateOpenTopics(limit int, channelFilter string) (map[string]Topic, []map[string]any, map[string]string) {
 	if e == nil || e.store == nil {
 		return nil, nil, nil
 	}
-	topics, err := e.store.ListOngoingTopicsAllChannels(limit)
+	var topics []Topic
+	var err error
+	if cleanCh := strings.TrimSpace(channelFilter); cleanCh != "" {
+		ch, cErr := e.store.GetChannel(cleanCh)
+		if cErr != nil || ch == nil {
+			return nil, nil, nil
+		}
+		topics, err = e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+		if limit > 0 && len(topics) > limit {
+			topics = topics[:limit]
+		}
+	} else {
+		topics, err = e.store.ListOngoingTopicsAllChannels(limit)
+	}
 	if err != nil || len(topics) == 0 {
 		return nil, nil, nil
 	}
@@ -785,7 +798,7 @@ func (e *Engine) loadCandidateOpenTopics(limit int) (map[string]Topic, []map[str
 			if m.Role != "user" && m.Role != "assistant" {
 				continue
 			}
-			txt := truncateText(strings.Join(strings.Fields(m.Content), " "), 160)
+			txt := truncateText(strings.Join(strings.Fields(formatMessageContentForLLM(m)), " "), 160)
 			if txt == "" {
 				continue
 			}
@@ -795,12 +808,13 @@ func (e *Engine) loadCandidateOpenTopics(limit int) (map[string]Topic, []map[str
 		if len(recent) > 3 {
 			recent = recent[len(recent)-3:]
 		}
+		cleanSummary := stripUntrustedEventFence(t.Summary)
 		entry := map[string]any{
 			"id":         t.ID,
 			"channel_id": t.ChannelID,
 			"slug":       t.Slug,
 			"title":      t.Title,
-			"summary":    truncateText(cmp.Or(t.Summary, t.Title), 180),
+			"summary":    truncateText(cmp.Or(cleanSummary, t.Title), 180),
 			"needs_user": t.NeedsUser,
 			"updated_at": t.UpdatedAt,
 		}
@@ -811,7 +825,7 @@ func (e *Engine) loadCandidateOpenTopics(limit int) (map[string]Topic, []map[str
 			entry["recent_turns"] = recent
 		}
 		topicList = append(topicList, entry)
-		snippet := cmp.Or(t.Summary, strings.Join(excerptParts, " | "), t.Title)
+		snippet := cmp.Or(cleanSummary, strings.Join(excerptParts, " | "), t.Title)
 		criteria[t.ID] = fmt.Sprintf("#%s $%s (%s): %s", t.ChannelID, t.Slug, t.Title, truncateText(snippet, 200))
 	}
 	return candMap, topicList, criteria
@@ -1043,7 +1057,7 @@ func formatEventContextNote(batch []events.Event, ruleTitle string) string {
 		lines.WriteString(formatSingleEventContextLine(ev))
 		lines.WriteByte('\n')
 	}
-	return header + wrapUntrustedEventData(strings.TrimSpace(lines.String()))
+	return header + strings.TrimSpace(lines.String())
 }
 
 func formatEventResolveNote(batch []events.Event, ruleTitle string) string {
@@ -1060,10 +1074,10 @@ func formatEventResolveNote(batch []events.Event, ruleTitle string) string {
 	if ruleTitle != "" {
 		header += fmt.Sprintf(" _(rule: %s)_", ruleTitle)
 	}
-	return header + ":\n" + wrapUntrustedEventData(body)
+	return header + ": " + body
 }
 
-func (e *Engine) prepareTriageTopicState(batch []events.Event, state map[string]any) (*Topic, map[string]Topic, map[string]string) {
+func (e *Engine) prepareTriageTopicState(cfg EventsConfig, batch []events.Event, state map[string]any) (*Topic, map[string]Topic, map[string]string) {
 	if boundTop, hasBound := e.findBoundTopicForBatch(batch); hasBound {
 		state["bound_topic"] = map[string]any{
 			"id":         boundTop.ID,
@@ -1074,7 +1088,7 @@ func (e *Engine) prepareTriageTopicState(batch []events.Event, state map[string]
 		}
 		return boundTop, nil, nil
 	}
-	candMap, openTopics, criteria := e.loadCandidateOpenTopics(10)
+	candMap, openTopics, criteria := e.loadCandidateOpenTopics(10, explicitBatchTargetChannel(cfg, batch))
 	if len(openTopics) > 0 {
 		state["open_topics"] = openTopics
 	}
@@ -1123,7 +1137,7 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 		state["learned_prefs"] = prefs
 	}
 
-	boundTop, candMap, criteria := e.prepareTriageTopicState(batch, state)
+	boundTop, candMap, criteria := e.prepareTriageTopicState(cfg.Events, batch, state)
 	if boundTop != nil {
 		res.MatchedTopicID = boundTop.ID
 		res.MatchedTopicChannelID = boundTop.ChannelID
@@ -1270,6 +1284,58 @@ func (e *Engine) recordBatchToDigest(ctx context.Context, chID string, batch []e
 	_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", batch, sev)
 }
 
+func (e *Engine) resolveOngoingBatchTargetTopic(res batchTriageResult) (string, string) {
+	tid := strings.TrimSpace(res.MatchedTopicID)
+	if tid == "" || e == nil || e.store == nil {
+		return "", ""
+	}
+	top, err := e.store.GetTopic(tid)
+	if err != nil || top == nil || top.Status != TopicStatusOngoing {
+		return "", ""
+	}
+	ch, err := e.store.GetChannel(top.ChannelID)
+	if err != nil || ch == nil || ch.ContextEpoch != top.ContextEpoch {
+		return "", ""
+	}
+	return ch.ID, top.ID
+}
+
+func (e *Engine) resolveBatchDigestChannel(res batchTriageResult) string {
+	chID := cmp.Or(strings.TrimSpace(res.MatchedTopicChannelID), strings.TrimSpace(res.TargetChannel), "general")
+	if e != nil && e.store != nil {
+		if ch, err := e.store.GetChannel(chID); err != nil || ch == nil {
+			return "general"
+		}
+	}
+	return chID
+}
+
+func buildEventTopicTitle(batch []events.Event) string {
+	if len(batch) == 0 {
+		return "Event Update"
+	}
+	ev := batch[len(batch)-1]
+	raw := cmp.Or(strings.TrimSpace(ev.Title), strings.TrimSpace(ev.Summary), strings.TrimSpace(ev.Type))
+	clean := strings.Join(strings.Fields(stripUntrustedEventFence(raw)), " ")
+	if clean == "" {
+		return "Event Update"
+	}
+	if len([]rune(clean)) > 64 {
+		clean = strings.TrimRight(trimRunesAtWord(clean, 64, 14), ".,:;!?- ") + "…"
+	}
+	return clean
+}
+
+func buildEventTopicSummary(batch []events.Event) string {
+	if len(batch) == 0 {
+		return ""
+	}
+	ev := batch[len(batch)-1]
+	raw := cmp.Or(strings.TrimSpace(ev.Title), strings.TrimSpace(ev.Summary), strings.TrimSpace(ev.Type))
+	clean := strings.Join(strings.Fields(stripUntrustedEventFence(raw)), " ")
+	return truncateText(clean, 160)
+}
+
 func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time) {
 	decision := res.Decision
 	if decision == "sleep" {
@@ -1279,31 +1345,47 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		decision = "suggest"
 	}
 
-	chID, topicID := e.resolveBatchTargetChannelAndTopic(batch, res)
-	bindings := extractSlackBindingsFromEvents(batch)
-	opsBindings := extractOpsBindingsFromEvents(batch)
-	e.bindBatchTopicsAndSessions(topicID, batch)
 	ids := batchEventIDs(batch)
-
-	if decision == "attach_context" || decision == "resolve" {
-		if e.tryExecuteSilentBatchTopicAction(ctx, chID, topicID, decision, batch, salience, ids) {
-			e.recordBatchToDigest(ctx, chID, batch)
-			e.appendSystemChannelNotice("events", "event:stream",
-				fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
-			return
-		}
-		decision = "fyi"
-	}
 	if decision == "fyi" && len(batch) > 0 {
+		chID := e.resolveBatchDigestChannel(res)
 		e.recordBatchToDigest(ctx, chID, batch)
 		e.markEventsHandled(ids...)
-		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
+		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, Data: map[string]any{
 			"decision":    "digest",
 			"event_count": len(batch),
 			"salience":    salience,
 		}})
 		return
 	}
+
+	if decision == "attach_context" || decision == "resolve" {
+		chID, topicID := e.resolveOngoingBatchTargetTopic(res)
+		if topicID != "" {
+			e.bindBatchTopicsAndSessions(topicID, batch)
+			if e.tryExecuteSilentBatchTopicAction(ctx, chID, topicID, decision, batch, salience, ids) {
+				e.recordBatchToDigest(ctx, chID, batch)
+				e.appendSystemChannelNotice("events", "event:stream",
+					fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
+				return
+			}
+		}
+		if len(batch) > 0 {
+			chID = e.resolveBatchDigestChannel(res)
+			e.recordBatchToDigest(ctx, chID, batch)
+			e.markEventsHandled(ids...)
+			e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, Data: map[string]any{
+				"decision":    "digest",
+				"event_count": len(batch),
+				"salience":    salience,
+			}})
+		}
+		return
+	}
+
+	chID, topicID := e.resolveBatchTargetChannelAndTopic(batch, res)
+	bindings := extractSlackBindingsFromEvents(batch)
+	opsBindings := extractOpsBindingsFromEvents(batch)
+	e.bindBatchTopicsAndSessions(topicID, batch)
 
 	trusted := e.isBatchTrusted(batch)
 	prompt := buildBatchInboxPromptWithTrust(batch, salience, decision, chID, trusted)
@@ -1313,6 +1395,8 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		"decision":        decision,
 		"untrusted_event": !trusted,
 		"prompt":          prompt,
+		"topic_title":     buildEventTopicTitle(batch),
+		"topic_summary":   buildEventTopicSummary(batch),
 	}
 	if len(bindings) > 0 {
 		payload["slack_bindings"] = bindings
@@ -1631,11 +1715,18 @@ func (e *Engine) execEventsMuteTool(args map[string]any) (any, error) {
 	}
 }
 
-func batchTargetChannelWithConfig(cfg EventsConfig, batch []events.Event) string {
+func explicitBatchTargetChannel(cfg EventsConfig, batch []events.Event) string {
 	for _, ev := range batch {
-		if ch := resolveEventTargetChannel(cfg, ev); ch != "" && ch != "events" {
+		if ch := explicitEventTargetChannel(cfg, ev); ch != "" {
 			return ch
 		}
+	}
+	return ""
+}
+
+func batchTargetChannelWithConfig(cfg EventsConfig, batch []events.Event) string {
+	if ch := explicitBatchTargetChannel(cfg, batch); ch != "" {
+		return ch
 	}
 	return "general"
 }

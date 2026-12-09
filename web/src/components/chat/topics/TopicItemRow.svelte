@@ -1,5 +1,6 @@
 <script lang="ts">
   import { relTime } from "../../../lib/chat/format";
+  import { cleanUntrustedEventDisplay } from "../../../lib/chat/messages";
   import {
     canMergeTopics,
     formatTopicStatusText,
@@ -77,7 +78,10 @@
     t.model ? (t.model === "auto" ? "Auto" : String(t.model).split("/").pop()) : "",
   );
 
-  const preview = $derived(t.last_preview || "");
+  const preview = $derived(
+    cleanUntrustedEventDisplay(t.last_preview || "", { stripMatchedHeading: true })
+  );
+
   const mergeTargets = $derived(topics.filter((other) => canMergeTopics(t, other)));
 
   const moveTargetsCount = $derived(

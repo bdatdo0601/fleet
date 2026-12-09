@@ -353,7 +353,7 @@ func (e *Engine) evaluateTopicArchiveCandidate(
 	recent := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		if m.Role == "user" || m.Role == "assistant" {
-			recent = append(recent, m.Role+": "+truncateText(m.Content, 240))
+			recent = append(recent, m.Role+": "+truncateText(formatMessageContentForLLM(m), 240))
 		}
 	}
 	idleMins := max(defaultIdleMins, 1)

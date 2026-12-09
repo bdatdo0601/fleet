@@ -294,7 +294,7 @@ func (e *Engine) buildReferencedTopicsContext(ch Channel, refIDs []string) strin
 			if m.Role != "user" && m.Role != "assistant" {
 				continue
 			}
-			line := fmt.Sprintf("- %s: %s\n", m.Role, truncateText(strings.Join(strings.Fields(m.Content), " "), 260))
+			line := fmt.Sprintf("- %s: %s\n", m.Role, truncateText(strings.Join(strings.Fields(formatMessageContentForLLM(m)), " "), 260))
 			if b.Len()+len(line) > totalBudget {
 				break
 			}
@@ -380,7 +380,7 @@ func formatTopicSnapshot(t Topic, msgs []Message, pendingCount int, now time.Tim
 	recentTurns := make([]map[string]string, 0, len(filtered))
 	var excerptParts []string
 	for _, m := range filtered {
-		txt := truncateText(strings.Join(strings.Fields(m.Content), " "), 220)
+		txt := truncateText(strings.Join(strings.Fields(formatMessageContentForLLM(m)), " "), 220)
 		recentTurns = append(recentTurns, map[string]string{"role": m.Role, "text": txt})
 		roleTag := "U"
 		if m.Role == "assistant" {
@@ -669,7 +669,7 @@ func (e *Engine) isStarted() bool {
 }
 
 func shouldRefineTopicTitle(top *Topic, msgCount int, force bool) bool {
-	if top == nil || top.TitleLocked || msgCount < 2 {
+	if top == nil || top.TitleLocked || msgCount < 1 || (!force && msgCount < 2) {
 		return false
 	}
 	if force {
@@ -692,24 +692,32 @@ func shouldRefineTopicTitle(top *Topic, msgCount int, force bool) bool {
 
 func formatTopicTitleTranscript(msgs []Message) string {
 	var dialog []Message
+	var silentOnly []Message
 	for _, m := range msgs {
 		if (m.Role == "user" || m.Role == "assistant") && strings.TrimSpace(m.Content) != "" {
-			dialog = append(dialog, m)
+			if isUntrustedSilentNoteSource(m.Source) {
+				silentOnly = append(silentOnly, m)
+			} else {
+				dialog = append(dialog, m)
+			}
 		}
+	}
+	if len(dialog) == 0 {
+		dialog = silentOnly
 	}
 	if len(dialog) > 8 {
 		dialog = append(append([]Message(nil), dialog[:2]...), dialog[len(dialog)-6:]...)
 	}
 	var b strings.Builder
 	for i, m := range dialog {
-		if i == 2 && len(msgs) > 8 {
+		if i == 2 && len(dialog) > 8 {
 			b.WriteString("...\n")
 		}
 		role := "User"
 		if m.Role == "assistant" {
 			role = "Assistant"
 		}
-		text := truncateText(strings.Join(strings.Fields(m.Content), " "), 220)
+		text := truncateText(strings.Join(strings.Fields(stripUntrustedEventFence(m.Content)), " "), 220)
 		fmt.Fprintf(&b, "%s: %s\n", role, text)
 	}
 	return strings.TrimSpace(b.String())

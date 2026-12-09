@@ -2164,12 +2164,20 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		if userText == "" {
 			return "", "", nil, nil, false
 		}
-		title := makeInitialTopicTitle(fmt.Sprintf("[%s] %s", ev.Source, userText), cfg.Models.Aliases)
+		rawTitle := strings.TrimSpace(strArg(payload, "topic_title"))
+		if rawTitle == "" {
+			rawTitle = fmt.Sprintf("[%s] %s", ev.Source, stripUntrustedEventFence(userText))
+		}
+		rawSummary := strings.TrimSpace(strArg(payload, "topic_summary"))
+		if rawSummary == "" {
+			rawSummary = stripUntrustedEventFence(userText)
+		}
+		title := makeInitialTopicTitle(rawTitle, cfg.Models.Aliases)
 		if created, err := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
 			ContextEpoch: ch.ContextEpoch,
 			Title:        title,
-			Summary:      truncateText(userText, 160),
+			Summary:      truncateText(rawSummary, 160),
 			Status:       TopicStatusOngoing,
 		}); err == nil {
 			return created.ID, created.Title, nil, nil, false
@@ -4476,7 +4484,8 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 			_, uErr := e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
 			e.warnErr("mark topic needs_user failed", uErr, "topic_id", opts.TopicID)
 		}
-		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, false)
+		forceSingleAutonomousTitle := isSilentTurnSource(opts.TriggerSource) && topErr == nil && top != nil && !top.TitleRefined && top.TitleMsgCount == 0
+		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, forceSingleAutonomousTitle)
 	}
 	if opts.EventID > 0 {
 		e.clearActiveRunByEvent(opts.EventID)

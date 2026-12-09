@@ -1784,3 +1784,236 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 		t.Fatalf("expected Haiku-summarized Digest item for #105 merged PR, got %+v", items2)
 	}
 }
+
+func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	doneTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "PR 109 Topic",
+		Status:       TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.AppendMessage(Message{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		TopicID:      doneTop.ID,
+		Role:         "assistant",
+		Content:      "Merged PR #109 into main.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ev := events.Event{
+		ID:      1201,
+		Type:    "github.pr.merged",
+		Subject: "github:bdatdo0601/fleet#109",
+		Title:   "PR #109 merged",
+		Summary: "PR #109 closed",
+	}
+	now := time.Now()
+	eng.executeBatchTriage(t.Context(), eng.Config().Events, []events.Event{ev}, 5.0, batchTriageResult{
+		Decision:      "fyi",
+		TargetChannel: "general",
+	}, now)
+
+	reloaded, err := eng.store.GetTopic(doneTop.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Status != TopicStatusDone {
+		t.Fatalf("expected fyi batch not to reopen done topic, got status=%q", reloaded.Status)
+	}
+	msgs, _ := eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
+	if len(msgs) != 1 {
+		t.Fatalf("expected fyi batch not to append messages to done topic, got %d", len(msgs))
+	}
+
+	ev2 := ev
+	ev2.ID = 1202
+	eng.executeBatchTriage(t.Context(), eng.Config().Events, []events.Event{ev2}, 5.0, batchTriageResult{
+		Decision:              "attach_context",
+		TargetChannel:         "general",
+		MatchedTopicID:        doneTop.ID,
+		MatchedTopicChannelID: "general",
+	}, now.Add(time.Minute))
+
+	reloaded, _ = eng.store.GetTopic(doneTop.ID)
+	if reloaded.Status != TopicStatusDone {
+		t.Fatalf("expected attach_context not to reopen done topic, got status=%q", reloaded.Status)
+	}
+	msgs, _ = eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
+	if len(msgs) != 1 {
+		t.Fatalf("expected attach_context not to attach to done topic, got %d", len(msgs))
+	}
+	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if len(items) == 0 {
+		t.Fatal("expected attach_context fallback to record event in Event Digest")
+	}
+}
+
+func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.Events.ChannelRoutes = []EventChannelRoute{{EventPrefix: "slack.", ChannelID: "work"}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	genTop, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "General Ongoing Thread",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slackBatch := []events.Event{{
+		ID:      1301,
+		Type:    "slack.message",
+		Subject: "slack:purplefish:C0AMXGAV47L:1796825614.346509",
+		Title:   "Slack message in C0AMXGAV47L",
+		Payload: map[string]any{"account": "purplefish", "channel_id": "C0AMXGAV47L", "ts": "1796825614.346509"},
+	}}
+	state := map[string]any{}
+	boundTop, candMap, _ := eng.prepareTriageTopicState(eng.Config().Events, slackBatch, state)
+	if boundTop != nil || len(candMap) != 0 {
+		t.Fatalf("expected slack.* routed to #work not to see #general fuzzy candidates, got bound=%+v candMap=%+v", boundTop, candMap)
+	}
+
+	// Unrouted event still sees cross-channel fuzzy candidates.
+	unrouted := []events.Event{{
+		ID:      1302,
+		Type:    "agent.transition",
+		Subject: "laptop:antigravity:abc",
+		Title:   "Agent abc idle",
+	}}
+	_, candUnrouted, _ := eng.prepareTriageTopicState(eng.Config().Events, unrouted, map[string]any{})
+	if _, ok := candUnrouted[genTop.ID]; !ok {
+		t.Fatalf("expected unrouted event to see #general ongoing candidate, got %+v", candUnrouted)
+	}
+
+	// Deterministic bound Slack thread still resolves cross-channel.
+	if err := eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID:   genTop.ID,
+		Provider:  "slack",
+		Account:   "purplefish",
+		ChannelID: "C0AMXGAV47L",
+		ThreadTS:  "1796825614.346509",
+		RootTS:    "1796825614.346509",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	slackBatch[0].Payload["thread_ts"] = "1796825614.346509"
+	bound, _, _ := eng.prepareTriageTopicState(eng.Config().Events, slackBatch, map[string]any{})
+	if bound == nil || bound.ID != genTop.ID {
+		t.Fatalf("expected explicit Slack binding to resolve cross-channel topic %s, got %+v", genTop.ID, bound)
+	}
+}
+
+func TestAppendSilentTopicNoteDedupeAndCleanEventTopicTitles(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Silent Dedupe",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	note := "**Matched Event Update**\n- `session-1` -> `idle`: Done"
+	eng.appendSilentTopicNote(top, "event_context", note)
+	eng.appendSilentTopicNote(top, "event_context", note)
+	msgs, _ := eng.store.ListMessagesByTopic("general", top.ID, 10)
+	if len(msgs) != 1 {
+		t.Fatalf("expected duplicate consecutive silent note to be suppressed, got %d messages", len(msgs))
+	}
+
+	if shouldRefineTopicTitle(&Topic{ID: "t", Title: "PR #109 opened"}, 1, false) {
+		t.Fatal("expected non-forced 1-message topic not to trigger title refinement")
+	}
+	if !shouldRefineTopicTitle(&Topic{ID: "t", Title: "PR #109 opened"}, 1, true) {
+		t.Fatal("expected forced 1-message autonomous topic to qualify for title refinement")
+	}
+	ch, _ := eng.store.GetChannel("general")
+	payload := map[string]any{
+		"topic_title":   buildEventTopicTitle([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}),
+		"topic_summary": buildEventTopicSummary([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}),
+	}
+	tid, title, _, _, _ := eng.resolveChatOrNonChatTopic(t.Context(), eng.Config(), *ch, InboxEvent{Source: "event_batch"}, payload, "Proactive Event Batch (1 events)", 0)
+	if tid == "" || strings.Contains(title, "[event_batch]") || strings.Contains(title, "Proactive Event Batch") {
+		t.Fatalf("expected clean initial topic title for event_batch, got id=%q title=%q", tid, title)
+	}
+}
+
+func TestEvaluatedIdleDigestPersistsAcrossEngineReopen(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "assistant.db")
+	cfgPath := filepath.Join(tmp, "assistant.json")
+	vaultDir := filepath.Join(tmp, "vault")
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"idle_status": map[string]any{"choice": "in_progress_waiting", "probabilities": map[string]float64{"in_progress_waiting": 0.96}},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng1, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng1.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Models.Decision = "typesafe/jev-1.14"
+	if _, err := eng1.UpdateConfig(cfg, false); err != nil {
+		_ = eng1.Close()
+		t.Fatal(err)
+	}
+
+	ev := events.Event{
+		ID:      1401,
+		Type:    "agent.transition",
+		Source:  "agents",
+		Subject: "laptop:antigravity:sess-1",
+		Payload: map[string]any{
+			"session_id":     "laptop:antigravity:sess-1",
+			"new_state":      "idle",
+			"last_assistant": "Merged PR #109 into main.",
+		},
+	}
+	eng1.processSettledIdleCheck(t.Context(), &pendingIdleCheck{
+		SessionID:       "laptop:antigravity:sess-1",
+		TransitionEvent: &ev,
+	}, nil, time.Now())
+	if err := eng1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	eng2, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close() }()
+
+	if eng2.shouldDispatchSweepIdle("laptop:antigravity:sess-1", "laptop:antigravity:sess-1", ev) {
+		t.Fatal("expected evaluated idle digest persisted across restart to suppress duplicate sweep dispatch")
+	}
+}

@@ -948,7 +948,8 @@ func (e *Engine) evaluateNotifyJobBatchWithJev(ctx context.Context, ev events.Ev
 		if bt, ok := e.findBoundTopicForBatch([]events.Event{ev}); ok {
 			boundTop = bt
 		} else {
-			candMap, openTopics, criteria = e.loadCandidateOpenTopics(10)
+			explicitCh := explicitEventTargetChannel(e.Config().Events, ev)
+			candMap, openTopics, criteria = e.loadCandidateOpenTopics(10, explicitCh)
 		}
 	}
 
