@@ -1,4 +1,4 @@
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import {
   isNumber,
   type JsonObject,
@@ -21,6 +21,7 @@ import {
 } from './stream';
 import { executeTopicSlashCommand } from './topicSlash';
 import type { TopicRecord } from './topics';
+import type { WidgetActionSelection } from './widgetActionState';
 
 export interface ChatSendHooks {
   getTopicByID: () => ReadonlyMap<string, TopicRecord>;
@@ -94,10 +95,45 @@ export function createChatSendController(
     }
   };
 
+  const handleSendFailure = (
+    optMsg: ChatMessage,
+    msgPayload: JsonObject,
+    isWidgetAction: boolean,
+    isConflict: boolean,
+    errMsg: string
+  ) => {
+    if (isWidgetAction && isConflict) {
+      if (optMsg._clientID) {
+        maps.retryInfoByClientID.delete(optMsg._clientID);
+      }
+
+      s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== optMsg._clientID);
+      hooks.onToast(errMsg, 'warn');
+      void hooks.onLoadChannelData({ skipScroll: true });
+
+      return;
+    }
+
+    if (optMsg._clientID) {
+      const prevRetry = maps.retryInfoByClientID.get(optMsg._clientID);
+      maps.retryInfoByClientID.set(optMsg._clientID, {
+        payload: msgPayload,
+        model: prevRetry?.model || s.selectedModel,
+        fileIDs: prevRetry?.fileIDs || [],
+      });
+    }
+
+    s.optimisticMsgs = s.optimisticMsgs.map((m) =>
+      m._clientID === optMsg._clientID ? { ...m, _sendState: 'failed', _sendError: errMsg } : m
+    );
+    hooks.onToast(errMsg, 'error');
+  };
+
   const dispatchOptimisticSend = async (
     optMsg: ChatMessage,
     msgPayloadBase: JsonObject,
-    needsLocation: boolean
+    needsLocation: boolean,
+    isWidgetAction = false
   ) => {
     const clientContext = await resolveClientContextForSend(
       msgPayloadBase.client_context,
@@ -139,20 +175,9 @@ export function createChatSendController(
       await hooks.onLoadChannelData({ forceScrollBottom: true });
     } catch (err) {
       const errMsg = readErrorMessage(err, 'Failed to send');
+      const isConflict = err instanceof ApiError && err.status === 409;
 
-      if (optMsg._clientID) {
-        const prevRetry = maps.retryInfoByClientID.get(optMsg._clientID);
-        maps.retryInfoByClientID.set(optMsg._clientID, {
-          payload: msgPayload,
-          model: prevRetry?.model || s.selectedModel,
-          fileIDs: prevRetry?.fileIDs || [],
-        });
-      }
-
-      s.optimisticMsgs = s.optimisticMsgs.map((m) =>
-        m._clientID === optMsg._clientID ? { ...m, _sendState: 'failed', _sendError: errMsg } : m
-      );
-      hooks.onToast(errMsg, 'error');
+      handleSendFailure(optMsg, msgPayload, isWidgetAction, isConflict, errMsg);
     }
   };
 
@@ -245,18 +270,48 @@ export function createChatSendController(
     return handleGrantSlash(text, isComposer, prevReply);
   };
 
+  const buildWidgetActionPayload = (widgetAction?: WidgetActionSelection) => {
+    if (!widgetAction || widgetAction.message_id <= 0) {
+      return null;
+    }
+
+    const actionMeta: JsonObject = {
+      message_id: widgetAction.message_id,
+      widget_index: widgetAction.widget_index,
+    };
+
+    if (widgetAction.label) {
+      actionMeta.label = widgetAction.label;
+    }
+
+    if (widgetAction.button_id) {
+      actionMeta.button_id = widgetAction.button_id;
+    }
+
+    if (widgetAction.choice_index !== undefined) {
+      actionMeta.choice_index = widgetAction.choice_index;
+    }
+
+    return actionMeta;
+  };
+
   const buildOptimisticMsgAndPayload = (
     text: string,
     draft: ComposerDraftState | null,
-    isComposer: boolean
+    isComposer: boolean,
+    widgetAction?: WidgetActionSelection
   ) => {
     const prevFiles = isComposer && draft ? draft.pendingFiles : [];
     const prevReply = isComposer && draft ? draft.replyTarget : null;
     const fileIDs = prevFiles.map((f) => f.id);
     const targetTopicID = s.focusedTopicID || prevReply?.topicId || '';
-    const targetReplyToID = prevReply?.msgId || 0;
+    const targetReplyToID = prevReply?.msgId || widgetAction?.message_id || 0;
     const clientID = `opt-${++optimisticSeq}-${Date.now()}`;
-    const optFiles = prevFiles.map((f) => ({ ...f, url: f.url || `/v1/assistant/files/${f.id}` }));
+
+    const optFiles = prevFiles.map((f) => ({
+      ...f,
+      url: f.url || `/v1/assistant/files/${f.id}`,
+    }));
 
     maps.retryInfoByClientID.set(clientID, { model: s.selectedModel, fileIDs });
 
@@ -284,6 +339,12 @@ export function createChatSendController(
       reply_to_id: targetReplyToID,
     };
 
+    const widgetActionPayload = buildWidgetActionPayload(widgetAction);
+
+    if (widgetActionPayload) {
+      payload.widget_action = widgetActionPayload;
+    }
+
     if (isComposer && draft && draft.sandboxMode !== 'auto') {
       payload.sandbox_mode = draft.sandboxMode;
     }
@@ -291,7 +352,11 @@ export function createChatSendController(
     return { optMsg, payload };
   };
 
-  const sendChatDraft = async (draft: ComposerDraftState | null, overrideText?: string) => {
+  const sendChatDraft = async (
+    draft: ComposerDraftState | null,
+    overrideText?: string,
+    widgetAction?: WidgetActionSelection
+  ) => {
     const isComposer = draft !== null && overrideText === undefined;
     const prevFiles = isComposer ? draft.pendingFiles : [];
     const prevReply = isComposer ? draft.replyTarget : null;
@@ -309,11 +374,11 @@ export function createChatSendController(
       hooks.clearComposerAfterSend();
     }
 
-    const { optMsg, payload } = buildOptimisticMsgAndPayload(text, draft, isComposer);
+    const { optMsg, payload } = buildOptimisticMsgAndPayload(text, draft, isComposer, widgetAction);
     s.optimisticMsgs = [...s.optimisticMsgs, optMsg];
     await hooks.onTick();
     hooks.onScrollToBottom();
-    await dispatchOptimisticSend(optMsg, payload, true);
+    await dispatchOptimisticSend(optMsg, payload, true, Boolean(widgetAction));
   };
 
   const retryOptimisticMessage = async (optMsg: ChatMessage) => {
@@ -406,6 +471,28 @@ export function buildChannelStreamController(
     onSessionsSSE: deps.onSessionsSSE,
     onSchedulesSSE: deps.onSchedulesSSE,
     onDismissPendingApproval: deps.onDismissPendingApproval,
+    onMessageUpdated: (msgID, widgets) => {
+      let patched = false;
+
+      s.lastLoadedMsgs = s.lastLoadedMsgs.map((m) => {
+        if (m.id === msgID) {
+          patched = true;
+
+          return { ...m, widgets };
+        }
+
+        return m;
+      });
+
+      const cached = maps.confirmedChatMsgs.get(msgID);
+
+      if (cached) {
+        maps.confirmedChatMsgs.set(msgID, { ...cached, widgets });
+        patched = true;
+      }
+
+      return patched;
+    },
     onChannelReset: () => {
       for (const apr of s.pendingApprovals) {
         if (apr.id) {

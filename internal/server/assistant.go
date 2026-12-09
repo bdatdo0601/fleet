@@ -592,16 +592,17 @@ func registerAssistantMessageRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req struct {
-			Channel       string                   `json:"channel"`
-			Content       string                   `json:"content"`
-			Model         string                   `json:"model"`
-			FileIDs       []string                 `json:"file_ids"`
-			AutoApprove   bool                     `json:"auto_approve"`
-			SandboxMode   string                   `json:"sandbox_mode"`
-			TopicID       string                   `json:"topic_id"`
-			ReplyToID     int64                    `json:"reply_to_id"`
-			ForceNewTopic bool                     `json:"force_new_topic"`
-			ClientContext *assistant.ClientContext `json:"client_context,omitempty"`
+			Channel       string                           `json:"channel"`
+			Content       string                           `json:"content"`
+			Model         string                           `json:"model"`
+			FileIDs       []string                         `json:"file_ids"`
+			AutoApprove   bool                             `json:"auto_approve"`
+			SandboxMode   string                           `json:"sandbox_mode"`
+			TopicID       string                           `json:"topic_id"`
+			ReplyToID     int64                            `json:"reply_to_id"`
+			ForceNewTopic bool                             `json:"force_new_topic"`
+			ClientContext *assistant.ClientContext         `json:"client_context,omitempty"`
+			WidgetAction  *assistant.WidgetActionSelection `json:"widget_action,omitempty"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -623,6 +624,7 @@ func registerAssistantMessageRoutes(
 			ForceNewTopic: req.ForceNewTopic,
 			Source:        "web",
 			ClientContext: req.ClientContext,
+			WidgetAction:  req.WidgetAction,
 		})
 		if err != nil {
 			return err

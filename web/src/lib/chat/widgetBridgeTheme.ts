@@ -6,6 +6,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from '../decode';
+import type { WidgetActionSelection } from './widgetActionState';
 
 export const MAX_SUBMISSION_CHARS = 3500;
 const PRIVILEGED_WIDGET_DIRECTIVES = new Set(['auto-approve', 'autoapprove', 'yolo']);
@@ -71,7 +72,7 @@ export interface WidgetBridgeDeps {
     }
   ) => Promise<boolean> | boolean;
   onBlocked?: (directive: string) => void;
-  handleWidgetAction?: (text: string) => Promise<void> | void;
+  handleWidgetAction?: (text: string, meta?: WidgetActionSelection) => Promise<void> | void;
   getTheme?: () => string;
   onResize?: (height: number) => void;
   callWidgetMCPTool?: (
@@ -144,7 +145,10 @@ export function classifyWidgetAction(action: JsonValue | undefined) {
     const key = tok.slice(1).toLowerCase();
 
     if (PRIVILEGED_WIDGET_DIRECTIVES.has(key)) {
-      return { kind: 'block', directive: `/${key}` } satisfies WidgetActionVerdict;
+      return {
+        kind: 'block',
+        directive: `/${key}`,
+      } satisfies WidgetActionVerdict;
     }
   }
 

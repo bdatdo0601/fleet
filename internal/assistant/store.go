@@ -429,6 +429,9 @@ type Channel struct {
 // WidgetPayload represents either a typed native UI card or a sandboxed generative HTML widget.
 type WidgetPayload = uidsl.WidgetPayload
 
+// WidgetActionState tracks reactive completion or expiry for an interactive widget.
+type WidgetActionState = uidsl.WidgetActionState
+
 // Message represents one stored user, assistant, or tool message.
 type Message struct {
 	ID               int64           `json:"id"`
@@ -1007,6 +1010,9 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 			return Channel{}, err
 		}
 		if _, err := tx.Exec(`DELETE FROM assistant_messages WHERE channel_id = ?`, cleanID); err != nil {
+			return Channel{}, err
+		}
+		if _, err := tx.Exec(`DELETE FROM assistant_widget_actions WHERE channel_id = ?`, cleanID); err != nil {
 			return Channel{}, err
 		}
 	}

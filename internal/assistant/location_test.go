@@ -348,7 +348,7 @@ func TestLocationPromptInjectionAndDiscordCommands(t *testing.T) {
 	}
 
 	// Subsequent Discord turn (without ClientContext) inherits cached location.
-	if _, _, _, err := eng.EnqueueExternalMessageReply("general", "check flights tomorrow", "discord", "disc-msg-1", nil, 0); err != nil {
+	if _, _, _, err := eng.EnqueueExternalMessage("general", "check flights tomorrow", "discord", "disc-msg-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(5 * time.Second)

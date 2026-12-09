@@ -21,12 +21,22 @@
     comp: A2UIComponent;
     itemScope: JsonValue | undefined;
     modelRevision: number;
+    disabled?: boolean;
     readValue: (val: A2UIReadableValue, itemScope: JsonValue | undefined, rev: number) => JsonValue;
     updatePointer: (pointer: string, value: JsonValue) => void;
     onSubmitField?: (fieldPath: string | null, itemScope: JsonValue | undefined) => void;
   }
 
-  let { kind, comp, itemScope, modelRevision, readValue, updatePointer, onSubmitField }: Props = $props();
+  let {
+    kind,
+    comp,
+    itemScope,
+    modelRevision,
+    disabled = false,
+    readValue,
+    updatePointer,
+    onSubmitField,
+  }: Props = $props();
 </script>
 
 {#if kind === "TextField" || kind === "TextArea"}
@@ -46,6 +56,7 @@
         rows={Number(comp.rows) || 3}
         value={val}
         {placeholder}
+        {disabled}
         oninput={(ev) => {
           if (path) {
             updatePointer(path, ev.currentTarget.value);
@@ -63,6 +74,7 @@
         type={variant === "number" ? "number" : variant === "obscured" ? "password" : "text"}
         value={val}
         {placeholder}
+        {disabled}
         oninput={(ev) => {
           if (path) {
             const nextVal =
@@ -85,6 +97,7 @@
     <select
       class={A2UI_INPUT_CLS}
       value={curVal}
+      {disabled}
       onchange={(ev) => {
         if (path) {
           updatePointer(path, ev.currentTarget.value);
@@ -108,6 +121,7 @@
     <input
       type="checkbox"
       {checked}
+      {disabled}
       onchange={(ev) => {
         if (path) {
           updatePointer(path, Boolean(ev.currentTarget.checked));
@@ -146,6 +160,7 @@
             type="button"
             class={selected ? "btn btn-sm btn-primary" : "btn btn-sm"}
             aria-pressed={selected ? "true" : "false"}
+            {disabled}
             onclick={() => {
               if (!path) {
                 return;
@@ -184,6 +199,7 @@
       max={String(max)}
       step={String(step)}
       value={String(curVal)}
+      {disabled}
       oninput={(ev) => {
         const num = Number(ev.currentTarget.value);
 
@@ -208,6 +224,7 @@
       type={inputType}
       class={A2UI_INPUT_CLS}
       value={val}
+      {disabled}
       onchange={(ev) => {
         if (path) {
           updatePointer(path, ev.currentTarget.value);

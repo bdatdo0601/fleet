@@ -110,6 +110,7 @@ type discordMessage struct {
 }
 
 type discordInteractionMessage struct {
+	ID      string           `json:"id,omitempty"`
 	Content string           `json:"content,omitempty"`
 	Embeds  []map[string]any `json:"embeds,omitempty"`
 }
@@ -330,6 +331,19 @@ func (d *discordAPI) TriggerTyping(ctx context.Context, token, channelID string)
 func (d *discordAPI) RespondInteraction(ctx context.Context, token, interactionID, interactionToken string, payload map[string]any) error {
 	path := fmt.Sprintf("/interactions/%s/%s/callback", url.PathEscape(interactionID), url.PathEscape(interactionToken))
 	return d.doJSON(ctx, token, http.MethodPost, path, payload, nil)
+}
+
+func (d *discordAPI) EditMessage(ctx context.Context, token, channelID, messageID string, payload map[string]any) error {
+	path := fmt.Sprintf("/channels/%s/messages/%s", url.PathEscape(channelID), url.PathEscape(messageID))
+	return d.doJSON(ctx, token, http.MethodPatch, path, payload, nil)
+}
+
+func isDiscordNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 404") || strings.Contains(msg, "Unknown Message")
 }
 
 func (d *discordAPI) GetCurrentUserGuilds(ctx context.Context, token string) ([]discordGuild, error) {
@@ -776,7 +790,12 @@ func (e *Engine) handleDiscordMessageCreate(ctx context.Context, tok string, cfg
 	if content == "" && len(fileIDs) == 0 {
 		return
 	}
-	if _, _, inserted, err := e.EnqueueExternalMessageReply(fleetCh, content, "discord", msg.ID, fileIDs, replyToID); err == nil && inserted {
+	if _, _, inserted, err := e.enqueueMessageWithContext(ctx, fleetCh, content, UserMessageOptions{
+		FileIDs:    fileIDs,
+		Source:     "discord",
+		ExternalID: msg.ID,
+		ReplyToID:  replyToID,
+	}); err == nil && inserted {
 		e.spawnBG(ctx, 5*time.Second, func(tCtx context.Context) {
 			e.discordClient().TriggerTyping(tCtx, tok, msg.ChannelID)
 		})
@@ -881,6 +900,38 @@ func (e *Engine) handleDiscordApprovalInteraction(ctx context.Context, tok strin
 	}), "interaction_id", inter.ID, "approval_id", apr.ID)
 }
 
+func (e *Engine) replyDiscordChoiceExpired(ctx context.Context, tok string, api *discordAPI, inter discordInteraction, msgID int64) {
+	e.warnErr("discord choice expired reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		"type": 7,
+		"data": map[string]any{
+			"components": buildDiscordActionRow([]map[string]any{{
+				"type":      2,
+				"style":     2,
+				"label":     "⏱ Expired",
+				"custom_id": fmt.Sprintf("fleet_noop:%d:expired", msgID),
+				"disabled":  true,
+			}}),
+		},
+	}), "interaction_id", inter.ID)
+}
+
+func (e *Engine) replyDiscordChoiceEnqueueErr(ctx context.Context, tok string, api *discordAPI, inter discordInteraction, msgID int64, deepLink string, qErr error) {
+	var aErr *AssistantError
+	if errors.As(qErr, &aErr) && aErr.HTTPStatus() == http.StatusConflict {
+		if latest, gErr := e.store.GetMessageByID(msgID); gErr == nil && latest != nil {
+			e.warnErr("discord choice conflict update reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+				"type": 7,
+				"data": map[string]any{"components": buildResolvedDiscordChoiceRows(*latest, deepLink)},
+			}), "interaction_id", inter.ID)
+			return
+		}
+	}
+	e.warnErr("discord choice enqueue error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		"type": 4,
+		"data": map[string]any{"content": "Failed to send choice: " + qErr.Error(), "flags": 64},
+	}), "interaction_id", inter.ID)
+}
+
 func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction, rest string) {
 	parts := strings.SplitN(rest, ":", 3)
 	if len(parts) != 3 {
@@ -892,12 +943,13 @@ func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string,
 	if err1 != nil || err2 != nil || err3 != nil || msgID <= 0 || wIdx < 0 || cIdx < 0 {
 		return
 	}
+	var interMsgID string
+	if inter.Message != nil {
+		interMsgID = strings.TrimSpace(inter.Message.ID)
+	}
 	msg, err := e.store.GetMessageByID(msgID)
 	if err != nil || msg == nil || wIdx >= len(msg.Widgets) {
-		e.warnErr("discord choice expired reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
-			"type": 4,
-			"data": map[string]any{"content": "Choice expired or message not found.", "flags": 64},
-		}), "interaction_id", inter.ID)
+		e.replyDiscordChoiceExpired(ctx, tok, api, inter, msgID)
 		return
 	}
 	label, value, ok := lookupWidgetChoice(msg.Widgets[wIdx], cIdx)
@@ -915,21 +967,31 @@ func (e *Engine) handleDiscordChoiceInteraction(ctx context.Context, tok string,
 		}), "interaction_id", inter.ID)
 		return
 	}
-	_, _, inserted, qErr := e.EnqueueExternalMessageReply(msg.ChannelID, value, "discord", "choice:"+inter.ID, nil, msg.ID)
+	deepLink := buildFleetMessageDeepLink(cfg.FleetBaseURL, msg.ChannelID, msg.TopicID, msg.ID)
+	idxCopy := cIdx
+	_, _, inserted, qErr := e.enqueueMessageWithContext(ctx, msg.ChannelID, value, UserMessageOptions{
+		Source:                "discord",
+		ExternalID:            "choice:" + inter.ID,
+		ReplyToID:             msg.ID,
+		SkipDiscordExternalID: interMsgID,
+		WidgetAction: &WidgetActionSelection{
+			MessageID:   msg.ID,
+			WidgetIndex: wIdx,
+			Label:       label,
+			ChoiceIndex: &idxCopy,
+		},
+	})
 	if qErr != nil {
-		e.warnErr("discord choice enqueue error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
-			"type": 4,
-			"data": map[string]any{"content": "Failed to send choice: " + qErr.Error(), "flags": 64},
-		}), "interaction_id", inter.ID)
+		e.replyDiscordChoiceEnqueueErr(ctx, tok, api, inter, msgID, deepLink, qErr)
 		return
 	}
-	ack := "Sent: " + label
-	if cfg.PingChannelID != "" && inter.ChannelID == cfg.PingChannelID {
-		ack = fmt.Sprintf("Sent to #%s: %s", msg.ChannelID, label)
+	updatedMsg := *msg
+	if latest, gErr := e.store.GetMessageByID(msgID); gErr == nil && latest != nil {
+		updatedMsg = *latest
 	}
-	e.warnErr("discord choice ack reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
-		"type": 4,
-		"data": map[string]any{"content": ack, "flags": 64},
+	e.warnErr("discord choice update reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
+		"type": 7,
+		"data": map[string]any{"components": buildResolvedDiscordChoiceRows(updatedMsg, deepLink)},
 	}), "interaction_id", inter.ID)
 	if inserted {
 		if discID := cfg.Channels[msg.ChannelID]; discID != "" {
@@ -945,8 +1007,12 @@ func (e *Engine) handleDiscordDismissInteraction(ctx context.Context, tok string
 	if topicID == "" {
 		return
 	}
+	var interMsgID string
+	if inter.Message != nil {
+		interMsgID = strings.TrimSpace(inter.Message.ID)
+	}
 	done := TopicStatusDone
-	updated, err := e.UpdateChannelTopic(ctx, topicID, TopicPatch{Status: &done})
+	updated, err := e.updateChannelTopicInternal(ctx, topicID, TopicPatch{Status: &done}, interMsgID)
 	if err != nil {
 		e.warnErr("discord dismiss error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
@@ -966,7 +1032,11 @@ func (e *Engine) handleDiscordTopicActionInteraction(ctx context.Context, tok st
 	if topicID == "" {
 		return
 	}
-	res, err := e.ActOnAttentionTopic(ctx, topicID, action, hours)
+	var interMsgID string
+	if inter.Message != nil {
+		interMsgID = strings.TrimSpace(inter.Message.ID)
+	}
+	res, err := e.actOnAttentionTopicWithSkip(ctx, topicID, action, hours, interMsgID)
 	if err != nil {
 		e.warnErr("discord topic action error reply failed", api.RespondInteraction(ctx, tok, inter.ID, inter.Token, map[string]any{
 			"type": 4,
@@ -1316,29 +1386,36 @@ func widgetsToDiscordEmbeds(widgets []WidgetPayload, hasChoiceButtons bool) ([]m
 	return embeds, hasRichUI
 }
 
-func extractDiscordChoiceButtons(msgID int64, widgets []WidgetPayload) []map[string]any {
+type discordWidgetChoiceEntry struct {
+	WIdx     int
+	CIdx     int
+	Label    string
+	CustomID string
+}
+
+func extractDiscordWidgetChoiceEntries(msgID int64, widgets []WidgetPayload) []discordWidgetChoiceEntry {
 	if msgID <= 0 {
 		return nil
 	}
-	var buttons []map[string]any
+	var entries []discordWidgetChoiceEntry
 	for wIdx, w := range widgets {
 		switch w.Kind {
 		case "choices":
 			dataMap, _ := w.Data.(map[string]any)
 			raw, _ := dataMap["choices"].([]any)
 			for cIdx := range raw {
-				if len(buttons) >= 4 {
-					return buttons
+				if len(entries) >= 4 {
+					return entries
 				}
 				label, _, ok := lookupWidgetChoice(w, cIdx)
 				if !ok {
 					continue
 				}
-				buttons = append(buttons, map[string]any{
-					"type":      2,
-					"style":     1,
-					"label":     truncateText(label, 80),
-					"custom_id": fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
+				entries = append(entries, discordWidgetChoiceEntry{
+					WIdx:     wIdx,
+					CIdx:     cIdx,
+					Label:    label,
+					CustomID: fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
 				})
 			}
 		case "a2ui":
@@ -1348,19 +1425,118 @@ func extractDiscordChoiceButtons(msgID int64, widgets []WidgetPayload) []map[str
 				continue
 			}
 			for cIdx, b := range btns {
-				if len(buttons) >= 4 {
-					return buttons
+				if len(entries) >= 4 {
+					return entries
 				}
-				buttons = append(buttons, map[string]any{
-					"type":      2,
-					"style":     1,
-					"label":     truncateText(b.Label, 80),
-					"custom_id": fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
+				entries = append(entries, discordWidgetChoiceEntry{
+					WIdx:     wIdx,
+					CIdx:     cIdx,
+					Label:    b.Label,
+					CustomID: fmt.Sprintf("fleet_choice:%d:%d:%d", msgID, wIdx, cIdx),
 				})
 			}
 		}
 	}
+	return entries
+}
+
+func extractDiscordChoiceButtons(msgID int64, widgets []WidgetPayload) []map[string]any {
+	entries := extractDiscordWidgetChoiceEntries(msgID, widgets)
+	if len(entries) == 0 {
+		return nil
+	}
+	buttons := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		buttons = append(buttons, map[string]any{
+			"type":      2,
+			"style":     1,
+			"label":     truncateText(entry.Label, 80),
+			"custom_id": entry.CustomID,
+		})
+	}
 	return buttons
+}
+
+func discordChoiceIsSelected(st *uidsl.WidgetActionState, cIdx int, label string) bool {
+	if st == nil || st.Status != uidsl.WidgetActionStatusSelected {
+		return false
+	}
+	if st.SelectedIndex != nil {
+		return *st.SelectedIndex == cIdx
+	}
+	return strings.TrimSpace(st.SelectedLabel) != "" &&
+		strings.EqualFold(strings.TrimSpace(st.SelectedLabel), strings.TrimSpace(label))
+}
+
+func summarizeDiscordWidgetActionStatus(widgets []WidgetPayload) (status, label string) {
+	var fallback *uidsl.WidgetActionState
+	for i := range widgets {
+		st := widgets[i].ActionState
+		if st == nil || st.Status == "" || st.Status == uidsl.WidgetActionStatusOpen {
+			continue
+		}
+		if st.Status == uidsl.WidgetActionStatusSelected {
+			if lbl := strings.TrimSpace(st.SelectedLabel); lbl != "" {
+				return uidsl.WidgetActionStatusSelected, truncateText("✓ Selected: "+lbl, 80)
+			}
+			return uidsl.WidgetActionStatusSelected, "✓ Selected"
+		}
+		if fallback == nil {
+			fallback = st
+		}
+	}
+	if fallback == nil {
+		return uidsl.WidgetActionStatusExpired, "⏱ Expired"
+	}
+	switch fallback.Status {
+	case uidsl.WidgetActionStatusResolved:
+		reason := strings.TrimSpace(fallback.Reason)
+		if reason == "" {
+			reason = "Topic resolved"
+		}
+		return uidsl.WidgetActionStatusResolved, truncateText("✓ "+reason, 80)
+	case uidsl.WidgetActionStatusSuperseded:
+		return uidsl.WidgetActionStatusSuperseded, "Superseded"
+	default:
+		return uidsl.WidgetActionStatusExpired, "⏱ Expired"
+	}
+}
+
+func buildResolvedDiscordChoiceRows(msg Message, deepLink string) []map[string]any {
+	entries := extractDiscordWidgetChoiceEntries(msg.ID, msg.Widgets)
+	var rows []map[string]any
+	if len(entries) > 0 {
+		btns := make([]map[string]any, 0, len(entries))
+		for _, entry := range entries {
+			style := 2
+			btnLabel := entry.Label
+			if entry.WIdx >= 0 && entry.WIdx < len(msg.Widgets) && discordChoiceIsSelected(msg.Widgets[entry.WIdx].ActionState, entry.CIdx, entry.Label) {
+				style = 3
+				btnLabel = "✓ " + entry.Label
+			}
+			btns = append(btns, map[string]any{
+				"type":      2,
+				"style":     style,
+				"label":     truncateText(btnLabel, 80),
+				"custom_id": entry.CustomID,
+				"disabled":  true,
+			})
+		}
+		rows = append(rows, buildDiscordActionRow(btns)...)
+	}
+	summaryStatus, statusLabel := summarizeDiscordWidgetActionStatus(msg.Widgets)
+	controls := []map[string]any{{
+		"type":      2,
+		"style":     2,
+		"label":     statusLabel,
+		"custom_id": fmt.Sprintf("fleet_noop:%d:%s", msg.ID, summaryStatus),
+		"disabled":  true,
+	}}
+	if deepLink != "" {
+		controls = append(controls, buildDiscordLinkButton(deepLink))
+	}
+	rows = append(rows, buildDiscordActionRow(controls)...)
+	return rows
 }
 
 func buildDiscordLinkButton(deepLink string) map[string]any {
@@ -2076,8 +2252,19 @@ func (e *Engine) sendPingToDiscord(ctx context.Context, tok, fleetChID string, o
 	if len(components) > 0 {
 		payload["components"] = components
 	}
-	_, err := e.discordClient().CreateMessage(ctx, tok, pingChannelID, payload)
+	pingMsgID, err := e.discordClient().CreateMessage(ctx, tok, pingChannelID, payload)
 	e.warnErr("discord ping delivery failed", err, "channel_id", fleetChID, "ping_channel_id", pingChannelID)
+	if err == nil && pingMsgID != "" && assistantMsgID > 0 {
+		e.warnErr("record external ping ref failed", e.store.RecordExternalMessageRefWithMeta(ExternalMessageRef{
+			Source:            "discord",
+			ExternalID:        pingMsgID,
+			ExternalChannelID: pingChannelID,
+			MessageID:         assistantMsgID,
+			ChannelID:         fleetChID,
+			TopicID:           opts.TopicID,
+			HasComponents:     len(components) > 0,
+		}), "channel_id", fleetChID)
+	}
 	return err == nil
 }
 
@@ -2092,12 +2279,14 @@ func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID,
 			payload["message_reference"] = map[string]string{"message_id": replyTo}
 		}
 		var chunkAtts []discordUploadFile
+		hasComponents := false
 		if i == len(chunks)-1 {
 			if len(embeds) > 0 {
 				payload["embeds"] = embeds
 			}
 			if len(components) > 0 {
 				payload["components"] = components
+				hasComponents = true
 			}
 			chunkAtts = attachments
 		}
@@ -2109,8 +2298,83 @@ func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID,
 		if msgID != "" {
 			e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetChID, discChannelID, msgID), "channel_id", fleetChID)
 			if assistantMsgID > 0 {
-				e.warnErr("record external message ref failed", e.store.RecordExternalMessageRef("discord", msgID, assistantMsgID, fleetChID, topicID), "channel_id", fleetChID)
+				e.warnErr("record external message ref failed", e.store.RecordExternalMessageRefWithMeta(ExternalMessageRef{
+					Source:            "discord",
+					ExternalID:        msgID,
+					ExternalChannelID: discChannelID,
+					MessageID:         assistantMsgID,
+					ChannelID:         fleetChID,
+					TopicID:           topicID,
+					HasComponents:     hasComponents,
+				}), "channel_id", fleetChID)
 			}
+		}
+	}
+}
+
+func (e *Engine) syncDiscordWidgetActionsAsync(ctx context.Context, msgs []Message, skipExternalID string) {
+	if e == nil || e.store == nil || len(msgs) == 0 {
+		return
+	}
+	copied := slices.Clone(msgs)
+	e.spawnBG(ctx, 15*time.Second, func(bgCtx context.Context) {
+		e.syncDiscordWidgetActions(bgCtx, copied, skipExternalID)
+	})
+}
+
+func (e *Engine) syncDiscordWidgetActions(ctx context.Context, msgs []Message, skipExternalID string) {
+	if e == nil || e.store == nil || len(msgs) == 0 {
+		return
+	}
+	cfg := e.Config()
+	if !cfg.Discord.Enabled {
+		return
+	}
+	msgByID := make(map[int64]Message, len(msgs))
+	msgIDs := make([]int64, 0, len(msgs))
+	for _, m := range msgs {
+		if m.ID <= 0 {
+			continue
+		}
+		if _, seen := msgByID[m.ID]; !seen {
+			msgByID[m.ID] = m
+			msgIDs = append(msgIDs, m.ID)
+		}
+	}
+	if len(msgIDs) == 0 {
+		return
+	}
+	refs, err := e.store.ListExternalMessageRefsByMessageIDs("discord", msgIDs)
+	if err != nil || len(refs) == 0 {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tok, err := e.resolveDiscordBotToken(reqCtx, cfg.Discord)
+	if err != nil || tok == "" {
+		return
+	}
+	api := e.discordClient()
+	cleanSkip := strings.TrimSpace(skipExternalID)
+	for _, ref := range refs {
+		if cleanSkip != "" && ref.ExternalID == cleanSkip {
+			continue
+		}
+		msg, ok := msgByID[ref.MessageID]
+		if !ok {
+			continue
+		}
+		if !ref.HasComponents && !hasActionableChoiceWidgets(msg.Widgets) {
+			continue
+		}
+		discChID := cmp.Or(strings.TrimSpace(ref.ExternalChannelID), strings.TrimSpace(cfg.Discord.Channels[ref.ChannelID]))
+		if discChID == "" {
+			continue
+		}
+		deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, msg.ChannelID, msg.TopicID, msg.ID)
+		rows := buildResolvedDiscordChoiceRows(msg, deepLink)
+		if editErr := api.EditMessage(reqCtx, tok, discChID, ref.ExternalID, map[string]any{"components": rows}); editErr != nil && !isDiscordNotFoundErr(editErr) {
+			e.warnErr("discord widget action sync edit failed", editErr, "message_id", msg.ID, "discord_message_id", ref.ExternalID)
 		}
 	}
 }

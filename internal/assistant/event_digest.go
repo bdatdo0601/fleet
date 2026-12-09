@@ -919,7 +919,7 @@ func buildDigestEscalationMessage(item *DigestItem, cleanNote string) string {
 }
 
 // EscalateDigestItem creates or resumes a topic in targetChannel (#general or #work) with full digest context and user focus prompt.
-func (e *Engine) EscalateDigestItem(_ context.Context, id, targetChannel, userNote string) (map[string]any, error) {
+func (e *Engine) EscalateDigestItem(ctx context.Context, id, targetChannel, userNote string) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
@@ -945,7 +945,7 @@ func (e *Engine) EscalateDigestItem(_ context.Context, id, targetChannel, userNo
 	}
 
 	cleanNote := strings.TrimSpace(userNote)
-	msg, inboxEv, _, qErr := e.enqueueMessageInternal(ch.ID, buildDigestEscalationMessage(item, cleanNote), UserMessageOptions{
+	msg, inboxEv, _, qErr := e.enqueueMessageWithContext(ctx, ch.ID, buildDigestEscalationMessage(item, cleanNote), UserMessageOptions{
 		TopicID: topicID,
 		Source:  "web",
 	})

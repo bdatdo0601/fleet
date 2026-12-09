@@ -1,3 +1,4 @@
+import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
@@ -448,8 +449,10 @@ export interface AttentionFeed {
 export interface ChatWidget {
   kind?: string;
   title?: string;
+  summary?: string;
   html?: string;
   data?: JsonValue;
+  action_state?: WidgetActionState;
 }
 
 export interface ChatToolStep {

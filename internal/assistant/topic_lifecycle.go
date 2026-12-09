@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
@@ -163,6 +164,11 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 			e.publishNotifyJobsUpdated("completed", nil)
 		}
 		e.clearActiveMCPServers(t.ChannelID, t.ID)
+		reason := "Topic resolved"
+		if status == TopicStatusArchived {
+			reason = "Topic archived"
+		}
+		e.ResolveOpenWidgetActionsForTopic(ctx, t.ID, uidsl.WidgetActionStatusResolved, reason, "lifecycle", "")
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
 		e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
 	}

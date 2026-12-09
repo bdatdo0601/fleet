@@ -9,6 +9,7 @@
     shortModelName,
   } from '../../lib/chat/stream';
   import { resolveTopicTone, type TopicRecord, topicDotClass } from '../../lib/chat/topics';
+  import type { WidgetBridgeDeps } from '../../lib/chat/widgetBridge';
   import { isNumber, type JsonObject, type JsonValue } from '../../lib/decode';
   import type { ChatMessage, ChatTopic } from '../../lib/types';
   import SvgIcon from '../SvgIcon.svelte';
@@ -38,7 +39,7 @@
     onMergeTopics: (src: string, dst: string) => Promise<void> | void;
     onMoveTopic: (msg: ChatMessage) => void;
     onSplitTopic: (msgId: number) => void;
-    onWidgetAction: (act: string) => Promise<void> | void;
+    onWidgetAction: WidgetBridgeDeps['handleWidgetAction'];
     onRetryFrontier: (
       replaceMsgID: number | undefined,
       prompt: string,

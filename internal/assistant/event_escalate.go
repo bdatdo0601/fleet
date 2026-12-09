@@ -93,7 +93,7 @@ func buildBusEventEscalationMessage(ev events.Event, category, repo, sessionID, 
 }
 
 // EscalateBusEvent promotes a structured Event Bus entry into an assistant topic in targetChannel.
-func (e *Engine) EscalateBusEvent(_ context.Context, eventID int64, targetChannel, userNote string) (map[string]any, error) {
+func (e *Engine) EscalateBusEvent(ctx context.Context, eventID int64, targetChannel, userNote string) (map[string]any, error) {
 	if e == nil || e.store == nil || e.deps == nil {
 		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
@@ -122,7 +122,7 @@ func (e *Engine) EscalateBusEvent(_ context.Context, eventID int64, targetChanne
 	}
 
 	cleanNote := strings.TrimSpace(userNote)
-	msg, _, _, qErr := e.enqueueMessageInternal(ch.ID, buildBusEventEscalationMessage(ev, category, repo, sessionID, cleanNote), UserMessageOptions{
+	msg, _, _, qErr := e.enqueueMessageWithContext(ctx, ch.ID, buildBusEventEscalationMessage(ev, category, repo, sessionID, cleanNote), UserMessageOptions{
 		TopicID: topicID,
 		Source:  "web",
 	})

@@ -45,16 +45,18 @@ var (
 
 // UserMessageOptions configures optional topic, reply, attachment, and directive overrides when enqueueing a user message.
 type UserMessageOptions struct {
-	ModelOverride string
-	FileIDs       []string
-	AutoApprove   bool
-	SandboxMode   string
-	TopicID       string
-	ReplyToID     int64
-	ForceNewTopic bool
-	Source        string
-	ExternalID    string
-	ClientContext *ClientContext
+	ModelOverride         string
+	FileIDs               []string
+	AutoApprove           bool
+	SandboxMode           string
+	TopicID               string
+	ReplyToID             int64
+	ForceNewTopic         bool
+	Source                string
+	ExternalID            string
+	ClientContext         *ClientContext
+	WidgetAction          *WidgetActionSelection
+	SkipDiscordExternalID string
 }
 
 type frontierEscalationArgs struct {
@@ -224,8 +226,9 @@ type Engine struct {
 	cancel     context.CancelFunc
 	stopped    bool
 
-	subMu       sync.Mutex
-	subscribers map[chan StreamEvent]struct{}
+	subMu          sync.Mutex
+	subscribers    map[chan StreamEvent]struct{}
+	widgetActionMu sync.Mutex
 
 	presenceMu        sync.Mutex
 	webPresenceSeen   bool
@@ -1039,16 +1042,6 @@ func (e *Engine) CancelInboxItem(id int64, reason string) (InboxEvent, bool, err
 	return item, cancelled, nil
 }
 
-// EnqueueExternalMessageReply idempotently ingests an external message with an optional parent replyToID.
-func (e *Engine) EnqueueExternalMessageReply(channelID, content, source, externalID string, fileIDs []string, replyToID int64) (Message, InboxEvent, bool, error) {
-	return e.enqueueMessageInternal(channelID, content, UserMessageOptions{
-		FileIDs:    fileIDs,
-		Source:     source,
-		ExternalID: externalID,
-		ReplyToID:  replyToID,
-	})
-}
-
 // EnqueueUserMessageWithTopic stores a user message with explicit topic, reply, or new-topic options.
 func (e *Engine) EnqueueUserMessageWithTopic(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, error) {
 	if strings.TrimSpace(opts.Source) == "" {
@@ -1161,7 +1154,30 @@ func normalizeSandboxMode(raw string) (string, error) {
 	}
 }
 
+func (e *Engine) applyWidgetActionOnEnqueue(ctx context.Context, opts *UserMessageOptions, source string) error {
+	if opts == nil || opts.WidgetAction == nil || opts.WidgetAction.MessageID <= 0 {
+		return nil
+	}
+	if opts.ReplyToID <= 0 {
+		opts.ReplyToID = opts.WidgetAction.MessageID
+	}
+	_, err := e.ResolveWidgetActionBySelection(ctx, *opts.WidgetAction, source, opts.SkipDiscordExternalID)
+	return err
+}
+
+func (e *Engine) supersedeWidgetActionsOnEnqueue(ctx context.Context, channelID, topicID string, sel *WidgetActionSelection, msgID int64, source string) {
+	var excludeWidgetMsgID int64
+	if sel != nil {
+		excludeWidgetMsgID = sel.MessageID
+	}
+	e.SupersedeOpenWidgetActionsOnReply(ctx, channelID, topicID, excludeWidgetMsgID, msgID, source)
+}
+
 func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMessageOptions) (Message, InboxEvent, bool, error) {
+	return e.enqueueMessageWithContext(context.Background(), channelID, content, opts)
+}
+
+func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, content string, opts UserMessageOptions) (Message, InboxEvent, bool, error) {
 	channelID = cmp.Or(strings.TrimSpace(channelID), "general")
 	content = strings.TrimSpace(content)
 	sandboxMode, sbErr := normalizeSandboxMode(opts.SandboxMode)
@@ -1186,6 +1202,9 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 		return Message{}, InboxEvent{}, false, err
 	}
 
+	if err := e.applyWidgetActionOnEnqueue(ctx, &opts, source); err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
 	replyToID := opts.ReplyToID
 	topicID, content, referencedIDs, err := e.resolveEnqueueTopic(ch, content, opts)
 	if err != nil {
@@ -1206,6 +1225,7 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	if err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
+	e.supersedeWidgetActionsOnEnqueue(ctx, channelID, topicID, opts.WidgetAction, msg.ID, source)
 	if err := e.attachMessageFiles(channelID, topicID, msg.ID, cleanIDs); err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}
@@ -1226,16 +1246,32 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	if externalID != "" {
 		dedupe = source + ":" + externalID
 	}
+	payload := e.buildEnqueueInboxPayload(msg.ID, content, source, externalID, sandboxMode, replyToID, cleanIDs, referencedIDs, opts)
+	ev, _, err := e.store.EnqueueInboxTopic(channelID, topicID, "chat", dedupe, payload, opts.ModelOverride)
+	if err != nil {
+		return Message{}, InboxEvent{}, false, err
+	}
+	e.notify()
+	return msg, ev, true, nil
+}
+
+func (e *Engine) buildEnqueueInboxPayload(
+	msgID int64,
+	content, source, externalID, sandboxMode string,
+	replyToID int64,
+	fileIDs, referencedIDs []string,
+	opts UserMessageOptions,
+) map[string]any {
 	payload := map[string]any{
-		"message_id": msg.ID,
+		"message_id": msgID,
 		"content":    content,
 		"source":     source,
 	}
 	if externalID != "" {
 		payload["external_id"] = externalID
 	}
-	if len(cleanIDs) > 0 {
-		payload["file_ids"] = cleanIDs
+	if len(fileIDs) > 0 {
+		payload["file_ids"] = fileIDs
 	}
 	if opts.AutoApprove {
 		payload["auto_approve"] = true
@@ -1252,12 +1288,7 @@ func (e *Engine) enqueueMessageInternal(channelID, content string, opts UserMess
 	if cc := e.sanitizeClientContextForPayload(opts.ClientContext); cc != nil {
 		payload["client_context"] = cc
 	}
-	ev, _, err := e.store.EnqueueInboxTopic(channelID, topicID, "chat", dedupe, payload, opts.ModelOverride)
-	if err != nil {
-		return Message{}, InboxEvent{}, false, err
-	}
-	e.notify()
-	return msg, ev, true, nil
+	return payload
 }
 
 func (e *Engine) attachMessageFiles(channelID, topicID string, msgID int64, fileIDs []string) error {
@@ -1568,6 +1599,7 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	if e.store != nil {
 		existingAuthGrants = e.ListActiveAuthGrants(id)
 	}
+	e.ResolveOpenWidgetActionsForChannel(ctx, id, uidsl.WidgetActionStatusExpired, "Channel reset", origin)
 	ch, err := e.store.ResetChannelContext(id, clearHistory)
 	if err != nil {
 		return Channel{}, err
@@ -1950,6 +1982,7 @@ func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
 }
 
 func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastHeartbeat, lastObserverCheck *time.Time) {
+	e.SweepExpiredWidgetActions(ctx, now)
 	cfg := e.Config()
 	if e.sandbox != nil && tickCount%120 == 2 {
 		e.PruneSandboxWorkspaces(now)
@@ -4578,6 +4611,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	}
 	displayText, spokenText := ExtractSpokenText(cleaned)
 	trimmed := strings.TrimSpace(displayText)
+	actionableIdxs := e.prepareTurnWidgetActions(cfg, e.nowUTC(), widgets)
 	msg, err := e.store.AppendMessage(Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,
@@ -4596,6 +4630,9 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		return err
 	}
 	msg.SpokenText = spokenText
+	if len(actionableIdxs) > 0 {
+		e.registerMessageWidgetActions(ctx, msg, actionableIdxs)
+	}
 	if opts.TopicID != "" {
 		e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false), "topic_id", opts.TopicID)
 		top, topErr := e.store.GetTopic(opts.TopicID)

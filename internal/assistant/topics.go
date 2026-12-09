@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
@@ -1058,6 +1059,10 @@ func (e *Engine) CreateChannelTopic(channelID, title, model string) (Topic, erro
 // UpdateChannelTopic updates title, status (ongoing/archived/done), or pinned state of a topic.
 // Transitioning to archived/done revokes any topic FrontierGrant and flushes topic-scoped Observer memory.
 func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch TopicPatch) (Topic, error) {
+	return e.updateChannelTopicInternal(ctx, topicID, patch, "")
+}
+
+func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string) (Topic, error) {
 	before, err := e.store.GetTopic(topicID)
 	if err != nil {
 		return Topic{}, err
@@ -1094,8 +1099,15 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 				updated = cleared
 			}
 		}
+		reason := "Topic resolved"
+		if updated.Status == TopicStatusArchived {
+			reason = "Topic archived"
+		}
+		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, reason, "topic", skipDiscordExternalID)
 		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
 		e.flushObserverForTopicAsync(ctx, updated.ChannelID, updated.ID)
+	} else if before.NeedsUser && !updated.NeedsUser {
+		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, "Resolved", "pipeline", skipDiscordExternalID)
 	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: updated.ChannelID, TopicID: updated.ID, Data: updated})
 	return updated, nil

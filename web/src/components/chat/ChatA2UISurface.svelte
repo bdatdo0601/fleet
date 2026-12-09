@@ -16,6 +16,7 @@
     setA2UIPointer,
   } from "../../lib/chat/a2ui";
   import { A2UI_EMPTY_CLS, A2UI_SURFACE_CARD_CLS } from "../../lib/chat/a2uiStyle";
+  import { resolveEffectiveWidgetActionState, type WidgetActionState } from "../../lib/chat/widgetActionState";
   import {
     getObjectProp,
     isObjectLike,
@@ -25,6 +26,7 @@
     toJsonValue,
   } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
+  import Badge from "../Badge.svelte";
   import A2UINodeRenderer, {
     type A2UIReadableValue,
     type A2UISurfaceContext,
@@ -34,7 +36,9 @@
   interface Props {
     surfaceData?: A2UISurface | JsonObject | null;
     title?: string;
-    onAction?: (prompt: string) => void;
+    actionState?: WidgetActionState;
+    nowMs?: number;
+    onAction?: (prompt: string, meta?: { label?: string; button_id?: string }) => void;
     rootOverride?: string;
     sharedDataModel?: JsonObject;
     scopeItem?: JsonValue;
@@ -44,12 +48,16 @@
   let {
     surfaceData = null,
     title = "",
+    actionState = undefined,
+    nowMs = Date.now(),
     onAction = undefined,
     rootOverride = undefined,
     sharedDataModel = undefined,
     scopeItem = undefined,
     embedded = false,
   }: Props = $props();
+
+  const actionView = $derived(resolveEffectiveWidgetActionState(actionState, nowMs));
 
   let modelRevision = $state(0);
   const clonedModels = new WeakMap<object, JsonObject>();
@@ -126,21 +134,22 @@
   );
 
   function triggerButton(id: string, comp: A2UIComponent, itemScope: JsonValue | undefined) {
-    if (!onAction) {
+    if (!(onAction && actionView.interactive)) {
       return;
     }
 
     const model = getDataModel();
-
-    const prompt =
-      formatA2UIActionPrompt(comp.action, model, itemScope) ||
-      scalarText(resolveA2UIValue(comp.label ?? comp.text, model, itemScope)).trim();
+    const labelText = scalarText(resolveA2UIValue(comp.label ?? comp.text, model, itemScope)).trim();
+    const prompt = formatA2UIActionPrompt(comp.action, model, itemScope) || labelText;
 
     if (!prompt) {
       return;
     }
 
-    onAction(prompt);
+    onAction(prompt, {
+      label: labelText || prompt,
+      button_id: id,
+    });
     const actObj = isObjectLike(comp.action) ? readJsonObject(toJsonValue(comp.action)) : null;
 
     const hasEventAction = Boolean(
@@ -234,6 +243,8 @@
     appStore.openModal(modalTitle, ChatA2UISurface, {
       surfaceData,
       title: "",
+      actionState,
+      nowMs,
       onAction,
       rootOverride: String(comp.contentChild),
       sharedDataModel: model,
@@ -246,6 +257,8 @@
     byID,
     duplicateTitleID,
     hasActionHandler: Boolean(onAction),
+    disabled: !actionView.interactive,
+    actionView,
     getDataModel,
     readValue,
     readPointer,
@@ -302,6 +315,14 @@
         {submittedButtons}
         ctx={nodeCtx}
       />
+    {/if}
+    {#if !actionView.interactive && actionView.badgeText}
+      <div class="flex items-center gap-1.5 mt-2.5 pt-2 border-t border-border-subtle text-[11px] text-text-muted">
+        <Badge text={actionView.badgeText} variant={actionView.badgeVariant} />
+        {#if actionView.detailText}
+          <span>{actionView.detailText}</span>
+        {/if}
+      </div>
     {/if}
   </div>
 {/if}

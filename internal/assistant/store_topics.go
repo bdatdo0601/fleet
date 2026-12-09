@@ -180,12 +180,14 @@ func migrateTopicsSchema(db *sql.DB) error {
 			PRIMARY KEY (channel_id, context_epoch, alias_slug)
 		)`,
 		`CREATE TABLE IF NOT EXISTS assistant_external_message_refs (
-			source      TEXT NOT NULL,
-			external_id TEXT NOT NULL,
-			message_id  INTEGER NOT NULL,
-			channel_id  TEXT NOT NULL,
-			topic_id    TEXT NOT NULL DEFAULT '',
-			created_at  TEXT NOT NULL,
+			source              TEXT NOT NULL,
+			external_id         TEXT NOT NULL,
+			external_channel_id TEXT NOT NULL DEFAULT '',
+			message_id          INTEGER NOT NULL,
+			channel_id          TEXT NOT NULL,
+			topic_id            TEXT NOT NULL DEFAULT '',
+			has_components      INTEGER NOT NULL DEFAULT 0,
+			created_at          TEXT NOT NULL,
 			PRIMARY KEY (source, external_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS assistant_topic_bindings (
@@ -202,6 +204,20 @@ func migrateTopicsSchema(db *sql.DB) error {
 			updated_at   TEXT NOT NULL,
 			PRIMARY KEY (topic_id, provider, account, channel_id, thread_ts)
 		)`,
+		`CREATE TABLE IF NOT EXISTS assistant_widget_actions (
+			message_id     INTEGER NOT NULL,
+			widget_index   INTEGER NOT NULL,
+			channel_id     TEXT NOT NULL,
+			topic_id       TEXT NOT NULL DEFAULT '',
+			status         TEXT NOT NULL DEFAULT 'open',
+			selected_label TEXT NOT NULL DEFAULT '',
+			reason         TEXT NOT NULL DEFAULT '',
+			resolved_by    TEXT NOT NULL DEFAULT '',
+			expires_at     TEXT NOT NULL DEFAULT '',
+			created_at     TEXT NOT NULL,
+			resolved_at    TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (message_id, widget_index)
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_messages_topic ON assistant_messages(channel_id, context_epoch, topic_id, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_inbox_topic ON assistant_inbox(channel_id, topic_id, status, id ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_approvals_topic ON assistant_approvals(channel_id, topic_id, status)`,
@@ -210,17 +226,38 @@ func migrateTopicsSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_assistant_timers_topic ON assistant_timers(topic_id, enabled)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_read_updated ON assistant_digest_items(read_at, updated_at DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_inbox ON assistant_digest_items(escalated_inbox_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ext_msg_refs_msg ON assistant_external_message_refs(source, message_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_widget_actions_open_exp ON assistant_widget_actions(status, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_widget_actions_topic ON assistant_widget_actions(topic_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_widget_actions_channel ON assistant_widget_actions(channel_id, topic_id, status)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
 	}
+	if err := migrateWidgetActionColumns(db); err != nil {
+		return err
+	}
 	if _, err := db.Exec(`UPDATE assistant_digest_items SET read_at = updated_at, read_source = status WHERE read_at = '' AND status IN ('dismissed', 'escalated', 'handled', 'noise')`); err != nil {
 		return err
 	}
 	if _, err := db.Exec(`UPDATE assistant_digest_items SET status = 'read' WHERE status = 'dismissed'`); err != nil {
 		return err
+	}
+	return nil
+}
+
+func migrateWidgetActionColumns(db *sql.DB) error {
+	for _, spec := range []struct {
+		table, col, def string
+	}{
+		{"assistant_external_message_refs", "external_channel_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_external_message_refs", "has_components", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1060,6 +1097,20 @@ func (s *Store) MoveMessageToTopic(msgID int64, newTopicID string) error {
 		return err
 	}
 	if _, err := tx.Exec(
+		`UPDATE assistant_widget_actions SET topic_id = ?, channel_id = ?
+		 WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)`,
+		dst.ID, dst.ChannelID, msgID, msgID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_external_message_refs SET topic_id = ?, channel_id = ?
+		 WHERE message_id = ? OR message_id IN (SELECT id FROM assistant_messages WHERE reply_to_id = ?)`,
+		dst.ID, dst.ChannelID, msgID, msgID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
 		`UPDATE OR IGNORE assistant_sandbox_files SET topic_id = ?, channel_id = ?
 		 WHERE file_id != '' AND file_id IN (
 		   SELECT id FROM assistant_files
@@ -1653,22 +1704,13 @@ func (s *Store) CancelPendingTopicApprovalsByTool(channelID, topicID, toolName s
 
 // RecordExternalMessageRef maps an external mirrored message (e.g. a Discord bot chunk ID) back to an assistant message & topic.
 func (s *Store) RecordExternalMessageRef(source, externalID string, messageID int64, channelID, topicID string) error {
-	cleanSource := strings.TrimSpace(source)
-	cleanExt := strings.TrimSpace(externalID)
-	if cleanSource == "" || cleanExt == "" || messageID <= 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO assistant_external_message_refs(source, external_id, message_id, channel_id, topic_id, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		cleanSource, cleanExt, messageID, cmp.Or(strings.TrimSpace(channelID), "general"), strings.TrimSpace(topicID), registry.NowISO(),
-	)
-	return err
+	return s.RecordExternalMessageRefWithMeta(ExternalMessageRef{
+		Source:     source,
+		ExternalID: externalID,
+		MessageID:  messageID,
+		ChannelID:  channelID,
+		TopicID:    topicID,
+	})
 }
 
 // UpdateMessageWidgets overwrites widgets_json for a stored message.
@@ -1863,6 +1905,7 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		`UPDATE assistant_inbox SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_approvals SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_external_message_refs SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_widget_actions SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_timers SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_notify_jobs SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 	} {
@@ -2534,6 +2577,7 @@ func (s *Store) MoveTopicChannel(topicID, targetChannelID string) (Topic, error)
 		`UPDATE assistant_inbox SET channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_approvals SET channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_external_message_refs SET channel_id = ? WHERE topic_id = ?`,
+		`UPDATE assistant_widget_actions SET channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_timers SET channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_notify_jobs SET channel_id = ? WHERE topic_id = ?`,
 	} {

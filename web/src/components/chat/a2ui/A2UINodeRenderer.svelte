@@ -4,6 +4,7 @@
     A2UIComponent,
     A2UIKeyValueRow,
   } from "../../../lib/chat/a2ui";
+  import type { ResolvedWidgetActionView } from "../../../lib/chat/widgetActionState";
   import type { JsonObject, JsonValue } from "../../../lib/decode";
 
   export type A2UIReadableValue = JsonValue | A2UIBoundValue | A2UIBoundValue<string> | undefined;
@@ -12,6 +13,8 @@
     byID: ReadonlyMap<string, A2UIComponent>;
     duplicateTitleID: string;
     hasActionHandler: boolean;
+    disabled: boolean;
+    actionView: ResolvedWidgetActionView;
     getDataModel: () => JsonObject;
     readValue: (val: A2UIReadableValue, itemScope: JsonValue | undefined, rev: number) => JsonValue;
     readPointer: (pointer: string | undefined, itemScope: JsonValue | undefined, rev: number) => JsonValue;
@@ -48,6 +51,7 @@
     tabButtonClassFor,
     textVariantClassFor,
   } from "../../../lib/chat/a2uiStyle";
+  import { isWidgetActionChoiceSelected } from "../../../lib/chat/widgetActionState";
   import {
     getStringProp,
     isObjectLike,
@@ -434,17 +438,23 @@
     {comp}
     {itemScope}
     {modelRevision}
-    hasActionHandler={ctx.hasActionHandler}
+    hasActionHandler={ctx.hasActionHandler && !ctx.disabled}
     getDataModel={ctx.getDataModel}
     readValue={ctx.readValue}
     onAction={ctx.onAction}
   />
 {:else if kind === "Button"}
-  {@const cls = buttonClassForVariant(comp.variant)}
   {@const labelText = scalarText(
     ctx.readValue(comp.label ?? comp.text ?? "Action", itemScope, modelRevision),
   )}
-  <button type="button" class={cls} onclick={() => ctx.onTriggerButton(id, comp, itemScope)}>
+  {@const isSelected = isWidgetActionChoiceSelected(ctx.actionView, -1, labelText, id)}
+  {@const cls = `${buttonClassForVariant(comp.variant)}${isSelected ? " btn-primary" : ""}`}
+  <button
+    type="button"
+    disabled={ctx.disabled}
+    class={cls}
+    onclick={() => ctx.onTriggerButton(id, comp, itemScope)}
+  >
     {#if comp.child}
       <A2UINodeRenderer
         compID={String(comp.child)}
@@ -457,7 +467,7 @@
         {ctx}
       />
     {:else}
-      {submittedButtons[id] ? "Submitted ✓" : labelText}
+      {submittedButtons[id] ? "Submitted ✓" : isSelected ? `✓ ${labelText}` : labelText}
     {/if}
   </button>
 {:else if isInputKind}
@@ -466,6 +476,7 @@
     {comp}
     {itemScope}
     {modelRevision}
+    disabled={ctx.disabled}
     readValue={ctx.readValue}
     updatePointer={ctx.updatePointer}
     onSubmitField={ctx.onSubmitField}

@@ -189,6 +189,7 @@ export interface ChatStreamControllerDeps {
   onSessionsSSE?: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE?: (type: string, payload: SSEEventPayload) => void;
   onDismissPendingApproval?: (approvalID: string) => boolean;
+  onMessageUpdated?: (messageID: number, widgets: ChatWidget[]) => boolean;
   onChannelReset?: () => void;
 }
 
