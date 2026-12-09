@@ -2,8 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +16,9 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
+
+// NodeBundleFunc fetches tag-filtered skill bundles and tool catalog entries for a node.
+type NodeBundleFunc func(ctx context.Context, tags []string, isPersonal bool) (NodeBundleResult, error)
 
 const (
 	maxPreHelloNodeWSConns = 32
@@ -33,7 +40,137 @@ func reconcileSnapshotDuplicates(ctx context.Context, fleet *core.Fleet, device 
 	}
 }
 
-func handleNodeFrame(ctx context.Context, fleet *core.Fleet, device string, conn *ws.WSConn, frame agents.NodeFrame) {
+func effectiveNodeTags(deviceTags, localFilter []string) []string {
+	normDev, _ := registry.NormalizeDeviceTags(deviceTags)
+	if len(localFilter) == 0 {
+		return normDev
+	}
+	normFilter, _ := registry.NormalizeDeviceTags(localFilter)
+	filterSet := make(map[string]bool, len(normFilter))
+	for _, t := range normFilter {
+		filterSet[t] = true
+	}
+	var out []string
+	for _, t := range normDev {
+		if filterSet[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func hashSkillBundles(skills []agents.SkillBundle) string {
+	sorted := slices.Clone(skills)
+	slices.SortFunc(sorted, func(a, b agents.SkillBundle) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	h := sha256.New()
+	for _, s := range sorted {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%v\x00%v\n", s.Name, s.Delivery, s.SHA256, strings.Join(s.MissingMCPs, ","), s.Repos, s.LocalMCPServers)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashToolCatalog(tools []agents.ToolCatalogEntry) string {
+	sorted := slices.Clone(tools)
+	slices.SortFunc(sorted, func(a, b agents.ToolCatalogEntry) int {
+		return strings.Compare(a.FullName, b.FullName)
+	})
+	b, _ := json.Marshal(sorted)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, dev *registry.Device, hello agents.NodeHello) agents.NodeWelcome {
+	var devTags []string
+	prof := "work"
+	if dev != nil {
+		devTags = dev.Tags
+		prof = dev.Profile
+	}
+	effTags := effectiveNodeTags(devTags, hello.LocalTagFilter)
+	isPersonal := core.IsPersonalDevice(dev)
+
+	var bundle NodeBundleResult
+	if bundleFn != nil {
+		bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		bundle, _ = bundleFn(bCtx, effTags, isPersonal)
+		cancel()
+	}
+	skillHash := hashSkillBundles(bundle.Skills)
+	catalogHash := hashToolCatalog(bundle.Tools)
+
+	welcome := agents.NodeWelcome{
+		Device:            hello.Device,
+		Profile:           prof,
+		EffectiveTags:     effTags,
+		SkillManifestHash: skillHash,
+		SkillsChanged:     hello.SkillManifestHash == "" || hello.SkillManifestHash != skillHash,
+		CatalogHash:       catalogHash,
+		CatalogChanged:    hello.CatalogHash == "" || hello.CatalogHash != catalogHash,
+	}
+	if welcome.SkillsChanged {
+		welcome.Skills = bundle.Skills
+	}
+	if welcome.CatalogChanged {
+		welcome.Tools = bundle.Tools
+	}
+	if fleet != nil && fleet.Agents != nil {
+		welcome.Peers = fleet.Agents.PeerSummaries()
+	}
+	return welcome
+}
+
+func pushNodeSync(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, device string) {
+	if fleet == nil || fleet.Broker == nil || fleet.Registry == nil {
+		return
+	}
+	hello, online := fleet.Broker.NodeHelloFor(device)
+	if !online {
+		return
+	}
+	dev, err := fleet.Registry.Get(device)
+	if err != nil || dev == nil {
+		return
+	}
+	effTags := effectiveNodeTags(dev.Tags, hello.LocalTagFilter)
+	isPersonal := core.IsPersonalDevice(dev)
+	var bundle NodeBundleResult
+	if bundleFn != nil {
+		bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		bundle, _ = bundleFn(bCtx, effTags, isPersonal)
+		cancel()
+	}
+	skillHash := hashSkillBundles(bundle.Skills)
+	catalogHash := hashToolCatalog(bundle.Tools)
+	_ = fleet.Broker.SendFrame(device, agents.NodeFrame{
+		Type: "skills_delta",
+		SkillsDelta: &agents.NodeSkillsDelta{
+			EffectiveTags:     effTags,
+			SkillManifestHash: skillHash,
+			Skills:            bundle.Skills,
+		},
+	})
+	_ = fleet.Broker.SendFrame(device, agents.NodeFrame{
+		Type: "catalog_delta",
+		CatalogDelta: &agents.NodeCatalogDelta{
+			EffectiveTags: effTags,
+			CatalogHash:   catalogHash,
+			Tools:         bundle.Tools,
+		},
+	})
+}
+
+func pushAllOnlineNodes(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc) {
+	if fleet == nil || fleet.Broker == nil {
+		return
+	}
+	for dev := range fleet.Broker.OnlineDevices() {
+		pushNodeSync(ctx, fleet, bundleFn, dev)
+	}
+}
+
+func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, caller *registry.Device, device string, conn *ws.WSConn, frame agents.NodeFrame) {
 	switch frame.Type {
 	case "hello":
 		if frame.Hello == nil {
@@ -45,6 +182,19 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, device string, conn
 			fleet.Broker.Register(device, conn, hello)
 		}
 		_ = fleet.Agents.UpsertNode(hello, true)
+		if fleet.Broker != nil {
+			dev := caller
+			if fleet.Registry != nil {
+				if fresh, err := fleet.Registry.Get(device); err == nil && fresh != nil {
+					dev = fresh
+				}
+			}
+			welcome := buildNodeWelcome(ctx, fleet, bundleFn, dev, hello)
+			_ = fleet.Broker.SendFrame(device, agents.NodeFrame{
+				Type:    "welcome",
+				Welcome: &welcome,
+			})
+		}
 	case "snapshot":
 		if frame.Snapshot == nil {
 			return
@@ -73,14 +223,16 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, device string, conn
 func registerNodeWSRoute(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bundleFn NodeBundleFunc,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	registerNodeWSRouteWithLimits(mux, fleet, route, maxPreHelloNodeWSConns, nodeWSPreHelloTimeout)
+	registerNodeWSRouteWithBundle(mux, fleet, bundleFn, route, maxPreHelloNodeWSConns, nodeWSPreHelloTimeout)
 }
 
-func registerNodeWSRouteWithLimits(
+func registerNodeWSRouteWithBundle(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bundleFn NodeBundleFunc,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 	maxPreHello int,
 	preHelloTimeout time.Duration,
@@ -131,7 +283,7 @@ func registerNodeWSRouteWithLimits(
 			if json.Unmarshal(raw, &frame) != nil {
 				continue
 			}
-			handleNodeFrame(r.Context(), fleet, device, conn, frame)
+			handleNodeFrame(r.Context(), fleet, bundleFn, caller, device, conn, frame)
 			if !helloDone && frame.Type == "hello" && frame.Hello != nil {
 				helloDone = true
 				cancelHello()

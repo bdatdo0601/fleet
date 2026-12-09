@@ -97,6 +97,7 @@ export interface DeviceRecord {
   kind: string;
   group: string;
   profile?: string;
+  tags?: string[];
   last_seen?: string;
   not_after?: string;
   revoked_at?: string;
@@ -130,6 +131,10 @@ export interface SkillRecord {
   content?: string;
   model?: string;
   sync_to_fleet?: boolean;
+  fleet_tags?: string[];
+  fleet_delivery?: string;
+  fleet_repos?: string[];
+  local_mcp_servers?: string[];
   files?: string[];
   tags?: string[];
   mcp_servers?: string[];
@@ -351,7 +356,7 @@ export function filterDevices(
       return true;
     }
 
-    return [d.name, d.ip, d.kind, d.group, d.client_version || ''].some((v) =>
+    return [d.name, d.ip, d.kind, d.group, d.client_version || '', ...(d.tags || [])].some((v) =>
       v.toLowerCase().includes(q)
     );
   });
@@ -369,8 +374,12 @@ export function filterSkills(skills: SkillRecord[], query: string) {
       sk.name,
       sk.description,
       sk.model,
+      sk.fleet_delivery,
       ...(sk.tags || []),
+      ...(sk.fleet_tags || []),
+      ...(sk.fleet_repos || []),
       ...(sk.mcp_servers || []),
+      ...(sk.local_mcp_servers || []),
       sk.source?.source,
     ].some((v) => (v || '').toLowerCase().includes(q))
   );

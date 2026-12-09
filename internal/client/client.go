@@ -27,10 +27,11 @@ const maxCallResponseBytes = 16 << 20 // 16 MiB
 
 // NodeConfig mirrors the root-owned <NebulaEtc>/fleet.json.
 type NodeConfig struct {
-	Name     string `json:"name"`
-	API      string `json:"api"`
-	Owner    string `json:"owner,omitempty"`
-	StateDir string `json:"state_dir,omitempty"`
+	Name       string   `json:"name"`
+	API        string   `json:"api"`
+	Owner      string   `json:"owner,omitempty"`
+	StateDir   string   `json:"state_dir,omitempty"`
+	TagsFilter []string `json:"tags_filter,omitempty"`
 }
 
 // LoadNode reads and decodes fleet.json from the Nebula config directory.

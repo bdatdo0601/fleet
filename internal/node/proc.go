@@ -86,6 +86,7 @@ func isIgnoredBackgroundChild(args string) bool {
 	if strings.Contains(lower, "agent-hook") ||
 		strings.Contains(lower, "fleet session") ||
 		strings.Contains(lower, "statusline") ||
+		strings.Contains(lower, "mcp bridge") ||
 		strings.Contains(lower, "mcp serve") {
 		return true
 	}

@@ -172,4 +172,47 @@ func TestPostCloseSafety(t *testing.T) {
 	_, err = reg.RevokedCerts()
 	checkClosed("RevokedCerts", err)
 	checkClosed("Touch", reg.Touch("x", "v"))
+	_, err = reg.SetTags("x", []string{"home"})
+	checkClosed("SetTags", err)
+}
+
+func TestNormalizeDeviceTagsAndSetTags(t *testing.T) {
+	tags, err := NormalizeDeviceTags([]string{" Work ", "laptop", "WORK", "gpu_1", ""})
+	if err != nil {
+		t.Fatalf("NormalizeDeviceTags unexpected error: %v", err)
+	}
+	if len(tags) != 3 || tags[0] != "gpu_1" || tags[1] != "laptop" || tags[2] != "work" {
+		t.Fatalf("unexpected normalized tags: %+v", tags)
+	}
+	for _, bad := range [][]string{{"*"}, {"bad tag"}, {"x/y"}, {".hidden"}} {
+		if _, err := NormalizeDeviceTags(bad); err == nil {
+			t.Fatalf("expected error for invalid tag %v", bad)
+		}
+	}
+
+	reg, err := Open(filepath.Join(t.TempDir(), "fleet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	if err := reg.Add(AddParams{
+		Name: "studio", IP: "10.213.0.4", Kind: "mac", Grp: "admin",
+		Pubkey: "pk", Cert: "crt", Fingerprint: "fp", NotAfter: "2030-01-01T00:00:00Z",
+		Tags: []string{"Home", "GPU-box", "home"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := reg.Get("studio")
+	if err != nil || dev == nil || len(dev.Tags) != 2 || dev.Tags[0] != "gpu-box" || dev.Tags[1] != "home" {
+		t.Fatalf("expected initial tags [gpu-box home], got %+v err=%v", dev, err)
+	}
+	updated, err := reg.SetTags("studio", []string{"work", "build"})
+	if err != nil || updated == nil || len(updated.Tags) != 2 || updated.Tags[0] != "build" || updated.Tags[1] != "work" {
+		t.Fatalf("SetTags failed: %+v err=%v", updated, err)
+	}
+	listed, err := reg.Devices()
+	if err != nil || len(listed) != 1 || len(listed[0].Tags) != 2 || listed[0].Tags[1] != "work" {
+		t.Fatalf("Devices() did not persist updated tags: %+v err=%v", listed, err)
+	}
 }

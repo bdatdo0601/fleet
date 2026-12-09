@@ -299,6 +299,36 @@ type Engine struct {
 
 	trustedMu       sync.RWMutex
 	trustedDeviceFn func(string) bool
+	catalogNotifyCh chan struct{}
+}
+
+// NotifyCatalogChanged signals subscribers over owner RPC that skills or MCP tools changed.
+func (e *Engine) NotifyCatalogChanged() {
+	if e == nil {
+		return
+	}
+	if _, ok := e.deps.(CatalogChangeNotifier); ok && e.catalogNotifyCh != nil {
+		select {
+		case e.catalogNotifyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (e *Engine) runCatalogNotifier(ctx context.Context) {
+	defer e.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.catalogNotifyCh:
+			if n, ok := e.deps.(CatalogChangeNotifier); ok {
+				nCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = n.NotifyCatalogChanged(nCtx)
+				cancel()
+			}
+		}
+	}
 }
 
 type codeApprovalDecision struct {
@@ -368,6 +398,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		pullLastRun:         make(map[string]time.Time),
 		discordReloadCh:     make(chan struct{}, 1),
 		notifyCh:            make(chan struct{}, 1),
+		catalogNotifyCh:     make(chan struct{}, 1),
 		localSem:            make(chan struct{}, maxConcurrentLocalCompute),
 		titleRefining:       make(map[string]bool),
 		activeRuns:          make(map[string]*activeRunEntry),
@@ -413,7 +444,7 @@ func (e *Engine) Start(parent context.Context) {
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
 	e.stopped = false
-	e.wg.Add(5)
+	e.wg.Add(6)
 	e.cfgMu.Unlock()
 
 	go e.runWorker(ctx)
@@ -421,6 +452,7 @@ func (e *Engine) Start(parent context.Context) {
 	go e.runScheduler(ctx)
 	go e.runDiscordGateway(ctx)
 	go e.runInboxPoller(ctx)
+	go e.runCatalogNotifier(ctx)
 }
 
 func (e *Engine) trackWG(fn func()) {

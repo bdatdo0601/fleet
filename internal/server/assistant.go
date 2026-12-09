@@ -1324,6 +1324,7 @@ func registerAssistantSkillRoutes(
 		if err != nil {
 			return err
 		}
+		eng.NotifyCatalogChanged()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"skill":                  sk,
 			"has_scripts":            bundle.HasScripts,
@@ -1374,6 +1375,7 @@ func registerAssistantSkillRoutes(
 			return err
 		}
 		v.MaybeGitCommit(eng.Config().GitAutoCommit, "ui: save skill "+sk.Name)
+		eng.NotifyCatalogChanged()
 		writeJSON(w, http.StatusOK, map[string]any{"skill": sk})
 		return nil
 	}))
@@ -1386,6 +1388,7 @@ func registerAssistantSkillRoutes(
 			return err
 		}
 		v.MaybeGitCommit(eng.Config().GitAutoCommit, "ui: delete skill "+r.PathValue("name"))
+		eng.NotifyCatalogChanged()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))

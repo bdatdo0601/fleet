@@ -48,12 +48,6 @@ func newFleetErr(msg string, status int) *FleetError {
 	return &FleetError{Msg: msg, Status: status}
 }
 
-// SyncedSkill represents a vault SKILL.md marked sync_to_fleet: true distributed via `fleet sync`.
-type SyncedSkill struct {
-	Name    string `json:"name"`
-	Content string `json:"content"`
-}
-
 // SyncResult is returned by GET /v1/sync.
 type SyncResult struct {
 	Name      string  `json:"name"`
@@ -65,11 +59,10 @@ type SyncResult struct {
 	DNSDomain string  `json:"dns_domain,omitempty"`
 	// ReleaseManifest, ReleaseSignature, and ReleaseMLDSASignature relay the CI-signed release verbatim.
 	// Clients verify the signatures themselves against their compiled-in trust anchor; the lighthouse is only a mirror.
-	ReleaseManifest       string        `json:"release_manifest,omitempty"`
-	ReleaseSignature      string        `json:"release_signature,omitempty"`
-	ReleaseMLDSASignature string        `json:"release_mldsa_signature,omitempty"`
-	BinaryVersion         string        `json:"binary_version,omitempty"`
-	SyncedSkills          []SyncedSkill `json:"synced_skills,omitempty"`
+	ReleaseManifest       string `json:"release_manifest,omitempty"`
+	ReleaseSignature      string `json:"release_signature,omitempty"`
+	ReleaseMLDSASignature string `json:"release_mldsa_signature,omitempty"`
+	BinaryVersion         string `json:"binary_version,omitempty"`
 }
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
@@ -117,15 +110,16 @@ type DecodedJoinBlock struct {
 
 // DeviceItem is one entry in GET /v1/devices.
 type DeviceItem struct {
-	Name          string  `json:"name"`
-	IP            string  `json:"ip"`
-	Kind          string  `json:"kind"`
-	Group         string  `json:"group"`
-	Profile       string  `json:"profile"`
-	NotAfter      string  `json:"not_after"`
-	LastSeen      *string `json:"last_seen"`
-	RevokedAt     *string `json:"revoked_at"`
-	ClientVersion *string `json:"client_version"`
+	Name          string   `json:"name"`
+	IP            string   `json:"ip"`
+	Kind          string   `json:"kind"`
+	Group         string   `json:"group"`
+	Profile       string   `json:"profile"`
+	Tags          []string `json:"tags,omitempty"`
+	NotAfter      string   `json:"not_after"`
+	LastSeen      *string  `json:"last_seen"`
+	RevokedAt     *string  `json:"revoked_at"`
+	ClientVersion *string  `json:"client_version"`
 }
 
 // InitOpts configures Fleet.Initialize.
@@ -152,25 +146,24 @@ type ApproveOpts struct {
 
 // Fleet coordinates CA keys, the device registry, the agent session hub, shared memory, and Slacker.
 type Fleet struct {
-	Root                 string
-	CAKey                string
-	CACrt                string
-	AgentConfigPath      string
-	SlackerConfigPath    string
-	Registry             *registry.Registry
-	Agents               *agents.Hub
-	Broker               *agents.NodeBroker
-	Memory               *memory.Store
-	Curator              *memory.Curator
-	Embedder             *memory.Embedder
-	Slacker              *slacker.Store
-	SlackClient          *slacker.SlackClient
-	Events               *events.Bus
-	EdgeToken            string
-	AdminToken           string
-	OnAgentProgress      func(agents.Session)
-	OnAgentAttention     func(source, id, state string)
-	SyncedSkillsProvider func() []SyncedSkill
+	Root              string
+	CAKey             string
+	CACrt             string
+	AgentConfigPath   string
+	SlackerConfigPath string
+	Registry          *registry.Registry
+	Agents            *agents.Hub
+	Broker            *agents.NodeBroker
+	Memory            *memory.Store
+	Curator           *memory.Curator
+	Embedder          *memory.Embedder
+	Slacker           *slacker.Store
+	SlackClient       *slacker.SlackClient
+	Events            *events.Bus
+	EdgeToken         string
+	AdminToken        string
+	OnAgentProgress   func(agents.Session)
+	OnAgentAttention  func(source, id, state string)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor    *release.TrustAnchor
 	approveMu        sync.Mutex
@@ -803,9 +796,6 @@ func (f *Fleet) Sync(dev *registry.Device, clientVersion, osName, archName strin
 			}
 		}
 	}
-	if f.SyncedSkillsProvider != nil {
-		res.SyncedSkills = append(res.SyncedSkills, f.SyncedSkillsProvider()...)
-	}
 	return res, nil
 }
 
@@ -982,6 +972,18 @@ func (f *Fleet) SetProfile(name, profile string) (*registry.Device, error) {
 	return f.Registry.SetProfile(name, profile)
 }
 
+// SetTags updates a device's authoritative node tags on the lighthouse.
+func (f *Fleet) SetTags(name string, tags []string) (*registry.Device, error) {
+	if _, err := f.existing(name); err != nil {
+		return nil, err
+	}
+	dev, err := f.Registry.SetTags(name, tags)
+	if err != nil {
+		return nil, newFleetErr(err.Error(), 400)
+	}
+	return dev, nil
+}
+
 // Revoke cuts off a device and blocklists its current certificate.
 func (f *Fleet) Revoke(name string) error {
 	f.approveMu.Lock()
@@ -1013,6 +1015,7 @@ func (f *Fleet) List() ([]DeviceItem, error) {
 			Kind:          d.Kind,
 			Group:         d.Grp,
 			Profile:       d.Profile,
+			Tags:          d.Tags,
 			NotAfter:      d.NotAfter,
 			LastSeen:      d.LastSeen,
 			RevokedAt:     d.RevokedAt,

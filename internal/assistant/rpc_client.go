@@ -582,6 +582,11 @@ func (d *RemoteFleetDeps) PublishEvent(ev events.Event) (events.Event, bool, err
 	return out.Event, out.Inserted, err
 }
 
+// NotifyCatalogChanged notifies the owner daemon that synced skills or MCP exposure changed.
+func (d *RemoteFleetDeps) NotifyCatalogChanged(ctx context.Context) error {
+	return d.client.call(ctx, "/rpc/v1/notify-catalog-changed", nil, nil)
+}
+
 func (d *RemoteFleetDeps) SubscribeEvents() chan events.Event {
 	ch := make(chan events.Event, 64)
 	d.subMu.Lock()

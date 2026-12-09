@@ -39,17 +39,21 @@ var skillSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // Skill describes one SKILL.md bundle inside <vault>/_skills/<name>/SKILL.md.
 type Skill struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description"`
-	Model       string           `json:"model,omitempty"`
-	Approval    string           `json:"approval,omitempty"`
-	SyncToFleet bool             `json:"sync_to_fleet,omitempty"`
-	Tags        []string         `json:"tags,omitempty"`
-	MCPServers  []string         `json:"mcp_servers,omitempty"`
-	Path        string           `json:"path"`
-	Content     string           `json:"content,omitempty"`
-	Files       []string         `json:"files,omitempty"`
-	Source      *SkillProvenance `json:"source,omitempty"`
+	Name            string           `json:"name"`
+	Description     string           `json:"description"`
+	Model           string           `json:"model,omitempty"`
+	Approval        string           `json:"approval,omitempty"`
+	SyncToFleet     bool             `json:"sync_to_fleet,omitempty"`
+	FleetTags       []string         `json:"fleet_tags,omitempty"`
+	FleetDelivery   string           `json:"fleet_delivery,omitempty"`
+	FleetRepos      []string         `json:"fleet_repos,omitempty"`
+	LocalMCPServers []string         `json:"local_mcp_servers,omitempty"`
+	Tags            []string         `json:"tags,omitempty"`
+	MCPServers      []string         `json:"mcp_servers,omitempty"`
+	Path            string           `json:"path"`
+	Content         string           `json:"content,omitempty"`
+	Files           []string         `json:"files,omitempty"`
+	Source          *SkillProvenance `json:"source,omitempty"`
 }
 
 // VaultSearchHit represents one search match in the Obsidian vault.
@@ -454,6 +458,12 @@ func appendFrontmatterListItem(sk *Skill, field, item string) {
 		}
 	case "mcp_servers":
 		sk.MCPServers = appendUniqueString(sk.MCPServers, strings.ToLower(item))
+	case "local_mcp_servers":
+		sk.LocalMCPServers = appendUniqueString(sk.LocalMCPServers, strings.ToLower(item))
+	case "fleet_tags":
+		sk.FleetTags = appendUniqueString(sk.FleetTags, strings.ToLower(item))
+	case "fleet_repos":
+		sk.FleetRepos = appendUniqueString(sk.FleetRepos, strings.ToLower(item))
 	}
 }
 
@@ -484,6 +494,40 @@ func applyFrontmatterField(sk *Skill, k, val string) string {
 		sk.Approval = val
 	case "sync_to_fleet":
 		sk.SyncToFleet = strings.EqualFold(val, "true")
+	case "fleet_delivery":
+		clean := strings.ToLower(strings.TrimSpace(val))
+		if clean == "mcp" || clean == "disk" {
+			sk.FleetDelivery = clean
+		}
+	default:
+		return applyFrontmatterListField(sk, k, val)
+	}
+	return ""
+}
+
+func applyFrontmatterListField(sk *Skill, k, val string) string {
+	switch k {
+	case "fleet_tags":
+		if val == "" {
+			return "fleet_tags"
+		}
+		for _, t := range parseFrontmatterList(val, true) {
+			sk.FleetTags = appendUniqueString(sk.FleetTags, t)
+		}
+	case "fleet_repos":
+		if val == "" {
+			return "fleet_repos"
+		}
+		for _, r := range parseFrontmatterList(val, true) {
+			sk.FleetRepos = appendUniqueString(sk.FleetRepos, r)
+		}
+	case "local_mcp_servers":
+		if val == "" {
+			return "local_mcp_servers"
+		}
+		for _, srv := range parseFrontmatterList(val, true) {
+			sk.LocalMCPServers = appendUniqueString(sk.LocalMCPServers, srv)
+		}
 	case "tags":
 		if val == "" {
 			return "tags"
@@ -498,6 +542,27 @@ func applyFrontmatterField(sk *Skill, k, val string) string {
 		}
 	}
 	return ""
+}
+
+// MatchSkillForNode reports whether sk should be delivered to a node with effectiveTags and its delivery mode ("mcp" or "disk").
+func MatchSkillForNode(sk Skill, effectiveTags []string) (bool, string) {
+	if sk.SyncToFleet {
+		return true, cmp.Or(sk.FleetDelivery, "disk")
+	}
+	if len(sk.FleetTags) == 0 {
+		return false, ""
+	}
+	for _, want := range sk.FleetTags {
+		if want == "*" {
+			return true, cmp.Or(sk.FleetDelivery, "mcp")
+		}
+		for _, have := range effectiveTags {
+			if strings.EqualFold(strings.TrimSpace(have), strings.TrimSpace(want)) {
+				return true, cmp.Or(sk.FleetDelivery, "mcp")
+			}
+		}
+	}
+	return false, ""
 }
 
 // ListSkills returns metadata for all _skills/*/SKILL.md files.

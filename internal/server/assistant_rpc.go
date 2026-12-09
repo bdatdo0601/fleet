@@ -26,23 +26,24 @@ import (
 
 // AssistantRPCOpts configures the owner-side fleet-rpc.sock server.
 type AssistantRPCOpts struct {
-	Fleet           *core.Fleet
-	SocketPath      string
-	RPCToken        string
-	PolicyDir       string
-	Signer          *assistant.ApprovalTicketSigner
-	ACL             *system.ACLManager
-	HostExec        assistant.HostExecRunner
-	OPReader        assistant.OPReaderFunc
-	OPCheckFn       func(ctx context.Context, tokenPath string) (string, bool, string, error)
-	OPVaultsFn      func(ctx context.Context, tokenPath string) ([]assistant.OPVaultMeta, error)
-	OPListItemsFn   func(ctx context.Context, tokenPath, vault string) ([]assistant.OPItemMeta, error)
-	OPGetItemMetaFn func(ctx context.Context, tokenPath, item, vault string) (assistant.OPItemDetailMeta, error)
-	OPStoreItemFn   func(ctx context.Context, tokenPath, vault, title, category, itemURL string, fields map[string]string) (assistant.OPItemDetailMeta, error)
-	Owner           string
-	OwnerHome       string
-	AssistantUser   string
-	SocketGroup     string
+	Fleet            *core.Fleet
+	SocketPath       string
+	RPCToken         string
+	PolicyDir        string
+	Signer           *assistant.ApprovalTicketSigner
+	ACL              *system.ACLManager
+	HostExec         assistant.HostExecRunner
+	OPReader         assistant.OPReaderFunc
+	OPCheckFn        func(ctx context.Context, tokenPath string) (string, bool, string, error)
+	OPVaultsFn       func(ctx context.Context, tokenPath string) ([]assistant.OPVaultMeta, error)
+	OPListItemsFn    func(ctx context.Context, tokenPath, vault string) ([]assistant.OPItemMeta, error)
+	OPGetItemMetaFn  func(ctx context.Context, tokenPath, item, vault string) (assistant.OPItemDetailMeta, error)
+	OPStoreItemFn    func(ctx context.Context, tokenPath, vault, title, category, itemURL string, fields map[string]string) (assistant.OPItemDetailMeta, error)
+	Owner            string
+	OwnerHome        string
+	AssistantUser    string
+	SocketGroup      string
+	OnCatalogChanged func()
 }
 
 // AssistantRPCServer exposes scoped FleetDeps, in-memory OP resolution, and HMAC-ticket-gated
@@ -176,6 +177,12 @@ func (s *AssistantRPCServer) Handler() http.Handler {
 	},
 	) (map[string]bool, error) {
 		return map[string]bool{"trusted": s.opts.Fleet.IsTrustedAdminDevice(req.Device)}, nil
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/notify-catalog-changed", "", nil, func(_ context.Context, _ struct{}) (map[string]bool, error) {
+		if s.opts.OnCatalogChanged != nil {
+			go s.opts.OnCatalogChanged()
+		}
+		return map[string]bool{"ok": true}, nil
 	})
 
 	s.registerOPRoutes(mux, auth)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -23,9 +24,8 @@ const (
 )
 
 var (
-	tomlHeaderRE       = regexp.MustCompile(`^\s*\[[^\]]+\]\s*$`)
-	tomlHooksRE        = regexp.MustCompile(`^\s*hooks\s*=`)
-	dynamicSkillSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	tomlHeaderRE = regexp.MustCompile(`^\s*\[[^\]]+\]\s*$`)
+	tomlHooksRE  = regexp.MustCompile(`^\s*hooks\s*=`)
 )
 
 type hookEventSpec struct {
@@ -288,7 +288,7 @@ func ensureCodexFeaturesHook(lines []string) []string {
 	return slices.Insert(lines, featIdx+1, "hooks = true")
 }
 
-func updateCodexTOML(raw string, remove bool) string {
+func updateCodexTOML(raw, cmdBin string, remove bool) string {
 	var lines []string
 	if raw != "" {
 		clean := strings.TrimSuffix(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
@@ -311,52 +311,128 @@ func updateCodexTOML(raw string, remove bool) string {
 	for len(cleaned) > 0 && strings.TrimSpace(cleaned[len(cleaned)-1]) == "" {
 		cleaned = cleaned[:len(cleaned)-1]
 	}
-	if len(cleaned) == 0 {
-		return ""
+	if len(cleaned) > 0 {
+		cleaned = append(cleaned, "")
 	}
+	cleaned = append(cleaned,
+		"[mcp_servers.fleet]",
+		"command = "+strconv.Quote(cmdBin),
+		`args = ["mcp", "bridge", "--harness", "codex"]`,
+	)
 	return strings.Join(cleaned, "\n") + "\n"
+}
+
+func hasCodexFleetMCP(raw string) bool {
+	clean := strings.ReplaceAll(raw, "\r\n", "\n")
+	inFleet := false
+	hasBridge := false
+	for line := range strings.SplitSeq(clean, "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if tomlHeaderRE.MatchString(trimmed) {
+			inFleet = trimmed == "[mcp_servers.fleet]"
+			continue
+		}
+		if inFleet && strings.Contains(trimmed, "bridge") {
+			hasBridge = true
+		}
+	}
+	return hasBridge
 }
 
 func skillDirsForHarnesses(home string, harnesses []string) []string {
 	var dirs []string
-	if slices.Contains(harnesses, "claude") {
-		dirs = append(dirs, filepath.Join(home, ".claude", "skills"))
-	}
-	if slices.Contains(harnesses, "codex") {
-		dirs = append(dirs, filepath.Join(home, ".codex", "skills"))
-	}
-	if slices.Contains(harnesses, "antigravity") {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "config", "skills"))
+	for _, h := range harnesses {
+		if d := paths.HarnessSkillDir(home, h); d != "" {
+			dirs = append(dirs, d)
+		}
 	}
 	return dirs
 }
 
-func installSkills(dirs []string, uid, gid *int) ([]string, error) {
-	all := skills.All()
-	var changed []string
-	for _, base := range dirs {
-		for _, sk := range all {
-			p := filepath.Join(base, sk.Name, "SKILL.md")
-			wrote, err := paths.WriteFileAtomic(p, sk.Content, 0o644, uid, gid)
-			if err != nil {
-				return nil, err
+func chownPath(p string, uid, gid *int) {
+	if uid != nil && gid != nil {
+		_ = os.Lchown(p, *uid, *gid)
+	}
+}
+
+func ensureSkillSymlink(linkPath, targetDir string, uid, gid *int) (bool, error) {
+	if fi, err := os.Lstat(linkPath); err == nil {
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			if dest, rErr := os.Readlink(linkPath); rErr == nil && dest == targetDir {
+				return false, nil
 			}
-			if wrote {
-				changed = append(changed, p)
+			_ = os.Remove(linkPath)
+		case fi.IsDir():
+			_ = os.RemoveAll(linkPath)
+		default:
+			_ = os.Remove(linkPath)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		return false, err
+	}
+	chownPath(filepath.Dir(linkPath), uid, gid)
+	if err := os.Symlink(targetDir, linkPath); err != nil {
+		return false, err
+	}
+	chownPath(linkPath, uid, gid)
+	return true, nil
+}
+
+func installSkills(home string, harnesses []string, uid, gid *int) ([]string, error) {
+	all := skills.All()
+	canonicalRoot := paths.CanonicalSkillsDir(home)
+	var changed []string
+	for _, sk := range all {
+		bundleDir := filepath.Join(canonicalRoot, sk.Name)
+		p := filepath.Join(bundleDir, "SKILL.md")
+		wrote, err := paths.WriteFileAtomic(p, sk.Content, 0o644, uid, gid)
+		if err != nil {
+			return nil, err
+		}
+		if wrote {
+			changed = append(changed, p)
+		}
+		for _, base := range skillDirsForHarnesses(home, harnesses) {
+			linkPath := filepath.Join(base, sk.Name)
+			linked, lErr := ensureSkillSymlink(linkPath, bundleDir, uid, gid)
+			if lErr != nil {
+				return nil, lErr
+			}
+			if linked {
+				changed = append(changed, linkPath)
 			}
 		}
 	}
 	return changed, nil
 }
 
-func removeSkills(dirs []string) []string {
+func removeSkills(home string, dirs []string) []string {
 	var removed []string
 	for _, base := range dirs {
 		for _, name := range skills.Names {
 			dir := filepath.Join(base, name)
-			if pathExists(dir) && os.RemoveAll(dir) == nil {
+			if _, err := os.Lstat(dir); err == nil && os.RemoveAll(dir) == nil {
 				removed = append(removed, dir)
 			}
+		}
+		leg := filepath.Join(base, ".fleet-synced-skills.json")
+		if _, err := os.Lstat(leg); err == nil && os.Remove(leg) == nil {
+			removed = append(removed, leg)
+		}
+	}
+	canonicalRoot := paths.CanonicalSkillsDir(home)
+	for _, name := range skills.Names {
+		dir := filepath.Join(canonicalRoot, name)
+		if _, err := os.Lstat(dir); err == nil && os.RemoveAll(dir) == nil {
+			removed = append(removed, dir)
 		}
 	}
 	return removed
@@ -418,8 +494,40 @@ func applyEdits(home string, uid, gid *int, create bool, specs []jsonEditSpec) (
 	return changed, nil
 }
 
-// Install idempotently writes Fleet skill, lifecycle hook, and sidecar configs for detected harnesses,
-// and removes legacy global `fleet` MCP server entries to avoid context bloat.
+// Install idempotently writes Fleet MCP bridge, canonical skill symlinks, and lifecycle hook configs for detected harnesses.
+func antigravityInstallSpecs(cmdBin string) (createSpecs, cleanupSpecs []jsonEditSpec) {
+	handler := map[string]any{"type": "command", "command": cmdBin + " agent-hook --harness antigravity", "timeout": 5}
+	cleanupSpecs = []jsonEditSpec{
+		{filepath.Join(".gemini", "config", "config.json"), func(d map[string]any) bool {
+			return deleteFleetKey(d, "sidecars")
+		}},
+	}
+	createSpecs = []jsonEditSpec{
+		{filepath.Join(".gemini", "config", "mcp_config.json"), func(d map[string]any) bool {
+			servers := subMap(d, "mcpServers", true)
+			if servers == nil {
+				return false
+			}
+			servers["fleet"] = map[string]any{
+				"command": cmdBin,
+				"args":    []any{"mcp", "bridge", "--harness", "antigravity"},
+			}
+			return true
+		}},
+		{filepath.Join(".gemini", "config", "hooks.json"), func(d map[string]any) bool {
+			d["fleet"] = map[string]any{
+				"SessionStart":  []any{handler},
+				"PreInvocation": []any{handler},
+				"PreToolUse":    []any{map[string]any{"matcher": "ask_question|ask_permission", "hooks": []any{handler}}},
+				"PostToolUse":   []any{map[string]any{"matcher": "*", "hooks": []any{handler}}},
+				"Stop":          []any{handler},
+			}
+			return true
+		}},
+	}
+	return createSpecs, cleanupSpecs
+}
+
 func Install(opts InstallOpts) ([]string, error) {
 	targetHome := opts.Home
 	if targetHome == "" {
@@ -436,21 +544,32 @@ func Install(opts InstallOpts) ([]string, error) {
 	var createSpecs, cleanupSpecs []jsonEditSpec
 
 	if slices.Contains(harnesses, "claude") {
-		cleanupSpecs = append(cleanupSpecs, jsonEditSpec{".claude.json", func(d map[string]any) bool {
-			return deleteFleetKey(d, "mcpServers")
-		}})
-		createSpecs = append(createSpecs, jsonEditSpec{filepath.Join(".claude", "settings.json"), func(d map[string]any) bool {
-			h := subMap(d, "hooks", true)
-			if h == nil {
-				return false
-			}
-			upsertClaudeStyleHooks(h, "claude", cmdBin)
-			wrapClaudeStatusLine(d, cmdBin)
-			if _, exists := d["crossSessionInbound"]; !exists {
-				d["crossSessionInbound"] = "accept"
-			}
-			return true
-		}})
+		createSpecs = append(createSpecs,
+			jsonEditSpec{".claude.json", func(d map[string]any) bool {
+				servers := subMap(d, "mcpServers", true)
+				if servers == nil {
+					return false
+				}
+				servers["fleet"] = map[string]any{
+					"type":    "stdio",
+					"command": cmdBin,
+					"args":    []any{"mcp", "bridge", "--harness", "claude"},
+				}
+				return true
+			}},
+			jsonEditSpec{filepath.Join(".claude", "settings.json"), func(d map[string]any) bool {
+				h := subMap(d, "hooks", true)
+				if h == nil {
+					return false
+				}
+				upsertClaudeStyleHooks(h, "claude", cmdBin)
+				wrapClaudeStatusLine(d, cmdBin)
+				if _, exists := d["crossSessionInbound"]; !exists {
+					d["crossSessionInbound"] = "accept"
+				}
+				return true
+			}},
+		)
 	}
 
 	var changed []string
@@ -460,7 +579,7 @@ func Install(opts InstallOpts) ([]string, error) {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		wrote, err := writeUserFile(codexTOML, updateCodexTOML(string(rawTOML), false), opts.UID, opts.GID)
+		wrote, err := writeUserFile(codexTOML, updateCodexTOML(string(rawTOML), cmdBin, false), opts.UID, opts.GID)
 		if err != nil {
 			return nil, err
 		}
@@ -478,27 +597,9 @@ func Install(opts InstallOpts) ([]string, error) {
 	}
 
 	if slices.Contains(harnesses, "antigravity") {
-		handler := map[string]any{"type": "command", "command": cmdBin + " agent-hook --harness antigravity", "timeout": 5}
-		cleanupSpecs = append(cleanupSpecs,
-			jsonEditSpec{filepath.Join(".gemini", "config", "mcp_config.json"), func(d map[string]any) bool {
-				return deleteFleetKey(d, "mcpServers")
-			}},
-			jsonEditSpec{filepath.Join(".gemini", "config", "config.json"), func(d map[string]any) bool {
-				return deleteFleetKey(d, "sidecars")
-			}},
-		)
-		createSpecs = append(createSpecs,
-			jsonEditSpec{filepath.Join(".gemini", "config", "hooks.json"), func(d map[string]any) bool {
-				d["fleet"] = map[string]any{
-					"SessionStart":  []any{handler},
-					"PreInvocation": []any{handler},
-					"PreToolUse":    []any{map[string]any{"matcher": "ask_question|ask_permission", "hooks": []any{handler}}},
-					"PostToolUse":   []any{map[string]any{"matcher": "*", "hooks": []any{handler}}},
-					"Stop":          []any{handler},
-				}
-				return true
-			}},
-		)
+		c, cl := antigravityInstallSpecs(cmdBin)
+		createSpecs = append(createSpecs, c...)
+		cleanupSpecs = append(cleanupSpecs, cl...)
 	}
 
 	cleaned, err := applyEdits(targetHome, opts.UID, opts.GID, false, cleanupSpecs)
@@ -516,7 +617,7 @@ func Install(opts InstallOpts) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	skillFiles, err := installSkills(skillDirsForHarnesses(targetHome, harnesses), opts.UID, opts.GID)
+	skillFiles, err := installSkills(targetHome, harnesses, opts.UID, opts.GID)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +719,7 @@ func Uninstall(home string) ([]string, error) {
 	var changed []string
 	codexTOML := filepath.Join(targetHome, ".codex", "config.toml")
 	if raw, err := os.ReadFile(codexTOML); err == nil {
-		if wrote, err := writeUserFile(codexTOML, updateCodexTOML(string(raw), true), nil, nil); err != nil {
+		if wrote, err := writeUserFile(codexTOML, updateCodexTOML(string(raw), "", true), nil, nil); err != nil {
 			return nil, err
 		} else if wrote {
 			changed = append(changed, codexTOML)
@@ -653,7 +754,7 @@ func Uninstall(home string) ([]string, error) {
 		_ = os.Remove(filepath.Dir(sidecarFile))
 	}
 	changed = append(changed, edited...)
-	return append(changed, removeSkills(skillDirsForHarnesses(targetHome, paths.Harnesses))...), nil
+	return append(changed, removeSkills(targetHome, skillDirsForHarnesses(targetHome, paths.Harnesses))...), nil
 }
 
 // Status reports {harness: configured} for all supported harnesses.
@@ -680,9 +781,9 @@ func Status(home string) map[string]bool {
 
 	codexTOMLRaw, _ := os.ReadFile(filepath.Join(targetHome, ".codex", "config.toml"))
 	return map[string]bool{
-		"claude":      hasFleetHook(filepath.Join(".claude", "settings.json"), "claude") && hasAllSkills(filepath.Join(targetHome, ".claude", "skills")),
-		"codex":       codexHooksEnabled(string(codexTOMLRaw)) && hasFleetHook(filepath.Join(".codex", "hooks.json"), "codex") && hasAllSkills(filepath.Join(targetHome, ".codex", "skills")),
-		"antigravity": hasKey(filepath.Join(".gemini", "config", "hooks.json"), "", "fleet") && hasAllSkills(filepath.Join(targetHome, ".gemini", "config", "skills")),
+		"claude":      hasKey(".claude.json", "mcpServers", "fleet") && hasFleetHook(filepath.Join(".claude", "settings.json"), "claude") && hasAllSkills(filepath.Join(targetHome, ".claude", "skills")),
+		"codex":       hasCodexFleetMCP(string(codexTOMLRaw)) && codexHooksEnabled(string(codexTOMLRaw)) && hasFleetHook(filepath.Join(".codex", "hooks.json"), "codex") && hasAllSkills(filepath.Join(targetHome, ".codex", "skills")),
+		"antigravity": hasKey(filepath.Join(".gemini", "config", "mcp_config.json"), "mcpServers", "fleet") && hasKey(filepath.Join(".gemini", "config", "hooks.json"), "", "fleet") && hasAllSkills(filepath.Join(targetHome, ".gemini", "config", "skills")),
 	}
 }
 
@@ -700,131 +801,4 @@ func SyncOwnerConfigs(owner string) ([]string, error) {
 		return nil, err
 	}
 	return Install(InstallOpts{Home: home, UID: &uid, GID: &gid})
-}
-
-const dynamicSkillManifest = ".fleet-synced-skills.json"
-
-// SyncDynamicSkills installs vault skills marked sync_to_fleet into owner's Claude/Codex/Antigravity
-// skill folders and prunes previously synced dynamic skills that are no longer present.
-func SyncDynamicSkills(owner string, dynamic []skills.Skill) ([]string, error) {
-	if owner == "" || owner == "root" {
-		return nil, nil
-	}
-	home := paths.HomeForUser(owner)
-	if home == "" {
-		return nil, fmt.Errorf("lookup user %q failed", owner)
-	}
-	uid, gid, err := paths.LookupUIDGID(owner)
-	if err != nil {
-		return nil, err
-	}
-	return syncDynamicSkillsInHome(home, &uid, &gid, dynamic)
-}
-
-func isValidDynamicSkillSlug(slug string) bool {
-	if slug == "" || slug == "." || slug == ".." || strings.Contains(slug, "..") {
-		return false
-	}
-	if !dynamicSkillSlugRE.MatchString(slug) {
-		return false
-	}
-	return !slices.Contains(skills.Names, slug)
-}
-
-func resolvePathWithSymlinks(p string) string {
-	clean := filepath.Clean(p)
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	if r, err := filepath.EvalSymlinks(clean); err == nil {
-		return r
-	}
-	cur := clean
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if r, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, r)
-			for _, t := range slices.Backward(tail) {
-				parts = append(parts, t)
-			}
-			return filepath.Join(parts...)
-		}
-	}
-	return clean
-}
-
-func isStrictlyInside(base, target string) bool {
-	cleanBase := resolvePathWithSymlinks(base)
-	cleanTarget := resolvePathWithSymlinks(target)
-	rel, err := filepath.Rel(cleanBase, cleanTarget)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-func syncDynamicSkillsInHome(home string, uid, gid *int, dynamic []skills.Skill) ([]string, error) {
-	dirs := skillDirsForHarnesses(home, paths.Harnesses)
-	want := make(map[string][]byte, len(dynamic))
-	var wantNames []string
-	for _, sk := range dynamic {
-		slug := strings.TrimSpace(sk.Name)
-		if !isValidDynamicSkillSlug(slug) {
-			continue
-		}
-		if _, dup := want[slug]; !dup {
-			wantNames = append(wantNames, slug)
-		}
-		want[slug] = sk.Content
-	}
-	slices.Sort(wantNames)
-
-	var changed []string
-	for _, base := range dirs {
-		manifestPath := filepath.Join(base, dynamicSkillManifest)
-		var prev []string
-		if raw, rErr := os.ReadFile(manifestPath); rErr == nil {
-			_ = json.Unmarshal(raw, &prev)
-		}
-		for _, oldName := range prev {
-			if _, keep := want[oldName]; keep || !isValidDynamicSkillSlug(oldName) {
-				continue
-			}
-			dir := filepath.Join(base, oldName)
-			if !isStrictlyInside(base, dir) {
-				continue
-			}
-			if pathExists(dir) && os.RemoveAll(dir) == nil {
-				changed = append(changed, dir)
-			}
-		}
-		for _, name := range wantNames {
-			skillDir := filepath.Join(base, name)
-			p := filepath.Join(skillDir, "SKILL.md")
-			if !isStrictlyInside(base, skillDir) || !isStrictlyInside(base, p) {
-				continue
-			}
-			wrote, err := paths.WriteFileAtomic(p, want[name], 0o644, uid, gid)
-			if err != nil {
-				return nil, err
-			}
-			if wrote {
-				changed = append(changed, p)
-			}
-		}
-		if len(prev) > 0 || len(wantNames) > 0 {
-			raw, _ := json.Marshal(wantNames)
-			if _, wErr := paths.WriteFileAtomic(manifestPath, append(raw, '\n'), 0o644, uid, gid); wErr != nil {
-				return nil, wErr
-			}
-		}
-	}
-	return changed, nil
 }

@@ -56,7 +56,9 @@ func TestRunHookForwardsToLocalNodeUDSAndOutputsValidJSON(t *testing.T) {
 	if env.RawID != "sess-9999" || env.State != "working" || env.ClaudeSocket != "/tmp/claude-msg.sock" || env.ClaudeToken != "secret-tok" {
 		t.Fatalf("unexpected forwarded HookEnvelope: %+v", env)
 	}
-	if !strings.Contains(stdout.String(), "fleet agents handoff --session") || !strings.Contains(stdout.String(), "fleet_handoff") {
+	hookOut, _ := out["hookSpecificOutput"].(map[string]any)
+	addCtx, _ := hookOut["additionalContext"].(string)
+	if !strings.Contains(addCtx, "fleet agents handoff --session") || !strings.Contains(addCtx, `fleet_message(action="handoff")`) {
 		t.Fatalf("expected SessionStart output to mention handoff CLI and MCP tool, got %s", stdout.String())
 	}
 }
@@ -403,5 +405,78 @@ func TestRunHookAntigravityForwardsLSEnvOnlyForAntigravity(t *testing.T) {
 	env = <-gotCh
 	if env.AgyLSAddress != "" || env.AgyCSRFToken != "" {
 		t.Fatalf("expected non-antigravity hook to omit Agy LS env, got addr=%q csrf=%q", env.AgyLSAddress, env.AgyCSRFToken)
+	}
+}
+
+func TestRunHookRendersPeerRosterAndInbox(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-peer-inbox-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		var env node.HookEnvelope
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		resp := map[string]any{
+			"ok":         true,
+			"session_id": "laptop:" + env.Harness + ":" + env.RawID,
+		}
+		if env.Event == "SessionStart" {
+			resp["peer_roster"] = []map[string]any{{
+				"session_id":    "studio:codex:peer-1",
+				"device":        "studio",
+				"harness":       "codex",
+				"name":          "api-worker",
+				"state":         "idle",
+				"repo":          "fleet",
+				"branch":        "main",
+				"can_follow_up": true,
+			}}
+		}
+		if env.Event == "UserPromptSubmit" || env.Event == "PreInvocation" {
+			resp["inbox"] = []map[string]any{{
+				"id":        "msg-1",
+				"from":      "studio/api-worker",
+				"body":      "Schema migration merged cleanly.",
+				"timestamp": "2026-12-08T12:00:00Z",
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	var ssOut bytes.Buffer
+	rc, err := RunHook("claude", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"cl-self","cwd":"/tmp"}`), &ssOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude SessionStart failed: rc=%d err=%v", rc, err)
+	}
+	if !strings.Contains(ssOut.String(), "[Active Fleet Peers]") || !strings.Contains(ssOut.String(), "studio:codex:peer-1") || !strings.Contains(ssOut.String(), "api-worker") {
+		t.Fatalf("expected [Active Fleet Peers] with studio:codex:peer-1 / api-worker, got %s", ssOut.String())
+	}
+
+	var upOut bytes.Buffer
+	rc, err = RunHook("claude", strings.NewReader(`{"hook_event_name":"UserPromptSubmit","session_id":"cl-self","cwd":"/tmp"}`), &upOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("claude UserPromptSubmit failed: rc=%d err=%v", rc, err)
+	}
+	if !strings.Contains(upOut.String(), "[Fleet Peer Updates]") || !strings.Contains(upOut.String(), "Schema migration merged cleanly.") {
+		t.Fatalf("expected [Fleet Peer Updates] in UserPromptSubmit output, got %s", upOut.String())
+	}
+
+	var agyOut bytes.Buffer
+	rc, err = RunHook("antigravity", strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":"agy-self","workspacePaths":["/tmp"]}`), &agyOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("antigravity PreInvocation failed: rc=%d err=%v", rc, err)
+	}
+	if !strings.Contains(agyOut.String(), "[Fleet Peer Updates]") || !strings.Contains(agyOut.String(), "studio/api-worker") {
+		t.Fatalf("expected [Fleet Peer Updates] in antigravity PreInvocation output, got %s", agyOut.String())
 	}
 }

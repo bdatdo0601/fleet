@@ -324,6 +324,7 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 	e.notifyDiscordReload()
 	e.notifyInboxReload()
 	e.notify()
+	e.NotifyCatalogChanged()
 	view := next.View(vaultRoot)
 	e.publishEvent(StreamEvent{
 		Type: "config_updated",

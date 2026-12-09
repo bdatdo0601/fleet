@@ -1595,3 +1595,35 @@ func (h *Hub) SweepStaleSessions(now time.Time) {
 		}
 	}
 }
+
+// PeerSummaries returns a compact projection of all non-closed sessions for node hook awareness.
+func (h *Hub) PeerSummaries() []PeerSummary {
+	if h == nil {
+		return nil
+	}
+	sessions, err := h.ListSessions("", "", "", "", false)
+	if err != nil {
+		return nil
+	}
+	out := make([]PeerSummary, 0, len(sessions))
+	for _, s := range sessions {
+		if strings.EqualFold(s.State, "closed") {
+			continue
+		}
+		out = append(out, PeerSummary{
+			SessionID:   s.SessionID,
+			Device:      s.Device,
+			Harness:     s.Harness,
+			Backend:     s.Backend,
+			Name:        s.Name,
+			Title:       s.Title,
+			Repo:        s.Repo,
+			Branch:      s.Branch,
+			CWD:         s.CWD,
+			State:       s.State,
+			Summary:     s.Summary,
+			CanFollowUp: s.Capabilities.FollowUpIdle.OK || s.Capabilities.QueueWhileBusy.OK,
+		})
+	}
+	return out
+}

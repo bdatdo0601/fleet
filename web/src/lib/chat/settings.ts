@@ -42,6 +42,9 @@ export interface MCPServerConfig {
   enabled?: boolean;
   load_mode?: string;
   exposure?: string;
+  fleet_tags?: string[];
+  require_personal?: boolean;
+  fleet_repos?: string[];
   oauth?: {
     enabled?: boolean;
     provider?: string;
@@ -896,6 +899,25 @@ function resolveMCPDetailText(
   }
 
   return `${st.tool_count || 0} tool(s) ready`;
+}
+
+export function formatMCPExposureBadge(srv: MCPServerConfig) {
+  if (srv.exposure === 'tagged') {
+    const tags = Array.isArray(srv.fleet_tags) ? srv.fleet_tags.filter(Boolean) : [];
+    const tagSuffix = tags.length > 0 ? `: ${tags.join(',')}` : '';
+    const scopeSuffix = srv.require_personal === false ? ' (any profile)' : '';
+
+    return {
+      text: `tagged${tagSuffix}${scopeSuffix}`,
+      variant: 'ok' as const,
+    };
+  }
+
+  if (srv.exposure === 'personal_devices') {
+    return { text: 'personal_devices', variant: 'ok' as const };
+  }
+
+  return { text: 'assistant_only', variant: 'neutral' as const };
 }
 
 export function formatMCPStatusDetail(srv: MCPServerConfig, st: MCPServerStatus = {}) {

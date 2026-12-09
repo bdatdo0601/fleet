@@ -358,6 +358,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 func registerDeviceRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bundleFn NodeBundleFunc,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/devices", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
@@ -425,22 +426,45 @@ func registerDeviceRoutes(
 		if err != nil {
 			return err
 		}
+		go pushNodeSync(context.Background(), fleet, bundleFn, dev.Name)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":    dev.Name,
 			"profile": dev.Profile,
 			"group":   dev.Grp,
 			"kind":    dev.Kind,
+			"tags":    dev.Tags,
+		})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/set-tags", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Name string   `json:"name"`
+			Tags []string `json:"tags"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		dev, err := fleet.SetTags(req.Name, req.Tags)
+		if err != nil {
+			return err
+		}
+		go pushNodeSync(context.Background(), fleet, bundleFn, dev.Name)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":   true,
+			"name": dev.Name,
+			"tags": dev.Tags,
 		})
 		return nil
 	}))
 }
 
 // NewHandler returns the HTTP handler for the lighthouse API.
-// Watchdogs, *tlsdns.Manager, and *AssistantBridge may be passed via extras.
+// Watchdogs, *tlsdns.Manager, *AssistantBridge, and NodeBundleFunc may be passed via extras.
 func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	var watchdog *NebulaWatchdog
 	var tlsMgr *tlsdns.Manager
 	var bridge *AssistantBridge
+	var bundleFn NodeBundleFunc
 	for _, x := range extras {
 		switch v := x.(type) {
 		case *NebulaWatchdog:
@@ -455,7 +479,14 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 			if v != nil {
 				bridge = v
 			}
+		case NodeBundleFunc:
+			if v != nil {
+				bundleFn = v
+			}
 		}
+	}
+	if bundleFn == nil && bridge != nil {
+		bundleFn = bridge.NodeBundle
 	}
 	startedAt := time.Now().UTC()
 	mux := http.NewServeMux()
@@ -515,7 +546,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 		return nil
 	}))
 
-	registerNodeWSRoute(mux, fleet, route)
+	registerNodeWSRoute(mux, fleet, bundleFn, route)
 	registerSessionRoutes(mux, fleet, bridge, route)
 	registerMemoryRoutes(mux, fleet, route)
 	registerSlackerRoutes(mux, fleet, bridge, route)
@@ -524,7 +555,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerEventRoutes(mux, fleet, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	registerWebRoutes(mux, route)
-	registerDeviceRoutes(mux, fleet, route)
+	registerDeviceRoutes(mux, fleet, bundleFn, route)
 
 	mux.HandleFunc("/", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
@@ -716,18 +747,15 @@ func setupAssistantSplit(fleet *core.Fleet) (*AssistantBridge, *AssistantRPCServ
 	})
 	fleet.OnAgentProgress = func(s agents.Session) { go bridge.PublishProgress(s) }
 	fleet.OnAgentAttention = func(source, id, state string) { go bridge.PublishAttention(source, id, state) }
-	fleet.SyncedSkillsProvider = func() []core.SyncedSkill {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		skills, _ := bridge.SyncedSkills(ctx)
-		return skills
-	}
 	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
 		Fleet:      fleet,
 		SocketPath: paths.FleetRPCSocketPath(paths.AssistantRunDir()),
 		RPCToken:   ownerRPCTok,
 		PolicyDir:  fleet.Root,
 		Signer:     signer,
+		OnCatalogChanged: func() {
+			pushAllOnlineNodes(context.Background(), fleet, bridge.NodeBundle)
+		},
 	})
 	return bridge, rpcSrv, nil
 }

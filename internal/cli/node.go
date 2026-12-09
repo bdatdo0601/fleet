@@ -126,11 +126,12 @@ func cmdNodeRun(args []string, cio *IO) error {
 	defer release()
 
 	d, err := node.New(node.Opts{
-		StateDir:       paths.NodeLocalStateDir(),
-		DefaultBackend: backend,
-		DefaultPolicy:  pol,
-		Stdout:         cio.Stdout,
-		Stderr:         cio.Stderr,
+		StateDir:        paths.NodeLocalStateDir(),
+		EnableSkillSync: true,
+		DefaultBackend:  backend,
+		DefaultPolicy:   pol,
+		Stdout:          cio.Stdout,
+		Stderr:          cio.Stderr,
 	})
 	if err != nil {
 		return err
