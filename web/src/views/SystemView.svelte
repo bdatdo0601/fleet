@@ -17,6 +17,7 @@
     type NebulaStatus,
   } from "../lib/adminViews";
   import { api, formatBytes, relTime } from "../lib/api";
+  import { reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
 
@@ -51,6 +52,7 @@
   // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
   const ov = $derived((appStore.overview || {}) as ExtendedOverviewData);
 
+  let statusLoadedOnce = $state(false);
   let statusLoading = $state(true);
   let statusError = $state("");
   let ddnsData = $state<DDNSData>({});
@@ -61,6 +63,7 @@
   let logLines = $state(150);
   let logFilter = $state("");
   let logRes = $state<LogTailResponse | null>(null);
+  let logsLoadedOnce = $state(false);
   let logsLoading = $state(false);
   let logsError = $state("");
   let logReloadSeq = $state(0);
@@ -77,8 +80,11 @@
   }
 
   async function loadSystemStatus(signal: AbortSignal) {
-    statusLoading = true;
-    statusError = "";
+    statusLoading = !statusLoadedOnce;
+
+    if (!statusLoadedOnce) {
+      statusError = "";
+    }
 
     try {
       const [ddns, tls, neb] = await Promise.all([
@@ -91,16 +97,21 @@
         return;
       }
 
-      ddnsData = ddns || {};
-      tlsData = tls || {};
-      nebStatus = neb || null;
+      ddnsData = reconcileValue(ddnsData, ddns || {});
+      tlsData = reconcileValue(tlsData, tls || {});
+      nebStatus = reconcileValue(nebStatus, neb || null);
+      statusError = "";
+      statusLoadedOnce = true;
       statusLoading = false;
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
         return;
       }
 
-      statusError = err instanceof Error ? err.message : String(err);
+      if (!statusLoadedOnce) {
+        statusError = err instanceof Error ? err.message : String(err);
+      }
+
       statusLoading = false;
     }
   }
@@ -109,7 +120,9 @@
     const admin = appStore.isAdmin;
     const currentTab = tab;
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _epoch;
+    void _refresh;
 
     if (!admin || currentTab !== "status") {
       return;
@@ -137,6 +150,42 @@
     };
   });
 
+  async function loadLogsData(name: string, lines: number, signal: AbortSignal) {
+    logsLoading = !logsLoadedOnce;
+
+    if (!logsLoadedOnce) {
+      logsError = "";
+    }
+
+    try {
+      const res = await api<LogTailResponse>(
+        "GET",
+        `/v1/logs?name=${encodeURIComponent(name)}&lines=${lines}`,
+        undefined,
+        { signal }
+      );
+
+      if (signal.aborted) {
+        return;
+      }
+
+      logRes = reconcileValue(logRes, res);
+      logsError = "";
+      logsLoadedOnce = true;
+      logsLoading = false;
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
+        return;
+      }
+
+      if (!logsLoadedOnce) {
+        logsError = err instanceof Error ? err.message : String(err);
+      }
+
+      logsLoading = false;
+    }
+  }
+
   $effect(() => {
     const admin = appStore.isAdmin;
     const currentTab = tab;
@@ -144,8 +193,10 @@
     const lines = logLines;
     const _seq = logReloadSeq;
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _seq;
     void _epoch;
+    void _refresh;
 
     if (!admin || currentTab !== "logs") {
       return;
@@ -165,32 +216,7 @@
       externalSig.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    logsLoading = true;
-    logsError = "";
-    void (async () => {
-      try {
-        const res = await api<LogTailResponse>(
-          "GET",
-          `/v1/logs?name=${encodeURIComponent(name)}&lines=${lines}`,
-          undefined,
-          { signal: ac.signal }
-        );
-
-        if (ac.signal.aborted) {
-          return;
-        }
-
-        logRes = res;
-        logsLoading = false;
-      } catch (err) {
-        if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
-          return;
-        }
-
-        logsError = err instanceof Error ? err.message : String(err);
-        logsLoading = false;
-      }
-    })();
+    void loadLogsData(name, lines, ac.signal);
 
     return () => {
       ac.abort();

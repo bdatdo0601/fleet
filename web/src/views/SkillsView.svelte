@@ -10,6 +10,7 @@
   import EmptyState from "../components/ui/EmptyState.svelte";
   import { filterSkills, type SkillRecord } from "../lib/adminViews";
   import { api } from "../lib/api";
+  import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
   import { subtabCls } from "../lib/uiClasses";
@@ -37,6 +38,7 @@
   });
 
   let skills = $state<SkillRecord[]>([]);
+  let skillsLoadedOnce = $state(false);
   let skillsLoading = $state(false);
   let skillsError = $state("");
   let skillQuery = $state("");
@@ -69,8 +71,11 @@
   }
 
   async function loadLibraryTab(signal: AbortSignal) {
-    skillsLoading = true;
-    skillsError = "";
+    skillsLoading = !skillsLoadedOnce;
+
+    if (!skillsLoadedOnce) {
+      skillsError = "";
+    }
 
     try {
       const res = await api<{ skills?: SkillRecord[] }>(
@@ -84,14 +89,19 @@
         return;
       }
 
-      skills = res.skills || [];
+      skills = reconcileKeyedArray(skills, res.skills || [], (sk) => sk.name);
+      skillsError = "";
+      skillsLoadedOnce = true;
       skillsLoading = false;
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
         return;
       }
 
-      skillsError = err instanceof Error ? err.message : String(err);
+      if (!skillsLoadedOnce) {
+        skillsError = err instanceof Error ? err.message : String(err);
+      }
+
       skillsLoading = false;
     }
   }
@@ -99,7 +109,9 @@
   $effect(() => {
     const currentTab = tab;
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _epoch;
+    void _refresh;
 
     if (currentTab !== "library") {
       return;

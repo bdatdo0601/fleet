@@ -16,6 +16,7 @@
     subscribeAgentSessionsSSE,
   } from "../lib/agentsModals";
   import { api, fetchPathsCatalog } from "../lib/api";
+import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type {
     AgentSession,
@@ -52,9 +53,11 @@
 
   let sessions = $state<AgentSession[]>([]);
   let pathsCatalog = $state<PathsCatalog>({ paths: [], repos: [], workspaces: {} });
+  let sessionsLoadedOnce = $state(false);
   let loading = $state(true);
   let loadError = $state("");
 
+  let providersLoadedOnce = $state(false);
   let providersLoading = $state(false);
   let providersError = $state("");
   let providerNodes = $state<ProviderNode[]>([]);
@@ -86,8 +89,11 @@
   }
 
   async function loadSessionsAndPaths(signal?: AbortSignal) {
-    loading = sessions.length === 0;
-    loadError = "";
+    loading = !sessionsLoadedOnce;
+
+    if (!sessionsLoadedOnce) {
+      loadError = "";
+    }
 
     try {
       const [res, cat] = await Promise.all([
@@ -98,15 +104,19 @@
       ]);
 
       if (!signal?.aborted) {
-        sessions = res.sessions || [];
-        pathsCatalog = cat;
+        sessions = reconcileKeyedArray(sessions, res.sessions || [], (s) => s.session_id);
+        pathsCatalog = reconcileValue(pathsCatalog, cat);
+        loadError = "";
+        sessionsLoadedOnce = true;
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      loadError = err instanceof Error ? err.message : "Failed to load sessions";
+      if (!sessionsLoadedOnce) {
+        loadError = err instanceof Error ? err.message : "Failed to load sessions";
+      }
     } finally {
       if (!signal?.aborted) {
         loading = false;
@@ -114,9 +124,23 @@
     }
   }
 
-  async function loadProviders(signal?: AbortSignal) {
-    providersLoading = true;
+  function applyProvidersResult(provRes: { nodes?: ProviderNode[]; profiles?: ProviderProfile[] }) {
+    providerNodes = reconcileKeyedArray(providerNodes, provRes.nodes || [], (n) => n.device);
+    providerProfiles = reconcileKeyedArray(
+      providerProfiles,
+      provRes.profiles || [],
+      (p) => `${p.provider}:${p.backend}`
+    );
     providersError = "";
+    providersLoadedOnce = true;
+  }
+
+  async function loadProviders(signal?: AbortSignal) {
+    providersLoading = !providersLoadedOnce;
+
+    if (!providersLoadedOnce) {
+      providersError = "";
+    }
 
     try {
       const provRes = await api<{ nodes?: ProviderNode[]; profiles?: ProviderProfile[] }>(
@@ -127,15 +151,16 @@
       );
 
       if (!signal?.aborted) {
-        providerNodes = provRes.nodes || [];
-        providerProfiles = provRes.profiles || [];
+        applyProvidersResult(provRes);
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
         return;
       }
 
-      providersError = err instanceof Error ? err.message : "Failed to load providers";
+      if (!providersLoadedOnce) {
+        providersError = err instanceof Error ? err.message : "Failed to load providers";
+      }
     } finally {
       if (!signal?.aborted) {
         providersLoading = false;
@@ -152,11 +177,12 @@
     }
   }
 
-  let lastSessionEpoch = -1;
+  let lastSessionRefreshKey = "";
 
   $effect(() => {
     const sr = effectiveSubRoute;
     const _epoch = appStore.routeEpoch;
+    void _epoch;
     const isAdmin = appStore.isAdmin;
 
     if (sr === "waiting") {
@@ -177,21 +203,33 @@
 
   $effect(() => {
     const activeTab = tab;
-    const epoch = appStore.routeEpoch;
+    const refreshKey = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
     const ac = new AbortController();
-    const activeSignal = ctx?.signal ?? ac.signal;
+    const externalSig = ctx?.signal;
+    const onExternalAbort = () => ac.abort();
 
-    if (lastSessionEpoch !== epoch) {
-      lastSessionEpoch = epoch;
-      void loadSessionsAndPaths(activeSignal);
+    if (externalSig) {
+      if (externalSig.aborted) {
+        ac.abort();
+
+        return;
+      }
+
+      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    if (lastSessionRefreshKey !== refreshKey) {
+      lastSessionRefreshKey = refreshKey;
+      void loadSessionsAndPaths(ac.signal);
     }
 
     if (activeTab === "nodes") {
-      void loadProviders(activeSignal);
+      void loadProviders(ac.signal);
     }
 
     return () => {
       ac.abort();
+      externalSig?.removeEventListener("abort", onExternalAbort);
     };
   });
 

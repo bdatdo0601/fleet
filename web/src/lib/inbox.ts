@@ -1,4 +1,5 @@
 import { getArrayProp, getStringProp, isJsonObject, isNumber, parseJsonObject } from './decode';
+import { reconcileKeyedArray, reconcileValue } from './reconcile';
 import type {
   AgentSession,
   ApprovalRecord,
@@ -247,6 +248,47 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         retiredNotifyJobs: grouped.retiredNotifyJobs,
       } satisfies FilteredAttentionFeed;
   }
+}
+
+function attentionTopicKey(t: ChatTopic) {
+  return t.topic_id || t.id || t.slug || t.title || '';
+}
+
+function reconcileFeedJobs(current: AttentionFeed, next: AttentionFeed) {
+  current.notify_jobs = reconcileKeyedArray(
+    current.notify_jobs || [],
+    next.notify_jobs || [],
+    (j) => j.id
+  );
+  current.retired_notify_jobs = reconcileKeyedArray(
+    current.retired_notify_jobs || [],
+    next.retired_notify_jobs || [],
+    (j) => j.id
+  );
+}
+
+export function reconcileAttentionFeed(current: AttentionFeed | null, next: AttentionFeed | null) {
+  if (!(current && next)) {
+    return next;
+  }
+
+  current.agents = reconcileKeyedArray(
+    current.agents || [],
+    next.agents || [],
+    (a) => a.session_id
+  );
+  current.topics = reconcileKeyedArray(current.topics || [], next.topics || [], attentionTopicKey);
+  current.approvals = reconcileKeyedArray(
+    current.approvals || [],
+    next.approvals || [],
+    (a) => a.id
+  );
+  current.digest = reconcileKeyedArray(current.digest || [], next.digest || [], (d) => d.id);
+  current.mutes = reconcileKeyedArray(current.mutes || [], next.mutes || [], (m) => m.id);
+  reconcileFeedJobs(current, next);
+  current.counts = reconcileValue(current.counts, next.counts);
+
+  return current;
 }
 
 export function sourceBadgeVariant(source?: string) {

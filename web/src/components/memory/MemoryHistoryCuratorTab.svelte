@@ -71,16 +71,36 @@
   let cfgNumCtx = $state("");
   let cfgTest = $state(true);
   let savingCfg = $state(false);
-  let lastSyncedStatus: CuratorStatus | null = null;
+  let lastSyncedConfigSig = "";
+
+  function curatorConfigSignature(st: CuratorStatus) {
+    return JSON.stringify({
+      provider: st.provider || "openrouter",
+      model: st.model || "",
+      base_url: st.base_url || "",
+      review_global: Boolean(st.review_global),
+      data_collection: st.data_collection || "deny",
+      zdr: Boolean(st.zdr),
+      keep_alive: st.keep_alive || "",
+      num_ctx: st.num_ctx || 0,
+      api_key_hint: st.api_key_hint || "",
+    });
+  }
 
   $effect(() => {
     const st = curatorStatus;
 
-    if (!st || st === lastSyncedStatus) {
+    if (!st) {
       return;
     }
 
-    lastSyncedStatus = st;
+    const sig = curatorConfigSignature(st);
+
+    if (sig === lastSyncedConfigSig) {
+      return;
+    }
+
+    lastSyncedConfigSig = sig;
     untrack(() => {
       cfgProvider = st.provider || "openrouter";
       cfgModel = st.model || "";
@@ -322,7 +342,7 @@
                     </tr>
                   </thead>
                   <tbody class={TBODY_CLS}>
-                    {#each curatorReports as r}
+                    {#each curatorReports as r, idx (`${idx}:${r.memory_scope}/${r.memory_key}`)}
                       <tr class={TABLE_TR_CLS}>
                         <td data-label="Memory" class={`${tdPrimaryCls} font-mono text-xs`}>
                           {`${r.memory_scope}/${r.memory_key}`}

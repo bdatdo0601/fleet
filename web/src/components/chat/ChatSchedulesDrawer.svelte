@@ -11,6 +11,7 @@
   } from "../../lib/chat/schedules";
   import type { TopicRecord } from "../../lib/chat/topics";
   import { getStringProp, isObjectLike, readErrorMessage, readJsonObject } from "../../lib/decode";
+  import { deepEqual, reconcileValue } from "../../lib/reconcile";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import FilterChips from "../ui/FilterChips.svelte";
   import { openTimerModal } from "./ScheduleEditorModal.svelte";
@@ -113,12 +114,16 @@
       ? res
       : { timers: [], notify_jobs: [], event_rules: [], watches: [], builtin: [] };
 
-    scheduleData = nextData;
+    const changed = !(loadedOnce && deepEqual(scheduleData, nextData));
+    scheduleData = reconcileValue(scheduleData, nextData);
     loadedOnce = true;
-    nowMs = Date.now();
     startCountdownTicker();
-    const { active: latestActive } = normalizeScheduleItems(nextData);
-    onBadgeChange?.({ count: latestActive.length, data: nextData });
+
+    if (changed) {
+      nowMs = Date.now();
+      const { active: latestActive } = normalizeScheduleItems(scheduleData);
+      onBadgeChange?.({ count: latestActive.length, data: scheduleData });
+    }
   }
 
   export async function refresh() {
@@ -130,8 +135,11 @@
     const ctrl = new AbortController();
     activeCtrl = ctrl;
     const seq = ++loadSeq;
-    loading = true;
-    loadError = "";
+    loading = !loadedOnce;
+
+    if (!loadedOnce) {
+      loadError = "";
+    }
 
     try {
       const res = await api<SchedulesPayload>(
@@ -145,13 +153,14 @@
         return;
       }
 
+      loadError = "";
       applySchedulePayload(res);
     } catch (err) {
       if (destroyed || ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
         return;
       }
 
-      if (seq === loadSeq) {
+      if (seq === loadSeq && !loadedOnce) {
         loadError = readErrorMessage(err, "Failed to load scheduled jobs");
       }
     } finally {

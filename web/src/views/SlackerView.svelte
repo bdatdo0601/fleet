@@ -16,6 +16,7 @@
     SlackerEmojiRow,
   } from "../lib/adminViews";
   import { api, fetchPathsCatalog } from "../lib/api";
+  import { reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext, PathsCatalog } from "../lib/types";
 
@@ -69,6 +70,7 @@
     }
   });
 
+  let loadedOnce = $state(false);
   let loading = $state(true);
   let loadError = $state("");
   let statusRes = $state<SlackerStatusResponse>({});
@@ -158,9 +160,38 @@
     return ems;
   }
 
-  async function loadSlackerData(signal: AbortSignal) {
-    loading = true;
+  function applySlackerSnapshot(
+    st: SlackerStatusResponse | undefined,
+    cfgRes: { config?: SlackerConfig; manifest_yaml?: string },
+    agentCfgRes: { config?: AgentRoutingConfig },
+    devicesRes: { devices?: DeviceRecord[] },
+    cat: PathsCatalog
+  ) {
+    statusRes = reconcileValue(statusRes, st || {});
+    const nextCfg = cfgRes.config || {};
+    cfg = reconcileValue(cfg, nextCfg);
+    manifestYaml = cfgRes.manifest_yaml || "";
+    agentCfg = reconcileValue(agentCfg, agentCfgRes.config || {});
+
+    const nextDevices = (devicesRes.devices || [])
+      .filter((d) => !d.revoked_at && d.kind !== "mobile")
+      .map((d) => d.name);
+
+    devices = reconcileValue(devices, nextDevices);
+    pathsCatalog = reconcileValue(pathsCatalog, cat);
+    channels = reconcileValue(channels, mapChannelsFromConfig(nextCfg));
+    emojis = reconcileValue(emojis, mapEmojisFromConfig(nextCfg));
     loadError = "";
+    loadedOnce = true;
+    loading = false;
+  }
+
+  async function loadSlackerData(signal: AbortSignal) {
+    loading = !loadedOnce;
+
+    if (!loadedOnce) {
+      loadError = "";
+    }
 
     try {
       const [st, cfgRes, agentCfgRes, devicesRes, cat] = await Promise.all([
@@ -176,28 +207,18 @@
         fetchPathsCatalog("", { signal }),
       ]);
 
-      if (signal.aborted) {
-        return;
+      if (!signal.aborted) {
+        applySlackerSnapshot(st, cfgRes, agentCfgRes, devicesRes, cat);
       }
-
-      statusRes = st || {};
-      const nextCfg = cfgRes.config || {};
-      cfg = nextCfg;
-      manifestYaml = cfgRes.manifest_yaml || "";
-      agentCfg = agentCfgRes.config || {};
-      devices = (devicesRes.devices || [])
-        .filter((d) => !d.revoked_at && d.kind !== "mobile")
-        .map((d) => d.name);
-      pathsCatalog = cat;
-      channels = mapChannelsFromConfig(nextCfg);
-      emojis = mapEmojisFromConfig(nextCfg);
-      loading = false;
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
         return;
       }
 
-      loadError = err instanceof Error ? err.message : String(err);
+      if (!loadedOnce) {
+        loadError = err instanceof Error ? err.message : String(err);
+      }
+
       loading = false;
     }
   }
@@ -205,7 +226,9 @@
   $effect(() => {
     const admin = appStore.isAdmin;
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _epoch;
+    void _refresh;
 
     if (!admin) {
       loading = false;

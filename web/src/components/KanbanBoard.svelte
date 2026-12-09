@@ -20,10 +20,11 @@
   interface Props {
     columns: KanbanColumn<T>[];
     className?: string;
+    getItemKey?: (item: T) => string | number;
     card: Snippet<[T, KanbanColumn<T>]>;
   }
 
-  let { columns, className = "", card }: Props = $props();
+  let { columns, className = "", getItemKey, card }: Props = $props();
 
   const boardClass = $derived(
     [
@@ -78,7 +79,7 @@
         {#if col.items.length === 0}
           <div class="px-2 py-3.5 text-center text-xs text-text-soft">{col.emptyText || "None"}</div>
         {:else}
-          {#each col.items as item}
+          {#each col.items as item (getItemKey ? getItemKey(item) : item)}
             {@render card(item, col)}
           {/each}
         {/if}

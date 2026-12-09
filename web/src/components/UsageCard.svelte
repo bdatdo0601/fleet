@@ -200,7 +200,7 @@
           </div>
           <div class="flex flex-col gap-[7px]">
             {#if windows.length > 0}
-              {#each windows as w}
+              {#each windows as w (w.label)}
                 {@const pct = Math.max(0, Math.min(100, Number(w.used_percent) || 0))}
                 {@const resetTxt = formatResetIn(w.resets_at)}
                 <div class="flex flex-col gap-1">

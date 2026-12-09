@@ -173,7 +173,7 @@
     {#if proposalsLoading && proposals.length === 0}
       <div class={EMPTY_BOX_CLS}>Loading proposals…</div>
     {:else}
-      <KanbanBoard columns={proposalColumns}>
+      <KanbanBoard columns={proposalColumns} getItemKey={(p) => p.id}>
         {#snippet card(p, col)}
           {#if col.id === "pending"}
             <article class={kanbanCardCls}>

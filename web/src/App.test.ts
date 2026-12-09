@@ -132,4 +132,37 @@ describe('App shell routing and admin console integration', () => {
     const reqBody = await ddnsPromise;
     expect(reqBody).toEqual({});
   });
+
+  it('preserves rendered view DOM nodes and updates badges on same-route refresh', async () => {
+    let uptime = 3600;
+    let waiting = 1;
+
+    testServer.use(
+      http.get('/v1/overview', () => {
+        const base = buildOverviewPayload(true);
+
+        return HttpResponse.json({
+          ...base,
+          server: { ...base.server, uptime_seconds: uptime },
+          agents: { ...base.agents, waiting },
+        });
+      })
+    );
+
+    window.location.hash = '#overview';
+    render(App);
+
+    const headingBefore = await screen.findByRole('heading', { name: 'Fleet Overview' });
+    const cardBefore = (await screen.findByText('AI Agents')).closest('a');
+    expect(cardBefore).toBeTruthy();
+
+    uptime = 3615;
+    waiting = 7;
+
+    await fireEvent.click(screen.getByRole('button', { name: /Refresh now/i }));
+
+    await screen.findByText('7 waiting');
+    expect(screen.getByRole('heading', { name: 'Fleet Overview' })).toBe(headingBefore);
+    expect(screen.getByText('AI Agents').closest('a')).toBe(cardBefore);
+  });
 });

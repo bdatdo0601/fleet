@@ -1166,4 +1166,52 @@ describe('ChatView integration', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Run now' }));
     await runNowPromise;
   });
+
+  it('silently refreshes chat channel without showing loading state or recreating message bubbles', async () => {
+    let statusLoads = 0;
+
+    testServer.use(
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({
+          channels: [{ id: 'general', title: 'General', model: 'google/gemini-4-neon' }],
+        })
+      ),
+      http.get('/v1/assistant/status', () => {
+        statusLoads += 1;
+
+        return HttpResponse.json({
+          config: { configured: true, sandbox: { enabled: false } },
+        });
+      }),
+      http.get('/v1/assistant/messages', () =>
+        HttpResponse.json({
+          messages: [
+            {
+              id: 77,
+              role: 'assistant',
+              content: 'Keep bubble stable',
+              channel_id: 'general',
+              created_at: new Date().toISOString(),
+            },
+          ],
+          topics: [],
+          has_more: false,
+        })
+      )
+    );
+
+    await renderChatShell();
+    const bubbleBefore = (await screen.findByText('Keep bubble stable')).closest('[data-role]');
+    expect(bubbleBefore).toBeTruthy();
+
+    const prevStatusLoads = statusLoads;
+    await appStore.refresh({ background: true });
+    await waitFor(() => {
+      expect(statusLoads).toBeGreaterThan(prevStatusLoads);
+    });
+    await tick();
+
+    expect(screen.queryByText(/Loading #general/)).toBeNull();
+    expect(screen.getByText('Keep bubble stable').closest('[data-role]')).toBe(bubbleBefore);
+  });
 });

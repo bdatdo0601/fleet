@@ -19,9 +19,53 @@
   let saving = $state(false);
   let loaded = $state(false);
   let loadError = $state("");
+  let lastLoadedPath = "";
 
   const isDirty = $derived(content !== savedContent);
   const lineCount = $derived(content ? content.split("\n").length : 0);
+
+  function applyLoadedVaultContent(pathToLoad: string, initial: string, isPathSwitch: boolean) {
+    const keepUnsaved = !isPathSwitch && loaded && content !== savedContent;
+    lastLoadedPath = pathToLoad;
+
+    if (!keepUnsaved) {
+      content = initial;
+      savedContent = initial;
+    }
+
+    loadError = "";
+    loaded = true;
+  }
+
+  async function loadVaultFile(pathToLoad: string, reqSignal: AbortSignal) {
+    const isPathSwitch = pathToLoad !== lastLoadedPath;
+
+    if (isPathSwitch) {
+      loaded = false;
+      loadError = "";
+    }
+
+    try {
+      const res = await api<{ content?: string }>(
+        "GET",
+        `/v1/assistant/vault/file?path=${encodeURIComponent(pathToLoad)}`,
+        undefined,
+        { signal: reqSignal },
+      );
+
+      if (!reqSignal.aborted) {
+        applyLoadedVaultContent(pathToLoad, res.content || "", isPathSwitch);
+      }
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || reqSignal.aborted) {
+        return;
+      }
+
+      if (isPathSwitch || !loaded) {
+        loadError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
 
   $effect(() => {
     const pathToLoad = relPath;
@@ -39,34 +83,7 @@
       externalSig.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    loaded = false;
-    loadError = "";
-
-    void (async () => {
-      try {
-        const res = await api<{ content?: string }>(
-          "GET",
-          `/v1/assistant/vault/file?path=${encodeURIComponent(pathToLoad)}`,
-          undefined,
-          { signal: ac.signal },
-        );
-
-        if (ac.signal.aborted) {
-          return;
-        }
-
-        const initial = res.content || "";
-        content = initial;
-        savedContent = initial;
-        loaded = true;
-      } catch (err) {
-        if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
-          return;
-        }
-
-        loadError = err instanceof Error ? err.message : String(err);
-      }
-    })();
+    void loadVaultFile(pathToLoad, ac.signal);
 
     return () => {
       ac.abort();

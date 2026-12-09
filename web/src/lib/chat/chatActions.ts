@@ -3,6 +3,7 @@ import NewChannelModal from '../../components/chat/NewChannelModal.svelte';
 import NewTopicModal from '../../components/chat/NewTopicModal.svelte';
 import { api, syncWebPresence } from '../api';
 import { isNumber, isString, type JsonObject, type JsonValue, readErrorMessage } from '../decode';
+import { reconcileKeyedArray } from '../reconcile';
 import { appStore } from '../stores/app.svelte';
 import type { ApprovalRecord, ChatMessage } from '../types';
 import {
@@ -199,10 +200,12 @@ export async function loadAllTopicsAction(s: ChatViewState, maps: ChatRuntimeMap
     );
 
     if (seq === maps.allTopicsLoadSeq && !maps.routeAbort?.signal.aborted) {
-      s.allTopics = applyPendingModelPatches(
+      const nextTopics = applyPendingModelPatches(
         Array.isArray(res.topics) ? res.topics : [],
         maps.pendingTopicModelPatch
       );
+
+      s.allTopics = reconcileKeyedArray(s.allTopics, nextTopics, (t) => t.id);
       s.allTopicsLoaded = true;
     }
   } catch {

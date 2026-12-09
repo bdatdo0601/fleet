@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from "../../lib/api";
+  import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
   import { ALERT_DANGER_CLS, CARD_CLS, EMPTY_BOX_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
@@ -40,6 +41,7 @@
   let vaultError = $state("");
 
   let commits = $state<VaultCommit[]>([]);
+  let historyLoadedOnce = $state(false);
   let historyLoading = $state(false);
   let historyError = $state("");
 
@@ -58,7 +60,11 @@
         return;
       }
 
-      vaultHits = res.hits || [];
+      vaultHits = reconcileKeyedArray(
+        vaultHits,
+        res.hits || [],
+        (h) => `${h.vault || "agent"}:${h.path}`
+      );
       vaultSearched = true;
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || reqSignal?.aborted) {
@@ -81,7 +87,11 @@
       );
 
       if (!reqSignal.aborted) {
-        extraVaults = cfgRes.config?.extra_vaults || [];
+        extraVaults = reconcileKeyedArray(
+          extraVaults,
+          cfgRes.config?.extra_vaults || [],
+          (v) => v.name
+        );
       }
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || reqSignal.aborted) {
@@ -95,8 +105,11 @@
   }
 
   async function loadHistoryTab(reqSignal: AbortSignal) {
-    historyLoading = true;
-    historyError = "";
+    historyLoading = !historyLoadedOnce;
+
+    if (!historyLoadedOnce) {
+      historyError = "";
+    }
 
     try {
       const res = await api<{ commits?: VaultCommit[] }>(
@@ -110,14 +123,19 @@
         return;
       }
 
-      commits = res.commits || [];
+      commits = reconcileKeyedArray(commits, res.commits || [], (c) => c.sha);
+      historyError = "";
+      historyLoadedOnce = true;
       historyLoading = false;
     } catch (err) {
       if ((err instanceof Error && err.name === "AbortError") || reqSignal.aborted) {
         return;
       }
 
-      historyError = err instanceof Error ? err.message : String(err);
+      if (!historyLoadedOnce) {
+        historyError = err instanceof Error ? err.message : String(err);
+      }
+
       historyLoading = false;
     }
   }
@@ -125,7 +143,9 @@
   $effect(() => {
     const currentTab = tab;
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _epoch;
+    void _refresh;
 
     const ac = new AbortController();
     const externalSig = signal;

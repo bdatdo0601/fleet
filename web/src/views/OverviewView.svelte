@@ -25,6 +25,7 @@
     type JsonObject,
     toJsonValue,
   } from "../lib/decode";
+import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { AgentSession, BadgeVariant, NavContext } from "../lib/types";
 
@@ -37,7 +38,12 @@
   let { ctx, onInspectAgent, onFollowUpAgent }: Props = $props();
 
   let recentSessions = $state<AgentSession[]>([]);
-  let waiting = $state<AgentSession[]>([]);
+
+  const waiting = $derived(
+    recentSessions.filter(
+      (s) => s.state === "waiting_permission" || s.state === "waiting_question",
+    ),
+  );
 
   // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
   const ov = $derived(appStore.overview as ExtendedOverviewData | null);
@@ -174,7 +180,9 @@
   $effect(() => {
     const hasOverview = Boolean(ov);
     const _epoch = appStore.routeEpoch;
+    const _refresh = appStore.refreshEpoch;
     void _epoch;
+    void _refresh;
 
     if (!hasOverview) {
       return;
@@ -205,10 +213,7 @@
         }
 
         const allLive = sRes.sessions || [];
-        recentSessions = allLive;
-        waiting = allLive.filter(
-          (s) => s.state === "waiting_permission" || s.state === "waiting_question",
-        );
+        recentSessions = reconcileKeyedArray(recentSessions, allLive, (s) => s.session_id);
       } catch (err) {
         if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
           return;

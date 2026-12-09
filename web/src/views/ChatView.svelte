@@ -239,6 +239,7 @@
 
   let prevSub = untrack(() => sub);
   let prevEpoch = untrack(() => appStore.routeEpoch);
+  let prevRefreshEpoch = untrack(() => appStore.refreshEpoch);
 
   $effect(() => {
     const curSub = sub;
@@ -248,6 +249,15 @@
       prevSub = curSub;
       prevEpoch = curEpoch;
       void routeCtrl.initForSub(curSub, ctx?.signal, emitReceipts);
+    }
+  });
+
+  $effect(() => {
+    const curRefresh = appStore.refreshEpoch;
+
+    if (curRefresh !== prevRefreshEpoch) {
+      prevRefreshEpoch = curRefresh;
+      void routeCtrl.refreshChannelSilent(emitReceipts);
     }
   });
 

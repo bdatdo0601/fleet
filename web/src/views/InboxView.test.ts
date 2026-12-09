@@ -1,6 +1,7 @@
 // oxlint-disable landmines/colocated-tests -- test targets src/views/InboxView.svelte
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
+import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
@@ -735,5 +736,51 @@ describe('InboxView integration', () => {
     window.location.hash = '#overview';
     appStore.applyHashRoute();
     expect(cleanupCalls).toBe(1);
+  });
+
+  it('preserves attention session card DOM nodes across refreshes when only age ticks', async () => {
+    let ageSeconds = 10;
+    let attentionLoads = 0;
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () => {
+        attentionLoads += 1;
+
+        return buildAttentionResponse({
+          agents: [
+            {
+              session_id: 'sess-inbox-1',
+              device: 'macbook',
+              harness: 'claude',
+              backend: 'rex',
+              name: 'inbox-agent',
+              repo: 'fleet',
+              state: 'waiting_permission',
+              live: true,
+              state_age_seconds: ageSeconds,
+              waiting_seconds: ageSeconds,
+              summary: 'Waiting for approval',
+            },
+          ],
+        });
+      })
+    );
+
+    window.location.hash = '#inbox';
+    await appStore.refresh();
+    render(InboxView, { props: { initialTab: 'all' } });
+
+    const cardBefore = (await screen.findByText('inbox-agent')).closest('article');
+    expect(cardBefore).toBeTruthy();
+
+    ageSeconds = 40;
+    const prevLoads = attentionLoads;
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => {
+      expect(attentionLoads).toBeGreaterThan(prevLoads);
+    });
+    await tick();
+
+    expect(screen.getByText('inbox-agent').closest('article')).toBe(cardBefore);
   });
 });

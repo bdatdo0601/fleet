@@ -9,6 +9,7 @@ import {
   syncWebPresence,
 } from '../api';
 import { getNumberProp, type JsonObject, readErrorMessage } from '../decode';
+import { reconcileValue } from '../reconcile';
 import type { CallerInfo, ModalOptions, OverviewData } from '../types';
 import {
   clearTimerRefs,
@@ -33,6 +34,7 @@ import {
   createConfirmModalEntry,
   cycleSavedThemePreference,
   focusElementIfConnected,
+  isRouteTransitionNeeded,
   type ModalDescriptor,
   NAV_ITEMS,
   type NavItem,
@@ -66,6 +68,7 @@ class AppStore {
   route = $state('overview');
   subRoute = $state('');
   routeEpoch = $state(0);
+  refreshEpoch = $state(0);
   activeChatChannel = $state('');
   activeChatTopic = $state('');
   sseStatus = $state<SseStatus>('disconnected');
@@ -99,6 +102,8 @@ class AppStore {
   private overviewBadgeTimer: ReturnType<typeof setTimeout> | null = null;
   private overviewBadgeSeq = 0;
   private refreshSeq = 0;
+  private refreshInFlight = false;
+  private lastBadgeCount = -1;
   private routeCleanups: (() => void)[] = [];
   private routeAbortController: AbortController | null = null;
   lastNonFatalError = '';
@@ -279,7 +284,7 @@ class AppStore {
       const skip = shouldSkipAutoRefresh(section, sub);
 
       if (canRunAutoRefresh(Boolean(this.overview), this.modalOpen, this.editing, skip)) {
-        void this.refresh();
+        void this.refresh({ background: true });
       }
     });
   }
@@ -304,11 +309,26 @@ class AppStore {
   }
 
   syncOverviewBadgeCount() {
-    if (typeof navigator !== 'undefined') {
-      void syncNavigatorAppBadge(computeOverviewBadgeCount(this.overview), (msg) => {
-        this.lastNonFatalError = msg;
-      });
+    if (typeof navigator === 'undefined') {
+      return;
     }
+
+    const count = computeOverviewBadgeCount(this.overview);
+
+    if (count === this.lastBadgeCount) {
+      return;
+    }
+
+    this.lastBadgeCount = count;
+    void syncNavigatorAppBadge(count, (msg) => {
+      this.lastNonFatalError = msg;
+    });
+  }
+
+  private applyOverviewSnapshot(ov: OverviewData) {
+    this.overview = reconcileValue(this.overview, ov);
+    this.caller = reconcileValue(this.caller, ov.caller);
+    this.isAdmin = Boolean(ov.caller.is_admin);
   }
 
   private async runOverviewBadgeRefresh() {
@@ -321,7 +341,7 @@ class AppStore {
         return;
       }
 
-      this.overview = ov;
+      this.applyOverviewSnapshot(ov);
       this.syncOverviewBadgeCount();
       window.dispatchEvent(new CustomEvent('fleet-overview-updated', { detail: ov }));
     } catch (err) {
@@ -367,30 +387,48 @@ class AppStore {
     syncWebPresence();
   }
 
-  async refresh() {
+  private commitRefreshSuccess(ov: OverviewData) {
+    const hadOverview = this.overview !== null;
+    const prevAdmin = this.isAdmin;
+    this.offline = typeof navigator !== 'undefined' && !navigator.onLine;
+    this.loadError = '';
+    this.applyOverviewSnapshot(ov);
+    this.updateAlertsState();
+    this.syncOverviewBadgeCount();
+    this.ensureAssistantSSE();
+
+    if (isRouteTransitionNeeded(hadOverview, prevAdmin, this.isAdmin, this.route, this.subRoute)) {
+      this.applyHashRoute();
+    } else {
+      this.refreshEpoch += 1;
+    }
+  }
+
+  async refresh(opts: { background?: boolean } = {}) {
+    if (opts.background && this.refreshInFlight) {
+      return;
+    }
+
     const seq = ++this.refreshSeq;
+    this.refreshInFlight = true;
 
     try {
       const ov = await api<OverviewData>('GET', '/v1/overview');
 
-      if (seq !== this.refreshSeq) {
-        return;
+      if (seq === this.refreshSeq) {
+        this.commitRefreshSuccess(ov);
       }
-
-      this.offline = typeof navigator !== 'undefined' && !navigator.onLine;
-      this.loadError = '';
-      this.overview = ov;
-      this.caller = ov.caller;
-      this.isAdmin = Boolean(ov.caller.is_admin);
-      this.updateAlertsState();
-      this.syncOverviewBadgeCount();
-      this.ensureAssistantSSE();
-      this.applyHashRoute();
     } catch (err) {
-      const apiErr = err instanceof ApiError ? err : null;
-      this.offline =
-        apiErr?.status === 503 || (typeof navigator !== 'undefined' && !navigator.onLine);
-      this.loadError = readErrorMessage(err);
+      if (seq === this.refreshSeq) {
+        const apiErr = err instanceof ApiError ? err : null;
+        this.offline =
+          apiErr?.status === 503 || (typeof navigator !== 'undefined' && !navigator.onLine);
+        this.loadError = readErrorMessage(err);
+      }
+    } finally {
+      if (seq === this.refreshSeq) {
+        this.refreshInFlight = false;
+      }
     }
   }
 
@@ -444,7 +482,7 @@ class AppStore {
     const section = resolveRouteSection(hashSection, this.route, this.isAdmin);
 
     if (section !== 'chat' && !shouldSkipAutoRefresh(section, sub)) {
-      void this.refresh();
+      void this.refresh({ background: true });
 
       return;
     }

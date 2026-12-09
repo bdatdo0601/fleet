@@ -335,6 +335,27 @@ export function resolveRouteTransition(isAdmin: boolean) {
   return { section, sub, deniedAdmin };
 }
 
+export function isRouteTransitionNeeded(
+  hadOverview: boolean,
+  prevAdmin: boolean,
+  curAdmin: boolean,
+  curRoute: string,
+  curSubRoute: string
+) {
+  if (!hadOverview || curAdmin !== prevAdmin) {
+    return true;
+  }
+
+  const parsed = parseHash();
+  const section = parsed.section || (curAdmin ? 'chat' : 'overview');
+
+  if (isAdminOnlyRoute(section) && !curAdmin) {
+    return true;
+  }
+
+  return section !== curRoute || parsed.sub !== curSubRoute;
+}
+
 export function syncDocumentChatState(isChat: boolean) {
   if (typeof document === 'undefined') {
     return false;
