@@ -399,7 +399,7 @@ func registerAssistantWidgetRoutes(
 		if sfd := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))); sfd != "" && sfd != "iframe" {
 			return &core.FleetError{Msg: "widget must be loaded in an iframe", Status: http.StatusForbidden}
 		}
-		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" {
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "same-site" {
 			return &core.FleetError{Msg: "cross-site widget load blocked", Status: http.StatusForbidden}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

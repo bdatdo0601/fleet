@@ -188,7 +188,12 @@ func allowedRequestHost(rawHost string, fleet *core.Fleet) bool {
 func checkBrowserOrigin(r *http.Request, fleet *core.Fleet, viaEdge bool) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
-			return &core.FleetError{Msg: "cross-site request blocked", Status: http.StatusForbidden}
+			allowFramedSameSite := sfs == "same-site" &&
+				strings.TrimSpace(r.Header.Get("Origin")) != "" &&
+				len(pluginFrameAncestors(fleet)) > 0
+			if !allowFramedSameSite {
+				return &core.FleetError{Msg: "cross-site request blocked", Status: http.StatusForbidden}
+			}
 		}
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
@@ -555,7 +560,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerEventRoutes(mux, fleet, route)
 	registerTelemetryRoutes(mux, fleet, bridge, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
-	registerWebRoutes(mux, route)
+	registerWebRoutes(mux, fleet, route)
 	registerDeviceRoutes(mux, fleet, bundleFn, route)
 
 	mux.HandleFunc("/", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {

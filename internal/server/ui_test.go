@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -884,5 +885,91 @@ func TestWebSecurityHardeningRegressions(t *testing.T) {
 		"Origin":            "http://127.0.0.1:7443",
 	}, ""); st != http.StatusForbidden {
 		t.Fatalf("expected 403 for http Origin when X-Forwarded-Proto is https, got %d", st)
+	}
+}
+
+func TestWebUIPluginIframeEmbedding(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+
+	const domain = "fleet.example.com"
+	if err := f.Registry.SetSetting("tls_domain", domain); err != nil {
+		t.Fatal(err)
+	}
+	f.EdgeToken = "test-edge-token"
+
+	pluginDir := filepath.Join(f.Root, "plugins", "big-boi")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugins.Manifest{
+		Name:    "big-boi",
+		Version: "1.0.0",
+		Service: &plugins.ServiceConfig{Upstream: "http://127.0.0.1:7810"},
+		Edge:    &plugins.EdgeConfig{Subdomain: "bigboi", Exposure: "mesh_only"},
+	}
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "manifest.json"), rawManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, hdr, _ := doRawReq(t, srv.URL+"/", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", st)
+	}
+	if xfo := hdr.Get("X-Frame-Options"); xfo != "" {
+		t.Fatalf("expected X-Frame-Options to be omitted when plugin installed, got %q", xfo)
+	}
+	csp := hdr.Get("Content-Security-Policy")
+	wantFA := "frame-ancestors 'self' https://bigboi.fleet.example.com"
+	if !strings.Contains(csp, wantFA) {
+		t.Fatalf("expected CSP to include %q, got %q", wantFA, csp)
+	}
+
+	edgeHeaders := func(extra map[string]string) map[string]string {
+		out := map[string]string{
+			tlsdns.HeaderEdgeToken: "test-edge-token",
+			tlsdns.HeaderClientIP:  "127.0.0.1",
+			"X-Forwarded-Proto":    "https",
+		}
+		maps.Copy(out, extra)
+		return out
+	}
+
+	if st, _, body := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, edgeHeaders(map[string]string{
+		"Sec-Fetch-Site": "same-site",
+		"Origin":         "https://" + domain,
+	}), domain); st == http.StatusForbidden {
+		t.Fatalf("expected same-site POST with matching Origin to pass origin check, got 403 (%s)", string(body))
+	}
+
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, edgeHeaders(map[string]string{
+		"Sec-Fetch-Site": "same-site",
+		"Origin":         "https://bigboi." + domain,
+	}), domain); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Origin on same-site POST, got %d", st)
+	}
+
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, edgeHeaders(map[string]string{
+		"Sec-Fetch-Site": "same-site",
+	}), domain); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for same-site POST missing Origin, got %d", st)
+	}
+
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi"}`, edgeHeaders(map[string]string{
+		"Sec-Fetch-Site": "cross-site",
+		"Origin":         "https://" + domain,
+	}), domain); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site POST, got %d", st)
+	}
+
+	if st, _, _ := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", map[string]string{
+		"Sec-Fetch-Dest": "iframe",
+		"Sec-Fetch-Site": "same-site",
+	}, ""); st != http.StatusOK {
+		t.Fatalf("expected 200 for /assistant-widget with Sec-Fetch-Site: same-site, got %d", st)
 	}
 }
