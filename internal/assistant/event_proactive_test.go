@@ -1620,9 +1620,12 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	if len(inbox) != 1 {
 		t.Fatalf("expected 1 queued inbox turn preserving priority during quiet hours, got %d (%+v)", len(inbox), inbox)
 	}
-	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" {
-		t.Fatalf("expected salient quiet-hours batch to also record Event Digest card, got %+v", items)
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 unread digest items when quiet-hours batch escalated to inbox, got %d", unread)
+	}
+	items, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].EscalatedInboxID <= 0 {
+		t.Fatalf("expected salient quiet-hours batch to record escalated Digest ledger card with inbox ID, got %+v", items)
 	}
 	evMsgs, _ := eng.store.ListMessages("events", 20)
 	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "-> suggest (#") }) {
@@ -1686,11 +1689,14 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	if len(inbox) != 1 {
 		t.Fatalf("expected exactly 1 queued wake within 1/h cap, got %d", len(inbox))
 	}
-	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	has101 := slices.ContainsFunc(items, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#101" })
-	has102 := slices.ContainsFunc(items, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#102" })
+	escalatedItems, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+	has101 := slices.ContainsFunc(escalatedItems, func(d DigestItem) bool {
+		return d.Subject == "github:bdatdo0601/fleet#101" && d.EscalatedInboxID > 0
+	})
+	unreadItems, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	has102 := slices.ContainsFunc(unreadItems, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#102" })
 	if !has101 || !has102 {
-		t.Fatalf("expected both #101 and deferred #102 recorded in Event Digest, got %+v", items)
+		t.Fatalf("expected #101 escalated in ledger and deferred #102 unread in Event Digest, escalated=%+v unread=%+v", escalatedItems, unreadItems)
 	}
 }
 
@@ -1752,9 +1758,12 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	if len(inbox1) != 1 {
 		t.Fatalf("expected 1 queued inbox turn when Jev flagged suggest, got %d", len(inbox1))
 	}
-	items1, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	if len(items1) != 1 || items1[0].Title != "Haiku PR Summary" || items1[0].Summary != "Compact Haiku summary." {
-		t.Fatalf("expected 1 Haiku-summarized Digest item, got %+v", items1)
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 unread digest items when #104 escalated to inbox, got %d", unread)
+	}
+	items1, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].EscalatedInboxID <= 0 {
+		t.Fatalf("expected 1 zero-token escalated ledger item for #104, got %+v", items1)
 	}
 
 	// Part 2: github.pr.merged (weight 1.0) flushed with Jev=fyi -> Digest card only, no new inbox turn.

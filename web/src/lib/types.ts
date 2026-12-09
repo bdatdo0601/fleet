@@ -336,6 +336,8 @@ export interface DigestItem {
   target_channel?: string;
   escalated_channel?: string;
   escalated_topic_id?: string;
+  escalated_inbox_id?: number;
+  disposition_reason?: string;
   event_count?: number;
   bullets?: JsonValue[];
   created_at?: string;
@@ -346,6 +348,9 @@ export interface DigestPageResponse {
   items: DigestItem[];
   unread_count: number;
   read_count: number;
+  escalated_count?: number;
+  handled_count?: number;
+  noise_count?: number;
   has_more: boolean;
   next_cursor?: string;
 }
@@ -432,6 +437,9 @@ export interface AttentionFeed {
     approvals?: number;
     unread_digest?: number;
     read_digest?: number;
+    escalated_digest?: number;
+    handled_digest?: number;
+    noise_digest?: number;
     queued_inbox?: number;
     running_inbox?: number;
   };

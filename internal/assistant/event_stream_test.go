@@ -477,7 +477,7 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 		{ID: 402, Type: "github.pr.review", Severity: "warn", Source: "github", Subject: "github:org/repo#2", Title: "PR #2 review", Payload: map[string]any{"repo": "org/repo"}},
 		{ID: 403, Type: "github.ci.succeeded", Severity: "info", Source: "github", Subject: "github:org/repo#3", Title: "CI #3 passed", Payload: map[string]any{"repo": "org/repo"}},
 	}
-	if err := eng.recordDigestFromEvents(t.Context(), "github", "work", "github:org/repo", "", "", evs, "warn"); err != nil {
+	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo", "", "", "test_compaction", evs, "warn"); err != nil {
 		t.Fatal(err)
 	}
 	if completeCalls.Load() != 1 {
@@ -514,7 +514,7 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 	}
 
 	// Record dismissals and test bounded salience bias & critical protection.
-	if err := eng.recordDigestFromEvents(t.Context(), "infra", "general", "device:noisy", "Noisy host", "Ping timeout", []events.Event{{ID: 404, Type: "infra.warn", Severity: "warn", Subject: "device:noisy"}}, "warn"); err != nil {
+	if err := eng.recordUnreadDigest(t.Context(), "general", "device:noisy", "Noisy host", "Ping timeout", "test_dismiss", []events.Event{{ID: 404, Type: "infra.warn", Severity: "warn", Subject: "device:noisy"}}, "warn"); err != nil {
 		t.Fatal(err)
 	}
 	unread2, _ := eng.ListDigestItems(DigestStatusUnread, "", "", 10)
@@ -792,6 +792,12 @@ func TestDigestSchemaMigrationFromLegacyTable(t *testing.T) {
 		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_assistant_digest_read_updated'`,
 	).Scan(&idxName); err != nil || idxName != "idx_assistant_digest_read_updated" {
 		t.Fatalf("expected idx_assistant_digest_read_updated to exist, got %q err=%v", idxName, err)
+	}
+	var inboxIdxName string
+	if err := st.db.QueryRow(
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_assistant_digest_inbox'`,
+	).Scan(&inboxIdxName); err != nil || inboxIdxName != "idx_assistant_digest_inbox" {
+		t.Fatalf("expected idx_assistant_digest_inbox to exist, got %q err=%v", inboxIdxName, err)
 	}
 
 	unread, err := st.GetDigestItem("dg-unread")
@@ -1127,5 +1133,179 @@ func TestEscalateBusEvent(t *testing.T) {
 	}
 	if resFallback["channel_id"] == "events" || resFallback["channel_id"] == "" {
 		t.Fatalf("expected writable fallback channel, got %+v", resFallback)
+	}
+}
+
+func TestFourStateDigestLedgerAccountingNoiseCoalescingAndBackfill(t *testing.T) {
+	t.Parallel()
+	var llmCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{"action": map[string]any{"value": "sleep", "prob": 0.9}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": `{"title":"Compacted FYI","summary":"One FYI item.","bullets":["item 1"]}`,
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	// 1. Multiple noisy GitHub CI events coalesce into 1 daily noise card with 0 LLM calls and no SSE churn.
+	for i := range 3 {
+		eng.HandleBusEvent(t.Context(), events.Event{
+			ID:       int64(2100 + i),
+			Type:     "github.check_run.completed",
+			Severity: "info",
+			Source:   "github",
+			Subject:  "github:bdatdo0601/fleet#12",
+			Title:    fmt.Sprintf("Check run %d passed", i+1),
+			Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
+		})
+	}
+	if llmCalls.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls for noisy events, got %d", llmCalls.Load())
+	}
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 unread digest items for noise, got %d", unread)
+	}
+	noiseItems, err := eng.ListDigestItems(DigestStatusNoise, "", "", 10)
+	if err != nil || len(noiseItems) != 1 || noiseItems[0].EventCount != 3 || noiseItems[0].DispositionReason != "low_salience" {
+		t.Fatalf("expected 1 coalesced daily noise item with event_count=3, got %+v err=%v", noiseItems, err)
+	}
+	// Ensure no attention_updated or digest_updated SSE emitted for noise.
+	for draining := true; draining; {
+		select {
+		case ev := <-sub:
+			if ev.Type == "attention_updated" || ev.Type == "digest_updated" {
+				t.Fatalf("expected no %s SSE for noise digest, got %+v", ev.Type, ev)
+			}
+		default:
+			draining = false
+		}
+	}
+
+	// 2. Muted event and triage_sleep also land in noise without touching unread.
+	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "slack.", Subject: "slack:work:C999:*", Reason: "mute noisy channel"}); err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 2110, Type: "slack.message", Severity: "info", Source: "slack", Subject: "slack:work:C999:1", Title: "Bot noise",
+	})
+	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{
+		ID: 2111, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#9", Title: "Low priority PR",
+	}}, 1.0, batchTriageResult{Decision: "sleep", TargetChannel: "work"}, time.Now().UTC())
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 unread after muted + sleep, got %d", unread)
+	}
+	if noiseCnt := eng.store.CountDigestItemsByStatus(DigestStatusNoise); noiseCnt != 3 {
+		t.Fatalf("expected 3 noise items total, got %d", noiseCnt)
+	}
+
+	// 3. Silent action (routeAttachContext) creates a handled ledger row with topic link and 0 unread.
+	ongoingTop, err := eng.store.CreateTopic(Topic{ChannelID: "work", ContextEpoch: 1, Title: "PR #50", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.executeRoutedEventWithTopic(t.Context(), cfg, events.Event{
+		ID: 2112, Type: "github.pr.comment", Severity: "info", Subject: "github:org/repo#50", Title: "Comment on PR #50",
+	}, routeAttachContext, "work", ongoingTop.ID)
+	handledItems, _ := eng.ListDigestItems(DigestStatusHandled, "", "", 10)
+	if len(handledItems) != 1 || handledItems[0].EscalatedTopicID != ongoingTop.ID || handledItems[0].EscalatedChannel != "work" {
+		t.Fatalf("expected 1 handled digest item linked to %s, got %+v", ongoingTop.ID, handledItems)
+	}
+
+	// 4. Escalated event without topic sets escalated_inbox_id; ClaimNextInbox coalescing repoints it; resolveTurnTopicAndLock backfills topic ID.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 2113, Type: "agent.handoff", Severity: "info", Source: "agent", Subject: "sess-a",
+		Title:   "Handoff A",
+		Payload: map[string]any{"origin_trusted": true, "session_id": "sess-a", "message": "Ready"},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 2114, Type: "agent.handoff", Severity: "info", Source: "agent", Subject: "sess-b",
+		Title:   "Handoff B",
+		Payload: map[string]any{"origin_trusted": true, "session_id": "sess-b", "message": "Also ready"},
+	})
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 unread after escalations, got %d", unread)
+	}
+	escItems, _ := eng.ListDigestItems(DigestStatusEscalated, "", "", 10)
+	if len(escItems) != 2 || escItems[0].EscalatedInboxID <= 0 || escItems[1].EscalatedInboxID <= 0 {
+		t.Fatalf("expected 2 escalated items with inbox IDs, got %+v", escItems)
+	}
+
+	// Coalesce two queued rows on ongoingTop and check escalated_inbox_id repointing + topic backfill.
+	evC1, _, _ := eng.store.EnqueueInboxTopic("work", ongoingTop.ID, "event", "c1", map[string]any{"prompt": "p1", "untrusted_event": true}, "")
+	evC2, _, _ := eng.store.EnqueueInboxTopic("work", ongoingTop.ID, "event", "c2", map[string]any{"prompt": "p2", "untrusted_event": true}, "")
+	_ = eng.recordEscalatedDigest("work", "", evC2.ID, "event:event", []events.Event{{ID: 2115, Type: "github.pr.opened", Subject: "github:org/repo#51", Title: "PR #51"}})
+	claimed, err := eng.store.ClaimNextInbox()
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimNextInbox failed: %v", err)
+	}
+	if claimed.ID == evC1.ID {
+		// Re-check coalesced digest row repointed to evC1.ID and backfilled with ongoingTop.ID.
+		escAfter, _ := eng.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+		if len(escAfter) != 1 || escAfter[0].EscalatedInboxID != evC1.ID || escAfter[0].EscalatedTopicID != ongoingTop.ID {
+			t.Fatalf("expected coalesced digest repointed to inbox %d and topic %s, got %+v", evC1.ID, ongoingTop.ID, escAfter)
+		}
+	}
+
+	// Test direct BackfillDigestEscalatedTopic via resolveTurnTopicAndLock path.
+	evUnbound, _, _ := eng.store.EnqueueInboxTopic("work", "", "event", "unbound-1", map[string]any{"prompt": "Investigate issue"}, "")
+	_ = eng.recordEscalatedDigest("work", "", evUnbound.ID, "event:event", []events.Event{{ID: 2116, Type: "infra.warn", Subject: "host:db-1", Title: "DB disk warn"}})
+	if err := eng.store.BackfillDigestEscalatedTopic(evUnbound.ID, ongoingTop.ID); err != nil {
+		t.Fatal(err)
+	}
+	escInfra, _ := eng.ListDigestItems(DigestStatusEscalated, "infra", "", 10)
+	if len(escInfra) != 1 || escInfra[0].EscalatedTopicID != ongoingTop.ID {
+		t.Fatalf("expected BackfillDigestEscalatedTopic to set %s, got %+v", ongoingTop.ID, escInfra)
+	}
+
+	// 5. Noise retention prunes >14d noise while keeping >14d unread/escalated (<90d).
+	old20d := formatTimerUTC(time.Now().UTC().Add(-20 * 24 * time.Hour))
+	if _, err := eng.store.db.Exec(`UPDATE assistant_digest_items SET updated_at = ? WHERE status = 'noise'`, old20d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.db.Exec(`UPDATE assistant_digest_items SET updated_at = ? WHERE status = 'escalated'`, old20d); err != nil {
+		t.Fatal(err)
+	}
+	noiseCutoff := formatTimerUTC(time.Now().UTC().Add(-digestNoiseRetentionDays * 24 * time.Hour))
+	if err := eng.store.PruneOldNoiseDigestItems(noiseCutoff); err != nil {
+		t.Fatal(err)
+	}
+	if cnt := eng.store.CountDigestItemsByStatus(DigestStatusNoise); cnt != 0 {
+		t.Fatalf("expected 20d old noise pruned after 14d cutoff, got %d", cnt)
+	}
+	if cnt := eng.store.CountDigestItemsByStatus(DigestStatusEscalated); cnt == 0 {
+		t.Fatal("expected 20d old escalated items preserved within 90d retention")
+	}
+
+	// 6. AttentionCounts excludes noise/handled/escalated from Total.
+	feed, err := eng.BuildAttentionFeed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feed.Counts.UnreadDigest != 0 || feed.Counts.EscalatedDigest == 0 || feed.Counts.HandledDigest == 0 {
+		t.Fatalf("unexpected AttentionCounts: %+v", feed.Counts)
 	}
 }

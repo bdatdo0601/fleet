@@ -105,6 +105,7 @@ func (e *Engine) shouldSuppressBusEvent(ctx context.Context, cfg Config, ev even
 		if ev.Type == "agent.transition" {
 			e.handleAgentTransitionResolution(ctx, ev)
 		}
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "idle_flap", []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 		return true
 	}
@@ -113,6 +114,7 @@ func (e *Engine) shouldSuppressBusEvent(ctx context.Context, cfg Config, ev even
 			e.cancelPendingIdle(sid, newState == "working" || newState == "closed")
 			e.handleAgentTransitionResolution(ctx, ev)
 		}
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "muted", []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 		return true
 	}
@@ -126,8 +128,7 @@ func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev e
 		if action == routeWakeOps {
 			pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
 			if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-				cat, _, _, sev := inferDigestCategoryAndMeta([]events.Event{ev})
-				_ = e.recordDigestFromEvents(ctx, cat, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, []events.Event{ev}, sev)
+				_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
 				e.appendSystemChannelNotice("events", "event:stream", "Deferred triaged event to Event Digest — hourly proactive wake budget reached.")
 				e.markEventsHandled(ev.ID)
 				return
@@ -177,9 +178,17 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	}
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
-	if action == routeBatch && ev.Type == "agent.transition" && (e.isRecentSessionHandoff(sid, now) || !e.hasOngoingCandidateTopics()) {
-		e.markEventsHandled(ev.ID)
-		return
+	if action == routeBatch && ev.Type == "agent.transition" {
+		if e.isRecentSessionHandoff(sid, now) {
+			_ = e.recordNoiseDigest(targetChannel, "recent_handoff", []events.Event{ev}, now)
+			e.markEventsHandled(ev.ID)
+			return
+		}
+		if !e.hasOngoingCandidateTopics() {
+			_ = e.recordNoiseDigest(targetChannel, "no_open_topic", []events.Event{ev}, now)
+			e.markEventsHandled(ev.ID)
+			return
+		}
 	}
 	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
 		e.enqueueProactiveBatch(ev, now)
@@ -512,34 +521,39 @@ func isCriticalSystemEvent(ev events.Event) bool {
 func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev events.Event, action, targetChannel, matchedTopicID string) {
 	switch action {
 	case routeEventsOnly:
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "archived", []events.Event{ev}, time.Now())
+		e.markEventsHandled(ev.ID)
 		return
 	case routeOpsNotify:
 		ch := resolveEventTargetChannel(cfg.Events, ev)
-		cat, _, _, sev := inferDigestCategoryAndMeta([]events.Event{ev})
-		_ = e.recordDigestFromEvents(ctx, cat, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, []events.Event{ev}, sev)
+		_ = e.recordUnreadDigest(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "ops_notify", []events.Event{ev}, ev.Severity)
 		e.markEventsHandled(ev.ID)
 	case routeAttachContext:
 		if matchedTopicID != "" {
 			if top, err := e.store.GetTopic(matchedTopicID); err == nil && top != nil && top.Status == TopicStatusOngoing {
 				e.bindBatchTopicsAndSessions(top.ID, []events.Event{ev})
 				e.appendSilentTopicNote(*top, "event_context", formatEventContextNote([]events.Event{ev}, ""))
+				_ = e.recordSilentActionDigest(top.ChannelID, top.ID, "attach_context", []events.Event{ev})
 				e.markEventsHandled(ev.ID)
 				e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
 				return
 			}
 		}
-		e.recordBatchToDigest(ctx, resolveEventTargetChannel(cfg.Events, ev), []events.Event{ev})
+		ch := resolveEventTargetChannel(cfg.Events, ev)
+		_ = e.recordUnreadDigest(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "attach_fallback", []events.Event{ev}, ev.Severity)
 		e.markEventsHandled(ev.ID)
 	case routeResolveTopic:
 		if matchedTopicID != "" {
 			if top, err := e.store.GetTopic(matchedTopicID); err == nil && top != nil && top.Status == TopicStatusOngoing {
 				e.bindBatchTopicsAndSessions(top.ID, []events.Event{ev})
 				e.applyEventTopicResolution(ctx, *top, formatEventResolveNote([]events.Event{ev}, ""))
+				_ = e.recordSilentActionDigest(top.ChannelID, top.ID, "resolve_topic", []events.Event{ev})
 				e.markEventsHandled(ev.ID)
 				e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
 				return
 			}
 		}
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "resolve_no_topic", []events.Event{ev}, time.Now())
 		e.markEventsHandled(ev.ID)
 	case routeBatch:
 		e.enqueueProactiveBatch(ev, time.Now())
@@ -549,12 +563,12 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 		e.markEventsHandled(ev.ID)
 		if effectiveChannelAlertPolicy(cfg.Events.Alerting, "general").DiscordPing == "opt_in" && !isCriticalSystemEvent(ev) {
 			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: opt-in mode)_")
+			_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "opt_in_suppressed", []events.Event{ev}, time.Now())
 			return
 		}
 		if reason := e.escalationSuppressionReason(cfg.Events, ev, time.Now()); reason != "" {
 			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
-			cat, _, _, sev := inferDigestCategoryAndMeta([]events.Event{ev})
-			_ = e.recordDigestFromEvents(ctx, cat, resolveEventTargetChannel(cfg.Events, ev), cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, []events.Event{ev}, sev)
+			_ = e.recordUnreadDigest(ctx, resolveEventTargetChannel(cfg.Events, ev), cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "escalation_cooldown", []events.Event{ev}, ev.Severity)
 			return
 		}
 		priority := "normal"
@@ -563,7 +577,7 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 		}
 		cooldownKey := ev.Type + ":" + cmp.Or(ev.Subject, ev.Actor, ev.Title)
 		_, _ = e.EscalateToGeneral(ctx, cmp.Or(ev.Title, ev.Type), cmp.Or(ev.Summary, ev.Title), priority, cooldownKey)
-		e.recordBatchToDigest(ctx, resolveEventTargetChannel(cfg.Events, ev), []events.Event{ev})
+		_ = e.recordEscalatedDigest("general", "", 0, "critical_alert", []events.Event{ev})
 	}
 }
 
@@ -833,7 +847,8 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 		payload["source"] = triggerSource
 	}
 	e.attachEventBindings(topicID, ev, payload)
-	if _, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
+	if inboxEv, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
+		_ = e.recordEscalatedDigest(chID, topicID, inboxEv.ID, "event:"+inboxSource, []events.Event{ev})
 		e.recordEnqueuedEventTurnState(ev, chID, topicID)
 	}
 }

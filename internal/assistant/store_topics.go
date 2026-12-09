@@ -158,6 +158,8 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_notify_jobs", "auto_complete", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_digest_items", "read_at", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_digest_items", "read_source", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digest_items", "escalated_inbox_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_digest_items", "disposition_reason", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err
@@ -207,13 +209,14 @@ func migrateTopicsSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_bindings_lookup ON assistant_topic_bindings(provider, account, channel_id, thread_ts)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_timers_topic ON assistant_timers(topic_id, enabled)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_read_updated ON assistant_digest_items(read_at, updated_at DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_inbox ON assistant_digest_items(escalated_inbox_id)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec(`UPDATE assistant_digest_items SET read_at = updated_at, read_source = status WHERE read_at = '' AND status IN ('dismissed', 'escalated')`); err != nil {
+	if _, err := db.Exec(`UPDATE assistant_digest_items SET read_at = updated_at, read_source = status WHERE read_at = '' AND status IN ('dismissed', 'escalated', 'handled', 'noise')`); err != nil {
 		return err
 	}
 	if _, err := db.Exec(`UPDATE assistant_digest_items SET status = 'read' WHERE status = 'dismissed'`); err != nil {

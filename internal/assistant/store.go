@@ -332,6 +332,8 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   read_source        TEXT NOT NULL DEFAULT '',
   escalated_channel  TEXT NOT NULL DEFAULT '',
   escalated_topic_id TEXT NOT NULL DEFAULT '',
+  escalated_inbox_id INTEGER NOT NULL DEFAULT 0,
+  disposition_reason TEXT NOT NULL DEFAULT '',
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL
 );
@@ -1203,6 +1205,20 @@ func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent
 			if _, err := tx.Exec(
 				`UPDATE assistant_inbox SET status = 'done', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'`,
 				note, now, secID,
+			); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(
+				`UPDATE assistant_digest_items SET escalated_inbox_id = ? WHERE escalated_inbox_id = ?`,
+				chosen.ID, secID,
+			); err != nil {
+				return nil, err
+			}
+		}
+		if strings.TrimSpace(chosen.TopicID) != "" {
+			if _, err := tx.Exec(
+				`UPDATE assistant_digest_items SET escalated_topic_id = ? WHERE escalated_inbox_id = ? AND escalated_topic_id = ''`,
+				strings.TrimSpace(chosen.TopicID), chosen.ID,
 			); err != nil {
 				return nil, err
 			}
@@ -2429,7 +2445,7 @@ func (s *Store) Summary() SummaryCounts {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = ''`).Scan(&sc.UnreadDigest)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = '' AND status = 'unread'`).Scan(&sc.UnreadDigest)
 	needsCount, byChannel := s.channelAttentionCountsLocked()
 	sc.NeedsUserTopics = needsCount
 	if len(byChannel) > 0 {

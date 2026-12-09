@@ -742,7 +742,10 @@ func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdle
 				strings.TrimSpace(ev.Summary) != "" ||
 				strings.TrimSpace(strVal(ev.Payload["git_diff_stat"])) != "" {
 				targetCh := resolveEventTargetChannel(e.Config().Events, ev)
-				_ = e.recordDigestFromEvents(ctx, "agent", targetCh, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), []events.Event{ev}, ev.Severity)
+				_ = e.recordUnreadDigest(ctx, targetCh, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), "idle_summary", []events.Event{ev}, ev.Severity)
+			} else {
+				targetCh := resolveEventTargetChannel(e.Config().Events, ev)
+				_ = e.recordNoiseDigest(targetCh, "idle_non_actionable", []events.Event{ev}, now)
 			}
 			e.recordIdleNotified(ev, now)
 		}
@@ -765,6 +768,7 @@ func (e *Engine) isEvaluatedIdleDigestUnchanged(key, digestKey string) bool {
 func (e *Engine) dispatchActionableIdleEntry(ctx context.Context, entry *pendingIdleCheck, sid string, now time.Time) {
 	if entry.WatchEvent != nil {
 		if e.isRecentSessionHandoff(sid, now) {
+			_ = e.recordNoiseDigest(resolveEventTargetChannel(e.Config().Events, *entry.WatchEvent), "recent_handoff", []events.Event{*entry.WatchEvent}, now)
 			markIdleEntryHandled(e, entry)
 			return
 		}
@@ -788,6 +792,7 @@ func (e *Engine) dispatchUnwatchedIdleTransition(ctx context.Context, ev events.
 	}
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 	if e.isRecentSessionHandoff(sid, now) {
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "recent_handoff", []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 		return
 	}
@@ -798,7 +803,7 @@ func (e *Engine) dispatchUnwatchedIdleTransition(ctx context.Context, ev events.
 			return
 		}
 		// Unwatched terminal session with no ongoing topic lands in Digest instead of spamming chat.
-		_ = e.recordDigestFromEvents(ctx, "agent", targetChannel, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), []events.Event{ev}, ev.Severity)
+		_ = e.recordUnreadDigest(ctx, targetChannel, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), "idle_summary", []events.Event{ev}, ev.Severity)
 		e.recordIdleNotified(ev, now)
 		e.markEventsHandled(ev.ID)
 		return

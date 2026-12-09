@@ -21,31 +21,36 @@ const (
 	DigestStatusRead      = "read"
 	DigestStatusDismissed = "dismissed"
 	DigestStatusEscalated = "escalated"
+	DigestStatusHandled   = "handled"
+	DigestStatusNoise     = "noise"
 
-	digestRetentionDays = 90
+	digestRetentionDays      = 90
+	digestNoiseRetentionDays = 14
 )
 
 // DigestItem represents a coalesced background digest ledger entry surfaced in the Inbox modal for user review or escalation.
 type DigestItem struct {
-	ID               string   `json:"id"`
-	Category         string   `json:"category"`
-	SuggestedChannel string   `json:"suggested_channel"`
-	Subject          string   `json:"subject,omitempty"`
-	Title            string   `json:"title"`
-	Summary          string   `json:"summary,omitempty"`
-	Bullets          []string `json:"bullets,omitempty"`
-	EventIDs         []int64  `json:"event_ids,omitempty"`
-	EventCount       int      `json:"event_count"`
-	SessionID        string   `json:"session_id,omitempty"`
-	Repo             string   `json:"repo,omitempty"`
-	Severity         string   `json:"severity"`
-	Status           string   `json:"status"`
-	ReadAt           string   `json:"read_at,omitempty"`
-	ReadSource       string   `json:"read_source,omitempty"`
-	EscalatedChannel string   `json:"escalated_channel,omitempty"`
-	EscalatedTopicID string   `json:"escalated_topic_id,omitempty"`
-	CreatedAt        string   `json:"created_at"`
-	UpdatedAt        string   `json:"updated_at"`
+	ID                string   `json:"id"`
+	Category          string   `json:"category"`
+	SuggestedChannel  string   `json:"suggested_channel"`
+	Subject           string   `json:"subject,omitempty"`
+	Title             string   `json:"title"`
+	Summary           string   `json:"summary,omitempty"`
+	Bullets           []string `json:"bullets,omitempty"`
+	EventIDs          []int64  `json:"event_ids,omitempty"`
+	EventCount        int      `json:"event_count"`
+	SessionID         string   `json:"session_id,omitempty"`
+	Repo              string   `json:"repo,omitempty"`
+	Severity          string   `json:"severity"`
+	Status            string   `json:"status"`
+	ReadAt            string   `json:"read_at,omitempty"`
+	ReadSource        string   `json:"read_source,omitempty"`
+	EscalatedChannel  string   `json:"escalated_channel,omitempty"`
+	EscalatedTopicID  string   `json:"escalated_topic_id,omitempty"`
+	EscalatedInboxID  int64    `json:"escalated_inbox_id,omitempty"`
+	DispositionReason string   `json:"disposition_reason,omitempty"`
+	CreatedAt         string   `json:"created_at"`
+	UpdatedAt         string   `json:"updated_at"`
 }
 
 // DigestListOptions configures cursor-paginated queries over the digest ledger.
@@ -57,17 +62,20 @@ type DigestListOptions struct {
 	Limit    int
 }
 
-// DigestPage represents a paginated slice of the digest ledger along with unread/read totals.
+// DigestPage represents a paginated slice of the digest ledger along with status totals.
 type DigestPage struct {
-	Items       []DigestItem `json:"items"`
-	NextCursor  string       `json:"next_cursor,omitempty"`
-	HasMore     bool         `json:"has_more"`
-	UnreadCount int          `json:"unread_count"`
-	ReadCount   int          `json:"read_count"`
+	Items          []DigestItem `json:"items"`
+	NextCursor     string       `json:"next_cursor,omitempty"`
+	HasMore        bool         `json:"has_more"`
+	UnreadCount    int          `json:"unread_count"`
+	ReadCount      int          `json:"read_count"`
+	EscalatedCount int          `json:"escalated_count"`
+	HandledCount   int          `json:"handled_count"`
+	NoiseCount     int          `json:"noise_count"`
 }
 
 const digestSelectCols = `id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json,
-	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, created_at, updated_at`
+	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, created_at, updated_at`
 
 func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error) {
 	var d DigestItem
@@ -75,7 +83,8 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 	if err := scanner.Scan(
 		&d.ID, &d.Category, &d.SuggestedChannel, &d.Subject, &d.Title, &d.Summary,
 		&bulletsJSON, &eventIDsJSON, &d.EventCount, &d.SessionID, &d.Repo, &d.Severity,
-		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID, &d.CreatedAt, &d.UpdatedAt,
+		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
+		&d.EscalatedInboxID, &d.DispositionReason, &d.CreatedAt, &d.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
 	}
@@ -139,7 +148,7 @@ func normalizeDigestChannel(ch string) string {
 	return "general"
 }
 
-// UpsertDigestItem inserts a new digest card or coalesces it into an existing unread card for (category, subject).
+// UpsertDigestItem inserts a new digest card or coalesces it into an existing unread or noise bucket card for (category, subject).
 func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 	nowISO := registry.NowISO()
 	item.Category = cmp.Or(strings.ToLower(strings.TrimSpace(item.Category)), "other")
@@ -151,17 +160,25 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 	item.SessionID = strings.TrimSpace(item.SessionID)
 	item.Repo = strings.TrimSpace(item.Repo)
 	item.Status = cmp.Or(strings.ToLower(strings.TrimSpace(item.Status)), DigestStatusUnread)
+	item.DispositionReason = truncateText(strings.TrimSpace(item.DispositionReason), 120)
+	if item.Status != DigestStatusUnread && item.ReadAt == "" {
+		item.ReadAt = nowISO
+	}
 	if item.EventCount <= 0 {
 		item.EventCount = max(len(item.EventIDs), 1)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if item.Subject != "" && item.Status == DigestStatusUnread && item.ReadAt == "" {
-		existing, err := scanDigestItem(s.db.QueryRow(
-			`SELECT `+digestSelectCols+` FROM assistant_digest_items WHERE read_at = '' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`,
-			item.Category, item.Subject,
-		))
+	coalesceQuery := ""
+	switch {
+	case item.Subject != "" && item.Status == DigestStatusUnread && item.ReadAt == "":
+		coalesceQuery = `SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE read_at = '' AND status = 'unread' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`
+	case item.Subject != "" && item.Status == DigestStatusNoise:
+		coalesceQuery = `SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE status = 'noise' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`
+	}
+	if coalesceQuery != "" {
+		existing, err := scanDigestItem(s.db.QueryRow(coalesceQuery, item.Category, item.Subject))
 		if err == nil {
 			existing.Title = cmp.Or(item.Title, existing.Title)
 			existing.Summary = cmp.Or(item.Summary, existing.Summary)
@@ -172,12 +189,13 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 			existing.SessionID = cmp.Or(item.SessionID, existing.SessionID)
 			existing.Repo = cmp.Or(item.Repo, existing.Repo)
 			existing.Severity = higherSeverity(existing.Severity, item.Severity)
+			existing.DispositionReason = cmp.Or(item.DispositionReason, existing.DispositionReason)
 			existing.UpdatedAt = nowISO
 			bulletsB, _ := json.Marshal(existing.Bullets)
 			idsB, _ := json.Marshal(existing.EventIDs)
 			if _, uErr := s.db.Exec(
-				`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, session_id = ?, repo = ?, severity = ?, updated_at = ? WHERE id = ?`,
-				existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.SessionID, existing.Repo, existing.Severity, existing.UpdatedAt, existing.ID,
+				`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, updated_at = ? WHERE id = ?`,
+				existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, existing.UpdatedAt, existing.ID,
 			); uErr != nil {
 				return DigestItem{}, uErr
 			}
@@ -199,11 +217,12 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 		idsB = []byte("[]")
 	}
 	if _, err := s.db.Exec(
-		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.Category, item.SuggestedChannel, item.Subject, item.Title, item.Summary,
 		string(bulletsB), string(idsB), item.EventCount, item.SessionID, item.Repo, item.Severity,
-		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID, item.CreatedAt, item.UpdatedAt,
+		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID,
+		item.EscalatedInboxID, item.DispositionReason, item.CreatedAt, item.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
 	}
@@ -215,28 +234,22 @@ func (s *Store) GetDigestItem(id string) (*DigestItem, error) {
 	return getStoreRowByID(s, id, "digest item", `SELECT `+digestSelectCols+` FROM assistant_digest_items WHERE id = ?`, scanDigestItem)
 }
 
-// ListDigestItemsPage returns cursor-paginated digest ledger items along with unread/read counts.
-func (s *Store) ListDigestItemsPage(opts DigestListOptions) (DigestPage, error) {
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 25
-	}
-	if limit > 200 {
-		limit = 200
-	}
-	var where []string
-	var args []any
+func buildDigestListWhere(opts DigestListOptions) (where []string, args []any) {
 	st := strings.ToLower(strings.TrimSpace(opts.Status))
 	if st == "" {
 		st = DigestStatusUnread
 	}
 	switch st {
 	case DigestStatusUnread:
-		where = append(where, "read_at = ''")
+		where = append(where, "read_at = '' AND status = 'unread'")
 	case DigestStatusRead, DigestStatusDismissed:
-		where = append(where, "read_at != ''")
+		where = append(where, "read_at != '' AND status != 'noise'")
 	case DigestStatusEscalated:
 		where = append(where, "status = 'escalated'")
+	case DigestStatusHandled:
+		where = append(where, "status = 'handled'")
+	case DigestStatusNoise:
+		where = append(where, "status = 'noise'")
 	case "all":
 	default:
 		where = append(where, "status = ?")
@@ -259,6 +272,19 @@ func (s *Store) ListDigestItemsPage(opts DigestListOptions) (DigestPage, error) 
 			args = append(args, before)
 		}
 	}
+	return where, args
+}
+
+// ListDigestItemsPage returns cursor-paginated digest ledger items along with unread/read counts.
+func (s *Store) ListDigestItemsPage(opts DigestListOptions) (DigestPage, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	where, args := buildDigestListWhere(opts)
 	q := `SELECT ` + digestSelectCols + ` FROM assistant_digest_items`
 	if len(where) > 0 {
 		q += ` WHERE ` + strings.Join(where, " AND ")
@@ -282,11 +308,14 @@ func (s *Store) ListDigestItemsPage(opts DigestListOptions) (DigestPage, error) 
 		nextCursor = last.UpdatedAt + "|" + last.ID
 	}
 	return DigestPage{
-		Items:       rows,
-		NextCursor:  nextCursor,
-		HasMore:     hasMore,
-		UnreadCount: s.CountUnreadDigestItems(),
-		ReadCount:   s.CountReadDigestItems(),
+		Items:          rows,
+		NextCursor:     nextCursor,
+		HasMore:        hasMore,
+		UnreadCount:    s.CountUnreadDigestItems(),
+		ReadCount:      s.CountReadDigestItems(),
+		EscalatedCount: s.CountDigestItemsByStatus(DigestStatusEscalated),
+		HandledCount:   s.CountDigestItemsByStatus(DigestStatusHandled),
+		NoiseCount:     s.CountDigestItemsByStatus(DigestStatusNoise),
 	}, nil
 }
 
@@ -326,12 +355,10 @@ func (s *Store) UpdateDigestItemStatus(id, status, escalatedCh, escalatedTopicID
 		if cur.ReadAt == "" {
 			cur.ReadAt = ts
 		}
-		if cur.ReadSource == "" {
-			if cur.Status == DigestStatusEscalated {
-				cur.ReadSource = "escalate"
-			} else {
-				cur.ReadSource = cur.Status
-			}
+		if cur.Status == DigestStatusEscalated && (cur.ReadSource == "" || cur.ReadSource == "noise") {
+			cur.ReadSource = "escalate"
+		} else if cur.ReadSource == "" {
+			cur.ReadSource = cur.Status
 		}
 	} else {
 		cur.UpdatedAt = ts
@@ -400,7 +427,7 @@ func (s *Store) MarkDigestItemRead(id, source, nowISO string) (DigestItem, error
 }
 
 func collectUnreadDigestIDs(tx *sql.Tx) ([]string, error) {
-	rows, err := tx.Query(`SELECT id FROM assistant_digest_items WHERE read_at = ''`)
+	rows, err := tx.Query(`SELECT id FROM assistant_digest_items WHERE read_at = '' AND status = 'unread'`)
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +471,7 @@ func (s *Store) MarkAllDigestItemsRead(source, nowISO string) (int, []string, er
 
 	if _, err := tx.Exec(
 		`INSERT OR REPLACE INTO assistant_read_receipts(kind, item_id, channel_id, message_id, source, read_at)
-		 SELECT 'digest', id, '', 0, ?, ? FROM assistant_digest_items WHERE read_at = ''`,
+		 SELECT 'digest', id, '', 0, ?, ? FROM assistant_digest_items WHERE read_at = '' AND status = 'unread'`,
 		cleanSource, ts,
 	); err != nil {
 		return 0, nil, err
@@ -454,7 +481,7 @@ func (s *Store) MarkAllDigestItemsRead(source, nowISO string) (int, []string, er
 		 SET status = CASE WHEN status = ? THEN ? ELSE status END,
 		     read_at = ?,
 		     read_source = CASE WHEN read_source = '' THEN ? ELSE read_source END
-		 WHERE read_at = ''`,
+		 WHERE read_at = '' AND status = 'unread'`,
 		DigestStatusUnread, DigestStatusRead, ts, cleanSource,
 	); err != nil {
 		return 0, nil, err
@@ -465,17 +492,18 @@ func (s *Store) MarkAllDigestItemsRead(source, nowISO string) (int, []string, er
 	return len(ids), ids, nil
 }
 
-// MarkDigestItemUnread clears a digest item's read receipt so it returns to unread status.
+// MarkDigestItemUnread clears a digest item's read receipt so it surfaces again as unread.
 func (s *Store) MarkDigestItemUnread(id string) (DigestItem, error) {
 	cur, err := s.GetDigestItem(id)
 	if err != nil {
 		return DigestItem{}, err
 	}
+	if cur.Status != DigestStatusRead && cur.Status != DigestStatusDismissed && cur.Status != DigestStatusUnread {
+		return DigestItem{}, newErr("only read digest items can be marked unread", http.StatusBadRequest)
+	}
 	cur.ReadAt = ""
 	cur.ReadSource = ""
-	if cur.Status == DigestStatusRead || cur.Status == DigestStatusDismissed {
-		cur.Status = DigestStatusUnread
-	}
+	cur.Status = DigestStatusUnread
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -501,22 +529,57 @@ func (s *Store) MarkDigestItemUnread(id string) (DigestItem, error) {
 	return *cur, nil
 }
 
-// CountUnreadDigestItems returns the count of digest items without a read receipt.
+// CountUnreadDigestItems returns the count of unread digest items (items not sent to #general/#work or filtered).
 func (s *Store) CountUnreadDigestItems() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = ''`).Scan(&n)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = '' AND status = 'unread'`).Scan(&n)
 	return n
 }
 
-// CountReadDigestItems returns the count of digest items that have been read.
+// CountReadDigestItems returns the count of non-noise digest items that have been read or disposed.
 func (s *Store) CountReadDigestItems() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at != ''`).Scan(&n)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at != '' AND status != 'noise'`).Scan(&n)
 	return n
+}
+
+// CountDigestItemsByStatus returns the count of digest items matching status.
+func (s *Store) CountDigestItemsByStatus(status string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE status = ?`, strings.ToLower(strings.TrimSpace(status))).Scan(&n)
+	return n
+}
+
+// SetDigestEscalatedInbox records the inbox ID associated with an escalated digest item.
+func (s *Store) SetDigestEscalatedInbox(id string, inboxID int64) error {
+	if inboxID <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE assistant_digest_items SET escalated_inbox_id = ? WHERE id = ?`, inboxID, id)
+	return err
+}
+
+// BackfillDigestEscalatedTopic sets escalated_topic_id on digest items linked to inboxID when empty.
+func (s *Store) BackfillDigestEscalatedTopic(inboxID int64, topicID string) error {
+	cleanTopic := strings.TrimSpace(topicID)
+	if inboxID <= 0 || cleanTopic == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(
+		`UPDATE assistant_digest_items SET escalated_topic_id = ? WHERE escalated_inbox_id = ? AND escalated_topic_id = ''`,
+		cleanTopic, inboxID,
+	)
+	return err
 }
 
 // PruneOldDigestItems deletes digest ledger rows and digest read receipts older than cutoffISO.
@@ -527,6 +590,14 @@ func (s *Store) PruneOldDigestItems(cutoffISO string) error {
 		return err
 	}
 	_, err := s.db.Exec(`DELETE FROM assistant_read_receipts WHERE kind = 'digest' AND read_at < ?`, cutoffISO)
+	return err
+}
+
+// PruneOldNoiseDigestItems deletes filtered noise digest ledger rows older than cutoffISO.
+func (s *Store) PruneOldNoiseDigestItems(cutoffISO string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM assistant_digest_items WHERE status = 'noise' AND updated_at < ?`, cutoffISO)
 	return err
 }
 
@@ -630,54 +701,98 @@ func (e *Engine) compactDigestWithHaiku(ctx context.Context, category string, ev
 	return truncateText(strings.TrimSpace(parsed.Title), 140), truncateText(strings.TrimSpace(parsed.Summary), 400), parsed.Bullets, true
 }
 
-func (e *Engine) recordDigestFromEvents(
+func buildDeterministicDigestSummary(evs []events.Event, fallbackTitle, fallbackSummary string) (title, summary string, bullets []string) {
+	title = strings.TrimSpace(fallbackTitle)
+	summary = strings.TrimSpace(fallbackSummary)
+	for _, ev := range evs[:min(len(evs), 5)] {
+		bullets = append(bullets, strings.TrimPrefix(formatSingleEventContextLine(ev), "- "))
+	}
+	if title == "" && len(evs) > 0 {
+		title = cmp.Or(evs[len(evs)-1].Title, evs[len(evs)-1].Type)
+	}
+	if summary == "" && len(evs) > 0 {
+		last := evs[len(evs)-1]
+		summary = cmp.Or(strVal(last.Payload["last_assistant"]), last.Summary, last.Title)
+	}
+	return title, summary, bullets
+}
+
+func noiseBucketEventType(evType string) string {
+	clean := strings.ToLower(strings.TrimSpace(evType))
+	switch {
+	case clean == "github.workflow_job",
+		strings.HasPrefix(clean, "github.workflow_job."),
+		strings.HasPrefix(clean, "github.workflow_run."),
+		strings.HasPrefix(clean, "github.check_run."),
+		strings.HasPrefix(clean, "github.check_suite."):
+		return "github.ci_noise"
+	case clean == "":
+		return "event"
+	default:
+		return clean
+	}
+}
+
+func noiseBucketKey(evs []events.Event, reason string, now time.Time) string {
+	day := now.UTC().Format("2006-01-02")
+	if len(evs) == 0 {
+		return fmt.Sprintf("noise:%s:%s", cmp.Or(strings.TrimSpace(reason), "event"), day)
+	}
+	last := evs[len(evs)-1]
+	_, repo, _, _ := inferDigestCategoryAndMeta(evs)
+	scope := repo
+	if scope == "" {
+		scope = truncateText(strings.TrimSpace(last.Subject), 80)
+	}
+	if scope == "" {
+		scope = cmp.Or(strings.TrimSpace(reason), "noise")
+	}
+	return truncateText(fmt.Sprintf("noise:%s:%s:%s", noiseBucketEventType(last.Type), scope, day), 240)
+}
+
+func buildDigestItemBase(
+	suggestedChannel, subject, title, summary, reason string,
+	evs []events.Event,
+	severity string,
+) DigestItem {
+	category, repo, sid, infSev := inferDigestCategoryAndMeta(evs)
+	if severity == "" {
+		severity = infSev
+	}
+	return DigestItem{
+		Category:          category,
+		SuggestedChannel:  normalizeDigestChannel(suggestedChannel),
+		Subject:           subject,
+		Title:             title,
+		Summary:           summary,
+		EventIDs:          batchEventIDs(evs),
+		EventCount:        max(len(evs), 1),
+		SessionID:         sid,
+		Repo:              repo,
+		Severity:          severity,
+		DispositionReason: reason,
+	}
+}
+
+func (e *Engine) recordUnreadDigest(
 	ctx context.Context,
-	category, suggestedChannel, subject, title, summary string,
+	suggestedChannel, subject, title, summary, reason string,
 	evs []events.Event,
 	severity string,
 ) error {
 	if e == nil || e.store == nil {
 		return newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
-	infCat, repo, sid, infSev := inferDigestCategoryAndMeta(evs)
-	if category == "" {
-		category = infCat
-	}
-	if severity == "" {
-		severity = infSev
-	}
-	var bullets []string
-	if hTitle, hSum, hBullets, ok := e.compactDigestWithHaiku(ctx, category, evs); ok {
-		title = hTitle
-		summary = hSum
-		bullets = hBullets
+	item := buildDigestItemBase(suggestedChannel, subject, title, summary, reason, evs, severity)
+	if hTitle, hSum, hBullets, ok := e.compactDigestWithHaiku(ctx, item.Category, evs); ok {
+		item.Title = hTitle
+		item.Summary = hSum
+		item.Bullets = hBullets
 	} else {
-		for _, ev := range evs[:min(len(evs), 5)] {
-			bullets = append(bullets, strings.TrimPrefix(formatSingleEventContextLine(ev), "- "))
-		}
+		item.Title, item.Summary, item.Bullets = buildDeterministicDigestSummary(evs, title, summary)
 	}
-	if strings.TrimSpace(title) == "" && len(evs) > 0 {
-		title = cmp.Or(evs[len(evs)-1].Title, evs[len(evs)-1].Type)
-	}
-	if strings.TrimSpace(summary) == "" && len(evs) > 0 {
-		last := evs[len(evs)-1]
-		summary = cmp.Or(strVal(last.Payload["last_assistant"]), last.Summary, last.Title)
-	}
-	ids := batchEventIDs(evs)
-	saved, err := e.store.UpsertDigestItem(DigestItem{
-		Category:         category,
-		SuggestedChannel: normalizeDigestChannel(suggestedChannel),
-		Subject:          subject,
-		Title:            title,
-		Summary:          summary,
-		Bullets:          bullets,
-		EventIDs:         ids,
-		EventCount:       max(len(evs), 1),
-		SessionID:        sid,
-		Repo:             repo,
-		Severity:         severity,
-		Status:           DigestStatusUnread,
-	})
+	item.Status = DigestStatusUnread
+	saved, err := e.store.UpsertDigestItem(item)
 	if err != nil {
 		return err
 	}
@@ -685,6 +800,69 @@ func (e *Engine) recordDigestFromEvents(
 		fmt.Sprintf("[DIGEST] `%s` (%d event(s)) -> #%s: %s", saved.Category, saved.EventCount, saved.SuggestedChannel, saved.Title))
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": saved.ID}})
+	return nil
+}
+
+func (e *Engine) recordEscalatedDigest(channelID, topicID string, inboxID int64, reason string, evs []events.Event) error {
+	if e == nil || e.store == nil || len(evs) == 0 {
+		return nil
+	}
+	subj := cmp.Or(strings.TrimSpace(evs[len(evs)-1].Subject), evs[len(evs)-1].Type)
+	item := buildDigestItemBase(channelID, subj, "", "", reason, evs, "")
+	item.Title, item.Summary, item.Bullets = buildDeterministicDigestSummary(evs, "", "")
+	item.Status = DigestStatusEscalated
+	item.ReadAt = registry.NowISO()
+	item.ReadSource = "auto_escalate"
+	item.EscalatedChannel = normalizeDigestChannel(channelID)
+	item.EscalatedTopicID = strings.TrimSpace(topicID)
+	item.EscalatedInboxID = inboxID
+	saved, err := e.store.UpsertDigestItem(item)
+	if err != nil {
+		return err
+	}
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
+	return nil
+}
+
+func (e *Engine) recordSilentActionDigest(channelID, topicID, reason string, evs []events.Event) error {
+	if e == nil || e.store == nil || len(evs) == 0 {
+		return nil
+	}
+	subj := cmp.Or(strings.TrimSpace(evs[len(evs)-1].Subject), evs[len(evs)-1].Type)
+	targetCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	item := buildDigestItemBase(targetCh, subj, "", "", reason, evs, "")
+	item.Title, item.Summary, item.Bullets = buildDeterministicDigestSummary(evs, "", "")
+	item.Status = DigestStatusHandled
+	item.ReadAt = registry.NowISO()
+	item.ReadSource = "silent_action"
+	if strings.TrimSpace(channelID) != "" {
+		item.EscalatedChannel = normalizeDigestChannel(channelID)
+	}
+	item.EscalatedTopicID = strings.TrimSpace(topicID)
+	saved, err := e.store.UpsertDigestItem(item)
+	if err != nil {
+		return err
+	}
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
+	return nil
+}
+
+func (e *Engine) recordNoiseDigest(suggestedChannel, reason string, evs []events.Event, now time.Time) error {
+	if e == nil || e.store == nil || len(evs) == 0 {
+		return nil
+	}
+	bucket := noiseBucketKey(evs, reason, now)
+	item := buildDigestItemBase(suggestedChannel, bucket, "", "", reason, evs, "")
+	item.Title, item.Summary, item.Bullets = buildDeterministicDigestSummary(evs, "", "")
+	item.Status = DigestStatusNoise
+	item.ReadAt = formatTimerUTC(now.UTC())
+	if item.ReadAt == "" {
+		item.ReadAt = registry.NowISO()
+	}
+	item.ReadSource = "noise"
+	if _, err := e.store.UpsertDigestItem(item); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -767,7 +945,7 @@ func (e *Engine) EscalateDigestItem(_ context.Context, id, targetChannel, userNo
 	}
 
 	cleanNote := strings.TrimSpace(userNote)
-	msg, _, _, qErr := e.enqueueMessageInternal(ch.ID, buildDigestEscalationMessage(item, cleanNote), UserMessageOptions{
+	msg, inboxEv, _, qErr := e.enqueueMessageInternal(ch.ID, buildDigestEscalationMessage(item, cleanNote), UserMessageOptions{
 		TopicID: topicID,
 		Source:  "web",
 	})
@@ -779,6 +957,10 @@ func (e *Engine) EscalateDigestItem(_ context.Context, id, targetChannel, userNo
 	updated, uErr := e.store.UpdateDigestItemStatus(item.ID, DigestStatusEscalated, ch.ID, topicID, nowISO)
 	if uErr != nil {
 		return nil, uErr
+	}
+	if inboxEv.ID > 0 {
+		_ = e.store.SetDigestEscalatedInbox(item.ID, inboxEv.ID)
+		updated.EscalatedInboxID = inboxEv.ID
 	}
 	patKey := streamPatternKey(item.Category, "", item.Repo, "", item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "escalate", ch.ID, cleanNote, nowISO)
@@ -956,9 +1138,8 @@ func (e *Engine) flushScheduledDigestToStore(ctx context.Context, cfg Config, no
 			continue
 		}
 		ch := resolveEventTargetChannel(cfg.Events, evs[len(evs)-1])
-		cat, _, _, sev := inferDigestCategoryAndMeta(evs)
-		subj := cmp.Or(strings.TrimSpace(evs[len(evs)-1].Subject), cat)
-		_ = e.recordDigestFromEvents(ctx, cat, ch, subj, "", "", evs, sev)
+		subj := cmp.Or(strings.TrimSpace(evs[len(evs)-1].Subject), evs[len(evs)-1].Type)
+		_ = e.recordUnreadDigest(ctx, ch, subj, "", "", "scheduled_catchup", evs, "")
 	}
 	if maxDigestID > 0 {
 		_ = e.store.SetMeta(metaKeyDigestCursor, fmt.Sprint(maxDigestID))
@@ -968,6 +1149,8 @@ func (e *Engine) flushScheduledDigestToStore(ctx context.Context, cfg Config, no
 	}
 	cutoff := formatTimerUTC(now.UTC().Add(-digestRetentionDays * 24 * time.Hour))
 	_ = e.store.PruneOldDigestItems(cutoff)
+	noiseCutoff := formatTimerUTC(now.UTC().Add(-digestNoiseRetentionDays * 24 * time.Hour))
+	_ = e.store.PruneOldNoiseDigestItems(noiseCutoff)
 }
 
 func (e *Engine) execFleetDigestListTool(args map[string]any) (any, error) {
@@ -982,12 +1165,15 @@ func (e *Engine) execFleetDigestListTool(args map[string]any) (any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"items":        page.Items,
-		"count":        len(page.Items),
-		"unread_count": page.UnreadCount,
-		"read_count":   page.ReadCount,
-		"has_more":     page.HasMore,
-		"next_cursor":  page.NextCursor,
+		"items":           page.Items,
+		"count":           len(page.Items),
+		"unread_count":    page.UnreadCount,
+		"read_count":      page.ReadCount,
+		"escalated_count": page.EscalatedCount,
+		"handled_count":   page.HandledCount,
+		"noise_count":     page.NoiseCount,
+		"has_more":        page.HasMore,
+		"next_cursor":     page.NextCursor,
 	}, nil
 }
 
