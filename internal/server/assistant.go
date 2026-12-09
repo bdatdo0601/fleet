@@ -1144,7 +1144,29 @@ func registerAssistantFeedRoutes(
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		if items == nil {
+			items = []assistant.InboxEvent{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":  items,
+			"counts": eng.Store().InboxStatusCounts(),
+		})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/inbox/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+		if err != nil || id <= 0 {
+			return &core.FleetError{Msg: "invalid inbox id", Status: http.StatusBadRequest}
+		}
+		item, cancelled, err := eng.CancelInboxItem(id, "cancelled from Wakeup Queue")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"cancelled": cancelled,
+			"item":      item,
+		})
 		return nil
 	}))
 	mux.HandleFunc("GET /v1/assistant/attention", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

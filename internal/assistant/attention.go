@@ -138,6 +138,8 @@ type AttentionCounts struct {
 	IdleAgents    int `json:"idle_agents"`
 	Topics        int `json:"topics"`
 	Approvals     int `json:"approvals"`
+	QueuedInbox   int `json:"queued_inbox"`
+	RunningInbox  int `json:"running_inbox"`
 }
 
 // AttentionFeed aggregates live agent attention items, digest cards, action topics, approvals, active mutes, and notify jobs.
@@ -451,6 +453,7 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 	}
 	unreadDigest := e.store.CountUnreadDigestItems()
 	readDigest := e.store.CountReadDigestItems()
+	inboxCounts := e.store.InboxStatusCounts()
 	return AttentionFeed{
 		Agents:            agentItems,
 		Digest:            digestItems,
@@ -467,6 +470,8 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 			IdleAgents:    idleCount,
 			Topics:        len(topicItems),
 			Approvals:     len(approvals),
+			QueuedInbox:   inboxCounts["queued"],
+			RunningInbox:  inboxCounts["running"],
 		},
 	}, nil
 }

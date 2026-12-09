@@ -351,6 +351,13 @@ func (e *Engine) shouldSuppressIdleFlap(ev events.Event) bool {
 	return idleEventDigestKey(ev) == st.digestKey
 }
 
+type pendingBatchItem struct {
+	Event      events.Event
+	Weight     float64
+	Trusted    bool
+	ReceivedAt time.Time
+}
+
 func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 	if e == nil {
 		return
@@ -368,6 +375,7 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 		e.advanceProactiveCursor(ev.ID)
 		return
 	}
+	trusted := e.isEventTrusted(ev)
 	var handledIDs []int64
 	e.routerMu.Lock()
 	if evType, sid, _, _ := agentEventSessionAndStates(ev); evType == "agent.transition" && sid != "" {
@@ -379,7 +387,12 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 	if len(e.pendingBatch) == 0 {
 		e.batchFirstAt = now
 	}
-	e.pendingBatch = append(e.pendingBatch, ev)
+	e.pendingBatch = append(e.pendingBatch, pendingBatchItem{
+		Event:      ev,
+		Weight:     weight,
+		Trusted:    trusted,
+		ReceivedAt: now,
+	})
 	e.batchLastAt = now
 	e.batchSalience += weight
 	e.routerMu.Unlock()
@@ -389,7 +402,7 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 }
 
 func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev events.Event, now time.Time) bool {
-	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "slack.delegation" || ev.Severity == "critical" {
+	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "slack.delegation" || ev.Type == "slack.reconcile_ambiguous" || ev.Severity == "critical" {
 		return false
 	}
 	if action != routeWakeOps && action != routeTriage {
@@ -428,15 +441,40 @@ func batchIsOnlyInfoAgentCompletions(batch []events.Event) bool {
 	return true
 }
 
+func (e *Engine) syncPendingBatchStatsLocked(items []pendingBatchItem) {
+	e.pendingBatch = items
+	if len(items) == 0 {
+		e.batchSalience = 0
+		e.batchFirstAt = time.Time{}
+		e.batchLastAt = time.Time{}
+		return
+	}
+	var salience float64
+	var firstAt, lastAt time.Time
+	for _, it := range items {
+		salience += it.Weight
+		if !it.ReceivedAt.IsZero() {
+			if firstAt.IsZero() || it.ReceivedAt.Before(firstAt) {
+				firstAt = it.ReceivedAt
+			}
+			if lastAt.IsZero() || it.ReceivedAt.After(lastAt) {
+				lastAt = it.ReceivedAt
+			}
+		}
+	}
+	e.batchSalience = salience
+	e.batchFirstAt = firstAt
+	e.batchLastAt = lastAt
+}
+
 func (e *Engine) cancelPendingBatchAgentLocked(sid string) (handledIDs []int64, maxRemovedID int64, ok bool) {
 	cleanSID := strings.TrimSpace(sid)
 	if cleanSID == "" || len(e.pendingBatch) == 0 {
 		return nil, 0, false
 	}
-	cfg := e.Config().Events.Proactive
-	kept := make([]events.Event, 0, len(e.pendingBatch))
-	newSalience := 0.0
-	for _, bev := range e.pendingBatch {
+	kept := make([]pendingBatchItem, 0, len(e.pendingBatch))
+	for _, item := range e.pendingBatch {
+		bev := item.Event
 		evSID := strings.TrimSpace(cmp.Or(strVal(bev.Payload["session_id"]), bev.Subject))
 		if strings.EqualFold(strings.TrimSpace(bev.Type), "agent.transition") && strings.EqualFold(evSID, cleanSID) {
 			if bev.ID > 0 {
@@ -445,18 +483,12 @@ func (e *Engine) cancelPendingBatchAgentLocked(sid string) (handledIDs []int64, 
 			}
 			continue
 		}
-		kept = append(kept, bev)
-		newSalience += eventSalienceWeight(cfg, bev)
+		kept = append(kept, item)
 	}
 	if len(kept) == len(e.pendingBatch) {
 		return nil, 0, false
 	}
-	e.pendingBatch = kept
-	e.batchSalience = newSalience
-	if len(kept) == 0 {
-		e.batchFirstAt = time.Time{}
-		e.batchLastAt = time.Time{}
-	}
+	e.syncPendingBatchStatsLocked(kept)
 	return handledIDs, maxRemovedID, true
 }
 
@@ -486,11 +518,15 @@ func (e *Engine) releaseProactiveWake(now time.Time) {
 
 type proactiveBatchPartition struct {
 	Key      string
+	Trusted  bool
+	FirstAt  time.Time
+	LastAt   time.Time
+	Items    []pendingBatchItem
 	Events   []events.Event
 	Salience float64
 }
 
-func proactiveBatchPartitionKey(cfg EventsConfig, ev events.Event) string {
+func proactiveEventGroupKey(cfg EventsConfig, ev events.Event) string {
 	ch := resolveEventTargetChannel(cfg, ev)
 	if b, ok := extractSlackBindingFromEvent(ev); ok {
 		return ch + "|slack|" + strings.ToLower(b.Account+":"+b.ChannelID+":"+b.ThreadTS)
@@ -504,21 +540,48 @@ func proactiveBatchPartitionKey(cfg EventsConfig, ev events.Event) string {
 	return ch + "|other|" + strings.ToLower(cmp.Or(strings.TrimSpace(ev.Subject), strings.TrimSpace(ev.Type)))
 }
 
-func partitionProactiveBatch(cfg EventsConfig, batch []events.Event) []proactiveBatchPartition {
+func (e *Engine) proactiveBatchPartitionKey(cfg EventsConfig, item pendingBatchItem) string {
+	trustKey := "untrusted"
+	if item.Trusted {
+		trustKey = "trusted"
+	}
+	ev := item.Event
+	if e != nil && e.store != nil {
+		if top, ok := e.findBoundTopicForEvent(ev); ok && top != nil && top.ID != "" {
+			return top.ChannelID + "|" + trustKey + "|topic|" + top.ID
+		}
+	}
+	return trustKey + "|" + proactiveEventGroupKey(cfg, ev)
+}
+
+func (e *Engine) partitionProactiveBatch(cfg EventsConfig, batch []pendingBatchItem) []proactiveBatchPartition {
 	byKey := make(map[string]int, len(batch))
 	parts := make([]proactiveBatchPartition, 0, len(batch))
-	for _, ev := range batch {
-		k := proactiveBatchPartitionKey(cfg, ev)
-		w := eventSalienceWeight(cfg.Proactive, ev)
+	for _, item := range batch {
+		k := e.proactiveBatchPartitionKey(cfg, item)
+		w := item.Weight
 		if idx, exists := byKey[k]; exists {
-			parts[idx].Events = append(parts[idx].Events, ev)
+			parts[idx].Items = append(parts[idx].Items, item)
+			parts[idx].Events = append(parts[idx].Events, item.Event)
 			parts[idx].Salience += w
+			if !item.ReceivedAt.IsZero() {
+				if parts[idx].FirstAt.IsZero() || item.ReceivedAt.Before(parts[idx].FirstAt) {
+					parts[idx].FirstAt = item.ReceivedAt
+				}
+				if parts[idx].LastAt.IsZero() || item.ReceivedAt.After(parts[idx].LastAt) {
+					parts[idx].LastAt = item.ReceivedAt
+				}
+			}
 			continue
 		}
 		byKey[k] = len(parts)
 		parts = append(parts, proactiveBatchPartition{
 			Key:      k,
-			Events:   []events.Event{ev},
+			Trusted:  item.Trusted,
+			FirstAt:  item.ReceivedAt,
+			LastAt:   item.ReceivedAt,
+			Items:    []pendingBatchItem{item},
+			Events:   []events.Event{item.Event},
 			Salience: w,
 		})
 	}
@@ -534,49 +597,45 @@ func (e *Engine) collectReadyBatchPartitionsLocked(
 	if len(e.pendingBatch) == 0 {
 		return nil, nil, 0, 0, false
 	}
-	parts := partitionProactiveBatch(cfg, e.pendingBatch)
-	hasReadyPartition := slices.ContainsFunc(parts, func(p proactiveBatchPartition) bool {
-		return p.Salience >= pCfg.SalienceThreshold
-	})
-	debounce := time.Duration(max(pCfg.BatchDebounceSeconds, 1)) * time.Second
-	if batchHasActionableAgentCompletion(pCfg, e.pendingBatch) {
-		if agentDeb := time.Duration(max(pCfg.AgentDebounceSeconds, 1)) * time.Second; agentDeb < debounce {
-			debounce = agentDeb
-		}
-	}
+	parts := e.partitionProactiveBatch(cfg, e.pendingBatch)
+	baseDebounce := time.Duration(max(pCfg.BatchDebounceSeconds, 1)) * time.Second
+	agentDebounce := time.Duration(max(pCfg.AgentDebounceSeconds, 1)) * time.Second
 	maxWait := time.Duration(max(pCfg.BatchMaxWaitMinutes, 1)) * time.Minute
-	debounced := hasReadyPartition && now.Sub(e.batchLastAt) >= debounce
-	maxWaited := now.Sub(e.batchFirstAt) >= maxWait
-	if !force && !debounced && !maxWaited {
-		return nil, nil, 0, 0, false
-	}
 
-	var remaining []events.Event
-	var remainingSalience float64
+	var remaining []pendingBatchItem
 	for _, part := range parts {
-		if force || part.Salience >= pCfg.SalienceThreshold {
+		partDebounce := baseDebounce
+		if batchHasActionableAgentCompletion(pCfg, part.Events) && agentDebounce < partDebounce {
+			partDebounce = agentDebounce
+		}
+		firstAt := cmp.Or(part.FirstAt, e.batchFirstAt, now)
+		lastAt := cmp.Or(part.LastAt, e.batchLastAt, firstAt)
+		partDebounced := part.Salience >= pCfg.SalienceThreshold && now.Sub(lastAt) >= partDebounce
+		partMaxWaited := now.Sub(firstAt) >= maxWait
+		if force || partDebounced {
 			ready = append(ready, part)
 			continue
 		}
-		if maxWaited {
-			expired = append(expired, part)
-			maxDroppedID = max(maxDroppedID, maxEventID(part.Events))
+		if partMaxWaited {
+			if part.Salience >= pCfg.SalienceThreshold {
+				ready = append(ready, part)
+			} else {
+				expired = append(expired, part)
+				maxDroppedID = max(maxDroppedID, maxEventID(part.Events))
+			}
 			continue
 		}
-		remaining = append(remaining, part.Events...)
-		remainingSalience += part.Salience
+		remaining = append(remaining, part.Items...)
 		for _, ev := range part.Events {
 			if ev.ID > 0 && (minRemainingID == 0 || ev.ID < minRemainingID) {
 				minRemainingID = ev.ID
 			}
 		}
 	}
-	e.pendingBatch = remaining
-	e.batchSalience = remainingSalience
-	if len(remaining) == 0 {
-		e.batchFirstAt = time.Time{}
-		e.batchLastAt = time.Time{}
+	if len(ready) == 0 && len(expired) == 0 {
+		return nil, nil, 0, 0, false
 	}
+	e.syncPendingBatchStatsLocked(remaining)
 	return ready, expired, maxDroppedID, minRemainingID, true
 }
 

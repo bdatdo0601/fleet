@@ -1131,8 +1131,9 @@ func (s *Store) RecoverRunningInbox() (int64, error) {
 	return n, nil
 }
 
-// ClaimNextInbox atomically claims the oldest queued inbox event whose channel is not
-// listed in any optional busyChannels exclusion set.
+// ClaimNextInbox atomically claims the oldest queued inbox event whose channel/topic is not
+// listed in any optional busyChannels exclusion set, coalescing same-topic same-trust
+// automated wakeups when present.
 func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1145,12 +1146,200 @@ func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent
 		return nil, err
 	}
 	now := registry.NowISO()
-	if _, err := s.db.Exec(`UPDATE assistant_inbox SET status = 'running', updated_at = ? WHERE id = ?`, now, chosen.ID); err != nil {
-		return nil, err
+	mergedIDs, mergedPayload, hasMerge, mergeErr := s.prepareCoalescedInboxLocked(*chosen)
+	if mergeErr != nil {
+		return nil, mergeErr
+	}
+	if hasMerge {
+		tx, txErr := s.db.Begin()
+		if txErr != nil {
+			return nil, txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.Exec(
+			`UPDATE assistant_inbox SET status = 'running', payload_json = ?, updated_at = ? WHERE id = ?`,
+			mergedPayload, now, chosen.ID,
+		); err != nil {
+			return nil, err
+		}
+		note := fmt.Sprintf("coalesced into inbox #%d", chosen.ID)
+		for _, secID := range mergedIDs {
+			if _, err := tx.Exec(
+				`UPDATE assistant_inbox SET status = 'done', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'`,
+				note, now, secID,
+			); err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		chosen.PayloadJSON = mergedPayload
+	} else {
+		if _, err := s.db.Exec(`UPDATE assistant_inbox SET status = 'running', updated_at = ? WHERE id = ?`, now, chosen.ID); err != nil {
+			return nil, err
+		}
 	}
 	chosen.Status = "running"
 	chosen.UpdatedAt = now
 	return chosen, nil
+}
+
+func isCoalescableInboxSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "event", "event_batch", "agent_watch", "agent_handoff", "slack_delegation", "notify_job":
+		return true
+	default:
+		return false
+	}
+}
+
+func inboxPayloadUntrusted(source, payloadJSON string) bool {
+	var p map[string]any
+	if strings.TrimSpace(payloadJSON) != "" && json.Unmarshal([]byte(payloadJSON), &p) == nil {
+		if v, ok := p["untrusted_event"].(bool); ok {
+			return v
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "event", "event_batch":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeInboxObjectSlice(dst map[string]any, key string, extra any, keyFn func(map[string]any) string) {
+	extraItems, ok := extra.([]any)
+	if !ok || len(extraItems) == 0 {
+		return
+	}
+	existing, _ := dst[key].([]any)
+	seen := make(map[string]bool, len(existing)+len(extraItems))
+	out := make([]any, 0, len(existing)+len(extraItems))
+	for _, raw := range existing {
+		m, isMap := raw.(map[string]any)
+		if isMap {
+			if k := keyFn(m); k != "" {
+				seen[k] = true
+			}
+		}
+		out = append(out, raw)
+	}
+	for _, raw := range extraItems {
+		m, isMap := raw.(map[string]any)
+		if isMap {
+			if k := keyFn(m); k != "" {
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+			}
+		}
+		out = append(out, raw)
+	}
+	dst[key] = out
+}
+
+type coalescableInboxCand struct {
+	id          int64
+	source      string
+	payloadJSON string
+}
+
+func (s *Store) listCoalescableInboxCandsLocked(chosen InboxEvent, chosenUntrusted bool) ([]coalescableInboxCand, error) {
+	rows, err := s.db.Query(
+		`SELECT id, source, payload_json, model_override
+		 FROM assistant_inbox
+		 WHERE status = 'queued' AND id != ? AND channel_id = ? AND topic_id = ?
+		 ORDER BY id ASC`,
+		chosen.ID, chosen.ChannelID, chosen.TopicID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var cands []coalescableInboxCand
+	for rows.Next() {
+		var r coalescableInboxCand
+		var modelOv string
+		if scanErr := rows.Scan(&r.id, &r.source, &r.payloadJSON, &modelOv); scanErr != nil {
+			return nil, scanErr
+		}
+		if !isCoalescableInboxSource(r.source) {
+			continue
+		}
+		if strings.TrimSpace(modelOv) != strings.TrimSpace(chosen.ModelOverride) {
+			continue
+		}
+		if inboxPayloadUntrusted(r.source, r.payloadJSON) != chosenUntrusted {
+			continue
+		}
+		cands = append(cands, r)
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return cands, nil
+}
+
+func (s *Store) prepareCoalescedInboxLocked(chosen InboxEvent) (mergedIDs []int64, mergedPayload string, ok bool, err error) {
+	if strings.TrimSpace(chosen.TopicID) == "" || !isCoalescableInboxSource(chosen.Source) {
+		return nil, "", false, nil
+	}
+	chosenUntrusted := inboxPayloadUntrusted(chosen.Source, chosen.PayloadJSON)
+	cands, err := s.listCoalescableInboxCandsLocked(chosen, chosenUntrusted)
+	if err != nil || len(cands) == 0 {
+		return nil, "", false, err
+	}
+
+	base := make(map[string]any)
+	if strings.TrimSpace(chosen.PayloadJSON) != "" {
+		_ = json.Unmarshal([]byte(chosen.PayloadJSON), &base)
+	}
+	base["untrusted_event"] = chosenUntrusted
+	totalEvents := max(intArg(base, "event_count", 1), 1)
+	var promptBuf strings.Builder
+	basePrompt := strings.TrimSpace(cmp.Or(strArg(base, "prompt"), strArg(base, "content")))
+	if basePrompt != "" {
+		promptBuf.WriteString(basePrompt)
+	}
+
+	for _, c := range cands {
+		sec := make(map[string]any)
+		if strings.TrimSpace(c.payloadJSON) != "" {
+			_ = json.Unmarshal([]byte(c.payloadJSON), &sec)
+		}
+		secPrompt := strings.TrimSpace(cmp.Or(strArg(sec, "prompt"), strArg(sec, "content")))
+		if secPrompt != "" {
+			if promptBuf.Len() > 0 {
+				promptBuf.WriteString("\n\n---\n")
+			}
+			fmt.Fprintf(&promptBuf, "[Coalesced wakeup #%d (%s)]\n%s", c.id, c.source, secPrompt)
+		}
+		totalEvents += max(intArg(sec, "event_count", 1), 1)
+		mergeInboxObjectSlice(base, "slack_bindings", sec["slack_bindings"], func(m map[string]any) string {
+			return strings.ToLower(fmt.Sprintf("%s:%s:%s:%s", strArg(m, "account"), strArg(m, "channel_id"), strArg(m, "thread_ts"), strArg(m, "root_ts")))
+		})
+		mergeInboxObjectSlice(base, "ops_bindings", sec["ops_bindings"], func(m map[string]any) string {
+			return strings.ToLower(fmt.Sprintf("%s:%s:%s", strArg(m, "provider"), strArg(m, "channel_id"), strArg(m, "subject")))
+		})
+		mergeInboxObjectSlice(base, "matched_notify_jobs", sec["matched_notify_jobs"], func(m map[string]any) string {
+			return strArg(m, "id")
+		})
+		mergedIDs = append(mergedIDs, c.id)
+	}
+	if promptBuf.Len() > 0 {
+		base["prompt"] = promptBuf.String()
+	}
+	base["event_count"] = totalEvents
+	base["coalesced_inbox_ids"] = mergedIDs
+	b, mErr := json.Marshal(base)
+	if mErr != nil {
+		return nil, "", false, mErr
+	}
+	return mergedIDs, string(b), true, nil
 }
 
 func (s *Store) nextQueuedInboxLocked(busyKeys map[string]struct{}) (*InboxEvent, error) {
@@ -1216,6 +1405,67 @@ func (s *Store) CancelQueuedInbox(channelID, reason string) (int64, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// CancelInboxItem atomically cancels a single queued inbox row by ID.
+func (s *Store) CancelInboxItem(id int64, reason string) (InboxEvent, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return InboxEvent{}, false, errors.New("assistant store is closed")
+	}
+	now := registry.NowISO()
+	res, err := s.db.Exec(
+		`UPDATE assistant_inbox SET status = 'cancelled', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'`,
+		reason, now, id,
+	)
+	if err != nil {
+		return InboxEvent{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	var ev InboxEvent
+	rowErr := s.db.QueryRow(
+		`SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
+		 FROM assistant_inbox WHERE id = ?`,
+		id,
+	).Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt)
+	if rowErr != nil {
+		return InboxEvent{}, false, rowErr
+	}
+	return ev, n > 0, nil
+}
+
+// InboxStatusCounts returns row counts in assistant_inbox grouped by status.
+func (s *Store) InboxStatusCounts() map[string]int {
+	counts := map[string]int{
+		"queued":    0,
+		"running":   0,
+		"done":      0,
+		"failed":    0,
+		"cancelled": 0,
+	}
+	if s == nil {
+		return counts
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return counts
+	}
+	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM assistant_inbox GROUP BY status`)
+	if err != nil {
+		return counts
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var st string
+		var cnt int
+		if rows.Scan(&st, &cnt) == nil && st != "" {
+			counts[st] = cnt
+		}
+	}
+	_ = rows.Err()
+	return counts
 }
 
 // ListInbox returns queued/running/recent inbox wakeup items for diagnostics.

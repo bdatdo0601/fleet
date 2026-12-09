@@ -849,7 +849,7 @@ func (e *Engine) flushScheduledDigestToStore(ctx context.Context, cfg Config, no
 		if !shouldIncludeInScheduledDigest(ev, handled, mutes) {
 			continue
 		}
-		k := proactiveBatchPartitionKey(cfg.Events, ev)
+		k := proactiveEventGroupKey(cfg.Events, ev)
 		if _, ok := grouped[k]; !ok {
 			keys = append(keys, k)
 		}

@@ -719,6 +719,7 @@ func notifyJobMatchesEventSource(j NotifyJob, ev events.Event) bool {
 	explicitExact := slices.Contains(j.Sources, evType)
 	if !explicitExact {
 		if evType == "slack.self" || evType == "slack.message_deleted" || evType == "slack.reaction" ||
+			evType == "slack.reconcile_ambiguous" ||
 			evType == "agent.watch" || evType == "agent.handoff" || isNoisyGitHubEvent(ev) {
 			return false
 		}

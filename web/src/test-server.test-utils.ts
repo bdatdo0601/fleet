@@ -61,6 +61,24 @@ export function createDefaultHandlers() {
       HttpResponse.json({ default_devices: [], default_strategy: 'least_loaded', devices: {} })
     ),
     http.get('/v1/agents/paths', () => HttpResponse.json({ paths: [], repos: [], workspaces: {} })),
+    http.get('/v1/assistant/inbox', () =>
+      HttpResponse.json({
+        items: [],
+        counts: { queued: 0, running: 0, done: 0, failed: 0, cancelled: 0 },
+      })
+    ),
+    http.post('/v1/assistant/inbox/:id/cancel', ({ params }) =>
+      HttpResponse.json({
+        ok: true,
+        cancelled: true,
+        item: {
+          id: Number(params.id || 0),
+          channel_id: 'general',
+          source: 'event',
+          status: 'cancelled',
+        },
+      })
+    ),
     http.get('/v1/assistant/attention', () =>
       HttpResponse.json({
         agents: [],

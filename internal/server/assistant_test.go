@@ -2376,3 +2376,79 @@ func TestDigestLedgerHTTPRoutes(t *testing.T) {
 		t.Fatal("expected dg-http-3 marked read after mute")
 	}
 }
+
+func TestAssistantInboxQueueAndCancelHTTPRoutes(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := assistant.Open(
+		filepath.Join(tmp, "assistant.db"),
+		filepath.Join(tmp, "assistant.json"),
+		filepath.Join(tmp, "vault"),
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	callerGroup := "admin"
+	mux := http.NewServeMux()
+	routeFn := func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			dev := &registry.Device{Name: "laptop", Grp: callerGroup}
+			if adminOnly && dev.Grp != "admin" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required"})
+				return
+			}
+			if err := fn(w, r, dev); err != nil {
+				status := http.StatusInternalServerError
+				var se interface{ HTTPStatus() int }
+				if errors.As(err, &se) {
+					status = se.HTTPStatus()
+				}
+				writeJSON(w, status, map[string]string{"error": err.Error()})
+			}
+		}
+	}
+	registerAssistantRoutes(mux, eng, routeFn)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	stStore := eng.Store()
+
+	evQueued, ins, err := stStore.EnqueueInboxTopic("general", "top-q1", "event", "http-q-1", map[string]any{"prompt": "Queued item"}, "")
+	if err != nil || !ins {
+		t.Fatalf("EnqueueInboxTopic failed: ins=%v err=%v", ins, err)
+	}
+
+	st, _, rawList := doRawReq(t, srv.URL+"/v1/assistant/inbox?status=queued&limit=10", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawList), `"queued":1`) || !strings.Contains(string(rawList), "Queued item") {
+		t.Fatalf("GET /v1/assistant/inbox unexpected: %d %s", st, string(rawList))
+	}
+
+	st, _, rawCancel := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/cancel", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawCancel), `"cancelled":true`) || !strings.Contains(string(rawCancel), `"status":"cancelled"`) {
+		t.Fatalf("POST /v1/assistant/inbox/{id}/cancel failed: %d %s", st, string(rawCancel))
+	}
+
+	st, _, rawRepeat := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/cancel", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRepeat), `"cancelled":false`) {
+		t.Fatalf("expected repeat cancel to return cancelled=false, got %d %s", st, string(rawRepeat))
+	}
+
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/inbox/not-a-num/cancel", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid inbox id, got %d", st)
+	}
+
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/inbox/999999/cancel", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing inbox id, got %d", st)
+	}
+
+	callerGroup = "managed"
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/inbox", http.MethodGet, "", nil, "")
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin GET /v1/assistant/inbox, got %d", st)
+	}
+}

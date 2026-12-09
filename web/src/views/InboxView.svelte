@@ -7,6 +7,7 @@
   import InboxApprovalsSection from "../components/inbox/InboxApprovalsSection.svelte";
   import InboxAttentionSection from "../components/inbox/InboxAttentionSection.svelte";
   import InboxDigestSection from "../components/inbox/InboxDigestSection.svelte";
+  import InboxQueueSection from "../components/inbox/InboxQueueSection.svelte";
   import NotifyJobsSection from "../components/inbox/NotifyJobsSection.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
@@ -119,6 +120,8 @@
         return grouped.counts.approvals || 0;
       case "notify":
         return grouped.notifyJobs.length;
+      case "queue":
+        return (grouped.counts.queued_inbox || 0) + (grouped.counts.running_inbox || 0);
       case "mutes":
         return grouped.mutes.length;
       default:
@@ -330,6 +333,7 @@
           [
             "attention_updated",
             "digest_updated",
+            "inbox_updated",
             "notify_jobs_updated",
             "session_progress",
             "topics_updated",
@@ -455,6 +459,8 @@
       retiredJobs={filtered.retiredNotifyJobs}
       onChanged={refreshAfterAction}
     />
+  {:else if activeTab === "queue"}
+    <InboxQueueSection onNavigate={doNavigate} onChanged={refreshAfterAction} />
   {:else if feed === null}
     <EmptyState description="Loading Attention Inbox…" />
   {:else if !hasAny}

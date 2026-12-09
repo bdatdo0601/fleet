@@ -256,20 +256,19 @@ func slackEventsMatch(buffered, incoming TopicBinding) bool {
 	return buffered.ThreadTS == "" && incoming.ThreadTS == ""
 }
 
-func hasPendingSlackMatch(batch []events.Event, incoming TopicBinding) bool {
-	for _, bev := range batch {
-		if bb, ok := extractSlackBindingFromEvent(bev); ok && slackEventsMatch(bb, incoming) {
-			return true
+func findPendingSlackMatchTrust(batch []pendingBatchItem, incoming TopicBinding) (trusted, matched bool) {
+	for _, item := range batch {
+		if bb, ok := extractSlackBindingFromEvent(item.Event); ok && slackEventsMatch(bb, incoming) {
+			return item.Trusted, true
 		}
 	}
-	return false
+	return false, false
 }
 
 func (e *Engine) cancelPendingBatchSlackLocked(ev events.Event, evType string, incoming TopicBinding) (handledIDs []int64, maxRemovedID int64, ok bool) {
-	cfg := e.Config().Events.Proactive
-	kept := make([]events.Event, 0, len(e.pendingBatch))
-	newSalience := 0.0
-	for _, bev := range e.pendingBatch {
+	kept := make([]pendingBatchItem, 0, len(e.pendingBatch))
+	for _, item := range e.pendingBatch {
+		bev := item.Event
 		bb, bOK := extractSlackBindingFromEvent(bev)
 		if bOK && slackEventsMatch(bb, incoming) {
 			keepDiffMsg := evType == "slack.message_deleted" && incoming.LastTS != "" && bb.LastTS != "" && incoming.LastTS != bb.LastTS && incoming.ThreadTS == ""
@@ -281,18 +280,12 @@ func (e *Engine) cancelPendingBatchSlackLocked(ev events.Event, evType string, i
 				continue
 			}
 		}
-		kept = append(kept, bev)
-		newSalience += eventSalienceWeight(cfg, bev)
+		kept = append(kept, item)
 	}
 	if len(kept) == len(e.pendingBatch) {
 		return nil, 0, false
 	}
-	e.pendingBatch = kept
-	e.batchSalience = newSalience
-	if len(kept) == 0 {
-		e.batchFirstAt = time.Time{}
-		e.batchLastAt = time.Time{}
-	}
+	e.syncPendingBatchStatsLocked(kept)
 	if ev.ID > 0 {
 		handledIDs = append(handledIDs, ev.ID)
 		maxRemovedID = max(maxRemovedID, ev.ID)
@@ -317,7 +310,8 @@ func (e *Engine) handlePendingBatchSlackUpdate(ev events.Event, now time.Time) b
 	}
 
 	e.routerMu.Lock()
-	if !hasPendingSlackMatch(e.pendingBatch, incoming) {
+	matchedTrusted, matched := findPendingSlackMatchTrust(e.pendingBatch, incoming)
+	if !matched {
 		e.routerMu.Unlock()
 		return false
 	}
@@ -331,7 +325,12 @@ func (e *Engine) handlePendingBatchSlackUpdate(ev events.Event, now time.Time) b
 		return cancelled
 	}
 	// Attach follow-up reply/reaction into the buffered batch so System-1 sees full context.
-	e.pendingBatch = append(e.pendingBatch, ev)
+	e.pendingBatch = append(e.pendingBatch, pendingBatchItem{
+		Event:      ev,
+		Weight:     0,
+		Trusted:    matchedTrusted,
+		ReceivedAt: now,
+	})
 	e.batchLastAt = now
 	e.routerMu.Unlock()
 	return true
@@ -541,7 +540,11 @@ func (e *Engine) applySlackSystem1Decision(
 			needsUser := true
 			_, _ = e.UpdateChannelTopic(ctx, top.ID, TopicPatch{NeedsUser: &needsUser})
 		}
-		e.enqueueSlackAmbiguityEscalation(top, binding, ev, snap, val, pAmbig, topProb)
+		if ev.Source == "slack_reconcile" {
+			e.emitSlackReconcileAmbiguityEvent(ctx, top, binding, ev, snap, val, pAmbig, topProb)
+		} else {
+			e.enqueueSlackAmbiguityEscalation(top, binding, ev, snap, val, pAmbig, topProb)
+		}
 		return "escalated"
 	}
 }
@@ -668,31 +671,20 @@ func (e *Engine) buildSlackResolutionState(top Topic, binding TopicBinding, ev e
 	}
 }
 
-func (e *Engine) enqueueSlackAmbiguityEscalation(
+func buildSlackAmbiguityPrompt(
 	top Topic,
 	binding TopicBinding,
 	ev events.Event,
 	snap slackReadSnapshot,
 	decision string,
 	pAmbig, topProb float64,
-) {
-	if e == nil || e.store == nil || top.ID == "" {
-		return
-	}
-	now := time.Now().UTC()
-	e.routerMu.Lock()
-	last := e.lastSlackEscalate[top.ID]
-	e.routerMu.Unlock()
-	if !last.IsZero() && now.Sub(last) < slackAmbiguityEscalationCooldown {
-		return
-	}
-	latestTS := strings.TrimSpace(cmp.Or(strVal(ev.Payload["ts"]), strVal(ev.Payload["deleted_ts"]), binding.LastTS))
+) (prompt, latestTS string) {
+	latestTS = strings.TrimSpace(cmp.Or(strVal(ev.Payload["ts"]), strVal(ev.Payload["deleted_ts"]), binding.LastTS))
 	for _, m := range snap.Messages {
 		if compareSlackTS(m.TS, latestTS) > 0 {
 			latestTS = m.TS
 		}
 	}
-	dedupeKey := fmt.Sprintf("slackambig:%s:%s", top.ID, cmp.Or(latestTS, fmt.Sprint(ev.ID)))
 
 	var dataBuf strings.Builder
 	fmt.Fprintf(&dataBuf, "Topic: $%s (%s)\n", top.Slug, top.Title)
@@ -713,6 +705,79 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 		"If the issue is resolved or no longer needs user action, call `topic_resolve(status=\"done\", reason=\"...\")` (or `status=\"ongoing\", needs_user=false` if waiting on someone else) and report in 1 short line in #%s. "+
 		"If user confirmation or action is still needed, summarize in #%s (1-line headline <=80 chars + <=3 short bullets) and call `render_card` (`choices`) with `Mark done`, `Still needs my action`, and `Check Slack thread`.",
 		cmp.Or(decision, "ambiguous"), pAmbig, topProb, top.ChannelID, top.ChannelID)
+	return b.String(), latestTS
+}
+
+func (e *Engine) emitSlackReconcileAmbiguityEvent(
+	ctx context.Context,
+	top Topic,
+	binding TopicBinding,
+	ev events.Event,
+	snap slackReadSnapshot,
+	decision string,
+	pAmbig, topProb float64,
+) {
+	if e == nil || e.store == nil || top.ID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	e.routerMu.Lock()
+	last := e.lastSlackEscalate[top.ID]
+	e.routerMu.Unlock()
+	if !last.IsZero() && now.Sub(last) < slackAmbiguityEscalationCooldown {
+		return
+	}
+	prompt, latestTS := buildSlackAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb)
+	trusted := e.isEventTrusted(ev)
+	ambigEv := events.Event{
+		Type:        "slack.reconcile_ambiguous",
+		Severity:    "warn",
+		Source:      "slack_reconcile",
+		Actor:       ev.Actor,
+		Subject:     cmp.Or(ev.Subject, binding.Subject),
+		ChannelHint: top.ChannelID,
+		DedupeKey:   fmt.Sprintf("slackambig:%s:%s", top.ID, cmp.Or(latestTS, fmt.Sprint(ev.ID))),
+		Title:       fmt.Sprintf("Ambiguous Slack update for $%s", cmp.Or(top.Slug, top.Title)),
+		Summary:     truncateText(cmp.Or(ev.Summary, ev.Title, "Slack thread activity"), 240),
+		Payload: map[string]any{
+			"topic_id":        top.ID,
+			"account":         binding.Account,
+			"channel_id":      binding.ChannelID,
+			"channel_type":    binding.ChannelType,
+			"thread_ts":       binding.ThreadTS,
+			"root_ts":         binding.RootTS,
+			"latest_ts":       latestTS,
+			"decision":        decision,
+			"p_ambiguous":     pAmbig,
+			"top_prob":        topProb,
+			"untrusted_event": !trusted,
+			"prompt":          prompt,
+			"slack_bindings":  []TopicBinding{binding},
+		},
+	}
+	e.HandleBusEvent(ctx, ambigEv)
+}
+
+func (e *Engine) enqueueSlackAmbiguityEscalation(
+	top Topic,
+	binding TopicBinding,
+	ev events.Event,
+	snap slackReadSnapshot,
+	decision string,
+	pAmbig, topProb float64,
+) {
+	if e == nil || e.store == nil || top.ID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	e.routerMu.Lock()
+	last := e.lastSlackEscalate[top.ID]
+	e.routerMu.Unlock()
+	if !last.IsZero() && now.Sub(last) < slackAmbiguityEscalationCooldown {
+		return
+	}
+	prompt, latestTS := buildSlackAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb)
+	dedupeKey := fmt.Sprintf("slackambig:%s:%s", top.ID, cmp.Or(latestTS, fmt.Sprint(ev.ID)))
 
 	trusted := e.isEventTrusted(ev)
 	payload := map[string]any{
@@ -720,7 +785,7 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 		"event_type":      cmp.Or(ev.Type, "slack.ambiguous"),
 		"subject":         cmp.Or(ev.Subject, binding.Subject),
 		"untrusted_event": !trusted,
-		"prompt":          b.String(),
+		"prompt":          prompt,
 		"slack_bindings":  []TopicBinding{binding},
 	}
 	if _, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
@@ -800,6 +865,7 @@ func (e *Engine) reconcileSlackTopicBinding(ctx context.Context, b TopicBinding)
 	}
 	synth := events.Event{
 		Type:    "slack.reply",
+		Source:  "slack_reconcile",
 		Subject: b.Subject,
 		Title:   fmt.Sprintf("Slack update in %s", b.ChannelID),
 		Summary: truncateText(cmp.Or(latestMsg.Text, "New activity or reaction in Slack"), 240),

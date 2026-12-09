@@ -389,6 +389,33 @@ export interface NotifyJob {
   updated_at?: string;
 }
 
+export interface InboxQueueItem {
+  id: number;
+  channel_id: string;
+  topic_id?: string;
+  source: string;
+  dedupe_key?: string;
+  payload_json?: string;
+  model_override?: string;
+  status: string;
+  error?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface InboxQueueCounts {
+  queued?: number;
+  running?: number;
+  done?: number;
+  failed?: number;
+  cancelled?: number;
+}
+
+export interface InboxQueueResponse {
+  items: InboxQueueItem[];
+  counts?: InboxQueueCounts;
+}
+
 export interface AttentionFeed {
   agents?: AgentSession[];
   topics?: ChatTopic[];
@@ -405,6 +432,8 @@ export interface AttentionFeed {
     approvals?: number;
     unread_digest?: number;
     read_digest?: number;
+    queued_inbox?: number;
+    running_inbox?: number;
   };
 }
 

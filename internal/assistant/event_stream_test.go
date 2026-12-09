@@ -826,3 +826,192 @@ func TestDigestSchemaMigrationFromLegacyTable(t *testing.T) {
 		t.Fatalf("unexpected read page after migration: %+v", page)
 	}
 }
+
+func TestGlobalIngressMutesSweepSettledAndIdleFailSafe(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.APIKey = ""
+	cfg.LocalLLM.Enabled = false
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eng.AddEventMute(EventMuteRule{
+		Pattern: "agent.watch",
+		Subject: "laptop:claude:muted-1",
+		Reason:  "snooze test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.AddEventMute(EventMuteRule{
+		Pattern: "agent.job",
+		Subject: "job-muted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Muted agent.watch waiting_permission and muted routeTriage job are suppressed at HandleBusEvent.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1101, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:muted-1", ChannelHint: "work",
+		Payload: map[string]any{"origin_trusted": true, "explicit_watch": true, "session_id": "laptop:claude:muted-1", "new_state": "waiting_permission"},
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1102, Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-muted", Title: "Muted job failure",
+		Payload: map[string]any{"status": "failed"},
+	})
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected muted watch and job events suppressed at ingress, got %+v", inbox)
+	}
+
+	// 2. Critical system event bypasses mutes and posts zero-token alert to #general.
+	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "infra.nebula_restart"}); err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1103, Type: "infra.nebula_restart", Severity: "critical", Source: "infra", Subject: "lighthouse", Title: "Nebula restarted",
+	})
+	genMsgs, _ := eng.store.ListMessages("general", 10)
+	if !slices.ContainsFunc(genMsgs, func(m Message) bool { return strings.Contains(m.Content, "Nebula restarted") }) {
+		t.Fatalf("expected critical infra.nebula_restart to bypass mute and alert #general, got %+v", genMsgs)
+	}
+
+	// 3. Muted non-idle transition still cancels buffered pending idle for that session.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1104, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:cancel-muted", ChannelHint: "work",
+		Payload: map[string]any{"origin_trusted": true, "explicit_watch": true, "session_id": "laptop:claude:cancel-muted", "new_state": "idle"},
+	})
+	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "agent.transition", Subject: "laptop:claude:cancel-muted"}); err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 1105, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:cancel-muted",
+		Payload: map[string]any{"session_id": "laptop:claude:cancel-muted", "old_state": "idle", "new_state": "working"},
+	})
+	if flushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(time.Minute)); flushed != 0 {
+		t.Fatalf("expected muted working transition to cancel pending idle, got flushed=%d", flushed)
+	}
+
+	// 4. Decision LLM unavailable: unwatched settled idle routes to Event Digest (and deterministic NotifyJobs still run), NOT a blind inbox wake.
+	now := time.Now().UTC()
+	ch, _ := eng.store.GetChannel("general")
+	top, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Unwatched task", Status: TopicStatusOngoing})
+	eng.bindTopicSession(top.ID, "laptop:codex:unwatched-offline")
+	snaps := []sweepAgentSnapshot{{
+		SessionID:      "laptop:codex:unwatched-offline",
+		Device:         "laptop",
+		Harness:        "codex",
+		Name:           "offline-worker",
+		State:          "idle",
+		StateChangedAt: now.Add(-60 * time.Second).Format(time.RFC3339),
+		LastDigest: &struct {
+			FinalAssistant string `json:"final_assistant"`
+		}{FinalAssistant: "Completed migration script."},
+	}}
+	eng.sweepSettledIdleSessions(t.Context(), eng.Config().Events, snaps, now)
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected unwatched idle with no Decision LLM not to wake inbox blindly, got %+v", inbox)
+	}
+	dgItems, _ := eng.store.ListDigestItems(DigestStatusUnread, "agent", "", 10)
+	if !slices.ContainsFunc(dgItems, func(d DigestItem) bool { return d.Subject == "laptop:codex:unwatched-offline" }) {
+		t.Fatalf("expected unwatched idle fallback to record Event Digest item, got %+v", dgItems)
+	}
+	// Deterministic sweep routing through HandleBusEvent must log to #events.
+	evMsgs, _ := eng.store.ListMessages("events", 30)
+	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "offline-worker") }) {
+		t.Fatalf("expected sweepSettledIdleSessions to log through HandleBusEvent to #events, got %+v", evMsgs)
+	}
+}
+
+func TestStoreClaimNextInboxCoalescingAndCancel(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	st := eng.Store()
+
+	// 1. Same-topic, same-trust automated wakeups coalesce into the oldest queued row.
+	ev1, ins1, err := st.EnqueueInboxTopic("work", "top-1", "event", "c-1", map[string]any{
+		"prompt":          "First untrusted PR update",
+		"untrusted_event": true,
+		"event_count":     1,
+		"ops_bindings":    []map[string]any{{"provider": "github", "channel_id": "org/repo#1", "subject": "org/repo#1"}},
+	}, "")
+	if err != nil || !ins1 {
+		t.Fatalf("enqueue ev1 failed: ins=%v err=%v", ins1, err)
+	}
+	ev2, ins2, err := st.EnqueueInboxTopic("work", "top-1", "event_batch", "c-2", map[string]any{
+		"prompt":          "Second untrusted CI update",
+		"untrusted_event": true,
+		"event_count":     2,
+		"ops_bindings":    []map[string]any{{"provider": "github", "channel_id": "org/repo#1", "subject": "org/repo#1"}, {"provider": "github", "channel_id": "org/repo#2", "subject": "org/repo#2"}},
+	}, "")
+	if err != nil || !ins2 {
+		t.Fatalf("enqueue ev2 failed: ins=%v err=%v", ins2, err)
+	}
+	// Trusted wakeup on the same topic must NOT coalesce into the untrusted row.
+	evTrusted, insT, err := st.EnqueueInboxTopic("work", "top-1", "agent_handoff", "c-trusted", map[string]any{
+		"prompt":          "Trusted handoff",
+		"untrusted_event": false,
+	}, "")
+	if err != nil || !insT {
+		t.Fatalf("enqueue evTrusted failed: ins=%v err=%v", insT, err)
+	}
+	// Interactive chat wakeup on the same topic must NOT coalesce.
+	evChat, insC, err := st.EnqueueInboxTopic("work", "top-1", "chat", "c-chat", map[string]any{
+		"content": "User follow-up question",
+	}, "")
+	if err != nil || !insC {
+		t.Fatalf("enqueue evChat failed: ins=%v err=%v", insC, err)
+	}
+
+	claimed, err := st.ClaimNextInbox()
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimNextInbox failed: %v", err)
+	}
+	if claimed.ID != ev1.ID || claimed.Status != "running" {
+		t.Fatalf("expected ev1 (%d) claimed as running, got %+v", ev1.ID, claimed)
+	}
+	var merged map[string]any
+	if err := json.Unmarshal([]byte(claimed.PayloadJSON), &merged); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strVal(merged["prompt"]), "First untrusted PR update") || !strings.Contains(strVal(merged["prompt"]), "Second untrusted CI update") {
+		t.Fatalf("expected merged prompt from ev1 and ev2, got %q", merged["prompt"])
+	}
+	if merged["untrusted_event"] != true {
+		t.Fatalf("expected untrusted_event=true preserved, got %+v", merged["untrusted_event"])
+	}
+	if intArg(merged, "event_count", 0) != 3 {
+		t.Fatalf("expected summed event_count=3, got %v", merged["event_count"])
+	}
+	coalescedRaw, _ := merged["coalesced_inbox_ids"].([]any)
+	if len(coalescedRaw) != 1 || int64(coalescedRaw[0].(float64)) != ev2.ID {
+		t.Fatalf("expected coalesced_inbox_ids=[%d], got %+v", ev2.ID, merged["coalesced_inbox_ids"])
+	}
+
+	// Verify ev2 is marked done with coalesced note, while trusted & chat stay queued.
+	doneItems, _ := st.ListInbox("done", 10)
+	if !slices.ContainsFunc(doneItems, func(it InboxEvent) bool {
+		return it.ID == ev2.ID && it.Error == fmt.Sprintf("coalesced into inbox #%d", ev1.ID)
+	}) {
+		t.Fatalf("expected ev2 marked done as coalesced into #%d, got %+v", ev1.ID, doneItems)
+	}
+	queuedItems, _ := st.ListInbox("queued", 10)
+	if len(queuedItems) != 2 {
+		t.Fatalf("expected trusted + chat rows still queued, got %+v", queuedItems)
+	}
+
+	// 2. Engine.CancelInboxItem cancels queued row, ignores running row, and counts reflect updates.
+	cancelledEv, ok, err := eng.CancelInboxItem(evTrusted.ID, "no longer needed")
+	if err != nil || !ok || cancelledEv.Status != "cancelled" {
+		t.Fatalf("expected evTrusted cancelled, got ok=%v err=%v ev=%+v", ok, err, cancelledEv)
+	}
+	_, okRunning, err := eng.CancelInboxItem(ev1.ID, "too late")
+	if err != nil || okRunning {
+		t.Fatalf("expected cancelling running row to be a no-op (ok=false), got ok=%v err=%v", okRunning, err)
+	}
+	counts := st.InboxStatusCounts()
+	if counts["queued"] != 1 || counts["running"] != 1 || counts["done"] != 1 || counts["cancelled"] != 1 {
+		t.Fatalf("unexpected InboxStatusCounts: %+v (chatID=%d)", counts, evChat.ID)
+	}
+}

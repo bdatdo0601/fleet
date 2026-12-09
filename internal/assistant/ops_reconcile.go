@@ -164,10 +164,9 @@ func (e *Engine) cancelPendingBatchSubjectLocked(subject, onlyTypePrefix string)
 	if cleanSubj == "" || len(e.pendingBatch) == 0 {
 		return nil, 0, false
 	}
-	cfg := e.Config().Events.Proactive
-	kept := make([]events.Event, 0, len(e.pendingBatch))
-	newSalience := 0.0
-	for _, bev := range e.pendingBatch {
+	kept := make([]pendingBatchItem, 0, len(e.pendingBatch))
+	for _, item := range e.pendingBatch {
+		bev := item.Event
 		matchSubj := strings.EqualFold(strings.TrimSpace(bev.Subject), cleanSubj)
 		matchType := onlyTypePrefix == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(bev.Type)), onlyTypePrefix)
 		if matchSubj && matchType {
@@ -177,18 +176,12 @@ func (e *Engine) cancelPendingBatchSubjectLocked(subject, onlyTypePrefix string)
 			}
 			continue
 		}
-		kept = append(kept, bev)
-		newSalience += eventSalienceWeight(cfg, bev)
+		kept = append(kept, item)
 	}
 	if len(kept) == len(e.pendingBatch) {
 		return nil, 0, false
 	}
-	e.pendingBatch = kept
-	e.batchSalience = newSalience
-	if len(kept) == 0 {
-		e.batchFirstAt = time.Time{}
-		e.batchLastAt = time.Time{}
-	}
+	e.syncPendingBatchStatsLocked(kept)
 	return handledIDs, maxRemovedID, true
 }
 
@@ -277,6 +270,7 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	}
 	e.routerMu.Lock()
 	delete(e.waitingAlerted, sid)
+	delete(e.waitingWatchAlerted, sid)
 	e.routerMu.Unlock()
 
 	e.cancelStaleAgentRespondApprovals(sid, strings.TrimSpace(strVal(ev.Payload["device"])), strings.TrimSpace(strVal(ev.Payload["name"])))

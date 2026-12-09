@@ -23,6 +23,7 @@ export const INBOX_FILTER_TABS: InboxFilterTab[] = [
   { id: 'topics', label: 'Action Items' },
   { id: 'approvals', label: 'Approvals' },
   { id: 'notify', label: 'Notify Jobs' },
+  { id: 'queue', label: 'Wakeup Queue' },
   { id: 'mutes', label: 'Mutes' },
 ];
 
@@ -98,6 +99,8 @@ export interface GroupedAttentionItems {
     approvals: number;
     unread_digest: number;
     read_digest: number;
+    queued_inbox: number;
+    running_inbox: number;
   };
 }
 
@@ -116,6 +119,32 @@ function partitionAttentionAgents(agents: AgentSession[]) {
   return { waitingAgents, idleAgents };
 }
 
+function buildAttentionCounts(
+  rawCounts: AttentionFeed['counts'] | undefined,
+  waitingLen: number,
+  idleLen: number,
+  topicsLen: number,
+  approvalsLen: number,
+  digestLen: number
+) {
+  const unreadDigest = isNumber(rawCounts?.unread_digest) ? rawCounts.unread_digest : digestLen;
+  const readDigest = isNumber(rawCounts?.read_digest) ? rawCounts.read_digest : 0;
+  const queuedInbox = isNumber(rawCounts?.queued_inbox) ? rawCounts.queued_inbox : 0;
+  const runningInbox = isNumber(rawCounts?.running_inbox) ? rawCounts.running_inbox : 0;
+
+  return {
+    total: rawCounts?.total ?? waitingLen + idleLen + topicsLen + approvalsLen + unreadDigest,
+    waiting_agents: rawCounts?.waiting_agents ?? waitingLen,
+    idle_agents: rawCounts?.idle_agents ?? idleLen,
+    topics: rawCounts?.topics ?? topicsLen,
+    approvals: rawCounts?.approvals ?? approvalsLen,
+    unread_digest: unreadDigest,
+    read_digest: readDigest,
+    queued_inbox: queuedInbox,
+    running_inbox: runningInbox,
+  };
+}
+
 export function groupAttentionItems(feed?: AttentionFeed | null) {
   const src = feed ?? {};
   const agents = Array.isArray(src.agents) ? src.agents : [];
@@ -127,23 +156,14 @@ export function groupAttentionItems(feed?: AttentionFeed | null) {
   const retiredNotifyJobs = Array.isArray(src.retired_notify_jobs) ? src.retired_notify_jobs : [];
   const { waitingAgents, idleAgents } = partitionAttentionAgents(agents);
 
-  const unreadDigest = isNumber(src.counts?.unread_digest)
-    ? src.counts.unread_digest
-    : digest.length;
-
-  const readDigest = isNumber(src.counts?.read_digest) ? src.counts.read_digest : 0;
-
-  const counts = {
-    total:
-      src.counts?.total ??
-      waitingAgents.length + idleAgents.length + topics.length + approvals.length + unreadDigest,
-    waiting_agents: src.counts?.waiting_agents ?? waitingAgents.length,
-    idle_agents: src.counts?.idle_agents ?? idleAgents.length,
-    topics: src.counts?.topics ?? topics.length,
-    approvals: src.counts?.approvals ?? approvals.length,
-    unread_digest: unreadDigest,
-    read_digest: readDigest,
-  };
+  const counts = buildAttentionCounts(
+    src.counts,
+    waitingAgents.length,
+    idleAgents.length,
+    topics.length,
+    approvals.length,
+    digest.length
+  );
 
   return {
     approvals,

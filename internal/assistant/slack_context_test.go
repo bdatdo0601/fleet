@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -807,5 +808,93 @@ func TestSlackDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 	}
 	if !eng.effectiveCtxAutoApprove(eng.Config(), &toolExecContext{Source: "slack_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
 		t.Fatalf("expected effectiveCtxAutoApprove=true for trusted slack_delegation when AutoApprove=true (ch=%v)", workCh.ID)
+	}
+}
+
+func TestSlackReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T) {
+	t.Parallel()
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"resolution": map[string]any{
+					"choice":        "ambiguous",
+					"probabilities": map[string]float64{"ambiguous": 0.85, "resolved": 0.05, "waiting_other": 0.05, "still_needs_user": 0.05},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{
+		slackReadFn: func(_ context.Context, _, channel, threadTS, _, _ string, _ int) (any, error) {
+			return map[string]any{
+				"account":    "work",
+				"channel_id": channel,
+				"thread_ts":  threadTS,
+				"messages": []map[string]any{
+					{"user": "U9", "author_name": "Dana", "ts": "950.2", "text": "Maybe check tomorrow?"},
+				},
+			}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	workCh, _ := eng.store.GetChannel("work")
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch,
+		Title: "Ambiguous Slack check", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := TopicBinding{
+		TopicID:     top.ID,
+		Provider:    "slack",
+		Account:     "work",
+		ChannelID:   "C95",
+		ChannelType: "channel",
+		ThreadTS:    "950.1",
+		RootTS:      "950.1",
+		LastTS:      "950.1",
+		Subject:     "slack:work:C95:950.1",
+	}
+	if err := eng.store.UpsertTopicBinding(binding); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Muted slack.reconcile_ambiguous suppresses wake even when System-1 says ambiguous.
+	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "slack.reconcile_ambiguous", Subject: "slack:work:C95:950.1"}); err != nil {
+		t.Fatal(err)
+	}
+	eng.reconcileSlackTopicBinding(t.Context(), binding)
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected muted slack.reconcile_ambiguous suppressed by HandleBusEvent, got %+v", inbox)
+	}
+
+	// 2. After unmuting, ambiguity routes through HandleBusEvent -> #events audit log + untrusted inbox wakeup.
+	if _, _, err := eng.RemoveEventMute("", "slack.reconcile_ambiguous", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	binding.LastTS = "950.1"
+	_ = eng.store.UpsertTopicBinding(binding)
+	eng.reconcileSlackTopicBinding(t.Context(), binding)
+
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].TopicID != top.ID || !strings.Contains(inbox[0].PayloadJSON, `"untrusted_event":true`) {
+		t.Fatalf("expected slack.reconcile_ambiguous to enqueue untrusted topic wake, got %+v", inbox)
+	}
+	evMsgs, _ := eng.store.ListMessages("events", 20)
+	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "slack.reconcile_ambiguous") }) {
+		t.Fatalf("expected slack.reconcile_ambiguous logged to #events, got %+v", evMsgs)
 	}
 }

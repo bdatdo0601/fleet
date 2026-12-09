@@ -676,7 +676,7 @@ func isIdleVerdictActionable(verdict string, prob float64, available, hasWatch b
 	if available {
 		return (verdict == "terminal_complete" || verdict == "blocked_needs_user") && prob >= idleTerminalMinProb
 	}
-	return hasWatch || true
+	return hasWatch
 }
 
 func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdleCheck, liveBySID map[string]sweepAgentSnapshot, now time.Time) {
@@ -725,6 +725,21 @@ func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdle
 		e.saveEvaluatedIdleDigests()
 	}
 	if !actionable {
+		if !available && entry.WatchEvent == nil && entry.TransitionEvent != nil {
+			ev := *entry.TransitionEvent
+			if e.evaluateAndDispatchNotifyJobsForEvent(ctx, e.Config(), ev, now) {
+				e.recordIdleNotified(ev, now)
+				markIdleEntryHandled(e, entry)
+				return
+			}
+			if strings.TrimSpace(strVal(ev.Payload["last_assistant"])) != "" ||
+				strings.TrimSpace(ev.Summary) != "" ||
+				strings.TrimSpace(strVal(ev.Payload["git_diff_stat"])) != "" {
+				targetCh := resolveEventTargetChannel(e.Config().Events, ev)
+				_ = e.recordDigestFromEvents(ctx, "agent", targetCh, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), []events.Event{ev}, ev.Severity)
+			}
+			e.recordIdleNotified(ev, now)
+		}
 		markIdleEntryHandled(e, entry)
 		return
 	}
@@ -928,15 +943,19 @@ func (e *Engine) sweepSettledIdleSessions(ctx context.Context, cfg EventsConfig,
 			}
 		}
 	}
-	liveBySID := make(map[string]sweepAgentSnapshot, len(snaps))
-	for _, s := range snaps {
-		if sid := strings.ToLower(strings.TrimSpace(s.SessionID)); sid != "" {
-			liveBySID[sid] = s
-		}
-	}
 	for _, s := range snaps {
 		if entry := e.buildSweepIdleEntry(s, watchBySID, settle, now); entry != nil {
-			e.processSettledIdleCheck(ctx, entry, liveBySID, now)
+			synth := cmp.Or(entry.WatchEvent, entry.TransitionEvent)
+			if synth == nil {
+				continue
+			}
+			evCopy := cloneStreamEvent(*synth)
+			if evCopy.Payload == nil {
+				evCopy.Payload = make(map[string]any)
+			}
+			evCopy.Payload["settled"] = true
+			evCopy.Payload["sweep_idle"] = true
+			e.HandleBusEvent(ctx, evCopy)
 		}
 	}
 }
@@ -1123,6 +1142,10 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 	case "schedule.rule_check":
 		e.handleScheduledRuleCheck(ctx, ev, now)
 	case "schedule.heartbeat_due":
+		if eventMatchesMutes(ev, e.loadEventMutes(now)) {
+			e.markEventsHandled(ev.ID)
+			return true
+		}
 		chID := cmp.Or(strings.TrimSpace(strVal(ev.Payload["channel_id"])), "general")
 		dedupe := cmp.Or(strings.TrimSpace(strVal(ev.Payload["dedupe_key"])), fmt.Sprintf("hb:%d", now.UTC().UnixNano()))
 		model := strings.TrimSpace(strVal(ev.Payload["model"]))
