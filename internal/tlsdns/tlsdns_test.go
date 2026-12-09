@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,7 +91,7 @@ func TestPolicyAndRoute53Helpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	digCalls := 0
-	err = WaitTXTPropagated(context.Background(), "_acme-challenge.fleet.example.com", "tok-val", cfg.Nameservers, func(...string) ([]string, error) {
+	err = WaitTXTValuesPropagated(context.Background(), "_acme-challenge.fleet.example.com", []string{"tok-val"}, cfg.Nameservers, func(...string) ([]string, error) {
 		digCalls++
 		if digCalls == 1 {
 			return []string{`"stale"`}, nil
@@ -98,11 +99,23 @@ func TestPolicyAndRoute53Helpers(t *testing.T) {
 		return []string{`"tok-val"`}, nil
 	}, time.Millisecond)
 	if err != nil || digCalls < 2 {
-		t.Fatalf("WaitTXTPropagated got err=%v calls=%d", err, digCalls)
+		t.Fatalf("WaitTXTValuesPropagated single value got err=%v calls=%d", err, digCalls)
+	}
+
+	multiCalls := 0
+	err = WaitTXTValuesPropagated(context.Background(), "_acme-challenge.fleet.example.com", []string{"tok-1", "tok-2"}, cfg.Nameservers, func(...string) ([]string, error) {
+		multiCalls++
+		if multiCalls == 1 {
+			return []string{`"tok-1"`}, nil
+		}
+		return []string{`"tok-1"`, `"tok-2"`}, nil
+	}, time.Millisecond)
+	if err != nil || multiCalls < 2 {
+		t.Fatalf("WaitTXTValuesPropagated got err=%v calls=%d", err, multiCalls)
 	}
 }
 
-func generateTestCAAndLeafCurve(t *testing.T, domain string, notAfter time.Time, curve elliptic.Curve) (caDER, certDER, keyPEM []byte) {
+func generateTestCAAndLeafCurve(t *testing.T, domain string, notAfter time.Time, curve elliptic.Curve, dnsNames ...string) (caDER, certDER, keyPEM []byte) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
@@ -130,10 +143,13 @@ func generateTestCAAndLeafCurve(t *testing.T, domain string, notAfter time.Time,
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(dnsNames) == 0 {
+		dnsNames = []string{domain, "*." + domain}
+	}
 	leafTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: domain},
-		DNSNames:     []string{domain},
+		DNSNames:     dnsNames,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
@@ -177,7 +193,8 @@ func startFakeACMEServer(t *testing.T, domain string) *httptest.Server {
 	caCert, _ := x509.ParseCertificate(caDER)
 
 	var mu sync.Mutex
-	accepted := false
+	acceptedApex := false
+	acceptedWildcard := false
 	var issuedPEM []byte
 	var srv *httptest.Server
 
@@ -226,9 +243,12 @@ func startFakeACMEServer(t *testing.T, domain string) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":         "pending",
-			"identifiers":    []map[string]string{{"type": "dns", "value": domain}},
-			"authorizations": []string{srv.URL + "/authz/1"},
+			"status": "pending",
+			"identifiers": []map[string]string{
+				{"type": "dns", "value": domain},
+				{"type": "dns", "value": "*." + domain},
+			},
+			"authorizations": []string{srv.URL + "/authz/1", srv.URL + "/authz/2"},
 			"finalize":       srv.URL + "/order/1/finalize",
 		})
 	})
@@ -236,7 +256,7 @@ func startFakeACMEServer(t *testing.T, domain string) *httptest.Server {
 		_, _ = io.Copy(io.Discard, r.Body)
 		mu.Lock()
 		st := "pending"
-		if accepted {
+		if acceptedApex {
 			st = "valid"
 		}
 		mu.Unlock()
@@ -250,14 +270,41 @@ func startFakeACMEServer(t *testing.T, domain string) *httptest.Server {
 			},
 		})
 	})
+	mux.HandleFunc("/authz/2", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		st := "pending"
+		if acceptedWildcard {
+			st = "valid"
+		}
+		mu.Unlock()
+		w.Header().Set("Replay-Nonce", "nonce-4b")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":     st,
+			"identifier": map[string]string{"type": "dns", "value": "*." + domain},
+			"challenges": []map[string]any{
+				{"type": "dns-01", "url": srv.URL + "/chal/2", "status": st, "token": "dns-token-456"},
+			},
+		})
+	})
 	mux.HandleFunc("/chal/1", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		mu.Lock()
-		accepted = true
+		acceptedApex = true
 		mu.Unlock()
 		w.Header().Set("Replay-Nonce", "nonce-5")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"type":"dns-01","status":"valid","token":"dns-token-123"}`))
+	})
+	mux.HandleFunc("/chal/2", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		acceptedWildcard = true
+		mu.Unlock()
+		w.Header().Set("Replay-Nonce", "nonce-5b")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"dns-01","status":"valid","token":"dns-token-456"}`))
 	})
 	mux.HandleFunc("/order/1", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -272,9 +319,12 @@ func startFakeACMEServer(t *testing.T, domain string) *httptest.Server {
 		w.Header().Set("Replay-Nonce", "nonce-6")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":         st,
-			"identifiers":    []map[string]string{{"type": "dns", "value": domain}},
-			"authorizations": []string{srv.URL + "/authz/1"},
+			"status": st,
+			"identifiers": []map[string]string{
+				{"type": "dns", "value": domain},
+				{"type": "dns", "value": "*." + domain},
+			},
+			"authorizations": []string{srv.URL + "/authz/1", srv.URL + "/authz/2"},
 			"finalize":       srv.URL + "/order/1/finalize",
 			"certificate":    certURL,
 		})
@@ -352,7 +402,7 @@ func TestEnsureCertACMEDNS01Lifecycle(t *testing.T) {
 	tlsDir := filepath.Join(stateDir, "tls")
 
 	var mu sync.Mutex
-	var txtRecord string
+	var txtRecords []string
 	var actions []string
 
 	deps := ACMEDeps{
@@ -381,11 +431,14 @@ func TestEnsureCertACMEDNS01Lifecycle(t *testing.T) {
 					if err := json.Unmarshal([]byte(args[i+1]), &batch); err == nil && len(batch.Changes) > 0 {
 						act := batch.Changes[0].Action
 						actions = append(actions, act)
-						if act == "UPSERT" && len(batch.Changes[0].ResourceRecordSet.ResourceRecords) > 0 {
-							txtRecord = batch.Changes[0].ResourceRecordSet.ResourceRecords[0].Value
+						if act == "UPSERT" {
+							txtRecords = txtRecords[:0]
+							for _, rr := range batch.Changes[0].ResourceRecordSet.ResourceRecords {
+								txtRecords = append(txtRecords, rr.Value)
+							}
 						}
 						if act == "DELETE" {
-							txtRecord = ""
+							txtRecords = nil
 						}
 					}
 				}
@@ -395,10 +448,10 @@ func TestEnsureCertACMEDNS01Lifecycle(t *testing.T) {
 		Dig: func(...string) ([]string, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if txtRecord == "" {
+			if len(txtRecords) == 0 {
 				return nil, nil
 			}
-			return []string{txtRecord}, nil
+			return slices.Clone(txtRecords), nil
 		},
 	}
 
@@ -419,11 +472,14 @@ func TestEnsureCertACMEDNS01Lifecycle(t *testing.T) {
 	if !renewed || !status.Exists || status.NeedsRenewal || status.Domain != domain {
 		t.Fatalf("unexpected issued status: renewed=%v status=%+v", renewed, status)
 	}
+	if !slices.Contains(status.SANs, "*."+domain) || !slices.Contains(status.SANs, domain) {
+		t.Fatalf("expected wildcard SAN %q in cert SANs %+v", "*."+domain, status.SANs)
+	}
 	if len(actions) != 2 || actions[0] != "UPSERT" || actions[1] != "DELETE" {
 		t.Fatalf("expected UPSERT then DELETE TXT cleanup, got %v", actions)
 	}
-	if txtRecord != "" {
-		t.Fatalf("expected TXT record cleaned up, still %q", txtRecord)
+	if len(txtRecords) != 0 {
+		t.Fatalf("expected TXT records cleaned up, still %v", txtRecords)
 	}
 
 	// Second call skips renewal when cert is fresh.
@@ -875,6 +931,26 @@ func TestWaitChangeInSyncFailFastAndRenewNowTryLockAndProviderBackoff(t *testing
 	}
 }
 
+func TestInspectCertMarksApexOnlyForRenewal(t *testing.T) {
+	domain := "fleet.example.com"
+	tlsDir := t.TempDir()
+	caDER, certDER, keyPEM := generateTestCAAndLeafCurve(t, domain, time.Now().Add(80*24*time.Hour), elliptic.P384(), domain)
+	var chainBuf bytes.Buffer
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	if err := os.WriteFile(filepath.Join(tlsDir, "fullchain.pem"), chainBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "privkey.pem"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := InspectCert(tlsDir, domain, time.Now().UTC())
+	if !st.Exists || !st.NeedsRenewal {
+		t.Fatalf("expected apex-only cert without *.%s SAN to need renewal, got %+v", domain, st)
+	}
+}
+
 func TestInspectCertMarksP256ForRenewal(t *testing.T) {
 	domain := "fleet.example.com"
 	tlsDir := t.TempDir()
@@ -899,7 +975,7 @@ func TestEnsureCertGeneratesP384Keys(t *testing.T) {
 	domain := "fleet.example.com"
 	srv := startFakeACMEServer(t, domain)
 	tlsDir := filepath.Join(t.TempDir(), "tls")
-	var txtVal string
+	var txtVals []string
 	deps := ACMEDeps{
 		DirectoryURL: srv.URL + "/directory",
 		HTTPClient:   srv.Client(),
@@ -921,18 +997,21 @@ func TestEnsureCertGeneratesP384Keys(t *testing.T) {
 							} `json:"ResourceRecordSet"`
 						} `json:"Changes"`
 					}
-					if err := json.Unmarshal([]byte(args[i+1]), &batch); err == nil && len(batch.Changes) > 0 && batch.Changes[0].Action == "UPSERT" && len(batch.Changes[0].ResourceRecordSet.ResourceRecords) > 0 {
-						txtVal = batch.Changes[0].ResourceRecordSet.ResourceRecords[0].Value
+					if err := json.Unmarshal([]byte(args[i+1]), &batch); err == nil && len(batch.Changes) > 0 && batch.Changes[0].Action == "UPSERT" {
+						txtVals = nil
+						for _, rr := range batch.Changes[0].ResourceRecordSet.ResourceRecords {
+							txtVals = append(txtVals, rr.Value)
+						}
 					}
 				}
 			}
 			return `{"ChangeInfo":{"Id":"/change/C1","Status":"PENDING"}}`, "", nil
 		},
 		Dig: func(...string) ([]string, error) {
-			if txtVal == "" {
+			if len(txtVals) == 0 {
 				return nil, nil
 			}
-			return []string{txtVal}, nil
+			return slices.Clone(txtVals), nil
 		},
 	}
 
