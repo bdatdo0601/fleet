@@ -142,6 +142,11 @@ type FleetDeps interface {
 	UnsubscribeEvents(ch chan events.Event)
 }
 
+// CatalogChangeNotifier is an optional FleetDeps extension for pushing live skill/MCP catalog updates.
+type CatalogChangeNotifier interface {
+	NotifyCatalogChanged(ctx context.Context) error
+}
+
 type publishedPathTracker struct {
 	mu    sync.Mutex
 	paths map[string]bool
@@ -742,7 +747,10 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 				},
 			},
 			"enabled":                boolProp("Enable server (default true)"),
-			"exposure":               strProp("Optional exposure scope: assistant_only (default) or personal_devices (allow personal-profile devices via MCP proxy)"),
+			"exposure":               strProp("Optional exposure scope: assistant_only (default), personal_devices, or tagged (target devices matching fleet_tags)"),
+			"fleet_tags":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Node tags allowed to access this MCP server when exposure=tagged"},
+			"require_personal":       boolProp("When exposure=tagged, require device profile=personal as well as matching fleet_tags (default true)"),
+			"fleet_repos":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository names where this MCP server is prioritized"},
 			"load_mode":              strProp("Optional loading mode: default (loaded on every turn) or on_demand (loaded only when activated by a skill's mcp_servers frontmatter or mcp_activate). Partial updates to existing servers preserve omitted fields."),
 			"approval_policy":        strProp("Optional approval policy: all (gate every tool), writes_only (auto-allow tools declaring MCP annotations.readOnlyHint=true; gate writes/unannotated tools), or none (auto-allow unless listed in require_approval_tools)"),
 			"require_approval_tools": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Tool names requiring HITL approval (defaults to [\"*\"] for new servers unless approval_policy is set)"},
@@ -2541,6 +2549,16 @@ func cloneMCPServerConfig(src MCPServerConfig) MCPServerConfig {
 	if src.RequireApprovalTools != nil {
 		cp.RequireApprovalTools = append([]string(nil), src.RequireApprovalTools...)
 	}
+	if src.FleetTags != nil {
+		cp.FleetTags = append([]string(nil), src.FleetTags...)
+	}
+	if src.FleetRepos != nil {
+		cp.FleetRepos = append([]string(nil), src.FleetRepos...)
+	}
+	if src.RequirePersonal != nil {
+		v := *src.RequirePersonal
+		cp.RequirePersonal = &v
+	}
 	if src.OAuth != nil {
 		cp.OAuth = copyMCPOAuthConfig(src.OAuth)
 	}
@@ -2592,8 +2610,22 @@ func parseMCPServerFromArgs(args map[string]any, existing *MCPServerConfig) MCPS
 	if en, ok := args["enabled"].(bool); ok {
 		srv.Enabled = en
 	}
+	applyMCPExposureArgs(&srv, args, existing == nil)
+	return NormalizeMCPServerConfig(srv)
+}
+
+func applyMCPExposureArgs(srv *MCPServerConfig, args map[string]any, isNew bool) {
 	if _, ok := args["exposure"]; ok {
 		srv.Exposure = strArg(args, "exposure")
+	}
+	if _, ok := args["fleet_tags"]; ok {
+		srv.FleetTags = strSliceArg(args, "fleet_tags")
+	}
+	if _, ok := args["fleet_repos"]; ok {
+		srv.FleetRepos = strSliceArg(args, "fleet_repos")
+	}
+	if rp, ok := args["require_personal"].(bool); ok {
+		srv.RequirePersonal = &rp
 	}
 	if _, ok := args["load_mode"]; ok {
 		srv.LoadMode = strArg(args, "load_mode")
@@ -2603,10 +2635,9 @@ func parseMCPServerFromArgs(args map[string]any, existing *MCPServerConfig) MCPS
 	}
 	if _, ok := args["require_approval_tools"]; ok {
 		srv.RequireApprovalTools = strSliceArg(args, "require_approval_tools")
-	} else if existing == nil && srv.ApprovalPolicy == "" {
+	} else if isNew && srv.ApprovalPolicy == "" {
 		srv.RequireApprovalTools = []string{"*"}
 	}
-	return NormalizeMCPServerConfig(srv)
 }
 
 func (e *Engine) execMCPListTool(ctx context.Context, cfg Config) any {
@@ -2792,7 +2823,9 @@ func (e *Engine) execMCPRestartTool(ctx context.Context, args map[string]any, tc
 		}
 		results = append(results, res)
 	}
-	return map[string]any{"restarted": results}, nil
+	res := map[string]any{"restarted": results}
+	e.NotifyCatalogChanged()
+	return res, nil
 }
 
 func buildMCPOAuthWidget(srv MCPServerConfig, st MCPOAuthStatus) WidgetPayload {
@@ -2899,6 +2932,7 @@ func (e *Engine) execMCPConfigureTool(ctx context.Context, args map[string]any, 
 	if tctx.ToolsDirty != nil {
 		tctx.ToolsDirty.Store(true)
 	}
+	e.NotifyCatalogChanged()
 	res := map[string]any{"status": "saved", "server": redactMCPServers([]MCPServerConfig{srv})[0]}
 	e.populateConfiguredMCPResult(ctx, srv, tctx, res)
 	return res, nil
@@ -2962,6 +2996,7 @@ func (e *Engine) execMCPRemoveTool(args map[string]any, rawArgs string, tctx *to
 	if tctx.ToolsDirty != nil {
 		tctx.ToolsDirty.Store(true)
 	}
+	e.NotifyCatalogChanged()
 	return map[string]any{"status": "removed", "name": name}, nil
 }
 
@@ -3029,6 +3064,7 @@ func (e *Engine) execSkillInstallTool(ctx context.Context, args map[string]any, 
 		return nil, err
 	}
 	v.MaybeGitCommitContext(ctx, tctx.Config.GitAutoCommit, "assistant: install skill "+sk.Name)
+	e.NotifyCatalogChanged()
 	return map[string]any{
 		"status":                 "installed",
 		"skill":                  sk,
@@ -3064,5 +3100,6 @@ func (e *Engine) execSkillRemoveTool(ctx context.Context, args map[string]any, r
 		return nil, err
 	}
 	v.MaybeGitCommitContext(ctx, tctx.Config.GitAutoCommit, "assistant: remove skill "+name)
+	e.NotifyCatalogChanged()
 	return map[string]any{"status": "removed", "name": name}, nil
 }

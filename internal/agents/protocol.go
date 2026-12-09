@@ -127,26 +127,130 @@ type NodeHeartbeat struct {
 	RawIDs []string `json:"raw_ids"`
 }
 
+// SkillBundleFile describes one companion file inside a synced skill bundle.
+type SkillBundleFile struct {
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	Executable bool   `json:"executable,omitempty"`
+}
+
+// SkillBundle describes a Fleet-managed skill bundle delivered over `/v1/node/ws`.
+type SkillBundle struct {
+	Name            string            `json:"name"`
+	Description     string            `json:"description,omitempty"`
+	Delivery        string            `json:"delivery"` // mcp | disk
+	Repos           []string          `json:"repos,omitempty"`
+	MCPServers      []string          `json:"mcp_servers,omitempty"`
+	LocalMCPServers []string          `json:"local_mcp_servers,omitempty"`
+	MissingMCPs     []string          `json:"missing_mcps,omitempty"`
+	Content         string            `json:"content"`
+	Files           []SkillBundleFile `json:"files,omitempty"`
+	SHA256          string            `json:"sha256,omitempty"`
+	Core            bool              `json:"core,omitempty"`
+}
+
+// ToolCatalogEntry describes one dynamic/extended MCP or personal tool available to a node.
+type ToolCatalogEntry struct {
+	FullName        string         `json:"full_name"`
+	ServerName      string         `json:"server_name,omitempty"`
+	Category        string         `json:"category,omitempty"` // fleet | mcp | personal
+	Description     string         `json:"description"`
+	InputSchema     map[string]any `json:"input_schema,omitempty"`
+	RequireApproval bool           `json:"require_approval,omitempty"`
+	Repos           []string       `json:"repos,omitempty"`
+	Tags            []string       `json:"tags,omitempty"`
+}
+
+// PeerSummary is a compact projection of an active Fleet session pushed to nodes for hook awareness.
+type PeerSummary struct {
+	SessionID   string `json:"session_id"`
+	Device      string `json:"device"`
+	Harness     string `json:"harness"`
+	Backend     string `json:"backend,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	CWD         string `json:"cwd,omitempty"`
+	State       string `json:"state"`
+	Summary     string `json:"summary,omitempty"`
+	CanFollowUp bool   `json:"can_follow_up,omitempty"`
+}
+
+// PeerInboxItem is an unread peer message or watch trigger buffered on a node for hook injection.
+type PeerInboxItem struct {
+	ID            string `json:"id"`
+	From          string `json:"from,omitempty"`
+	TargetSession string `json:"target_session"`
+	Kind          string `json:"kind"` // watch | follow_up | note
+	Title         string `json:"title,omitempty"`
+	Body          string `json:"body"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// NodeWelcome is sent by lighthouse immediately after `hello` on `/v1/node/ws`.
+type NodeWelcome struct {
+	Device            string             `json:"device"`
+	Profile           string             `json:"profile"`
+	EffectiveTags     []string           `json:"effective_tags,omitempty"`
+	SkillManifestHash string             `json:"skill_manifest_hash,omitempty"`
+	SkillsChanged     bool               `json:"skills_changed,omitempty"`
+	Skills            []SkillBundle      `json:"skills,omitempty"`
+	CatalogHash       string             `json:"catalog_hash,omitempty"`
+	CatalogChanged    bool               `json:"catalog_changed,omitempty"`
+	Tools             []ToolCatalogEntry `json:"tools,omitempty"`
+	Peers             []PeerSummary      `json:"peers,omitempty"`
+}
+
+// NodeSkillsDelta pushes an updated skill bundle set over `/v1/node/ws`.
+type NodeSkillsDelta struct {
+	EffectiveTags     []string      `json:"effective_tags,omitempty"`
+	SkillManifestHash string        `json:"skill_manifest_hash"`
+	Skills            []SkillBundle `json:"skills"`
+}
+
+// NodeCatalogDelta pushes an updated dynamic tool catalog over `/v1/node/ws`.
+type NodeCatalogDelta struct {
+	EffectiveTags []string           `json:"effective_tags,omitempty"`
+	CatalogHash   string             `json:"catalog_hash"`
+	Tools         []ToolCatalogEntry `json:"tools"`
+}
+
+// NodePeersDelta pushes an updated live peer snapshot over `/v1/node/ws`.
+type NodePeersDelta struct {
+	Peers []PeerSummary `json:"peers"`
+}
+
 // NodeFrame is the multiplexed JSON envelope exchanged over `/v1/node/ws`.
 type NodeFrame struct {
-	Type      string          `json:"type"` // hello | snapshot | heartbeat | event | rpc_req | rpc_resp | ping | pong
-	Hello     *NodeHello      `json:"hello,omitempty"`
-	Snapshot  *NodeSnapshot   `json:"snapshot,omitempty"`
-	Heartbeat *NodeHeartbeat  `json:"heartbeat,omitempty"`
-	Event     *NodeEventPush  `json:"event,omitempty"`
-	RPCReq    *RPCRequest     `json:"rpc_req,omitempty"`
-	RPCResp   *RPCResponse    `json:"rpc_resp,omitempty"`
-	Raw       json.RawMessage `json:"raw,omitempty"`
+	Type         string            `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | ping | pong
+	Hello        *NodeHello        `json:"hello,omitempty"`
+	Welcome      *NodeWelcome      `json:"welcome,omitempty"`
+	Snapshot     *NodeSnapshot     `json:"snapshot,omitempty"`
+	Heartbeat    *NodeHeartbeat    `json:"heartbeat,omitempty"`
+	Event        *NodeEventPush    `json:"event,omitempty"`
+	RPCReq       *RPCRequest       `json:"rpc_req,omitempty"`
+	RPCResp      *RPCResponse      `json:"rpc_resp,omitempty"`
+	SkillsDelta  *NodeSkillsDelta  `json:"skills_delta,omitempty"`
+	CatalogDelta *NodeCatalogDelta `json:"catalog_delta,omitempty"`
+	PeersDelta   *NodePeersDelta   `json:"peers_delta,omitempty"`
+	PeerInbox    *PeerInboxItem    `json:"peer_inbox,omitempty"`
+	Raw          json.RawMessage   `json:"raw,omitempty"`
 }
 
 // NodeHello is sent immediately by `fleet node` when `/v1/node/ws` connects.
 type NodeHello struct {
-	Device         string            `json:"device"`
-	Version        string            `json:"version"`
-	Commit         string            `json:"commit,omitempty"`
-	WorkspaceDir   string            `json:"workspace_dir,omitempty"`
-	DefaultBackend string            `json:"default_backend,omitempty"`
-	Providers      []ProviderProfile `json:"providers"`
+	Device            string            `json:"device"`
+	Version           string            `json:"version"`
+	Commit            string            `json:"commit,omitempty"`
+	WorkspaceDir      string            `json:"workspace_dir,omitempty"`
+	DefaultBackend    string            `json:"default_backend,omitempty"`
+	Providers         []ProviderProfile `json:"providers"`
+	Harnesses         []string          `json:"harnesses,omitempty"`
+	LocalTagFilter    []string          `json:"local_tag_filter,omitempty"`
+	SkillManifestHash string            `json:"skill_manifest_hash,omitempty"`
+	CatalogHash       string            `json:"catalog_hash,omitempty"`
+	ProtocolCaps      []string          `json:"protocol_caps,omitempty"`
 }
 
 // SessionSnapshot is a full reconciled session state sent by `fleet node`.

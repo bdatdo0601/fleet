@@ -25,7 +25,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
-	"github.com/bdatdo0601/fleet/internal/skills"
 	"github.com/bdatdo0601/fleet/internal/system"
 	"github.com/bdatdo0601/fleet/internal/usage"
 	"github.com/bdatdo0601/fleet/internal/version"
@@ -230,25 +229,17 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 
 // ownerPhaseInput is passed on stdin from the root sync to `fleet sync-owner`.
 type ownerPhaseInput struct {
-	SyncedSkills []core.SyncedSkill `json:"synced_skills,omitempty"`
-	RestartNode  bool               `json:"restart_node,omitempty"`
-}
-
-func warnStaleMCPServers(cio *IO, prefix, binPath string) {
-	for _, s := range mcpinstall.FindStaleMCPServers(binPath) {
-		cio.printf("%s: %s\n", prefix, mcpinstall.FormatStaleWarning(s))
-	}
+	RestartNode bool `json:"restart_node,omitempty"`
 }
 
 // runOwnerPhase hands every task that touches the owner's home directory to `fleet sync-owner`,
 // which runs as the owner. Root never reads, writes, or executes anything the owner controls.
-func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, payload core.SyncResult, restartNode bool) {
+func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncResult, restartNode bool) {
 	if node.Owner == "" || node.Owner == "root" {
 		return
 	}
 	in, err := json.Marshal(ownerPhaseInput{
-		SyncedSkills: payload.SyncedSkills,
-		RestartNode:  restartNode,
+		RestartNode: restartNode,
 	})
 	if err != nil {
 		return
@@ -361,15 +352,6 @@ func cmdSyncOwner(args []string, cio *IO) error {
 		}
 		cio.printf("%s updated MCP/hook configs: %s\n", stamp, strings.Join(names, ", "))
 	}
-	dyn := make([]skills.Skill, 0, len(in.SyncedSkills))
-	for _, s := range in.SyncedSkills {
-		dyn = append(dyn, skills.Skill{Name: s.Name, Content: []byte(s.Content)})
-	}
-	if changed, err := mcpinstall.SyncDynamicSkills(owner, dyn); err != nil {
-		cio.printf("%s synced skills warning: %v\n", stamp, err)
-	} else if len(changed) > 0 {
-		cio.printf("%s synced %d vault skill update(s)\n", stamp, len(changed))
-	}
 	if hRep, hErr := memory.HarvestForOwner(owner, node.API); hErr != nil {
 		cio.printf("%s memory harvest warning: %v\n", stamp, hErr)
 	} else if hRep.Created+hRep.Updated > 0 {
@@ -386,7 +368,6 @@ func cmdSyncOwner(args []string, cio *IO) error {
 		})
 		_ = usage.ReportToLighthouse(node.API, items)
 	}
-	warnStaleMCPServers(cio, stamp+" warning", paths.InstalledBinaryPath())
 	runOwnerHealthCheck(cio, stamp, node, nodeJustRestarted, mcpSyncErr)
 	return nil
 }
@@ -704,7 +685,6 @@ func cmdStatus(args []string, cio *IO) error {
 			cio.printf("https:       https://%s/\n", syncRes.DNSDomain)
 		}
 	}
-	warnStaleMCPServers(cio, "mcp warning", "")
 	return nil
 }
 
@@ -765,19 +745,12 @@ func cmdMCPStatus(args []string, cio *IO) error {
 		return err
 	}
 	st := mcpinstall.Status("")
-	staleByHarness := map[string][]mcpinstall.StaleMCPServer{}
-	for _, s := range mcpinstall.FindStaleMCPServers("") {
-		staleByHarness[s.Harness] = append(staleByHarness[s.Harness], s)
-	}
 	for _, h := range paths.Harnesses {
 		val := "not configured"
 		if st[h] {
 			val = "configured"
 		}
 		cio.printf("%-14s %s\n", h+":", val)
-		for _, s := range staleByHarness[h] {
-			cio.printf("  warning: %s\n", mcpinstall.FormatStaleWarning(s))
-		}
 	}
 	nState := "NOT loaded"
 	if system.UserAgentLoaded(paths.NodeLabel) {
@@ -787,10 +760,9 @@ func cmdMCPStatus(args []string, cio *IO) error {
 	return nil
 }
 
-func cmdMCPServe(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("mcp serve", flag.ContinueOnError)
+func cmdMCPBridge(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("mcp bridge", flag.ContinueOnError)
 	harness := fs.String("harness", "", "harness name")
-	profile := fs.String("profile", "core", "MCP tool profile (core|personal)")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -799,11 +771,10 @@ func cmdMCPServe(args []string, cio *IO) error {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
 	if !paths.ValidHarness(*harness) {
-		return fmt.Errorf("usage: fleet mcp serve --harness claude|codex|antigravity [--profile core|personal]")
+		return fmt.Errorf("usage: fleet mcp bridge --harness claude|codex|antigravity")
 	}
-	_, err = mcp.ServeStdio(mcp.ServeOpts{
+	_, err = mcp.RunBridge(mcp.BridgeOpts{
 		Harness: *harness,
-		Profile: *profile,
 		Stdin:   cio.Stdin,
 		Stdout:  cio.Stdout,
 	})
@@ -812,7 +783,7 @@ func cmdMCPServe(args []string, cio *IO) error {
 
 func cmdMCP(args []string, cio *IO) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fleet mcp install|uninstall|status|serve")
+		return fmt.Errorf("usage: fleet mcp install|uninstall|status|bridge")
 	}
 	switch args[0] {
 	case "install":
@@ -821,8 +792,8 @@ func cmdMCP(args []string, cio *IO) error {
 		return cmdMCPUninstall(args[1:], cio)
 	case "status":
 		return cmdMCPStatus(args[1:], cio)
-	case "serve":
-		return cmdMCPServe(args[1:], cio)
+	case "bridge":
+		return cmdMCPBridge(args[1:], cio)
 	default:
 		return fmt.Errorf("unknown mcp subcommand %q", args[0])
 	}

@@ -25,6 +25,7 @@ Commands:
   revoke          (admin) revoke a device
   set             (admin) change a device's group (re-signs its cert)
   set-profile     (admin) change a device's trust profile (personal|work)
+  set-tags        (admin) manage a device's node tags for MCP/skill targeting
   sync            (root, launchd) pull config/certs/revocations and signed binary updates
   sync-owner      (internal) owner half of sync, run by root sync as the machine owner
   release         create the release signing key (keygen) or sign a CI build (sign)
@@ -72,6 +73,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"revoke":         cmdRevoke,
 		"set":            cmdSet,
 		"set-profile":    cmdSetProfile,
+		"set-tags":       cmdSetTags,
 		"sync":           cmdSync,
 		"sync-owner":     cmdSyncOwner,
 		"release":        cmdRelease,

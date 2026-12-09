@@ -84,6 +84,7 @@ const (
 
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
+	ExposureTagged          = "tagged"
 
 	DefaultEventsWaitingDwellMins     = 2
 	DefaultEventsCooldownMins         = 30
@@ -188,6 +189,9 @@ type MCPServerConfig struct {
 	OAuth                *MCPOAuthConfig   `json:"oauth,omitempty"`
 	Enabled              bool              `json:"enabled"`
 	Exposure             string            `json:"exposure,omitempty"`
+	FleetTags            []string          `json:"fleet_tags,omitempty"`
+	RequirePersonal      *bool             `json:"require_personal,omitempty"`
+	FleetRepos           []string          `json:"fleet_repos,omitempty"`
 	LoadMode             string            `json:"load_mode,omitempty"`
 	ApprovalPolicy       string            `json:"approval_policy,omitempty"`
 	RequireApprovalTools []string          `json:"require_approval_tools,omitempty"`
@@ -588,21 +592,25 @@ var legacyAliasUpgrades = map[string]string{
 	"openai/gpt-5-nano":           DefaultFastModel,
 }
 
-// NormalizeExposure normalizes an assistant capability exposure scope ("assistant_only" or "personal_devices").
+// NormalizeExposure normalizes an assistant capability exposure scope ("assistant_only", "personal_devices", or "tagged").
 func NormalizeExposure(raw string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), ExposurePersonalDevices) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ExposurePersonalDevices:
 		return ExposurePersonalDevices
+	case ExposureTagged:
+		return ExposureTagged
+	default:
+		return ExposureAssistantOnly
 	}
-	return ExposureAssistantOnly
 }
 
 // ValidateExposure validates an optional exposure setting.
 func ValidateExposure(raw, label string) error {
 	clean := strings.ToLower(strings.TrimSpace(raw))
-	if clean == "" || clean == ExposureAssistantOnly || clean == ExposurePersonalDevices {
+	if clean == "" || clean == ExposureAssistantOnly || clean == ExposurePersonalDevices || clean == ExposureTagged {
 		return nil
 	}
-	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices), http.StatusBadRequest)
+	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s, %s, or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices, ExposureTagged), http.StatusBadRequest)
 }
 
 var validAgentNotifyStates = []string{
@@ -1984,11 +1992,34 @@ func NormalizeMCPLoadMode(raw string) string {
 }
 
 // NormalizeMCPServerConfig cleans fields and defaults transport on an MCPServerConfig.
+func normalizeRepoHints(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	var out []string
+	for _, r := range raw {
+		clean := strings.ToLower(strings.TrimSpace(r))
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// NormalizeMCPServerConfig normalizes transport, exposure, tags, and OAuth defaults on MCPServerConfig.
 func NormalizeMCPServerConfig(srv MCPServerConfig) MCPServerConfig {
 	srv.Name = strings.ToLower(strings.TrimSpace(srv.Name))
 	srv.Command = strings.TrimSpace(srv.Command)
 	srv.URL = strings.TrimSpace(srv.URL)
 	srv.Exposure = NormalizeExposure(srv.Exposure)
+	if normTags, err := registry.NormalizeDeviceTags(srv.FleetTags); err == nil {
+		srv.FleetTags = normTags
+	}
+	srv.FleetRepos = normalizeRepoHints(srv.FleetRepos)
 	srv.LoadMode = strings.ToLower(strings.TrimSpace(srv.LoadMode))
 	if srv.LoadMode == "" {
 		srv.LoadMode = MCPLoadModeDefault
@@ -2240,6 +2271,14 @@ func ValidateMCPServerConfig(srv MCPServerConfig, selfSetup bool) error {
 	}
 	if err := ValidateExposure(srv.Exposure, fmt.Sprintf("MCP %q", srv.Name)); err != nil {
 		return err
+	}
+	if len(srv.FleetTags) > 0 {
+		if _, err := registry.NormalizeDeviceTags(srv.FleetTags); err != nil {
+			return newErr(fmt.Sprintf("MCP %q fleet_tags: %v", srv.Name, err), http.StatusBadRequest)
+		}
+	}
+	if srv.Exposure == ExposureTagged && len(srv.FleetTags) == 0 {
+		return newErr(fmt.Sprintf("MCP %q with exposure=%q requires at least one fleet_tags entry", srv.Name, ExposureTagged), http.StatusBadRequest)
 	}
 	return validateMCPOAuthConfig(srv, selfSetup)
 }

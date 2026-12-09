@@ -7,9 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/bdatdo0601/fleet/internal/skills"
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
 func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
@@ -65,22 +64,42 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 		filepath.Join(home, ".gemini", "config", "skills"),
 	} {
 		for _, skillName := range []string{"fleet-agents", "fleet-memory", "fleet-slack"} {
-			if _, err := os.Stat(filepath.Join(skillDir, skillName, "SKILL.md")); err != nil {
+			p := filepath.Join(skillDir, skillName)
+			info, err := os.Lstat(p)
+			if err != nil {
 				t.Fatalf("missing installed skill %s/%s: %v", skillDir, skillName, err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("expected symlink at %s, got mode %v", p, info.Mode())
+			}
+			target, err := os.Readlink(p)
+			if err != nil || target != filepath.Join(paths.CanonicalSkillsDir(home), skillName) {
+				t.Fatalf("unexpected symlink target for %s: %q err=%v", p, target, err)
+			}
+			if _, err := os.Stat(filepath.Join(p, "SKILL.md")); err != nil {
+				t.Fatalf("missing SKILL.md via symlink %s: %v", p, err)
 			}
 		}
 	}
 
-	// Verify legacy fleet MCP entries were removed while preserving other servers.
+	// Verify Fleet MCP bridge entries were written while preserving other servers.
 	clInstallData, _ := loadJSON(filepath.Join(home, ".claude.json"))
 	clMCP := subMap(clInstallData, "mcpServers", false)
-	if clMCP["fleet"] != nil || clMCP["other"] == nil {
+	clFleet, _ := clMCP["fleet"].(map[string]any)
+	if clFleet == nil || clFleet["command"] != "/opt/homebrew/bin/fleet" || clMCP["other"] == nil {
 		t.Fatalf("unexpected claude mcpServers after install: %+v", clMCP)
+	}
+	if clArgs, _ := clFleet["args"].([]any); len(clArgs) != 4 || clArgs[0] != "mcp" || clArgs[1] != "bridge" || clArgs[2] != "--harness" || clArgs[3] != "claude" {
+		t.Fatalf("unexpected claude fleet MCP args: %+v", clFleet["args"])
 	}
 	agyMCPData, _ := loadJSON(filepath.Join(home, ".gemini", "config", "mcp_config.json"))
 	agyMCP := subMap(agyMCPData, "mcpServers", false)
-	if agyMCP["fleet"] != nil || agyMCP["other"] == nil {
+	agyFleet, _ := agyMCP["fleet"].(map[string]any)
+	if agyFleet == nil || agyFleet["command"] != "/opt/homebrew/bin/fleet" || agyMCP["other"] == nil {
 		t.Fatalf("unexpected antigravity mcp_config.json after install: %+v", agyMCP)
+	}
+	if agyArgs, _ := agyFleet["args"].([]any); len(agyArgs) != 4 || agyArgs[0] != "mcp" || agyArgs[1] != "bridge" || agyArgs[2] != "--harness" || agyArgs[3] != "antigravity" {
+		t.Fatalf("unexpected antigravity fleet MCP args: %+v", agyFleet["args"])
 	}
 
 	// Verify legacy Antigravity fleet sidecar was removed while preserving other config keys.
@@ -133,7 +152,9 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 	cxTOMLBytes, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
 	cxTOML := string(cxTOMLBytes)
 	if !strings.Contains(cxTOML, "hooks = true") || !strings.Contains(cxTOML, "js_repl = false") ||
-		!strings.Contains(cxTOML, `trusted_hash = "sha256:abc"`) || strings.Contains(cxTOML, "[mcp_servers.fleet]") {
+		!strings.Contains(cxTOML, `trusted_hash = "sha256:abc"`) ||
+		!strings.Contains(cxTOML, "[mcp_servers.fleet]") ||
+		!strings.Contains(cxTOML, `args = ["mcp", "bridge", "--harness", "codex"]`) {
 		t.Fatalf("unexpected codex config.toml:\n%s", cxTOML)
 	}
 
@@ -149,8 +170,9 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 		filepath.Join(home, ".claude", "skills", "fleet-agents"),
 		filepath.Join(home, ".codex", "skills", "fleet-memory"),
 		filepath.Join(home, ".gemini", "config", "skills", "fleet-slack"),
+		filepath.Join(paths.CanonicalSkillsDir(home), "fleet-agents"),
 	} {
-		if _, err := os.Stat(skillDir); !os.IsNotExist(err) {
+		if _, err := os.Lstat(skillDir); !os.IsNotExist(err) {
 			t.Fatalf("expected skill dir %s removed on uninstall, err=%v", skillDir, err)
 		}
 	}
@@ -175,8 +197,9 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 	clData, _ := os.ReadFile(filepath.Join(home, ".claude.json"))
 	var clParsed map[string]any
 	_ = json.Unmarshal(clData, &clParsed)
-	if _, ok := clParsed["mcpServers"].(map[string]any)["other"]; !ok {
-		t.Fatalf("other MCP server was deleted")
+	clAfterMCP := clParsed["mcpServers"].(map[string]any)
+	if clAfterMCP["fleet"] != nil || clAfterMCP["other"] == nil {
+		t.Fatalf("unexpected claude mcpServers after uninstall: %+v", clAfterMCP)
 	}
 	cxAfterTOML, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
 	if strings.Contains(string(cxAfterTOML), "[mcp_servers.fleet]") || !strings.Contains(string(cxAfterTOML), `trusted_hash = "sha256:abc"`) {
@@ -199,122 +222,6 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 	clSetRefuse, _ := loadJSON(filepath.Join(home, ".claude", "settings.json"))
 	if clSetRefuse["crossSessionInbound"] != "refuse" {
 		t.Fatalf("expected explicit crossSessionInbound=refuse preserved, got %v", clSetRefuse["crossSessionInbound"])
-	}
-}
-
-func TestParsePSMCPServers(t *testing.T) {
-	loc := time.FixedZone("EST", -5*3600)
-	binMod := time.Date(2026, 11, 24, 15, 50, 0, 0, loc)
-	psOutput := strings.Join([]string{
-		"58623 Mon Nov 23 15:13:46 2026 /opt/homebrew/Python -m fleetctl mcp serve --harness antigravity",
-		"60001 Tue Nov 24 14:00:00 2026 /opt/homebrew/bin/fleet mcp serve --harness claude",
-		"60002 Tue Nov 24 16:00:00 2026 /opt/homebrew/bin/fleet mcp serve --harness codex",
-		"60003 Tue Nov  3 09:05:00 2026 /usr/local/libexec/fleet/fleet.prev mcp serve --harness=antigravity",
-		"60004 Tue Nov 24 10:00:00 2026 /usr/local/bin/other-tool mcp serve --harness antigravity",
-		"60005 Tue Nov 24 10:00:00 2026 /opt/homebrew/bin/fleet mcp serve --harness claude",
-	}, "\n")
-
-	got := parsePSMCPServers(psOutput, binMod, 60005, loc)
-	if len(got) != 3 {
-		t.Fatalf("expected 3 stale servers, got %d: %+v", len(got), got)
-	}
-	if got[0].Harness != "antigravity" || got[0].PID != 58623 || !got[0].Legacy {
-		t.Fatalf("unexpected entry 0: %+v", got[0])
-	}
-	if got[1].Harness != "antigravity" || got[1].PID != 60003 || got[1].Legacy {
-		t.Fatalf("unexpected entry 1: %+v", got[1])
-	}
-	if got[2].Harness != "claude" || got[2].PID != 60001 || got[2].Legacy {
-		t.Fatalf("unexpected entry 2: %+v", got[2])
-	}
-	if w := FormatStaleWarning(got[0]); !strings.Contains(w, "pid 58623") || !strings.Contains(w, "legacy Python fleetctl") || !strings.Contains(w, "antigravity") {
-		t.Fatalf("unexpected warning string: %q", w)
-	}
-}
-
-func TestSyncDynamicSkillsWritesAndPrunes(t *testing.T) {
-	home := t.TempDir()
-	// Install baseline skills first.
-	if _, err := Install(InstallOpts{Home: home, BinPath: "/opt/homebrew/bin/fleet"}); err != nil {
-		t.Fatal(err)
-	}
-	changed, err := syncDynamicSkillsInHome(home, nil, nil, []skills.Skill{
-		{Name: "daily-brief", Content: []byte("---\nname: daily-brief\n---\nHello\n")},
-		{Name: "fleet-agents", Content: []byte("should not overwrite builtin")},
-	})
-	if err != nil || len(changed) == 0 {
-		t.Fatalf("syncDynamicSkillsInHome failed: changed=%v err=%v", changed, err)
-	}
-	for _, p := range []string{
-		filepath.Join(home, ".claude", "skills", "daily-brief", "SKILL.md"),
-		filepath.Join(home, ".codex", "skills", "daily-brief", "SKILL.md"),
-		filepath.Join(home, ".gemini", "config", "skills", "daily-brief", "SKILL.md"),
-	} {
-		if b, rErr := os.ReadFile(p); rErr != nil || !strings.Contains(string(b), "Hello") {
-			t.Fatalf("expected synced skill at %s, got %q (%v)", p, string(b), rErr)
-		}
-	}
-	// Built-in fleet-agents skill must not be overwritten.
-	if b, _ := os.ReadFile(filepath.Join(home, ".claude", "skills", "fleet-agents", "SKILL.md")); strings.Contains(string(b), "should not overwrite") {
-		t.Fatalf("builtin fleet-agents skill was overwritten")
-	}
-
-	// Removing daily-brief from dynamic list prunes it cleanly.
-	if _, err := syncDynamicSkillsInHome(home, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "daily-brief")); !os.IsNotExist(err) {
-		t.Fatalf("expected pruned daily-brief skill dir, err=%v", err)
-	}
-}
-
-func TestSyncDynamicSkillsRejectsTraversalAndDotEntries(t *testing.T) {
-	home := t.TempDir()
-	claudeSkills := filepath.Join(home, ".claude", "skills")
-	outsideSentinel := filepath.Join(home, ".claude", "keep-me")
-	if err := os.MkdirAll(claudeSkills, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(outsideSentinel, []byte("intact"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Poison .fleet-synced-skills.json with ".", "..", "../keep-me", and an absolute path.
-	poisonManifest := `["..", ".", "../keep-me", "` + outsideSentinel + `", "good-skill"]`
-	if err := os.WriteFile(filepath.Join(claudeSkills, dynamicSkillManifest), []byte(poisonManifest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(claudeSkills, "good-skill"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	changed, err := syncDynamicSkillsInHome(home, nil, nil, []skills.Skill{
-		{Name: ".", Content: []byte("bad")},
-		{Name: "..", Content: []byte("bad")},
-		{Name: "../escape", Content: []byte("bad")},
-		{Name: "a..b", Content: []byte("bad")},
-		{Name: "BadUpper", Content: []byte("bad")},
-		{Name: "valid-skill", Content: []byte("good")},
-	})
-	if err != nil {
-		t.Fatalf("syncDynamicSkillsInHome failed: %v", err)
-	}
-	if len(changed) == 0 {
-		t.Fatal("expected valid-skill written and good-skill pruned")
-	}
-	if b, err := os.ReadFile(outsideSentinel); err != nil || string(b) != "intact" {
-		t.Fatalf("outside sentinel was modified or deleted: %q err=%v", string(b), err)
-	}
-	if _, err := os.Stat(claudeSkills); err != nil {
-		t.Fatalf("skills base dir was deleted: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(claudeSkills, "good-skill")); !os.IsNotExist(err) {
-		t.Fatalf("expected valid old skill pruned, err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(claudeSkills, "valid-skill", "SKILL.md")); err != nil {
-		t.Fatalf("expected valid-skill installed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(home, ".claude", "escape")); !os.IsNotExist(err) {
-		t.Fatalf("traversal skill must not be written")
 	}
 }
 

@@ -25,11 +25,15 @@ func registerPersonalRoutes(
 	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/personal/mcp/tools", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(eng, c); err != nil {
-			return err
+	mux.HandleFunc("GET /v1/fleet/mcp/tools", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		if eng == nil {
+			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
 		}
-		list := eng.ListPersonalMCPTools(r.Context())
+		var tags []string
+		if c != nil {
+			tags = c.Tags
+		}
+		list := eng.ListFleetMCPTools(r.Context(), tags, core.IsPersonalDevice(c))
 		type toolDTO struct {
 			FullName        string         `json:"full_name"`
 			ServerName      string         `json:"server_name"`
@@ -53,9 +57,9 @@ func registerPersonalRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/personal/mcp/call", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(eng, c); err != nil {
-			return err
+	mux.HandleFunc("POST /v1/fleet/mcp/call", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		if eng == nil {
+			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
 		}
 		var req struct {
 			Tool      string         `json:"tool"`
@@ -69,7 +73,13 @@ func registerPersonalRoutes(
 		if fullName == "" {
 			return &core.FleetError{Msg: "tool name is required", Status: http.StatusBadRequest}
 		}
-		res, err := eng.CallPersonalMCPTool(r.Context(), c.Name, fullName, req.Arguments)
+		callerName := ""
+		var tags []string
+		if c != nil {
+			callerName = c.Name
+			tags = c.Tags
+		}
+		res, err := eng.CallFleetMCPTool(r.Context(), callerName, tags, core.IsPersonalDevice(c), fullName, req.Arguments)
 		if err != nil {
 			return err
 		}

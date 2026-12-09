@@ -13,7 +13,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
-	"github.com/bdatdo0601/fleet/internal/mcpinstall"
 	"github.com/bdatdo0601/fleet/internal/node"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -30,14 +29,13 @@ type deviceHealthOpts struct {
 }
 
 type deviceHealthDeps struct {
-	PlistExists         func(string) bool
-	UserAgentLoaded     func(string) bool
-	StartUserAgent      func(string) error
-	ProbeSocket         func(string) (bool, error)
-	FindStaleMCPServers func(string) []mcpinstall.StaleMCPServer
-	ProbeProviders      func() []agents.ProviderProfile
-	FindAgentAPIBinary  func() string
-	Sleep               func(time.Duration)
+	PlistExists        func(string) bool
+	UserAgentLoaded    func(string) bool
+	StartUserAgent     func(string) error
+	ProbeSocket        func(string) (bool, error)
+	ProbeProviders     func() []agents.ProviderProfile
+	FindAgentAPIBinary func() string
+	Sleep              func(time.Duration)
 }
 
 func defaultDeviceHealthDeps() deviceHealthDeps {
@@ -46,13 +44,12 @@ func defaultDeviceHealthDeps() deviceHealthDeps {
 			_, err := os.Stat(system.LaunchAgentPath(label))
 			return err == nil
 		},
-		UserAgentLoaded:     system.UserAgentLoaded,
-		StartUserAgent:      system.StartUserAgent,
-		ProbeSocket:         probeNodeSocketStatus,
-		FindStaleMCPServers: mcpinstall.FindStaleMCPServers,
-		ProbeProviders:      node.ProbeLocalProviders,
-		FindAgentAPIBinary:  node.FindAgentAPIBinary,
-		Sleep:               time.Sleep,
+		UserAgentLoaded:    system.UserAgentLoaded,
+		StartUserAgent:     system.StartUserAgent,
+		ProbeSocket:        probeNodeSocketStatus,
+		ProbeProviders:     node.ProbeLocalProviders,
+		FindAgentAPIBinary: node.FindAgentAPIBinary,
+		Sleep:              time.Sleep,
 	}
 }
 
@@ -287,18 +284,6 @@ func checkLocalDeviceHealth(opts deviceHealthOpts, deps deviceHealthDeps) agents
 			Severity: "error",
 			Feature:  "hooks",
 			Summary:  fmt.Sprintf("failed to sync MCP/hook configs: %v", opts.MCPConfigErr),
-		})
-	}
-	if stale := deps.FindStaleMCPServers(opts.BinPath); len(stale) > 0 {
-		parts := make([]string, 0, len(stale))
-		for _, s := range stale {
-			parts = append(parts, fmt.Sprintf("%s (pid %d)", s.Harness, s.PID))
-		}
-		issues = append(issues, agents.HealthIssue{
-			Code:     "stale_mcp_server",
-			Severity: "warn",
-			Feature:  "mcp",
-			Summary:  fmt.Sprintf("stale MCP server(s) running older binary: %s", strings.Join(parts, ", ")),
 		})
 	}
 	issues = append(issues, checkProviderIssues(deps)...)

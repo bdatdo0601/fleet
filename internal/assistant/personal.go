@@ -11,14 +11,73 @@ import (
 	"strings"
 )
 
-// ListPersonalMCPTools returns external MCP tools whose server explicitly opts into personal_devices exposure.
-func (e *Engine) ListPersonalMCPTools(ctx context.Context) []ExternalTool {
+func mcpRequirePersonal(srv MCPServerConfig) bool {
+	return srv.RequirePersonal == nil || *srv.RequirePersonal
+}
+
+func hasAnyTag(nodeTags, wantTags []string) bool {
+	for _, want := range wantTags {
+		cleanWant := strings.ToLower(strings.TrimSpace(want))
+		if cleanWant == "" {
+			continue
+		}
+		for _, have := range nodeTags {
+			if strings.EqualFold(strings.TrimSpace(have), cleanWant) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MCPExposedToNode reports whether srv is accessible to a node with effectiveTags and personal profile flag.
+func MCPExposedToNode(srv MCPServerConfig, effectiveTags []string, isPersonal bool) bool {
+	if !srv.Enabled {
+		return false
+	}
+	switch NormalizeExposure(srv.Exposure) {
+	case ExposurePersonalDevices:
+		return isPersonal
+	case ExposureTagged:
+		if mcpRequirePersonal(srv) && !isPersonal {
+			return false
+		}
+		return hasAnyTag(effectiveTags, srv.FleetTags)
+	default:
+		return false
+	}
+}
+
+// ExposedMCPServerNames returns the set of enabled MCP server names exposed to the node.
+func (e *Engine) ExposedMCPServerNames(effectiveTags []string, isPersonal bool) map[string]bool {
+	out := make(map[string]bool)
+	if e == nil {
+		return out
+	}
+	for _, srv := range e.Config().MCPServers {
+		if MCPExposedToNode(srv, effectiveTags, isPersonal) {
+			out[strings.ToLower(srv.Name)] = true
+		}
+	}
+	return out
+}
+
+// PersonalVaultExposed reports whether at least one Obsidian vault is exposed to personal devices.
+func (e *Engine) PersonalVaultExposed(isPersonal bool) bool {
+	if e == nil || !isPersonal {
+		return false
+	}
+	return len(e.exposedVaultNames()) > 0
+}
+
+// ListFleetMCPTools returns external MCP tools exposed to a node with effectiveTags and isPersonal.
+func (e *Engine) ListFleetMCPTools(ctx context.Context, effectiveTags []string, isPersonal bool) []ExternalTool {
 	if e == nil || e.mcp == nil {
 		return nil
 	}
 	var allowedNames []string
 	for _, srv := range e.Config().MCPServers {
-		if srv.Enabled && NormalizeExposure(srv.Exposure) == ExposurePersonalDevices {
+		if MCPExposedToNode(srv, effectiveTags, isPersonal) {
 			allowedNames = append(allowedNames, strings.ToLower(srv.Name))
 		}
 	}
@@ -28,24 +87,24 @@ func (e *Engine) ListPersonalMCPTools(ctx context.Context) []ExternalTool {
 	return e.mcp.ListToolsForServers(ctx, allowedNames)
 }
 
-// CallPersonalMCPTool invokes an external MCP tool exposed to personal devices, enforcing exposure and HITL approvals in #general.
-func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName string, args map[string]any) (any, error) {
+// CallFleetMCPTool invokes an external MCP tool exposed to a node, enforcing profile ceiling, tags, and HITL approvals in #general.
+func (e *Engine) CallFleetMCPTool(ctx context.Context, callerDevice string, effectiveTags []string, isPersonal bool, fullName string, args map[string]any) (any, error) {
 	if e == nil || e.mcp == nil {
 		return nil, newErr("MCP manager unavailable", http.StatusServiceUnavailable)
 	}
 	ext, ok := e.mcp.FindTool(ctx, fullName)
 	if !ok {
-		return nil, newErr(fmt.Sprintf("personal MCP tool %q not found", fullName), http.StatusNotFound)
+		return nil, newErr(fmt.Sprintf("fleet MCP tool %q not found", fullName), http.StatusNotFound)
 	}
 	srv, err := e.findMCPServer(ext.ServerName)
 	if err != nil {
 		return nil, err
 	}
-	if NormalizeExposure(srv.Exposure) != ExposurePersonalDevices {
-		return nil, newErr(fmt.Sprintf("MCP server %q is restricted to assistant_only", srv.Name), http.StatusForbidden)
-	}
 	if !srv.Enabled {
 		return nil, newErr(fmt.Sprintf("MCP server %q is disabled", srv.Name), http.StatusForbidden)
+	}
+	if !MCPExposedToNode(srv, effectiveTags, isPersonal) {
+		return nil, newErr(fmt.Sprintf("MCP server %q is not exposed to this node (exposure=%s)", srv.Name, NormalizeExposure(srv.Exposure)), http.StatusForbidden)
 	}
 	rawArgsBytes, _ := json.Marshal(cmp.Or[any](args, map[string]any{}))
 	rawArgs := string(rawArgsBytes)
@@ -60,7 +119,7 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 		RiskLevel:  "personal_mcp",
 		ArgsJSON:   rawArgs,
 	}, false, "personal") {
-		return e.queuePersonalApproval(ctx, ext.FullName, ext.ServerName, "personal_mcp", fmt.Sprintf("[%s] Execute personal MCP tool %s", cmp.Or(callerDevice, "personal"), ext.FullName), rawArgs)
+		return e.queuePersonalApproval(ctx, ext.FullName, ext.ServerName, "personal_mcp", fmt.Sprintf("[%s] Execute fleet MCP tool %s", cmp.Or(callerDevice, "node"), ext.FullName), rawArgs)
 	}
 	res, callErr := e.callExternalMCPWithElicitation(ctx, ext.FullName, args, cfg.AutoApprove)
 	if callErr != nil {
@@ -79,7 +138,7 @@ func (e *Engine) CallPersonalMCPTool(ctx context.Context, callerDevice, fullName
 					return e.callExternalMCPWithElicitation(ctx, ext.FullName, args, true)
 				}
 			}
-			return e.queuePersonalApproval(ctx, aprReq.ToolName, aprReq.ServerName, aprReq.RiskLevel, fmt.Sprintf("[%s] %s", cmp.Or(callerDevice, "personal"), aprReq.Summary), aprReq.ArgsJSON)
+			return e.queuePersonalApproval(ctx, aprReq.ToolName, aprReq.ServerName, aprReq.RiskLevel, fmt.Sprintf("[%s] %s", cmp.Or(callerDevice, "node"), aprReq.Summary), aprReq.ArgsJSON)
 		}
 		return nil, callErr
 	}

@@ -37,7 +37,7 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	f, eng, _, srv, tmp := setupTestAssistantServer(t)
+	f, eng, bridge, srv, tmp := setupTestAssistantServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
 	// Start assistant worker for this test.
@@ -71,8 +71,8 @@ func TestAssistantRoutesSecurityAndFlow(t *testing.T) {
 	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/skills/daily-check", http.MethodPut, `{"content":"---\nname: daily-check\ndescription: Check waiting agents\nsync_to_fleet: true\n---\nRun check.\n"}`, nil, ""); st != http.StatusOK {
 		t.Fatalf("PUT skill expected 200, got %d", st)
 	}
-	if syncRes, sErr := f.Sync(office, "test", "", ""); sErr != nil || len(syncRes.SyncedSkills) != 1 || syncRes.SyncedSkills[0].Name != "daily-check" {
-		t.Fatalf("expected SyncResult.SyncedSkills to include daily-check, got %+v (err=%v)", syncRes.SyncedSkills, sErr)
+	if bundle, bErr := bridge.NodeBundle(t.Context(), nil, true); bErr != nil || len(bundle.Skills) != 1 || bundle.Skills[0].Name != "daily-check" || bundle.Skills[0].Delivery != "disk" {
+		t.Fatalf("expected NodeBundle to include daily-check with disk delivery, got %+v (err=%v)", bundle.Skills, bErr)
 	}
 
 	// Admin can search and install multi-file skill bundles via registry HTTP routes.
