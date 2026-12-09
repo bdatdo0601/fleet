@@ -44,6 +44,7 @@
     createSettingsFormState,
     type DoctorCheckResult,
     type DoctorReport,
+    formatMCPExposureBadge,
     formatMCPStatusDetail,
     type MCPServerConfig,
     type MCPServerStatus,
@@ -1038,16 +1039,17 @@
                   {@const st: Partial<MCPServerStatus> = mcpStatusByName.get(srv.name) || {}}
                   {@const oauthOn = Boolean(srv.oauth?.enabled)}
                   {@const { loadMode, detail } = formatMCPStatusDetail(srv, st)}
+                  {@const expBadge = formatMCPExposureBadge(srv)}
                   {@const popupUrl = mcpPopupUrls[srv.name] || ""}
                   <div class="gen-native-card">
                     <div class="gen-mini-row">
                       <strong>{srv.name}</strong>
                       <Badge text={srv.transport || "stdio"} variant="neutral" />
                       <Badge text={loadMode} variant={loadMode === "on_demand" ? "info" : "neutral"} />
-                      <Badge
-                        text={srv.exposure === "personal_devices" ? "personal_devices" : "assistant_only"}
-                        variant={srv.exposure === "personal_devices" ? "ok" : "neutral"}
-                      />
+                      <Badge text={expBadge.text} variant={expBadge.variant} />
+                      {#each srv.fleet_repos || [] as repo (repo)}
+                        <Badge text={`repo:${repo}`} variant="info" />
+                      {/each}
                       {#if oauthOn}
                         <Badge
                           text={st.oauth_authorized ? "OAuth: Authorized" : "OAuth: Not connected"}
@@ -1106,7 +1108,10 @@
             <details class="details-box m-0" bind:open={mcpDetailsOpen}>
               <summary>Edit MCP Servers JSON ({(cfg.mcp_servers || []).length})</summary>
               <div class="mt-2">
-                <Field label="External stdio / HTTP MCP Servers (JSON)">
+                <Field
+                  label="External stdio / HTTP MCP Servers (JSON)"
+                  hint='Use exposure: "tagged" with fleet_tags (e.g. ["laptop"]), optional require_personal: false, and fleet_repos.'
+                >
                   {#snippet children(id)}
                     <textarea
                       bind:this={mcpTextareaEl}
