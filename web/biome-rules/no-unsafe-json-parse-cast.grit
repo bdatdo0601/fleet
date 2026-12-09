@@ -1,0 +1,11 @@
+language js
+
+or {
+  `JSON.parse($arg) as $type` as $expr,
+  `JSON.parse($arg, $_) as $type` as $expr
+} where {
+  register_diagnostic(
+    span=$expr,
+    message="Do not cast JSON.parse results. Use parseJsonValue, parseJsonObject, or parseJsonArray from src/lib/decode.ts instead."
+  )
+}

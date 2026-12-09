@@ -44,11 +44,11 @@ fi
 : >"$TMPDIR_HOOK/go_clean"
 : >"$TMPDIR_HOOK/go_partial"
 : >"$TMPDIR_HOOK/go_mod_pkgs_raw"
-: >"$TMPDIR_HOOK/web_js"
 : >"$TMPDIR_HOOK/shell_files"
 
 has_unstaged_go=0
-run_web_test=0
+run_web_checks=0
+run_web_build=0
 
 while IFS= read -r f; do
 	[ -n "$f" ] || continue
@@ -60,9 +60,6 @@ while IFS= read -r f; do
 			printf '%s\n' "$f" >>"$TMPDIR_HOOK/go_partial"
 			has_unstaged_go=1
 		fi
-		;;
-	internal/server/web/*.js)
-		printf '%s\n' "$f" >>"$TMPDIR_HOOK/web_js"
 		;;
 	shell/gauth.zsh | bin/ssh-harden | .githooks/* | specs/tla/run.sh | specs/tla/run-per-property.sh)
 		printf '%s\n' "$f" >>"$TMPDIR_HOOK/shell_files"
@@ -90,6 +87,11 @@ while IFS= read -r f; do
 		fi
 		;;
 	*.go)
+		case "$f" in
+		internal/server/*.go)
+			run_web_build=1
+			;;
+		esac
 		dir=$(dirname -- "$f")
 		if has_go_files "$dir"; then
 			mod_root=$(find_go_mod_root "$dir")
@@ -106,11 +108,18 @@ while IFS= read -r f; do
 			has_unstaged_go=1
 		fi
 		;;
-	internal/server/web/* | internal/server/web_test.mjs)
-		run_web_test=1
+	web/*)
+		run_web_checks=1
+		run_web_build=1
 		;;
 	esac
 done <"$TMPDIR_HOOK/staged_all"
+
+if [ "$run_web_build" = "1" ] && [ -f web/package.json ]; then
+	require_tool node "install Node 22"
+	require_tool npm "install Node 22 (npm)"
+	run_without_git_env make web-build
+fi
 
 if [ -s "$TMPDIR_HOOK/go_clean" ] || [ -s "$TMPDIR_HOOK/go_partial" ]; then
 	require_tool golangci-lint "brew install golangci-lint"
@@ -185,18 +194,10 @@ if [ -s "$TMPDIR_HOOK/go_mod_pkgs_raw" ]; then
 	done <"$TMPDIR_HOOK/go_mods"
 fi
 
-if [ -s "$TMPDIR_HOOK/web_js" ] || [ "$run_web_test" = "1" ]; then
+if [ "$run_web_checks" = "1" ] && [ -f web/package.json ]; then
 	require_tool node "install Node 22"
-fi
-
-if [ -s "$TMPDIR_HOOK/web_js" ]; then
-	while IFS= read -r f; do
-		run_without_git_env node --check "$f"
-	done <"$TMPDIR_HOOK/web_js"
-fi
-
-if [ "$run_web_test" = "1" ] && [ -f internal/server/web_test.mjs ]; then
-	run_without_git_env node --test internal/server/web_test.mjs
+	require_tool npm "install Node 22 (npm)"
+	run_without_git_env make web-lint web-test
 fi
 
 if [ -s "$TMPDIR_HOOK/shell_files" ]; then

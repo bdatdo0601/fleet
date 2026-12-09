@@ -1,0 +1,121 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript"],
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "style": "off",
+    "restriction": "off",
+    "nursery": "off"
+  },
+  "extends": [
+    "./node_modules/@interfere/landmines/configs/recommended.json",
+    "./node_modules/@interfere/landmines/configs/restriction.json"
+  ],
+  "jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
+  "ignorePatterns": ["node_modules/**", "tools/**", "public/**", "svelte.config.js"],
+  "rules": {
+    "oxc/no-accumulating-spread": "error",
+    "eslint/no-useless-assignment": "error",
+    "landmines/no-explicit-return-types": "error",
+    "anti-slop/no-array-filter-map": "error",
+    "anti-slop/no-chained-type-assertions": "error",
+    "anti-slop/no-object-parameters": "error",
+    "anti-slop/no-reduce-accumulator-copy": "error",
+    "anti-slop/no-reflect-apply": "error",
+    "anti-slop/no-reflect-get": "error",
+    "anti-slop/no-unknown-type-aliases": "error",
+    "anti-slop/no-widen-then-assert": "error",
+    "anti-slop/require-readable-spacing": "error",
+    "anti-slop/no-module-mocking": ["error", { "allowSpyMode": true }],
+    "anti-slop/no-conditional-empty-object-spread": "error",
+    "anti-slop/no-known-value-widening": "error",
+    "anti-slop/no-runtime-typeof": ["error", { "allowInTypeGuards": true }],
+    "anti-slop/no-shape-in-symbol-names": "error",
+    "anti-slop/no-unknown-parameters": "error",
+    "anti-slop/no-unknown-returns": "error",
+    "anti-slop/no-unsafe-dictionary-type": "error",
+    "anti-slop/require-safety-comment-for-type-assertion": ["error", { "markers": ["WARNING"] }],
+    "typescript/await-thenable": [2],
+    "typescript/no-array-delete": [2],
+    "typescript/no-base-to-string": [2],
+    "typescript/no-deprecated": [2],
+    "typescript/no-duplicate-type-constituents": [2],
+    "typescript/no-floating-promises": [2],
+    "typescript/no-for-in-array": [2],
+    "typescript/no-implied-eval": [2],
+    "typescript/no-meaningless-void-operator": [2],
+    "typescript/no-misused-promises": [2],
+    "typescript/no-misused-spread": [2],
+    "typescript/no-mixed-enums": [2],
+    "typescript/no-redundant-type-constituents": [2],
+    "typescript/no-unnecessary-boolean-literal-compare": [2],
+    "typescript/no-unnecessary-condition": [2],
+    "typescript/no-unnecessary-template-expression": [2],
+    "typescript/no-unnecessary-type-arguments": [2],
+    "typescript/no-unnecessary-type-assertion": [2],
+    "typescript/no-unnecessary-type-conversion": [2],
+    "typescript/no-unnecessary-type-parameters": [2],
+    "typescript/no-unsafe-argument": [2],
+    "typescript/no-unsafe-assignment": [2],
+    "typescript/no-unsafe-call": [2],
+    "typescript/no-unsafe-enum-comparison": [2],
+    "typescript/no-unsafe-member-access": [2],
+    "typescript/no-unsafe-return": [2],
+    "typescript/no-unsafe-unary-minus": [2],
+    "typescript/no-useless-default-assignment": [2],
+    "typescript/only-throw-error": [2],
+    "typescript/prefer-promise-reject-errors": [2],
+    "typescript/prefer-reduce-type-parameter": [2],
+    "typescript/prefer-return-this-type": [2],
+    "typescript/related-getter-setter-pairs": [2],
+    "typescript/require-await": [2],
+    "typescript/restrict-plus-operands": [
+      2,
+      {
+        "allowAny": false,
+        "allowBoolean": false,
+        "allowNullish": false,
+        "allowNumberAndString": false,
+        "allowRegExp": false
+      }
+    ],
+    "typescript/restrict-template-expressions": [
+      2,
+      {
+        "allowNumber": true
+      }
+    ],
+    "typescript/return-await": [2, "error-handling-correctness-only"],
+    "typescript/unbound-method": [2],
+    "typescript/use-unknown-in-catch-callback-variable": [2],
+    "typescript/switch-exhaustiveness-check": [
+      2,
+      {
+        "considerDefaultExhaustiveForUnions": true
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["src/lib/decode.ts"],
+      "rules": {
+        "anti-slop/no-unknown-parameters": [
+          "error",
+          {
+            "decoders": [
+              "toJsonValue",
+              "readString",
+              "readNumber",
+              "readBoolean",
+              "readJsonObject",
+              "readErrorMessage"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

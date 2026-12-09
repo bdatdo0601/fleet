@@ -1,0 +1,365 @@
+<script lang="ts">
+  import { api } from '../../lib/api';
+  import {
+    handleWidgetBridgeMessage,
+    requestWidgetPromptConfirmation,
+    type WidgetBridgeDeps,
+    type WidgetConfirmRequest,
+    type WidgetFrameLike,
+    type WidgetFrameMeta,
+  } from '../../lib/chat/widgetBridge';
+  import {
+    getBooleanProp,
+    getStringProp,
+    isNumber,
+    type JsonObject,
+    type JsonValue,
+    readJsonObject,
+    toJsonValue,
+  } from '../../lib/decode';
+  import { appStore } from '../../lib/stores/app.svelte';
+
+  interface Props {
+    html?: string;
+    title?: string;
+    data?: JsonValue | null;
+    channelID?: string;
+    msgID?: number;
+    widgetIndex?: number;
+    onAction?: WidgetBridgeDeps['handleWidgetAction'];
+    onResize?: (height: number) => void;
+    onCallMCPTool?: WidgetBridgeDeps['callWidgetMCPTool'];
+  }
+
+  interface RenderMessagePayload {
+    type: 'render';
+    html: string;
+    theme: string;
+    toolInput?: JsonValue;
+    toolResult?: JsonValue;
+  }
+
+  let {
+    html = "",
+    title = "",
+    data = null,
+    channelID = "",
+    msgID = 0,
+    widgetIndex = 0,
+    onAction = undefined,
+    onResize = undefined,
+    onCallMCPTool = undefined,
+  }: Props = $props();
+
+  let frameEl = $state<HTMLIFrameElement | null>(null);
+  let loading = $state(true);
+  let acked = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let frameHeight = $state<number | null>(null);
+
+  let pendingConfirm = $state<{
+    req: WidgetConfirmRequest;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
+
+  let modelContext: JsonObject | null = null;
+  let cancelPendingConfirm: (() => void) | null = null;
+
+  const hasContent = $derived(Boolean(String(html || '').trim()));
+  const widgetData = $derived(readJsonObject(data) ?? {});
+
+  function resolveTheme() {
+    if (globalThis.document !== undefined) {
+      const explicit = globalThis.document.documentElement.getAttribute('data-theme');
+
+      if (explicit === 'dark' || explicit === 'light') {
+        return explicit;
+      }
+    }
+
+    return appStore.resolvedTheme || 'light';
+  }
+
+  function postRender() {
+    if (acked || !frameEl?.contentWindow) {
+      return;
+    }
+
+    try {
+      const msg: RenderMessagePayload = {
+        type: 'render',
+        html: String(html || ''),
+        theme: resolveTheme(),
+      };
+
+      if (widgetData.tool_input !== undefined) {
+        msg.toolInput = widgetData.tool_input;
+      }
+
+      if (widgetData.tool_result !== undefined) {
+        msg.toolResult = widgetData.tool_result;
+      }
+
+      frameEl.contentWindow.postMessage(msg, '*');
+    } catch {
+      return;
+    }
+  }
+
+  function handleFrameLoad() {
+    postRender();
+
+    if (!(acked || retryTimer)) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+
+        if (!acked && frameEl?.isConnected) {
+          postRender();
+        }
+      }, 150);
+    }
+  }
+
+  function buildFrameHandle() {
+    if (!frameEl) {
+      return null;
+    }
+
+    const el = frameEl;
+
+    const handle: WidgetFrameLike = {
+      style: el.style,
+      get contentWindow() {
+        return el.contentWindow;
+      },
+      _fleetMeta: {
+        channelID,
+        msgID,
+        widgetIndex,
+        mcpApp: getBooleanProp(widgetData, 'mcp_app'),
+        server: getStringProp(widgetData, 'server'),
+      },
+      get _fleetModelContext() {
+        return modelContext;
+      },
+      set _fleetModelContext(val: WidgetFrameLike['_fleetModelContext']) {
+        modelContext = readJsonObject(val);
+      },
+      get _fleetCancelPendingConfirm() {
+        return cancelPendingConfirm;
+      },
+      set _fleetCancelPendingConfirm(fn: (() => void) | null) {
+        cancelPendingConfirm = fn;
+      },
+    };
+
+    return handle;
+  }
+
+  const defaultCallMCPTool: NonNullable<WidgetBridgeDeps['callWidgetMCPTool']> = async (
+    meta: WidgetFrameMeta,
+    toolName: string,
+    toolArgs
+  ) => {
+    const resp = await api<{ result?: JsonValue }>('POST', '/v1/assistant/widget/mcp-call', {
+      channel_id: meta.channelID || channelID,
+      message_id: meta.msgID || msgID || 0,
+      widget_index: meta.widgetIndex ?? widgetIndex ?? 0,
+      tool_name: toolName,
+      arguments: toJsonValue(toolArgs) ?? {},
+    });
+
+    return resp?.result;
+  };
+
+  function resolveConfirm(accepted: boolean) {
+    const current = pendingConfirm;
+    pendingConfirm = null;
+    current?.resolve(accepted);
+  }
+
+  function truncateConfirmText(str: string) {
+    if (str.length <= 180) {
+      return str;
+    }
+
+    return `${str.slice(0, 179)}…`;
+  }
+
+  function dispatchBridgeMessage(ev: MessageEvent, frameHandle: WidgetFrameLike) {
+    void handleWidgetBridgeMessage(ev, frameHandle, {
+      confirmPrompt: (text, info) =>
+        requestWidgetPromptConfirmation(frameHandle, text, {
+          source: info.source,
+          confirmDialog: (dlgTitle, dlgMsg, dlgLabel, danger) =>
+            appStore.confirmDialog(dlgTitle, dlgMsg, dlgLabel, danger),
+          onRequestConfirm: (req, resolve) => {
+            pendingConfirm = { req, resolve };
+
+            return () => {
+              pendingConfirm = null;
+            };
+          },
+        }),
+      onBlocked: (directive) => {
+        appStore.toast(`Blocked privileged widget directive (${directive})`, 'warn');
+      },
+      handleWidgetAction: onAction,
+      getTheme: resolveTheme,
+      onResize: (height) => {
+        frameHeight = height;
+        onResize?.(height);
+      },
+      callWidgetMCPTool: onCallMCPTool || defaultCallMCPTool,
+    });
+  }
+
+  function handleWindowMessage(ev: MessageEvent, frameHandle: WidgetFrameLike) {
+    if (!frameEl || ev.source !== frameEl.contentWindow) {
+      return;
+    }
+
+    const msgData = readJsonObject(ev.data);
+
+    if (!msgData) {
+      return;
+    }
+
+    const msgType = getStringProp(msgData, 'type');
+
+    if (msgType === 'fleet-widget-ready') {
+      postRender();
+
+      return;
+    }
+
+    if (msgType === 'fleet-widget-rendered') {
+      acked = true;
+      loading = false;
+
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+
+      return;
+    }
+
+    if (msgType === 'fleet-widget-resize' && isNumber(msgData.height)) {
+      const clamped = Math.min(Math.max(msgData.height, 48), 640);
+      frameHeight = clamped;
+      onResize?.(clamped);
+
+      return;
+    }
+
+    if (
+      msgType === 'fleet-widget-action' ||
+      msgType === 'fleet-widget-submit' ||
+      getStringProp(msgData, 'jsonrpc') === '2.0'
+    ) {
+      dispatchBridgeMessage(ev, frameHandle);
+    }
+  }
+
+  $effect(() => {
+    if (!hasContent) {
+      return;
+    }
+
+    acked = false;
+    loading = true;
+    const frameHandle = buildFrameHandle();
+
+    if (!frameHandle) {
+      return;
+    }
+
+    const onWindowMessage = (ev: MessageEvent) => {
+      handleWindowMessage(ev, frameHandle);
+    };
+
+    const onThemeChange = () => {
+      try {
+        frameEl?.contentWindow?.postMessage({ type: 'theme', theme: resolveTheme() }, '*');
+      } catch {
+        return;
+      }
+    };
+
+    window.addEventListener("message", onWindowMessage);
+    window.addEventListener("fleet-theme-change", onThemeChange);
+
+    return () => {
+      window.removeEventListener("message", onWindowMessage);
+      window.removeEventListener("fleet-theme-change", onThemeChange);
+
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+
+      cancelPendingConfirm?.();
+      cancelPendingConfirm = null;
+      pendingConfirm = null;
+    };
+  });
+</script>
+
+{#if !hasContent}
+  <div class="gen-widget-card">
+    {#if title}
+      <div class="gen-widget-title">{title}</div>
+    {/if}
+    <div class="a2ui-empty">Empty widget</div>
+  </div>
+{:else}
+  <div class={`gen-widget-card${loading ? " is-loading" : ""}`}>
+    {#if title}
+      <div class="gen-widget-title">{title}</div>
+    {/if}
+    {#if loading}
+      <div class="gen-widget-loading" role="status">
+        <span class="gen-widget-loading-dot" aria-hidden="true"></span>
+        <span>Loading widget…</span>
+      </div>
+    {/if}
+    <iframe
+      bind:this={frameEl}
+      class="gen-widget-frame"
+      sandbox="allow-scripts"
+      src="/assistant-widget"
+      title={title || "Interactive widget"}
+      style={frameHeight ? `height: ${frameHeight}px` : undefined}
+      onload={handleFrameLoad}
+    ></iframe>
+    {#if pendingConfirm}
+      <div class="gen-widget-confirm-slot">
+        <section class="gen-widget-confirm" aria-label="Confirm widget prompt">
+          <div class="gen-widget-confirm-body">
+            <span class="small muted">{pendingConfirm.req.label}</span>
+            <span class="gen-widget-confirm-text mono small" title={pendingConfirm.req.text}>
+              {truncateConfirmText(pendingConfirm.req.text)}
+            </span>
+          </div>
+          <div class="actions-row">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              onclick={() => resolveConfirm(true)}
+            >
+              Send
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={() => resolveConfirm(false)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </section>
+      </div>
+    {/if}
+  </div>
+{/if}

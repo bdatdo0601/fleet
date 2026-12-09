@@ -1,0 +1,447 @@
+<script lang="ts">
+  import Badge from "../components/Badge.svelte";
+  import Section from "../components/Section.svelte";
+  import UsageCard, {
+    type HarnessUsageItem,
+    type UsageMetrics,
+    type UsageWindow,
+  } from "../components/UsageCard.svelte";
+  import {
+    buildOverviewAlerts,
+    type ExtendedOverviewData,
+    getSessionSnippet,
+  } from "../lib/adminViews";
+  import { openAgentInspectModal, openFollowUpModal } from "../lib/agentsModals";
+  import { api, formatDuration, relTime, shortDate } from "../lib/api";
+  import {
+    getArrayProp,
+    getObjectProp,
+    getStringProp,
+    isJsonArray,
+    isJsonObject,
+    isNumber,
+    isString,
+    type JsonObject,
+    toJsonValue,
+  } from "../lib/decode";
+  import { appStore } from "../lib/stores/app.svelte";
+  import type { AgentSession, BadgeVariant, NavContext } from "../lib/types";
+
+  interface Props {
+    ctx?: Partial<NavContext>;
+    onInspectAgent?: (sid: string, onDone?: () => void) => void;
+    onFollowUpAgent?: (ag: AgentSession, onDone?: () => void) => void;
+  }
+
+  let { ctx, onInspectAgent, onFollowUpAgent }: Props = $props();
+
+  let recentSessions = $state<AgentSession[]>([]);
+  let waiting = $state<AgentSession[]>([]);
+
+  // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
+  const ov = $derived(appStore.overview as ExtendedOverviewData | null);
+  const alerts = $derived(buildOverviewAlerts(ov));
+
+  function readUsageScalar(obj: JsonObject, key: string) {
+    const val = obj[key];
+
+    if (isString(val) || isNumber(val)) {
+      return val;
+    }
+
+    return undefined;
+  }
+
+  function decodeUsageMetrics(rawMetrics: JsonObject | null) {
+    if (!rawMetrics) {
+      return undefined;
+    }
+
+    const metrics: UsageMetrics = {
+      model: getStringProp(rawMetrics, "model") || undefined,
+      session_cost_usd: readUsageScalar(rawMetrics, "session_cost_usd"),
+      context_used_pct: readUsageScalar(rawMetrics, "context_used_pct"),
+      lifetime_tokens: readUsageScalar(rawMetrics, "lifetime_tokens"),
+      current_streak_days: readUsageScalar(rawMetrics, "current_streak_days"),
+      conversations_24h: readUsageScalar(rawMetrics, "conversations_24h"),
+      steps_24h: readUsageScalar(rawMetrics, "steps_24h"),
+      active_conversations: readUsageScalar(rawMetrics, "active_conversations"),
+    };
+
+    return metrics;
+  }
+
+  function decodeUsageWindows(obj: JsonObject) {
+    const windows: UsageWindow[] = [];
+
+    for (const item of getArrayProp(obj, "windows")) {
+      if (!isJsonObject(item)) {
+        continue;
+      }
+
+      const rawPct = item.used_percent;
+      windows.push({
+        label: getStringProp(item, "label"),
+        used_percent: isNumber(rawPct) ? rawPct : undefined,
+        resets_at: getStringProp(item, "resets_at") || undefined,
+      });
+    }
+
+    return windows;
+  }
+
+  const usageList = $derived.by(() => {
+    const rawUsage = toJsonValue(ov?.usage);
+
+    if (!isJsonArray(rawUsage)) {
+      return [] satisfies HarnessUsageItem[];
+    }
+
+    const items: HarnessUsageItem[] = [];
+
+    for (const entry of rawUsage) {
+      if (!isJsonObject(entry)) {
+        continue;
+      }
+
+      const harness = getStringProp(entry, "harness");
+
+      if (!harness) {
+        continue;
+      }
+
+      items.push({
+        harness,
+        plan: getStringProp(entry, "plan") || undefined,
+        status: getStringProp(entry, "status") || undefined,
+        detail: getStringProp(entry, "detail") || undefined,
+        device: getStringProp(entry, "device") || undefined,
+        source: getStringProp(entry, "source") || undefined,
+        updated_at: getStringProp(entry, "updated_at") || undefined,
+        windows: decodeUsageWindows(entry),
+        metrics: decodeUsageMetrics(getObjectProp(entry, "metrics")),
+      });
+    }
+
+    return items;
+  });
+
+  function doRefresh() {
+    if (ctx?.refresh) {
+      void ctx.refresh();
+    } else {
+      void appStore.refresh();
+    }
+  }
+
+  function doNavigate(hash: string) {
+    if (ctx?.navigate) {
+      ctx.navigate(hash);
+    } else {
+      appStore.navigate(hash);
+    }
+  }
+
+  function inspectAgent(sid: string) {
+    if (onInspectAgent) {
+      onInspectAgent(sid, doRefresh);
+    } else {
+      openAgentInspectModal(sid, doRefresh);
+    }
+  }
+
+  function followUpAgent(ag: AgentSession) {
+    if (onFollowUpAgent) {
+      onFollowUpAgent(ag, doRefresh);
+    } else {
+      openFollowUpModal(ag, doRefresh);
+    }
+  }
+
+  function sessionBadgeVariant(stateName: string) {
+    if (stateName === "working" || stateName === "waiting_process") {
+      return "info" satisfies BadgeVariant;
+    }
+
+    if (stateName === "waiting_permission" || stateName === "waiting_question") {
+      return "warn" satisfies BadgeVariant;
+    }
+
+    return "neutral" satisfies BadgeVariant;
+  }
+
+  $effect(() => {
+    const hasOverview = Boolean(ov);
+    const _epoch = appStore.routeEpoch;
+    void _epoch;
+
+    if (!hasOverview) {
+      return;
+    }
+
+    const ac = new AbortController();
+    const externalSig = ctx?.signal;
+    const onExternalAbort = () => ac.abort();
+
+    if (externalSig) {
+      if (externalSig.aborted) {
+        ac.abort();
+
+        return;
+      }
+
+      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    void (async () => {
+      try {
+        const sRes = await api<{ sessions?: AgentSession[] }>("GET", "/v1/sessions", undefined, {
+          signal: ac.signal,
+        });
+
+        if (ac.signal.aborted) {
+          return;
+        }
+
+        const allLive = sRes.sessions || [];
+        recentSessions = allLive;
+        waiting = allLive.filter(
+          (s) => s.state === "waiting_permission" || s.state === "waiting_question",
+        );
+      } catch (err) {
+        if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
+          return;
+        }
+
+        const msg = err instanceof Error ? err.message : String(err);
+        appStore.toast(`Failed loading overview details: ${msg}`, "warn");
+      }
+    })();
+
+    return () => {
+      ac.abort();
+      externalSig?.removeEventListener("abort", onExternalAbort);
+    };
+  });
+</script>
+
+{#if !ov}
+  <div class="loading-box">Loading overview…</div>
+{:else}
+  {@const server = ov.server || {}}
+  {@const agents = ov.agents || {}}
+  {@const memory = ov.memory || {}}
+  {@const curator = ov.curator || {}}
+  {@const curLabel = curator.enabled ? "Enabled" : curator.configured ? "Disabled" : "Not set"}
+  {@const curBadge =
+    (memory.pending_proposals || 0) > 0
+      ? { text: `${memory.pending_proposals} proposals`, variant: "info" as BadgeVariant }
+      : curator.last_error
+        ? { text: "curator error", variant: "danger" as BadgeVariant }
+        : { text: `Curator ${curLabel}`, variant: (curator.enabled ? "ok" : "neutral") as BadgeVariant }}
+  {@const nodeSummaryText = ov.nodes ? ` · ${ov.nodes.online || 0}/${ov.nodes.total || 0} nodes` : ""}
+
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Fleet Overview</h1>
+      <p class="page-subtitle">
+        Lighthouse {server.version ?? ""} ({server.commit ?? ""}) · up {formatDuration(server.uptime_seconds)}
+      </p>
+    </div>
+  </header>
+
+  {#if alerts.length > 0}
+    <section class="attention-strip" aria-label="Attention required">
+      {#each alerts as alert (alert.label + alert.hash + alert.text)}
+        <div class="attention-row">
+          <div class="attention-row-text">
+            <Badge text={alert.label} variant={alert.variant} />
+            <span>{alert.text}</span>
+          </div>
+          <button type="button" class="btn btn-sm" onclick={() => doNavigate(alert.hash)}>
+            {alert.btnLabel}
+          </button>
+        </div>
+      {/each}
+    </section>
+  {/if}
+
+  <Section title="Fleet Status" className="ui-section">
+    <div class="cards-grid">
+      <a href="#agents" class="card card-clickable card-link">
+        <div class="card-header">
+          <h3 class="card-title">AI Agents</h3>
+          {#if (agents.waiting || 0) > 0}
+            <Badge text={`${agents.waiting} waiting`} variant="warn" />
+          {:else}
+            <Badge text={`${agents.closed || 0} closed`} variant="neutral" />
+          {/if}
+        </div>
+        <div class="stat-value">{agents.live ?? 0} live</div>
+        <div class="stat-sub">
+          {agents.working ?? 0} working · {agents.waiting ?? 0} waiting · {agents.idle ?? 0} idle{nodeSummaryText}
+        </div>
+      </a>
+
+      <a href="#memory" class="card card-clickable card-link">
+        <div class="card-header">
+          <h3 class="card-title">Shared Memory</h3>
+          <Badge text={curBadge.text} variant={curBadge.variant} />
+        </div>
+        <div class="stat-value">{memory.active ?? 0} active</div>
+        <div class="stat-sub">
+          {memory.always_count ?? 0} always · {memory.searchable_count ?? 0} searchable · Curator: {curLabel}{curator.pending_jobs ? ` (${curator.pending_jobs} queued)` : ""}
+        </div>
+      </a>
+
+      {#if appStore.isAdmin && ov.devices}
+        {@const devices = ov.devices}
+        {@const devWarn = (devices.expiring_soon || 0) + (devices.outdated || 0)}
+        <a href="#devices" class="card card-clickable card-link">
+          <div class="card-header">
+            <h3 class="card-title">Devices</h3>
+            {#if devWarn > 0}
+              <Badge text={`${devWarn} attention`} variant="warn" />
+            {:else if (devices.revoked || 0) > 0}
+              <Badge text={`${devices.revoked} revoked`} variant="neutral" />
+            {:else}
+              <Badge text="healthy" variant="ok" />
+            {/if}
+          </div>
+          <div class="stat-value">{devices.active ?? 0} active</div>
+          <div class="stat-sub">
+            {devices.admins ?? 0} admin · {devices.managed ?? 0} managed · {devices.mobiles ?? 0} mobile
+          </div>
+        </a>
+      {/if}
+
+      {#if appStore.isAdmin && ov.slacker}
+        {@const slk = ov.slacker}
+        {@const slkLabel = slk.enabled
+          ? slk.listener_connected
+            ? "Online"
+            : "Enabled"
+          : slk.configured
+            ? "Disabled"
+            : "Not set"}
+        <a href="#slacker" class="card card-clickable card-link">
+          <div class="card-header">
+            <h3 class="card-title">Slacker</h3>
+            <Badge
+              text={slkLabel}
+              variant={slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"}
+            />
+          </div>
+          <div class="stat-value">{slkLabel}</div>
+          <div class="stat-sub">{slk.accounts || 0} acct · {slk.channels || 0} ch</div>
+        </a>
+      {/if}
+
+      {#if appStore.isAdmin && ov.ca}
+        {@const host = ov.settings?.lighthouse_host || server.lighthouse_ip || ""}
+        {@const port = ov.settings?.lighthouse_port || "443"}
+        <a href="#system" class="card card-clickable card-link">
+          <div class="card-header">
+            <h3 class="card-title">Lighthouse &amp; PKI</h3>
+            <Badge
+              text={ov.ddns?.configured ? "DDNS on" : "DDNS off"}
+              variant={ov.ddns?.configured ? "ok" : "neutral"}
+            />
+          </div>
+          <div class="stat-value">CA {ov.ca.ca_id ?? ""}</div>
+          <div class="stat-sub">{host}:{port} · expires {shortDate(ov.ca.not_after)}</div>
+        </a>
+      {/if}
+    </div>
+  </Section>
+
+  <Section
+    title="Harness Usage & Quotas"
+    subtitle="Claude statusLine · Codex app-server · Antigravity"
+    className="ui-section"
+  >
+    <UsageCard {usageList} omitHeader={true} />
+  </Section>
+
+  {#snippet recentCard()}
+    <article class="card">
+      <div class="card-header">
+        <h3 class="card-title">Recent Sessions</h3>
+        <a href="#agents" class="small">Open Sessions</a>
+      </div>
+      {#if recentSessions.length === 0}
+        <div class="muted small">No live sessions active right now.</div>
+      {:else}
+        {#each recentSessions.slice(0, 6) as s (s.session_id)}
+          {@const snippet = getSessionSnippet(s)}
+          <button
+            type="button"
+            class="message-card row-clickable w-full text-left cursor-pointer"
+            onclick={() => inspectAgent(s.session_id)}
+          >
+            <div class="message-meta">
+              <span>
+                <strong>{s.name || s.session_id}</strong> · <span class="mono">{s.device}/{s.harness}:{s.backend || "rex"}</span>
+              </span>
+              <span>
+                <Badge text={s.state} variant={sessionBadgeVariant(s.state)} /> {relTime(s.updated_at)}
+              </span>
+            </div>
+            {#if snippet}
+              <div class="message-body small">{snippet}</div>
+            {/if}
+          </button>
+        {/each}
+      {/if}
+    </article>
+  {/snippet}
+
+  <Section title="Live Activity" className="ui-section">
+    {#snippet actions()}
+      {#if waiting.length === 0}
+        <Badge text="No agents waiting" variant="ok" />
+      {/if}
+    {/snippet}
+
+    {#if waiting.length > 0}
+      <div class="split-grid">
+        <article class="card">
+          <div class="card-header">
+            <h3 class="card-title">Waiting Agents</h3>
+            <a href="#agents/waiting" class="small">Open board</a>
+          </div>
+          {#each waiting.slice(0, 6) as ag (ag.session_id)}
+            {@const pending = ag.pending_action || {}}
+            {@const detail = [pending.tool, pending.detail].filter(Boolean).join(": ")}
+            {@const waitText = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : ""}
+            <div class="message-card">
+              <div class="message-meta">
+                <span>
+                  <strong>{ag.name || ag.session_id}</strong> · <span class="mono">{ag.device}/{ag.harness}</span>
+                </span>
+                <Badge text={`${ag.state}${waitText ? ` (${waitText})` : ""}`} variant="warn" />
+              </div>
+              {#if detail}
+                <div class="small mono mb-2">{detail}</div>
+              {/if}
+              {#if ag.title}
+                <div class="small muted mb-2">{ag.title}</div>
+              {/if}
+              <div class="actions-row">
+                <button type="button" class="btn btn-sm" onclick={() => inspectAgent(ag.session_id)}>
+                  Inspect
+                </button>
+                <button type="button" class="btn btn-sm" onclick={() => followUpAgent(ag)}>
+                  Follow Up
+                </button>
+              </div>
+            </div>
+          {/each}
+        </article>
+        {@render recentCard()}
+      </div>
+    {:else}
+      {@render recentCard()}
+    {/if}
+  </Section>
+{/if}

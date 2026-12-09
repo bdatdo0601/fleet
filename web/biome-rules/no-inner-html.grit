@@ -1,0 +1,14 @@
+language js
+
+or {
+  `$el.innerHTML = $_` as $expr,
+  `$el.outerHTML = $_` as $expr,
+  `$el.insertAdjacentHTML($_, $_)` as $expr,
+  `document.write($_)` as $expr,
+  `document.writeln($_)` as $expr
+} where {
+  register_diagnostic(
+    span=$expr,
+    message="Do not use raw HTML injection sinks (.innerHTML, .outerHTML, insertAdjacentHTML, document.write). Render via Svelte templates instead to satisfy strict CSP and prevent XSS."
+  )
+}

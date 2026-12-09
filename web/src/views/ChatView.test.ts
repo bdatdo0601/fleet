@@ -1,0 +1,823 @@
+// oxlint-disable landmines/colocated-tests -- test targets src/views/ChatView.svelte
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { HttpResponse, http } from 'msw';
+import { afterEach, describe, expect, it } from 'vitest';
+import ModalHost from '../components/ModalHost.svelte';
+import ToastContainer from '../components/ToastContainer.svelte';
+import { appStore } from '../lib/stores/app.svelte';
+import {
+  mockMethodJson,
+  mockPostJson,
+  setupFleetTestServer,
+  testServer,
+} from '../test-server.test-utils';
+import ChatView from './ChatView.svelte';
+
+setupFleetTestServer();
+
+afterEach(() => {
+  cleanup();
+
+  while (appStore.modalOpen) {
+    appStore.closeModal(false);
+  }
+
+  for (const toastItem of appStore.toasts.slice()) {
+    appStore.dismissToast(toastItem.id);
+  }
+
+  window.location.hash = '';
+  localStorage.clear();
+});
+
+async function renderChatShell() {
+  window.location.hash = '#chat';
+  await appStore.refresh();
+  render(ChatView, { props: { sub: '' } });
+  render(ModalHost);
+  render(ToastContainer);
+}
+
+describe('ChatView integration', () => {
+  it('loads channel, persists model override, reconciles optimistic sends, and handles retry and remove on failure', async () => {
+    const initialMessages = [
+      {
+        id: 10,
+        role: 'assistant',
+        content: 'Ready to help.',
+        channel_id: 'general',
+        topic_id: 'top-1',
+        model: 'google/gemini-4-neon',
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    const initialTopics = [
+      {
+        id: 'top-1',
+        channel_id: 'general',
+        slug: 'setup',
+        title: 'Initial Setup',
+        status: 'ongoing',
+        attention_state: 'open',
+        updated_at: new Date().toISOString(),
+      },
+    ];
+
+    let serverMessages = initialMessages;
+
+    testServer.use(
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({
+          channels: [
+            { id: 'general', title: 'General', model: 'google/gemini-4-neon' },
+            { id: 'work', title: 'Work' },
+          ],
+        })
+      ),
+      http.get('/v1/assistant/status', () =>
+        HttpResponse.json({
+          config: {
+            configured: true,
+            sandbox: { enabled: true },
+            location: { precision: 'coarse' },
+          },
+        })
+      ),
+      http.get('/v1/assistant/messages', () =>
+        HttpResponse.json({
+          messages: serverMessages,
+          topics: initialTopics,
+          has_more: false,
+        })
+      ),
+      http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: initialTopics }))
+    );
+
+    await renderChatShell();
+
+    await screen.findByText('Ready to help.');
+    const channelSelect = screen.getByRole('combobox', { name: 'Channel' });
+    expect(channelSelect instanceof HTMLSelectElement ? channelSelect.value : '').toBe('general');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    const modelSelect = screen.getByRole('combobox', { name: 'Model override' });
+    await fireEvent.change(modelSelect, { target: { value: 'anthropic/claude-sonnet-5.5' } });
+
+    expect(localStorage.getItem('fleet_chat_model:general')).toBe('anthropic/claude-sonnet-5.5');
+    await screen.findByText('Model: claude-sonnet-5.5 ×');
+
+    let releaseSend: (() => void) | undefined;
+
+    const sendGate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+
+    testServer.use(
+      http.post('/v1/assistant/messages', async () => {
+        await sendGate;
+
+        return HttpResponse.json({
+          message: {
+            id: 11,
+            role: 'user',
+            channel_id: 'general',
+            content: 'Deploy release v2',
+            created_at: new Date().toISOString(),
+          },
+        });
+      })
+    );
+
+    const composerInput = screen.getByPlaceholderText('Message assistant…');
+    await fireEvent.input(composerInput, { target: { value: 'Deploy release v2' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    await screen.findByText('Sending…');
+    expect(screen.getAllByText('Deploy release v2')).toHaveLength(1);
+
+    releaseSend?.();
+
+    await waitFor(() => {
+      expect(screen.queryByText('Sending…')).toBeNull();
+    });
+    expect(screen.getAllByText('Deploy release v2')).toHaveLength(1);
+
+    serverMessages = [
+      ...initialMessages,
+      {
+        id: 11,
+        role: 'user',
+        channel_id: 'general',
+        topic_id: '',
+        content: 'Deploy release v2',
+        model: 'anthropic/claude-sonnet-5.5',
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    appStore.dispatchSSE('messages_updated', { channel_id: 'general' });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Deploy release v2')).toHaveLength(1);
+    });
+
+    testServer.use(
+      http.post('/v1/assistant/messages', () =>
+        HttpResponse.json({ error: 'Upstream timeout' }, { status: 500 })
+      )
+    );
+
+    await fireEvent.input(composerInput, { target: { value: 'Check cluster status' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    await screen.findByText('Failed: Upstream timeout');
+    const retryBtn = screen.getByRole('button', { name: 'Retry' });
+
+    const retryPostPromise = mockPostJson('/v1/assistant/messages', {
+      message: {
+        id: 12,
+        role: 'user',
+        channel_id: 'general',
+        content: 'Check cluster status',
+        created_at: new Date().toISOString(),
+      },
+    });
+
+    await fireEvent.click(retryBtn);
+    const retryPayload = await retryPostPromise;
+    expect(retryPayload.content).toBe('Check cluster status');
+    expect(retryPayload.model).toBe('anthropic/claude-sonnet-5.5');
+
+    await waitFor(() => {
+      expect(screen.queryByText('Failed: Upstream timeout')).toBeNull();
+    });
+    expect(screen.getAllByText('Check cluster status')).toHaveLength(1);
+
+    testServer.use(
+      http.post('/v1/assistant/messages', () =>
+        HttpResponse.json({ error: 'Network down' }, { status: 500 })
+      )
+    );
+
+    await fireEvent.input(composerInput, { target: { value: 'Temporary failed note' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    await screen.findByText('Failed: Network down');
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('Temporary failed note')).toBeNull();
+    });
+    expect(screen.queryByText('Failed: Network down')).toBeNull();
+  });
+
+  it('handles host_exec approval cards including 409 conflict auto-dismiss and live SSE streaming', async () => {
+    let pendingApprovals = [
+      {
+        id: 'apr-1',
+        channel_id: 'general',
+        tool_name: 'host_exec',
+        risk_level: 'host_exec',
+        summary: 'Run git status on host',
+        args_json: JSON.stringify({
+          argv: ['git', 'status'],
+          mount: 'fleet',
+          purpose: 'inspect repo',
+        }),
+        status: 'pending',
+      },
+      {
+        id: 'apr-2',
+        channel_id: 'general',
+        tool_name: 'host_exec',
+        risk_level: 'host_exec',
+        summary: 'Check brew services',
+        args_json: JSON.stringify({
+          argv: ['brew', 'services', 'list'],
+          mount: 'host',
+          purpose: 'check daemons',
+        }),
+        status: 'pending',
+      },
+    ];
+
+    let streamMessages: Array<{
+      id: number;
+      role: string;
+      content: string;
+      model: string;
+      created_at: string;
+      widgets: Array<{
+        kind: string;
+        data: {
+          steps: Array<{ call_id: string; name: string; summary: string; status: string }>;
+          tool_calls: number;
+          reasoning: string;
+        };
+      }>;
+    }> = [];
+
+    let messagesLoadCount = 0;
+
+    testServer.use(
+      http.get('/v1/assistant/status', () =>
+        HttpResponse.json({ config: { configured: true, sandbox: { enabled: false } } })
+      ),
+      http.get('/v1/assistant/approvals', () => HttpResponse.json({ approvals: pendingApprovals })),
+      http.get('/v1/assistant/messages', () => {
+        messagesLoadCount += 1;
+
+        return HttpResponse.json({ messages: streamMessages, topics: [], has_more: false });
+      })
+    );
+
+    await renderChatShell();
+
+    await screen.findByText('Run git status on host');
+    await screen.findByText('Check brew services');
+    const initialLoadCount = messagesLoadCount;
+
+    pendingApprovals = [pendingApprovals[1]];
+    const decideApprovePromise = mockPostJson('/v1/assistant/approvals/apr-1/decide', { ok: true });
+
+    const approveButtons = screen.getAllByRole('button', { name: 'Approve once' });
+    await fireEvent.click(approveButtons[0]);
+
+    const approveReq = await decideApprovePromise;
+    expect(approveReq).toEqual({ decision: 'approve', scope: 'once' });
+
+    await waitFor(() => {
+      expect(screen.queryByText('Run git status on host')).toBeNull();
+      expect(messagesLoadCount).toBeGreaterThan(initialLoadCount);
+    });
+
+    const afterFirstCount = messagesLoadCount;
+    pendingApprovals = [];
+
+    const conflictPromise = mockPostJson(
+      '/v1/assistant/approvals/apr-2/decide',
+      { error: 'already decided' },
+      409
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Approve once' }));
+    await conflictPromise;
+
+    await screen.findByText('Approval already decided');
+
+    await waitFor(() => {
+      expect(screen.queryByText('Check brew services')).toBeNull();
+      expect(messagesLoadCount).toBeGreaterThan(afterFirstCount);
+    });
+
+    appStore.dispatchSSE('run_start', {
+      channel_id: 'general',
+      topic_id: '',
+      data: {
+        model: 'anthropic/claude-sonnet-5.5',
+        phase: 'thinking',
+        started_at: new Date().toISOString(),
+      },
+    });
+
+    const thinkingHeadlines = await screen.findAllByText('Thinking (claude-sonnet-5.5)');
+    expect(thinkingHeadlines.length).toBeGreaterThan(0);
+
+    appStore.dispatchSSE('tool_start', {
+      channel_id: 'general',
+      topic_id: '',
+      data: {
+        call_id: 'call-1',
+        name: 'vault_search',
+        summary: 'query="deploy"',
+        args_preview: '{"query":"deploy"}',
+        round: 1,
+        tool_calls: 1,
+      },
+    });
+
+    const toolHeadlines = await screen.findAllByText(/Calling vault_search\(query="deploy"\)/);
+    expect(toolHeadlines.length).toBeGreaterThan(0);
+    await screen.findByText('vault_search');
+
+    appStore.dispatchSSE('reasoning_delta', {
+      channel_id: 'general',
+      topic_id: '',
+      data: {
+        delta: 'Checking deployment runbook first.',
+      },
+    });
+
+    await screen.findByText('Checking deployment runbook first.');
+
+    appStore.dispatchSSE('delta', {
+      channel_id: 'general',
+      topic_id: '',
+      data: {
+        delta: 'Here is the deployment plan.',
+      },
+    });
+
+    await screen.findByText('Here is the deployment plan.');
+
+    streamMessages = [
+      {
+        id: 20,
+        role: 'assistant',
+        content: 'Final deployment plan ready.',
+        model: 'anthropic/claude-sonnet-5.5',
+        created_at: new Date().toISOString(),
+        widgets: [
+          {
+            kind: 'tool_steps',
+            data: {
+              steps: [
+                {
+                  call_id: 'call-1',
+                  name: 'vault_search',
+                  summary: 'query="deploy"',
+                  status: 'ok',
+                },
+              ],
+              tool_calls: 1,
+              reasoning: 'Checking deployment runbook first.',
+            },
+          },
+        ],
+      },
+    ];
+
+    appStore.dispatchSSE('message_done', {
+      channel_id: 'general',
+      topic_id: '',
+      data: {},
+    });
+
+    await screen.findByText('Final deployment plan ready.');
+    await waitFor(() => {
+      expect(screen.queryByText('Here is the deployment plan.')).toBeNull();
+    });
+  });
+
+  it('supports Topics drawer filtering and creation, Sessions drawer live progress and quick spawn, and Schedules drawer with ScheduleEditorModal', async () => {
+    let topicsList = [
+      {
+        id: 'top-alpha',
+        channel_id: 'general',
+        slug: 'alpha-deploy',
+        title: 'Alpha Deploy',
+        status: 'ongoing',
+        attention_state: 'open',
+        updated_at: new Date().toISOString(),
+      },
+      {
+        id: 'top-beta',
+        channel_id: 'general',
+        slug: 'beta-billing',
+        title: 'Beta Billing',
+        status: 'ongoing',
+        attention_state: 'needs_user',
+        updated_at: new Date().toISOString(),
+      },
+    ];
+
+    let sessionsList = [
+      {
+        session_id: 'sess-1',
+        device: 'macbook',
+        harness: 'claude',
+        backend: 'rex',
+        name: 'build-fix',
+        repo: 'fleet',
+        state: 'working',
+        live: true,
+        summary: 'Running initial tests',
+      },
+    ];
+
+    let timersList = [
+      {
+        id: 'tmr-1',
+        name: 'daily-standup',
+        prompt: 'Summarize overnight alerts',
+        channel_id: 'general',
+        schedule_kind: 'cron',
+        cron_expr: '0 9 * * *',
+        enabled: true,
+        next_run_at: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/status', () =>
+        HttpResponse.json({ config: { configured: true, sandbox: { enabled: false } } })
+      ),
+      http.get('/v1/assistant/messages', () =>
+        HttpResponse.json({ messages: [], topics: topicsList, has_more: false })
+      ),
+      http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: topicsList })),
+      http.get('/v1/sessions', () => HttpResponse.json({ sessions: sessionsList })),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          devices: [{ name: 'macbook', ip: '100.64.0.10', kind: 'admin' }],
+        })
+      ),
+      http.get('/v1/providers', () =>
+        HttpResponse.json({
+          config: {
+            default_devices: ['macbook'],
+            default_policy: 'auto',
+            default_strategy: 'least_agents',
+          },
+          nodes: [{ device: 'macbook', online: true, live_sessions: 1 }],
+        })
+      ),
+      http.get('/v1/agents/paths', () =>
+        HttpResponse.json({
+          paths: [
+            {
+              device: 'macbook',
+              path: '/Users/datdo/workspace/fleet',
+              tilde_path: '~/workspace/fleet',
+              repo: 'fleet',
+            },
+          ],
+          repos: ['fleet'],
+          workspaces: {},
+        })
+      ),
+      http.get('/v1/assistant/schedules', () =>
+        HttpResponse.json({
+          timers: timersList,
+          notify_jobs: [],
+          event_rules: [],
+          watches: [],
+          builtin: [],
+        })
+      )
+    );
+
+    await renderChatShell();
+    await screen.findByText(/Short-term thread in #general is empty/);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Topics and Sessions drawer' }));
+    await screen.findByText('Alpha Deploy');
+    await screen.findByText('Beta Billing');
+
+    const topicSearch = screen.getByRole('searchbox', { name: 'Filter topics' });
+    await fireEvent.input(topicSearch, { target: { value: 'Billing' } });
+    expect(screen.getByText('Beta Billing')).toBeTruthy();
+    expect(screen.queryByText('Alpha Deploy')).toBeNull();
+
+    await fireEvent.input(topicSearch, { target: { value: '' } });
+
+    const createdTopic = {
+      id: 'top-gamma',
+      channel_id: 'general',
+      slug: 'tls-renewal',
+      title: 'TLS Renewal',
+      status: 'ongoing',
+      attention_state: 'open',
+      updated_at: new Date().toISOString(),
+    };
+
+    topicsList = [...topicsList, createdTopic];
+    const createTopicPromise = mockPostJson('/v1/assistant/topics', { topic: createdTopic });
+
+    await fireEvent.click(screen.getByTitle('Create a new topic in this channel'));
+    await fireEvent.input(screen.getByPlaceholderText('e.g. TLS cert renewal'), {
+      target: { value: 'TLS Renewal' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Create & Focus/i }));
+
+    const createTopicReq = await createTopicPromise;
+    expect(createTopicReq).toEqual({ channel: 'general', title: 'TLS Renewal' });
+    await waitFor(() => {
+      expect(screen.getAllByText('TLS Renewal').length).toBeGreaterThan(0);
+    });
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Sessions/i }));
+    await screen.findByText('build-fix');
+    await screen.findByText('Running initial tests');
+
+    appStore.dispatchSSE('session_progress', {
+      data: {
+        session_id: 'sess-1',
+        device: 'macbook',
+        harness: 'claude',
+        backend: 'rex',
+        name: 'build-fix',
+        repo: 'fleet',
+        state: 'waiting_permission',
+        live: true,
+        summary: 'Waiting to run make check',
+      },
+    });
+
+    await screen.findByText('Waiting to run make check');
+
+    await fireEvent.click(screen.getByTitle('Spawn a Fleet agent session'));
+    await screen.findByText('Quick Spawn');
+
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Initial prompt' }), {
+      target: { value: 'Audit CI flake' },
+    });
+
+    const spawnedSession = {
+      session_id: 'sess-2',
+      device: 'macbook',
+      harness: 'claude',
+      backend: 'rex',
+      name: 'ci-audit',
+      repo: 'fleet',
+      state: 'working',
+      live: true,
+      summary: 'Auditing CI flake',
+    };
+
+    sessionsList = [spawnedSession, ...sessionsList];
+
+    const spawnPromise = mockPostJson('/v1/sessions/spawn', {
+      harness: 'claude',
+      backend: 'rex',
+      session_name: 'ci-audit',
+      target_device: 'macbook',
+      session: spawnedSession,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Spawn$/ }));
+    const spawnReq = await spawnPromise;
+    expect(spawnReq.prompt).toBe('Audit CI flake');
+    expect(spawnReq.harness).toBe('claude');
+    await screen.findByText('ci-audit');
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Jobs/i }));
+    await screen.findByText('daily-standup');
+
+    const patchTimerPromise = mockMethodJson('patch', '/v1/assistant/timers/tmr-1', { ok: true });
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await screen.findByText('Edit Timer · daily-standup');
+
+    await fireEvent.input(screen.getByLabelText('Task Prompt'), {
+      target: { value: 'Summarize alerts and open PRs' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    const patchTimerReq = await patchTimerPromise;
+    expect(patchTimerReq.prompt).toBe('Summarize alerts and open PRs');
+    await screen.findByText('Updated timer "daily-standup"');
+
+    const newTimer = {
+      id: 'tmr-2',
+      name: 'weekly-brag',
+      prompt: 'Summarize shipped PRs',
+      channel_id: 'general',
+      schedule_kind: 'cron',
+      cron_expr: '0 16 * * 5',
+      enabled: true,
+      next_run_at: new Date(Date.now() + 7_200_000).toISOString(),
+    };
+
+    timersList = [...timersList, newTimer];
+    const createTimerPromise = mockPostJson('/v1/assistant/timers', { timer: newTimer });
+
+    await fireEvent.click(screen.getByTitle('Create a new scheduled timer'));
+
+    await screen.findByText('New Scheduled Timer');
+    await fireEvent.input(screen.getByPlaceholderText('e.g. weekly-brag'), {
+      target: { value: 'weekly-brag' },
+    });
+    await fireEvent.input(
+      screen.getByPlaceholderText('Instructions for the assistant when this job fires...'),
+      { target: { value: 'Summarize shipped PRs' } }
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Create Timer' }));
+
+    const createTimerReq = await createTimerPromise;
+    expect(createTimerReq.name).toBe('weekly-brag');
+    expect(createTimerReq.prompt).toBe('Summarize shipped PRs');
+    expect(createTimerReq.channel_id).toBe('general');
+    expect(createTimerReq.schedule_kind).toBe('cron');
+    await screen.findByText('Scheduled timer "weekly-brag"');
+  });
+
+  it('operates ChatSettingsModal, ChatPermissionsModal, ChatWorkspaceModal, and ChatLocationModal', async () => {
+    let configPosts = 0;
+    let statusLoadCount = 0;
+
+    testServer.use(
+      http.get('/v1/assistant/status', () => {
+        statusLoadCount += 1;
+
+        return HttpResponse.json({
+          config: {
+            configured: true,
+            sandbox: { enabled: true },
+            location: { precision: 'coarse' },
+          },
+        });
+      }),
+      http.get('/v1/assistant/config', () =>
+        HttpResponse.json({
+          config: {
+            enabled: true,
+            zdr: false,
+            auto_approve: false,
+            vault_path: '/Users/datdo/vault',
+            effective_vault_path: '/Users/datdo/vault',
+            vault_exposure: 'assistant_only',
+            models: { default_chat: 'google/gemini-4-neon' },
+            routing: { mode: 'hybrid' },
+            mcp_servers: [],
+            extra_vaults: [],
+            sandbox: { enabled: true, code_mode: 'code_only' },
+            host_access: { enabled: true, paths: [] },
+          },
+        })
+      ),
+      http.get('/v1/assistant/mcp', () => HttpResponse.json({ servers: [], statuses: [] })),
+      http.get('/v1/assistant/timers', () => HttpResponse.json({ timers: [] })),
+      http.post('/v1/assistant/config', () => {
+        configPosts += 1;
+
+        return HttpResponse.json({ ok: true });
+      }),
+      http.get('/v1/assistant/permissions', () =>
+        HttpResponse.json({
+          assistant_user: 'fleet-assistant',
+          untrusted_allow_network: false,
+          observed_events: [
+            {
+              source: 'slacker',
+              type: 'slack.message',
+              sample_actor: 'alice',
+              sample_title: 'Deploy alert',
+              count: 3,
+              trusted: false,
+            },
+          ],
+          owner_policy: { event_trust: [] },
+          path_statuses: [{ path: '/Users/datdo/Notes', mode: 'read_only', reason: 'Vault' }],
+          active_grants: [],
+        })
+      ),
+      http.get('/v1/assistant/sandbox/files', () =>
+        HttpResponse.json({
+          in: [{ path: 'in/spec.md', size_bytes: 512, source: 'upload' }],
+          out: [{ path: 'out/report.txt', size_bytes: 1024, source: 'sandbox' }],
+          root: [],
+          retention_days: 7,
+          total_bytes: 1536,
+        })
+      ),
+      http.get('/v1/assistant/sandbox/file', () => HttpResponse.text('Quarterly report summary'))
+    );
+
+    await renderChatShell();
+    await screen.findByText(/Short-term thread in #general is empty/);
+    expect(statusLoadCount).toBe(1);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Assistant Settings' }));
+    await screen.findByText('Core Assistant');
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Integrations' }));
+    const mcpField = screen.getByLabelText('External stdio / HTTP MCP Servers (JSON)');
+    await fireEvent.input(mcpField, { target: { value: '{bad json' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    await screen.findByText('Invalid MCP servers JSON');
+    expect(configPosts).toBe(0);
+
+    const saveConfigPromise = mockPostJson('/v1/assistant/config', { ok: true });
+    await fireEvent.input(mcpField, {
+      target: { value: '[{"name":"linear","transport":"stdio","enabled":true}]' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    const savedCfgReq = await saveConfigPromise;
+    expect(savedCfgReq.mcp_servers).toEqual([
+      { name: 'linear', transport: 'stdio', enabled: true },
+    ]);
+    await screen.findByText('Assistant configuration saved');
+
+    await waitFor(() => {
+      expect(statusLoadCount).toBeGreaterThanOrEqual(2);
+    });
+
+    const statusCountAfterSettings = statusLoadCount;
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Permissions & Trust/i }));
+    await screen.findByText('Event Trust Scanner');
+    await screen.findByText('slacker · slack.message');
+
+    const trustPutPromise = mockMethodJson('put', '/v1/assistant/permissions/event-trust', {
+      ok: true,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Mark Trusted' }));
+
+    const trustReq = await trustPutPromise;
+    expect(trustReq).toEqual({
+      source: 'slacker',
+      type: 'slack.message',
+      actor: 'alice',
+      trust: 'trusted',
+      note: 'web permissions toggle',
+    });
+    await screen.findByText('Event trust rule saved');
+    await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+
+    await waitFor(() => {
+      expect(statusLoadCount).toBeGreaterThan(statusCountAfterSettings);
+    });
+
+    await screen.findByText(/Short-term thread in #general is empty/);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Sandbox Work Files' }));
+    await screen.findByText('report.txt');
+    await screen.findByText('spec.md');
+
+    const previewButtons = screen.getAllByRole('button', { name: 'Preview' });
+    await fireEvent.click(previewButtons[0]);
+    await screen.findByText('Quarterly report summary');
+
+    const deleteFilePromise = mockMethodJson('delete', '/v1/assistant/sandbox/file', { ok: true });
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete out/report.txt' }));
+    await deleteFilePromise;
+    await fireEvent.click(screen.getByRole('button', { name: 'Close modal' }));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Location sharing' }));
+    await screen.findByText('Share Approximate Location?');
+    await screen.findByText('Quantization Preview');
+
+    const locationPostPromise = mockPostJson('/v1/assistant/location', {
+      resolved: {
+        available: true,
+        status: 'live',
+        precision: 'coarse',
+        timezone: 'America/Los_Angeles',
+        location: {
+          label: 'San Francisco, CA',
+          lat: 37.77,
+          lng: -122.42,
+          precision: 'coarse',
+          source: 'web_manual',
+        },
+      },
+    });
+
+    await fireEvent.input(screen.getByPlaceholderText('e.g. Boston, MA'), {
+      target: { value: 'San Francisco, CA' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Set City Manually' }));
+
+    const locationReq = await locationPostPromise;
+    expect(locationReq.label).toBe('San Francisco, CA');
+    expect(locationReq.source).toBe('web_manual');
+    await screen.findByText('Location set: San Francisco, CA');
+    await screen.findByText('San Francisco');
+  });
+});

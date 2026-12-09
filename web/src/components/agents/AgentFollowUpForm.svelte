@@ -1,0 +1,110 @@
+<script lang="ts">
+  import { capabilityBadgeItems, type FollowUpResponse, sessionCaps } from "../../lib/agents";
+  import { api } from "../../lib/api";
+  import { isString } from "../../lib/decode";
+  import { appStore } from "../../lib/stores/app.svelte";
+  import type { AgentSession } from "../../lib/types";
+  import Badge from "../Badge.svelte";
+  import Field from "../Field.svelte";
+  import CapErrorBanner from "./CapErrorBanner.svelte";
+
+  interface Props {
+    target: AgentSession | string;
+    sessionObj?: AgentSession | null;
+    onSent?: (res: FollowUpResponse) => void;
+  }
+
+  let { target, sessionObj = null, onSent }: Props = $props();
+
+  const sid = $derived(isString(target) ? target : target.session_id);
+  const label = $derived(isString(target) ? target : target.name || target.session_id);
+  const caps = $derived(sessionObj ? sessionCaps(sessionObj) : null);
+  const capBadges = $derived(caps && Object.keys(caps).length > 0 ? capabilityBadgeItems(caps) : []);
+
+  let mode = $state("auto");
+  let message = $state("");
+  let sending = $state(false);
+  let deliveredMsg = $state("");
+  let errorVal = $state<unknown>(null);
+
+  function handleMessageInput() {
+    appStore.editing = Boolean(message.trim());
+  }
+
+  async function handleSubmit(ev: SubmitEvent) {
+    ev.preventDefault();
+    const trimmed = message.trim();
+
+    if (!trimmed) {
+      appStore.toast("Follow-up message is required", "warn");
+
+      return;
+    }
+
+    sending = true;
+    deliveredMsg = "";
+    errorVal = null;
+
+    try {
+      const res = await api<FollowUpResponse>("POST", `/v1/sessions/${encodeURIComponent(sid)}/follow-up`, {
+        message: trimmed,
+        mode,
+      });
+
+      message = "";
+      appStore.editing = false;
+      deliveredMsg = `Delivered to ${res.session_id} via ${res.via} (mode=${res.mode})`;
+      appStore.toast(`Follow-up delivered via ${res.via}`, "ok");
+      onSent?.(res);
+    } catch (err) {
+      errorVal = err;
+      appStore.toast(err instanceof Error ? err.message : "Failed to send follow-up", "warn");
+    } finally {
+      sending = false;
+    }
+  }
+</script>
+
+<form class="form-grid" onsubmit={handleSubmit}>
+  {#if capBadges.length > 0}
+    <div class="actions-row">
+      {#each capBadges as item (item.label)}
+        <Badge text={item.text} variant={item.variant} title={item.title} />
+      {/each}
+    </div>
+  {/if}
+
+  <Field label="Delivery Mode">
+    {#snippet children(controlId)}
+      <select id={controlId} aria-label="Delivery mode" bind:value={mode}>
+        <option value="auto">Auto (best supported path)</option>
+        <option value="wake_idle">wake_idle (idle prompt)</option>
+        <option value="queue_next">queue_next (while busy)</option>
+        <option value="steer">steer (mid-turn)</option>
+      </select>
+    {/snippet}
+  </Field>
+
+  <Field label="Follow-Up Prompt">
+    {#snippet children(controlId)}
+      <textarea
+        id={controlId}
+        rows={3}
+        placeholder={`Send follow-up instruction to ${label}…`}
+        bind:value={message}
+        oninput={handleMessageInput}
+      ></textarea>
+    {/snippet}
+  </Field>
+
+  <div class="actions-row flex-end">
+    <button type="submit" class="btn btn-primary" disabled={sending}>Send Follow-Up</button>
+  </div>
+
+  {#if deliveredMsg}
+    <div class="alert-banner alert-ok">{deliveredMsg}</div>
+  {/if}
+  {#if errorVal}
+    <CapErrorBanner error={errorVal} />
+  {/if}
+</form>

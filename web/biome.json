@@ -1,0 +1,151 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": false
+  },
+  "files": {
+    "includes": [
+      "src/**",
+      "vite.config.ts",
+      "svelte.config.js",
+      "tsconfig.json",
+      "package.json",
+      "biome.json",
+      ".oxlintrc.json",
+      "!tools"
+    ]
+  },
+  "html": {
+    "experimentalFullSupportEnabled": true
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    },
+    "formatter": {
+      "enabled": true,
+      "quoteStyle": "single"
+    },
+    "linter": {
+      "enabled": true
+    }
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "trailingCommas": "es5",
+      "semicolons": "always"
+    }
+  },
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "domains": {
+      "svelte": "recommended"
+    },
+    "rules": {
+      "preset": "recommended",
+      "correctness": {
+        "noUnusedVariables": "error",
+        "noUnusedImports": "error",
+        "noUnusedPrivateClassMembers": "error",
+        "noUnusedFunctionParameters": "error",
+        "noUnusedLabels": "error"
+      },
+      "style": {
+        "useConst": "error",
+        "useImportType": "error",
+        "useNodejsImportProtocol": "error",
+        "noNonNullAssertion": "error",
+        "useBlockStatements": "error",
+        "useCollapsedElseIf": "error",
+        "useConsistentArrayType": "error",
+        "useConsistentObjectDefinitions": "error",
+        "useEnumInitializers": "error",
+        "useExponentiationOperator": "error",
+        "useForOf": "error",
+        "useNumberNamespace": "error",
+        "useNumericSeparators": "error",
+        "useShorthandAssign": "error",
+        "useShorthandFunctionType": "error",
+        "useTemplate": "error",
+        "noDescendingSpecificity": "error"
+      },
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noDoubleEquals": "error",
+        "noConsole": "error",
+        "noVar": "error",
+        "noImplicitAnyLet": "error",
+        "noAssignInExpressions": "error",
+        "noConfusingVoidType": "error",
+        "noEmptyBlockStatements": "error",
+        "noMisleadingCharacterClass": "error",
+        "useAwait": "error",
+        "noUnsafeDeclarationMerging": "error",
+        "noUnknownAtRules": "off",
+        "noUnusedExpressions": "error",
+        "noTemplateCurlyInString": "error",
+        "noUselessRegexBackrefs": "error",
+        "noConfusingLabels": "error"
+      },
+      "complexity": {
+        "noArguments": "error",
+        "noBannedTypes": "error",
+        "noExcessiveCognitiveComplexity": "error",
+        "noImplicitCoercions": "error",
+        "noStaticOnlyClass": "off",
+        "noUselessThisAlias": "error",
+        "noUselessTypeConstraint": "error",
+        "useFlatMap": "error",
+        "useOptionalChain": "error",
+        "useSimplifiedLogicExpression": "error"
+      },
+      "performance": {
+        "noAccumulatingSpread": "error",
+        "noDelete": "error"
+      },
+      "a11y": {
+        "noSvgWithoutTitle": "off",
+        "useButtonType": "off",
+        "noLabelWithoutControl": "off",
+        "noAutofocus": "off"
+      }
+    }
+  },
+  "plugins": [
+    "biome-rules/no-native-dialogs.grit",
+    "biome-rules/no-unsafe-json-parse-cast.grit",
+    "biome-rules/no-await-import.grit",
+    "biome-rules/no-inner-html.grit"
+  ],
+  "overrides": [
+    {
+      "includes": ["**/*.css"],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noInvalidPositionAtImportRule": "off"
+          },
+          "complexity": {
+            "noImportantStyles": "off"
+          }
+        }
+      }
+    }
+  ]
+}

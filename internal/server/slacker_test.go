@@ -36,10 +36,15 @@ func TestSlackerAPIRoutesSecurityAndWebUI(t *testing.T) {
 	t.Cleanup(slackMock.Close)
 	f.SlackClient = &slacker.SlackClient{BaseURL: slackMock.URL}
 
-	// Web asset for #slacker panel is served with JS content-type.
-	st, hdr, body := doRawReq(t, srv.URL+"/assets/slacker.js", http.MethodGet, "", nil, "")
-	if st != http.StatusOK || !strings.HasPrefix(hdr.Get("Content-Type"), "text/javascript") || len(body) == 0 {
-		t.Fatalf("GET /assets/slacker.js failed: st=%d ct=%q len=%d", st, hdr.Get("Content-Type"), len(body))
+	// Embedded web UI bundle is served for the console.
+	st, hdr, body := doRawReq(t, srv.URL+"/", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.HasPrefix(hdr.Get("Content-Type"), "text/html") || len(body) == 0 {
+		t.Fatalf("GET / failed: st=%d ct=%q len=%d", st, hdr.Get("Content-Type"), len(body))
+	}
+	jsPath, _ := extractEmbeddedAssets(t, string(body))
+	stJS, hdrJS, bodyJS := doRawReq(t, srv.URL+jsPath, http.MethodGet, "", nil, "")
+	if stJS != http.StatusOK || !strings.HasPrefix(hdrJS.Get("Content-Type"), "text/javascript") || len(bodyJS) == 0 {
+		t.Fatalf("GET %s failed: st=%d ct=%q len=%d", jsPath, stJS, hdrJS.Get("Content-Type"), len(bodyJS))
 	}
 
 	// Admin saves Slacker config with verify=true and secret redaction.
