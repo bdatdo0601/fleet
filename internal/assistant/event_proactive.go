@@ -55,6 +55,8 @@ var defaultSalienceWeights = map[string]float64{
 	"slack.webhook":                   1.0,
 	"external.event":                  1.0,
 	"github.push":                     0.0,
+	"github.star":                     0.0,
+	"github.watch":                    0.0,
 	"github.ci.succeeded":             0.0,
 	"github.pr.merged":                0.0,
 	"github.ping":                     0.0,
@@ -523,9 +525,14 @@ func partitionProactiveBatch(cfg EventsConfig, batch []events.Event) []proactive
 	return parts
 }
 
-func (e *Engine) collectReadyBatchPartitionsLocked(cfg EventsConfig, pCfg EventProactiveConfig, now time.Time, force bool) (ready []proactiveBatchPartition, maxDroppedID, minRemainingID int64, shouldFlush bool) {
+func (e *Engine) collectReadyBatchPartitionsLocked(
+	cfg EventsConfig,
+	pCfg EventProactiveConfig,
+	now time.Time,
+	force bool,
+) (ready, expired []proactiveBatchPartition, maxDroppedID, minRemainingID int64, shouldFlush bool) {
 	if len(e.pendingBatch) == 0 {
-		return nil, 0, 0, false
+		return nil, nil, 0, 0, false
 	}
 	parts := partitionProactiveBatch(cfg, e.pendingBatch)
 	hasReadyPartition := slices.ContainsFunc(parts, func(p proactiveBatchPartition) bool {
@@ -541,7 +548,7 @@ func (e *Engine) collectReadyBatchPartitionsLocked(cfg EventsConfig, pCfg EventP
 	debounced := hasReadyPartition && now.Sub(e.batchLastAt) >= debounce
 	maxWaited := now.Sub(e.batchFirstAt) >= maxWait
 	if !force && !debounced && !maxWaited {
-		return nil, 0, 0, false
+		return nil, nil, 0, 0, false
 	}
 
 	var remaining []events.Event
@@ -552,6 +559,7 @@ func (e *Engine) collectReadyBatchPartitionsLocked(cfg EventsConfig, pCfg EventP
 			continue
 		}
 		if maxWaited {
+			expired = append(expired, part)
 			maxDroppedID = max(maxDroppedID, maxEventID(part.Events))
 			continue
 		}
@@ -569,10 +577,21 @@ func (e *Engine) collectReadyBatchPartitionsLocked(cfg EventsConfig, pCfg EventP
 		e.batchFirstAt = time.Time{}
 		e.batchLastAt = time.Time{}
 	}
-	return ready, maxDroppedID, minRemainingID, true
+	return ready, expired, maxDroppedID, minRemainingID, true
 }
 
-func (e *Engine) deferRemainingBatchPartitions(ready []proactiveBatchPartition, maxFlushedID, minRemainingID int64, maxPerHour int) {
+func (e *Engine) recordPartitionToDigest(ctx context.Context, cfg EventsConfig, part proactiveBatchPartition) {
+	if e == nil || e.store == nil || len(part.Events) == 0 {
+		return
+	}
+	chID := batchTargetChannelWithConfig(cfg, part.Events)
+	cat, _, _, sev := inferDigestCategoryAndMeta(part.Events)
+	subj := cmp.Or(strings.TrimSpace(part.Events[len(part.Events)-1].Subject), cat)
+	_ = e.recordDigestFromEvents(ctx, cat, chID, subj, "", "", part.Events, sev)
+	e.markEventsHandled(batchEventIDs(part.Events)...)
+}
+
+func (e *Engine) deferRemainingBatchPartitions(ctx context.Context, cfg EventsConfig, ready []proactiveBatchPartition, maxFlushedID, minRemainingID int64, maxPerHour int) {
 	var deferredCount int
 	var maxDefSalience float64
 	maxDefID := maxFlushedID
@@ -581,10 +600,11 @@ func (e *Engine) deferRemainingBatchPartitions(ready []proactiveBatchPartition, 
 		if rem.Salience > maxDefSalience {
 			maxDefSalience = rem.Salience
 		}
+		e.recordPartitionToDigest(ctx, cfg, rem)
 		maxDefID = max(maxDefID, maxEventID(rem.Events))
 	}
 	e.appendSystemChannelNotice("events", "event:batch",
-		fmt.Sprintf("Deferred %d batched event(s) (salience %.1f) to scheduled digest — hourly proactive wake budget (%d/h) reached.",
+		fmt.Sprintf("Deferred %d batched event(s) (salience %.1f) to Event Digest — hourly proactive wake budget (%d/h) reached.",
 			deferredCount, maxDefSalience, maxPerHour))
 	if minRemainingID == 0 || maxDefID < minRemainingID {
 		e.advanceProactiveCursor(maxDefID)
@@ -601,15 +621,16 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 		return false
 	}
 	pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-	if !force && inQuietHours(cfg.Events, now) {
-		return false
-	}
+	quietNow := !force && inQuietHours(cfg.Events, now)
 
 	e.routerMu.Lock()
-	ready, maxDroppedID, minRemainingID, shouldFlush := e.collectReadyBatchPartitionsLocked(cfg.Events, pCfg, now, force)
+	ready, expired, maxDroppedID, minRemainingID, shouldFlush := e.collectReadyBatchPartitionsLocked(cfg.Events, pCfg, now, force)
 	e.routerMu.Unlock()
 	if !shouldFlush {
 		return false
+	}
+	for _, exp := range expired {
+		e.recordPartitionToDigest(ctx, cfg.Events, exp)
 	}
 	if len(ready) == 0 {
 		e.advanceProactiveCursor(maxDroppedID)
@@ -618,15 +639,15 @@ func (e *Engine) FlushProactiveBatchIfReady(ctx context.Context, now time.Time, 
 
 	maxFlushedID := maxDroppedID
 	for i, part := range ready {
-		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-			e.deferRemainingBatchPartitions(ready[i:], maxFlushedID, minRemainingID, pCfg.MaxWakesPerHour)
+		if !quietNow && !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+			e.deferRemainingBatchPartitions(ctx, cfg.Events, ready[i:], maxFlushedID, minRemainingID, pCfg.MaxWakesPerHour)
 			return true
 		}
 		res := e.triageEventBatchWithSystem1(ctx, part.Events, part.Salience)
-		if res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" {
+		if !quietNow && (res.Decision == "sleep" || res.Decision == "attach_context" || res.Decision == "resolve" || res.Decision == "fyi") {
 			e.releaseProactiveWake(now)
 		}
-		e.executeBatchTriage(ctx, cfg.Events, part.Events, part.Salience, res, now)
+		e.executeBatchTriage(ctx, cfg.Events, part.Events, part.Salience, res, now, quietNow)
 		e.recordBatchIdleNotified(part.Events, now)
 		maxFlushedID = max(maxFlushedID, maxEventID(part.Events))
 	}
@@ -1017,15 +1038,15 @@ func normalizeBatchTriageDecision(res *batchTriageResult, batch []events.Event) 
 	if (res.Decision == "attach_context" || res.Decision == "resolve") && res.MatchedTopicID == "" {
 		switch {
 		case batchIsOnlyInfoAgentCompletions(batch):
-			res.Decision = "sleep"
+			res.Decision = "fyi"
 		case batchHasSeverity(batch, "error"):
 			res.Decision = "quiet_prep"
 		default:
 			res.Decision = "fyi"
 		}
 	}
-	if batchIsOnlyInfoAgentCompletions(batch) && res.MatchedTopicID == "" && res.Decision != "escalate" {
-		res.Decision = "sleep"
+	if batchIsOnlyInfoAgentCompletions(batch) && res.MatchedTopicID == "" && res.Decision != "escalate" && res.Decision != "sleep" {
+		res.Decision = "fyi"
 	}
 }
 
@@ -1193,7 +1214,22 @@ func batchEventIDs(batch []events.Event) []int64 {
 	return ids
 }
 
-func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time) {
+func (e *Engine) applyQuietHoursBatchDecision(cfg EventsConfig, chID, decision string, batch []events.Event, quietNow bool) string {
+	if !quietNow {
+		return decision
+	}
+	switch decision {
+	case "quiet_prep", "suggest", "escalate":
+		pol := effectiveChannelAlertPolicy(cfg.Alerting, chID)
+		criticalBypass := batchHasSeverity(batch, "critical") && boolPtrVal(pol.AllowQuietHoursBypass, false)
+		if !criticalBypass {
+			return "fyi"
+		}
+	}
+	return decision
+}
+
+func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch []events.Event, salience float64, res batchTriageResult, now time.Time, quietNow bool) {
 	decision := res.Decision
 	if decision == "sleep" {
 		return
@@ -1203,6 +1239,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	}
 
 	chID, topicID := e.resolveBatchTargetChannelAndTopic(batch, res)
+	decision = e.applyQuietHoursBatchDecision(cfg, chID, decision, batch, quietNow)
 	bindings := extractSlackBindingsFromEvents(batch)
 	opsBindings := extractOpsBindingsFromEvents(batch)
 	e.bindBatchTopicsAndSessions(topicID, batch)
@@ -1210,9 +1247,8 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 
 	if decision == "attach_context" || decision == "resolve" {
 		if e.tryExecuteSilentBatchTopicAction(ctx, chID, topicID, decision, batch, salience, ids) {
-			return
-		}
-		if batchIsOnlyInfoAgentCompletions(batch) {
+			e.appendSystemChannelNotice("events", "event:stream",
+				fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
 			return
 		}
 		decision = "fyi"
@@ -1247,6 +1283,8 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	}
 	if _, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event_batch", dedupe, payload, ""); qErr == nil && ins {
 		e.markEventsHandled(ids...)
+		e.appendSystemChannelNotice("events", "event:stream",
+			fmt.Sprintf("[STREAM] batch (%d event(s), salience %.1f) -> %s (#%s)", len(batch), salience, decision, chID))
 		e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: map[string]any{
 			"decision":    decision,
 			"event_count": len(batch),

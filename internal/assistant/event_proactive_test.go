@@ -331,18 +331,22 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	}
 	eng.routerMu.Unlock()
 
-	// 3. Low-salience batch expires silently on maxWait without waking System-1.
+	// 3. Low-salience batch expires at maxWait into Event Digest without waking System-1.
 	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	eng.enqueueProactiveBatch(events.Event{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3"}, t0)
+	eng.enqueueProactiveBatch(events.Event{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"}, t0)
 	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); flushed {
-		t.Fatal("expected low-salience batch to expire silently without waking LLM")
+		t.Fatal("expected low-salience batch to expire without waking LLM")
 	}
 	if decisionCalls != 0 {
 		t.Fatalf("expected 0 System-1 calls for low-salience expiration, got %d", decisionCalls)
 	}
+	expiredDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	if len(expiredDigest) != 1 || expiredDigest[0].Subject != "github:org/repo#3" {
+		t.Fatalf("expected 1 unread digest item for expired low-salience batch, got %+v", expiredDigest)
+	}
 
 	// 4. escalate decision wakes #work once and does NOT double-escalate to #general.
-	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "work"}, t0)
+	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "work"}, t0, false)
 	genMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(genMsgs) != 0 {
 		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)
@@ -946,7 +950,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatalf("expected immediate agent.transition idle after watch/handoff to be suppressed, got %d", pendingAfterSuppress)
 	}
 
-	// 6. Unmatched info agent.transition with matched_topic=none is downgraded to sleep (no inbox spam).
+	// 6. Unmatched info agent.transition with matched_topic=none lands in Event Digest (no inbox spam).
 	mu.Lock()
 	nextAction = "suggest"
 	nextTopicID = ""
@@ -962,6 +966,10 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	inboxAfterUnmatched, _ := eng.store.ListInbox("queued", 10)
 	if len(inboxAfterUnmatched) != 2 { // 1 from suggest (#general) + 1 from agent.watch (#work)
 		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
+	}
+	unmatchedDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "agent", "", 10)
+	if !slices.ContainsFunc(unmatchedDigest, func(d DigestItem) bool { return d.Subject == "laptop:codex:unrelated" }) {
+		t.Fatalf("expected unmatched info agent completion to land in Event Digest, got %+v", unmatchedDigest)
 	}
 }
 
@@ -1542,5 +1550,122 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 	prEv := events.Event{Type: "github.ci.failed", Subject: "github:bdatdo0601/fleet#88"}
 	if got := eng.resolveEventTopicID(*ch, prEv); got != top.ID {
 		t.Fatalf("expected specific PR subject to match topic %q, got %q", top.ID, got)
+	}
+}
+
+func TestFlushProactiveBatchDuringQuietHoursWritesDigest(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "suggest", "prob": 0.92},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "23:00"
+	cfg.Events.QuietHoursEnd = "07:00"
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.BatchDebounceSeconds = 60
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 9, 0, 15, 0, 0, time.UTC)
+	eng.enqueueProactiveBatch(events.Event{
+		ID:       901,
+		Type:     "github.ci.failed",
+		Severity: "error",
+		Source:   "github:webhook",
+		Subject:  "github:bdatdo0601/fleet#99",
+		Title:    "CI failed on PR #99",
+		Summary:  "test job failed",
+		Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
+	}, t0)
+
+	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false); !flushed {
+		t.Fatal("expected quiet-hours batch to flush into Event Digest")
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 0 {
+		t.Fatalf("expected 0 chat inbox wakes during quiet hours, got %d (%+v)", len(inbox), inbox)
+	}
+	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" {
+		t.Fatalf("expected 1 unread github digest item, got %+v", items)
+	}
+	evMsgs, _ := eng.store.ListMessages("events", 20)
+	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "[DIGEST]") }) {
+		t.Fatalf("expected [DIGEST] trace line in #events, got %+v", evMsgs)
+	}
+}
+
+func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "suggest", "prob": 0.9},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Proactive.BatchDebounceSeconds = 60
+	cfg.Events.Proactive.MaxWakesPerHour = 1
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	eng.enqueueProactiveBatch(events.Event{
+		ID:       911,
+		Type:     "github.ci.failed",
+		Severity: "error",
+		Subject:  "github:bdatdo0601/fleet#101",
+		Title:    "CI failed #101",
+	}, t0)
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(2*time.Minute), false) {
+		t.Fatal("expected first batch to flush")
+	}
+
+	eng.enqueueProactiveBatch(events.Event{
+		ID:       912,
+		Type:     "github.ci.failed",
+		Severity: "error",
+		Subject:  "github:bdatdo0601/fleet#102",
+		Title:    "CI failed #102",
+	}, t0.Add(3*time.Minute))
+	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(5*time.Minute), false) {
+		t.Fatal("expected wake-cap deferral flush to succeed")
+	}
+
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 {
+		t.Fatalf("expected exactly 1 queued wake within 1/h cap, got %d", len(inbox))
+	}
+	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#102" {
+		t.Fatalf("expected deferred batch recorded to Event Digest for #102, got %+v", items)
 	}
 }
