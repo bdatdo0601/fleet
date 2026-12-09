@@ -11,6 +11,7 @@ import (
 )
 
 func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
+	t.Parallel()
 	rules := []EventTrustRule{
 		{Source: "slack", Type: "*", Trust: "untrusted"},
 		{Source: "slack:socket:*", Type: "slack.dm", Trust: "untrusted"},
@@ -91,6 +92,7 @@ func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
 }
 
 func TestApprovalTicketSignerVerifyConsumeTamperExpiry(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1700000000, 0).UTC()
 	signer := NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
 	signer.nowFn = func() time.Time { return now }
@@ -122,6 +124,7 @@ func TestApprovalTicketSignerVerifyConsumeTamperExpiry(t *testing.T) {
 }
 
 func TestOwnerPolicyRoundTrip(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	pol := DefaultOwnerPolicy()
 	pol.UntrustedAllowNetwork = true
@@ -157,6 +160,7 @@ func TestOwnerPolicyRoundTrip(t *testing.T) {
 }
 
 func TestObsidianSyncDoctorRunningWithoutLocalBin(t *testing.T) {
+	t.Parallel()
 	eng := &Engine{
 		Probes: DoctorProbes{
 			FindOB:       func() string { return "" },

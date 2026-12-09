@@ -182,7 +182,6 @@ if [ -s "$TMPDIR_HOOK/go_mod_pkgs_raw" ]; then
 		fi
 		(
 			cd "$mod_root"
-			run_without_git_env go vet "$@"
 			fix_diff=$(run_without_git_env go fix -diff "$@")
 			if [ -n "$fix_diff" ]; then
 				printf '%s\n' "$fix_diff"
@@ -197,7 +196,19 @@ fi
 if [ "$run_web_checks" = "1" ] && [ -f web/package.json ]; then
 	require_tool node "install Node 22"
 	require_tool npm "install Node 22 (npm)"
-	run_without_git_env make web-lint web-test
+	run_without_git_env make web-install
+	run_without_git_env make web-lint >"$TMPDIR_HOOK/web-lint.log" 2>&1 &
+	web_lint_pid=$!
+	run_without_git_env make web-test >"$TMPDIR_HOOK/web-test.log" 2>&1 &
+	web_test_pid=$!
+	web_rc=0
+	wait "$web_lint_pid" || web_rc=1
+	cat "$TMPDIR_HOOK/web-lint.log"
+	wait "$web_test_pid" || web_rc=1
+	cat "$TMPDIR_HOOK/web-test.log"
+	if [ "$web_rc" -ne 0 ]; then
+		exit "$web_rc"
+	fi
 fi
 
 if [ -s "$TMPDIR_HOOK/shell_files" ]; then

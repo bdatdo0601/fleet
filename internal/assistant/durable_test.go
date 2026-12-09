@@ -95,6 +95,7 @@ func newTestMCPServer(t *testing.T, onCall func(name string, args map[string]any
 }
 
 func TestDurableTurnResumesMidTurnWithoutReexecutingCompletedTools(t *testing.T) {
+	t.Parallel()
 	var toolCalls atomic.Int32
 	mcpSrv := newTestMCPServer(t, func(_ string, _ map[string]any) (string, error) {
 		n := toolCalls.Add(1)
@@ -210,6 +211,7 @@ func TestDurableTurnResumesMidTurnWithoutReexecutingCompletedTools(t *testing.T)
 }
 
 func TestDurableTurnUnsafeToolInterruptedNotDoubleExecuted(t *testing.T) {
+	t.Parallel()
 	var toolCalls atomic.Int32
 	inTool := make(chan struct{})
 	var closeOnce sync.Once
@@ -314,6 +316,7 @@ func TestDurableTurnUnsafeToolInterruptedNotDoubleExecuted(t *testing.T) {
 }
 
 func TestDurableTurnSafeToolReplayedOnCrash(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 	cfgPath := filepath.Join(tmp, "assistant.json")
@@ -408,6 +411,7 @@ func TestDurableTurnSafeToolReplayedOnCrash(t *testing.T) {
 }
 
 func TestDurableTurnRestartLimitPreventsCrashLoop(t *testing.T) {
+	t.Parallel()
 	var llmCalls atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		llmCalls.Add(1)
@@ -464,6 +468,7 @@ func TestDurableTurnRestartLimitPreventsCrashLoop(t *testing.T) {
 }
 
 func TestDurableTurnApprovalResumePreservesPriorRounds(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 	cfgPath := filepath.Join(tmp, "assistant.json")
@@ -592,6 +597,7 @@ func TestDurableTurnApprovalResumePreservesPriorRounds(t *testing.T) {
 }
 
 func TestDurableTurnContinueAfterMaxToolRoundsReplaysPriorSteps(t *testing.T) {
+	t.Parallel()
 	mcpSrv := newTestMCPServer(t, func(_ string, _ map[string]any) (string, error) {
 		return "unique-step-output-42", nil
 	})
@@ -676,6 +682,7 @@ func TestDurableTurnContinueAfterMaxToolRoundsReplaysPriorSteps(t *testing.T) {
 }
 
 func TestDurableCodeModeBridgedCallCacheAndApprovalSurvival(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "assistant.db")
 	cfgPath := filepath.Join(tmp, "assistant.json")
@@ -802,6 +809,7 @@ func TestDurableCodeModeBridgedCallCacheAndApprovalSurvival(t *testing.T) {
 }
 
 func TestPruneOldRunsPreservesActiveAndPaused(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, err := OpenStore(filepath.Join(tmp, "assistant.db"))
 	if err != nil {

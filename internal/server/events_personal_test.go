@@ -16,6 +16,7 @@ import (
 )
 
 func TestEventsAndAgentWatchRoutes(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, laptop := approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 
@@ -77,6 +78,7 @@ func TestEventsAndAgentWatchRoutes(t *testing.T) {
 }
 
 func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
+	t.Parallel()
 	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	_, workDev := approveTestDevice(t, f, tmp, "workbox", "mac", "managed")
 	_, personalDev := approveTestDevice(t, f, tmp, "homebox", "mac", "managed")
@@ -184,6 +186,7 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 }
 
 func TestSessionHandoffRoutesAndAuth(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, workDev := approveTestDevice(t, f, tmp, "workbox", "mac", "managed")
 	_, homeDev := approveTestDevice(t, f, tmp, "homebox", "mac", "managed")
@@ -228,6 +231,7 @@ func TestSessionHandoffRoutesAndAuth(t *testing.T) {
 }
 
 func TestManagedEventWatchAndNotesBoundaries(t *testing.T) {
+	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")

@@ -9,6 +9,7 @@ import (
 )
 
 func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
+	t.Parallel()
 	eng := openTestAssistantEngine(t, nil)
 	var widgets []WidgetPayload
 	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), Widgets: &widgets}
@@ -128,6 +129,7 @@ func TestSemanticUIToolsAskFormTableDashboard(t *testing.T) {
 }
 
 func TestOpenUIDSLCompilerRescueAndCatalog(t *testing.T) {
+	t.Parallel()
 	dsl := `
 # Header metrics and interactive form
 hdr = Row([Metric("Open PRs", 2, delta="+1", tone="info"), Badge("Healthy", tone="ok")])

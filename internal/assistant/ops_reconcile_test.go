@@ -11,6 +11,7 @@ import (
 )
 
 func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	ch, err := eng.store.GetChannel("work")
 	if err != nil {
@@ -120,6 +121,7 @@ func (d *opsReconcileDeps) ListAgents(device, repo, harness, state string, inclu
 }
 
 func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
+	t.Parallel()
 	deps := &opsReconcileDeps{
 		fakeDeps: &fakeDeps{},
 		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
@@ -207,6 +209,7 @@ func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
 }
 
 func TestOpsReconcileSupportsWorkChannel(t *testing.T) {
+	t.Parallel()
 	deps := &opsReconcileDeps{
 		fakeDeps: &fakeDeps{},
 		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {

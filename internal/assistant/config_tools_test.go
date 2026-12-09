@@ -12,6 +12,7 @@ import (
 )
 
 func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultConfig()
 	cfg.Models.DefaultChat = "anthropic/claude-haiku-4.5"
 	cfg.Models.Fast = "openai/gpt-5-nano"
@@ -36,6 +37,7 @@ func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
 }
 
 func TestAssistantConfigSelfModificationTools(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var probedModels []string
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

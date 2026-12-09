@@ -20,6 +20,7 @@ import (
 )
 
 func TestHelperDynamicMCPProcess(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("GO_WANT_DYNAMIC_MCP_HELPER") != "1" {
 		t.Log("dynamic mcp helper process idle")
 		return
@@ -144,6 +145,7 @@ func TestMCPManagerRestartStdioProcess(t *testing.T) {
 }
 
 func TestEngineRestartHTTPServerMidTurnAndEventRouting(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	curTools := []string{"ping"}
 	var initCount atomic.Int32
@@ -318,6 +320,7 @@ func TestEngineRestartHTTPServerMidTurnAndEventRouting(t *testing.T) {
 }
 
 func TestMCPRestartToolOnDemandAllAndErrors(t *testing.T) {
+	t.Parallel()
 	var coreHits, activeODHits, dormantODHits atomic.Int32
 	coreSrv := newMockHTTPMCPServer(t, "core_ping", "ok", &coreHits)
 	defer coreSrv.Close()

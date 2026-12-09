@@ -22,6 +22,7 @@ import (
 )
 
 func TestMCPOAuthConfigNormalizationValidationAndMasking(t *testing.T) {
+	t.Parallel()
 	srv := NormalizeMCPServerConfig(MCPServerConfig{
 		Name: "gworkspace",
 		URL:  "https://workspacemcp.googleapis.com/mcp/v1self",
@@ -86,6 +87,7 @@ func TestMCPOAuthConfigNormalizationValidationAndMasking(t *testing.T) {
 }
 
 func TestMCPOAuthFullPKCEFlowRefreshPaginationAnd401Retry(t *testing.T) {
+	t.Parallel()
 	const (
 		clientID     = "agent-client.apps.googleusercontent.com"
 		clientSecret = "super-secret-client-007"
@@ -372,6 +374,7 @@ func TestMCPOAuthFullPKCEFlowRefreshPaginationAnd401Retry(t *testing.T) {
 }
 
 func TestMCPOAuthDiscoveryRefreshRefAndSecretScrubbing(t *testing.T) {
+	t.Parallel()
 	const (
 		clientID     = "generic-client"
 		clientSecret = "generic-secret-xyz"
@@ -481,6 +484,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestMCPOAuthDiscoverySSRFAndPendingCap(t *testing.T) {
+	t.Parallel()
 	makeMgr := func(handler func(*http.Request) (*http.Response, error)) *MCPOAuthManager {
 		cli := &http.Client{Transport: roundTripFunc(handler)}
 		return NewMCPOAuthManager(nil, cli)
@@ -599,6 +603,7 @@ func TestMCPOAuthDiscoverySSRFAndPendingCap(t *testing.T) {
 }
 
 func TestMCPOAuthSecurityHardening(t *testing.T) {
+	t.Parallel()
 	// 1. validateOAuthURL fails closed on DNS lookup failure even when lookupIP is nil.
 	mgrNil := NewMCPOAuthManager(nil, nil)
 	if err := mgrNil.validateOAuthURL(t.Context(), "https://nonexistent.invalid.fleet.example/auth", false); err == nil {
@@ -691,6 +696,7 @@ func TestMCPOAuthSecurityHardening(t *testing.T) {
 }
 
 func TestMCPElicitationManualApprovalAndAutoApprove(t *testing.T) {
+	t.Parallel()
 	var seenProtocolHeader atomic.Value
 	var seenInitCaps atomic.Bool
 	var seenMetaCaps atomic.Bool
@@ -973,6 +979,7 @@ func TestMCPElicitationManualApprovalAndAutoApprove(t *testing.T) {
 }
 
 func TestMCPStateless20260728ServerDiscoverAndLegacyFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("stateless_2026_07_28_server_discover_and_strict_headers", func(t *testing.T) {
 		var sawDiscover atomic.Bool
 		var sawInitialize atomic.Bool

@@ -52,6 +52,7 @@ func (r *respondTestDeps) AddSessionNote(target, author, body string) (any, erro
 }
 
 func TestClassifyPendingActionRiskMatrix(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		pending  map[string]string
@@ -81,6 +82,7 @@ func TestClassifyPendingActionRiskMatrix(t *testing.T) {
 }
 
 func TestFleetRespondAgentAutoApproveLowRiskAndEscalateHighRisk(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &respondTestDeps{}
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
@@ -181,6 +183,7 @@ func TestFleetRespondAgentAutoApproveLowRiskAndEscalateHighRisk(t *testing.T) {
 }
 
 func TestPublishSessionProgressAndAttentionFeedFields(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	deps := &respondTestDeps{
 		listAgentsRes: []map[string]any{{

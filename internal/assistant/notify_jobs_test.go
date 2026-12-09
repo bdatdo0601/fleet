@@ -13,6 +13,7 @@ import (
 )
 
 func TestNotifyJobsStoreCRUDExpiryAndPrune(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	now := time.Now().UTC()
 
@@ -98,6 +99,7 @@ func TestNotifyJobsStoreCRUDExpiryAndPrune(t *testing.T) {
 }
 
 func TestNotifyJobsEventMatchingWithJevAndSacredDiscordDelivery(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -267,6 +269,7 @@ func TestNotifyJobsEventMatchingWithJevAndSacredDiscordDelivery(t *testing.T) {
 }
 
 func TestNotifyJobsHybridScheduleSilentNO_REPLYAndAutoRetirement(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var replyQueue []string
 	relProb := 0.90
@@ -446,6 +449,7 @@ func TestNotifyJobsHybridScheduleSilentNO_REPLYAndAutoRetirement(t *testing.T) {
 }
 
 func TestFleetNotifyJobToolPermissionsAndLifecycle(t *testing.T) {
+	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
 
@@ -492,6 +496,7 @@ func TestFleetNotifyJobToolPermissionsAndLifecycle(t *testing.T) {
 }
 
 func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
 	matchTargetTopicID := ""

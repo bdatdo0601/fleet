@@ -13,6 +13,7 @@ import (
 )
 
 func TestParseSkillSource(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		source    string
@@ -122,6 +123,7 @@ func TestParseSkillSource(t *testing.T) {
 }
 
 func TestSanitizeExternalSkillContent(t *testing.T) {
+	t.Parallel()
 	withSync := "---\nname: pdf\ndescription: Read PDFs\nsync_to_fleet: true\ntags: [docs]\n---\n# PDF\nSteps here.\n"
 	sanitized, stripped := SanitizeExternalSkillContent(withSync)
 	if !stripped {
@@ -146,6 +148,7 @@ func TestSanitizeExternalSkillContent(t *testing.T) {
 }
 
 func TestSkillRegistrySSRFBlock(t *testing.T) {
+	t.Parallel()
 	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("---\nname: x\n---\n"))
 	}))
@@ -163,6 +166,7 @@ func TestSkillRegistrySSRFBlock(t *testing.T) {
 }
 
 func TestSkillToolsSearchFetchInstallRemove(t *testing.T) {
+	t.Parallel()
 	const commitSHA = "0123456789abcdef0123456789abcdef01234567"
 	var treeStatus atomic.Int32
 	treeStatus.Store(http.StatusOK)

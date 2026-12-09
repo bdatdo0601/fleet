@@ -30,6 +30,7 @@ func openInboxTestEngine(t *testing.T, deps FleetDeps) *Engine {
 }
 
 func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1700000000, 0).UTC()
 
 	t.Run("github hmac valid and invalid", func(t *testing.T) {
@@ -120,6 +121,7 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 }
 
 func TestSQSPollSigV4AndDelete(t *testing.T) {
+	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
@@ -227,6 +229,7 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 }
 
 func TestGitHubNotificationsPullETag(t *testing.T) {
+	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 	eng.SetOPReader(func(_ context.Context, _ string) (string, error) {
@@ -290,6 +293,7 @@ func TestGitHubNotificationsPullETag(t *testing.T) {
 }
 
 func TestEventsConfigValidationAndPreservation(t *testing.T) {
+	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
