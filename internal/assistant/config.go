@@ -107,10 +107,12 @@ const (
 	MaxHostWriteBytes         = 512 * 1024
 	HostExecOutputCapBytes    = 16 * 1024
 
-	LocationPrecisionCoarse   = "coarse"
-	LocationPrecisionExact    = "exact"
-	DefaultLocationTTLMinutes = 360
-	MaxLocationTTLMinutes     = 10080
+	LocationPrecisionCoarse       = "coarse"
+	LocationPrecisionExact        = "exact"
+	DefaultLocationTTLMinutes     = 360
+	MaxLocationTTLMinutes         = 10080
+	DefaultWidgetActionTTLMinutes = 24 * 60
+	MaxWidgetActionTTLMinutes     = 30 * 24 * 60
 )
 
 // AssistantError is an error carrying an HTTP status code for API handlers.
@@ -477,6 +479,7 @@ type Config struct {
 	ObserverThresholdTokens  int                 `json:"observer_threshold_tokens"`
 	ObserverIdleMinutes      int                 `json:"observer_idle_minutes"`
 	ReflectorThresholdBytes  int                 `json:"reflector_threshold_bytes"`
+	WidgetActionTTLMinutes   *int                `json:"widget_action_ttl_minutes,omitempty"`
 	Models                   ModelConfig         `json:"models"`
 	LocalLLM                 LocalLLMConfig      `json:"local_llm"`
 	Embeddings               memory.EmbedConfig  `json:"embeddings"`
@@ -540,6 +543,7 @@ type ConfigView struct {
 	ObserverThresholdTokens  int                 `json:"observer_threshold_tokens"`
 	ObserverIdleMinutes      int                 `json:"observer_idle_minutes"`
 	ReflectorThresholdBytes  int                 `json:"reflector_threshold_bytes"`
+	WidgetActionTTLMinutes   int                 `json:"widget_action_ttl_minutes"`
 	Models                   ModelConfig         `json:"models"`
 	LocalLLM                 LocalLLMConfig      `json:"local_llm"`
 	Embeddings               memory.EmbedConfig  `json:"embeddings"`
@@ -1469,6 +1473,10 @@ func NormalizeConfig(cfg Config) Config {
 	if cfg.ReflectorThresholdBytes <= 0 {
 		cfg.ReflectorThresholdBytes = def.ReflectorThresholdBytes
 	}
+	if cfg.WidgetActionTTLMinutes != nil {
+		clamped := min(max(*cfg.WidgetActionTTLMinutes, 0), MaxWidgetActionTTLMinutes)
+		cfg.WidgetActionTTLMinutes = &clamped
+	}
 	cfg.Models.DefaultChat = upgradeLegacyModel(cfg.Models.DefaultChat, def.Models.DefaultChat)
 	cfg.Models.Fast = upgradeLegacyModel(cfg.Models.Fast, def.Models.Fast)
 	cfg.Models.Frontier = upgradeLegacyModel(cfg.Models.Frontier, def.Models.Frontier)
@@ -2366,6 +2374,7 @@ func (c Config) View(effectiveVault string) ConfigView {
 		ObserverThresholdTokens:  c.ObserverThresholdTokens,
 		ObserverIdleMinutes:      c.ObserverIdleMinutes,
 		ReflectorThresholdBytes:  c.ReflectorThresholdBytes,
+		WidgetActionTTLMinutes:   effectiveWidgetActionTTLMinutes(c),
 		Models:                   c.Models,
 		LocalLLM:                 normalizeLocalLLMConfig(c.LocalLLM),
 		Embeddings:               embView,
@@ -2566,4 +2575,14 @@ func ValidateLocationConfig(l LocationConfig) error {
 		}
 	}
 	return nil
+}
+
+func effectiveWidgetActionTTLMinutes(cfg Config) int {
+	if cfg.WidgetActionTTLMinutes == nil {
+		return DefaultWidgetActionTTLMinutes
+	}
+	if *cfg.WidgetActionTTLMinutes <= 0 {
+		return 0
+	}
+	return min(*cfg.WidgetActionTTLMinutes, MaxWidgetActionTTLMinutes)
 }

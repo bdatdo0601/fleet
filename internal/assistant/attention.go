@@ -642,11 +642,10 @@ func (e *Engine) InvestigateAttentionSession(ctx context.Context, sessionID stri
 		"Inspect %s session `%s` (`%s` on `%s`, state=`%s`). Use `fleet_inspect_agent`, `fleet_session_events`, or `fleet_agent_transcript` (do NOT send status-check `fleet_follow_up` pokes), then summarize what it did, any blocker, and recommended next actions.",
 		cmp.Or(snap.Harness, "agent"), label, cleanID, cmp.Or(snap.Device, "unknown"), snap.State,
 	)
-	msg, _, _, qErr := e.enqueueMessageInternal(ch.ID, prompt, UserMessageOptions{TopicID: topicID, Source: "web"})
+	msg, _, _, qErr := e.enqueueMessageWithContext(ctx, ch.ID, prompt, UserMessageOptions{TopicID: topicID, Source: "web"})
 	if qErr != nil {
 		return nil, qErr
 	}
-	_ = ctx
 	return map[string]any{
 		"queued":     true,
 		"channel_id": ch.ID,
@@ -657,6 +656,10 @@ func (e *Engine) InvestigateAttentionSession(ctx context.Context, sessionID stri
 
 // ActOnAttentionTopic executes done, clear, snooze, or mute actions on an Attention Inbox topic.
 func (e *Engine) ActOnAttentionTopic(ctx context.Context, topicID, action string, hours int) (map[string]any, error) {
+	return e.actOnAttentionTopicWithSkip(ctx, topicID, action, hours, "")
+}
+
+func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, action string, hours int, skipDiscordExternalID string) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", 503)
 	}
@@ -718,7 +721,7 @@ func (e *Engine) ActOnAttentionTopic(ctx context.Context, topicID, action string
 		return nil, newErr(fmt.Sprintf("unsupported attention topic action %q", action), 400)
 	}
 
-	updated, err := e.UpdateChannelTopic(ctx, cleanID, patch)
+	updated, err := e.updateChannelTopicInternal(ctx, cleanID, patch, skipDiscordExternalID)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,10 @@
 <script lang="ts">
   import { api } from '../../lib/api';
   import {
+    resolveEffectiveWidgetActionState,
+    type WidgetActionState,
+  } from '../../lib/chat/widgetActionState';
+  import {
     handleWidgetBridgeMessage,
     requestWidgetPromptConfirmation,
     type WidgetBridgeDeps,
@@ -18,6 +22,7 @@
     toJsonValue,
   } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
+  import Badge from '../Badge.svelte';
 
   interface Props {
     html?: string;
@@ -26,6 +31,8 @@
     channelID?: string;
     msgID?: number;
     widgetIndex?: number;
+    actionState?: WidgetActionState;
+    nowMs?: number;
     onAction?: WidgetBridgeDeps['handleWidgetAction'];
     onResize?: (height: number) => void;
     onCallMCPTool?: WidgetBridgeDeps['callWidgetMCPTool'];
@@ -46,10 +53,14 @@
     channelID = "",
     msgID = 0,
     widgetIndex = 0,
+    actionState = undefined,
+    nowMs = Date.now(),
     onAction = undefined,
     onResize = undefined,
     onCallMCPTool = undefined,
   }: Props = $props();
+
+  const actionView = $derived(resolveEffectiveWidgetActionState(actionState, nowMs));
 
   let frameEl = $state<HTMLIFrameElement | null>(null);
   let loading = $state(true);
@@ -204,7 +215,27 @@
       onBlocked: (directive) => {
         appStore.toast(`Blocked privileged widget directive (${directive})`, 'warn');
       },
-      handleWidgetAction: onAction,
+      handleWidgetAction: (prompt, meta) => {
+        if (!actionView.interactive) {
+          appStore.toast(actionView.detailText || 'This action is no longer active.', 'warn');
+
+          return;
+        }
+
+        if (msgID > 0) {
+          void onAction?.(prompt, {
+            message_id: meta?.message_id ?? msgID,
+            widget_index: meta?.widget_index ?? widgetIndex,
+            label: meta?.label,
+            button_id: meta?.button_id,
+            choice_index: meta?.choice_index,
+          });
+
+          return;
+        }
+
+        void onAction?.(prompt, meta);
+      },
       getTheme: resolveTheme,
       onResize: (height) => {
         frameHeight = height;
@@ -212,6 +243,19 @@
       },
       callWidgetMCPTool: onCallMCPTool || defaultCallMCPTool,
     });
+  }
+
+  function rejectInactiveWidgetMessage(msgType: string) {
+    if (
+      !actionView.interactive &&
+      (msgType === 'fleet-widget-action' || msgType === 'fleet-widget-submit')
+    ) {
+      appStore.toast(actionView.detailText || 'This action is no longer active.', 'warn');
+
+      return true;
+    }
+
+    return false;
   }
 
   function handleWindowMessage(ev: MessageEvent, frameHandle: WidgetFrameLike) {
@@ -258,6 +302,10 @@
       msgType === 'fleet-widget-submit' ||
       getStringProp(msgData, 'jsonrpc') === '2.0'
     ) {
+      if (rejectInactiveWidgetMessage(msgType)) {
+        return;
+      }
+
       dispatchBridgeMessage(ev, frameHandle);
     }
   }
@@ -387,6 +435,14 @@
             </button>
           </div>
         </section>
+      </div>
+    {/if}
+    {#if !actionView.interactive && actionView.badgeText}
+      <div class="flex items-center gap-1.5 mt-2 pt-2 border-t border-border-subtle text-[11px] text-text-muted">
+        <Badge text={actionView.badgeText} variant={actionView.badgeVariant} />
+        {#if actionView.detailText}
+          <span>{actionView.detailText}</span>
+        {/if}
       </div>
     {/if}
   </div>

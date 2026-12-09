@@ -1,4 +1,4 @@
-import { getBooleanProp, getStringProp, readErrorMessage } from '../decode';
+import { getBooleanProp, getStringProp, isJsonArray, readErrorMessage } from '../decode';
 import {
   applyToolDoneToEntry,
   applyToolStartToEntry,
@@ -17,6 +17,7 @@ import type {
   StreamEntry,
   StreamStatusClassification,
 } from './streamTypes';
+import { decodeChatWidgets, extractUpdatedWidgetMessageID } from './widgetActionState';
 
 export interface StreamEventContext {
   deps: ChatStreamControllerDeps;
@@ -66,6 +67,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     onSessionsSSE,
     onSchedulesSSE,
     onDismissPendingApproval,
+    onMessageUpdated,
     onChannelReset,
   } = deps;
 
@@ -397,6 +399,24 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     }
   };
 
+  const handleMessageUpdatedEvent = (d: SSEEventPayload) => {
+    if (d.channel_id !== activeChannel) {
+      return;
+    }
+
+    const msgID = extractUpdatedWidgetMessageID(d.data);
+
+    if (msgID > 0 && d.data && isJsonArray(d.data.widgets)) {
+      const widgets = decodeChatWidgets(d.data.widgets);
+
+      if (onMessageUpdated?.(msgID, widgets)) {
+        return;
+      }
+    }
+
+    void loadChannelData();
+  };
+
   return (evOrDetail: CustomEvent<SSEEventDetail> | SSEEventDetail) => {
     const detail = extractSSEDetail(evOrDetail);
     const type = detail.type || '';
@@ -450,8 +470,11 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
         }
 
         return;
-      case 'message_created':
       case 'message_updated':
+        handleMessageUpdatedEvent(d);
+
+        return;
+      case 'message_created':
       case 'messages_updated':
         if (d.channel_id === activeChannel) {
           void loadChannelData();

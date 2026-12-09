@@ -2,6 +2,12 @@
   import { formatBytes } from '../../lib/api';
   import { loadLocationOptIn } from '../../lib/chat/location';
   import { shortModelName } from '../../lib/chat/stream';
+  import {
+    earliestWidgetExpiryDelayMs,
+    isWidgetActionChoiceSelected,
+    resolveEffectiveWidgetActionState,
+    type WidgetActionSelection,
+  } from '../../lib/chat/widgetActionState';
   import type { WidgetBridgeDeps } from '../../lib/chat/widgetBridge';
   import {
     asSafeHref,
@@ -65,6 +71,23 @@
   }: Props = $props();
 
   let frontierBusyByIndex = $state<Record<number, boolean>>({});
+  let nowMs = $state(Date.now());
+
+  $effect(() => {
+    const delayMs = earliestWidgetExpiryDelayMs(widgets, nowMs);
+
+    if (delayMs === null) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      nowMs = Date.now();
+    }, delayMs + 25);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  });
 
   const WIDGET_EMPTY_CLS =
     'px-3 py-[15px] rounded-[10px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-[13px] text-center';
@@ -75,8 +98,30 @@
   const ACTION_BTN_CLS =
     'whitespace-normal max-w-full text-center leading-[1.3] wrap-anywhere max-[768px]:min-h-10 max-[768px]:px-[13px] max-[768px]:py-2 max-[768px]:text-[13.5px]';
 
-  function triggerWidgetAction(prompt: string) {
-    void onWidgetAction?.(prompt);
+  function triggerWidgetAction(prompt: string, meta?: WidgetActionSelection) {
+    void onWidgetAction?.(prompt, meta);
+  }
+
+  function forwardWidgetAction(
+    widgetIndex: number,
+    prompt: string,
+    meta?: { label?: string; button_id?: string; choice_index?: number }
+  ) {
+    const msgId = isNumber(message.id) ? message.id : 0;
+
+    if (msgId <= 0) {
+      triggerWidgetAction(prompt);
+
+      return;
+    }
+
+    triggerWidgetAction(prompt, {
+      message_id: msgId,
+      widget_index: widgetIndex,
+      label: meta?.label,
+      button_id: meta?.button_id,
+      choice_index: meta?.choice_index,
+    });
   }
 
   async function triggerFrontierRetry(
@@ -115,14 +160,18 @@
       channelID={activeChannel}
       msgID={isNumber(message.id) ? message.id : 0}
       widgetIndex={entry.index}
-      onAction={onWidgetAction}
+      actionState={w.action_state}
+      {nowMs}
+      onAction={triggerWidgetAction}
       {onCallMCPTool}
     />
   {:else if kind === 'a2ui' && dataObj}
     <ChatA2UISurface
       surfaceData={dataObj}
       title={String(w.title || '')}
-      onAction={triggerWidgetAction}
+      actionState={w.action_state}
+      {nowMs}
+      onAction={(prompt, meta) => forwardWidgetAction(entry.index, prompt, meta)}
     />
   {:else if kind === 'tool_steps'}
     {@const steps = decodeToolSteps(getArrayProp(dataObj, 'steps'))}
@@ -257,33 +306,51 @@
           <ChatMarkdown content={md} />
         {/if}
       {:else if kind === 'choices' && dataObj && isJsonArray(dataObj.choices)}
-        {#if dataObj.choices.length === 0 && !canDismissTopic}
+        {@const choiceView = resolveEffectiveWidgetActionState(w.action_state, nowMs)}
+        {@const hideDismiss = choiceView.status === 'resolved'}
+        {#if dataObj.choices.length === 0 && !(canDismissTopic && !hideDismiss)}
           <div class={WIDGET_EMPTY_CLS}>No options available</div>
         {:else}
-          <div class="flex flex-wrap items-center gap-[6px]">
-            {#each dataObj.choices as choice}
-              {@const choiceObj = isJsonObject(choice) ? choice : null}
-              {@const label = isString(choice) ? choice : choiceObj ? getStringProp(choiceObj, 'label') || getStringProp(choiceObj, 'value') || 'Option' : 'Option'}
-              {@const val = isString(choice) ? choice : choiceObj ? getStringProp(choiceObj, 'value') || getStringProp(choiceObj, 'label') || label : label}
-              {@const showVal = Boolean(choiceObj) && val !== label}
-              <button
-                type="button"
-                class={`btn btn-sm ${ACTION_BTN_CLS} max-[480px]:flex-1`}
-                title={showVal ? val : undefined}
-                onclick={() => triggerWidgetAction(val)}
-              >
-                {label}
-              </button>
-            {/each}
-            {#if canDismissTopic && message.topic_id}
-              <button
-                type="button"
-                class={`btn btn-sm btn-ghost ml-auto max-[480px]:ml-0 text-text-muted ${ACTION_BTN_CLS} max-[480px]:flex-1`}
-                title="Mark this item done and clear it from attention and briefing"
-                onclick={() => void onPatchTopic?.(message.topic_id || '', { status: 'done' })}
-              >
-                ✓ Dismiss
-              </button>
+          <div class="flex flex-col gap-1.5">
+            <div class="flex flex-wrap items-center gap-[6px]">
+              {#each dataObj.choices as choice, choiceIdx}
+                {@const choiceObj = isJsonObject(choice) ? choice : null}
+                {@const label = isString(choice) ? choice : choiceObj ? getStringProp(choiceObj, 'label') || getStringProp(choiceObj, 'value') || 'Option' : 'Option'}
+                {@const val = isString(choice) ? choice : choiceObj ? getStringProp(choiceObj, 'value') || getStringProp(choiceObj, 'label') || label : label}
+                {@const showVal = Boolean(choiceObj) && val !== label}
+                {@const isSelected = isWidgetActionChoiceSelected(choiceView, choiceIdx, label)}
+                <button
+                  type="button"
+                  disabled={!choiceView.interactive}
+                  class={`btn btn-sm ${isSelected ? 'btn-primary' : ''} ${ACTION_BTN_CLS} max-[480px]:flex-1`}
+                  title={choiceView.detailText || (showVal ? val : undefined)}
+                  onclick={() =>
+                    forwardWidgetAction(entry.index, val, {
+                      label,
+                      choice_index: choiceIdx,
+                    })}
+                >
+                  {isSelected ? `✓ ${label}` : label}
+                </button>
+              {/each}
+              {#if canDismissTopic && message.topic_id && !hideDismiss}
+                <button
+                  type="button"
+                  class={`btn btn-sm btn-ghost ml-auto max-[480px]:ml-0 text-text-muted ${ACTION_BTN_CLS} max-[480px]:flex-1`}
+                  title="Mark this item done and clear it from attention and briefing"
+                  onclick={() => void onPatchTopic?.(message.topic_id || '', { status: 'done' })}
+                >
+                  ✓ Dismiss
+                </button>
+              {/if}
+            </div>
+            {#if !choiceView.interactive && choiceView.badgeText}
+              <div class="flex items-center gap-1.5 text-[11px] text-text-muted">
+                <Badge text={choiceView.badgeText} variant={choiceView.badgeVariant} />
+                {#if choiceView.detailText}
+                  <span>{choiceView.detailText}</span>
+                {/if}
+              </div>
             {/if}
           </div>
         {/if}

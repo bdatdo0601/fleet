@@ -35,6 +35,12 @@ type recordedDiscordPost struct {
 	Files     []recordedDiscordFile
 }
 
+type recordedDiscordPatch struct {
+	ChannelID string
+	MessageID string
+	Payload   map[string]any
+}
+
 type recordedDiscordInteractionResp struct {
 	ID      string
 	Token   string
@@ -50,6 +56,8 @@ type mockDiscordServer struct {
 	identified          chan string
 	posts               []recordedDiscordPost
 	postCh              chan recordedDiscordPost
+	patches             []recordedDiscordPatch
+	patchCh             chan recordedDiscordPatch
 	interactions        []recordedDiscordInteractionResp
 	interCh             chan recordedDiscordInteractionResp
 	meStatus            int
@@ -69,6 +77,7 @@ func newMockDiscordServer(t *testing.T) *mockDiscordServer {
 		t:          t,
 		identified: make(chan string, 4),
 		postCh:     make(chan recordedDiscordPost, 32),
+		patchCh:    make(chan recordedDiscordPatch, 32),
 		interCh:    make(chan recordedDiscordInteractionResp, 16),
 		meStatus:   http.StatusOK,
 		meBody:     `{"id":"999999999999999999","username":"FleetBot","bot":true}`,
@@ -209,6 +218,20 @@ func (m *mockDiscordServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("8800000000000000%02d", m.msgSeq.Add(1))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"id":%q,"channel_id":%q}`, id, chID)
+	case strings.HasPrefix(path, "/channels/") && strings.Contains(path, "/messages/") && r.Method == http.MethodPatch:
+		trimmed := strings.TrimPrefix(path, "/channels/")
+		chID, msgPart, _ := strings.Cut(trimmed, "/messages/")
+		rec := recordedDiscordPatch{ChannelID: chID, MessageID: msgPart}
+		_ = json.NewDecoder(r.Body).Decode(&rec.Payload)
+		m.mu.Lock()
+		m.patches = append(m.patches, rec)
+		m.mu.Unlock()
+		select {
+		case m.patchCh <- rec:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":%q,"channel_id":%q}`, msgPart, chID)
 	case strings.HasPrefix(path, "/cdn/") && r.Method == http.MethodGet:
 		if r.Header.Get("Authorization") != "" {
 			http.Error(w, "bot authorization must not be sent to CDN", http.StatusBadRequest)
@@ -2001,8 +2024,17 @@ func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for choice interaction callback")
 	}
-	if int(cb.Payload["type"].(float64)) != 4 {
-		t.Fatalf("expected ephemeral type 4 response, got %+v", cb.Payload)
+	if int(cb.Payload["type"].(float64)) != 7 {
+		t.Fatalf("expected type 7 UPDATE_MESSAGE response, got %+v", cb.Payload)
+	}
+	cbData, _ := cb.Payload["data"].(map[string]any)
+	cbRows, _ := cbData["components"].([]any)
+	if len(cbRows) != 2 {
+		t.Fatalf("expected 2 component rows (disabled choices + status/link), got %+v", cbRows)
+	}
+	row1Btns, _ := cbRows[0].(map[string]any)["components"].([]any)
+	if len(row1Btns) != 2 || row1Btns[1].(map[string]any)["disabled"] != true || row1Btns[1].(map[string]any)["label"] != "✓ Snooze 4h" {
+		t.Fatalf("expected disabled ✓ Snooze 4h button in row 1, got %+v", row1Btns)
 	}
 	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		c, _ := p.Payload["content"].(string)

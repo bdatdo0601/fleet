@@ -2,13 +2,13 @@ import { isUserActivelyViewing, syncWebPresence } from '../api';
 import {
   getNumberProp,
   getStringProp,
-  isJsonArray,
   isJsonObject,
   isNumber,
   type JsonValue,
+  toJsonValue,
 } from '../decode';
 import { appStore, sendReadReceipt } from '../stores/app.svelte';
-import type { ApprovalRecord, ChatMessage, ChatWidget } from '../types';
+import type { ApprovalRecord, ChatMessage } from '../types';
 import {
   type ActiveRunState,
   type ChatStreamController,
@@ -17,6 +17,7 @@ import {
   type ChatMessage as StreamChatMessage,
 } from './stream';
 import type { TopicRecord } from './topics';
+import { decodeChatWidgets } from './widgetActionState';
 
 export interface ChannelInfo {
   id: string;
@@ -207,20 +208,7 @@ export function extractServerRuns(msgRes: ChannelMessagesPayload) {
 }
 
 function toFallbackChatMessage(m: StreamChatMessage) {
-  const widgets: ChatWidget[] = [];
-
-  if (isJsonArray(m.widgets)) {
-    for (const w of m.widgets) {
-      if (isJsonObject(w)) {
-        widgets.push({
-          kind: getStringProp(w, 'kind') || undefined,
-          title: getStringProp(w, 'title') || undefined,
-          html: getStringProp(w, 'html') || undefined,
-          data: w.data,
-        });
-      }
-    }
-  }
+  const widgets = decodeChatWidgets(toJsonValue(m.widgets));
 
   const state =
     m._sendState === 'pending' || m._sendState === 'failed' || m._sendState === 'sent'
@@ -245,7 +233,7 @@ function toFallbackChatMessage(m: StreamChatMessage) {
     _afterMaxServerID: m._afterMaxServerID,
     id: isNumber(m.id) ? m.id : undefined,
     _sendState: state,
-    widgets: isJsonArray(m.widgets) ? widgets : undefined,
+    widgets: Array.isArray(m.widgets) ? widgets : undefined,
   } satisfies ChatMessage;
 }
 
@@ -473,7 +461,11 @@ export function emitChatReadReceipts(s: ChatReceiptTarget, mergedMessages: reado
   const upToMessageID = maxReceiptMessageID(s.lastLoadedMsgs);
 
   if (upToMessageID > 0 || approvalIDs.length > 0) {
-    void sendReadReceipt({ channelID: s.activeChannel, upToMessageID, approvalIDs });
+    void sendReadReceipt({
+      channelID: s.activeChannel,
+      upToMessageID,
+      approvalIDs,
+    });
   }
 }
 

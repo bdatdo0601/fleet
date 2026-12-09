@@ -5,7 +5,7 @@ import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
-import type { JsonObject } from '../lib/decode';
+import { getStringProp, type JsonObject, readJsonObject, toJsonValue } from '../lib/decode';
 import { appStore } from '../lib/stores/app.svelte';
 import {
   mockMethodJson,
@@ -1248,5 +1248,119 @@ describe('ChatView integration', () => {
 
     expect(screen.queryByText(/Loading #general/)).toBeNull();
     expect(screen.getByText('Keep bubble stable').closest('[data-role]')).toBe(bubbleBefore);
+  });
+
+  it('patches message widgets in-place on message_updated SSE and handles 409 conflict on stale widget clicks', async () => {
+    let postBody: JsonObject | null = null;
+    let returnConflict = false;
+
+    testServer.use(
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({
+          channels: [{ id: 'general', title: 'General', model: 'google/gemini-4-neon' }],
+        })
+      ),
+      http.get('/v1/assistant/status', () =>
+        HttpResponse.json({
+          config: { configured: true, sandbox: { enabled: false } },
+        })
+      ),
+      http.get('/v1/assistant/messages', () =>
+        HttpResponse.json({
+          messages: [
+            {
+              id: 88,
+              role: 'assistant',
+              channel_id: 'general',
+              content: 'Choose deployment target:',
+              created_at: new Date().toISOString(),
+              widgets: [
+                {
+                  kind: 'choices',
+                  title: 'Deploy',
+                  data: {
+                    choices: [
+                      { label: 'Staging', value: 'deploy staging' },
+                      { label: 'Prod', value: 'deploy prod' },
+                    ],
+                  },
+                  action_state: { status: 'open' },
+                },
+              ],
+            },
+          ],
+          topics: [],
+          has_more: false,
+        })
+      ),
+      http.post('/v1/assistant/messages', async ({ request }) => {
+        postBody = readJsonObject(toJsonValue(await request.json()));
+
+        if (returnConflict) {
+          return HttpResponse.json({ error: 'Action has expired' }, { status: 409 });
+        }
+
+        return HttpResponse.json(
+          {
+            message: {
+              id: 89,
+              role: 'user',
+              channel_id: 'general',
+              content: getStringProp(postBody, 'content'),
+              created_at: new Date().toISOString(),
+            },
+          },
+          { status: 202 }
+        );
+      })
+    );
+
+    await renderChatShell();
+    const stagingBtn = await screen.findByRole('button', { name: 'Staging' });
+    expect(stagingBtn).toHaveProperty('disabled', false);
+
+    returnConflict = true;
+    await fireEvent.click(stagingBtn);
+    await waitFor(() => {
+      expect(postBody?.widget_action).toEqual({
+        message_id: 88,
+        widget_index: 0,
+        label: 'Staging',
+        choice_index: 0,
+      });
+    });
+    expect(await screen.findByText('Action has expired')).toBeTruthy();
+
+    window.dispatchEvent(
+      new CustomEvent('fleet-sse', {
+        detail: {
+          type: 'message_updated',
+          payload: {
+            channel_id: 'general',
+            data: {
+              id: 88,
+              widgets: [
+                {
+                  kind: 'choices',
+                  title: 'Deploy',
+                  data: {
+                    choices: [
+                      { label: 'Staging', value: 'deploy staging' },
+                      { label: 'Prod', value: 'deploy prod' },
+                    ],
+                  },
+                  action_state: { status: 'expired', reason: 'Action expired' },
+                },
+              ],
+            },
+          },
+        },
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Staging' })).toHaveProperty('disabled', true);
+    });
+    expect(screen.getByText('Expired')).toBeTruthy();
   });
 });

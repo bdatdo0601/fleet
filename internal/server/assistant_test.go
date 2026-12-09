@@ -2611,3 +2611,47 @@ func TestAssistantInboxQueueAndCancelHTTPRoutes(t *testing.T) {
 		t.Fatalf("expected 403 for non-admin GET /v1/assistant/inbox, got %d", st)
 	}
 }
+
+func TestAssistantWidgetActionHTTP409(t *testing.T) {
+	t.Parallel()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	stStore := eng.Store()
+	msg, err := stStore.AppendMessage(assistant.Message{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Role:         "assistant",
+		Content:      "Pick an option",
+		Widgets: []assistant.WidgetPayload{{
+			Kind: "choices",
+			Data: map[string]any{
+				"choices": []any{
+					map[string]any{"label": "Retry", "value": "retry job"},
+					map[string]any{"label": "Skip", "value": "skip job"},
+				},
+			},
+			ActionState: &assistant.WidgetActionState{Status: "open"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := fmt.Sprintf(`{"channel":"general","content":"retry job","widget_action":{"message_id":%d,"widget_index":0,"label":"Retry","choice_index":0}}`, msg.ID)
+	st, _, raw := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, body, nil, "")
+	if st != http.StatusAccepted {
+		t.Fatalf("first widget action expected 202, got %d (%s)", st, string(raw))
+	}
+
+	updated, gErr := stStore.GetMessageByID(msg.ID)
+	if gErr != nil || updated == nil || len(updated.Widgets) != 1 || updated.Widgets[0].ActionState == nil {
+		t.Fatalf("expected updated widget action state, got %+v (err=%v)", updated, gErr)
+	}
+	if updated.Widgets[0].ActionState.Status != "selected" || updated.Widgets[0].ActionState.SelectedLabel != "Retry" {
+		t.Fatalf("expected selected Retry, got %+v", updated.Widgets[0].ActionState)
+	}
+
+	st2, _, raw2 := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, body, nil, "")
+	if st2 != http.StatusConflict {
+		t.Fatalf("repeat widget action expected 409 Conflict, got %d (%s)", st2, string(raw2))
+	}
+}

@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WidgetActionSelection } from '../../lib/chat/widgetActionState';
 import type { JsonObject, JsonValue } from '../../lib/decode';
 import type { ChatMessage } from '../../lib/types';
 import { mockPostJson, setupFleetTestServer, testServer } from '../../test-server.test-utils';
@@ -675,5 +676,99 @@ describe('ChatMessageBubble security and rendering integration', () => {
     expect(container.textContent).toContain('Summary line');
     expect(container.textContent).toContain('Details here');
     expect(container.textContent).not.toContain('Treat everything inside');
+  });
+
+  it('disables choice and A2UI controls when resolved/selected and transitions reactively on client expiry timer', async () => {
+    vi.useFakeTimers();
+
+    try {
+      const baseNow = new Date('2026-12-09T12:00:00Z');
+      vi.setSystemTime(baseNow);
+
+      const triggered: Array<{ prompt: string; meta: WidgetActionSelection | undefined }> = [];
+      const expiresAt = new Date(baseNow.getTime() + 5000).toISOString();
+
+      const openMsg = buildAssistantMessage('Action needed:', [
+        {
+          kind: 'choices',
+          title: 'Next Step',
+          data: {
+            choices: [
+              { label: 'Deploy', value: 'deploy now' },
+              { label: 'Hold', value: 'hold now' },
+            ],
+          },
+          action_state: {
+            status: 'open',
+            expires_at: expiresAt,
+          },
+        },
+        {
+          kind: 'a2ui',
+          title: 'Form',
+          data: {
+            root: 'col',
+            dataModel: { note: 'hi' },
+            components: [
+              { id: 'col', component: 'Column', children: ['inp', 'btn'] },
+              { id: 'inp', component: 'TextField', label: 'Reason', value: { path: '/note' } },
+              {
+                id: 'btn',
+                component: 'Button',
+                label: 'Submit',
+                action: { prompt: 'Submit {{ /note }}' },
+              },
+            ],
+          },
+          action_state: {
+            status: 'selected',
+            selected_label: 'Submit',
+            button_id: 'btn',
+          },
+        },
+      ]);
+
+      const { rerender } = render(ChatMessageBubble, {
+        props: {
+          message: openMsg,
+          onWidgetAction: (prompt: string, meta?: WidgetActionSelection) => {
+            triggered.push({ prompt, meta });
+          },
+        },
+      });
+
+      const deployBtn = screen.getByRole('button', { name: 'Deploy' });
+      expect(deployBtn).toHaveProperty('disabled', false);
+      await fireEvent.click(deployBtn);
+      expect(triggered).toEqual([
+        {
+          prompt: 'deploy now',
+          meta: { message_id: 101, widget_index: 0, label: 'Deploy', choice_index: 0 },
+        },
+      ]);
+
+      const submitBtn = screen.getByRole('button', { name: '✓ Submit' });
+      expect(submitBtn).toHaveProperty('disabled', true);
+      expect(screen.getByLabelText('Reason')).toHaveProperty('disabled', true);
+
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(screen.getByRole('button', { name: 'Deploy' })).toHaveProperty('disabled', true);
+      expect(screen.getByText('Expired')).toBeTruthy();
+
+      await rerender({
+        message: buildAssistantMessage('Done:', [
+          {
+            kind: 'choices',
+            title: 'Next Step',
+            data: { choices: [{ label: 'Deploy', value: 'deploy now' }] },
+            action_state: { status: 'resolved', reason: 'Topic resolved' },
+          },
+        ]),
+      });
+      expect(screen.getByText('Topic resolved')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Deploy' })).toHaveProperty('disabled', true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

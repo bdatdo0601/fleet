@@ -176,3 +176,44 @@ root = Column([hdr, form, Button("Help", prompt="Show help")])
 		}
 	}
 }
+
+func TestHasA2UIInteractiveElements(t *testing.T) {
+	t.Parallel()
+	readOnly := map[string]any{
+		"root": "col",
+		"components": []any{
+			map[string]any{"id": "col", "component": "Column", "children": []any{"m1", "t1"}},
+			map[string]any{"id": "m1", "component": "Metric", "label": "PRs", "value": "3"},
+			map[string]any{"id": "t1", "component": "Table", "columns": []any{"ID"}, "rows": []any{[]any{"1"}}},
+		},
+	}
+	if HasA2UIInteractiveElements(readOnly) {
+		t.Fatal("expected read-only A2UI surface to be non-interactive")
+	}
+
+	withRowAction := map[string]any{
+		"root": "t1",
+		"components": []any{
+			map[string]any{
+				"id":        "t1",
+				"component": "Table",
+				"columns":   []any{"ID"},
+				"rows":      []any{[]any{"1"}},
+				"rowAction": map[string]any{"prompt": "Open {{0}}"},
+			},
+		},
+	}
+	if !HasA2UIInteractiveElements(withRowAction) {
+		t.Fatal("expected A2UI table with rowAction to be interactive")
+	}
+
+	withBtn := map[string]any{
+		"root": "btn",
+		"components": []any{
+			map[string]any{"id": "btn", "component": "Button", "label": "Retry", "action": map[string]any{"prompt": "Retry CI"}},
+		},
+	}
+	if !HasA2UIInteractiveElements(withBtn) {
+		t.Fatal("expected A2UI surface with Button to be interactive")
+	}
+}

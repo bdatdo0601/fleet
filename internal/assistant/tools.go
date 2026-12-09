@@ -616,6 +616,7 @@ func uiToolSpecs() []ToolSpec {
 			"submit_label": strProp("Submit button label (default \"Submit\")"),
 			"cancel_label": strProp("Optional cancel/skip button label"),
 			"action_name":  strProp("Optional action identifier (default \"form_submit\")"),
+			"ttl_minutes":  map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "title", "fields")),
 		makeToolSpec("render_table", "Attach a structured interactive table card with optional row click action and follow-up buttons.", schemaObj(map[string]any{
 			"title":             strProp("Table title"),
@@ -625,6 +626,7 @@ func uiToolSpecs() []ToolSpec {
 			"rows":              map[string]any{"type": "array", "description": "Array of row arrays or row objects keyed by column key"},
 			"row_action_prompt": strProp("Optional prompt sent when a row is clicked (supports {{field}} interpolation)"),
 			"actions":           map[string]any{"type": "array", "description": "Optional [{label, prompt, variant?}] footer buttons"},
+			"ttl_minutes":       map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "title", "columns", "rows")),
 		makeToolSpec("render_dashboard", "Attach a structured multi-metric or tabbed dashboard card.", schemaObj(map[string]any{
 			"title":       strProp("Dashboard title"),
@@ -634,16 +636,18 @@ func uiToolSpecs() []ToolSpec {
 			"sections":    map[string]any{"type": "array", "description": "Array of {title, tone?, markdown?, items?, table?, badges?} (items accepts [{key, value}], {key: value}, or [\"label: value\"])"},
 			"tabs":        map[string]any{"type": "boolean", "description": "Render sections as tabs when true and >=2 sections exist"},
 			"actions":     map[string]any{"type": "array", "description": "Optional [{label, prompt, variant?}] footer buttons"},
+			"ttl_minutes": map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "title")),
 		makeToolSpec("render_ui", "Render a custom Generative UI surface using compact OpenUI-style DSL (dsl) or delegate layout/widget authoring to the UI subagent (intent + data). Prefer ask_form, render_table, render_dashboard, or render_card(choices) for standard patterns.", schemaObj(map[string]any{
-			"title":   strProp("Surface title"),
-			"summary": strProp("1-2 sentence plain-text takeaway"),
-			"dsl":     strProp("Optional compact OpenUI-style DSL (Column, Row, Card, Tabs, Tab, Form, Text, Badge, Metric, KeyValue, Table, TextField, Select, MultiSelect, CheckBox, Slider, DateInput, Button)"),
-			"intent":  strProp("What the UI should display or collect (delegates to the fast UI subagent when dsl is omitted)"),
-			"data":    map[string]any{"description": "Optional structured JSON data for the UI subagent to display"},
-			"inputs":  map[string]any{"type": "array", "description": "Optional desired input controls for the UI subagent"},
-			"actions": map[string]any{"type": "array", "description": "Optional desired action buttons/prompts"},
-			"mode":    strProp("auto (default) | a2ui | html"),
+			"title":       strProp("Surface title"),
+			"summary":     strProp("1-2 sentence plain-text takeaway"),
+			"dsl":         strProp("Optional compact OpenUI-style DSL (Column, Row, Card, Tabs, Tab, Form, Text, Badge, Metric, KeyValue, Table, TextField, Select, MultiSelect, CheckBox, Slider, DateInput, Button)"),
+			"intent":      strProp("What the UI should display or collect (delegates to the fast UI subagent when dsl is omitted)"),
+			"data":        map[string]any{"description": "Optional structured JSON data for the UI subagent to display"},
+			"inputs":      map[string]any{"type": "array", "description": "Optional desired input controls for the UI subagent"},
+			"actions":     map[string]any{"type": "array", "description": "Optional desired action buttons/prompts"},
+			"mode":        strProp("auto (default) | a2ui | html"),
+			"ttl_minutes": map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "title")),
 		makeToolSpec("render_a2ui", "Attach a standardized A2UI v0.9 native UI surface to this reply (flat components + optional dataModel bindings, or compact dsl). Prefer ask_form/render_table/render_dashboard/render_ui for easier authoring.", schemaObj(map[string]any{
 			"title":      strProp("Surface title"),
@@ -666,6 +670,7 @@ func uiToolSpecs() []ToolSpec {
 				"items":       map[string]any{"type": "object"},
 				"description": "Optional standard A2UI v0.9 message list (createSurface, updateComponents, updateDataModel)",
 			},
+			"ttl_minutes": map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "title", "summary")),
 		makeToolSpec("render_card", "Attach a typed native UI card to this reply. Prefer render_a2ui for multi-section/interactive UI; use render_card for quick 1-tap choices, key_value, agents, agenda, markdown, mcp_oauth, or location_opt_in.", schemaObj(map[string]any{
 			"kind":  strProp("choices | a2ui | key_value | agents | agenda | markdown | mcp_oauth | location_opt_in"),
@@ -674,11 +679,13 @@ func uiToolSpecs() []ToolSpec {
 				"type":        "object",
 				"description": "Payload matching kind: choices={choices:[{label,value}]}, a2ui={root,components,dataModel}, key_value={key:val}, agents={agents:[{name,device,state}]}, agenda={items:[{time,title}]}, markdown={markdown}, mcp_oauth={server,provider,url,scopes,authorized,cli_command}, location_opt_in={reason,follow_up}",
 			},
+			"ttl_minutes": map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "kind", "data")),
 		makeToolSpec("render_widget", "Attach an interactive sandboxed HTML/CSS/SVG Generative UI widget to this reply (no external URLs; use CSS vars --text/--muted/--border/--accent/--surface and data-fleet-action=\"...\" for clickable prompts).", schemaObj(map[string]any{
-			"title":   strProp("Widget title"),
-			"summary": strProp("1-2 sentence plain-text takeaway shown in Discord and notifications where interactive HTML cannot render"),
-			"html":    strProp("Self-contained HTML snippet (inline <style>/<script>/<svg> only; no external URLs)"),
+			"title":       strProp("Widget title"),
+			"summary":     strProp("1-2 sentence plain-text takeaway shown in Discord and notifications where interactive HTML cannot render"),
+			"html":        strProp("Self-contained HTML snippet (inline <style>/<script>/<svg> only; no external URLs)"),
+			"ttl_minutes": map[string]any{"type": "integer", "description": "Optional action expiration in minutes (0 disables expiry; defaults to 1440)"},
 		}, "title", "summary", "html")),
 	}
 }
@@ -2057,6 +2064,7 @@ func (e *Engine) dispatchUITool(ctx context.Context, name string, args map[strin
 	if err != nil {
 		return nil, err
 	}
+	applyWidgetActionTTLArg(&wp, args, e.nowUTC())
 	appendWidget(tctx.Widgets, wp)
 	return map[string]any{
 		"attached":  true,

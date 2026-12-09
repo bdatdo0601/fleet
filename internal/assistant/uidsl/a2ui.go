@@ -690,6 +690,25 @@ func ExtractA2UIActionButtons(data map[string]any) ([]A2UIActionButton, bool) {
 	return buttons, hasInputs
 }
 
+// HasA2UIInteractiveElements reports whether an A2UI surface contains interactive buttons, inputs, or clickable table rows.
+func HasA2UIInteractiveElements(data map[string]any) bool {
+	btns, hasInputs := ExtractA2UIActionButtons(data)
+	if hasInputs || len(btns) > 0 {
+		return true
+	}
+	for _, c := range A2UIComponentList(data) {
+		if strArg(c, "component") == "Table" && c["rowAction"] != nil {
+			if s, ok := c["rowAction"].(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+			if m, ok := c["rowAction"].(map[string]any); ok && len(m) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func resolveA2UIButtonLabel(c map[string]any, byID map[string]map[string]any, dm map[string]any) string {
 	for _, k := range []string{"label", "text", "title"} {
 		if s := resolveA2UIString(c[k], dm); strings.TrimSpace(s) != "" {

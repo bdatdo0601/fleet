@@ -388,7 +388,7 @@
         )
       }
       onSplitTopic={(msgId) => void chatActions.reassignMessageAction(msgId, '', true, loadChannelData)}
-      onWidgetAction={(act) => chatSend.sendChatDraft(null, act)}
+      onWidgetAction={(act, meta) => chatSend.sendChatDraft(null, act, meta)}
       onRetryFrontier={(id, p, g) => retryFrontierAction(s.activeChannel, id, p, g)}
       onOpenLocationModal={(followUp) => composerRef?.openLocationModal(followUp)}
       onRetryOptimisticMessage={chatSend.retryOptimisticMessage}

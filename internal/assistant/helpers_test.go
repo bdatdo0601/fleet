@@ -242,7 +242,11 @@ func (e *Engine) EnqueueUserMessage(channelID, content, modelOverride string) (M
 
 // EnqueueExternalMessage idempotently ingests a user message from an external bridge (e.g. Discord).
 func (e *Engine) EnqueueExternalMessage(channelID, content, source, externalID string, fileIDs []string) (Message, InboxEvent, bool, error) {
-	return e.EnqueueExternalMessageReply(channelID, content, source, externalID, fileIDs, 0)
+	return e.enqueueMessageInternal(channelID, content, UserMessageOptions{
+		FileIDs:    fileIDs,
+		Source:     source,
+		ExternalID: externalID,
+	})
 }
 
 // EnqueueUserMessageWithFiles stores a user message with optional uploaded file attachments and wakes the worker.
