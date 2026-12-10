@@ -103,15 +103,15 @@ func verifyWebhookSignature(source string, rawBody []byte, headers map[string]st
 			return errors.New("slack webhook signature mismatch")
 		}
 		return nil
-	case "generic":
-		sig := strings.TrimSpace(headers["x-fleet-signature"])
+	case "generic", "plugin_webhook":
+		sig := cmp.Or(strings.TrimSpace(headers["x-fleet-signature"]), strings.TrimSpace(headers["x-hub-signature-256"]))
 		if sig == "" {
 			return errors.New("missing x-fleet-signature")
 		}
 		sigHex := strings.TrimPrefix(strings.ToLower(sig), "sha256=")
 		want := hmacSHA256Hex(cleanSecret, rawBody)
 		if !constantTimeHexEqual(sigHex, want) {
-			return errors.New("generic webhook signature mismatch")
+			return errors.New("webhook signature mismatch")
 		}
 		return nil
 	default:
@@ -143,17 +143,22 @@ func normalizeGitHubWebhook(rawBody []byte, headers map[string]string, defaultCh
 	actor := cmp.Or(mapStr(body["sender"], "login"), mapStr(body["pusher"], "name"))
 	action := strings.ToLower(strVal(body["action"]))
 
+	payload := map[string]any{
+		"github_event": ghEvent,
+		"action":       action,
+		"repo":         repo,
+	}
+	if repoPrivate, hasPriv := mapBool(body["repository"], "private"); hasPriv {
+		payload["repo_private"] = repoPrivate
+	}
+
 	ev := events.Event{
 		Type:        "github." + ghEvent,
 		Severity:    "info",
 		Source:      "github:webhook",
 		Actor:       actor,
 		ChannelHint: defaultChannel,
-		Payload: map[string]any{
-			"github_event": ghEvent,
-			"action":       action,
-			"repo":         repo,
-		},
+		Payload:     payload,
 	}
 	if delivery != "" {
 		ev.DedupeKey = "gh:" + delivery
@@ -184,6 +189,11 @@ func normalizeGitHubWebhook(rawBody []byte, headers map[string]string, defaultCh
 		ev.Summary = truncateText(mapStr(body["head_commit"], "message"), 240)
 		ev.Payload["branch"] = ref
 		ev.Payload["after"] = truncateText(strVal(body["after"]), 12)
+		if u := strVal(body["compare"]); u != "" {
+			ev.Payload["url"] = u
+		}
+	case "release":
+		populateGitHubReleaseEvent(&ev, body, repo, action)
 	default:
 		ev.Subject = githubRepoSubject(repo, "")
 		ev.Title = fmt.Sprintf("GitHub %s%s on %s", ghEvent, suffixAction(action), cmp.Or(repo, "repo"))
@@ -309,6 +319,33 @@ func populateGitHubCIEvent(ev *events.Event, body map[string]any, repo, ghEvent,
 	}
 	ev.Title = fmt.Sprintf("CI %s: %s (%s)", cmp.Or(conclusion, status, action), name, cmp.Or(repo, "repo"))
 	ev.Summary = truncateText(fmt.Sprintf("%s on %s", name, cmp.Or(branch, "default")), 240)
+}
+
+func populateGitHubReleaseEvent(ev *events.Event, body map[string]any, repo, action string) {
+	rel, _ := body["release"].(map[string]any)
+	tag := strVal(rel["tag_name"])
+	name := cmp.Or(strVal(rel["name"]), tag)
+	htmlURL := strVal(rel["html_url"])
+	relBody := strVal(rel["body"])
+	draft, _ := rel["draft"].(bool)
+	prerelease, _ := rel["prerelease"].(bool)
+	if action != "" {
+		ev.Type = "github.release." + action
+	} else {
+		ev.Type = "github.release"
+	}
+	ev.Subject = githubRepoSubject(repo, tag)
+	ev.Payload["url"] = htmlURL
+	ev.Payload["tag_name"] = tag
+	ev.Payload["release_name"] = name
+	ev.Payload["draft"] = draft
+	ev.Payload["prerelease"] = prerelease
+	if relBody != "" {
+		ev.Payload["body"] = truncateText(relBody, 1000)
+	}
+	label := cmp.Or(name, tag, "release")
+	ev.Title = fmt.Sprintf("Release %s%s (%s)", label, suffixAction(action), cmp.Or(repo, "repo"))
+	ev.Summary = truncateText(cmp.Or(relBody, name, tag), 260)
 }
 
 func normalizeSlackWebhook(rawBody []byte, headers map[string]string, defaultChannel string) (events.Event, bool, error) {
@@ -459,6 +496,24 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 	}, true, nil
 }
 
+func normalizePluginWebhook(sourceKey string, srcCfg InboxSourceConfig, rawBody []byte, headers map[string]string) (events.Event, bool, error) {
+	ev, keep, err := normalizeGenericWebhook(rawBody, headers, srcCfg.DefaultChannel)
+	if err != nil || !keep {
+		return ev, keep, err
+	}
+	if pluginName := strings.ToLower(strings.TrimSpace(srcCfg.PluginName)); pluginName != "" {
+		ev.Source = "plugin:" + pluginName
+		if ev.Payload == nil {
+			ev.Payload = make(map[string]any)
+		}
+		ev.Payload["origin_plugin"] = pluginName
+		ev.Payload["push_source"] = sourceKey
+	} else {
+		ev.Source = "plugin_webhook:" + strings.ToLower(strings.TrimSpace(sourceKey))
+	}
+	return ev, true, nil
+}
+
 func compactGenericPayload(body map[string]any) map[string]any {
 	out := make(map[string]any)
 	for _, key := range []string{"url", "html_url", "status", "repo", "branch", "project", "env", "id"} {
@@ -498,6 +553,15 @@ func mapStr(raw any, key string) string {
 		return ""
 	}
 	return strVal(m[key])
+}
+
+func mapBool(raw any, key string) (bool, bool) {
+	m, _ := raw.(map[string]any)
+	if m == nil {
+		return false, false
+	}
+	v, ok := m[key].(bool)
+	return v, ok
 }
 
 func intVal(v any) int {

@@ -182,7 +182,8 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 		out = append(out, *sched)
 	}
 
-	for _, ps := range cfg.Events.Inbox.PullSources {
+	inboxCfg := e.EffectiveInboxConfig()
+	for _, ps := range inboxCfg.PullSources {
 		if ps.Enabled != nil && !*ps.Enabled {
 			continue
 		}
@@ -210,6 +211,9 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 			nextRun = formatTimerUTC(lastTime.Add(time.Duration(intervalSec) * time.Second))
 		}
 		target := cmp.Or(strings.TrimSpace(ps.URL), "GitHub API")
+		if ps.Kind == "assistant" {
+			target = "Assistant Prompt"
+		}
 		out = append(out, BuiltinSchedule{
 			ID:              "builtin:pull:" + key,
 			Kind:            "pull_source",

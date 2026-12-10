@@ -727,6 +727,10 @@ func Serve(port int, host string) error {
 		fleet.Embedder.Start(serveCtx)
 		defer fleet.Embedder.Stop()
 	}
+	if fleet.PluginWebhooks != nil {
+		fleet.PluginWebhooks.Start(serveCtx)
+		defer fleet.PluginWebhooks.Stop()
+	}
 
 	return serveUntilCanceled(serveCtx, srv, ln)
 }

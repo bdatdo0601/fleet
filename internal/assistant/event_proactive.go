@@ -61,6 +61,7 @@ var defaultSalienceWeights = map[string]float64{
 	"github.ci.succeeded":             0.0,
 	"github.pr.merged":                1.0,
 	"github.release":                  0.0,
+	"github.release.published":        0.0,
 	"github.ping":                     0.0,
 	"github.workflow_job":             0.0,
 	"github.workflow_run.requested":   0.0,
@@ -89,9 +90,9 @@ func isNoisyGitHubEvent(ev events.Event) bool {
 		return true
 	case evType == "github.security_advisory":
 		return strings.TrimSpace(strVal(ev.Payload["repo"])) == ""
-	case evType == "github.release":
+	case evType == "github.release" || strings.HasPrefix(evType, "github.release."):
 		action := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["action"])))
-		return action != "published"
+		return action != "published" && evType != "github.release.published"
 	default:
 		return false
 	}

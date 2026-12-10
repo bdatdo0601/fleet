@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/plugins"
 )
 
 func openInboxTestEngine(t *testing.T, deps FleetDeps) *Engine {
@@ -327,5 +332,244 @@ func TestEventsConfigValidationAndPreservation(t *testing.T) {
 	bad.Events.Inbox.SQSQueueURL = "http://example.com/not-https"
 	if _, err := eng.UpdateConfig(bad, false); err == nil {
 		t.Fatal("expected non-https non-local sqs_queue_url rejected")
+	}
+}
+
+func TestGitHubReleaseAndRepoPrivateNormalizer(t *testing.T) {
+	t.Parallel()
+
+	pubReleaseBody := []byte(`{
+  "action": "published",
+  "release": {
+    "tag_name": "v2.1.0",
+    "name": "Big Boi v2.1.0",
+    "html_url": "https://github.com/bdatdo0601/big-boi/releases/tag/v2.1.0",
+    "body": "Unified event pipeline release",
+    "draft": false,
+    "prerelease": false
+  },
+  "repository": {
+    "full_name": "bdatdo0601/big-boi",
+    "private": false
+  },
+  "sender": { "login": "bdatdo0601" }
+}`)
+	ev, keep, err := normalizeInboxWebhook("github", pubReleaseBody, map[string]string{
+		"x-github-event":    "release",
+		"x-github-delivery": "rel-1",
+	}, "")
+	if err != nil || !keep {
+		t.Fatalf("normalize release failed: keep=%v err=%v", keep, err)
+	}
+	if ev.Type != "github.release.published" || ev.Subject != "github:bdatdo0601/big-boi@v2.1.0" {
+		t.Fatalf("unexpected release event: %+v", ev)
+	}
+	if ev.Payload["url"] != "https://github.com/bdatdo0601/big-boi/releases/tag/v2.1.0" || ev.Payload["tag_name"] != "v2.1.0" {
+		t.Fatalf("missing release payload metadata: %+v", ev.Payload)
+	}
+	if priv, ok := ev.Payload["repo_private"].(bool); !ok || priv {
+		t.Fatalf("expected repo_private=false, got %+v", ev.Payload)
+	}
+
+	privPRBody := []byte(`{
+  "action": "closed",
+  "pull_request": {
+    "number": 9,
+    "merged": true,
+    "title": "Secret fix",
+    "html_url": "https://github.com/bdatdo0601/private-repo/pull/9"
+  },
+  "repository": {
+    "full_name": "bdatdo0601/private-repo",
+    "private": true
+  }
+}`)
+	privEv, keep, err := normalizeInboxWebhook("github", privPRBody, map[string]string{
+		"x-github-event": "pull_request",
+	}, "")
+	if err != nil || !keep {
+		t.Fatalf("normalize private PR failed: keep=%v err=%v", keep, err)
+	}
+	if priv, ok := privEv.Payload["repo_private"].(bool); !ok || !priv {
+		t.Fatalf("expected repo_private=true, got %+v", privEv.Payload)
+	}
+}
+
+func TestPluginOwnedPushAndPullSources(t *testing.T) {
+	t.Parallel()
+	stateRoot := t.TempDir()
+
+	var mu sync.Mutex
+	var forwardedBodies []string
+	var pullCursors []string
+	pullCalls := 0
+
+	pluginSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/push/my-hook":
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			forwardedBodies = append(forwardedBodies, string(b))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "/internal/pull/bluesky":
+			mu.Lock()
+			pullCalls++
+			pullCursors = append(pullCursors, r.URL.Query().Get("cursor"))
+			callNum := pullCalls
+			mu.Unlock()
+			if callNum == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"cursor": "cur-1",
+					"events": []map[string]any{
+						{
+							"type":    "bigboi.thought.posted",
+							"title":   "Hello Bluesky",
+							"summary": "First skeet",
+							"id":      "bsky-1",
+						},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer pluginSrv.Close()
+
+	rssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Go Blog</title>
+<item><title>Go 1.27</title><link>https://go.dev/blog/go127</link><guid>go127</guid><description>&lt;p&gt;Release notes&lt;/p&gt;</description></item>
+</channel></rss>`)
+	}))
+	defer rssSrv.Close()
+
+	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": {
+    "emits_prefix": "bigboi.",
+    "push_sources": [
+      {
+        "name": "my-hook",
+        "kind": "plugin_webhook",
+        "allow_unsigned": true,
+        "forward_url": "` + pluginSrv.URL + `/internal/push/my-hook",
+        "default_channel": "work"
+      }
+    ],
+    "pull_sources": [
+      {
+        "name": "bluesky",
+        "kind": "plugin_pull",
+        "interval_minutes": 15,
+        "url": "` + pluginSrv.URL + `/internal/pull/bluesky"
+      },
+      {
+        "name": "go-rss",
+        "kind": "rss",
+        "interval_minutes": 30,
+        "url": "` + rssSrv.URL + `/feed.xml"
+      },
+      {
+        "name": "weekly-digest",
+        "kind": "assistant",
+        "interval_minutes": 60,
+        "default_channel": "general",
+        "prompt": "Check pending big-boi events."
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(pluginSrc, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateRoot, pluginSrc); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := &fakeDeps{}
+	eng, err := Open(
+		filepath.Join(stateRoot, "assistant.db"),
+		filepath.Join(stateRoot, "assistant.json"),
+		filepath.Join(stateRoot, "vault"),
+		deps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	eng.inboxHTTP = pluginSrv.Client()
+
+	st := eng.InboxStatus()
+	if !slices.Contains(st.Sources, "my-hook") || !slices.Contains(st.PullSources, "bluesky") || !slices.Contains(st.PullSources, "go-rss") || !slices.Contains(st.PullSources, "weekly-digest") {
+		t.Fatalf("expected plugin-owned sources in InboxStatus, got %+v", st)
+	}
+
+	// Test plugin_webhook push_source via generic SQS attribute routing + loopback forward.
+	ok := eng.processInboxSQSMessage(t.Context(), eng.EffectiveInboxConfig(), sqsMessage{
+		MessageID:     "m-push-1",
+		ReceiptHandle: "rh-push-1",
+		Body:          `{"event":"bigboi.custom","title":"Push hook test"}`,
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":         {DataType: "String", StringValue: "generic"},
+			"x-fleet-source": {DataType: "String", StringValue: "v:my-hook"},
+		},
+	})
+	if !ok {
+		t.Fatal("expected plugin_webhook SQS message to succeed")
+	}
+	mu.Lock()
+	if len(forwardedBodies) != 1 || !strings.Contains(forwardedBodies[0], "Push hook test") {
+		t.Fatalf("expected forwarded payload to plugin, got %+v", forwardedBodies)
+	}
+	mu.Unlock()
+
+	// Test all 3 plugin pull_sources (plugin_pull, rss, assistant).
+	now := time.Now().UTC()
+	eng.runPullSources(t.Context(), eng.EffectiveInboxConfig(), now)
+
+	// Poll again after 20 minutes to verify cursor is passed to plugin_pull.
+	eng.runPullSources(t.Context(), eng.EffectiveInboxConfig(), now.Add(20*time.Minute))
+
+	mu.Lock()
+	if len(pullCursors) != 2 || pullCursors[0] != "" || pullCursors[1] != "cur-1" {
+		t.Fatalf("unexpected plugin_pull cursors: %+v", pullCursors)
+	}
+	mu.Unlock()
+
+	var sawPush, sawBsky, sawRSS bool
+	for _, ev := range deps.events {
+		switch {
+		case ev.Source == "plugin:big-boi" && ev.Title == "Push hook test":
+			sawPush = true
+		case ev.Source == "plugin:big-boi" && ev.Title == "Hello Bluesky":
+			sawBsky = true
+		case ev.Type == "rss.item" && ev.Title == "Go 1.27":
+			sawRSS = true
+		}
+	}
+	if !sawPush || !sawBsky || !sawRSS {
+		t.Fatalf("missing expected events (push=%v bsky=%v rss=%v): %+v", sawPush, sawBsky, sawRSS, deps.events)
+	}
+
+	inboxItems, err := eng.store.ListInbox("", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inboxItems) != 1 || !strings.Contains(inboxItems[0].PayloadJSON, "Check pending big-boi events.") {
+		t.Fatalf("expected assistant pull_source to enqueue inbox item, got %+v", inboxItems)
+	}
+	scheds := eng.buildBuiltinSchedules(eng.Config(), now)
+	if !slices.ContainsFunc(scheds, func(s BuiltinSchedule) bool { return s.ID == "builtin:pull:bluesky" }) {
+		t.Fatalf("expected builtin:pull:bluesky in schedules, got %+v", scheds)
 	}
 }

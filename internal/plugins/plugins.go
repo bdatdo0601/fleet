@@ -100,11 +100,36 @@ type MCPConfig struct {
 	Tags      []string `json:"tags,omitempty"`
 }
 
-// EventsConfig declares plugin event prefixes, subscriptions, and webhook target.
+// EventsConfig declares plugin event prefixes, subscriptions, webhook target, and plugin-owned inbox sources.
 type EventsConfig struct {
-	EmitsPrefix string   `json:"emits_prefix,omitempty"`
-	Subscribes  []string `json:"subscribes,omitempty"`
-	Webhook     string   `json:"webhook,omitempty"`
+	EmitsPrefix string                   `json:"emits_prefix,omitempty"`
+	Subscribes  []string                 `json:"subscribes,omitempty"`
+	Webhook     string                   `json:"webhook,omitempty"`
+	PushSources []PluginPushSourceConfig `json:"push_sources,omitempty"`
+	PullSources []PluginPullSourceConfig `json:"pull_sources,omitempty"`
+}
+
+// PluginPushSourceConfig declares a plugin-owned push webhook source merged into Fleet's inbox.
+type PluginPushSourceConfig struct {
+	Name               string `json:"name"`
+	Kind               string `json:"kind,omitempty"` // plugin_webhook
+	Enabled            *bool  `json:"enabled,omitempty"`
+	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
+	AllowUnsigned      bool   `json:"allow_unsigned,omitempty"`
+	ForwardURL         string `json:"forward_url,omitempty"`
+	DefaultChannel     string `json:"default_channel,omitempty"`
+}
+
+// PluginPullSourceConfig declares a plugin-owned scheduled pull adapter merged into Fleet's inbox.
+type PluginPullSourceConfig struct {
+	Name            string `json:"name"`
+	Kind            string `json:"kind"` // plugin_pull | rss | assistant
+	Enabled         *bool  `json:"enabled,omitempty"`
+	IntervalMinutes int    `json:"interval_minutes,omitempty"`
+	URL             string `json:"url,omitempty"`
+	TokenOPRef      string `json:"token_op_ref,omitempty"`
+	DefaultChannel  string `json:"default_channel,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
 }
 
 // CollectionSpec declares one schema-validated JSON document collection stored by Fleet for a plugin.
@@ -212,10 +237,8 @@ func ValidateManifest(m Manifest) error {
 	if err := validateMCPConfig(m.MCP); err != nil {
 		return err
 	}
-	if m.Events != nil && strings.TrimSpace(m.Events.Webhook) != "" {
-		if err := validateLoopbackHTTPURL(m.Events.Webhook, "events.webhook"); err != nil {
-			return err
-		}
+	if err := validateEventsConfig(m.Events); err != nil {
+		return err
 	}
 	if err := validateStorageConfig(m.Storage); err != nil {
 		return err
@@ -311,6 +334,95 @@ func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 	return nil
 }
 
+func validateHTTPURL(raw, field string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s is required", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("%s must be a valid http:// or https:// URL", field)
+	}
+	return nil
+}
+
+func validatePluginOPRef(raw, field string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "op://") {
+		return fmt.Errorf("invalid %s %q (must start with op://)", field, raw)
+	}
+	return nil
+}
+
+func validateEventsConfig(ev *EventsConfig) error {
+	if ev == nil {
+		return nil
+	}
+	if strings.TrimSpace(ev.Webhook) != "" {
+		if err := validateLoopbackHTTPURL(ev.Webhook, "events.webhook"); err != nil {
+			return err
+		}
+	}
+	seenPush := make(map[string]struct{}, len(ev.PushSources))
+	for i, ps := range ev.PushSources {
+		name := strings.ToLower(strings.TrimSpace(ps.Name))
+		if !paths.NamePattern.MatchString(name) {
+			return fmt.Errorf("invalid events.push_sources[%d].name %q", i, ps.Name)
+		}
+		if _, dup := seenPush[name]; dup {
+			return fmt.Errorf("invalid duplicate events.push_sources name %q", ps.Name)
+		}
+		seenPush[name] = struct{}{}
+		kind := cmp.Or(strings.ToLower(strings.TrimSpace(ps.Kind)), "plugin_webhook")
+		if kind != "plugin_webhook" {
+			return fmt.Errorf("unsupported events.push_sources[%d].kind %q (expected plugin_webhook)", i, ps.Kind)
+		}
+		if err := validatePluginOPRef(ps.WebhookSecretOPRef, fmt.Sprintf("events.push_sources[%d].webhook_secret_op_ref", i)); err != nil {
+			return err
+		}
+		if strings.TrimSpace(ps.ForwardURL) != "" {
+			if err := validateLoopbackHTTPURL(ps.ForwardURL, fmt.Sprintf("events.push_sources[%d].forward_url", i)); err != nil {
+				return err
+			}
+		}
+	}
+	seenPull := make(map[string]struct{}, len(ev.PullSources))
+	for i, ps := range ev.PullSources {
+		name := strings.ToLower(strings.TrimSpace(ps.Name))
+		if !paths.NamePattern.MatchString(name) {
+			return fmt.Errorf("invalid events.pull_sources[%d].name %q", i, ps.Name)
+		}
+		if _, dup := seenPull[name]; dup {
+			return fmt.Errorf("invalid duplicate events.pull_sources name %q", ps.Name)
+		}
+		seenPull[name] = struct{}{}
+		kind := strings.ToLower(strings.TrimSpace(ps.Kind))
+		switch kind {
+		case "plugin_pull":
+			if err := validateLoopbackHTTPURL(ps.URL, fmt.Sprintf("events.pull_sources[%d].url", i)); err != nil {
+				return err
+			}
+		case "rss":
+			if err := validateHTTPURL(ps.URL, fmt.Sprintf("events.pull_sources[%d].url", i)); err != nil {
+				return err
+			}
+		case "assistant":
+			if strings.TrimSpace(ps.Prompt) == "" {
+				return fmt.Errorf("events.pull_sources[%d].prompt is required for assistant kind", i)
+			}
+		default:
+			return fmt.Errorf("unsupported events.pull_sources[%d].kind %q (expected plugin_pull, rss, or assistant)", i, ps.Kind)
+		}
+		if err := validatePluginOPRef(ps.TokenOPRef, fmt.Sprintf("events.pull_sources[%d].token_op_ref", i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateMCPConfig(mcpCfg *MCPConfig) error {
 	if mcpCfg == nil {
 		return nil
@@ -383,14 +495,44 @@ func normalizeManifest(m Manifest) Manifest {
 		mc.Transport = cmp.Or(strings.ToLower(strings.TrimSpace(mc.Transport)), defaultMCPTransport)
 		m.MCP = &mc
 	}
-	if m.Events != nil {
-		ev := *m.Events
-		ev.EmitsPrefix = strings.TrimSpace(ev.EmitsPrefix)
-		ev.Webhook = strings.TrimSpace(ev.Webhook)
-		m.Events = &ev
-	}
+	m.Events = normalizeManifestEvents(m.Events)
 	m.Storage = normalizeStorageConfig(m.Storage)
 	return m
+}
+
+func normalizeManifestEvents(in *EventsConfig) *EventsConfig {
+	if in == nil {
+		return nil
+	}
+	ev := *in
+	ev.EmitsPrefix = strings.TrimSpace(ev.EmitsPrefix)
+	ev.Webhook = strings.TrimSpace(ev.Webhook)
+	if len(ev.PushSources) > 0 {
+		push := make([]PluginPushSourceConfig, 0, len(ev.PushSources))
+		for _, ps := range ev.PushSources {
+			ps.Name = strings.ToLower(strings.TrimSpace(ps.Name))
+			ps.Kind = cmp.Or(strings.ToLower(strings.TrimSpace(ps.Kind)), "plugin_webhook")
+			ps.WebhookSecretOPRef = strings.TrimSpace(ps.WebhookSecretOPRef)
+			ps.ForwardURL = strings.TrimSpace(ps.ForwardURL)
+			ps.DefaultChannel = strings.TrimSpace(ps.DefaultChannel)
+			push = append(push, ps)
+		}
+		ev.PushSources = push
+	}
+	if len(ev.PullSources) > 0 {
+		pull := make([]PluginPullSourceConfig, 0, len(ev.PullSources))
+		for _, ps := range ev.PullSources {
+			ps.Name = strings.ToLower(strings.TrimSpace(ps.Name))
+			ps.Kind = strings.ToLower(strings.TrimSpace(ps.Kind))
+			ps.URL = strings.TrimSpace(ps.URL)
+			ps.TokenOPRef = strings.TrimSpace(ps.TokenOPRef)
+			ps.DefaultChannel = strings.TrimSpace(ps.DefaultChannel)
+			ps.Prompt = strings.TrimSpace(ps.Prompt)
+			pull = append(pull, ps)
+		}
+		ev.PullSources = pull
+	}
+	return &ev
 }
 
 func resolveManifestSource(manifestOrDirPath string) (string, string, error) {

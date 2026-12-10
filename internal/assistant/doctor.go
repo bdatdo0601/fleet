@@ -863,8 +863,8 @@ func (e *Engine) checkLighthouseWorkerDoctor(ctx context.Context) DoctorCheck {
 	}
 }
 
-func (e *Engine) checkInboxDoctor(ctx context.Context, cfg Config) DoctorCheck {
-	in := cfg.Events.Inbox
+func (e *Engine) checkInboxDoctor(ctx context.Context, _ Config) DoctorCheck {
+	in := e.EffectiveInboxConfig()
 	if !in.Enabled {
 		return DoctorCheck{Name: "event_inbox", Status: "skip", Detail: "SQS event inbox disabled"}
 	}

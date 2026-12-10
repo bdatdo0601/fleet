@@ -262,3 +262,69 @@ func TestPackAndInstallFromBundle(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestPushAndPullSourcesValidation(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	valid := `{
+  "name": "ev-plugin",
+  "version": "1.0.0",
+  "events": {
+    "emits_prefix": "ev.",
+    "subscribes": ["github.*"],
+    "webhook": "http://127.0.0.1:7810/internal/fleet-events",
+    "push_sources": [
+      {
+        "name": "stripe-hook",
+        "kind": "plugin_webhook",
+        "webhook_secret_op_ref": "op://FleetAgent/Stripe/webhook_secret",
+        "forward_url": "http://127.0.0.1:7810/internal/push/stripe",
+        "default_channel": "work"
+      }
+    ],
+    "pull_sources": [
+      {
+        "name": "bluesky",
+        "kind": "plugin_pull",
+        "interval_minutes": 15,
+        "url": "http://127.0.0.1:7810/internal/pull/bluesky"
+      },
+      {
+        "name": "go-blog",
+        "kind": "rss",
+        "interval_minutes": 60,
+        "url": "https://go.dev/blog/feed.atom"
+      },
+      {
+        "name": "digest-check",
+        "kind": "assistant",
+        "interval_minutes": 120,
+        "default_channel": "general",
+        "prompt": "Summarize new plugin activity."
+      }
+    ]
+  }
+}`
+	inst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "ev-plugin", valid, false))
+	if err != nil {
+		t.Fatalf("expected valid push/pull manifest to install, got %v", err)
+	}
+	if len(inst.Manifest.Events.PushSources) != 1 || len(inst.Manifest.Events.PullSources) != 3 {
+		t.Fatalf("unexpected events config: %+v", inst.Manifest.Events)
+	}
+
+	invalidManifests := []string{
+		`{"name":"bad-pull","version":"1.0.0","events":{"pull_sources":[{"name":"bsky","kind":"plugin_pull","url":"https://evil.example.com/pull"}]}}`,
+		`{"name":"bad-fwd","version":"1.0.0","events":{"push_sources":[{"name":"hook","forward_url":"http://169.254.169.254/hook"}]}}`,
+		`{"name":"bad-kind","version":"1.0.0","events":{"pull_sources":[{"name":"x","kind":"unknown","url":"https://example.com"}]}}`,
+		`{"name":"bad-asst","version":"1.0.0","events":{"pull_sources":[{"name":"x","kind":"assistant"}]}}`,
+	}
+	for i, raw := range invalidManifests {
+		dir := writeSamplePluginDir(t, srcRoot, "bad-"+string(rune('a'+i)), raw, false)
+		if _, err := Install(stateDir, dir); err == nil {
+			t.Fatalf("expected invalid manifest #%d to be rejected: %s", i, raw)
+		}
+	}
+}

@@ -294,6 +294,9 @@ func (m *pluginManager) handleInstall(w http.ResponseWriter, r *http.Request, _ 
 	if m.storeMgr != nil {
 		m.storeMgr.close(inst.Manifest.Name)
 	}
+	if m.fleet.Events != nil {
+		_ = m.fleet.Events.DeleteWebhookCursor(inst.Manifest.Name)
+	}
 	if !noService {
 		if err := pluginInstallAgentFn(m.fleet.Root, inst); err != nil {
 			return fmt.Errorf("install LaunchAgent: %w", err)
@@ -456,6 +459,9 @@ func (m *pluginManager) handleRemove(w http.ResponseWriter, r *http.Request, _ *
 	}
 	if m.storeMgr != nil {
 		m.storeMgr.close(inst.Manifest.Name)
+	}
+	if m.fleet.Events != nil {
+		_ = m.fleet.Events.DeleteWebhookCursor(inst.Manifest.Name)
 	}
 	if err := plugins.Remove(m.fleet.Root, inst.Manifest.Name); err != nil {
 		return mapPluginErr(err)
