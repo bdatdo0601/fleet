@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +26,32 @@ const (
 	pluginWebhookTimeout    = 5 * time.Second
 	pluginWebhookRetryTick  = 5 * time.Second
 	pluginWebhookMaxBackoff = 60 * time.Second
+	pluginStreamReplayLimit = 1000
 )
+
+// StreamWebhookPayload is sent to a plugin's events.webhook when the plugin declares a filter stream.
+type StreamWebhookPayload struct {
+	Op         string                      `json:"op"` // "upsert" | "delete"
+	Plugin     string                      `json:"plugin"`
+	ItemID     string                      `json:"item_id,omitempty"`
+	StreamItem *events.ProjectedStreamItem `json:"stream_item,omitempty"`
+}
+
+// PluginStreamReplaySummary summarizes a dry-run preview or live replay of a plugin's filter stream.
+type PluginStreamReplaySummary struct {
+	Evaluated int                          `json:"evaluated"`
+	Projected int                          `json:"projected"`
+	Upserted  int                          `json:"upserted"`
+	Deleted   int                          `json:"deleted"`
+	Items     []events.ProjectedStreamItem `json:"items"`
+}
+
+// PluginStreamPreviewSummary summarizes a non-mutating dry-run of a plugin's filter stream.
+type PluginStreamPreviewSummary struct {
+	Evaluated int                          `json:"evaluated"`
+	Projected int                          `json:"projected"`
+	Items     []events.ProjectedStreamItem `json:"items"`
+}
 
 type webhookRetryState struct {
 	failures    int
@@ -164,14 +191,32 @@ func (d *PluginWebhookDispatcher) DispatchPending(ctx context.Context) {
 		if p.Manifest.Events == nil || strings.TrimSpace(p.Manifest.Events.Webhook) == "" {
 			continue
 		}
-		if len(p.Manifest.Events.Subscribes) == 0 {
+		streamCfg, _, _ := d.EffectivePluginStreamConfig(p)
+		if len(p.Manifest.Events.Subscribes) == 0 && streamCfg == nil {
 			continue
 		}
-		d.dispatchPlugin(ctx, p)
+		d.dispatchPlugin(ctx, p, streamCfg)
 	}
 }
 
-func (d *PluginWebhookDispatcher) dispatchPlugin(ctx context.Context, p plugins.InstalledPlugin) {
+// EffectivePluginStreamConfig resolves the persisted stream override in events.db or falls back to manifest defaults.
+func (d *PluginWebhookDispatcher) EffectivePluginStreamConfig(p plugins.InstalledPlugin) (*events.PluginStreamConfig, bool, error) {
+	name := strings.ToLower(strings.TrimSpace(p.Manifest.Name))
+	if d != nil && d.bus != nil && name != "" {
+		if override, ok, err := d.bus.GetPluginStreamConfig(name); err != nil {
+			return nil, false, err
+		} else if ok && override != nil {
+			return override, true, nil
+		}
+	}
+	if p.Manifest.Events != nil && p.Manifest.Events.Stream != nil {
+		norm := events.NormalizePluginStreamConfig(*p.Manifest.Events.Stream)
+		return &norm, false, nil
+	}
+	return nil, false, nil
+}
+
+func (d *PluginWebhookDispatcher) dispatchPlugin(ctx context.Context, p plugins.InstalledPlugin, streamCfg *events.PluginStreamConfig) {
 	name := strings.ToLower(strings.TrimSpace(p.Manifest.Name))
 	webhookURL := strings.TrimSpace(p.Manifest.Events.Webhook)
 	if !isLoopbackWebhookURL(webhookURL) {
@@ -180,6 +225,19 @@ func (d *PluginWebhookDispatcher) dispatchPlugin(ctx context.Context, p plugins.
 	now := d.nowFn()
 	if st, ok := d.failState[name]; ok && now.Before(st.nextRetryAt) {
 		return
+	}
+
+	var (
+		compiledStream *events.CompiledPluginStream
+		existingItems  []events.ProjectedStreamItem
+	)
+	if streamCfg != nil {
+		var cErr error
+		compiledStream, cErr = events.CompilePluginStream(*streamCfg)
+		if cErr != nil {
+			return
+		}
+		existingItems, _ = d.bus.ListPluginStreamItems(name)
 	}
 
 	cursor, _, err := d.bus.GetWebhookCursor(name)
@@ -203,16 +261,15 @@ func (d *PluginWebhookDispatcher) dispatchPlugin(ctx context.Context, p plugins.
 			if ctx.Err() != nil {
 				return
 			}
-			if !matchesEventPatterns(ev.Type, p.Manifest.Events.Subscribes) || IsSelfEchoForPlugin(name, ev) {
-				cursor = ev.ID
-				_ = d.bus.SetWebhookCursor(name, cursor)
-				continue
-			}
-			if err := d.postWebhook(ctx, name, webhookURL, ev); err != nil {
+			var handled bool
+			handled, existingItems, err = d.dispatchSinglePluginEvent(ctx, name, webhookURL, p.Manifest.Events.Subscribes, compiledStream, existingItems, ev, now)
+			if err != nil {
 				d.recordPluginFailure(name, now)
 				return
 			}
-			delete(d.failState, name)
+			if handled {
+				delete(d.failState, name)
+			}
 			cursor = ev.ID
 			_ = d.bus.SetWebhookCursor(name, cursor)
 		}
@@ -220,6 +277,243 @@ func (d *PluginWebhookDispatcher) dispatchPlugin(ctx context.Context, p plugins.
 			return
 		}
 	}
+}
+
+func (d *PluginWebhookDispatcher) dispatchSinglePluginEvent(
+	ctx context.Context,
+	pluginName string,
+	webhookURL string,
+	subscribes []string,
+	compiledStream *events.CompiledPluginStream,
+	existingItems []events.ProjectedStreamItem,
+	ev events.Event,
+	now time.Time,
+) (bool, []events.ProjectedStreamItem, error) {
+	if (len(subscribes) > 0 && !matchesEventPatterns(ev.Type, subscribes)) || IsSelfEchoForPlugin(pluginName, ev) {
+		return false, existingItems, nil
+	}
+	if compiledStream == nil {
+		return true, existingItems, d.postWebhook(ctx, pluginName, webhookURL, ev)
+	}
+	item, keep, matchedRule := compiledStream.Evaluate(ev, now)
+	if !keep || matchedRule == nil {
+		return false, existingItems, nil
+	}
+	merged, replaceID := compiledStream.CoalesceStreamItem(existingItems, item, *matchedRule, now)
+	if replaceID != "" {
+		if err := d.postStreamWebhook(ctx, webhookURL, ev.ID, ev.Type, StreamWebhookPayload{
+			Op:     "delete",
+			Plugin: pluginName,
+			ItemID: replaceID,
+		}); err != nil {
+			return false, existingItems, err
+		}
+		_ = d.bus.DeletePluginStreamItem(pluginName, replaceID)
+		existingItems = removeStreamItemByID(existingItems, replaceID)
+	}
+	if err := d.postStreamWebhook(ctx, webhookURL, ev.ID, ev.Type, StreamWebhookPayload{
+		Op:         "upsert",
+		Plugin:     pluginName,
+		ItemID:     merged.ID,
+		StreamItem: &merged,
+	}); err != nil {
+		return false, existingItems, err
+	}
+	_ = d.bus.UpsertPluginStreamItem(pluginName, merged)
+	return true, upsertStreamItemSlice(existingItems, merged), nil
+}
+
+// PreviewPluginStream evaluates candidate stream configuration against stored events without dispatching webhooks.
+func (d *PluginWebhookDispatcher) PreviewPluginStream(pluginName string, cfg events.PluginStreamConfig) (PluginStreamPreviewSummary, error) {
+	if d == nil || d.bus == nil {
+		return PluginStreamPreviewSummary{}, errors.New("event bus unavailable")
+	}
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	compiled, err := events.CompilePluginStream(cfg)
+	if err != nil {
+		return PluginStreamPreviewSummary{}, err
+	}
+	evts, err := d.listNonEchoEventsForStream(clean)
+	if err != nil {
+		return PluginStreamPreviewSummary{}, err
+	}
+	items := compiled.ProjectBatch(evts, d.nowFn().UTC())
+	return PluginStreamPreviewSummary{
+		Evaluated: len(evts),
+		Projected: len(items),
+		Items:     items,
+	}, nil
+}
+
+// ReplayPluginStream recomputes projected items from events.db and syncs upserts/deletes to the plugin webhook.
+func (d *PluginWebhookDispatcher) ReplayPluginStream(ctx context.Context, pluginName string, cfgOverride *events.PluginStreamConfig) (PluginStreamReplaySummary, error) {
+	if d == nil || d.bus == nil {
+		return PluginStreamReplaySummary{}, errors.New("event bus unavailable")
+	}
+	d.dispatchMu.Lock()
+	defer d.dispatchMu.Unlock()
+
+	p, err := plugins.LoadOne(d.stateDir, pluginName)
+	if err != nil {
+		return PluginStreamReplaySummary{}, err
+	}
+	name := strings.ToLower(strings.TrimSpace(p.Manifest.Name))
+	webhookURL := ""
+	if p.Manifest.Events != nil {
+		webhookURL = strings.TrimSpace(p.Manifest.Events.Webhook)
+	}
+
+	var cfg *events.PluginStreamConfig
+	if cfgOverride != nil {
+		norm := events.NormalizePluginStreamConfig(*cfgOverride)
+		cfg = &norm
+	} else {
+		cfg, _, err = d.EffectivePluginStreamConfig(p)
+		if err != nil {
+			return PluginStreamReplaySummary{}, err
+		}
+	}
+
+	evts, err := d.listNonEchoEventsForStream(name)
+	if err != nil {
+		return PluginStreamReplaySummary{}, err
+	}
+	var nextItems []events.ProjectedStreamItem
+	if cfg != nil {
+		compiled, cErr := events.CompilePluginStream(*cfg)
+		if cErr != nil {
+			return PluginStreamReplaySummary{}, cErr
+		}
+		nextItems = compiled.ProjectBatch(evts, d.nowFn().UTC())
+	} else {
+		nextItems = []events.ProjectedStreamItem{}
+	}
+
+	prevItems, err := d.bus.ListPluginStreamItems(name)
+	if err != nil {
+		return PluginStreamReplaySummary{}, err
+	}
+	return d.syncPluginStreamDiff(ctx, name, webhookURL, evts, prevItems, nextItems)
+}
+
+func (d *PluginWebhookDispatcher) syncPluginStreamDiff(
+	ctx context.Context,
+	name string,
+	webhookURL string,
+	evts []events.Event,
+	prevItems []events.ProjectedStreamItem,
+	nextItems []events.ProjectedStreamItem,
+) (PluginStreamReplaySummary, error) {
+	prevByID := make(map[string]events.ProjectedStreamItem, len(prevItems))
+	for _, it := range prevItems {
+		prevByID[it.ID] = it
+	}
+	nextByID := make(map[string]bool, len(nextItems))
+	for _, it := range nextItems {
+		nextByID[it.ID] = true
+	}
+
+	summary := PluginStreamReplaySummary{
+		Evaluated: len(evts),
+		Projected: len(nextItems),
+		Items:     nextItems,
+	}
+	canPost := isLoopbackWebhookURL(webhookURL)
+	for _, prev := range prevItems {
+		if nextByID[prev.ID] {
+			continue
+		}
+		if canPost {
+			if err := d.postStreamWebhook(ctx, webhookURL, prev.FleetEventID, prev.RawType, StreamWebhookPayload{
+				Op:     "delete",
+				Plugin: name,
+				ItemID: prev.ID,
+			}); err != nil {
+				return summary, err
+			}
+		}
+		if err := d.bus.DeletePluginStreamItem(name, prev.ID); err != nil {
+			return summary, err
+		}
+		summary.Deleted++
+	}
+
+	for _, next := range nextItems {
+		prev, existed := prevByID[next.ID]
+		if existed && streamItemsEqual(prev, next) {
+			continue
+		}
+		if canPost {
+			itemCopy := next
+			if err := d.postStreamWebhook(ctx, webhookURL, next.FleetEventID, next.RawType, StreamWebhookPayload{
+				Op:         "upsert",
+				Plugin:     name,
+				ItemID:     next.ID,
+				StreamItem: &itemCopy,
+			}); err != nil {
+				return summary, err
+			}
+		}
+		if err := d.bus.UpsertPluginStreamItem(name, next); err != nil {
+			return summary, err
+		}
+		summary.Upserted++
+	}
+	return summary, nil
+}
+
+func (d *PluginWebhookDispatcher) listNonEchoEventsForStream(pluginName string) ([]events.Event, error) {
+	all, err := d.bus.List(events.Filter{
+		OrderAsc: true,
+		Limit:    pluginStreamReplayLimit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]events.Event, 0, len(all))
+	for _, ev := range all {
+		if IsSelfEchoForPlugin(pluginName, ev) {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func streamItemsEqual(a, b events.ProjectedStreamItem) bool {
+	return a.Kind == b.Kind &&
+		a.RawType == b.RawType &&
+		a.DisplayLabel == b.DisplayLabel &&
+		a.DisplaySource == b.DisplaySource &&
+		a.Title == b.Title &&
+		a.Summary == b.Summary &&
+		a.URL == b.URL &&
+		a.RuleID == b.RuleID &&
+		a.Count == b.Count &&
+		a.Timestamp == b.Timestamp &&
+		slices.Equal(a.Bullets, b.Bullets) &&
+		slices.Equal(a.Tags, b.Tags) &&
+		slices.Equal(a.EventIDs, b.EventIDs)
+}
+
+func removeStreamItemByID(items []events.ProjectedStreamItem, id string) []events.ProjectedStreamItem {
+	out := make([]events.ProjectedStreamItem, 0, len(items))
+	for _, it := range items {
+		if it.ID != id {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func upsertStreamItemSlice(items []events.ProjectedStreamItem, item events.ProjectedStreamItem) []events.ProjectedStreamItem {
+	for i := range items {
+		if items[i].ID == item.ID {
+			items[i] = item
+			return items
+		}
+	}
+	return append(items, item)
 }
 
 func (d *PluginWebhookDispatcher) recordPluginFailure(name string, now time.Time) {
@@ -232,7 +526,15 @@ func (d *PluginWebhookDispatcher) recordPluginFailure(name string, now time.Time
 }
 
 func (d *PluginWebhookDispatcher) postWebhook(ctx context.Context, pluginName, webhookURL string, ev events.Event) error {
-	body, err := json.Marshal(ev)
+	return d.postWebhookBody(ctx, pluginName, webhookURL, ev.ID, ev.Type, ev)
+}
+
+func (d *PluginWebhookDispatcher) postStreamWebhook(ctx context.Context, webhookURL string, eventID int64, evType string, payload StreamWebhookPayload) error {
+	return d.postWebhookBody(ctx, payload.Plugin, webhookURL, eventID, cmp.Or(evType, "stream."+payload.Op), payload)
+}
+
+func (d *PluginWebhookDispatcher) postWebhookBody(ctx context.Context, pluginName, webhookURL string, eventID int64, evType string, payload any) error {
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -245,8 +547,8 @@ func (d *PluginWebhookDispatcher) postWebhook(ctx context.Context, pluginName, w
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fleet-Plugin", pluginName)
-	req.Header.Set("X-Fleet-Event-ID", strconv.FormatInt(ev.ID, 10))
-	req.Header.Set("X-Fleet-Event-Type", ev.Type)
+	req.Header.Set("X-Fleet-Event-ID", strconv.FormatInt(eventID, 10))
+	req.Header.Set("X-Fleet-Event-Type", evType)
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {

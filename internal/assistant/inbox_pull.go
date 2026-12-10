@@ -23,9 +23,11 @@ const (
 )
 
 type pullSourceCursor struct {
-	ETag       string `json:"etag,omitempty"`
-	Cursor     string `json:"cursor,omitempty"`
-	LastSyncAt string `json:"last_sync_at,omitempty"`
+	ETag          string `json:"etag,omitempty"`
+	Cursor        string `json:"cursor,omitempty"`
+	LastSyncAt    string `json:"last_sync_at,omitempty"`
+	LastItemCount int    `json:"last_item_count,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
 }
 
 func (e *Engine) loadPullCursor(name string) pullSourceCursor {
@@ -76,8 +78,93 @@ func (e *Engine) runPullSources(ctx context.Context, cfg EventInboxConfig, now t
 		e.pullLastRun[key] = now
 		e.pullMu.Unlock()
 
-		_ = e.pollSinglePullSource(ctx, ps, now)
+		if err := e.pollSinglePullSource(ctx, ps, now); err != nil {
+			e.recordPullFailure(ps.Name, ps.Kind, now, err)
+		}
 	}
+}
+
+func (e *Engine) recordPullFailure(name, kind string, now time.Time, err error) {
+	if e == nil || err == nil {
+		return
+	}
+	msg := truncateText(err.Error(), 240)
+	e.log().Warn("pull source failed", "source", name, "kind", kind, "err", err)
+	cur := e.loadPullCursor(name)
+	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+	cur.LastError = msg
+	e.savePullCursor(name, cur)
+	e.setInboxState(func(st *InboxStatus) {
+		st.LastError = truncateText(fmt.Sprintf("pull %s: %s", name, msg), 240)
+	})
+}
+
+// PullSourceStatuses returns persisted cursor and last error/count status for enabled pull sources.
+func (e *Engine) PullSourceStatuses(cfg EventInboxConfig) []PullSourceStatus {
+	if len(cfg.PullSources) == 0 {
+		return nil
+	}
+	out := make([]PullSourceStatus, 0, len(cfg.PullSources))
+	for _, ps := range cfg.PullSources {
+		if ps.Enabled != nil && !*ps.Enabled {
+			continue
+		}
+		cur := e.loadPullCursor(ps.Name)
+		out = append(out, PullSourceStatus{
+			Name:            ps.Name,
+			Kind:            ps.Kind,
+			PluginName:      ps.PluginName,
+			IntervalMinutes: max(ps.IntervalMinutes, 1),
+			LastSyncAt:      cur.LastSyncAt,
+			LastItemCount:   cur.LastItemCount,
+			Cursor:          cur.Cursor,
+			LastError:       cur.LastError,
+		})
+	}
+	return out
+}
+
+// TriggerPullSource immediately executes a named pull source regardless of its interval timer.
+func (e *Engine) TriggerPullSource(ctx context.Context, name string) (PullSourceStatus, error) {
+	if e == nil || e.deps == nil {
+		return PullSourceStatus{}, newErr("assistant engine unavailable", http.StatusServiceUnavailable)
+	}
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if clean == "" {
+		return PullSourceStatus{}, newErr("pull source name is required", http.StatusBadRequest)
+	}
+	cfg := e.EffectiveInboxConfig()
+	var target *PullSourceConfig
+	for i := range cfg.PullSources {
+		if strings.EqualFold(strings.TrimSpace(cfg.PullSources[i].Name), clean) {
+			target = &cfg.PullSources[i]
+			break
+		}
+	}
+	if target == nil {
+		return PullSourceStatus{}, newErr(fmt.Sprintf("pull source %q not found", name), http.StatusNotFound)
+	}
+	now := time.Now().UTC()
+	e.pullMu.Lock()
+	e.pullLastRun[clean] = now
+	e.pullMu.Unlock()
+
+	pollErr := e.pollSinglePullSource(ctx, *target, now)
+	if pollErr != nil {
+		e.recordPullFailure(target.Name, target.Kind, now, pollErr)
+	}
+	cur := e.loadPullCursor(target.Name)
+	st := PullSourceStatus{
+		Name:            target.Name,
+		Kind:            target.Kind,
+		PluginName:      target.PluginName,
+		IntervalMinutes: max(target.IntervalMinutes, 1),
+		LastSyncAt:      cur.LastSyncAt,
+		LastItemCount:   cur.LastItemCount,
+		Cursor:          cur.Cursor,
+		LastError:       cur.LastError,
+	}
+	return st, pollErr
 }
 
 func (e *Engine) pollSinglePullSource(ctx context.Context, ps PullSourceConfig, now time.Time) error {
@@ -196,6 +283,7 @@ func (e *Engine) pollGitHubNotifications(ctx context.Context, ps PullSourceConfi
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotModified {
 		cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+		cur.LastError = ""
 		e.savePullCursor(ps.Name, cur)
 		return nil
 	}
@@ -210,16 +298,20 @@ func (e *Engine) pollGitHubNotifications(ctx context.Context, ps PullSourceConfi
 	if err := json.Unmarshal(body, &items); err != nil {
 		return err
 	}
+	published := 0
 	for _, n := range items {
 		if !n.Unread {
 			continue
 		}
 		ev := normalizeGitHubNotification(n, ps.DefaultChannel)
 		_, _, _ = e.deps.PublishEvent(ev)
+		published++
 	}
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 		cur.ETag = etag
 	}
+	cur.LastItemCount = published
+	cur.LastError = ""
 	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
 	e.savePullCursor(ps.Name, cur)
 	return nil
@@ -260,6 +352,7 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotModified {
 		cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+		cur.LastError = ""
 		e.savePullCursor(ps.Name, cur)
 		return nil
 	}
@@ -277,6 +370,7 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 	}
 	fallbackSource := "pull:" + strings.ToLower(ps.Name)
 	headers := map[string]string{"x-fleet-source": ps.Name}
+	published := 0
 	for _, raw := range items {
 		ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel)
 		if nErr != nil || !keep {
@@ -295,6 +389,7 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 			ev.Payload["pull_source"] = ps.Name
 		}
 		_, _, _ = e.deps.PublishEvent(ev)
+		published++
 	}
 	if nextCursor != "" {
 		cur.Cursor = nextCursor
@@ -302,6 +397,8 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 		cur.ETag = etag
 	}
+	cur.LastItemCount = published
+	cur.LastError = ""
 	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
 	e.savePullCursor(ps.Name, cur)
 	return nil
@@ -443,6 +540,8 @@ func (e *Engine) pollRSS(ctx context.Context, ps PullSourceConfig, token string,
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 		cur.ETag = etag
 	}
+	cur.LastItemCount = published
+	cur.LastError = ""
 	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
 	e.savePullCursor(ps.Name, cur)
 	return nil

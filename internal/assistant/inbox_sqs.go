@@ -40,19 +40,32 @@ type sqsReceiveResponse struct {
 	Messages []sqsMessage `json:"Messages"`
 }
 
+// PullSourceStatus reports cursor state and last poll outcome for a configured pull source.
+type PullSourceStatus struct {
+	Name            string `json:"name"`
+	Kind            string `json:"kind"`
+	PluginName      string `json:"plugin_name,omitempty"`
+	IntervalMinutes int    `json:"interval_minutes"`
+	LastSyncAt      string `json:"last_sync_at,omitempty"`
+	LastItemCount   int    `json:"last_item_count,omitempty"`
+	Cursor          string `json:"cursor,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+}
+
 // InboxStatus reports non-secret health and counters for the SQS webhook consumer and pull pollers.
 type InboxStatus struct {
-	Enabled       bool     `json:"enabled"`
-	Running       bool     `json:"running"`
-	Connected     bool     `json:"connected"`
-	QueueURL      string   `json:"queue_url,omitempty"`
-	AWSRegion     string   `json:"aws_region,omitempty"`
-	Sources       []string `json:"sources,omitempty"`
-	PullSources   []string `json:"pull_sources,omitempty"`
-	LastPollAt    string   `json:"last_poll_at,omitempty"`
-	ReceivedCount int64    `json:"received_count"`
-	DroppedCount  int64    `json:"dropped_count"`
-	LastError     string   `json:"last_error,omitempty"`
+	Enabled       bool               `json:"enabled"`
+	Running       bool               `json:"running"`
+	Connected     bool               `json:"connected"`
+	QueueURL      string             `json:"queue_url,omitempty"`
+	AWSRegion     string             `json:"aws_region,omitempty"`
+	Sources       []string           `json:"sources,omitempty"`
+	PullSources   []string           `json:"pull_sources,omitempty"`
+	PullStatuses  []PullSourceStatus `json:"pull_statuses,omitempty"`
+	LastPollAt    string             `json:"last_poll_at,omitempty"`
+	ReceivedCount int64              `json:"received_count"`
+	DroppedCount  int64              `json:"dropped_count"`
+	LastError     string             `json:"last_error,omitempty"`
 }
 
 type opSecretCacheEntry struct {
@@ -128,6 +141,7 @@ func (e *Engine) InboxStatus() InboxStatus {
 			}
 		}
 		st.PullSources = pulls
+		st.PullStatuses = e.PullSourceStatuses(cfg)
 	}
 	return st
 }
