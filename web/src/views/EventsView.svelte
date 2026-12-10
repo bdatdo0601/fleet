@@ -396,7 +396,7 @@
   <div class="flex-none flex flex-col gap-2 mb-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
-        <h2 class="fn-heading m-0 text-[20px] font-bold">Event Stream</h2>
+        <h2 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={events.length > 0 ? String(events.length) : undefined}>Event Stream</h2>
         <span class={streamBadgeCls} role="status">{streamLabel}</span>
         {#if events.length > 0}
           <span
