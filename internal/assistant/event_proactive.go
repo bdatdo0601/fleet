@@ -60,6 +60,7 @@ var defaultSalienceWeights = map[string]float64{
 	"github.watch":                    0.0,
 	"github.ci.succeeded":             0.0,
 	"github.pr.merged":                1.0,
+	"github.release":                  0.0,
 	"github.ping":                     0.0,
 	"github.workflow_job":             0.0,
 	"github.workflow_run.requested":   0.0,
@@ -88,6 +89,9 @@ func isNoisyGitHubEvent(ev events.Event) bool {
 		return true
 	case evType == "github.security_advisory":
 		return strings.TrimSpace(strVal(ev.Payload["repo"])) == ""
+	case evType == "github.release":
+		action := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["action"])))
+		return action != "published"
 	default:
 		return false
 	}
@@ -1163,7 +1167,7 @@ func normalizeBatchTriageDecision(res *batchTriageResult, batch []events.Event) 
 		switch {
 		case batchIsOnlyInfoAgentCompletions(batch):
 			res.Decision = "fyi"
-		case batchHasSeverity(batch, "error"):
+		case batchHasErrorSeverity(batch):
 			res.Decision = "quiet_prep"
 		default:
 			res.Decision = "fyi"
@@ -1180,7 +1184,7 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 	res := batchTriageResult{Decision: "sleep", TargetChannel: defaultTarget}
 	rtCfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		if batchHasSeverity(batch, "error") {
+		if batchHasErrorSeverity(batch) {
 			res.Decision = "quiet_prep"
 		}
 		return res
@@ -1240,7 +1244,7 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 	})
 	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
 	if err != nil {
-		if batchHasSeverity(batch, "error") {
+		if batchHasErrorSeverity(batch) {
 			res.Decision = "quiet_prep"
 		}
 		return res
@@ -1259,7 +1263,11 @@ func (e *Engine) triageEventBatchWithSystem1(ctx context.Context, batch []events
 	case "sleep", "attach_context", "resolve", "quiet_prep", "fyi", "suggest", "escalate":
 		res.Decision = strings.ToLower(strings.TrimSpace(ans["action"].Value))
 	default:
-		res.Decision = "quiet_prep"
+		if batchHasErrorSeverity(batch) {
+			res.Decision = "quiet_prep"
+		} else {
+			res.Decision = "fyi"
+		}
 	}
 	normalizeBatchTriageDecision(&res, batch)
 	return res
@@ -1501,13 +1509,13 @@ func buildBatchInboxPromptWithTrust(batch []events.Event, salience float64, deci
 	b.WriteString("\n")
 	switch decision {
 	case "quiet_prep":
-		fmt.Fprintf(&b, "\nRun read-only investigation tools now to gather context and root cause without asking permission. Summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply `NO_REPLY` if nothing needs follow-up. Do NOT call `escalate_to_general` unless you uncover an urgent blocker.", channelID)
+		fmt.Fprintf(&b, "\nRun minimal read-only investigation tools (1-2 targeted calls max, no exploratory loops) to gather context and root cause without asking permission. Summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply `NO_REPLY` if nothing needs follow-up. Do NOT call `escalate_to_general` unless you uncover an urgent blocker.", channelID)
 	case "fyi":
 		fmt.Fprintf(&b, "\nWrite a concise 1-line FYI summary in #%s (<=120 chars). Do NOT call `render_card`, `render_a2ui`, or `escalate_to_general`.", channelID)
 	case "escalate":
 		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Call `render_a2ui` (for structured incident/status triage + action buttons) or `render_card` (`choices`) as a tool (never fenced JSON in text) for follow-up actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	default:
-		fmt.Fprintf(&b, "\nComplete safe read-only checks first without asking (use `fleet_slack_read` for Slack events). If the item is already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and give a 1-line summary. Otherwise present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
+		fmt.Fprintf(&b, "\nComplete brief read-only checks first (1-2 targeted calls max, no exploratory loops; use `fleet_slack_read` for Slack events). If the item is already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and give a 1-line summary. Otherwise present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	}
 	return b.String()
 }
@@ -1803,9 +1811,9 @@ func batchTargetChannelWithConfig(cfg EventsConfig, batch []events.Event) string
 	return "general"
 }
 
-func batchHasSeverity(batch []events.Event, sev string) bool {
+func batchHasErrorSeverity(batch []events.Event) bool {
 	for _, ev := range batch {
-		if ev.Severity == sev {
+		if ev.Severity == "error" {
 			return true
 		}
 	}

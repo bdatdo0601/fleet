@@ -98,6 +98,48 @@ func (e *Engine) resolveTopicModelOverride(source, topicID string) string {
 	return strings.TrimSpace(top.Model)
 }
 
+func isAutomatedLowCostTurnSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "event", "event_batch", "agent_watch", "notify_job", "timer":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveDefaultTurnModel(cfg Config, source string, opts turnOptions) string {
+	switch {
+	case source == "heartbeat" || source == "event_digest":
+		return cmp.Or(strings.TrimSpace(cfg.Models.Heartbeat), strings.TrimSpace(cfg.Models.Fast), concreteDefaultChat(cfg))
+	case isAutomatedLowCostTurnSource(source):
+		if opts.ProactiveDecision == "escalate" || opts.CriticalSystemAlert {
+			return concreteDefaultChat(cfg)
+		}
+		return cmp.Or(strings.TrimSpace(cfg.Models.Fast), strings.TrimSpace(cfg.Models.Heartbeat), concreteDefaultChat(cfg))
+	case source == "chat" && cfg.Routing.Mode != RoutingModeOff:
+		return "auto"
+	default:
+		return concreteDefaultChat(cfg)
+	}
+}
+
+func (e *Engine) resolveAutoTurnRoute(ctx context.Context, cfg Config, ch Channel, source, cleanText, userText string, tail []Message, bypassHITL, notifyOnDone bool, opts turnOptions) turnRoute {
+	if isBackgroundTurnSource(source) {
+		bgModel := concreteDefaultChat(cfg)
+		if (isAutomatedLowCostTurnSource(source) && opts.ProactiveDecision != "escalate" && !opts.CriticalSystemAlert) ||
+			source == "heartbeat" || source == "event_digest" {
+			bgModel = cmp.Or(strings.TrimSpace(cfg.Models.Fast), bgModel)
+		}
+		return turnRoute{Model: bgModel, CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
+	}
+	if source != "chat" {
+		return turnRoute{Model: e.decideLegacyTier(ctx, cfg, cleanText), CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
+	}
+	route := e.routeInteractiveChat(ctx, cfg, ch, cleanText, userText, tail, bypassHITL, opts)
+	route.NotifyOnDone = notifyOnDone
+	return route
+}
+
 func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, source, userText, explicit string, tail []Message, skills []Skill, opts turnOptions) turnRoute {
 	var slashModel string
 	var slashAutoApprove bool
@@ -119,18 +161,11 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 			}
 		}
 	}
-	if chosen == "" {
+	if chosen == "" && (isDirectChatSource(source) || source == "agent_handoff" || source == "slack_delegation") {
 		chosen = strings.TrimSpace(ch.Model)
 	}
 	if chosen == "" {
-		switch {
-		case source == "heartbeat" || source == "event_digest":
-			chosen = cfg.Models.Heartbeat
-		case source == "chat" && cfg.Routing.Mode != RoutingModeOff:
-			chosen = "auto"
-		default:
-			chosen = concreteDefaultChat(cfg)
-		}
+		chosen = resolveDefaultTurnModel(cfg, source, opts)
 	}
 	if alias, ok := cfg.Models.Aliases[strings.ToLower(chosen)]; ok {
 		chosen = alias
@@ -138,12 +173,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 	if !strings.EqualFold(chosen, "auto") {
 		return turnRoute{Model: chosen, CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
 	}
-	if source != "chat" {
-		return turnRoute{Model: e.decideLegacyTier(ctx, cfg, cleanText), CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
-	}
-	route := e.routeInteractiveChat(ctx, cfg, ch, cleanText, userText, tail, bypassHITL, opts)
-	route.NotifyOnDone = notifyOnDone
-	return route
+	return e.resolveAutoTurnRoute(ctx, cfg, ch, source, cleanText, userText, tail, bypassHITL, notifyOnDone, opts)
 }
 
 func (e *Engine) decideLegacyTier(ctx context.Context, cfg Config, cleanText string) string {
@@ -373,13 +403,15 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 	return b.String()
 }
 
-func (e *Engine) buildRuntimeHeader(nowUTC time.Time) string {
+func (e *Engine) buildRuntimeHeader(nowUTC time.Time, channelID, source, proactiveDecision string) string {
 	header := "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n"
+	header += "Active channel: #" + channelID + "\n"
 	if e != nil && e.store != nil {
 		if unread := e.store.CountUnreadDigestItems(); unread > 0 {
 			header += fmt.Sprintf("Unread event digest items (not yet read by user): %d (call `fleet_digest_list` if asked about digest/pending flags).\n", unread)
 		}
 	}
+	header += buildTurnVerbositySection(channelID, source, proactiveDecision)
 	return header
 }
 
@@ -403,7 +435,6 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	var sysStatic strings.Builder
 	sysStatic.WriteString(readSoulAndStyle(v))
 	sysStatic.WriteString("\nCurrent UTC date: " + nowUTC.Format("2006-01-02") + "\n")
-	sysStatic.WriteString("Active channel: #" + ch.ID + "\n")
 	sysStatic.WriteString(buildSelfModPromptSection(codeMode, customTools))
 	if codeMode == CodeModeOnly && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
 		if cmSection := buildCodeModePromptSectionForTurn(cfg, codeMode, disableHostTools); cmSection != "" {
@@ -457,7 +488,6 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	}
 	sysStatic.WriteString(buildGenerativeUIPromptSection())
 	sysStatic.WriteString(buildLocationPromptSection())
-	sysStatic.WriteString(buildTurnVerbositySection(ch.ID, source, proactiveDecision))
 
 	var memPrefix strings.Builder
 	if reflections != "" {
@@ -479,7 +509,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	}
 	parts = append(parts, PromptPart{
 		Type: "text",
-		Text: e.buildRuntimeHeader(nowUTC),
+		Text: e.buildRuntimeHeader(nowUTC, ch.ID, source, proactiveDecision),
 	})
 	out := []ChatMessage{{Role: "system", Content: parts}}
 	return append(out, e.buildChatTurnMessages(ctx, tail, slashAliases, refContext, clientCtxLine, !skipTailMemory)...)
