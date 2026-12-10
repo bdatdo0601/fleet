@@ -565,7 +565,13 @@ func TestPluginOwnedPushAndPullSources(t *testing.T) {
 		switch {
 		case ev.Source == "plugin:big-boi" && ev.Title == "Push hook test":
 			sawPush = true
-		case ev.Source == "plugin:big-boi" && ev.Title == "Hello Bluesky":
+		case ev.Source == "pull:bluesky" && ev.Title == "Hello Bluesky":
+			if ev.Payload["pull_plugin"] != "big-boi" || ev.Payload["pull_source"] != "bluesky" {
+				t.Fatalf("expected pull_plugin and pull_source metadata on pulled event, got %+v", ev.Payload)
+			}
+			if _, hasOrigin := ev.Payload["origin_plugin"]; hasOrigin {
+				t.Fatalf("plugin_pull must not set origin_plugin (would trigger self-echo guard), got %+v", ev.Payload)
+			}
 			sawBsky = true
 		case ev.Type == "rss.item" && ev.Title == "Go 1.27":
 			sawRSS = true
@@ -585,5 +591,88 @@ func TestPluginOwnedPushAndPullSources(t *testing.T) {
 	scheds := eng.buildBuiltinSchedules(eng.Config(), now)
 	if !slices.ContainsFunc(scheds, func(s BuiltinSchedule) bool { return s.ID == "builtin:pull:bluesky" }) {
 		t.Fatalf("expected builtin:pull:bluesky in schedules, got %+v", scheds)
+	}
+}
+
+func TestPluginPullItemsEnvelopeAndAliases(t *testing.T) {
+	t.Parallel()
+	var pullCalls int
+	var lastCursor string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pullCalls++
+		lastCursor = r.URL.Query().Get("cursor")
+		w.Header().Set("Content-Type", "application/json")
+		if pullCalls == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cursor": "cur-items-1",
+				"items": []map[string]any{
+					{
+						"external_id": "at://did:plc:1/post/1",
+						"event_type":  "bluesky.post",
+						"source":      "bluesky",
+						"title":       "My Bluesky post",
+						"body":        "Full post body",
+					},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer srv.Close()
+
+	stateRoot := t.TempDir()
+	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": {
+    "emits_prefix": "bigboi.",
+    "pull_sources": [
+      {
+        "name": "bluesky",
+        "kind": "plugin_pull",
+        "interval_minutes": 5,
+        "url": "` + srv.URL + `/internal/pull/bluesky"
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(pluginSrc, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateRoot, pluginSrc); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := &fakeDeps{}
+	eng, err := Open(
+		filepath.Join(stateRoot, "assistant.db"),
+		filepath.Join(stateRoot, "assistant.json"),
+		filepath.Join(stateRoot, "vault"),
+		deps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	eng.inboxHTTP = srv.Client()
+
+	now := time.Now().UTC()
+	eng.runPullSources(t.Context(), eng.EffectiveInboxConfig(), now)
+	eng.runPullSources(t.Context(), eng.EffectiveInboxConfig(), now.Add(10*time.Minute))
+
+	if lastCursor != "cur-items-1" {
+		t.Fatalf("expected second poll cursor cur-items-1, got %q", lastCursor)
+	}
+	if len(deps.events) != 1 {
+		t.Fatalf("expected 1 normalized event, got %+v", deps.events)
+	}
+	ev := deps.events[0]
+	if ev.Type != "bluesky.post" || ev.Source != "bluesky" || ev.Summary != "Full post body" || ev.DedupeKey != "gen:at://did:plc:1/post/1" {
+		t.Fatalf("unexpected pulled event fields: %+v", ev)
 	}
 }

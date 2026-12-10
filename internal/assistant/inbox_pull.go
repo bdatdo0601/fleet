@@ -275,22 +275,23 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 	if err != nil {
 		return err
 	}
-	pullSource := "pull:" + strings.ToLower(ps.Name)
-	if cleanPlugin := strings.ToLower(strings.TrimSpace(ps.PluginName)); cleanPlugin != "" {
-		pullSource = "plugin:" + cleanPlugin
-	}
+	fallbackSource := "pull:" + strings.ToLower(ps.Name)
 	headers := map[string]string{"x-fleet-source": ps.Name}
 	for _, raw := range items {
 		ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel)
 		if nErr != nil || !keep {
 			continue
 		}
-		ev.Source = pullSource
+		var meta struct {
+			Source string `json:"source"`
+		}
+		_ = json.Unmarshal(raw, &meta)
+		ev.Source = cmp.Or(strings.TrimSpace(meta.Source), fallbackSource)
 		if cleanPlugin := strings.ToLower(strings.TrimSpace(ps.PluginName)); cleanPlugin != "" {
 			if ev.Payload == nil {
 				ev.Payload = make(map[string]any)
 			}
-			ev.Payload["origin_plugin"] = cleanPlugin
+			ev.Payload["pull_plugin"] = cleanPlugin
 			ev.Payload["pull_source"] = ps.Name
 		}
 		_, _, _ = e.deps.PublishEvent(ev)
@@ -320,10 +321,16 @@ func decodePluginPullResponse(body []byte) ([]json.RawMessage, string, error) {
 	}
 	var env struct {
 		Events []json.RawMessage `json:"events"`
+		Items  []json.RawMessage `json:"items"`
 		Cursor string            `json:"cursor"`
 	}
-	if err := json.Unmarshal([]byte(trimmed), &env); err == nil && env.Events != nil {
-		return env.Events, strings.TrimSpace(env.Cursor), nil
+	if err := json.Unmarshal([]byte(trimmed), &env); err == nil {
+		if env.Events != nil {
+			return env.Events, strings.TrimSpace(env.Cursor), nil
+		}
+		if env.Items != nil {
+			return env.Items, strings.TrimSpace(env.Cursor), nil
+		}
 	}
 	return []json.RawMessage{json.RawMessage(trimmed)}, "", nil
 }

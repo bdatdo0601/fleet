@@ -159,3 +159,67 @@ func TestPluginWebhookDispatcherCursorRetryAndSelfEchoGuard(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestPluginWebhookDeliversPluginPullEventsWithoutSelfEchoDrop(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	bus, err := events.Open(filepath.Join(stateDir, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	var mu sync.Mutex
+	var received []events.Event
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev events.Event
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, ev)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	installWebhookTestPlugin(t, stateDir, "big-boi", srv.URL, []string{"*"})
+
+	pulledEv := events.Event{
+		Type:      "bluesky.post",
+		Source:    "bluesky",
+		DedupeKey: "gen:bsky-1",
+		Title:     "Hello Bluesky",
+		Payload: map[string]any{
+			"pull_plugin": "big-boi",
+			"pull_source": "bluesky",
+		},
+	}
+	if IsSelfEchoForPlugin("big-boi", pulledEv) {
+		t.Fatalf("expected IsSelfEchoForPlugin to return false for plugin_pull event")
+	}
+
+	publishedPull, _, err := bus.Publish(pulledEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bus.Publish(events.Event{
+		Type:      "bigboi.post.published",
+		Source:    "bluesky",
+		DedupeKey: "echo-payload-1",
+		Title:     "Self echo via payload",
+		Payload:   map[string]any{"origin_plugin": "big-boi"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	disp := NewPluginWebhookDispatcher(bus, stateDir, srv.Client())
+	disp.DispatchPending(t.Context())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 || received[0].ID != publishedPull.ID {
+		t.Fatalf("expected only pulled event delivered to big-boi webhook, got %+v", received)
+	}
+}
