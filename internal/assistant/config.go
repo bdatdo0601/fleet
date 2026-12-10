@@ -2085,116 +2085,25 @@ func NormalizeMCPServerConfig(srv MCPServerConfig) MCPServerConfig {
 	return srv
 }
 
-// MergePluginInboxSources appends plugin-owned push_sources and pull_sources from installed plugins
-// under stateDir without overwriting any explicitly configured user inbox source of the same name.
-func MergePluginInboxSources(in EventInboxConfig, stateDir string) EventInboxConfig {
-	out := normalizeEventInboxConfig(in)
+func loadPluginManifests(stateDir string) []plugins.Manifest {
 	if strings.TrimSpace(stateDir) == "" {
-		return out
+		return nil
 	}
 	installed, err := plugins.LoadAll(stateDir)
 	if err != nil || len(installed) == 0 {
-		return out
+		return nil
 	}
-	if out.Sources != nil {
-		out.Sources = maps.Clone(out.Sources)
-	}
-	if out.PullSources != nil {
-		out.PullSources = slices.Clone(out.PullSources)
-	}
-	seenPull := make(map[string]bool, len(out.PullSources))
-	for _, ps := range out.PullSources {
-		if k := strings.ToLower(strings.TrimSpace(ps.Name)); k != "" {
-			seenPull[k] = true
-		}
-	}
+	manifests := make([]plugins.Manifest, 0, len(installed))
 	for _, p := range installed {
-		if p.Manifest.Events == nil {
-			continue
-		}
-		for _, ps := range p.Manifest.Events.PushSources {
-			key := strings.ToLower(strings.TrimSpace(ps.Name))
-			if key == "" {
-				continue
-			}
-			if _, exists := out.Sources[key]; exists {
-				continue
-			}
-			if out.Sources == nil {
-				out.Sources = make(map[string]InboxSourceConfig)
-			}
-			out.Sources[key] = InboxSourceConfig{
-				Kind:               cmp.Or(ps.Kind, "plugin_webhook"),
-				PluginName:         p.Manifest.Name,
-				Enabled:            cloneBoolPtr(ps.Enabled, nil),
-				WebhookSecretOPRef: ps.WebhookSecretOPRef,
-				AllowUnsigned:      ps.AllowUnsigned,
-				ForwardURL:         ps.ForwardURL,
-				DefaultChannel:     ps.DefaultChannel,
-			}
-		}
-		for _, ps := range p.Manifest.Events.PullSources {
-			key := strings.ToLower(strings.TrimSpace(ps.Name))
-			if key == "" || seenPull[key] {
-				continue
-			}
-			seenPull[key] = true
-			interval := ps.IntervalMinutes
-			if interval <= 0 {
-				interval = DefaultPullSourceIntervalMinutes
-			}
-			out.PullSources = append(out.PullSources, PullSourceConfig{
-				Name:            key,
-				Kind:            ps.Kind,
-				PluginName:      p.Manifest.Name,
-				Enabled:         cloneBoolPtr(ps.Enabled, nil),
-				IntervalMinutes: interval,
-				TokenOPRef:      ps.TokenOPRef,
-				URL:             ps.URL,
-				DefaultChannel:  ps.DefaultChannel,
-				Prompt:          ps.Prompt,
-			})
-		}
+		manifests = append(manifests, p.Manifest)
 	}
-	return normalizeEventInboxConfig(out)
+	return manifests
 }
 
 // MergePluginMCPServers appends enabled MCPServerConfig entries from installed plugins under stateDir
 // without overwriting any explicitly configured MCP server of the same name.
 func MergePluginMCPServers(servers []MCPServerConfig, stateDir string) []MCPServerConfig {
-	out := normalizeMCPServers(servers)
-	if strings.TrimSpace(stateDir) == "" {
-		return out
-	}
-	installed, err := plugins.LoadAll(stateDir)
-	if err != nil || len(installed) == 0 {
-		return out
-	}
-	seen := make(map[string]bool, len(out))
-	for _, s := range out {
-		if s.Name != "" {
-			seen[s.Name] = true
-		}
-	}
-	for _, p := range installed {
-		if p.Manifest.MCP == nil || strings.TrimSpace(p.Manifest.MCP.URL) == "" {
-			continue
-		}
-		name := strings.ToLower(strings.TrimSpace(p.Manifest.Name))
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		out = append(out, NormalizeMCPServerConfig(MCPServerConfig{
-			Name:      name,
-			Transport: p.Manifest.MCP.Transport,
-			URL:       p.Manifest.MCP.URL,
-			Enabled:   true,
-			Exposure:  ExposurePersonalDevices,
-			FleetTags: p.Manifest.MCP.Tags,
-		}))
-	}
-	return out
+	return MergePluginManifestMCPServers(servers, loadPluginManifests(stateDir))
 }
 
 func normalizeMCPServers(servers []MCPServerConfig) []MCPServerConfig {

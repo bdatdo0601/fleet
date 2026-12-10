@@ -413,9 +413,10 @@ func (e *Engine) checkOPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 }
 
 func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
+	servers := e.effectiveMCPServersForConfig(cfg)
 	enabled := 0
-	byName := make(map[string]MCPServerConfig, len(cfg.MCPServers))
-	for _, s := range cfg.MCPServers {
+	byName := make(map[string]MCPServerConfig, len(servers))
+	for _, s := range servers {
 		norm := NormalizeMCPServerConfig(s)
 		byName[norm.Name] = norm
 		if norm.Enabled {
@@ -425,7 +426,7 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 	if enabled == 0 {
 		return DoctorCheck{Name: "mcp_servers", Status: "ok", Detail: "In-process Fleet/Vault/Skill tools active (0 external servers)"}
 	}
-	statuses := e.mcp.ListServerStatuses(ctx, cfg.MCPServers)
+	statuses := e.mcp.ListServerStatuses(ctx, servers)
 	totalTools := 0
 	dormantOnDemand := 0
 	defaultEnabled := 0

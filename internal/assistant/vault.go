@@ -81,6 +81,7 @@ type VaultFileInfo struct {
 type Vault struct {
 	Root           string
 	ExtraSkillDirs []string
+	ExtraSkills    []PluginSkillBundle
 }
 
 // ResolveVaultRoot resolves cfg.VaultPath (expanding ~) or defaults to fallbackRoot.
@@ -589,6 +590,38 @@ func (v *Vault) extraSkillDirMap() map[string]string {
 	return out
 }
 
+func (v *Vault) extraSkillBundleMap() map[string]PluginSkillBundle {
+	if v == nil || len(v.ExtraSkills) == 0 {
+		return nil
+	}
+	out := make(map[string]PluginSkillBundle, len(v.ExtraSkills))
+	for _, b := range v.ExtraSkills {
+		slug := strings.ToLower(strings.TrimSpace(b.Slug))
+		if !skillSlugRE.MatchString(slug) || strings.TrimSpace(b.Content) == "" {
+			continue
+		}
+		if _, exists := out[slug]; !exists {
+			b.Slug = slug
+			out[slug] = b
+		}
+	}
+	return out
+}
+
+func sortedSkillBundleFileKeys(files map[string]string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(files))
+	for k := range files {
+		if clean, err := validateSkillSubpath(k); err == nil {
+			out = append(out, clean)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func readExtraSkillFile(dir, relFile string) (string, error) {
 	sub := "SKILL.md"
 	if trimmed := strings.TrimSpace(relFile); trimmed != "" && trimmed != "SKILL.md" {
@@ -658,6 +691,17 @@ func (v *Vault) ListSkills() ([]Skill, error) {
 		seen[slug] = true
 		out = append(out, sk)
 	}
+	for slug, b := range v.extraSkillBundleMap() {
+		if seen[slug] {
+			continue
+		}
+		sk := ParseSkillFrontmatter(slug, b.Content)
+		sk.Name = slug
+		sk.Path = "_skills/" + slug + "/SKILL.md"
+		sk.Files = sortedSkillBundleFileKeys(b.Files)
+		seen[slug] = true
+		out = append(out, sk)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
@@ -681,6 +725,14 @@ func (v *Vault) GetSkill(name string) (Skill, error) {
 			sk.Path = rel
 			sk.Content = extraContent
 			sk.Files = listFilesInSkillDir(extraDir)
+			return sk, nil
+		}
+		if b, ok := v.extraSkillBundleMap()[strings.ToLower(slug)]; ok {
+			sk := ParseSkillFrontmatter(slug, b.Content)
+			sk.Name = slug
+			sk.Path = rel
+			sk.Content = b.Content
+			sk.Files = sortedSkillBundleFileKeys(b.Files)
 			return sk, nil
 		}
 		return Skill{}, err
@@ -707,6 +759,9 @@ func (v *Vault) ReadSkillFile(name, relFile string) (string, error) {
 			if extraDir, ok := v.extraSkillDirMap()[strings.ToLower(slug)]; ok {
 				return readExtraSkillFile(extraDir, "SKILL.md")
 			}
+			if b, ok := v.extraSkillBundleMap()[strings.ToLower(slug)]; ok {
+				return b.Content, nil
+			}
 		}
 		return content, err
 	}
@@ -718,6 +773,12 @@ func (v *Vault) ReadSkillFile(name, relFile string) (string, error) {
 	if err != nil {
 		if extraDir, ok := v.extraSkillDirMap()[strings.ToLower(slug)]; ok {
 			return readExtraSkillFile(extraDir, cleanSub)
+		}
+		if bundle, ok := v.extraSkillBundleMap()[strings.ToLower(slug)]; ok {
+			if txt, exists := bundle.Files[cleanSub]; exists {
+				return txt, nil
+			}
+			return "", os.ErrNotExist
 		}
 		return "", err
 	}

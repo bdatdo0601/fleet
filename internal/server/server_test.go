@@ -141,6 +141,8 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
 	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
+	eng.SetPluginLoader(assistant.NewRemotePluginLoader(rpcClient))
+	_ = eng.ReloadPlugins(t.Context())
 	eng.Probes.CheckOP = assistant.RemoteOPChecker(rpcClient)
 	eng.Probes.ListVaults = assistant.RemoteOPVaultLister(rpcClient)
 	eng.SetTrustedDeviceFunc(remoteDeps.IsTrustedDevice)

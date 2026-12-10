@@ -126,6 +126,19 @@ func registerAssistantInternalRoutes(
 	mux.HandleFunc("POST /internal/v1/notify/progress", route(true, internalNotifyProgressHandler(eng)))
 	mux.HandleFunc("POST /internal/v1/notify/attention", route(true, internalNotifyAttentionHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/inference-calls", route(true, internalInferenceCallsHandler(eng)))
+	mux.HandleFunc("POST /internal/v1/plugins/reload", route(true, internalReloadPluginsHandler(eng)))
+}
+
+func internalReloadPluginsHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if eng != nil {
+			if err := eng.ReloadPlugins(r.Context()); err != nil {
+				return err
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return nil
+	}
 }
 
 func internalInferenceCallsHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
@@ -552,6 +565,10 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
 	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
+	eng.SetPluginLoader(assistant.NewRemotePluginLoader(rpcClient))
+	initCtx, initCancel := context.WithTimeout(ctx, 3*time.Second)
+	_ = eng.ReloadPlugins(initCtx)
+	initCancel()
 	eng.Probes.CheckOP = assistant.RemoteOPChecker(rpcClient)
 	eng.Probes.ListVaults = assistant.RemoteOPVaultLister(rpcClient)
 	eng.Probes.FindOB = assistant.RemoteOBFinder(rpcClient)               //nolint:contextcheck // DoctorProbes callbacks lack context and bound their own 2s timeouts
