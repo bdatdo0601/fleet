@@ -836,7 +836,7 @@ func buildFleetMemoryPromptSection(fleetCtx string, hasDeps bool) string {
 
 func buildBiasToActionPromptSection() string {
 	return "\n## Bias to Action\n" +
-		"- Run read-only inspection first without asking; invoke HITL-gated tools directly instead of asking in prose; attach `render_a2ui` or `render_card` (`choices`) when multiple next steps exist.\n"
+		"- Run read-only inspection first without asking; invoke HITL-gated tools directly instead of asking in prose; batch parallel calls (or `code_exec`) and attach `render_a2ui`/`render_card` (`choices`) when multiple next steps exist.\n"
 }
 
 func buildAssistantConfigPromptSection(cfg Config) string {

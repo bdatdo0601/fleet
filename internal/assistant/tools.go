@@ -752,7 +752,7 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 			"decode_json_base64_field": strProp("Optional JSON field name (e.g. \"data\" for Gmail attachments.get) whose base64/base64url string is decoded before saving to save_to_sandbox"),
 		}, "url")),
 		makeToolSpec("mcp_list", "List configured external/internal MCP servers, their load_mode/status, and skill_bindings.", schemaObj(map[string]any{})),
-		makeToolSpec("mcp_activate", "Activate one or more configured on_demand MCP servers for the current topic so their mcp__<server>__<tool> tools become available on the next round.", schemaObj(map[string]any{
+		makeToolSpec("mcp_activate", "Activate one or more configured on_demand MCP servers for the current topic so their mcp__<server>__<tool> tools become available on the next round; returns compact typed call signatures so follow-up tools_search/tools_info calls can be skipped.", schemaObj(map[string]any{
 			"name":  strProp("Single configured MCP server name"),
 			"names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of MCP server names to activate"},
 		})),
@@ -1197,13 +1197,16 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 	}
 }
 
+const maxActivatedMCPSignatures = 25
+
 type activatedMCPInfo struct {
-	Name      string   `json:"name"`
-	Status    string   `json:"status"`
-	ToolCount int      `json:"tool_count,omitempty"`
-	Tools     []string `json:"tools,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	NextStep  string   `json:"next_step,omitempty"`
+	Name       string   `json:"name"`
+	Status     string   `json:"status"`
+	ToolCount  int      `json:"tool_count,omitempty"`
+	Tools      []string `json:"tools,omitempty"`
+	Signatures []string `json:"signatures,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	NextStep   string   `json:"next_step,omitempty"`
 }
 
 type skillReadResult struct {
@@ -1274,14 +1277,26 @@ func (e *Engine) activateAndLoadMCPServers(ctx context.Context, tctx *toolExecCo
 		}
 		tools := conn.snapshotTools()
 		toolNames := make([]string, 0, len(tools))
+		sigs := make([]string, 0, min(len(tools), maxActivatedMCPSignatures))
 		for _, t := range tools {
 			toolNames = append(toolNames, t.RemoteName)
+			if len(sigs) < maxActivatedMCPSignatures {
+				ns, method, callPath := splitToolNamespace(t.FullName)
+				sigs = append(sigs, formatCompactSignature(codeCatalogEntry{
+					Name:       t.FullName,
+					Namespace:  ns,
+					Method:     method,
+					CallPath:   callPath,
+					Parameters: t.InputSchema,
+				}, "python"))
+			}
 		}
 		out = append(out, activatedMCPInfo{
-			Name:      srv.Name,
-			Status:    "active",
-			ToolCount: len(tools),
-			Tools:     toolNames,
+			Name:       srv.Name,
+			Status:     "active",
+			ToolCount:  len(tools),
+			Tools:      toolNames,
+			Signatures: sigs,
 		})
 	}
 	return out

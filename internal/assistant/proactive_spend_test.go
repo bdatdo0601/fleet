@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -146,8 +147,10 @@ func TestBackgroundTurnRoundLimitAndSynthesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.WriteFile("Inbox/check.md", "status=ok"); err != nil {
-		t.Fatal(err)
+	for i := 1; i <= defaultBackgroundMaxToolRounds; i++ {
+		if _, err := v.WriteFile(fmt.Sprintf("Inbox/check-%d.md", i), fmt.Sprintf("status=ok-%d", i)); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	var mu sync.Mutex
@@ -173,11 +176,11 @@ func TestBackgroundTurnRoundLimitAndSynthesis(t *testing.T) {
 					"delta": map[string]any{
 						"tool_calls": []map[string]any{{
 							"index": 0,
-							"id":    "call_vault",
+							"id":    fmt.Sprintf("call_vault_%d", callIdx),
 							"type":  "function",
 							"function": map[string]any{
 								"name":      "vault_read",
-								"arguments": `{"path":"Inbox/check.md"}`,
+								"arguments": fmt.Sprintf("{\"path\":\"Inbox/check-%d.md\"}", callIdx),
 							},
 						}},
 					},

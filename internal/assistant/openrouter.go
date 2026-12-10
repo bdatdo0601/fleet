@@ -269,9 +269,41 @@ func hasNonEmptyReasoningDetails(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) && !bytes.Equal(trimmed, []byte("{}"))
 }
 
-func isAnthropicCacheModel(model string) bool {
+func isOpenRouterURL(targetBaseURL string) bool {
+	return strings.Contains(strings.ToLower(targetBaseURL), "openrouter.ai")
+}
+
+func supportsTopLevelCacheControl(model string) bool {
 	low := strings.ToLower(strings.TrimSpace(model))
 	return strings.HasPrefix(low, "anthropic/") || strings.Contains(low, "claude")
+}
+
+func openRouterSessionID(ctx context.Context) string {
+	meta, ok := telemetry.InferenceMetaFromContext(ctx)
+	if !ok {
+		return ""
+	}
+	ch := strings.TrimSpace(meta.ChannelID)
+	top := strings.TrimSpace(meta.TopicID)
+	var id string
+	switch {
+	case ch != "" && top != "":
+		id = "fleet:" + ch + ":" + top
+	case ch != "":
+		id = "fleet:" + ch
+	case top != "":
+		id = "fleet:topic:" + top
+	default:
+		return ""
+	}
+	return truncateUTF8Bytes(id, 256)
+}
+
+func applyOpenRouterSessionID(body map[string]any, targetBaseURL string, isLocal bool, sessionID string) {
+	if isLocal || !isOpenRouterURL(targetBaseURL) || sessionID == "" {
+		return
+	}
+	body["session_id"] = sessionID
 }
 
 func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMessage, tools []ToolSpec, stream bool, maxTokens int, isLocal bool) map[string]any {
@@ -283,9 +315,6 @@ func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		"model":    model,
 		"messages": sendMsgs,
 		"stream":   stream,
-	}
-	if !isLocal && stream && isAnthropicCacheModel(model) {
-		body["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
 	if maxTokens > 0 {
 		body["max_tokens"] = maxTokens
@@ -309,7 +338,7 @@ func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		}
 		return body
 	}
-	if strings.Contains(strings.ToLower(targetBaseURL), "openrouter.ai") {
+	if isOpenRouterURL(targetBaseURL) {
 		prov := map[string]any{}
 		if cfg.ZDR {
 			prov["zdr"] = true
@@ -326,6 +355,9 @@ func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 				effort = "minimal"
 			}
 			body["reasoning"] = map[string]any{"effort": effort}
+		}
+		if stream && supportsTopLevelCacheControl(model) {
+			body["cache_control"] = map[string]any{"type": "ephemeral"}
 		}
 	}
 	return body
@@ -354,6 +386,7 @@ func (c *openRouterClient) StreamChat(
 		defer release()
 	}
 	payload := buildChatRequestBody(cfg, baseURL, effModel, msgs, tools, true, 8192, isLocal)
+	applyOpenRouterSessionID(payload, baseURL, isLocal, openRouterSessionID(ctx))
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
 		return ChatTurnResult{}, err

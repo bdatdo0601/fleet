@@ -390,6 +390,8 @@ func formatToolInterface(ent codeCatalogEntry, lang string) string {
 	return b.String()
 }
 
+const maxInlineInterfaces = 10
+
 func (e *Engine) execToolsSearch(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
 	channelID := "general"
 	topicID := ""
@@ -403,6 +405,7 @@ func (e *Engine) execToolsSearch(ctx context.Context, args map[string]any, tctx 
 	nsFilter := strings.ToLower(strings.TrimSpace(strArg(args, "namespace")))
 	lang := normalizeCodeLang(strArg(args, "lang"))
 	limit := min(max(intArg(args, "limit", 15), 1), 40)
+	includeInterfaces := boolArg(args, "include_interfaces")
 
 	entries := e.buildCodeCatalogForTurn(ctx, channelID, topicID, sandboxMode, toolCtxDisablesHostTools(tctx))
 	nsCounts := make(map[string]int)
@@ -437,13 +440,16 @@ func (e *Engine) execToolsSearch(ctx context.Context, args map[string]any, tctx 
 	}
 
 	toolsOut := make([]map[string]any, 0, len(matched))
-	for _, m := range matched {
+	for i, m := range matched {
 		item := map[string]any{
 			"name":        m.entry.Name,
 			"call_path":   m.entry.CallPath,
 			"namespace":   m.entry.Namespace,
 			"description": truncateText(m.entry.Description, 240),
 			"signature":   formatCompactSignature(m.entry, lang),
+		}
+		if includeInterfaces && i < maxInlineInterfaces {
+			item["interface"] = formatToolInterface(m.entry, lang)
 		}
 		if m.entry.DirectOnly {
 			item["direct_only"] = true
