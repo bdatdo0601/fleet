@@ -259,6 +259,7 @@ type Engine struct {
 	notifyJobRecentEval   map[string]time.Time
 	notifyJobInFlight     map[string]time.Time
 	lastStreamLearnAt     time.Time
+	streamLearnFailStreak int
 	pendingBatch          []pendingBatchItem
 	batchFirstAt          time.Time
 	batchLastAt           time.Time
@@ -2281,7 +2282,8 @@ func (e *Engine) maybeScheduleStreamLearn(ctx context.Context, now time.Time) {
 		return
 	}
 	e.routerMu.Lock()
-	if !e.lastStreamLearnAt.IsZero() && now.Sub(e.lastStreamLearnAt) < 15*time.Minute {
+	cooldown := streamLearnCooldown(e.streamLearnFailStreak)
+	if !e.lastStreamLearnAt.IsZero() && now.Sub(e.lastStreamLearnAt) < cooldown {
 		e.routerMu.Unlock()
 		return
 	}

@@ -16,9 +16,36 @@ import (
 )
 
 const (
-	streamPrefsVaultRelPath = "_agent/memory/STREAM_PREFS.md"
-	streamPrefsMaxChars     = 1500
+	streamPrefsVaultRelPath   = "_agent/memory/STREAM_PREFS.md"
+	streamPrefsMaxChars       = 1500
+	streamPrefsMaxTokens      = 2048
+	streamLearnRequestTimeout = 45 * time.Second
+	streamLearnBaseCooldown   = 15 * time.Minute
+	streamLearnMaxCooldown    = 2 * time.Hour
 )
+
+func streamLearnCooldown(failStreak int) time.Duration {
+	if failStreak <= 0 {
+		return streamLearnBaseCooldown
+	}
+	return min(streamLearnBaseCooldown<<min(failStreak, 3), streamLearnMaxCooldown)
+}
+
+func (e *Engine) recordStreamLearnResult(now time.Time, ok bool) {
+	if e == nil {
+		return
+	}
+	e.routerMu.Lock()
+	defer e.routerMu.Unlock()
+	if !now.IsZero() && now.After(e.lastStreamLearnAt) {
+		e.lastStreamLearnAt = now
+	}
+	if ok {
+		e.streamLearnFailStreak = 0
+		return
+	}
+	e.streamLearnFailStreak++
+}
 
 // StreamFeedback aggregates user escalation, dismissal, and mute signals per normalized event pattern.
 type StreamFeedback struct {
@@ -301,23 +328,26 @@ Never invent rules with 0 evidence. Output ONLY Markdown.`
 	userPrompt := fmt.Sprintf("## Existing STREAM_PREFS.md\n%s\n\n## Feedback Stats\n%s\n\n## REFLECTIONS.md\n%s",
 		truncateText(existing, 1200), string(fbJSON), truncateText(reflections, 1200))
 
-	tCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	tCtx, cancel := context.WithTimeout(ctx, streamLearnRequestTimeout)
 	defer cancel()
 	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
 		Lane:   "background",
 		Module: "events",
 		Stream: "events.stream_learning",
 	})
-	out, cErr := e.llm.CompleteText(tCtx, rtCfg, model, sysPrompt, userPrompt, 450)
+	out, cErr := e.completeTextWithFallback(tCtx, rtCfg, model, sysPrompt, userPrompt, streamPrefsMaxTokens)
 	if cErr != nil {
+		e.recordStreamLearnResult(now, false)
 		return false, cErr
 	}
 	cleaned := strings.TrimSpace(out)
 	if cleaned == "" {
+		e.recordStreamLearnResult(now, false)
 		return false, errors.New("empty distilled stream preferences")
 	}
 	cleaned = truncateText(cleaned, streamPrefsMaxChars) + "\n"
 	if _, wErr := v.WriteFile(streamPrefsVaultRelPath, cleaned); wErr != nil {
+		e.recordStreamLearnResult(now, false)
 		return false, wErr
 	}
 	if e.eventStream != nil {
@@ -326,5 +356,6 @@ Never invent rules with 0 evidence. Output ONLY Markdown.`
 		e.eventStream.prefsMu.Unlock()
 	}
 	_ = e.store.MarkStreamFeedbackDistilled(formatTimerUTC(now.UTC()))
+	e.recordStreamLearnResult(now, true)
 	return true, nil
 }

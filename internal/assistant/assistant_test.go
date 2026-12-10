@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 type fakeDeps struct {
@@ -3262,6 +3263,114 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 	defer mu.Unlock()
 	if len(seenModels) != 2 || seenModels[0] != "meta/muse-ember" || seenModels[1] != DefaultFastModel {
 		t.Fatalf("unexpected model fallback sequence: %v", seenModels)
+	}
+}
+
+func TestBuildChatRequestBodyReasoningEffortForCompleteText(t *testing.T) {
+	t.Parallel()
+	cfg := DefaultConfig()
+	msgs := []ChatMessage{{Role: "user", Content: "hi"}}
+
+	lowBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "meta/muse-ember", msgs, nil, false, 2048, false)
+	if r, _ := lowBody["reasoning"].(map[string]any); r["effort"] != "low" {
+		t.Fatalf("expected reasoning.effort=low for meta/muse-ember maxTokens=2048, got %#v", lowBody["reasoning"])
+	}
+
+	minBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "meta/muse-ember", msgs, nil, false, 256, false)
+	if r, _ := minBody["reasoning"].(map[string]any); r["effort"] != "minimal" {
+		t.Fatalf("expected reasoning.effort=minimal for meta/muse-ember maxTokens=256, got %#v", minBody["reasoning"])
+	}
+
+	streamBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "meta/muse-ember", msgs, nil, true, 8192, false)
+	if _, hasReasoning := streamBody["reasoning"]; hasReasoning {
+		t.Fatalf("expected no reasoning key on streaming chat, got %#v", streamBody["reasoning"])
+	}
+
+	otherBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, false, 450, false)
+	if _, hasReasoning := otherBody["reasoning"]; hasReasoning {
+		t.Fatalf("expected no reasoning key on non-muse model, got %#v", otherBody["reasoning"])
+	}
+}
+
+func TestParseCompleteTextResponseHiddenReasoningDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	var rec telemetry.InferenceCall
+	_, err := parseCompleteTextResponse(
+		[]byte(`{"choices":[{"finish_reason":"length","message":{"content":""}}],"usage":{"prompt_tokens":100,"completion_tokens":450,"completion_tokens_details":{"reasoning_tokens":450}}}`),
+		"meta/muse-ember",
+		&rec,
+	)
+	if err == nil {
+		t.Fatal("expected error on empty content with length finish_reason")
+	}
+	msg := err.Error()
+	for _, want := range []string{"reasoning_present=true", "reasoning_tokens=450", "completion_tokens=450"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected error %q to contain %q", msg, want)
+		}
+	}
+
+	var rec2 telemetry.InferenceCall
+	_, err2 := parseCompleteTextResponse(
+		[]byte(`{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_details":[{"type":"reasoning.summary","summary":"thinking"}]}}]}`),
+		"meta/muse-ember",
+		&rec2,
+	)
+	if err2 == nil || !strings.Contains(err2.Error(), "reasoning_present=true") {
+		t.Fatalf("expected reasoning_present=true when reasoning_details present, got err=%v", err2)
+	}
+}
+
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCompleteTextRetriesWithoutReasoningOn400(t *testing.T) {
+	t.Parallel()
+	var seenBodies []map[string]any
+	cli := newOpenRouterClient()
+	cli.streamHTTP = &http.Client{
+		Transport: testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenBodies = append(seenBodies, body)
+			if len(seenBodies) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"reasoning parameter unsupported"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"finish_reason":"stop","message":{"content":"recovered ok"}}]}`)),
+			}, nil
+		}),
+	}
+
+	cfg := DefaultConfig()
+	cfg.BaseURL = DefaultOpenRouterURL
+	cfg.APIKey = "sk-test"
+
+	got, err := cli.CompleteText(t.Context(), cfg, "meta/muse-ember", "sys", "user", 2048)
+	if err != nil {
+		t.Fatalf("expected retry without reasoning to succeed, got err=%v", err)
+	}
+	if got != "recovered ok" {
+		t.Fatalf("expected 'recovered ok', got %q", got)
+	}
+	if len(seenBodies) != 2 {
+		t.Fatalf("expected 2 requests (initial + retry), got %d", len(seenBodies))
+	}
+	if _, hasReasoning := seenBodies[0]["reasoning"]; !hasReasoning {
+		t.Fatalf("expected initial request to include reasoning, got %+v", seenBodies[0])
+	}
+	if _, hasReasoning := seenBodies[1]["reasoning"]; hasReasoning {
+		t.Fatalf("expected retry request to omit reasoning, got %+v", seenBodies[1])
 	}
 }
 
