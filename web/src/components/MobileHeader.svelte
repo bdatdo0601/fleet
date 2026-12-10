@@ -54,7 +54,7 @@
       class="inline-flex min-w-0 items-center gap-2 text-[15px] font-bold tracking-[-0.02em] text-text hover:no-underline"
     >
       <img src="/assets/favicon.svg" alt="" class="size-[20px] shrink-0 rounded-[5px]" />
-      <span class="shrink-0">fleet</span>
+      <span class="fn-brand shrink-0">fleet</span>
       {#if activeItem}
         <span class="font-normal text-text-soft">/</span>
         <span class="truncate text-[13.5px] font-semibold text-text-muted">

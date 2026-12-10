@@ -111,7 +111,7 @@
     >
       <img src="/assets/favicon.svg" alt="" class="size-[22px] shrink-0 rounded-[5px]" />
       {#if expanded}
-        <span class="truncate">fleet</span>
+        <span class="fn-brand truncate">fleet</span>
       {:else}
         <span class="sr-only">fleet</span>
       {/if}

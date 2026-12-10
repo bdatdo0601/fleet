@@ -297,7 +297,7 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
 {:else}
   <header class="flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start">
     <div>
-      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">AI Agents</h1>
+      <h1 class="fn-heading m-0 text-[20px] font-bold">AI Agents</h1>
       <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
         {`${liveCount} live · ${waitCount} waiting · ${sessions.length} retained`}
       </p>

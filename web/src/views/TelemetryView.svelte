@@ -254,7 +254,7 @@
   <header class="mb-4 flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 max-md:items-start">
     <div>
       <div class="flex flex-wrap items-center gap-2">
-        <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Inference &amp; Telemetry</h1>
+        <h1 class="fn-heading m-0 text-[20px] font-bold">Inference &amp; Telemetry</h1>
         {#if dashboard}
           <Badge text={dashboard.health.status} variant={healthBadgeVariant(dashboard.health.status)} />
         {/if}

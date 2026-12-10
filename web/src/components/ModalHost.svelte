@@ -51,7 +51,7 @@
 
 <div
   id="modal-backdrop"
-  class={`${open ? "flex" : "hidden"} fixed inset-0 z-50 items-center justify-center bg-[rgba(20,14,20,0.56)] p-4 backdrop-blur-[4px] max-sm:items-end max-sm:p-0`}
+  class={`${open ? "flex" : "hidden"} fixed inset-0 z-50 items-center justify-center bg-[rgba(8,14,19,0.60)] p-4 backdrop-blur-[4px] max-sm:items-end max-sm:p-0`}
   role="dialog"
   aria-modal="true"
   aria-labelledby="modal-title"
