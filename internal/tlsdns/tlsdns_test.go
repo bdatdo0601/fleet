@@ -62,6 +62,7 @@ func TestPolicyAndRoute53Helpers(t *testing.T) {
 		`"TXT"`,
 		`"DELETE"`,
 		"fleet.example.com",
+		`"\\052.fleet.example.com"`,
 		"lighthouse.example.com",
 		"arn:aws:route53:::change/*",
 	} {
@@ -83,8 +84,39 @@ func TestPolicyAndRoute53Helpers(t *testing.T) {
 	if err != nil || id != "/change/C1" {
 		t.Fatalf("UpsertStaticA got (%q, %v)", id, err)
 	}
-	if !strings.Contains(strings.Join(cmds[0], " "), "10.213.0.1") {
-		t.Fatalf("expected 10.213.0.1 in batch: %v", cmds[0])
+	var batchArg string
+	for i := 0; i+1 < len(cmds[0]); i++ {
+		if cmds[0][i] == "--change-batch" {
+			batchArg = cmds[0][i+1]
+			break
+		}
+	}
+	if batchArg == "" {
+		t.Fatalf("expected --change-batch in command %v", cmds[0])
+	}
+	var batch struct {
+		Changes []struct {
+			Action            string `json:"Action"`
+			ResourceRecordSet struct {
+				Name            string `json:"Name"`
+				Type            string `json:"Type"`
+				ResourceRecords []struct {
+					Value string `json:"Value"`
+				} `json:"ResourceRecords"`
+			} `json:"ResourceRecordSet"`
+		} `json:"Changes"`
+	}
+	if err := json.Unmarshal([]byte(batchArg), &batch); err != nil {
+		t.Fatalf("decode change-batch %q: %v", batchArg, err)
+	}
+	gotA := map[string]string{}
+	for _, ch := range batch.Changes {
+		if ch.Action == "UPSERT" && ch.ResourceRecordSet.Type == "A" && len(ch.ResourceRecordSet.ResourceRecords) > 0 {
+			gotA[ch.ResourceRecordSet.Name] = ch.ResourceRecordSet.ResourceRecords[0].Value
+		}
+	}
+	if gotA["fleet.example.com"] != "10.213.0.1" || gotA["*.fleet.example.com"] != "10.213.0.1" {
+		t.Fatalf("expected apex and wildcard A records pointing to 10.213.0.1, got %+v", gotA)
 	}
 
 	if err := WaitChangeInSync(context.Background(), cfg.Profile, "/change/C1", "/opt/homebrew/bin/aws", runFn, time.Millisecond); err != nil {
@@ -1395,5 +1427,91 @@ func TestNewHTTPSProxyRoutesPluginSubdomainsWithoutLeakingEdgeToken(t *testing.T
 
 	if pluginHits.Load() != 1 || fleetHits.Load() != 1 {
 		t.Fatalf("unexpected hit counts: plugin=%d fleet=%d", pluginHits.Load(), fleetHits.Load())
+	}
+}
+
+func TestCheckWildcardStaticAAndRenewNowSync(t *testing.T) {
+	domain := "fleet.example.com"
+	cfg := Config{
+		Domain:      domain,
+		ZoneID:      "Z0123ABC",
+		Profile:     "fleet-ddns",
+		Nameservers: []string{"ns-1.awsdns.com"},
+		PublicA:     true,
+	}
+
+	var queried []string
+	rec, err := CheckWildcardStaticA(cfg, func(args ...string) ([]string, error) {
+		queried = append(queried, strings.Join(args, " "))
+		return []string{"10.213.0.1"}, nil
+	})
+	if err != nil || rec == nil || *rec != "10.213.0.1" {
+		t.Fatalf("CheckWildcardStaticA got (%v, %v), want 10.213.0.1", rec, err)
+	}
+	if len(queried) != 1 || queried[0] != "*.fleet.example.com A @ns-1.awsdns.com" {
+		t.Fatalf("unexpected CheckWildcardStaticA dig args: %v", queried)
+	}
+
+	stateDir := t.TempDir()
+	tlsDir := filepath.Join(stateDir, "tls")
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	caDER, certDER, keyPEM := generateTestCAAndLeaf(t, domain, time.Now().Add(80*24*time.Hour))
+	var chainBuf bytes.Buffer
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	if err := os.WriteFile(filepath.Join(tlsDir, "fullchain.pem"), chainBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "privkey.pem"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing wildcard triggers UpsertStaticAContext even when apex is 10.213.0.1.
+	var upserts int
+	mgr := NewManager(stateDir, func() (*Config, error) {
+		return &cfg, nil
+	}, ACMEDeps{
+		AWSBin: "/opt/homebrew/bin/aws",
+		Dig: func(args ...string) ([]string, error) {
+			if len(args) > 0 && args[0] == domain {
+				return []string{"10.213.0.1"}, nil
+			}
+			return nil, nil
+		},
+		RunCmd: func(_ string, _ ...string) (string, string, error) {
+			upserts++
+			return `{"ChangeInfo":{"Id":"/change/C1","Status":"PENDING"}}`, "", nil
+		},
+	})
+	res, err := mgr.RenewNow(t.Context(), false)
+	if err != nil {
+		t.Fatalf("RenewNow with missing wildcard failed: %v", err)
+	}
+	if upserts != 1 || res.PublicA != "10.213.0.1" {
+		t.Fatalf("expected 1 upsert when wildcard missing, got upserts=%d res=%+v", upserts, res)
+	}
+
+	// When both apex and wildcard match 10.213.0.1, RenewNow skips upsert.
+	upserts = 0
+	mgrBoth := NewManager(stateDir, func() (*Config, error) {
+		return &cfg, nil
+	}, ACMEDeps{
+		AWSBin: "/opt/homebrew/bin/aws",
+		Dig: func(...string) ([]string, error) {
+			return []string{"10.213.0.1"}, nil
+		},
+		RunCmd: func(_ string, _ ...string) (string, string, error) {
+			upserts++
+			return `{"ChangeInfo":{"Id":"/change/C1","Status":"PENDING"}}`, "", nil
+		},
+	})
+	res2, err := mgrBoth.RenewNow(t.Context(), false)
+	if err != nil {
+		t.Fatalf("RenewNow with both records failed: %v", err)
+	}
+	if upserts != 0 || res2.PublicA != "10.213.0.1" {
+		t.Fatalf("expected 0 upserts when both apex and wildcard match, got upserts=%d res=%+v", upserts, res2)
 	}
 }

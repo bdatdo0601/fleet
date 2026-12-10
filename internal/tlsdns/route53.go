@@ -55,7 +55,7 @@ func Policy(opts PolicyOpts) (map[string]any, error) {
 
 	var aNames []string
 	if opts.IncludePublicA {
-		aNames = append(aNames, domain)
+		aNames = append(aNames, domain, `\052.`+domain)
 	}
 	if ddnsName := strings.ToLower(strings.TrimRight(strings.TrimSpace(opts.DDNSName), ".")); ddnsName != "" && ddnsName != domain {
 		aNames = append(aNames, ddnsName)
@@ -86,12 +86,12 @@ func Policy(opts PolicyOpts) (map[string]any, error) {
 	}, nil
 }
 
-// UpsertStaticA upserts an A record for cfg.Domain pointing to ip (typically 10.213.0.1).
+// UpsertStaticA upserts A records for cfg.Domain and *.cfg.Domain pointing to ip (typically 10.213.0.1).
 func UpsertStaticA(cfg Config, ip, awsBin string, runFn ddns.RunCmdFn) (string, error) {
 	return UpsertStaticAContext(context.Background(), cfg, ip, awsBin, runFn)
 }
 
-// UpsertStaticAContext upserts an A record for cfg.Domain pointing to ip bounded by ctx.
+// UpsertStaticAContext upserts A records for cfg.Domain and *.cfg.Domain pointing to ip bounded by ctx.
 func UpsertStaticAContext(ctx context.Context, cfg Config, ip, awsBin string, runFn ddns.RunCmdFn) (string, error) {
 	domain, err := NormalizeDomain(cfg.Domain)
 	if err != nil {
@@ -102,7 +102,7 @@ func UpsertStaticAContext(ctx context.Context, cfg Config, ip, awsBin string, ru
 		return "", fmt.Errorf("invalid IPv4 address %q", ip)
 	}
 	batch := map[string]any{
-		"Comment": "fleet static mesh A record",
+		"Comment": "fleet static mesh A records",
 		"Changes": []map[string]any{
 			{
 				"Action": "UPSERT",
@@ -113,22 +113,44 @@ func UpsertStaticAContext(ctx context.Context, cfg Config, ip, awsBin string, ru
 					"ResourceRecords": []map[string]any{{"Value": addr.String()}},
 				},
 			},
+			{
+				"Action": "UPSERT",
+				"ResourceRecordSet": map[string]any{
+					"Name":            "*." + domain,
+					"Type":            "A",
+					"TTL":             staticATTL,
+					"ResourceRecords": []map[string]any{{"Value": addr.String()}},
+				},
+			},
 		},
 	}
 	return ddns.RunRoute53ChangeContext(ctx, cfg.Profile, cfg.ZoneID, batch, awsBin, runFn)
 }
 
-// CheckStaticA queries cfg.Nameservers for cfg.Domain's public A record.
-func CheckStaticA(cfg Config, digFn ddns.DigFn) (*string, error) {
+func checkStaticARecord(name string, cfg Config, digFn ddns.DigFn) (*string, error) {
 	if len(cfg.Nameservers) == 0 {
 		return nil, errors.New("no authoritative nameservers configured")
 	}
 	return ddns.CurrentRecord(ddns.Route53{
-		Name:        cfg.Domain,
+		Name:        name,
 		ZoneID:      cfg.ZoneID,
 		Profile:     cfg.Profile,
 		Nameservers: cfg.Nameservers,
 	}, digFn)
+}
+
+// CheckStaticA queries cfg.Nameservers for cfg.Domain's public A record.
+func CheckStaticA(cfg Config, digFn ddns.DigFn) (*string, error) {
+	return checkStaticARecord(cfg.Domain, cfg, digFn)
+}
+
+// CheckWildcardStaticA queries cfg.Nameservers for *.cfg.Domain's public A record.
+func CheckWildcardStaticA(cfg Config, digFn ddns.DigFn) (*string, error) {
+	domain, err := NormalizeDomain(cfg.Domain)
+	if err != nil {
+		return nil, err
+	}
+	return checkStaticARecord("*."+domain, cfg, digFn)
 }
 
 // ChangeTXTValuesContext upserts or deletes one or more Route 53 TXT values for ACME DNS-01 challenges bounded by ctx.

@@ -22,6 +22,8 @@
     private_dns?: boolean;
     public_a_record?: string;
     public_a_in_sync?: boolean;
+    public_wildcard_a_record?: string;
+    public_wildcard_a_in_sync?: boolean;
     private_dns_answer?: string;
     private_dns_ok?: boolean;
     live_error?: string;
@@ -120,9 +122,17 @@
     const items: string[] = [];
 
     if (d.public_a) {
-      items.push(
-        `Public A: ${d.public_a_record || "missing"} (${d.public_a_in_sync ? "in sync" : "out of sync"})`
-      );
+      const apex = d.public_a_record || "missing";
+      const sync = d.public_a_in_sync ? "in sync" : "out of sync";
+
+      if (d.public_wildcard_a_record !== undefined || d.public_wildcard_a_in_sync !== undefined) {
+        const wc = d.public_wildcard_a_record || "missing";
+        const host = `*.${d.domain || "domain"}`;
+
+        items.push(`Public A: ${apex}, ${host}: ${wc} (${sync})`);
+      } else {
+        items.push(`Public A: ${apex} (${sync})`);
+      }
     }
 
     if (d.private_dns) {

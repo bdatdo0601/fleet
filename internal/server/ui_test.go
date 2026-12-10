@@ -809,13 +809,17 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 		t.Fatalf("unexpected DNS records snapshot: %+v", snap)
 	}
 
-	// GET /v1/tls/policy returns TXT + A statements.
+	// GET /v1/tls/policy returns TXT + A statements (including wildcard A).
 	var pol map[string]any
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/tls/policy?zone_id=Z0123ABC&domain=fleet.example.com", nil, 5*time.Second, nil, &pol); err != nil {
 		t.Fatalf("GET /v1/tls/policy failed: %v", err)
 	}
 	if pol["Version"] != "2012-10-17" {
 		t.Fatalf("unexpected TLS policy: %+v", pol)
+	}
+	polBytes, _ := json.Marshal(pol)
+	if !strings.Contains(string(polBytes), `\\052.fleet.example.com`) {
+		t.Fatalf("expected wildcard A record in TLS policy, got %s", string(polBytes))
 	}
 
 	// GET /v1/logs?name=edge is accepted as a valid log name.
