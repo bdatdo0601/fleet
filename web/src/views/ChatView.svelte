@@ -19,6 +19,13 @@
     createChatSendController,
     retryFrontierAction,
   } from '../lib/chat/chatSend';
+  import {
+    type EmbedContextPayload,
+    embedContextKey,
+    formatEmbedContextLabel,
+    notifyParentEmbedReady,
+    parseEmbedContextMessage,
+  } from '../lib/chat/embedContext';
   import { openAssistantPermissionsModal, openAssistantSettingsModal } from '../lib/chat/modals';
   import type { NormalizedScheduleItem } from '../lib/chat/schedules';
   import { createChatScrollFollow } from '../lib/chat/scrollFollow';
@@ -56,6 +63,8 @@
   let sessionsListCache = $state<AgentSession[] | null>(null);
   let replyTarget = $state<ReplyTarget | null>(null);
   let drawerWidth = $state(loadChatDrawerWidth());
+  let embedCtx = $state<EmbedContextPayload | null>(null);
+  let embedDismissedKey = $state('');
 
   let msgListEl = $state<HTMLDivElement | null>(null);
   let msgListRef = $state<ChatMessageList | null>(null);
@@ -72,8 +81,14 @@
   });
 
   const isEventsFeed = $derived(s.activeChannel === 'events');
+
+  const activeEmbedCtx = $derived(
+    embedCtx && embedContextKey(embedCtx) !== embedDismissedKey ? embedCtx : null
+  );
+
   const sandboxEnabled = $derived(Boolean(s.cfgView.sandbox?.enabled));
   const transcribeEnabled = $derived(Boolean(s.cfgView.transcribe?.enabled));
+
   const topicByID = $derived(new Map(s.channelTopics.filter((t) => t.id).map((t) => [t.id, t])));
 
   const drawerTopics = $derived(
@@ -235,6 +250,7 @@
       await topicActions.tidyTopicsAction(actionCb);
     },
     onToast: (msg, level) => appStore.toast(msg, level),
+    getEmbedContext: () => activeEmbedCtx,
   });
 
   let prevSub = untrack(() => sub);
@@ -317,7 +333,36 @@
       void routeCtrl.initForSub(sub, ctx?.signal, emitReceipts);
     }
 
-    return chatRoute.bindChatViewWindowEvents({
+    let removeEmbedListener: (() => void) | null = null;
+
+    if ('window' in globalThis && window.parent !== window) {
+      const onEmbedMessage = (event: MessageEvent<unknown>) => {
+        const parsed = parseEmbedContextMessage(
+          {
+            origin: event.origin,
+            source: event.source,
+            data: toJsonValue(event.data),
+          },
+          window.location.origin
+        );
+
+        if (!parsed.handled) {
+          return;
+        }
+
+        embedCtx = parsed.context;
+
+        if (!parsed.context) {
+          embedDismissedKey = '';
+        }
+      };
+
+      window.addEventListener('message', onEmbedMessage);
+      notifyParentEmbedReady();
+      removeEmbedListener = () => window.removeEventListener('message', onEmbedMessage);
+    }
+
+    const unbindWindow = chatRoute.bindChatViewWindowEvents({
       isMoreMenuOpen: () => s.moreMenuOpen,
       getMoreWrapEl: () => moreWrapEl,
       getMoreBtnEl: () => moreBtnEl,
@@ -333,6 +378,11 @@
       },
       onUserActive: emitReceipts,
     });
+
+    return () => {
+      unbindWindow();
+      removeEmbedListener?.();
+    };
   });
 
   onDestroy(() => chatHelpers.destroyChatRuntime(maps));
@@ -415,12 +465,28 @@
       onFocusInput={() => routeCtrl.onFocusInput()}
     >
       {#snippet activityStrip()}
-        {#if activeRunHeadline}
+        {#if activeRunHeadline || activeEmbedCtx}
           <div class="flex flex-col gap-[6px]" role="status" aria-live="polite">
-            <div class="flex items-center gap-2">
-              <span class="flex-none w-2 h-2 rounded-full bg-accent animate-activity-pulse motion-reduce:animate-none" aria-hidden="true"></span>
-              <span class="text-xs text-text-soft">{activeRunHeadline}</span>
-            </div>
+            {#if activeEmbedCtx}
+              <div class="inline-flex max-w-full items-center gap-2 self-start rounded-full border border-border-strong bg-[color-mix(in_srgb,var(--accent)_10%,var(--surface))] px-2.5 py-1 text-xs text-text">
+                <span class="truncate">{formatEmbedContextLabel(activeEmbedCtx)}</span>
+                <button
+                  type="button"
+                  class="flex-none cursor-pointer border-0 bg-transparent p-0 text-xs leading-none text-text-soft hover:text-text"
+                  aria-label="Dismiss view context"
+                  title="Dismiss view context"
+                  onclick={() => { embedDismissedKey = embedContextKey(activeEmbedCtx); }}
+                >
+                  ×
+                </button>
+              </div>
+            {/if}
+            {#if activeRunHeadline}
+              <div class="flex items-center gap-2">
+                <span class="flex-none w-2 h-2 rounded-full bg-accent animate-activity-pulse motion-reduce:animate-none" aria-hidden="true"></span>
+                <span class="text-xs text-text-soft">{activeRunHeadline}</span>
+              </div>
+            {/if}
           </div>
         {:else}
           <div class="hidden" role="status" aria-live="polite"></div>

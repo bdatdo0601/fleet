@@ -1,5 +1,6 @@
 import { ApiError, api } from '../api';
 import {
+  isJsonObject,
   isNumber,
   type JsonObject,
   type JsonValue,
@@ -13,6 +14,7 @@ import type { ChatViewState } from './chatActions';
 import { type ChatRuntimeMaps, decodeChannelList, trimApprovalSet } from './chatHelpers';
 import { isSlashRevoke, parseSlashGrant } from './composer';
 import type { ComposerDraftState, ComposerReplyTarget } from './composerMedia';
+import type { EmbedContextPayload } from './embedContext';
 import { buildClientContextPayload, loadLocationOptIn, type RawClientLocation } from './location';
 import {
   type ConfirmedMessageEntry,
@@ -41,6 +43,7 @@ export interface ChatSendHooks {
   onPatchTopicStatus?: (topic: TopicRecord, status: string) => Promise<void>;
   onTidyTopics?: () => Promise<void>;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
+  getEmbedContext?: () => EmbedContextPayload | null;
 }
 
 export function maxLoadedServerID(
@@ -71,7 +74,20 @@ export function createChatSendController(
 ) {
   let optimisticSeq = 0;
 
-  const resolveClientContextForSend = async (
+  const attachEmbedContext = (ctx: JsonValue | null | undefined) => {
+    const embed = hooks.getEmbedContext?.();
+
+    if (!embed) {
+      return ctx ?? null;
+    }
+
+    const baseVal = ctx ?? undefined;
+    const baseObj = isJsonObject(baseVal) ? { ...baseVal } : {};
+
+    return { ...baseObj, embed: toJsonValue(embed) } satisfies JsonObject;
+  };
+
+  const resolveBaseClientContext = async (
     baseContext: JsonValue | undefined,
     needsLocation: boolean
   ) => {
@@ -84,16 +100,23 @@ export function createChatSendController(
     try {
       const locFix = await hooks.acquireQuickLocation();
 
-      return buildClientContextPayload({
-        optIn: loadLocationOptIn(),
-        cached: locFix,
-        precision: s.cfgView.location?.precision || 'coarse',
-        timezone: tz,
-      });
+      return toJsonValue(
+        buildClientContextPayload({
+          optIn: loadLocationOptIn(),
+          cached: locFix,
+          precision: s.cfgView.location?.precision || 'coarse',
+          timezone: tz,
+        })
+      );
     } catch {
-      return buildClientContextPayload({ optIn: false, timezone: tz });
+      return toJsonValue(buildClientContextPayload({ optIn: false, timezone: tz }));
     }
   };
+
+  const resolveClientContextForSend = async (
+    baseContext: JsonValue | undefined,
+    needsLocation: boolean
+  ) => attachEmbedContext(await resolveBaseClientContext(baseContext, needsLocation));
 
   const handleSendFailure = (
     optMsg: ChatMessage,

@@ -104,6 +104,18 @@ type EventsConfig struct {
 	Webhook     string   `json:"webhook,omitempty"`
 }
 
+// CollectionSpec declares one schema-validated JSON document collection stored by Fleet for a plugin.
+type CollectionSpec struct {
+	Schema       string   `json:"schema"`
+	SearchFields []string `json:"search_fields,omitempty"`
+	FilterFields []string `json:"filter_fields,omitempty"`
+}
+
+// StorageConfig declares plugin-owned document collections persisted by Fleet in SQLite.
+type StorageConfig struct {
+	Collections map[string]CollectionSpec `json:"collections,omitempty"`
+}
+
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
 	Name        string         `json:"name"`
@@ -117,6 +129,7 @@ type Manifest struct {
 	Edge        *EdgeConfig    `json:"edge,omitempty"`
 	MCP         *MCPConfig     `json:"mcp,omitempty"`
 	Events      *EventsConfig  `json:"events,omitempty"`
+	Storage     *StorageConfig `json:"storage,omitempty"`
 	Skills      []string       `json:"skills,omitempty"`
 }
 
@@ -200,6 +213,9 @@ func ValidateManifest(m Manifest) error {
 		if err := validateLoopbackHTTPURL(m.Events.Webhook, "events.webhook"); err != nil {
 			return err
 		}
+	}
+	if err := validateStorageConfig(m.Storage); err != nil {
+		return err
 	}
 	return nil
 }
@@ -370,6 +386,7 @@ func normalizeManifest(m Manifest) Manifest {
 		ev.Webhook = strings.TrimSpace(ev.Webhook)
 		m.Events = &ev
 	}
+	m.Storage = normalizeStorageConfig(m.Storage)
 	return m
 }
 
@@ -643,6 +660,9 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 		if err := copyTreeBounded(srcRuntime, filepath.Join(tmpDir, runtimeSubdir), maxPluginRuntimeFiles, 0, maxPluginRuntimeBytes, false); err != nil {
 			return InstalledPlugin{}, err
 		}
+	}
+	if err := copyAndValidateSchemas(srcRoot, tmpDir, m.Storage); err != nil {
+		return InstalledPlugin{}, err
 	}
 
 	outBytes, err := json.MarshalIndent(m, "", "  ")

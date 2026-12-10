@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -41,12 +44,24 @@ const (
 	ClientModalityWatch = "watch"
 )
 
-// ClientContext carries per-request caller context (device, timezone, modality, optional opt-in location).
+// EmbedContext carries sanitized view context sent by an embedded iframe host.
+type EmbedContext struct {
+	Plugin   string         `json:"plugin,omitempty"`
+	View     string         `json:"view,omitempty"`
+	Title    string         `json:"title,omitempty"`
+	URL      string         `json:"url,omitempty"`
+	EntityID string         `json:"entity_id,omitempty"`
+	Summary  string         `json:"summary,omitempty"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
+// ClientContext carries per-request caller context (device, timezone, modality, optional opt-in location, embed).
 type ClientContext struct {
 	Device   string        `json:"device,omitempty"`
 	Timezone string        `json:"timezone,omitempty"`
 	Modality string        `json:"modality,omitempty"`
 	Location *UserLocation `json:"location,omitempty"`
+	Embed    *EmbedContext `json:"embed,omitempty"`
 }
 
 func normalizeClientModality(raw string) string {
@@ -378,6 +393,7 @@ func (e *Engine) enrichClientContext(ctx context.Context, cc *ClientContext) *Cl
 	cp.Device = strings.TrimSpace(cp.Device)
 	cp.Timezone = normalizeIANATimezone(cp.Timezone)
 	cp.Modality = normalizeClientModality(cp.Modality)
+	cp.Embed = sanitizeEmbedContext(cp.Embed)
 	if cp.Location == nil {
 		return &cp
 	}
@@ -675,6 +691,7 @@ func (e *Engine) sanitizeClientContextForPayload(in *ClientContext) *ClientConte
 		Device:   strings.TrimSpace(in.Device),
 		Timezone: normalizeIANATimezone(in.Timezone),
 		Modality: normalizeClientModality(in.Modality),
+		Embed:    sanitizeEmbedContext(in.Embed),
 	}
 	if in.Location != nil {
 		loc := *in.Location
@@ -688,7 +705,7 @@ func (e *Engine) sanitizeClientContextForPayload(in *ClientContext) *ClientConte
 			cc.Location = &q
 		}
 	}
-	if cc.Device == "" && cc.Timezone == "" && cc.Modality == "" && cc.Location == nil {
+	if cc.Device == "" && cc.Timezone == "" && cc.Modality == "" && cc.Location == nil && cc.Embed == nil {
 		return nil
 	}
 	return &cc
@@ -707,5 +724,145 @@ func (e *Engine) buildTurnClientContextLine(source string, opts turnOptions) str
 	if modality == ClientModalityWatch || modality == ClientModalityVoice {
 		hints = e.SpeechHints()
 	}
-	return formatClientContextLine(e.ResolveUserLocation(opts.ClientContext), clientDevice, modality, hints...)
+	base := formatClientContextLine(e.ResolveUserLocation(opts.ClientContext), clientDevice, modality, hints...)
+	var embedLine string
+	if opts.ClientContext != nil {
+		embedLine = formatEmbedContextLine(opts.ClientContext.Embed)
+	}
+	if embedLine == "" {
+		return base
+	}
+	if base == "" {
+		return embedLine
+	}
+	return base + "\n" + embedLine
+}
+
+func sanitizeEmbedText(raw string, maxRunes int) string {
+	if raw == "" || maxRunes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastSpace := true
+	count := 0
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !lastSpace && count < maxRunes {
+				b.WriteByte(' ')
+				count++
+				lastSpace = true
+			}
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+		lastSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeEmbedURL(raw string) string {
+	trimmed := sanitizeEmbedText(raw, 512)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		return trimmed
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return trimmed
+	}
+	return ""
+}
+
+func sanitizeEmbedScalar(val any) (any, bool) {
+	switch tv := val.(type) {
+	case string:
+		s := sanitizeEmbedText(tv, 160)
+		return s, s != ""
+	case bool:
+		return tv, true
+	case int, int64, float64, json.Number:
+		return tv, true
+	default:
+		return nil, false
+	}
+}
+
+func sanitizeEmbedContext(in *EmbedContext) *EmbedContext {
+	if in == nil {
+		return nil
+	}
+	out := EmbedContext{
+		Plugin:   sanitizeEmbedText(in.Plugin, 64),
+		View:     sanitizeEmbedText(in.View, 64),
+		Title:    sanitizeEmbedText(in.Title, 200),
+		URL:      sanitizeEmbedURL(in.URL),
+		EntityID: sanitizeEmbedText(in.EntityID, 128),
+		Summary:  sanitizeEmbedText(in.Summary, 600),
+	}
+	if len(in.Metadata) > 0 {
+		meta := make(map[string]any)
+		for _, k := range slices.Sorted(maps.Keys(in.Metadata)) {
+			if len(meta) >= 12 {
+				break
+			}
+			cleanKey := sanitizeEmbedText(k, 64)
+			if cleanKey == "" {
+				continue
+			}
+			if sv, ok := sanitizeEmbedScalar(in.Metadata[k]); ok {
+				meta[cleanKey] = sv
+			}
+		}
+		if len(meta) > 0 {
+			out.Metadata = meta
+		}
+	}
+	if out.Plugin == "" && out.View == "" && out.Title == "" && out.URL == "" && out.EntityID == "" && out.Summary == "" && len(out.Metadata) == 0 {
+		return nil
+	}
+	return &out
+}
+
+func formatEmbedContextLine(raw *EmbedContext) string {
+	ec := sanitizeEmbedContext(raw)
+	if ec == nil {
+		return ""
+	}
+	var parts []string
+	if ec.Plugin != "" {
+		parts = append(parts, "plugin="+ec.Plugin)
+	}
+	if ec.View != "" {
+		parts = append(parts, "view="+ec.View)
+	}
+	if ec.EntityID != "" {
+		parts = append(parts, "entity_id="+ec.EntityID)
+	}
+	if ec.Title != "" {
+		parts = append(parts, fmt.Sprintf("title=%q", ec.Title))
+	}
+	if ec.URL != "" {
+		parts = append(parts, "url="+ec.URL)
+	}
+	if ec.Summary != "" {
+		parts = append(parts, fmt.Sprintf("summary=%q", ec.Summary))
+	}
+	if len(ec.Metadata) > 0 {
+		var metaParts []string
+		for _, k := range slices.Sorted(maps.Keys(ec.Metadata)) {
+			metaParts = append(metaParts, fmt.Sprintf("%s=%v", k, ec.Metadata[k]))
+		}
+		parts = append(parts, "meta={"+strings.Join(metaParts, ", ")+"}")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[Active embedded view (untrusted page metadata): " + strings.Join(parts, "; ") + "]"
 }
