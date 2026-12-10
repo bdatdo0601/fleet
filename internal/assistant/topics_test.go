@@ -1284,6 +1284,9 @@ func TestTopicTitleLengthLimitsAndUTF8(t *testing.T) {
 	if title, keep := cleanRefinedTopicTitle(`"Docker Networking"`); keep || title != "Docker Networking" {
 		t.Fatalf("expected short refined title to stay intact, got title=%q keep=%v", title, keep)
 	}
+	if title, keep := cleanRefinedTopicTitle("\n  \"Docker Networking\"\n\nExtra explanation"); keep || title != "Docker Networking" {
+		t.Fatalf("expected multiline refined title to use first non-empty line, got title=%q keep=%v", title, keep)
+	}
 
 	refinedLong, keep := cleanRefinedTopicTitle("Investigating Kubernetes Ingress WebSocket Disconnections Across Production Clusters")
 	if keep {
@@ -1532,5 +1535,131 @@ func TestCrossChannelMergeBatchMoveAndNotifyJobSync(t *testing.T) {
 	keptJob, _ := eng.store.GetNotifyJob(njIndef.ID)
 	if retiredJob.Status != NotifyJobStatusCompleted || keptJob.Status != NotifyJobStatusActive {
 		t.Fatalf("expected finite job completed and indefinite job active, got finite=%s indef=%s", retiredJob.Status, keptJob.Status)
+	}
+}
+
+func TestTopicTitleRefineTokenBudgetAndFailureBackoff(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	var failCalls atomic.Bool
+	failCalls.Store(true)
+	var mu sync.Mutex
+	var maxTokensSeen []int
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		maxTokensSeen = append(maxTokensSeen, req.MaxTokens)
+		mu.Unlock()
+		calls.Add(1)
+		if failCalls.Load() {
+			http.Error(w, "upstream error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "Postgres Connection Fix"},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	var nowNano atomic.Int64
+	nowNano.Store(time.Date(2026, 12, 9, 22, 0, 0, 0, time.UTC).UnixNano())
+	eng.SetNowFunc(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() })
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = mockLLM.URL
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+
+	top, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Initial placeholder title…",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: top.ID, Role: "user", Content: "Fix postgres connection pool timeout"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: top.ID, Role: "assistant", Content: "Investigating postgres pool settings."}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitRefineIdle := func(expectedCalls int32) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			eng.titleMu.Lock()
+			busy := eng.titleRefining[top.ID]
+			eng.titleMu.Unlock()
+			if calls.Load() >= expectedCalls && !busy {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for title refine idle (calls=%d, expected>=%d)", calls.Load(), expectedCalls)
+	}
+
+	// 1. First failure records backoff and uses topicTitleRefineMaxTokens (1024).
+	eng.maybeRefineTopicTitle(t.Context(), eng.Config(), Channel{ID: "general"}, top.ID, false)
+	waitRefineIdle(1)
+
+	// 2. Immediate non-forced retry is skipped during backoff.
+	failCalls.Store(false)
+	eng.maybeRefineTopicTitle(t.Context(), eng.Config(), Channel{ID: "general"}, top.ID, false)
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected backoff to suppress immediate retry, got %d calls", got)
+	}
+
+	// 3. Advancing past topicTitleRefineErrorBackoff allows retry, updates title, and clears backoff.
+	nowNano.Store(time.Unix(0, nowNano.Load()).Add(6 * time.Minute).UnixNano())
+	eng.maybeRefineTopicTitle(t.Context(), eng.Config(), Channel{ID: "general"}, top.ID, false)
+	updated := waitTopicCondition(t, eng, top.ID, func(cur *Topic) bool {
+		return cur.Title == "Postgres Connection Fix" && cur.TitleRefined
+	})
+	if updated.Slug != "postgres-connection-fix" {
+		t.Fatalf("unexpected updated slug: %+v", updated)
+	}
+	waitRefineIdle(2)
+
+	// 4. force=true bypasses backoff after a forced failure.
+	failCalls.Store(true)
+	eng.maybeRefineTopicTitle(t.Context(), eng.Config(), Channel{ID: "general"}, top.ID, true)
+	waitRefineIdle(3)
+	failCalls.Store(false)
+	eng.maybeRefineTopicTitle(t.Context(), eng.Config(), Channel{ID: "general"}, top.ID, true)
+	waitRefineIdle(4)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(maxTokensSeen) != 4 {
+		t.Fatalf("expected 4 LLM calls, got %d (%v)", len(maxTokensSeen), maxTokensSeen)
+	}
+	for i, mt := range maxTokensSeen {
+		if mt != topicTitleRefineMaxTokens {
+			t.Fatalf("call %d sent max_tokens=%d, want %d", i, mt, topicTitleRefineMaxTokens)
+		}
 	}
 }

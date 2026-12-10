@@ -732,8 +732,13 @@ func formatTopicTitleTranscript(msgs []Message) string {
 	return strings.TrimSpace(b.String())
 }
 
-func buildTopicTitlePrompt(top Topic, msgs []Message, force bool) (sys, prompt string) {
-	transcript := formatTopicTitleTranscript(msgs)
+const (
+	topicTitleRefineMaxTokens    = 1024
+	topicTitleRefineTimeout      = 25 * time.Second
+	topicTitleRefineErrorBackoff = 5 * time.Minute
+)
+
+func buildTopicTitlePromptFromTranscript(top Topic, transcript string, force bool) (sys, prompt string) {
 	if !top.TitleRefined && top.TitleMsgCount == 0 && !force {
 		sys = "Generate a concise, specific 2-4 word title (under 36 characters) summarizing this conversation topic. Avoid generic filler like 'Quick Question' or 'Help With'. Reply ONLY with the plain title (no quotes, markdown, or trailing punctuation)."
 		prompt = transcript
@@ -745,7 +750,14 @@ func buildTopicTitlePrompt(top Topic, msgs []Message, force bool) (sys, prompt s
 }
 
 func cleanRefinedTopicTitle(raw string) (title string, keep bool) {
-	cleaned := strings.Trim(strings.Join(strings.Fields(raw), " "), "\"'`.,:;-")
+	firstLine := ""
+	for line := range strings.SplitSeq(raw, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			firstLine = trimmed
+			break
+		}
+	}
+	cleaned := strings.Trim(strings.Join(strings.Fields(firstLine), " "), "\"'`.,:;-")
 	if cleaned == "" || strings.EqualFold(cleaned, "KEEP") || strings.HasPrefix(cleaned, "{") || strings.HasPrefix(cleaned, "[") {
 		return "", true
 	}
@@ -755,7 +767,7 @@ func cleanRefinedTopicTitle(raw string) (title string, keep bool) {
 	return cleaned, cleaned == ""
 }
 
-func (e *Engine) tryStartTitleRefine(topicID string) bool {
+func (e *Engine) tryStartTitleRefine(topicID string, force bool) bool {
 	e.titleMu.Lock()
 	defer e.titleMu.Unlock()
 	if e.titleRefining == nil {
@@ -764,13 +776,26 @@ func (e *Engine) tryStartTitleRefine(topicID string) bool {
 	if e.titleRefining[topicID] {
 		return false
 	}
+	if !force && e.titleRefineErrAt != nil {
+		if failedAt, ok := e.titleRefineErrAt[topicID]; ok && e.nowUTC().Sub(failedAt) < topicTitleRefineErrorBackoff {
+			return false
+		}
+	}
 	e.titleRefining[topicID] = true
 	return true
 }
 
-func (e *Engine) finishTitleRefine(topicID string) {
+func (e *Engine) finishTitleRefine(topicID string, failed bool) {
 	e.titleMu.Lock()
 	delete(e.titleRefining, topicID)
+	if failed {
+		if e.titleRefineErrAt == nil {
+			e.titleRefineErrAt = make(map[string]time.Time)
+		}
+		e.titleRefineErrAt[topicID] = e.nowUTC()
+	} else if e.titleRefineErrAt != nil {
+		delete(e.titleRefineErrAt, topicID)
+	}
 	e.titleMu.Unlock()
 }
 
@@ -786,17 +811,24 @@ func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Chann
 	if err != nil || !shouldRefineTopicTitle(top, msgCount, force) {
 		return
 	}
-	if !e.tryStartTitleRefine(topicID) {
+	if !e.tryStartTitleRefine(topicID, force) {
 		return
 	}
 	snapshot := *top
-	e.spawnBG(ctx, 15*time.Second, func(tCtx context.Context) {
-		defer e.finishTitleRefine(topicID)
+	e.spawnBG(ctx, topicTitleRefineTimeout, func(tCtx context.Context) {
+		failed := false
+		defer func() {
+			e.finishTitleRefine(topicID, failed)
+		}()
 		msgs, mErr := e.store.ListMessagesByTopic(ch.ID, topicID, 30)
 		if mErr != nil || len(msgs) == 0 {
 			return
 		}
-		sys, prompt := buildTopicTitlePrompt(snapshot, msgs, force)
+		transcript := formatTopicTitleTranscript(msgs)
+		if transcript == "" {
+			return
+		}
+		sys, prompt := buildTopicTitlePromptFromTranscript(snapshot, transcript, force)
 		rCtx := telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
 			Lane:      "background",
 			Module:    "topics",
@@ -804,8 +836,9 @@ func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Chann
 			ChannelID: ch.ID,
 			TopicID:   topicID,
 		})
-		raw, cErr := e.llm.CompleteText(rCtx, cfg, cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg)), sys, prompt, 32)
+		raw, cErr := e.llm.CompleteText(rCtx, cfg, cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg)), sys, prompt, topicTitleRefineMaxTokens)
 		if cErr != nil {
+			failed = true
 			return
 		}
 		cleaned, keep := cleanRefinedTopicTitle(raw)

@@ -180,3 +180,103 @@ func TestOpenRouterClientRecordsInferenceTelemetry(t *testing.T) {
 		t.Fatalf("expected truncated=true len=2, got len=%d trunc=%v err=%v", len(limited), isTrunc, err)
 	}
 }
+
+func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	st, err := OpenStore(filepath.Join(tmp, "assistant.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var seenMaxTokens []int
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenMaxTokens = append(seenMaxTokens, body.MaxTokens)
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "retry_succeeds":
+			if len(seenMaxTokens) == 1 {
+				_, _ = w.Write([]byte(`{
+					"provider":"Anthropic",
+					"choices":[{"finish_reason":"length","message":{"content":"","reasoning_details":[{"type":"reasoning.encrypted","data":"abc"}]}}],
+					"usage":{"prompt_tokens":100,"completion_tokens":256,"completion_tokens_details":{"reasoning_tokens":256}}
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"provider":"Anthropic",
+				"choices":[{"finish_reason":"stop","message":{"content":"Postgres Pool Fix"}}],
+				"usage":{"prompt_tokens":100,"completion_tokens":320,"completion_tokens_details":{"reasoning_tokens":300}}
+			}`))
+		case "always_length":
+			_, _ = w.Write([]byte(`{
+				"provider":"Anthropic",
+				"choices":[{"finish_reason":"length","message":{"content":"","reasoning_details":[{"type":"reasoning.summary","summary":"thinking"}]}}],
+				"usage":{"prompt_tokens":100,"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}
+			}`))
+		}
+	}))
+	defer srv.Close()
+
+	cli := newOpenRouterClient()
+	cli.onCall = func(rec telemetry.InferenceCall) {
+		if rErr := st.RecordInferenceCall(rec); rErr != nil {
+			t.Errorf("RecordInferenceCall failed: %v", rErr)
+		}
+	}
+
+	cfg := DefaultConfig()
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = srv.URL + "/api/v1"
+	cfg.Models.Fast = DefaultFastModel
+
+	// 1. Small maxTokens (32) is clamped to 256; length truncation with reasoning_details retries once at 1024 with is_fallback=true.
+	mode = "retry_succeeds"
+	ctx := telemetry.WithInferenceMeta(t.Context(), telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "topics",
+		Stream: "topics.title_refine",
+	})
+	out, err := cli.CompleteText(ctx, cfg, cfg.Models.Fast, "sys", "usr", 32)
+	if err != nil || out != "Postgres Pool Fix" {
+		t.Fatalf("expected CompleteText retry to succeed, got out=%q err=%v", out, err)
+	}
+	if len(seenMaxTokens) != 2 || seenMaxTokens[0] != minCompleteTextMaxTokens || seenMaxTokens[1] != 1024 {
+		t.Fatalf("expected max_tokens sequence [%d, 1024], got %v", minCompleteTextMaxTokens, seenMaxTokens)
+	}
+
+	// 2. At maxTokens=2048, no extra retry is issued and error surfaces reasoning_present=true and reasoning_tokens.
+	seenMaxTokens = nil
+	mode = "always_length"
+	_, err = cli.CompleteText(ctx, cfg, cfg.Models.Fast, "sys", "usr", maxCompleteTextLengthRetryCap)
+	if err == nil {
+		t.Fatal("expected error when completion remains empty at cap")
+	}
+	if len(seenMaxTokens) != 1 || seenMaxTokens[0] != maxCompleteTextLengthRetryCap {
+		t.Fatalf("expected single call at cap %d, got %v", maxCompleteTextLengthRetryCap, seenMaxTokens)
+	}
+	if !strings.Contains(err.Error(), "reasoning_present=true") || !strings.Contains(err.Error(), "reasoning_tokens=2048") {
+		t.Fatalf("expected reasoning_present=true and reasoning_tokens=2048 in error, got %q", err.Error())
+	}
+
+	calls, _, err := st.ListInferenceCallsSince(time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 recorded inference calls (2 from retry flow + 1 at cap), got %d", len(calls))
+	}
+	// Newest-first: calls[0]=cap error, calls[1]=retry ok (IsFallback=true), calls[2]=initial length error.
+	if !calls[1].IsFallback || calls[1].Status != "ok" {
+		t.Fatalf("expected retry attempt to record is_fallback=true and status=ok, got %+v", calls[1])
+	}
+	if calls[2].IsFallback || calls[2].Status != "error" || calls[2].ReasoningTokens != 256 {
+		t.Fatalf("expected initial attempt to record error with reasoning_tokens=256, got %+v", calls[2])
+	}
+}
