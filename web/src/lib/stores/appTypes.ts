@@ -111,6 +111,13 @@ export const NAV_ITEMS: NavItem[] = [
     ],
   },
   {
+    id: 'plugins',
+    label: 'Plugins',
+    href: '#plugins',
+    adminOnly: false,
+    icon: ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z'],
+  },
+  {
     id: 'agents',
     label: 'Agents',
     href: '#agents',

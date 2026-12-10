@@ -135,6 +135,11 @@ describe('App shell routing and admin console integration', () => {
 
     const reqBody = await ddnsPromise;
     expect(reqBody).toEqual({});
+
+    window.location.hash = '#plugins';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByRole('heading', { name: 'Plugins' });
+    await screen.findByText('No plugins installed');
   });
 
   it('preserves rendered view DOM nodes and updates badges on same-route refresh', async () => {

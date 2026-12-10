@@ -17,6 +17,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/ddns"
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
@@ -131,6 +132,38 @@ func buildDDNSSummary(cfg *ddns.Route53) map[string]any {
 	}
 }
 
+func buildPluginsSummary(fleet *core.Fleet) map[string]any {
+	list, err := plugins.LoadAll(fleet.Root)
+	if err != nil {
+		return map[string]any{
+			"installed":    0,
+			"with_edge":    0,
+			"with_storage": 0,
+			"with_mcp":     0,
+		}
+	}
+	withEdge := 0
+	withStorage := 0
+	withMCP := 0
+	for _, p := range list {
+		if p.Manifest.Edge != nil && p.Manifest.Edge.Subdomain != "" {
+			withEdge++
+		}
+		if p.Manifest.Storage != nil && len(p.Manifest.Storage.Collections) > 0 {
+			withStorage++
+		}
+		if p.Manifest.MCP != nil && p.Manifest.MCP.URL != "" {
+			withMCP++
+		}
+	}
+	return map[string]any{
+		"installed":    len(list),
+		"with_edge":    withEdge,
+		"with_storage": withStorage,
+		"with_mcp":     withMCP,
+	}
+}
+
 func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.Device, startedAt time.Time, tlsMgr *tlsdns.Manager, bridge *AssistantBridge) (map[string]any, error) {
 	agentSummary, err := buildAgentSummary(fleet)
 	if err != nil {
@@ -194,6 +227,7 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 		asstSummary = map[string]any{"enabled": false, "configured": false}
 	}
 	payload["assistant"] = asstSummary
+	payload["plugins"] = buildPluginsSummary(fleet)
 	if !isAdmin {
 		return payload, nil
 	}
@@ -266,6 +300,13 @@ func appendAdminOverviewFields(payload map[string]any, fleet *core.Fleet, tlsMgr
 
 func resolveLogPath(fleet *core.Fleet, name string) (string, string, error) {
 	n := strings.ToLower(strings.TrimSpace(cmp.Or(name, "serve")))
+	if pluginName, ok := strings.CutPrefix(n, "plugin:"); ok {
+		inst, err := plugins.LoadOne(fleet.Root, pluginName)
+		if err != nil {
+			return "", "", mapPluginErr(err)
+		}
+		return "plugin:" + inst.Manifest.Name, paths.PluginLogPath(fleet.Root, inst.Manifest.Name), nil
+	}
 	switch n {
 	case "serve":
 		return n, filepath.Join(fleet.Root, "serve.log"), nil

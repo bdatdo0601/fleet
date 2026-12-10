@@ -1,0 +1,555 @@
+// oxlint-disable landmines/colocated-tests -- test targets src/views/PluginsView.svelte
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { HttpResponse, http } from 'msw';
+import { afterEach, describe, expect, it } from 'vitest';
+import ModalHost from '../components/ModalHost.svelte';
+import ToastContainer from '../components/ToastContainer.svelte';
+import { getStringProp, parseJsonObject } from '../lib/decode';
+import type { InstalledPlugin, PluginDoctorEntry } from '../lib/plugins';
+import { appStore } from '../lib/stores/app.svelte';
+import {
+  buildOverviewPayload,
+  mockMethodJson,
+  mockPostJson,
+  setupFleetTestServer,
+  testServer,
+} from '../test-server.test-utils';
+import PluginsView from './PluginsView.svelte';
+
+setupFleetTestServer();
+
+const POCKET_ID_PLUGIN: InstalledPlugin = {
+  dir: '/var/lib/fleet/plugins/pocket-id',
+  manifest: {
+    name: 'pocket-id',
+    version: '1.0.0',
+    description: 'Passkey-first OIDC identity provider',
+    source: 'builtin:pocket-id',
+    service: {
+      upstream: 'http://127.0.0.1:1411',
+      health: '/healthz',
+      command: ['./runtime/pocket-id'],
+      env: { HOST: '127.0.0.1', PORT: '1411' },
+    },
+    edge: {
+      subdomain: 'auth',
+      exposure: 'mesh_only',
+    },
+    secrets: {
+      vault: 'FleetAgent',
+      item: 'plugin-pocket-id',
+      fields: [
+        {
+          env: 'ENCRYPTION_KEY',
+          field: 'encryption_key',
+          required: true,
+          generate: 'hex32',
+          description: 'Encryption key',
+        },
+        {
+          env: 'ADMIN_API_KEY',
+          field: 'admin_api_key',
+          required: true,
+          description: 'Admin bootstrap token',
+        },
+      ],
+    },
+    skills: ['./skills/auth'],
+  },
+};
+
+const NOTES_PLUGIN: InstalledPlugin = {
+  dir: '/var/lib/fleet/plugins/notes',
+  manifest: {
+    name: 'notes',
+    version: '2.1.0',
+    description: 'Structured notes with schema store',
+    source: 'github:acme/notes-plugin',
+    service: {
+      upstream: 'http://127.0.0.1:19001',
+      health: '/healthz',
+      command: ['./runtime/notes'],
+    },
+    storage: {
+      collections: {
+        items: {
+          schema: 'schemas/item.schema.json',
+          search_fields: ['title', 'body'],
+          filter_fields: ['status'],
+        },
+      },
+    },
+    mcp: {
+      url: 'http://127.0.0.1:19001/mcp',
+      transport: 'streamable-http',
+    },
+  },
+};
+
+const DEFAULT_DOCTOR: PluginDoctorEntry[] = [
+  {
+    name: 'pocket-id',
+    subdomain: 'auth',
+    health_url: 'http://127.0.0.1:1411/healthz',
+    status_code: 200,
+    healthy: true,
+    release_tag: 'v1.0.0',
+  },
+  {
+    name: 'notes',
+    health_url: 'http://127.0.0.1:19001/healthz',
+    status_code: 503,
+    healthy: false,
+    error: 'upstream returned 503',
+    release_tag: 'v2.1.0',
+  },
+];
+
+function setupPluginFixtures(plugins = [POCKET_ID_PLUGIN, NOTES_PLUGIN], doctor = DEFAULT_DOCTOR) {
+  testServer.use(
+    http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+    http.get('/v1/plugins', () => HttpResponse.json({ plugins })),
+    http.get('/v1/plugins/doctor', ({ request }) => {
+      const url = new URL(request.url);
+      const name = url.searchParams.get('name');
+      const filtered = name ? doctor.filter((d) => d.name === name) : doctor;
+
+      return HttpResponse.json({
+        healthy: filtered.every((d) => d.healthy),
+        plugins: filtered,
+      });
+    }),
+    http.get('/v1/plugins/:name', ({ params }) => {
+      const target = plugins.find((p) => p.manifest.name === params.name);
+
+      if (!target) {
+        return HttpResponse.json({ error: 'plugin not installed' }, { status: 404 });
+      }
+
+      return HttpResponse.json({
+        plugin: target,
+        release: {
+          source: target.manifest.source || 'local',
+          tag: 'v1.0.0',
+          asset_name: `${target.manifest.name}_darwin_arm64`,
+          sha256: 'abcdef0123456789abcdef0123456789',
+          installed_at: '2026-12-09T20:00:00Z',
+          checked_at: '2026-12-09T22:00:00Z',
+        },
+      });
+    })
+  );
+}
+
+afterEach(() => {
+  while (appStore.modalOpen) {
+    appStore.closeModal();
+  }
+
+  for (const toastItem of appStore.toasts) {
+    appStore.dismissToast(toastItem.id);
+  }
+
+  cleanup();
+  window.location.hash = '';
+});
+
+describe('PluginsView', () => {
+  it('renders plugins with doctor badges, edge links, search, and filter chips', async () => {
+    setupPluginFixtures();
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    render(PluginsView);
+
+    await screen.findByText('pocket-id');
+    expect(screen.getByText('notes')).toBeTruthy();
+    await screen.findByText('healthy');
+    await screen.findByText('unhealthy');
+    expect(screen.getByText('upstream returned 503')).toBeTruthy();
+
+    const edgeLink = screen.getByRole('link', { name: 'https://auth.fleet.example.com' });
+    expect(edgeLink.getAttribute('href')).toBe('https://auth.fleet.example.com');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Store/i }));
+    expect(screen.queryByText('pocket-id')).toBeNull();
+    expect(screen.getByText('notes')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Healthy/i }));
+    expect(screen.getByText('pocket-id')).toBeTruthy();
+    expect(screen.queryByText('notes')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: /^All/i }));
+    const searchInput = screen.getByLabelText('Search plugins');
+    await fireEvent.input(searchInput, { target: { value: 'passkey' } });
+    expect(screen.getByText('pocket-id')).toBeTruthy();
+    expect(screen.queryByText('notes')).toBeNull();
+  });
+
+  it('navigates into plugin detail view and switches between Overview and Manifest tabs', async () => {
+    setupPluginFixtures();
+
+    window.location.hash = '#plugins/pocket-id';
+    await appStore.refresh();
+
+    let currentSub = 'pocket-id';
+
+    const { rerender } = render(PluginsView, {
+      props: {
+        subRoute: currentSub,
+        ctx: {
+          navigate: (hash: string) => {
+            window.location.hash = hash;
+            currentSub = hash.replace(/^#plugins\/?/, '');
+            void rerender({ subRoute: currentSub });
+          },
+        },
+      },
+    });
+
+    await screen.findByText('Service & Health');
+    expect(screen.getByText('http://127.0.0.1:1411')).toBeTruthy();
+    expect(screen.getByText('ENCRYPTION_KEY')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Manifest' }));
+    await screen.findByText('manifest.json');
+    expect(screen.getByText(/"upstream": "http:\/\/127\.0\.0\.1:1411"/)).toBeTruthy();
+  });
+
+  it('installs via GitHub release and built-in pocket-id catalog in PluginInstallModal', async () => {
+    setupPluginFixtures([]);
+
+    const installBodies: unknown[] = [];
+
+    testServer.use(
+      http.post('/v1/plugins/install', async ({ request }) => {
+        const text = await request.text();
+        const body = text ? parseJsonObject(text) : null;
+        installBodies.push(body);
+
+        return HttpResponse.json({
+          plugin: POCKET_ID_PLUGIN,
+          release: { source: 'builtin:pocket-id', tag: 'v1.0.0' },
+        });
+      })
+    );
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    render(PluginsView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    await screen.findByText('No plugins installed');
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Install Plugin' })[0]);
+
+    const dialog = await screen.findByRole('dialog');
+    const ghInput = within(dialog).getByLabelText(/GitHub Release Target/i);
+    await fireEvent.input(ghInput, { target: { value: 'github:acme/demo@v1.2.0' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Install Plugin' }));
+
+    await waitFor(() => {
+      expect(installBodies.length).toBe(1);
+    });
+    expect(installBodies[0]).toEqual({
+      target: 'github:acme/demo@v1.2.0',
+      no_service: false,
+    });
+
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Install Plugin' })[0]);
+    const builtinDialog = await screen.findByRole('dialog');
+    await fireEvent.click(within(builtinDialog).getByRole('tab', { name: 'Built-in Catalog' }));
+
+    const domainInput = within(builtinDialog).getByLabelText<HTMLInputElement>(/Mesh Domain/i);
+    expect(domainInput.value).toBe('fleet.example.com');
+
+    await fireEvent.click(within(builtinDialog).getByRole('button', { name: 'Install Plugin' }));
+
+    await waitFor(() => {
+      expect(installBodies.length).toBe(2);
+    });
+    expect(installBodies[1]).toEqual({
+      target: 'pocket-id',
+      domain: 'fleet.example.com',
+      app_url: '',
+      no_service: false,
+    });
+  });
+
+  it('handles 422 missing_fields in PluginSetupModal and retries with user overrides', async () => {
+    setupPluginFixtures([POCKET_ID_PLUGIN], [DEFAULT_DOCTOR[0]]);
+
+    const setupRequests: unknown[] = [];
+
+    testServer.use(
+      http.post('/v1/plugins/setup', async ({ request }) => {
+        const text = await request.text();
+        const body = text ? parseJsonObject(text) : null;
+        setupRequests.push(body);
+
+        if (setupRequests.length === 1) {
+          return HttpResponse.json(
+            {
+              error: 'missing required 1Password field "admin_api_key" (ADMIN_API_KEY)',
+              missing_fields: [
+                {
+                  env: 'ADMIN_API_KEY',
+                  field: 'admin_api_key',
+                  required: true,
+                  description: 'Admin bootstrap token',
+                },
+              ],
+            },
+            { status: 422 }
+          );
+        }
+
+        return HttpResponse.json({
+          summary: {
+            vault: 'FleetAgent',
+            item: 'plugin-pocket-id',
+            created: true,
+            written_fields: ['admin_api_key'],
+            generated_fields: ['encryption_key'],
+          },
+        });
+      })
+    );
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    render(PluginsView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    await screen.findByText('pocket-id');
+    await fireEvent.click(screen.getByRole('button', { name: 'Setup Secrets' }));
+
+    const dialog = await screen.findByRole('dialog');
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Run Setup' }));
+
+    await within(dialog).findByText(/Required secrets missing:/i);
+    const adminKeyInput = within(dialog).getByLabelText(/admin_api_key/i);
+    await fireEvent.input(adminKeyInput, { target: { value: 'tok-secret-1' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Run Setup' }));
+
+    await within(dialog).findByText(/Created 1Password item FleetAgent\/plugin-pocket-id/i);
+    expect(within(dialog).getByText(/written: admin_api_key/i)).toBeTruthy();
+    expect(within(dialog).getByText(/generated: encryption_key/i)).toBeTruthy();
+    expect(setupRequests.length).toBe(2);
+  });
+
+  it('updates plugins and removes a plugin after confirm dialog', async () => {
+    setupPluginFixtures([POCKET_ID_PLUGIN], [DEFAULT_DOCTOR[0]]);
+
+    const updatePromise = mockPostJson('/v1/plugins/update', {
+      results: [{ name: 'pocket-id', old_tag: 'v1.0.0', new_tag: 'v1.0.1', updated: true }],
+    });
+
+    const deletePromise = mockMethodJson('delete', '/v1/plugins/pocket-id', {
+      removed: true,
+      name: 'pocket-id',
+    });
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    render(PluginsView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    await screen.findByText('pocket-id');
+    await fireEvent.click(screen.getByRole('button', { name: 'Update All' }));
+
+    const updateReq = await updatePromise;
+    expect(updateReq).toEqual({});
+    await screen.findByText(/Updated 1 plugin\(s\)/i);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    const confirmDialog = await screen.findByRole('dialog');
+    await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Remove' }));
+
+    await deletePromise;
+    await screen.findByText(/Removed plugin pocket-id/i);
+  });
+
+  it('supports Data Store CRUD/search and Logs tailing on admin detail view', async () => {
+    setupPluginFixtures([NOTES_PLUGIN], [DEFAULT_DOCTOR[1]]);
+
+    let records = [
+      {
+        collection: 'items',
+        id: 'rec-1',
+        data: { title: 'Initial Note', status: 'open' },
+        created_at: '2026-12-09T20:00:00Z',
+        updated_at: '2026-12-09T21:00:00Z',
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/plugins/notes/store/collections', () =>
+        HttpResponse.json({
+          plugin: 'notes',
+          collections: [
+            {
+              name: 'items',
+              schema: 'schemas/item.schema.json',
+              search_fields: ['title', 'body'],
+              filter_fields: ['status'],
+              count: records.length,
+            },
+          ],
+        })
+      ),
+      http.get('/v1/plugins/notes/store/items', () => HttpResponse.json({ records })),
+      http.get('/v1/plugins/notes/store/search', ({ request }) => {
+        const q = (new URL(request.url).searchParams.get('q') || '').toLowerCase();
+        const hits = records.filter((r) => JSON.stringify(r.data).toLowerCase().includes(q));
+
+        return HttpResponse.json({ records: hits });
+      }),
+      http.put('/v1/plugins/notes/store/items/:id', async ({ params, request }) => {
+        const id = String(params.id);
+        const text = await request.text();
+        const body = parseJsonObject(text) ?? {};
+
+        const next = {
+          collection: 'items',
+          id,
+          data: {
+            title: getStringProp(body, 'title'),
+            status: getStringProp(body, 'status'),
+          },
+          created_at: '2026-12-09T20:00:00Z',
+          updated_at: '2026-12-09T22:30:00Z',
+        };
+
+        records = [...records.filter((r) => r.id !== id), next];
+
+        return HttpResponse.json(next);
+      }),
+      http.delete('/v1/plugins/notes/store/items/:id', ({ params }) => {
+        const id = String(params.id);
+        records = records.filter((r) => r.id !== id);
+
+        return HttpResponse.json({ deleted: true, collection: 'items', id });
+      }),
+      http.get('/v1/logs', ({ request }) => {
+        const name = new URL(request.url).searchParams.get('name');
+
+        return HttpResponse.json({
+          name,
+          path: '/var/lib/fleet/plugins/notes.log',
+          exists: true,
+          size: 48,
+          updated_at: '2026-12-09T22:00:00Z',
+          lines: ['notes server listening', 'sync completed'],
+        });
+      })
+    );
+
+    window.location.hash = '#plugins/notes/store';
+    await appStore.refresh();
+
+    let currentSub = 'notes/store';
+
+    const { rerender } = render(PluginsView, {
+      props: {
+        subRoute: currentSub,
+        ctx: {
+          navigate: (hash: string) => {
+            window.location.hash = hash;
+            currentSub = hash.replace(/^#plugins\/?/, '');
+            void rerender({ subRoute: currentSub });
+          },
+        },
+      },
+    });
+
+    render(ModalHost);
+    render(ToastContainer);
+
+    await screen.findByText('rec-1');
+
+    const storeSearch = screen.getByLabelText(/Full-Text Search/i);
+    await fireEvent.input(storeSearch, { target: { value: 'Initial' } });
+    await screen.findByText('rec-1');
+    await fireEvent.input(storeSearch, { target: { value: '' } });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'New Record' }));
+    await fireEvent.input(screen.getByLabelText('Record ID'), { target: { value: 'rec-2' } });
+    await fireEvent.input(screen.getByLabelText('JSON Payload'), {
+      target: { value: '{"title":"Added Note","status":"done"}' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Record' }));
+
+    await screen.findByText('rec-2');
+
+    const row2 = screen.getByText('rec-2').closest('tr');
+    expect(row2).toBeTruthy();
+
+    if (row2) {
+      await fireEvent.click(within(row2).getByRole('button', { name: 'Delete' }));
+    }
+
+    const confirmDialog = await screen.findByRole('dialog');
+    await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('rec-2')).toBeNull();
+    });
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Logs' }));
+    await screen.findByText(/notes server listening/);
+    expect(screen.getByText(/sync completed/)).toBeTruthy();
+  });
+
+  it('hides admin actions and store/logs tabs for non-admin managed devices', async () => {
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(false))),
+      http.get('/v1/plugins', () => HttpResponse.json({ plugins: [NOTES_PLUGIN] })),
+      http.get('/v1/plugins/doctor', () =>
+        HttpResponse.json({ healthy: false, plugins: [DEFAULT_DOCTOR[1]] })
+      ),
+      http.get('/v1/plugins/notes', () =>
+        HttpResponse.json({
+          plugin: NOTES_PLUGIN,
+          release: { source: 'github:acme/notes-plugin', tag: 'v2.1.0' },
+        })
+      )
+    );
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    let currentSub = '';
+
+    const { rerender } = render(PluginsView, {
+      props: {
+        subRoute: currentSub,
+        ctx: {
+          navigate: (hash: string) => {
+            window.location.hash = hash;
+            currentSub = hash.replace(/^#plugins\/?/, '');
+            void rerender({ subRoute: currentSub });
+          },
+        },
+      },
+    });
+
+    await screen.findByText('notes');
+    expect(screen.queryByRole('button', { name: 'Install Plugin' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Update All' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Remove' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Run Doctor' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    await screen.findByText('Service & Health');
+    expect(screen.queryByRole('tab', { name: 'Data Store' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'Logs' })).toBeNull();
+    expect(screen.getByRole('tab', { name: 'Manifest' })).toBeTruthy();
+  });
+});

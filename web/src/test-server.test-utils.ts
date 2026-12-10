@@ -18,6 +18,7 @@ export function buildOverviewPayload(isAdmin = true) {
       lighthouse_ip: '100.64.0.1',
       api_port: 8080,
       mesh_cidr: '100.64.0.0/16',
+      tls_domain: 'fleet.example.com',
     },
     devices: { total: 4, online: 3, active: 4, admins: 1, managed: 2, mobiles: 1 },
     agents: { total: 2, live: 1, working: 1, waiting: 1, idle: 0, closed: 1 },
@@ -55,6 +56,12 @@ export function buildOverviewPayload(isAdmin = true) {
       timeout_count_24h: 0,
       avg_duration_24h_ms: 820,
       error_rate_24h_pct: 0,
+    },
+    plugins: {
+      installed: 0,
+      with_edge: 0,
+      with_storage: 0,
+      with_mcp: 0,
     },
   };
 }
@@ -213,7 +220,18 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/files', () => HttpResponse.json({ files: [] })),
     http.get('/v1/ddns', () => HttpResponse.json({ configured: false })),
     http.get('/v1/tls', () => HttpResponse.json({ configured: false })),
-    http.get('/v1/logs', () => HttpResponse.json({ text: '', lines: 100 })),
+    http.get('/v1/logs', () => HttpResponse.json({ text: '', lines: [] })),
+    http.get('/v1/plugins', () => HttpResponse.json({ plugins: [] })),
+    http.get('/v1/plugins/doctor', () => HttpResponse.json({ healthy: true, plugins: [] })),
+    http.get('/v1/plugins/:name', ({ params }) =>
+      HttpResponse.json(
+        { error: `plugin "${String(params.name)}" is not installed` },
+        { status: 404 }
+      )
+    ),
+    http.get('/v1/plugins/:name/store/collections', () => HttpResponse.json({ collections: [] })),
+    http.get('/v1/plugins/:name/store/search', () => HttpResponse.json({ records: [] })),
+    http.get('/v1/plugins/:name/store/:collection', () => HttpResponse.json({ records: [] })),
     http.get('/v1/nebula/status', () => HttpResponse.json({ running: true, restart_count: 0 })),
     http.get('/v1/memory', () => HttpResponse.json({ entries: [] })),
     http.get('/v1/memory/context', () => HttpResponse.json({ content: '', items: [] })),
