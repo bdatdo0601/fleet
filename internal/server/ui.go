@@ -22,6 +22,28 @@ var webFS embed.FS
 
 const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
+func sameRegistrableParent(origin, tlsDomain string) bool {
+	parent := strings.ToLower(strings.TrimSpace(tlsDomain))
+	if parent == "" {
+		return false
+	}
+	if strings.Count(parent, ".") >= 2 {
+		if _, after, ok := strings.Cut(parent, "."); ok && after != "" {
+			parent = after
+		}
+	}
+	host := strings.ToLower(strings.TrimSpace(origin))
+	host = strings.TrimPrefix(host, "https://")
+	host = strings.TrimPrefix(host, "*.")
+	if portIdx := strings.LastIndex(host, ":"); portIdx != -1 {
+		host = host[:portIdx]
+	}
+	if host == "" {
+		return false
+	}
+	return host == parent || strings.HasSuffix(host, "."+parent)
+}
+
 func pluginFrameAncestors(fleet *core.Fleet) []string {
 	if fleet == nil {
 		return nil
@@ -40,20 +62,28 @@ func pluginFrameAncestors(fleet *core.Fleet) []string {
 	}
 	seen := make(map[string]struct{})
 	var ancestors []string
+	addAncestor := func(origin string) {
+		if origin == "" {
+			return
+		}
+		if _, ok := seen[origin]; ok {
+			return
+		}
+		seen[origin] = struct{}{}
+		ancestors = append(ancestors, origin)
+	}
 	for _, p := range installed {
 		if p.Manifest.Edge == nil {
 			continue
 		}
-		sub := strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Subdomain))
-		if sub == "" {
-			continue
+		if sub := strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Subdomain)); sub != "" {
+			addAncestor("https://" + sub + "." + domain)
 		}
-		origin := "https://" + sub + "." + domain
-		if _, ok := seen[origin]; ok {
-			continue
+		for _, fa := range p.Manifest.Edge.FrameAncestors {
+			if norm := strings.ToLower(strings.TrimSpace(fa)); norm != "" && sameRegistrableParent(norm, domain) {
+				addAncestor(norm)
+			}
 		}
-		seen[origin] = struct{}{}
-		ancestors = append(ancestors, origin)
 	}
 	slices.Sort(ancestors)
 	return ancestors

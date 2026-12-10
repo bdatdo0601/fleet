@@ -85,8 +85,9 @@ type AWSConfig struct {
 
 // EdgeConfig defines how `fleet edge` and mesh DNS expose a plugin subdomain.
 type EdgeConfig struct {
-	Subdomain string `json:"subdomain"`
-	Exposure  string `json:"exposure,omitempty"`
+	Subdomain      string   `json:"subdomain"`
+	Exposure       string   `json:"exposure,omitempty"`
+	FrameAncestors []string `json:"frame_ancestors,omitempty"`
 }
 
 // MCPConfig defines a plugin-hosted MCP server endpoint and target device tags.
@@ -241,6 +242,28 @@ func validateSecretsConfig(sec *SecretsConfig) error {
 	return nil
 }
 
+var frameAncestorHostRe = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+$`)
+
+func validateFrameAncestorOrigin(raw string) error {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" || !strings.HasPrefix(norm, "https://") || strings.ContainsAny(norm, " \t\r\n;") {
+		return fmt.Errorf("invalid edge.frame_ancestors entry %q (expected https://host origin)", raw)
+	}
+	u, err := url.Parse(norm)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid edge.frame_ancestors entry %q (must be a clean https origin without path or query)", raw)
+	}
+	host := u.Host
+	if portIdx := strings.LastIndex(host, ":"); portIdx != -1 {
+		host = host[:portIdx]
+	}
+	rest := strings.TrimPrefix(host, "*.")
+	if rest == "" || !frameAncestorHostRe.MatchString(rest) {
+		return fmt.Errorf("invalid edge.frame_ancestors host in %q", raw)
+	}
+	return nil
+}
+
 func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 	if edge == nil {
 		return nil
@@ -260,6 +283,11 @@ func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 	exp := strings.ToLower(strings.TrimSpace(edge.Exposure))
 	if exp != "" && exp != defaultEdgeExposure {
 		return fmt.Errorf("unsupported edge.exposure %q (only %q is allowed)", edge.Exposure, defaultEdgeExposure)
+	}
+	for _, fa := range edge.FrameAncestors {
+		if err := validateFrameAncestorOrigin(fa); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -312,6 +340,22 @@ func normalizeManifest(m Manifest) Manifest {
 		edge := *m.Edge
 		edge.Subdomain = strings.ToLower(strings.TrimSpace(edge.Subdomain))
 		edge.Exposure = cmp.Or(strings.ToLower(strings.TrimSpace(edge.Exposure)), defaultEdgeExposure)
+		if len(edge.FrameAncestors) > 0 {
+			seen := make(map[string]struct{}, len(edge.FrameAncestors))
+			cleaned := make([]string, 0, len(edge.FrameAncestors))
+			for _, fa := range edge.FrameAncestors {
+				norm := strings.ToLower(strings.TrimSpace(fa))
+				if norm == "" {
+					continue
+				}
+				if _, ok := seen[norm]; ok {
+					continue
+				}
+				seen[norm] = struct{}{}
+				cleaned = append(cleaned, norm)
+			}
+			edge.FrameAncestors = cleaned
+		}
 		m.Edge = &edge
 	}
 	if m.MCP != nil {

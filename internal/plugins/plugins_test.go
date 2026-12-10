@@ -140,4 +140,31 @@ func TestValidationAndConflicts(t *testing.T) {
 	if _, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "trav", traversal, false)); err == nil || !strings.Contains(err.Error(), "escapes") {
 		t.Fatalf("expected skill path traversal error, got %v", err)
 	}
+
+	validFrameAncestors := `{
+  "name": "frameok",
+  "version": "1.0.0",
+  "service": { "upstream": "http://127.0.0.1:7812" },
+  "edge": { "subdomain": "frameok", "frame_ancestors": ["https://datbdo.com", "https://*.datbdo.com"] }
+}`
+	if _, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "frameok", validFrameAncestors, false)); err != nil {
+		t.Fatalf("expected valid frame_ancestors to install, got %v", err)
+	}
+
+	for _, badFA := range []string{
+		"http://datbdo.com",
+		"https://datbdo.com/path",
+		"https://*",
+		"https://datbdo.com; script-src *",
+	} {
+		badManifest := `{
+  "name": "framebad",
+  "version": "1.0.0",
+  "service": { "upstream": "http://127.0.0.1:7813" },
+  "edge": { "subdomain": "framebad", "frame_ancestors": ["` + badFA + `"] }
+}`
+		if _, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "framebad", badManifest, false)); err == nil {
+			t.Fatalf("expected error for invalid edge.frame_ancestors %q", badFA)
+		}
+	}
 }

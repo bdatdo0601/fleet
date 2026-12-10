@@ -906,7 +906,11 @@ func TestWebUIPluginIframeEmbedding(t *testing.T) {
 		Name:    "big-boi",
 		Version: "1.0.0",
 		Service: &plugins.ServiceConfig{Upstream: "http://127.0.0.1:7810"},
-		Edge:    &plugins.EdgeConfig{Subdomain: "bigboi", Exposure: "mesh_only"},
+		Edge: &plugins.EdgeConfig{
+			Subdomain:      "bigboi",
+			Exposure:       "mesh_only",
+			FrameAncestors: []string{"https://example.com", "https://*.example.com", "https://evil.org"},
+		},
 	}
 	rawManifest, err := json.Marshal(manifest)
 	if err != nil {
@@ -924,9 +928,17 @@ func TestWebUIPluginIframeEmbedding(t *testing.T) {
 		t.Fatalf("expected X-Frame-Options to be omitted when plugin installed, got %q", xfo)
 	}
 	csp := hdr.Get("Content-Security-Policy")
-	wantFA := "frame-ancestors 'self' https://bigboi.fleet.example.com"
-	if !strings.Contains(csp, wantFA) {
-		t.Fatalf("expected CSP to include %q, got %q", wantFA, csp)
+	for _, want := range []string{
+		"https://bigboi.fleet.example.com",
+		"https://example.com",
+		"https://*.example.com",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("expected CSP to include %q, got %q", want, csp)
+		}
+	}
+	if strings.Contains(csp, "https://evil.org") {
+		t.Fatalf("expected CSP to exclude cross-domain frame_ancestor, got %q", csp)
 	}
 
 	edgeHeaders := func(extra map[string]string) map[string]string {
