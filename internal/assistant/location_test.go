@@ -582,3 +582,68 @@ func TestVoiceModalityPerTurnInjection(t *testing.T) {
 		t.Fatalf("voice modality leaked into subsequent non-voice turn: %q", secondLast)
 	}
 }
+
+func TestEmbedContextSanitizationAndTurnLine(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// Empty / invalid-only embed sanitizes to nil.
+	if got := sanitizeEmbedContext(&EmbedContext{URL: "javascript:alert(1)"}); got != nil {
+		t.Fatalf("expected nil embed when only unsafe URL set, got %+v", got)
+	}
+
+	// Collapses newlines/control chars, caps summary/metadata, keeps safe relative URL.
+	rawMeta := map[string]any{
+		"nested": map[string]any{"skip": true},
+	}
+	for i := range 15 {
+		rawMeta[string(rune('a'+i))] = strings.Repeat("x", 200)
+	}
+	san := eng.sanitizeClientContextForPayload(&ClientContext{
+		Embed: &EmbedContext{
+			Plugin:   "big-boi\n\t",
+			View:     "blog-editor\r\n",
+			Title:    "Draft:\nMy\x00Post",
+			URL:      "/studio/blogs/go-ssg",
+			EntityID: "go-ssg",
+			Summary:  strings.Repeat("s", 700),
+			Metadata: rawMeta,
+		},
+	})
+	if san == nil || san.Embed == nil {
+		t.Fatalf("expected ClientContext with Embed preserved, got %+v", san)
+	}
+	if san.Embed.Plugin != "big-boi" || san.Embed.View != "blog-editor" || san.Embed.Title != "Draft: My Post" {
+		t.Fatalf("unexpected sanitized embed fields: %+v", san.Embed)
+	}
+	if len([]rune(san.Embed.Summary)) > 600 {
+		t.Fatalf("summary exceeded 600 runes: %d", len([]rune(san.Embed.Summary)))
+	}
+	if len(san.Embed.Metadata) != 12 {
+		t.Fatalf("expected metadata capped at 12 scalar entries, got %d", len(san.Embed.Metadata))
+	}
+	if _, hasNested := san.Embed.Metadata["nested"]; hasNested {
+		t.Fatal("expected non-scalar nested metadata to be dropped")
+	}
+
+	line := eng.buildTurnClientContextLine("web", turnOptions{
+		ClientContext: &ClientContext{
+			Device: "macbook",
+			Embed: &EmbedContext{
+				Plugin:   "big-boi",
+				View:     "resume",
+				EntityID: "backend-ai",
+				Title:    "Backend & AI Resume",
+				URL:      "https://bigboi.fleet.datbdo.com/resume/backend-ai",
+			},
+		},
+	})
+	if !strings.Contains(line, "[Active embedded view (untrusted page metadata):") || !strings.Contains(line, "plugin=big-boi") || !strings.Contains(line, "view=resume") || !strings.Contains(line, "entity_id=backend-ai") {
+		t.Fatalf("expected active embedded view line in turn context, got %q", line)
+	}
+}
