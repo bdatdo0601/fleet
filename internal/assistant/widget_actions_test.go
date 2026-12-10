@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -369,14 +370,16 @@ func TestWidgetActionReplySupersedesAndTopicResolves(t *testing.T) {
 func TestWidgetActionTTLSweepAndOverdueClick(t *testing.T) {
 	t.Parallel()
 	baseNow := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
-	curNow := baseNow
+	var curNowNano atomic.Int64
+	curNowNano.Store(baseNow.UnixNano())
+	getNow := func() time.Time { return time.Unix(0, curNowNano.Load()).UTC() }
 
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}, disc)
-	eng.nowFn = func() time.Time { return curNow }
+	eng.SetNowFunc(getNow)
 	eng.Start(t.Context())
 	defer eng.Stop()
 	select {
@@ -412,8 +415,9 @@ func TestWidgetActionTTLSweepAndOverdueClick(t *testing.T) {
 	_ = eng.finishTurnSuccess(t.Context(), cfg, *ch, "m", "Keep me", StreamUsage{}, []WidgetPayload{noTTLWidget}, turnOptions{TopicID: topKeep.ID})
 
 	// Advance past 10m TTL and run sweep.
-	curNow = baseNow.Add(12 * time.Minute)
-	swept := eng.SweepExpiredWidgetActions(t.Context(), curNow)
+	nextNow := baseNow.Add(12 * time.Minute)
+	curNowNano.Store(nextNow.UnixNano())
+	swept := eng.SweepExpiredWidgetActions(t.Context(), nextNow)
 	if swept != 1 {
 		t.Fatalf("expected 1 swept message, got %d", swept)
 	}
@@ -443,12 +447,12 @@ func TestWidgetActionTTLSweepAndOverdueClick(t *testing.T) {
 		Kind: "choices",
 		Data: map[string]any{"choices": []any{map[string]any{"label": "Late", "value": "late"}}},
 	}
-	applyWidgetActionTTLArg(&overdueWidget, map[string]any{"ttl_minutes": 5}, curNow)
+	applyWidgetActionTTLArg(&overdueWidget, map[string]any{"ttl_minutes": 5}, getNow())
 	_ = eng.finishTurnSuccess(t.Context(), cfg, *ch, "m", "Click late", StreamUsage{}, []WidgetPayload{overdueWidget}, turnOptions{TopicID: topClick.ID})
 	lateMsgs, _ := eng.store.ListMessagesByTopic("general", topClick.ID, 10)
 	lateMsgID := lateMsgs[0].ID
 
-	curNow = curNow.Add(6 * time.Minute)
+	curNowNano.Store(getNow().Add(6 * time.Minute).UnixNano())
 	_, _, err := eng.EnqueueUserMessageWithTopic("general", "late", UserMessageOptions{
 		Source: "web",
 		WidgetAction: &WidgetActionSelection{

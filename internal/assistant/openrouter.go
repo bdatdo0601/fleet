@@ -598,8 +598,31 @@ func sortedToolCalls(tcMap map[int]*ToolCall) []ToolCall {
 	return out
 }
 
+const (
+	minCompleteTextMaxTokens      = 256
+	maxCompleteTextLengthRetryCap = 2048
+)
+
+type emptyContentError struct {
+	model            string
+	finishReason     string
+	hasReasoning     bool
+	completionTokens int
+	reasoningTokens  int
+}
+
+func (e *emptyContentError) Error() string {
+	return fmt.Sprintf(
+		"LLM %s returned empty content (finish_reason=%q, reasoning_present=%v, reasoning_tokens=%d, completion_tokens=%d)",
+		e.model, e.finishReason, e.hasReasoning, e.reasoningTokens, e.completionTokens,
+	)
+}
+
 // CompleteText performs a non-streaming completion for Observer, Reflector, or connectivity checks.
 func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	if maxTokens > 0 && maxTokens < minCompleteTextMaxTokens {
+		maxTokens = minCompleteTextMaxTokens
+	}
 	baseURL, apiKey, effModel, isLocal, err := resolveLLMTarget(cfg, model)
 	if err != nil {
 		return "", err
@@ -620,6 +643,18 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 	if err != nil && httpStatus == http.StatusBadRequest && payload["reasoning"] != nil && strings.Contains(strings.ToLower(rawErrBody), "reasoning") {
 		retryPayload := maps.Clone(payload)
 		delete(retryPayload, "reasoning")
+		payload = retryPayload
+		retryCtx := ctx
+		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+			meta.IsFallback = true
+			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+		}
+		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload)
+	}
+	var emptyErr *emptyContentError
+	if err != nil && errors.As(err, &emptyErr) && emptyErr.finishReason == "length" && maxTokens > 0 && maxTokens < maxCompleteTextLengthRetryCap && ctx.Err() == nil {
+		retryPayload := maps.Clone(payload)
+		retryPayload["max_tokens"] = min(max(maxTokens*2, 1024), maxCompleteTextLengthRetryCap)
 		retryCtx := ctx
 		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
 			meta.IsFallback = true
@@ -735,7 +770,13 @@ func parseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry
 		hasNonEmptyReasoningDetails(choice.Message.ReasoningDetails) ||
 		rec.ReasoningTokens > 0
 	if strings.TrimSpace(choice.Message.Content) == "" && (choice.FinishReason != "" || hasReasoning) {
-		return "", fmt.Errorf("LLM %s returned empty content (finish_reason=%q, reasoning_present=%v, reasoning_tokens=%d, completion_tokens=%d)", effModel, choice.FinishReason, hasReasoning, rec.ReasoningTokens, rec.CompletionTokens)
+		return "", &emptyContentError{
+			model:            effModel,
+			finishReason:     choice.FinishReason,
+			hasReasoning:     hasReasoning,
+			completionTokens: rec.CompletionTokens,
+			reasoningTokens:  rec.ReasoningTokens,
+		}
 	}
 	return choice.Message.Content, nil
 }

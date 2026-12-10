@@ -295,6 +295,7 @@ type Engine struct {
 	archiveRun                  bool
 	titleMu                     sync.Mutex
 	titleRefining               map[string]bool
+	titleRefineErrAt            map[string]time.Time
 	geoMu                       sync.Mutex
 	geoCache                    map[string]geoCacheEntry
 	runMu                       sync.Mutex
@@ -1506,8 +1507,13 @@ func (e *Engine) RevokeTopicFrontierGrant(channelID, topicID string) error {
 }
 
 func (e *Engine) nowUTC() time.Time {
-	if e != nil && e.nowFn != nil {
-		return e.nowFn().UTC()
+	if e != nil {
+		e.cfgMu.RLock()
+		fn := e.nowFn
+		e.cfgMu.RUnlock()
+		if fn != nil {
+			return fn().UTC()
+		}
 	}
 	return time.Now().UTC()
 }
