@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -258,6 +259,16 @@ func flattenPromptParts(msgs []ChatMessage) []ChatMessage {
 	return out
 }
 
+func isDefaultOnReasoningModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(low, "meta/muse-")
+}
+
+func hasNonEmptyReasoningDetails(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) && !bytes.Equal(trimmed, []byte("{}"))
+}
+
 func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMessage, tools []ToolSpec, stream bool, maxTokens int, isLocal bool) map[string]any {
 	sendMsgs := msgs
 	if isLocal {
@@ -300,6 +311,13 @@ func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		}
 		if len(prov) > 0 {
 			body["provider"] = prov
+		}
+		if !stream && isDefaultOnReasoningModel(model) {
+			effort := "low"
+			if maxTokens > 0 && maxTokens < 1024 {
+				effort = "minimal"
+			}
+			body["reasoning"] = map[string]any{"effort": effort}
 		}
 	}
 	return body
@@ -590,13 +608,28 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 		{Role: "user", Content: userPrompt},
 	}
 	payload := buildChatRequestBody(cfg, baseURL, effModel, msgs, nil, false, maxTokens, isLocal)
+	content, httpStatus, rawErrBody, err := c.completeTextOnce(ctx, baseURL, apiKey, effModel, isLocal, payload)
+	if err != nil && httpStatus == http.StatusBadRequest && payload["reasoning"] != nil && strings.Contains(strings.ToLower(rawErrBody), "reasoning") {
+		retryPayload := maps.Clone(payload)
+		delete(retryPayload, "reasoning")
+		retryCtx := ctx
+		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+			meta.IsFallback = true
+			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+		}
+		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload)
+	}
+	return content, err
+}
+
+func (c *openRouterClient) completeTextOnce(ctx context.Context, baseURL, apiKey, effModel string, isLocal bool, payload map[string]any) (string, int, string, error) {
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", 0, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(rawBody))
 	if err != nil {
-		return "", err
+		return "", 0, "", err
 	}
 	applyOpenRouterHeaders(req, apiKey, isLocal)
 	httpCli := c.streamHTTP
@@ -611,7 +644,7 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
 		rec.ErrorText = err.Error()
 		c.emitCall(rec)
-		return "", err
+		return "", 0, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rec.HTTPStatus = resp.StatusCode
@@ -622,15 +655,16 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
 		rec.ErrorText = err.Error()
 		c.emitCall(rec)
-		return "", err
+		return "", resp.StatusCode, "", err
 	}
 	if resp.StatusCode >= 400 {
-		callErr := fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		rawErr := strings.TrimSpace(string(respBytes))
+		callErr := fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, rawErr)
 		rec.DurationMS = time.Since(started).Milliseconds()
 		rec.Status = "error"
 		rec.ErrorText = callErr.Error()
 		c.emitCall(rec)
-		return "", callErr
+		return "", resp.StatusCode, rawErr, callErr
 	}
 	rec.DurationMS = time.Since(started).Milliseconds()
 	content, err := parseCompleteTextResponse(respBytes, effModel, &rec)
@@ -638,10 +672,10 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 		rec.Status = "error"
 		rec.ErrorText = err.Error()
 		c.emitCall(rec)
-		return "", err
+		return "", resp.StatusCode, "", err
 	}
 	c.emitCall(rec)
-	return content, nil
+	return content, resp.StatusCode, "", nil
 }
 
 func parseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry.InferenceCall) (string, error) {
@@ -650,9 +684,10 @@ func parseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry
 		Choices  []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content          string `json:"content"`
-				Reasoning        string `json:"reasoning"`
-				ReasoningContent string `json:"reasoning_content"`
+				Content          string          `json:"content"`
+				Reasoning        string          `json:"reasoning"`
+				ReasoningContent string          `json:"reasoning_content"`
+				ReasoningDetails json.RawMessage `json:"reasoning_details"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *struct {
@@ -687,9 +722,12 @@ func parseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry
 	}
 	choice := parsed.Choices[0]
 	rec.FinishReason = choice.FinishReason
-	if strings.TrimSpace(choice.Message.Content) == "" && (choice.FinishReason != "" || choice.Message.Reasoning != "" || choice.Message.ReasoningContent != "") {
-		hasReasoning := strings.TrimSpace(choice.Message.Reasoning) != "" || strings.TrimSpace(choice.Message.ReasoningContent) != ""
-		return "", fmt.Errorf("LLM %s returned empty content (finish_reason=%q, reasoning_present=%v)", effModel, choice.FinishReason, hasReasoning)
+	hasReasoning := strings.TrimSpace(choice.Message.Reasoning) != "" ||
+		strings.TrimSpace(choice.Message.ReasoningContent) != "" ||
+		hasNonEmptyReasoningDetails(choice.Message.ReasoningDetails) ||
+		rec.ReasoningTokens > 0
+	if strings.TrimSpace(choice.Message.Content) == "" && (choice.FinishReason != "" || hasReasoning) {
+		return "", fmt.Errorf("LLM %s returned empty content (finish_reason=%q, reasoning_present=%v, reasoning_tokens=%d, completion_tokens=%d)", effModel, choice.FinishReason, hasReasoning, rec.ReasoningTokens, rec.CompletionTokens)
 	}
 	return choice.Message.Content, nil
 }
