@@ -1,11 +1,16 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,9 +20,11 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
+	"github.com/bdatdo0601/fleet/internal/server"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -39,13 +46,15 @@ func (k kvSetFlag) Set(raw string) error {
 func pluginUsageText() string {
 	return `usage: fleet plugin <subcommand> [options]
 
+Manage fleet-wide plugins on the lighthouse over the mesh API (use --state-dir for local/offline mode).
+
 Subcommands:
   install [--state-dir DIR] [--setup] [--setup-aws] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
   setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--set k=v] <name|github:...|pocket-id>
   update  [--state-dir DIR] [name]
   run     [--state-dir DIR] <name>
   list    [--state-dir DIR] [--json]
-  doctor  [--state-dir DIR] [name]
+  doctor  [--state-dir DIR] [--json] [name]
   remove  [--state-dir DIR] <name>
 
 Built-in plugins:
@@ -97,6 +106,9 @@ func cmdPlugin(args []string, cio *IO) error {
 
 func installOrRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
 	if runtime.GOOS != "darwin" || system.IsRoot() {
+		return nil
+	}
+	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
 		return nil
 	}
 	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
@@ -154,8 +166,23 @@ func cmdPluginInstall(args []string, cio *IO) error {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return errors.New("usage: fleet plugin install [options] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>")
 	}
-	sd := resolvePluginStateDir(*stateDir)
 	target := strings.TrimSpace(pos[0])
+	if strings.TrimSpace(*stateDir) == "" {
+		return cmdPluginInstallRemote(
+			target,
+			*domainFlag,
+			*appURLFlag,
+			*vault,
+			*item,
+			*doSetup,
+			*setupAWS,
+			*noService,
+			!*nonInteractive,
+			overrides,
+			cio,
+		)
+	}
+	sd := resolvePluginStateDir(*stateDir)
 
 	var inst plugins.InstalledPlugin
 	var relState plugins.ReleaseState
@@ -193,6 +220,62 @@ func cmdPluginInstall(args []string, cio *IO) error {
 		if err := installOrRestartPluginAgent(sd, inst); err != nil {
 			return fmt.Errorf("install LaunchAgent: %w", err)
 		}
+	}
+	return nil
+}
+
+func cmdPluginInstallRemote(
+	target, domain, appURL, vault, item string,
+	doSetup, setupAWS, noService, interactive bool,
+	overrides map[string]string,
+	cio *IO,
+) error {
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	deferService := noService || doSetup || setupAWS
+	var resp struct {
+		Plugin  plugins.InstalledPlugin `json:"plugin"`
+		Release plugins.ReleaseState    `json:"release"`
+	}
+
+	_, _, isBuiltin := plugins.ParseBuiltinRef(target)
+	_, _, isGH := plugins.ParseSourceRef(target)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	if isBuiltin || isGH {
+		err = client.CallContext(ctx, api, http.MethodPost, "/v1/plugins/install", map[string]any{
+			"target":     target,
+			"domain":     strings.TrimSpace(domain),
+			"app_url":    appURL,
+			"no_service": deferService,
+		}, 3*time.Minute, nil, &resp)
+	} else {
+		bundle, _, bErr := plugins.PackLocalBundle(target)
+		if bErr != nil {
+			return bErr
+		}
+		path := "/v1/plugins/install"
+		if deferService {
+			path += "?no_service=1"
+		}
+		err = client.CallRawContext(ctx, api, http.MethodPost, path, "application/gzip", bytes.NewReader(bundle), 3*time.Minute, nil, &resp)
+	}
+	if err != nil {
+		return err
+	}
+
+	printPluginInstallSummary(cio, resp.Plugin, resp.Release)
+	if resp.Plugin.Manifest.Name == plugins.PocketIDPluginName && resp.Plugin.Manifest.Service != nil {
+		if resolvedAppURL := resp.Plugin.Manifest.Service.Env["APP_URL"]; strings.HasPrefix(resolvedAppURL, "https://") {
+			cio.printf("  setup URL:      %s/setup\n", resolvedAppURL)
+		}
+	}
+
+	if doSetup || setupAWS {
+		return runRemotePluginSetup(api, resp.Plugin.Manifest.Name, vault, item, setupAWS, false, interactive, !noService, overrides, cio)
 	}
 	return nil
 }
@@ -247,8 +330,15 @@ func cmdPluginSetup(args []string, cio *IO) error {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return errors.New("usage: fleet plugin setup [options] <name|github:owner/repo[@tag]>")
 	}
-	sd := resolvePluginStateDir(*stateDir)
 	target := strings.TrimSpace(pos[0])
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		return runRemotePluginSetup(api, target, *vault, *item, *setupAWS, *forceRotate, !*nonInteractive, false, overrides, cio)
+	}
+	sd := resolvePluginStateDir(*stateDir)
 	var inst plugins.InstalledPlugin
 	if _, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
 		if existing, lErr := plugins.LoadOne(sd, plugins.PocketIDPluginName); lErr == nil {
@@ -273,6 +363,59 @@ func cmdPluginSetup(args []string, cio *IO) error {
 	return runPluginOnboard(sd, inst, *vault, *item, *setupAWS, *forceRotate, !*nonInteractive, overrides, cio)
 }
 
+func runRemotePluginSetup(
+	api, target, vault, item string,
+	setupAWS, forceRotate, interactive, startService bool,
+	overrides map[string]string,
+	cio *IO,
+) error {
+	merged := make(map[string]string, len(overrides))
+	maps.Copy(merged, overrides)
+
+	callSetup := func() (plugins.OnboardSummary, error) {
+		var resp struct {
+			Summary plugins.OnboardSummary `json:"summary"`
+		}
+		err := client.Call(api, http.MethodPost, "/v1/plugins/setup", map[string]any{
+			"target":        target,
+			"vault":         vault,
+			"item":          item,
+			"setup_aws":     setupAWS,
+			"force_rotate":  forceRotate,
+			"overrides":     merged,
+			"start_service": startService,
+		}, 3*time.Minute, nil, &resp)
+		return resp.Summary, err
+	}
+
+	sum, err := callSetup()
+	if err != nil {
+		if apiErr, ok := errors.AsType[*client.APIError](err); ok && apiErr.StatusCode == http.StatusUnprocessableEntity && interactive && cio.Stdin != nil {
+			var missing struct {
+				MissingFields []plugins.SecretFieldSpec `json:"missing_fields"`
+			}
+			if json.Unmarshal(apiErr.RawBody, &missing) == nil && len(missing.MissingFields) > 0 {
+				prompted, pErr := plugins.PromptMissingFields(missing.MissingFields, cio.Stdin, cio.Stdout)
+				if pErr != nil {
+					return pErr
+				}
+				for k, v := range prompted {
+					if strings.TrimSpace(v) != "" {
+						merged[k] = v
+					}
+				}
+				sum, err = callSetup()
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	cio.info(fmt.Sprintf("onboarded op://%s/%s (written=%d preserved=%d generated=%d aws=%d)",
+		sum.Vault, sum.Item, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
+	return nil
+}
+
 func cmdPluginUpdate(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("plugin update", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
@@ -282,6 +425,33 @@ func cmdPluginUpdate(args []string, cio *IO) error {
 	}
 	if len(pos) > 1 {
 		return errors.New("usage: fleet plugin update [--state-dir DIR] [name]")
+	}
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		name := ""
+		if len(pos) == 1 {
+			name = strings.TrimSpace(pos[0])
+		}
+		var resp struct {
+			Results []server.PluginUpdateEntry `json:"results"`
+		}
+		if cErr := client.Call(api, http.MethodPost, "/v1/plugins/update", map[string]string{"name": name}, 3*time.Minute, nil, &resp); cErr != nil {
+			return cErr
+		}
+		for _, r := range resp.Results {
+			if r.Error != "" {
+				return fmt.Errorf("update plugin %s: %s", r.Name, r.Error)
+			}
+			if r.Updated {
+				cio.info(fmt.Sprintf("updated plugin %s (%s -> %s)", r.Name, cmp.Or(r.OldTag, "local"), r.NewTag))
+			} else {
+				cio.printf("up to date: %s (%s)\n", r.Name, cmp.Or(r.NewTag, "unversioned"))
+			}
+		}
+		return nil
 	}
 	sd := resolvePluginStateDir(*stateDir)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -359,9 +529,27 @@ func cmdPluginList(args []string, cio *IO) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
-	list, err := plugins.LoadAll(resolvePluginStateDir(*stateDir))
-	if err != nil {
-		return err
+	var list []plugins.InstalledPlugin
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		var resp struct {
+			Plugins []plugins.InstalledPlugin `json:"plugins"`
+		}
+		if cErr := client.Call(api, http.MethodGet, "/v1/plugins", nil, 15*time.Second, nil, &resp); cErr != nil {
+			return cErr
+		}
+		list = resp.Plugins
+	} else {
+		list, err = plugins.LoadAll(resolvePluginStateDir(*stateDir))
+		if err != nil {
+			return err
+		}
+	}
+	if list == nil {
+		list = []plugins.InstalledPlugin{}
 	}
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, list)
@@ -386,46 +574,86 @@ func cmdPluginList(args []string, cio *IO) error {
 	return tw.Flush()
 }
 
-func cmdPluginDoctor(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("plugin doctor", flag.ContinueOnError)
-	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
-	pos, err := parseFlagsInterspersed(fs, args)
+func fetchRemotePluginDoctor(target string) ([]server.PluginDoctorEntry, error) {
+	api, err := client.ResolveAPI("")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(pos) > 1 {
-		return errors.New("usage: fleet plugin doctor [--state-dir DIR] [name]")
+	path := "/v1/plugins/doctor"
+	if target != "" {
+		path += "?name=" + url.QueryEscape(target)
 	}
-	list, err := plugins.LoadAll(resolvePluginStateDir(*stateDir))
+	var resp struct {
+		Healthy bool                       `json:"healthy"`
+		Plugins []server.PluginDoctorEntry `json:"plugins"`
+	}
+	if err := client.Call(api, http.MethodGet, path, nil, 30*time.Second, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Plugins, nil
+}
+
+func runLocalPluginDoctor(stateDir, target string) ([]server.PluginDoctorEntry, error) {
+	list, err := plugins.LoadAll(resolvePluginStateDir(stateDir))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(pos) == 1 {
-		target := strings.ToLower(strings.TrimSpace(pos[0]))
+	if target != "" {
+		clean := strings.ToLower(target)
 		var filtered []plugins.InstalledPlugin
 		for _, p := range list {
-			if p.Manifest.Name == target {
+			if p.Manifest.Name == clean {
 				filtered = append(filtered, p)
 			}
 		}
 		if len(filtered) == 0 {
-			return fmt.Errorf("plugin %q is not installed", target)
+			return nil, fmt.Errorf("plugin %q is not installed", clean)
 		}
 		list = filtered
 	}
-	if len(list) == 0 {
-		cio.printf("no plugins installed\n")
-		return nil
-	}
-	unhealthy := 0
+	entries := make([]server.PluginDoctorEntry, 0, len(list))
 	for _, p := range list {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		st := plugins.CheckHealth(ctx, p, nil)
 		cancel()
 		relSt, _ := plugins.LoadReleaseState(p.Dir)
+		entries = append(entries, server.PluginDoctorEntry{
+			Name:       st.Name,
+			Subdomain:  st.Subdomain,
+			HealthURL:  st.HealthURL,
+			StatusCode: st.StatusCode,
+			Healthy:    st.Healthy,
+			Error:      st.Error,
+			ReleaseTag: relSt.Tag,
+		})
+	}
+	return entries, nil
+}
+
+func printPluginDoctorEntries(cio *IO, entries []server.PluginDoctorEntry, jsonOut bool) error {
+	if jsonOut {
+		if entries == nil {
+			entries = []server.PluginDoctorEntry{}
+		}
+		if err := writeJSONOut(cio.Stdout, entries); err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.Healthy {
+				return errors.New("plugin health check(s) failed")
+			}
+		}
+		return nil
+	}
+	if len(entries) == 0 {
+		cio.printf("no plugins installed\n")
+		return nil
+	}
+	unhealthy := 0
+	for _, st := range entries {
 		tagNote := ""
-		if relSt.Tag != "" {
-			tagNote = ", release=" + relSt.Tag
+		if st.ReleaseTag != "" {
+			tagNote = ", release=" + st.ReleaseTag
 		}
 		if st.Healthy {
 			cio.printf("OK   %s (%s%s)\n", st.Name, cmp.Or(st.HealthURL, "no service endpoint"), tagNote)
@@ -440,6 +668,33 @@ func cmdPluginDoctor(args []string, cio *IO) error {
 	return nil
 }
 
+func cmdPluginDoctor(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("plugin doctor", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return errors.New("usage: fleet plugin doctor [--state-dir DIR] [--json] [name]")
+	}
+	target := ""
+	if len(pos) == 1 {
+		target = strings.TrimSpace(pos[0])
+	}
+	var entries []server.PluginDoctorEntry
+	if strings.TrimSpace(*stateDir) == "" {
+		entries, err = fetchRemotePluginDoctor(target)
+	} else {
+		entries, err = runLocalPluginDoctor(*stateDir, target)
+	}
+	if err != nil {
+		return err
+	}
+	return printPluginDoctorEntries(cio, entries, *jsonOut)
+}
+
 func cmdPluginRemove(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("plugin remove", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
@@ -450,9 +705,20 @@ func cmdPluginRemove(args []string, cio *IO) error {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return errors.New("usage: fleet plugin remove [--state-dir DIR] <name>")
 	}
-	sd := resolvePluginStateDir(*stateDir)
 	name := strings.ToLower(strings.TrimSpace(pos[0]))
-	if runtime.GOOS == "darwin" && !system.IsRoot() {
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		if cErr := client.Call(api, http.MethodDelete, "/v1/plugins/"+url.PathEscape(name), nil, 30*time.Second, nil, nil); cErr != nil {
+			return cErr
+		}
+		cio.info(fmt.Sprintf("removed plugin %s", name))
+		return nil
+	}
+	sd := resolvePluginStateDir(*stateDir)
+	if runtime.GOOS == "darwin" && !system.IsRoot() && filepath.Clean(sd) == filepath.Clean(paths.StateDir()) {
 		_ = system.UninstallUserAgent(paths.PluginLabelFor(name))
 	}
 	if err := plugins.Remove(sd, name); err != nil {

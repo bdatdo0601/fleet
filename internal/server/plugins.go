@@ -1,0 +1,468 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
+	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/system"
+)
+
+const maxPluginBundleBytes = 128 << 20 // 128 MiB
+
+var (
+	pluginInstallAgentFn   = defaultServerInstallPluginAgent
+	pluginUninstallAgentFn = defaultServerUninstallPluginAgent
+	pluginOnboardRunner    plugins.CmdRunner
+	pluginReleaseFetcher   *plugins.ReleaseFetcher
+)
+
+// PluginDoctorEntry describes the health check result for one plugin on the lighthouse.
+type PluginDoctorEntry struct {
+	Name       string `json:"name"`
+	Subdomain  string `json:"subdomain,omitempty"`
+	HealthURL  string `json:"health_url,omitempty"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Healthy    bool   `json:"healthy"`
+	Error      string `json:"error,omitempty"`
+	ReleaseTag string `json:"release_tag,omitempty"`
+}
+
+// PluginUpdateEntry describes the update outcome for one plugin on the lighthouse.
+type PluginUpdateEntry struct {
+	Name    string                   `json:"name"`
+	OldTag  string                   `json:"old_tag,omitempty"`
+	NewTag  string                   `json:"new_tag,omitempty"`
+	Updated bool                     `json:"updated"`
+	Plugin  *plugins.InstalledPlugin `json:"plugin,omitempty"`
+	Error   string                   `json:"error,omitempty"`
+}
+
+type pluginManager struct {
+	fleet    *core.Fleet
+	storeMgr *pluginStoreManager
+	opsMu    sync.Mutex
+}
+
+func defaultServerInstallPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if runtime.GOOS != "darwin" || system.IsRoot() {
+		return nil
+	}
+	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
+		return nil
+	}
+	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+		return nil
+	}
+	binPath := paths.InstalledBinaryPath()
+	if _, err := os.Stat(binPath); err != nil {
+		if exe, eErr := os.Executable(); eErr == nil {
+			binPath = exe
+		}
+	}
+	return system.InstallUserAgent(system.AgentOpts{
+		Label:     paths.PluginLabelFor(inst.Manifest.Name),
+		Args:      []string{binPath, "plugin", "run", "--state-dir", stateDir, inst.Manifest.Name},
+		LogPath:   paths.PluginLogPath(stateDir, inst.Manifest.Name),
+		WorkDir:   inst.Dir,
+		KeepAlive: true,
+	})
+}
+
+func defaultServerUninstallPluginAgent(stateDir, name string) error {
+	if runtime.GOOS != "darwin" || system.IsRoot() {
+		return nil
+	}
+	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
+		return nil
+	}
+	return system.UninstallUserAgent(paths.PluginLabelFor(name))
+}
+
+func mapPluginErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*core.FleetError](err); ok {
+		return err
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "is not installed"):
+		return &core.FleetError{Msg: msg, Status: http.StatusNotFound}
+	case strings.Contains(msg, "already claimed"):
+		return &core.FleetError{Msg: msg, Status: http.StatusConflict}
+	case strings.Contains(msg, "invalid "),
+		strings.Contains(msg, "is required"),
+		strings.Contains(msg, "missing "),
+		strings.Contains(msg, "escapes"),
+		strings.Contains(msg, "unsupported"),
+		strings.Contains(msg, "exceeds"),
+		strings.Contains(msg, "parse plugin manifest"),
+		strings.Contains(msg, "must target loopback"),
+		strings.Contains(msg, "is reserved"),
+		strings.Contains(msg, "does not declare"):
+		return &core.FleetError{Msg: msg, Status: http.StatusBadRequest}
+	default:
+		return err
+	}
+}
+
+func detectFleetDomain(fleet *core.Fleet) string {
+	if envDom := strings.TrimSpace(os.Getenv("FLEET_DOMAIN")); envDom != "" {
+		return envDom
+	}
+	if fleet != nil {
+		if cfg, err := fleet.TLSConfig(); err == nil && cfg != nil && strings.TrimSpace(cfg.Domain) != "" {
+			return strings.TrimSpace(cfg.Domain)
+		}
+	}
+	return ""
+}
+
+func registerPluginRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	storeMgr *pluginStoreManager,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mgr := &pluginManager{
+		fleet:    fleet,
+		storeMgr: storeMgr,
+	}
+	mux.HandleFunc("GET /v1/plugins", route(false, mgr.handleList))
+	mux.HandleFunc("GET /v1/plugins/doctor", route(false, mgr.handleDoctor))
+	mux.HandleFunc("GET /v1/plugins/{name}", route(false, mgr.handleGet))
+	mux.HandleFunc("POST /v1/plugins/install", route(true, mgr.handleInstall))
+	mux.HandleFunc("POST /v1/plugins/setup", route(true, mgr.handleSetup))
+	mux.HandleFunc("POST /v1/plugins/update", route(true, mgr.handleUpdate))
+	mux.HandleFunc("DELETE /v1/plugins/{name}", route(true, mgr.handleRemove))
+}
+
+func (m *pluginManager) handleList(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+	list, err := plugins.LoadAll(m.fleet.Root)
+	if err != nil {
+		return err
+	}
+	if list == nil {
+		list = []plugins.InstalledPlugin{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugins": list})
+	return nil
+}
+
+func (m *pluginManager) handleGet(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	inst, err := plugins.LoadOne(m.fleet.Root, r.PathValue("name"))
+	if err != nil {
+		return mapPluginErr(err)
+	}
+	relState, _ := plugins.LoadReleaseState(inst.Dir)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugin":  inst,
+		"release": relState,
+	})
+	return nil
+}
+
+func (m *pluginManager) handleDoctor(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	var list []plugins.InstalledPlugin
+	if name != "" {
+		inst, err := plugins.LoadOne(m.fleet.Root, name)
+		if err != nil {
+			return mapPluginErr(err)
+		}
+		list = []plugins.InstalledPlugin{inst}
+	} else {
+		var err error
+		list, err = plugins.LoadAll(m.fleet.Root)
+		if err != nil {
+			return err
+		}
+	}
+
+	entries := make([]PluginDoctorEntry, 0, len(list))
+	allHealthy := true
+	for _, p := range list {
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		st := plugins.CheckHealth(ctx, p, nil)
+		cancel()
+		relSt, _ := plugins.LoadReleaseState(p.Dir)
+		if !st.Healthy {
+			allHealthy = false
+		}
+		entries = append(entries, PluginDoctorEntry{
+			Name:       st.Name,
+			Subdomain:  st.Subdomain,
+			HealthURL:  st.HealthURL,
+			StatusCode: st.StatusCode,
+			Healthy:    st.Healthy,
+			Error:      st.Error,
+			ReleaseTag: relSt.Tag,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"healthy": allHealthy,
+		"plugins": entries,
+	})
+	return nil
+}
+
+func (m *pluginManager) handleInstall(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
+	mediaType := ""
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return &core.FleetError{Msg: "invalid Content-Type header", Status: http.StatusBadRequest}
+		}
+		mediaType = strings.ToLower(mt)
+	}
+
+	var inst plugins.InstalledPlugin
+	var relState plugins.ReleaseState
+	var noService bool
+
+	if mediaType == "application/gzip" || mediaType == "application/x-gzip" {
+		qNoSvc := strings.TrimSpace(r.URL.Query().Get("no_service"))
+		noService = qNoSvc == "1" || strings.EqualFold(qNoSvc, "true")
+		if r.ContentLength > maxPluginBundleBytes {
+			return &core.FleetError{Msg: "plugin bundle too large", Status: http.StatusRequestEntityTooLarge}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxPluginBundleBytes)
+		var err error
+		inst, err = plugins.InstallFromBundle(m.fleet.Root, r.Body)
+		if err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				return &core.FleetError{Msg: "plugin bundle too large", Status: http.StatusRequestEntityTooLarge}
+			}
+			return mapPluginErr(err)
+		}
+	} else {
+		var req struct {
+			Target    string `json:"target"`
+			Domain    string `json:"domain"`
+			AppURL    string `json:"app_url"`
+			NoService bool   `json:"no_service"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		noService = req.NoService
+		target := strings.TrimSpace(req.Target)
+		if target == "" {
+			return &core.FleetError{Msg: "target is required", Status: http.StatusBadRequest}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		var err error
+		switch bName, bTag, isBuiltin := plugins.ParseBuiltinRef(target); {
+		case isBuiltin:
+			inst, relState, err = plugins.InstallBuiltin(ctx, m.fleet.Root, bName, bTag, plugins.BuiltinInstallOpts{
+				Domain:  cmp.Or(strings.TrimSpace(req.Domain), detectFleetDomain(m.fleet)),
+				AppURL:  req.AppURL,
+				Fetcher: pluginReleaseFetcher,
+			})
+		case func() bool { _, _, ok := plugins.ParseSourceRef(target); return ok }():
+			inst, relState, err = plugins.InstallFromRelease(ctx, m.fleet.Root, target, pluginReleaseFetcher)
+		default:
+			return &core.FleetError{
+				Msg:    "local filesystem paths cannot be installed by path over the API; upload a bundle or specify github:owner/repo or a built-in plugin",
+				Status: http.StatusBadRequest,
+			}
+		}
+		if err != nil {
+			return mapPluginErr(err)
+		}
+	}
+
+	if m.storeMgr != nil {
+		m.storeMgr.close(inst.Manifest.Name)
+	}
+	if !noService {
+		if err := pluginInstallAgentFn(m.fleet.Root, inst); err != nil {
+			return fmt.Errorf("install LaunchAgent: %w", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugin":  inst,
+		"release": relState,
+	})
+	return nil
+}
+
+func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
+	var req struct {
+		Target       string            `json:"target"`
+		Vault        string            `json:"vault"`
+		Item         string            `json:"item"`
+		SetupAWS     bool              `json:"setup_aws"`
+		ForceRotate  bool              `json:"force_rotate"`
+		Overrides    map[string]string `json:"overrides"`
+		StartService bool              `json:"start_service"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return err
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		return &core.FleetError{Msg: "target is required", Status: http.StatusBadRequest}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	var inst plugins.InstalledPlugin
+	if bName, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
+		if existing, lErr := plugins.LoadOne(m.fleet.Root, bName); lErr == nil {
+			inst = existing
+		} else {
+			inst = plugins.InstalledPlugin{Manifest: plugins.BuiltinPocketIDManifest("latest", "")}
+		}
+	} else if _, _, isGH := plugins.ParseSourceRef(target); isGH {
+		mf, mErr := plugins.FetchReleaseManifest(ctx, target, pluginReleaseFetcher)
+		if mErr != nil {
+			return mapPluginErr(mErr)
+		}
+		inst = plugins.InstalledPlugin{Manifest: mf}
+	} else {
+		var lErr error
+		inst, lErr = plugins.LoadOne(m.fleet.Root, target)
+		if lErr != nil {
+			return mapPluginErr(lErr)
+		}
+	}
+
+	sum, err := plugins.OnboardSecrets(ctx, m.fleet.Root, inst, plugins.OnboardOpts{
+		Vault:       req.Vault,
+		Item:        req.Item,
+		SetupAWS:    req.SetupAWS,
+		ForceRotate: req.ForceRotate,
+		Interactive: false,
+		Overrides:   req.Overrides,
+		Runner:      pluginOnboardRunner,
+	})
+	if err != nil {
+		if missingErr, ok := errors.AsType[*plugins.MissingRequiredFieldsError](err); ok {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error":          missingErr.Error(),
+				"missing_fields": missingErr.Fields,
+			})
+			return nil
+		}
+		return mapPluginErr(err)
+	}
+
+	if inst.Dir != "" && (strings.TrimSpace(req.Vault) != "" || strings.TrimSpace(req.Item) != "") {
+		if uErr := plugins.UpdateManifestSecretsTarget(m.fleet.Root, inst.Manifest.Name, req.Vault, req.Item); uErr != nil {
+			return fmt.Errorf("persist secrets target override: %w", uErr)
+		}
+	}
+	if req.StartService && inst.Dir != "" {
+		if refreshed, rErr := plugins.LoadOne(m.fleet.Root, inst.Manifest.Name); rErr == nil {
+			inst = refreshed
+		}
+		if sErr := pluginInstallAgentFn(m.fleet.Root, inst); sErr != nil {
+			return fmt.Errorf("install LaunchAgent: %w", sErr)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"summary": sum})
+	return nil
+}
+
+func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	var results []plugins.UpdateResult
+	if name := strings.TrimSpace(req.Name); name != "" {
+		res, err := plugins.UpdatePlugin(ctx, m.fleet.Root, name, pluginReleaseFetcher)
+		if err != nil {
+			return mapPluginErr(err)
+		}
+		results = []plugins.UpdateResult{res}
+	} else {
+		var err error
+		results, err = plugins.UpdateAll(ctx, m.fleet.Root, pluginReleaseFetcher)
+		if err != nil {
+			return mapPluginErr(err)
+		}
+	}
+
+	entries := make([]PluginUpdateEntry, 0, len(results))
+	for _, res := range results {
+		entry := PluginUpdateEntry{
+			Name:    res.Name,
+			OldTag:  res.OldTag,
+			NewTag:  res.NewTag,
+			Updated: res.Updated,
+		}
+		if res.Err != nil {
+			entry.Error = res.Err.Error()
+		} else if res.Updated {
+			p := res.Plugin
+			entry.Plugin = &p
+			if m.storeMgr != nil {
+				m.storeMgr.close(res.Name)
+			}
+			if sErr := pluginInstallAgentFn(m.fleet.Root, res.Plugin); sErr != nil {
+				entry.Error = fmt.Sprintf("restart plugin %s service: %v", res.Name, sErr)
+			}
+		}
+		entries = append(entries, entry)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": entries})
+	return nil
+}
+
+func (m *pluginManager) handleRemove(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
+	inst, err := plugins.LoadOne(m.fleet.Root, r.PathValue("name"))
+	if err != nil {
+		return mapPluginErr(err)
+	}
+	if err := pluginUninstallAgentFn(m.fleet.Root, inst.Manifest.Name); err != nil {
+		return fmt.Errorf("uninstall LaunchAgent: %w", err)
+	}
+	if m.storeMgr != nil {
+		m.storeMgr.close(inst.Manifest.Name)
+	}
+	if err := plugins.Remove(m.fleet.Root, inst.Manifest.Name); err != nil {
+		return mapPluginErr(err)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"removed": true,
+		"name":    inst.Manifest.Name,
+	})
+	return nil
+}
