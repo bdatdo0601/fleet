@@ -708,8 +708,9 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 	for doneContent == "" {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" {
-				m, _ := ev.Data.(Message)
+			if ev.Type == "run.ended" {
+				d, _ := ev.Data.(map[string]any)
+				m, _ := d["message"].(Message)
 				if strings.Contains(m.Content, "Saved Projects/Plan.md") {
 					doneContent = m.Content
 				}
@@ -1684,12 +1685,14 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 		for {
 			select {
 			case ev := <-sub:
-				if ev.Type == "message_done" {
-					m, _ := ev.Data.(Message)
-					return m
+				if ev.Type == "run.ended" {
+					d, _ := ev.Data.(map[string]any)
+					if m, ok := d["message"].(Message); ok {
+						return m
+					}
 				}
 			case <-deadline:
-				t.Fatalf("timed out waiting for message_done")
+				t.Fatalf("timed out waiting for run.ended(message)")
 			}
 		}
 	}
@@ -2098,12 +2101,15 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 		for {
 			select {
 			case ev := <-sub:
-				if ev.Type == "message_done" {
-					m, _ := ev.Data.(Message)
-					return m
+				if ev.Type == "run.ended" {
+					if d, ok := ev.Data.(map[string]any); ok {
+						if m, ok := d["message"].(Message); ok {
+							return m
+						}
+					}
 				}
 			case <-dl:
-				t.Fatalf("timed out waiting for message_done")
+				t.Fatalf("timed out waiting for run.ended with message")
 			}
 		}
 	}
@@ -3572,21 +3578,22 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 	for gotDoneMsg == nil {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" && ev.ChannelID == "general" {
+			if ev.Type == "run.ended" && ev.ChannelID == "general" {
 				activeRunsAtDone = eng.ActiveRunsForChannel("general")
-				if m, ok := ev.Data.(Message); ok {
+				d, _ := ev.Data.(map[string]any)
+				if m, ok := d["message"].(Message); ok {
 					gotDoneMsg = &m
 				}
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for message_done while memoryMu was held")
+			t.Fatal("timed out waiting for run.ended while memoryMu was held")
 		}
 	}
 	if len(activeRunsAtDone) != 0 {
-		t.Fatalf("expected activeRuns to already be empty on message_done, got %+v", activeRunsAtDone)
+		t.Fatalf("expected activeRuns to already be empty on run.ended, got %+v", activeRunsAtDone)
 	}
 	if gotDoneMsg.Content != "Found it." {
-		t.Fatalf("unexpected message_done payload: %+v", gotDoneMsg)
+		t.Fatalf("unexpected run.ended payload: %+v", gotDoneMsg)
 	}
 	var foundStepsWidget bool
 	for _, w := range gotDoneMsg.Widgets {
@@ -3699,27 +3706,32 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 		select {
 		case ev := <-sub:
 			switch ev.Type {
-			case "delta":
-				gotDelta = true
-			case "message_done":
-				gotMsgDone = true
-			case "run_silent":
-				if ev.ChannelID == "general" && ev.TopicID == top.ID {
-					gotSilent = true
+			case "run.delta":
+				if m, _ := ev.Data.(map[string]any); m["kind"] == "text" {
+					gotDelta = true
+				}
+			case "run.ended":
+				if d, _ := ev.Data.(map[string]any); d != nil {
+					if _, hasMsg := d["message"]; hasMsg {
+						gotMsgDone = true
+					}
+					if d["status"] == "silent" && ev.ChannelID == "general" && ev.TopicID == top.ID {
+						gotSilent = true
+					}
 				}
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for run_silent event (gotDelta=%v gotMsgDone=%v)", gotDelta, gotMsgDone)
+			t.Fatalf("timed out waiting for run.ended(silent) event (gotDelta=%v gotMsgDone=%v)", gotDelta, gotMsgDone)
 		}
 	}
 	if gotDelta || gotMsgDone {
-		t.Fatalf("expected silent turn not to emit delta/message_done (gotDelta=%v gotMsgDone=%v)", gotDelta, gotMsgDone)
+		t.Fatalf("expected silent turn not to emit run.delta(text)/run.ended(message) (gotDelta=%v gotMsgDone=%v)", gotDelta, gotMsgDone)
 	}
 	if msgs, err := eng.Store().ListMessagesByTopic("general", top.ID, 20); err != nil || len(msgs) != 0 {
 		t.Fatalf("expected zero visible messages in #general after silent agent_watch, got %+v err=%v", msgs, err)
 	}
 	if runs := eng.ActiveRunsForChannel("general"); len(runs) != 0 {
-		t.Fatalf("expected active runs cleared after run_silent, got %+v", runs)
+		t.Fatalf("expected active runs cleared after silent run.ended, got %+v", runs)
 	}
 	promptSeen, _ := sawPrompt.Load().(string)
 	if !strings.Contains(promptSeen, "[agent_watch]") || !strings.Contains(promptSeen, "laptop:claude:abc1") {
@@ -4059,34 +4071,34 @@ func TestAgentTurnStreamsReasoningAndToolStepPreviews(t *testing.T) {
 				continue
 			}
 			switch ev.Type {
-			case "reasoning_delta":
-				sawReasonDelta = true
-			case "turn_round":
+			case "run.delta":
+				if m, ok := ev.Data.(map[string]any); ok && m["kind"] == "reasoning" {
+					sawReasonDelta = true
+				}
+			case "run.round":
 				if m, ok := ev.Data.(map[string]any); ok && m["note"] == "Checking lookup..." {
 					sawTurnRound = true
 				}
-			case "tool_start":
+			case "run.tool":
 				if m, ok := ev.Data.(map[string]any); ok {
 					ap, _ := m["args_preview"].(string)
-					if strings.Contains(ap, "Boston") && strings.Contains(ap, "[redacted]") && !strings.Contains(ap, "secret-val") {
+					if m["state"] == "start" && strings.Contains(ap, "Boston") && strings.Contains(ap, "[redacted]") && !strings.Contains(ap, "secret-val") {
 						sawToolStartPreview = true
 					}
-				}
-			case "tool_done":
-				if m, ok := ev.Data.(map[string]any); ok {
-					ap, _ := m["args_preview"].(string)
 					op, _ := m["output_preview"].(string)
-					if strings.Contains(ap, "Boston") && strings.Contains(op, "Boston Common") {
+					if m["state"] == "done" && strings.Contains(ap, "Boston") && strings.Contains(op, "Boston Common") {
 						sawToolDonePreview = true
 					}
 				}
-			case "message_done":
-				if m, ok := ev.Data.(Message); ok {
-					firstDone = &m
+			case "run.ended":
+				if d, ok := ev.Data.(map[string]any); ok {
+					if m, ok := d["message"].(Message); ok {
+						firstDone = &m
+					}
 				}
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for first turn message_done")
+			t.Fatalf("timed out waiting for first turn run.ended")
 		}
 	}
 	if !sawReasonDelta || !sawTurnRound || !sawToolStartPreview || !sawToolDonePreview {
@@ -4123,13 +4135,14 @@ func TestAgentTurnStreamsReasoningAndToolStepPreviews(t *testing.T) {
 	for secondDone == nil {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" && ev.ChannelID == "general" {
-				if m, ok := ev.Data.(Message); ok && m.ID != firstDone.ID {
+			if ev.Type == "run.ended" && ev.ChannelID == "general" {
+				d, _ := ev.Data.(map[string]any)
+				if m, ok := d["message"].(Message); ok && m.ID != firstDone.ID {
 					secondDone = &m
 				}
 			}
 		case <-deadline2:
-			t.Fatalf("timed out waiting for second turn message_done")
+			t.Fatalf("timed out waiting for second turn run.ended")
 		}
 	}
 	var foundReasoningWidget bool
@@ -4237,8 +4250,9 @@ func TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice(t *testing.T) {
 	for firstDone == nil {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" && ev.ChannelID == "general" {
-				if m, ok := ev.Data.(Message); ok {
+			if ev.Type == "run.ended" && ev.ChannelID == "general" {
+				d, _ := ev.Data.(map[string]any)
+				if m, ok := d["message"].(Message); ok {
 					firstDone = &m
 				}
 			}
@@ -4275,8 +4289,9 @@ func TestMaxToolRoundsLimitPersistsSummaryAndContinueChoice(t *testing.T) {
 	for secondDone == nil {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" && ev.ChannelID == "general" {
-				if m, ok := ev.Data.(Message); ok && m.ID != firstDone.ID {
+			if ev.Type == "run.ended" && ev.ChannelID == "general" {
+				d, _ := ev.Data.(map[string]any)
+				if m, ok := d["message"].(Message); ok && m.ID != firstDone.ID {
 					secondDone = &m
 				}
 			}

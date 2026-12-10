@@ -396,18 +396,26 @@ print("done-from-py")
 		t.Fatalf("expected both key_value and sandbox_run widgets, got %+v", widgets)
 	}
 
-	// Verify tool_start and tool_done SSE events were emitted for bridged calls with inner=true.
+	// Verify run.tool SSE events were emitted for bridged calls with inner=true.
 	startEv := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
-		return ev.Type == "tool_start"
+		if ev.Type != "run.tool" {
+			return false
+		}
+		m, _ := ev.Data.(map[string]any)
+		return m["state"] == "start"
 	})
 	if startData, _ := startEv.Data.(map[string]any); startData["inner"] != true {
-		t.Fatalf("expected bridged tool_start inner=true, got %+v", startEv.Data)
+		t.Fatalf("expected bridged run.tool(start) inner=true, got %+v", startEv.Data)
 	}
 	doneEv := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
-		return ev.Type == "tool_done"
+		if ev.Type != "run.tool" {
+			return false
+		}
+		m, _ := ev.Data.(map[string]any)
+		return m["state"] == "done"
 	})
 	if doneData, _ := doneEv.Data.(map[string]any); doneData["inner"] != true {
-		t.Fatalf("expected bridged tool_done inner=true, got %+v", doneEv.Data)
+		t.Fatalf("expected bridged run.tool(done) inner=true, got %+v", doneEv.Data)
 	}
 	for _, st := range steps {
 		if !st.Inner {
@@ -569,7 +577,11 @@ doc = vault.read(path="Projects/LiveApproved.md")
 			t.Fatalf("expected Approval payload, got %#v", ev.Data)
 		}
 		waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
-			return ev.Type == "code_approval_wait"
+			if ev.Type != "run.updated" {
+				return false
+			}
+			r, ok := ev.Data.(ActiveRun)
+			return ok && r.Phase == "approval" && r.ApprovalID == apr.ID
 		})
 
 		if _, err := eng.DecideApproval(apr.ID, true, "ok"); err != nil {
@@ -821,8 +833,13 @@ func TestCodeBridgeWaitForLiveApprovalAutoApprovePrecedence(t *testing.T) {
 	}
 	select {
 	case ev := <-sub:
-		if ev.Type == "approval" || ev.Type == "code_approval_wait" {
+		if ev.Type == "approval" {
 			t.Fatalf("unexpected HITL event emitted under auto-approve precedence: %+v", ev)
+		}
+		if ev.Type == "run.updated" {
+			if r, ok := ev.Data.(ActiveRun); ok && r.Phase == "approval" {
+				t.Fatalf("unexpected HITL approval run.updated emitted under auto-approve precedence: %+v", ev)
+			}
 		}
 	default:
 	}
@@ -907,21 +924,21 @@ func TestCodeBridgeAccountingSplitsTopLevelAndInnerCalls(t *testing.T) {
 	var seenInnerStart, seenInnerDone, seenOuterDone bool
 	for range 5 {
 		ev := waitForAssistantEvent(t, sub, 2*time.Second, func(ev StreamEvent) bool {
-			return ev.Type == "tool_start" || ev.Type == "tool_done"
+			return ev.Type == "run.tool"
 		})
 		data, _ := ev.Data.(map[string]any)
-		switch ev.Type {
-		case "tool_start":
+		switch data["state"] {
+		case "start":
 			if data["inner"] == true && data["tool_calls"] == 1 {
 				seenInnerStart = true
 			}
-		case "tool_done":
+		case "done":
 			if data["call_id"] == "call_code_exec" {
 				if _, hasInner := data["inner"]; hasInner {
-					t.Fatalf("expected outer code_exec tool_done not to set inner, got %+v", data)
+					t.Fatalf("expected outer code_exec run.tool(done) not to set inner, got %+v", data)
 				}
 				if data["tool_calls"] != 1 || data["inner_tool_calls"] != 2 {
-					t.Fatalf("expected outer tool_done tool_calls=1 inner_tool_calls=2, got %+v", data)
+					t.Fatalf("expected outer run.tool(done) tool_calls=1 inner_tool_calls=2, got %+v", data)
 				}
 				seenOuterDone = true
 			} else if data["inner"] == true && data["tool_calls"] == 1 {

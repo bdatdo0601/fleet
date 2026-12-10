@@ -572,6 +572,7 @@ func registerAssistantMessageRoutes(
 	mux.HandleFunc("GET /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
 		topicID := strings.TrimSpace(r.URL.Query().Get("topic_id"))
+		snapshotSeq := eng.CurrentEventSeq()
 		msgs, err := eng.Store().ListMessagesByTopic(ch, topicID, queryInt(r, "limit"))
 		if err != nil {
 			return err
@@ -580,6 +581,7 @@ func registerAssistantMessageRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{
 			"channel":      ch,
 			"topic_id":     topicID,
+			"snapshot_seq": snapshotSeq,
 			"messages":     msgs,
 			"topics":       topics,
 			"grant":        eng.ActiveTopicFrontierGrant(ch, topicID),
@@ -629,7 +631,11 @@ func registerAssistantMessageRoutes(
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"message": msg, "event": ev})
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"message":   msg,
+			"event":     ev,
+			"event_seq": eng.CurrentEventSeq(),
+		})
 		return nil
 	}))
 }
@@ -953,6 +959,7 @@ func serveAssistantSSE(
 	r *http.Request,
 	sub <-chan assistant.StreamEvent,
 	keepaliveInterval time.Duration,
+	startSeq uint64,
 ) error {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -964,7 +971,7 @@ func serveAssistantSSE(
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	if _, err := fmt.Fprintf(w, "event: ready\ndata: {}\n\n"); err != nil {
+	if _, err := fmt.Fprintf(w, "event: ready\ndata: {\"seq\":%d}\n\n", startSeq); err != nil {
 		return nil
 	}
 	flusher.Flush()
@@ -998,9 +1005,9 @@ func serveAssistantSSE(
 
 func handleAssistantSSE(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		sub := eng.Subscribe()
+		sub, startSeq := eng.SubscribeWithSeq()
 		defer eng.Unsubscribe(sub)
-		return serveAssistantSSE(w, r, sub, 25*time.Second)
+		return serveAssistantSSE(w, r, sub, 25*time.Second, startSeq)
 	}
 }
 

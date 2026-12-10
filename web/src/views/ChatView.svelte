@@ -102,8 +102,6 @@
     chatHelpers.buildMergedMessages(
       s.lastLoadedMsgs,
       s.optimisticMsgs,
-      maps.confirmedSentMsgs,
-      maps.confirmedChatMsgs,
       s.focusedTopicID
     )
   );
@@ -202,8 +200,7 @@
     onRefreshChannels: () => void maps.streamCtrl?.refreshChannelsNow(),
     onClearLocalChannelState: () => {
       s.optimisticMsgs = [];
-      maps.confirmedSentMsgs.clear();
-      maps.confirmedChatMsgs.clear();
+      maps.recentMessageUpserts.clear();
       maps.retryInfoByClientID.clear();
       maps.streamCtrl?.clearAllStreams();
     },
@@ -446,9 +443,9 @@
       onCallMCPTool={(meta, name, args) => callWidgetMCPToolAction(s.activeChannel, meta, name, args)}
       onDismissApproval={(id) => chatActions.dismissApprovalInState(s, maps, id, emitReceipts)}
       onApprovalDecided={loadChannelData}
-      onCancelStreamRun={(tid) => void maps.streamCtrl?.cancelStreamRun(tid)}
-      onToggleWorkOpen={(tid, isOpen) => maps.streamCtrl?.toggleWorkOpen(tid, isOpen)}
-      onToggleToolOpen={(tid, stepKey, isOpen) => maps.streamCtrl?.toggleToolOpen(tid, stepKey, isOpen)}
+      onCancelStreamRun={(runKey, tid) => void maps.streamCtrl?.cancelStreamRun(runKey, tid)}
+      onToggleWorkOpen={(runKey, isOpen) => maps.streamCtrl?.toggleWorkOpen(runKey, isOpen)}
+      onToggleToolOpen={(runKey, stepKey, isOpen) => maps.streamCtrl?.toggleToolOpen(runKey, stepKey, isOpen)}
     />
 
     <ChatComposer
@@ -459,7 +456,7 @@
       {hasActiveRun} cancellingRun={cancellingAny}
       onSend={(draft) => chatSend.sendChatDraft(draft)}
       onSendPrompt={(prompt) => chatSend.sendChatDraft(null, prompt)}
-      onCancelRun={() => maps.streamCtrl?.cancelStreamRun(s.focusedTopicID)}
+      onCancelRun={() => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID)}
       onBeforeOpenActionsMenu={() => { s.moreMenuOpen = false; }}
       onWorkspaceMutated={() => void chatActions.refreshWorkspaceCountAction(s, maps.routeAbort?.signal)}
       onFocusInput={() => routeCtrl.onFocusInput()}

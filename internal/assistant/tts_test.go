@@ -186,12 +186,13 @@ func TestSpeechVocabularyAddAndFinishTurnSplit(t *testing.T) {
 	}
 
 	ev := <-sub
-	for ev.Type != "message_done" {
+	for ev.Type != "run.ended" {
 		ev = <-sub
 	}
-	doneMsg := ev.Data.(Message)
+	endMap := ev.Data.(map[string]any)
+	doneMsg := endMap["message"].(Message)
 	if doneMsg.Content != "**Nodes:** all online" || doneMsg.SpokenText != "Ready." {
-		t.Fatalf("unexpected SSE message_done payload: %+v", doneMsg)
+		t.Fatalf("unexpected SSE run.ended payload: %+v", doneMsg)
 	}
 }
 

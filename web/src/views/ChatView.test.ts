@@ -164,7 +164,7 @@ describe('ChatView integration', () => {
       },
     ];
 
-    appStore.dispatchSSE('messages_updated', { channel_id: 'general' });
+    appStore.dispatchSSE('messages.invalidate', { channel_id: 'general' });
 
     await waitFor(() => {
       expect(screen.getAllByText('Deploy release v2')).toHaveLength(1);
@@ -319,10 +319,12 @@ describe('ChatView integration', () => {
       expect(messagesLoadCount).toBeGreaterThan(afterFirstCount);
     });
 
-    appStore.dispatchSSE('run_start', {
+    appStore.dispatchSSE('run.started', {
+      run_id: 'ev-1',
       channel_id: 'general',
       topic_id: '',
       data: {
+        run_id: 'ev-1',
         model: 'anthropic/claude-sonnet-5.5',
         phase: 'thinking',
         started_at: new Date().toISOString(),
@@ -332,10 +334,12 @@ describe('ChatView integration', () => {
     const thinkingHeadlines = await screen.findAllByText('Thinking (claude-sonnet-5.5)');
     expect(thinkingHeadlines.length).toBeGreaterThan(0);
 
-    appStore.dispatchSSE('tool_start', {
+    appStore.dispatchSSE('run.tool', {
+      run_id: 'ev-1',
       channel_id: 'general',
       topic_id: '',
       data: {
+        state: 'start',
         call_id: 'call-1',
         name: 'vault_search',
         summary: 'query="deploy"',
@@ -349,57 +353,49 @@ describe('ChatView integration', () => {
     expect(toolHeadlines.length).toBeGreaterThan(0);
     await screen.findByText('vault_search');
 
-    appStore.dispatchSSE('reasoning_delta', {
+    appStore.dispatchSSE('run.delta', {
+      run_id: 'ev-1',
       channel_id: 'general',
       topic_id: '',
-      data: {
-        delta: 'Checking deployment runbook first.',
-      },
+      data: { kind: 'reasoning', delta: 'Checking deployment runbook first.' },
     });
-
     await screen.findByText('Checking deployment runbook first.');
 
-    appStore.dispatchSSE('delta', {
+    appStore.dispatchSSE('run.delta', {
+      run_id: 'ev-1',
       channel_id: 'general',
       topic_id: '',
-      data: {
-        delta: 'Here is the deployment plan.',
-      },
+      data: { kind: 'text', delta: 'Here is the deployment plan.' },
     });
-
     await screen.findByText('Here is the deployment plan.');
 
-    streamMessages = [
-      {
-        id: 20,
-        role: 'assistant',
-        content: 'Final deployment plan ready.',
-        model: 'anthropic/claude-sonnet-5.5',
-        created_at: new Date().toISOString(),
-        widgets: [
-          {
-            kind: 'tool_steps',
-            data: {
-              steps: [
-                {
-                  call_id: 'call-1',
-                  name: 'vault_search',
-                  summary: 'query="deploy"',
-                  status: 'ok',
-                },
-              ],
-              tool_calls: 1,
-              reasoning: 'Checking deployment runbook first.',
-            },
+    const finalAssistantMsg = {
+      id: 20,
+      role: 'assistant',
+      content: 'Final deployment plan ready.',
+      model: 'anthropic/claude-sonnet-5.5',
+      created_at: new Date().toISOString(),
+      widgets: [
+        {
+          kind: 'tool_steps',
+          data: {
+            steps: [
+              { call_id: 'call-1', name: 'vault_search', summary: 'query="deploy"', status: 'ok' },
+            ],
+            tool_calls: 1,
+            reasoning: 'Checking deployment runbook first.',
           },
-        ],
-      },
-    ];
+        },
+      ],
+    };
 
-    appStore.dispatchSSE('message_done', {
+    streamMessages = [finalAssistantMsg];
+
+    appStore.dispatchSSE('run.ended', {
+      run_id: 'ev-1',
       channel_id: 'general',
       topic_id: '',
-      data: {},
+      data: { status: 'completed', message: finalAssistantMsg },
     });
 
     await screen.findByText('Final deployment plan ready.');
@@ -984,6 +980,7 @@ describe('ChatView integration', () => {
           detail: {
             type,
             payload: {
+              run_id: 'ev-scroll',
               channel_id: 'general',
               topic_id: 'top-scroll',
               data,
@@ -993,7 +990,7 @@ describe('ChatView integration', () => {
       );
     };
 
-    emitSSE('run_start', { model: 'google/gemini-4-neon' });
+    emitSSE('run.started', { run_id: 'ev-scroll', model: 'google/gemini-4-neon' });
     await waitFor(() => {
       expect(mockScrollTop).toBe(1600);
     });
@@ -1006,21 +1003,23 @@ describe('ChatView integration', () => {
     expect(mockScrollTop).toBe(600);
 
     mockScrollHeight = 1750;
-    emitSSE('tool_start', {
+    emitSSE('run.tool', {
+      state: 'start',
       step_id: 'call_1',
       name: 'shell_exec',
       args_summary: 'make test',
     });
     mockScrollHeight = 1850;
-    emitSSE('tool_done', {
+    emitSSE('run.tool', {
+      state: 'done',
       step_id: 'call_1',
       name: 'shell_exec',
       duration_ms: 140,
       tool_calls: 1,
     });
-    emitSSE('reasoning_delta', { delta: 'Checking build output' });
-    emitSSE('delta', { delta: 'Working on it' });
-    emitSSE('message_updated', { id: 501 });
+    emitSSE('run.delta', { kind: 'reasoning', delta: 'Checking build output' });
+    emitSSE('run.delta', { kind: 'text', delta: 'Working on it' });
+    emitSSE('message.updated', { id: 501 });
 
     await screen.findByText('Working on it');
     await tick();
@@ -1035,7 +1034,8 @@ describe('ChatView integration', () => {
     });
 
     mockScrollHeight = 2050;
-    emitSSE('tool_start', {
+    emitSSE('run.tool', {
+      state: 'start',
       step_id: 'call_2',
       name: 'read_file',
       args_summary: 'web/src/App.svelte',
@@ -1334,7 +1334,7 @@ describe('ChatView integration', () => {
     window.dispatchEvent(
       new CustomEvent('fleet-sse', {
         detail: {
-          type: 'message_updated',
+          type: 'message.updated',
           payload: {
             channel_id: 'general',
             data: {

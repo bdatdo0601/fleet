@@ -279,3 +279,9 @@ func (e *Engine) ActiveFrontierGrant(channelID string) *FrontierGrant {
 func (e *Engine) RevokeFrontierGrant(channelID string) error {
 	return e.RevokeTopicFrontierGrant(channelID, "")
 }
+
+// Subscribe registers an SSE subscriber channel for tests.
+func (e *Engine) Subscribe() chan StreamEvent {
+	ch, _ := e.SubscribeWithSeq()
+	return ch
+}

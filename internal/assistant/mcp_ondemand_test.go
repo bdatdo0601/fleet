@@ -248,7 +248,7 @@ func TestOnDemandMCPNotLoadedByDefaultAndLoadedViaSkillRead(t *testing.T) {
 	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "hello", UserMessageOptions{TopicID: top1.ID}); err != nil {
 		t.Fatal(err)
 	}
-	waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool { return ev.Type == "message_done" && ev.TopicID == top1.ID })
+	waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool { return ev.Type == "run.ended" && ev.TopicID == top1.ID })
 	if billingHits.Load() != 0 {
 		t.Fatalf("expected 0 billing HTTP hits before skill_read, got %d", billingHits.Load())
 	}
@@ -262,10 +262,11 @@ func TestOnDemandMCPNotLoadedByDefaultAndLoadedViaSkillRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		if ev.Type != "message_done" || ev.TopicID != top1.ID {
+		if ev.Type != "run.ended" || ev.TopicID != top1.ID {
 			return false
 		}
-		m, ok := ev.Data.(Message)
+		d, _ := ev.Data.(map[string]any)
+		m, ok := d["message"].(Message)
 		return ok && strings.Contains(m.Content, "inv_123")
 	})
 	_ = ev
@@ -276,10 +277,11 @@ func TestOnDemandMCPNotLoadedByDefaultAndLoadedViaSkillRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		if ev.Type != "message_done" || ev.TopicID != top1.ID {
+		if ev.Type != "run.ended" || ev.TopicID != top1.ID {
 			return false
 		}
-		m, ok := ev.Data.(Message)
+		d, _ := ev.Data.(map[string]any)
+		m, ok := d["message"].(Message)
 		return ok && strings.Contains(m.Content, "Follow-up")
 	})
 
@@ -287,7 +289,7 @@ func TestOnDemandMCPNotLoadedByDefaultAndLoadedViaSkillRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		return ev.Type == "message_done" && ev.TopicID == top2.ID
+		return ev.Type == "run.ended" && ev.TopicID == top2.ID
 	})
 
 	mu.Lock()
@@ -452,10 +454,11 @@ func TestOnDemandMCPApprovalResumeAndRestartPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForAssistantEvent(t, sub2, 5*time.Second, func(ev StreamEvent) bool {
-		if ev.Type != "message_done" || ev.TopicID != top.ID {
+		if ev.Type != "run.ended" || ev.TopicID != top.ID {
 			return false
 		}
-		m, ok := ev.Data.(Message)
+		d, _ := ev.Data.(map[string]any)
+		m, ok := d["message"].(Message)
 		return ok && strings.Contains(m.Content, "Refund complete.")
 	})
 

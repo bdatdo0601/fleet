@@ -31,7 +31,7 @@ Do **not** reintroduce standalone stylesheet files or static inline `style="..."
 - **Streaming scroll stability (`web/src/lib/chat/scrollFollow.ts`)**:
   - Scrolling containers that host expanding content (such as `ChatMessageList`) MUST apply `[overflow-anchor:none]` and use `createChatScrollFollow`.
   - Upward user wheel/touch/scroll immediately disengages auto-follow and surfaces the floating `"Jump to latest"` button when scrolled away from the bottom.
-  - Live SSE updates (`tool_start`, `tool_done`, `reasoning_delta`, `delta`) call `followIfSticky()`, which re-checks stickiness after `tick()` and never interrupts a user reading history.
+  - Live SSE updates (`run.tool`, `run.delta`) call `followIfSticky()`, which re-checks stickiness after `tick()` and never interrupts a user reading history.
 
 ## 3. Standard Component Library
 
