@@ -811,6 +811,16 @@ func (e *Engine) dispatchUnwatchedIdleTransition(ctx context.Context, ev events.
 	if action == routeTriage {
 		var matchedTopicID string
 		action, targetChannel, matchedTopicID = e.triageEventWithSystem1(ctx, ev, targetChannel)
+		if action == routeWakeOps {
+			pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
+			if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+				_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
+				e.appendSystemChannelNotice("events", "event:stream", "Deferred triaged idle event to Event Digest — hourly proactive wake budget reached.")
+				e.recordIdleNotified(ev, now)
+				e.markEventsHandled(ev.ID)
+				return
+			}
+		}
 		e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
 		e.recordIdleNotified(ev, now)
 		return

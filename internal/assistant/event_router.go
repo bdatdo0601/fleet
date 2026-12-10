@@ -134,6 +134,14 @@ func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev e
 				return
 			}
 		}
+	} else if action == routeWakeOps && ev.Type == "slack.reconcile_ambiguous" {
+		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
+		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+			_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
+			e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous Slack update to Event Digest — hourly proactive wake budget reached.")
+			e.markEventsHandled(ev.ID)
+			return
+		}
 	}
 	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
 }
@@ -990,7 +998,7 @@ func buildEventInboxPromptWithTrust(ev events.Event, channelID string, resumedTo
 		if !trusted {
 			body = wrapUntrustedEventData(body)
 		}
-		return body + fmt.Sprintf("\nInvestigate briefly if needed (use `fleet_slack_read` for Slack events). If already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and summarize in 1 short line in #%s. Otherwise summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID, channelID)
+		return body + fmt.Sprintf("\nRun 1-2 targeted read-only checks max if needed, with no exploratory loops (use `fleet_slack_read` for Slack events). If already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and summarize in 1 short line in #%s. Otherwise summarize in #%s using a 1-line headline (<=80 chars) + <=3 short bullets, or reply exact `NO_REPLY` if routine. Only call `escalate_to_general` if urgent human attention is required.", channelID, channelID)
 	}
 }
 

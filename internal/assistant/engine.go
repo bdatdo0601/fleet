@@ -27,10 +27,13 @@ import (
 )
 
 const (
-	maxToolRounds             = 1000
-	maxConcurrentWorkers      = 8
-	maxParallelToolCalls      = 12
-	maxConcurrentLocalCompute = 2
+	maxToolRounds                  = 1000
+	defaultBackgroundMaxToolRounds = 6
+	defaultQuietPrepMaxToolRounds  = 4
+	defaultDelegatedMaxToolRounds  = 20
+	maxConcurrentWorkers           = 8
+	maxParallelToolCalls           = 12
+	maxConcurrentLocalCompute      = 2
 
 	// FrontierEscalationTool is the synthetic HITL approval tool name used when gating frontier model escalation.
 	FrontierEscalationTool = "frontier_escalation"
@@ -2953,8 +2956,12 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 	})
 }
 
-func (e *Engine) loadTurnTail(ch Channel, opts turnOptions) ([]Message, error) {
-	tail, err := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, 40)
+func (e *Engine) loadTurnTail(ch Channel, source string, opts turnOptions) ([]Message, error) {
+	limit := 40
+	if isBackgroundTurnSource(source) {
+		limit = 12
+	}
+	tail, err := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -3433,7 +3440,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	if v, err := e.vault(); err == nil && v != nil {
 		skills, _ = v.ListSkills()
 	}
-	tail, err := e.loadTurnTail(ch, opts)
+	tail, err := e.loadTurnTail(ch, source, opts)
 	if err != nil {
 		return err
 	}
@@ -3453,9 +3460,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 
 	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)
 	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
-	tools := e.buildToolSpecsForTurn(ctx, ch.ID, opts.TopicID, opts.SandboxMode, disableHostTools)
+	tools := e.buildTurnToolsForDecision(ctx, ch.ID, opts, disableHostTools)
 	activeKey := runKey(ch.ID, opts.TopicID)
-	toolLimit := e.effectiveMaxToolRounds()
+	toolLimit := e.effectiveMaxToolRoundsForTurn(source, opts.ProactiveDecision)
 
 	ts := &turnExecState{
 		cfg:                 cfg,
@@ -3752,9 +3759,12 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 			}
 			ts.toolsDirty.Store(true)
 		}
-		if ts.toolsDirty.Swap(false) {
+		if ts.toolsDirty.Swap(false) && ts.opts.ProactiveDecision != "fyi" {
 			ts.tools = e.buildToolSpecsForTurn(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode, ts.opts.DisableHostTools || isBackgroundTurnSource(ts.source))
 		}
+	}
+	if isBackgroundTurnSource(ts.source) && (e == nil || e.maxToolRoundsOverride <= 0) {
+		return e.finishBackgroundTurnAtRoundLimit(ctx, ts, canBeSilent)
 	}
 	stopMsg := buildMaxToolRoundsStopContent(ts.toolLimit, ts.steps, ts.notes)
 	ts.widgets = append(ts.widgets, buildMaxToolRoundsChoiceWidget())
@@ -3783,11 +3793,56 @@ func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turn
 	return nil
 }
 
+func (e *Engine) finishBackgroundTurnAtRoundLimit(ctx context.Context, ts *turnExecState, canBeSilent bool) error {
+	roundNum := ts.startRound + ts.toolLimit + 1
+	synthMsgs := append(slices.Clone(ts.msgs), ChatMessage{
+		Role:    "user",
+		Content: "Tool-call budget reached. Do not invoke any more tools. Provide your concise final summary now using the findings already gathered, or reply exact `NO_REPLY` if no user attention is needed.",
+	})
+	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(cmp.Or(ts.opts.TriggerSource, ts.source), ts.ch.ID, ts.opts.TopicID, roundNum))
+	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, synthMsgs, nil, canBeSilent)
+	if err != nil {
+		return err
+	}
+	ts.totalUsage.PromptTokens += turn.Usage.PromptTokens
+	ts.totalUsage.CachedTokens += turn.Usage.CachedTokens
+	ts.totalUsage.CompletionTokens += turn.Usage.CompletionTokens
+	ts.totalUsage.CostUSD += turn.Usage.CostUSD
+	appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
+	return e.finishTurnResponse(ctx, ts, turn.Content)
+}
+
+func (e *Engine) buildTurnToolsForDecision(ctx context.Context, chID string, opts turnOptions, disableHostTools bool) []ToolSpec {
+	if opts.ProactiveDecision == "fyi" {
+		return nil
+	}
+	return e.buildToolSpecsForTurn(ctx, chID, opts.TopicID, opts.SandboxMode, disableHostTools)
+}
+
 func (e *Engine) effectiveMaxToolRounds() int {
 	if e != nil && e.maxToolRoundsOverride > 0 {
 		return e.maxToolRoundsOverride
 	}
 	return maxToolRounds
+}
+
+func (e *Engine) effectiveMaxToolRoundsForTurn(source, proactiveDecision string) int {
+	if e != nil && e.maxToolRoundsOverride > 0 {
+		return e.maxToolRoundsOverride
+	}
+	if !isBackgroundTurnSource(source) {
+		return maxToolRounds
+	}
+	switch {
+	case source == "agent_handoff" || source == "slack_delegation":
+		return defaultDelegatedMaxToolRounds
+	case proactiveDecision == "fyi":
+		return 1
+	case proactiveDecision == "quiet_prep":
+		return defaultQuietPrepMaxToolRounds
+	default:
+		return defaultBackgroundMaxToolRounds
+	}
 }
 
 func buildMaxToolRoundsChoiceWidget() WidgetPayload {

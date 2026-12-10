@@ -269,6 +269,11 @@ func hasNonEmptyReasoningDetails(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) && !bytes.Equal(trimmed, []byte("{}"))
 }
 
+func isAnthropicCacheModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(low, "anthropic/") || strings.Contains(low, "claude")
+}
+
 func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMessage, tools []ToolSpec, stream bool, maxTokens int, isLocal bool) map[string]any {
 	sendMsgs := msgs
 	if isLocal {
@@ -278,6 +283,9 @@ func buildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		"model":    model,
 		"messages": sendMsgs,
 		"stream":   stream,
+	}
+	if !isLocal && stream && isAnthropicCacheModel(model) {
+		body["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
 	if maxTokens > 0 {
 		body["max_tokens"] = maxTokens

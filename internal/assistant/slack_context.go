@@ -557,7 +557,7 @@ func (e *Engine) applySlackSystem1Decision(
 		if ev.Source == "slack_reconcile" {
 			e.emitSlackReconcileAmbiguityEvent(ctx, top, binding, ev, snap, val, pAmbig, topProb)
 		} else {
-			e.enqueueSlackAmbiguityEscalation(top, binding, ev, snap, val, pAmbig, topProb)
+			e.enqueueSlackAmbiguityEscalation(ctx, top, binding, ev, snap, val, pAmbig, topProb)
 		}
 		return "escalated"
 	}
@@ -780,6 +780,7 @@ func (e *Engine) emitSlackReconcileAmbiguityEvent(
 }
 
 func (e *Engine) enqueueSlackAmbiguityEscalation(
+	ctx context.Context,
 	top Topic,
 	binding TopicBinding,
 	ev events.Event,
@@ -795,6 +796,12 @@ func (e *Engine) enqueueSlackAmbiguityEscalation(
 	last := e.lastSlackEscalate[top.ID]
 	e.routerMu.Unlock()
 	if !last.IsZero() && now.Sub(last) < slackAmbiguityEscalationCooldown {
+		return
+	}
+	pCfg := normalizeEventProactiveConfig(e.Config().Events.Proactive)
+	if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
+		_ = e.recordUnreadDigest(ctx, top.ChannelID, cmp.Or(ev.Subject, binding.Subject, ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
+		e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous Slack update to Event Digest — hourly proactive wake budget reached.")
 		return
 	}
 	prompt, latestTS := buildSlackAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb)

@@ -2221,3 +2221,145 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 		t.Fatalf("expected partition salience to retain positive streamSalienceBias (> %.2f), got %.2f", rawW, foundBiasSalience)
 	}
 }
+
+func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
+	t.Parallel()
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			// Return an unrecognized decision value to exercise fallback handling.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "unknown_choice", "prob": 0.5},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, action := range []string{"created", "edited", "released", "deleted", "published"} {
+		ev := events.Event{
+			ID:       int64(2100 + len(action)),
+			Type:     "github.release",
+			Severity: "info",
+			Source:   "github:webhook",
+			Subject:  "github:bdatdo0601/fleet",
+			Title:    "GitHub release " + action,
+			Payload:  map[string]any{"action": action, "repo": "bdatdo0601/fleet"},
+		}
+		if w := eventSalienceWeight(cfg.Events.Proactive, ev); w != 0.0 {
+			t.Fatalf("expected github.release (%s) weight=0.0, got %.2f", action, w)
+		}
+		if action != "published" && !isNoisyGitHubEvent(ev) {
+			t.Fatalf("expected github.release (%s) flagged as noisy", action)
+		}
+		if action == "published" && isNoisyGitHubEvent(ev) {
+			t.Fatalf("expected github.release (published) not flagged as noisy")
+		}
+		eng.HandleBusEvent(t.Context(), ev)
+	}
+	eng.routerMu.Lock()
+	pendingLen := len(eng.pendingBatch)
+	eng.routerMu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected github.release burst not to enter pendingBatch, got %d", pendingLen)
+	}
+
+	infoBatch := []events.Event{{ID: 2150, Type: "slack.message", Severity: "info", Subject: "slack:work:C1:1"}}
+	if res := eng.triageEventBatchWithSystem1(t.Context(), infoBatch, 1.0); res.Decision != "fyi" {
+		t.Fatalf("expected unrecognized triage fallback for info batch to be fyi, got %q", res.Decision)
+	}
+	errBatch := []events.Event{{ID: 2151, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#1"}}
+	if res := eng.triageEventBatchWithSystem1(t.Context(), errBatch, 5.5); res.Decision != "quiet_prep" {
+		t.Fatalf("expected unrecognized triage fallback for error batch to be quiet_prep, got %q", res.Decision)
+	}
+}
+
+func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
+	t.Parallel()
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "ops_turn", "prob": 0.9},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Proactive.MaxWakesPerHour = 1
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	// First wake consumes the 1/h budget via triaged unwatched idle transition.
+	eng.dispatchUnwatchedIdleTransition(t.Context(), events.Event{
+		ID:       2201,
+		Type:     "agent.transition",
+		Severity: "error",
+		Source:   "agents",
+		Subject:  "mac:claude:s1",
+		Title:    "Agent s1 failed",
+		Payload:  map[string]any{"session_id": "mac:claude:s1", "new_state": "idle"},
+	}, now)
+	inbox1, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox1) != 1 {
+		t.Fatalf("expected first triaged idle event to wake inbox, got %+v", inbox1)
+	}
+
+	// Second wake in the same hour (slack.reconcile_ambiguous) must hit wake budget and defer to unread digest.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          2202,
+		Type:        "slack.reconcile_ambiguous",
+		Severity:    "warn",
+		Source:      "slack_reconcile",
+		Subject:     "slack:work:C10:100.1",
+		ChannelHint: "general",
+		Title:       "Ambiguous Slack update",
+		Payload:     map[string]any{"prompt": "Check ambiguity"},
+	})
+	inbox2, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox2) != 1 {
+		t.Fatalf("expected wake budget to suppress slack.reconcile_ambiguous wake, got %+v", inbox2)
+	}
+	unread, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if !slices.ContainsFunc(unread, func(d DigestItem) bool { return d.Subject == "slack:work:C10:100.1" }) {
+		t.Fatalf("expected deferred slack.reconcile_ambiguous in unread digest, got %+v", unread)
+	}
+
+	// Second triaged idle transition within the same hour must also defer to unread digest.
+	eng.dispatchUnwatchedIdleTransition(t.Context(), events.Event{
+		ID:       2203,
+		Type:     "agent.transition",
+		Severity: "error",
+		Source:   "agents",
+		Subject:  "mac:claude:s2",
+		Title:    "Agent s2 failed",
+		Payload:  map[string]any{"session_id": "mac:claude:s2", "new_state": "idle"},
+	}, now.Add(time.Minute))
+	inbox3, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox3) != 1 {
+		t.Fatalf("expected wake budget to defer second triaged idle event, got %+v", inbox3)
+	}
+	unread2, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if !slices.ContainsFunc(unread2, func(d DigestItem) bool { return d.Subject == "mac:claude:s2" }) {
+		t.Fatalf("expected deferred triaged idle event in unread digest, got %+v", unread2)
+	}
+}
