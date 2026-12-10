@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
@@ -102,11 +103,12 @@ type MCPConfig struct {
 
 // EventsConfig declares plugin event prefixes, subscriptions, webhook target, and plugin-owned inbox sources.
 type EventsConfig struct {
-	EmitsPrefix string                   `json:"emits_prefix,omitempty"`
-	Subscribes  []string                 `json:"subscribes,omitempty"`
-	Webhook     string                   `json:"webhook,omitempty"`
-	PushSources []PluginPushSourceConfig `json:"push_sources,omitempty"`
-	PullSources []PluginPullSourceConfig `json:"pull_sources,omitempty"`
+	EmitsPrefix string                     `json:"emits_prefix,omitempty"`
+	Subscribes  []string                   `json:"subscribes,omitempty"`
+	Webhook     string                     `json:"webhook,omitempty"`
+	PushSources []PluginPushSourceConfig   `json:"push_sources,omitempty"`
+	PullSources []PluginPullSourceConfig   `json:"pull_sources,omitempty"`
+	Stream      *events.PluginStreamConfig `json:"stream,omitempty"`
 }
 
 // PluginPushSourceConfig declares a plugin-owned push webhook source merged into Fleet's inbox.
@@ -366,8 +368,23 @@ func validateEventsConfig(ev *EventsConfig) error {
 			return err
 		}
 	}
-	seenPush := make(map[string]struct{}, len(ev.PushSources))
-	for i, ps := range ev.PushSources {
+	if err := validatePluginPushSources(ev.PushSources); err != nil {
+		return err
+	}
+	if err := validatePluginPullSources(ev.PullSources); err != nil {
+		return err
+	}
+	if ev.Stream != nil {
+		if _, err := events.CompilePluginStream(*ev.Stream); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePluginPushSources(sources []PluginPushSourceConfig) error {
+	seenPush := make(map[string]struct{}, len(sources))
+	for i, ps := range sources {
 		name := strings.ToLower(strings.TrimSpace(ps.Name))
 		if !paths.NamePattern.MatchString(name) {
 			return fmt.Errorf("invalid events.push_sources[%d].name %q", i, ps.Name)
@@ -389,8 +406,12 @@ func validateEventsConfig(ev *EventsConfig) error {
 			}
 		}
 	}
-	seenPull := make(map[string]struct{}, len(ev.PullSources))
-	for i, ps := range ev.PullSources {
+	return nil
+}
+
+func validatePluginPullSources(sources []PluginPullSourceConfig) error {
+	seenPull := make(map[string]struct{}, len(sources))
+	for i, ps := range sources {
 		name := strings.ToLower(strings.TrimSpace(ps.Name))
 		if !paths.NamePattern.MatchString(name) {
 			return fmt.Errorf("invalid events.pull_sources[%d].name %q", i, ps.Name)
@@ -531,6 +552,10 @@ func normalizeManifestEvents(in *EventsConfig) *EventsConfig {
 			pull = append(pull, ps)
 		}
 		ev.PullSources = pull
+	}
+	if ev.Stream != nil {
+		norm := events.NormalizePluginStreamConfig(*ev.Stream)
+		ev.Stream = &norm
 	}
 	return &ev
 }

@@ -562,6 +562,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	pluginStoreMgr := newPluginStoreManager(fleet)
 	registerPluginStoreRoutes(mux, fleet, pluginStoreMgr, route)
+	registerPluginStreamRoutes(mux, fleet, route)
 	registerPluginRoutes(mux, fleet, pluginStoreMgr, route)
 	registerWebRoutes(mux, fleet, route)
 	registerDeviceRoutes(mux, fleet, bundleFn, route)

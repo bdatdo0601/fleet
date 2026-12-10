@@ -59,10 +59,29 @@ func TestStreamQueryDSL(t *testing.T) {
 		`bareword`,
 		`title>=foo`,
 		`text:"unterminated`,
+		`type == "broken`,
+		`unknown_ident == "x"`,
 	}
 	for _, q := range invalidCases {
 		if _, err := parseStreamQuery(q); err == nil {
 			t.Fatalf("expected parseStreamQuery(%q) error", q)
+		}
+	}
+
+	exprCases := []struct {
+		query string
+		want  bool
+	}{
+		{query: `type startsWith "github.ci." && severity == "error" && repo == "org/repo"`, want: true},
+		{query: `!repo_private && (title contains "failed" || state == "running")`, want: true},
+		{query: `source matches "^slack:"`, want: false},
+	}
+	for _, tc := range exprCases {
+		if _, err := parseStreamQuery(tc.query); err != nil {
+			t.Fatalf("parseStreamQuery(%q) unexpected error: %v", tc.query, err)
+		}
+		if got := matchStreamQuery(tc.query, ev); got != tc.want {
+			t.Fatalf("matchStreamQuery(%q) = %v, want %v", tc.query, got, tc.want)
 		}
 	}
 }

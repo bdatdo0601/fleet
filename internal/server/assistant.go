@@ -1186,6 +1186,7 @@ func registerAssistantFeedRoutes(
 		})
 		return nil
 	}))
+	mux.HandleFunc("POST /v1/assistant/pull-sources/{name}/trigger", route(true, handleTriggerPullSource(eng)))
 	mux.HandleFunc("GET /v1/assistant/attention", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		feed, err := eng.BuildAttentionFeed(r.Context())
 		if err != nil {
@@ -1256,6 +1257,20 @@ func registerAssistantFeedRoutes(
 	}))
 	registerAssistantDigestRoutes(mux, eng, route)
 	registerAssistantNotifyJobRoutes(mux, eng, route)
+}
+
+func handleTriggerPullSource(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		st, err := eng.TriggerPullSource(r.Context(), r.PathValue("name"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":   true,
+			"pull": st,
+		})
+		return nil
+	}
 }
 
 func registerAssistantDigestRoutes(

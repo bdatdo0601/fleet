@@ -1,0 +1,181 @@
+package events
+
+import (
+	"testing"
+	"time"
+)
+
+func TestCompilePluginStreamExprFilteringMutesAndFormatting(t *testing.T) {
+	t.Parallel()
+
+	cfg := PluginStreamConfig{
+		Sources: []string{"github.*", "bluesky.*", "bigboi.*"},
+		Mutes: []PluginStreamMute{
+			{
+				ID:   "mute-bots",
+				Expr: `actor matches "\\[bot\\]$" || title contains "dependabot"`,
+			},
+			{
+				ID:    "mute-expired",
+				Expr:  `type == "github.release.published"`,
+				Until: "2020-01-01T00:00:00Z",
+			},
+		},
+		Rules: []PluginStreamRule{
+			{
+				ID:       "rule-merged-pr",
+				Name:     "Shipped PRs",
+				Action:   StreamActionAllow,
+				Priority: 60,
+				Expr:     `type == "github.pr.merged" && !repo_private`,
+			},
+			{
+				ID:       "rule-release",
+				Name:     "Releases",
+				Action:   StreamActionAllow,
+				Priority: 60,
+				Expr:     `type == "github.release.published" || (type == "github.release" && payload["action"] == "published")`,
+			},
+			{
+				ID:       "rule-bluesky",
+				Name:     "Bluesky",
+				Action:   StreamActionAllow,
+				Priority: 50,
+				Expr:     `type startsWith "bluesky."`,
+			},
+		},
+	}
+
+	compiled, err := CompilePluginStream(cfg)
+	if err != nil {
+		t.Fatalf("CompilePluginStream failed: %v", err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1. Valid merged PR -> formatted clean headline + summary.
+	prEv := Event{
+		ID:        101,
+		Type:      "github.pr.merged",
+		Source:    "github:webhook",
+		Actor:     "bdatdo0601",
+		Subject:   "github:bdatdo0601/big-boi#155",
+		Title:     "PR #155 merged (bdatdo0601/big-boi)",
+		Summary:   "fix(bluesky): align plugin_pull response contract",
+		CreatedAt: "2026-12-10T11:30:00Z",
+		Payload: map[string]any{
+			"repo":         "bdatdo0601/big-boi",
+			"repo_private": false,
+			"url":          "https://github.com/bdatdo0601/big-boi/pull/155",
+		},
+	}
+	item, keep, _ := compiled.Evaluate(prEv, now)
+	if !keep {
+		t.Fatalf("expected merged PR event to pass")
+	}
+	if item.DisplayLabel != "Shipped" || item.DisplaySource != "big-boi" || item.Title != "Align plugin_pull response contract" || item.Summary != "Merged PR #155 in big-boi" {
+		t.Fatalf("unexpected formatted PR item: %+v", item)
+	}
+
+	// 2. Private repo PR -> blocked fail-closed.
+	privEv := prEv
+	privEv.ID = 102
+	privEv.Payload = map[string]any{"repo": "bdatdo0601/secret", "repo_private": true}
+	if _, keepPriv, _ := compiled.Evaluate(privEv, now); keepPriv {
+		t.Fatalf("expected private repo event to be rejected")
+	}
+
+	// 3. Bot PR -> suppressed by mute rule.
+	botEv := prEv
+	botEv.ID = 103
+	botEv.Actor = "dependabot[bot]"
+	if _, keepBot, _ := compiled.Evaluate(botEv, now); keepBot {
+		t.Fatalf("expected bot event to be muted")
+	}
+
+	// 4. Expired mute on release does not block release.
+	relEv := Event{
+		ID:        104,
+		Type:      "github.release.published",
+		Source:    "github:webhook",
+		Subject:   "github:bdatdo0601/fleet",
+		Title:     "Release v2.3.0 published (bdatdo0601/fleet)",
+		Summary:   "## Highlights\n- Added `expr` filtering",
+		CreatedAt: "2026-12-10T11:45:00Z",
+		Payload:   map[string]any{"repo": "bdatdo0601/fleet", "repo_private": false},
+	}
+	relItem, keepRel, _ := compiled.Evaluate(relEv, now)
+	if !keepRel || relItem.DisplayLabel != "Release" || relItem.Title != "Released fleet v2.3.0" {
+		t.Fatalf("expected release allowed and formatted, got keep=%v item=%+v", keepRel, relItem)
+	}
+
+	// 5. Unsubscribed / unmatched type (agent.transition) -> dropped fail-closed.
+	if _, keepAgent, _ := compiled.Evaluate(Event{ID: 105, Type: "agent.transition", Source: "agents", Title: "Working"}, now); keepAgent {
+		t.Fatalf("expected unmatched internal event to be dropped")
+	}
+}
+
+func TestCompiledPluginStreamBurstAggregationAndTemplates(t *testing.T) {
+	t.Parallel()
+
+	cfg := PluginStreamConfig{
+		Aggregate: &PluginStreamAggregate{WindowSeconds: 300, MaxBullets: 3},
+		Rules: []PluginStreamRule{
+			{
+				ID:        "rule-pr-digest",
+				Name:      "PR Digest",
+				Action:    StreamActionAllow,
+				Priority:  60,
+				Expr:      `type == "github.pr.merged" && !repo_private`,
+				Aggregate: true,
+				GroupBy:   "repo",
+				Label:     "Shipped Batch",
+				Title:     `{{.Title}} [{{.RepoShort}}]`,
+			},
+			{
+				ID:       "rule-bluesky",
+				Name:     "Bluesky Notes",
+				Action:   StreamActionAllow,
+				Priority: 50,
+				Expr:     `type == "bluesky.post"`,
+			},
+		},
+	}
+	compiled, err := CompilePluginStream(cfg)
+	if err != nil {
+		t.Fatalf("CompilePluginStream failed: %v", err)
+	}
+	evts := []Event{
+		{ID: 1, Type: "github.pr.merged", Source: "github:webhook", Title: "Add S3 live sync", CreatedAt: "2026-12-10T10:00:00Z", Payload: map[string]any{"repo": "bdatdo0601/big-boi"}},
+		{ID: 2, Type: "github.pr.merged", Source: "github:webhook", Title: "Add AppSync reconnect", CreatedAt: "2026-12-10T10:02:00Z", Payload: map[string]any{"repo": "bdatdo0601/big-boi"}},
+		{ID: 3, Type: "bluesky.post", Source: "bluesky", Title: "Testing real-time stream", Summary: "Testing real-time stream", CreatedAt: "2026-12-10T10:03:00Z"},
+	}
+
+	projected := compiled.ProjectBatch(evts, time.Date(2026, 12, 10, 10, 5, 0, 0, time.UTC))
+	if len(projected) != 2 {
+		t.Fatalf("expected 1 bluesky + 1 coalesced PR digest, got %d: %+v", len(projected), projected)
+	}
+	if projected[0].RawType != "bluesky.post" || projected[0].DisplaySource != "Bluesky" || projected[0].Summary != "" {
+		t.Fatalf("unexpected bluesky projection: %+v", projected[0])
+	}
+	agg := projected[1]
+	if agg.Count != 2 || len(agg.Bullets) != 2 || agg.DisplayLabel != "Shipped Batch" {
+		t.Fatalf("unexpected aggregated PR digest: %+v", agg)
+	}
+}
+
+func TestCompilePluginStreamValidationErrors(t *testing.T) {
+	t.Parallel()
+	if _, err := CompileEventExpr(`type == "unterminated`); err == nil {
+		t.Fatal("expected expr compile syntax error")
+	}
+	if _, err := CompilePluginStream(PluginStreamConfig{
+		Rules: []PluginStreamRule{{ID: "r1", Action: "invalid", Expr: "true"}},
+	}); err == nil {
+		t.Fatal("expected invalid action error")
+	}
+	if _, err := CompilePluginStream(PluginStreamConfig{
+		Mutes: []PluginStreamMute{{ID: "m1", Expr: "true", Until: "not-a-date"}},
+	}); err == nil {
+		t.Fatal("expected invalid mute until error")
+	}
+}

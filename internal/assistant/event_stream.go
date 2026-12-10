@@ -14,6 +14,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
+	"github.com/expr-lang/expr/vm"
 )
 
 const (
@@ -62,10 +63,11 @@ func newEventStream() *eventStream {
 }
 
 type streamQueryTerm struct {
-	Field  string
-	Op     string // ":" | "!=" | ">=" | ">" | "<=" | "<"
-	Values []string
-	Negate bool
+	Field    string
+	Op       string // ":" | "!=" | ">=" | ">" | "<=" | "<" | "expr"
+	Values   []string
+	Negate   bool
+	ExprProg *vm.Program
 }
 
 var validStreamQueryFields = map[string]bool{
@@ -115,57 +117,94 @@ func tokenizeStreamQuery(raw string) ([]string, error) {
 	return tokens, nil
 }
 
+func isExplicitExprStreamQuery(clean string) bool {
+	if strings.ContainsAny(clean, "()") ||
+		strings.Contains(clean, "==") ||
+		strings.Contains(clean, "&&") ||
+		strings.Contains(clean, "||") {
+		return true
+	}
+	lower := " " + strings.ToLower(clean) + " "
+	for _, kw := range []string{" matches ", " contains ", " startswith ", " endswith ", " in "} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseStreamQuery(raw string) ([]streamQueryTerm, error) {
 	clean := strings.TrimSpace(raw)
 	if clean == "" {
 		return nil, nil
 	}
+	if isExplicitExprStreamQuery(clean) {
+		prog, err := events.CompileEventExpr(clean)
+		if err != nil {
+			return nil, err
+		}
+		return []streamQueryTerm{{Op: "expr", ExprProg: prog}}, nil
+	}
+	if prog, err := events.CompileEventExpr(clean); err == nil {
+		return []streamQueryTerm{{Op: "expr", ExprProg: prog}}, nil
+	}
+	return parseLegacyStreamTokens(clean)
+}
+
+func parseLegacyStreamTokens(clean string) ([]streamQueryTerm, error) {
 	tokens, err := tokenizeStreamQuery(clean)
 	if err != nil {
 		return nil, err
 	}
 	terms := make([]streamQueryTerm, 0, len(tokens))
 	for _, tok := range tokens {
-		neg := false
-		if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "!") {
-			neg = true
-			tok = tok[1:]
+		term, err := parseLegacyStreamToken(tok)
+		if err != nil {
+			return nil, err
 		}
-		var field, op, valRaw string
-		for _, candidateOp := range []string{"!=", ">=", "<=", ":", ">", "<"} {
-			if idx := strings.Index(tok, candidateOp); idx > 0 {
-				field = strings.ToLower(strings.TrimSpace(tok[:idx]))
-				op = candidateOp
-				valRaw = strings.TrimSpace(tok[idx+len(candidateOp):])
-				break
-			}
-		}
-		if field == "" || op == "" || valRaw == "" {
-			return nil, fmt.Errorf("expected field:value term, got %q", tok)
-		}
-		if !validStreamQueryFields[field] {
-			return nil, fmt.Errorf("unsupported query field %q", field)
-		}
-		if op == "!=" {
-			neg = !neg
-			op = ":"
-		}
-		if (op == ">=" || op == ">" || op == "<=" || op == "<") && field != "severity" {
-			return nil, fmt.Errorf("operator %s is only supported for severity", op)
-		}
-		parts := strings.Split(valRaw, ",")
-		vals := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if pv := strings.ToLower(strings.TrimSpace(p)); pv != "" {
-				vals = append(vals, pv)
-			}
-		}
-		if len(vals) == 0 {
-			return nil, fmt.Errorf("empty value for field %q", field)
-		}
-		terms = append(terms, streamQueryTerm{Field: field, Op: op, Values: vals, Negate: neg})
+		terms = append(terms, term)
 	}
 	return terms, nil
+}
+
+func parseLegacyStreamToken(tok string) (streamQueryTerm, error) {
+	neg := false
+	if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "!") {
+		neg = true
+		tok = tok[1:]
+	}
+	var field, op, valRaw string
+	for _, candidateOp := range []string{"!=", ">=", "<=", ":", ">", "<"} {
+		if idx := strings.Index(tok, candidateOp); idx > 0 {
+			field = strings.ToLower(strings.TrimSpace(tok[:idx]))
+			op = candidateOp
+			valRaw = strings.TrimSpace(tok[idx+len(candidateOp):])
+			break
+		}
+	}
+	if field == "" || op == "" || valRaw == "" {
+		return streamQueryTerm{}, fmt.Errorf("expected field:value term, got %q", tok)
+	}
+	if !validStreamQueryFields[field] {
+		return streamQueryTerm{}, fmt.Errorf("unsupported query field %q", field)
+	}
+	if op == "!=" {
+		neg = !neg
+		op = ":"
+	}
+	if (op == ">=" || op == ">" || op == "<=" || op == "<") && field != "severity" {
+		return streamQueryTerm{}, fmt.Errorf("operator %s is only supported for severity", op)
+	}
+	vals := make([]string, 0, 1)
+	for p := range strings.SplitSeq(valRaw, ",") {
+		if pv := strings.ToLower(strings.TrimSpace(p)); pv != "" {
+			vals = append(vals, pv)
+		}
+	}
+	if len(vals) == 0 {
+		return streamQueryTerm{}, fmt.Errorf("empty value for field %q", field)
+	}
+	return streamQueryTerm{Field: field, Op: op, Values: vals, Negate: neg}, nil
 }
 
 func severityRank(sev string) int {
@@ -324,6 +363,13 @@ func matchStreamQuery(raw string, ev events.Event) bool {
 		return false
 	}
 	for _, term := range terms {
+		if term.Op == "expr" && term.ExprProg != nil {
+			ok, evalErr := events.EvalEventExpr(term.ExprProg, ev)
+			if evalErr != nil || !ok {
+				return false
+			}
+			continue
+		}
 		if !matchStreamQueryTerm(term, ev) {
 			return false
 		}

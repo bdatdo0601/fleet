@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -674,5 +675,75 @@ func TestPluginPullItemsEnvelopeAndAliases(t *testing.T) {
 	ev := deps.events[0]
 	if ev.Type != "bluesky.post" || ev.Source != "bluesky" || ev.Summary != "Full post body" || ev.DedupeKey != "gen:at://did:plc:1/post/1" {
 		t.Fatalf("unexpected pulled event fields: %+v", ev)
+	}
+}
+
+func TestPullSourceFailureSurfacesInInboxStatusAndTrigger(t *testing.T) {
+	t.Parallel()
+	var failMode atomic.Bool
+	failMode.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failMode.Load() {
+			http.Error(w, "bluesky API HTTP 400: invalid actor", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"cursor":"cur-ok","events":[{"type":"bluesky.post","source":"bluesky","dedupe_key":"ok-1","title":"Recovered post","summary":"Recovered post"}]}`))
+	}))
+	defer srv.Close()
+
+	stateRoot := t.TempDir()
+	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": {
+    "pull_sources": [
+      {
+        "name": "bluesky",
+        "kind": "plugin_pull",
+        "interval_minutes": 15,
+        "url": "` + srv.URL + `/internal/pull/bluesky"
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(pluginSrc, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateRoot, pluginSrc); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := &fakeDeps{}
+	eng, err := Open(
+		filepath.Join(stateRoot, "assistant.db"),
+		filepath.Join(stateRoot, "assistant.json"),
+		filepath.Join(stateRoot, "vault"),
+		deps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	eng.inboxHTTP = srv.Client()
+
+	eng.runPullSources(t.Context(), eng.EffectiveInboxConfig(), time.Now().UTC())
+	st := eng.InboxStatus()
+	if len(st.PullStatuses) != 1 || st.PullStatuses[0].LastError == "" {
+		t.Fatalf("expected recorded LastError on PullStatuses, got %+v", st.PullStatuses)
+	}
+
+	// Fix upstream and trigger immediately before the 15-minute interval expires.
+	failMode.Store(false)
+	pullSt, trigErr := eng.TriggerPullSource(t.Context(), "bluesky")
+	if trigErr != nil {
+		t.Fatalf("expected TriggerPullSource to succeed, got err=%v", trigErr)
+	}
+	if pullSt.LastError != "" || pullSt.LastItemCount != 1 || pullSt.Cursor != "cur-ok" {
+		t.Fatalf("expected cleared error and 1 item on TriggerPullSource, got %+v", pullSt)
 	}
 }

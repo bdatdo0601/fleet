@@ -41,6 +41,20 @@ CREATE TABLE IF NOT EXISTS webhook_cursors (
   last_event_id INTEGER NOT NULL DEFAULT 0,
   updated_at    TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS plugin_stream_configs (
+  plugin_name TEXT PRIMARY KEY,
+  config_json TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_stream_items (
+  plugin_name TEXT NOT NULL,
+  item_id     TEXT NOT NULL,
+  item_json   TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (plugin_name, item_id)
+);
 `
 
 const (
@@ -474,5 +488,159 @@ func (b *Bus) DeleteWebhookCursor(pluginName string) error {
 		return errBusClosed
 	}
 	_, err := b.db.Exec(`DELETE FROM webhook_cursors WHERE plugin_name = ?`, clean)
+	return err
+}
+
+// GetPluginStreamConfig fetches a persisted plugin stream override configuration from events.db.
+func (b *Bus) GetPluginStreamConfig(pluginName string) (*PluginStreamConfig, bool, error) {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return nil, false, errors.New("plugin name is required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return nil, false, errBusClosed
+	}
+	var raw string
+	err := b.db.QueryRow(`SELECT config_json FROM plugin_stream_configs WHERE plugin_name = ?`, clean).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var cfg PluginStreamConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return nil, false, err
+	}
+	norm := NormalizePluginStreamConfig(cfg)
+	return &norm, true, nil
+}
+
+// SetPluginStreamConfig persists a validated plugin stream configuration override in events.db.
+func (b *Bus) SetPluginStreamConfig(pluginName string, cfg PluginStreamConfig) error {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return errors.New("plugin name is required")
+	}
+	compiled, err := CompilePluginStream(cfg)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(compiled.Config())
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err = b.db.Exec(
+		`INSERT INTO plugin_stream_configs (plugin_name, config_json, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(plugin_name) DO UPDATE SET
+		   config_json = excluded.config_json,
+		   updated_at  = excluded.updated_at`,
+		clean, string(raw), registry.NowISO(),
+	)
+	return err
+}
+
+// DeletePluginStreamConfig removes any persisted plugin stream override from events.db.
+func (b *Bus) DeletePluginStreamConfig(pluginName string) error {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err := b.db.Exec(`DELETE FROM plugin_stream_configs WHERE plugin_name = ?`, clean)
+	return err
+}
+
+// ListPluginStreamItems returns projected stream items previously delivered for pluginName.
+func (b *Bus) ListPluginStreamItems(pluginName string) ([]ProjectedStreamItem, error) {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return nil, errors.New("plugin name is required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return nil, errBusClosed
+	}
+	rows, err := b.db.Query(`SELECT item_json FROM plugin_stream_items WHERE plugin_name = ?`, clean)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]ProjectedStreamItem, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var item ProjectedStreamItem
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(out, func(a, b ProjectedStreamItem) int {
+		if a.Timestamp != b.Timestamp {
+			return strings.Compare(b.Timestamp, a.Timestamp)
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	return out, nil
+}
+
+// UpsertPluginStreamItem saves or updates a projected stream item for pluginName.
+func (b *Bus) UpsertPluginStreamItem(pluginName string, item ProjectedStreamItem) error {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" || strings.TrimSpace(item.ID) == "" {
+		return errors.New("plugin name and item id are required")
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err = b.db.Exec(
+		`INSERT INTO plugin_stream_items (plugin_name, item_id, item_json, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(plugin_name, item_id) DO UPDATE SET
+		   item_json  = excluded.item_json,
+		   updated_at = excluded.updated_at`,
+		clean, item.ID, string(raw), registry.NowISO(),
+	)
+	return err
+}
+
+// DeletePluginStreamItem deletes one projected stream item for pluginName.
+func (b *Bus) DeletePluginStreamItem(pluginName, itemID string) error {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	cleanID := strings.TrimSpace(itemID)
+	if clean == "" || cleanID == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err := b.db.Exec(`DELETE FROM plugin_stream_items WHERE plugin_name = ? AND item_id = ?`, clean, cleanID)
 	return err
 }
