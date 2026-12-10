@@ -31,7 +31,7 @@
 
 <div
   id="nav-drawer-backdrop"
-  class={`${appStore.drawerOpen ? "flex" : "hidden"} fixed inset-0 z-60 justify-start bg-[rgba(20,14,20,0.62)]`}
+  class={`${appStore.drawerOpen ? "flex" : "hidden"} fixed inset-0 z-60 justify-start bg-[rgba(8,14,19,0.60)]`}
   role="dialog"
   aria-modal="true"
   aria-label="Fleet Menu"
@@ -62,7 +62,7 @@
         }}
       >
         <img src="/assets/favicon.svg" alt="" class="size-[22px] rounded-[5px]" />
-        <span>fleet</span>
+        <span class="fn-brand">fleet</span>
       </a>
       <button
         bind:this={closeBtnEl}

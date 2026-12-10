@@ -6,57 +6,65 @@
 
 :root {
   color-scheme: light dark;
-  --bg: light-dark(#c5cdde, #292029);
-  --surface: light-dark(#fafafa, #352d35);
-  --surface-alt: light-dark(#eeeeff, #413941);
-  --border: light-dark(#9bb0bf, #525252);
-  --border-strong: light-dark(#7394a4, #6b5e6b);
-  --border-subtle: light-dark(rgba(115, 148, 164, 0.34), rgba(166, 150, 166, 0.24));
+  --bg: light-dark(#f5f1ea, #0e161c);
+  --surface: light-dark(#fffdf9, #15212a);
+  --surface-alt: light-dark(#eae3d7, #1e2e3a);
+  --border: light-dark(#d3c8b8, #293f4f);
+  --border-strong: light-dark(#aea08e, #3b586e);
+  --border-subtle: light-dark(rgba(174, 160, 142, 0.34), rgba(133, 158, 166, 0.22));
   --surface-glass: color-mix(in srgb, var(--surface) 90%, transparent);
-  --text: light-dark(#395252, #fafafa);
-  --text-muted: light-dark(#476363, #d4c8d4);
-  --text-soft: light-dark(#547075, #a696a6);
-  --accent: light-dark(#e65239, #bd527b);
-  --accent-hover: light-dark(#cc4129, #a64268);
-  --accent-fg: #fafafa;
-  --accent-soft: light-dark(rgba(230, 82, 57, 0.14), rgba(189, 82, 123, 0.2));
-  --accent-text: light-dark(#c43d26, #e588ac);
-  --secondary: light-dark(#7b8bac, #395a9c);
-  --ok: light-dark(#41835a, #19994f);
-  --ok-bg: light-dark(rgba(90, 180, 106, 0.22), rgba(25, 153, 79, 0.2));
-  --ok-text: light-dark(#255a39, #5ee092);
-  --warn: light-dark(#d97706, #f7c94a);
-  --warn-bg: light-dark(rgba(247, 201, 74, 0.28), rgba(247, 201, 74, 0.18));
-  --warn-text: light-dark(#854d0e, #f7c94a);
-  --danger-bg: light-dark(rgba(201, 50, 43, 0.16), rgba(233, 61, 61, 0.2));
-  --danger-text: light-dark(#9e241c, #ff8a8a);
-  --danger: light-dark(#c9322b, #e93d3d);
-  --danger-hover: light-dark(#a8241e, #cc2c2c);
-  --danger-fg: #fafafa;
-  --neutral-bg: light-dark(#d7deeb, #413941);
-  --neutral-text: light-dark(#395252, #d4c8d4);
-  --code-bg: light-dark(#eeeeff, #201820);
-  --bubble-user-bg: light-dark(#e65239, #8b2962);
-  --bubble-user-text: light-dark(#ffffff, #fafafa);
-  --bubble-user-muted: light-dark(rgba(255, 255, 255, 0.82), rgba(250, 250, 250, 0.78));
-  --bubble-assistant-bg: light-dark(#fafafa, #413941);
-  --bubble-assistant-text: light-dark(#395252, #fafafa);
-  --bubble-shadow: 0 1px 3px rgba(57, 82, 82, 0.16);
-  --toast-bg: light-dark(#fafafa, #413941);
-  --toast-border: light-dark(#7394a4, #6b5e6b);
-  --toast-ok-bg: light-dark(#edf8ef, #1b3025);
-  --toast-ok-border: light-dark(#5ab46a, #19994f);
-  --toast-warn-bg: light-dark(#fdf6dc, #352d19);
-  --toast-warn-border: light-dark(#e5b73b, #f7c94a);
-  --toast-error-bg: light-dark(#fdeceb, #3b1c22);
-  --toast-error-border: light-dark(#e65239, #e93d3d);
-  --shadow: 0 10px 25px rgba(57, 82, 82, 0.18);
-  --shadow-sm: 0 1px 2px rgba(57, 82, 82, 0.08), 0 4px 12px rgba(57, 82, 82, 0.07);
-  --shadow-md: 0 4px 14px rgba(57, 82, 82, 0.12), 0 1px 3px rgba(57, 82, 82, 0.08);
-  --shadow-btn: 0 1px 2px rgba(57, 82, 82, 0.08);
+  --text: light-dark(#172a31, #eef4f5);
+  --text-muted: light-dark(#425a63, #b8cbd0);
+  --text-soft: light-dark(#566d75, #859ea6);
+  --accent: light-dark(#0e7c95, #2ad1c9);
+  --accent-hover: light-dark(#0a6277, #1ebab3);
+  --accent-fg: light-dark(#fffdf9, #051f20);
+  --accent-soft: light-dark(rgba(14, 124, 149, 0.12), rgba(42, 209, 201, 0.16));
+  --accent-text: light-dark(#0b687e, #5ce6df);
+  --secondary: light-dark(#245766, #1f3847);
+  --ok: light-dark(#15803d, #22c55e);
+  --ok-fg: light-dark(#fffdf9, #062412);
+  --ok-bg: light-dark(rgba(21, 128, 61, 0.13), rgba(34, 197, 94, 0.16));
+  --ok-text: light-dark(#146331, #5ee890);
+  --warn: light-dark(#b45309, #f5b731);
+  --warn-fg: light-dark(#fffdf9, #1f1502);
+  --warn-bg: light-dark(rgba(217, 119, 6, 0.15), rgba(245, 183, 49, 0.16));
+  --warn-text: light-dark(#8a4b04, #fcd367);
+  --danger-bg: light-dark(rgba(209, 44, 56, 0.13), rgba(214, 51, 68, 0.18));
+  --danger-text: light-dark(#a91d28, #ff8590);
+  --danger: light-dark(#d12c38, #d63344);
+  --danger-hover: light-dark(#b1222d, #bd2737);
+  --danger-fg: #fffdf9;
+  --info: light-dark(#2563eb, #5c9bff);
+  --info-fg: light-dark(#fffdf9, #08162e);
+  --info-bg: light-dark(rgba(37, 99, 235, 0.12), rgba(92, 155, 255, 0.16));
+  --info-text: light-dark(#1d4ed8, #8ab8ff);
+  --neutral-bg: light-dark(#e3dcd0, #1e2e3a);
+  --neutral-text: light-dark(#425a63, #b8cbd0);
+  --code-bg: light-dark(#eae3d7, #0a1116);
+  --bubble-user-bg: light-dark(#0e7c95, #174b54);
+  --bubble-user-text: light-dark(#fffdf9, #eef4f5);
+  --bubble-user-muted: light-dark(rgba(255, 253, 249, 0.82), rgba(238, 244, 245, 0.78));
+  --bubble-assistant-bg: light-dark(#fffdf9, #1e2e3a);
+  --bubble-assistant-text: light-dark(#172a31, #eef4f5);
+  --bubble-shadow: 0 1px 3px rgba(23, 42, 49, 0.14);
+  --toast-bg: light-dark(#fffdf9, #15212a);
+  --toast-border: light-dark(#aea08e, #3b586e);
+  --toast-ok-bg: light-dark(#ebf7ee, #112a1c);
+  --toast-ok-border: light-dark(#15803d, #22c55e);
+  --toast-warn-bg: light-dark(#fdf4e1, #2d230e);
+  --toast-warn-border: light-dark(#b45309, #f5b731);
+  --toast-error-bg: light-dark(#fdecee, #32161b);
+  --toast-error-border: light-dark(#d12c38, #d63344);
+  --shadow: 0 10px 25px rgba(23, 42, 49, 0.16);
+  --shadow-sm: 0 1px 2px rgba(23, 42, 49, 0.07), 0 4px 12px rgba(23, 42, 49, 0.06);
+  --shadow-md: 0 4px 14px rgba(23, 42, 49, 0.11), 0 1px 3px rgba(23, 42, 49, 0.07);
+  --shadow-btn: 0 1px 2px rgba(23, 42, 49, 0.07);
   --focus-ring: 0 0 0 3px var(--accent-soft);
   --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: 'Inconsolata', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-mono:
+    'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
   --z-sticky: 25;
   --z-nav: 30;
   --z-floating: 35;
@@ -74,8 +82,8 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
-    --bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-    --shadow: 0 16px 36px rgba(15, 8, 15, 0.55);
+    --bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+    --shadow: 0 16px 36px rgba(4, 9, 13, 0.55);
     --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24), 0 8px 20px rgba(0, 0, 0, 0.16);
     --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
     --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
@@ -84,8 +92,8 @@
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-  --shadow: 0 16px 36px rgba(15, 8, 15, 0.55);
+  --bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --shadow: 0 16px 36px rgba(4, 9, 13, 0.55);
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24), 0 8px 20px rgba(0, 0, 0, 0.16);
   --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
   --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
@@ -234,9 +242,11 @@
   --color-accent-text: var(--accent-text);
   --color-secondary: var(--secondary);
   --color-ok: var(--ok);
+  --color-ok-fg: var(--ok-fg);
   --color-ok-bg: var(--ok-bg);
   --color-ok-text: var(--ok-text);
   --color-warn: var(--warn);
+  --color-warn-fg: var(--warn-fg);
   --color-warn-bg: var(--warn-bg);
   --color-warn-text: var(--warn-text);
   --color-danger: var(--danger);
@@ -244,6 +254,10 @@
   --color-danger-fg: var(--danger-fg);
   --color-danger-bg: var(--danger-bg);
   --color-danger-text: var(--danger-text);
+  --color-info: var(--info);
+  --color-info-fg: var(--info-fg);
+  --color-info-bg: var(--info-bg);
+  --color-info-text: var(--info-text);
   --color-neutral-bg: var(--neutral-bg);
   --color-neutral-text: var(--neutral-text);
   --color-code-bg: var(--code-bg);
@@ -448,7 +462,7 @@
   }
 
   .btn-primary {
-    background: linear-gradient(180deg, color-mix(in srgb, #fff 12%, var(--accent)), var(--accent));
+    background: linear-gradient(180deg, color-mix(in srgb, #fff 6%, var(--accent)), var(--accent));
     border-color: var(--accent);
     color: var(--accent-fg);
   }
@@ -456,7 +470,7 @@
   .btn-primary:hover:not(:disabled) {
     background: linear-gradient(
       180deg,
-      color-mix(in srgb, #fff 8%, var(--accent-hover)),
+      color-mix(in srgb, #fff 4%, var(--accent-hover)),
       var(--accent-hover)
     );
     border-color: var(--accent-hover);
@@ -502,7 +516,7 @@
     @apply bg-danger-bg text-danger-text;
   }
   .badge-info {
-    @apply bg-accent-soft text-accent-text;
+    @apply bg-info-bg text-info-text;
   }
   .badge-neutral {
     @apply bg-neutral-bg text-neutral-text;
@@ -537,7 +551,7 @@
     @apply bg-accent;
   }
   .topic-dot-agent {
-    @apply bg-[#5a83cd];
+    @apply bg-info;
   }
   .topic-dot-open {
     @apply bg-ok-text;
@@ -685,6 +699,32 @@
 
   .chat-stream-caret {
     @apply inline-block w-[2px] h-[1em] ml-0.5 align-text-bottom bg-accent rounded-[1px] animate-caret-blink;
+  }
+
+  .fn-brand {
+    font-family: var(--font-mono);
+    letter-spacing: -0.02em;
+  }
+
+  .fn-brand::after {
+    content: '()';
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  .fn-heading {
+    font-family: var(--font-mono);
+    letter-spacing: -0.02em;
+  }
+
+  .fn-heading::after {
+    content: '()';
+    color: var(--text-soft);
+    font-weight: 500;
+  }
+
+  .fn-heading[data-fn-args]::after {
+    content: '(' attr(data-fn-args) ')';
   }
 
   .offscreen-copy {

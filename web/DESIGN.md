@@ -6,12 +6,12 @@ This guide defines the visual system, standard UI components, Svelte 5 conventio
 
 All CSS tokens and base styles live in `web/src/app.css` via Tailwind CSS v4 (`@import 'tailwindcss'`, `@theme`, `@custom-variant`, `@layer base`, and `@layer components`).
 
-- **Theme switching**: `:root` uses `color-scheme: light dark` and `light-dark()`. Manual overrides use `[data-theme='light']`, `[data-theme='dark']`, and `@custom-variant dark (&:where([data-theme='dark'], .dark) &);`.
+- **Theme switching**: `:root` uses `color-scheme: light dark` and `light-dark()` with a **Snorlax (Light)** + **Dragapult (Dark)** palette. Manual overrides use `[data-theme='light']`, `[data-theme='dark']`, and `@custom-variant dark (&:where([data-theme='dark'], .dark) &);`.
 - **Semantic surfaces**: `--bg`, `--surface`, `--surface-alt`, `--surface-glass`, `--code-bg`, `--bg-user`, `--border`, `--border-subtle`, `--border-strong`.
 - **Text hierarchy**: `--text`, `--text-muted`, `--text-soft`.
 - **Status roles**: `--accent` (`--accent-soft`, `--accent-text`, `--accent-fg`), `--ok-*`, `--warn-*`, `--danger-*`, `--info-*`.
 - **Topic palette**: `[data-topic-tone='0'..'9']` sets `--topic-accent` and `--topic-text` deterministically per topic ID unless overridden.
-- **Typography**: `--font-sans` for UI prose; `--font-mono` (`Inconsolata` fallback) for code, IDs, IPs, counts, and timestamps.
+- **Typography**: `--font-sans` for UI prose and `h2`–`h4`; `--font-mono` (`JetBrains Mono Variable` bundled via `@fontsource-variable/jetbrains-mono`) for `.fn-brand` (`fleet()`), `.fn-heading` (`<h1>` page headers only), code, IDs, IPs, counts, and timestamps.
 - **Z-index scale**: `--z-base` (`1`), `--z-sticky` (`25`), `--z-drawer` (`30`), `--z-popover` (`35`), `--z-floating` (`40`), `--z-modal` (`50`), `--z-toast` (`80`), `--z-skip` (`100`).
 
 Do **not** reintroduce standalone stylesheet files or static inline `style="..."` attributes in Svelte templates. Use Tailwind v4 utility classes everywhere and reserve dynamic `style={...}` strictly for runtime measurements (such as widget iframe heights).
@@ -56,7 +56,7 @@ Reuse primitives before creating ad-hoc markup or bespoke button/card classes:
 
 ### Shared Style Tokens (`web/src/lib/uiClasses.ts` & `web/src/app.css`)
 - Use `web/src/lib/uiClasses.ts` constants (`TABLE_WRAP_CLS`, `TABLE_CLS`, `THEAD_CLS`, `TBODY_CLS`, `TABLE_TR_CLS`, `TABLE_TH_CLS`, `TABLE_TD_CLS`, `INPUT_CLS`, `SELECT_CLS`, `TEXTAREA_CLS`, `CODE_PRE_CLS`, etc.) rather than duplicating multi-line utility strings.
-- Keep `@layer components` in `web/src/app.css` restricted to global multi-variant classes (`.btn*`, `.badge*`, `.chat-status-dot*`, `.topic-dot*`) and rendered markdown styles (`.chat-md*`, `.offscreen-copy`).
+- Keep `@layer components` in `web/src/app.css` restricted to global multi-variant classes (`.btn*`, `.badge*`, `.chat-status-dot*`, `.topic-dot*`, `.fn-brand`, `.fn-heading`) and rendered markdown styles (`.chat-md*`, `.offscreen-copy`).
 
 ## 4. Svelte 5 & Security Standards
 

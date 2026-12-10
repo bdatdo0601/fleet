@@ -243,7 +243,7 @@
 {:else}
   <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
-      <h1 class="m-0 text-[20px] font-bold tracking-[-0.02em]">Lighthouse System</h1>
+      <h1 class="fn-heading m-0 text-[20px] font-bold">Lighthouse System</h1>
       <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
         PKI, cross-compiled binaries, Route 53 DDNS, and service logs
       </p>

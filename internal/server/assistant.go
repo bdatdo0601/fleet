@@ -22,8 +22,8 @@ const assistantWidgetHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root { color-scheme: light dark; --bg: transparent; --text: #395252; --muted: #547075; --border: #7394a4; --accent: #e65239; --surface: #fafafa; }
-:root[data-theme="dark"] { --text: #fafafa; --muted: #a696a6; --border: #525252; --accent: #bd527b; --surface: #352d35; }
+:root { color-scheme: light dark; --bg: transparent; --text: #172A31; --muted: #566D75; --border: #D3C8B8; --accent: #0E7C95; --surface: #FFFDF9; }
+:root[data-theme="dark"] { --text: #EEF4F5; --muted: #859EA6; --border: #293F4F; --accent: #2AD1C9; --surface: #15212A; }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; word-break: break-word; }
 #root { padding: 8px 10px; max-width: 100%; overflow-x: auto; }
