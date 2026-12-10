@@ -63,6 +63,20 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 		}
 	})
 
+	t.Run("github merged pr uses merged label and sets pr_title", func(t *testing.T) {
+		body := []byte(`{"action":"closed","pull_request":{"number":42,"merged":true,"title":"feat(events): friendly public stream","html_url":"https://github.com/bdatdo0601/big-boi/pull/42"},"repository":{"full_name":"bdatdo0601/big-boi"}}`)
+		ev, keep, err := normalizeInboxWebhook("github", body, map[string]string{"x-github-event": "pull_request"}, "")
+		if err != nil || !keep {
+			t.Fatalf("normalize merged pr failed: keep=%v err=%v", keep, err)
+		}
+		if ev.Type != "github.pr.merged" || ev.Title != "PR #42 merged (bdatdo0601/big-boi)" {
+			t.Fatalf("unexpected merged PR event: %+v", ev)
+		}
+		if ev.Payload["pr_title"] != "feat(events): friendly public stream" {
+			t.Fatalf("expected pr_title in payload, got %+v", ev.Payload)
+		}
+	})
+
 	t.Run("github ci failure", func(t *testing.T) {
 		body := []byte(`{"action":"completed","workflow_run":{"name":"CI","status":"completed","conclusion":"failure","head_branch":"main","html_url":"https://github.com/org/repo/actions/runs/9","pull_requests":[{"number":77}]},"repository":{"full_name":"org/repo"}}`)
 		ev, keep, err := normalizeInboxWebhook("github", body, map[string]string{"x-github-event": "workflow_run"}, "")

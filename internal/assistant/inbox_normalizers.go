@@ -217,7 +217,11 @@ func populateGitHubPREvent(ev *events.Event, body map[string]any, repo, action s
 	ev.Subject = githubNumSubject(repo, num)
 	ev.Payload["number"] = num
 	ev.Payload["url"] = url
+	if title != "" {
+		ev.Payload["pr_title"] = title
+	}
 
+	verb := cmp.Or(action, "updated")
 	switch action {
 	case "review_requested":
 		ev.Type = "github.pr.review_requested"
@@ -225,6 +229,7 @@ func populateGitHubPREvent(ev *events.Event, body map[string]any, repo, action s
 	case "closed":
 		if merged {
 			ev.Type = "github.pr.merged"
+			verb = "merged"
 		} else {
 			ev.Type = "github.pr.closed"
 		}
@@ -234,7 +239,7 @@ func populateGitHubPREvent(ev *events.Event, body map[string]any, repo, action s
 	default:
 		ev.Type = "github.pr." + cmp.Or(action, "updated")
 	}
-	ev.Title = fmt.Sprintf("PR #%d %s (%s)", num, cmp.Or(action, "updated"), cmp.Or(repo, "repo"))
+	ev.Title = fmt.Sprintf("PR #%d %s (%s)", num, verb, cmp.Or(repo, "repo"))
 	ev.Summary = truncateText(title, 260)
 }
 
