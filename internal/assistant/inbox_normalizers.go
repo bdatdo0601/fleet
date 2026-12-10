@@ -461,7 +461,7 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 	if err := json.Unmarshal(rawBody, &body); err != nil {
 		return events.Event{}, false, fmt.Errorf("decode generic webhook payload: %w", err)
 	}
-	evType := sanitizeExternalEventType(cmp.Or(headers["x-fleet-event"], strVal(body["type"]), strVal(body["event"])), "", "external.event")
+	evType := sanitizeExternalEventType(cmp.Or(headers["x-fleet-event"], strVal(body["type"]), strVal(body["event_type"]), strVal(body["event"])), "", "external.event")
 	rawSrc := strings.ToLower(cmp.Or(headers["x-fleet-source"], strVal(body["source"])))
 	src := "generic:webhook"
 	if rawSrc != "" && rawSrc != "generic" {
@@ -471,11 +471,11 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 			src = "generic:" + rawSrc
 		}
 	}
-	delivery := cmp.Or(headers["x-fleet-delivery"], strVal(body["dedupe_key"]), strVal(body["id"]))
+	delivery := cmp.Or(headers["x-fleet-delivery"], strVal(body["dedupe_key"]), strVal(body["external_id"]), strVal(body["id"]))
 	sev := capExternalSeverity(strVal(body["severity"]))
 	subj := cmp.Or(strVal(body["subject"]), strVal(body["entity"]), strVal(body["repo"]), src)
 	title := cmp.Or(strVal(body["title"]), strVal(body["name"]), evType)
-	summary := cmp.Or(strVal(body["summary"]), strVal(body["message"]), strVal(body["text"]))
+	summary := cmp.Or(strVal(body["summary"]), strVal(body["message"]), strVal(body["text"]), strVal(body["body"]))
 	if summary == "" {
 		summary = truncateText(string(rawBody), 280)
 	}
