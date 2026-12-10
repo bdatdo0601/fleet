@@ -36,6 +36,7 @@
   aria-modal="true"
   aria-label="Fleet Menu"
   aria-hidden={appStore.drawerOpen ? "false" : "true"}
+  inert={!appStore.drawerOpen}
   tabindex="-1"
   onclick={(ev) => {
     if (ev.target === ev.currentTarget) {
@@ -108,6 +109,19 @@
         {callerText}
       </div>
       <div class="flex flex-wrap items-center gap-1.5">
+        {#if appStore.installPrompt}
+          <button
+            id="drawer-install"
+            type="button"
+            class="btn btn-sm btn-primary flex-[1_1_200px]"
+            onclick={() => {
+              appStore.drawerOpen = false;
+              void appStore.promptInstall();
+            }}
+          >
+            Install Fleet app
+          </button>
+        {/if}
         <button
           id="drawer-refresh"
           type="button"
