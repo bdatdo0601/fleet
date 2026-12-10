@@ -118,6 +118,7 @@ export interface PluginUpdateEntry {
   old_tag?: string;
   new_tag?: string;
   updated: boolean;
+  skipped_reason?: string;
   plugin?: InstalledPlugin;
   error?: string;
 }

@@ -193,3 +193,117 @@ func TestInstallFromReleaseRejectsSHA256Mismatch(t *testing.T) {
 		t.Fatalf("expected SHA-256 mismatch error, got %v", err)
 	}
 }
+
+func TestSemverMajorGuard(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tag     string
+		wantMaj int
+		wantOK  bool
+	}{
+		{"v3.0.0", 3, true},
+		{"2.19.3", 2, true},
+		{"v1.2.0-rc.1", 1, true},
+		{"develop-v1", 0, false},
+		{"develop-20261210204132-f182101", 0, false},
+		{"latest", 0, false},
+		{"", 0, false},
+	} {
+		maj, ok := parseSemverMajor(tc.tag)
+		if ok != tc.wantOK || maj != tc.wantMaj {
+			t.Fatalf("parseSemverMajor(%q) = (%d, %v), want (%d, %v)", tc.tag, maj, ok, tc.wantMaj, tc.wantOK)
+		}
+	}
+
+	for _, tc := range []struct {
+		oldTag string
+		newTag string
+		want   bool
+	}{
+		{"v2.19.3", "v3.0.0", true},
+		{"2.0.0", "3.1.0", true},
+		{"v2.19.3", "v2.20.0", false},
+		{"v3.0.0", "v3.1.0", false},
+		{"develop-v1", "develop-v2", false},
+		{"develop-20261210-aaa", "develop-20261210-bbb", false},
+		{"", "v3.0.0", false},
+	} {
+		if got := isMajorVersionBump(tc.oldTag, tc.newTag); got != tc.want {
+			t.Fatalf("isMajorVersionBump(%q, %q) = %v, want %v", tc.oldTag, tc.newTag, got, tc.want)
+		}
+	}
+}
+
+func TestUpdatePluginSkipsMajorBump(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var currentTag atomic.Value
+	currentTag.Store("v1.2.0")
+	var dlHits atomic.Int32
+
+	tarV1, hexV1 := buildTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{
+  "name": "app",
+  "version": "1.2.0",
+  "source": "github:acme/app"
+}`,
+	})
+
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag, _ := currentTag.Load().(string)
+		switch r.URL.Path {
+		case "/repos/acme/app/releases/latest":
+			etag := `"` + tag + `"`
+			if r.Header.Get("If-None-Match") == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": tag,
+				"assets": []map[string]string{
+					{"name": "app-plugin.tar.gz", "browser_download_url": serverURL + "/dl/" + tag + ".tar.gz"},
+					{"name": "SHA256SUMS", "browser_download_url": serverURL + "/dl/" + tag + ".sums"},
+				},
+			})
+		case "/dl/" + tag + ".tar.gz":
+			dlHits.Add(1)
+			_, _ = w.Write(tarV1)
+		case "/dl/" + tag + ".sums":
+			_, _ = w.Write([]byte(hexV1 + "  app-plugin.tar.gz\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	fetcher := &ReleaseFetcher{Client: srv.Client(), APIBase: srv.URL, AllowHTTP: true}
+	ctx := context.Background()
+
+	if _, _, err := InstallFromRelease(ctx, stateDir, "github:acme/app", fetcher); err != nil {
+		t.Fatalf("InstallFromRelease failed: %v", err)
+	}
+	dlHits.Store(0)
+
+	currentTag.Store("v2.0.0")
+	results, err := UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil {
+		t.Fatalf("expected skipped major bump, got %+v err=%v", results, err)
+	}
+	if results[0].NewTag != "v2.0.0" || !strings.Contains(results[0].SkippedReason, "major version bump") {
+		t.Fatalf("unexpected skipped result: %+v", results[0])
+	}
+	if dlHits.Load() != 0 {
+		t.Fatalf("expected 0 tarball downloads on skipped major bump, got %d", dlHits.Load())
+	}
+
+	// Subsequent check hits 304 without downloading.
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || dlHits.Load() != 0 {
+		t.Fatalf("expected 304 no-op after skipped major bump, got %+v dlHits=%d err=%v", results, dlHits.Load(), err)
+	}
+}

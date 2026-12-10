@@ -294,6 +294,27 @@
     });
   }
 
+  function notifyPluginUpdateResult(results: PluginUpdateEntry[], name: string) {
+    const updated = results.filter((r) => r.updated).length;
+    const failed = results.filter((r) => Boolean(r.error));
+    const skipped = results.filter((r) => Boolean(r.skipped_reason));
+
+    if (failed.length > 0) {
+      appStore.toast(`Update completed with errors: ${failed[0].error}`, "warn");
+    } else if (skipped.length > 0 && updated > 0) {
+      appStore.toast(
+        `Updated ${updated} plugin(s); skipped ${skipped[0].name}: ${skipped[0].skipped_reason}`,
+        "warn",
+      );
+    } else if (skipped.length > 0) {
+      appStore.toast(`Skipped ${skipped[0].name}: ${skipped[0].skipped_reason}`, "warn");
+    } else if (updated > 0) {
+      appStore.toast(`Updated ${updated} plugin(s)`, "ok");
+    } else {
+      appStore.toast(name ? `${name} is up to date` : "All plugins are up to date", "info");
+    }
+  }
+
   async function runUpdate(name = "") {
     if (name) {
       updatingName = name;
@@ -308,17 +329,7 @@
         name ? { name } : {},
       );
 
-      const results = res.results || [];
-      const updated = results.filter((r) => r.updated).length;
-      const failed = results.filter((r) => Boolean(r.error));
-
-      if (failed.length > 0) {
-        appStore.toast(`Update completed with errors: ${failed[0].error}`, "warn");
-      } else if (updated > 0) {
-        appStore.toast(`Updated ${updated} plugin(s)`, "ok");
-      } else {
-        appStore.toast(name ? `${name} is up to date` : "All plugins are up to date", "info");
-      }
+      notifyPluginUpdateResult(res.results || [], name);
 
       doRefresh();
     } catch (err) {

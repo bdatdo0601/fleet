@@ -552,4 +552,33 @@ describe('PluginsView', () => {
     expect(screen.queryByRole('tab', { name: 'Logs' })).toBeNull();
     expect(screen.getByRole('tab', { name: 'Manifest' })).toBeTruthy();
   });
+
+  it('shows a warning toast when a plugin update is skipped for major version bump', async () => {
+    setupPluginFixtures([POCKET_ID_PLUGIN], [DEFAULT_DOCTOR[0]]);
+
+    const updatePromise = mockPostJson('/v1/plugins/update', {
+      results: [
+        {
+          name: 'pocket-id',
+          old_tag: 'v2.20.0',
+          new_tag: 'v3.0.0',
+          updated: false,
+          skipped_reason:
+            "major version bump v2.20.0 -> v3.0.0 blocked by auto-update; back up data and run 'fleet plugin install pocket-id@v3.0.0' to upgrade",
+        },
+      ],
+    });
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    render(PluginsView);
+    render(ToastContainer);
+
+    await screen.findByText('pocket-id');
+    await fireEvent.click(screen.getByRole('button', { name: 'Update All' }));
+
+    await updatePromise;
+    await screen.findByText(/Skipped pocket-id: major version bump v2\.20\.0 -> v3\.0\.0/i);
+  });
 });
