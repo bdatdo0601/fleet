@@ -37,13 +37,26 @@ type OnboardOpts struct {
 
 // OnboardSummary describes what 1Password fields were created, preserved, generated, or fetched from AWS.
 type OnboardSummary struct {
-	Vault           string
-	Item            string
-	Created         bool
-	WrittenFields   []string
-	PreservedFields []string
-	GeneratedFields []string
-	AWSFields       []string
+	Vault           string   `json:"vault"`
+	Item            string   `json:"item"`
+	Created         bool     `json:"created"`
+	WrittenFields   []string `json:"written_fields,omitempty"`
+	PreservedFields []string `json:"preserved_fields,omitempty"`
+	GeneratedFields []string `json:"generated_fields,omitempty"`
+	AWSFields       []string `json:"aws_fields,omitempty"`
+}
+
+// MissingRequiredFieldsError reports required 1Password fields that still need user values.
+type MissingRequiredFieldsError struct {
+	Fields []SecretFieldSpec
+}
+
+func (e *MissingRequiredFieldsError) Error() string {
+	if e == nil || len(e.Fields) == 0 {
+		return "missing required 1Password fields"
+	}
+	f := e.Fields[0]
+	return fmt.Sprintf("missing required 1Password field %q (%s); re-run with --set %s=... or --setup-aws", f.Field, f.Env, f.Field)
 }
 
 func defaultCmdRunner(ctx context.Context, env []string, name string, args ...string) ([]byte, []byte, error) {
@@ -280,6 +293,18 @@ func applyOverridesAndGenerate(
 	return nil
 }
 
+// PromptMissingFields prompts the user on in/out for each required secret field and returns field->value.
+func PromptMissingFields(fields []SecretFieldSpec, in io.Reader, out io.Writer) (map[string]string, error) {
+	if in == nil {
+		return nil, nil
+	}
+	values := make(map[string]string, len(fields))
+	if err := promptMissingRequiredFields(fields, values, in, out); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 func promptMissingRequiredFields(
 	fields []SecretFieldSpec,
 	values map[string]string,
@@ -383,10 +408,14 @@ func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, 
 			return OnboardSummary{}, err
 		}
 	}
+	var missing []SecretFieldSpec
 	for _, f := range sec.Fields {
 		if f.Required && strings.TrimSpace(values[f.Field]) == "" {
-			return OnboardSummary{}, fmt.Errorf("missing required 1Password field %q (%s); re-run with --set %s=... or --setup-aws", f.Field, f.Env, f.Field)
+			missing = append(missing, f)
 		}
+	}
+	if len(missing) > 0 {
+		return OnboardSummary{}, &MissingRequiredFieldsError{Fields: missing}
 	}
 	written, err := saveOPItem(ctx, runner, opEnv, vault, item, exists, sec.Fields, values)
 	if err != nil {

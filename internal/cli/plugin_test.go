@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/plugins"
+	"github.com/bdatdo0601/fleet/internal/server"
 )
 
 func runPluginCLI(args []string) (int, string, string) {
@@ -127,5 +129,153 @@ func TestPluginUpdateAndSyncHelper(t *testing.T) {
 
 	if code, helpOut, _ := runPluginCLI([]string{"plugin", "--help"}); code != 0 || !strings.Contains(helpOut, "pocket-id") {
 		t.Fatalf("expected pocket-id in plugin help, got code=%d out=%q", code, helpOut)
+	}
+}
+
+func TestPluginCLIRemoteNonLighthouseFlow(t *testing.T) {
+	f, srv, tmp := setupCLIServer(t)
+
+	// Simulate running on a non-lighthouse Mac whose own ~/.fleet state dir is empty.
+	remoteLocalState := filepath.Join(tmp, "non-lighthouse-state")
+	if err := os.MkdirAll(remoteLocalState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_STATE_DIR", remoteLocalState)
+	nodeBytes, err := json.Marshal(client.NodeConfig{Name: "laptop", API: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "etc", "fleet.json"), nodeBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Provide a fake `op` shim in PATH so remote `fleet plugin setup` can prompt and persist secrets.
+	opBinDir := filepath.Join(tmp, "op-bin")
+	if err := os.MkdirAll(opBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opMarker := filepath.Join(tmp, "op-item-created")
+	opScript := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  whoami) echo '{\"user\":\"service\"}' ; exit 0 ;;\n" +
+		"  vault) echo '{\"name\":\"FleetAgent\"}' ; exit 0 ;;\n" +
+		"  item)\n" +
+		"    if [ \"$2\" = \"get\" ]; then\n" +
+		"      [ -f \"" + opMarker + "\" ] && { echo '{\"id\":\"1\"}'; exit 0; }\n" +
+		"      exit 1\n" +
+		"    fi\n" +
+		"    printf '%s\\n' \"$*\" > \"" + opMarker + "\"\n" +
+		"    echo '{\"id\":\"1\"}'\n" +
+		"    exit 0\n" +
+		"    ;;\n" +
+		"  read)\n" +
+		"    [ -f \"" + opMarker + "\" ] && { echo 'secret-from-prompt'; exit 0; }\n" +
+		"    exit 1\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(opBinDir, "op"), []byte(opScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", opBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var healthy atomic.Bool
+	healthy.Store(true)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		if healthy.Load() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer upstreamSrv.Close()
+
+	srcDir := filepath.Join(t.TempDir(), "remote-app")
+	skillDir := filepath.Join(srcDir, "skills", "remote-app")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: remote-app\ndescription: test\n---\nBody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "remote-app",
+  "version": "1.0.0",
+  "service": { "upstream": "` + upstreamSrv.URL + `", "health": "/healthz" },
+  "edge": { "subdomain": "remoteapp", "exposure": "mesh_only" },
+  "secrets": {
+    "vault": "FleetAgent",
+    "item": "plugin-remote-app",
+    "fields": [
+      { "env": "REMOTE_API_KEY", "field": "api_key", "required": true }
+    ]
+  },
+  "skills": ["./skills/remote-app"]
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Install local directory from non-lighthouse machine (no --state-dir).
+	if code, out, errOut := runPluginCLI([]string{"plugin", "install", srcDir}); code != 0 || !strings.Contains(out, "remote-app@1.0.0") {
+		t.Fatalf("remote plugin install failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(f.Root, "plugins", "remote-app", "manifest.json")); err != nil {
+		t.Fatalf("expected plugin installed on lighthouse state dir, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(remoteLocalState, "plugins")); !os.IsNotExist(err) {
+		t.Fatalf("expected non-lighthouse local plugins dir to remain absent, got err=%v", err)
+	}
+
+	// 2. List table and --json without --state-dir.
+	if code, out, errOut := runPluginCLI([]string{"plugin", "list"}); code != 0 || !strings.Contains(out, "remoteapp") {
+		t.Fatalf("remote plugin list failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, jsonOut, errOut := runPluginCLI([]string{"plugin", "list", "--json"})
+	if code != 0 {
+		t.Fatalf("remote plugin list --json failed: code=%d err=%q", code, errOut)
+	}
+	var listed []plugins.InstalledPlugin
+	if err := json.Unmarshal([]byte(jsonOut), &listed); err != nil || len(listed) != 1 || listed[0].Manifest.Name != "remote-app" {
+		t.Fatalf("unexpected remote JSON list: %q err=%v", jsonOut, err)
+	}
+
+	// 3. Doctor table, --json, and unhealthy non-zero exit.
+	if code, out, errOut := runPluginCLI([]string{"plugin", "doctor"}); code != 0 || !strings.Contains(out, "OK   remote-app") {
+		t.Fatalf("remote doctor healthy failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, docJSON, errOut := runPluginCLI([]string{"plugin", "doctor", "--json", "remote-app"})
+	if code != 0 {
+		t.Fatalf("remote doctor --json failed: code=%d err=%q", code, errOut)
+	}
+	var docEntries []server.PluginDoctorEntry
+	if err := json.Unmarshal([]byte(docJSON), &docEntries); err != nil || len(docEntries) != 1 || !docEntries[0].Healthy {
+		t.Fatalf("unexpected doctor --json output: %q err=%v", docJSON, err)
+	}
+	healthy.Store(false)
+	if code, out, _ := runPluginCLI([]string{"plugin", "doctor"}); code == 0 || !strings.Contains(out, "FAIL remote-app") {
+		t.Fatalf("expected non-zero exit on unhealthy remote doctor, got code=%d out=%q", code, out)
+	}
+
+	// 4. Interactive setup triggers 422 missing_fields -> local prompt -> retry -> 200.
+	code, setupOut, setupErr := runCLIWithIO(strings.NewReader("secret-from-prompt\n"), "plugin", "setup", "remote-app")
+	if code != 0 || !strings.Contains(setupOut, "Enter value for api_key") || !strings.Contains(setupOut, "onboarded op://FleetAgent/plugin-remote-app") {
+		t.Fatalf("remote interactive setup failed: code=%d out=%q err=%q", code, setupOut, setupErr)
+	}
+
+	// 5. Update and remove.
+	if code, out, errOut := runPluginCLI([]string{"plugin", "update", "remote-app"}); code != 0 || !strings.Contains(out, "up to date: remote-app") {
+		t.Fatalf("remote update failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := runPluginCLI([]string{"plugin", "remove", "remote-app"}); code != 0 || !strings.Contains(out, "removed plugin remote-app") {
+		t.Fatalf("remote remove failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := runPluginCLI([]string{"plugin", "list"}); code != 0 || !strings.Contains(out, "no plugins installed") {
+		t.Fatalf("expected empty remote list after remove: code=%d out=%q err=%q", code, out, errOut)
 	}
 }

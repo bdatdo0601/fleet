@@ -160,3 +160,50 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 		t.Fatalf("ResolveServiceCommand got %+v err=%v", cmd, err)
 	}
 }
+
+func TestOnboardSecretsMissingRequiredFieldsError(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	inst := InstalledPlugin{
+		Manifest: Manifest{
+			Name:    "needs-secrets",
+			Version: "1.0.0",
+			Secrets: &SecretsConfig{
+				Vault: "FleetAgent",
+				Item:  "plugin-needs-secrets",
+				Fields: []SecretFieldSpec{
+					{Env: "API_KEY", Field: "api_key", Required: true},
+					{Env: "WEBHOOK_SECRET", Field: "webhook_secret", Required: true},
+					{Env: "OPTIONAL_FLAG", Field: "optional_flag", Required: false},
+				},
+			},
+		},
+	}
+	runner := func(_ context.Context, _ []string, name string, args ...string) ([]byte, []byte, error) {
+		if name == "op" {
+			switch args[0] {
+			case "whoami":
+				return []byte(`{"user":"service"}`), nil, nil
+			case "vault":
+				return []byte(`{"name":"FleetAgent"}`), nil, nil
+			case "item":
+				return nil, []byte("not found"), errors.New("exit 1")
+			}
+		}
+		return nil, nil, errors.New("unexpected command")
+	}
+	_, err := OnboardSecrets(context.Background(), stateDir, inst, OnboardOpts{
+		Interactive: false,
+		Runner:      runner,
+	})
+	missingErr, ok := errors.AsType[*MissingRequiredFieldsError](err)
+	if !ok {
+		t.Fatalf("expected *MissingRequiredFieldsError, got %T (%v)", err, err)
+	}
+	if len(missingErr.Fields) != 2 || missingErr.Fields[0].Field != "api_key" || missingErr.Fields[1].Field != "webhook_secret" {
+		t.Fatalf("unexpected missing fields: %+v", missingErr.Fields)
+	}
+	if !strings.Contains(missingErr.Error(), `missing required 1Password field "api_key" (API_KEY)`) {
+		t.Fatalf("unexpected error string: %q", missingErr.Error())
+	}
+}

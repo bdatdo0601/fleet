@@ -2,7 +2,10 @@
 package plugins
 
 import (
+	"archive/tar"
+	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -616,6 +619,51 @@ func resolveSkillDirs(srcRoot string, relSkills []string) ([]string, error) {
 	return out, nil
 }
 
+func stagePluginDir(manifestOrDirPath, dstDir string) (Manifest, error) {
+	srcRoot, m, err := readAndValidateManifest(manifestOrDirPath)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return stagePluginFromManifest(srcRoot, m, dstDir)
+}
+
+func stagePluginFromManifest(srcRoot string, m Manifest, dstDir string) (Manifest, error) {
+	resolvedSkills, err := resolveSkillDirs(srcRoot, m.Skills)
+	if err != nil {
+		return Manifest{}, err
+	}
+
+	installedRelSkills := make([]string, 0, len(resolvedSkills))
+	for _, srcSkillDir := range resolvedSkills {
+		slug := filepath.Base(srcSkillDir)
+		if err := copyTreeBounded(srcSkillDir, filepath.Join(dstDir, skillsSubdir, slug), maxPluginSkillFiles, maxPluginSkillBytes, 0, true); err != nil {
+			return Manifest{}, err
+		}
+		installedRelSkills = append(installedRelSkills, "./"+skillsSubdir+"/"+slug)
+	}
+	m.Skills = installedRelSkills
+
+	srcRuntime := filepath.Join(srcRoot, runtimeSubdir)
+	if info, sErr := os.Stat(srcRuntime); sErr == nil && info.IsDir() {
+		if err := copyTreeBounded(srcRuntime, filepath.Join(dstDir, runtimeSubdir), maxPluginRuntimeFiles, 0, maxPluginRuntimeBytes, false); err != nil {
+			return Manifest{}, err
+		}
+	}
+	if err := copyAndValidateSchemas(srcRoot, dstDir, m.Storage); err != nil {
+		return Manifest{}, err
+	}
+
+	outBytes, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return Manifest{}, err
+	}
+	outBytes = append(outBytes, '\n')
+	if err := os.WriteFile(filepath.Join(dstDir, manifestFileName), outBytes, 0o600); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
+}
+
 // Install validates a manifest and installs the plugin, skills, and optional runtime directory under stateDir/plugins/<name>.
 func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 	srcRoot, m, err := readAndValidateManifest(manifestOrDirPath)
@@ -623,10 +671,6 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 		return InstalledPlugin{}, err
 	}
 	if err := checkEdgeSubdomainAvailable(stateDir, m); err != nil {
-		return InstalledPlugin{}, err
-	}
-	resolvedSkills, err := resolveSkillDirs(srcRoot, m.Skills)
-	if err != nil {
 		return InstalledPlugin{}, err
 	}
 
@@ -645,32 +689,8 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 		}
 	}()
 
-	installedRelSkills := make([]string, 0, len(resolvedSkills))
-	for _, srcSkillDir := range resolvedSkills {
-		slug := filepath.Base(srcSkillDir)
-		if err := copyTreeBounded(srcSkillDir, filepath.Join(tmpDir, skillsSubdir, slug), maxPluginSkillFiles, maxPluginSkillBytes, 0, true); err != nil {
-			return InstalledPlugin{}, err
-		}
-		installedRelSkills = append(installedRelSkills, "./"+skillsSubdir+"/"+slug)
-	}
-	m.Skills = installedRelSkills
-
-	srcRuntime := filepath.Join(srcRoot, runtimeSubdir)
-	if info, sErr := os.Stat(srcRuntime); sErr == nil && info.IsDir() {
-		if err := copyTreeBounded(srcRuntime, filepath.Join(tmpDir, runtimeSubdir), maxPluginRuntimeFiles, 0, maxPluginRuntimeBytes, false); err != nil {
-			return InstalledPlugin{}, err
-		}
-	}
-	if err := copyAndValidateSchemas(srcRoot, tmpDir, m.Storage); err != nil {
-		return InstalledPlugin{}, err
-	}
-
-	outBytes, err := json.MarshalIndent(m, "", "  ")
+	m, err = stagePluginFromManifest(srcRoot, m, tmpDir)
 	if err != nil {
-		return InstalledPlugin{}, err
-	}
-	outBytes = append(outBytes, '\n')
-	if err := os.WriteFile(filepath.Join(tmpDir, manifestFileName), outBytes, 0o600); err != nil {
 		return InstalledPlugin{}, err
 	}
 
@@ -691,6 +711,127 @@ func Install(stateDir, manifestOrDirPath string) (InstalledPlugin, error) {
 		Dir:       destDir,
 		SkillDirs: installedSkillDirs(destDir),
 	}, nil
+}
+
+// PackLocalBundle validates and stages a local plugin manifest or directory into a gzipped tar archive.
+func PackLocalBundle(manifestOrDirPath string) ([]byte, Manifest, error) {
+	tmpDir, err := os.MkdirTemp("", "fleet-plugin-pack-*")
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	m, err := stagePluginDir(manifestOrDirPath, tmpDir)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+
+	walkErr := filepath.WalkDir(tmpDir, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlinks are not allowed in plugin bundle (%s)", path)
+		}
+		rel, rErr := filepath.Rel(tmpDir, path)
+		if rErr != nil || rel == "." {
+			return rErr
+		}
+		posixRel := filepath.ToSlash(rel)
+		if d.IsDir() {
+			return tw.WriteHeader(&tar.Header{
+				Name:     posixRel + "/",
+				Mode:     0o755,
+				Typeflag: tar.TypeDir,
+			})
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return iErr
+		}
+		data, rErr := os.ReadFile(path)
+		if rErr != nil {
+			return rErr
+		}
+		mode := int64(0o644)
+		if info.Mode().Perm()&0o111 != 0 {
+			mode = 0o755
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     posixRel,
+			Mode:     mode,
+			Size:     int64(len(data)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			return err
+		}
+		if _, err := tw.Write(data); err != nil {
+			return err
+		}
+		if buf.Len() > maxReleaseTarBytes {
+			return fmt.Errorf("plugin bundle exceeds %d byte limit", maxReleaseTarBytes)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return nil, Manifest{}, walkErr
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return nil, Manifest{}, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, Manifest{}, err
+	}
+	if buf.Len() > maxReleaseTarBytes {
+		return nil, Manifest{}, fmt.Errorf("plugin bundle exceeds %d byte limit", maxReleaseTarBytes)
+	}
+	return buf.Bytes(), m, nil
+}
+
+// InstallFromBundle validates and installs a plugin from a gzipped tar archive stream.
+func InstallFromBundle(stateDir string, r io.Reader) (InstalledPlugin, error) {
+	if r == nil {
+		return InstalledPlugin{}, errors.New("plugin bundle stream is required")
+	}
+	tmpDir, err := os.MkdirTemp("", "fleet-plugin-bundle-*")
+	if err != nil {
+		return InstalledPlugin{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	tarPath := filepath.Join(tmpDir, "bundle.tar.gz")
+	out, err := os.OpenFile(tarPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return InstalledPlugin{}, err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(r, maxReleaseTarBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return InstalledPlugin{}, copyErr
+	}
+	if closeErr != nil {
+		return InstalledPlugin{}, closeErr
+	}
+	if n > maxReleaseTarBytes {
+		return InstalledPlugin{}, fmt.Errorf("plugin bundle exceeds %d byte limit", maxReleaseTarBytes)
+	}
+
+	extractDir := filepath.Join(tmpDir, "extract")
+	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+		return InstalledPlugin{}, err
+	}
+	extractedRoot, err := extractTarGzSafe(tarPath, extractDir)
+	if err != nil {
+		return InstalledPlugin{}, err
+	}
+	return Install(stateDir, extractedRoot)
 }
 
 // UpdateManifestSecretsTarget persists custom --vault / --item overrides into an installed plugin manifest.

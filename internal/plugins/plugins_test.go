@@ -1,6 +1,9 @@
 package plugins
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -165,6 +168,97 @@ func TestValidationAndConflicts(t *testing.T) {
 }`
 		if _, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "framebad", badManifest, false)); err == nil {
 			t.Fatalf("expected error for invalid edge.frame_ancestors %q", badFA)
+		}
+	}
+}
+
+func TestPackAndInstallFromBundle(t *testing.T) {
+	t.Parallel()
+	srcRoot := t.TempDir()
+	manifest := `{
+  "name": "bundle-app",
+  "version": "1.2.3",
+  "service": { "upstream": "http://127.0.0.1:7899", "command": ["./runtime/run.sh"] },
+  "edge": { "subdomain": "bundleapp" },
+  "storage": { "collections": { "notes": { "schema": "./schemas/notes.schema.json" } } },
+  "skills": ["./skills/bundle-app"]
+}`
+	srcDir := writeSamplePluginDir(t, srcRoot, "bundle-app", manifest, true)
+	rtDir := filepath.Join(srcDir, "runtime")
+	if err := os.MkdirAll(rtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rtDir, "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	schemaDir := filepath.Join(srcDir, "schemas")
+	if err := os.MkdirAll(schemaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(schemaDir, "notes.schema.json"), []byte(`{"type":"object","properties":{"title":{"type":"string"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, packedManifest, err := PackLocalBundle(srcDir)
+	if err != nil {
+		t.Fatalf("PackLocalBundle failed: %v", err)
+	}
+	if packedManifest.Name != "bundle-app" || len(bundle) == 0 {
+		t.Fatalf("unexpected packed manifest/bundle: %+v len=%d", packedManifest, len(bundle))
+	}
+
+	stateDir := t.TempDir()
+	inst, err := InstallFromBundle(stateDir, bytes.NewReader(bundle))
+	if err != nil {
+		t.Fatalf("InstallFromBundle failed: %v", err)
+	}
+	if inst.Manifest.Name != "bundle-app" || len(inst.SkillDirs) != 1 {
+		t.Fatalf("unexpected installed plugin: %+v", inst)
+	}
+	rtInfo, err := os.Stat(filepath.Join(inst.Dir, "runtime", "run.sh"))
+	if err != nil {
+		t.Fatalf("missing runtime executable: %v", err)
+	}
+	if rtInfo.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable permission preserved, got %v", rtInfo.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(inst.Dir, "schemas", "notes.schema.json")); err != nil {
+		t.Fatalf("missing copied schema: %v", err)
+	}
+
+	if _, err := InstallFromBundle(stateDir, strings.NewReader("not-gzip")); err == nil {
+		t.Fatal("expected invalid gzip bundle to fail")
+	}
+
+	// Reject tar path traversal and symlinks in InstallFromBundle.
+	for _, tc := range []struct {
+		name string
+		hdr  *tar.Header
+	}{
+		{
+			name: "traversal",
+			hdr:  &tar.Header{Name: "../escape.txt", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg},
+		},
+		{
+			name: "symlink",
+			hdr:  &tar.Header{Name: "link", Mode: 0o777, Linkname: "/etc/passwd", Typeflag: tar.TypeSymlink},
+		},
+	} {
+		var badBuf bytes.Buffer
+		gz := gzip.NewWriter(&badBuf)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(tc.hdr); err != nil {
+			t.Fatal(err)
+		}
+		if tc.hdr.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte("hi")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = tw.Close()
+		_ = gz.Close()
+		if _, err := InstallFromBundle(stateDir, &badBuf); err == nil {
+			t.Fatalf("expected %s bundle to be rejected", tc.name)
 		}
 	}
 }

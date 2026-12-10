@@ -179,26 +179,34 @@ func Call(api, method, path string, body any, timeout time.Duration, headers map
 
 // CallContext executes an HTTP JSON request with parent ctx against api+path and decodes the response into out (if non-nil).
 func CallContext(ctx context.Context, api, method, path string, body any, timeout time.Duration, headers map[string]string, out any) error {
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	var reqBody io.Reader
+	var contentType string
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return err
 		}
 		reqBody = bytes.NewReader(b)
+		contentType = "application/json"
+	}
+	return CallRawContext(ctx, api, method, path, contentType, reqBody, timeout, headers, out)
+}
+
+// CallRawContext executes an HTTP request with an arbitrary body and Content-Type against api+path
+// and decodes the JSON response into out (if non-nil).
+func CallRawContext(ctx context.Context, api, method, path, contentType string, body io.Reader, timeout time.Duration, headers map[string]string, out any) error {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	url := strings.TrimRight(api, "/") + path
-	req, err := http.NewRequestWithContext(reqCtx, method, url, reqBody)
+	req, err := http.NewRequestWithContext(reqCtx, method, url, body)
 	if err != nil {
 		return &APIError{Msg: fmt.Sprintf("can't reach the lighthouse at %s: %v", api, err)}
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("X-Fleet-Client", version.ClientID())
 	if tok := resolveLocalAdminToken(api); tok != "" {

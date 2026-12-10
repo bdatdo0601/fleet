@@ -68,6 +68,19 @@ func (m *pluginStoreManager) open(pluginName string) (*plugins.PluginStore, plug
 	return st, inst, nil
 }
 
+func (m *pluginStoreManager) close(pluginName string) {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.stores[clean]; ok {
+		_ = existing.store.Close()
+		delete(m.stores, clean)
+	}
+}
+
 func mapPluginStoreErr(err error) error {
 	if err == nil {
 		return nil
@@ -112,9 +125,12 @@ func publishPluginStoreEvent(fleet *core.Fleet, inst plugins.InstalledPlugin, co
 func registerPluginStoreRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	mgr *pluginStoreManager,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mgr := newPluginStoreManager(fleet)
+	if mgr == nil {
+		mgr = newPluginStoreManager(fleet)
+	}
 	mux.HandleFunc("GET /v1/plugins/{name}/store/collections", route(true, handlePluginStoreCollections(mgr)))
 	mux.HandleFunc("GET /v1/plugins/{name}/store/search", route(true, handlePluginStoreSearch(mgr)))
 	mux.HandleFunc("GET /v1/plugins/{name}/store/{collection}", route(true, handlePluginStoreList(mgr)))
