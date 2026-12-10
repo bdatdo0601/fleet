@@ -151,16 +151,26 @@ func probeLocalMeshDNS(domain string, port int) (string, error) {
 func attachLiveTLSStatus(res map[string]any, cfg tlsdns.Config) {
 	var errs []string
 	if cfg.PublicA {
+		apexInSync := false
 		rec, err := tlsdns.CheckStaticA(cfg, nil)
 		switch {
 		case err != nil:
 			errs = append(errs, "public A: "+err.Error())
 		case rec != nil:
 			res["public_a_record"] = *rec
-			res["public_a_in_sync"] = *rec == paths.LighthouseIP
-		default:
-			res["public_a_in_sync"] = false
+			apexInSync = *rec == paths.LighthouseIP
 		}
+		wildcardInSync := false
+		wcRec, wcErr := tlsdns.CheckWildcardStaticA(cfg, nil)
+		switch {
+		case wcErr != nil:
+			errs = append(errs, "public wildcard A: "+wcErr.Error())
+		case wcRec != nil:
+			res["public_wildcard_a_record"] = *wcRec
+			wildcardInSync = *wcRec == paths.LighthouseIP
+		}
+		res["public_wildcard_a_in_sync"] = wildcardInSync
+		res["public_a_in_sync"] = apexInSync && wildcardInSync
 	}
 	if cfg.PrivateDNS {
 		ans, err := probeLocalMeshDNS(cfg.Domain, paths.DNSPort())

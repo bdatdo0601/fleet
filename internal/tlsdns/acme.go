@@ -546,9 +546,12 @@ func (m *Manager) RenewNow(ctx context.Context, force bool) (RenewResult, error)
 	var publicAStr string
 	if cfg.PublicA {
 		rec, rErr := CheckStaticA(*cfg, m.deps.Dig)
-		if rErr != nil || rec == nil || *rec != paths.LighthouseIP {
+		wcRec, wcErr := CheckWildcardStaticA(*cfg, m.deps.Dig)
+		apexOK := rErr == nil && rec != nil && *rec == paths.LighthouseIP
+		wildcardOK := wcErr == nil && wcRec != nil && *wcRec == paths.LighthouseIP
+		if !apexOK || !wildcardOK {
 			if _, uErr := UpsertStaticAContext(attemptCtx, *cfg, paths.LighthouseIP, m.deps.AWSBin, m.deps.RunCmd); uErr != nil {
-				m.deps.logf("tls: warning ensuring Route 53 A record for %s: %v", cfg.Domain, uErr)
+				m.deps.logf("tls: warning ensuring Route 53 A records for %s and *.%s: %v", cfg.Domain, cfg.Domain, uErr)
 			} else {
 				publicAStr = paths.LighthouseIP
 			}

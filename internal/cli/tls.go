@@ -83,7 +83,7 @@ func cmdTLSPolicy(args []string, cio *IO) error {
 	zoneID := fs.String("zone-id", "", "Route 53 hosted zone id")
 	domain := fs.String("domain", "", "TLS/DNS domain (e.g. fleet.example.com)")
 	ddnsName := fs.String("ddns-name", "", "optional DDNS A record name to include")
-	noPublicA := fs.Bool("no-public-a", false, "omit static A record permission on <domain>")
+	noPublicA := fs.Bool("no-public-a", false, "omit static A record permissions on <domain> and *.<domain>")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -227,7 +227,7 @@ func cmdTLSSetup(args []string, cio *IO) error {
 	zoneID := fs.String("zone-id", "", "Route 53 hosted zone id (defaults to DDNS zone if configured)")
 	profile := fs.String("profile", "", "AWS profile (defaults to DDNS profile or fleet-ddns)")
 	email := fs.String("email", "", "ACME account contact email (optional)")
-	publicA := fs.Bool("public-a", true, "maintain Route 53 A record pointing to 10.213.0.1")
+	publicA := fs.Bool("public-a", true, "maintain Route 53 A records for <domain> and *.<domain> pointing to 10.213.0.1")
 	privateDNS := fs.Bool("private-dns", true, "serve private split-DNS inside Nebula on port 53")
 	staging := fs.Bool("staging", false, "use Let's Encrypt staging CA (for testing)")
 	pos, err := parseFlagsInterspersed(fs, args)
@@ -262,7 +262,7 @@ func cmdTLSSetup(args []string, cio *IO) error {
 		return err
 	}
 	if cfg.PublicA {
-		cio.info(fmt.Sprintf("setting Route 53 A record %s -> %s ...", cfg.Domain, paths.LighthouseIP))
+		cio.info(fmt.Sprintf("setting Route 53 A records %s and *.%s -> %s ...", cfg.Domain, cfg.Domain, paths.LighthouseIP))
 		if _, err := tlsdns.UpsertStaticA(cfg, paths.LighthouseIP, "", nil); err != nil {
 			return fmt.Errorf("%w\nEnsure IAM permissions include:\n  fleet tls policy --zone-id %s --domain %s", err, cfg.ZoneID, cfg.Domain)
 		}
@@ -322,9 +322,13 @@ func cmdTLSStatus(args []string, cio *IO) error {
 	cio.printf("zone/profile: %s (%s)\n", zoneID, profile)
 	cio.printf("edge daemon:  %v\n", edgeLoaded)
 	cio.printf("public A:     %v", pubA)
-	if rec, ok := res["public_a_record"].(string); ok {
-		inSync, _ := res["public_a_in_sync"].(bool)
-		cio.printf(" (DNS answer: %s, in_sync=%v)", rec, inSync)
+	if pubA {
+		rec, hasRec := res["public_a_record"].(string)
+		wcRec, hasWCRec := res["public_wildcard_a_record"].(string)
+		inSync, hasInSync := res["public_a_in_sync"].(bool)
+		if hasRec || hasWCRec || hasInSync {
+			cio.printf(" (apex: %s, wildcard: %s, in_sync=%v)", cmp.Or(rec, "missing"), cmp.Or(wcRec, "missing"), inSync)
+		}
 	}
 	cio.printf("\n")
 	cio.printf("private DNS:  %v", privDNS)
