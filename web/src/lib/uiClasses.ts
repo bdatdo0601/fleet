@@ -71,5 +71,8 @@ export const ALERT_DANGER_CLS =
 export const ALERT_WARN_CLS =
   'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-warn-bg text-warn-text';
 
+export const ALERT_OK_CLS =
+  'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-ok-bg text-ok-text';
+
 export const ALERT_INFO_CLS =
   'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-info-bg text-info-text';

@@ -216,7 +216,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 {:else}
   <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
-      <h1 class="fn-heading m-0 text-[20px] font-bold">Devices &amp; PKI</h1>
+      <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={allDevices.length > 0 ? String(allDevices.length) : undefined}>Devices &amp; PKI</h1>
       <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{allDevices.length} registered · CA id {caId}</p>
     </div>
     <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
