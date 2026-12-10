@@ -2308,7 +2308,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	// First wake consumes the 1/h budget via triaged unwatched idle transition.
 	eng.dispatchUnwatchedIdleTransition(t.Context(), events.Event{
 		ID:       2201,
