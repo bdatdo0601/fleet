@@ -25,6 +25,9 @@ export interface StreamStep {
 }
 
 export interface ActiveRunState {
+  run_id?: string;
+  event_id?: number;
+  channel_id?: string;
   topic_id?: string;
   model?: string;
   phase?: string;
@@ -37,11 +40,13 @@ export interface ActiveRunState {
   tool_calls?: number;
   inner_tool_calls?: number;
   tool_name?: string;
+  approval_id?: string;
   active_tools?: ActiveToolCall[];
   steps?: StreamStep[];
   stopping?: boolean;
   has_text?: boolean;
   topic_title?: string;
+  text?: string;
   reasoning?: string;
   notes?: string[];
 }
@@ -55,6 +60,7 @@ export interface ChatMessage {
   _afterMaxServerID?: number;
   role?: string;
   content?: string;
+  channel_id?: string;
   topic_id?: string;
   reply_to_id?: number;
   source?: string;
@@ -93,8 +99,7 @@ export type StreamFrameHandle =
 
 export interface StreamEntry {
   key: string;
-  runSeq: number;
-  completing: boolean;
+  lastSeq: number;
   run: ActiveRunState;
   text: string;
   reasoning: string;
@@ -108,8 +113,7 @@ export interface StreamEntry {
 
 export interface StreamEntrySnapshot {
   key: string;
-  runSeq: number;
-  completing: boolean;
+  lastSeq: number;
   run: ActiveRunState;
   text: string;
   reasoning: string;
@@ -154,10 +158,20 @@ export type StreamApiFn = (
 ) => Promise<JsonObject | null>;
 
 export interface SSEEventPayload {
+  seq?: number;
+  run_id?: string;
+  reconnected?: boolean;
   status?: string;
   channel_id?: string;
   topic_id?: string;
   data?: JsonObject;
+}
+
+export interface MessagePatchPayload {
+  id: number;
+  topic_id?: string;
+  content?: string;
+  widgets?: ChatWidget[];
 }
 
 export interface SSEEventDetail {
@@ -189,24 +203,31 @@ export interface ChatStreamControllerDeps {
   onSessionsSSE?: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE?: (type: string, payload: SSEEventPayload) => void;
   onDismissPendingApproval?: (approvalID: string) => boolean;
-  onMessageUpdated?: (messageID: number, widgets: ChatWidget[]) => boolean;
+  onApprovalCreated?: (approval: JsonObject) => void;
+  onMessageCreated?: (msg: import('../types').ChatMessage, seq: number) => void;
+  onMessageUpdated?: (patch: MessagePatchPayload) => boolean;
+  onTopicsUpdated?: (topic?: TopicRecord | null) => void;
+  onGrantUpdated?: () => void;
   onChannelReset?: () => void;
 }
 
 export interface ChatStreamController {
   handleSSE: (evOrDetail: CustomEvent<SSEEventDetail> | SSEEventDetail) => void;
-  syncServerActiveRuns: (runsList: readonly ActiveRunState[] | null | undefined) => void;
+  syncServerActiveRuns: (
+    runsList: readonly ActiveRunState[] | null | undefined,
+    snapshotSeq?: number
+  ) => void;
   getStreams: () => StreamEntrySnapshot[];
   getVisibleStreams: (focusedTopicID?: string) => StreamEntrySnapshot[];
   getQueuedCount: () => number;
   setQueuedCount: (n: number) => void;
   getStatus: () => StreamStatusClassification;
   setStatus: (txt: string) => StreamStatusClassification;
-  toggleWorkOpen: (topicID: string, open: boolean) => void;
-  toggleToolOpen: (topicID: string, stepKey: string, open: boolean) => void;
+  toggleWorkOpen: (runKey: string, open: boolean) => void;
+  toggleToolOpen: (runKey: string, stepKey: string, open: boolean) => void;
   clearAllStreams: () => void;
-  clearStreamEntry: (topicID: string) => void;
-  cancelStreamRun: (topicID: string) => Promise<void>;
+  clearStreamEntry: (runKey: string) => void;
+  cancelStreamRun: (runKeyOrTopicID: string, topicID?: string) => Promise<void>;
   refreshChannelsNow: () => Promise<void>;
   destroy: () => void;
 }

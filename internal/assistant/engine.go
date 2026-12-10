@@ -131,6 +131,8 @@ type turnRoute struct {
 // StreamEvent is pushed over SSE to open Fleet Console #chat sessions.
 type StreamEvent struct {
 	Type      string `json:"type"`
+	Seq       uint64 `json:"seq,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
 	ChannelID string `json:"channel_id,omitempty"`
 	TopicID   string `json:"topic_id,omitempty"`
 	Data      any    `json:"data,omitempty"`
@@ -162,6 +164,7 @@ type ToolStep struct {
 
 // ActiveRun describes an in-flight assistant turn for UI progress and cancellation.
 type ActiveRun struct {
+	RunID          string           `json:"run_id"`
 	EventID        int64            `json:"event_id"`
 	ChannelID      string           `json:"channel_id"`
 	TopicID        string           `json:"topic_id,omitempty"`
@@ -171,12 +174,16 @@ type ActiveRun struct {
 	TriggerPreview string           `json:"trigger_preview,omitempty"`
 	Phase          string           `json:"phase,omitempty"`
 	ToolName       string           `json:"tool_name,omitempty"`
+	ApprovalID     string           `json:"approval_id,omitempty"`
+	GrantTurn      int              `json:"grant_turn,omitempty"`
+	GrantMaxTurns  int              `json:"grant_max_turns,omitempty"`
 	Round          int              `json:"round,omitempty"`
 	MaxRounds      int              `json:"max_rounds,omitempty"`
 	ToolCalls      int              `json:"tool_calls,omitempty"`
 	InnerToolCalls int              `json:"inner_tool_calls,omitempty"`
 	ActiveTools    []ActiveToolCall `json:"active_tools,omitempty"`
 	Steps          []ToolStep       `json:"steps,omitempty"`
+	Text           string           `json:"text,omitempty"`
 	Reasoning      string           `json:"reasoning,omitempty"`
 	Notes          []string         `json:"notes,omitempty"`
 	StartedAt      string           `json:"started_at"`
@@ -233,6 +240,7 @@ type Engine struct {
 
 	subMu          sync.Mutex
 	subscribers    map[chan StreamEvent]struct{}
+	eventSeq       atomic.Uint64
 	widgetActionMu sync.Mutex
 
 	presenceMu        sync.Mutex
@@ -980,13 +988,22 @@ func (e *Engine) ListVaultFiles(vaultName, query string, limit int) ([]VaultFile
 	return out, nil
 }
 
-// Subscribe registers an SSE subscriber channel.
-func (e *Engine) Subscribe() chan StreamEvent {
-	ch := make(chan StreamEvent, 64)
+// SubscribeWithSeq registers an SSE subscriber channel and returns the latest emitted event sequence number.
+func (e *Engine) SubscribeWithSeq() (chan StreamEvent, uint64) {
+	ch := make(chan StreamEvent, 512)
 	e.subMu.Lock()
 	e.subscribers[ch] = struct{}{}
+	seq := e.eventSeq.Load()
 	e.subMu.Unlock()
-	return ch
+	return ch, seq
+}
+
+// CurrentEventSeq returns the latest monotonically increasing StreamEvent sequence number.
+func (e *Engine) CurrentEventSeq() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.eventSeq.Load()
 }
 
 // Unsubscribe removes an SSE subscriber channel.
@@ -1189,6 +1206,7 @@ func (e *Engine) PublishSessionProgress(sess any) {
 func (e *Engine) publishEvent(ev StreamEvent) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
+	ev.Seq = e.eventSeq.Add(1)
 	for ch := range e.subscribers {
 		select {
 		case ch <- ev:
@@ -1421,7 +1439,7 @@ func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, conte
 		e.clearTopicNeedsUser(topicID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
 	}
-	e.publishEvent(StreamEvent{Type: "message_created", ChannelID: channelID, TopicID: topicID, Data: msg})
+	e.publishEvent(StreamEvent{Type: "message.created", ChannelID: channelID, TopicID: topicID, Data: msg})
 	e.recordImplicitEnqueueReadReceipt(channelID, topicID, source, replyToID, msg.ID)
 	if topicID != "" {
 		e.warnErr("cancel pending topic approvals failed", e.store.CancelPendingTopicApprovalsByTool(channelID, topicID, FrontierEscalationTool), "channel_id", channelID, "topic_id", topicID)
@@ -1906,6 +1924,33 @@ func (e *Engine) ActiveRunForTopic(channelID, topicID string) *ActiveRun {
 	return &cp
 }
 
+func runIDOfEvent(eventID int64) string {
+	if eventID > 0 {
+		return fmt.Sprintf("ev-%d", eventID)
+	}
+	return ""
+}
+
+func (e *Engine) activeRunSnapshot(key string) (ActiveRun, bool) {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	entry, ok := e.activeRuns[key]
+	if !ok {
+		return ActiveRun{}, false
+	}
+	return cloneActiveRun(entry.ActiveRun), true
+}
+
+func (e *Engine) activeRunID(key string, eventID int64) string {
+	if snap, ok := e.activeRunSnapshot(key); ok && snap.RunID != "" {
+		return snap.RunID
+	}
+	if rid := runIDOfEvent(eventID); rid != "" {
+		return rid
+	}
+	return key
+}
+
 func (e *Engine) updateActiveRun(key string, fn func(*ActiveRun)) {
 	e.runMu.Lock()
 	if entry, ok := e.activeRuns[key]; ok {
@@ -1914,27 +1959,27 @@ func (e *Engine) updateActiveRun(key string, fn func(*ActiveRun)) {
 	e.runMu.Unlock()
 }
 
-func (e *Engine) clearActiveRunByEvent(eventID int64) (string, bool) {
+func (e *Engine) clearActiveRunByEvent(eventID int64) (ActiveRun, bool) {
 	if eventID <= 0 {
-		return "", false
+		return ActiveRun{}, false
 	}
-	var finalTopicID string
+	var cleared ActiveRun
 	var removed bool
 	e.runMu.Lock()
 	for k, cur := range e.activeRuns {
 		if cur.EventID == eventID {
-			finalTopicID = cur.TopicID
+			cleared = cloneActiveRun(cur.ActiveRun)
 			delete(e.activeRuns, k)
 			removed = true
 		}
 	}
 	e.runMu.Unlock()
-	return finalTopicID, removed
+	return cleared, removed
 }
 
-func (e *Engine) rekeyActiveRunByEvent(eventID int64, channelID, topicID, topicTitle, triggerPreview, phase string) {
+func (e *Engine) rekeyActiveRunByEvent(eventID int64, channelID, topicID, topicTitle, triggerPreview, phase string) (ActiveRun, bool) {
 	if eventID <= 0 {
-		return
+		return ActiveRun{}, false
 	}
 	newKey := runKey(channelID, topicID)
 	e.runMu.Lock()
@@ -1949,7 +1994,10 @@ func (e *Engine) rekeyActiveRunByEvent(eventID int64, channelID, topicID, topicT
 		}
 	}
 	if entry == nil {
-		return
+		return ActiveRun{}, false
+	}
+	if entry.RunID == "" {
+		entry.RunID = runIDOfEvent(eventID)
 	}
 	if topicID != "" {
 		entry.TopicID = topicID
@@ -1967,6 +2015,7 @@ func (e *Engine) rekeyActiveRunByEvent(eventID int64, channelID, topicID, topicT
 		delete(e.activeRuns, oldKey)
 		e.activeRuns[newKey] = entry
 	}
+	return cloneActiveRun(entry.ActiveRun), true
 }
 
 // CancelChannelRun cancels all active turns in channelID and optionally cancels queued inbox items.
@@ -2005,17 +2054,8 @@ func (e *Engine) CancelTopicRun(channelID, topicID string, clearQueued bool) (bo
 			return ok, 0, err
 		}
 	}
-	if ok || cancelledQueued > 0 {
-		e.publishEvent(StreamEvent{
-			Type:      "run_cancelled",
-			ChannelID: cleanCh,
-			TopicID:   cleanTop,
-			Data: map[string]any{
-				"topic_id":         cleanTop,
-				"cancelled_run":    ok,
-				"cancelled_queued": cancelledQueued,
-			},
-		})
+	if cancelledQueued > 0 {
+		e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: cleanCh, TopicID: cleanTop})
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: cleanCh, TopicID: cleanTop})
 	}
 	return ok, cancelledQueued, nil
@@ -2062,6 +2102,7 @@ func (e *Engine) waitWorkerWake(ctx context.Context) {
 func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	turnCtx, turnCancel := context.WithCancel(parent)
 	initKey := runKey(ev.ChannelID, ev.TopicID)
+	runID := runIDOfEvent(ev.ID)
 	topicTitle := ""
 	if ev.TopicID != "" {
 		if t, err := e.store.GetTopic(ev.TopicID); err == nil && t != nil {
@@ -2071,8 +2112,8 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	var triggerPayload map[string]any
 	_ = json.Unmarshal([]byte(ev.PayloadJSON), &triggerPayload)
 	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"))), 90)
-	e.runMu.Lock()
-	e.activeRuns[initKey] = &activeRunEntry{
+	entry := &activeRunEntry{
+		RunID:          runID,
 		EventID:        ev.ID,
 		ChannelID:      ev.ChannelID,
 		TopicID:        ev.TopicID,
@@ -2084,7 +2125,17 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		StartedAt:      registry.NowISO(),
 		cancel:         turnCancel,
 	}
+	e.runMu.Lock()
+	e.activeRuns[initKey] = entry
+	startSnap := cloneActiveRun(entry.ActiveRun)
 	e.runMu.Unlock()
+	e.publishEvent(StreamEvent{
+		Type:      "run.started",
+		RunID:     runID,
+		ChannelID: ev.ChannelID,
+		TopicID:   ev.TopicID,
+		Data:      startSnap,
+	})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID})
 	e.publishEvent(StreamEvent{
 		Type:      "inbox_updated",
@@ -2094,11 +2145,19 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	})
 
 	e.wg.Go(func() {
+		terminalStatus := "completed"
 		defer func() {
 			turnCancel()
-			finalTopicID, removed := e.clearActiveRunByEvent(ev.ID)
+			removedRun, removed := e.clearActiveRunByEvent(ev.ID)
 			if removed {
-				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopicID})
+				e.publishEvent(StreamEvent{
+					Type:      "run.ended",
+					RunID:     cmp.Or(removedRun.RunID, runID),
+					ChannelID: ev.ChannelID,
+					TopicID:   cmp.Or(removedRun.TopicID, ev.TopicID),
+					Data:      map[string]any{"status": terminalStatus, "event_id": ev.ID},
+				})
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: removedRun.TopicID})
 			}
 			e.notify()
 		}()
@@ -2106,33 +2165,47 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		runErr := e.processInboxEvent(turnCtx, ev)
 		switch {
 		case errors.Is(runErr, errRequeuedForBusyTopic):
+			terminalStatus = "requeued"
 			return
-		case runErr == nil || errors.Is(runErr, errSplitDispatched):
+		case errors.Is(runErr, errSplitDispatched):
+			terminalStatus = "split"
+			e.warnErr("finish inbox done failed", e.store.FinishInbox(ev.ID, "done", ""), "event_id", ev.ID)
+			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "done"}})
+		case runErr == nil:
 			e.warnErr("finish inbox done failed", e.store.FinishInbox(ev.ID, "done", ""), "event_id", ev.ID)
 			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "done"}})
 		case parent.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)):
 			// Graceful daemon shutdown interrupted this turn: keep status='running'
 			// so RecoverRunningInbox() requeues and completes it on restart.
+			terminalStatus = "interrupted"
 			return
 		case errors.Is(runErr, context.Canceled) && parent.Err() == nil:
 			e.warnErr("finish inbox cancelled failed", e.store.FinishInbox(ev.ID, "cancelled", "cancelled by user"), "event_id", ev.ID)
 			e.warnErr("finish run cancelled failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusCancelled), "event_id", ev.ID)
+			removedRun, _ := e.clearActiveRunByEvent(ev.ID)
+			finalTopic := cmp.Or(removedRun.TopicID, ev.TopicID)
 			e.publishEvent(StreamEvent{
-				Type:      "run_cancelled",
+				Type:      "run.ended",
+				RunID:     cmp.Or(removedRun.RunID, runID),
 				ChannelID: ev.ChannelID,
-				TopicID:   ev.TopicID,
-				Data:      map[string]any{"event_id": ev.ID, "topic_id": ev.TopicID},
+				TopicID:   finalTopic,
+				Data:      map[string]any{"status": "cancelled", "event_id": ev.ID},
 			})
+			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopic})
 			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "cancelled"}})
 		default:
 			e.warnErr("finish inbox failed", e.store.FinishInbox(ev.ID, "failed", runErr.Error()), "event_id", ev.ID)
 			e.warnErr("finish run failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed), "event_id", ev.ID)
+			removedRun, _ := e.clearActiveRunByEvent(ev.ID)
+			finalTopic := cmp.Or(removedRun.TopicID, ev.TopicID)
 			e.publishEvent(StreamEvent{
-				Type:      "error",
+				Type:      "run.ended",
+				RunID:     cmp.Or(removedRun.RunID, runID),
 				ChannelID: ev.ChannelID,
-				TopicID:   ev.TopicID,
-				Data:      map[string]string{"error": runErr.Error()},
+				TopicID:   finalTopic,
+				Data:      map[string]any{"status": "error", "error": runErr.Error(), "event_id": ev.ID},
 			})
+			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopic})
 			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "failed"}})
 		}
 	})
@@ -2584,15 +2657,26 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 	}
 	e.warnErr("backfill digest topic failed", e.store.BackfillDigestEscalatedTopic(ev.ID, resolvedID), "event_id", ev.ID, "topic_id", resolvedID)
 	newKey := runKey(ch.ID, resolvedID)
+	var requeuedRun ActiveRun
+	var updatedRun ActiveRun
+	var hasUpdatedRun bool
 	e.runMu.Lock()
 	if existing, busy := e.activeRuns[newKey]; busy && existing.EventID != ev.ID {
 		if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
+			requeuedRun = cloneActiveRun(cur.ActiveRun)
 			delete(e.activeRuns, ch.ID)
 		}
 		e.runMu.Unlock()
 		e.warnErr("requeue inbox with topic failed", e.store.RequeueInboxWithTopic(ev.ID, resolvedID), "event_id", ev.ID, "topic_id", resolvedID)
+		e.publishEvent(StreamEvent{
+			Type:      "run.ended",
+			RunID:     cmp.Or(requeuedRun.RunID, runIDOfEvent(ev.ID)),
+			ChannelID: ch.ID,
+			TopicID:   requeuedRun.TopicID,
+			Data:      map[string]any{"status": "requeued", "event_id": ev.ID},
+		})
 		if msgID > 0 {
-			e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
+			e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
 		}
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
 		return "", nil, nil, errRequeuedForBusyTopic
@@ -2602,11 +2686,22 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 		cur.TopicID = resolvedID
 		cur.TopicTitle = resolvedTitle
 		e.activeRuns[newKey] = cur
+		updatedRun = cloneActiveRun(cur.ActiveRun)
+		hasUpdatedRun = true
 	}
 	e.runMu.Unlock()
 	e.warnErr("set inbox topic failed", e.store.SetInboxTopic(ev.ID, resolvedID), "event_id", ev.ID, "topic_id", resolvedID)
+	if hasUpdatedRun {
+		e.publishEvent(StreamEvent{
+			Type:      "run.updated",
+			RunID:     cmp.Or(updatedRun.RunID, runIDOfEvent(ev.ID)),
+			ChannelID: ch.ID,
+			TopicID:   resolvedID,
+			Data:      updatedRun,
+		})
+	}
 	if msgID > 0 {
-		e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
+		e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
 	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
 	e.notify()
@@ -2634,7 +2729,7 @@ func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText
 		ExternalID:   extID,
 	})
 	if appended.ID > 0 {
-		e.publishEvent(StreamEvent{Type: "message_created", ChannelID: ch.ID, TopicID: topicID, Data: appended})
+		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: appended})
 	}
 	return appended.ID
 }
@@ -2839,7 +2934,7 @@ func (e *Engine) autoTranscribeAttachments(ctx context.Context, cfg Config, ch C
 		msgID := int64(rawID)
 		if err := e.store.UpdateMessageContent(msgID, updated); err == nil {
 			e.publishEvent(StreamEvent{
-				Type:      "message_updated",
+				Type:      "message.updated",
 				ChannelID: ch.ID,
 				Data: map[string]any{
 					"id":         msgID,
@@ -2866,7 +2961,15 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 			topicTitle = t.Title
 		}
 	}
-	e.rekeyActiveRunByEvent(eventID, ch.ID, apr.TopicID, topicTitle, "Approval: "+apr.ToolName, "thinking")
+	if updatedRun, ok := e.rekeyActiveRunByEvent(eventID, ch.ID, apr.TopicID, topicTitle, "Approval: "+apr.ToolName, "thinking"); ok {
+		e.publishEvent(StreamEvent{
+			Type:      "run.updated",
+			RunID:     cmp.Or(updatedRun.RunID, runIDOfEvent(eventID)),
+			ChannelID: ch.ID,
+			TopicID:   apr.TopicID,
+			Data:      updatedRun,
+		})
+	}
 	if apr.ToolName == FrontierEscalationTool {
 		return e.handleFrontierEscalationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
 	}
@@ -3146,6 +3249,7 @@ const (
 	maxToolArgsPreviewBytes   = 1200
 	maxToolOutputPreviewBytes = 1600
 	maxReasoningStoredBytes   = 4000
+	maxRunTextStoredBytes     = 64 * 1024
 	maxTurnNotesTracked       = 6
 	maxTurnNoteBytes          = 400
 )
@@ -3159,31 +3263,15 @@ func appendBoundedText(cur, addition string, maxBytes int) string {
 	return truncateText(cur+addition, maxBytes)
 }
 
-func (e *Engine) buildRunStartData(chID, model string, route turnRoute, opts turnOptions) map[string]any {
-	startedAt := registry.NowISO()
-	if cur := e.ActiveRunForTopic(chID, opts.TopicID); cur != nil && cur.StartedAt != "" {
-		startedAt = cur.StartedAt
-	}
-	startData := map[string]any{
-		"model":      model,
-		"phase":      "thinking",
-		"started_at": startedAt,
-	}
-	if opts.TopicID != "" {
-		startData["topic_id"] = opts.TopicID
-	}
-	if trig := truncateText(strings.Join(strings.Fields(opts.TriggerUserText), " "), 90); trig != "" {
-		startData["trigger_preview"] = trig
-	}
+func (e *Engine) resolveTurnGrantCounts(chID string, route turnRoute, opts turnOptions) (int, int) {
 	grantForMeta := route.UsedGrant
 	if grantForMeta == nil && opts.TrackGrant {
 		grantForMeta = e.ActiveTopicFrontierGrant(chID, opts.TopicID)
 	}
-	if grantForMeta != nil {
-		startData["grant_turn"] = grantForMeta.TurnsUsed + 1
-		startData["grant_max_turns"] = grantForMeta.MaxTurns
+	if grantForMeta == nil {
+		return 0, 0
 	}
-	return startData
+	return grantForMeta.TurnsUsed + 1, grantForMeta.MaxTurns
 }
 
 func (e *Engine) prepareTurnMessages(
@@ -3273,11 +3361,13 @@ func (e *Engine) streamTurnRound(
 	ctx context.Context,
 	cfg Config,
 	chID, topicID, activeKey, model string,
+	eventID int64,
 	roundNum int,
 	msgs []ChatMessage,
 	tools []ToolSpec,
 	canBeSilent bool,
 ) (ChatTurnResult, error) {
+	runID := e.activeRunID(activeKey, eventID)
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Round = roundNum
 		r.Phase = "thinking"
@@ -3301,20 +3391,22 @@ func (e *Engine) streamTurnRound(
 			delta = cur
 			deltaBuf.Reset()
 		}
-		if !streamed {
-			streamed = true
-			e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Text = appendBoundedText(r.Text, delta, maxRunTextStoredBytes)
+			if !streamed {
 				r.Phase = "streaming"
-			})
-		}
+			}
+		})
+		streamed = true
 		e.publishEvent(StreamEvent{
-			Type:      "delta",
+			Type:      "run.delta",
+			RunID:     runID,
 			ChannelID: chID,
 			TopicID:   topicID,
 			Data: map[string]any{
-				"delta":    delta,
-				"topic_id": topicID,
-				"round":    roundNum,
+				"kind":  "text",
+				"delta": delta,
+				"round": roundNum,
 			},
 		})
 	}
@@ -3326,13 +3418,14 @@ func (e *Engine) streamTurnRound(
 			r.Reasoning = appendBoundedText(r.Reasoning, rDelta, maxReasoningStoredBytes)
 		})
 		e.publishEvent(StreamEvent{
-			Type:      "reasoning_delta",
+			Type:      "run.delta",
+			RunID:     runID,
 			ChannelID: chID,
 			TopicID:   topicID,
 			Data: map[string]any{
-				"delta":    rDelta,
-				"topic_id": topicID,
-				"round":    roundNum,
+				"kind":  "reasoning",
+				"delta": rDelta,
+				"round": roundNum,
 			},
 		})
 	}
@@ -3341,10 +3434,19 @@ func (e *Engine) streamTurnRound(
 
 func (e *Engine) finishSilentTurn(cfg Config, chID string, totalUsage StreamUsage, route turnRoute, opts turnOptions) {
 	e.recordTurnGrantUsage(cfg, chID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
+	runID := runIDOfEvent(opts.EventID)
 	if opts.EventID > 0 {
-		e.clearActiveRunByEvent(opts.EventID)
+		if cleared, removed := e.clearActiveRunByEvent(opts.EventID); removed && cleared.RunID != "" {
+			runID = cleared.RunID
+		}
 	}
-	e.publishEvent(StreamEvent{Type: "run_silent", ChannelID: chID, TopicID: opts.TopicID})
+	e.publishEvent(StreamEvent{
+		Type:      "run.ended",
+		RunID:     cmp.Or(runID, runKey(chID, opts.TopicID)),
+		ChannelID: chID,
+		TopicID:   opts.TopicID,
+		Data:      map[string]any{"status": "silent"},
+	})
 	if opts.TopicID != "" {
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: opts.TopicID})
 	}
@@ -3686,18 +3788,49 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		return err
 	}
 
-	e.updateActiveRun(activeKey, func(r *ActiveRun) {
-		r.Model = model
-		r.TopicID = ts.opts.TopicID
-		r.Phase = "thinking"
-		r.Round = ts.startRound + 1
-		r.MaxRounds = ts.startRound + toolLimit
-		r.ToolName = ""
-		r.ActiveTools = nil
-	})
-	e.publishEvent(StreamEvent{Type: "run_start", ChannelID: ch.ID, TopicID: ts.opts.TopicID, Data: e.buildRunStartData(ch.ID, model, route, ts.opts)})
+	e.publishThinkingRunStart(ch, ts)
 
 	return e.runTurnRoundsLoop(ctx, ts, tctx)
+}
+
+func (e *Engine) publishThinkingRunStart(ch Channel, ts *turnExecState) {
+	grantTurn, grantMaxTurns := e.resolveTurnGrantCounts(ch.ID, ts.route, ts.opts)
+	e.updateActiveRun(ts.activeKey, func(r *ActiveRun) {
+		r.Model = ts.model
+		r.TopicID = ts.opts.TopicID
+		r.Phase = "thinking"
+		r.GrantTurn = grantTurn
+		r.GrantMaxTurns = grantMaxTurns
+		r.Round = ts.startRound + 1
+		r.MaxRounds = ts.startRound + ts.toolLimit
+		r.ToolName = ""
+		r.ActiveTools = nil
+		r.ApprovalID = ""
+	})
+	runSnap, ok := e.activeRunSnapshot(ts.activeKey)
+	if !ok {
+		runSnap = ActiveRun{
+			RunID:          cmp.Or(runIDOfEvent(ts.opts.EventID), ts.activeKey),
+			EventID:        ts.opts.EventID,
+			ChannelID:      ch.ID,
+			TopicID:        ts.opts.TopicID,
+			Model:          ts.model,
+			TriggerPreview: truncateText(strings.Join(strings.Fields(ts.opts.TriggerUserText), " "), 90),
+			Phase:          "thinking",
+			GrantTurn:      grantTurn,
+			GrantMaxTurns:  grantMaxTurns,
+			Round:          ts.startRound + 1,
+			MaxRounds:      ts.startRound + ts.toolLimit,
+			StartedAt:      registry.NowISO(),
+		}
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "run.updated",
+		RunID:     cmp.Or(runSnap.RunID, ts.activeKey),
+		ChannelID: ch.ID,
+		TopicID:   ts.opts.TopicID,
+		Data:      runSnap,
+	})
 }
 
 type turnExecState struct {
@@ -3872,7 +4005,7 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		roundNum := ts.startRound + offset + 1
 		tctx.RunRound = roundNum
 		roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
-		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, ts.msgs, ts.tools, canBeSilent)
+		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, ts.msgs, ts.tools, canBeSilent)
 		if err != nil {
 			return err
 		}
@@ -3885,7 +4018,7 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		if len(turn.ToolCalls) == 0 {
 			return e.finishTurnResponse(ctx, ts, turn.Content)
 		}
-		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, roundNum, turn.Content, ts.notes)
+		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.opts.EventID, roundNum, turn.Content, ts.notes)
 		ts.lastUIToolRoundText = nextUIToolRoundText(turn, ts.lastUIToolRoundText)
 		e.checkpointRoundIntents(ts.run, roundNum, ts.model, ts.opts.TopicID, turn, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
 		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
@@ -4055,7 +4188,7 @@ func (e *Engine) finishLoopGuardTurn(ctx context.Context, ts *turnExecState, rou
 	ts.msgs = append(ts.msgs, toolMsgs...)
 	finalRound := roundNum + 1
 	finalCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, finalRound))
-	turn, err := e.streamTurnRound(finalCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, finalRound, ts.msgs, nil, canBeSilent)
+	turn, err := e.streamTurnRound(finalCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, finalRound, ts.msgs, nil, canBeSilent)
 	if err != nil {
 		return err
 	}
@@ -4095,7 +4228,7 @@ func (e *Engine) finishBackgroundTurnAtRoundLimit(ctx context.Context, ts *turnE
 		Content: "Tool-call budget reached. Do not invoke any more tools. Provide your concise final summary now using the findings already gathered, or reply exact `NO_REPLY` if no user attention is needed.",
 	})
 	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
-	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, synthMsgs, nil, canBeSilent)
+	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, synthMsgs, nil, canBeSilent)
 	if err != nil {
 		return err
 	}
@@ -4195,37 +4328,46 @@ func appendBoundedReasoning(b *strings.Builder, raw string) {
 	b.WriteString(truncateText(rText, maxReasoningStoredBytes-b.Len()))
 }
 
-func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, roundNum int, rawContent string, turnNotes []string) []string {
+func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, eventID int64, roundNum int, rawContent string, turnNotes []string) []string {
 	note := strings.TrimSpace(rawContent)
+	runID := e.activeRunID(activeKey, eventID)
 	if note == "" {
+		e.updateActiveRun(activeKey, func(r *ActiveRun) {
+			r.Text = ""
+		})
 		if rawContent != "" {
 			e.publishEvent(StreamEvent{
-				Type:      "turn_round",
+				Type:      "run.round",
+				RunID:     runID,
 				ChannelID: channelID,
 				TopicID:   topicID,
 				Data: map[string]any{
-					"topic_id": topicID,
-					"round":    roundNum,
+					"round": roundNum,
 				},
 			})
 		}
 		return turnNotes
 	}
 	boundedNote := truncateText(note, maxTurnNoteBytes)
+	addedNote := false
 	if len(turnNotes) < maxTurnNotesTracked {
 		turnNotes = append(turnNotes, boundedNote)
-		e.updateActiveRun(activeKey, func(r *ActiveRun) {
-			r.Notes = append(r.Notes, boundedNote)
-		})
+		addedNote = true
 	}
+	e.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.Text = ""
+		if addedNote {
+			r.Notes = append(r.Notes, boundedNote)
+		}
+	})
 	e.publishEvent(StreamEvent{
-		Type:      "turn_round",
+		Type:      "run.round",
+		RunID:     runID,
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id": topicID,
-			"round":    roundNum,
-			"note":     boundedNote,
+			"round": roundNum,
+			"note":  boundedNote,
 		},
 	})
 	return turnNotes
@@ -4557,12 +4699,14 @@ func (e *Engine) executeSingleToolCall(
 			StartedAt:   startedISO,
 		})
 	})
+	runID := e.activeRunID(activeKey, 0)
 	e.publishEvent(StreamEvent{
-		Type:      "tool_start",
+		Type:      "run.tool",
+		RunID:     runID,
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id":         topicID,
+			"state":            "start",
 			"call_id":          callID,
 			"name":             tc.Function.Name,
 			"summary":          summary,
@@ -4742,12 +4886,14 @@ func (e *Engine) finishToolRunMetrics(
 	if runTools > 0 {
 		toolCount = runTools
 	}
+	runID := e.activeRunID(activeKey, 0)
 	e.publishEvent(StreamEvent{
-		Type:      "tool_done",
+		Type:      "run.tool",
+		RunID:     runID,
 		ChannelID: channelID,
 		TopicID:   topicID,
 		Data: map[string]any{
-			"topic_id":         topicID,
+			"state":            "done",
 			"call_id":          callID,
 			"name":             toolName,
 			"summary":          summary,
@@ -4887,9 +5033,19 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 	if err != nil {
 		return err
 	}
+	runID := runIDOfEvent(opts.EventID)
 	if opts.EventID > 0 {
-		e.clearActiveRunByEvent(opts.EventID)
+		if cleared, removed := e.clearActiveRunByEvent(opts.EventID); removed && cleared.RunID != "" {
+			runID = cleared.RunID
+		}
 	}
+	e.publishEvent(StreamEvent{
+		Type:      "run.ended",
+		RunID:     cmp.Or(runID, runKey(ch.ID, opts.TopicID)),
+		ChannelID: ch.ID,
+		TopicID:   opts.TopicID,
+		Data:      map[string]any{"status": "paused_approval"},
+	})
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	e.dispatchApprovalNotification(ctx, ch, apr, opts.TriggerSource, false)
@@ -5021,13 +5177,25 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		forceSingleAutonomousTitle := isSilentTurnSource(opts.TriggerSource) && topErr == nil && top != nil && !top.TitleRefined && top.TitleMsgCount == 0
 		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, forceSingleAutonomousTitle)
 	}
+	runID := runIDOfEvent(opts.EventID)
 	if opts.EventID > 0 {
-		e.clearActiveRunByEvent(opts.EventID)
+		if cleared, removed := e.clearActiveRunByEvent(opts.EventID); removed && cleared.RunID != "" {
+			runID = cleared.RunID
+		}
 	}
+	e.publishEvent(StreamEvent{
+		Type:      "run.ended",
+		RunID:     cmp.Or(runID, runKey(ch.ID, opts.TopicID)),
+		ChannelID: ch.ID,
+		TopicID:   opts.TopicID,
+		Data: map[string]any{
+			"status":  "completed",
+			"message": msg,
+		},
+	})
 	if opts.TopicID != "" {
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	}
-	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
 	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
 		pingSent := e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
 		e.finalizeMatchedNotifyJobs(bgCtx, cfg, ch, opts, msg, pingSent)
@@ -5399,10 +5567,22 @@ func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel,
 	if err != nil {
 		return err
 	}
+	runID := runIDOfEvent(opts.EventID)
 	if opts.EventID > 0 {
-		e.clearActiveRunByEvent(opts.EventID)
+		if cleared, removed := e.clearActiveRunByEvent(opts.EventID); removed && cleared.RunID != "" {
+			runID = cleared.RunID
+		}
 	}
-	e.publishEvent(StreamEvent{Type: "message_done", ChannelID: ch.ID, TopicID: opts.TopicID, Data: msg})
+	e.publishEvent(StreamEvent{
+		Type:      "run.ended",
+		RunID:     cmp.Or(runID, runKey(ch.ID, opts.TopicID)),
+		ChannelID: ch.ID,
+		TopicID:   opts.TopicID,
+		Data: map[string]any{
+			"status":  "paused_approval",
+			"message": msg,
+		},
+	})
 	e.publishEvent(StreamEvent{Type: "approval", ChannelID: ch.ID, TopicID: opts.TopicID, Data: apr})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	e.dispatchApprovalNotification(ctx, ch, apr, opts.TriggerSource, true)

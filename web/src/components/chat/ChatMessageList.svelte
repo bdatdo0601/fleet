@@ -55,9 +55,9 @@
     ) => Promise<JsonValue | undefined>;
     onDismissApproval: (id: string) => boolean;
     onApprovalDecided: () => Promise<void> | void;
-    onCancelStreamRun: (topicId: string) => void;
-    onToggleWorkOpen: (topicId: string, isOpen: boolean) => void;
-    onToggleToolOpen: (topicId: string, stepKey: string, isOpen: boolean) => void;
+    onCancelStreamRun: (runKey: string, topicId: string) => void;
+    onToggleWorkOpen: (runKey: string, isOpen: boolean) => void;
+    onToggleToolOpen: (runKey: string, stepKey: string, isOpen: boolean) => void;
   }
 
   let {
@@ -275,7 +275,7 @@
                 type="button"
                 class="btn btn-sm btn-ghost"
                 disabled={Boolean(st.run.stopping)}
-                onclick={() => onCancelStreamRun(st.run.topic_id || '')}
+                onclick={() => onCancelStreamRun(st.key, st.run.topic_id || '')}
               >
                 {st.run.stopping ? 'Stopping…' : 'Stop'}
               </button>
@@ -293,9 +293,9 @@
                 visibility={s.detailVisibility}
                 open={st.userToggledWork ?? true}
                 openToolIDs={new Set(st.openToolIDs)}
-                onToggle={(isOpen) => onToggleWorkOpen(st.run.topic_id || '', isOpen)}
+                onToggle={(isOpen) => onToggleWorkOpen(st.key, isOpen)}
                 onToolToggle={(stepKey, isOpen) =>
-                  onToggleToolOpen(st.run.topic_id || '', stepKey, isOpen)}
+                  onToggleToolOpen(st.key, stepKey, isOpen)}
               />
             {/if}
             {#if st.text}

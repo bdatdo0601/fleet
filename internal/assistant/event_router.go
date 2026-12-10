@@ -242,7 +242,7 @@ func (e *Engine) appendSystemChannelNotice(channelID, source, content string) {
 		Observed:     true,
 	})
 	if err == nil {
-		e.publishEvent(StreamEvent{Type: "message", ChannelID: ch.ID, Data: msg})
+		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, Data: msg})
 	}
 }
 
@@ -1252,7 +1252,7 @@ func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, c
 			Source:       "escalation",
 		})
 		if aErr == nil {
-			e.publishEvent(StreamEvent{Type: "message", ChannelID: "general", Data: msg})
+			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: "general", Data: msg})
 		}
 	}
 	item, oErr := e.store.AddOutbox("general", cleanPriority, title, body)

@@ -214,7 +214,7 @@
       if (
         !(
           isReconnect ||
-          ["inbox_updated", "event_routed", "topics_updated", "run_cancelled"].includes(t)
+          ["inbox_updated", "event_routed", "topics_updated", "run.ended"].includes(t)
         )
       ) {
         return;

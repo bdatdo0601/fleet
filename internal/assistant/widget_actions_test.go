@@ -249,9 +249,9 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 		t.Fatalf("expected patched sibling row1[1] disabled, got %+v", row1Btns)
 	}
 
-	// SSE message_updated carries updated widgets.
+	// SSE message.updated carries updated widgets.
 	sseEv := waitForAssistantStreamEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		if ev.Type != "message_updated" {
+		if ev.Type != "message.updated" {
 			return false
 		}
 		m, _ := ev.Data.(map[string]any)
@@ -435,7 +435,7 @@ func TestWidgetActionTTLSweepAndOverdueClick(t *testing.T) {
 		return strings.Contains(string(b), "Expired")
 	})
 	_ = waitForAssistantStreamEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		if ev.Type != "message_updated" {
+		if ev.Type != "message.updated" {
 			return false
 		}
 		m, _ := ev.Data.(map[string]any)

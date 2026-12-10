@@ -860,11 +860,6 @@ func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Chann
 				ChannelID: ch.ID,
 				TopicID:   topicID,
 			})
-			e.publishEvent(StreamEvent{
-				Type:      "messages_updated",
-				ChannelID: ch.ID,
-				TopicID:   topicID,
-			})
 		}
 	})
 }
@@ -1181,12 +1176,12 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 	if err := e.store.MoveMessageToTopic(msg.ID, dest.ID); err != nil {
 		return Topic{}, err
 	}
-	e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: map[string]any{"id": msg.ID, "topic_id": dest.ID}})
+	e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: map[string]any{"id": msg.ID, "topic_id": dest.ID}})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: dest})
 	if dest.ChannelID != msg.ChannelID {
-		e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: msg.ChannelID, TopicID: msg.TopicID})
+		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: msg.ChannelID, TopicID: msg.TopicID})
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: msg.ChannelID, TopicID: msg.TopicID})
-		e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: dest.ChannelID, TopicID: dest.ID})
+		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: dest.ChannelID, TopicID: dest.ID})
 	}
 	e.appendSystemChannelNotice("events", "topic_op:reassign", fmt.Sprintf("[INFO] `topic.reassigned` — msg #%d moved to #%s `$%s` (%s)", msg.ID, dest.ChannelID, dest.Slug, dest.Title))
 	e.recordTopicCurationFeedback("reassign", dest.ChannelID, dest.Title, truncateText(msg.Content, 100))
@@ -1214,6 +1209,8 @@ func (e *Engine) MoveTopicToChannel(ctx context.Context, topicID, targetChannelI
 	oldKey := runKey(before.ChannelID, before.ID)
 	newKey := runKey(updated.ChannelID, updated.ID)
 
+	var movedRun ActiveRun
+	var hasMovedRun bool
 	e.runMu.Lock()
 	if cur, ok := e.activeRuns[oldKey]; ok {
 		delete(e.activeRuns, oldKey)
@@ -1221,6 +1218,8 @@ func (e *Engine) MoveTopicToChannel(ctx context.Context, topicID, targetChannelI
 		cur.TopicID = updated.ID
 		cur.TopicTitle = updated.Title
 		e.activeRuns[newKey] = cur
+		movedRun = cloneActiveRun(cur.ActiveRun)
+		hasMovedRun = true
 	}
 	e.runMu.Unlock()
 
@@ -1231,10 +1230,19 @@ func (e *Engine) MoveTopicToChannel(ctx context.Context, topicID, targetChannelI
 	delete(e.activeMCP, oldKey)
 	e.activeMCPMu.Unlock()
 
+	if hasMovedRun {
+		e.publishEvent(StreamEvent{
+			Type:      "run.updated",
+			RunID:     cmp.Or(movedRun.RunID, newKey),
+			ChannelID: updated.ChannelID,
+			TopicID:   updated.ID,
+			Data:      movedRun,
+		})
+	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: before.ChannelID, TopicID: before.ID})
-	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: before.ChannelID, TopicID: before.ID})
+	e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: before.ChannelID, TopicID: before.ID})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: updated.ChannelID, TopicID: updated.ID, Data: updated})
-	e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
+	e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: updated.ChannelID, TopicID: updated.ID})
 	e.appendSystemChannelNotice("events", "topic_op:move", fmt.Sprintf("[INFO] `topic.moved` — `$%s` (%s) moved `#%s` -> `#%s`", updated.Slug, updated.Title, before.ChannelID, updated.ChannelID))
 	e.notify()
 	return updated, nil
@@ -1313,7 +1321,7 @@ func (e *Engine) MergeTopicsBatch(ctx context.Context, sourceIDs []string, targe
 	e.appendMergeReceiptMessage(curDst, mergedSources)
 	for chID := range affectedChannels {
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: chID, TopicID: curDst.ID, Data: curDst})
-		e.publishEvent(StreamEvent{Type: "messages_updated", ChannelID: chID, TopicID: curDst.ID})
+		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: chID, TopicID: curDst.ID})
 	}
 	srcSummary := summarizeMergedTopicSlugs(mergedSources)
 	e.appendSystemChannelNotice("events", "topic_op:merge", fmt.Sprintf("[INFO] `topic.merged` — merged %s into #%s `$%s` (%s)", srcSummary, curDst.ChannelID, curDst.Slug, curDst.Title))
@@ -1326,6 +1334,8 @@ func (e *Engine) MergeTopicsBatch(ctx context.Context, sourceIDs []string, targe
 }
 
 func (e *Engine) rekeyActiveTopicRuntime(srcKey, dstKey string, merged Topic) {
+	var movedRun ActiveRun
+	var hasMovedRun bool
 	e.runMu.Lock()
 	if cur, ok := e.activeRuns[srcKey]; ok {
 		if _, busy := e.activeRuns[dstKey]; !busy {
@@ -1334,9 +1344,20 @@ func (e *Engine) rekeyActiveTopicRuntime(srcKey, dstKey string, merged Topic) {
 			cur.TopicID = merged.ID
 			cur.TopicTitle = merged.Title
 			e.activeRuns[dstKey] = cur
+			movedRun = cloneActiveRun(cur.ActiveRun)
+			hasMovedRun = true
 		}
 	}
 	e.runMu.Unlock()
+	if hasMovedRun {
+		e.publishEvent(StreamEvent{
+			Type:      "run.updated",
+			RunID:     cmp.Or(movedRun.RunID, dstKey),
+			ChannelID: merged.ChannelID,
+			TopicID:   merged.ID,
+			Data:      movedRun,
+		})
+	}
 
 	e.activeMCPMu.Lock()
 	if srcSet := e.activeMCP[srcKey]; len(srcSet) > 0 {
@@ -1595,7 +1616,7 @@ func (e *Engine) dispatchCompoundSplit(
 		})
 		_ = e.store.UpdateMessageWidgets(msgID, widgets)
 	}
-	e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: ch.ID, Data: map[string]any{"id": msgID, "topic_id": ""}})
+	e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, Data: map[string]any{"id": msgID, "topic_id": ""}})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID})
 	e.notify()
 	return true
@@ -1635,6 +1656,6 @@ func (e *Engine) attachTopicRefsWidget(channelID string, msgID int64, refIDs []s
 		Data: map[string]any{"refs": refs},
 	})
 	if err := e.store.UpdateMessageWidgets(msgID, widgets); err == nil {
-		e.publishEvent(StreamEvent{Type: "message_updated", ChannelID: channelID, TopicID: msg.TopicID, Data: map[string]any{"id": msgID, "topic_id": msg.TopicID}})
+		e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: channelID, TopicID: msg.TopicID, Data: map[string]any{"id": msgID, "topic_id": msg.TopicID}})
 	}
 }

@@ -1,4 +1,10 @@
-import { getArrayProp, getBooleanProp, getNumberProp, readErrorMessage } from '../decode';
+import {
+  getArrayProp,
+  getBooleanProp,
+  getNumberProp,
+  type JsonObject,
+  readErrorMessage,
+} from '../decode';
 import { createStreamSSEHandler } from './streamEvents';
 import {
   classifyStreamStatusDot,
@@ -11,13 +17,15 @@ import {
   mergeChatMessages,
   messageDOMKey,
   messageRenderKey,
+  optimisticMatchesServerMessage,
   reconcileMessageNodes,
 } from './streamMerge';
 import {
+  applyServerRunSnapshotToEntry,
   cancelFrame,
   createEmptyStreamEntry,
   createFetchApi,
-  mergeServerRunIntoEntry,
+  resolveActiveRunKey,
   snapshotEntry,
   streamKeyOf,
 } from './streamRunState';
@@ -29,6 +37,7 @@ import type {
   ChatStreamControllerDeps,
   ConfirmedMessageEntry,
   ConfirmedMessagesInput,
+  MessagePatchPayload,
   MessageRenderKeyOptions,
   ReconcileContainer,
   ReconcileEntry,
@@ -56,10 +65,12 @@ export {
   formatActivityHeadline,
   formatStreamHeadPhase,
   isPureRoutingRun,
+  type MessagePatchPayload,
   type MessageRenderKeyOptions,
   mergeChatMessages,
   messageDOMKey,
   messageRenderKey,
+  optimisticMatchesServerMessage,
   type ReconcileContainer,
   type ReconcileEntry,
   type ReconcileNode,
@@ -114,11 +125,14 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
       : () => Promise.reject(new Error('No fetch or api implementation provided')));
 
   const activeStreams = new Map<string, StreamEntry>();
+  const endedRunIDs = new Set<string>();
   const routingRevealTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const safetyCancelTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let queuedCount = 0;
   let channelAttentionTimer: ReturnType<typeof setTimeout> | null = null;
   let allTopicsTimer: ReturnType<typeof setTimeout> | null = null;
+  let gapResyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSSESeq: number | null = null;
   let lastStreamStatus = initialStreamStatus || 'connecting';
   let currentStatusInfo = classifyStreamStatusDot(lastStreamStatus);
 
@@ -279,18 +293,67 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     }, 300);
   };
 
-  const syncServerActiveRuns = (runsList: readonly ActiveRunState[] | null | undefined) => {
+  const scheduleGapResync = () => {
+    if (gapResyncTimer) {
+      return;
+    }
+
+    gapResyncTimer = setTimeout(() => {
+      gapResyncTimer = null;
+      void loadChannelData();
+    }, 150);
+  };
+
+  const markRunEnded = (runKey: string) => {
+    if (!runKey) {
+      return;
+    }
+
+    endedRunIDs.add(runKey);
+
+    while (endedRunIDs.size > 200) {
+      const oldest = endedRunIDs.values().next().value;
+
+      if (oldest === undefined) {
+        break;
+      }
+
+      endedRunIDs.delete(oldest);
+    }
+  };
+
+  const syncSingleServerRun = (r: ActiveRunState, snapshotSeq: number, seen: Set<string>) => {
+    const k = resolveActiveRunKey(r);
+
+    if (!k || endedRunIDs.has(k)) {
+      return;
+    }
+
+    seen.add(k);
+    const existing = activeStreams.get(k);
+
+    if (existing && snapshotSeq > 0 && existing.lastSeq > snapshotSeq) {
+      return;
+    }
+
+    applyServerRunSnapshotToEntry(ensureStreamEntry(k), r, snapshotSeq);
+  };
+
+  const syncServerActiveRuns = (
+    runsList: readonly ActiveRunState[] | null | undefined,
+    snapshotSeq: number = 0
+  ) => {
     const list = isArrayOf(runsList) ? runsList : [];
     const seen = new Set<string>();
 
     for (const r of list) {
-      const k = streamKeyOf(r.topic_id);
-      seen.add(k);
-      mergeServerRunIntoEntry(ensureStreamEntry(k), r);
+      syncSingleServerRun(r, snapshotSeq, seen);
     }
 
-    for (const k of Array.from(activeStreams.keys())) {
-      if (!(seen.has(k) || activeStreams.get(k)?.completing)) {
+    for (const [k, entry] of Array.from(activeStreams.entries())) {
+      const keepNewer = snapshotSeq > 0 && entry.lastSeq > snapshotSeq;
+
+      if (!(seen.has(k) || keepNewer)) {
         clearStreamEntry(k);
       }
     }
@@ -333,34 +396,51 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     safetyCancelTimers.set(key, safety);
   };
 
-  const cancelStreamRun = async (topicID: string) => {
-    const key = streamKeyOf(topicID);
-    markStopping(key, true);
+  const finishCancelResponse = (
+    res: JsonObject | null,
+    entryKey: string | null,
+    cancelTopicID: string
+  ) => {
+    if (getBooleanProp(res, 'cancelled_run') || getNumberProp(res, 'cancelled_queued', 0) > 0) {
+      scheduleSafetyCancelReload(entryKey ?? cancelTopicID);
+
+      return;
+    }
+
+    if (entryKey) {
+      clearStreamEntry(entryKey);
+    } else if (!cancelTopicID) {
+      clearAllStreams();
+    }
+
+    onToast?.('Run already finished', 'info');
+    void loadChannelData();
+  };
+
+  const cancelStreamRun = async (runKeyOrTopicID: string, explicitTopicID?: string) => {
+    const key = streamKeyOf(runKeyOrTopicID);
+    const entry = key ? activeStreams.get(key) : undefined;
+
+    const cancelTopicID =
+      explicitTopicID !== undefined
+        ? streamKeyOf(explicitTopicID)
+        : streamKeyOf(entry?.run.topic_id) || key;
+
+    const targetKey = entry ? key : '';
+
+    markStopping(targetKey, true);
 
     try {
       const res = await callApi(
         'POST',
         `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/cancel`,
-        { topic_id: key, clear_queued: false },
+        { topic_id: cancelTopicID, clear_queued: false },
         { signal }
       );
 
-      if (getBooleanProp(res, 'cancelled_run') || getNumberProp(res, 'cancelled_queued', 0) > 0) {
-        scheduleSafetyCancelReload(key);
-
-        return;
-      }
-
-      if (key) {
-        clearStreamEntry(key);
-      } else {
-        clearAllStreams();
-      }
-
-      onToast?.('Run already finished', 'info');
-      void loadChannelData();
+      finishCancelResponse(res, entry ? key : null, cancelTopicID);
     } catch (err) {
-      markStopping(key, false);
+      markStopping(targetKey, false);
       onToast?.(readErrorMessage(err), 'error');
     }
   };
@@ -368,11 +448,18 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
   const handleSSE = createStreamSSEHandler({
     deps,
     activeStreams,
+    endedRunIDs,
     routingRevealTimers,
     getLastStreamStatus: () => lastStreamStatus,
     setLastStreamStatus: (s) => {
       lastStreamStatus = s;
     },
+    getLastSSESeq: () => lastSSESeq,
+    setLastSSESeq: (seq) => {
+      lastSSESeq = seq;
+    },
+    scheduleGapResync,
+    markRunEnded,
     setStatus,
     emitStreams,
     ensureStreamEntry,
@@ -446,6 +533,11 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
       if (allTopicsTimer) {
         clearTimeout(allTopicsTimer);
         allTopicsTimer = null;
+      }
+
+      if (gapResyncTimer) {
+        clearTimeout(gapResyncTimer);
+        gapResyncTimer = null;
       }
 
       clearAllStreams();

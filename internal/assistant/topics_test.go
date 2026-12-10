@@ -243,11 +243,13 @@ func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
 		for got < want {
 			select {
 			case ev := <-sub:
-				if ev.Type == "message_done" {
-					got++
+				if ev.Type == "run.ended" {
+					if m, _ := ev.Data.(map[string]any); m["status"] == "completed" {
+						got++
+					}
 				}
 			case <-dl:
-				t.Fatalf("timed out waiting for %d message_done events (got %d)", want, got)
+				t.Fatalf("timed out waiting for %d run.ended(completed) events (got %d)", want, got)
 			}
 		}
 	}
@@ -768,11 +770,13 @@ func TestCompoundAskAutoSplitParallelAndIsolated(t *testing.T) {
 	for doneCount < 2 {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" {
-				doneCount++
+			if ev.Type == "run.ended" {
+				if m, _ := ev.Data.(map[string]any); m["status"] == "completed" {
+					doneCount++
+				}
 			}
 		case <-dl:
-			t.Fatalf("timed out waiting for 2 split message_done replies, got %d", doneCount)
+			t.Fatalf("timed out waiting for 2 split run.ended(completed) replies, got %d", doneCount)
 		}
 	}
 
@@ -954,11 +958,13 @@ func TestProgressiveTopicTitleEvolutionKeepLockAndSlugAlias(t *testing.T) {
 		for {
 			select {
 			case ev := <-sub:
-				if ev.Type == "message_done" {
-					return
+				if ev.Type == "run.ended" {
+					if m, _ := ev.Data.(map[string]any); m["status"] == "completed" {
+						return
+					}
 				}
 			case <-dl:
-				t.Fatal("timed out waiting for message_done")
+				t.Fatal("timed out waiting for run.ended(completed)")
 			}
 		}
 	}

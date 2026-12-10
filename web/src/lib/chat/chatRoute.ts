@@ -23,6 +23,7 @@ import {
   scrollToMessageElement,
 } from './chatHelpers';
 import { buildChannelStreamController } from './chatSend';
+import { mergeLoadedMessagesWithUpserts } from './messageSync';
 import type { createChatScrollFollow } from './scrollFollow';
 import type { SSEEventPayload } from './stream';
 import { loadChatDrawerPrefs, mergeChannelTopicsSnapshot, type TopicRecord } from './topics';
@@ -262,29 +263,24 @@ export function applyChannelPayloadToState(
     (g) => `${g.domain || ''}:${g.mode || ''}:${g.expires_at || ''}`
   );
   const loaded = Array.isArray(msgRes.messages) ? msgRes.messages : [];
+  const snapshotSeq = isNumber(msgRes.snapshot_seq) ? msgRes.snapshot_seq : 0;
 
-  for (const m of loaded) {
-    if (isNumber(m.id)) {
-      maps.confirmedSentMsgs.delete(m.id);
-      maps.confirmedChatMsgs.delete(m.id);
-    }
-  }
-
-  for (const [cid, rec] of maps.confirmedSentMsgs) {
-    if ((rec.addedAtLoadSeq ?? 0) < seq) {
-      maps.confirmedSentMsgs.delete(cid);
-      maps.confirmedChatMsgs.delete(cid);
-    }
-  }
+  const { mergedLoaded, loadedIDs } = mergeLoadedMessagesWithUpserts(
+    s,
+    maps,
+    loaded,
+    snapshotSeq,
+    seq
+  );
 
   s.lastLoadedMsgs = reconcileKeyedArray(
     s.lastLoadedMsgs,
-    loaded,
+    mergedLoaded,
     (m) => m.id ?? m.local_id ?? m._clientID ?? ''
   );
 
   const nextOptimistic = s.optimisticMsgs.filter(
-    (opt) => !(opt._serverID && loaded.some((m) => m.id === opt._serverID))
+    (opt) => !(opt._serverID && loadedIDs.has(opt._serverID))
   );
 
   if (nextOptimistic.length !== s.optimisticMsgs.length) {
@@ -294,7 +290,7 @@ export function applyChannelPayloadToState(
   syncSelectedModel();
 
   maps.streamCtrl?.setQueuedCount(msgRes.queued_count || 0);
-  maps.streamCtrl?.syncServerActiveRuns(extractServerRuns(msgRes));
+  maps.streamCtrl?.syncServerActiveRuns(extractServerRuns(msgRes), snapshotSeq);
   void refreshWorkspaceCountAction(s, maps.routeAbort?.signal);
 }
 
@@ -475,8 +471,7 @@ export function createChatRouteController(
     s.loading = true;
     s.loadError = '';
     s.allTopicsLoaded = false;
-    maps.confirmedSentMsgs.clear();
-    maps.confirmedChatMsgs.clear();
+    maps.recentMessageUpserts.clear();
     maps.retryInfoByClientID.clear();
     s.optimisticMsgs = [];
     hooks.closePopover();
@@ -510,6 +505,7 @@ export function createChatRouteController(
       onTick: hooks.onTick,
       loadChannelData: () => loadChannelData({}, emitReceipts),
       loadAllTopics: () => loadAllTopicsAction(s, maps),
+      syncSelectedModel: hooks.syncSelectedModel,
       onToast: (msg, level) => appStore.toast(msg, level || 'info'),
       onSessionsSSE: hooks.onSessionsSSE,
       onSchedulesSSE: hooks.onSchedulesSSE,

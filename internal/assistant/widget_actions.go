@@ -149,7 +149,7 @@ func (e *Engine) registerMessageWidgetActions(ctx context.Context, msg Message, 
 
 func (e *Engine) publishMessageWidgetsUpdated(msg Message) {
 	e.publishEvent(StreamEvent{
-		Type:      "message_updated",
+		Type:      "message.updated",
 		ChannelID: msg.ChannelID,
 		TopicID:   msg.TopicID,
 		Data: map[string]any{

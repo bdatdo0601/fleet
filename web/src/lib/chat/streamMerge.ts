@@ -133,7 +133,7 @@ function normalizeOptimisticMatchContent(raw: string | null | undefined) {
     .trim();
 }
 
-function optimisticMatchesServerMessage(opt: ChatMessage, srv: ChatMessage) {
+export function optimisticMatchesServerMessage(opt: ChatMessage, srv: ChatMessage) {
   if (srv.role !== 'user') {
     return false;
   }

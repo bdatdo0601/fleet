@@ -11,16 +11,17 @@ import { reconcileKeyedArray, reconcileValue } from '../reconcile';
 import { appStore } from '../stores/app.svelte';
 import type { ChatMessage } from '../types';
 import type { ChatViewState } from './chatActions';
-import { type ChatRuntimeMaps, decodeChannelList, trimApprovalSet } from './chatHelpers';
+import { type ChatRuntimeMaps, decodeChannelList } from './chatHelpers';
 import { isSlashRevoke, parseSlashGrant } from './composer';
 import type { ComposerDraftState, ComposerReplyTarget } from './composerMedia';
 import type { EmbedContextPayload } from './embedContext';
 import { buildClientContextPayload, loadLocationOptIn, type RawClientLocation } from './location';
 import {
-  type ConfirmedMessageEntry,
-  createChatStreamController,
-  type SSEEventPayload,
-} from './stream';
+  createChannelEventSyncCallbacks,
+  maxRecentServerID,
+  upsertLoadedMessage,
+} from './messageSync';
+import { createChatStreamController, type SSEEventPayload } from './stream';
 import { executeTopicSlashCommand } from './topicSlash';
 import type { TopicRecord } from './topics';
 import type { WidgetActionSelection } from './widgetActionState';
@@ -48,23 +49,9 @@ export interface ChatSendHooks {
 
 export function maxLoadedServerID(
   lastLoadedMsgs: readonly ChatMessage[],
-  confirmedSentMsgs: ReadonlyMap<number, ConfirmedMessageEntry>
+  recentUpserts: ReadonlyMap<number, { msg: ChatMessage; seq: number }>
 ) {
-  let maxID = 0;
-
-  for (const m of lastLoadedMsgs) {
-    if (isNumber(m.id) && m.id > maxID) {
-      maxID = m.id;
-    }
-  }
-
-  for (const cid of confirmedSentMsgs.keys()) {
-    if (cid > maxID) {
-      maxID = cid;
-    }
-  }
-
-  return maxID;
+  return maxRecentServerID(lastLoadedMsgs, recentUpserts);
 }
 
 export function createChatSendController(
@@ -170,7 +157,7 @@ export function createChatSendController(
     }
 
     try {
-      const res = await api<{ message?: ChatMessage }>(
+      const res = await api<{ message?: ChatMessage; event_seq?: number }>(
         'POST',
         '/v1/assistant/messages',
         msgPayload
@@ -179,13 +166,9 @@ export function createChatSendController(
       const serverMsg = res.message;
 
       if (serverMsg && isNumber(serverMsg.id) && serverMsg.id > 0) {
-        maps.confirmedChatMsgs.set(serverMsg.id, serverMsg);
-        maps.confirmedSentMsgs.set(serverMsg.id, {
-          msg: serverMsg,
-          addedAtLoadSeq: maps.channelLoadSeq,
-        });
         maps.retryInfoByClientID.delete(optMsg._clientID || '');
         s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== optMsg._clientID);
+        upsertLoadedMessage(s, maps, serverMsg, isNumber(res.event_seq) ? res.event_seq : 0);
 
         await hooks.onTick();
         hooks.onScrollToBottom();
@@ -342,7 +325,7 @@ export function createChatSendController(
       _clientID: clientID,
       _sendState: 'pending',
       _sendError: '',
-      _afterMaxServerID: maxLoadedServerID(s.lastLoadedMsgs, maps.confirmedSentMsgs),
+      _afterMaxServerID: maxLoadedServerID(s.lastLoadedMsgs, maps.recentMessageUpserts),
       role: 'user',
       channel_id: s.activeChannel,
       topic_id: targetTopicID,
@@ -413,7 +396,7 @@ export function createChatSendController(
       ...optMsg,
       _sendState: 'pending',
       _sendError: '',
-      _afterMaxServerID: maxLoadedServerID(s.lastLoadedMsgs, maps.confirmedSentMsgs),
+      _afterMaxServerID: maxLoadedServerID(s.lastLoadedMsgs, maps.recentMessageUpserts),
     };
 
     s.optimisticMsgs = s.optimisticMsgs.map((m) =>
@@ -454,13 +437,22 @@ export function buildChannelStreamController(
     onTick: () => Promise<void>;
     loadChannelData: () => Promise<void>;
     loadAllTopics: () => Promise<void>;
+    syncSelectedModel: () => void;
     onToast: (msg: string, level?: 'ok' | 'info' | 'warn' | 'error') => void;
     onSessionsSSE: (type: string, payload: SSEEventPayload) => void;
     onSchedulesSSE: (type: string) => void;
     onDismissPendingApproval: (id: string) => boolean;
   }
 ) {
-  return createChatStreamController({
+  const syncCb = createChannelEventSyncCallbacks(
+    s,
+    maps,
+    deps.syncSelectedModel,
+    deps.loadChannelData,
+    deps.loadAllTopics
+  );
+
+  const ctrl = createChatStreamController({
     signal: deps.signal,
     activeChannel: deps.channel,
     isEventsFeed: deps.channel === 'events',
@@ -494,44 +486,23 @@ export function buildChannelStreamController(
     onSessionsSSE: deps.onSessionsSSE,
     onSchedulesSSE: deps.onSchedulesSSE,
     onDismissPendingApproval: deps.onDismissPendingApproval,
-    onMessageUpdated: (msgID, widgets) => {
-      let patched = false;
-
-      s.lastLoadedMsgs = s.lastLoadedMsgs.map((m) => {
-        if (m.id === msgID) {
-          patched = true;
-
-          return { ...m, widgets };
-        }
-
-        return m;
-      });
-
-      const cached = maps.confirmedChatMsgs.get(msgID);
-
-      if (cached) {
-        maps.confirmedChatMsgs.set(msgID, { ...cached, widgets });
-        patched = true;
-      }
-
-      return patched;
-    },
-    onChannelReset: () => {
-      for (const apr of s.pendingApprovals) {
-        if (apr.id) {
-          maps.decidedApprovalIDs.add(apr.id);
-        }
-      }
-
-      trimApprovalSet(maps.decidedApprovalIDs);
-      maps.inFlightApprovalIDs.clear();
-      s.pendingApprovals = [];
-      s.optimisticMsgs = [];
-      maps.confirmedSentMsgs.clear();
-      maps.confirmedChatMsgs.clear();
-      maps.retryInfoByClientID.clear();
-    },
+    onApprovalCreated: syncCb.onApprovalCreated,
+    onMessageCreated: syncCb.onMessageCreated,
+    onMessageUpdated: syncCb.onMessageUpdated,
+    onTopicsUpdated: syncCb.onTopicsUpdated,
+    onGrantUpdated: syncCb.onGrantUpdated,
+    onChannelReset: syncCb.onChannelReset,
   });
+
+  const origDestroy = ctrl.destroy;
+
+  return {
+    ...ctrl,
+    destroy: () => {
+      syncCb.cleanup();
+      origDestroy();
+    },
+  };
 }
 
 export async function retryFrontierAction(

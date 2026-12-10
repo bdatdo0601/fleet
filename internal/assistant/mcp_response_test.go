@@ -154,8 +154,9 @@ func TestApprovalResumeDeliversFullUnwrappedMCPAndKeepsCompactHistory(t *testing
 	for {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" {
-				m, _ := ev.Data.(Message)
+			if ev.Type == "run.ended" {
+				d, _ := ev.Data.(map[string]any)
+				m, _ := d["message"].(Message)
 				if strings.Contains(m.Content, "Found all 15 AP stories") {
 					goto done
 				}

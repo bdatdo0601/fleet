@@ -12,7 +12,6 @@ import type { ApprovalRecord, ChatMessage } from '../types';
 import {
   type ActiveRunState,
   type ChatStreamController,
-  type ConfirmedMessageEntry,
   mergeChatMessages,
   type ChatMessage as StreamChatMessage,
 } from './stream';
@@ -49,6 +48,7 @@ export interface ChatConfigView {
 }
 
 export interface ChannelMessagesPayload {
+  snapshot_seq?: number;
   topics?: TopicRecord[];
   messages?: ChatMessage[];
   grant?: FrontierGrantInfo | null;
@@ -240,14 +240,12 @@ function toFallbackChatMessage(m: StreamChatMessage) {
 export function buildMergedMessages(
   lastLoadedMsgs: readonly ChatMessage[],
   optimisticMsgs: readonly ChatMessage[],
-  confirmedSentMsgs: Map<number, ConfirmedMessageEntry>,
-  confirmedChatMsgs: ReadonlyMap<number, ChatMessage>,
   focusedTopicID: string
 ) {
   const rawMerged = mergeChatMessages(
     lastLoadedMsgs.slice(),
     optimisticMsgs.slice(),
-    confirmedSentMsgs,
+    null,
     focusedTopicID
   );
 
@@ -263,12 +261,6 @@ export function buildMergedMessages(
   for (const m of optimisticMsgs) {
     if (m._clientID) {
       byClient.set(m._clientID, m);
-    }
-  }
-
-  for (const [id, m] of confirmedChatMsgs) {
-    if (!byServer.has(id)) {
-      byServer.set(id, m);
     }
   }
 
@@ -329,8 +321,7 @@ export interface ChatRuntimeMaps {
   allTopicsLoadSeq: number;
   topicModelPatchSeq: number;
   pendingTopicModelPatch: Map<string, { seq: number; model: string }>;
-  confirmedSentMsgs: Map<number, ConfirmedMessageEntry>;
-  confirmedChatMsgs: Map<number, ChatMessage>;
+  recentMessageUpserts: Map<number, { msg: ChatMessage; seq: number }>;
   retryInfoByClientID: Map<string, OptimisticRetryInfo>;
   decidedApprovalIDs: Set<string>;
   inFlightApprovalIDs: Set<string>;
@@ -345,8 +336,7 @@ export function createChatRuntimeMaps() {
     allTopicsLoadSeq: 0,
     topicModelPatchSeq: 0,
     pendingTopicModelPatch: new Map<string, { seq: number; model: string }>(),
-    confirmedSentMsgs: new Map<number, ConfirmedMessageEntry>(),
-    confirmedChatMsgs: new Map<number, ChatMessage>(),
+    recentMessageUpserts: new Map<number, { msg: ChatMessage; seq: number }>(),
     retryInfoByClientID: new Map<string, OptimisticRetryInfo>(),
     decidedApprovalIDs: new Set<string>(),
     inFlightApprovalIDs: new Set<string>(),
