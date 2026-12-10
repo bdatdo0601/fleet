@@ -23,7 +23,7 @@
 
 <div
   id="toast-container"
-  class="pointer-events-none fixed right-4 bottom-4 z-80 flex max-w-[min(380px,calc(100vw-32px))] flex-col gap-2 max-md:right-3 max-md:bottom-[calc(74px+env(safe-area-inset-bottom))] max-md:left-3 max-md:max-w-none view-chat:top-[calc(var(--vvt,0px)+56px+env(safe-area-inset-top))] view-chat:right-[max(12px,env(safe-area-inset-right))] view-chat:bottom-auto view-chat:left-auto view-chat:max-w-[min(360px,calc(100vw-24px))] view-chat:max-md:top-[calc(var(--vvt,0px)+54px+env(safe-area-inset-top))] view-chat:max-md:right-[max(12px,env(safe-area-inset-right))] view-chat:max-md:bottom-auto view-chat:max-md:left-[max(12px,env(safe-area-inset-left))] view-chat:max-md:max-w-none"
+  class="pointer-events-none fixed right-4 bottom-4 z-80 flex max-w-[min(380px,calc(100vw-32px))] flex-col gap-2 max-md:right-3 max-md:bottom-[max(16px,env(safe-area-inset-bottom))] max-md:left-3 max-md:max-w-none view-chat:top-[calc(var(--vvt,0px)+56px+env(safe-area-inset-top))] view-chat:right-[max(12px,env(safe-area-inset-right))] view-chat:bottom-auto view-chat:left-auto view-chat:max-w-[min(360px,calc(100vw-24px))] view-chat:max-md:top-[calc(var(--vvt,0px)+54px+env(safe-area-inset-top))] view-chat:max-md:right-[max(12px,env(safe-area-inset-right))] view-chat:max-md:bottom-auto view-chat:max-md:left-[max(12px,env(safe-area-inset-left))] view-chat:max-md:max-w-none"
   aria-live="polite"
 >
   {#each appStore.toasts as t (t.id)}

@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import MobileNav from "./components/MobileNav.svelte";
+  import MobileHeader from "./components/MobileHeader.svelte";
   import ModalHost from "./components/ModalHost.svelte";
   import NavDrawer from "./components/NavDrawer.svelte";
+  import SideNav from "./components/SideNav.svelte";
   import ToastContainer from "./components/ToastContainer.svelte";
-  import Topbar from "./components/Topbar.svelte";
   import { appStore } from "./lib/stores/app.svelte";
   import type { NavContext } from "./lib/types";
   import AgentsView from "./views/AgentsView.svelte";
@@ -89,23 +89,28 @@
 </a>
 
 <div
-  class="flex min-h-dvh flex-col view-chat:fixed view-chat:inset-x-0 view-chat:top-[var(--vvt,0px)] view-chat:h-[var(--vvh,100dvh)] view-chat:min-h-0 view-chat:overflow-clip"
+  class="flex min-h-dvh flex-row max-md:flex-col view-chat:fixed view-chat:inset-x-0 view-chat:top-[var(--vvt,0px)] view-chat:h-[var(--vvh,100dvh)] view-chat:min-h-0 view-chat:overflow-clip"
 >
-  <Topbar {badgeFor} />
+  <SideNav {badgeFor} />
 
-  <div
-    id="offline-banner"
-    class={`${appStore.offline ? "" : "hidden "}border-b border-border bg-warn-bg px-4 py-2 text-center text-[12.5px] font-medium text-warn-text`}
-    role="status"
-  >
-    Offline — unable to reach lighthouse. Reconnect to load live fleet state.
-  </div>
+  <div class="flex min-w-0 flex-1 flex-col view-chat:min-h-0 view-chat:overflow-clip">
+    {#if appStore.route !== "chat"}
+      <MobileHeader {badgeFor} />
+    {/if}
 
-  <main
-    id="app-main"
-    class="mx-auto w-full max-w-[1360px] min-w-0 flex-1 pt-[18px] pr-[max(18px,env(safe-area-inset-right))] pb-6 pl-[max(18px,env(safe-area-inset-left))] max-md:pt-3 max-md:pr-[max(12px,env(safe-area-inset-right))] max-md:pb-[calc(78px+env(safe-area-inset-bottom))] max-md:pl-[max(12px,env(safe-area-inset-left))] view-chat:m-0 view-chat:flex view-chat:min-h-0 view-chat:max-w-none view-chat:flex-[1_1_0] view-chat:flex-col view-chat:overflow-clip view-chat:p-0"
-    tabindex="-1"
-  >
+    <div
+      id="offline-banner"
+      class={`${appStore.offline ? "" : "hidden "}border-b border-border bg-warn-bg px-4 py-2 text-center text-[12.5px] font-medium text-warn-text`}
+      role="status"
+    >
+      Offline — unable to reach lighthouse. Reconnect to load live fleet state.
+    </div>
+
+    <main
+      id="app-main"
+      class="mx-auto w-full max-w-[1360px] min-w-0 flex-1 pt-[18px] pr-[max(18px,env(safe-area-inset-right))] pb-6 pl-[18px] max-md:pt-3 max-md:pr-[max(12px,env(safe-area-inset-right))] max-md:pb-[max(20px,env(safe-area-inset-bottom))] max-md:pl-[max(12px,env(safe-area-inset-left))] view-chat:m-0 view-chat:flex view-chat:min-h-0 view-chat:max-w-none view-chat:flex-[1_1_0] view-chat:flex-col view-chat:overflow-clip view-chat:p-0"
+      tabindex="-1"
+    >
     {#if appStore.loadError && !appStore.overview}
       <div
         class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] bg-danger-bg px-3.5 py-2.5 text-[13px] text-danger-text"
@@ -143,9 +148,8 @@
     {:else}
       <OverviewView ctx={navCtx} />
     {/if}
-  </main>
-
-  <MobileNav {badgeFor} />
+    </main>
+  </div>
 </div>
 
 <NavDrawer {badgeFor} />

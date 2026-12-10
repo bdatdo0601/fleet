@@ -179,12 +179,12 @@
 </script>
 
 <header
-  class={`relative z-[var(--z-sticky)] flex-none flex flex-nowrap items-center justify-between gap-2 max-[768px]:gap-[6px] pt-[max(8px,env(safe-area-inset-top))] pr-[max(12px,env(safe-area-inset-right))] pb-2 pl-[max(12px,env(safe-area-inset-left))] max-[768px]:pt-[max(6px,env(safe-area-inset-top))] max-[768px]:pr-[max(10px,env(safe-area-inset-right))] max-[768px]:pb-[6px] max-[768px]:pl-[max(10px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-glass backdrop-blur-[10px] border-b border-border-subtle overflow-visible${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`}
+  class={`relative z-[var(--z-sticky)] flex-none flex flex-nowrap items-center justify-between gap-2 max-[768px]:gap-[6px] pt-[max(8px,env(safe-area-inset-top))] pr-[max(12px,env(safe-area-inset-right))] pb-2 pl-3 max-[768px]:pt-[max(6px,env(safe-area-inset-top))] max-[768px]:pr-[max(10px,env(safe-area-inset-right))] max-[768px]:pb-[6px] max-[768px]:pl-[max(10px,env(safe-area-inset-left))] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-surface-glass backdrop-blur-[10px] border-b border-border-subtle overflow-visible${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`}
 >
   <div class="flex flex-nowrap items-center min-w-0 flex-1 gap-[6px]">
     <button
       type="button"
-      class="btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 w-8 min-w-8 p-0 rounded-[7px] inline-flex items-center justify-center max-[640px]:w-[34px] max-[640px]:min-w-[34px] max-[640px]:h-[34px] max-[640px]:min-h-[34px]"
+      class="md:hidden btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 w-8 min-w-8 p-0 rounded-[7px] inline-flex items-center justify-center max-[640px]:w-[34px] max-[640px]:min-w-[34px] max-[640px]:h-[34px] max-[640px]:min-h-[34px]"
       aria-label="Open Fleet menu"
       title="Open Fleet menu"
       onclick={() => onOpenMenu?.()}

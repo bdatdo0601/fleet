@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
 import App from './App.svelte';
@@ -173,5 +173,74 @@ describe('App shell routing and admin console integration', () => {
     await screen.findByText('7 waiting');
     expect(screen.getByRole('heading', { name: 'Fleet Overview' })).toBe(headingBefore);
     expect(screen.getByText('AI Agents').closest('a')).toBe(cardBefore);
+  });
+
+  it('keeps #side-nav consistent across #overview and #chat, toggles expansion, popover, and mobile drawer', async () => {
+    window.location.hash = '#overview';
+    render(App);
+
+    await screen.findByRole('heading', { name: 'Fleet Overview' });
+
+    expect(document.querySelector('#mobile-nav')).toBeNull();
+    const sideNav = document.querySelector('#side-nav');
+    const mainNav = sideNav?.querySelector('#main-nav');
+
+    if (!(mainNav instanceof HTMLElement)) {
+      throw new Error('#side-nav #main-nav missing');
+    }
+
+    const overviewLink = within(mainNav).getByRole('link', { name: /Overview/i });
+    expect(overviewLink.getAttribute('aria-current')).toBe('page');
+
+    const expandBtn = document.querySelector('#nav-expand-btn');
+
+    if (!(expandBtn instanceof HTMLButtonElement)) {
+      throw new Error('#nav-expand-btn missing');
+    }
+
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    await fireEvent.click(expandBtn);
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(localStorage.getItem('fleet_nav_expanded')).toBe('1');
+
+    const controlsToggle = document.querySelector('#controls-toggle');
+
+    if (!(controlsToggle instanceof HTMLButtonElement)) {
+      throw new Error('#controls-toggle missing');
+    }
+
+    await fireEvent.click(controlsToggle);
+    const controlsPopover = document.querySelector('#nav-controls');
+    expect(controlsPopover).toBeTruthy();
+    expect(controlsPopover?.querySelector('#caller-badge')?.textContent).toContain('macbook');
+    expect(controlsPopover?.querySelector('#refresh-select')).toBeTruthy();
+    expect(controlsPopover?.querySelector('#notify-btn')).toBeTruthy();
+
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(document.querySelector('#nav-controls')).toBeNull();
+    });
+
+    const mobileMenuBtns = screen.getAllByRole('button', { name: 'Open Fleet menu' });
+    await fireEvent.click(mobileMenuBtns[0]);
+    const drawerBackdrop = document.querySelector('#nav-drawer-backdrop');
+    expect(drawerBackdrop?.getAttribute('aria-hidden')).toBe('false');
+
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(drawerBackdrop?.getAttribute('aria-hidden')).toBe('true');
+    });
+
+    window.location.hash = '#chat';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    await waitFor(() => {
+      expect(document.documentElement.classList.contains('view-chat')).toBe(true);
+    });
+
+    expect(document.querySelector('#side-nav')).toBe(sideNav);
+    const chatLink = within(mainNav).getByRole('link', { name: /Chat/i });
+    expect(chatLink.getAttribute('aria-current')).toBe('page');
+    expect(overviewLink.getAttribute('aria-current')).toBeNull();
   });
 });

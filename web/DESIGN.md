@@ -20,10 +20,10 @@ Do **not** reintroduce standalone stylesheet files or static inline `style="..."
 
 - **Breakpoints**:
   - `max-sm:` (`< 640px`): compact header/composer controls, full-width modal sheets, icon-only secondary pills where appropriate.
-  - `max-md:` (`< 768px`): mobile bottom nav visible, admin tables transform into stacked `data-label` cards, primary header CTAs expand to full width, form controls maintain `min-h-[42px]` and `text-[16px]` to prevent iOS Safari auto-zoom.
+  - `max-md:` (`< 768px`): persistent minimalistic left side rail (`SideNav`) on `>= 768px` collapses on `< 768px` to a top-left menu trigger (`ChatTopbar` / `MobileHeader`) opening the shared `NavDrawer`; admin tables transform into stacked `data-label` cards, primary header CTAs expand to full width, form controls maintain `min-h-[42px]` and `text-[16px]` to prevent iOS Safari auto-zoom.
   - `min-[1100px]:`: persistent right-hand chat drawer docking (`360px` wide).
 - **Safe areas & virtual keyboard**:
-  - Apply `env(safe-area-inset-top|right|bottom|left)` on fixed headers, bottom nav, toast containers, and chat scrolling regions.
+  - Apply `env(safe-area-inset-top|right|bottom|left)` on fixed headers, sidebar/drawer, toast containers, and chat scrolling regions.
   - Chat view tracks `window.visualViewport` into `--vvh`, `--vvt`, and `html.kb-open`.
 - **Touch targets & overflow**:
   - Interactive mobile controls (`SubTabs`, `FilterChips`, floating action buttons, modal buttons) must meet `>= 38px–40px` height on `< 768px`.
