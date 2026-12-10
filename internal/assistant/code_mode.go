@@ -22,15 +22,16 @@ func codeModeToolSpecs() []ToolSpec {
 			"tools_search",
 			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints. Skip if tool names and args are already known.",
 			schemaObj(map[string]any{
-				"query":     strProp("Optional search keywords (omit or empty to list top tools and namespace counts)"),
-				"namespace": strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui)"),
-				"lang":      strProp("Signature language: python (default) or ts"),
-				"limit":     intProp("Max tools to return (default 15, max 40)"),
+				"query":              strProp("Optional search keywords (omit or empty to list top tools and namespace counts)"),
+				"namespace":          strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui)"),
+				"lang":               strProp("Signature language: python (default) or ts"),
+				"limit":              intProp("Max tools to return (default 15, max 40)"),
+				"include_interfaces": boolProp("Include full typed parameter interfaces inline (up to 10 matched tools) to avoid a follow-up tools_info round"),
 			}),
 		),
 		makeToolSpec(
 			"tools_info",
-			"Get full typed Python TypedDict or TypeScript interfaces and parameter documentation for specific tools before calling them in code_exec. Batch multiple tool names in one call and reuse returned schemas instead of re-querying.",
+			"Get full typed Python TypedDict or TypeScript interfaces when compact signatures from tools_search or mcp_activate are not sufficient. Skip if parameter names and types are already clear; batch multiple names in one call.",
 			schemaObj(map[string]any{
 				"names": map[string]any{
 					"type":        "array",
@@ -61,7 +62,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 	var b strings.Builder
 	b.WriteString("\n## Code Mode\n")
 	if mode == CodeModeOnly {
-		b.WriteString("- **Code-only:** 4 top-level tools (`tools_search`, `tools_info`, `code_exec`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — batch `tools_info` (reuse schemas, skip `tools_search`/`tools_info` if known) and run in `code_exec` (`python`/`ts`); `sandbox_reset` is top-level only.\n")
+		b.WriteString("- **Code-only:** 4 top-level tools (`tools_search`, `tools_info`, `code_exec`, `sandbox_reset`). NEVER claim a tool is missing because it is absent from top-level schemas — use `tools_search(include_interfaces=true)` or batch `tools_info` (skip if known) and run in `code_exec` (`python`/`ts`); `sandbox_reset` is top-level only.\n")
 	} else {
 		b.WriteString("- **Hybrid Code Mode:** call tools directly or batch workflows in `code_exec` (`python` or `ts`).\n")
 	}
@@ -70,7 +71,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 		hostNs = ""
 	}
 	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
-	fmt.Fprintf(&b, "- Batch independent calls with `tools.parallel` (Py, sync, last expr/`RESULT`) or `Promise.all` (TS, `return`) in one `code_exec` instead of sequential round trips (HITL %ds).\n",
+	fmt.Fprintf(&b, "- Combine discovery, reads, processing, and UI in one `code_exec` (`tools.parallel` Py sync/`RESULT`; `Promise.all` TS `return`; <= 3 rounds; HITL %ds).\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
 }

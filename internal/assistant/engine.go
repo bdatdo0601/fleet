@@ -3,7 +3,9 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -457,30 +459,42 @@ func (e *Engine) InferenceSummary24h() (telemetry.QuickSummary, error) {
 	return e.store.InferenceSummary24h()
 }
 
-func turnInferenceMeta(source, channelID, topicID string, roundNum int) telemetry.InferenceMeta {
-	clean := strings.ToLower(strings.TrimSpace(source))
-	if !isBackgroundTurnSource(clean) {
+func turnInferenceMeta(turnSource, triggerSource, channelID, topicID string, roundNum int) telemetry.InferenceMeta {
+	cleanTurn := strings.ToLower(strings.TrimSpace(turnSource))
+	if !isBackgroundTurnSource(cleanTurn) {
+		suffix := strings.ToLower(strings.TrimSpace(triggerSource))
+		if suffix == "" || suffix == "chat" {
+			if cleanTurn == "approval" {
+				suffix = "approval"
+			} else {
+				suffix = "direct"
+			}
+		}
 		return telemetry.InferenceMeta{
 			Lane:      "foreground",
 			Module:    "chat",
-			Stream:    "chat." + cmp.Or(clean, "direct"),
+			Stream:    "chat." + suffix,
 			ChannelID: channelID,
 			TopicID:   topicID,
 			RoundNum:  roundNum,
 		}
 	}
-	module, stream := "chat", "chat.bg_"+clean
-	switch clean {
+	module, stream := "chat", "chat.bg_"+cleanTurn
+	switch cleanTurn {
 	case "event", "event_batch":
 		module, stream = "events", "events.proactive_turn"
+	case "event_digest":
+		module, stream = "events", "events.digest"
+	case "slack_delegation":
+		module, stream = "events", "events.slack_delegation"
 	case "timer", "schedule", "heartbeat":
-		module, stream = "schedules", "schedules."+clean
+		module, stream = "schedules", "schedules."+cleanTurn
 	case "inbox", "sqs":
 		module, stream = "inbox", "inbox.turn"
 	case "notify_job":
 		module, stream = "notify_jobs", "notify_jobs.turn"
-	case "agent_respond", "handoff":
-		module, stream = "agents", "agents."+clean
+	case "agent_respond", "handoff", "agent_watch", "agent_handoff":
+		module, stream = "agents", "agents."+cleanTurn
 	}
 	return telemetry.InferenceMeta{
 		Lane:      "background",
@@ -3706,13 +3720,14 @@ func (e *Engine) restoreDirectCrashRun(
 
 func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx *toolExecContext) error {
 	canBeSilent := isSilentTurnSource(ts.source)
+	var loopTracker toolLoopTracker
 	for offset := range ts.toolLimit {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		roundNum := ts.startRound + offset + 1
 		tctx.RunRound = roundNum
-		roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(cmp.Or(ts.opts.TriggerSource, ts.source), ts.ch.ID, ts.opts.TopicID, roundNum))
+		roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
 		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, ts.msgs, ts.tools, canBeSilent)
 		if err != nil {
 			return err
@@ -3748,6 +3763,9 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 			e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, roundNum, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
 			return e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
 		}
+		if loopTracker.observe(turn.ToolCalls, toolMsgs, batchSteps, roundNum, offset) {
+			return e.finishLoopGuardTurn(ctx, ts, roundNum, toolMsgs, canBeSilent)
+		}
 		ts.msgs = append(ts.msgs, toolMsgs...)
 		if ts.reboundTopic != nil {
 			rb := ts.reboundTopic
@@ -3778,6 +3796,133 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 	return e.finalizeAgentTurn(ctx, ts.cfg, ts.ch, ts.model, stopMsg, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert)
 }
 
+type toolLoopTracker struct {
+	prevCallsDigest           string
+	prevOutcomesDigest        string
+	consecutiveRepeatRounds   int
+	consecutiveAllErrorRounds int
+}
+
+func canonicalizeToolCallArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return trimmed
+	}
+	norm, err := json.Marshal(parsed)
+	if err != nil {
+		return trimmed
+	}
+	return string(norm)
+}
+
+func toolBatchLoopDigest(calls []ToolCall, toolMsgs []ChatMessage, batchSteps []ToolStep) (callsDigest, outcomesDigest string, allErrors bool) {
+	if len(calls) == 0 {
+		return "", "", false
+	}
+	ch := sha256.New()
+	for _, tc := range calls {
+		ch.Write([]byte(tc.Function.Name))
+		ch.Write([]byte{0})
+		ch.Write([]byte(canonicalizeToolCallArgs(tc.Function.Arguments)))
+		ch.Write([]byte{'\n'})
+	}
+	callsDigest = hex.EncodeToString(ch.Sum(nil))
+
+	oh := sha256.New()
+	for _, m := range toolMsgs {
+		if m.Role != "tool" {
+			continue
+		}
+		if s, ok := m.Content.(string); ok {
+			oh.Write([]byte(s))
+		} else {
+			_, _ = fmt.Fprint(oh, m.Content)
+		}
+		oh.Write([]byte{0})
+	}
+	outcomesDigest = hex.EncodeToString(oh.Sum(nil))
+
+	topCount := 0
+	allErr := true
+	for _, st := range batchSteps {
+		if st.Inner {
+			continue
+		}
+		topCount++
+		if st.Status != "error" {
+			allErr = false
+		}
+	}
+	return callsDigest, outcomesDigest, topCount > 0 && allErr
+}
+
+func appendToolLoopNotice(toolMsgs []ChatMessage, notice string) {
+	if notice == "" {
+		return
+	}
+	for i := len(toolMsgs) - 1; i >= 0; i-- {
+		if toolMsgs[i].Role != "tool" {
+			continue
+		}
+		if s, ok := toolMsgs[i].Content.(string); ok {
+			toolMsgs[i].Content = s + "\n\n" + notice
+			return
+		}
+	}
+}
+
+func (t *toolLoopTracker) observe(calls []ToolCall, toolMsgs []ChatMessage, batchSteps []ToolStep, roundNum, offset int) bool {
+	callsDigest, outcomesDigest, allErrors := toolBatchLoopDigest(calls, toolMsgs, batchSteps)
+	if callsDigest != "" && callsDigest == t.prevCallsDigest && outcomesDigest == t.prevOutcomesDigest {
+		t.consecutiveRepeatRounds++
+	} else {
+		t.consecutiveRepeatRounds = 0
+	}
+	t.prevCallsDigest = callsDigest
+	t.prevOutcomesDigest = outcomesDigest
+
+	if allErrors {
+		t.consecutiveAllErrorRounds++
+	} else {
+		t.consecutiveAllErrorRounds = 0
+	}
+
+	if t.consecutiveRepeatRounds >= 2 {
+		appendToolLoopNotice(toolMsgs, "[Loop guard: Repeated the same tool call(s) 3 times with identical output. Stop calling tools and present your best final answer or explain what is blocked.]")
+		return true
+	}
+	if t.consecutiveRepeatRounds == 1 {
+		appendToolLoopNotice(toolMsgs, "[Loop notice: You repeated the exact same tool call(s) with the same result. Change approach, batch remaining work in one call, or answer the user now.]")
+	}
+	if t.consecutiveAllErrorRounds >= 3 && t.consecutiveAllErrorRounds%3 == 0 {
+		appendToolLoopNotice(toolMsgs, "[Loop notice: Multiple consecutive tool rounds returned only errors. Inspect the error/schema once or explain the blocker to the user instead of retrying blindly.]")
+	}
+	if t.consecutiveRepeatRounds == 0 && offset > 0 && (offset+1)%5 == 0 {
+		appendToolLoopNotice(toolMsgs, fmt.Sprintf("[Efficiency note: Round %d reached. Batch remaining lookups in parallel or in a single code_exec script, or answer now if you have enough information.]", roundNum))
+	}
+	return false
+}
+
+func (e *Engine) finishLoopGuardTurn(ctx context.Context, ts *turnExecState, roundNum int, toolMsgs []ChatMessage, canBeSilent bool) error {
+	ts.msgs = append(ts.msgs, toolMsgs...)
+	finalRound := roundNum + 1
+	finalCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, finalRound))
+	turn, err := e.streamTurnRound(finalCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, finalRound, ts.msgs, nil, canBeSilent)
+	if err != nil {
+		return err
+	}
+	ts.totalUsage.PromptTokens += turn.Usage.PromptTokens
+	ts.totalUsage.CachedTokens += turn.Usage.CachedTokens
+	ts.totalUsage.CompletionTokens += turn.Usage.CompletionTokens
+	ts.totalUsage.CostUSD += turn.Usage.CostUSD
+	appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
+	return e.finishTurnResponse(ctx, ts, turn.Content)
+}
+
 func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turnContent string) error {
 	finalContent := resolveFinalTurnContent(turnContent, ts.lastUIToolRoundText)
 	if isSilentTurnContent(ts.source, finalContent) {
@@ -3805,7 +3950,7 @@ func (e *Engine) finishBackgroundTurnAtRoundLimit(ctx context.Context, ts *turnE
 		Role:    "user",
 		Content: "Tool-call budget reached. Do not invoke any more tools. Provide your concise final summary now using the findings already gathered, or reply exact `NO_REPLY` if no user attention is needed.",
 	})
-	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(cmp.Or(ts.opts.TriggerSource, ts.source), ts.ch.ID, ts.opts.TopicID, roundNum))
+	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
 	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, roundNum, synthMsgs, nil, canBeSilent)
 	if err != nil {
 		return err

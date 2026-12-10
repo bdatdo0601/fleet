@@ -1,9 +1,11 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -278,5 +280,141 @@ func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
 	}
 	if calls[2].IsFallback || calls[2].Status != "error" || calls[2].ReasoningTokens != 256 {
 		t.Fatalf("expected initial attempt to record error with reasoning_tokens=256, got %+v", calls[2])
+	}
+}
+
+func TestTurnInferenceMetaClassification(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		turnSource    string
+		triggerSource string
+		wantLane      string
+		wantModule    string
+		wantStream    string
+	}{
+		{"web_chat", "chat", "web", "foreground", "chat", "chat.web"},
+		{"discord_chat", "chat", "discord", "foreground", "chat", "chat.discord"},
+		{"cli_chat", "chat", "cli", "foreground", "chat", "chat.cli"},
+		{"direct_chat_empty", "chat", "", "foreground", "chat", "chat.direct"},
+		{"direct_chat_same", "chat", "chat", "foreground", "chat", "chat.direct"},
+		{"approval_resume", "approval", "approval", "foreground", "chat", "chat.approval"},
+		{"approval_empty", "approval", "", "foreground", "chat", "chat.approval"},
+		{"event_proactive", "event", "event", "background", "events", "events.proactive_turn"},
+		{"event_batch", "event_batch", "event_batch", "background", "events", "events.proactive_turn"},
+		{"event_digest", "event_digest", "event_digest", "background", "events", "events.digest"},
+		{"slack_delegation", "slack_delegation", "slack_delegation", "background", "events", "events.slack_delegation"},
+		{"agent_watch", "agent_watch", "agent_watch", "background", "agents", "agents.agent_watch"},
+		{"agent_handoff", "agent_handoff", "agent_handoff", "background", "agents", "agents.agent_handoff"},
+		{"heartbeat", "heartbeat", "heartbeat", "background", "schedules", "schedules.heartbeat"},
+		{"timer", "timer", "timer", "background", "schedules", "schedules.timer"},
+		{"notify_job", "notify_job", "notify_job", "background", "notify_jobs", "notify_jobs.turn"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := turnInferenceMeta(tc.turnSource, tc.triggerSource, "general", "top-1", 3)
+			if got.Lane != tc.wantLane || got.Module != tc.wantModule || got.Stream != tc.wantStream || got.RoundNum != 3 {
+				t.Fatalf("turnInferenceMeta(%q, %q) = %+v, want lane=%q module=%q stream=%q round=3",
+					tc.turnSource, tc.triggerSource, got, tc.wantLane, tc.wantModule, tc.wantStream)
+			}
+		})
+	}
+}
+
+func TestOpenRouterPromptCachingAndSessionID(t *testing.T) {
+	t.Parallel()
+	cfg := DefaultConfig()
+	cfg.BaseURL = DefaultOpenRouterURL
+	cfg.APIKey = "sk-test"
+	msgs := []ChatMessage{{Role: "user", Content: "hi"}}
+
+	// 1. Anthropic streaming chat on openrouter.ai gets top-level cache_control and session_id.
+	ctx := telemetry.WithInferenceMeta(context.Background(), telemetry.InferenceMeta{
+		ChannelID: "general",
+		TopicID:   "top-123",
+	})
+	sessID := openRouterSessionID(ctx)
+	if sessID != "fleet:general:top-123" {
+		t.Fatalf("unexpected openRouterSessionID: %q", sessID)
+	}
+	anthBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, true, 8192, false)
+	applyOpenRouterSessionID(anthBody, DefaultOpenRouterURL, false, sessID)
+	if anthBody["session_id"] != "fleet:general:top-123" {
+		t.Fatalf("expected session_id in OpenRouter body, got %+v", anthBody["session_id"])
+	}
+	cc, ok := anthBody["cache_control"].(map[string]any)
+	if !ok || cc["type"] != "ephemeral" {
+		t.Fatalf("expected top-level ephemeral cache_control for Anthropic streaming, got %+v", anthBody["cache_control"])
+	}
+
+	// 2. Non-streaming (CompleteText) omits top-level cache_control.
+	anthNonStream := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, false, 128, false)
+	applyOpenRouterSessionID(anthNonStream, DefaultOpenRouterURL, false, sessID)
+	if _, hasCC := anthNonStream["cache_control"]; hasCC {
+		t.Fatalf("expected no cache_control on non-streaming request, got %+v", anthNonStream["cache_control"])
+	}
+
+	// 3. OpenAI / Gemini on openrouter.ai get session_id WITHOUT top-level cache_control.
+	for _, m := range []string{"openai/gpt-6.2-sol", "google/gemini-3-flash"} {
+		b := buildChatRequestBody(cfg, DefaultOpenRouterURL, m, msgs, nil, true, 8192, false)
+		applyOpenRouterSessionID(b, DefaultOpenRouterURL, false, sessID)
+		if b["session_id"] != "fleet:general:top-123" {
+			t.Fatalf("expected session_id for %s, got %+v", m, b["session_id"])
+		}
+		if _, hasCC := b["cache_control"]; hasCC {
+			t.Fatalf("expected no top-level cache_control for %s, got %+v", m, b["cache_control"])
+		}
+	}
+
+	// 4. Local LLM and non-OpenRouter URLs omit both session_id and cache_control.
+	localBody := buildChatRequestBody(cfg, "http://127.0.0.1:11434/v1", "qwen3:8b", msgs, nil, true, 8192, true)
+	applyOpenRouterSessionID(localBody, "http://127.0.0.1:11434/v1", true, sessID)
+	if _, hasSess := localBody["session_id"]; hasSess {
+		t.Fatalf("expected no session_id for local LLM")
+	}
+	if _, hasCC := localBody["cache_control"]; hasCC {
+		t.Fatalf("expected no cache_control for local LLM")
+	}
+	customBody := buildChatRequestBody(cfg, "https://api.example.com/v1", "anthropic/claude-haiku-5.5", msgs, nil, true, 8192, false)
+	applyOpenRouterSessionID(customBody, "https://api.example.com/v1", false, sessID)
+	if _, hasSess := customBody["session_id"]; hasSess {
+		t.Fatalf("expected no session_id for non-OpenRouter URL")
+	}
+	if _, hasCC := customBody["cache_control"]; hasCC {
+		t.Fatalf("expected no cache_control for non-OpenRouter URL")
+	}
+
+	// 5. session_id is capped at 256 bytes.
+	longCtx := telemetry.WithInferenceMeta(context.Background(), telemetry.InferenceMeta{
+		ChannelID: "general",
+		TopicID:   strings.Repeat("x", 300),
+	})
+	if longID := openRouterSessionID(longCtx); len(longID) > 256 || len(longID) == 0 {
+		t.Fatalf("expected session_id truncated to <= 256 bytes, got len=%d", len(longID))
+	}
+
+	// 6. End-to-end StreamChat injects session_id and cache_control from InferenceMeta.
+	var capturedBody map[string]any
+	cli := newOpenRouterClient()
+	cli.streamHTTP = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &capturedBody)
+			sse := "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(bytes.NewBufferString(sse)),
+			}, nil
+		}),
+	}
+	if _, err := cli.StreamChat(ctx, cfg, "anthropic/claude-haiku-5.5", msgs, nil, nil); err != nil {
+		t.Fatalf("StreamChat with mock OpenRouter transport failed: %v", err)
+	}
+	if capturedBody["session_id"] != "fleet:general:top-123" {
+		t.Fatalf("expected StreamChat session_id=fleet:general:top-123, got %+v", capturedBody["session_id"])
+	}
+	if ccMap, _ := capturedBody["cache_control"].(map[string]any); ccMap["type"] != "ephemeral" {
+		t.Fatalf("expected StreamChat cache_control ephemeral, got %+v", capturedBody["cache_control"])
 	}
 }

@@ -965,3 +965,86 @@ func TestCodeBridgeAccountingSplitsTopLevelAndInnerCalls(t *testing.T) {
 		}
 	}
 }
+
+func TestCodeSearchInlineInterfacesAndMCPActivateSignatures(t *testing.T) {
+	t.Parallel()
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+	var mcpCalls atomic.Int32
+	srv := newMockHTTPMCPServer(t, "search_messages", `{"messages":["hello"]}`, &mcpCalls)
+	defer srv.Close()
+
+	cfg := eng.Config()
+	cfg.MCPServers = []MCPServerConfig{{
+		Name:      "gmail",
+		Transport: "http",
+		URL:       srv.URL,
+		Enabled:   true,
+		LoadMode:  MCPLoadModeOnDemand,
+	}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var toolsDirty atomic.Bool
+	tctx := &toolExecContext{
+		ChannelID:  "general",
+		TopicID:    "top-disc",
+		Source:     "chat",
+		Config:     eng.Config(),
+		ToolsDirty: &toolsDirty,
+	}
+
+	// 1. tools_search without include_interfaces omits interface field.
+	resPlain, err := eng.execToolsSearch(t.Context(), map[string]any{"query": "vault", "limit": 15}, tctx)
+	if err != nil {
+		t.Fatalf("execToolsSearch plain failed: %v", err)
+	}
+	plainMap, _ := resPlain.(map[string]any)
+	plainTools, _ := plainMap["tools"].([]map[string]any)
+	if len(plainTools) == 0 {
+		t.Fatal("expected vault tools from tools_search")
+	}
+	for _, item := range plainTools {
+		if _, hasIface := item["interface"]; hasIface {
+			t.Fatalf("expected no inline interface when include_interfaces omitted, got %+v", item)
+		}
+	}
+
+	// 2. tools_search with include_interfaces=true returns inline interfaces capped at 10.
+	resWithIface, err := eng.execToolsSearch(t.Context(), map[string]any{"limit": 15, "include_interfaces": true}, tctx)
+	if err != nil {
+		t.Fatalf("execToolsSearch include_interfaces failed: %v", err)
+	}
+	ifaceMap, _ := resWithIface.(map[string]any)
+	ifaceTools, _ := ifaceMap["tools"].([]map[string]any)
+	if len(ifaceTools) <= maxInlineInterfaces {
+		t.Fatalf("expected > %d tools for cap check, got %d", maxInlineInterfaces, len(ifaceTools))
+	}
+	withIfaceCount := 0
+	for i, item := range ifaceTools {
+		ifaceStr, hasIface := item["interface"].(string)
+		if i < maxInlineInterfaces {
+			if !hasIface || strings.TrimSpace(ifaceStr) == "" {
+				t.Fatalf("expected inline interface at index %d, got %+v", i, item)
+			}
+			withIfaceCount++
+		} else if hasIface {
+			t.Fatalf("expected inline interface capped at %d, found at index %d", maxInlineInterfaces, i)
+		}
+	}
+	if withIfaceCount != maxInlineInterfaces {
+		t.Fatalf("expected %d inline interfaces, got %d", maxInlineInterfaces, withIfaceCount)
+	}
+
+	// 3. mcp_activate / activateAndLoadMCPServers returns compact signatures alongside tools.
+	activated := eng.activateAndLoadMCPServers(t.Context(), tctx, []string{"gmail"})
+	if len(activated) != 1 || activated[0].Status != "active" {
+		t.Fatalf("unexpected activateAndLoadMCPServers result: %+v", activated)
+	}
+	if !slices.Contains(activated[0].Tools, "search_messages") {
+		t.Fatalf("expected Tools to contain search_messages, got %+v", activated[0].Tools)
+	}
+	if len(activated[0].Signatures) == 0 || !strings.Contains(activated[0].Signatures[0], "mcp.gmail.search_messages(") {
+		t.Fatalf("expected compact signature mcp.gmail.search_messages(...), got %+v", activated[0].Signatures)
+	}
+}
