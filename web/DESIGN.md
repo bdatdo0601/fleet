@@ -11,7 +11,7 @@ All CSS tokens and base styles live in `web/src/app.css` via Tailwind CSS v4 (`@
 - **Text hierarchy**: `--text`, `--text-muted`, `--text-soft`.
 - **Status roles**: `--accent` (`--accent-soft`, `--accent-text`, `--accent-fg`), `--ok-*`, `--warn-*`, `--danger-*`, `--info-*`.
 - **Topic palette**: `[data-topic-tone='0'..'9']` sets `--topic-accent` and `--topic-text` deterministically per topic ID unless overridden.
-- **Typography**: `--font-sans` for UI prose and `h2`–`h4`; `--font-mono` (`JetBrains Mono Variable` bundled via `@fontsource-variable/jetbrains-mono`) for `.fn-brand` (`fleet()`), `.fn-heading` (`<h1>` page headers only, with optional `data-fn-args` live counts), code, IDs, IPs, counts, and timestamps.
+- **Typography**: `--font-sans` for UI prose and `h2`–`h4`; `--font-mono` (`JetBrains Mono Variable` bundled via `@fontsource-variable/jetbrains-mono`) for `.fn-brand` (`> fleet()`), `.fn-heading` (`$ Title()` on `<h1>` page headers only, with optional `data-fn-args` live counts), code, IDs, IPs, counts, and timestamps.
 - **Shared Component Scale (aligned with `big-boi`)**: `8px` radius on buttons/inputs/tabs (`.btn*`), `10px` on alerts (`.alert-*` / `AlertBanner`), `12px` on cards (`.ui-card` / `Card`), pill radius on badges (`.badge-*`), and unified semantic triplets (`ok`, `warn`, `danger`, `info`).
 - **Z-index scale**: `--z-base` (`1`), `--z-sticky` (`25`), `--z-drawer` (`30`), `--z-popover` (`35`), `--z-floating` (`40`), `--z-modal` (`50`), `--z-toast` (`80`), `--z-skip` (`100`).
 
