@@ -180,7 +180,7 @@ drainLoop:
 	for {
 		select {
 		case evt := <-subCh:
-			if evt.Type == "message_updated" {
+			if evt.Type == "message.updated" {
 				sawUpdate = true
 			}
 		default:
@@ -188,7 +188,7 @@ drainLoop:
 		}
 	}
 	if !sawUpdate {
-		t.Fatalf("expected message_updated SSE event after auto-transcription")
+		t.Fatalf("expected message.updated SSE event after auto-transcription")
 	}
 
 	// Graceful fallback when transcriber errors on arrival.

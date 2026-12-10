@@ -99,9 +99,14 @@ func TestToolLoopRepeatBreakerAndEfficiencyNotice(t *testing.T) {
 			t.Fatal(err)
 		}
 		ev := waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-			return ev.Type == "message_done" && ev.ChannelID == "general"
+			if ev.Type != "run.ended" || ev.ChannelID != "general" {
+				return false
+			}
+			d, ok := ev.Data.(map[string]any)
+			return ok && d["status"] == "completed"
 		})
-		doneMsg, ok := ev.Data.(Message)
+		doneData, _ := ev.Data.(map[string]any)
+		doneMsg, ok := doneData["message"].(Message)
 		if !ok || !strings.Contains(doneMsg.Content, "Stopped by loop guard.") {
 			t.Fatalf("expected loop guard final message, got %+v", ev.Data)
 		}
@@ -188,7 +193,11 @@ func TestToolLoopRepeatBreakerAndEfficiencyNotice(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-			return ev.Type == "message_done" && ev.ChannelID == "general"
+			if ev.Type != "run.ended" || ev.ChannelID != "general" {
+				return false
+			}
+			d, ok := ev.Data.(map[string]any)
+			return ok && d["status"] == "completed"
 		})
 
 		mu.Lock()
@@ -256,7 +265,11 @@ func TestToolLoopRepeatBreakerAndEfficiencyNotice(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-			return ev.Type == "message_done" && ev.ChannelID == "general"
+			if ev.Type != "run.ended" || ev.ChannelID != "general" {
+				return false
+			}
+			d, ok := ev.Data.(map[string]any)
+			return ok && d["status"] == "completed"
 		})
 
 		mu.Lock()
@@ -310,7 +323,11 @@ func TestWebChatTurnRecordsForegroundChatWebTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		return ev.Type == "message_done" && ev.ChannelID == "general" && ev.TopicID == top.ID
+		if ev.Type != "run.ended" || ev.ChannelID != "general" || ev.TopicID != top.ID {
+			return false
+		}
+		d, ok := ev.Data.(map[string]any)
+		return ok && d["status"] == "completed"
 	})
 
 	calls, _, err := eng.ListInferenceCallsSince(since, 50)

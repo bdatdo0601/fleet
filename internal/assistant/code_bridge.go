@@ -594,12 +594,14 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 			Inner:       true,
 		})
 	})
+	runID := b.eng.activeRunID(activeKey, 0)
 	b.eng.publishEvent(StreamEvent{
-		Type:      "tool_start",
+		Type:      "run.tool",
+		RunID:     runID,
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data: map[string]any{
-			"topic_id":         b.tctx.TopicID,
+			"state":            "start",
 			"call_id":          callID,
 			"name":             toolName,
 			"summary":          summary,
@@ -649,12 +651,14 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 	b.tctx.appendStep(step)
 
 	toolCount, innerCount := b.eng.completeActiveToolRun(activeKey, callID, step)
+	runID := b.eng.activeRunID(activeKey, 0)
 	b.eng.publishEvent(StreamEvent{
-		Type:      "tool_done",
+		Type:      "run.tool",
+		RunID:     runID,
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data: map[string]any{
-			"topic_id":         b.tctx.TopicID,
+			"state":            "done",
 			"call_id":          callID,
 			"name":             toolName,
 			"summary":          summary,
@@ -681,26 +685,32 @@ func (b *codeToolBridge) codeApprovalTimeout() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, timeout time.Duration) {
+func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, _ time.Duration) {
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Phase = "approval"
 		r.ToolName = apr.ToolName
+		r.ApprovalID = apr.ID
 	})
 	b.eng.publishEvent(StreamEvent{Type: "approval", ChannelID: b.tctx.ChannelID, TopicID: b.tctx.TopicID, Data: apr})
 	b.eng.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: b.tctx.ChannelID, TopicID: b.tctx.TopicID})
+	snap, ok := b.eng.activeRunSnapshot(activeKey)
+	if !ok {
+		snap = ActiveRun{
+			RunID:      activeKey,
+			ChannelID:  b.tctx.ChannelID,
+			TopicID:    b.tctx.TopicID,
+			Phase:      "approval",
+			ToolName:   apr.ToolName,
+			ApprovalID: apr.ID,
+		}
+	}
 	b.eng.publishEvent(StreamEvent{
-		Type:      "code_approval_wait",
+		Type:      "run.updated",
+		RunID:     cmp.Or(snap.RunID, activeKey),
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
-		Data: map[string]any{
-			"approval_id": apr.ID,
-			"tool_name":   apr.ToolName,
-			"summary":     apr.Summary,
-			"risk_level":  apr.RiskLevel,
-			"timeout_sec": int(timeout.Seconds()),
-			"expires_at":  time.Now().UTC().Add(timeout).Format(time.RFC3339),
-		},
+		Data:      snap,
 	})
 	chPtr, err := b.eng.store.GetChannel(b.tctx.ChannelID)
 	var ch Channel
@@ -715,6 +725,7 @@ func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, t
 func (b *codeToolBridge) restoreActiveRunAfterApproval() {
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
+		r.ApprovalID = ""
 		if len(r.ActiveTools) > 0 {
 			r.Phase = "tool"
 			r.ToolName = r.ActiveTools[0].Name
@@ -722,6 +733,22 @@ func (b *codeToolBridge) restoreActiveRunAfterApproval() {
 			r.Phase = "thinking"
 			r.ToolName = ""
 		}
+	})
+	snap, ok := b.eng.activeRunSnapshot(activeKey)
+	if !ok {
+		snap = ActiveRun{
+			RunID:     activeKey,
+			ChannelID: b.tctx.ChannelID,
+			TopicID:   b.tctx.TopicID,
+			Phase:     "thinking",
+		}
+	}
+	b.eng.publishEvent(StreamEvent{
+		Type:      "run.updated",
+		RunID:     cmp.Or(snap.RunID, activeKey),
+		ChannelID: b.tctx.ChannelID,
+		TopicID:   b.tctx.TopicID,
+		Data:      snap,
 	})
 }
 

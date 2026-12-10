@@ -2115,7 +2115,7 @@ func TestApprovalDecideBroadcastsAndClearsPending(t *testing.T) {
 	}
 
 	// Subscribe to SSE before deciding so we verify connected clients receive approval_decided and attention_updated.
-	sub := eng.Subscribe()
+	sub, _ := eng.SubscribeWithSeq()
 	defer eng.Unsubscribe(sub)
 
 	st, _, rawDecide := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+aprOpen.ID+"/decide", http.MethodPost, `{"decision":"approve"}`, nil, "")
@@ -2195,7 +2195,7 @@ func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil)
 	done := make(chan error, 1)
 	go func() {
-		done <- serveAssistantSSE(fw, req, sub, time.Hour)
+		done <- serveAssistantSSE(fw, req, sub, time.Hour, 0)
 	}()
 	select {
 	case err := <-done:
@@ -2211,7 +2211,7 @@ func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(t.Context())
 	defer cancel2()
 	req2 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil).WithContext(ctx2)
-	if err := serveAssistantSSE(newFailingSSEWriter(0), req2, sub2, time.Hour); err != nil {
+	if err := serveAssistantSSE(newFailingSSEWriter(0), req2, sub2, time.Hour, 0); err != nil {
 		t.Fatalf("expected nil on initial write error, got %v", err)
 	}
 
@@ -2222,7 +2222,7 @@ func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
 	req3 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil).WithContext(ctx3)
 	done3 := make(chan error, 1)
 	go func() {
-		done3 <- serveAssistantSSE(newFailingSSEWriter(1), req3, sub3, 10*time.Millisecond)
+		done3 <- serveAssistantSSE(newFailingSSEWriter(1), req3, sub3, 10*time.Millisecond, 0)
 	}()
 	select {
 	case err := <-done3:
@@ -2241,7 +2241,7 @@ func TestAssistantSSEExitsOnCloseAndWriteErrors(t *testing.T) {
 	req4 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil).WithContext(ctx4)
 	done4 := make(chan error, 1)
 	go func() {
-		done4 <- serveAssistantSSE(newFailingSSEWriter(1), req4, sub4, time.Hour)
+		done4 <- serveAssistantSSE(newFailingSSEWriter(1), req4, sub4, time.Hour, 0)
 	}()
 	select {
 	case err := <-done4:
@@ -2653,5 +2653,89 @@ func TestAssistantWidgetActionHTTP409(t *testing.T) {
 	st2, _, raw2 := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, body, nil, "")
 	if st2 != http.StatusConflict {
 		t.Fatalf("repeat widget action expected 409 Conflict, got %d (%s)", st2, string(raw2))
+	}
+}
+
+func TestAssistantMessagesSnapshotSeqAndSSEReadySeq(t *testing.T) {
+	t.Parallel()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+
+	// 1. Initial GET returns snapshot_seq matching engine sequence.
+	st, _, rawGet1 := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET messages failed: %d %s", st, string(rawGet1))
+	}
+	var payload1 struct {
+		SnapshotSeq uint64 `json:"snapshot_seq"`
+	}
+	if err := json.Unmarshal(rawGet1, &payload1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. POST returns event_seq > snapshot_seq, and subsequent GET advances snapshot_seq.
+	st, _, rawPost := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi seq"}`, nil, "")
+	if st != http.StatusAccepted {
+		t.Fatalf("POST messages failed: %d %s", st, string(rawPost))
+	}
+	var postPayload struct {
+		EventSeq uint64 `json:"event_seq"`
+	}
+	if err := json.Unmarshal(rawPost, &postPayload); err != nil {
+		t.Fatal(err)
+	}
+	if postPayload.EventSeq <= payload1.SnapshotSeq {
+		t.Fatalf("expected event_seq (%d) > initial snapshot_seq (%d)", postPayload.EventSeq, payload1.SnapshotSeq)
+	}
+
+	st, _, rawGet2 := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("second GET messages failed: %d %s", st, string(rawGet2))
+	}
+	var payload2 struct {
+		SnapshotSeq uint64 `json:"snapshot_seq"`
+	}
+	if err := json.Unmarshal(rawGet2, &payload2); err != nil {
+		t.Fatal(err)
+	}
+	if payload2.SnapshotSeq < postPayload.EventSeq {
+		t.Fatalf("expected second snapshot_seq (%d) >= event_seq (%d)", payload2.SnapshotSeq, postPayload.EventSeq)
+	}
+
+	// 3. serveAssistantSSE emits ready {"seq":<startSeq>} and includes seq + run_id in subsequent frames.
+	sub, startSeq := eng.SubscribeWithSeq()
+	eng.Unsubscribe(sub)
+
+	readyChan := make(chan assistant.StreamEvent)
+	close(readyChan)
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil)
+	if err := serveAssistantSSE(rec1, req1, readyChan, time.Hour, startSeq); err != nil {
+		t.Fatalf("serveAssistantSSE ready failed: %v", err)
+	}
+	wantReady := fmt.Sprintf("event: ready\ndata: {\"seq\":%d}\n\n", startSeq)
+	if !strings.Contains(rec1.Body.String(), wantReady) {
+		t.Fatalf("expected %q in SSE output, got %q", wantReady, rec1.Body.String())
+	}
+
+	// Verify serveAssistantSSE preserves seq and run_id on emitted frames.
+	ch := make(chan assistant.StreamEvent, 1)
+	ch <- assistant.StreamEvent{
+		Type:      "run.started",
+		Seq:       startSeq + 1,
+		RunID:     "ev-123",
+		ChannelID: "general",
+		Data:      assistant.ActiveRun{RunID: "ev-123", ChannelID: "general", Phase: "thinking"},
+	}
+	close(ch)
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/assistant/stream", nil)
+	if err := serveAssistantSSE(rec2, req2, ch, time.Hour, startSeq); err != nil {
+		t.Fatalf("serveAssistantSSE failed: %v", err)
+	}
+	out2 := rec2.Body.String()
+	if !strings.Contains(out2, "event: run.started") ||
+		!strings.Contains(out2, fmt.Sprintf("\"seq\":%d", startSeq+1)) ||
+		!strings.Contains(out2, "\"run_id\":\"ev-123\"") {
+		t.Fatalf("expected seq and run_id in SSE frame, got %q", out2)
 	}
 }

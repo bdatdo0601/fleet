@@ -443,7 +443,7 @@ func (e *Engine) appendSilentTopicNote(top Topic, source, content string) {
 		Observed:     true,
 	})
 	if err == nil {
-		e.publishEvent(StreamEvent{Type: "message", ChannelID: top.ChannelID, TopicID: top.ID, Data: msg})
+		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: top.ChannelID, TopicID: top.ID, Data: msg})
 	}
 }
 

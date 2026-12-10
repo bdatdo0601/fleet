@@ -901,8 +901,9 @@ func TestMCPElicitationManualApprovalAndAutoApprove(t *testing.T) {
 	for doneMsg.ID == 0 {
 		select {
 		case ev := <-sub:
-			if ev.Type == "message_done" {
-				doneMsg, _ = ev.Data.(Message)
+			if ev.Type == "run.ended" {
+				d, _ := ev.Data.(map[string]any)
+				doneMsg, _ = d["message"].(Message)
 			}
 		case <-deadline2:
 			t.Fatalf("timed out waiting for resumed assistant reply")

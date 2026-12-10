@@ -2,6 +2,7 @@ import {
   getBooleanProp,
   getNumberProp,
   getStringProp,
+  isJsonArray,
   isNumber,
   isString,
   type JsonObject,
@@ -9,6 +10,7 @@ import {
   parseJsonValue,
   readJsonObject,
 } from '../decode';
+import type { ChatMessage as TypesChatMessage } from '../types';
 import { isPureRoutingRun } from './streamHeadline';
 import type {
   ActiveRunState,
@@ -21,6 +23,8 @@ import type {
   StreamFrameHandle,
   StreamStep,
 } from './streamTypes';
+import type { TopicRecord } from './topics';
+import { decodeChatWidgets } from './widgetActionState';
 
 function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
   return Array.isArray(value);
@@ -100,33 +104,165 @@ export function resolvePayloadTopicID(d: SSEEventPayload) {
   return streamKeyOf(d.topic_id || getStringProp(d.data, 'topic_id'));
 }
 
-export function buildRunStartState(
-  tid: string,
-  sd: JsonObject | undefined,
-  prevRun: ActiveRunState
-) {
-  const triggerPreview = getStringProp(sd, 'trigger_preview') || prevRun.trigger_preview || '';
+export function resolveRunKey(d: SSEEventPayload) {
+  const explicit = (d.run_id || getStringProp(d.data, 'run_id')).trim();
 
-  const startedAt =
-    getStringProp(sd, 'started_at') || prevRun.started_at || new Date().toISOString();
+  if (explicit) {
+    return explicit;
+  }
+
+  return resolvePayloadTopicID(d);
+}
+
+export function resolveActiveRunKey(r: ActiveRunState) {
+  const explicit = (r.run_id || '').trim();
+
+  if (explicit) {
+    return explicit;
+  }
+
+  if (isNumber(r.event_id) && r.event_id > 0) {
+    return `ev-${r.event_id}`;
+  }
+
+  return streamKeyOf(r.topic_id);
+}
+
+function decodeToolCallItem(o: JsonObject) {
+  return {
+    call_id: getStringProp(o, 'call_id'),
+    name: getStringProp(o, 'name'),
+    summary: getStringProp(o, 'summary'),
+    args_preview: getStringProp(o, 'args_preview'),
+    started_at: getStringProp(o, 'started_at'),
+    inner: getBooleanProp(o, 'inner'),
+  } satisfies ActiveToolCall;
+}
+
+function decodeToolStepItem(o: JsonObject) {
+  return {
+    call_id: getStringProp(o, 'call_id'),
+    name: getStringProp(o, 'name'),
+    summary: getStringProp(o, 'summary'),
+    args_preview: getStringProp(o, 'args_preview'),
+    output_preview: getStringProp(o, 'output_preview'),
+    status: getStringProp(o, 'status'),
+    duration_ms: getNumberProp(o, 'duration_ms', 0),
+    error: getStringProp(o, 'error'),
+    round: getNumberProp(o, 'round', 0),
+    inner: getBooleanProp(o, 'inner'),
+  } satisfies StreamStep;
+}
+
+export function decodeStreamChatMessage(raw: JsonValue | undefined) {
+  const obj = readJsonObject(raw);
+
+  if (!obj) {
+    return null;
+  }
+
+  const id = getNumberProp(obj, 'id', 0);
+
+  if (!(isNumber(id) && id > 0)) {
+    return null;
+  }
+
+  const widgetsRaw = obj.widgets;
+
+  const decoded: TypesChatMessage = {
+    id,
+    role: getStringProp(obj, 'role', 'assistant') || 'assistant',
+    content: getStringProp(obj, 'content'),
+    channel_id: getStringProp(obj, 'channel_id'),
+    topic_id: getStringProp(obj, 'topic_id'),
+    reply_to_id: getNumberProp(obj, 'reply_to_id', 0) || undefined,
+    source: getStringProp(obj, 'source') || undefined,
+    model: getStringProp(obj, 'model') || undefined,
+    created_at: getStringProp(obj, 'created_at') || undefined,
+    prompt_tokens: getNumberProp(obj, 'prompt_tokens', 0) || undefined,
+    cached_tokens: getNumberProp(obj, 'cached_tokens', 0) || undefined,
+    completion_tokens: getNumberProp(obj, 'completion_tokens', 0) || undefined,
+    cost_usd: isNumber(obj.cost_usd) ? obj.cost_usd : undefined,
+    widgets: isJsonArray(widgetsRaw) ? decodeChatWidgets(widgetsRaw) : undefined,
+  };
+
+  return decoded;
+}
+
+export function decodeTopicFromData(raw: JsonObject | undefined) {
+  if (!raw) {
+    return null;
+  }
+
+  const id = getStringProp(raw, 'id');
+
+  if (!id) {
+    return null;
+  }
+
+  const decoded: TopicRecord = {
+    id,
+    channel_id: getStringProp(raw, 'channel_id') || undefined,
+    slug: getStringProp(raw, 'slug') || undefined,
+    title: getStringProp(raw, 'title') || undefined,
+    model: getStringProp(raw, 'model') || undefined,
+    status: getStringProp(raw, 'status') || undefined,
+    attention_state: getStringProp(raw, 'attention_state') || undefined,
+    pinned: Boolean(raw.pinned),
+    needs_user: Boolean(raw.needs_user),
+    updated_at: getStringProp(raw, 'updated_at') || undefined,
+  };
+
+  return decoded;
+}
+
+export function decodeActiveRunFromData(runKey: string, tid: string, sd: JsonObject | undefined) {
+  const runID = getStringProp(sd, 'run_id') || runKey;
+  const activeToolsRaw = sd?.active_tools;
+  const stepsRaw = sd?.steps;
+  const notesRaw = sd?.notes;
+
+  const activeTools: ActiveToolCall[] = Array.isArray(activeToolsRaw)
+    ? activeToolsRaw
+        .map((item) => readJsonObject(item))
+        .filter((o): o is JsonObject => Boolean(o))
+        .map(decodeToolCallItem)
+    : [];
+
+  const steps: StreamStep[] = Array.isArray(stepsRaw)
+    ? stepsRaw
+        .map((item) => readJsonObject(item))
+        .filter((o): o is JsonObject => Boolean(o))
+        .map(decodeToolStepItem)
+    : [];
+
+  const notes = Array.isArray(notesRaw)
+    ? notesRaw.filter((n): n is string => typeof n === 'string')
+    : undefined;
 
   return {
-    topic_id: tid,
+    run_id: runID,
+    event_id: getNumberProp(sd, 'event_id', 0),
+    channel_id: getStringProp(sd, 'channel_id'),
+    topic_id: getStringProp(sd, 'topic_id') || tid,
+    topic_title: getStringProp(sd, 'topic_title'),
     model: getStringProp(sd, 'model'),
     phase: getStringProp(sd, 'phase', 'thinking') || 'thinking',
-    trigger_preview: triggerPreview,
-    started_at: startedAt,
+    trigger_preview: getStringProp(sd, 'trigger_preview'),
+    started_at: getStringProp(sd, 'started_at') || new Date().toISOString(),
     grant_turn: getNumberProp(sd, 'grant_turn', 0),
     grant_max_turns: getNumberProp(sd, 'grant_max_turns', 5) || 5,
-    round: 1,
-    max_rounds: 60,
-    tool_calls: 0,
-    inner_tool_calls: 0,
-    tool_name: '',
-    active_tools: [],
-    steps: [],
-    stopping: false,
-    has_text: false,
+    round: getNumberProp(sd, 'round', 1),
+    max_rounds: getNumberProp(sd, 'max_rounds', 60) || 60,
+    tool_calls: getNumberProp(sd, 'tool_calls', 0),
+    inner_tool_calls: getNumberProp(sd, 'inner_tool_calls', 0),
+    tool_name: getStringProp(sd, 'tool_name'),
+    approval_id: getStringProp(sd, 'approval_id'),
+    active_tools: activeTools,
+    steps,
+    text: getStringProp(sd, 'text'),
+    reasoning: getStringProp(sd, 'reasoning'),
+    notes,
   } satisfies ActiveRunState;
 }
 
@@ -247,11 +383,10 @@ export function applyToolDoneToEntry(entry: StreamEntry, td: JsonObject | undefi
   };
 }
 
-export function mergeServerRunIntoEntry(entry: StreamEntry, r: ActiveRunState) {
-  const wasStopping = Boolean(entry.run.stopping);
-
-  const hadText =
-    Boolean(entry.run.has_text) || Boolean(entry.text && entry.text.trim().length > 0);
+function mergeEntryStreamBuffers(entry: StreamEntry, r: ActiveRunState) {
+  if (isString(r.text) && (r.text.length > entry.text.length || (r.text && !entry.text))) {
+    entry.text = r.text;
+  }
 
   if (isString(r.reasoning) && r.reasoning.length > entry.reasoning.length) {
     entry.reasoning = r.reasoning;
@@ -260,35 +395,72 @@ export function mergeServerRunIntoEntry(entry: StreamEntry, r: ActiveRunState) {
   if (isArrayOf(r.notes) && r.notes.length > entry.notes.length) {
     entry.notes = r.notes.slice();
   }
+}
+
+function shouldRevealRunEntry(entry: StreamEntry, hadText: boolean) {
+  return Boolean(
+    entry.run.model ||
+      (entry.run.phase && entry.run.phase !== 'routing') ||
+      entry.run.active_tools?.length ||
+      entry.run.steps?.length ||
+      entry.reasoning ||
+      hadText
+  );
+}
+
+export function applyServerRunSnapshotToEntry(
+  entry: StreamEntry,
+  r: ActiveRunState,
+  seq: number = 0
+) {
+  if (seq > 0 && entry.lastSeq > seq) {
+    return false;
+  }
+
+  if (seq > entry.lastSeq) {
+    entry.lastSeq = seq;
+  }
+
+  const wasStopping = Boolean(entry.run.stopping);
+  mergeEntryStreamBuffers(entry, r);
+  const hadText = Boolean(entry.text.trim());
+  const nextActiveTools = isArrayOf(r.active_tools) ? r.active_tools : [];
+  const nextSteps = isArrayOf(r.steps) ? r.steps : [];
+
+  const keepActive =
+    nextActiveTools.length === 0 &&
+    seq === 0 &&
+    entry.lastSeq > 0 &&
+    entry.run.active_tools?.length;
 
   entry.run = {
     ...entry.run,
     ...r,
-    active_tools: isArrayOf(r.active_tools) ? r.active_tools : [],
-    steps: isArrayOf(r.steps) ? r.steps : [],
+    run_id: r.run_id || entry.run.run_id || entry.key,
+    topic_id: (r.topic_id || '').trim() || entry.run.topic_id || '',
+    model: (r.model || '').trim() || entry.run.model || '',
+    active_tools: keepActive ? entry.run.active_tools : nextActiveTools,
+    steps: nextSteps.length < (entry.run.steps?.length || 0) ? entry.run.steps : nextSteps,
     stopping: wasStopping,
     has_text: hadText,
   };
 
-  if (
-    entry.run.model ||
-    (entry.run.phase && entry.run.phase !== 'routing') ||
-    (entry.run.active_tools && entry.run.active_tools.length > 0) ||
-    (entry.run.steps && entry.run.steps.length > 0) ||
-    entry.reasoning
-  ) {
+  if (shouldRevealRunEntry(entry, hadText)) {
     entry.routingRevealed = true;
   }
+
+  return true;
 }
 
 export function snapshotEntry(entry: StreamEntry, focusedTopicID: string) {
   const pureRouting = isPureRoutingRun(entry);
-  const hiddenByFocus = Boolean(focusedTopicID && entry.key !== focusedTopicID);
+  const focus = focusedTopicID.trim();
+  const runTopic = (entry.run.topic_id || '').trim();
+  const hiddenByFocus = Boolean(focus && runTopic !== focus);
 
   return {
     key: entry.key,
-    runSeq: entry.runSeq,
-    completing: entry.completing,
+    lastSeq: entry.lastSeq,
     run: {
       ...entry.run,
       active_tools: isArrayOf(entry.run.active_tools) ? entry.run.active_tools.slice() : [],
@@ -308,10 +480,10 @@ export function snapshotEntry(entry: StreamEntry, focusedTopicID: string) {
 export function createEmptyStreamEntry(key: string) {
   return {
     key,
-    runSeq: 0,
-    completing: false,
+    lastSeq: 0,
     run: {
-      topic_id: key,
+      run_id: key,
+      topic_id: '',
       model: '',
       phase: 'routing',
       round: 0,

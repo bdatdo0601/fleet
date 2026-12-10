@@ -274,10 +274,11 @@ func TestEngineRestartHTTPServerMidTurnAndEventRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := waitForAssistantEvent(t, sub, 5*time.Second, func(ev StreamEvent) bool {
-		if ev.Type != "message_done" {
+		if ev.Type != "run.ended" {
 			return false
 		}
-		m, ok := ev.Data.(Message)
+		d, _ := ev.Data.(map[string]any)
+		m, ok := d["message"].(Message)
 		return ok && strings.Contains(m.Content, "Restarted and ran new_capability.")
 	})
 	_ = ev

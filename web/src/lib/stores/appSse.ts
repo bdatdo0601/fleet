@@ -17,6 +17,7 @@ export interface SseHostCallbacks {
   getActiveChatChannel: () => string;
   getAlertsActive: () => boolean;
   getOverview: () => OverviewData | null;
+  getSseStatus: () => SseStatus;
   setSseStatus: (status: SseStatus) => void;
   dispatchSSE: (type: string, payload: JsonObject) => void;
   toast: (message: string, kind: ToastKind) => void;
@@ -136,11 +137,16 @@ function handleApprovalDecidedSSE(host: SseHostCallbacks, payload: JsonObject) {
 
 export function handleSSEFrame(host: SseHostCallbacks, evType: string, payload: JsonObject) {
   if (evType === 'ready') {
+    const prev = host.getSseStatus();
+    const reconnected = prev === 'reconnecting' || prev === 'disconnected';
     host.setSseStatus('live');
     host.dispatchSSE('status', { status: 'live' });
     host.startPresenceHeartbeat();
     host.reportWebPresence(!document.hidden);
     host.scheduleOverviewBadgeRefresh();
+    host.dispatchSSE('ready', { ...payload, reconnected });
+
+    return;
   } else if (evType === 'outbox') {
     handleOutboxSSE(host, payload);
   } else if (evType === 'approval') {
@@ -185,6 +191,7 @@ export function createSseHostCallbacks(store: SseStoreAdapter) {
     getActiveChatChannel: () => store.activeChatChannel,
     getAlertsActive: () => store.alertsActive,
     getOverview: () => store.overview,
+    getSseStatus: () => store.sseStatus,
     setSseStatus: (status) => {
       store.sseStatus = status;
     },
