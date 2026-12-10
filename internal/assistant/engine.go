@@ -652,6 +652,15 @@ func (e *Engine) Store() *Store { return e.store }
 // Vault returns the active path-jailed Vault instance.
 func (e *Engine) Vault() (*Vault, error) { return e.vault() }
 
+// EffectiveInboxConfig returns Events.Inbox merged with installed plugin push/pull sources.
+func (e *Engine) EffectiveInboxConfig() EventInboxConfig {
+	cfg := e.Config()
+	if e == nil || strings.TrimSpace(e.stateRoot) == "" {
+		return cfg.Events.Inbox
+	}
+	return MergePluginInboxSources(cfg.Events.Inbox, e.stateRoot)
+}
+
 // EffectiveMCPServers returns user-configured MCP servers merged with installed plugin MCP servers.
 func (e *Engine) EffectiveMCPServers() []MCPServerConfig {
 	return e.effectiveMCPServersForConfig(e.Config())
@@ -2051,7 +2060,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 		return
 	}
 	e.runEventSweeps(ctx, now, tickCount)
-	e.runPullSources(ctx, cfg.Events.Inbox, now)
+	e.runPullSources(ctx, e.EffectiveInboxConfig(), now)
 	e.FlushProactiveBatchIfReady(ctx, now, false)
 	e.FlushDeferredOutboxNotifications(ctx, now)
 	e.FlushPendingRuleDebounces(ctx, now)

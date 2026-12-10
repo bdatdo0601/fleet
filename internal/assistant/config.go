@@ -224,21 +224,26 @@ type EventProactiveConfig struct {
 
 // InboxSourceConfig configures one push webhook source received via AWS HTTP API v2 -> SQS.
 type InboxSourceConfig struct {
+	Kind               string `json:"kind,omitempty"` // "" (built-in github/slack/generic) | plugin_webhook
+	PluginName         string `json:"plugin_name,omitempty"`
 	Enabled            *bool  `json:"enabled,omitempty"`
 	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
 	AllowUnsigned      bool   `json:"allow_unsigned,omitempty"`
+	ForwardURL         string `json:"forward_url,omitempty"`
 	DefaultChannel     string `json:"default_channel,omitempty"`
 }
 
 // PullSourceConfig configures one scheduled outbound pull event adapter.
 type PullSourceConfig struct {
 	Name            string `json:"name"`
-	Kind            string `json:"kind"` // github_notifications | http_json
+	Kind            string `json:"kind"` // github_notifications | http_json | plugin_pull | rss | assistant
+	PluginName      string `json:"plugin_name,omitempty"`
 	Enabled         *bool  `json:"enabled,omitempty"`
 	IntervalMinutes int    `json:"interval_minutes,omitempty"`
 	TokenOPRef      string `json:"token_op_ref,omitempty"`
 	URL             string `json:"url,omitempty"`
 	DefaultChannel  string `json:"default_channel,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
 }
 
 // EventInboxConfig configures the AWS SQS webhook consumer and scheduled pull adapters.
@@ -859,8 +864,11 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 			if ck == "" {
 				continue
 			}
+			src.Kind = strings.ToLower(strings.TrimSpace(src.Kind))
+			src.PluginName = strings.ToLower(strings.TrimSpace(src.PluginName))
 			src.Enabled = cloneBoolPtr(src.Enabled, nil)
 			src.WebhookSecretOPRef = strings.TrimSpace(src.WebhookSecretOPRef)
+			src.ForwardURL = strings.TrimSpace(src.ForwardURL)
 			src.DefaultChannel = strings.TrimSpace(src.DefaultChannel)
 			clean[ck] = src
 		}
@@ -871,6 +879,7 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 		for _, ps := range in.PullSources {
 			ps.Name = strings.TrimSpace(ps.Name)
 			ps.Kind = strings.ToLower(strings.TrimSpace(ps.Kind))
+			ps.PluginName = strings.ToLower(strings.TrimSpace(ps.PluginName))
 			ps.Enabled = cloneBoolPtr(ps.Enabled, nil)
 			if ps.IntervalMinutes <= 0 {
 				ps.IntervalMinutes = DefaultPullSourceIntervalMinutes
@@ -878,6 +887,7 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 			ps.TokenOPRef = strings.TrimSpace(ps.TokenOPRef)
 			ps.URL = strings.TrimSpace(ps.URL)
 			ps.DefaultChannel = strings.TrimSpace(ps.DefaultChannel)
+			ps.Prompt = strings.TrimSpace(ps.Prompt)
 			cleanPull = append(cleanPull, ps)
 		}
 		in.PullSources = cleanPull
@@ -1049,39 +1059,70 @@ func validateEventInboxConfig(in EventInboxConfig) error {
 		return err
 	}
 	for name, src := range in.Sources {
+		if src.Kind != "" && src.Kind != "plugin_webhook" {
+			return newErr(fmt.Sprintf("events.inbox.sources[%q].kind %q must be plugin_webhook or empty", name, src.Kind), http.StatusBadRequest)
+		}
 		if err := validateOPRefOptional(src.WebhookSecretOPRef, fmt.Sprintf("events.inbox.sources[%q].webhook_secret_op_ref", name)); err != nil {
 			return err
+		}
+		if src.ForwardURL != "" {
+			if err := validateHTTPURLField(src.ForwardURL, fmt.Sprintf("events.inbox.sources[%q].forward_url", name)); err != nil {
+				return err
+			}
+			if !isLoopbackURL(src.ForwardURL) {
+				return newErr(fmt.Sprintf("events.inbox.sources[%q].forward_url must target loopback", name), http.StatusBadRequest)
+			}
 		}
 	}
 	seenPull := make(map[string]struct{}, len(in.PullSources))
 	for i, ps := range in.PullSources {
-		if ps.Name == "" {
-			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].name is required", i), http.StatusBadRequest)
-		}
-		key := strings.ToLower(ps.Name)
-		if _, dup := seenPull[key]; dup {
-			return newErr(fmt.Sprintf("events.inbox.pull_sources duplicate name %q", ps.Name), http.StatusBadRequest)
-		}
-		seenPull[key] = struct{}{}
-		switch ps.Kind {
-		case "github_notifications":
-			if ps.URL != "" {
-				if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
-					return err
-				}
-			}
-		case "http_json":
-			if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
-				return err
-			}
-		default:
-			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].kind %q must be github_notifications or http_json", i, ps.Kind), http.StatusBadRequest)
-		}
-		if err := validateOPRefOptional(ps.TokenOPRef, fmt.Sprintf("events.inbox.pull_sources[%d].token_op_ref", i)); err != nil {
+		if err := validateInboxPullSource(i, ps, seenPull); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validateInboxPullSource(i int, ps PullSourceConfig, seenPull map[string]struct{}) error {
+	if ps.Name == "" {
+		return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].name is required", i), http.StatusBadRequest)
+	}
+	key := strings.ToLower(ps.Name)
+	if _, dup := seenPull[key]; dup {
+		return newErr(fmt.Sprintf("events.inbox.pull_sources duplicate name %q", ps.Name), http.StatusBadRequest)
+	}
+	seenPull[key] = struct{}{}
+	switch ps.Kind {
+	case "github_notifications":
+		if ps.URL != "" {
+			if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
+				return err
+			}
+		}
+	case "http_json":
+		return validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i))
+	case "rss":
+		if strings.TrimSpace(ps.URL) == "" {
+			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].url is required for %s", i, ps.Kind), http.StatusBadRequest)
+		}
+		if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
+			return err
+		}
+	case "plugin_pull":
+		if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
+			return err
+		}
+		if !isLoopbackURL(ps.URL) {
+			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].url must target loopback for plugin_pull", i), http.StatusBadRequest)
+		}
+	case "assistant":
+		if strings.TrimSpace(ps.Prompt) == "" {
+			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].prompt is required for assistant", i), http.StatusBadRequest)
+		}
+	default:
+		return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].kind %q must be github_notifications, http_json, plugin_pull, rss, or assistant", i, ps.Kind), http.StatusBadRequest)
+	}
+	return validateOPRefOptional(ps.TokenOPRef, fmt.Sprintf("events.inbox.pull_sources[%d].token_op_ref", i))
 }
 
 func validateEventProactiveConfig(p EventProactiveConfig) error {
@@ -2042,6 +2083,80 @@ func NormalizeMCPServerConfig(srv MCPServerConfig) MCPServerConfig {
 	}
 	srv.OAuth = normalizeMCPOAuthConfig(srv.OAuth, srv.URL)
 	return srv
+}
+
+// MergePluginInboxSources appends plugin-owned push_sources and pull_sources from installed plugins
+// under stateDir without overwriting any explicitly configured user inbox source of the same name.
+func MergePluginInboxSources(in EventInboxConfig, stateDir string) EventInboxConfig {
+	out := normalizeEventInboxConfig(in)
+	if strings.TrimSpace(stateDir) == "" {
+		return out
+	}
+	installed, err := plugins.LoadAll(stateDir)
+	if err != nil || len(installed) == 0 {
+		return out
+	}
+	if out.Sources != nil {
+		out.Sources = maps.Clone(out.Sources)
+	}
+	if out.PullSources != nil {
+		out.PullSources = slices.Clone(out.PullSources)
+	}
+	seenPull := make(map[string]bool, len(out.PullSources))
+	for _, ps := range out.PullSources {
+		if k := strings.ToLower(strings.TrimSpace(ps.Name)); k != "" {
+			seenPull[k] = true
+		}
+	}
+	for _, p := range installed {
+		if p.Manifest.Events == nil {
+			continue
+		}
+		for _, ps := range p.Manifest.Events.PushSources {
+			key := strings.ToLower(strings.TrimSpace(ps.Name))
+			if key == "" {
+				continue
+			}
+			if _, exists := out.Sources[key]; exists {
+				continue
+			}
+			if out.Sources == nil {
+				out.Sources = make(map[string]InboxSourceConfig)
+			}
+			out.Sources[key] = InboxSourceConfig{
+				Kind:               cmp.Or(ps.Kind, "plugin_webhook"),
+				PluginName:         p.Manifest.Name,
+				Enabled:            cloneBoolPtr(ps.Enabled, nil),
+				WebhookSecretOPRef: ps.WebhookSecretOPRef,
+				AllowUnsigned:      ps.AllowUnsigned,
+				ForwardURL:         ps.ForwardURL,
+				DefaultChannel:     ps.DefaultChannel,
+			}
+		}
+		for _, ps := range p.Manifest.Events.PullSources {
+			key := strings.ToLower(strings.TrimSpace(ps.Name))
+			if key == "" || seenPull[key] {
+				continue
+			}
+			seenPull[key] = true
+			interval := ps.IntervalMinutes
+			if interval <= 0 {
+				interval = DefaultPullSourceIntervalMinutes
+			}
+			out.PullSources = append(out.PullSources, PullSourceConfig{
+				Name:            key,
+				Kind:            ps.Kind,
+				PluginName:      p.Manifest.Name,
+				Enabled:         cloneBoolPtr(ps.Enabled, nil),
+				IntervalMinutes: interval,
+				TokenOPRef:      ps.TokenOPRef,
+				URL:             ps.URL,
+				DefaultChannel:  ps.DefaultChannel,
+				Prompt:          ps.Prompt,
+			})
+		}
+	}
+	return normalizeEventInboxConfig(out)
 }
 
 // MergePluginMCPServers appends enabled MCPServerConfig entries from installed plugins under stateDir

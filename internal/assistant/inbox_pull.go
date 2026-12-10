@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ const (
 
 type pullSourceCursor struct {
 	ETag       string `json:"etag,omitempty"`
+	Cursor     string `json:"cursor,omitempty"`
 	LastSyncAt string `json:"last_sync_at,omitempty"`
 }
 
@@ -59,6 +62,13 @@ func (e *Engine) runPullSources(ctx context.Context, cfg EventInboxConfig, now t
 		key := strings.ToLower(ps.Name)
 		e.pullMu.Lock()
 		last := e.pullLastRun[key]
+		if last.IsZero() {
+			if cur := e.loadPullCursor(ps.Name); cur.LastSyncAt != "" {
+				if parsed, err := time.Parse(time.RFC3339, cur.LastSyncAt); err == nil {
+					last = parsed
+				}
+			}
+		}
 		if !last.IsZero() && now.Sub(last) < interval {
 			e.pullMu.Unlock()
 			continue
@@ -87,6 +97,12 @@ func (e *Engine) pollSinglePullSource(ctx context.Context, ps PullSourceConfig, 
 		return e.pollGitHubNotifications(ctx, ps, token, now)
 	case "http_json":
 		return e.pollHTTPJSON(ctx, ps, token, now)
+	case "plugin_pull":
+		return e.pollPluginPull(ctx, ps, token, now)
+	case "rss":
+		return e.pollRSS(ctx, ps, token, now)
+	case "assistant":
+		return e.pollAssistantPull(ps, now)
 	default:
 		return nil
 	}
@@ -99,6 +115,7 @@ type ghNotification struct {
 	UpdatedAt  string `json:"updated_at"`
 	Repository struct {
 		FullName string `json:"full_name"`
+		Private  bool   `json:"private"`
 	} `json:"repository"`
 	Subject struct {
 		Title string `json:"title"`
@@ -208,6 +225,275 @@ func (e *Engine) pollGitHubNotifications(ctx context.Context, ps PullSourceConfi
 	return nil
 }
 
+func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {
+	if !isLoopbackURL(ps.URL) {
+		return newErr("plugin_pull requires a loopback URL", http.StatusForbidden)
+	}
+	cur := e.loadPullCursor(ps.Name)
+	targetURL := ps.URL
+	if cur.Cursor != "" {
+		if u, err := url.Parse(ps.URL); err == nil {
+			q := u.Query()
+			q.Set("cursor", cur.Cursor)
+			u.RawQuery = q.Encode()
+			targetURL = u.String()
+		}
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if cur.ETag != "" {
+		req.Header.Set("If-None-Match", cur.ETag)
+	}
+	resp, err := e.pluginLoopbackHTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotModified {
+		cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+		e.savePullCursor(ps.Name, cur)
+		return nil
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if rErr != nil {
+		return rErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("plugin_pull %s HTTP %d: %s", ps.Name, resp.StatusCode, truncateText(string(body), 200))
+	}
+
+	items, nextCursor, err := decodePluginPullResponse(body)
+	if err != nil {
+		return err
+	}
+	pullSource := "pull:" + strings.ToLower(ps.Name)
+	if cleanPlugin := strings.ToLower(strings.TrimSpace(ps.PluginName)); cleanPlugin != "" {
+		pullSource = "plugin:" + cleanPlugin
+	}
+	headers := map[string]string{"x-fleet-source": ps.Name}
+	for _, raw := range items {
+		ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel)
+		if nErr != nil || !keep {
+			continue
+		}
+		ev.Source = pullSource
+		if cleanPlugin := strings.ToLower(strings.TrimSpace(ps.PluginName)); cleanPlugin != "" {
+			if ev.Payload == nil {
+				ev.Payload = make(map[string]any)
+			}
+			ev.Payload["origin_plugin"] = cleanPlugin
+			ev.Payload["pull_source"] = ps.Name
+		}
+		_, _, _ = e.deps.PublishEvent(ev)
+	}
+	if nextCursor != "" {
+		cur.Cursor = nextCursor
+	}
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		cur.ETag = etag
+	}
+	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+	e.savePullCursor(ps.Name, cur)
+	return nil
+}
+
+func decodePluginPullResponse(body []byte) ([]json.RawMessage, string, error) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return nil, "", nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+			return nil, "", err
+		}
+		return arr, "", nil
+	}
+	var env struct {
+		Events []json.RawMessage `json:"events"`
+		Cursor string            `json:"cursor"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &env); err == nil && env.Events != nil {
+		return env.Events, strings.TrimSpace(env.Cursor), nil
+	}
+	return []json.RawMessage{json.RawMessage(trimmed)}, "", nil
+}
+
+var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
+
+type rssDocument struct {
+	Channel struct {
+		Title string `xml:"title"`
+		Items []struct {
+			Title       string `xml:"title"`
+			Link        string `xml:"link"`
+			GUID        string `xml:"guid"`
+			Description string `xml:"description"`
+			PubDate     string `xml:"pubDate"`
+			Author      string `xml:"author"`
+		} `xml:"item"`
+	} `xml:"channel"`
+	Entries []struct {
+		ID      string `xml:"id"`
+		Title   string `xml:"title"`
+		Updated string `xml:"updated"`
+		Summary string `xml:"summary"`
+		Content string `xml:"content"`
+		Author  struct {
+			Name string `xml:"name"`
+		} `xml:"author"`
+		Links []struct {
+			Href string `xml:"href,attr"`
+			Rel  string `xml:"rel,attr"`
+		} `xml:"link"`
+	} `xml:"entry"`
+}
+
+func (e *Engine) pollRSS(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {
+	if err := e.validatePullURL(ps.URL); err != nil {
+		return err
+	}
+	cur := e.loadPullCursor(ps.Name)
+	pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, ps.URL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml")
+	req.Header.Set("User-Agent", "fleet-assistant")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if cur.ETag != "" {
+		req.Header.Set("If-None-Match", cur.ETag)
+	}
+	resp, err := e.pullHTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotModified {
+		cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+		e.savePullCursor(ps.Name, cur)
+		return nil
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if rErr != nil {
+		return rErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("rss %s HTTP %d: %s", ps.Name, resp.StatusCode, truncateText(string(body), 200))
+	}
+
+	var doc rssDocument
+	if err := xml.Unmarshal(body, &doc); err != nil {
+		return fmt.Errorf("decode rss %s: %w", ps.Name, err)
+	}
+	source := "pull:" + strings.ToLower(ps.Name)
+	const maxItemsPerPoll = 25
+	published := 0
+	for _, it := range doc.Channel.Items {
+		if published >= maxItemsPerPoll {
+			break
+		}
+		ev, ok := buildRSSEvent(ps, source, it.GUID, it.Link, it.Title, it.Description, it.PubDate, it.Author)
+		if !ok {
+			continue
+		}
+		_, _, _ = e.deps.PublishEvent(ev)
+		published++
+	}
+	for _, ent := range doc.Entries {
+		if published >= maxItemsPerPoll {
+			break
+		}
+		link := ""
+		for _, l := range ent.Links {
+			if l.Href != "" && (l.Rel == "" || l.Rel == "alternate") {
+				link = l.Href
+				break
+			}
+		}
+		desc := cmp.Or(strings.TrimSpace(ent.Summary), strings.TrimSpace(ent.Content))
+		ev, ok := buildRSSEvent(ps, source, ent.ID, link, ent.Title, desc, ent.Updated, ent.Author.Name)
+		if !ok {
+			continue
+		}
+		_, _, _ = e.deps.PublishEvent(ev)
+		published++
+	}
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		cur.ETag = etag
+	}
+	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+	e.savePullCursor(ps.Name, cur)
+	return nil
+}
+
+func buildRSSEvent(ps PullSourceConfig, source, guid, link, title, desc, pubDate, author string) (events.Event, bool) {
+	cleanTitle := strings.TrimSpace(title)
+	cleanLink := strings.TrimSpace(link)
+	idKey := cmp.Or(strings.TrimSpace(guid), cleanLink, cleanTitle)
+	if idKey == "" {
+		return events.Event{}, false
+	}
+	cleanDesc := strings.TrimSpace(htmlTagRe.ReplaceAllString(desc, " "))
+	cleanDesc = strings.Join(strings.Fields(cleanDesc), " ")
+	return events.Event{
+		Type:        "rss.item",
+		Severity:    "info",
+		Source:      source,
+		Actor:       strings.TrimSpace(author),
+		Subject:     "rss:" + strings.ToLower(ps.Name),
+		ChannelHint: ps.DefaultChannel,
+		DedupeKey:   fmt.Sprintf("rss:%s:%s", strings.ToLower(ps.Name), sha256Hex([]byte(idKey))[:24]),
+		Title:       truncateText(cmp.Or(cleanTitle, cleanLink), 180),
+		Summary:     truncateText(cleanDesc, 300),
+		Payload: map[string]any{
+			"url":          cleanLink,
+			"feed_url":     ps.URL,
+			"published_at": strings.TrimSpace(pubDate),
+		},
+	}, true
+}
+
+func (e *Engine) pollAssistantPull(ps PullSourceConfig, now time.Time) error {
+	if e == nil || e.store == nil || strings.TrimSpace(ps.Prompt) == "" {
+		return nil
+	}
+	chID := cmp.Or(strings.TrimSpace(ps.DefaultChannel), "general")
+	if chID == "events" {
+		chID = "general"
+	}
+	bucket := now.UTC().Unix() / int64(max(ps.IntervalMinutes, 1)*60)
+	dedupe := fmt.Sprintf("pull_assistant:%s:%d", strings.ToLower(ps.Name), bucket)
+	payload := map[string]any{
+		"pull_source": ps.Name,
+		"plugin":      ps.PluginName,
+		"prompt":      ps.Prompt,
+	}
+	if _, ins, err := e.store.EnqueueInbox(chID, "timer", dedupe, payload, ""); err != nil {
+		return err
+	} else if ins {
+		e.notify()
+	}
+	cur := e.loadPullCursor(ps.Name)
+	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
+	e.savePullCursor(ps.Name, cur)
+	return nil
+}
+
 func normalizeGitHubNotification(n ghNotification, defaultChannel string) events.Event {
 	reason := strings.ToLower(cmp.Or(strings.TrimSpace(n.Reason), "subscribed"))
 	sev := "info"
@@ -226,6 +512,7 @@ func normalizeGitHubNotification(n ghNotification, defaultChannel string) events
 		Summary:     truncateText(n.Subject.Title, 280),
 		Payload: map[string]any{
 			"repo":         n.Repository.FullName,
+			"repo_private": n.Repository.Private,
 			"reason":       reason,
 			"subject_type": n.Subject.Type,
 			"url":          n.Subject.URL,

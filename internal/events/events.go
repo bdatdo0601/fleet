@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS fleet_events (
 );
 CREATE INDEX IF NOT EXISTS idx_fleet_events_type ON fleet_events(type, id DESC);
 CREATE INDEX IF NOT EXISTS idx_fleet_events_created ON fleet_events(created_at);
+
+CREATE TABLE IF NOT EXISTS webhook_cursors (
+  plugin_name   TEXT PRIMARY KEY,
+  last_event_id INTEGER NOT NULL DEFAULT 0,
+  updated_at    TEXT NOT NULL
+);
 `
 
 const (
@@ -74,6 +80,7 @@ type Filter struct {
 	Subject    string
 	SinceID    int64
 	BeforeID   int64
+	OrderAsc   bool
 	Limit      int
 }
 
@@ -324,6 +331,8 @@ func (b *Bus) ListPage(f Filter) ([]Event, bool, error) {
 	case f.BeforeID > 0:
 		clauses = append(clauses, "id < ?")
 		args = append(args, f.BeforeID)
+	case f.OrderAsc:
+		order = "ASC"
 	}
 	query := `SELECT id, type, severity, source, actor, subject, channel_hint, dedupe_key, title, summary, payload_json, created_at FROM fleet_events`
 	if len(clauses) > 0 {
@@ -407,4 +416,63 @@ func (b *Bus) ObservedEventCategories(limit int) ([]ObservedEventCategory, error
 		out = append(out, cat)
 	}
 	return out, rows.Err()
+}
+
+// GetWebhookCursor returns the persisted last dispatched event ID for pluginName.
+func (b *Bus) GetWebhookCursor(pluginName string) (int64, bool, error) {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return 0, false, errors.New("plugin name is required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return 0, false, errBusClosed
+	}
+	var lastID int64
+	err := b.db.QueryRow(`SELECT last_event_id FROM webhook_cursors WHERE plugin_name = ?`, clean).Scan(&lastID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return lastID, true, nil
+}
+
+// SetWebhookCursor persists the last dispatched event ID for pluginName.
+func (b *Bus) SetWebhookCursor(pluginName string, lastEventID int64) error {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return errors.New("plugin name is required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err := b.db.Exec(
+		`INSERT INTO webhook_cursors (plugin_name, last_event_id, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(plugin_name) DO UPDATE SET
+		   last_event_id = excluded.last_event_id,
+		   updated_at    = excluded.updated_at`,
+		clean, lastEventID, registry.NowISO(),
+	)
+	return err
+}
+
+// DeleteWebhookCursor removes any persisted webhook cursor for pluginName.
+func (b *Bus) DeleteWebhookCursor(pluginName string) error {
+	clean := strings.ToLower(strings.TrimSpace(pluginName))
+	if clean == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err := b.db.Exec(`DELETE FROM webhook_cursors WHERE plugin_name = ?`, clean)
+	return err
 }

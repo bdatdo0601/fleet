@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 const (
@@ -101,7 +103,7 @@ func (e *Engine) notifyInboxReload() {
 
 // InboxStatus returns the current non-secret state of the SQS inbox poller.
 func (e *Engine) InboxStatus() InboxStatus {
-	cfg := e.Config().Events.Inbox
+	cfg := e.EffectiveInboxConfig()
 	e.inboxMu.RLock()
 	st := e.inboxStatus
 	e.inboxMu.RUnlock()
@@ -140,7 +142,7 @@ func (e *Engine) runInboxPoller(ctx context.Context) {
 	defer e.wg.Done()
 	backoff := 2 * time.Second
 	for {
-		cfg := e.Config().Events.Inbox
+		cfg := e.EffectiveInboxConfig()
 		if !cfg.Enabled || strings.TrimSpace(cfg.SQSQueueURL) == "" {
 			e.setInboxState(func(st *InboxStatus) {
 				st.Running = false
@@ -242,6 +244,15 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 	headers := extractWebhookHeaders(msg.MessageAttributes)
 	source := strings.ToLower(cmp.Or(headers["source"], "generic"))
 	srcCfg, hasSrc := cfg.Sources[source]
+	if (source == "generic" || source == "") && headers["x-fleet-source"] != "" {
+		if candidateKey := strings.ToLower(strings.TrimSpace(headers["x-fleet-source"])); candidateKey != "" {
+			if candidateCfg, ok := cfg.Sources[candidateKey]; ok {
+				source = candidateKey
+				srcCfg = candidateCfg
+				hasSrc = true
+			}
+		}
+	}
 	if hasSrc && srcCfg.Enabled != nil && !*srcCfg.Enabled {
 		e.setInboxState(func(st *InboxStatus) {
 			st.DroppedCount++
@@ -263,7 +274,11 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 	}
 
 	rawBody := []byte(msg.Body)
-	if err := verifyWebhookSignature(source, rawBody, headers, srcCfg, secret, time.Now()); err != nil {
+	sigSource := source
+	if srcCfg.Kind == "plugin_webhook" {
+		sigSource = "plugin_webhook"
+	}
+	if err := verifyWebhookSignature(sigSource, rawBody, headers, srcCfg, secret, time.Now()); err != nil {
 		e.setInboxState(func(st *InboxStatus) {
 			st.DroppedCount++
 			st.LastError = truncateText(fmt.Sprintf("%s webhook rejected: %v", source, err), 240)
@@ -271,7 +286,25 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 		return true
 	}
 
-	ev, keep, err := normalizeInboxWebhook(source, rawBody, headers, srcCfg.DefaultChannel)
+	if srcCfg.Kind == "plugin_webhook" && strings.TrimSpace(srcCfg.ForwardURL) != "" {
+		if err := e.forwardPluginWebhook(ctx, srcCfg.ForwardURL, rawBody, headers); err != nil {
+			e.setInboxState(func(st *InboxStatus) {
+				st.LastError = truncateText(fmt.Sprintf("%s forward failed: %v", source, err), 240)
+			})
+			return false
+		}
+	}
+
+	var (
+		ev   events.Event
+		keep bool
+		err  error
+	)
+	if srcCfg.Kind == "plugin_webhook" {
+		ev, keep, err = normalizePluginWebhook(source, srcCfg, rawBody, headers)
+	} else {
+		ev, keep, err = normalizeInboxWebhook(source, rawBody, headers, srcCfg.DefaultChannel)
+	}
 	if err != nil {
 		e.setInboxState(func(st *InboxStatus) {
 			st.DroppedCount++
@@ -295,6 +328,51 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 		st.ReceivedCount++
 	})
 	return true
+}
+
+func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, rawBody []byte, headers map[string]string) error {
+	if !isLoopbackURL(forwardURL) {
+		return fmt.Errorf("forward_url %q must target loopback", forwardURL)
+	}
+	fCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fCtx, http.MethodPost, forwardURL, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for _, h := range []string{"x-fleet-source", "x-fleet-event", "x-fleet-delivery"} {
+		if v := strings.TrimSpace(headers[h]); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	resp, err := e.pluginLoopbackHTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (e *Engine) pluginLoopbackHTTPClient() *http.Client {
+	if e != nil && e.inboxHTTP != nil {
+		return e.inboxHTTP
+	}
+	return &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			if !isLoopbackURL(req.URL.String()) {
+				return fmt.Errorf("non-loopback redirect blocked for plugin request")
+			}
+			return nil
+		},
+	}
 }
 
 func sqsEndpointURL(queueURL string) (string, string, error) {

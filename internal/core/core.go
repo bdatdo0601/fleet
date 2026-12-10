@@ -161,6 +161,7 @@ type Fleet struct {
 	Slacker           *slacker.Store
 	SlackClient       *slacker.SlackClient
 	Events            *events.Bus
+	PluginWebhooks    *PluginWebhookDispatcher
 	EdgeToken         string
 	AdminToken        string
 	OnAgentProgress   func(agents.Session)
@@ -253,6 +254,7 @@ func Open(root string) (*Fleet, error) {
 		Embedder:          embedder,
 		Slacker:           slk,
 		Events:            evBus,
+		PluginWebhooks:    NewPluginWebhookDispatcher(evBus, root, nil),
 	}
 	f.wireEvents()
 	f.backfillPathsOnce()
@@ -383,6 +385,9 @@ func (f *Fleet) Close() error {
 	}
 	if f.Embedder != nil {
 		f.Embedder.Stop()
+	}
+	if f.PluginWebhooks != nil {
+		f.PluginWebhooks.Stop()
 	}
 	if f.Registry != nil {
 		if err := f.Registry.Close(); err != nil {
