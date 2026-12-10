@@ -1309,3 +1309,144 @@ func TestFourStateDigestLedgerAccountingNoiseCoalescingAndBackfill(t *testing.T)
 		t.Fatalf("unexpected AttentionCounts: %+v", feed.Counts)
 	}
 }
+
+func TestDistillStreamPreferencesFallbackBudgetAndBackoff(t *testing.T) {
+	t.Parallel()
+
+	type reqRecord struct {
+		Model     string `json:"model"`
+		MaxTokens int    `json:"max_tokens"`
+	}
+	var mu sync.Mutex
+	var reqs []reqRecord
+	var forceFail atomic.Bool
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var body reqRecord
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		reqs = append(reqs, body)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if forceFail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"upstream failure"}}`))
+			return
+		}
+		if body.Model == "meta/muse-ember" {
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":""}}],"usage":{"prompt_tokens":200,"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"- Escalate critical infra alerts.\n- Route org/repo PRs to #work."}}]}`))
+	}))
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "test-key"
+	cfg.Models.Reflector = "meta/muse-ember"
+	cfg.Models.Fast = DefaultFastModel
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	baseNow := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	fbTS := formatTimerUTC(baseNow.Add(-time.Minute))
+	for i := range streamFeedbackLearnMinCount {
+		key := fmt.Sprintf("github.pr|repo:org/repo-%d", i)
+		if err := eng.store.RecordStreamFeedback(key, "github", "github.pr", "escalate", "work", "Review PR", fbTS); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ok, err := eng.DistillStreamPreferences(t.Context(), baseNow)
+	if err != nil || !ok {
+		t.Fatalf("expected fallback DistillStreamPreferences to succeed, got ok=%v err=%v", ok, err)
+	}
+
+	mu.Lock()
+	gotReqs := slices.Clone(reqs)
+	mu.Unlock()
+	if len(gotReqs) != 2 || gotReqs[0].Model != "meta/muse-ember" || gotReqs[1].Model != DefaultFastModel {
+		t.Fatalf("expected [meta/muse-ember %s], got %+v", DefaultFastModel, gotReqs)
+	}
+	if gotReqs[0].MaxTokens != streamPrefsMaxTokens {
+		t.Fatalf("expected max_tokens=%d, got %d", streamPrefsMaxTokens, gotReqs[0].MaxTokens)
+	}
+	if prefs := eng.loadLearnedStreamPrefs(); !strings.Contains(prefs, "Escalate critical infra alerts.") {
+		t.Fatalf("expected STREAM_PREFS.md written via fallback, got %q", prefs)
+	}
+	if eng.store.CountUndistilledFeedback() != 0 {
+		t.Fatalf("expected undistilled feedback cleared after success, got %d", eng.store.CountUndistilledFeedback())
+	}
+	if eng.streamLearnFailStreak != 0 {
+		t.Fatalf("expected streamLearnFailStreak=0 after success, got %d", eng.streamLearnFailStreak)
+	}
+
+	// Verify exponential cooldown table: 15m -> 30m -> 1h -> 2h (capped).
+	wantCooldowns := []struct {
+		streak int
+		want   time.Duration
+	}{
+		{0, 15 * time.Minute},
+		{1, 30 * time.Minute},
+		{2, time.Hour},
+		{3, 2 * time.Hour},
+		{5, 2 * time.Hour},
+	}
+	for _, tc := range wantCooldowns {
+		if got := streamLearnCooldown(tc.streak); got != tc.want {
+			t.Fatalf("streamLearnCooldown(%d) = %v, want %v", tc.streak, got, tc.want)
+		}
+	}
+
+	// Simulate failures and verify backoff gates maybeScheduleStreamLearn.
+	forceFail.Store(true)
+	failFBTS := formatTimerUTC(baseNow.Add(30 * time.Minute))
+	for i := range streamFeedbackLearnMinCount {
+		key := fmt.Sprintf("infra.warn|repo:org/svc-%d", i)
+		if err := eng.store.RecordStreamFeedback(key, "infra", "infra.warn", "dismiss", "general", "Noisy alert", failFBTS); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	failAt := baseNow.Add(time.Hour)
+	if ok, err := eng.DistillStreamPreferences(t.Context(), failAt); ok || err == nil {
+		t.Fatalf("expected DistillStreamPreferences failure, got ok=%v err=%v", ok, err)
+	}
+	eng.routerMu.Lock()
+	streakAfterFail := eng.streamLearnFailStreak
+	lastAt := eng.lastStreamLearnAt
+	eng.routerMu.Unlock()
+	if streakAfterFail != 1 || !lastAt.Equal(failAt) {
+		t.Fatalf("expected failStreak=1 and lastStreamLearnAt=%v, got streak=%d lastAt=%v", failAt, streakAfterFail, lastAt)
+	}
+
+	// Within 30m cooldown (20m elapsed): should skip scheduling.
+	eng.maybeScheduleStreamLearn(t.Context(), failAt.Add(20*time.Minute))
+	eng.routerMu.Lock()
+	stillAt := eng.lastStreamLearnAt
+	eng.routerMu.Unlock()
+	if !stillAt.Equal(failAt) {
+		t.Fatalf("expected maybeScheduleStreamLearn to skip during 30m backoff, lastStreamLearnAt changed to %v", stillAt)
+	}
+
+	// Past 30m cooldown (31m elapsed): should schedule and update lastStreamLearnAt.
+	retryAt := failAt.Add(31 * time.Minute)
+	eng.maybeScheduleStreamLearn(t.Context(), retryAt)
+	eng.routerMu.Lock()
+	scheduledAt := eng.lastStreamLearnAt
+	eng.routerMu.Unlock()
+	if !scheduledAt.Equal(retryAt) {
+		t.Fatalf("expected maybeScheduleStreamLearn to schedule after backoff at %v, got %v", retryAt, scheduledAt)
+	}
+
+	// Close engine before closing llmSrv so background goroutine drains cleanly.
+	_ = eng.Close()
+	llmSrv.Close()
+}

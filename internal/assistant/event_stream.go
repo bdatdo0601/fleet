@@ -1176,14 +1176,22 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 		e.flushScheduledDigestToStore(ctx, cfg, now)
 		e.markEventsHandled(ev.ID)
 	case "schedule.stream_learn":
-		_, _ = e.DistillStreamPreferences(ctx, now)
-		e.markEventsHandled(ev.ID)
+		e.handleScheduledStreamLearn(ctx, ev, now)
 	case "schedule.topic_lifecycle":
 		e.handleScheduledTopicLifecycle(ctx, cfg, ev, now)
 	default:
 		return false
 	}
 	return true
+}
+
+func (e *Engine) handleScheduledStreamLearn(ctx context.Context, ev events.Event, now time.Time) {
+	e.spawnBG(ctx, streamLearnRequestTimeout, func(tCtx context.Context) {
+		if _, err := e.DistillStreamPreferences(tCtx, now); err != nil {
+			e.logObserver("stream preference distillation failed: %v", err)
+		}
+	})
+	e.markEventsHandled(ev.ID)
 }
 
 func (e *Engine) handleScheduledTopicLifecycle(ctx context.Context, cfg Config, ev events.Event, now time.Time) {
