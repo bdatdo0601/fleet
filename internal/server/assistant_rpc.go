@@ -184,6 +184,9 @@ func (s *AssistantRPCServer) Handler() http.Handler {
 		}
 		return map[string]bool{"ok": true}, nil
 	})
+	registerRPC(mux, s, auth, "/rpc/v1/plugins/snapshot", "", nil, func(_ context.Context, _ struct{}) (assistant.PluginSnapshot, error) {
+		return assistant.BuildLocalPluginSnapshot(s.opts.Fleet.Root)
+	})
 
 	s.registerOPRoutes(mux, auth)
 	s.registerHostTicketRoutes(mux, auth)

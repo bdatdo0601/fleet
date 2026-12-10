@@ -446,6 +446,14 @@ func (b *AssistantBridge) PublishAttention(kind, sessionID, state string) {
 	}, nil)
 }
 
+// ReloadPlugins notifies the isolated assistant daemon to refresh installed plugins, skills, and MCP servers.
+func (b *AssistantBridge) ReloadPlugins(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	return b.doJSON(ctx, http.MethodPost, "/internal/v1/plugins/reload", struct{}{}, nil)
+}
+
 func registerAssistantProxyRoutes(
 	mux *http.ServeMux,
 	bridge *AssistantBridge,

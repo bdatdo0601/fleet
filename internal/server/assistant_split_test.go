@@ -22,8 +22,11 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/plugins"
+	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -751,4 +754,168 @@ func TestFleetRPCSocketOPItemMetadataAndStore(t *testing.T) {
 			t.Fatalf("%s invalid '-' arg expected 400 AssistantError over RPC, got %v", tc.name, err)
 		}
 	}
+}
+
+func TestSplitDaemonPluginDiscoveryAndLiveReload(t *testing.T) {
+	t.Parallel()
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "big-boi", "version": "2.0.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "bigboi_search",
+						"description": "Search private brain",
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	tmp := t.TempDir()
+	ownerRoot := filepath.Join(tmp, "owner-state")
+	if err := os.MkdirAll(ownerRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &core.Fleet{Root: ownerRoot}
+	_, bridge, _ := startTestAssistant(t, f, tmp)
+
+	mux := http.NewServeMux()
+	adminRoute := func(_ bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			caller := &registry.Device{Name: "local", Kind: "lighthouse", Grp: "admin", Profile: "personal"}
+			if err := fn(w, r, caller); err != nil {
+				handleError(w, r, err, true)
+			}
+		}
+	}
+	registerPluginRoutes(mux, f, nil, bridge, adminRoute)
+	registerAssistantProxyRoutes(mux, bridge, adminRoute)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Install big-boi plugin into owner stateRoot (f.Root) via POST /v1/plugins/install?no_service=1.
+	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
+	skillSrc := filepath.Join(pluginSrc, "skills", "big-boi")
+	if err := os.MkdirAll(filepath.Join(skillSrc, "references"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("---\nname: big-boi\ndescription: Big Boi studio skill\nfleet_tags: [personal]\nmcp_servers: [big-boi]\n---\nUse mcp__big-boi__bigboi_search.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "references", "guide.md"), []byte("Companion guide\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "service": { "upstream": "` + mcpSrv.URL + `", "health": "/healthz" },
+  "mcp": { "url": "` + mcpSrv.URL + `/mcp", "transport": "streamable-http", "tags": ["personal"] },
+  "skills": ["./skills/big-boi"]
+}`
+	if err := os.WriteFile(filepath.Join(pluginSrc, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, _, err := plugins.PackLocalBundle(pluginSrc)
+	if err != nil {
+		t.Fatalf("PackLocalBundle failed: %v", err)
+	}
+	installReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/plugins/install?no_service=1", bytes.NewReader(bundle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	installReq.Header.Set("Content-Type", "application/gzip")
+	installResp, err := http.DefaultClient.Do(installReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = installResp.Body.Close()
+	if installResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/plugins/install expected 200, got %d", installResp.StatusCode)
+	}
+
+	// Verify isolated assistant daemon sees skills, companion file, MCP status, and node bundle.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/skills", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"name":"big-boi"`) {
+		t.Fatalf("GET /v1/assistant/skills expected big-boi, got %d body=%s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/skills/big-boi/file?path=references/guide.md", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), "Companion guide") {
+		t.Fatalf("GET /v1/assistant/skills/big-boi/file expected Companion guide, got %d body=%s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"name":"big-boi"`) || !strings.Contains(string(body), `"bigboi_search"`) {
+		t.Fatalf("GET /v1/assistant/mcp expected big-boi + bigboi_search, got %d body=%s", st, string(body))
+	}
+
+	nb, err := bridge.NodeBundle(t.Context(), []string{"personal"}, true)
+	if err != nil {
+		t.Fatalf("NodeBundle failed: %v", err)
+	}
+	foundTool := false
+	for _, tool := range nb.Tools {
+		if tool.FullName == "mcp__big-boi__bigboi_search" {
+			foundTool = true
+			break
+		}
+	}
+	if !foundTool {
+		t.Fatalf("expected mcp__big-boi__bigboi_search in NodeBundle tools, got %+v", nb.Tools)
+	}
+	foundSkill := false
+	for _, sk := range nb.Skills {
+		if sk.Name == "big-boi" {
+			foundSkill = true
+			break
+		}
+	}
+	if !foundSkill {
+		t.Fatalf("expected big-boi skill in NodeBundle skills, got %+v", nb.Skills)
+	}
+
+	// Removing plugin via DELETE /v1/plugins/big-boi notifies assistant immediately without restart.
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi", http.MethodDelete, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /v1/plugins/big-boi expected 200, got %d body=%s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/skills", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || strings.Contains(string(body), `"name":"big-boi"`) {
+		t.Fatalf("expected big-boi skill removed after DELETE, got %d body=%s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/mcp", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || strings.Contains(string(body), `"name":"big-boi"`) {
+		t.Fatalf("expected big-boi MCP removed after DELETE, got %d body=%s", st, string(body))
+	}
+	_ = f
 }

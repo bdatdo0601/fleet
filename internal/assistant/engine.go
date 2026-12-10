@@ -23,7 +23,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/events"
-	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
@@ -317,6 +316,14 @@ type Engine struct {
 	trustedDeviceFn func(string) bool
 	catalogNotifyCh chan struct{}
 
+	pluginMu         sync.Mutex
+	pluginLoader     PluginLoaderFunc
+	pluginSnap       PluginSnapshot
+	pluginSnapAt     time.Time
+	pluginSnapLoaded bool
+	pluginSnapHash   string
+	pluginRefreshCh  chan struct{}
+
 	outboxMu             sync.Mutex
 	outboxInFlight       map[int64]bool
 	outboxDeferredLogged map[int64]bool
@@ -421,6 +428,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		discordReloadCh:      make(chan struct{}, 1),
 		notifyCh:             make(chan struct{}, 1),
 		catalogNotifyCh:      make(chan struct{}, 1),
+		pluginRefreshCh:      make(chan struct{}, 1),
 		localSem:             make(chan struct{}, maxConcurrentLocalCompute),
 		titleRefining:        make(map[string]bool),
 		activeRuns:           make(map[string]*activeRunEntry),
@@ -540,7 +548,7 @@ func (e *Engine) Start(parent context.Context) {
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
 	e.stopped = false
-	e.wg.Add(6)
+	e.wg.Add(7)
 	e.cfgMu.Unlock()
 
 	go e.runWorker(ctx)
@@ -549,6 +557,7 @@ func (e *Engine) Start(parent context.Context) {
 	go e.runDiscordGateway(ctx)
 	go e.runInboxPoller(ctx)
 	go e.runCatalogNotifier(ctx)
+	go e.runPluginRefresher(ctx)
 }
 
 func (e *Engine) trackWG(fn func()) {
@@ -652,13 +661,141 @@ func (e *Engine) Store() *Store { return e.store }
 // Vault returns the active path-jailed Vault instance.
 func (e *Engine) Vault() (*Vault, error) { return e.vault() }
 
+// SetPluginLoader configures the remote plugin snapshot loader (used in isolated assistant user-space mode).
+func (e *Engine) SetPluginLoader(fn PluginLoaderFunc) {
+	if e == nil {
+		return
+	}
+	e.pluginMu.Lock()
+	e.pluginLoader = fn
+	e.pluginSnap = PluginSnapshot{}
+	e.pluginSnapAt = time.Time{}
+	e.pluginSnapLoaded = false
+	e.pluginSnapHash = ""
+	e.pluginMu.Unlock()
+}
+
+// ReloadPlugins refreshes installed plugin manifests and skills and reloads MCP, inbox, and node catalogs.
+func (e *Engine) ReloadPlugins(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	e.pluginMu.Lock()
+	loader := e.pluginLoader
+	stateRoot := e.stateRoot
+	e.pluginMu.Unlock()
+
+	var snap PluginSnapshot
+	var err error
+	if loader != nil {
+		snap, err = loader(ctx)
+	} else {
+		snap, err = BuildLocalPluginSnapshot(stateRoot)
+	}
+	if err != nil {
+		return err
+	}
+
+	newHash := pluginSnapshotFingerprint(snap)
+	e.pluginMu.Lock()
+	changed := !e.pluginSnapLoaded || newHash != e.pluginSnapHash
+	e.pluginSnap = snap
+	e.pluginSnapAt = time.Now()
+	e.pluginSnapLoaded = true
+	e.pluginSnapHash = newHash
+	e.pluginMu.Unlock()
+
+	if changed {
+		if e.mcp != nil {
+			e.mcp.Reload(MergePluginManifestMCPServers(e.Config().MCPServers, snap.Plugins))
+		}
+		e.notifyInboxReload()
+		e.NotifyCatalogChanged()
+	}
+	return nil
+}
+
+func (e *Engine) runPluginRefresher(ctx context.Context) {
+	defer e.wg.Done()
+	// Startup retry loop in case fleet assistant serve boots before fleet serve binds fleet-rpc.sock.
+	retryDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(retryDeadline) {
+		e.pluginMu.Lock()
+		needRetry := e.pluginLoader != nil && !e.pluginSnapLoaded
+		e.pluginMu.Unlock()
+		if !needRetry {
+			break
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := e.ReloadPlugins(reqCtx)
+		cancel()
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.pluginRefreshCh:
+		case <-ticker.C:
+		}
+		e.pluginMu.Lock()
+		hasLoader := e.pluginLoader != nil
+		e.pluginMu.Unlock()
+		if !hasLoader {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = e.ReloadPlugins(reqCtx)
+		cancel()
+	}
+}
+
+func (e *Engine) currentPluginSnapshot() PluginSnapshot {
+	if e == nil {
+		return PluginSnapshot{}
+	}
+	e.pluginMu.Lock()
+	loader := e.pluginLoader
+	stateRoot := e.stateRoot
+	loaded := e.pluginSnapLoaded
+	cached := e.pluginSnap
+	stale := !loaded || time.Since(e.pluginSnapAt) >= 30*time.Second
+	e.pluginMu.Unlock()
+
+	if loader == nil {
+		snap, err := BuildLocalPluginSnapshot(stateRoot)
+		if err != nil {
+			return PluginSnapshot{}
+		}
+		return snap
+	}
+	if stale && e.pluginRefreshCh != nil {
+		select {
+		case e.pluginRefreshCh <- struct{}{}:
+		default:
+		}
+	}
+	return cached
+}
+
 // EffectiveInboxConfig returns Events.Inbox merged with installed plugin push/pull sources.
 func (e *Engine) EffectiveInboxConfig() EventInboxConfig {
 	cfg := e.Config()
-	if e == nil || strings.TrimSpace(e.stateRoot) == "" {
+	if e == nil {
 		return cfg.Events.Inbox
 	}
-	return MergePluginInboxSources(cfg.Events.Inbox, e.stateRoot)
+	snap := e.currentPluginSnapshot()
+	return MergePluginManifestInboxSources(cfg.Events.Inbox, snap.Plugins)
 }
 
 // EffectiveMCPServers returns user-configured MCP servers merged with installed plugin MCP servers.
@@ -667,10 +804,11 @@ func (e *Engine) EffectiveMCPServers() []MCPServerConfig {
 }
 
 func (e *Engine) effectiveMCPServersForConfig(cfg Config) []MCPServerConfig {
-	if e == nil || strings.TrimSpace(e.stateRoot) == "" {
+	if e == nil {
 		return normalizeMCPServers(cfg.MCPServers)
 	}
-	return MergePluginMCPServers(cfg.MCPServers, e.stateRoot)
+	snap := e.currentPluginSnapshot()
+	return MergePluginManifestMCPServers(cfg.MCPServers, snap.Plugins)
 }
 
 func (e *Engine) vault() (*Vault, error) {
@@ -679,12 +817,9 @@ func (e *Engine) vault() (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(e.stateRoot) != "" {
-		if installed, pErr := plugins.LoadAll(e.stateRoot); pErr == nil {
-			for _, p := range installed {
-				v.ExtraSkillDirs = append(v.ExtraSkillDirs, p.SkillDirs...)
-			}
-		}
+	snap := e.currentPluginSnapshot()
+	if len(snap.Skills) > 0 {
+		v.ExtraSkills = append(v.ExtraSkills, snap.Skills...)
 	}
 	return v, nil
 }

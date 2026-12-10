@@ -54,7 +54,17 @@ type PluginUpdateEntry struct {
 type pluginManager struct {
 	fleet    *core.Fleet
 	storeMgr *pluginStoreManager
+	bridge   *AssistantBridge
 	opsMu    sync.Mutex
+}
+
+func (m *pluginManager) notifyAssistantPluginsChanged(ctx context.Context) {
+	if m == nil || m.bridge == nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = m.bridge.ReloadPlugins(reqCtx)
 }
 
 func defaultServerInstallPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
@@ -137,11 +147,13 @@ func registerPluginRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	storeMgr *pluginStoreManager,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mgr := &pluginManager{
 		fleet:    fleet,
 		storeMgr: storeMgr,
+		bridge:   bridge,
 	}
 	mux.HandleFunc("GET /v1/plugins", route(false, mgr.handleList))
 	mux.HandleFunc("GET /v1/plugins/doctor", route(false, mgr.handleDoctor))
@@ -302,6 +314,7 @@ func (m *pluginManager) handleInstall(w http.ResponseWriter, r *http.Request, _ 
 			return fmt.Errorf("install LaunchAgent: %w", err)
 		}
 	}
+	m.notifyAssistantPluginsChanged(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plugin":  inst,
 		"release": relState,
@@ -421,6 +434,7 @@ func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *
 	}
 
 	entries := make([]PluginUpdateEntry, 0, len(results))
+	anyUpdated := false
 	for _, res := range results {
 		entry := PluginUpdateEntry{
 			Name:    res.Name,
@@ -431,6 +445,7 @@ func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *
 		if res.Err != nil {
 			entry.Error = res.Err.Error()
 		} else if res.Updated {
+			anyUpdated = true
 			p := res.Plugin
 			entry.Plugin = &p
 			if m.storeMgr != nil {
@@ -441,6 +456,9 @@ func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *
 			}
 		}
 		entries = append(entries, entry)
+	}
+	if anyUpdated {
+		m.notifyAssistantPluginsChanged(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": entries})
 	return nil
@@ -466,6 +484,7 @@ func (m *pluginManager) handleRemove(w http.ResponseWriter, r *http.Request, _ *
 	if err := plugins.Remove(m.fleet.Root, inst.Manifest.Name); err != nil {
 		return mapPluginErr(err)
 	}
+	m.notifyAssistantPluginsChanged(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"removed": true,
 		"name":    inst.Manifest.Name,

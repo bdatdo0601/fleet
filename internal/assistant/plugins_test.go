@@ -1,6 +1,10 @@
 package assistant
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,5 +142,160 @@ func TestPluginMCPAndSkillAutoDiscovery(t *testing.T) {
 	ov, ok := byName["custom-ov"]
 	if !ok || ov.URL != "http://127.0.0.1:9999/user-override" {
 		t.Fatalf("expected explicit user MCP config to override plugin MCP, got %+v ok=%v", ov, ok)
+	}
+}
+
+func TestBuildLocalPluginSnapshotAndVaultExtraSkills(t *testing.T) {
+	t.Parallel()
+	stateRoot := t.TempDir()
+	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
+	skillSrc := filepath.Join(pluginSrc, "skills", "big-boi")
+	if err := os.MkdirAll(filepath.Join(skillSrc, "references"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("---\nname: big-boi\ndescription: Snapshot skill\nmcp_servers: [big-boi]\n---\nUse mcp__big-boi__bigboi_search.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "references", "guide.md"), []byte("Guide body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "secrets": { "vault": "FleetAgent", "item": "plugin-big-boi", "fields": [{"env":"SECRET_KEY","field":"secret_key","required":true}] },
+  "aws": { "region": "us-east-1", "stack_name": "BigBoiStack" },
+  "mcp": { "url": "http://127.0.0.1:7810/mcp", "transport": "streamable-http", "tags": ["personal"] },
+  "skills": ["./skills/big-boi"]
+}`
+	if err := os.WriteFile(filepath.Join(pluginSrc, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateRoot, pluginSrc); err != nil {
+		t.Fatal(err)
+	}
+	// Create a symlink inside the installed skill dir after install to verify BuildLocalPluginSnapshot excludes it.
+	secretTarget := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secretTarget, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(secretTarget, filepath.Join(stateRoot, "plugins", "big-boi", "skills", "big-boi", "references", "leak.md"))
+
+	snap, err := BuildLocalPluginSnapshot(stateRoot)
+	if err != nil {
+		t.Fatalf("BuildLocalPluginSnapshot failed: %v", err)
+	}
+	if len(snap.Plugins) != 1 || snap.Plugins[0].Name != "big-boi" {
+		t.Fatalf("unexpected plugins in snapshot: %+v", snap.Plugins)
+	}
+	if snap.Plugins[0].Secrets != nil || snap.Plugins[0].AWS != nil {
+		t.Fatalf("expected Secrets and AWS stripped from snapshot manifest, got Secrets=%+v AWS=%+v", snap.Plugins[0].Secrets, snap.Plugins[0].AWS)
+	}
+	if len(snap.Skills) != 1 || snap.Skills[0].Slug != "big-boi" {
+		t.Fatalf("unexpected skills in snapshot: %+v", snap.Skills)
+	}
+	if _, leaked := snap.Skills[0].Files["references/leak.md"]; leaked {
+		t.Fatalf("expected symlinked file excluded from snapshot")
+	}
+	if snap.Skills[0].Files["references/guide.md"] != "Guide body\n" {
+		t.Fatalf("unexpected companion file content: %+v", snap.Skills[0].Files)
+	}
+
+	// Vault ExtraSkills supports ListSkills, GetSkill, ReadSkillFile, and user vault override precedence.
+	v, err := OpenVault(filepath.Join(t.TempDir(), "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ExtraSkills = append(v.ExtraSkills, snap.Skills...)
+	sk, err := v.GetSkill("big-boi")
+	if err != nil || sk.Description != "Snapshot skill" || len(sk.Files) != 1 || sk.Files[0] != "references/guide.md" {
+		t.Fatalf("GetSkill on ExtraSkills failed: sk=%+v err=%v", sk, err)
+	}
+	if txt, err := v.ReadSkillFile("big-boi", "references/guide.md"); err != nil || txt != "Guide body\n" {
+		t.Fatalf("ReadSkillFile on ExtraSkills failed: %q err=%v", txt, err)
+	}
+	if _, err := v.SaveSkill("big-boi", "---\nname: big-boi\ndescription: Vault override\n---\nOverride body\n"); err != nil {
+		t.Fatal(err)
+	}
+	overridden, err := v.GetSkill("big-boi")
+	if err != nil || overridden.Description != "Vault override" {
+		t.Fatalf("expected vault skill to override ExtraSkills, got %+v err=%v", overridden, err)
+	}
+}
+
+func TestCheckMCPDoctorIncludesPluginMCPServers(t *testing.T) {
+	t.Parallel()
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "big-boi", "version": "2.0.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "bigboi_search",
+						"description": "Search",
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	stateRoot := t.TempDir()
+	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(stateRoot, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{
+			Plugins: []plugins.Manifest{{
+				Name:    "big-boi",
+				Version: "2.0.0",
+				MCP: &plugins.MCPConfig{
+					URL:       mcpSrv.URL,
+					Transport: "streamable-http",
+					Tags:      []string{"personal"},
+				},
+			}},
+		}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatalf("ReloadPlugins failed: %v", err)
+	}
+
+	chk := eng.checkMCPDoctor(t.Context(), eng.Config())
+	if chk.Status != "ok" || !strings.Contains(chk.Detail, "1 external MCP server(s) enabled") || !strings.Contains(chk.Detail, "1 tool(s) ready") {
+		t.Fatalf("unexpected checkMCPDoctor result for plugin MCP: %+v", chk)
 	}
 }

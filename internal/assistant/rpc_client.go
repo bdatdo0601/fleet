@@ -132,6 +132,17 @@ func NewRemoteOPReader(c *FleetRPCClient) OPReaderFunc {
 	}
 }
 
+// NewRemotePluginLoader returns a PluginLoaderFunc that fetches installed plugin metadata and skills from fleet-rpc.sock.
+func NewRemotePluginLoader(c *FleetRPCClient) PluginLoaderFunc {
+	return func(ctx context.Context) (PluginSnapshot, error) {
+		var snap PluginSnapshot
+		if err := c.call(ctx, "/rpc/v1/plugins/snapshot", struct{}{}, &snap); err != nil {
+			return PluginSnapshot{}, err
+		}
+		return snap, nil
+	}
+}
+
 // RemoteOPChecker verifies owner-side 1Password CLI status and configured vaults via fleet-rpc.sock.
 func RemoteOPChecker(c *FleetRPCClient) func(ctx context.Context, _ string) (string, bool, string, error) {
 	return func(ctx context.Context, _ string) (string, bool, string, error) {
