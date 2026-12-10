@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ const (
 var (
 	ghOwnerRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 	ghTagRe       = regexp.MustCompile(`^[A-Za-z0-9_.+/@~:-]{1,128}$`)
+	semverMajorRe = regexp.MustCompile(`^v?([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:[-+].*)?$`)
 )
 
 // ReleaseState records the installed GitHub release metadata inside the plugin directory.
@@ -55,12 +57,38 @@ type ReleaseFetcher struct {
 
 // UpdateResult summarizes an auto-update check or upgrade for a single plugin.
 type UpdateResult struct {
-	Name    string
-	OldTag  string
-	NewTag  string
-	Updated bool
-	Plugin  InstalledPlugin
-	Err     error
+	Name          string
+	OldTag        string
+	NewTag        string
+	Updated       bool
+	SkippedReason string
+	Plugin        InstalledPlugin
+	Err           error
+}
+
+func parseSemverMajor(tag string) (int, bool) {
+	m := semverMajorRe.FindStringSubmatch(strings.TrimSpace(tag))
+	if len(m) < 2 {
+		return 0, false
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	return major, true
+}
+
+func isMajorVersionBump(oldTag, newTag string) bool {
+	oldMajor, okOld := parseSemverMajor(oldTag)
+	newMajor, okNew := parseSemverMajor(newTag)
+	return okOld && okNew && newMajor > oldMajor
+}
+
+func majorBumpSkipReason(pluginName, oldTag, newTag string) string {
+	return fmt.Sprintf(
+		"major version bump %s -> %s blocked by auto-update; back up data and run 'fleet plugin install %s@%s' to upgrade",
+		oldTag, newTag, pluginName, newTag,
+	)
 }
 
 type verifiedRelease struct {
@@ -543,6 +571,26 @@ func persistManifestSource(pluginDir string, m Manifest) error {
 	return err
 }
 
+func checkReleaseUpdateSkip(inst InstalledPlugin, prevState ReleaseState, payloadTag, etag, now string, notMod bool) (UpdateResult, bool) {
+	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
+	if notMod || (payloadTag != "" && payloadTag == prevState.Tag) {
+		prevState.CheckedAt = now
+		prevState.ETag = cmp.Or(etag, prevState.ETag)
+		_ = SaveReleaseState(inst.Dir, prevState)
+		res.NewTag = prevState.Tag
+		return res, true
+	}
+	if isMajorVersionBump(prevState.Tag, payloadTag) {
+		prevState.CheckedAt = now
+		prevState.ETag = cmp.Or(etag, prevState.ETag)
+		_ = SaveReleaseState(inst.Dir, prevState)
+		res.NewTag = payloadTag
+		res.SkippedReason = majorBumpSkipReason(inst.Manifest.Name, prevState.Tag, payloadTag)
+		return res, true
+	}
+	return res, false
+}
+
 // UpdatePlugin checks GitHub Releases for an installed plugin and atomically upgrades if a new tag exists.
 func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFetcher) (UpdateResult, error) {
 	inst, err := LoadOne(stateDir, name)
@@ -572,12 +620,8 @@ func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFe
 		return res, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if notMod || (payload.TagName != "" && payload.TagName == prevState.Tag) {
-		prevState.CheckedAt = now
-		prevState.ETag = cmp.Or(etag, prevState.ETag)
-		_ = SaveReleaseState(inst.Dir, prevState)
-		res.NewTag = prevState.Tag
-		return res, nil
+	if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
+		return skippedRes, nil
 	}
 
 	tarAsset, sumAsset, err := pickReleaseAssets(payload.Assets)

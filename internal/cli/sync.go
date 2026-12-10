@@ -394,6 +394,10 @@ func syncInstalledPlugins(cio *IO, stamp, stateDir string) {
 			cio.printf("%s plugin %s update warning: %v\n", stamp, r.Name, r.Err)
 			continue
 		}
+		if r.SkippedReason != "" {
+			cio.printf("%s skipped plugin %s (%s -> %s): %s\n", stamp, r.Name, cmp.Or(r.OldTag, "local"), cmp.Or(r.NewTag, "latest"), r.SkippedReason)
+			continue
+		}
 		if !r.Updated {
 			continue
 		}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -61,6 +62,19 @@ func ParseBuiltinRef(raw string) (name, tag string, ok bool) {
 // BuiltinPocketIDManifest returns the canonical normalized manifest for the built-in pocket-id plugin.
 func BuiltinPocketIDManifest(version, appURL string) Manifest {
 	resolvedAppURL := cmp.Or(strings.TrimRight(strings.TrimSpace(appURL), "/"), "http://127.0.0.1:1411")
+	env := map[string]string{
+		"HOST":        "127.0.0.1",
+		"PORT":        "1411",
+		"APP_URL":     resolvedAppURL,
+		"TRUST_PROXY": "true",
+		"UPLOAD_PATH": "${DATA_DIR}/uploads",
+	}
+	if major, ok := parseSemverMajor(version); ok && major < 3 {
+		env["DB_CONNECTION_STRING"] = "${DATA_DIR}/pocket-id.db"
+	} else {
+		env["DB_CONNECTION_STRING"] = "${DATA_DIR}"
+		env["CACHE_PATH"] = "${DATA_DIR}/cache"
+	}
 	m := Manifest{
 		Name:        PocketIDPluginName,
 		Version:     cmp.Or(strings.TrimSpace(version), "latest"),
@@ -70,14 +84,7 @@ func BuiltinPocketIDManifest(version, appURL string) Manifest {
 			Upstream: "http://127.0.0.1:1411",
 			Health:   "/healthz",
 			Command:  []string{"./runtime/pocket-id"},
-			Env: map[string]string{
-				"HOST":                 "127.0.0.1",
-				"PORT":                 "1411",
-				"APP_URL":              resolvedAppURL,
-				"TRUST_PROXY":          "true",
-				"DB_CONNECTION_STRING": "${DATA_DIR}/pocket-id.db",
-				"UPLOAD_PATH":          "${DATA_DIR}/uploads",
-			},
+			Env:      env,
 		},
 		Secrets: &SecretsConfig{
 			Vault: defaultSecretsVault,
@@ -139,6 +146,88 @@ func findReleaseAssetsByName(assets []ghReleaseAsset, binName, sumName string) (
 	return binAsset, sumAsset, nil
 }
 
+func reconcilePocketIDManifestEnv(m *Manifest, version string) {
+	if m == nil || m.Service == nil {
+		return
+	}
+	major, ok := parseSemverMajor(version)
+	if !ok || major < 3 {
+		return
+	}
+	if m.Service.Env == nil {
+		m.Service.Env = make(map[string]string)
+	}
+	if m.Service.Env["DB_CONNECTION_STRING"] == "${DATA_DIR}/pocket-id.db" {
+		m.Service.Env["DB_CONNECTION_STRING"] = "${DATA_DIR}"
+	}
+	if strings.TrimSpace(m.Service.Env["CACHE_PATH"]) == "" {
+		m.Service.Env["CACHE_PATH"] = "${DATA_DIR}/cache"
+	}
+}
+
+func downloadVerifiedBinaryFromPayload(
+	ctx context.Context,
+	fetcher *ReleaseFetcher,
+	payload ghReleasePayload,
+	assetName, checksumsName, dstPath string,
+) (hexDigest string, err error) {
+	binAsset, sumAsset, err := findReleaseAssetsByName(payload.Assets, assetName, checksumsName)
+	if err != nil {
+		return "", err
+	}
+
+	sumResp, err := fetcher.doGet(ctx, sumAsset.URL, "application/octet-stream", "")
+	if err != nil {
+		return "", err
+	}
+	sumBytes, rErr := io.ReadAll(io.LimitReader(sumResp.Body, maxMetadataJSONBytes+1))
+	_ = sumResp.Body.Close()
+	if rErr != nil {
+		return "", rErr
+	}
+	if sumResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download %s: HTTP %d", checksumsName, sumResp.StatusCode)
+	}
+	wantHex, err := parseSHA256Sums(sumBytes, binAsset.Name)
+	if err != nil {
+		return "", err
+	}
+
+	binResp, err := fetcher.doGet(ctx, binAsset.URL, "application/octet-stream", "")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = binResp.Body.Close() }()
+	if binResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download %s: HTTP %d", binAsset.Name, binResp.StatusCode)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return "", err
+	}
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(binResp.Body, maxReleaseTarBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if n > maxReleaseTarBytes {
+		return "", fmt.Errorf("binary %s exceeds %d byte limit", binAsset.Name, maxReleaseTarBytes)
+	}
+	gotHex := hex.EncodeToString(h.Sum(nil))
+	if gotHex != wantHex {
+		return "", fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", binAsset.Name, gotHex, wantHex)
+	}
+	return gotHex, nil
+}
+
 func downloadVerifiedBinaryAsset(
 	ctx context.Context,
 	fetcher *ReleaseFetcher,
@@ -151,59 +240,9 @@ func downloadVerifiedBinaryAsset(
 	if notModified {
 		return "", cmp.Or(newETag, prevETag), "", true, nil
 	}
-	binAsset, sumAsset, err := findReleaseAssetsByName(payload.Assets, assetName, checksumsName)
+	gotHex, err := downloadVerifiedBinaryFromPayload(ctx, fetcher, payload, assetName, checksumsName, dstPath)
 	if err != nil {
 		return "", "", "", false, err
-	}
-
-	sumResp, err := fetcher.doGet(ctx, sumAsset.URL, "application/octet-stream", "")
-	if err != nil {
-		return "", "", "", false, err
-	}
-	sumBytes, rErr := io.ReadAll(io.LimitReader(sumResp.Body, maxMetadataJSONBytes+1))
-	_ = sumResp.Body.Close()
-	if rErr != nil {
-		return "", "", "", false, rErr
-	}
-	if sumResp.StatusCode != http.StatusOK {
-		return "", "", "", false, fmt.Errorf("download %s: HTTP %d", checksumsName, sumResp.StatusCode)
-	}
-	wantHex, err := parseSHA256Sums(sumBytes, binAsset.Name)
-	if err != nil {
-		return "", "", "", false, err
-	}
-
-	binResp, err := fetcher.doGet(ctx, binAsset.URL, "application/octet-stream", "")
-	if err != nil {
-		return "", "", "", false, err
-	}
-	defer func() { _ = binResp.Body.Close() }()
-	if binResp.StatusCode != http.StatusOK {
-		return "", "", "", false, fmt.Errorf("download %s: HTTP %d", binAsset.Name, binResp.StatusCode)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return "", "", "", false, err
-	}
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return "", "", "", false, err
-	}
-	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(binResp.Body, maxReleaseTarBytes+1))
-	closeErr := out.Close()
-	if copyErr != nil {
-		return "", "", "", false, copyErr
-	}
-	if closeErr != nil {
-		return "", "", "", false, closeErr
-	}
-	if n > maxReleaseTarBytes {
-		return "", "", "", false, fmt.Errorf("binary %s exceeds %d byte limit", binAsset.Name, maxReleaseTarBytes)
-	}
-	gotHex := hex.EncodeToString(h.Sum(nil))
-	if gotHex != wantHex {
-		return "", "", "", false, fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", binAsset.Name, gotHex, wantHex)
 	}
 	return payload.TagName, newETag, gotHex, false, nil
 }
@@ -252,6 +291,9 @@ func InstallBuiltin(ctx context.Context, stateDir, name, tag string, opts Builti
 	}
 
 	manifest := BuiltinPocketIDManifest(strings.TrimPrefix(relTag, "v"), appURL)
+	if trimmedTag := strings.TrimSpace(tag); trimmedTag != "" {
+		manifest.Source = "builtin:" + PocketIDPluginName + "@" + trimmedTag
+	}
 	inst, err := stageAndInstallBuiltin(stateDir, manifest, tmpStage)
 	if err != nil {
 		return InstalledPlugin{}, ReleaseState{}, err
@@ -279,6 +321,16 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
 
+	payload, etag, notMod, err := fetcher.fetchReleaseMetadata(ctx, PocketIDGitHubRepo, "", prevState.ETag)
+	if err != nil {
+		res.Err = err
+		return res, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
+		return skippedRes, nil
+	}
+
 	tmpStage, err := os.MkdirTemp("", "fleet-builtin-upd-*")
 	if err != nil {
 		res.Err = err
@@ -287,12 +339,10 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 	defer func() { _ = os.RemoveAll(tmpStage) }()
 
 	assetName := pocketIDAssetName("", "")
-	relTag, etag, hexDigest, notMod, err := downloadVerifiedBinaryAsset(
+	hexDigest, err := downloadVerifiedBinaryFromPayload(
 		ctx,
 		fetcher,
-		PocketIDGitHubRepo,
-		"",
-		prevState.ETag,
+		payload,
 		assetName,
 		"checksums.txt",
 		filepath.Join(tmpStage, runtimeSubdir, PocketIDPluginName),
@@ -301,17 +351,15 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 		res.Err = err
 		return res, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	if notMod || (relTag != "" && relTag == prevState.Tag) {
-		prevState.CheckedAt = now
-		prevState.ETag = cmp.Or(etag, prevState.ETag)
-		_ = SaveReleaseState(inst.Dir, prevState)
-		res.NewTag = prevState.Tag
-		return res, nil
-	}
 
 	nextManifest := inst.Manifest
-	nextManifest.Version = cmp.Or(strings.TrimPrefix(relTag, "v"), nextManifest.Version)
+	if nextManifest.Service != nil {
+		svc := *nextManifest.Service
+		svc.Env = maps.Clone(svc.Env)
+		nextManifest.Service = &svc
+	}
+	nextManifest.Version = cmp.Or(strings.TrimPrefix(payload.TagName, "v"), nextManifest.Version)
+	reconcilePocketIDManifestEnv(&nextManifest, payload.TagName)
 	updatedInst, err := stageAndInstallBuiltin(stateDir, nextManifest, tmpStage)
 	if err != nil {
 		res.Err = err
@@ -319,7 +367,7 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 	}
 	newState := ReleaseState{
 		Source:      "builtin:" + PocketIDPluginName,
-		Tag:         relTag,
+		Tag:         payload.TagName,
 		ETag:        etag,
 		AssetName:   assetName,
 		SHA256:      hexDigest,
@@ -331,7 +379,7 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 		return res, err
 	}
 	res.Updated = true
-	res.NewTag = relTag
+	res.NewTag = payload.TagName
 	res.Plugin = updatedInst
 	return res, nil
 }

@@ -445,9 +445,12 @@ func cmdPluginUpdate(args []string, cio *IO) error {
 			if r.Error != "" {
 				return fmt.Errorf("update plugin %s: %s", r.Name, r.Error)
 			}
-			if r.Updated {
+			switch {
+			case r.Updated:
 				cio.info(fmt.Sprintf("updated plugin %s (%s -> %s)", r.Name, cmp.Or(r.OldTag, "local"), r.NewTag))
-			} else {
+			case r.SkippedReason != "":
+				cio.printf("skipped: %s (%s -> %s: %s)\n", r.Name, cmp.Or(r.OldTag, "local"), cmp.Or(r.NewTag, "latest"), r.SkippedReason)
+			default:
 				cio.printf("up to date: %s (%s)\n", r.Name, cmp.Or(r.NewTag, "unversioned"))
 			}
 		}
@@ -474,12 +477,15 @@ func cmdPluginUpdate(args []string, cio *IO) error {
 		if r.Err != nil {
 			return fmt.Errorf("update plugin %s: %w", r.Name, r.Err)
 		}
-		if r.Updated {
+		switch {
+		case r.Updated:
 			cio.info(fmt.Sprintf("updated plugin %s (%s -> %s)", r.Name, cmp.Or(r.OldTag, "local"), r.NewTag))
 			if sErr := installOrRestartPluginAgent(sd, r.Plugin); sErr != nil {
 				return fmt.Errorf("restart plugin %s service: %w", r.Name, sErr)
 			}
-		} else {
+		case r.SkippedReason != "":
+			cio.printf("skipped: %s (%s -> %s: %s)\n", r.Name, cmp.Or(r.OldTag, "local"), cmp.Or(r.NewTag, "latest"), r.SkippedReason)
+		default:
 			cio.printf("up to date: %s (%s)\n", r.Name, cmp.Or(r.NewTag, "unversioned"))
 		}
 	}

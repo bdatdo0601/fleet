@@ -43,12 +43,13 @@ type PluginDoctorEntry struct {
 
 // PluginUpdateEntry describes the update outcome for one plugin on the lighthouse.
 type PluginUpdateEntry struct {
-	Name    string                   `json:"name"`
-	OldTag  string                   `json:"old_tag,omitempty"`
-	NewTag  string                   `json:"new_tag,omitempty"`
-	Updated bool                     `json:"updated"`
-	Plugin  *plugins.InstalledPlugin `json:"plugin,omitempty"`
-	Error   string                   `json:"error,omitempty"`
+	Name          string                   `json:"name"`
+	OldTag        string                   `json:"old_tag,omitempty"`
+	NewTag        string                   `json:"new_tag,omitempty"`
+	Updated       bool                     `json:"updated"`
+	SkippedReason string                   `json:"skipped_reason,omitempty"`
+	Plugin        *plugins.InstalledPlugin `json:"plugin,omitempty"`
+	Error         string                   `json:"error,omitempty"`
 }
 
 type pluginManager struct {
@@ -437,10 +438,11 @@ func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *
 	anyUpdated := false
 	for _, res := range results {
 		entry := PluginUpdateEntry{
-			Name:    res.Name,
-			OldTag:  res.OldTag,
-			NewTag:  res.NewTag,
-			Updated: res.Updated,
+			Name:          res.Name,
+			OldTag:        res.OldTag,
+			NewTag:        res.NewTag,
+			Updated:       res.Updated,
+			SkippedReason: res.SkippedReason,
 		}
 		if res.Err != nil {
 			entry.Error = res.Err.Error()

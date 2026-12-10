@@ -143,3 +143,187 @@ func TestBuiltinPocketIDInstallUpdateAndChecksumFailure(t *testing.T) {
 		t.Fatalf("expected SHA-256 mismatch error, got %+v err=%v", results, err)
 	}
 }
+
+func TestBuiltinPocketIDManifestVersionsAndPinnedInstall(t *testing.T) {
+	t.Parallel()
+
+	v3 := BuiltinPocketIDManifest("3.0.0", "https://auth.fleet.example.com")
+	if v3.Service.Env["DB_CONNECTION_STRING"] != "${DATA_DIR}" || v3.Service.Env["CACHE_PATH"] != "${DATA_DIR}/cache" {
+		t.Fatalf("unexpected v3 env: %+v", v3.Service.Env)
+	}
+	latest := BuiltinPocketIDManifest("latest", "https://auth.fleet.example.com")
+	if latest.Service.Env["DB_CONNECTION_STRING"] != "${DATA_DIR}" || latest.Service.Env["CACHE_PATH"] != "${DATA_DIR}/cache" {
+		t.Fatalf("unexpected latest env: %+v", latest.Service.Env)
+	}
+	v2 := BuiltinPocketIDManifest("2.19.3", "https://auth.fleet.example.com")
+	if v2.Service.Env["DB_CONNECTION_STRING"] != "${DATA_DIR}/pocket-id.db" {
+		t.Fatalf("unexpected v2 DB_CONNECTION_STRING: %+v", v2.Service.Env)
+	}
+	if _, hasCache := v2.Service.Env["CACHE_PATH"]; hasCache {
+		t.Fatalf("expected no CACHE_PATH for v2 manifest, got %+v", v2.Service.Env)
+	}
+
+	stateDir := t.TempDir()
+	binV2 := []byte("#!/bin/sh\necho pocket-id-v2\n")
+	sumV2 := sha256.Sum256(binV2)
+	assetName := pocketIDAssetName(runtime.GOOS, runtime.GOARCH)
+	sums := []byte(hex.EncodeToString(sumV2[:]) + "  " + assetName + "\n")
+
+	var latestHits atomic.Int32
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/pocket-id/pocket-id/releases/tags/v2.19.3":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v2.19.3",
+				"assets": []map[string]string{
+					{"name": assetName, "browser_download_url": serverURL + "/dl/v2.19.3/bin"},
+					{"name": "checksums.txt", "browser_download_url": serverURL + "/dl/v2.19.3/sums"},
+				},
+			})
+		case "/repos/pocket-id/pocket-id/releases/latest":
+			latestHits.Add(1)
+			http.Error(w, "should not query latest when pinned", http.StatusInternalServerError)
+		case "/dl/v2.19.3/bin":
+			_, _ = w.Write(binV2)
+		case "/dl/v2.19.3/sums":
+			_, _ = w.Write(sums)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	fetcher := &ReleaseFetcher{Client: srv.Client(), APIBase: srv.URL, AllowHTTP: true}
+	ctx := context.Background()
+
+	inst, _, err := InstallBuiltin(ctx, stateDir, PocketIDPluginName, "v2.19.3", BuiltinInstallOpts{
+		Domain:  "fleet.example.com",
+		Fetcher: fetcher,
+	})
+	if err != nil {
+		t.Fatalf("InstallBuiltin pinned failed: %v", err)
+	}
+	if inst.Manifest.Source != "builtin:pocket-id@v2.19.3" {
+		t.Fatalf("expected pinned source, got %q", inst.Manifest.Source)
+	}
+	if inst.Manifest.Service.Env["DB_CONNECTION_STRING"] != "${DATA_DIR}/pocket-id.db" {
+		t.Fatalf("expected v2 DB_CONNECTION_STRING for pinned v2.19.3, got %+v", inst.Manifest.Service.Env)
+	}
+
+	results, err := UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || results[0].OldTag != "v2.19.3" {
+		t.Fatalf("expected pinned no-op update, got %+v err=%v", results, err)
+	}
+	if latestHits.Load() != 0 {
+		t.Fatalf("expected 0 /releases/latest hits for pinned plugin, got %d", latestHits.Load())
+	}
+}
+
+func TestBuiltinPocketIDSkipsMajorBumpAndReconcilesV3Env(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var currentTag atomic.Value
+	currentTag.Store("v2.20.0")
+	var currentBin, currentSums []byte
+	var dlHits atomic.Int32
+
+	binV2 := []byte("#!/bin/sh\necho pocket-id-v2\n")
+	sumV2 := sha256.Sum256(binV2)
+	assetName := pocketIDAssetName(runtime.GOOS, runtime.GOARCH)
+	currentBin = binV2
+	currentSums = []byte(hex.EncodeToString(sumV2[:]) + "  " + assetName + "\n")
+
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag, _ := currentTag.Load().(string)
+		switch r.URL.Path {
+		case "/repos/pocket-id/pocket-id/releases/latest":
+			etag := `"` + tag + `"`
+			if r.Header.Get("If-None-Match") == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": tag,
+				"assets": []map[string]string{
+					{"name": assetName, "browser_download_url": serverURL + "/dl/" + tag + "/bin"},
+					{"name": "checksums.txt", "browser_download_url": serverURL + "/dl/" + tag + "/sums"},
+				},
+			})
+		case "/dl/" + tag + "/bin":
+			dlHits.Add(1)
+			_, _ = w.Write(currentBin)
+		case "/dl/" + tag + "/sums":
+			_, _ = w.Write(currentSums)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	fetcher := &ReleaseFetcher{Client: srv.Client(), APIBase: srv.URL, AllowHTTP: true}
+	ctx := context.Background()
+
+	inst, _, err := InstallBuiltin(ctx, stateDir, PocketIDPluginName, "", BuiltinInstallOpts{
+		Domain:  "fleet.example.com",
+		Fetcher: fetcher,
+	})
+	if err != nil {
+		t.Fatalf("InstallBuiltin v2 failed: %v", err)
+	}
+	dlHits.Store(0)
+
+	// Publishing v3.0.0 triggers major-version guard without downloading binary.
+	currentTag.Store("v3.0.0")
+	results, err := UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil {
+		t.Fatalf("expected skipped major bump, got %+v err=%v", results, err)
+	}
+	if results[0].NewTag != "v3.0.0" || !strings.Contains(results[0].SkippedReason, "major version bump") {
+		t.Fatalf("expected SkippedReason for major bump, got %+v", results[0])
+	}
+	if dlHits.Load() != 0 {
+		t.Fatalf("expected 0 binary downloads on skipped major bump, got %d", dlHits.Load())
+	}
+	rawBin, err := os.ReadFile(filepath.Join(inst.Dir, "runtime", "pocket-id"))
+	if err != nil || !strings.Contains(string(rawBin), "pocket-id-v2") {
+		t.Fatalf("expected v2 binary preserved, got %q err=%v", string(rawBin), err)
+	}
+
+	// Subsequent check hits 304 Not Modified without downloading.
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || dlHits.Load() != 0 {
+		t.Fatalf("expected 304 after skipped major bump, got %+v dlHits=%d err=%v", results, dlHits.Load(), err)
+	}
+
+	// Simulate an existing v3.0.0 plugin that still had legacy DB_CONNECTION_STRING and verify v3.0.1 reconciles it.
+	legacyManifest := BuiltinPocketIDManifest("2.19.3", "https://auth.fleet.example.com")
+	legacyManifest.Version = "3.0.0"
+	if err := persistManifestSource(inst.Dir, legacyManifest); err != nil {
+		t.Fatalf("persist legacy manifest: %v", err)
+	}
+	if err := SaveReleaseState(inst.Dir, ReleaseState{Source: "builtin:pocket-id", Tag: "v3.0.0"}); err != nil {
+		t.Fatalf("save v3.0.0 state: %v", err)
+	}
+	binV3 := []byte("#!/bin/sh\necho pocket-id-v3.0.1\n")
+	sumV3 := sha256.Sum256(binV3)
+	currentBin = binV3
+	currentSums = []byte(hex.EncodeToString(sumV3[:]) + "  " + assetName + "\n")
+	currentTag.Store("v3.0.1")
+
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || !results[0].Updated || results[0].NewTag != "v3.0.1" {
+		t.Fatalf("expected v3.0.1 upgrade, got %+v err=%v", results, err)
+	}
+	env := results[0].Plugin.Manifest.Service.Env
+	if env["DB_CONNECTION_STRING"] != "${DATA_DIR}" || env["CACHE_PATH"] != "${DATA_DIR}/cache" {
+		t.Fatalf("expected reconciled v3 env, got %+v", env)
+	}
+}
