@@ -166,6 +166,7 @@ export function shouldSkipAutoRefresh(section: string, sub = '') {
     section === 'inbox' ||
     section === 'events' ||
     section === 'skills' ||
+    section === 'plugins' ||
     (section === 'memory' && (sub === 'curator' || sub === 'context')) ||
     (section === 'agents' && (sub === 'messages' || sub === 'routing'))
   );

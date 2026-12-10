@@ -14,6 +14,7 @@
   import InboxView from "./views/InboxView.svelte";
   import MemoryView from "./views/MemoryView.svelte";
   import OverviewView from "./views/OverviewView.svelte";
+  import PluginsView from "./views/PluginsView.svelte";
   import SkillsView from "./views/SkillsView.svelte";
   import SlackerView from "./views/SlackerView.svelte";
   import SystemView from "./views/SystemView.svelte";
@@ -125,6 +126,8 @@
       <EventsView ctx={navCtx} sub={appStore.subRoute} />
     {:else if appStore.route === "skills"}
       <SkillsView ctx={navCtx} subRoute={appStore.subRoute} />
+    {:else if appStore.route === "plugins"}
+      <PluginsView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "devices"}
       <DevicesView ctx={navCtx} />
     {:else if appStore.route === "agents"}

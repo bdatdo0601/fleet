@@ -21,6 +21,7 @@ export interface ExtendedOverviewData extends OverviewData {
     os?: string;
     arch?: string;
     built_at?: string;
+    tls_domain?: string;
   };
   agents?: {
     live?: number;
@@ -91,6 +92,12 @@ export interface ExtendedOverviewData extends OverviewData {
     binaries?: Record<string, { file: string; size: number; sha256: string }>;
   };
   telemetry?: OverviewTelemetrySummary;
+  plugins?: {
+    installed?: number;
+    with_edge?: number;
+    with_storage?: number;
+    with_mcp?: number;
+  };
 }
 
 export interface DeviceRecord {

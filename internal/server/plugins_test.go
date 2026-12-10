@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
@@ -262,5 +263,94 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 	st, _, _ = doRawReq(t, srv.URL+"/v1/plugins/studio/store/collections", http.MethodGet, "", nil, "")
 	if st != http.StatusNotFound {
 		t.Fatalf("expected 404 from plugin store after plugin removal, got %d", st)
+	}
+}
+
+func TestPluginOverviewSummaryAndLogs(t *testing.T) {
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	f.EdgeToken = "test-edge-token"
+	nonAdminHdrs := map[string]string{
+		tlsdns.HeaderEdgeToken: "test-edge-token",
+		tlsdns.HeaderClientIP:  office.IP,
+	}
+
+	srcDir := filepath.Join(t.TempDir(), "notes")
+	schemasDir := filepath.Join(srcDir, "schemas")
+	if err := os.MkdirAll(schemasDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(schemasDir, "item.schema.json"), []byte(`{"type":"object"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "notes",
+  "version": "1.0.0",
+  "service": { "upstream": "http://127.0.0.1:19999", "health": "/healthz", "command": ["echo", "hi"] },
+  "edge": { "subdomain": "notes" },
+  "mcp": { "url": "http://127.0.0.1:19999/mcp" },
+  "storage": { "collections": { "items": { "schema": "schemas/item.schema.json" } } }
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, srcDir); err != nil {
+		t.Fatalf("install plugin failed: %v", err)
+	}
+
+	// Overview includes plugin counts for both admin and managed callers.
+	for _, hdrs := range []map[string]string{nil, nonAdminHdrs} {
+		st, _, body := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", hdrs, "")
+		if st != http.StatusOK {
+			t.Fatalf("GET /v1/overview failed: status=%d body=%s", st, string(body))
+		}
+		var ov struct {
+			Plugins struct {
+				Installed   int `json:"installed"`
+				WithEdge    int `json:"with_edge"`
+				WithStorage int `json:"with_storage"`
+				WithMCP     int `json:"with_mcp"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(body, &ov); err != nil {
+			t.Fatalf("unmarshal overview: %v", err)
+		}
+		if ov.Plugins.Installed != 1 || ov.Plugins.WithEdge != 1 || ov.Plugins.WithStorage != 1 || ov.Plugins.WithMCP != 1 {
+			t.Fatalf("unexpected overview.plugins summary: %+v", ov.Plugins)
+		}
+	}
+
+	// Plugin log tailing returns lines from paths.PluginLogPath.
+	logPath := paths.PluginLogPath(f.Root, "notes")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("line-1\nline-2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, _, body := doRawReq(t, srv.URL+"/v1/logs?name=plugin:notes&lines=50", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /v1/logs?name=plugin:notes failed: status=%d body=%s", st, string(body))
+	}
+	var logResp struct {
+		Name   string   `json:"name"`
+		Exists bool     `json:"exists"`
+		Lines  []string `json:"lines"`
+	}
+	if err := json.Unmarshal(body, &logResp); err != nil {
+		t.Fatalf("unmarshal logs: %v", err)
+	}
+	if logResp.Name != "plugin:notes" || !logResp.Exists || len(logResp.Lines) != 2 || logResp.Lines[1] != "line-2" {
+		t.Fatalf("unexpected plugin log payload: %+v", logResp)
+	}
+
+	// Nonexistent or traversal plugin names are rejected cleanly.
+	st, _, _ = doRawReq(t, srv.URL+"/v1/logs?name=plugin:nonexistent", http.MethodGet, "", nil, "")
+	if st != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent plugin log, got %d", st)
+	}
+	st, _, _ = doRawReq(t, srv.URL+"/v1/logs?name=plugin:../serve", http.MethodGet, "", nil, "")
+	if st != http.StatusBadRequest && st != http.StatusNotFound {
+		t.Fatalf("expected 400 or 404 for invalid plugin log name, got %d", st)
 	}
 }

@@ -399,6 +399,26 @@ import { reconcileKeyedArray } from "../lib/reconcile";
           </div>
         </a>
       {/if}
+
+      {#if ov.plugins}
+        {@const plg = ov.plugins}
+        <a
+          href="#plugins"
+          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="m-0 text-[14px] font-semibold text-text">Plugins</h3>
+            <Badge
+              text={(plg.installed || 0) > 0 ? "active" : "none"}
+              variant={(plg.installed || 0) > 0 ? "ok" : "neutral"}
+            />
+          </div>
+          <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{plg.installed ?? 0} installed</div>
+          <div class="mt-1.5 text-[12px] text-text-soft">
+            {plg.with_edge ?? 0} edge · {plg.with_storage ?? 0} store · {plg.with_mcp ?? 0} mcp
+          </div>
+        </a>
+      {/if}
     </div>
   </Section>
 
