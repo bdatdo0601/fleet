@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -715,7 +716,13 @@ func (e *Engine) execCustomToolApprove(ctx context.Context, args map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	if err := e.checkToolHITL(tctx, "custom_tool", "custom_tool_approve", fmt.Sprintf("Approve custom %s tool %q (sha256=%s, internet=%v, allow_background=%v)", bundle.Manifest.Lang, bundle.Manifest.Name, truncateText(bundle.SHA256, 12), bundle.Manifest.Internet, bundle.Manifest.AllowBackground), cmp.Or(rawArgs, "{}")); err != nil {
+	if tctx.Source == "approval" {
+		if err := verifyApprovedCustomToolBundleHash(bundle.SHA256, cmp.Or(tctx.ApprovalArgsJSON, rawArgs), bundle.Manifest.Name); err != nil {
+			return nil, err
+		}
+	}
+	pinnedArgs := buildPinnedCustomToolApproveArgs(args, rawArgs, bundle)
+	if err := e.checkToolHITL(tctx, "custom_tool", "custom_tool_approve", fmt.Sprintf("Approve custom %s tool %q (sha256=%s, internet=%v, allow_background=%v)", bundle.Manifest.Lang, bundle.Manifest.Name, truncateText(bundle.SHA256, 12), bundle.Manifest.Internet, bundle.Manifest.AllowBackground), pinnedArgs); err != nil {
 		return nil, err
 	}
 	if e.store != nil {
@@ -734,6 +741,30 @@ func (e *Engine) execCustomToolApprove(ctx context.Context, args map[string]any,
 	v.MaybeGitCommitContext(ctx, tctx.Config.GitAutoCommit, "assistant: approve custom tool "+bundle.Manifest.Name)
 	markToolsDirty(tctx)
 	return customToolBundleSummary(bundle, customToolStatusApproved), nil
+}
+
+func buildPinnedCustomToolApproveArgs(args map[string]any, rawArgs string, bundle *CustomToolBundle) string {
+	enriched := make(map[string]any, len(args)+2)
+	maps.Copy(enriched, args)
+	enriched["name"] = bundle.Manifest.Name
+	enriched["expected_sha256"] = bundle.SHA256
+	if b, err := json.Marshal(enriched); err == nil {
+		return string(b)
+	}
+	return cmp.Or(rawArgs, "{}")
+}
+
+func verifyApprovedCustomToolBundleHash(actualSHA256, rawArgs, toolName string) error {
+	var parsed map[string]any
+	if strings.TrimSpace(rawArgs) == "" || json.Unmarshal([]byte(rawArgs), &parsed) != nil || parsed == nil {
+		return newErr(fmt.Sprintf("custom tool %q approval missing expected_sha256", toolName), http.StatusConflict)
+	}
+	expected := strings.ToLower(strings.TrimSpace(strArg(parsed, "expected_sha256")))
+	actual := strings.ToLower(strings.TrimSpace(actualSHA256))
+	if expected == "" || len(expected) != len(actual) || subtle.ConstantTimeCompare([]byte(expected), []byte(actual)) != 1 {
+		return newErr(fmt.Sprintf("custom tool %q bundle SHA-256 changed since approval prompt; re-run approval for updated hash", toolName), http.StatusConflict)
+	}
+	return nil
 }
 
 func (e *Engine) execCustomToolRemove(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
@@ -837,15 +868,32 @@ func stageCustomToolFiles(workDir, tag string, bundle *CustomToolBundle, args ma
 }
 
 func (e *Engine) checkCustomToolExecApproval(bundle *CustomToolBundle, rawArgs string, tctx *toolExecContext) error {
-	isDirectChat := tctx.Source == "chat" || tctx.Source == "approval"
+	var source, chID string
+	var rule string
+	if tctx != nil {
+		source = tctx.Source
+		chID = tctx.ChannelID
+		rule = effectiveHITLRule(tctx.Config.HITL, chID, "custom_tool_exec")
+	}
+	if rule == hitlActionDeny {
+		return newErr("action custom__"+bundle.Manifest.Name+" (custom_tool_exec) is denied by HITL policy", http.StatusForbidden)
+	}
+	if source == "approval" {
+		return nil
+	}
+	toolName := "custom__" + bundle.Manifest.Name
+	if isUntrustedEventTurn(tctx) {
+		return e.checkToolHITL(tctx, "custom_tool_exec", toolName, fmt.Sprintf("Run custom tool %q during untrusted %s run", bundle.Manifest.Name, cmp.Or(source, "event")), cmp.Or(rawArgs, "{}"))
+	}
+	isDirectChat := source == "chat"
 	if !isDirectChat && !bundle.Manifest.AllowBackground {
-		return e.checkToolHITL(tctx, "custom_tool_exec", "custom__"+bundle.Manifest.Name, fmt.Sprintf("Run custom tool %q during %s run", bundle.Manifest.Name, cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}"))
+		return e.checkToolHITL(tctx, "custom_tool_exec", toolName, fmt.Sprintf("Run custom tool %q during %s run", bundle.Manifest.Name, cmp.Or(source, "background")), cmp.Or(rawArgs, "{}"))
 	}
 	if bundle.Manifest.RequireApproval || bundle.Manifest.Internet {
-		return e.checkToolHITL(tctx, "custom_tool_exec", "custom__"+bundle.Manifest.Name, fmt.Sprintf("Run custom tool %q (internet=%v)", bundle.Manifest.Name, bundle.Manifest.Internet), cmp.Or(rawArgs, "{}"))
+		return e.checkToolHITL(tctx, "custom_tool_exec", toolName, fmt.Sprintf("Run custom tool %q (internet=%v, require_approval=%v)", bundle.Manifest.Name, bundle.Manifest.Internet, bundle.Manifest.RequireApproval), cmp.Or(rawArgs, "{}"))
 	}
-	if tctx != nil && effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "custom_tool_exec") == hitlActionDeny {
-		return newErr("action custom__"+bundle.Manifest.Name+" (custom_tool_exec) is denied by HITL policy", http.StatusForbidden)
+	if rule == hitlActionAsk {
+		return e.checkToolHITL(tctx, "custom_tool_exec", toolName, fmt.Sprintf("Run custom tool %q", bundle.Manifest.Name), cmp.Or(rawArgs, "{}"))
 	}
 	return nil
 }

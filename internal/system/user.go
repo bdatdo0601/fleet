@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
@@ -347,8 +348,71 @@ func (m *UserManager) ensureUserAccount(ctx context.Context, opts UserOptions, g
 	return uid, nil
 }
 
+func rejectSymlinkAtPath(p string) error {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return nil
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink at %s", clean)
+	}
+	return nil
+}
+
+func validateRemoveDirTarget(label, dirPath string, requireFleetAssistantName bool) (string, error) {
+	raw := strings.TrimSpace(dirPath)
+	if raw == "" {
+		return "", fmt.Errorf("%s is required", label)
+	}
+	if !filepath.IsAbs(raw) {
+		return "", fmt.Errorf("%s must be an absolute path: %q", label, dirPath)
+	}
+	clean := filepath.Clean(raw)
+	if slices.Contains([]string{"/", "/System", "/Library", "/Applications", "/Users", "/etc", "/private", "/private/etc", "/private/var", "/var", "/tmp", "/private/tmp", "/usr", "/bin", "/sbin"}, clean) {
+		return "", fmt.Errorf("refusing protected path for %s: %s", label, clean)
+	}
+	if requireFleetAssistantName && !strings.Contains(strings.ToLower(filepath.Base(clean)), "fleet-assistant") {
+		return "", fmt.Errorf("refusing unexpected %s target: %s", label, clean)
+	}
+	if err := rejectSymlinkAtPath(clean); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
 func (m *UserManager) prepareAssistantDirs(ctx context.Context, opts UserOptions, stateDir string, uid, gid int) error {
-	for _, dir := range []string{opts.HomeDir, filepath.Join(opts.HomeDir, ".local"), stateDir, filepath.Join(stateDir, "vault"), filepath.Join(stateDir, "models")} {
+	ownedDirs := []string{
+		opts.HomeDir,
+		filepath.Join(opts.HomeDir, ".local"),
+		stateDir,
+		filepath.Join(stateDir, "vault"),
+		filepath.Join(stateDir, "models"),
+	}
+	for _, dir := range ownedDirs {
+		if err := rejectSymlinkAtPath(dir); err != nil {
+			return err
+		}
+	}
+	for _, item := range []string{
+		paths.AssistantRPCTokenPath(stateDir),
+		filepath.Join(stateDir, "assistant.db"),
+		filepath.Join(stateDir, "assistant.json"),
+	} {
+		if err := rejectSymlinkAtPath(item); err != nil {
+			return err
+		}
+	}
+	if err := rejectSymlinkAtPath(opts.RunDir); err != nil {
+		return err
+	}
+	for _, dir := range ownedDirs {
 		if out, err := m.runSudo(ctx, "mkdir", "-p", dir); err != nil {
 			return fmt.Errorf("mkdir %s: %w (%s)", dir, err, strings.TrimSpace(string(out)))
 		}
@@ -382,10 +446,24 @@ func randomTokenHex() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+func readFileNoFollow(p string) ([]byte, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, 1<<20))
+}
+
 func (m *UserManager) provisionSecrets(ctx context.Context, owner, ownerStateDir, assistantStateDir string, uid, gid int) error {
 	if m != nil && m.Run != nil {
 		// Under test command mock, do not mutate host filesystem outside temp dirs unless caller created them.
 		return nil
+	}
+	for _, p := range []string{ownerStateDir, assistantStateDir, paths.AssistantRPCTokenPath(assistantStateDir)} {
+		if err := rejectSymlinkAtPath(p); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(ownerStateDir, 0o700); err != nil {
 		return err
@@ -398,7 +476,10 @@ func (m *UserManager) provisionSecrets(ctx context.Context, owner, ownerStateDir
 	}
 
 	for _, p := range []string{paths.AdminTokenPath(ownerStateDir), paths.AssistantApprovalKeyPath(ownerStateDir)} {
-		if _, err := os.Stat(p); err != nil {
+		if err := rejectSymlinkAtPath(p); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(p); err != nil {
 			tok, rErr := randomTokenHex()
 			if rErr != nil {
 				return rErr
@@ -410,8 +491,11 @@ func (m *UserManager) provisionSecrets(ctx context.Context, owner, ownerStateDir
 	}
 
 	ownerRPCTokPath := paths.AssistantOwnerRPCTokenPath(ownerStateDir)
+	if err := rejectSymlinkAtPath(ownerRPCTokPath); err != nil {
+		return err
+	}
 	var rpcTok string
-	if raw, err := os.ReadFile(ownerRPCTokPath); err == nil && len(strings.TrimSpace(string(raw))) >= 32 {
+	if raw, err := readFileNoFollow(ownerRPCTokPath); err == nil && len(strings.TrimSpace(string(raw))) >= 32 {
 		rpcTok = strings.TrimSpace(string(raw))
 	} else {
 		var rErr error
@@ -448,15 +532,23 @@ func (m *UserManager) migrateModels(ctx context.Context, ownerStateDir, assistan
 	}
 	sort.Strings(srcMatches)
 	dstDir := filepath.Join(assistantStateDir, "models")
+	if err := rejectSymlinkAtPath(assistantStateDir); err != nil {
+		return 0
+	}
+	if err := rejectSymlinkAtPath(dstDir); err != nil {
+		return 0
+	}
 	copied := 0
 	for _, src := range srcMatches {
-		srcInfo, sErr := os.Stat(src)
-		if sErr != nil || srcInfo.IsDir() {
+		srcInfo, sErr := os.Lstat(src)
+		if sErr != nil || srcInfo.IsDir() || srcInfo.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		dst := filepath.Join(dstDir, filepath.Base(src))
-		if dstInfo, dErr := os.Stat(dst); dErr == nil && dstInfo.Size() == srcInfo.Size() {
-			continue
+		if dstInfo, dErr := os.Lstat(dst); dErr == nil {
+			if dstInfo.Mode()&os.ModeSymlink != 0 || dstInfo.Size() == srcInfo.Size() {
+				continue
+			}
 		}
 		if m != nil && m.Run != nil {
 			if _, cErr := m.runSudo(ctx, "install", "-m", "0644", "-o", strconv.Itoa(uid), "-g", strconv.Itoa(gid), src, dst); cErr == nil {
@@ -469,7 +561,7 @@ func (m *UserManager) migrateModels(ctx context.Context, ownerStateDir, assistan
 			continue
 		}
 		tmpName := tmpOut.Name()
-		inF, oErr := os.Open(src)
+		inF, oErr := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 		if oErr != nil {
 			_ = tmpOut.Close()
 			_ = os.Remove(tmpName)
@@ -543,26 +635,51 @@ func (m *UserManager) SetupPythonVenv(ctx context.Context, username, homeDir str
 // RemoveUser stops assistant daemons, deletes the assistant macOS user & group, and optionally deletes HomeDir.
 func (m *UserManager) RemoveUser(ctx context.Context, opts UserOptions, deleteHome bool) error {
 	opts = resolveUserOpts(opts)
+	cleanUser, err := ValidateACLUsername(opts.Username)
+	if err != nil {
+		return err
+	}
+	cleanGroup, err := ValidateACLUsername(opts.Groupname)
+	if err != nil {
+		return err
+	}
+	var cleanRunDir string
+	if strings.TrimSpace(opts.RunDir) != "" {
+		cleanRunDir, err = validateRemoveDirTarget("run_dir", opts.RunDir, true)
+		if err != nil {
+			return err
+		}
+	}
+	var cleanHomeDir string
+	if deleteHome {
+		cleanHomeDir, err = validateRemoveDirTarget("home_dir", opts.HomeDir, false)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(cleanHomeDir, "/Users/") || cleanHomeDir == "/Users/"+opts.Owner || filepath.Dir(cleanHomeDir) != "/Users" {
+			return fmt.Errorf("refusing home_dir removal outside /Users/<user>: %s", cleanHomeDir)
+		}
+	}
 	if m.Run == nil {
 		_ = UninstallDaemon(paths.AssistantLabel) //nolint:contextcheck // launchctl helper manages its own bounded timeout
 	}
-	if _, _, _, ok := m.lookupUser(ctx, opts.Username); ok {
-		if out, err := m.runSudo(ctx, "dscl", ".", "-delete", "/Users/"+opts.Username); err != nil {
-			return fmt.Errorf("delete user %s: %w (%s)", opts.Username, err, strings.TrimSpace(string(out)))
+	if _, _, _, ok := m.lookupUser(ctx, cleanUser); ok {
+		if out, err := m.runSudo(ctx, "dscl", ".", "-delete", "/Users/"+cleanUser); err != nil {
+			return fmt.Errorf("delete user %s: %w (%s)", cleanUser, err, strings.TrimSpace(string(out)))
 		}
 	}
-	if _, _, ok := m.lookupGroup(ctx, opts.Groupname); ok {
+	if _, _, ok := m.lookupGroup(ctx, cleanGroup); ok {
 		if opts.Owner != "" && opts.Owner != "root" {
-			_, _ = m.runSudo(ctx, "dseditgroup", "-o", "edit", "-d", opts.Owner, "-t", "user", opts.Groupname)
+			_, _ = m.runSudo(ctx, "dseditgroup", "-o", "edit", "-d", opts.Owner, "-t", "user", cleanGroup)
 		}
-		_, _ = m.runSudo(ctx, "dseditgroup", "-o", "delete", opts.Groupname)
+		_, _ = m.runSudo(ctx, "dseditgroup", "-o", "delete", cleanGroup)
 	}
-	if opts.RunDir != "" {
-		_, _ = m.runSudo(ctx, "rm", "-rf", opts.RunDir)
+	if cleanRunDir != "" {
+		_, _ = m.runSudo(ctx, "rm", "-rf", cleanRunDir)
 	}
-	if deleteHome && opts.HomeDir != "" && strings.HasPrefix(opts.HomeDir, "/Users/") && opts.HomeDir != "/Users/"+opts.Owner {
-		if out, err := m.runSudo(ctx, "rm", "-rf", opts.HomeDir); err != nil {
-			return fmt.Errorf("remove %s: %w (%s)", opts.HomeDir, err, strings.TrimSpace(string(out)))
+	if deleteHome && cleanHomeDir != "" {
+		if out, err := m.runSudo(ctx, "rm", "-rf", cleanHomeDir); err != nil {
+			return fmt.Errorf("remove %s: %w (%s)", cleanHomeDir, err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil

@@ -183,56 +183,97 @@ func (m *MCPOAuthManager) resolveOAuthHostIPs(ctx context.Context, host string) 
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func (m *MCPOAuthManager) validateOAuthURL(ctx context.Context, rawURL string, allowLoopback bool) error {
+func oauthURLPort(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	if p := strings.TrimSpace(u.Port()); p != "" {
+		return p
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func allowedOAuthLoopbackPorts(srv MCPServerConfig) []string {
+	var ports []string
+	addPort := func(raw string) {
+		if p := oauthURLPort(raw); p != "" && isLoopbackURL(raw) && !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
+	addPort(srv.URL)
+	if srv.OAuth != nil {
+		addPort(srv.OAuth.AuthURL)
+		addPort(srv.OAuth.TokenURL)
+	}
+	return ports
+}
+
+func (m *MCPOAuthManager) checkOAuthIP(ip netip.Addr, rawURL string, allowLoopback bool, portAllowed func() bool) error {
+	if allowLoopback && ip.Unmap().IsLoopback() {
+		if !portAllowed() {
+			return fmt.Errorf("OAuth URL %q loopback port %s blocked (not pinned to MCP server port)", rawURL, oauthURLPort(rawURL))
+		}
+		return nil
+	}
+	if IsBlockedEgressAddr(ip) {
+		return fmt.Errorf("OAuth URL %q (%s) blocked: private/internal/mesh IP", rawURL, ip)
+	}
+	return nil
+}
+
+func (m *MCPOAuthManager) validateOAuthURL(ctx context.Context, rawURL string, allowLoopback bool, allowedPorts ...string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("invalid OAuth URL %q", rawURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	cleanHost := strings.Trim(strings.TrimSpace(u.Hostname()), "[]")
-	switch scheme {
-	case "https":
-	case "http":
-		if !allowLoopback || !isLoopbackHost(cleanHost) {
-			return fmt.Errorf("OAuth URL %q must use https://", rawURL)
-		}
-	default:
+	if scheme != "https" && (scheme != "http" || !allowLoopback || !isLoopbackHost(cleanHost)) {
 		return fmt.Errorf("OAuth URL %q must use https://", rawURL)
 	}
+	portAllowed := func() bool {
+		if m.allowLoopback {
+			return true
+		}
+		p := oauthURLPort(rawURL)
+		return p != "" && slices.Contains(allowedPorts, p)
+	}
 	if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
-		if allowLoopback && ip.Unmap().IsLoopback() {
-			return nil
-		}
-		if IsBlockedEgressAddr(ip) {
-			return fmt.Errorf("OAuth URL %q (%s) blocked: private/internal/mesh IP", rawURL, ip)
-		}
-		return nil
+		return m.checkOAuthIP(ip, rawURL, allowLoopback, portAllowed)
 	}
 	if isLoopbackHost(cleanHost) {
 		if !allowLoopback {
 			return fmt.Errorf("OAuth URL %q blocked: loopback host not allowed", rawURL)
 		}
+		if !portAllowed() {
+			return fmt.Errorf("OAuth URL %q loopback port %s blocked (not pinned to MCP server port)", rawURL, oauthURLPort(rawURL))
+		}
 		return nil
 	}
 	ips, lookupErr := m.resolveOAuthHostIPs(ctx, cleanHost)
-	if lookupErr != nil {
-		return fmt.Errorf("OAuth DNS lookup failed for %q: %w", cleanHost, lookupErr)
-	}
-	if len(ips) == 0 {
+	if lookupErr != nil || len(ips) == 0 {
+		if lookupErr != nil {
+			return fmt.Errorf("OAuth DNS lookup failed for %q: %w", cleanHost, lookupErr)
+		}
 		return fmt.Errorf("OAuth DNS lookup returned no IPs for %q", cleanHost)
 	}
 	for _, ip := range ips {
-		if allowLoopback && ip.Unmap().IsLoopback() {
-			continue
-		}
-		if IsBlockedEgressAddr(ip) {
-			return fmt.Errorf("OAuth URL %q resolved to blocked IP %s", rawURL, ip)
+		if err := m.checkOAuthIP(ip, rawURL, allowLoopback, portAllowed); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (m *MCPOAuthManager) dialOAuthTCP(allowLoopback bool) func(context.Context, string, string) (net.Conn, error) {
+func (m *MCPOAuthManager) dialOAuthTCP(allowLoopback bool, allowedPorts ...string) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -253,6 +294,9 @@ func (m *MCPOAuthManager) dialOAuthTCP(allowLoopback bool) func(context.Context,
 		}
 		for _, ip := range ips {
 			if allowLoopback && ip.Unmap().IsLoopback() {
+				if !m.allowLoopback && !slices.Contains(allowedPorts, port) {
+					return nil, fmt.Errorf("OAuth loopback dial to %s blocked (not pinned to MCP server port)", addr)
+				}
 				continue
 			}
 			if IsBlockedEgressAddr(ip) {
@@ -264,12 +308,12 @@ func (m *MCPOAuthManager) dialOAuthTCP(allowLoopback bool) func(context.Context,
 	}
 }
 
-func (m *MCPOAuthManager) oauthHTTPClient(allowLoopback bool) *http.Client {
+func (m *MCPOAuthManager) oauthHTTPClient(allowLoopback bool, allowedPorts ...string) *http.Client {
 	base := m.client()
 	cli := *base
 	if cli.Transport == nil {
 		cli.Transport = &http.Transport{
-			DialContext:           m.dialOAuthTCP(allowLoopback),
+			DialContext:           m.dialOAuthTCP(allowLoopback, allowedPorts...),
 			ForceAttemptHTTP2:     true,
 			ResponseHeaderTimeout: 15 * time.Second,
 			IdleConnTimeout:       15 * time.Second,
@@ -280,7 +324,7 @@ func (m *MCPOAuthManager) oauthHTTPClient(allowLoopback bool) *http.Client {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
-		if err := m.validateOAuthURL(req.Context(), req.URL.String(), allowLoopback); err != nil {
+		if err := m.validateOAuthURL(req.Context(), req.URL.String(), allowLoopback, allowedPorts...); err != nil {
 			return err
 		}
 		if prevRedirect != nil {
@@ -291,16 +335,16 @@ func (m *MCPOAuthManager) oauthHTTPClient(allowLoopback bool) *http.Client {
 	return &cli
 }
 
-func (m *MCPOAuthManager) oauthTokenHTTPClient(allowLoopback bool) *http.Client {
-	cli := m.oauthHTTPClient(allowLoopback)
+func (m *MCPOAuthManager) oauthTokenHTTPClient(allowLoopback bool, allowedPorts ...string) *http.Client {
+	cli := m.oauthHTTPClient(allowLoopback, allowedPorts...)
 	cli.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return errors.New("OAuth token endpoint redirects are not allowed")
 	}
 	return cli
 }
 
-func (m *MCPOAuthManager) fetchJSON(ctx context.Context, targetURL string, allowLoopback bool, dst any) error {
-	if err := m.validateOAuthURL(ctx, targetURL, allowLoopback); err != nil {
+func (m *MCPOAuthManager) fetchJSON(ctx context.Context, targetURL string, allowLoopback bool, dst any, allowedPorts ...string) error {
+	if err := m.validateOAuthURL(ctx, targetURL, allowLoopback, allowedPorts...); err != nil {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -308,7 +352,7 @@ func (m *MCPOAuthManager) fetchJSON(ctx context.Context, targetURL string, allow
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := m.oauthTokenHTTPClient(allowLoopback).Do(req)
+	resp, err := m.oauthTokenHTTPClient(allowLoopback, allowedPorts...).Do(req)
 	if err != nil {
 		return err
 	}
@@ -329,15 +373,21 @@ func (m *MCPOAuthManager) discoverEndpoints(ctx context.Context, serverURL strin
 		return "", "", fmt.Errorf("invalid MCP server URL %q for OAuth discovery", serverURL)
 	}
 	allowLoopback := m.allowLoopback || isLoopbackURL(serverURL)
+	var allowedPorts []string
+	if isLoopbackURL(serverURL) {
+		if p := oauthURLPort(serverURL); p != "" {
+			allowedPorts = []string{p}
+		}
+	}
 	origin := u.Scheme + "://" + u.Host
 	authServerBase := origin
 
 	var prm struct {
 		AuthorizationServers []string `json:"authorization_servers"`
 	}
-	if m.fetchJSON(ctx, origin+"/.well-known/oauth-protected-resource", allowLoopback, &prm) == nil && len(prm.AuthorizationServers) > 0 {
+	if m.fetchJSON(ctx, origin+"/.well-known/oauth-protected-resource", allowLoopback, &prm, allowedPorts...) == nil && len(prm.AuthorizationServers) > 0 {
 		if cand := strings.TrimRight(strings.TrimSpace(prm.AuthorizationServers[0]), "/"); cand != "" {
-			if vErr := m.validateOAuthURL(ctx, cand, allowLoopback); vErr != nil {
+			if vErr := m.validateOAuthURL(ctx, cand, allowLoopback, allowedPorts...); vErr != nil {
 				return "", "", fmt.Errorf("OAuth discovery rejected authorization_server %q: %w", cand, vErr)
 			}
 			authServerBase = cand
@@ -349,7 +399,7 @@ func (m *MCPOAuthManager) discoverEndpoints(ctx context.Context, serverURL strin
 		TokenEndpoint         string `json:"token_endpoint"`
 	}
 	metaURL := authServerBase + "/.well-known/oauth-authorization-server"
-	if dErr := m.fetchJSON(ctx, metaURL, allowLoopback, &meta); dErr != nil {
+	if dErr := m.fetchJSON(ctx, metaURL, allowLoopback, &meta, allowedPorts...); dErr != nil {
 		return "", "", fmt.Errorf("OAuth discovery failed at %s: %w", metaURL, dErr)
 	}
 	authURL = strings.TrimSpace(meta.AuthorizationEndpoint)
@@ -357,10 +407,10 @@ func (m *MCPOAuthManager) discoverEndpoints(ctx context.Context, serverURL strin
 	if authURL == "" || tokenURL == "" {
 		return "", "", fmt.Errorf("OAuth metadata at %s missing authorization_endpoint or token_endpoint", metaURL)
 	}
-	if err := m.validateOAuthURL(ctx, authURL, allowLoopback); err != nil {
+	if err := m.validateOAuthURL(ctx, authURL, allowLoopback, allowedPorts...); err != nil {
 		return "", "", fmt.Errorf("OAuth discovery rejected authorization_endpoint %q: %w", authURL, err)
 	}
-	if err := m.validateOAuthURL(ctx, tokenURL, allowLoopback); err != nil {
+	if err := m.validateOAuthURL(ctx, tokenURL, allowLoopback, allowedPorts...); err != nil {
 		return "", "", fmt.Errorf("OAuth discovery rejected token_endpoint %q: %w", tokenURL, err)
 	}
 	return authURL, tokenURL, nil
@@ -371,13 +421,14 @@ func (m *MCPOAuthManager) resolveEndpoints(ctx context.Context, srv MCPServerCon
 		return "", "", errors.New("oauth config is nil")
 	}
 	allowLoopback := m.allowLoopback || isLoopbackURL(srv.URL)
+	allowedPorts := allowedOAuthLoopbackPorts(srv)
 	authURL = strings.TrimSpace(srv.OAuth.AuthURL)
 	tokenURL = strings.TrimSpace(srv.OAuth.TokenURL)
 	if authURL != "" && tokenURL != "" {
-		if err := m.validateOAuthURL(ctx, authURL, allowLoopback); err != nil {
+		if err := m.validateOAuthURL(ctx, authURL, allowLoopback, allowedPorts...); err != nil {
 			return "", "", err
 		}
-		if err := m.validateOAuthURL(ctx, tokenURL, allowLoopback); err != nil {
+		if err := m.validateOAuthURL(ctx, tokenURL, allowLoopback, allowedPorts...); err != nil {
 			return "", "", err
 		}
 		return authURL, tokenURL, nil
@@ -385,10 +436,10 @@ func (m *MCPOAuthManager) resolveEndpoints(ctx context.Context, srv MCPServerCon
 	if isGoogleMCPOAuth(srv) {
 		resolvedAuth := cmp.Or(authURL, GoogleOAuthAuthURL)
 		resolvedTok := cmp.Or(tokenURL, GoogleOAuthTokenURL)
-		if err := m.validateOAuthURL(ctx, resolvedAuth, allowLoopback); err != nil {
+		if err := m.validateOAuthURL(ctx, resolvedAuth, allowLoopback, allowedPorts...); err != nil {
 			return "", "", err
 		}
-		if err := m.validateOAuthURL(ctx, resolvedTok, allowLoopback); err != nil {
+		if err := m.validateOAuthURL(ctx, resolvedTok, allowLoopback, allowedPorts...); err != nil {
 			return "", "", err
 		}
 		return resolvedAuth, resolvedTok, nil
@@ -399,10 +450,10 @@ func (m *MCPOAuthManager) resolveEndpoints(ctx context.Context, srv MCPServerCon
 	}
 	resolvedAuth := cmp.Or(authURL, dAuth)
 	resolvedTok := cmp.Or(tokenURL, dTok)
-	if err := m.validateOAuthURL(ctx, resolvedAuth, allowLoopback); err != nil {
+	if err := m.validateOAuthURL(ctx, resolvedAuth, allowLoopback, allowedPorts...); err != nil {
 		return "", "", err
 	}
-	if err := m.validateOAuthURL(ctx, resolvedTok, allowLoopback); err != nil {
+	if err := m.validateOAuthURL(ctx, resolvedTok, allowLoopback, allowedPorts...); err != nil {
 		return "", "", err
 	}
 	return resolvedAuth, resolvedTok, nil
@@ -624,8 +675,8 @@ type oauthTokenResponse struct {
 	ErrorDesc    string `json:"error_description"`
 }
 
-func (m *MCPOAuthManager) postTokenForm(ctx context.Context, tokenURL string, allowLoopback bool, form url.Values, secrets []string) (oauthTokenResponse, error) {
-	if err := m.validateOAuthURL(ctx, tokenURL, allowLoopback); err != nil {
+func (m *MCPOAuthManager) postTokenForm(ctx context.Context, tokenURL string, allowLoopback bool, form url.Values, secrets []string, allowedPorts ...string) (oauthTokenResponse, error) {
+	if err := m.validateOAuthURL(ctx, tokenURL, allowLoopback, allowedPorts...); err != nil {
 		return oauthTokenResponse{}, errors.New(scrubAllSecrets(err.Error(), secrets))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
@@ -634,7 +685,7 @@ func (m *MCPOAuthManager) postTokenForm(ctx context.Context, tokenURL string, al
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := m.oauthTokenHTTPClient(allowLoopback).Do(req)
+	resp, err := m.oauthTokenHTTPClient(allowLoopback, allowedPorts...).Do(req)
 	if err != nil {
 		return oauthTokenResponse{}, errors.New(scrubAllSecrets(err.Error(), secrets))
 	}
@@ -683,7 +734,7 @@ func (m *MCPOAuthManager) ExchangeCode(ctx context.Context, srv MCPServerConfig,
 		form.Set("client_secret", clientSecret)
 	}
 	allowLoopback := m.allowLoopback || isLoopbackURL(srv.URL)
-	tr, err := m.postTokenForm(ctx, pending.TokenURL, allowLoopback, form, secrets)
+	tr, err := m.postTokenForm(ctx, pending.TokenURL, allowLoopback, form, secrets, allowedOAuthLoopbackPorts(srv)...)
 	if err != nil {
 		return MCPOAuthToken{}, err
 	}
@@ -790,7 +841,7 @@ func (m *MCPOAuthManager) GetAccessToken(ctx context.Context, srv MCPServerConfi
 		form.Set("client_secret", clientSecret)
 	}
 	allowLoopback := m.allowLoopback || isLoopbackURL(srv.URL)
-	tr, err := m.postTokenForm(ctx, tokenURL, allowLoopback, form, secrets)
+	tr, err := m.postTokenForm(ctx, tokenURL, allowLoopback, form, secrets, allowedOAuthLoopbackPorts(srv)...)
 	if err != nil {
 		return "", secrets, err
 	}
@@ -816,19 +867,30 @@ func (m *MCPOAuthManager) GetAccessToken(ctx context.Context, srv MCPServerConfi
 // Revoke removes stored OAuth tokens and any pending authorization states for serverName.
 func (m *MCPOAuthManager) Revoke(serverName string) error {
 	clean := strings.ToLower(strings.TrimSpace(serverName))
+	lock := m.lockServer(clean)
+	lock.Lock()
+	defer lock.Unlock()
+
 	m.mu.Lock()
 	for st, p := range m.pending {
 		if p.ServerName == clean {
 			delete(m.pending, st)
 		}
 	}
-	delete(m.serverLocks, clean)
 	st := m.store
 	m.mu.Unlock()
-	if st == nil {
-		return nil
+
+	var err error
+	if st != nil {
+		err = st.DeleteMCPOAuthToken(clean)
 	}
-	return st.DeleteMCPOAuthToken(clean)
+
+	m.mu.Lock()
+	if m.serverLocks[clean] == lock {
+		delete(m.serverLocks, clean)
+	}
+	m.mu.Unlock()
+	return err
 }
 
 // TokenStatus returns non-secret authorization metadata for serverName.

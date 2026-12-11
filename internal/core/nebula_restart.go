@@ -3,10 +3,13 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -58,13 +61,30 @@ type NebulaHealthStatus struct {
 	Watchdog       *NebulaWatchdogState  `json:"watchdog,omitempty"`
 }
 
+const maxRestartJSONBytes = 64 * 1024
+
 func readJSONFile[T any](path string) (*T, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRestartJSONBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRestartJSONBytes {
+		return nil, fmt.Errorf("%s exceeds %d byte size cap", path, maxRestartJSONBytes)
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return nil, nil

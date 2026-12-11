@@ -63,7 +63,40 @@ func (f *Fetcher) client() *http.Client {
 	if f.Client != nil {
 		return f.Client
 	}
-	return &http.Client{Timeout: 5 * time.Minute}
+	return &http.Client{
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if err := f.checkURL(req.URL.String()); err != nil {
+				return err
+			}
+			if len(via) > 0 && !f.isTrustedRedirectHost(via[0].URL, req.URL) {
+				return fmt.Errorf("release redirect to untrusted host %q blocked", req.URL.Hostname())
+			}
+			return nil
+		},
+	}
+}
+
+func (f *Fetcher) isTrustedRedirectHost(orig, target *url.URL) bool {
+	if orig == nil || target == nil {
+		return false
+	}
+	origHost := strings.ToLower(strings.TrimSpace(orig.Hostname()))
+	targetHost := strings.ToLower(strings.TrimSpace(target.Hostname()))
+	if origHost == "" || targetHost == "" {
+		return false
+	}
+	if targetHost == origHost {
+		return true
+	}
+	isGitHubOrigin := origHost == "github.com" || origHost == "api.github.com" || strings.HasSuffix(origHost, ".github.com") || strings.HasSuffix(origHost, ".githubusercontent.com")
+	if isGitHubOrigin && (targetHost == "github.com" || strings.HasSuffix(targetHost, ".githubusercontent.com")) {
+		return true
+	}
+	return false
 }
 
 func (f *Fetcher) checkURL(raw string) error {
@@ -190,12 +223,18 @@ func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
 // DownloadArtifact streams rawURL into dst (created 0755 in dst's directory) and verifies want's size and SHA-256.
 // dst is replaced atomically only after verification succeeds.
 func (f *Fetcher) DownloadArtifact(ctx context.Context, rawURL string, want Artifact, dst string) error {
+	if want.Size <= 0 || want.Size > MaxArtifactBytes {
+		return fmt.Errorf("artifact %s has invalid size %d", want.File, want.Size)
+	}
 	resp, err := f.get(ctx, rawURL, "application/octet-stream")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return WriteVerified(resp.Body, want, dst)
+	if resp.ContentLength > MaxArtifactBytes {
+		return fmt.Errorf("artifact %s response size %d exceeds max %d", want.File, resp.ContentLength, MaxArtifactBytes)
+	}
+	return WriteVerified(io.LimitReader(resp.Body, MaxArtifactBytes+1), want, dst)
 }
 
 // WriteVerified copies r into dst atomically after checking want's size and SHA-256.

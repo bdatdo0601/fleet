@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/system"
 )
 
 func hostRequestPathAccessToolSpec() ToolSpec {
@@ -30,26 +31,41 @@ func isDeniedACLRequestPath(stateRoot, rawPath string) bool {
 		return true
 	}
 	if after, ok := strings.CutPrefix(trimmed, "~/"); ok {
-		rest := after
+		rest := filepath.ToSlash(filepath.Clean(after))
+		restCmp := strings.ToLower(rest)
 		for _, prefix := range []string{
 			".fleet", ".fleet-cache", ".ssh", ".gnupg", ".aws", ".kube",
 			".netrc", ".git-credentials", ".npmrc", ".pypirc", ".docker",
 			".config/gh", "Library/Keychains", "Library/Cookies",
 			"Library/Application Support/1Password", "Library/Group Containers",
 		} {
-			if rest == prefix || strings.HasPrefix(rest, prefix+"/") {
+			pCmp := strings.ToLower(prefix)
+			// Match equal, descendant, AND ancestor (e.g. ~/Library or ~/.config), case-insensitively.
+			if restCmp == pCmp || strings.HasPrefix(restCmp, pCmp+"/") || strings.HasPrefix(pCmp, restCmp+"/") {
 				return true
 			}
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	home, _ := os.UserHomeDir()
+	if home != "" {
 		cleanHome, resolvedHome := canonicalizeHostPath(home)
 		cleanTarget, resolvedTarget := canonicalizeHostPath(ResolveVaultRoot(trimmed, ""))
 		if cleanTarget == cleanHome || (resolvedHome != "" && resolvedTarget == resolvedHome) {
 			return true
 		}
 	}
-	return isDeniedHostPath(ResolveVaultRoot(trimmed, ""), hostDeniedPaths(stateRoot))
+	if _, err := system.ValidateACLPath(stateRoot, home, trimmed); err != nil {
+		return true
+	}
+	candClean, candResolved := canonicalizeHostPath(ResolveVaultRoot(trimmed, ""))
+	for _, d := range hostDeniedPaths(stateRoot) {
+		dClean, dResolved := canonicalizeHostPath(d)
+		if isPathEqualOrUnder(candClean, dClean) || isPathEqualOrUnder(candResolved, dResolved) ||
+			isPathEqualOrUnder(dClean, candClean) || isPathEqualOrUnder(dResolved, candResolved) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) execHostRequestPathAccessTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

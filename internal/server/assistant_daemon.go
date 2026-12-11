@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,11 +47,17 @@ type AssistantDaemonOpts struct {
 	Quiet          bool
 }
 
+const headerAssistantSocketToken = "X-Fleet-Assistant-Token"
+
 // NewAssistantDaemonHandler mounts assistant, personal, style, and internal owner-bridge routes
-// directly over an *assistant.Engine for the isolated assistant daemon and integration tests.
-func NewAssistantDaemonHandler(eng *assistant.Engine, quiet bool) http.Handler {
+// directly over an *assistant.Engine, optionally enforcing X-Fleet-Assistant-Token when provided.
+func NewAssistantDaemonHandler(eng *assistant.Engine, quiet bool, socketTokens ...string) http.Handler {
+	var socketToken string
+	if len(socketTokens) > 0 {
+		socketToken = socketTokens[0]
+	}
 	mux := http.NewServeMux()
-	route := makeAssistantDaemonRoute(quiet)
+	route := makeAssistantDaemonRoute(quiet, socketToken)
 
 	registerAssistantRoutes(mux, eng, route)
 	registerPersonalRoutes(mux, eng, route)
@@ -59,10 +66,19 @@ func NewAssistantDaemonHandler(eng *assistant.Engine, quiet bool) http.Handler {
 	return mux
 }
 
-func makeAssistantDaemonRoute(quiet bool) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+func makeAssistantDaemonRoute(quiet bool, socketToken string) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+	expectedTok := strings.TrimSpace(socketToken)
+	tokenConfigured := expectedTok != ""
 	return func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			caller := callerFromProxyHeaders(r)
+			if tokenConfigured {
+				gotTok := strings.TrimSpace(r.Header.Get(headerAssistantSocketToken))
+				if len(gotTok) != len(expectedTok) || subtle.ConstantTimeCompare([]byte(gotTok), []byte(expectedTok)) != 1 {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized assistant socket client", "status": http.StatusUnauthorized})
+					return
+				}
+			}
+			caller := callerFromProxyHeaders(r, tokenConfigured)
 			if adminOnly && !core.IsAdmin(caller) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin required", "status": http.StatusForbidden})
 				return
@@ -74,7 +90,7 @@ func makeAssistantDaemonRoute(quiet bool) func(bool, func(http.ResponseWriter, *
 	}
 }
 
-func callerFromProxyHeaders(r *http.Request) *registry.Device {
+func callerFromProxyHeaders(r *http.Request, tokenConfigured bool) *registry.Device {
 	name := strings.TrimSpace(r.Header.Get(headerCallerName))
 	group := strings.TrimSpace(r.Header.Get(headerCallerGroup))
 	kind := strings.TrimSpace(r.Header.Get(headerCallerKind))
@@ -91,7 +107,14 @@ func callerFromProxyHeaders(r *http.Request) *registry.Device {
 		}
 	}
 	if name == "" && group == "" && kind == "" && profile == "" {
-		// Direct trusted socket connections without forwarded caller identity act as local admin.
+		if tokenConfigured {
+			return &registry.Device{
+				Name:    "anonymous",
+				Profile: "personal",
+				Tags:    tags,
+			}
+		}
+		// Unauthenticated test fixtures without a configured socket token act as local admin.
 		return &registry.Device{
 			Name:    "local",
 			Kind:    "lighthouse",
@@ -577,7 +600,7 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 	}
 
 	srv := &http.Server{
-		Handler:           NewAssistantDaemonHandler(eng, opts.Quiet), //nolint:contextcheck // HTTP handlers derive request contexts from incoming *http.Request
+		Handler:           NewAssistantDaemonHandler(eng, opts.Quiet, tok), //nolint:contextcheck // HTTP handlers derive request contexts from incoming *http.Request
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

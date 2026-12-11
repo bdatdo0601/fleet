@@ -1334,3 +1334,95 @@ func TestMCPStateless20260728ServerDiscoverAndLegacyFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPOAuthLoopbackPortPinningAndRevokeSync(t *testing.T) {
+	t.Parallel()
+	mgr := NewMCPOAuthManager(nil, nil)
+	// When m.allowLoopback is false, loopback OAuth URLs must pin strictly to allowedPorts.
+	if err := mgr.validateOAuthURL(t.Context(), "http://127.0.0.1:8080/token", true, "8080"); err != nil {
+		t.Fatalf("expected pinned loopback port 8080 to succeed, got %v", err)
+	}
+	if err := mgr.validateOAuthURL(t.Context(), "http://127.0.0.1:9999/token", true, "8080"); err == nil {
+		t.Fatalf("expected unpinned loopback port 9999 to be rejected")
+	}
+	if err := mgr.validateOAuthURL(t.Context(), "http://localhost:9999/token", true, "8080"); err == nil {
+		t.Fatalf("expected unpinned localhost loopback port 9999 to be rejected")
+	}
+
+	// Concurrent GetAccessToken + Revoke on the same server stays race-free and serialized per server.
+	var refreshCalls atomic.Int32
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "tok-refreshed",
+			"refresh_token": "ref-new",
+			"expires_in":    3600,
+		})
+	}))
+	defer oauthSrv.Close()
+
+	mgrRace := NewMCPOAuthManager(nil, nil)
+	mgrRace.allowLoopback = true
+	storeRace := newMemMCPOAuthStore()
+	mgrRace.store = storeRace
+	srvCfg := MCPServerConfig{
+		Name:      "syncsrv",
+		Transport: "http",
+		URL:       oauthSrv.URL + "/mcp",
+		Enabled:   true,
+		OAuth: &MCPOAuthConfig{
+			Enabled:     true,
+			ClientID:    "cid",
+			TokenURL:    oauthSrv.URL + "/token",
+			RedirectURI: oauthSrv.URL + "/cb",
+		},
+	}
+	_ = storeRace.UpsertMCPOAuthToken(MCPOAuthToken{
+		ServerName:   "syncsrv",
+		AccessToken:  "tok-old",
+		RefreshToken: "ref-old",
+		ExpiresAt:    time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+	})
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			_, _, _ = mgrRace.GetAccessToken(t.Context(), srvCfg, nil, true)
+		})
+		wg.Go(func() {
+			_ = mgrRace.Revoke("syncsrv")
+		})
+	}
+	wg.Wait()
+}
+
+type memMCPOAuthStore struct {
+	mu     sync.Mutex
+	tokens map[string]MCPOAuthToken
+}
+
+func newMemMCPOAuthStore() *memMCPOAuthStore {
+	return &memMCPOAuthStore{tokens: make(map[string]MCPOAuthToken)}
+}
+
+func (s *memMCPOAuthStore) GetMCPOAuthToken(serverName string) (MCPOAuthToken, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tok, ok := s.tokens[serverName]
+	return tok, ok, nil
+}
+
+func (s *memMCPOAuthStore) UpsertMCPOAuthToken(tok MCPOAuthToken) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokens[tok.ServerName] = tok
+	return nil
+}
+
+func (s *memMCPOAuthStore) DeleteMCPOAuthToken(serverName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tokens, serverName)
+	return nil
+}

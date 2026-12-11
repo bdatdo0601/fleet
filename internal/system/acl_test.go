@@ -37,10 +37,40 @@ func TestValidateACLPathBlocksSecretsAndBroadRoots(t *testing.T) {
 		filepath.Join(home, ".ssh"),
 		"~/.ssh",
 		filepath.Join(home, "Library", "Keychains"),
+		filepath.Join(home, "Library"),
+		"~/Library",
+		"~/.config",
 		"/Library/Keychains",
+		"/Library/Preferences",
+		"/usr/local",
+		"/bin/sh",
+		"/sbin/mount",
+		"/private/etc/passwd",
+		"/private/var/db",
+		"/var/log",
+		"/var/tmp",
 	} {
 		if _, err := ValidateACLPath(stateRoot, home, bad); err == nil {
 			t.Fatalf("expected ValidateACLPath(%q) to fail", bad)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		for _, badCase := range []string{
+			filepath.Join(home, "library", "keychains"),
+			"~/LIBRARY",
+			"~/.CONFIG",
+			"/LIBRARY/Preferences",
+			"/UsR/bin",
+			"/VaR/log",
+		} {
+			if _, err := ValidateACLPath(stateRoot, home, badCase); err == nil {
+				t.Fatalf("expected case-insensitive ValidateACLPath(%q) to fail on darwin", badCase)
+			}
+		}
+	}
+	for _, badUser := range []string{"", "bad user", "user:allow", "../etc", "user\nroot"} {
+		if _, err := ACLSpecString(badUser, ACLModeReadOnly); err == nil {
+			t.Fatalf("expected ACLSpecString(%q) to fail", badUser)
 		}
 	}
 
@@ -84,18 +114,21 @@ func TestACLManagerGrantInspectRevoke(t *testing.T) {
 	if resolvedVault == "" {
 		t.Fatal("expected resolved vault path")
 	}
-	var sawChmodRW, sawSearchHome bool
+	var sawChmodRW, sawSearchHome, sawLsDashDash bool
 	for _, c := range calls {
 		joined := strings.Join(c, " ")
-		if strings.Contains(joined, "chmod -R +a user:fleet-assistant allow read,write,append") {
+		if strings.Contains(joined, "chmod -R -P -- +a user:fleet-assistant allow read,write,append") {
 			sawChmodRW = true
 		}
-		if strings.Contains(joined, "chmod +a user:fleet-assistant allow search") && strings.Contains(joined, "owner") {
+		if strings.Contains(joined, "chmod -h -- +a user:fleet-assistant allow search") && strings.Contains(joined, "owner") {
 			sawSearchHome = true
 		}
+		if strings.HasPrefix(joined, "ls -led -- ") {
+			sawLsDashDash = true
+		}
 	}
-	if !sawChmodRW || !sawSearchHome {
-		t.Fatalf("expected recursive rw ACL + non-listing owner home search ACL, got calls: %+v", calls)
+	if !sawChmodRW || !sawSearchHome || !sawLsDashDash {
+		t.Fatalf("expected recursive rw ACL + non-listing owner home search ACL + ls --, got calls: %+v", calls)
 	}
 }
 

@@ -10,14 +10,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
 const sandboxOutputCapBytes = 16 * 1024
@@ -31,6 +36,8 @@ type LocalExecOpts struct {
 	Ephemeral    bool
 	StateRoot    string
 	FleetRPCSock string
+	BridgePort   int
+	ProxyPort    int
 }
 
 // SandboxRawResult holds exit code and capped stdout/stderr from local execution.
@@ -161,29 +168,65 @@ func BuildLocalCodeSeatbeltProfile(opts LocalExecOpts) string {
 	b.WriteString("(version 1)\n(allow default)\n")
 
 	if opts.Ephemeral {
-		b.WriteString("(deny file-write* (with no-report))\n")
-		b.WriteString("(allow file-write*\n")
-		b.WriteString("  (literal \"/dev/null\")\n")
-		b.WriteString("  (literal \"/dev/zero\")\n")
-		b.WriteString("  (literal \"/dev/dtracehelper\")\n")
-		b.WriteString("  (regex #\"^/dev/tty\")\n")
-		b.WriteString("  (regex #\"^/dev/fd/\")\n")
-		var writeDirs []string
-		for _, base := range []string{opts.WorkDir, "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"} {
-			writeDirs = appendResolvedPathVariants(writeDirs, base)
-		}
-		for _, d := range writeDirs {
-			fmt.Fprintf(&b, "  (subpath %s)\n", sbQuote(d))
-		}
-		b.WriteString(")\n")
+		appendLocalCodeEphemeralWriteRules(&b, opts.WorkDir)
 	}
+	appendLocalCodeNetworkRules(&b, opts)
+	appendLocalCodeSecretShield(&b, opts)
 
+	return b.String()
+}
+
+func appendLocalCodeEphemeralWriteRules(b *strings.Builder, workDir string) {
+	b.WriteString("(deny file-write* (with no-report))\n")
+	b.WriteString("(allow file-write*\n")
+	b.WriteString("  (literal \"/dev/null\")\n")
+	b.WriteString("  (literal \"/dev/zero\")\n")
+	b.WriteString("  (literal \"/dev/dtracehelper\")\n")
+	b.WriteString("  (regex #\"^/dev/tty\")\n")
+	b.WriteString("  (regex #\"^/dev/fd/\")\n")
+	var writeDirs []string
+	for _, base := range []string{workDir, "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"} {
+		writeDirs = appendResolvedPathVariants(writeDirs, base)
+	}
+	for _, d := range writeDirs {
+		fmt.Fprintf(b, "  (subpath %s)\n", sbQuote(d))
+	}
+	b.WriteString(")\n")
+}
+
+func appendLocalCodeNetworkRules(b *strings.Builder, opts LocalExecOpts) {
+	allowLocalhostTCPPort := func(port int) {
+		if port > 0 && port <= 65535 {
+			fmt.Fprintf(b, "(allow network-outbound (remote tcp %s))\n", sbQuote("localhost:"+strconv.Itoa(port)))
+		}
+	}
 	if opts.Offline {
 		b.WriteString("(deny network-outbound (with no-report))\n")
-		b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+		allowLocalhostTCPPort(opts.BridgePort)
+	} else if opts.ProxyPort > 0 && opts.ProxyPort <= 65535 {
+		b.WriteString("(deny network-outbound (with no-report))\n")
+		allowLocalhostTCPPort(opts.ProxyPort)
+		allowLocalhostTCPPort(opts.BridgePort)
 	}
 
-	// Secret Shield: always prevent scripts from reading or mutating sensitive state/tokens/sockets.
+	var sockPaths []string
+	if sock := strings.TrimSpace(opts.FleetRPCSock); sock != "" {
+		sockPaths = appendResolvedPathVariants(sockPaths, sock)
+		sockPaths = appendResolvedPathVariants(sockPaths, filepath.Join(filepath.Dir(sock), "assistant.sock"))
+	}
+	if runDir := strings.TrimSpace(paths.AssistantRunDir()); runDir != "" {
+		sockPaths = appendResolvedPathVariants(sockPaths, paths.AssistantSocketPath(runDir))
+		sockPaths = appendResolvedPathVariants(sockPaths, paths.FleetRPCSocketPath(runDir))
+	}
+	for _, p := range sockPaths {
+		fmt.Fprintf(b, "(deny network-outbound (with no-report) (remote unix-socket (path-literal %s)))\n", sbQuote(p))
+	}
+	b.WriteString("(deny network-outbound (with no-report) (remote unix-socket (regex #\"/assistant\\.sock$\")))\n")
+	b.WriteString("(deny network-outbound (with no-report) (remote unix-socket (regex #\"/fleet-rpc\\.sock$\")))\n")
+}
+
+func appendLocalCodeSecretShield(b *strings.Builder, opts LocalExecOpts) {
+	// Secret Shield: always prevent scripts from reading or mutating sensitive state/tokens/sockets/ssh keys.
 	var deniedLiterals []string
 	if strings.TrimSpace(opts.StateRoot) != "" {
 		secretNames := []string{
@@ -191,29 +234,45 @@ func BuildLocalCodeSeatbeltProfile(opts LocalExecOpts) string {
 			"assistant.db",
 			"assistant.db-wal",
 			"assistant.db-shm",
+			"assistant.db-journal",
 			"assistant.json",
+			"slacker.json",
 			"op-service-account.token",
 			"admin.token",
 			"edge.token",
 			"assistant-approval.key",
 			"assistant-rpc.token",
+			"ca.key",
+			"fleet.db",
+			"fleet.db-wal",
+			"fleet.db-shm",
+			"fleet.db-journal",
 		}
 		for _, name := range secretNames {
 			deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(opts.StateRoot, name))
 		}
 	}
-	if strings.TrimSpace(opts.FleetRPCSock) != "" {
-		deniedLiterals = appendResolvedPathVariants(deniedLiterals, opts.FleetRPCSock)
+	if sock := strings.TrimSpace(opts.FleetRPCSock); sock != "" {
+		deniedLiterals = appendResolvedPathVariants(deniedLiterals, sock)
+		deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(filepath.Dir(sock), "assistant.sock"))
+	}
+	var deniedSubpaths []string
+	for _, home := range []string{paths.HomeForUser(""), func() string { h, _ := os.UserHomeDir(); return h }()} {
+		if h := strings.TrimSpace(home); h != "" && h != "/" {
+			deniedSubpaths = appendResolvedPathVariants(deniedSubpaths, filepath.Join(h, ".ssh"))
+		}
 	}
 	b.WriteString("(deny file-read* file-write* (with no-report)\n")
 	for _, p := range deniedLiterals {
-		fmt.Fprintf(&b, "  (literal %s)\n", sbQuote(p))
+		fmt.Fprintf(b, "  (literal %s)\n", sbQuote(p))
 	}
-	b.WriteString("  (regex #\"/fleet-rpc\\.sock$\")\n")
-	b.WriteString("  (regex #\"/\\.fleet(-assistant)?/(op-service-account\\.token|admin\\.token|edge\\.token|assistant-approval\\.key|assistant-rpc\\.token|rpc\\.token|assistant\\.db(-wal|-shm)?|assistant\\.json)$\")\n")
+	for _, d := range deniedSubpaths {
+		fmt.Fprintf(b, "  (subpath %s)\n", sbQuote(d))
+	}
+	b.WriteString("  (regex #\"/(assistant|fleet-rpc)\\.sock$\")\n")
+	b.WriteString("  (regex #\"/\\.ssh(/|$)\")\n")
+	b.WriteString("  (regex #\"/\\.fleet(-assistant)?/(op-service-account\\.token|admin\\.token|edge\\.token|assistant-approval\\.key|assistant-rpc\\.token|rpc\\.token|slacker\\.json|ca\\.key|fleet\\.db(-wal|-shm|-journal)?|assistant\\.db(-wal|-shm|-journal)?|assistant\\.json)$\")\n")
 	b.WriteString(")\n")
-
-	return b.String()
 }
 
 var strippedSubprocessEnvKeys = map[string]bool{
@@ -299,6 +358,14 @@ func (r *LocalSeatbeltRunner) ExecLocal(ctx context.Context, opts LocalExecOpts)
 		cmd.Dir = opts.WorkDir
 	}
 	cmd.Env = buildLocalExecEnv(opts)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdout := &cappedBuffer{limit: sandboxOutputCapBytes}
 	stderr := &cappedBuffer{limit: sandboxOutputCapBytes}
@@ -814,7 +881,7 @@ func (m *SandboxManager) ExecWithBridge(ctx context.Context, cfg SandboxConfig, 
 
 func prepareLocalExecEnv(ctx context.Context, workDir string, req SandboxExecRequest, onReady SandboxBridgeReadyFunc) (envVars []string, proxy *EgressProxy, cleanup func(), err error) {
 	envVars = append(envVars, req.ExtraEnv...)
-	if req.Internet && !req.Offline && len(req.AllowedHosts) > 0 {
+	if !req.Offline {
 		proxy, err = StartEgressProxy("127.0.0.1:0", req.AllowedHosts, nil)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("start sandbox egress proxy: %w", err)
@@ -838,6 +905,27 @@ func prepareLocalExecEnv(ctx context.Context, workDir string, req SandboxExecReq
 		cleanup = bridgeCleanup
 	}
 	return envVars, proxy, cleanup, nil
+}
+
+func extractLoopbackPortFromEnv(env []string, key string) int {
+	prefix := key + "="
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(strings.TrimPrefix(kv, prefix)))
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			continue
+		}
+		if port, err := strconv.Atoi(u.Port()); err == nil && port > 0 && port <= 65535 {
+			return port
+		}
+	}
+	return 0
 }
 
 func (m *SandboxManager) runLocalCommand(
@@ -869,6 +957,10 @@ func (m *SandboxManager) runLocalCommand(
 		defer cancel()
 	}
 
+	var proxyPort int
+	if proxy != nil {
+		proxyPort = proxy.Port()
+	}
 	raw, execErr := runner.ExecLocal(runCtx, LocalExecOpts{
 		WorkDir:      execWorkdir,
 		Command:      cmdArgs,
@@ -877,6 +969,8 @@ func (m *SandboxManager) runLocalCommand(
 		Ephemeral:    req.Ephemeral,
 		StateRoot:    stateRoot,
 		FleetRPCSock: fleetRPCSock,
+		BridgePort:   extractLoopbackPortFromEnv(envVars, "FLEET_TOOL_BRIDGE_URL"),
+		ProxyPort:    proxyPort,
 	})
 	if execErr != nil {
 		return SandboxExecResult{}, execErr

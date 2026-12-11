@@ -28,6 +28,7 @@ type OwnerCapabilities struct {
 	MemoryWrite   bool `json:"memory_write"`
 	OPResolve     bool `json:"op_resolve"`
 	OwnerHostExec bool `json:"owner_host_exec"`
+	OwnerHostACL  bool `json:"owner_host_acl"`
 }
 
 // DefaultOwnerCapabilities enables standard Fleet capabilities while keeping rare owner_host_exec off by default.
@@ -39,6 +40,7 @@ func DefaultOwnerCapabilities() OwnerCapabilities {
 		MemoryWrite:   true,
 		OPResolve:     true,
 		OwnerHostExec: false,
+		OwnerHostACL:  true,
 	}
 }
 
@@ -238,9 +240,14 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 	switch {
 	case strings.HasPrefix(evType, "infra."),
 		strings.HasPrefix(evType, "usage."),
-		strings.HasPrefix(evType, "memory."),
-		evType == "mcp.oauth":
+		strings.HasPrefix(evType, "memory."):
 		return true, "default:internal"
+	case evType == "mcp.oauth":
+		src := strings.ToLower(strings.TrimSpace(ev.Source))
+		if src == "assistant" || src == "fleet" {
+			return true, "default:internal"
+		}
+		return false, "default:untrusted_internal_spoof"
 	case evType == "agent.watch", evType == "agent.handoff", evType == "agent.transition":
 		if v, ok := ev.Payload["origin_trusted"].(bool); ok {
 			if v {

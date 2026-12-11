@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,5 +254,35 @@ func TestFetchLatestRejectsUnsignedAndNonHTTPS(t *testing.T) {
 	strict := &Fetcher{APIBase: srv.URL, Repo: "o/r", Anchor: anchor}
 	if _, err := strict.FetchLatest(context.Background()); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected http URL refusal, got %v", err)
+	}
+}
+
+func TestFetcherRedirectsAndMaxArtifactSizeGuards(t *testing.T) {
+	f := &Fetcher{Repo: "o/r"}
+	ghOrig, _ := url.Parse("https://github.com/o/r/releases/download/v1/fleet")
+	ghCDN, _ := url.Parse("https://objects.githubusercontent.com/github-production-release-asset/123")
+	evilTarget, _ := url.Parse("https://evil.example.com/fleet")
+	sameHost, _ := url.Parse("https://github.com/other/path")
+	if !f.isTrustedRedirectHost(ghOrig, ghCDN) || !f.isTrustedRedirectHost(ghOrig, sameHost) {
+		t.Fatal("expected github CDN and same-host redirects to be trusted")
+	}
+	if f.isTrustedRedirectHost(ghOrig, evilTarget) {
+		t.Fatal("expected third-party redirect host to be rejected")
+	}
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/asset", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	httpFetcher := &Fetcher{Repo: "o/r", AllowHTTP: true}
+	dst := filepath.Join(t.TempDir(), "asset")
+	art := Artifact{File: "asset", SHA256: strings.Repeat("a", 64), Size: 4}
+	if err := httpFetcher.DownloadArtifact(context.Background(), redirSrv.URL+"/asset", art, dst); err == nil || !strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("expected untrusted redirect host rejection, got %v", err)
+	}
+	oversized := Artifact{File: "big", SHA256: strings.Repeat("b", 64), Size: MaxArtifactBytes + 1}
+	if err := httpFetcher.DownloadArtifact(context.Background(), redirSrv.URL+"/big", oversized, dst); err == nil || !strings.Contains(err.Error(), "invalid size") {
+		t.Fatalf("expected MaxArtifactBytes rejection, got %v", err)
 	}
 }

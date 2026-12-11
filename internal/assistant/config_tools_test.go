@@ -183,7 +183,10 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		`{"discord":{"guild_id":"123456"}}`,
 		`{"transcribe":{"command":"sh -c id"}}`,
 		`{"events":{"inbox":{}}}`,
+		`{"Events":{"Inbox":{}}}`,
+		`{"DISCORD":{"Auto_Approve":true}}`,
 		`{"sandbox":{"image":"evil:latest"}}`,
+		`{"Sandbox":{"Image":"evil:latest"}}`,
 		`{"unknown_setting":true}`,
 	} {
 		if _, err := eng.executeTool(t.Context(), ToolCall{

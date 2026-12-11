@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -180,11 +182,21 @@ func (e *Engine) runInboxPoller(ctx context.Context) {
 			return
 		}
 		if err != nil {
-			e.setInboxState(func(st *InboxStatus) {
-				st.Connected = false
-				st.LastError = truncateText(err.Error(), 240)
-				st.LastPollAt = time.Now().UTC().Format(time.RFC3339)
-			})
+			if _, isBatch := errors.AsType[sqsBatchProcessError](err); isBatch {
+				e.setInboxState(func(st *InboxStatus) {
+					st.Connected = true
+					if st.LastError == "" {
+						st.LastError = truncateText(err.Error(), 240)
+					}
+					st.LastPollAt = time.Now().UTC().Format(time.RFC3339)
+				})
+			} else {
+				e.setInboxState(func(st *InboxStatus) {
+					st.Connected = false
+					st.LastError = truncateText(err.Error(), 240)
+					st.LastPollAt = time.Now().UTC().Format(time.RFC3339)
+				})
+			}
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
@@ -236,22 +248,62 @@ func (e *Engine) pollSQSOnce(ctx context.Context, cfg EventInboxConfig) error {
 	if err != nil {
 		return err
 	}
+	failedMsgs := 0
 	for _, msg := range msgs {
 		shouldDelete := e.processInboxSQSMessage(ctx, cfg, msg)
-		if shouldDelete && msg.ReceiptHandle != "" {
+		if !shouldDelete {
+			failedMsgs++
+			continue
+		}
+		if msg.ReceiptHandle != "" {
 			delCtx, delCancel := context.WithTimeout(ctx, 10*time.Second)
 			_ = sqsDeleteMessage(delCtx, e.sqsHTTPClient(), cfg.SQSQueueURL, cfg.AWSRegion, ak, sk, msg.ReceiptHandle)
 			delCancel()
 		}
 	}
+	if failedMsgs > 0 {
+		return sqsBatchProcessError{failed: failedMsgs}
+	}
 	return nil
 }
+
+type sqsBatchProcessError struct {
+	failed int
+}
+
+func (e sqsBatchProcessError) Error() string {
+	return fmt.Sprintf("%d SQS message(s) failed to process", e.failed)
+}
+
+var (
+	defaultSQSHTTPOnce sync.Once
+	defaultSQSHTTP     *http.Client
+
+	defaultPluginLoopbackHTTPOnce sync.Once
+	defaultPluginLoopbackHTTP     *http.Client
+)
 
 func (e *Engine) sqsHTTPClient() *http.Client {
 	if e != nil && e.inboxHTTP != nil {
 		return e.inboxHTTP
 	}
-	return &http.Client{Timeout: 35 * time.Second}
+	defaultSQSHTTPOnce.Do(func() {
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+			tr.DialContext = safeCredentialDialContext
+		} else {
+			tr = &http.Transport{DialContext: safeCredentialDialContext}
+		}
+		defaultSQSHTTP = &http.Client{
+			Timeout:   35 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("SQS redirects are not allowed")
+			},
+		}
+	})
+	return defaultSQSHTTP
 }
 
 func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfig, msg sqsMessage) bool {
@@ -391,15 +443,18 @@ func (e *Engine) pluginLoopbackHTTPClient() *http.Client {
 	if e != nil && e.inboxHTTP != nil {
 		return e.inboxHTTP
 	}
-	return &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-			if !isLoopbackURL(req.URL.String()) {
-				return fmt.Errorf("non-loopback redirect blocked for plugin request")
-			}
-			return nil
-		},
-	}
+	defaultPluginLoopbackHTTPOnce.Do(func() {
+		defaultPluginLoopbackHTTP = &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				if !isLoopbackURL(req.URL.String()) {
+					return fmt.Errorf("non-loopback redirect blocked for plugin request")
+				}
+				return nil
+			},
+		}
+	})
+	return defaultPluginLoopbackHTTP
 }
 
 func sqsEndpointURL(queueURL string) (string, string, error) {

@@ -1473,3 +1473,34 @@ func TestDistillStreamPreferencesFallbackBudgetAndBackoff(t *testing.T) {
 	_ = eng.Close()
 	llmSrv.Close()
 }
+
+func TestHandleScheduledBusEventRejectsSpoofedSource(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := eng.Config()
+	now := time.Now().UTC()
+	for _, src := range []string{"webhook", "external:hook", "github:webhook", ""} {
+		if eng.handleScheduledBusEvent(t.Context(), cfg, events.Event{
+			ID:      9001,
+			Type:    "schedule.heartbeat_due",
+			Source:  src,
+			Payload: map[string]any{"channel_id": "general"},
+		}, now) {
+			t.Fatalf("expected spoofed schedule.heartbeat_due from source %q to be rejected", src)
+		}
+	}
+	if !eng.handleScheduledBusEvent(t.Context(), cfg, events.Event{
+		ID:      9002,
+		Type:    "schedule.timer_due",
+		Source:  "scheduler",
+		Payload: map[string]any{"timer_id": "nonexistent"},
+	}, now) {
+		t.Fatalf("expected internal source=scheduler schedule.timer_due to be accepted")
+	}
+}

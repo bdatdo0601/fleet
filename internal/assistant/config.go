@@ -680,16 +680,12 @@ func ParseSQSRegion(queueURL string) string {
 	if !strings.HasPrefix(host, "sqs.") {
 		return ""
 	}
-	if strings.HasSuffix(host, ".amazonaws.com") {
-		reg := strings.TrimSuffix(strings.TrimPrefix(host, "sqs."), ".amazonaws.com")
-		if reg != "" && !strings.Contains(reg, ".") {
-			return reg
-		}
-	}
-	if strings.HasSuffix(host, ".amazonaws.com.cn") {
-		reg := strings.TrimSuffix(strings.TrimPrefix(host, "sqs."), ".amazonaws.com.cn")
-		if reg != "" && !strings.Contains(reg, ".") {
-			return reg
+	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn", ".api.aws"} {
+		if strings.HasSuffix(host, suffix) {
+			reg := strings.TrimSuffix(strings.TrimPrefix(host, "sqs."), suffix)
+			if reg != "" && !strings.Contains(reg, ".") {
+				return reg
+			}
 		}
 	}
 	return ""
@@ -1002,12 +998,13 @@ func validateInboxQueueURL(raw string) error {
 	if err != nil || u.Host == "" {
 		return newErr("events.inbox.sqs_queue_url must be a valid URL", http.StatusBadRequest)
 	}
-	host := strings.ToLower(u.Hostname())
-	isLocal := host == "127.0.0.1" || host == "localhost" || host == "::1"
-	if u.Scheme == "https" || (u.Scheme == "http" && isLocal) {
-		return nil
+	if !strings.EqualFold(u.Scheme, "https") {
+		return newErr("events.inbox.sqs_queue_url must use https://", http.StatusBadRequest)
 	}
-	return newErr("events.inbox.sqs_queue_url must use https://", http.StatusBadRequest)
+	if ParseSQSRegion(raw) == "" {
+		return newErr("events.inbox.sqs_queue_url must target an AWS SQS hostname (sqs.<region>.amazonaws.com)", http.StatusBadRequest)
+	}
+	return nil
 }
 
 func validateOPRefOptional(ref, field string) error {

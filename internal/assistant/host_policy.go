@@ -24,6 +24,12 @@ func DefaultHostReadCommands() []string {
 }
 
 func hostDeniedPaths(stateRoot string) []string {
+	home, _ := os.UserHomeDir()
+	return HostDeniedPaths(home, stateRoot)
+}
+
+// HostDeniedPaths returns sensitive host paths excluded from assistant read/write/exec access.
+func HostDeniedPaths(ownerHome, stateRoot string) []string {
 	var denied []string
 	addFleetSecrets := func(dir string) {
 		dir = strings.TrimSpace(dir)
@@ -71,7 +77,7 @@ func hostDeniedPaths(stateRoot string) []string {
 	}
 	addFleetSecrets(stateRoot)
 
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home := strings.TrimSpace(ownerHome); home != "" {
 		addFleetSecrets(filepath.Join(home, ".fleet"))
 		for _, rel := range []string{
 			".ssh",
@@ -137,7 +143,18 @@ func canonicalizeHostPath(p string) (clean, resolved string) {
 	return clean, clean
 }
 
+// CanonicalizeHostPath returns both the cleaned path and its symlink-resolved path
+// (walking up to the deepest existing ancestor when the target does not exist yet).
+func CanonicalizeHostPath(p string) (clean, resolved string) {
+	return canonicalizeHostPath(p)
+}
+
 func isPathEqualOrUnder(candidate, root string) bool {
+	return IsPathEqualOrUnder(candidate, root)
+}
+
+// IsPathEqualOrUnder reports whether candidate is equal to or inside root.
+func IsPathEqualOrUnder(candidate, root string) bool {
 	if candidate == "" || root == "" {
 		return false
 	}
@@ -153,6 +170,11 @@ func isPathEqualOrUnder(candidate, root string) bool {
 }
 
 func isDeniedHostPath(absPath string, denied []string) bool {
+	return IsDeniedHostPath(absPath, denied)
+}
+
+// IsDeniedHostPath reports whether absPath matches or descends from any denied path.
+func IsDeniedHostPath(absPath string, denied []string) bool {
 	candClean, candResolved := canonicalizeHostPath(absPath)
 	for _, d := range denied {
 		dClean, dResolved := canonicalizeHostPath(d)
@@ -247,8 +269,11 @@ func isSafeReadOnlyArgv(argv, configuredAllowed []string) bool {
 }
 
 func isForbiddenGitFlag(a string) bool {
+	if strings.HasPrefix(a, "-c") {
+		return true
+	}
 	for _, bad := range []string{
-		"-c", "--config-env", "--exec-path", "--git-dir",
+		"--config-env", "--exec-path", "--git-dir",
 		"--work-tree", "--upload-pack", "--ext-diff", "--output",
 		"--no-index",
 	} {

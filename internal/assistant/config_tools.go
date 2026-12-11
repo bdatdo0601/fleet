@@ -118,7 +118,13 @@ func resolveRoutingModeInput(raw string) (string, error) {
 }
 
 func validateTopLevelPatchKeys(patch map[string]any) error {
-	for k := range patch {
+	seenLower := make(map[string]string, len(patch))
+	for rawKey := range patch {
+		k := strings.ToLower(strings.TrimSpace(rawKey))
+		if prev, dup := seenLower[k]; dup {
+			return newErr(fmt.Sprintf("duplicate config key %q (conflicts with %q)", rawKey, prev), http.StatusBadRequest)
+		}
+		seenLower[k] = rawKey
 		switch k {
 		case "api_key":
 			return newErr("plaintext api_key cannot be set via assistant_config_update; store the key in 1Password and use api_key_op_ref", http.StatusForbidden)
@@ -132,7 +138,7 @@ func validateTopLevelPatchKeys(patch map[string]any) error {
 			continue
 		default:
 			if !allowedConfigPatchKeys[k] {
-				return newErr(fmt.Sprintf("unknown or unsupported assistant config key %q (call assistant_config_get to see valid sections)", k), http.StatusBadRequest)
+				return newErr(fmt.Sprintf("unknown or unsupported assistant config key %q (call assistant_config_get to see valid sections)", rawKey), http.StatusBadRequest)
 			}
 		}
 	}
@@ -150,9 +156,45 @@ var forbiddenNestedConfigKeys = []struct {
 	{section: "sandbox", keys: []string{"untrusted_allow_network", "python_bin", "bun_bin"}},
 }
 
+func lowercasePatchKeysRecursive(v any) (any, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		if arr, isArr := v.([]any); isArr {
+			out := make([]any, len(arr))
+			for i, elem := range arr {
+				norm, err := lowercasePatchKeysRecursive(elem)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = norm
+			}
+			return out, nil
+		}
+		return v, nil
+	}
+	out := make(map[string]any, len(m))
+	for rawKey, val := range m {
+		lowerKey := strings.ToLower(strings.TrimSpace(rawKey))
+		if _, exists := out[lowerKey]; exists {
+			return nil, newErr(fmt.Sprintf("duplicate nested config key %q", rawKey), http.StatusBadRequest)
+		}
+		normVal, err := lowercasePatchKeysRecursive(val)
+		if err != nil {
+			return nil, err
+		}
+		out[lowerKey] = normVal
+	}
+	return out, nil
+}
+
 func validateNestedForbiddenKeys(patch map[string]any) error {
+	normAny, err := lowercasePatchKeysRecursive(patch)
+	if err != nil {
+		return err
+	}
+	normPatch, _ := normAny.(map[string]any)
 	for _, spec := range forbiddenNestedConfigKeys {
-		sub, ok := patch[spec.section].(map[string]any)
+		sub, ok := normPatch[spec.section].(map[string]any)
 		if !ok {
 			continue
 		}
@@ -162,10 +204,10 @@ func validateNestedForbiddenKeys(patch map[string]any) error {
 			}
 		}
 	}
-	if err := validateOptionalOPRefValue(patch["api_key_op_ref"], "api_key_op_ref"); err != nil {
+	if err := validateOptionalOPRefValue(normPatch["api_key_op_ref"], "api_key_op_ref"); err != nil {
 		return err
 	}
-	if notif, ok := patch["notifications"].(map[string]any); ok {
+	if notif, ok := normPatch["notifications"].(map[string]any); ok {
 		if err := validateOptionalOPRefValue(notif["discord_webhook_op_ref"], "notifications.discord_webhook_op_ref"); err != nil {
 			return err
 		}
@@ -365,13 +407,26 @@ func applyConfigJSONPatch(cur Config, cleanPatch map[string]any) (Config, error)
 	}
 	// Always preserve protected/secret fields managed outside general config patch.
 	next.APIKey = cur.APIKey
+	next.APIKeyOPRef = cur.APIKeyOPRef
+	next.AutoApprove = cur.AutoApprove
+	next.BaseURL = cur.BaseURL
+	next.VaultPath = cur.VaultPath
+	next.HostAccess = cur.HostAccess
+	next.HostAccess.Paths = slices.Clone(cur.HostAccess.Paths)
+	next.HostAccess.AllowedReadCommands = slices.Clone(cur.HostAccess.AllowedReadCommands)
 	next.MCPServers = cur.MCPServers
 	next.Credentials = cur.Credentials
 	next.Embeddings.APIKey = cur.Embeddings.APIKey
 	next.Discord.AuthorizedUserID = cur.Discord.AuthorizedUserID
-	if cleanPatch["api_key_op_ref"] != nil && strings.TrimSpace(next.APIKeyOPRef) != "" {
-		next.APIKey = ""
-	}
+	next.Discord.AutoApprove = cur.Discord.AutoApprove
+	next.Discord.BotTokenOPRef = cur.Discord.BotTokenOPRef
+	next.Discord.GuildID = cur.Discord.GuildID
+	next.Transcribe.Command = cur.Transcribe.Command
+	next.Events.Inbox = copyEventsConfig(cur.Events).Inbox
+	next.Events.TrustRules = slices.Clone(cur.Events.TrustRules)
+	next.Sandbox.UntrustedAllowNetwork = cur.Sandbox.UntrustedAllowNetwork
+	next.Sandbox.PythonBin = cur.Sandbox.PythonBin
+	next.Sandbox.BunBin = cur.Sandbox.BunBin
 	return NormalizeConfig(next), nil
 }
 

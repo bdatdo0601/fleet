@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,8 +14,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
 func hostFileToolSpecs() []ToolSpec {
@@ -149,6 +150,64 @@ func resolveHostMountPath(cfg HostAccessConfig, stateRoot, mountName, rawRel str
 	return m, cleanRel, full, nil
 }
 
+func openHostMountRoot(cfg HostAccessConfig, stateRoot, mountName, rawRel string, requireWrite, allowDir bool) (HostPathMount, string, string, *os.Root, string, error) {
+	m, cleanRel, full, err := resolveHostMountPath(cfg, stateRoot, mountName, rawRel, requireWrite, allowDir)
+	if err != nil {
+		return HostPathMount{}, "", "", nil, "", err
+	}
+	rootDir := ResolveVaultRoot(m.Path, "")
+	root, rErr := os.OpenRoot(rootDir)
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			return HostPathMount{}, "", "", nil, "", newErr(fmt.Sprintf("host_access mount %q directory not found", m.Name), http.StatusNotFound)
+		}
+		return HostPathMount{}, "", "", nil, "", rErr
+	}
+	return m, cleanRel, full, root, filepath.FromSlash(cleanRel), nil
+}
+
+func writeFileInRootAtomic(root *os.Root, relOS string, data []byte, perm os.FileMode) error {
+	parent := filepath.Dir(relOS)
+	if parent != "." && parent != "" {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+	}
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	tmpName := "." + filepath.Base(relOS) + ".tmp." + hex.EncodeToString(rnd[:])
+	tmpRel := tmpName
+	if parent != "." && parent != "" {
+		tmpRel = filepath.Join(parent, tmpName)
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpRel, relOS); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
 func ensureDirectChatHostTool(tctx *toolExecContext) error {
 	if tctx == nil || tctx.DisableHostTools || !isDirectChatSource(tctx.Source) {
 		return newErr("host tools are not available in background turns", http.StatusForbidden)
@@ -186,13 +245,14 @@ func (e *Engine) execHostListDirTool(args map[string]any, tctx *toolExecContext)
 	if err := ensureDirectChatHostTool(tctx); err != nil {
 		return nil, err
 	}
-	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), false, true)
+	m, cleanRel, full, root, relOS, err := openHostMountRoot(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), false, true)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(full)
+	defer func() { _ = root.Close() }()
+	info, err := root.Stat(relOS)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, newErr(fmt.Sprintf("host directory %s:%s not found", m.Name, cleanRel), http.StatusNotFound)
 		}
 		return nil, err
@@ -200,9 +260,14 @@ func (e *Engine) execHostListDirTool(args map[string]any, tctx *toolExecContext)
 	if !info.IsDir() {
 		return nil, newErr(fmt.Sprintf("%s:%s is not a directory", m.Name, cleanRel), http.StatusBadRequest)
 	}
-	entries, err := os.ReadDir(full)
+	dirF, err := root.Open(relOS)
 	if err != nil {
 		return nil, err
+	}
+	entries, rErr := dirF.ReadDir(-1)
+	_ = dirF.Close()
+	if rErr != nil {
+		return nil, rErr
 	}
 	maxEntries := min(max(intArg(args, "max_entries", 100), 1), 500)
 	denied := hostDeniedPaths(e.stateRoot)
@@ -270,26 +335,27 @@ func (e *Engine) execHostReadFileTool(args map[string]any, tctx *toolExecContext
 	if err := ensureDirectChatHostTool(tctx); err != nil {
 		return nil, err
 	}
-	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), false, false)
+	m, cleanRel, _, root, relOS, err := openHostMountRoot(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), false, false)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(full)
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(relOS)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, newErr(fmt.Sprintf("host file %s:%s not found", m.Name, cleanRel), http.StatusNotFound)
 		}
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
 		return nil, err
 	}
 	if info.IsDir() {
 		return nil, newErr(fmt.Sprintf("%s:%s is a directory", m.Name, cleanRel), http.StatusBadRequest)
 	}
 	maxBytes := min(max(intArg(args, "max_bytes", DefaultHostReadMaxBytes), 1), MaxHostReadBytes)
-	f, err := os.Open(full)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
 	if err != nil {
 		return nil, err
@@ -324,12 +390,17 @@ func (e *Engine) execHostReadFileTool(args map[string]any, tctx *toolExecContext
 	return res, nil
 }
 
-func readEditableHostFile(full string) (string, os.FileMode, error) {
-	info, err := os.Stat(full)
+func readEditableHostFile(root *os.Root, relOS string) (string, os.FileMode, error) {
+	f, err := root.Open(relOS)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return "", 0, newErr("host file not found", http.StatusNotFound)
 		}
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
 		return "", 0, err
 	}
 	if info.IsDir() {
@@ -338,9 +409,12 @@ func readEditableHostFile(full string) (string, os.FileMode, error) {
 	if info.Size() > MaxHostWriteBytes {
 		return "", 0, newErr(fmt.Sprintf("file exceeds %d KB edit limit", MaxHostWriteBytes/1024), http.StatusRequestEntityTooLarge)
 	}
-	raw, err := os.ReadFile(full)
+	raw, err := io.ReadAll(io.LimitReader(f, MaxHostWriteBytes+1))
 	if err != nil {
 		return "", 0, err
+	}
+	if int64(len(raw)) > MaxHostWriteBytes {
+		return "", 0, newErr(fmt.Sprintf("file exceeds %d KB edit limit", MaxHostWriteBytes/1024), http.StatusRequestEntityTooLarge)
 	}
 	if bytes.IndexByte(raw[:min(512, len(raw))], 0) >= 0 {
 		return "", 0, newErr("binary file cannot be edited as UTF-8 text", http.StatusBadRequest)
@@ -352,16 +426,17 @@ func (e *Engine) execHostEditFileTool(args map[string]any, rawArgs string, tctx 
 	if err := ensureDirectChatHostTool(tctx); err != nil {
 		return nil, err
 	}
-	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), true, false)
+	m, cleanRel, _, root, relOS, err := openHostMountRoot(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), true, false)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = root.Close() }()
 	oldText, _ := args["old_text"].(string)
 	newText, _ := args["new_text"].(string)
 	if oldText == "" {
 		return nil, newErr("old_text is required", http.StatusBadRequest)
 	}
-	content, perm, err := readEditableHostFile(full)
+	content, perm, err := readEditableHostFile(root, relOS)
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +461,7 @@ func (e *Engine) execHostEditFileTool(args map[string]any, rawArgs string, tctx 
 	} else {
 		updated = strings.Replace(content, oldText, newText, 1)
 	}
-	if _, err := paths.WriteFileAtomic(full, []byte(updated), perm, nil, nil); err != nil {
+	if err := writeFileInRootAtomic(root, relOS, []byte(updated), perm); err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -403,10 +478,11 @@ func (e *Engine) execHostWriteFileTool(args map[string]any, rawArgs string, tctx
 	if err := ensureDirectChatHostTool(tctx); err != nil {
 		return nil, err
 	}
-	m, cleanRel, full, err := resolveHostMountPath(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), true, false)
+	m, cleanRel, _, root, relOS, err := openHostMountRoot(tctx.Config.HostAccess, e.stateRoot, strArg(args, "mount"), strArg(args, "path"), true, false)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = root.Close() }()
 	content, ok := args["content"].(string)
 	if !ok {
 		return nil, newErr("content is required", http.StatusBadRequest)
@@ -417,7 +493,7 @@ func (e *Engine) execHostWriteFileTool(args map[string]any, rawArgs string, tctx
 	createOnly := boolArg(args, "create_only")
 	perm := os.FileMode(0o644)
 	existed := false
-	if info, sErr := os.Stat(full); sErr == nil {
+	if info, sErr := root.Stat(relOS); sErr == nil {
 		if info.IsDir() {
 			return nil, newErr("target path is a directory", http.StatusBadRequest)
 		}
@@ -426,7 +502,7 @@ func (e *Engine) execHostWriteFileTool(args map[string]any, rawArgs string, tctx
 		}
 		existed = true
 		perm = info.Mode().Perm()
-	} else if !os.IsNotExist(sErr) {
+	} else if !errors.Is(sErr, os.ErrNotExist) {
 		return nil, sErr
 	}
 	verb := "Write"
@@ -440,7 +516,7 @@ func (e *Engine) execHostWriteFileTool(args map[string]any, rawArgs string, tctx
 	if err := e.checkToolHITL(tctx, "host_write", "host_write_file", summary, cmp.Or(rawArgs, "{}")); err != nil {
 		return nil, err
 	}
-	if _, err := paths.WriteFileAtomic(full, []byte(content), perm, nil, nil); err != nil {
+	if err := writeFileInRootAtomic(root, relOS, []byte(content), perm); err != nil {
 		return nil, err
 	}
 	return map[string]any{

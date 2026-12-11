@@ -128,3 +128,21 @@ func TestConfigChangeRequiresRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderRejectsYAMLInjectionInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]string
+		extra    string
+	}{
+		{"newline_host", map[string]string{"lighthouse_host": "evil.com\nfirewall:\n  outbound: []", "lighthouse_port": "443"}, ""},
+		{"quote_host", map[string]string{"lighthouse_host": `home.example.com": {}`, "lighthouse_port": "443"}, ""},
+		{"bad_port", map[string]string{"lighthouse_host": "home.example.com", "lighthouse_port": "443\npki: {}"}, ""},
+		{"bad_lan_ip", map[string]string{"lighthouse_host": "home.example.com", "lighthouse_port": "443", "lighthouse_lan_ip": "192.168.1.50 # injected"}, ""},
+		{"bad_extra_host", map[string]string{"lighthouse_host": "home.example.com", "lighthouse_port": "443"}, "extra.example.com\nfoo: bar"},
+	} {
+		if _, err := Render("mac", tc.settings, nil, tc.extra); err == nil {
+			t.Fatalf("%s: expected Render to reject YAML injection input", tc.name)
+		}
+	}
+}
