@@ -23,6 +23,7 @@ import { loadDetailVisibility } from './work';
 export interface ChatViewState {
   loading: boolean;
   loadError: string;
+  channelLoadError: string;
   channels: ChannelInfo[];
   cfgView: ChatConfigView;
   activeChannel: string;
@@ -55,6 +56,7 @@ export function createInitialChatViewState() {
   const initial: ChatViewState = {
     loading: true,
     loadError: '',
+    channelLoadError: '',
     channels: [],
     cfgView: {},
     activeChannel: 'general',
@@ -121,6 +123,44 @@ export function saveTopicStorage(activeChannel: string, topicID: string) {
   } else {
     localStorage.removeItem(`fleet_chat_topic:${activeChannel}`);
   }
+}
+
+export function resetChannelScopedState(s: ChatViewState, maps: ChatRuntimeMaps) {
+  s.loadError = '';
+  s.channelLoadError = '';
+  s.allTopicsLoaded = false;
+  s.lastLoadedMsgs = [];
+  s.optimisticMsgs = [];
+  s.channelTopics = [];
+  s.pendingApprovals = [];
+  s.frontierGrant = null;
+  s.activeAuthGrants = [];
+  s.streams = [];
+  s.queuedCount = 0;
+  s.workCount = 0;
+  s.focusedTopicID = '';
+  s.highlightedMsgId = '';
+  maps.recentMessageUpserts.clear();
+  maps.retryInfoByClientID.clear();
+}
+
+export function handleChannelLoadError(
+  s: ChatViewState,
+  maps: ChatRuntimeMaps,
+  msg: string,
+  aborted: boolean,
+  seq: number
+) {
+  if (aborted || seq !== maps.channelLoadSeq) {
+    return;
+  }
+
+  if (s.lastLoadedMsgs.length === 0) {
+    s.channelLoadError = msg;
+    s.loading = false;
+  }
+
+  appStore.toast(`Failed loading channel messages: ${msg}`, 'error');
 }
 
 export function applyPendingModelPatches(

@@ -12,6 +12,7 @@
   import type { WidgetBridgeDeps } from '../../lib/chat/widgetBridge';
   import { isNumber, type JsonObject, type JsonValue } from '../../lib/decode';
   import type { ChatMessage, ChatTopic } from '../../lib/types';
+  import { ALERT_DANGER_CLS } from '../../lib/uiClasses';
   import SvgIcon from '../SvgIcon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
   import ChatApprovalCard from './ChatApprovalCard.svelte';
@@ -58,6 +59,7 @@
     onCancelStreamRun: (runKey: string, topicId: string) => void;
     onToggleWorkOpen: (runKey: string, isOpen: boolean) => void;
     onToggleToolOpen: (runKey: string, stepKey: string, isOpen: boolean) => void;
+    onRetryLoad?: () => void;
   }
 
   let {
@@ -86,6 +88,7 @@
     onCancelStreamRun,
     onToggleWorkOpen,
     onToggleToolOpen,
+    onRetryLoad,
   }: Props = $props();
 
   let popoverTarget = $state<{ key: string; message: ChatMessage; topic: TopicRecord } | null>(null);
@@ -159,6 +162,13 @@
     <div class="max-w-[960px] w-full min-w-0 mx-auto p-0 flex flex-col gap-[6px]">
       {#if s.loading}
         <EmptyState description={`Loading #${s.activeChannel}…`} />
+      {:else if s.channelLoadError && mergedMessages.length === 0}
+        <div class={ALERT_DANGER_CLS}>
+          <span>Failed to load #{s.activeChannel}: {s.channelLoadError}</span>
+          {#if onRetryLoad}
+            <button type="button" class="btn btn-sm" onclick={() => onRetryLoad()}>Retry</button>
+          {/if}
+        </div>
       {:else if mergedMessages.length === 0 && s.pendingApprovals.length === 0}
         <EmptyState>
           {s.cfgView.configured

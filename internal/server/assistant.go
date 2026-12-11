@@ -578,7 +578,7 @@ func registerAssistantMessageRoutes(
 			return err
 		}
 		topics, _ := eng.ListChannelTopics(ch, true)
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeJSONForRequest(w, r, http.StatusOK, map[string]any{
 			"channel":      ch,
 			"topic_id":     topicID,
 			"snapshot_seq": snapshotSeq,
@@ -656,7 +656,7 @@ func registerAssistantTopicRoutes(
 			if err != nil {
 				return err
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"channel": "all", "topics": topics})
+			writeJSONForRequest(w, r, http.StatusOK, map[string]any{"channel": "all", "topics": topics})
 			return nil
 		}
 		ch := cmp.Or(rawCh, "general")
@@ -664,7 +664,7 @@ func registerAssistantTopicRoutes(
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"channel": ch, "topics": topics})
+		writeJSONForRequest(w, r, http.StatusOK, map[string]any{"channel": ch, "topics": topics})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/topics", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

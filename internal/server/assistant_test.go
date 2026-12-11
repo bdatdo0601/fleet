@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2744,5 +2745,83 @@ func TestAssistantMessagesSnapshotSeqAndSSEReadySeq(t *testing.T) {
 		!strings.Contains(out2, fmt.Sprintf("\"seq\":%d", startSeq+1)) ||
 		!strings.Contains(out2, "\"run_id\":\"ev-123\"") {
 		t.Fatalf("expected seq and run_id in SSE frame, got %q", out2)
+	}
+}
+
+func TestAssistantMessagesGzipNegotiation(t *testing.T) {
+	t.Parallel()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+
+	largeText := strings.Repeat("Large chat thread content line for gzip compression. ", 140)
+	if _, err := eng.Store().AppendMessage(assistant.Message{
+		ChannelID:    "work",
+		ContextEpoch: 1,
+		Role:         "assistant",
+		Content:      largeText,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	noDecompressClient := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+	}
+
+	// 1. Accept-Encoding: gzip returns gzipped JSON when response exceeds threshold.
+	reqGz, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/v1/assistant/messages?channel=work", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqGz.Header.Set("Accept-Encoding", "gzip, deflate")
+	respGz, err := noDecompressClient.Do(reqGz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawGz, readErr := io.ReadAll(respGz.Body)
+	_ = respGz.Body.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if respGz.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for gzip request, got %d", respGz.StatusCode)
+	}
+	if got := respGz.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip, got %q", got)
+	}
+	if got := respGz.Header.Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+		t.Fatalf("expected Vary: Accept-Encoding, got %q", got)
+	}
+	gzReader, err := gzip.NewReader(bytes.NewReader(rawGz))
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	plainFromGz, err := io.ReadAll(gzReader)
+	_ = gzReader.Close()
+	if err != nil {
+		t.Fatalf("gunzip failed: %v", err)
+	}
+	if !strings.Contains(string(plainFromGz), largeText) {
+		t.Fatalf("expected gunzipped payload to contain message content")
+	}
+
+	// 2. Accept-Encoding: identity returns uncompressed JSON.
+	reqPlain, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/v1/assistant/messages?channel=work", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqPlain.Header.Set("Accept-Encoding", "identity")
+	respPlain, err := noDecompressClient.Do(reqPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPlain, readPlainErr := io.ReadAll(respPlain.Body)
+	_ = respPlain.Body.Close()
+	if readPlainErr != nil {
+		t.Fatal(readPlainErr)
+	}
+	if got := respPlain.Header.Get("Content-Encoding"); got != "" {
+		t.Fatalf("expected empty Content-Encoding for identity, got %q", got)
+	}
+	if !strings.Contains(string(rawPlain), largeText) {
+		t.Fatalf("expected plain payload to contain message content")
 	}
 }

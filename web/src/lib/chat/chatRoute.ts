@@ -6,8 +6,10 @@ import type { ApprovalRecord } from '../types';
 import {
   applyPendingModelPatches,
   type ChatViewState,
+  handleChannelLoadError,
   loadAllTopicsAction,
   refreshWorkspaceCountAction,
+  resetChannelScopedState,
   saveTopicStorage,
 } from './chatActions';
 import {
@@ -385,6 +387,8 @@ export function createChatRouteController(
     emitReceipts?: () => void
   ) => {
     applyChannelPayloadToState(s, maps, msgRes, approvals, seq, hooks.syncSelectedModel);
+    s.loading = false;
+    s.channelLoadError = '';
     await hooks.onTick();
 
     if (!opts.skipScroll) {
@@ -449,46 +453,41 @@ export function createChatRouteController(
         (err instanceof Error && err.name === 'AbortError') ||
         Boolean(maps.routeAbort?.signal.aborted);
 
-      if (!aborted && seq === maps.channelLoadSeq) {
-        appStore.toast(
-          `Failed loading channel messages: ${readErrorMessage(err, 'Unknown error')}`,
-          'error'
-        );
-      }
+      handleChannelLoadError(s, maps, readErrorMessage(err, 'Unknown error'), aborted, seq);
     }
   };
 
-  const initForSub = async (
-    currentSub: string,
-    routeSignal: AbortSignal | undefined,
-    emitReceipts: () => void
-  ) => {
+  const prepareSubRoute = (currentSub: string, routeSignal: AbortSignal | undefined) => {
     maps.routeAbort?.abort();
     const nextAbort = new AbortController();
     maps.routeAbort = nextAbort;
     maps.streamCtrl?.destroy();
     maps.streamCtrl = null;
-    s.loading = true;
-    s.loadError = '';
-    s.allTopicsLoaded = false;
-    maps.recentMessageUpserts.clear();
-    maps.retryInfoByClientID.clear();
-    s.optimisticMsgs = [];
+    resetChannelScopedState(s, maps);
     hooks.closePopover();
+    s.loading = true;
+
+    const parsedSub = parseChatSub(currentSub);
+    const targetCh = parsedSub.channel;
+    const isChatTarget = Boolean(targetCh && targetCh !== 'events');
+    const hasCachedChannel = isChatTarget && s.channels.some((c) => c.id === targetCh);
+
+    if (isChatTarget) {
+      s.activeChannel = targetCh;
+    }
 
     if (routeSignal?.aborted) {
       nextAbort.abort();
 
-      return;
+      return null;
     }
 
     routeSignal?.addEventListener('abort', () => nextAbort.abort(), { once: true });
-    const sig = nextAbort.signal;
 
-    if (!(await fetchChatRouteBootstrap(sig, s))) {
-      return;
-    }
+    return { sig: nextAbort.signal, hasCachedChannel };
+  };
 
+  const applySubRouteState = (sig: AbortSignal, currentSub: string, emitReceipts: () => void) => {
     const routeState = resolveInitialChatRouteState(currentSub, s.channels);
     s.activeChannel = routeState.nextChannel;
     s.focusedTopicID = routeState.initTopic;
@@ -512,32 +511,67 @@ export function createChatRouteController(
       onDismissPendingApproval: hooks.onDismissPendingApproval,
     });
     s.streamStatus = maps.streamCtrl.getStatus();
-    s.loading = false;
-    void loadAllTopicsAction(s, maps);
-    const deepMsgId = routeState.parsedSub.msgId || '';
-    await loadChannelData({ skipScroll: Boolean(deepMsgId) }, emitReceipts);
 
-    if (sig.aborted) {
+    return routeState.parsedSub.msgId || '';
+  };
+
+  const initForSub = async (
+    currentSub: string,
+    routeSignal: AbortSignal | undefined,
+    emitReceipts: () => void
+  ) => {
+    const prepared = prepareSubRoute(currentSub, routeSignal);
+
+    if (!prepared) {
       return;
     }
 
-    const jumped = await jumpToDeepLinkedMessage(
-      hooks.getMsgListEl(),
-      deepMsgId,
-      (id) => {
-        s.highlightedMsgId = id;
-        setTimeout(() => {
-          if (s.highlightedMsgId === id) {
-            s.highlightedMsgId = '';
-          }
-        }, 2000);
-      },
-      hooks.onTick,
-      () => hooks.scrollFollow.forceScrollToBottom()
-    );
+    const { sig, hasCachedChannel } = prepared;
 
-    clearDeepLinkHash(s.activeChannel);
-    syncViewport(jumped);
+    try {
+      if (!(hasCachedChannel || (await fetchChatRouteBootstrap(sig, s)))) {
+        return;
+      }
+
+      const deepMsgId = applySubRouteState(sig, currentSub, emitReceipts);
+
+      if (hasCachedChannel) {
+        void fetchChatRouteBootstrap(sig, s, true);
+      }
+
+      void loadAllTopicsAction(s, maps);
+
+      await loadChannelData(
+        { skipScroll: Boolean(deepMsgId), forceScrollBottom: !deepMsgId },
+        emitReceipts
+      );
+
+      if (sig.aborted) {
+        return;
+      }
+
+      const jumped = await jumpToDeepLinkedMessage(
+        hooks.getMsgListEl(),
+        deepMsgId,
+        (id) => {
+          s.highlightedMsgId = id;
+          setTimeout(() => {
+            if (s.highlightedMsgId === id) {
+              s.highlightedMsgId = '';
+            }
+          }, 2000);
+        },
+        hooks.onTick,
+        () => hooks.scrollFollow.forceScrollToBottom()
+      );
+
+      clearDeepLinkHash(s.activeChannel);
+      syncViewport(jumped);
+    } finally {
+      if (!sig.aborted) {
+        s.loading = false;
+      }
+    }
   };
 
   const refreshChannelSilent = async (emitReceipts: () => void) => {

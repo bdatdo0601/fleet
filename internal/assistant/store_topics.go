@@ -912,10 +912,41 @@ func (s *Store) channelAttentionCountsLocked() (int, map[string]int) {
 	return totalNeeds, byChannel
 }
 
-// ListMessagesByTopic returns chronological messages for a channel, optionally filtered to topicID.
-func (s *Store) ListMessagesByTopic(channelID, topicID string, limit int) ([]Message, error) {
+func (s *Store) queryMessagesRawLocked(query string, args []any) ([]rawScannedMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var rev []rawScannedMessage
+	for rows.Next() {
+		raw, err := scanMessageRaw(rows)
+		if err != nil {
+			return nil, err
+		}
+		rev = append(rev, raw)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return rev, nil
+}
+
+func decodeReversedMessages(rev []rawScannedMessage) []Message {
+	if len(rev) == 0 {
+		return nil
+	}
+	out := make([]Message, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i].decode()
+	}
+	return out
+}
+
+// ListMessagesByTopic returns chronological messages for a channel, optionally filtered to topicID.
+func (s *Store) ListMessagesByTopic(channelID, topicID string, limit int) ([]Message, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -929,32 +960,15 @@ func (s *Store) ListMessagesByTopic(channelID, topicID string, limit int) ([]Mes
 	}
 	query += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
-	rows, err := s.db.Query(query, args...)
+	rev, err := s.queryMessagesRawLocked(query, args)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var rev []Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		rev = append(rev, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev, nil
+	return decodeReversedMessages(rev), nil
 }
 
 // ListTopicContextMessages returns unobserved messages for (channel_id, context_epoch), optionally scoped to topicID.
 func (s *Store) ListTopicContextMessages(channelID string, epoch int, topicID string, limit int) ([]Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if limit <= 0 {
 		limit = 40
 	}
@@ -966,26 +980,11 @@ func (s *Store) ListTopicContextMessages(channelID string, epoch int, topicID st
 	}
 	query += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
-	rows, err := s.db.Query(query, args...)
+	rev, err := s.queryMessagesRawLocked(query, args)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var rev []Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		rev = append(rev, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev, nil
+	return decodeReversedMessages(rev), nil
 }
 
 // GetMessageByID loads a single message by ID.
