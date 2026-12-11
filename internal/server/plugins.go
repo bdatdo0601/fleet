@@ -26,6 +26,7 @@ const maxPluginBundleBytes = 128 << 20 // 128 MiB
 
 var (
 	pluginInstallAgentFn   = defaultServerInstallPluginAgent
+	pluginRestartAgentFn   = defaultServerRestartPluginAgent
 	pluginUninstallAgentFn = defaultServerUninstallPluginAgent
 	pluginOnboardRunner    plugins.CmdRunner
 	pluginReleaseFetcher   *plugins.ReleaseFetcher
@@ -75,14 +76,18 @@ func (m *pluginManager) notifyAssistantPluginsChanged(ctx context.Context) {
 	_ = m.bridge.ReloadPlugins(reqCtx)
 }
 
-func defaultServerInstallPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+func shouldManagePluginUserAgent(stateDir string, inst plugins.InstalledPlugin) bool {
 	if runtime.GOOS != "darwin" || system.IsRoot() {
-		return nil
+		return false
 	}
 	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
-		return nil
+		return false
 	}
-	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+	return inst.Manifest.Service != nil && len(inst.Manifest.Service.Command) > 0
+}
+
+func defaultServerInstallPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if !shouldManagePluginUserAgent(stateDir, inst) {
 		return nil
 	}
 	binPath := paths.InstalledBinaryPath()
@@ -98,6 +103,17 @@ func defaultServerInstallPluginAgent(stateDir string, inst plugins.InstalledPlug
 		WorkDir:   inst.Dir,
 		KeepAlive: true,
 	})
+}
+
+func defaultServerRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if !shouldManagePluginUserAgent(stateDir, inst) {
+		return nil
+	}
+	label := paths.PluginLabelFor(inst.Manifest.Name)
+	if system.UserAgentLoaded(label) {
+		return system.StartUserAgent(label)
+	}
+	return defaultServerInstallPluginAgent(stateDir, inst)
 }
 
 func defaultServerUninstallPluginAgent(stateDir, name string) error {
@@ -169,6 +185,7 @@ func registerPluginRoutes(
 	mux.HandleFunc("POST /v1/plugins/install", route(true, mgr.handleInstall))
 	mux.HandleFunc("POST /v1/plugins/setup", route(true, mgr.handleSetup))
 	mux.HandleFunc("POST /v1/plugins/update", route(true, mgr.handleUpdate))
+	mux.HandleFunc("POST /v1/plugins/{name}/restart", route(true, mgr.handleRestart))
 	mux.HandleFunc("DELETE /v1/plugins/{name}", route(true, mgr.handleRemove))
 }
 
@@ -515,6 +532,31 @@ func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *
 		m.notifyAssistantPluginsChanged(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": entries})
+	return nil
+}
+
+func (m *pluginManager) handleRestart(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	m.opsMu.Lock()
+	defer m.opsMu.Unlock()
+
+	inst, err := plugins.LoadOne(m.fleet.Root, r.PathValue("name"))
+	if err != nil {
+		return mapPluginErr(err)
+	}
+	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+		return &core.FleetError{
+			Msg:    fmt.Sprintf("plugin %q does not define a runnable service", inst.Manifest.Name),
+			Status: http.StatusBadRequest,
+		}
+	}
+	if err := pluginRestartAgentFn(m.fleet.Root, inst); err != nil {
+		return fmt.Errorf("restart plugin %s service: %w", inst.Manifest.Name, err)
+	}
+	m.notifyAssistantPluginsChanged(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"restarted": true,
+		"name":      inst.Manifest.Name,
+	})
 	return nil
 }
 

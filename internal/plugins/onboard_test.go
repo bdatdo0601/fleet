@@ -9,10 +9,28 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
+
+func mockOPItemGetJSON(stored map[string]string) []byte {
+	type field struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+		Value string `json:"value"`
+	}
+	fields := make([]field, 0, len(stored))
+	for k, v := range stored {
+		fields = append(fields, field{ID: k, Label: k, Value: v})
+	}
+	b, _ := json.Marshal(map[string]any{
+		"id":     "item-1",
+		"fields": fields,
+	})
+	return b
+}
 
 func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 	t.Parallel()
@@ -58,6 +76,8 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 	stored := map[string]string{}
 	var iamCreated bool
 	var outBuf bytes.Buffer
+	var itemGetCalls atomic.Int32
+	var readCalls atomic.Int32
 
 	runner := func(_ context.Context, env []string, name string, args ...string) ([]byte, []byte, error) {
 		switch name {
@@ -73,10 +93,11 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 				return []byte(`{"name":"FleetAgent"}`), nil, nil
 			case "item":
 				if args[1] == "get" {
+					itemGetCalls.Add(1)
 					if len(stored) == 0 {
 						return nil, []byte("not found"), errors.New("exit 1")
 					}
-					return []byte(`{"id":"item-1"}`), nil, nil
+					return mockOPItemGetJSON(stored), nil, nil
 				}
 				for _, a := range args {
 					if k, v, ok := strings.Cut(a, "="); ok {
@@ -86,14 +107,8 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 				}
 				return []byte(`{"id":"item-1"}`), nil, nil
 			case "read":
-				ref := args[len(args)-1]
-				parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
-				if len(parts) == 3 {
-					if val, ok := stored[parts[2]]; ok {
-						return []byte(val), nil, nil
-					}
-				}
-				return nil, []byte("field missing"), errors.New("exit 1")
+				readCalls.Add(1)
+				return nil, []byte("unexpected op read call"), errors.New("unexpected op read")
 			}
 		case "aws":
 			switch args[0] {
@@ -143,9 +158,14 @@ func TestOnboardSecretsAWSAndResolveServiceEnv(t *testing.T) {
 		t.Fatalf("unexpected stored fields: %+v", stored)
 	}
 
+	itemGetCalls.Store(0)
+	readCalls.Store(0)
 	resolvedEnv, err := ResolveServiceEnv(context.Background(), stateDir, inst, runner)
 	if err != nil {
 		t.Fatalf("ResolveServiceEnv failed: %v", err)
+	}
+	if itemGetCalls.Load() != 1 || readCalls.Load() != 0 {
+		t.Fatalf("expected 1 op item get and 0 op read calls in ResolveServiceEnv, got itemGet=%d read=%d", itemGetCalls.Load(), readCalls.Load())
 	}
 	joined := strings.Join(resolvedEnv, "\n")
 	if !strings.Contains(joined, "BIGBOI_STUDIO_DIST_DIR="+inst.Dir+"/runtime/studio-dist") {
@@ -233,6 +253,8 @@ func TestOnboardSecretsProfilesAndResolveServiceEnv(t *testing.T) {
 	}
 
 	stored := map[string]string{}
+	var itemGetCalls atomic.Int32
+	var readCalls atomic.Int32
 	runner := func(_ context.Context, _ []string, name string, args ...string) ([]byte, []byte, error) {
 		if name != "op" || len(args) == 0 {
 			return nil, nil, errors.New("unexpected command")
@@ -244,10 +266,11 @@ func TestOnboardSecretsProfilesAndResolveServiceEnv(t *testing.T) {
 			return []byte(`{"name":"FleetAgent"}`), nil, nil
 		case "item":
 			if args[1] == "get" {
+				itemGetCalls.Add(1)
 				if len(stored) == 0 {
 					return nil, []byte("not found"), errors.New("exit 1")
 				}
-				return []byte(`{"id":"item-1"}`), nil, nil
+				return mockOPItemGetJSON(stored), nil, nil
 			}
 			for _, a := range args {
 				if k, v, ok := strings.Cut(a, "="); ok {
@@ -257,14 +280,8 @@ func TestOnboardSecretsProfilesAndResolveServiceEnv(t *testing.T) {
 			}
 			return []byte(`{"id":"item-1"}`), nil, nil
 		case "read":
-			ref := args[len(args)-1]
-			parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
-			if len(parts) == 3 {
-				if val, ok := stored[parts[2]]; ok {
-					return []byte(val), nil, nil
-				}
-			}
-			return nil, []byte("missing"), errors.New("exit 1")
+			readCalls.Add(1)
+			return nil, []byte("unexpected op read call"), errors.New("unexpected op read")
 		}
 		return nil, nil, errors.New("unexpected op args")
 	}
@@ -297,9 +314,14 @@ func TestOnboardSecretsProfilesAndResolveServiceEnv(t *testing.T) {
 		t.Fatalf("OnboardSecrets personal failed: %v", err)
 	}
 
+	itemGetCalls.Store(0)
+	readCalls.Store(0)
 	env, err := ResolveServiceEnv(context.Background(), stateDir, inst, runner)
 	if err != nil {
 		t.Fatalf("ResolveServiceEnv failed: %v", err)
+	}
+	if itemGetCalls.Load() != 1 || readCalls.Load() != 0 {
+		t.Fatalf("expected single op item get across all profiles and 0 op read calls, got itemGet=%d read=%d", itemGetCalls.Load(), readCalls.Load())
 	}
 	joined := strings.Join(env, "\n")
 	for _, want := range []string{
@@ -313,5 +335,177 @@ func TestOnboardSecretsProfilesAndResolveServiceEnv(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected %q in resolved env:\n%s", want, joined)
 		}
+	}
+}
+
+func TestParseOPItemFields(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+		"id": "item-1",
+		"fields": [
+			{"id": "rand123", "label": "api_key", "value": "top-secret\r\n"},
+			{"id": "empty", "label": "blank_field", "value": "\n"},
+			{"id": "sec1", "label": "api_key", "value": "sec-secret", "section": {"id": "s1", "label": "creds"}},
+			{"id": "sec2", "label": "nested_only", "value": "nested-val", "section": {"id": "s1", "label": "creds"}},
+			{"id": "id_only_field", "label": "", "value": "id-val"}
+		]
+	}`)
+	got, err := parseOPItemFields(raw)
+	if err != nil {
+		t.Fatalf("parseOPItemFields failed: %v", err)
+	}
+	if got["api_key"] != "top-secret" {
+		t.Fatalf("expected top-level field to take precedence, got %q", got["api_key"])
+	}
+	if got["creds/api_key"] != "sec-secret" || got["creds/nested_only"] != "nested-val" {
+		t.Fatalf("unexpected sectioned field mapping: %+v", got)
+	}
+	if got["nested_only"] != "nested-val" {
+		t.Fatalf("expected sectioned bare fallback, got %+v", got)
+	}
+	if got["rand123"] != "top-secret" || got["id_only_field"] != "id-val" {
+		t.Fatalf("expected ID fallback mapping, got %+v", got)
+	}
+	if _, exists := got["blank_field"]; exists {
+		t.Fatalf("expected blank trimmed field to be omitted, got %+v", got)
+	}
+	if _, err := parseOPItemFields([]byte(`not-json`)); err == nil {
+		t.Fatal("expected error on invalid JSON")
+	}
+}
+
+func TestOnboardSecretsNoOpAndPartialEdit(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	inst := InstalledPlugin{
+		Manifest: Manifest{
+			Name:    "big-boi",
+			Version: "2.0.0",
+			Secrets: &SecretsConfig{
+				Vault: "FleetAgent",
+				Item:  "plugin-big-boi",
+				Fields: []SecretFieldSpec{
+					{Env: "SESSION_SECRET", Field: "session_secret", Required: true, Generate: "hex32"},
+					{Env: "X_CLIENT_ID", Field: "x_client_id", Required: false},
+					{Env: "X_HANDLE", Field: "x_handle", Required: false},
+				},
+			},
+		},
+	}
+	stored := map[string]string{
+		"session_secret": "existing-hex",
+		"x_client_id":    "cid-1",
+	}
+	var calls [][]string
+	runner := func(_ context.Context, _ []string, name string, args ...string) ([]byte, []byte, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if name == "op" && len(args) >= 2 && args[0] == "item" && args[1] == "get" {
+			return mockOPItemGetJSON(stored), nil, nil
+		}
+		if name == "op" && len(args) >= 2 && args[0] == "item" && args[1] == "edit" {
+			for _, a := range args {
+				if k, v, ok := strings.Cut(a, "="); ok {
+					fieldName, _, _ := strings.Cut(k, "[")
+					stored[fieldName] = v
+				}
+			}
+			return []byte(`{"id":"item-1"}`), nil, nil
+		}
+		return nil, []byte("unexpected op call"), errors.New("unexpected op call")
+	}
+
+	// 1. No-op run performs strictly 1 `op item get` call (no whoami/vault/read/edit).
+	sum, err := OnboardSecrets(context.Background(), stateDir, inst, OnboardOpts{Runner: runner})
+	if err != nil {
+		t.Fatalf("no-op OnboardSecrets failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0][1] != "item" || calls[0][2] != "get" {
+		t.Fatalf("expected exactly 1 op item get call, got %+v", calls)
+	}
+	if len(sum.WrittenFields) != 0 || len(sum.PreservedFields) != 2 {
+		t.Fatalf("unexpected no-op summary: %+v", sum)
+	}
+
+	// 2. Partial override writes only the changed field.
+	calls = nil
+	sum2, err := OnboardSecrets(context.Background(), stateDir, inst, OnboardOpts{
+		Overrides: map[string]string{"x_handle": "alice"},
+		Runner:    runner,
+	})
+	if err != nil {
+		t.Fatalf("partial OnboardSecrets failed: %v", err)
+	}
+	if len(calls) != 2 || calls[1][1] != "item" || calls[1][2] != "edit" {
+		t.Fatalf("expected item get + item edit calls, got %+v", calls)
+	}
+	if len(sum2.WrittenFields) != 1 || sum2.WrittenFields[0] != "x_handle" {
+		t.Fatalf("expected only x_handle to be written, got %+v", sum2.WrittenFields)
+	}
+}
+
+func TestOnboardSecretsAuthCheckOnMissingItem(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	inst := InstalledPlugin{
+		Manifest: Manifest{
+			Name:    "auth-check",
+			Version: "1.0.0",
+			Secrets: &SecretsConfig{
+				Vault:  "FleetAgent",
+				Item:   "plugin-auth-check",
+				Fields: []SecretFieldSpec{{Env: "API_KEY", Field: "api_key", Required: true}},
+			},
+		},
+	}
+	runner := func(_ context.Context, _ []string, name string, args ...string) ([]byte, []byte, error) {
+		if name == "op" && args[0] == "whoami" {
+			return nil, []byte("not signed in"), errors.New("exit 1")
+		}
+		return nil, []byte("not found"), errors.New("exit 1")
+	}
+	_, err := OnboardSecrets(context.Background(), stateDir, inst, OnboardOpts{Runner: runner})
+	if err == nil || !strings.Contains(err.Error(), "1Password CLI auth check failed") {
+		t.Fatalf("expected whoami auth failure, got %v", err)
+	}
+}
+
+func TestResolveServiceEnvMissingItemOptionalVsRequired(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	runner := func(_ context.Context, _ []string, _ string, _ ...string) ([]byte, []byte, error) {
+		return nil, []byte("item not found"), errors.New("exit 1")
+	}
+
+	optPlugin := InstalledPlugin{
+		Dir: filepath.Join(stateDir, "plugins", "opt"),
+		Manifest: Manifest{
+			Name:    "opt",
+			Version: "1.0.0",
+			Secrets: &SecretsConfig{
+				Vault:  "FleetAgent",
+				Item:   "plugin-opt",
+				Fields: []SecretFieldSpec{{Env: "OPT_KEY", Field: "opt_key", Required: false}},
+			},
+		},
+	}
+	if _, err := ResolveServiceEnv(context.Background(), stateDir, optPlugin, runner); err != nil {
+		t.Fatalf("expected optional-only plugin without 1Password item to succeed, got %v", err)
+	}
+
+	reqPlugin := InstalledPlugin{
+		Dir: filepath.Join(stateDir, "plugins", "req"),
+		Manifest: Manifest{
+			Name:    "req",
+			Version: "1.0.0",
+			Secrets: &SecretsConfig{
+				Vault:  "FleetAgent",
+				Item:   "plugin-req",
+				Fields: []SecretFieldSpec{{Env: "REQ_KEY", Field: "req_key", Required: true}},
+			},
+		},
+	}
+	_, err := ResolveServiceEnv(context.Background(), stateDir, reqPlugin, runner)
+	if err == nil || !strings.Contains(err.Error(), "fleet plugin setup req") {
+		t.Fatalf("expected helpful setup error for missing required item, got %v", err)
 	}
 }

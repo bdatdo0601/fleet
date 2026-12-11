@@ -54,6 +54,7 @@ Subcommands:
   install [--state-dir DIR] [--setup] [--setup-aws] [--profile ID] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
   setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--profile ID] [--set k=v] <name|github:...|pocket-id>
   update  [--state-dir DIR] [name]
+  restart [--state-dir DIR] <name>
   run     [--state-dir DIR] <name>
   list    [--state-dir DIR] [--json]
   doctor  [--state-dir DIR] [--json] [name]
@@ -94,6 +95,7 @@ func cmdPlugin(args []string, cio *IO) error {
 		"install": cmdPluginInstall,
 		"setup":   cmdPluginSetup,
 		"update":  cmdPluginUpdate,
+		"restart": cmdPluginRestart,
 		"run":     cmdPluginRun,
 		"list":    cmdPluginList,
 		"doctor":  cmdPluginDoctor,
@@ -107,14 +109,18 @@ func cmdPlugin(args []string, cio *IO) error {
 	return fn(rest, cio)
 }
 
-func installOrRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+func shouldManagePluginUserAgent(stateDir string, inst plugins.InstalledPlugin) bool {
 	if runtime.GOOS != "darwin" || system.IsRoot() {
-		return nil
+		return false
 	}
 	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
-		return nil
+		return false
 	}
-	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+	return inst.Manifest.Service != nil && len(inst.Manifest.Service.Command) > 0
+}
+
+func installOrRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if !shouldManagePluginUserAgent(stateDir, inst) {
 		return nil
 	}
 	binPath := paths.InstalledBinaryPath()
@@ -130,6 +136,17 @@ func installOrRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) 
 		WorkDir:   inst.Dir,
 		KeepAlive: true,
 	})
+}
+
+func restartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if !shouldManagePluginUserAgent(stateDir, inst) {
+		return nil
+	}
+	label := paths.PluginLabelFor(inst.Manifest.Name)
+	if system.UserAgentLoaded(label) {
+		return system.StartUserAgent(label)
+	}
+	return installOrRestartPluginAgent(stateDir, inst)
 }
 
 func printPluginInstallSummary(cio *IO, inst plugins.InstalledPlugin, relState plugins.ReleaseState) {
@@ -769,6 +786,43 @@ func cmdPluginDoctor(args []string, cio *IO) error {
 		return err
 	}
 	return printPluginDoctorEntries(cio, entries, *jsonOut)
+}
+
+func cmdPluginRestart(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("plugin restart", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+		return errors.New("usage: fleet plugin restart [--state-dir DIR] <name>")
+	}
+	name := strings.ToLower(strings.TrimSpace(pos[0]))
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		if cErr := client.Call(api, http.MethodPost, "/v1/plugins/"+url.PathEscape(name)+"/restart", nil, 30*time.Second, nil, nil); cErr != nil {
+			return cErr
+		}
+		cio.info(fmt.Sprintf("restarted plugin %s", name))
+		return nil
+	}
+	sd := resolvePluginStateDir(*stateDir)
+	inst, err := plugins.LoadOne(sd, name)
+	if err != nil {
+		return err
+	}
+	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+		return fmt.Errorf("plugin %q does not define a runnable service", inst.Manifest.Name)
+	}
+	if err := restartPluginAgent(sd, inst); err != nil {
+		return fmt.Errorf("restart plugin %s service: %w", inst.Manifest.Name, err)
+	}
+	cio.info(fmt.Sprintf("restarted plugin %s", inst.Manifest.Name))
+	return nil
 }
 
 func cmdPluginRemove(args []string, cio *IO) error {

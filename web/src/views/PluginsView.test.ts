@@ -543,11 +543,13 @@ describe('PluginsView', () => {
     await screen.findByText('notes');
     expect(screen.queryByRole('button', { name: 'Install Plugin' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Update All' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restart' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Remove' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Run Doctor' })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
     await screen.findByText('Service & Health');
+    expect(screen.queryByRole('button', { name: 'Restart' })).toBeNull();
     expect(screen.queryByRole('tab', { name: 'Data Store' })).toBeNull();
     expect(screen.queryByRole('tab', { name: 'Logs' })).toBeNull();
     expect(screen.getByRole('tab', { name: 'Manifest' })).toBeTruthy();
@@ -580,5 +582,80 @@ describe('PluginsView', () => {
 
     await updatePromise;
     await screen.findByText(/Skipped pocket-id: major version bump v2\.20\.0 -> v3\.0\.0/i);
+  });
+
+  it('restarts service plugins from card and detail views and hides Restart for non-service plugins', async () => {
+    const noServicePlugin: InstalledPlugin = {
+      dir: '/var/lib/fleet/plugins/skills-only',
+      manifest: {
+        name: 'skills-only',
+        version: '1.0.0',
+        description: 'Pure skill bundle without service command',
+        skills: ['./skills/demo'],
+      },
+    };
+
+    setupPluginFixtures(
+      [POCKET_ID_PLUGIN, noServicePlugin],
+      [
+        DEFAULT_DOCTOR[0],
+        {
+          name: 'skills-only',
+          healthy: true,
+        },
+      ]
+    );
+
+    let restartCount = 0;
+
+    testServer.use(
+      http.post('/v1/plugins/pocket-id/restart', () => {
+        restartCount += 1;
+
+        return HttpResponse.json({ restarted: true, name: 'pocket-id' });
+      })
+    );
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    let currentSub = '';
+
+    const { rerender } = render(PluginsView, {
+      props: {
+        subRoute: currentSub,
+        ctx: {
+          navigate: (hash: string) => {
+            window.location.hash = hash;
+            currentSub = hash.replace(/^#plugins\/?/, '');
+            void rerender({ subRoute: currentSub });
+          },
+        },
+      },
+    });
+
+    render(ToastContainer);
+
+    await screen.findByText('pocket-id');
+    await screen.findByText('skills-only');
+
+    const restartButtons = screen.getAllByRole('button', { name: 'Restart' });
+    expect(restartButtons.length).toBe(1);
+
+    await fireEvent.click(restartButtons[0]);
+    await waitFor(() => {
+      expect(restartCount).toBe(1);
+    });
+    await screen.findByText(/Restarted plugin pocket-id/i);
+
+    const inspectButtons = screen.getAllByRole('button', { name: 'Inspect' });
+    await fireEvent.click(inspectButtons[0]);
+    await screen.findByText('Service & Health');
+
+    const detailRestart = screen.getByRole('button', { name: 'Restart' });
+    await fireEvent.click(detailRestart);
+    await waitFor(() => {
+      expect(restartCount).toBe(2);
+    });
   });
 });
