@@ -26,7 +26,7 @@ vars == <<file, pc, seen>>
 
 TypeOK ==
     /\ file \in Procs \cup {None}
-    /\ pc \in [Procs -> {"start", "check", "write", "running", "exited", "refused"}]
+    /\ pc \in [Procs -> {"start", "check", "write", "running", "exited", "crashed", "refused"}]
     /\ seen \in [Procs -> Procs \cup {None}]
 
 Init ==
@@ -73,8 +73,15 @@ Release(p) ==
     /\ pc' = [pc EXCEPT ![p] = "exited"]
     /\ UNCHANGED seen
 
+(* Process crashes unexpectedly (e.g. SIGKILL): the kernel drops flock(2), *)
+(* while node.pid keeps the dead PID on disk because it is never unlinked.   *)
+Crash(p) ==
+    /\ pc[p] \in {"start", "check", "write", "running"}
+    /\ pc' = [pc EXCEPT ![p] = "crashed"]
+    /\ UNCHANGED <<file, seen>>
+
 Next == \E p \in Procs :
-    ReadLock(p) \/ CheckLock(p) \/ WriteLock(p) \/ AtomicAcquire(p) \/ Release(p)
+    ReadLock(p) \/ CheckLock(p) \/ WriteLock(p) \/ AtomicAcquire(p) \/ Release(p) \/ Crash(p)
 
 Spec == Init /\ [][Next]_vars
 

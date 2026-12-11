@@ -11,8 +11,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/slackhq/nebula/cert"
@@ -48,18 +51,26 @@ type SSEHandler interface {
 	OnClose()
 }
 
+const maxHTTPResponseBytes = 16 << 20
+
 // StreamHandle controls an active SSE subscription.
 type StreamHandle struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel        context.CancelFunc
+	done          chan struct{}
+	cbGoroutineID atomic.Uint64
 }
 
-// Stop cancels the SSE stream and waits for its reader goroutine to exit.
+// Stop cancels the SSE stream and waits for its reader goroutine to exit,
+// unless invoked synchronously from inside an SSEHandler callback on that goroutine.
 func (s *StreamHandle) Stop() {
 	if s == nil {
 		return
 	}
 	s.cancel()
+	gid := currentGoroutineID()
+	if gid != 0 && gid == s.cbGoroutineID.Load() {
+		return
+	}
 	<-s.done
 }
 
@@ -69,6 +80,8 @@ type Client struct {
 	baseURL   string
 	reqClient *http.Client
 	sseClient *http.Client
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	mu      sync.Mutex
 	closed  bool
@@ -101,11 +114,14 @@ func NewClient(configYAML, baseURL, tlsCAPEM string, timeoutMs int) (*Client, er
 		return nil, err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
 		tunnel:    tun,
 		baseURL:   cleanURL,
 		reqClient: reqClient,
 		sseClient: sseClient,
+		ctx:       ctx,
+		cancel:    cancel,
 		streams:   make(map[*StreamHandle]struct{}),
 	}, nil
 }
@@ -135,6 +151,7 @@ func (c *Client) Close() error {
 	}
 	c.mu.Unlock()
 
+	c.cancel()
 	for _, h := range handles {
 		h.Stop()
 	}
@@ -199,7 +216,7 @@ func (c *Client) StartSSE(path string, handler SSEHandler) (*StreamHandle, error
 		c.mu.Unlock()
 		return nil, errors.New("client is closed")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(c.ctx)
 	handle := &StreamHandle{
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -234,12 +251,13 @@ func (c *Client) StartSSE(path string, handler SSEHandler) (*StreamHandle, error
 	}
 
 	go func() {
+		handle.cbGoroutineID.Store(currentGoroutineID())
 		defer close(handle.done)
 		defer c.removeStream(handle)
 		defer func() { _ = resp.Body.Close() }()
 		defer handler.OnClose()
 
-		if err := readSSEStream(resp.Body, handler); err != nil && ctx.Err() == nil {
+		if err := readSSEStream(ctx, resp.Body, handler); err != nil && ctx.Err() == nil {
 			handler.OnError(err.Error())
 		}
 	}()
@@ -274,12 +292,13 @@ func (c *Client) doRequest(method, path, contentType string, body io.Reader) (st
 func (c *Client) doRequestBytes(method, path, contentType string, body io.Reader) ([]byte, error) {
 	c.mu.Lock()
 	closed := c.closed
+	ctx := c.ctx
 	c.mu.Unlock()
 	if closed {
 		return nil, errors.New("client is closed")
 	}
 
-	req, err := http.NewRequest(method, c.resolveURL(path), body)
+	req, err := http.NewRequestWithContext(ctx, method, c.resolveURL(path), body)
 	if err != nil {
 		return nil, err
 	}
@@ -292,9 +311,12 @@ func (c *Client) doRequestBytes(method, path, contentType string, body io.Reader
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxHTTPResponseBytes {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxHTTPResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -302,7 +324,7 @@ func (c *Client) doRequestBytes(method, path, contentType string, body io.Reader
 	return raw, nil
 }
 
-func readSSEStream(r io.Reader, handler SSEHandler) error {
+func readSSEStream(ctx context.Context, r io.Reader, handler SSEHandler) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
@@ -322,9 +344,15 @@ func readSSEStream(r io.Reader, handler SSEHandler) error {
 	}
 
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
 			flush()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -341,8 +369,24 @@ func readSSEStream(r io.Reader, handler SSEHandler) error {
 			dataLines = append(dataLines, val)
 		}
 	}
-	flush()
+	// Per the SSE spec, incomplete events without a blank-line terminator before EOF are discarded.
 	return scanner.Err()
+}
+
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	line, _, _ := strings.Cut(string(buf[:n]), "\n")
+	rest, ok := strings.CutPrefix(line, "goroutine ")
+	if !ok {
+		return 0
+	}
+	idStr, _, _ := strings.Cut(rest, " ")
+	id, err := strconv.ParseUint(idStr, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)

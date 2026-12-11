@@ -52,15 +52,18 @@ into it from anywhere. No third-party servers are involved.
 | Admin device | `fleet ls` | Lists devices: IP, group, last check-in, cert expiry, client runtime, status |
 | Admin device | `fleet revoke NAME` | Cuts a device off everywhere within about 5 minutes |
 | Admin device | `fleet set NAME --group G` | Moves a device to another group (re-signs its cert, also used to renew one) |
+| Admin device | `fleet set-profile NAME --profile personal\|work` | Sets device trust profile (`personal` vs `work`) for MCP/skill exposure |
+| Admin device | `fleet set-tags NAME --tags ...` | Sets device node tags for `tagged` MCP/skill routing |
 | Any Mac | `fleet node [install\|start\|stop\|status\|logs]` | Runs the per-Mac `fleet node` daemon (persistent WS control plane, provider drivers, and ACP-shaped telemetry collector) |
+| Any Mac | `fleet browser [status\|ensure\|stop\|restart\|open\|setup]` | Manages the shared prompt-free agent Chrome supervised by `fleet node` |
 | Any Mac | `fleet agents [providers\|ls\|inspect\|events\|artifacts\|note\|follow-up\|handoff\|ask\|spawn\|close\|watch\|...]` | Lists, inspects, follows up on, spawns, or watches AI agent sessions (`claude`, `codex`, `antigravity`) across the fleet |
 | Any Mac | `fleet usage [--cached\|--local] [--json] [--harness H]` | Shows quota windows and usage status across `claude`, `codex`, and `antigravity` |
 | Any Mac | `fleet session <setup\|claude\|agy\|codex> ...` | Manages persistent Rex/tmux/app agent sessions (`start`, `start-attach`, `start-task`, `resume`, `attach`, `list`, `kill`, `kill-all`, `upgrade`) |
 | Any Mac / Admin | `fleet events [ls\|tail\|emit\|inbox-deploy\|inbox-policy\|inbox-configure\|inbox-status]` | Queries, streams, or emits authoritative Fleet Event Bus events and manages the SQS webhook inbox |
 | Lighthouse / Any Mac | `fleet assistant <user\|serve\|open\|setup\|doctor\|status\|ask\|approvals\|approve\|deny\|timers\|sandbox-reset\|node-install\|mcp-*>` | Provisions the isolated `fleet-assistant` OS user space, runs the assistant daemon, opens local auth URLs, and manages Obsidian skills, HITL approvals, and MCP OAuth |
-| Lighthouse / Any Mac | `fleet slacker <manifest\|setup\|listen\|worker\|...>` | Lighthouse-hosted Slack Socket Mode reaction dispatcher and per-Mac pull workers |
+| Lighthouse / Admin | `fleet plugin <install\|setup\|update\|config\|restart\|list\|doctor\|remove> ...` | Installs, configures, supervises, and updates Fleet plugins on the lighthouse (including built-in `pocket-id` and `slacker`) |
 | Any Mac / Admin | `fleet memory ...` | Manages shared agent memory (`ls`, `search`, `set`, `import`, `promote`, `review`, `curator setup`) |
-| Any Mac | `fleet mcp status\|install\|uninstall\|serve` | Checks or manages MCP + lifecycle hook configs for installed agent harnesses, or runs the `stdio` MCP server |
+| Any Mac | `fleet mcp install\|uninstall\|status\|bridge` | Installs or inspects skills and lifecycle hooks for installed agent harnesses, or runs the `stdio` bridge to `fleet node` |
 | Any Mac | `fleet status` | Shows the services, whether the lighthouse is reachable, and this device's IP |
 | Any Mac | `fleet version` | Prints the compiled binary version, git commit, and platform |
 
@@ -68,6 +71,7 @@ into it from anywhere. No third-party servers are involved.
 - [Always-On Assistant Design](docs/assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Obsidian vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
 - [Chat Sessions Drawer Design](docs/chat-sessions-drawer-design.md) — unified `Topics | Sessions` drawer in `#chat` and ACP-shaped session projection/control over `/v1/node/ws`
 - [Durable Turns Design](docs/durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
+- [Unified Event Filter Stream & Wakeup Queue Design](docs/event-filter-stream-design.md) — two-lane wakeup queue, 4-state digest ledger, trust-isolated batching, and inbox coalescing
 
 ## Setup
 
@@ -268,8 +272,8 @@ Each certificate carries one group. The CA signs it into the certificate, so a d
 `fleet serve` embeds and serves a mesh-only management console at `http://10.213.0.1:7443/` (also reachable at `http://127.0.0.1:7443/` on the lighthouse and from Mobile Nebula browsers on phones/tablets).
 
 - **Same Nebula identity model:** Access is verified by mesh source IP (`fleet.Identify`) with anti-CSRF/anti-DNS-rebinding `Host` and `Origin` checks. Strangers and revoked devices receive `403`.
-- **Role-scoped UI:** `admin` devices (`laptop`, `phone`, `tablet`, `lighthouse`) see the full console — **Overview**, **Devices & PKI** (approve Mac/mobile blocks, change groups/renew certs, revoke, inspect configs & blocklist), **Agents & Messages** (including live **Harness Usage & Quotas** across Claude, Codex, and Antigravity, plus spawn/kill/kill-by-type/kill-all agent controls), **Shared Memory & Curator**, **Slacker** (Slack reaction dispatcher config & job queue), and **Lighthouse System** (PKI, published binaries, Route 53 DDNS check/sync/IAM policy, and service logs). `managed` devices see **Overview**, **Agents & Messages**, and **Shared Memory**.
-- **Single binary:** All HTML/CSS/JS assets are embedded directly via `go:embed` with zero external CDN or Node runtime dependencies, so `fleet sync` updates the UI automatically with `fleet serve`.
+- **Role-scoped UI:** `admin` devices (`laptop`, `phone`, `tablet`, `lighthouse`) see the full console — **Chat** (`#chat`), **Inbox** (`#inbox`), **Events** (`#events`), **Overview** (`#overview`), **Skills** (`#skills`), **Plugins** (`#plugins`), **Agents** (`#agents`, including **Harness Usage & Quotas** and spawn/kill/follow-up controls), **Memory** (`#memory`), **Devices** (`#devices`), **Telemetry** (`#telemetry`), and **System** (`#system`). `managed` devices see **Overview**, **Plugins**, **Agents**, and **Memory**.
+- **Single binary:** The Svelte 5 + TypeScript + Tailwind CSS v4 frontend (`web/`) builds to `internal/server/web/dist/` and is embedded directly via `go:embed` with zero external CDN or runtime Node dependencies, so `fleet sync` updates the UI automatically with `fleet serve`.
 
 ### HTTPS, Private Mesh DNS & PWA
 
@@ -324,7 +328,7 @@ On the lighthouse, the always-on assistant runs in its own unprivileged macOS us
 `fleet serve` stores a shared, cross-harness agent memory space in `~/.fleet/memory.db` (SQLite + FTS5 + revision history) on the lighthouse, scoped by `global`, `repo:<name>` (resolved from `git origin` so checkouts and worktrees share one scope), and `device:<name>`.
 
 - **Automatic `SessionStart` injection:** Every new `claude`, `codex`, or `antigravity` session receives standing `always` preferences and a compact index of recent `searchable` notes at `SessionStart`, cached locally in `~/.fleet-cache/` for offline fallback.
-- **Cross-harness MCP tools:** All three harnesses expose `fleet_memory_search`, `fleet_memory_get`, `fleet_memory_set`, and `fleet_memory_delete`.
+- **Cross-harness memory tools:** All three harnesses can discover `fleet_memory_search`, `fleet_memory_get`, `fleet_memory_set`, and `fleet_memory_delete` on demand via `fleet_tools_search` / `fleet_tool_call` alongside the `fleet-memory` skill (`fleet memory` CLI).
 - **One-way local backup:** `fleet memory import` (and automatic `fleet sync`) harvests local `~/.claude/projects/*/memory/*.md` (and `~/.codex/memories/*.md`) up to the lighthouse without overwriting `human`-edited or `locked` entries.
 - **Async LLM curator (optional):** Configure an OpenRouter or OpenAI-compatible curator on the lighthouse from an admin Mac using 1Password (`fleet memory curator setup --provider openrouter --model openai/gpt-6-luna --op-ref "op://Vault/OpenRouter/credential"`). It runs automatically in the background to filter noise, merge duplicates, and auto-apply `global` promotions by default (opt out of any rule with `fleet memory rm`, or pass `--review-global` during setup to stage `global` promotions into `fleet memory review` / `approve` / `reject`).
 - **Human CLI curation:** `fleet memory ls|search|get|set|edit|rm|promote|history|revert|context`.
@@ -383,78 +387,35 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
    ```
    Once `fleet session` is verified, remove the old bash scripts from `~/.local/share/chezmoi/dot_customscripts/` and apply chezmoi.
 
-## Slack reaction dispatcher (`fleet slacker`)
+## Slack reaction dispatcher (`slacker` built-in plugin)
 
-`fleet slacker` runs one supervised Socket Mode listener per configured Slack account on the lighthouse (`fleet slacker listen` via `io.github.bdatdo0601.fleet.slacker`) and pull-based workers on target Macs (`fleet slacker worker` via a per-user `Aqua` LaunchAgent `io.github.bdatdo0601.fleet.slacker-worker`) so launched sessions run as the logged-in user.
+Slack Socket Mode listening, reaction-triggered session dispatch, `@bot` delegation, and Slack MCP tools run through the built-in `slacker` plugin (`internal/slackerplugin/`, installed via `fleet plugin install slacker`), supervised on the lighthouse and exposed over the mesh at `https://slacker.<mesh-domain>` and in Web UI `#plugins`.
 
-### Setup (where to run each step)
+### Setup
 
-1. **Update `fleet` everywhere (lighthouse first, then each target Mac):**
-   Run `fleet sync` on the **lighthouse**, then run `fleet sync` on **every other Mac** (`laptop`, `office`, etc.). This builds/installs the updated binary and refreshes each harness's MCP config with `fleet_slack_channels`, `fleet_slack_read`, and `fleet_slack_send`.
-2. **Install session prerequisites (each Mac that runs sessions):**
+1. **Install the built-in plugin and print the Slack App Manifest:**
    ```bash
-   fleet session setup --check    # inspect tmux, rex, claude/agy/codex CLIs, and hooks
-   fleet session setup            # installs missing tmux via Homebrew & updates hooks
+   fleet plugin install slacker
    ```
-3. **Create Slack app(s) and save tokens in 1Password (browser + 1Password):**
-   Print the Slack App Manifest YAML from **any Mac**:
-   ```bash
-   fleet slacker manifest
-   ```
-   The manifest configures Socket Mode, a Bot User (`Fleet Assistant` with `app_mention`, `app_mentions:read`, and `chat:write`), `reaction_added`, and User OAuth scopes (`reactions:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `search:read`, `chat:write`). For each workspace/account you want to connect (e.g. `personal` and `work`):
+   Use the `fleet-slack` skill (`mcp__slacker__get_manifest`) or the `#plugins` / `https://slacker.<mesh-domain>` UI to copy the Slack App Manifest. The manifest configures Socket Mode, a Bot User (`Fleet Assistant` with `app_mention`, `app_mentions:read`, `chat:write`, and `reactions:write`), `reaction_added`, and User OAuth scopes (`reactions:read`, `reactions:write`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `chat:write`, `search:read`).
+2. **Create the Slack app and store credentials in 1Password:**
    - Open `https://api.slack.com/apps` -> **Create New App** -> **From a manifest** -> pick the workspace -> paste the manifest -> create.
-   - Under **Basic Information -> App-Level Tokens**, generate a token with `connections:write` (`xapp-...`).
-   - Under **OAuth & Permissions**, install (or reinstall) the app to the workspace and copy both the **User OAuth Token** (`xoxp-...`) and the **Bot User OAuth Token** (`xoxb-...`) so outbound messages post as the bot and `@bot` mentions identify the bot user (`bot_user_id`).
-   - Invite the bot into any channel where you want to `@`-mention it or send replies (`/invite @Fleet Assistant`).
-   - Store `app_token`, `user_token`, and `bot_token` in a 1Password item (for example `Local/Fleet Slacker` or `Work/Fleet Slacker`).
-4. **Configure accounts, channels, and emojis (any admin Mac, lighthouse, or Web UI `#slacker`):**
+   - Generate an App-Level Token (`xapp-...`) with `connections:write`, install the app to obtain the User OAuth Token (`xoxp-...`) and Bot User OAuth Token (`xoxb-...`), and invite the bot into target channels (`/invite @Fleet Assistant`).
+   - Store `app_token`, `user_token`, and optional `bot_token` / `signing_secret` in the 1Password `FleetAgent` vault under `plugin-slacker` (or pass `--vault` / `--item` / `--profile`).
+3. **Configure accounts, channel mappings, and emoji rules:**
    ```bash
-   # First / personal account
-   fleet slacker setup --account personal --op-item "Local/Fleet Slacker" \
-     --channel C0123456789=laptop:~/workspace/fleet \
-     --emoji claude=claude --emoji agy=agy --emoji codex=codex
-
-   # Optional additional account(s)
-   fleet slacker setup --account work --op-item "Work/Fleet Slacker" \
-     --bot-token-op-ref "op://Work/Fleet Slacker/bot_token" \
-     --channel C9876543210=office:~/workspace/work-repo
-
-   # Add/update mappings or inspect accounts anytime
-   fleet slacker map channel --account work C9876543210 office ~/workspace/work-repo
-   fleet slacker map emoji codex codex
-   fleet slacker accounts
+   fleet plugin setup slacker --profile personal
+   fleet plugin config get slacker
+   fleet plugin doctor slacker
    ```
-   Pass `--allow-unmapped-send` during `setup` (or toggle it in the Web UI at `http://10.213.0.1:7443/#slacker`) on any account where agents should be allowed to post to unmapped channels.
-5. **Install & start background services (run as your logged-in user, without `sudo`):**
-   - **On the lighthouse:** `fleet slacker install` installs and starts `io.github.bdatdo0601.fleet.slacker` for all enabled accounts. Use `fleet slacker install --role both` if the lighthouse itself is also a target device in a channel mapping.
-   - **On each target Mac:** `fleet slacker install` installs and starts the per-user `Aqua` LaunchAgent `io.github.bdatdo0601.fleet.slacker-worker` so sessions launch as your logged-in macOS user.
-6. **Verify (from any admin Mac):**
-   ```bash
-   fleet slacker status
-   fleet slacker logs
-   fleet slacker read --account personal --channel C0123456789 --limit 5
-   ```
-   React to a message in a mapped channel with `:claude:`, `:agy:`, or `:codex:`, then inspect `fleet slacker jobs` (or `#slacker` in the Web UI) and `fleet session <claude|agy|codex> list` on that Mac.
+   Configure workspace accounts, channel-to-device/repo mappings, emoji-to-harness mappings, and `allow_unmapped_send` via `fleet plugin config set slacker ...`, the Web UI (`https://slacker.<mesh-domain>` / `#plugins`), or the `mcp__slacker__*` admin tools.
+4. **React in Slack:**
+   React to a message in a mapped channel with `:claude:`, `:agy:`, or `:codex:`. The `slacker` plugin validates `authorized_user_id`, persists the job in its plugin data directory before acknowledging Socket Mode, emits `slack.*` events into the Fleet Event Bus (`plugin_streams`), and dispatches `fleet session` via Fleet's plugin `spawn` capability.
 
-### Agent & CLI Slack reading and messaging
+### Agent Slack tools & delegation
 
-- **MCP tools (all Nebula devices):** `fleet_slack_channels` (lists configured accounts/mapped channels or Slack `users.conversations` when `include_all=true`), `fleet_slack_read` (reads channel history, a full thread via `thread_ts`, or `search.messages` queries during investigation), and `fleet_slack_send` (posts messages or thread replies using `bot_token` if configured, else `user_token`; restricted to mapped channels unless `allow_unmapped_send` is enabled on the account).
-- **Owner `@bot` delegation to assistant:** When the account's `authorized_user_id` `@`-mentions the bot (`@Fleet Assistant ...`) in a channel, Slacker emits a trusted `slack.delegation` event (`slack_delegation`) that wakes the always-on Fleet assistant directly (honoring `events.channel_routes`, defaulting to `#fleet-ops`). Enable `--allow-unmapped-send` if you want the assistant to reply in unmapped channels via `fleet_slack_send`.
-- **CLI / HTTP API:** `fleet slacker read [--account ID] [--channel ID] [--thread TS] [--query Q]` (`GET /v1/slacker/messages`), `GET /v1/slacker/channels`, and `fleet slacker send --channel ID [--account ID] [--thread TS] --text "..."` (`POST /v1/slacker/send`).
-
-### Reliability & security
-
-- Only `reaction_added` events from each account's configured `authorized_user_id` on mapped `(account, channel)` pairs and configured emojis are accepted.
-- Jobs are persisted in `~/.fleet/slacker.db` (deduplicated by `event_id`, scoped by `account`) **before** acknowledging the Socket Mode envelope.
-- Exact messages (including thread replies via `conversations.replies`) are fetched and passed via `fleet session <harness> start-task` in safe mode (`manual` / `--sandbox --mode plan` / `workspace-write`).
-- Sleeping Macs pull their own jobs over Nebula when awake; deterministic session names (`slack-<channel>-<ts>` for `default`, `slack-<account>-<channel>-<ts>` for named accounts) and local worker receipts prevent duplicate launches across restarts.
-
-### Cleanup
-
-```bash
-fleet slacker cleanup --uninstall --prune-jobs
-```
-Cleanup removes slacker services, local receipts/locks, and terminal DB job records while preserving all active tmux/Rex sessions and user repositories.
+- **MCP tools (`mcp__slacker__*`, `fleet-slack` skill):** `list_accounts`, `list_channels`, `read_messages`, `send_message`, and `add_reaction` (scoped by device ACLs on managed nodes), plus admin mapping tools (`get_status`, `list_mappings`, `set_channel_mapping`, `delete_channel_mapping`, `set_emoji_mapping`, `delete_emoji_mapping`, `get_manifest`).
+- **Owner `@bot` delegation to assistant:** When an account's `authorized_user_id` `@`-mentions the bot (`@Fleet Assistant ...`) in a channel, `slacker` emits a trusted `slack.delegation` event into the Event Bus to wake the always-on Fleet assistant directly.
 
 ## Security model
 
@@ -536,9 +497,10 @@ Not yet. `fleet join` / `sync` assume macOS (Homebrew and launchd). Phones work 
 ## Development
 
 ```bash
-make check                                              # uses nebula-cert from PATH, else /usr/local/libexec/fleet
+make check                                              # web build/lint/test + Go lint/test/cross-compile
+make tla                                                # run all *_current*.cfg TLA+ model checks
 go vet ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/fleet
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/fleet
-shellcheck bin/ssh-harden
+shellcheck bin/ssh-harden specs/tla/run.sh specs/tla/run-per-property.sh
 ```

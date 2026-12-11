@@ -1,8 +1,8 @@
 # Chat Sessions Drawer — Feasibility Assessment & Design
 
-Feasibility investigation and phased UX/architecture proposal for adding a responsive **Sessions Drawer** inside the `#chat` web UI (`internal/server/web/`) so the user can spawn, monitor, deep-link, approve, and follow up on Fleet agent sessions from mobile (Pixel 10) and desktop without leaving chat.
+Feasibility investigation and phased UX/architecture proposal for adding a responsive **Sessions Drawer** inside the `#chat` web UI (`web/src/`) so the user can spawn, monitor, deep-link, approve, and follow up on Fleet agent sessions from mobile (Pixel 10) and desktop without leaving chat.
 
-> **Status:** **Implemented (Phases 1–4a)** in `internal/server/web/chat_sessions.js`, `internal/server/web/chat_topics.js`, `internal/server/web/chat.js`, `internal/server/web/app.css`, `internal/server/web/sw.js`, `internal/agents/` (`protocol.go`, `agents.go`, `sessions.go`), and `internal/node/` (`reconciler.go`, `state.go`, `pty_bridge.go`). Phase 4b (`rexpocket://open` 1-tap pane launch) awaits upstream `BROWSABLE` intent filter support in `leizhiyuan/rexpocket`.
+> **Status:** **Implemented (Phases 1–4a)** in Svelte 5 + TypeScript (`web/src/components/chat/ChatSessionsDrawer.svelte`, `ChatTopicsDrawer.svelte`, `web/src/views/ChatView.svelte`, `web/src/lib/chat/sessions.ts`, `sessionsDeepLink.ts`, `sessionsDrawerHelpers.ts`, `web/src/app.css`, `web/src/sw.ts`), `internal/agents/` (`protocol.go`, `agents.go`, `sessions.go`), and `internal/node/` (`reconciler.go`, `state.go`, `pty_bridge.go`). Phase 4b (`rexpocket://open` 1-tap pane launch) awaits upstream `BROWSABLE` intent filter support in `leizhiyuan/rexpocket`.
 
 ---
 
@@ -11,23 +11,23 @@ Feasibility investigation and phased UX/architecture proposal for adding a respo
 **Verdict: Highly feasible with low architectural risk.**
 
 - **Phases 1–3 require zero backend API changes.** `fleet serve` already exposes live session state (`GET /v1/sessions`), provider/node capability profiles (`GET /v1/providers`), tracked repo suggestions (`GET /v1/agents/paths`), spawn (`POST /v1/sessions/spawn`), capability-checked follow-ups (`POST /v1/sessions/{id}/follow-up`), remote approvals/answers (`POST /v1/sessions/{id}/respond`), on-demand transcript/diff reads (`GET /v1/sessions/{id}/artifacts/read`), and zero-token SSE updates (`session_progress` and `attention_updated` on `GET /v1/assistant/stream`).
-- **The `#chat` UI already has a responsive slide-in/bottom-sheet drawer pattern.** `createTopicsDrawer` (`internal/server/web/chat_topics.js`, `internal/server/web/app.css`) already solves desktop push-docking (`>= 1100px`), tablet overlay (`769px–1099px`), and mobile bottom-sheet rendering (`<= 768px`).
+- **The `#chat` UI has a responsive slide-in/bottom-sheet drawer pattern.** `ChatTopicsDrawer.svelte` (`web/src/components/chat/ChatTopicsDrawer.svelte`, `web/src/app.css`) solves desktop push-docking (`>= 1100px`), tablet overlay (`769px–1099px`), and mobile bottom-sheet rendering (`<= 768px`).
 - **Phase 4 (Open-in-App deep links) has concrete gaps.** `effective_capabilities.remote_ui` currently emits only a static provider label (`antigravity_app_web`, `codex_remote_control`, `claude_remote_control`, `rex_terminal`, `none`) with no per-session URL or terminal attach target. Claude session URL capture and Rex/SSH attach hints are straightforward to add on the node side; Antigravity conversation-level URLs and Android Rex clients have external platform constraints noted in [Section 5](#5-deep-links--open-in-app-per-provider).
 
 ---
 
 ## 2. What Exists Today vs. What Is Missing
 
-### 2.1 Existing Frontend Surface (`internal/server/web/`)
+### 2.1 Frontend Surface (`web/src/`, migrated from original `internal/server/web/*.js`)
 
-| Area | Current Implementation | Reusable Assets / Gaps |
+| Area | Current Implementation | Architecture Notes |
 |---|---|---|
-| **Chat shell & drawer** | `chat.js` + `chat_topics.js` (`createTopicsDrawer`) + `app.css` (`.topics-drawer`, `.topics-drawer-backdrop`, `.chat-shell.topics-drawer-open`) | **Reuse** responsive CSS pattern (360px desktop push at `>= 1100px`, right overlay at `769px–1099px`, bottom sheet `top: 18%` at `<= 768px`) inside a **single unified drawer** with a `Topics \| Sessions` segmented switcher. **Gap:** add `localStorage` persistence for desktop open state and active tab, plus `kb-open` / `--vvh` height adaptation when typing inside a mobile bottom sheet. |
-| **Chat topbar** | `.chat-topbar` (`chat.js:3955–4007`) renders menu button, `channelSelect`, `statusDot`, `topicsBtn`, `workBtn` (hidden `<= 640px`), `New Chat`, and `moreBtn` (`⋯`). | Replace `topicsBtn` with **one unified drawer toggle** (tucked neatly into `.chat-topbar-right` with combined highest-priority status dot and count), preserving the Pixel 10 (`<= 640px`) topbar width budget without adding another button. |
-| **SSE live stream** | `app.js` maintains one `EventSource("/v1/assistant/stream")` (`SSE_EVENT_TYPES`) and dispatches `CustomEvent("fleet-sse")` on `window`. Includes `"session_progress"` and `"attention_updated"`. | `agents.js` and `inbox.js` already subscribe to `session_progress` and `attention_updated`; `chat.js` does not yet handle them. Reusing `fleet-sse` adds zero new network connections. |
-| **Session cards & controls** | `agents.js` (`bucketAgentSessions`, `sessionCaps`, `formatLiveProgressSummary`, `openSpawnSessionModal`, `openFollowUpModal`, `openAgentInspectModal`, `respondToPendingSession`) and `inbox.js` (`formatAttentionStateBadge`, `canRemoteApproveAgent`, `formatSessionLatestText`). | **Gap:** `agents.js` opens heavy full-screen modals (`8`-field spawn form, multi-tab inspect modal). Drawer needs compact inline cards, inline 1-tap `Approve`/`Deny`/`Answer`, inline `Reply`, and a low-friction Quick Spawn card. Shared helpers (`respondToPendingSession`, `formatSessionLatestText`) should be exported/shared rather than duplicated. |
-| **Repo & device pickers** | `lib.js` (`createDevicePoolPicker`, `buildRepoSuggestions`, `fetchPathsCatalog`, `relTime`, `formatDuration`, `badge`, `api`). | Directly reusable inside Quick Spawn. |
-| **PWA precache** | `sw.js` (`CACHE_NAME = "fleet-console-v40"`, `APP_SHELL` array). | Any new module (e.g., `/assets/chat_sessions.js`) must be added to `APP_SHELL` and `CACHE_NAME` bumped. |
+| **Chat shell & drawer** | `ChatView.svelte` + `ChatTopicsDrawer.svelte` + `ChatSessionsDrawer.svelte` + `app.css` | Responsive CSS layout (360px desktop push at `>= 1100px`, right overlay at `769px–1099px`, bottom sheet at `<= 768px`) with `localStorage` persistence for desktop open state and active tab, plus `kb-open` / `--vvh` height adaptation on mobile. |
+| **Chat topbar** | `ChatTopbar.svelte` | Unified drawer toggle with highest-priority status dot and count alongside channel selector, `New Chat`, and overflow menu, preserving Pixel 10 (`<= 640px`) width budget. |
+| **SSE live stream** | `web/src/lib/stores/appSse.ts` maintains one `EventSource("/v1/assistant/stream")` (`SSE_EVENT_TYPES`) and dispatches `CustomEvent("fleet-sse")` on `window`. Includes `"session_progress"` and `"attention_updated"`. | Reused across `AgentsView.svelte`, `InboxView.svelte`, and `ChatSessionsDrawer.svelte` with zero extra network connections. |
+| **Session cards & controls** | `web/src/lib/agents.ts`, `web/src/lib/inbox.ts`, and `web/src/lib/chat/sessions.ts` | Shared helpers (`respondToPendingSession`, `formatSessionLatestText`, `canRemoteApproveAgent`, `bucketAgentSessions`, `sessionCaps`) power both `#agents` modals and inline drawer cards. |
+| **Repo & device pickers** | `DevicePoolPicker.svelte` and `web/src/lib/agents.ts` (`buildRepoSuggestions`, `fetchPathsCatalog`) | Reusable inside Quick Spawn. |
+| **PWA precache** | `web/src/sw.ts` (built to `dist/sw.js`) | Vite builds and hashes assets into `internal/server/web/dist/` embedded via `go:embed`. |
 
 ### 2.2 Existing Backend & Node Capabilities
 
@@ -60,7 +60,7 @@ The repo already defines an ACP v2-shaped session schema and control contract th
     4. **Provider deep-link metadata:** `SessionSnapshot` / `Session` lacks `remote_url`, `rex_session`, `rex_block`, or host SSH attach metadata.
 - **How the drawer should consume it (Web -> Lighthouse Projection):**
   - **Primary card state:** Consume `GET /v1/sessions` (`agents.Session`, which already projects `live_progress`, `last_digest`, `pending_action`, and `effective_capabilities`) patched in-place by `/v1/assistant/stream` `session_progress` + debounced `attention_updated`.
-  - **Capability-aware controls & errors:** Drive button states from `effective_capabilities` (`sessionCaps`) and render structured `CapabilityError` JSON (`supported_alternatives`, `reason`) inline using the same pattern as `renderCapErrorBox` in `agents.js`.
+  - **Capability-aware controls & errors:** Drive button states from `effective_capabilities` (`sessionCaps`) and render structured `CapabilityError` JSON (`supported_alternatives`, `reason`) inline using `CapErrorBanner.svelte`.
   - **ACP v2 event history on demand:** Fetch `GET /v1/sessions/{id}` or `GET /v1/sessions/{id}/events?kinds=plan_update,diff_summary,tool_error,follow_up,handoff` only when a user expands a card's details/activity view.
   - **Phase 4 optimization:** Have `internal/core/events_wire.go` emit the compact `Session` (or `SessionEvent`) payload on `attention_updated` / transitions so the drawer reflects `turn_digest`, `pending_action`, and `tool_error` transitions in real time without a follow-up `GET /v1/sessions` request.
 
@@ -140,7 +140,7 @@ Mobile (Pixel 10, <= 768px) — Bottom sheet (starts closed; top: 14%; full heig
    - On submit: calls `POST /v1/sessions/spawn`, closes the spawn form, shows a toast, and immediately refreshes/inserts the new session card.
 3. **Status Filter Chips & Grouped Session List:**
    - Chips: `All`, `Waiting`, `Working`, `Idle` (plus compact search input when `> 4` sessions).
-   - Buckets match `bucketAgentSessions` (`agents.js`):
+   - Buckets match `bucketAgentSessions` (`web/src/lib/agents.ts`):
      1. **Needs Action** (`waiting_permission`, `waiting_question`) — highlighted border, sorted by `waiting_seconds DESC`.
      2. **Working** (`working`, `waiting_process`).
      3. **Idle / Ready** (`idle`).
@@ -163,13 +163,13 @@ Mobile (Pixel 10, <= 768px) — Bottom sheet (starts closed; top: 14%; full heig
 
 ## 4. Fetching & Live Synchronization Strategy
 
-1. **Closed drawer (zero extra polling):** The unified topbar toggle's combined dot/count reads `state.overview.agents` alongside `channelTopics`, which `app.js` already fetches on load and refreshes when `attention_updated` arrives.
+1. **Closed drawer (zero extra polling):** The unified topbar toggle's combined dot/count reads `appStore.overview.agents` alongside `channelTopics`, which `app.svelte.ts` fetches on load and refreshes when `attention_updated` arrives.
 2. **Open drawer (on `Sessions` tab):**
    - Calls `GET /v1/sessions` (live sessions only) on drawer open.
    - Subscribes to `window` `"fleet-sse"` events:
-     - `session_progress`: merges `ev.detail.payload.data` directly into the matching cached session row and re-renders only that card/bucket.
+     - `session_progress`: merges `ev.detail.payload.data` directly into the matching cached session row and updates that session card.
      - `attention_updated` (`kind === "agent"`): triggers a `350ms`-debounced `GET /v1/sessions` refresh so transitions to `idle` / `waiting_*` / `closed` bring fresh `last_digest` and `pending_action` payloads.
-   - Cleans up listeners in `chat.js` `state.routeCleanup`.
+   - Cleans up listeners automatically on component/effect teardown in Svelte 5.
 3. **Why not `/v1/assistant/attention` alone?** `/v1/assistant/attention` excludes `working` sessions and acked `idle` sessions. `GET /v1/sessions` shows every live session (`waiting`, `working`, `idle`) with full `last_digest`, `live_progress`, and `effective_capabilities`.
 
 ---
@@ -191,15 +191,15 @@ Today, `effective_capabilities.remote_ui` (`internal/agents/capabilities.go`) on
 ## 6. Phased Implementation Plan & Rough Scope
 
 ### Phase 1: Read-Only Live Status Drawer (Frontend Only)
-- **Files:** `internal/server/web/chat_sessions.js` (new), `internal/server/web/chat_topics.js`, `internal/server/web/chat.js`, `internal/server/web/app.css`, `internal/server/web/sw.js` (`APP_SHELL` + cache bump), `internal/server/web_test.mjs`.
+- **Files:** `web/src/components/chat/ChatSessionsDrawer.svelte`, `ChatTopicsDrawer.svelte`, `ChatView.svelte`, `web/src/lib/chat/sessions.ts`, `web/src/app.css`, `web/src/sw.ts`, `web/src/views/ChatView.test.ts`.
 - **Behavior:** Unified topbar drawer toggle with combined live/waiting dot & count; `localStorage` persistence (`fleet_chat_drawer_open` restored on `>= 1100px`, `fleet_chat_drawer_tab` remembered across reloads); in-drawer `Topics | Sessions` segmented switcher; `All`/`Waiting`/`Working`/`Idle` filters; live `session_progress` + debounced `attention_updated` updates; expandable inline turn summary + on-demand `Final Reply` and `Git Diff` reads; **`Ask in Chat`** button that sends immediately into the active `#chat` topic.
 
 ### Phase 2: Inline Quick Approvals & Follow-Up (Frontend Only)
-- **Files:** `internal/server/web/chat_sessions.js`, `internal/server/web/agents.js` / `internal/server/web/inbox.js` (extract/export shared `respondToPendingSession`, `formatSessionLatestText`, `canRemoteApproveAgent`).
+- **Files:** `web/src/components/chat/ChatSessionsDrawer.svelte`, `web/src/components/chat/sessions/*`, `web/src/lib/agents.ts`, `web/src/lib/inbox.ts` (shared `respondToPendingSession`, `formatSessionLatestText`, `canRemoteApproveAgent`).
 - **Behavior:** Inline 1-tap `Approve` / `Deny` / `Answer` controls on `waiting_*` cards (`POST /v1/sessions/{id}/respond`) and inline expandable `Reply` box (`POST /v1/sessions/{id}/follow-up`, `mode: "auto"`) with capability hints and mobile `kb-open` viewport sizing.
 
 ### Phase 3: Inline Quick Spawn from Drawer (Frontend Only)
-- **Files:** `internal/server/web/chat_sessions.js`, `internal/server/web/app.css`, `internal/server/web_test.mjs`.
+- **Files:** `web/src/components/chat/sessions/*`, `web/src/lib/chat/sessions.ts`, `web/src/app.css`, `web/src/views/ChatView.test.ts`.
 - **Behavior:** Collapsible Quick Spawn card at the top of the drawer (`Repo` chips + `Harness` pills + `Device` pills + `Prompt`, plus `Advanced ▾` for `Backend`/`Policy`/`Strategy`/`Name`) backed by `/v1/providers`, `/v1/agents/paths`, `/v1/devices`, and `POST /v1/sessions/spawn`.
 
 ### Phase 4: Provider Deep Links & Rich Transition Events (Backend + Node + Frontend)
@@ -207,7 +207,7 @@ Today, `effective_capabilities.remote_ui` (`internal/agents/capabilities.go`) on
   - `internal/agents/agents.go`, `internal/agents/sessions.go`, `internal/agents/protocol.go`: add `remote_url`, `rex_session`, and `rex_block` (and optional `attach_hint`) columns/fields to `sessions` and `SessionSnapshot`.
   - `internal/node/daemon.go`, `internal/node/pty_bridge.go`: detect and capture Claude `--remote-control` `https://claude.ai/code/session_...` URLs from initial PTY/transcript output; include `rex_session` and `rex_block` in snapshots.
   - `internal/core/events_wire.go`, `internal/assistant/attention.go`: include compact `Session` snapshot on `attention_updated` (or emit `session_progress` on transitions) to eliminate follow-up `GET /v1/sessions` reloads.
-  - `internal/server/web/chat_sessions.js` (and `agents.js` / `inbox.js`): render `Open ↗` deep-link button (including `rexpocket://open?...` when enabled) + SSH/attach copy sheet.
+  - `web/src/lib/chat/sessionsDeepLink.ts` and `web/src/components/chat/sessions/*` (plus `AgentsView.svelte` / `InboxView.svelte`): render `Open ↗` deep-link button (including `rexpocket://open?...` when enabled) + SSH/attach copy sheet.
   - *(External dependency for 1-tap RexPocket pane launch)*: upstream/fork change in `leizhiyuan/rexpocket` adding `ACTION_VIEW` + `CATEGORY_BROWSABLE` for `rexpocket://open` wired to `Alerts` / `RexViewModel.openAlert`.
 
 ---

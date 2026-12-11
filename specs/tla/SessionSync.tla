@@ -5,8 +5,10 @@
 (*                                                                         *)
 (* Code mapped (current code):                                             *)
 (*   ProcessHook ............ internal/node/daemon.go (ProcessHook)        *)
-(*     phase 1: lock, set ts.state, unlock, then git/digest work           *)
-(*     phase 2: relock, toSnapshot(cur), enqueueEventLocked, unlock        *)
+(*     phase 1: lock, beginHookUpdate, bump hookSeq only on emitting hooks,*)
+(*              unlock, then git/digest work (fast-path returns early)     *)
+(*     phase 2: relock, verify cur.hookSeq == mySeq, toSnapshot,           *)
+(*              enqueueHookEventLocked, unlock                             *)
 (*   reconcileOne ........... internal/node/reconciler.go (reconcileOne)   *)
 (*   closeTrackedSession .... internal/node/reconciler.go                  *)
 (*   ordered outbox ......... internal/node/outbox.go                      *)
@@ -50,10 +52,13 @@ Msg        == [t : {"event", "snapshot", "touch"}, st : HookStates \cup {"closed
 VARIABLES
     nodeTracked,  \* d.sessions[rawID] exists
     nodeState,    \* ts.state
+    nodeHookSeq,  \* ts.hookSeq (bumped only on non-fast-path, non-suppressed hooks)
     pc,           \* per hook goroutine: "free" | "build" | "send"
     hookSt,       \* state carried by the hook envelope
     hookExists,   \* `exists` captured in phase 1
     hookPrev,     \* `prevState` captured in phase 1
+    hookSeq,      \* phase.mySeq captured in phase 1
+    hookSuppressed, \* suppressWaiting captured in phase 1
     snapSt,       \* state inside the snapshot built in phase 2 (pre-fix only)
     recPc, recSnap, recLeft,
     closePc,      \* "free" | "send" | "done"
@@ -66,9 +71,9 @@ VARIABLES
     staleClosed,  \* the hub row was closed by the stale sweep
     hubSawClose   \* the hub applied the node's own "closed" event
 
-hookVars == <<pc, hookSt, hookExists, hookPrev, snapSt, hooksLeft>>
+hookVars == <<pc, hookSt, hookExists, hookPrev, hookSeq, hookSuppressed, snapSt, hooksLeft>>
 recVars  == <<recPc, recSnap, recLeft>>
-nodeVars == <<nodeTracked, nodeState, closePc, ended>>
+nodeVars == <<nodeTracked, nodeState, nodeHookSeq, closePc, ended>>
 netVars  == <<disconnects, online, chan>>
 hubVars  == <<hubState, hubFresh, staleClosed, hubSawClose>>
 vars     == <<hookVars, recVars, nodeVars, netVars, hubVars>>
@@ -76,10 +81,13 @@ vars     == <<hookVars, recVars, nodeVars, netVars, hubVars>>
 TypeOK ==
     /\ nodeTracked \in BOOLEAN
     /\ nodeState \in NodeStates
+    /\ nodeHookSeq \in Nat
     /\ pc \in [Procs -> {"free", "build", "send"}]
     /\ hookSt \in [Procs -> HookStates]
     /\ hookExists \in [Procs -> BOOLEAN]
     /\ hookPrev \in [Procs -> NodeStates]
+    /\ hookSeq \in [Procs -> Nat]
+    /\ hookSuppressed \in [Procs -> BOOLEAN]
     /\ snapSt \in [Procs -> NodeStates]
     /\ recPc \in {"free", "send"} /\ recSnap \in NodeStates
     /\ closePc \in {"free", "send", "done"}
@@ -91,10 +99,13 @@ TypeOK ==
 Init ==
     /\ nodeTracked = FALSE
     /\ nodeState = "none"
+    /\ nodeHookSeq = 0
     /\ pc = [p \in Procs |-> "free"]
     /\ hookSt = [p \in Procs |-> "working"]
     /\ hookExists = [p \in Procs |-> FALSE]
     /\ hookPrev = [p \in Procs |-> "none"]
+    /\ hookSeq = [p \in Procs |-> 0]
+    /\ hookSuppressed = [p \in Procs |-> FALSE]
     /\ snapSt = [p \in Procs |-> "none"]
     /\ recPc = "free" /\ recSnap = "none" /\ recLeft = MaxRecPushes
     /\ closePc = "free"
@@ -126,33 +137,45 @@ Quiescent == Idle /\ online
 
 (* Phase 1 of ProcessHook. The harness issues hooks one at a time and phase *)
 (* 1 runs right after the request is decoded, so phase-1 steps keep hook    *)
-(* order. The 1.5s client timeout (internal/hooks/hooks.go) lets the next   *)
-(* hook start while an earlier handler still runs git/digest work.          *)
+(* order. Fast-path intermediate working hooks return immediately without   *)
+(* bumping hookSeq; suppressed waiting hooks likewise leave hookSeq intact  *)
+(* so an in-flight hook's commit is not invalidated.                        *)
+FastPath(s) == nodeTracked /\ nodeState = "working" /\ s = "working"
+
 StartHook(p, s) ==
     /\ pc[p] = "free"
     /\ hooksLeft > 0
     /\ ~ended
     /\ hooksLeft' = hooksLeft - 1
-    /\ hookSt' = [hookSt EXCEPT ![p] = s]
-    /\ hookExists' = [hookExists EXCEPT ![p] = nodeTracked]
-    /\ hookPrev' = [hookPrev EXCEPT ![p] = nodeState]
-    /\ nodeTracked' = TRUE
-    /\ nodeState' = s
-    /\ pc' = [pc EXCEPT ![p] = "build"]
+    /\ IF FastPath(s)
+         THEN UNCHANGED <<pc, hookSt, hookExists, hookPrev, hookSeq, hookSuppressed, nodeTracked, nodeState, nodeHookSeq>>
+         ELSE \E sup \in (IF nodeTracked /\ s \in Waiting /\ nodeState \in Waiting THEN BOOLEAN ELSE {FALSE}) :
+                /\ hookSuppressed' = [hookSuppressed EXCEPT ![p] = sup]
+                /\ IF sup
+                     THEN UNCHANGED <<nodeState, nodeHookSeq, hookSeq>>
+                     ELSE /\ nodeHookSeq' = nodeHookSeq + 1
+                          /\ hookSeq' = [hookSeq EXCEPT ![p] = nodeHookSeq + 1]
+                          /\ nodeState' = s
+                /\ hookSt' = [hookSt EXCEPT ![p] = s]
+                /\ hookExists' = [hookExists EXCEPT ![p] = nodeTracked]
+                /\ hookPrev' = [hookPrev EXCEPT ![p] = nodeState]
+                /\ nodeTracked' = TRUE
+                /\ pc' = [pc EXCEPT ![p] = "build"]
     /\ UNCHANGED <<snapSt, recVars, closePc, ended, netVars, hubVars>>
 
 (* ProcessHook edge filter (idle assumes a non-nil digest). *)
 Emits(p) ==
-    \/ hookSt[p] = "idle"
-    \/ ~hookExists[p]
-    \/ hookPrev[p] # hookSt[p]
-    \/ hookSt[p] \in Waiting
+    /\ ~hookSuppressed[p]
+    /\ ( \/ hookSt[p] = "idle"
+         \/ ~hookExists[p]
+         \/ hookPrev[p] # hookSt[p]
+         \/ hookSt[p] \in Waiting )
 
-(* Phase 2: relock, bail if untracked, snapshot `cur`, which reflects the *)
-(* LATEST ts.state, not this hook's state.                                *)
+(* Phase 2: relock, bail if untracked or superseded (cur.hookSeq != mySeq), *)
+(* snapshot `cur`, which reflects the LATEST ts.state.                      *)
 BuildSnap(p) ==
     /\ pc[p] = "build"
-    /\ IF ~nodeTracked \/ ~Emits(p)
+    /\ IF ~nodeTracked \/ ~Emits(p) \/ hookSeq[p] # nodeHookSeq
          THEN /\ pc' = [pc EXCEPT ![p] = "free"]
               /\ UNCHANGED <<snapSt, chan>>
          ELSE IF SendUnderLock
@@ -162,16 +185,16 @@ BuildSnap(p) ==
                 ELSE /\ snapSt' = [snapSt EXCEPT ![p] = nodeState]
                      /\ pc' = [pc EXCEPT ![p] = "send"]
                      /\ UNCHANGED chan
-    /\ UNCHANGED <<hookSt, hookExists, hookPrev, hooksLeft, recVars, nodeVars,
-                   disconnects, online, hubVars>>
+    /\ UNCHANGED <<hookSt, hookExists, hookPrev, hookSeq, hookSuppressed, hooksLeft,
+                   recVars, nodeVars, disconnects, online, hubVars>>
 
 (* Pre-fix phase 3: sendFrame after d.mu.Unlock(). *)
 SendHook(p) ==
     /\ pc[p] = "send"
     /\ chan' = Send(Event(snapSt[p]))
     /\ pc' = [pc EXCEPT ![p] = "free"]
-    /\ UNCHANGED <<hookSt, hookExists, hookPrev, snapSt, hooksLeft, recVars,
-                   nodeVars, disconnects, online, hubVars>>
+    /\ UNCHANGED <<hookSt, hookExists, hookPrev, hookSeq, hookSuppressed, snapSt, hooksLeft,
+                   recVars, nodeVars, disconnects, online, hubVars>>
 
 (* reconcileOne artifact/diff push. *)
 RecBuild ==
@@ -195,6 +218,7 @@ CloseBuild ==
     /\ ended' = TRUE
     /\ nodeTracked' = FALSE
     /\ nodeState' = "none"
+    /\ nodeHookSeq' = 0
     /\ IF SendUnderLock
          THEN chan' = Send(Event("closed")) /\ closePc' = "done"
          ELSE closePc' = "send" /\ UNCHANGED chan
@@ -204,7 +228,7 @@ CloseSend ==
     /\ closePc = "send"
     /\ chan' = Send(Event("closed"))
     /\ closePc' = "done"
-    /\ UNCHANGED <<hookVars, recVars, nodeTracked, nodeState, ended, disconnects,
+    /\ UNCHANGED <<hookVars, recVars, nodeTracked, nodeState, nodeHookSeq, ended, disconnects,
                    online, hubVars>>
 
 (* The connection drops; frames on the dead connection are lost. *)
@@ -255,23 +279,23 @@ HubRecv ==
                   ELSE ApplyState(m.st)
     /\ UNCHANGED <<hookVars, recVars, nodeVars, disconnects, online>>
 
-(* Time passes beyond the TTL with no frame for this session. Timing       *)
-(* assumption: in-flight work (git <= 3s, WS delivery in ms) finishes well *)
-(* inside the 300s TTL, so the TTL lapses only when nothing is in flight.  *)
-(* With the heartbeat (60s < 300s), a tracked session's row goes stale     *)
-(* only while the node is offline.                                         *)
+(* Time passes beyond the offline TTL with no non-heartbeat traffic.       *)
+(* Without a circular guard on Tick, ~hubFresh is reachable even while       *)
+(* online = TRUE, which exercises HeartbeatSend and TouchDeviceSessions.   *)
 Tick ==
     /\ EnableSweep
     /\ hubFresh
     /\ Idle
-    /\ Heartbeat => (~nodeTracked \/ ~online)
     /\ hubFresh' = FALSE
     /\ UNCHANGED <<hookVars, recVars, nodeVars, netVars, hubState, staleClosed, hubSawClose>>
 
-(* SweepStaleSessions. *)
+(* SweepStaleSessions: when Heartbeat is enabled, connected nodes use the   *)
+(* 14,400s online TTL (kept alive by the 60s HeartbeatSend) while offline  *)
+(* nodes expire at the shorter offline TTL. Pre-fix had no online grace.   *)
 Sweep ==
     /\ EnableSweep
     /\ ~hubFresh
+    /\ (Heartbeat => ~online)
     /\ hubState \in HookStates
     /\ hubState' = "closed"
     /\ staleClosed' = TRUE
